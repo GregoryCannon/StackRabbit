@@ -3234,3 +3234,282 @@ TEST_CASE("solve20RtMPI: brute-force oracle parity (hard & soft boundary, K = 2 
     CHECK(!std::isfinite(das::theoreticalMaxStationaryValue20(1.0, das::DiscountMode::PerLine)));
   }
 }
+
+TEST_CASE("MergeMode: Pin vs Compete eviction, filler tier, and stats") {
+  das::MergeMode mm = das::MergeMode::Pin;
+  CHECK(das::parseMergeMode("pin", mm));
+  CHECK(mm == das::MergeMode::Pin);
+  CHECK(std::string(das::mergeModeName(mm)) == "pin");
+  CHECK(das::parseMergeMode("compete", mm));
+  CHECK(mm == das::MergeMode::Compete);
+  CHECK(std::string(das::mergeModeName(mm)) == "compete");
+  CHECK(!das::parseMergeMode("invalid", mm));
+
+  auto makeFlatKey = [](int col, int h) {
+    uint16_t rows[das::BOARD_ROWS] = {};
+    for (int r = das::BOARD_ROWS - h; r < das::BOARD_ROWS; ++r) {
+      rows[r] = static_cast<uint16_t>(1U << (9 - col));
+    }
+    das::BoardKey k{};
+    REQUIRE(das::encodeBoardKey(rows, k));
+    return k;
+  };
+
+  // Build 4 sorted prior keys (including EMPTY) + 3 disjoint new keys with higher BoardKey order
+  // so key tie-breaking alone would always favor prior over new/sibling boards.
+  const das::BoardKey pLo = makeFlatKey(0, 1);
+  const das::BoardKey pMid = makeFlatKey(0, 2);
+  const das::BoardKey pHi = makeFlatKey(0, 3);
+  std::vector<das::BoardKey> prior = {das::EMPTY_BOARD_KEY, pLo, pMid, pHi};
+  std::sort(prior.begin(), prior.end());
+  const das::BoardKey newA = makeFlatKey(0, 5);
+  const das::BoardKey newB = makeFlatKey(0, 6);
+  const das::BoardKey sibC = makeFlatKey(0, 7);
+  REQUIRE(pHi < newA);
+  REQUIRE(newA < newB);
+  REQUIRE(newB < sibC);
+
+  // Build a tiny on-disk SRTBV003 containing `prior` with deliberate TB-vs-NN error differences so
+  // we can test NnError scoring against real TB lookups (including huge stale-prior error).
+  namespace fs = std::filesystem;
+  const fs::path tmpDir = fs::temp_directory_path() / "das_tb_merge_mode_test";
+  fs::create_directories(tmpDir);
+  const std::string tbV3Path = (tmpDir / "prior_v3.tb.bin").string();
+  const std::string tbV4Path = (tmpDir / "prior_v4.tb.bin").string();
+  {
+    std::vector<double> vals(prior.size() * das::NUM_PIECES, 0.0);
+    for (size_t i = 0; i < prior.size(); ++i) {
+      // Give pHi (highest key) a huge TB value (50.0 -> capped err=3.0) so backfill selection must
+      // win on nn-error rather than BoardKey tie-breaking; pLo/pMid get low values.
+      double v = 1.0;
+      if (prior[i] == pHi)
+        v = 50.0;
+      else if (prior[i] == pMid)
+        v = 0.0;
+      else if (prior[i] == pLo)
+        v = 0.0;
+      for (int c = 0; c < das::NUM_PIECES; ++c) {
+        vals[i * das::NUM_PIECES + static_cast<size_t>(c)] = v;
+      }
+    }
+    das::TablebaseHeaderV3 h3{};
+    h3.rngMode = static_cast<uint32_t>(das::RngMode::Nes);
+    h3.rewardMode = das::REWARD_MODE_NORM_TETRIS;
+    h3.level = 18;
+    h3.gamma = 0.975;
+    h3.flags = das::TB_FLAG_DISCOUNT_PER_LINE;
+    std::string err;
+    REQUIRE(das::writeTablebaseV3(tbV3Path, prior, vals, h3, &err));
+
+    std::vector<double> vals4(prior.size() * das::NUM_PIECES * 2U, 1.0);
+    das::TablebaseHeaderV4 h4{};
+    h4.rngMode = static_cast<uint32_t>(das::RngMode::Nes);
+    h4.rewardMode = das::REWARD_MODE_NORM_TETRIS;
+    h4.level = 18;
+    h4.numDasBuckets = 2;
+    h4.reactionTimeFrames = 18;
+    h4.moveFlags = das::TB_V4_MOVE_SLOW_TAPS | das::TB_V4_MOVE_POLE_VAULTS;
+    h4.dpadGapFrames = 7;
+    h4.rotGapFrames = 7;
+    h4.quicktapDelayFrames = 2;
+    h4.gamma = 0.975;
+    h4.flags = das::TB_FLAG_DISCOUNT_PER_LINE;
+    REQUIRE(das::writeTablebaseV4(tbV4Path, prior, vals4, h4, &err));
+  }
+
+  das::IndexedDasTablebase idxTb;
+  das::IndexedDasRtTablebase idxRtTb;
+  std::string err;
+  REQUIRE(idxTb.open(tbV3Path, &err));
+  REQUIRE(idxRtTb.open(tbV4Path, &err));
+
+  das::TinyDasNet testNet;
+  testNet.initRandom(16, 8, das::RngMode::Nes, 777ULL, das::NUM_PIECES);
+  das::TinyDasNet rtNet;
+  rtNet.initRandom(16, 8, das::RngMode::Nes, 778ULL, das::NUM_PIECES * 2);
+
+  // 1. Pin mode at cap keeps 100% of priorBoards (0 new boards admitted).
+  {
+    das::StateGenConfig20 mcfg{};
+    mcfg.maxBoards = 4;
+    mcfg.minVisits = 2;
+    mcfg.priorityMode = das::BoardPriorityMode::Visits;
+    mcfg.mergeMode = das::MergeMode::Pin;
+    std::vector<std::pair<das::BoardKey, uint32_t>> raw = {{newA, 10U}, {newB, 5U}};
+    std::vector<das::BoardKey> sibs = {sibC};
+    const auto outPin = das::detail::mergeFilterAndCap20(raw, prior, sibs, mcfg, &idxTb, &testNet);
+    CHECK(outPin == prior);
+    CHECK(das::detail::countSortedIntersection20(outPin, prior) == 4U);
+  }
+
+  // 2. Compete + Visits: fresh coreSibling (visits=0, key > pLo/pMid/pHi) strictly beats stale
+  // unvisited prior boards (TIER_PRIOR_FILLER), while stale prior backfills if slots remain.
+  {
+    das::StateGenConfig20 mcfg{};
+    mcfg.maxBoards = 4;
+    mcfg.minVisits = 2;
+    mcfg.priorityMode = das::BoardPriorityMode::Visits;
+    mcfg.mergeMode = das::MergeMode::Compete;
+    // EMPTY + newA(10) + sibC(0, sibling) + 1 stale prior filler => size 4 (no shrink).
+    std::vector<std::pair<das::BoardKey, uint32_t>> raw = {{newA, 10U}};
+    std::vector<das::BoardKey> sibs = {sibC};
+    const auto outVis = das::detail::mergeFilterAndCap20(raw, prior, sibs, mcfg, &idxTb, &testNet);
+    REQUIRE(outVis.size() == 4U);
+    CHECK(std::binary_search(outVis.begin(), outVis.end(), das::EMPTY_BOARD_KEY));
+    CHECK(std::binary_search(outVis.begin(), outVis.end(), newA));
+    CHECK(std::binary_search(outVis.begin(), outVis.end(), sibC));
+    CHECK(das::detail::countSortedIntersection20(outVis, prior) == 2U); // EMPTY + 1 filler
+  }
+
+  // 3. Compete + NnError (protectedCore=0): stale unvisited prior board with huge error (pHi,
+  // err=3.0 -> would score 7.0 without TIER_PRIOR_FILLER) must NOT evict fresh visits==2 frontier
+  // boards (score 6.0) OR fresh out-of-TB core siblings (score 3.0).
+  {
+    das::StateGenConfig20 mcfg{};
+    mcfg.maxBoards = 4;
+    mcfg.minVisits = 2;
+    mcfg.priorityMode = das::BoardPriorityMode::NnError;
+    mcfg.protectedCore = 0;
+    mcfg.nnErrorWeight = 2.0;
+    mcfg.priorityErrCap = 3.0;
+    mcfg.frontierBoost = 2.0;
+    mcfg.mergeMode = das::MergeMode::Compete;
+    std::vector<std::pair<das::BoardKey, uint32_t>> raw = {{newA, 2U}, {newB, 2U}};
+    std::vector<das::BoardKey> sibs = {sibC};
+    const auto outErr = das::detail::mergeFilterAndCap20(raw, prior, sibs, mcfg, &idxTb, &testNet);
+    REQUIRE(outErr.size() == 4U);
+    CHECK(std::binary_search(outErr.begin(), outErr.end(), das::EMPTY_BOARD_KEY));
+    CHECK(std::binary_search(outErr.begin(), outErr.end(), newA));
+    CHECK(std::binary_search(outErr.begin(), outErr.end(), newB));
+    CHECK(std::binary_search(outErr.begin(), outErr.end(), sibC));
+    CHECK(!std::binary_search(outErr.begin(), outErr.end(), pHi));
+  }
+
+  // 4. Compete + NnError backfill ordering (non-vacuous against key tie-break): when
+  // nonFillerCount < maxBoards, TIER_PRIOR_FILLER picks highest-error prior pHi (key > pLo/pMid).
+  {
+    das::StateGenConfig20 mcfg{};
+    mcfg.maxBoards = 3; // EMPTY + newA + 1 filler slot
+    mcfg.minVisits = 2;
+    mcfg.priorityMode = das::BoardPriorityMode::NnError;
+    mcfg.protectedCore = 0;
+    mcfg.nnErrorWeight = 2.0;
+    mcfg.priorityErrCap = 3.0;
+    mcfg.mergeMode = das::MergeMode::Compete;
+    std::vector<std::pair<das::BoardKey, uint32_t>> raw = {{newA, 5U}};
+    std::vector<das::BoardKey> sibs;
+    const auto outFill = das::detail::mergeFilterAndCap20(raw, prior, sibs, mcfg, &idxTb, &testNet);
+    REQUIRE(outFill.size() == 3U);
+    CHECK(std::binary_search(outFill.begin(), outFill.end(), das::EMPTY_BOARD_KEY));
+    CHECK(std::binary_search(outFill.begin(), outFill.end(), newA));
+    CHECK(std::binary_search(outFill.begin(), outFill.end(), pHi));
+  }
+
+  // 5. protectedCore visits > 0U guard (non-vacuous): with loaded idxTb, nnErrorWeight=0.0, and
+  // protectedCore=100, an unvisited in-TB sibling pLo (key < sibC, visits=0, in-TB score=1.0)
+  // must NOT be promoted to TIER_CORE ahead of higher-key out-of-TB sibling sibC (score=3.0).
+  {
+    das::StateGenConfig20 mcfg{};
+    mcfg.maxBoards = 3; // EMPTY + newA (visits=5, TIER_CORE) + 1 remaining slot -> must pick sibC
+    mcfg.minVisits = 2;
+    mcfg.priorityMode = das::BoardPriorityMode::NnError;
+    mcfg.protectedCore = 100;
+    mcfg.nnErrorWeight = 0.0;
+    mcfg.frontierBoost = 2.0;
+    mcfg.mergeMode = das::MergeMode::Compete;
+    std::vector<std::pair<das::BoardKey, uint32_t>> raw = {{newA, 5U}};
+    std::vector<das::BoardKey> sibs = {pLo, sibC}; // both unvisited siblings (TIER_SCORED)
+    const auto outCore = das::detail::mergeFilterAndCap20(raw, prior, sibs, mcfg, &idxTb, &testNet);
+    REQUIRE(outCore.size() == 3U);
+    CHECK(std::binary_search(outCore.begin(), outCore.end(), das::EMPTY_BOARD_KEY));
+    CHECK(std::binary_search(outCore.begin(), outCore.end(), newA));
+    CHECK(std::binary_search(outCore.begin(), outCore.end(), sibC));
+    CHECK(!std::binary_search(outCore.begin(), outCore.end(), pLo));
+  }
+
+  // 6. Fast path (exactCount <= maxBoards), shrinking (prior.size() > maxBoards), and prior
+  // missing EMPTY_BOARD_KEY (EMPTY must still be admitted and counted as new, not priorRetained).
+  {
+    std::vector<das::BoardKey> priorNoEmpty = {pLo, pMid, pHi};
+    das::StateGenConfig20 mcfg{};
+    mcfg.maxBoards = 10;
+    mcfg.minVisits = 2;
+    mcfg.mergeMode = das::MergeMode::Compete;
+    std::vector<std::pair<das::BoardKey, uint32_t>> raw = {{newA, 3U}};
+    std::vector<das::BoardKey> sibs;
+    const auto outFast =
+        das::detail::mergeFilterAndCap20(raw, priorNoEmpty, sibs, mcfg, &idxTb, &testNet);
+    REQUIRE(outFast.size() == 5U);
+    CHECK(std::binary_search(outFast.begin(), outFast.end(), das::EMPTY_BOARD_KEY));
+    CHECK(das::detail::countSortedIntersection20(outFast, priorNoEmpty) == 3U);
+
+    // Shrink cap below prior.size(): keeps EMPTY + newA (visits=4) only.
+    mcfg.maxBoards = 2;
+    raw = {{newA, 4U}};
+    const auto outShrink =
+        das::detail::mergeFilterAndCap20(raw, priorNoEmpty, sibs, mcfg, &idxTb, &testNet);
+    REQUIRE(outShrink.size() == 2U);
+    CHECK(std::binary_search(outShrink.begin(), outShrink.end(), das::EMPTY_BOARD_KEY));
+    CHECK(std::binary_search(outShrink.begin(), outShrink.end(), newA));
+    CHECK(das::detail::countSortedIntersection20(outShrink, priorNoEmpty) == 0U);
+  }
+
+  // 7. End-to-end 1T == 4T determinism & stats in Compete mode for both 0-frame (SRTBV003) and
+  // live-RT (SRTBV004), plus Compete + targetBoards > baseQualified oversampling.
+  {
+    das::StateGenConfig20 dcfg{};
+    dcfg.level = 18;
+    dcfg.numGames = 8;
+    dcfg.maxPiecesPerGame = 30;
+    dcfg.minVisits = 1;
+    dcfg.maxBoards = 4;
+    dcfg.siblingMinVisits = 0;
+    dcfg.priorityMode = das::BoardPriorityMode::NnError;
+    dcfg.protectedCore = 2;
+    dcfg.mergeMode = das::MergeMode::Compete;
+    dcfg.baseSeed = 424242ULL;
+    dcfg.verbose = false;
+
+    dcfg.numThreads = 1;
+    das::StateGenStats20 st1{}, st4{};
+    const auto res1 = das::generateStateSetTbNn20(dcfg, &idxTb, &testNet, prior, st1);
+    dcfg.numThreads = 4;
+    const auto res4 = das::generateStateSetTbNn20(dcfg, &idxTb, &testNet, prior, st4);
+    CHECK(res1 == res4);
+    CHECK(res1.size() == 4U);
+    CHECK(st1.priorRetained == st4.priorRetained);
+    CHECK(st1.newBoardsAdmitted == st4.newBoardsAdmitted);
+    CHECK(st1.priorRetained + st1.newBoardsAdmitted == res1.size());
+    CHECK(st1.newBoardsAdmitted > 0U);
+
+    // Live-RT (SRTBV004) 1T == 4T in Compete + NnError mode.
+    das::MoveSearchConfig mcfg = das::moveConfigFromHeaderV4(idxRtTb.header());
+    const das::DasRtMoveTables tables(mcfg);
+    dcfg.numThreads = 1;
+    das::StateGenStats20 rt1{}, rt4{};
+    const auto rres1 = das::generateStateSetRt20(dcfg, &idxRtTb, tables, &rtNet, prior, rt1);
+    dcfg.numThreads = 4;
+    const auto rres4 = das::generateStateSetRt20(dcfg, &idxRtTb, tables, &rtNet, prior, rt4);
+    CHECK(rres1 == rres4);
+    CHECK(rres1.size() == 4U);
+    CHECK(rt1.priorRetained + rt1.newBoardsAdmitted == rres1.size());
+    CHECK(rt1.newBoardsAdmitted > 0U);
+
+    // Compete + targetBoards > baseQualified oversampling before capping to maxBoards.
+    dcfg.numGames = 100;
+    dcfg.targetBoards = prior.size() + 10U;
+    dcfg.maxBoards = 4;
+    dcfg.numThreads = 2;
+    das::StateGenStats20 ovStats{};
+    const auto ovRes = das::generateStateSetTbNn20(dcfg, &idxTb, &testNet, prior, ovStats);
+    CHECK(ovStats.targetBoardsReached);
+    CHECK(ovStats.gamesPlayed > 0);
+    CHECK(ovStats.gamesPlayed < dcfg.numGames);
+    CHECK(ovRes.size() == 4U);
+    CHECK(ovStats.newBoardsAdmitted > 0U);
+  }
+
+  idxTb.clear();
+  idxRtTb.clear();
+  fs::remove_all(tmpDir);
+}

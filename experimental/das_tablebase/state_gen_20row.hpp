@@ -46,6 +46,27 @@ constexpr const char *boardPriorityModeName(BoardPriorityMode mode) noexcept {
   return (mode == BoardPriorityMode::NnError) ? "nn-error" : "visits";
 }
 
+enum class MergeMode {
+  Pin,
+  Compete,
+};
+
+constexpr bool parseMergeMode(std::string_view s, MergeMode &out) noexcept {
+  if (s == "pin") {
+    out = MergeMode::Pin;
+    return true;
+  }
+  if (s == "compete") {
+    out = MergeMode::Compete;
+    return true;
+  }
+  return false;
+}
+
+constexpr const char *mergeModeName(MergeMode mode) noexcept {
+  return (mode == MergeMode::Compete) ? "compete" : "pin";
+}
+
 // SoA open-addressing visit map: BoardKey -> uint32_t visits (20 B/slot, <=70% load factor).
 class FlatVisitMap20 {
 public:
@@ -207,6 +228,8 @@ struct StateGenConfig20 {
   size_t targetBoards = 0;
   size_t maxBoards = 5000000;    // Output cap (0 = unlimited)
   uint32_t siblingMinVisits = 4; // Expand core sibling replies on >= M-visit boards (0 = off)
+  MergeMode mergeMode =
+      MergeMode::Pin; // Pin: keep all prior boards; Compete: prior competes on score
   BoardPriorityMode priorityMode = BoardPriorityMode::Visits;
   double nnErrorWeight = 2.0;    // Multiplier weight on |E[V_tb] - E[V_nn]|
   double priorityErrCap = 3.0;   // Scaled for normalized Tetris-equivalents
@@ -224,6 +247,8 @@ struct StateGenStats20 {
   size_t rawUniqueBoards = 0;
   size_t siblingBoardsAdded = 0;
   size_t outputBoards = 0;
+  size_t priorRetained = 0;
+  size_t newBoardsAdmitted = 0;
   double elapsedSeconds = 0.0;
 };
 
@@ -607,6 +632,7 @@ struct PrioritizedBoard20 {
   static constexpr uint8_t TIER_PRIOR = 1;
   static constexpr uint8_t TIER_CORE = 2;
   static constexpr uint8_t TIER_SCORED = 3;
+  static constexpr uint8_t TIER_PRIOR_FILLER = 4;
 
   BoardKey key;
   double score;
@@ -624,6 +650,26 @@ inline int resolveRtDasBuckets(const IndexedDasRtTablebase *rtTb, const TinyDasN
     return nn->numDasBuckets();
   }
   return MAX_DAS_BUCKETS;
+}
+
+// Linear two-pointer count of elements common to two strictly sorted BoardKey arrays.
+inline size_t countSortedIntersection20(const std::vector<BoardKey> &a,
+                                        const std::vector<BoardKey> &b) noexcept {
+  size_t i = 0;
+  size_t j = 0;
+  size_t common = 0;
+  while (i < a.size() && j < b.size()) {
+    if (a[i] < b[j]) {
+      ++i;
+    } else if (b[j] < a[i]) {
+      ++j;
+    } else {
+      ++common;
+      ++i;
+      ++j;
+    }
+  }
+  return common;
 }
 
 // Deterministic 3-way merge (rawEntries + priorBoards + coreSiblings), prioritized eviction under
@@ -724,6 +770,8 @@ mergeFilterAndCap20(std::vector<std::pair<BoardKey, uint32_t>> &rawEntries,
   std::vector<PrioritizedBoard20> items;
   items.reserve(exactCount);
   sawEmpty = false;
+  size_t visitedScoredCount = 0;
+  size_t nonFillerCount = 0;
   {
     size_t ir = 0, ip = 0, is = 0;
     while (ir < rawEntries.size() || ip < priorBoards.size() || is < coreSiblings.size()) {
@@ -758,25 +806,39 @@ mergeFilterAndCap20(std::vector<std::pair<BoardKey, uint32_t>> &rawEntries,
       uint8_t tier = PrioritizedBoard20::TIER_SCORED;
       if (isEmptyBoard) {
         tier = PrioritizedBoard20::TIER_EMPTY;
-      } else if (inPrior) {
+      } else if (inPrior && cfg.mergeMode == MergeMode::Pin) {
         tier = PrioritizedBoard20::TIER_PRIOR;
+      } else if (inPrior && !inSib && visits == 0U && cfg.mergeMode == MergeMode::Compete) {
+        // Stale unvisited prior boards rank below all current-round visited boards and core
+        // siblings, backfilling remaining slots up to maxBoards so the state set never shrinks.
+        tier = PrioritizedBoard20::TIER_PRIOR_FILLER;
+      }
+      if (tier != PrioritizedBoard20::TIER_PRIOR_FILLER) {
+        nonFillerCount++;
+      }
+      if (tier == PrioritizedBoard20::TIER_SCORED && visits > 0U) {
+        visitedScoredCount++;
       }
       items.push_back({cur, static_cast<double>(visits), visits, tier});
     }
     if (!sawEmpty) {
       items.push_back({EMPTY_BOARD_KEY, 0.0, 0U, PrioritizedBoard20::TIER_EMPTY});
+      nonFillerCount++;
     }
   }
   // Free rawEntries & coreSiblings immediately to keep peak RAM tight.
   std::vector<std::pair<BoardKey, uint32_t>>().swap(rawEntries);
   std::vector<BoardKey>().swap(coreSiblings);
 
-  // Promote top `protectedCore` highest-visit TIER_SCORED boards to TIER_CORE.
-  if (cfg.priorityMode == BoardPriorityMode::NnError && cfg.protectedCore > 0) {
+  // Promote top `protectedCore` highest-visit TIER_SCORED boards (with visits > 0) to TIER_CORE.
+  if (cfg.priorityMode == BoardPriorityMode::NnError
+      && cfg.protectedCore > 0
+      && visitedScoredCount > 0U) {
+    assert(items.size() <= std::numeric_limits<uint32_t>::max());
     std::vector<uint32_t> eligible;
-    eligible.reserve(items.size() > priorBoards.size() ? (items.size() - priorBoards.size()) : 0U);
+    eligible.reserve(visitedScoredCount);
     for (size_t i = 0; i < items.size(); ++i) {
-      if (items[i].tier == PrioritizedBoard20::TIER_SCORED) {
+      if (items[i].tier == PrioritizedBoard20::TIER_SCORED && items[i].visits > 0U) {
         eligible.push_back(static_cast<uint32_t>(i));
       }
     }
@@ -797,10 +859,12 @@ mergeFilterAndCap20(std::vector<std::pair<BoardKey, uint32_t>> &rawEntries,
     }
   }
 
-  // Score remaining TIER_SCORED items in parallel (deterministic per-item pure function).
+  // Score remaining TIER_SCORED items in parallel (and TIER_PRIOR_FILLER only when needed to
+  // backfill remaining slots below maxBoards). Deterministic per-item pure function.
   // For SRTBV004, nn-error averages |E_c[V_tb(b, c, k)] - E_c[V_nn(b, c, k)]| across DAS buckets k.
   constexpr bool IS_RT_TB = std::is_same_v<TbType, IndexedDasRtTablebase>;
   const bool tbActive = (fastTb != nullptr && fastTb->isLoaded());
+  const bool scoreFiller = (nonFillerCount < cfg.maxBoards);
   const int rtK = [&]() {
     if constexpr (IS_RT_TB) {
       return resolveRtDasBuckets(fastTb, nn);
@@ -831,7 +895,8 @@ mergeFilterAndCap20(std::vector<std::pair<BoardKey, uint32_t>> &rawEntries,
           break;
         const size_t e = std::min(items.size(), s + 1024);
         for (size_t i = s; i < e; ++i) {
-          if (items[i].tier != PrioritizedBoard20::TIER_SCORED)
+          const bool isFiller = (items[i].tier == PrioritizedBoard20::TIER_PRIOR_FILLER);
+          if (items[i].tier != PrioritizedBoard20::TIER_SCORED && !(isFiller && scoreFiller))
             continue;
           const double vCount = static_cast<double>(std::max<uint32_t>(1U, items[i].visits));
           if (tbActive && fastTb->lookup(items[i].key, tbRow)) {
@@ -867,7 +932,7 @@ mergeFilterAndCap20(std::vector<std::pair<BoardKey, uint32_t>> &rawEntries,
             }
             items[i].score = vCount * (1.0 + cfg.nnErrorWeight * err);
           } else {
-            items[i].score = vCount * (1.0 + cfg.frontierBoost);
+            items[i].score = isFiller ? 1.0 : (vCount * (1.0 + cfg.frontierBoost));
           }
         }
       }
@@ -894,6 +959,31 @@ mergeFilterAndCap20(std::vector<std::pair<BoardKey, uint32_t>> &rawEntries,
   std::vector<PrioritizedBoard20>().swap(items);
   std::sort(out.begin(), out.end());
   return out;
+}
+
+// Shared merge/cap/stats finalization across 0-frame, live-RT, and eval.cpp state generators.
+template <typename TbType = IndexedDasTablebase>
+inline std::vector<BoardKey>
+finalizeStateGen20(std::vector<std::pair<BoardKey, uint32_t>> &rawEntries,
+                   const std::vector<BoardKey> &priorBoards, std::vector<BoardKey> &coreSiblings,
+                   const StateGenConfig20 &cfg, const TbType *fastTb, const TinyDasNet *nn,
+                   const LiveStateGenProgress20 &progress, uint64_t inKeyMoves,
+                   std::chrono::steady_clock::time_point t0, StateGenStats20 &statsOut) {
+  statsOut.gamesPlayed = progress.gamesCompleted();
+  statsOut.targetBoardsReached = progress.targetReached();
+  statsOut.totalMoves = progress.totalMoves();
+  statsOut.inKeyMoves = inKeyMoves;
+  statsOut.rawUniqueBoards = rawEntries.size();
+  statsOut.siblingBoardsAdded = coreSiblings.size();
+
+  std::vector<BoardKey> result =
+      mergeFilterAndCap20(rawEntries, priorBoards, coreSiblings, cfg, fastTb, nn);
+  statsOut.outputBoards = result.size();
+  statsOut.priorRetained = countSortedIntersection20(result, priorBoards);
+  statsOut.newBoardsAdmitted = result.size() - statsOut.priorRetained;
+  statsOut.elapsedSeconds =
+      std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+  return result;
 }
 
 } // namespace detail
@@ -1079,21 +1169,9 @@ inline std::vector<BoardKey> generateStateSetTbNn20(const StateGenConfig20 &cfg,
   });
 
   std::vector<std::pair<BoardKey, uint32_t>> rawEntries = counter.drainAndRelease();
-  statsOut.gamesPlayed = progress.gamesCompleted();
-  statsOut.targetBoardsReached = progress.targetReached();
-  statsOut.totalMoves = progress.totalMoves();
-  statsOut.inKeyMoves = inKeyMoves.load();
-  statsOut.rawUniqueBoards = rawEntries.size();
-
   std::vector<BoardKey> coreSiblings = detail::expandCoreSiblings20(rawEntries, cfg, fastTb, nn);
-  statsOut.siblingBoardsAdded = coreSiblings.size();
-
-  std::vector<BoardKey> result =
-      detail::mergeFilterAndCap20(rawEntries, priorBoards, coreSiblings, cfg, fastTb, nn);
-  statsOut.outputBoards = result.size();
-  statsOut.elapsedSeconds =
-      std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-  return result;
+  return detail::finalizeStateGen20(rawEntries, priorBoards, coreSiblings, cfg, fastTb, nn,
+                                    progress, inKeyMoves.load(), t0, statsOut);
 }
 
 namespace detail {
@@ -1514,22 +1592,10 @@ generateStateSetRt20(const StateGenConfig20 &cfg, const IndexedDasRtTablebase *r
   });
 
   std::vector<std::pair<BoardKey, uint32_t>> rawEntries = counter.drainAndRelease();
-  statsOut.gamesPlayed = progress.gamesCompleted();
-  statsOut.targetBoardsReached = progress.targetReached();
-  statsOut.totalMoves = progress.totalMoves();
-  statsOut.inKeyMoves = inKeyMoves.load();
-  statsOut.rawUniqueBoards = rawEntries.size();
-
   std::vector<BoardKey> coreSiblings =
       detail::expandCoreSiblingsRt20(rawEntries, cfg, rtTb, tables, nn);
-  statsOut.siblingBoardsAdded = coreSiblings.size();
-
-  std::vector<BoardKey> result =
-      detail::mergeFilterAndCap20(rawEntries, priorBoards, coreSiblings, cfg, rtTb, nn);
-  statsOut.outputBoards = result.size();
-  statsOut.elapsedSeconds =
-      std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-  return result;
+  return detail::finalizeStateGen20(rawEntries, priorBoards, coreSiblings, cfg, rtTb, nn, progress,
+                                    inKeyMoves.load(), t0, statsOut);
 }
 
 } // namespace das

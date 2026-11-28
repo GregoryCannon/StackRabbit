@@ -80,7 +80,12 @@ void printUsage(FILE *stream, const char *prog) {
       "  --seed-eval               Seed states via 2-ply eval.cpp (Round 0 only)\n"
       "  --tb=PATH                 SRTBV003 or SRTBV004 tablebase for rollouts & nn-error scoring\n"
       "  --nn=PATH                 SRNNV001 NNUE (7 or 7*K outputs) for probes & nn-error scoring\n"
-      "  --merge=PATH              Prior SRSTV002/SRTBV003/SRTBV004 board set to preserve\n"
+      "  --merge=PATH              Prior SRSTV002/SRTBV003/SRTBV004 board set to merge\n"
+      "  --merge-mode=pin|compete  How --merge prior boards behave under --max-boards:\n"
+      "                            pin (default, for growing prior < max-boards): keep all prior\n"
+      "                            boards immune to eviction; compete (for same-cap rounds):\n"
+      "                            let visited/sibling boards evict stale/lower-priority prior\n"
+      "                            boards while backfilling to --max-boards so size never shrinks\n"
       "  --level=19|18             Stationary level (default 19)\n"
       "  --rng=nes|uniform         RNG mode (default nes)\n"
       "  --gamma=F                 Discount factor (default 0.995)\n"
@@ -226,20 +231,10 @@ std::vector<das::BoardKey> runSeedEvalGeneration(const GenCliConfig &cli,
   });
 
   std::vector<std::pair<das::BoardKey, uint32_t>> rawEntries = counter.drainAndRelease();
-  statsOut.gamesPlayed = progress.gamesCompleted();
-  statsOut.targetBoardsReached = progress.targetReached();
-  statsOut.totalMoves = progress.totalMoves();
-  statsOut.inKeyMoves = inKeyMoves.load();
-  statsOut.rawUniqueBoards = rawEntries.size();
-
   std::vector<das::BoardKey> emptySiblings;
-  std::vector<das::BoardKey> result = das::detail::mergeFilterAndCap20(
-      rawEntries, priorBoards, emptySiblings, cli.gen,
-      static_cast<const das::IndexedDasTablebase *>(nullptr), nullptr);
-  statsOut.outputBoards = result.size();
-  statsOut.elapsedSeconds =
-      std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-  return result;
+  return das::detail::finalizeStateGen20(rawEntries, priorBoards, emptySiblings, cli.gen,
+                                         static_cast<const das::IndexedDasTablebase *>(nullptr),
+                                         nullptr, progress, inKeyMoves.load(), t0, statsOut);
 }
 
 } // namespace
@@ -249,6 +244,7 @@ int main(int argc, char **argv) {
   bool maxLinesSet = false;
   bool gammaSet = false;
   bool gamesSet = false;
+  bool mergeModeSet = false;
   cli.gen.numThreads = 0;
 
   for (int i = 1; i < argc; ++i) {
@@ -304,6 +300,14 @@ int main(int argc, char **argv) {
         return 1;
       }
       cli.mergePath = std::string(val);
+      continue;
+    }
+    if (tryPrefix("--merge-mode=", val)) {
+      if (!das::parseMergeMode(val, cli.gen.mergeMode)) {
+        fprintf(stderr, "Error: invalid --merge-mode (expected pin or compete)\n");
+        return 1;
+      }
+      mergeModeSet = true;
       continue;
     }
     if (tryPrefix("--out=", val)) {
@@ -482,6 +486,15 @@ int main(int argc, char **argv) {
     fprintf(stderr, "Error: specify --seed-eval OR at least one of --tb / --nn\n");
     return 1;
   }
+  if (mergeModeSet && cli.mergePath.empty()) {
+    fprintf(stderr, "Error: --merge-mode requires --merge=PATH\n");
+    return 1;
+  }
+  if (cli.gen.mergeMode == das::MergeMode::Compete && cli.gen.maxBoards == 0) {
+    fprintf(stderr, "Error: --merge-mode=compete requires a finite --max-boards > 0 "
+                    "(use --merge-mode=pin for unlimited --max-boards=0)\n");
+    return 1;
+  }
   if (cli.gen.priorityMode == das::BoardPriorityMode::NnError && cli.nnPath.empty()) {
     fprintf(stderr, "Error: --priority-mode=nn-error requires --nn=PATH\n");
     return 1;
@@ -527,7 +540,28 @@ int main(int argc, char **argv) {
       fprintf(stderr, "Error loading --merge: %s\n", err.c_str());
       return 1;
     }
-    printf("Loaded %zu prior boards from %s\n", priorBoards.size(), cli.mergePath.c_str());
+    const bool priorHasEmpty =
+        std::binary_search(priorBoards.begin(), priorBoards.end(), das::EMPTY_BOARD_KEY);
+    const size_t baseQualified = priorBoards.size() + (priorHasEmpty ? 0U : 1U);
+    if (cli.gen.mergeMode == das::MergeMode::Pin
+        && cli.gen.maxBoards > 0
+        && baseQualified >= cli.gen.maxBoards) {
+      fprintf(stderr,
+              "Error: --merge-mode=pin with %zu prior boards (prior U {empty} = %zu) >= "
+              "--max-boards=%zu leaves 0 slots for new boards; pass --merge-mode=compete to let "
+              "new boards evict stale/lower-priority prior boards, or raise --max-boards\n",
+              priorBoards.size(), baseQualified, cli.gen.maxBoards);
+      return 1;
+    }
+    if (cli.gen.targetBoards > 0 && baseQualified >= cli.gen.targetBoards) {
+      fprintf(stderr,
+              "Error: --target-boards=%zu is already met by --merge prior (prior U {empty} = %zu); "
+              "raise --target-boards above %zu or omit --target-boards for fixed --games\n",
+              cli.gen.targetBoards, baseQualified, baseQualified);
+      return 1;
+    }
+    printf("Loaded %zu prior boards from %s (mergeMode=%s)\n", priorBoards.size(),
+           cli.mergePath.c_str(), das::mergeModeName(cli.gen.mergeMode));
   }
 
   das::StateGenStats20 stats{};
@@ -653,12 +687,15 @@ int main(int argc, char **argv) {
       stats.totalMoves ? (100.0 * static_cast<double>(stats.inKeyMoves) / stats.totalMoves) : 0.0;
   printf("%s generate_20row -> %s\n"
          "  Games: %d/%d (%s) | Moves: %llu (in-K16: %.2f%%) | rawUnique: %zu | siblings: %zu | "
-         "output: %zu (%.1f MB) | %.2fs\n",
+         "output: %zu (%.1f MB)",
          belowMin ? "PARTIAL" : "DONE", cli.outPath.c_str(), stats.gamesPlayed, cli.gen.numGames,
          stopReason, static_cast<unsigned long long>(stats.totalMoves), inKeyPct,
          stats.rawUniqueBoards, stats.siblingBoardsAdded, stats.outputBoards,
-         static_cast<double>(stats.outputBoards * sizeof(das::BoardKey)) / (1024.0 * 1024.0),
-         stats.elapsedSeconds);
+         static_cast<double>(stats.outputBoards * sizeof(das::BoardKey)) / (1024.0 * 1024.0));
+  if (!cli.mergePath.empty()) {
+    printf(" | priorKept: %zu new: %zu", stats.priorRetained, stats.newBoardsAdmitted);
+  }
+  printf(" | %.2fs\n", stats.elapsedSeconds);
   fflush(stdout);
 
   if (belowMin) {
