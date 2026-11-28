@@ -10,8 +10,10 @@
 #include "nnue_20row.hpp"
 #include "rt_nn_boundary_20row.hpp"
 #include "solver_20row.hpp"
+#include "solver_fh_20row.hpp"
 #include "solver_rt_20row.hpp"
 #include "state_gen_20row.hpp"
+#include "tablebase_fh_20row.hpp"
 #include "tablebase_io_20row.hpp"
 #include "tbnn_precompute_adapter.hpp"
 
@@ -4575,5 +4577,788 @@ TEST_CASE(
     tbPly2.close();
   }
 
+  fs::remove_all(tmpDir);
+}
+
+TEST_CASE("SRTBS001 finite-horizon format, scoring parity, quantization, anchor interpolation, "
+          "and hostile validation") {
+  namespace fs = std::filesystem;
+  const fs::path tmpDir = fs::temp_directory_path() / "das_tb_fh_fmt_test";
+  fs::remove_all(tmpDir);
+  fs::create_directories(tmpDir);
+
+  // 1. Exact NTSC 18-start level & reward parity across all L in [0, 229], lc in [0, 4].
+  int simLv = 18;
+  for (int l = 0; l < 230; ++l) {
+    CHECK(das::fhLevelAtLines18Start(l) == simLv);
+    for (int lc = 0; lc <= 4; ++lc) {
+      const int lvAfter = das::getLevelAfterLineClears20(simLv, l, lc);
+      const double expected = static_cast<double>(das::nesRawScore(lc, lvAfter));
+      CHECK(das::fhRewardAtLines18Start(l, lc) == expected);
+    }
+    simLv = das::getLevelAfterLineClears20(simLv, l, 1);
+  }
+  // Key level-up boundaries: 126+4->130 pays 20x (24,000); 226+4->230 pays 30x (36,000).
+  CHECK(das::fhRewardAtLines18Start(125, 4) == 1200.0 * 19.0);
+  CHECK(das::fhRewardAtLines18Start(126, 4) == 1200.0 * 20.0);
+  CHECK(das::fhRewardAtLines18Start(225, 4) == 1200.0 * 29.0);
+  CHECK(das::fhRewardAtLines18Start(226, 4) == 1200.0 * 30.0);
+  CHECK(das::fhRewardAtLines18Start(229, 4) == 1200.0 * 30.0);
+
+  // 2. Exact 1D DP theoretical upper bounds.
+  CHECK(das::fhTheoreticalMaxScore(230, 230) == 0.0);
+  CHECK(das::fhTheoreticalMaxScore(229, 230) == 36000.0);
+  CHECK(das::fhTheoreticalMaxScore(228, 230) == 37160.0); // single @ 29x + Tetris @ 30x
+  CHECK(das::fhTheoreticalMaxScore(227, 230) == 38900.0); // double @ 29x + Tetris @ 30x
+  CHECK(das::fhTheoreticalMaxScore(226, 230) == 44700.0); // triple @ 29x + Tetris @ 30x
+  CHECK(das::fhTheoreticalMaxScore(225, 230) == 70800.0); // Tetris @ 29x + Tetris @ 30x
+
+  // 3. uint16 quantization round-trip accuracy (exact 0, <= 0.5*scale across 36k and 1.3M).
+  {
+    const float sc36 = das::computeFhSliceScale(36000.0);
+    const double inv36 = 1.0 / static_cast<double>(sc36);
+    CHECK(das::packFhValue(0.0, inv36) == 0U);
+    CHECK(das::unpackFhValue(0U, sc36) == 0.0f);
+    for (double v : {0.0, 1.5, 1160.0, 12345.6, 35999.7, 36000.0}) {
+      const float dec = das::unpackFhValue(das::packFhValue(v, inv36), sc36);
+      CHECK(std::abs(static_cast<double>(dec) - v) <= 0.55 * static_cast<double>(sc36) + 1e-4);
+    }
+    const float sc13m = das::computeFhSliceScale(1300000.0);
+    const double inv13m = 1.0 / static_cast<double>(sc13m);
+    for (double v : {0.0, 50000.0, 625432.0, 1135181.0, 1300000.0}) {
+      const float dec = das::unpackFhValue(das::packFhValue(v, inv13m), sc13m);
+      CHECK(std::abs(static_cast<double>(dec) - v) <= 0.55 * static_cast<double>(sc13m) + 1e-2);
+    }
+  }
+
+  // 4. Write sparse anchor slices (229, 225, 220 out of order) -> verify sorted directory,
+  //    exact slice lookup, anchor linear interpolation, and Mapped == Indexed parity.
+  uint16_t rOne[das::BOARD_ROWS] = {};
+  rOne[19] = 0x001U;
+  das::BoardKey k1{};
+  REQUIRE(das::encodeBoardKey(rOne, k1));
+  std::vector<das::BoardKey> keys = {das::EMPTY_BOARD_KEY, k1};
+  std::sort(keys.begin(), keys.end());
+  const size_t eIdx = (keys[0] == das::EMPTY_BOARD_KEY) ? 0 : 1;
+  const size_t oIdx = 1 - eIdx;
+
+  das::MoveSearchConfig mc{};
+  mc.gravity = das::GRAVITY_L19;
+  mc.reactionTime = 18;
+  mc.enableQuicktaps = false;
+
+  das::TablebaseHeaderFh hdr{};
+  hdr.rngMode = static_cast<uint32_t>(das::RngMode::Nes);
+  hdr.levelBand = 19;
+  hdr.terminalLines = 230;
+  hdr.numDasBuckets = 2;
+  das::fillHeaderFhMoveFields(hdr, mc);
+
+  const int vpb = das::NUM_PIECES * 2;
+  std::vector<double> s229(2 * vpb, 0.0), s225(2 * vpb, 0.0), s220(2 * vpb, 0.0);
+  for (int o = 0; o < vpb; ++o) {
+    s229[eIdx * vpb + o] = 30000.0 + o * 100.0;
+    s229[oIdx * vpb + o] = 20000.0 + o * 50.0;
+    s225[eIdx * vpb + o] = 60000.0 + o * 100.0;
+    s225[oIdx * vpb + o] = 40000.0 + o * 50.0;
+    s220[eIdx * vpb + o] = 95000.0 + o * 100.0;
+    s220[oIdx * vpb + o] = 75000.0 + o * 50.0;
+  }
+
+  const std::string tbsPath = (tmpDir / "anchors.tbs.bin").string();
+  {
+    das::FhTablebaseWriter w;
+    std::string err;
+    REQUIRE(w.open(tbsPath, keys, hdr, 3, &err));
+    // Staged temp file must be rejected by reader ("SRTBSWIP") and final path must not exist yet.
+    CHECK(!fs::exists(tbsPath));
+    das::MappedFhDasTablebase wipCheck;
+    CHECK(!wipCheck.open(w.stagedTempPath(), &err));
+    REQUIRE(w.writeSlice(229, s229, 30500.0, nullptr, &err));
+    REQUIRE(w.writeSlice(225, s225, 60500.0, nullptr, &err));
+    REQUIRE(w.writeSlice(220, s220, 95500.0, nullptr, &err));
+    const std::string stagedTmp = w.stagedTempPath();
+    REQUIRE(w.finalize(&err));
+    CHECK(fs::exists(tbsPath));
+    CHECK(!fs::exists(stagedTmp));
+  }
+
+  das::MappedFhDasTablebase mapped;
+  das::IndexedFhDasTablebase indexed;
+  std::string err;
+  REQUIRE(mapped.open(tbsPath, &err, /*verifyKeys=*/true));
+  REQUIRE(indexed.open(tbsPath, &err));
+  CHECK(mapped.minLines() == 220);
+  CHECK(mapped.maxLines() == 229);
+  CHECK(mapped.numSlices() == 3);
+  CHECK(mapped.hasExactSlice(220));
+  CHECK(!mapped.hasExactSlice(222));
+  CHECK(mapped.hasLineCount(222));
+  CHECK(!mapped.hasLineCount(219));
+  CHECK(!mapped.hasLineCount(230));
+  CHECK(mapped.emptyBoardValueAt(230) == 0.0);
+  // Linear interpolation at L=222 between 220 (95500) and 225 (60500): w=0.4 -> 81500.
+  CHECK(std::abs(mapped.emptyBoardValueAt(222) - 81500.0) < 1e-6);
+  CHECK(std::abs(indexed.emptyBoardValueAt(227) - (0.5 * 60500.0 + 0.5 * 30500.0)) < 1e-6);
+
+  float rMap[das::MAX_RT_VALUES_PER_BOARD], rIdx[das::MAX_RT_VALUES_PER_BOARD];
+  for (int l : {220, 222, 225, 227, 229}) {
+    REQUIRE(mapped.lookupSlice(l, das::EMPTY_BOARD_KEY, rMap));
+    REQUIRE(indexed.lookupSlice(l, das::EMPTY_BOARD_KEY, rIdx));
+    for (int o = 0; o < vpb; ++o) {
+      CHECK(rMap[o] == rIdx[o]);
+    }
+  }
+  // Check exact interpolated value at L=227 (midpoint between 225 and 229).
+  REQUIRE(indexed.lookupSlice(227, k1, rIdx));
+  CHECK(std::abs(static_cast<double>(rIdx[0]) - 30000.0) < 2.0);
+  mapped.close();
+  indexed.clear();
+
+  // 5. Hostile SRTBS001 validation tests.
+  std::vector<uint8_t> raw;
+  {
+    std::ifstream in(tbsPath, std::ios::binary | std::ios::ate);
+    REQUIRE(in.good());
+    raw.resize(static_cast<size_t>(in.tellg()));
+    in.seekg(0);
+    in.read(reinterpret_cast<char *>(raw.data()), static_cast<std::streamsize>(raw.size()));
+  }
+  auto expectReject = [&](const std::vector<uint8_t> &bytes, const char *tag) {
+    const std::string badPath = (tmpDir / (std::string("bad_") + tag + ".tbs.bin")).string();
+    std::ofstream out(badPath, std::ios::binary | std::ios::trunc);
+    out.write(reinterpret_cast<const char *>(bytes.data()),
+              static_cast<std::streamsize>(bytes.size()));
+    out.close();
+    das::MappedFhDasTablebase m;
+    std::string bErr;
+    CHECK(!m.open(badPath, &bErr, /*verifyKeys=*/true));
+  };
+  {
+    auto b = raw;
+    b[0] = 'X';
+    expectReject(b, "magic");
+  }
+  {
+    auto b = raw;
+    b.resize(64);
+    expectReject(b, "trunc");
+  }
+  {
+    auto b = raw;
+    das::TablebaseHeaderFh h{};
+    std::memcpy(&h, b.data(), sizeof(h));
+    h.levelBand = 29;
+    std::memcpy(b.data(), &h, sizeof(h));
+    expectReject(b, "levelband");
+  }
+  {
+    auto b = raw;
+    das::TablebaseHeaderFh h{};
+    std::memcpy(&h, b.data(), sizeof(h));
+    h.keysOffset = h.dirOffset;
+    std::memcpy(b.data(), &h, sizeof(h));
+    expectReject(b, "overlap_keys");
+  }
+  {
+    auto b = raw;
+    das::TablebaseHeaderFh h{};
+    std::memcpy(&h, b.data(), sizeof(h));
+    das::FhSliceMeta m0{};
+    std::memcpy(&m0, b.data() + h.dirOffset, sizeof(m0));
+    m0.dataOffset = raw.size() - 4;
+    std::memcpy(b.data() + h.dirOffset, &m0, sizeof(m0));
+    expectReject(b, "oob_slice");
+  }
+  {
+    auto b = raw;
+    das::TablebaseHeaderFh h{};
+    std::memcpy(&h, b.data(), sizeof(h));
+    das::FhSliceMeta m0{}, m1{};
+    std::memcpy(&m0, b.data() + h.dirOffset, sizeof(m0));
+    std::memcpy(&m1, b.data() + h.dirOffset + sizeof(m0), sizeof(m1));
+    m1.dataOffset = m0.dataOffset;
+    std::memcpy(b.data() + h.dirOffset + sizeof(m0), &m1, sizeof(m1));
+    expectReject(b, "overlap_slice");
+  }
+  {
+    auto b = raw;
+    das::TablebaseHeaderFh h{};
+    std::memcpy(&h, b.data(), sizeof(h));
+    das::FhSliceMeta m0{};
+    std::memcpy(&m0, b.data() + h.dirOffset, sizeof(m0));
+    m0.scale = -1.0f;
+    std::memcpy(b.data() + h.dirOffset, &m0, sizeof(m0));
+    expectReject(b, "neg_scale");
+  }
+
+  fs::remove_all(tmpDir);
+}
+
+TEST_CASE("solveFh20 DAG exactness vs iterative Bellman, 229->233 Tetris, graph cache, Soft-MC, "
+          "terminal handoff, and chooseTbNnFhRtMove") {
+  namespace fs = std::filesystem;
+  const fs::path tmpDir = fs::temp_directory_path() / "das_tb_fh_solver_test";
+  fs::remove_all(tmpDir);
+  fs::create_directories(tmpDir);
+
+  das::MoveSearchConfig mc{};
+  mc.gravity = das::GRAVITY_L19;
+  mc.reactionTime = 18;
+  mc.enableQuicktaps = false;
+  const das::DasRtMoveTables tables19(mc);
+
+  // Build a small board set containing EMPTY_BOARD_KEY, a 4-row-ready Tetris well, high-board
+  // clipped-lock states (H=18..19 where legal lc==0 locks add +2/+3 minos), and 1-ply/2-ply
+  // children of EMPTY_BOARD_KEY so intra-slice (lc=0) and inter-slice (lc>=1) chains are
+  // non-trivial.
+  std::vector<das::BoardKey> keys;
+  keys.push_back(das::EMPTY_BOARD_KEY);
+
+  uint16_t well4Rows[das::BOARD_ROWS] = {};
+  for (int r = 16; r < 20; ++r) {
+    well4Rows[r] = static_cast<uint16_t>(das::FULL_ROW_MASK & ~1U); // col 9 open
+  }
+  das::BoardKey well4Key{};
+  REQUIRE(das::encodeBoardKey(well4Rows, well4Key));
+  keys.push_back(well4Key);
+
+  // High board (H=18) in col 0 so vertical I can lock partially above row 0 (clipped +2/+3 minos).
+  uint16_t highRows[das::BOARD_ROWS] = {};
+  for (int r = 2; r < 20; ++r) {
+    highRows[r] = static_cast<uint16_t>(1U << 9); // col 0 stacked to H=18
+  }
+  das::BoardKey highKey{};
+  REQUIRE(das::encodeBoardKey(highRows, highKey));
+  keys.push_back(highKey);
+
+  // Include 1-ply children of empty board (I, O, T) + high board (I), and 2-ply O children.
+  {
+    das::RtDecisionWorkspace ws;
+    int reps[2] = {5, 15};
+    ws.search(tables19, das::Board20::fromRows(highRows), 0, reps, 2);
+    for (int i = 0; i < ws.numCells(); ++i) {
+      uint16_t ar[das::BOARD_ROWS] = {};
+      ws.computeAfterRows(das::Board20::fromRows(highRows), 0, i, ar);
+      das::BoardKey k{};
+      if (das::encodeBoardKey(ar, k)) {
+        keys.push_back(k);
+      }
+    }
+    for (int p : {0, 1, 4}) { // I, O, T
+      ws.search(tables19, das::Board20::empty(), p, reps, 2);
+      for (int i = 0; i < ws.numCells(); ++i) {
+        uint16_t ar[das::BOARD_ROWS] = {};
+        ws.computeAfterRows(das::Board20::empty(), p, i, ar);
+        das::BoardKey k{};
+        if (das::encodeBoardKey(ar, k)) {
+          keys.push_back(k);
+        }
+      }
+    }
+    // Also add 2-ply children of O from empty so intra-slice popcount chains have depth >= 2.
+    const size_t baseSz = keys.size();
+    for (size_t idx = 0; idx < std::min<size_t>(baseSz, 8); ++idx) {
+      const das::Board20 b = das::Board20::fromKey(keys[idx]);
+      ws.search(tables19, b, 1, reps, 2);
+      for (int i = 0; i < ws.numCells(); ++i) {
+        uint16_t ar[das::BOARD_ROWS] = {};
+        ws.computeAfterRows(b, 1, i, ar);
+        das::BoardKey k{};
+        if (das::encodeBoardKey(ar, k)) {
+          keys.push_back(k);
+        }
+      }
+    }
+  }
+  std::sort(keys.begin(), keys.end());
+  keys.erase(std::unique(keys.begin(), keys.end()), keys.end());
+  const size_t N = keys.size();
+  REQUIRE(N >= 25);
+
+  const int K = 2;
+  const int vpb = das::NUM_PIECES * K;
+  const int minL = 226;
+  const int maxL = 229;
+  const int termL = 230;
+
+  // 1. Independent brute-force iterative Bellman oracle for L = 229 down to 226 (hard boundary).
+  das::FlatBoardIndex idxOracle;
+  REQUIRE(idxOracle.build(keys));
+  const auto transProb = das::detail::buildTransitionProbMatrix(das::RngMode::Nes);
+  std::vector<std::vector<double>> oracle(4, std::vector<double>(N * vpb, 0.0));
+  {
+    das::RtDecisionWorkspace ws;
+    int reps[2] = {5, 15};
+    uint16_t ar[das::BOARD_ROWS] = {};
+    for (int l = maxL; l >= minL; --l) {
+      std::vector<double> cur(N * vpb, 0.0);
+      std::vector<double> nxt(N * vpb, 0.0);
+      for (int iter = 0; iter < 120; ++iter) {
+        double maxDiff = 0.0;
+        for (size_t bi = 0; bi < N; ++bi) {
+          const das::Board20 b = das::Board20::fromKey(keys[bi]);
+          for (int c = 0; c < das::NUM_PIECES; ++c) {
+            ws.search(tables19, b, c, reps, K);
+            for (int i = 0; i < ws.numCells(); ++i) {
+              const uint8_t lc = ws.computeAfterRows(b, c, i, ar);
+              const double rew = das::fhRewardAtLines18Start(l, lc);
+              const int nl = l + static_cast<int>(lc);
+              const int sr = (lc == 0) ? std::max(0, std::min(static_cast<int>(b.topNonEmptyRow),
+                                                              static_cast<int>(ws.cell(i).y)))
+                                       : 0;
+              das::BoardKey ak{};
+              const bool fits = das::encodeBoardKey(ar, ak, sr);
+              const uint32_t cid = fits ? idxOracle.find(ak) : das::INVALID_BOARD_ID;
+              double *qc = ws.q(i);
+              if (nl >= termL || cid == das::INVALID_BOARD_ID) {
+                for (int o = 0; o < vpb; ++o)
+                  qc[o] = rew;
+              } else {
+                const std::vector<double> &src =
+                    (lc == 0) ? cur : oracle[static_cast<size_t>(nl - minL)];
+                const double *cRow = &src[static_cast<size_t>(cid) * vpb];
+                for (int o = 0; o < vpb; ++o)
+                  qc[o] = rew + cRow[o];
+              }
+            }
+            for (int s = 0; s < K; ++s) {
+              const auto ch = ws.chooseAction(s, K, transProb[static_cast<size_t>(c)]);
+              const double val = ch.any ? ch.value : 0.0;
+              const size_t pos = bi * vpb + das::rtValueIndex(c, s, K);
+              nxt[pos] = val;
+              maxDiff = std::max(maxDiff, std::abs(val - cur[pos]));
+            }
+          }
+        }
+        cur.swap(nxt);
+        if (maxDiff < 1e-13)
+          break;
+      }
+      oracle[static_cast<size_t>(l - minL)] = std::move(cur);
+    }
+  }
+
+  // 2. Solve via solveFh20: 1T RAM, 4T Disk + graph cache build, and graph cache reuse!
+  das::SolveFhConfig20 cfg{};
+  cfg.levelBand = 19;
+  cfg.minLines = minL;
+  cfg.maxLines = maxL;
+  cfg.terminalLines = termL;
+  cfg.numDasBuckets = K;
+  cfg.rngMode = das::RngMode::Nes;
+  cfg.move = mc;
+  cfg.numThreads = 1;
+  cfg.verbose = false;
+
+  const std::string outRam = (tmpDir / "fh_ram_1t.tbs.bin").string();
+  const auto res1T = das::solveFh20(keys, cfg, outRam);
+  REQUIRE(res1T.ok);
+  CHECK(!res1T.usedDiskGraph);
+  CHECK(!res1T.anySliceExceededTheoreticalMax);
+  REQUIRE(res1T.slices.size() == 4);
+
+  const std::string cachePath = (tmpDir / "fh_test.graph.bin").string();
+  const std::string outDisk = (tmpDir / "fh_disk_4t.tbs.bin").string();
+  cfg.numThreads = 4;
+  cfg.graphCachePath = cachePath;
+  const auto resDisk = das::solveFh20(keys, cfg, outDisk);
+  REQUIRE(resDisk.ok);
+  CHECK(resDisk.usedDiskGraph);
+  CHECK(!resDisk.reusedGraphCache);
+
+  const std::string outReuse = (tmpDir / "fh_reuse_4t.tbs.bin").string();
+  const auto resReuse = das::solveFh20(keys, cfg, outReuse);
+  REQUIRE(resReuse.ok);
+  CHECK(resReuse.reusedGraphCache);
+
+  // Graph cache mismatch rejection (different RT must fail fast).
+  {
+    auto badCfg = cfg;
+    badCfg.move.reactionTime = 0;
+    const auto badRes = das::solveFh20(keys, badCfg, (tmpDir / "fh_bad.tbs.bin").string());
+    CHECK(!badRes.ok);
+  }
+
+  // Verify exact parity: DAG == brute-force iterative Bellman to 1e-12 on unquantized
+  // emptyBoardValue/maxValue, and within 0.5*scale on every single quantized entry!
+  das::MappedFhDasTablebase tbRam, tbDisk, tbReuse;
+  das::IndexedFhDasTablebase tbIdx;
+  std::string err;
+  REQUIRE(tbRam.open(outRam, &err, /*verifyKeys=*/true));
+  REQUIRE(tbDisk.open(outDisk, &err, /*verifyKeys=*/true));
+  REQUIRE(tbReuse.open(outReuse, &err, /*verifyKeys=*/true));
+  REQUIRE(tbIdx.open(outRam, &err));
+
+  const size_t emptyPos = static_cast<size_t>(
+      std::lower_bound(keys.begin(), keys.end(), das::EMPTY_BOARD_KEY) - keys.begin());
+  const size_t well4Pos =
+      static_cast<size_t>(std::lower_bound(keys.begin(), keys.end(), well4Key) - keys.begin());
+
+  for (int l = minL; l <= maxL; ++l) {
+    const auto &oSlice = oracle[static_cast<size_t>(l - minL)];
+    double oEmpty = 0.0;
+    for (int c = 0; c < das::NUM_PIECES; ++c) {
+      oEmpty += das::openingPieceProb(das::RngMode::Nes, c)
+                * oSlice[emptyPos * vpb + das::rtValueIndex(c, K - 1, K)];
+    }
+    // Exact 1e-12 Bellman parity on unquantized E[V(0, full, L)]!
+    CHECK(std::abs(res1T.slices[static_cast<size_t>(l - minL)].emptyBoardValue - oEmpty) < 1e-10);
+    CHECK(std::abs(resDisk.slices[static_cast<size_t>(l - minL)].emptyBoardValue - oEmpty) < 1e-10);
+    CHECK(std::abs(resReuse.slices[static_cast<size_t>(l - minL)].emptyBoardValue - oEmpty)
+          < 1e-10);
+
+    const float sc = tbRam.slices()[static_cast<size_t>(l - minL)].scale;
+    float r1[das::MAX_RT_VALUES_PER_BOARD], r2[das::MAX_RT_VALUES_PER_BOARD],
+        r3[das::MAX_RT_VALUES_PER_BOARD];
+    for (size_t bi = 0; bi < N; ++bi) {
+      REQUIRE(tbRam.lookupSlice(l, keys[bi], r1));
+      REQUIRE(tbDisk.lookupSlice(l, keys[bi], r2));
+      REQUIRE(tbReuse.lookupSlice(l, keys[bi], r3));
+      for (int o = 0; o < vpb; ++o) {
+        CHECK(r1[o] == r2[o]);
+        CHECK(r1[o] == r3[o]);
+        CHECK(std::abs(static_cast<double>(r1[o]) - oSlice[bi * vpb + o])
+              <= 0.55 * static_cast<double>(sc) + 1e-4);
+      }
+    }
+  }
+
+  // Exact 229 -> 233 30x Tetris value on the 4-row-ready well board with I piece!
+  CHECK(std::abs(oracle[3][well4Pos * vpb + das::rtValueIndex(0, 1, K)] - 36000.0) < 1e-9);
+  float wellRow[das::MAX_RT_VALUES_PER_BOARD];
+  REQUIRE(tbIdx.lookupSlice(229, well4Key, wellRow));
+  CHECK(std::abs(static_cast<double>(wellRow[das::rtValueIndex(0, 1, K)]) - 36000.0) < 1.0);
+
+  // 3. Hard-boundary Finite-Horizon RT Soft-MC verification (z <= 2.5, Mapped == Indexed).
+  const auto mcHardMap =
+      das::evaluateSoftBoundaryMcFhRt20(tbRam, tables19, minL, 2000, 12345ULL, 4);
+  const auto mcHardIdx =
+      das::evaluateSoftBoundaryMcFhRt20(tbIdx, tables19, minL, 2000, 12345ULL, 4);
+  CHECK(mcHardMap.meanReturn == mcHardIdx.meanReturn);
+  CHECK(mcHardMap.zScore <= 2.5);
+
+  // 4. Soft-boundary NNUE solve + Finite-Horizon RT Soft-MC verification (z <= 2.5).
+  das::TinyDasNet softNn;
+  softNn.initRandom(16, 8, das::RngMode::Nes, 777ULL, vpb);
+  for (size_t i = softNn.offW3(); i < softNn.offB3(); ++i)
+    softNn.params[i] *= 0.05f;
+  for (size_t i = softNn.offB3(); i < softNn.params.size(); ++i)
+    softNn.params[i] = 4.0f; // positive stationary values (~4.0)
+  const std::string outSoft = (tmpDir / "fh_soft.tbs.bin").string();
+  das::SolveFhConfig20 softCfg = cfg;
+  softCfg.graphCachePath.clear();
+  softCfg.boundaryMargin = 0.15;
+  softCfg.statEmptyVal = 6.38;
+  const auto resSoft = das::solveFh20(keys, softCfg, outSoft, &softNn);
+  REQUIRE(resSoft.ok);
+  CHECK(!resSoft.anySliceExceededTheoreticalMax);
+  das::IndexedFhDasTablebase tbSoft;
+  REQUIRE(tbSoft.open(outSoft, &err));
+  const auto mcSoft =
+      das::evaluateSoftBoundaryMcFhRt20(tbSoft, tables19, minL, 2000, 54321ULL, 4, &softNn,
+                                        softCfg.boundaryMargin, softCfg.statEmptyVal);
+  CHECK(mcSoft.zScore <= 2.5);
+
+  // 5. Disjoint-keyset terminal handoff test (L = 128..129 -> terminalLines = 130 with both
+  //    L18 \ L19 and L19 \ L18 boards, soft boundary NNUE, and sparse-anchor terminalTb).
+  {
+    // Build disjoint subsets that both contain EMPTY_BOARD_KEY and well4Key, but split other keys.
+    std::vector<das::BoardKey> l18Keys, l19Keys;
+    for (size_t i = 0; i < keys.size(); ++i) {
+      if (keys[i] == das::EMPTY_BOARD_KEY || keys[i] == well4Key) {
+        l18Keys.push_back(keys[i]);
+        l19Keys.push_back(keys[i]);
+      } else if ((i & 1U) == 0U) {
+        l18Keys.push_back(keys[i]);
+      } else {
+        l19Keys.push_back(keys[i]);
+      }
+    }
+    REQUIRE(l18Keys.size() >= 10);
+    REQUIRE(l19Keys.size() >= 10);
+
+    // Solve dense L=130..133 on l19Keys, then also build a sparse-anchor (130, 133) terminalTb.
+    das::SolveFhConfig20 tCfg = cfg;
+    tCfg.graphCachePath.clear();
+    tCfg.minLines = 130;
+    tCfg.maxLines = 133;
+    tCfg.terminalLines = 134;
+    tCfg.boundaryMargin = 0.15;
+    tCfg.statEmptyVal = 6.38;
+    const std::string outTerm = (tmpDir / "fh_term_130_133.tbs.bin").string();
+    REQUIRE(das::solveFh20(l19Keys, tCfg, outTerm, &softNn).ok);
+    das::MappedFhDasTablebase termTb;
+    REQUIRE(termTb.open(outTerm, &err));
+
+    das::SolveFhConfig20 l18Cfg = cfg;
+    l18Cfg.graphCachePath.clear();
+    l18Cfg.levelBand = 18;
+    l18Cfg.move.gravity = das::GRAVITY_L18;
+    l18Cfg.minLines = 128;
+    l18Cfg.maxLines = 129;
+    l18Cfg.terminalLines = 130;
+    l18Cfg.boundaryMargin = 0.15;
+    l18Cfg.statEmptyVal = 6.38;
+    const std::string outL18 = (tmpDir / "fh_l18_128_129.tbs.bin").string();
+    const auto resL18 = das::solveFh20(l18Keys, l18Cfg, outL18, &softNn, &termTb);
+    REQUIRE(resL18.ok);
+    CHECK(!resL18.anySliceExceededTheoreticalMax);
+    das::IndexedFhDasTablebase tbL18;
+    REQUIRE(tbL18.open(outL18, &err));
+    const das::DasRtMoveTables tables18(l18Cfg.move);
+    const auto mcHandoff = das::evaluateSoftBoundaryMcFhRt20(
+        tbL18, tables18, 128, 2000, 99999ULL, 4, &softNn, l18Cfg.boundaryMargin,
+        l18Cfg.statEmptyVal, das::FH_DEFAULT_OUT_BOUNDARY_SCALE, &termTb);
+    CHECK(mcHandoff.zScore <= 2.5);
+
+    // Sparse-anchor terminalTb (only slices 130 and 133 stored) must also solve cleanly.
+    const std::string outSparseTerm = (tmpDir / "fh_term_sparse.tbs.bin").string();
+    {
+      das::FhTablebaseWriter sw;
+      das::TablebaseHeaderFh sh = termTb.header();
+      REQUIRE(sw.open(outSparseTerm, l19Keys, sh, 2, &err));
+      for (int sl : {130, 133}) {
+        std::vector<float> vals(l19Keys.size() * vpb, 0.0f);
+        for (size_t i = 0; i < l19Keys.size(); ++i) {
+          termTb.decodeRowForLine(sl, static_cast<uint64_t>(i), &vals[i * vpb]);
+        }
+        REQUIRE(sw.writeSlice(static_cast<uint32_t>(sl), vals, termTb.emptyBoardValueAt(sl),
+                              nullptr, &err));
+      }
+      REQUIRE(sw.finalize(&err));
+    }
+    das::MappedFhDasTablebase sparseTermTb;
+    REQUIRE(sparseTermTb.open(outSparseTerm, &err));
+    const std::string outL18Sparse = (tmpDir / "fh_l18_sparse.tbs.bin").string();
+    const auto resL18Sparse = das::solveFh20(l18Keys, l18Cfg, outL18Sparse, &softNn, &sparseTermTb);
+    REQUIRE(resL18Sparse.ok);
+    CHECK(!resL18Sparse.anySliceExceededTheoreticalMax);
+
+    // Reject maxLines != terminalLines - 1.
+    auto badRangeCfg = l18Cfg;
+    badRangeCfg.maxLines = 128;
+    badRangeCfg.terminalLines = 130;
+    CHECK(!das::solveFh20(l18Keys, badRangeCfg, (tmpDir / "fh_bad_range.tbs.bin").string()).ok);
+
+    // Runtime chooseTbNnFhRtMove with terminalTb handoff + statEmptyVal=0 fallback + zeroRt.
+    {
+      const das::BackendContexts bc = das::BackendContexts::make10Hz();
+      das::RtDecisionWorkspace ws;
+      das::TbNnPrecomputeOptions opts;
+      opts.dasCharge = 16;
+      opts.reactionTime = 18;
+      opts.outMargin = 0.15;
+      opts.rngMode = das::RngMode::Nes;
+      opts.stationaryLevel = false;
+      opts.outCfg = das::NnSearchConfig20::ply2();
+      das::IndexedFhDasTablebase idxTerm;
+      REQUIRE(idxTerm.open(outTerm, &err));
+
+      const GameState stWell129 =
+          das::board20ToGameState(das::Board20::fromRows(well4Rows), 18, 129, bc, AGGRO);
+      const auto mvH = das::chooseTbNnFhRtMove(stWell129, 0 /*I*/, 4 /*T*/, &tbL18, &softNn, 0.0,
+                                               tables18, ws, opts, bc, &idxTerm);
+      REQUIRE(mvH.hasMove);
+      CHECK(mvH.linesCleared == 4);
+      CHECK(mvH.afterState.lines == 133);
+      CHECK(mvH.afterState.level == 19);
+
+      // zeroRt mode works cleanly.
+      opts.reactionTime = 0;
+      const auto mvZeroRt = das::chooseTbNnFhRtMove(stWell129, 0, 4, &tbL18, &softNn, 0.0, tables18,
+                                                    ws, opts, bc, &idxTerm);
+      REQUIRE(mvZeroRt.hasMove);
+      CHECK(mvZeroRt.linesCleared == 4);
+      idxTerm.clear();
+    }
+
+    sparseTermTb.close();
+    tbL18.clear();
+    termTb.close();
+  }
+
+  // 6. K = 3 (wideEdges path) DAG == brute-force iterative Bellman parity + Soft-MC + terminalTb
+  //    K-mismatch rejection.
+  {
+    const int K3 = 3;
+    const int vpb3 = das::NUM_PIECES * K3;
+    std::vector<double> oracle3(N * vpb3, 0.0);
+    {
+      das::RtDecisionWorkspace ws;
+      int reps3[3] = {5, 10, 15};
+      uint16_t ar[das::BOARD_ROWS] = {};
+      std::vector<double> cur(N * vpb3, 0.0), nxt(N * vpb3, 0.0);
+      for (int iter = 0; iter < 80; ++iter) {
+        double maxDiff = 0.0;
+        for (size_t bi = 0; bi < N; ++bi) {
+          const das::Board20 b = das::Board20::fromKey(keys[bi]);
+          for (int c = 0; c < das::NUM_PIECES; ++c) {
+            ws.search(tables19, b, c, reps3, K3);
+            for (int i = 0; i < ws.numCells(); ++i) {
+              const uint8_t lc = ws.computeAfterRows(b, c, i, ar);
+              const double rew = das::fhRewardAtLines18Start(229, lc);
+              const int sr = (lc == 0) ? std::max(0, std::min(static_cast<int>(b.topNonEmptyRow),
+                                                              static_cast<int>(ws.cell(i).y)))
+                                       : 0;
+              das::BoardKey ak{};
+              const bool fits = das::encodeBoardKey(ar, ak, sr);
+              const uint32_t cid = fits ? idxOracle.find(ak) : das::INVALID_BOARD_ID;
+              double *qc = ws.q(i);
+              if (lc >= 1 || cid == das::INVALID_BOARD_ID) {
+                for (int o = 0; o < vpb3; ++o)
+                  qc[o] = rew;
+              } else {
+                const double *cRow = &cur[static_cast<size_t>(cid) * vpb3];
+                for (int o = 0; o < vpb3; ++o)
+                  qc[o] = rew + cRow[o];
+              }
+            }
+            for (int s = 0; s < K3; ++s) {
+              const auto ch = ws.chooseAction(s, K3, transProb[static_cast<size_t>(c)]);
+              const double val = ch.any ? ch.value : 0.0;
+              const size_t pos = bi * vpb3 + das::rtValueIndex(c, s, K3);
+              nxt[pos] = val;
+              maxDiff = std::max(maxDiff, std::abs(val - cur[pos]));
+            }
+          }
+        }
+        cur.swap(nxt);
+        if (maxDiff < 1e-13)
+          break;
+      }
+      oracle3 = std::move(cur);
+    }
+
+    das::SolveFhConfig20 cfg3 = cfg;
+    cfg3.graphCachePath.clear();
+    cfg3.numDasBuckets = K3;
+    cfg3.minLines = 229;
+    cfg3.maxLines = 229;
+    cfg3.terminalLines = 230;
+    const std::string outK3 = (tmpDir / "fh_k3.tbs.bin").string();
+    const auto resK3 = das::solveFh20(keys, cfg3, outK3);
+    REQUIRE(resK3.ok);
+    das::IndexedFhDasTablebase tbK3;
+    REQUIRE(tbK3.open(outK3, &err));
+    const float sc3 = tbK3.slices()[0].scale;
+    float r3[das::MAX_RT_VALUES_PER_BOARD];
+    for (size_t bi = 0; bi < N; ++bi) {
+      REQUIRE(tbK3.lookupSlice(229, keys[bi], r3));
+      for (int o = 0; o < vpb3; ++o) {
+        CHECK(std::abs(static_cast<double>(r3[o]) - oracle3[bi * vpb3 + o])
+              <= 0.55 * static_cast<double>(sc3) + 1e-4);
+      }
+    }
+    const auto mcK3 = das::evaluateSoftBoundaryMcFhRt20(tbK3, tables19, 229, 2000, 11111ULL, 4);
+    CHECK(mcK3.zScore <= 2.5);
+
+    // K-mismatch between fhTb (K=2) and terminalTb (K=3) must be rejected cleanly.
+    const das::BackendContexts bc = das::BackendContexts::make10Hz();
+    das::RtDecisionWorkspace ws;
+    das::TbNnPrecomputeOptions opts;
+    opts.dasCharge = 16;
+    opts.reactionTime = 18;
+    const GameState stE = das::board20ToGameState(das::Board20::empty(), 28, 229, bc, AGGRO);
+    const auto badK =
+        das::chooseTbNnFhRtMove(stE, 0, 4, &tbSoft, &softNn, 6.38, tables19, ws, opts, bc, &tbK3);
+    CHECK(!badK.hasMove);
+    tbK3.clear();
+  }
+
+  // 7. Hostile SRFHGR01 cache corruption tests (boardId >= N, cid >= N, bad adjOffsets).
+  {
+    std::vector<uint8_t> gRaw;
+    {
+      std::ifstream in(cachePath, std::ios::binary | std::ios::ate);
+      REQUIRE(in.good());
+      gRaw.resize(static_cast<size_t>(in.tellg()));
+      in.seekg(0);
+      in.read(reinterpret_cast<char *>(gRaw.data()), static_cast<std::streamsize>(gRaw.size()));
+    }
+    das::FhGraphHeader gh{};
+    std::memcpy(&gh, gRaw.data(), sizeof(gh));
+    REQUIRE(gh.numBatches >= 1);
+    das::FhGraphBatchMeta bm0{};
+    std::memcpy(&bm0, gRaw.data() + gh.batchDirOffset, sizeof(bm0));
+    REQUIRE(bm0.byteSize >= 16);
+
+    auto testBadGraph = [&](const std::vector<uint8_t> &bytes, const char *tag) {
+      const std::string badGraph = (tmpDir / (std::string("bad_g_") + tag + ".graph.bin")).string();
+      std::ofstream out(badGraph, std::ios::binary | std::ios::trunc);
+      out.write(reinterpret_cast<const char *>(bytes.data()),
+                static_cast<std::streamsize>(bytes.size()));
+      out.close();
+      auto cBad = cfg;
+      cBad.graphCachePath = badGraph;
+      const auto rBad = das::solveFh20(
+          keys, cBad, (tmpDir / (std::string("bad_o_") + tag + ".tbs.bin")).string());
+      CHECK(!rBad.ok);
+    };
+    // Corrupt first boardId in batch 0 to N (out of bounds).
+    {
+      auto b = gRaw;
+      const uint32_t badId = static_cast<uint32_t>(N);
+      std::memcpy(b.data() + bm0.byteOffset, &badId, sizeof(badId));
+      testBadGraph(b, "boardid_oob");
+    }
+    // Corrupt pieceHdr numCells to 200 without wideEdges bit.
+    {
+      auto b = gRaw;
+      const uint16_t badHdr = 200U;
+      std::memcpy(b.data() + bm0.byteOffset + sizeof(uint32_t), &badHdr, sizeof(badHdr));
+      testBadGraph(b, "narrow_wide_flag");
+    }
+  }
+
+  // 8. Runtime chooseTbNnFhRtMove verification: exact 229 -> 233 30x Tetris + ply 1/2/3
+  //    (AllOut, Risk, Always) + statEmptyVal=0 fallback + OUT -> TB2 re-entry.
+  {
+    const das::BackendContexts bc = das::BackendContexts::make10Hz();
+    das::RtDecisionWorkspace ws;
+    das::TbNnPrecomputeOptions opts;
+    opts.dasCharge = 16;
+    opts.reactionTime = 18;
+    opts.outMargin = 0.15;
+    opts.rngMode = das::RngMode::Nes;
+    opts.stationaryLevel = false;
+
+    const GameState stWell229 =
+        das::board20ToGameState(das::Board20::fromRows(well4Rows), 28, 229, bc, AGGRO);
+    for (const das::NnSearchConfig20 &ncfg : {
+             das::NnSearchConfig20::ply1(),
+             das::NnSearchConfig20::ply2(),
+             das::NnSearchConfig20::ply3(4, das::OutPly3Trigger::AllOut),
+             das::NnSearchConfig20::ply3(4, das::OutPly3Trigger::Risk, 0, 0),
+             das::NnSearchConfig20::ply3(4, das::OutPly3Trigger::Always),
+         }) {
+      opts.outCfg = ncfg;
+      const auto mv = das::chooseTbNnFhRtMove(stWell229, 0 /*I*/, 4 /*T*/, &tbSoft, &softNn, 0.0,
+                                              tables19, ws, opts, bc);
+      REQUIRE(mv.hasMove);
+      CHECK(mv.linesCleared == 4);
+      CHECK(mv.afterState.lines == 233);
+      CHECK(mv.afterState.level == 29);
+      CHECK(mv.chosenInTb);
+    }
+
+    // All-out board (not in tbSoft, children also mostly out): exercises ply-2/ply-3 NN path with
+    // statEmptyVal=0 fallback cleanly.
+    uint16_t messyRows[das::BOARD_ROWS] = {};
+    messyRows[19] = 0x2ABU;
+    messyRows[18] = 0x155U;
+    const GameState stMessy =
+        das::board20ToGameState(das::Board20::fromRows(messyRows), 28, 226, bc, AGGRO);
+    opts.outCfg = das::NnSearchConfig20::ply3(4, das::OutPly3Trigger::AllOut);
+    const auto mvMessy = das::chooseTbNnFhRtMove(stMessy, 4 /*T*/, 2 /*L*/, &tbSoft, &softNn, 0.0,
+                                                 tables19, ws, opts, bc);
+    REQUIRE(mvMessy.hasMove);
+  }
+
+  tbRam.close();
+  tbDisk.close();
+  tbReuse.close();
+  tbIdx.clear();
+  tbSoft.clear();
   fs::remove_all(tmpDir);
 }

@@ -915,6 +915,7 @@ public:
 private:
   friend class IndexedDasTablebase;
   friend class IndexedDasRtTablebase;
+  friend class IndexedFhDasTablebase;
 
   bool beginBuild(size_t count, std::string *errOut = nullptr) {
     clear();

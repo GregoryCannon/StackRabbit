@@ -371,6 +371,7 @@ public:
     if (!anyCand) {
       return ch;
     }
+    const double valTieEps = std::max(VAL_TIE_EPS, VAL_TIE_EPS * std::abs(exactMaxV));
 
     // Pass 2: among candidates within VAL_TIE_EPS of exactMaxV, break ties by
     // fewest expected adjustments, then higher expected ending DAS, then fewest pre-RT inputs.
@@ -395,7 +396,7 @@ public:
 
     for (int i = 0; i < r.numEarlyMoves; ++i) {
       const double v = evalEarlyMoveValue(s, numBuckets, r.earlyMoves[i], probs);
-      if (v < exactMaxV - VAL_TIE_EPS) {
+      if (v < exactMaxV - valTieEps) {
         continue;
       }
       const int cl = localOf_[s][r.earlyMoves[i].cellIdx];
@@ -428,11 +429,11 @@ public:
       for (int n = 0; n < NUM_PIECES; ++n) {
         exactV += probs[static_cast<size_t>(n)] * bestPerNext[n];
       }
-      if (exactV < exactMaxV - VAL_TIE_EPS) {
+      if (exactV < exactMaxV - valTieEps) {
         continue;
       }
       const DasStartState &phi = r.adjStates[p];
-      bestEdgesForPhantomRuntime(s, numBuckets, lo, hi, phi, VAL_TIE_EPS, bestPerNext, cellPerNext,
+      bestEdgesForPhantomRuntime(s, numBuckets, lo, hi, phi, valTieEps, bestPerNext, cellPerNext,
                                  bucketPerNext, dasPerNext, adjPerNext);
       double v = 0.0;
       double expDas = 0.0;

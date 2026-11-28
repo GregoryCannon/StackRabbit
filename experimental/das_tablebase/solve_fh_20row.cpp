@@ -1,0 +1,390 @@
+// solve_fh_20row.cpp — Finite-horizon undiscounted single-pass DAG solver CLI (SRTBS001).
+// Builds (or reuses via --graph-cache) a compact SRFHGR01 transition graph, solves exact
+// V_RT(b, c, d, L) across L = maxLines down to minLines, runs per-slice unmasked maxVBoard
+// checks, and verifies the written SRTBS001 via Finite-Horizon RT Soft-MC.
+
+#include "solver_fh_20row.hpp"
+
+#include <algorithm>
+#include <charconv>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <string>
+#include <string_view>
+#include <thread>
+#include <vector>
+
+namespace {
+
+template <typename IntT> bool parseStrictInt(std::string_view s, IntT &out) {
+  if (s.empty())
+    return false;
+  if constexpr (std::is_unsigned_v<IntT>) {
+    if (s[0] == '-')
+      return false;
+  }
+  IntT val = 0;
+  const auto res = std::from_chars(s.data(), s.data() + s.size(), val);
+  if (res.ec != std::errc() || res.ptr != s.data() + s.size())
+    return false;
+  out = val;
+  return true;
+}
+
+bool parseStrictDouble(std::string_view s, double &out) {
+  if (s.empty())
+    return false;
+  std::string tmp(s);
+  char *endPtr = nullptr;
+  const double v = std::strtod(tmp.c_str(), &endPtr);
+  if (endPtr != tmp.c_str() + tmp.size() || !std::isfinite(v))
+    return false;
+  out = v;
+  return true;
+}
+
+bool parseBool01(std::string_view s, bool &out) {
+  if (s == "0") {
+    out = false;
+    return true;
+  }
+  if (s == "1") {
+    out = true;
+    return true;
+  }
+  return false;
+}
+
+void printUsage(FILE *stream, const char *prog) {
+  fprintf(
+      stream,
+      "Usage: %s --in=STATES_OR_TB --out=OUT_TBS [options]\n"
+      "  --level=19|18            Speed regime (19 -> g=2, 18 -> g=3; default 19)\n"
+      "  --min-lines=N            Lowest line slice to solve (default 220)\n"
+      "  --max-lines=N            Highest line slice to solve (default 229)\n"
+      "  --terminal-lines=N       Horizon cutoff line count (default 230)\n"
+      "  --terminal-tb=PATH       Optional SRTBS001 handoff TB for L + lc >= terminal-lines\n"
+      "  --das-buckets=2|3        DAS buckets (default 2)\n"
+      "  --rt=0..60               Reaction time in frames (default 18)\n"
+      "  --quicktaps=0|1          Enable X.X quicktaps in move search (default 0)\n"
+      "  --rng=nes|uniform        RNG mode (default nes)\n"
+      "  --boundary-nn=PATH       Optional stationary SRNNV001 soft-boundary NNUE\n"
+      "  --boundary-margin=F      Stationary NNUE margin (default 0.15; needs --boundary-nn)\n"
+      "  --stat-tb=PATH           Stationary SRTBV004/SRTBV003 to read E[V_stat(0,full)]\n"
+      "  --stat-empty=F           Explicit E[V_stat(0,full)] (mutually exclusive with --stat-tb)\n"
+      "  --graph-cache=PATH       Optional persistent SRFHGR01 transition graph cache\n"
+      "  --limit=N                Solve only the first N sorted boards (smoke tests)\n"
+      "  --mc-games=N             Finite-horizon RT Soft-MC games (default 4000, 0=skip)\n"
+      "  --mc-seed=U64            Soft-MC seed (default 90000000)\n"
+      "  --threads=N              Worker threads (default auto)\n",
+      prog);
+}
+
+} // namespace
+
+int main(int argc, char **argv) {
+  std::string inPath, outPath, boundaryNnPath, statTbPath, terminalTbPath;
+  bool hasBoundaryMargin = false;
+  bool hasStatEmpty = false;
+  int mcGames = 4000;
+  uint64_t mcSeed = 90000000ULL;
+  size_t limit = 0;
+
+  das::SolveFhConfig20 cfg{};
+  cfg.levelBand = 19;
+  cfg.minLines = 220;
+  cfg.maxLines = 229;
+  cfg.terminalLines = das::FH_DEFAULT_TERMINAL_LINES;
+  cfg.numDasBuckets = 2;
+  cfg.rngMode = das::RngMode::Nes;
+  cfg.move.reactionTime = 18;
+  cfg.move.enableQuicktaps = false;
+  cfg.boundaryMargin = 0.15;
+  cfg.verbose = true;
+
+  for (int i = 1; i < argc; ++i) {
+    const std::string_view arg(argv[i]);
+    if (arg == "-h" || arg == "--help") {
+      printUsage(stdout, argv[0]);
+      return 0;
+    }
+    auto tryPrefix = [&](std::string_view p, std::string_view &v) -> bool {
+      if (arg.size() >= p.size() && arg.substr(0, p.size()) == p) {
+        v = arg.substr(p.size());
+        return true;
+      }
+      return false;
+    };
+    std::string_view val;
+    bool ok = true;
+    if (tryPrefix("--in=", val)) {
+      inPath = std::string(val);
+      ok = !val.empty();
+    } else if (tryPrefix("--out=", val)) {
+      outPath = std::string(val);
+      ok = !val.empty();
+    } else if (tryPrefix("--boundary-nn=", val)) {
+      boundaryNnPath = std::string(val);
+      ok = !val.empty();
+    } else if (tryPrefix("--stat-tb=", val)) {
+      statTbPath = std::string(val);
+      ok = !val.empty();
+    } else if (tryPrefix("--terminal-tb=", val)) {
+      terminalTbPath = std::string(val);
+      ok = !val.empty();
+    } else if (tryPrefix("--graph-cache=", val)) {
+      cfg.graphCachePath = std::string(val);
+      ok = !val.empty();
+    } else if (tryPrefix("--level=", val)) {
+      ok = parseStrictInt(val, cfg.levelBand) && (cfg.levelBand == 18 || cfg.levelBand == 19);
+    } else if (tryPrefix("--min-lines=", val)) {
+      ok = parseStrictInt(val, cfg.minLines) && cfg.minLines >= 0;
+    } else if (tryPrefix("--max-lines=", val)) {
+      ok = parseStrictInt(val, cfg.maxLines) && cfg.maxLines >= 0;
+    } else if (tryPrefix("--terminal-lines=", val)) {
+      ok = parseStrictInt(val, cfg.terminalLines)
+           && cfg.terminalLines > 0
+           && cfg.terminalLines <= das::FH_MAX_SUPPORTED_LINES;
+    } else if (tryPrefix("--das-buckets=", val)) {
+      ok = parseStrictInt(val, cfg.numDasBuckets) && das::isValidDasBucketCount(cfg.numDasBuckets);
+    } else if (tryPrefix("--rt=", val)) {
+      ok = parseStrictInt(val, cfg.move.reactionTime)
+           && cfg.move.reactionTime >= 0
+           && cfg.move.reactionTime <= 60;
+    } else if (tryPrefix("--quicktaps=", val)) {
+      ok = parseBool01(val, cfg.move.enableQuicktaps);
+    } else if (tryPrefix("--rng=", val)) {
+      ok = das::parseRngMode(val, cfg.rngMode);
+    } else if (tryPrefix("--boundary-margin=", val)) {
+      ok = parseStrictDouble(val, cfg.boundaryMargin) && cfg.boundaryMargin >= 0.0;
+      hasBoundaryMargin = true;
+    } else if (tryPrefix("--stat-empty=", val)) {
+      ok = parseStrictDouble(val, cfg.statEmptyVal) && cfg.statEmptyVal > 0.0;
+      hasStatEmpty = true;
+    } else if (tryPrefix("--limit=", val)) {
+      ok = parseStrictInt(val, limit) && limit > 0;
+    } else if (tryPrefix("--mc-games=", val)) {
+      ok = parseStrictInt(val, mcGames) && mcGames >= 0;
+    } else if (tryPrefix("--mc-seed=", val)) {
+      ok = parseStrictInt(val, mcSeed);
+    } else if (tryPrefix("--threads=", val)) {
+      ok = parseStrictInt(val, cfg.numThreads) && cfg.numThreads >= 0;
+    } else {
+      fprintf(stderr, "Error: unknown arg '%.*s'\n", static_cast<int>(arg.size()), arg.data());
+      return 1;
+    }
+    if (!ok) {
+      fprintf(stderr, "Error: invalid value in '%.*s'\n", static_cast<int>(arg.size()), arg.data());
+      return 1;
+    }
+  }
+
+  if (inPath.empty() || outPath.empty()) {
+    fprintf(stderr, "Error: --in and --out are required\n");
+    return 1;
+  }
+  if (cfg.minLines > cfg.maxLines || cfg.maxLines != cfg.terminalLines - 1) {
+    fprintf(stderr,
+            "Error: require 0 <= --min-lines (%d) <= --max-lines (%d) == --terminal-lines - 1 "
+            "(%d)\n",
+            cfg.minLines, cfg.maxLines, cfg.terminalLines - 1);
+    return 1;
+  }
+  if (hasBoundaryMargin && boundaryNnPath.empty()) {
+    fprintf(stderr, "Error: --boundary-margin requires --boundary-nn\n");
+    return 1;
+  }
+  if (!statTbPath.empty() && hasStatEmpty) {
+    fprintf(stderr, "Error: --stat-tb and --stat-empty are mutually exclusive\n");
+    return 1;
+  }
+  if ((!statTbPath.empty() || hasStatEmpty) && boundaryNnPath.empty()) {
+    fprintf(stderr, "Error: --stat-tb / --stat-empty require --boundary-nn\n");
+    return 1;
+  }
+  if (!boundaryNnPath.empty() && statTbPath.empty() && !hasStatEmpty) {
+    fprintf(stderr, "Error: --boundary-nn requires --stat-tb or --stat-empty for NES-point "
+                    "scaling\n");
+    return 1;
+  }
+  if (das::detail::isSameFilePath(inPath, outPath)
+      || das::detail::isSameFilePath(boundaryNnPath, outPath)
+      || das::detail::isSameFilePath(statTbPath, outPath)
+      || das::detail::isSameFilePath(terminalTbPath, outPath)
+      || das::detail::isSameFilePath(cfg.graphCachePath, outPath)) {
+    fprintf(stderr, "Error: --out must not alias any input or cache file\n");
+    return 1;
+  }
+  if (!cfg.graphCachePath.empty()
+      && (das::detail::isSameFilePath(cfg.graphCachePath, inPath)
+          || das::detail::isSameFilePath(cfg.graphCachePath, boundaryNnPath)
+          || das::detail::isSameFilePath(cfg.graphCachePath, statTbPath)
+          || das::detail::isSameFilePath(cfg.graphCachePath, terminalTbPath))) {
+    fprintf(stderr, "Error: --graph-cache must not alias any input file\n");
+    return 1;
+  }
+  if (cfg.numThreads == 0) {
+    cfg.numThreads = std::max(1, static_cast<int>(std::thread::hardware_concurrency()));
+  }
+  cfg.move.gravity = das::getGravity20(cfg.levelBand);
+
+  std::string err;
+  if (!statTbPath.empty()) {
+    const std::string magic = das::peekFileMagic(statTbPath);
+    if (magic.size() == 8 && std::memcmp(magic.data(), das::TABLEBASE_V4_MAGIC, 8) == 0) {
+      das::MappedDasRtTablebase stb;
+      if (!stb.open(statTbPath, &err)) {
+        fprintf(stderr, "Error loading --stat-tb: %s\n", err.c_str());
+        return 1;
+      }
+      if (stb.level() != cfg.levelBand
+          || stb.rngMode() != cfg.rngMode
+          || stb.numDasBuckets() != cfg.numDasBuckets) {
+        fprintf(stderr,
+                "Error: --stat-tb metadata (L%d, %s, K=%d) does not match CLI (L%d, %s, K=%d)\n",
+                stb.level(), das::rngModeName(stb.rngMode()), stb.numDasBuckets(), cfg.levelBand,
+                das::rngModeName(cfg.rngMode), cfg.numDasBuckets);
+        return 1;
+      }
+      cfg.statEmptyVal = stb.emptyBoardValue();
+    } else {
+      das::MappedDasTablebase stb;
+      if (!stb.open(statTbPath, &err)) {
+        fprintf(stderr, "Error loading --stat-tb: %s\n", err.c_str());
+        return 1;
+      }
+      if (stb.level() != cfg.levelBand || stb.rngMode() != cfg.rngMode) {
+        fprintf(stderr, "Error: --stat-tb metadata (L%d, %s) does not match CLI (L%d, %s)\n",
+                stb.level(), das::rngModeName(stb.rngMode()), cfg.levelBand,
+                das::rngModeName(cfg.rngMode));
+        return 1;
+      }
+      cfg.statEmptyVal = stb.emptyBoardValue();
+    }
+    if (!std::isfinite(cfg.statEmptyVal) || cfg.statEmptyVal <= 0.0) {
+      fprintf(stderr, "Error: --stat-tb has invalid emptyBoardValue (%.6f)\n", cfg.statEmptyVal);
+      return 1;
+    }
+  }
+
+  das::TinyDasNet boundaryNn;
+  if (!boundaryNnPath.empty()) {
+    if (!boundaryNn.load(boundaryNnPath, &err)) {
+      fprintf(stderr, "Error loading --boundary-nn: %s\n", err.c_str());
+      return 1;
+    }
+    if (boundaryNn.rngMode != cfg.rngMode) {
+      fprintf(stderr, "Error: --boundary-nn rng (%s) does not match --rng=%s\n",
+              das::rngModeName(boundaryNn.rngMode), das::rngModeName(cfg.rngMode));
+      return 1;
+    }
+    if (!das::nnSupportsDasBuckets(boundaryNn, cfg.numDasBuckets)) {
+      fprintf(stderr, "Error: --boundary-nn outDim (%d) incompatible with K=%d\n",
+              boundaryNn.outDim, cfg.numDasBuckets);
+      return 1;
+    }
+    printf("Soft-Boundary NNUE: %s (%dx%d, outDim=%d, margin=%.3f, statEmpty=%.6f)\n",
+           boundaryNnPath.c_str(), boundaryNn.h1, boundaryNn.h2, boundaryNn.outDim,
+           cfg.boundaryMargin, cfg.statEmptyVal);
+  }
+
+  das::MappedFhDasTablebase terminalTb;
+  if (!terminalTbPath.empty()) {
+    if (!terminalTb.open(terminalTbPath, &err)) {
+      fprintf(stderr, "Error loading --terminal-tb: %s\n", err.c_str());
+      return 1;
+    }
+    if (terminalTb.numDasBuckets() != cfg.numDasBuckets || terminalTb.rngMode() != cfg.rngMode) {
+      fprintf(stderr, "Error: --terminal-tb K/rng does not match CLI\n");
+      return 1;
+    }
+    if (!terminalTb.hasLineCount(cfg.terminalLines)) {
+      fprintf(stderr, "Error: --terminal-tb (L=%d..%d) does not cover --terminal-lines=%d\n",
+              terminalTb.minLines(), terminalTb.maxLines(), cfg.terminalLines);
+      return 1;
+    }
+    das::FhGraphHeader tmpMoveHdr{};
+    das::fillMoveSearchHeaderFields(tmpMoveHdr, cfg.move);
+    if (!das::moveSearchHeaderRulesMatch(tmpMoveHdr, terminalTb.header())) {
+      fprintf(stderr, "Error: --terminal-tb move-search rules do not match CLI\n");
+      return 1;
+    }
+    printf("Terminal handoff TB: %s (L=%d..%d, terminal=%d)\n", terminalTbPath.c_str(),
+           terminalTb.minLines(), terminalTb.maxLines(), terminalTb.terminalLines());
+  }
+
+  std::vector<das::BoardKey> keys;
+  if (!das::loadInputBoardKeysAnyFormat(inPath, keys, &err)) {
+    fprintf(stderr, "Error loading --in: %s\n", err.c_str());
+    return 1;
+  }
+  if (limit > 0 && limit < keys.size()) {
+    keys.resize(limit);
+    if (std::find(keys.begin(), keys.end(), das::EMPTY_BOARD_KEY) == keys.end()) {
+      keys.back() = das::EMPTY_BOARD_KEY;
+      std::sort(keys.begin(), keys.end());
+      keys.erase(std::unique(keys.begin(), keys.end()), keys.end());
+    }
+  }
+  printf("Loaded %zu boards from %s\n", keys.size(), inPath.c_str());
+  printf("Solving Finite-Horizon V_RT L%d [L=%d..%d, terminal=%d] (K=%d, rt=%d, qt=%d, %s, "
+         "threads=%d)...\n",
+         cfg.levelBand, cfg.minLines, cfg.maxLines, cfg.terminalLines, cfg.numDasBuckets,
+         cfg.move.reactionTime, cfg.move.enableQuicktaps ? 1 : 0, das::rngModeName(cfg.rngMode),
+         cfg.numThreads);
+  fflush(stdout);
+
+  const das::TinyDasNet *pNn = boundaryNn.isLoaded() ? &boundaryNn : nullptr;
+  const das::MappedFhDasTablebase *pTerm = terminalTb.isLoaded() ? &terminalTb : nullptr;
+  const das::SolveFhResult20 res = das::solveFh20(keys, cfg, outPath, pNn, pTerm);
+  if (!res.ok) {
+    fprintf(stderr, "Solver failed: %s\n", res.error.c_str());
+    return 1;
+  }
+  std::vector<das::BoardKey>().swap(keys);
+
+  printf("DONE solve_fh_20row -> %s\n"
+         "  Slices: %zu (L=%d..%d) | graph=%.2f GB (%s, %.1fs) | solve=%.1fs | total=%.1fs\n",
+         outPath.c_str(), res.slices.size(), cfg.minLines, cfg.maxLines,
+         static_cast<double>(res.graphBytes) / (1024.0 * 1024.0 * 1024.0),
+         res.reusedGraphCache ? "reused" : (res.usedDiskGraph ? "disk" : "ram"),
+         res.graphBuildSeconds, res.solveSeconds, res.totalSeconds);
+  fflush(stdout);
+
+  int exitCode = 0;
+  if (mcGames > 0) {
+    das::IndexedFhDasTablebase written;
+    if (!written.open(outPath, &err)) {
+      fprintf(stderr, "Error re-opening %s: %s\n", outPath.c_str(), err.c_str());
+      return 1;
+    }
+    const das::DasRtMoveTables tables(cfg.move);
+    const das::SoftMcFhResult20 mc = das::evaluateSoftBoundaryMcFhRt20(
+        written, tables, cfg.minLines, mcGames, mcSeed, cfg.numThreads, pNn, cfg.boundaryMargin,
+        cfg.statEmptyVal, cfg.outBoundaryScale, pTerm);
+    printf("  FH RT Soft-MC (L=%d -> %d, %d games): mean=%.1f +/- %.1f | E[V(0,full,%d)]=%.1f | "
+           "z=%.2f | endLines=%.2f | reachTerm=%.1f%% | steps=%.1f | exit=%.1f%%\n",
+           mc.startLines, cfg.terminalLines, mc.numGames, mc.meanReturn, mc.stdError, mc.startLines,
+           mc.expectedValue, mc.zScore, mc.meanEndLines, mc.reachTerminalPct, mc.meanSteps,
+           mc.exitRate);
+    fflush(stdout);
+    if (mc.zScore > 3.5) {
+      fprintf(stderr, "ERROR: FH RT Soft-MC verification exceeded 3.5 sigma (z=%.2f)!\n",
+              mc.zScore);
+      exitCode = 2;
+    }
+  }
+  if (res.anySliceExceededTheoreticalMax) {
+    fprintf(stderr,
+            "ERROR: saved %s, halting downstream stages because at least one slice maxV exceeded "
+            "theoretical upper bound!\n",
+            outPath.c_str());
+    if (exitCode == 0) {
+      exitCode = 3;
+    }
+  }
+  return exitCode;
+}
