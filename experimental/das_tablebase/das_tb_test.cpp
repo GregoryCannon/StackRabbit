@@ -3513,3 +3513,196 @@ TEST_CASE("MergeMode: Pin vs Compete eviction, filler tier, and stats") {
   idxRtTb.clear();
   fs::remove_all(tmpDir);
 }
+
+TEST_CASE("solve20RtMPI: bounded cumulative dirty-threshold skipping") {
+  const std::vector<das::BoardKey> keys = makeRtTestSubset(90);
+  REQUIRE(keys.size() >= 60);
+
+  // 1. Config validation guards on dirtyTolRatio.
+  {
+    das::SolveRtConfig20 cfg = makeRtCfg(2, 1, 0.9, das::DiscountMode::PerLine);
+    cfg.dirtyTolRatio = -1e-6;
+    CHECK(!das::solve20RtMPI(keys, cfg).ok);
+    cfg.dirtyTolRatio = das::MAX_DIRTY_TOL_RATIO + 1e-3;
+    CHECK(!das::solve20RtMPI(keys, cfg).ok);
+    cfg.dirtyTolRatio = std::numeric_limits<double>::quiet_NaN();
+    CHECK(!das::solve20RtMPI(keys, cfg).ok);
+    cfg.dirtyTolRatio = std::numeric_limits<double>::infinity();
+    CHECK(!das::solve20RtMPI(keys, cfg).ok);
+    cfg.dirtyTolRatio = 0.0;
+    CHECK(das::detail::validateSolveRtConfig(cfg) == nullptr);
+    cfg.dirtyTolRatio = das::MAX_DIRTY_TOL_RATIO;
+    CHECK(das::detail::validateSolveRtConfig(cfg) == nullptr);
+  }
+
+  // 2. Hard & soft boundary, PerLine & PerPiece, K = 2, realistic tol = 1e-5:
+  //    - dirtyTolRatio = 0.25 and 0.45 converge with true exact residual <= tol.
+  //    - exactResidual = false matches values identically and reports a rigorous <= tol bound.
+  //    - 1T == 4T and RAM == Disk are bit-for-bit identical under dirtyTolRatio > 0.
+  struct Scenario {
+    const char *name;
+    bool soft;
+    das::DiscountMode mode;
+    double gamma;
+  };
+  const Scenario scenarios[] = {
+      {"hard-PerLine", false, das::DiscountMode::PerLine, 0.9},
+      {"soft-PerLine", true, das::DiscountMode::PerLine, 0.9},
+      {"hard-PerPiece", false, das::DiscountMode::PerPiece, 0.85},
+  };
+  const ConstSoftBoundRt bound{};
+  auto solve = [&](const das::SolveRtConfig20 &cfg, bool soft) {
+    return soft ? das::solve20RtMPI(keys, cfg, nullptr, nullptr, bound)
+                : das::solve20RtMPI(keys, cfg);
+  };
+
+  for (const Scenario &sc : scenarios) {
+    das::SolveRtConfig20 baseCfg = makeRtCfg(2, 1, sc.gamma, sc.mode);
+    baseCfg.base.tolerance = 1e-5;
+    baseCfg.base.innerStopRatio = 5e-4;
+    baseCfg.exactResidual = true;
+
+    const auto exactRef = solve(baseCfg, sc.soft);
+    REQUIRE(exactRef.ok);
+    REQUIRE(exactRef.converged);
+    CHECK(exactRef.bellmanResidual <= baseCfg.base.tolerance);
+
+    for (double ratio : {0.25, das::MAX_DIRTY_TOL_RATIO}) {
+      CAPTURE(sc.name);
+      CAPTURE(ratio);
+
+      das::SolveRtConfig20 cfgExact = baseCfg;
+      cfgExact.dirtyTolRatio = ratio;
+      cfgExact.exactResidual = true;
+      const auto resExact = solve(cfgExact, sc.soft);
+      REQUIRE(resExact.ok);
+      REQUIRE(resExact.converged);
+      CHECK(resExact.bellmanResidual <= cfgExact.base.tolerance);
+
+      double maxDiff = 0.0;
+      for (size_t i = 0; i < exactRef.values.size(); ++i) {
+        maxDiff = std::max(maxDiff, std::abs(resExact.values[i] - exactRef.values[i]));
+      }
+      CHECK(maxDiff < 5e-4);
+
+      das::SolveRtConfig20 cfgBound = cfgExact;
+      cfgBound.exactResidual = false;
+      const auto resBound = solve(cfgBound, sc.soft);
+      REQUIRE(resBound.ok);
+      REQUIRE(resBound.converged);
+      CHECK(resBound.values == resExact.values);
+      CHECK(resBound.bellmanResidual <= cfgBound.base.tolerance);
+      CHECK(resBound.bellmanResidual + 1e-12 >= resExact.bellmanResidual);
+
+      das::SolveRtConfig20 cfg4 = cfgBound;
+      cfg4.base.numThreads = 4;
+      const auto res4 = solve(cfg4, sc.soft);
+      REQUIRE(res4.ok);
+      CHECK(res4.values == resBound.values);
+      CHECK(res4.bellmanResidual == resBound.bellmanResidual);
+
+      das::SolveRtConfig20 cfgDisk = cfg4;
+      cfgDisk.base.policyCacheMode = das::PolicyCacheMode::Disk;
+      const auto resDisk = solve(cfgDisk, sc.soft);
+      REQUIRE(resDisk.ok);
+      CHECK(resDisk.usedDiskPolicyCache);
+      CHECK(resDisk.values == resBound.values);
+      CHECK(resDisk.bellmanResidual == resBound.bellmanResidual);
+    }
+  }
+
+  // 3. Non-vacuous multi-iteration dirty skipping: innerEvalSweeps = 2 forces >= 4 outers so both
+  //    unpropagated and selfSinceBackup deltas accumulate across tightening thresholds and skip
+  //    strictly more board-pieces than dirtyTolRatio = 0.0 while preserving exact residual <= tol.
+  {
+    das::SolveRtConfig20 cfg = makeRtCfg(2, 2, 0.9, das::DiscountMode::PerLine);
+    cfg.base.tolerance = 1e-5;
+    cfg.base.innerEvalSweeps = 2;
+    cfg.base.maxOuterIterations = 60;
+    cfg.exactResidual = true;
+    const auto rExact0 = das::solve20RtMPI(keys, cfg, nullptr, nullptr, bound);
+    REQUIRE(rExact0.ok);
+    REQUIRE(rExact0.converged);
+    CHECK(rExact0.outerIterations >= 4);
+
+    cfg.dirtyTolRatio = 0.25;
+    const auto rExactD = das::solve20RtMPI(keys, cfg, nullptr, nullptr, bound);
+    REQUIRE(rExactD.ok);
+    REQUIRE(rExactD.converged);
+    CHECK(rExactD.outerIterations >= 4);
+    CHECK(rExactD.totalSkippedPieces > rExact0.totalSkippedPieces);
+    CHECK(rExactD.bellmanResidual <= cfg.base.tolerance);
+
+    cfg.exactResidual = false;
+    const auto rBoundD = das::solve20RtMPI(keys, cfg, nullptr, nullptr, bound);
+    REQUIRE(rBoundD.ok);
+    REQUIRE(rBoundD.converged);
+    CHECK(rBoundD.values == rExactD.values);
+    CHECK(rBoundD.bellmanResidual <= cfg.base.tolerance);
+    CHECK(rBoundD.bellmanResidual + 1e-12 >= rExactD.bellmanResidual);
+  }
+
+  // 4. Non-converged upper-bound checks: both innerEvalSweeps = 0 and innerEvalSweeps > 0 (where
+  //    runEval mutates vCur on the final outer) must still report a rigorous >= exact bound.
+  for (int innerSweeps : {0, 50}) {
+    for (int maxOuter : {1, 2}) {
+      CAPTURE(innerSweeps);
+      CAPTURE(maxOuter);
+      das::SolveRtConfig20 cfg = makeRtCfg(2, 2, 0.9, das::DiscountMode::PerLine);
+      cfg.base.tolerance = 1e-6;
+      cfg.base.maxOuterIterations = maxOuter;
+      cfg.base.innerEvalSweeps = innerSweeps;
+      cfg.dirtyTolRatio = 0.25;
+      cfg.exactResidual = true;
+      const auto rExact = das::solve20RtMPI(keys, cfg);
+      REQUIRE(rExact.ok);
+      CHECK(!rExact.converged);
+
+      cfg.exactResidual = false;
+      const auto rBound = das::solve20RtMPI(keys, cfg);
+      REQUIRE(rBound.ok);
+      CHECK(!rBound.converged);
+      CHECK(rBound.values == rExact.values);
+      CHECK(rBound.bellmanResidual + 1e-12 >= rExact.bellmanResidual);
+    }
+  }
+
+  // 5. Warm-start already converged on outer == 1 under dirtyTolRatio > 0.
+  {
+    namespace fs = std::filesystem;
+    const fs::path tmpDir = fs::temp_directory_path() / "sr_das_rt_dirty_warm";
+    fs::create_directories(tmpDir);
+    const std::string v4Path = (tmpDir / "warm.tb.bin").string();
+
+    das::SolveRtConfig20 cfg = makeRtCfg(2, 2, 0.9, das::DiscountMode::PerLine);
+    cfg.base.tolerance = 1e-6;
+    const auto cold = das::solve20RtMPI(keys, cfg, nullptr, nullptr, bound);
+    REQUIRE(cold.ok);
+    REQUIRE(cold.converged);
+
+    das::TablebaseHeaderV4 h4{};
+    h4.rngMode = 1U;
+    h4.rewardMode = das::REWARD_MODE_NORM_TETRIS;
+    h4.level = 19;
+    h4.flags = das::TB_FLAG_DISCOUNT_PER_LINE;
+    h4.numDasBuckets = 2;
+    das::fillHeaderV4MoveFields(h4, cfg.move);
+    h4.gamma = 0.9;
+    h4.emptyBoardValue = cold.emptyBoardValue;
+    h4.bellmanResidual = cold.bellmanResidual;
+    REQUIRE(das::writeTablebaseV4(v4Path, keys, cold.values, h4));
+
+    das::MappedDasRtTablebase init4;
+    REQUIRE(init4.open(v4Path));
+    cfg.dirtyTolRatio = 0.25;
+    cfg.exactResidual = false;
+    const auto warm = das::solve20RtMPI(keys, cfg, nullptr, &init4, bound);
+    REQUIRE(warm.ok);
+    REQUIRE(warm.converged);
+    CHECK(warm.outerIterations == 1);
+    CHECK(warm.bellmanResidual <= cfg.base.tolerance);
+
+    init4.close();
+    fs::remove_all(tmpDir);
+  }
+}

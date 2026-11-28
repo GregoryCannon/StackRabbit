@@ -75,8 +75,12 @@ void printUsage(FILE *stream, const char *prog) {
           "  --tol=F                  Outer convergence tolerance (default 1e-5)\n"
           "  --inner-sweeps=N         Max policy-eval sweeps per outer iteration (default 300)\n"
           "  --inner-stop-ratio=F     Inner early-stop ratio (default 0.02)\n"
+          "  --dirty-tol-ratio=F      Cumulative dirty-skip threshold ratio in [0, 0.45] relative\n"
+          "                           to --tol (default 0.0 = exact bit-for-bit; e.g. 0.25;\n"
+          "                           pair with --exact-residual=0 for a rigorous <= --tol bound)\n"
           "  --max-outer=N            Max outer iterations (default 40)\n"
-          "  --exact-residual=0|1     Run an extra Bellman backup for the residual (default 1)\n"
+          "  --exact-residual=0|1     Run an extra full Bellman backup for residual (default 1;\n"
+          "                           0 reports a rigorous upper bound without a 0%%-skip pass)\n"
           "  --policy-cache=auto|ram|disk  (default auto)\n"
           "  --limit=N                Solve only the first N sorted boards (timing runs)\n"
           "  --mc-games=N             RT Soft-MC verification games (default 4000, 0=skip)\n"
@@ -161,6 +165,10 @@ int main(int argc, char **argv) {
       ok = parseStrictDouble(val, cfg.base.innerStopRatio)
            && cfg.base.innerStopRatio > 0.0
            && cfg.base.innerStopRatio < 1.0;
+    } else if (tryPrefix("--dirty-tol-ratio=", val)) {
+      ok = parseStrictDouble(val, cfg.dirtyTolRatio)
+           && cfg.dirtyTolRatio >= 0.0
+           && cfg.dirtyTolRatio <= das::MAX_DIRTY_TOL_RATIO;
     } else if (tryPrefix("--max-outer=", val)) {
       ok = parseStrictInt(val, cfg.base.maxOuterIterations) && cfg.base.maxOuterIterations > 0;
     } else if (tryPrefix("--exact-residual=", val)) {
@@ -266,10 +274,12 @@ int main(int argc, char **argv) {
            boundaryNn.h1, boundaryNn.h2, boundaryNn.outDim, boundaryMargin);
   }
 
-  printf("Solving V_RT L%d (K=%d, rt=%d, qt=%d, %s, gamma=%.5f [%s], tol=%.1e, threads=%d)...\n",
+  printf("Solving V_RT L%d (K=%d, rt=%d, qt=%d, %s, gamma=%.5f [%s], tol=%.1e, "
+         "dirtyTolRatio=%.3g, threads=%d)...\n",
          cfg.base.level, K, cfg.move.reactionTime, cfg.move.enableQuicktaps ? 1 : 0,
          das::rngModeName(cfg.base.rngMode), cfg.base.gamma,
-         das::discountModeName(cfg.base.discountMode), cfg.base.tolerance, cfg.base.numThreads);
+         das::discountModeName(cfg.base.discountMode), cfg.base.tolerance, cfg.dirtyTolRatio,
+         cfg.base.numThreads);
   fflush(stdout);
 
   das::NnSoftBoundaryEvalRt20 softBound{};

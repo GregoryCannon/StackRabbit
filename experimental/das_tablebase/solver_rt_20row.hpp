@@ -362,11 +362,24 @@ private:
   }
 };
 
+// Upper bound on SolveRtConfig20::dirtyTolRatio so 2 * ratio <= 0.90 < 1.0, leaving >= 0.10 * tol
+// headroom for outerDiff in the exact residual bound (outerDiff + 2 * finalDirtyTol <= tol).
+inline constexpr double MAX_DIRTY_TOL_RATIO = 0.45;
+// Adaptive intermediate dirty-skip schedule factor (keeps early unpropagated error <= 3% of
+// outerDiff while monotonically tightening to finalDirtyTol before convergence).
+inline constexpr double ADAPTIVE_DIRTY_SCHEDULE_FACTOR = 0.015;
+
 struct SolveRtConfig20 {
   SolveConfig20 base;        // level, rngMode, gamma, discount mode, tolerances, threads, ...
   int numDasBuckets = 3;     // 2 or 3
   MoveSearchConfig move;     // move.gravity must match base.level
   bool exactResidual = true; // run one extra full Bellman backup to measure the residual
+  // Cumulative dirty-child skip threshold as a fraction of base.tolerance in
+  // [0.0, MAX_DIRTY_TOL_RATIO]. 0.0 enforces exact bit-for-bit dirty tracking; > 0.0 (e.g. 0.25)
+  // skips boards whose own and children's cumulative unpropagated deltas stay within a
+  // monotonically tightening threshold down to finalDirtyTol = dirtyTolRatio * tolerance,
+  // guaranteeing exact Bellman residual <= tolerance across every board on convergence.
+  double dirtyTolRatio = 0.0;
 };
 
 struct SolveRtResult20 {
@@ -375,8 +388,9 @@ struct SolveRtResult20 {
   std::vector<double> values; // Flat numBoards * 7 * numDasBuckets ([board][c][k])
   int outerIterations = 0;
   int totalInnerSweeps = 0;
+  uint64_t totalSkippedPieces = 0;
   double finalOuterDiff = 0.0;
-  double bellmanResidual = 0.0;
+  double bellmanResidual = 0.0;                 // exact if exactResidual, else rigorous upper bound
   double emptyBoardValue = MISSING_BOARD_VALUE; // E_c[V(0, c, highest bucket)]
   double maxValue = 0.0;
   double elapsedSeconds = 0.0;
@@ -387,6 +401,30 @@ struct SolveRtResult20 {
 };
 
 namespace detail {
+
+// AoS per-board cumulative delta upper bounds (8 B/board, allocated only when dirtyTolRatio > 0).
+struct BoardDelta20 {
+  // Upper bound on |v[i] - v_lastPropagated[i]| accumulated across backups & eval sweeps since
+  // board i was last marked dirty in prevBoardDirtyBits (reset to 0 when marked).
+  float unpropagated = 0.0f;
+  // Upper bound on |v[i] - (T v_lastBackup)[i]| accumulated across eval sweeps since board i was
+  // last backed up (reset to 0 when board i is backed up).
+  float selfSinceBackup = 0.0f;
+};
+
+inline float addDeltaUpperBound(float cur, double delta) noexcept {
+  const double sum = static_cast<double>(cur) + delta;
+  if (!(sum > 0.0)) {
+    return cur;
+  }
+  // 1e-6 exceeds 16x float machine epsilon (5.96e-8), guaranteeing static_cast<float> >= sum.
+  const double padded = sum * (1.0 + 1e-6);
+  if (padded >= static_cast<double>(std::numeric_limits<float>::max())) {
+    return std::numeric_limits<float>::max();
+  }
+  const float f = static_cast<float>(padded);
+  return (f > 0.0f) ? f : std::numeric_limits<float>::min();
+}
 
 inline const char *validateSolveRtConfig(const SolveRtConfig20 &cfg) noexcept {
   const SolveConfig20 &b = cfg.base;
@@ -406,6 +444,10 @@ inline const char *validateSolveRtConfig(const SolveRtConfig20 &cfg) noexcept {
     return "Invalid MoveSearchConfig";
   if (cfg.move.gravity != getGravity20(b.level))
     return "MoveSearchConfig gravity does not match level";
+  if (!std::isfinite(cfg.dirtyTolRatio)
+      || cfg.dirtyTolRatio < 0.0
+      || cfg.dirtyTolRatio > MAX_DIRTY_TOL_RATIO)
+    return "Invalid dirtyTolRatio (must be in [0.0, 0.45])";
   return nullptr;
 }
 
@@ -597,7 +639,8 @@ inline void computeRtBellmanBackup20(
     const TransitionProbMatrix &transProb, const StepDiscountTable20 &disc,
     const BoundaryFn &boundaryFn, RtBackupWorker &worker, const double *oldRow, double *newRow,
     uint32_t *policyActions, bool &sawOverflow, uint8_t dirtyPieceMask = ALL_PIECES_MASK,
-    uint8_t *outHasInTbMask = nullptr, std::vector<uint32_t> *outInTbChildren = nullptr) {
+    uint8_t *outHasInTbMask = nullptr, std::vector<uint32_t> *outInTbChildren = nullptr,
+    bool *outPolicyChanged = nullptr) {
   assert(dirtyPieceMask == ALL_PIECES_MASK
          || (oldRow != nullptr && outHasInTbMask == nullptr && outInTbChildren == nullptr));
   int reps[MAX_DAS_BUCKETS];
@@ -633,8 +676,13 @@ inline void computeRtBellmanBackup20(
         uint32_t *dst =
             &policyActions[static_cast<size_t>(rtValueIndex(c, k, numBuckets)) * NUM_PIECES];
         for (int n = 0; n < NUM_PIECES; ++n) {
-          dst[n] = ch.any ? worker.ws.word(ch.cellForNext[n])[n * numBuckets + ch.bucketForNext[n]]
-                          : emptyAct;
+          const uint32_t newWord =
+              ch.any ? worker.ws.word(ch.cellForNext[n])[n * numBuckets + ch.bucketForNext[n]]
+                     : emptyAct;
+          if (outPolicyChanged != nullptr && dst[n] != newWord) {
+            *outPolicyChanged = true;
+          }
+          dst[n] = newWord;
         }
       }
     }
@@ -752,15 +800,19 @@ inline SolveRtResult20 solve20RtMPI(const std::vector<BoardKey> &sortedKeys,
     return ev;
   };
 
-  // Exact dependency tracking built on outer == 1 so outer >= 2 skips every (board, piece) that
-  // has zero in-TB children or whose in-TB children were bit-identical since the previous backup.
+  // Dependency tracking built on outer == 1 so outer >= 2 skips every (board, piece) that has zero
+  // in-TB children or whose own & children's cumulative unpropagated value deltas stay within the
+  // active dirty threshold (0.0 for exact bit-for-bit skipping).
   enum class BackupMode { CollectDeps, Incremental, Residual };
   constexpr size_t MAX_IN_TB_CHILD_EDGES = 450'000'000ULL; // 1.8 GB cap (covers 15M–20M live-RT)
   static_assert(MAX_IN_TB_CHILD_EDGES <= std::numeric_limits<uint32_t>::max(),
                 "MAX_IN_TB_CHILD_EDGES must fit in uint32_t offsets");
+  const bool useDirtyThreshold = (cfg.dirtyTolRatio > 0.0);
+  const double finalDirtyTol = useDirtyThreshold ? (bc.tolerance * cfg.dirtyTolRatio) : 0.0;
   std::vector<uint8_t> hasInTbPieceMask(n, detail::ALL_PIECES_MASK);
   std::vector<uint64_t> prevBoardDirtyBits((n + 63) / 64, ~uint64_t{0});
-  std::vector<uint8_t> curBoardDirty(n, 0U);
+  std::vector<uint8_t> curBoardDirty(useDirtyThreshold ? 0U : n, 0U);
+  std::vector<detail::BoardDelta20> boardDeltas(useDirtyThreshold ? n : 0U);
   std::vector<uint32_t> boardInTbOffset;
   std::vector<uint32_t> boardInTbChildren;
   bool useChildDeps = true;
@@ -768,19 +820,21 @@ inline SolveRtResult20 solve20RtMPI(const std::vector<BoardKey> &sortedKeys,
   auto isPrevBoardDirty = [&](uint32_t cid) noexcept -> bool {
     return ((prevBoardDirtyBits[cid >> 6] >> (cid & 63U)) & 1ULL) != 0ULL;
   };
-  auto computeBoardDirtyMask = [&](size_t i) noexcept -> uint8_t {
+  auto computeBoardDirtyMask = [&](size_t i, double activeDirtyTol) noexcept -> uint8_t {
     uint8_t mask = hasInTbPieceMask[i];
     if (mask != 0U && useChildDeps) {
-      const uint32_t lo = boardInTbOffset[i];
-      const uint32_t hi = boardInTbOffset[i + 1];
-      bool anyChildDirty = false;
-      for (uint32_t e = lo; e < hi; ++e) {
-        if (isPrevBoardDirty(boardInTbChildren[e])) {
-          anyChildDirty = true;
-          break;
+      bool needsBackup = useDirtyThreshold && (boardDeltas[i].selfSinceBackup > activeDirtyTol);
+      if (!needsBackup) {
+        const uint32_t lo = boardInTbOffset[i];
+        const uint32_t hi = boardInTbOffset[i + 1];
+        for (uint32_t e = lo; e < hi; ++e) {
+          if (isPrevBoardDirty(boardInTbChildren[e])) {
+            needsBackup = true;
+            break;
+          }
         }
       }
-      if (!anyChildDirty) {
+      if (!needsBackup) {
         mask = 0U;
       }
     }
@@ -788,8 +842,8 @@ inline SolveRtResult20 solve20RtMPI(const std::vector<BoardKey> &sortedKeys,
   };
 
   // One full or incremental Bellman backup over all boards.
-  auto runImprovement = [&](BackupMode mode, double &outDiff, double &outMaxV,
-                            uint64_t *outSkippedPieces = nullptr) -> bool {
+  auto runImprovement = [&](BackupMode mode, double activeDirtyTol, double &outDiff,
+                            double &outMaxV, uint64_t *outSkippedPieces = nullptr) -> bool {
     const bool recordActions = (mode != BackupMode::Residual);
     const bool collectDeps = (mode == BackupMode::CollectDeps);
     const bool allowSkip = (mode == BackupMode::Incremental);
@@ -820,7 +874,7 @@ inline SolveRtResult20 solve20RtMPI(const std::vector<BoardKey> &sortedKeys,
       if (allowSkip) {
         dirtyBoardsInChunk = 0;
         for (size_t j = 0; j < chunkCount; ++j) {
-          const uint8_t m = computeBoardDirtyMask(chunkBegin + j);
+          const uint8_t m = computeBoardDirtyMask(chunkBegin + j, activeDirtyTol);
           chunkMasks[j] = m;
           if (m != 0U) {
             dirtyBoardsInChunk++;
@@ -830,7 +884,8 @@ inline SolveRtResult20 solve20RtMPI(const std::vector<BoardKey> &sortedKeys,
           }
         }
         if (dirtyBoardsInChunk == 0) {
-          // Entire chunk is bit-identical to the previous backup: zero move gen and zero disk I/O.
+          // Entire chunk has own & children's unpropagated deltas within activeDirtyTol: skip
+          // move gen and policy-cache I/O.
           std::memcpy(&vNext[chunkBegin * vpb], &vCur[chunkBegin * vpb],
                       chunkCount * vpb * sizeof(double));
           for (size_t j = 0; j < chunkCount; ++j) {
@@ -845,9 +900,10 @@ inline SolveRtResult20 solve20RtMPI(const std::vector<BoardKey> &sortedKeys,
         }
       }
 
+      const bool modifyingChunk = recordActions && allowSkip && !allFullPiecesDirty;
       uint32_t *chunkActions = nullptr;
       if (recordActions) {
-        if (allowSkip && !allFullPiecesDirty) {
+        if (modifyingChunk) {
           chunkActions = policyStore.beginModifyChunk(chunkBegin, chunkCount, &res.error);
           if (chunkActions == nullptr) {
             return false;
@@ -860,6 +916,7 @@ inline SolveRtResult20 solve20RtMPI(const std::vector<BoardKey> &sortedKeys,
       std::vector<std::vector<uint32_t>> chunkDeps((collectDeps && useChildDeps) ? chunkCount : 0U);
       std::atomic<size_t> depEdgeBudget{collectDeps && useChildDeps ? boardInTbChildren.size()
                                                                     : 0U};
+      std::atomic<bool> chunkPolicyChanged{false};
       std::atomic<size_t> nextBoard{chunkBegin};
       std::fill(threadMaxDiff.begin(), threadMaxDiff.end(), 0.0);
       std::fill(threadMaxVal.begin(), threadMaxVal.end(), 0.0);
@@ -870,6 +927,7 @@ inline SolveRtResult20 solve20RtMPI(const std::vector<BoardKey> &sortedKeys,
         double localDiff = 0.0;
         double localMax = 0.0;
         bool localOverflow = false;
+        bool localPolicyChanged = false;
         uint64_t localSkipped = 0;
         double row[MAX_RT_VALUES_PER_BOARD];
         while (true) {
@@ -882,7 +940,7 @@ inline SolveRtResult20 solve20RtMPI(const std::vector<BoardKey> &sortedKeys,
             const uint8_t dirtyMask =
                 allowSkip ? chunkMasks[i - chunkBegin] : detail::ALL_PIECES_MASK;
             const double *oldRow = &vCur[i * vpb];
-            double *dst = &vNext[i * vpb];
+            double *dst = recordActions ? &vNext[i * vpb] : nullptr;
             if (dirtyMask == 0U) {
               std::memcpy(dst, oldRow, vpb * sizeof(double));
               for (size_t v = 0; v < vpb; ++v) {
@@ -906,7 +964,8 @@ inline SolveRtResult20 solve20RtMPI(const std::vector<BoardKey> &sortedKeys,
             std::vector<uint32_t> *depTarget = wantDeps ? &w.depScratch : nullptr;
             detail::computeRtBellmanBackup20(
                 board, tables, K, index, vCur, transProb, disc, boundaryFn, w, oldRow, row, acts,
-                localOverflow, dirtyMask, collectDeps ? &hasInTbPieceMask[i] : nullptr, depTarget);
+                localOverflow, dirtyMask, collectDeps ? &hasInTbPieceMask[i] : nullptr, depTarget,
+                modifyingChunk ? &localPolicyChanged : nullptr);
             if (wantDeps && !w.depScratch.empty()) {
               const size_t prevTot =
                   depEdgeBudget.fetch_add(w.depScratch.size(), std::memory_order_relaxed);
@@ -914,7 +973,7 @@ inline SolveRtResult20 solve20RtMPI(const std::vector<BoardKey> &sortedKeys,
                 chunkDeps[i - chunkBegin].assign(w.depScratch.begin(), w.depScratch.end());
               }
             }
-            bool boardChanged = false;
+            double boardDiff = 0.0;
             for (size_t v = 0; v < vpb; ++v) {
               const double nv = row[v];
               if (!std::isfinite(nv)) {
@@ -923,20 +982,33 @@ inline SolveRtResult20 solve20RtMPI(const std::vector<BoardKey> &sortedKeys,
               }
               if (recordActions) {
                 dst[v] = nv;
-                if (nv != oldRow[v]) {
-                  boardChanged = true;
-                }
+              }
+              const double dv = std::abs(nv - oldRow[v]);
+              if (dv > boardDiff) {
+                boardDiff = dv;
               }
               localMax = std::max(localMax, nv);
-              localDiff = std::max(localDiff, std::abs(nv - oldRow[v]));
             }
-            if (recordActions && boardChanged) {
-              curBoardDirty[i] = 1U;
+            localDiff = std::max(localDiff, boardDiff);
+            if (recordActions && useChildDeps) {
+              if (useDirtyThreshold) {
+                // Every piece with in-TB children was backed up (skipped bits have zero in-TB
+                // children and constant payoff), so the entire board's self-delta resets to 0.
+                detail::BoardDelta20 &d = boardDeltas[i];
+                d.selfSinceBackup = 0.0f;
+                if (boardDiff > 0.0) {
+                  d.unpropagated = detail::addDeltaUpperBound(d.unpropagated, boardDiff);
+                }
+              } else if (boardDiff > 0.0) {
+                curBoardDirty[i] = 1U;
+              }
             }
           }
         }
         if (localOverflow)
           sawOverflow.store(true, std::memory_order_relaxed);
+        if (localPolicyChanged)
+          chunkPolicyChanged.store(true, std::memory_order_relaxed);
         if (localSkipped > 0)
           skippedPieces.fetch_add(localSkipped, std::memory_order_relaxed);
         threadMaxDiff[static_cast<size_t>(tid)] = localDiff;
@@ -955,6 +1027,9 @@ inline SolveRtResult20 solve20RtMPI(const std::vector<BoardKey> &sortedKeys,
           useChildDeps = false;
           std::vector<uint32_t>().swap(boardInTbChildren);
           std::vector<uint32_t>().swap(boardInTbOffset);
+          std::vector<uint64_t>().swap(prevBoardDirtyBits);
+          std::vector<uint8_t>().swap(curBoardDirty);
+          std::vector<detail::BoardDelta20>().swap(boardDeltas);
           if (bc.verbose) {
             printf("  [RT-MPI] in-TB dependency graph exceeded %zu edges; falling back to "
                    "zero-child piece skipping\n",
@@ -971,7 +1046,9 @@ inline SolveRtResult20 solve20RtMPI(const std::vector<BoardKey> &sortedKeys,
       }
       outDiff = std::max(outDiff, *std::max_element(threadMaxDiff.begin(), threadMaxDiff.end()));
       outMaxV = std::max(outMaxV, *std::max_element(threadMaxVal.begin(), threadMaxVal.end()));
-      if (recordActions && !policyStore.finishWriteChunk(chunkBegin, chunkCount, &res.error)) {
+      if (recordActions
+          && (!modifyingChunk || chunkPolicyChanged.load(std::memory_order_relaxed))
+          && !policyStore.finishWriteChunk(chunkBegin, chunkCount, &res.error)) {
         return false;
       }
     }
@@ -982,7 +1059,7 @@ inline SolveRtResult20 solve20RtMPI(const std::vector<BoardKey> &sortedKeys,
   };
 
   // One policy-evaluation sweep under the stored policy.
-  auto runEval = [&](double &outDiff, double &outMaxV) -> bool {
+  auto runEval = [&](double &outDiff, double &outMaxV, double nextDirtyTol) -> bool {
     std::atomic<bool> sawNonFinite{false};
     outDiff = 0.0;
     outMaxV = 0.0;
@@ -994,40 +1071,53 @@ inline SolveRtResult20 solve20RtMPI(const std::vector<BoardKey> &sortedKeys,
         return false;
       std::fill(threadMaxDiff.begin(), threadMaxDiff.end(), 0.0);
       std::fill(threadMaxVal.begin(), threadMaxVal.end(), 0.0);
-      pool.runSubrange(chunkBegin, chunkEnd, bc.minParallelBoards,
-                       [&](int tid, size_t subBegin, size_t subEnd) {
-                         double localDiff = 0.0;
-                         double localMax = 0.0;
-                         const double *__restrict__ vCurPtr = vCur.data();
-                         const size_t zeroRowBase = n * vpb;
-                         for (size_t i = subBegin; i < subEnd; ++i) {
-                           const uint32_t *acts = &chunkActions[(i - chunkBegin) * wordsPerBoard];
-                           const double *oldRow = &vCurPtr[i * vpb];
-                           double *__restrict__ dst = &vNext[i * vpb];
-                           for (int c = 0; c < NUM_PIECES; ++c) {
-                             detail::evalRtPieceFromPolicy20(c, K, zeroRowBase, vCurPtr, transProb,
-                                                             disc, acts, dst);
-                           }
-                           bool boardChanged = false;
-                           for (size_t vi = 0; vi < vpb; ++vi) {
-                             const double v = dst[vi];
-                             if (!std::isfinite(v)) {
-                               sawNonFinite.store(true, std::memory_order_relaxed);
-                             } else {
-                               if (v != oldRow[vi]) {
-                                 boardChanged = true;
-                               }
-                               localMax = std::max(localMax, v);
-                               localDiff = std::max(localDiff, std::abs(v - oldRow[vi]));
-                             }
-                           }
-                           if (boardChanged && curBoardDirty[i] == 0U) {
-                             curBoardDirty[i] = 1U;
-                           }
-                         }
-                         threadMaxDiff[static_cast<size_t>(tid)] = localDiff;
-                         threadMaxVal[static_cast<size_t>(tid)] = localMax;
-                       });
+      pool.runSubrange(
+          chunkBegin, chunkEnd, bc.minParallelBoards, [&](int tid, size_t subBegin, size_t subEnd) {
+            double localDiff = 0.0;
+            double localMax = 0.0;
+            const double *__restrict__ vCurPtr = vCur.data();
+            const size_t zeroRowBase = n * vpb;
+            for (size_t i = subBegin; i < subEnd; ++i) {
+              const uint32_t *acts = &chunkActions[(i - chunkBegin) * wordsPerBoard];
+              const double *oldRow = &vCurPtr[i * vpb];
+              double *__restrict__ dst = &vNext[i * vpb];
+              for (int c = 0; c < NUM_PIECES; ++c) {
+                detail::evalRtPieceFromPolicy20(c, K, zeroRowBase, vCurPtr, transProb, disc, acts,
+                                                dst);
+              }
+              double boardDiff = 0.0;
+              for (size_t vi = 0; vi < vpb; ++vi) {
+                const double v = dst[vi];
+                if (!std::isfinite(v)) {
+                  sawNonFinite.store(true, std::memory_order_relaxed);
+                } else {
+                  const double dv = std::abs(v - oldRow[vi]);
+                  if (dv > boardDiff) {
+                    boardDiff = dv;
+                  }
+                  localMax = std::max(localMax, v);
+                }
+              }
+              localDiff = std::max(localDiff, boardDiff);
+              if (useChildDeps && boardDiff > 0.0) {
+                if (useDirtyThreshold) {
+                  // Once a delta exceeds nextDirtyTol, board i is already guaranteed
+                  // to be marked/backed up and reset on the next outer; skip writes.
+                  detail::BoardDelta20 &d = boardDeltas[i];
+                  if (d.unpropagated <= nextDirtyTol) {
+                    d.unpropagated = detail::addDeltaUpperBound(d.unpropagated, boardDiff);
+                  }
+                  if (d.selfSinceBackup <= nextDirtyTol) {
+                    d.selfSinceBackup = detail::addDeltaUpperBound(d.selfSinceBackup, boardDiff);
+                  }
+                } else if (curBoardDirty[i] == 0U) {
+                  curBoardDirty[i] = 1U;
+                }
+              }
+            }
+            threadMaxDiff[static_cast<size_t>(tid)] = localDiff;
+            threadMaxVal[static_cast<size_t>(tid)] = localMax;
+          });
       if (sawNonFinite.load()) {
         res.error = "Non-finite value encountered during RT policy-evaluation sweep";
         return false;
@@ -1038,19 +1128,24 @@ inline SolveRtResult20 solve20RtMPI(const std::vector<BoardKey> &sortedKeys,
     return true;
   };
 
+  double activeDirtyTol = 0.0;
+  double lastResidualBound = 0.0;
   for (int outer = 1; outer <= bc.maxOuterIterations; ++outer) {
     const auto iterStart = std::chrono::steady_clock::now();
-    std::fill(curBoardDirty.begin(), curBoardDirty.end(), static_cast<uint8_t>(0U));
+    if (useChildDeps && !useDirtyThreshold) {
+      std::fill(curBoardDirty.begin(), curBoardDirty.end(), static_cast<uint8_t>(0U));
+    }
     double outerDiff = 0.0;
     double outerMaxV = 0.0;
     uint64_t skippedPieces = 0;
     const BackupMode mode = (outer == 1) ? BackupMode::CollectDeps : BackupMode::Incremental;
-    if (!runImprovement(mode, outerDiff, outerMaxV, &skippedPieces)) {
+    if (!runImprovement(mode, activeDirtyTol, outerDiff, outerMaxV, &skippedPieces)) {
       return res;
     }
     const double impSec =
         std::chrono::duration<double>(std::chrono::steady_clock::now() - iterStart).count();
     res.improvementSeconds += impSec;
+    res.totalSkippedPieces += skippedPieces;
     vCur.swap(vNext);
     res.outerIterations = outer;
     res.finalOuterDiff = outerDiff;
@@ -1060,17 +1155,43 @@ inline SolveRtResult20 solve20RtMPI(const std::vector<BoardKey> &sortedKeys,
       return res;
     }
 
+    // By triangle inequality and 1-Lipschitz non-expansiveness of the Bellman operator:
+    //   - Backed-up board i has residual <= outerDiff.
+    //   - Skipped board i has residual <= outerDiff + selfDelta(<= activeDirtyTol)
+    //     + maxChildDelta(<= activeDirtyTol) <= outerDiff + 2 * activeDirtyTol.
+    // (When !useChildDeps, activeDirtyTol stays 0.0 so residualBound == outerDiff.)
+    const double residualBound = outerDiff + 2.0 * activeDirtyTol;
+    lastResidualBound = residualBound;
+
+    // Compute next outer's monotonically non-increasing dirty threshold before runEval so inner
+    // sweeps can skip redundant writes once a board's deltas already exceed nextDirtyTol.
+    double nextDirtyTol = 0.0;
+    if (useChildDeps && useDirtyThreshold) {
+      const double proposed =
+          (outerDiff <= bc.tolerance)
+              ? finalDirtyTol
+              : std::max(finalDirtyTol, outerDiff * ADAPTIVE_DIRTY_SCHEDULE_FACTOR);
+      nextDirtyTol = (outer == 1) ? proposed : std::min(activeDirtyTol, proposed);
+    }
+
     const double innerTol =
         std::max(bc.tolerance * bc.innerStopRatio, outerDiff * bc.innerStopRatio);
     int innerDone = 0;
     double innerDiff = 0.0;
-    if (outerDiff > bc.tolerance && bc.innerEvalSweeps > 0) {
+    // Skip inner sweeps once outerDiff is already small enough to converge at finalDirtyTol,
+    // so the next outer tightens directly to convergence without churning values.
+    if (residualBound > bc.tolerance
+        && (outerDiff + 2.0 * finalDirtyTol > bc.tolerance)
+        && bc.innerEvalSweeps > 0) {
       for (int it = 0; it < bc.innerEvalSweeps; ++it) {
         double innerMaxV = 0.0;
-        if (!runEval(innerDiff, innerMaxV)) {
+        if (!runEval(innerDiff, innerMaxV, nextDirtyTol)) {
           return res;
         }
         vCur.swap(vNext);
+        // By 1-Lipschitz non-expansiveness and triangle inequality, moving vCur by innerDiff
+        // increases ||T vCur - vCur||_inf by at most 2 * innerDiff.
+        lastResidualBound += 2.0 * innerDiff;
         innerDone++;
         res.totalInnerSweeps++;
         res.maxValue = innerMaxV;
@@ -1083,28 +1204,50 @@ inline SolveRtResult20 solve20RtMPI(const std::vector<BoardKey> &sortedKeys,
         }
       }
     }
-    // Pack curBoardDirty into compact 1-bit/board prevBoardDirtyBits for L2-friendly child checks.
-    std::fill(prevBoardDirtyBits.begin(), prevBoardDirtyBits.end(), uint64_t{0});
-    for (size_t i = 0; i < n; ++i) {
-      if (curBoardDirty[i] != 0U) {
-        prevBoardDirtyBits[i >> 6] |= (uint64_t{1} << (i & 63U));
-      }
-    }
 
     if (bc.verbose) {
       const double iterSec =
           std::chrono::duration<double>(std::chrono::steady_clock::now() - iterStart).count();
       const double skipPct =
           100.0 * static_cast<double>(skippedPieces) / static_cast<double>(n * NUM_PIECES);
-      printf("  [RT-MPI outer=%2d] outerDiff=%.3e inner=%d(%.2e) E[V(0,full)]=%.5f maxV=%.3f "
-             "skip=%.1f%% (improve %.1fs, total %.1fs)\n",
-             outer, outerDiff, innerDone, innerDiff, emptyValue(vCur), res.maxValue, skipPct,
-             impSec, iterSec);
+      if (useDirtyThreshold) {
+        printf("  [RT-MPI outer=%2d] outerDiff=%.3e residBound=%.3e inner=%d(%.2e) "
+               "E[V(0,full)]=%.5f maxV=%.3f skip=%.1f%% dirtyTol=%.1e (improve %.1fs, total "
+               "%.1fs)\n",
+               outer, outerDiff, residualBound, innerDone, innerDiff, emptyValue(vCur),
+               res.maxValue, skipPct, activeDirtyTol, impSec, iterSec);
+      } else {
+        printf("  [RT-MPI outer=%2d] outerDiff=%.3e inner=%d(%.2e) E[V(0,full)]=%.5f maxV=%.3f "
+               "skip=%.1f%% (improve %.1fs, total %.1fs)\n",
+               outer, outerDiff, innerDone, innerDiff, emptyValue(vCur), res.maxValue, skipPct,
+               impSec, iterSec);
+      }
       fflush(stdout);
     }
-    if (outerDiff <= bc.tolerance) {
+    if (residualBound <= bc.tolerance) {
       res.converged = true;
       break;
+    }
+
+    // Pack boards exceeding nextDirtyTol into compact 1-bit/board prevBoardDirtyBits and reset
+    // their unpropagated deltas (every parent of a marked child is backed up on the next outer).
+    if (useChildDeps) {
+      std::fill(prevBoardDirtyBits.begin(), prevBoardDirtyBits.end(), uint64_t{0});
+      if (useDirtyThreshold) {
+        for (size_t i = 0; i < n; ++i) {
+          if (boardDeltas[i].unpropagated > nextDirtyTol) {
+            prevBoardDirtyBits[i >> 6] |= (uint64_t{1} << (i & 63U));
+            boardDeltas[i].unpropagated = 0.0f;
+          }
+        }
+      } else {
+        for (size_t i = 0; i < n; ++i) {
+          if (curBoardDirty[i] != 0U) {
+            prevBoardDirtyBits[i >> 6] |= (uint64_t{1} << (i & 63U));
+          }
+        }
+      }
+      activeDirtyTol = nextDirtyTol;
     }
   }
 
@@ -1114,18 +1257,19 @@ inline SolveRtResult20 solve20RtMPI(const std::vector<BoardKey> &sortedKeys,
   std::vector<uint8_t>().swap(hasInTbPieceMask);
   std::vector<uint64_t>().swap(prevBoardDirtyBits);
   std::vector<uint8_t>().swap(curBoardDirty);
+  std::vector<detail::BoardDelta20>().swap(boardDeltas);
+  std::vector<double>().swap(vNext);
 
   if (cfg.exactResidual) {
     double resid = 0.0;
     double maxV = 0.0;
-    if (!runImprovement(BackupMode::Residual, resid, maxV)) {
+    if (!runImprovement(BackupMode::Residual, 0.0, resid, maxV)) {
       return res;
     }
     res.bellmanResidual = resid;
   } else {
-    res.bellmanResidual = res.finalOuterDiff;
+    res.bellmanResidual = lastResidualBound;
   }
-  std::vector<double>().swap(vNext);
 
   res.emptyBoardValue = emptyValue(vCur);
   vCur.resize(n * vpb);
