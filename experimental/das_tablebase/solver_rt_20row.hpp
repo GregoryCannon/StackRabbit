@@ -307,18 +307,152 @@ public:
     }
     ch.value = best;
     if (ch.isEarly) {
-      const AdjEdge &e = r.earlyMoves[ch.index];
-      const int cl = localOf_[s][e.cellIdx];
-      const int dasAfter = static_cast<int>(e.dasAfter);
-      const int kb = dasChargeToBucket(dasAfter, numBuckets);
-      for (int n = 0; n < NUM_PIECES; ++n) {
-        ch.cellForNext[n] = cl;
-        ch.bucketForNext[n] = kb;
-        ch.dasAfterForNext[n] = dasAfter;
-      }
+      fillEarlyChoice(ch, s, numBuckets);
     } else {
       bestEdgesForPhantom(s, numBuckets, r.adjMoveOffset[ch.index], r.adjMoveOffset[ch.index + 1],
                           bestPerNext, ch.cellForNext, ch.bucketForNext, ch.dasAfterForNext);
+    }
+    return ch;
+  }
+
+  // Runtime reaction-time action chooser: maximizes expected value identically to chooseAction(),
+  // using an order-independent two-pass exact-max gate (<= 1e-12) to break value ties cleanly:
+  //   1. Fewest expected post-RT adjustment inputs |cell.x - phi.x| + rotDist(phi.rot, cell.rot),
+  //   2. Higher expected ending DAS charge (preserves DAS within buckets, e.g. 16 > 15, 14 > 0),
+  //   3. Fewest pre-RT inputs from spawn |phi.x - SPAWN_COL| + rotDist(0, phi.rot).
+  Choice chooseActionRuntime(int s, int numBuckets,
+                             const std::array<double, NUM_PIECES> &probs) const noexcept {
+    constexpr double VAL_TIE_EPS = 1e-12;
+    constexpr double METRIC_EPS = 1e-9;
+
+    Choice ch;
+    const DasRtSearchResult &r = res_[s];
+
+    // Pass 1: find the exact maximum expected value across all early moves and phantoms.
+    bool anyCand = false;
+    double exactMaxV = 0.0;
+    for (int i = 0; i < r.numEarlyMoves; ++i) {
+      const double v = evalEarlyMoveValue(s, numBuckets, r.earlyMoves[i], probs);
+      if (!anyCand || v > exactMaxV) {
+        exactMaxV = v;
+        anyCand = true;
+      }
+    }
+    double bestPerNext[NUM_PIECES];
+    for (int p = 0; p < r.numAdjStates; ++p) {
+      const int lo = r.adjMoveOffset[p];
+      const int hi = r.adjMoveOffset[p + 1];
+      if (lo == hi) {
+        continue;
+      }
+      bestEdgesForPhantom(s, numBuckets, lo, hi, bestPerNext, nullptr, nullptr);
+      double v = 0.0;
+      for (int n = 0; n < NUM_PIECES; ++n) {
+        v += probs[static_cast<size_t>(n)] * bestPerNext[n];
+      }
+      if (!anyCand || v > exactMaxV) {
+        exactMaxV = v;
+        anyCand = true;
+      }
+    }
+    if (!anyCand) {
+      return ch;
+    }
+
+    // Pass 2: among candidates within VAL_TIE_EPS of exactMaxV, break ties by
+    // fewest expected adjustments, then higher expected ending DAS, then fewest pre-RT inputs.
+    double bestV = 0.0;
+    double bestExpAdj = 0.0;
+    double bestExpDas = 0.0;
+    int bestPreInputs = 0;
+
+    auto isTieBetter = [&](double expAdj, double expDas, int preInputs) noexcept -> bool {
+      if (!ch.any)
+        return true;
+      if (expAdj < bestExpAdj - METRIC_EPS)
+        return true;
+      if (bestExpAdj < expAdj - METRIC_EPS)
+        return false;
+      if (expDas > bestExpDas + METRIC_EPS)
+        return true;
+      if (bestExpDas > expDas + METRIC_EPS)
+        return false;
+      return preInputs < bestPreInputs;
+    };
+
+    for (int i = 0; i < r.numEarlyMoves; ++i) {
+      const double v = evalEarlyMoveValue(s, numBuckets, r.earlyMoves[i], probs);
+      if (v < exactMaxV - VAL_TIE_EPS) {
+        continue;
+      }
+      const int cl = localOf_[s][r.earlyMoves[i].cellIdx];
+      const int dasAfter = static_cast<int>(r.earlyMoves[i].dasAfter);
+      const Cell &cellInfo = cells_[cl];
+      const int preInputs = moveDist(0, SPAWN_COL, cellInfo.rot, cellInfo.x);
+      if (isTieBetter(0.0, static_cast<double>(dasAfter), preInputs)) {
+        bestV = v;
+        bestExpAdj = 0.0;
+        bestExpDas = static_cast<double>(dasAfter);
+        bestPreInputs = preInputs;
+        ch.any = true;
+        ch.isEarly = true;
+        ch.index = i;
+      }
+    }
+
+    int cellPerNext[NUM_PIECES];
+    int bucketPerNext[NUM_PIECES];
+    int dasPerNext[NUM_PIECES];
+    int adjPerNext[NUM_PIECES];
+    for (int p = 0; p < r.numAdjStates; ++p) {
+      const int lo = r.adjMoveOffset[p];
+      const int hi = r.adjMoveOffset[p + 1];
+      if (lo == hi) {
+        continue;
+      }
+      bestEdgesForPhantom(s, numBuckets, lo, hi, bestPerNext, nullptr, nullptr);
+      double exactV = 0.0;
+      for (int n = 0; n < NUM_PIECES; ++n) {
+        exactV += probs[static_cast<size_t>(n)] * bestPerNext[n];
+      }
+      if (exactV < exactMaxV - VAL_TIE_EPS) {
+        continue;
+      }
+      const DasStartState &phi = r.adjStates[p];
+      bestEdgesForPhantomRuntime(s, numBuckets, lo, hi, phi, VAL_TIE_EPS, bestPerNext, cellPerNext,
+                                 bucketPerNext, dasPerNext, adjPerNext);
+      double v = 0.0;
+      double expDas = 0.0;
+      double expAdj = 0.0;
+      for (int n = 0; n < NUM_PIECES; ++n) {
+        const double pr = probs[static_cast<size_t>(n)];
+        v += pr * bestPerNext[n];
+        expDas += pr * static_cast<double>(dasPerNext[n]);
+        expAdj += pr * static_cast<double>(adjPerNext[n]);
+      }
+      const int preInputs = moveDist(0, SPAWN_COL, phi.rot, phi.x);
+      if (isTieBetter(expAdj, expDas, preInputs)) {
+        bestV = v;
+        bestExpAdj = expAdj;
+        bestExpDas = expDas;
+        bestPreInputs = preInputs;
+        ch.any = true;
+        ch.isEarly = false;
+        ch.index = p;
+        for (int n = 0; n < NUM_PIECES; ++n) {
+          ch.cellForNext[n] = cellPerNext[n];
+          ch.bucketForNext[n] = bucketPerNext[n];
+          ch.dasAfterForNext[n] = dasPerNext[n];
+        }
+      }
+    }
+
+    if (!ch.any) {
+      return ch;
+    }
+    ch.value = bestV;
+    if (ch.isEarly) {
+      fillEarlyChoice(ch, s, numBuckets);
     }
     return ch;
   }
@@ -333,6 +467,82 @@ private:
   uint16_t localOf_[MAX_DAS_BUCKETS][DAS_MAX_LOCK_MOVES];
   int numCells_ = 0;
   int numStarts_ = 0;
+
+  static int rotDist(uint8_t r1, uint8_t r2) noexcept {
+    const int d = std::abs(static_cast<int>(r1) - static_cast<int>(r2)) & 3;
+    return (d == 3) ? 1 : d;
+  }
+  static int moveDist(uint8_t r1, int8_t x1, uint8_t r2, int8_t x2) noexcept {
+    return std::abs(static_cast<int>(x1) - static_cast<int>(x2)) + rotDist(r1, r2);
+  }
+
+  double evalEarlyMoveValue(int s, int numBuckets, const AdjEdge &e,
+                            const std::array<double, NUM_PIECES> &probs) const noexcept {
+    const int cl = localOf_[s][e.cellIdx];
+    const int kb = dasChargeToBucket(e.dasAfter, numBuckets);
+    const double *qc = q(cl);
+    double v = 0.0;
+    for (int n = 0; n < NUM_PIECES; ++n) {
+      v += probs[static_cast<size_t>(n)] * qc[n * numBuckets + kb];
+    }
+    return v;
+  }
+
+  void fillEarlyChoice(Choice &ch, int s, int numBuckets) const noexcept {
+    const AdjEdge &e = res_[s].earlyMoves[ch.index];
+    const int cl = localOf_[s][e.cellIdx];
+    const int dasAfter = static_cast<int>(e.dasAfter);
+    const int kb = dasChargeToBucket(dasAfter, numBuckets);
+    for (int n = 0; n < NUM_PIECES; ++n) {
+      ch.cellForNext[n] = cl;
+      ch.bucketForNext[n] = kb;
+      ch.dasAfterForNext[n] = dasAfter;
+    }
+  }
+
+  void bestEdgesForPhantomRuntime(int s, int numBuckets, int lo, int hi, const DasStartState &phi,
+                                  double valTieEps, double bestPerNext[NUM_PIECES],
+                                  int cellOut[NUM_PIECES], int bucketOut[NUM_PIECES],
+                                  int dasOut[NUM_PIECES], int adjOut[NUM_PIECES]) const noexcept {
+    const DasRtSearchResult &r = res_[s];
+    double exactMax[NUM_PIECES];
+    for (int e = lo; e < hi; ++e) {
+      const int cl = localOf_[s][r.adjEdges[e].cellIdx];
+      const int kb = dasChargeToBucket(r.adjEdges[e].dasAfter, numBuckets);
+      const double *qc = q(cl);
+      for (int n = 0; n < NUM_PIECES; ++n) {
+        const double qq = qc[n * numBuckets + kb];
+        if (e == lo || qq > exactMax[n]) {
+          exactMax[n] = qq;
+        }
+      }
+    }
+    bool have[NUM_PIECES] = {};
+    for (int e = lo; e < hi; ++e) {
+      const int cl = localOf_[s][r.adjEdges[e].cellIdx];
+      const int dasAfter = static_cast<int>(r.adjEdges[e].dasAfter);
+      const int kb = dasChargeToBucket(dasAfter, numBuckets);
+      const Cell &cellInfo = cells_[cl];
+      const int adjCost = moveDist(phi.rot, phi.x, cellInfo.rot, cellInfo.x);
+      const double *qc = q(cl);
+      for (int n = 0; n < NUM_PIECES; ++n) {
+        const double qq = qc[n * numBuckets + kb];
+        if (qq < exactMax[n] - valTieEps) {
+          continue;
+        }
+        const bool take =
+            !have[n] || adjCost < adjOut[n] || (adjCost == adjOut[n] && dasAfter > dasOut[n]);
+        if (take) {
+          have[n] = true;
+          bestPerNext[n] = qq;
+          cellOut[n] = cl;
+          bucketOut[n] = kb;
+          dasOut[n] = dasAfter;
+          adjOut[n] = adjCost;
+        }
+      }
+    }
+  }
 
   void bestEdgesForPhantom(int s, int numBuckets, int lo, int hi, double bestPerNext[NUM_PIECES],
                            int *cellOut, int *bucketOut,

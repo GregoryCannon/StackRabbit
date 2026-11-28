@@ -915,7 +915,7 @@ chooseTbNnRtMove(const GameState &state, int curPieceIdx, int nextPieceIdx, cons
   } else {
     const auto transProb = detail::buildTransitionProbMatrix(opts.rngMode);
     const RtDecisionWorkspace::Choice ch =
-        ws.chooseAction(0, K, transProb[static_cast<size_t>(curPieceIdx)]);
+        ws.chooseActionRuntime(0, K, transProb[static_cast<size_t>(curPieceIdx)]);
     if (!ch.any) {
       return res;
     }

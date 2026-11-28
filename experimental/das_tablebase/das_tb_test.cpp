@@ -3706,3 +3706,248 @@ TEST_CASE("solve20RtMPI: bounded cumulative dirty-threshold skipping") {
     fs::remove_all(tmpDir);
   }
 }
+
+TEST_CASE("Inspector HTTP routes: SRTBV004 V_RT & dual-regime L18/L19 routing and parity") {
+  namespace fs = std::filesystem;
+  const fs::path tmpDir = fs::temp_directory_path() / "sr_das_inspector_rt_dual";
+  fs::create_directories(tmpDir);
+  const std::string tb18Path = (tmpDir / "l18_v4.tb.bin").string();
+  const std::string tb19Path = (tmpDir / "l19_v4.tb.bin").string();
+  const std::string nn18Path = (tmpDir / "l18_14.nn.bin").string();
+  const std::string nn19Path = (tmpDir / "l19_14.nn.bin").string();
+
+  const std::vector<das::BoardKey> keys = {das::EMPTY_BOARD_KEY};
+  const std::vector<double> vals18(das::NUM_PIECES * 2, 8.0);
+  const std::vector<double> vals19(das::NUM_PIECES * 2, 6.5);
+
+  auto writeV4 = [&](const std::string &path, int lvl, const std::vector<double> &vals, double ev) {
+    das::MoveSearchConfig mc{};
+    mc.gravity = das::getGravity20(lvl);
+    mc.reactionTime = 18;
+    mc.enableQuicktaps = false;
+    das::TablebaseHeaderV4 h4{};
+    h4.rngMode = static_cast<uint32_t>(das::RngMode::Nes);
+    h4.rewardMode = das::REWARD_MODE_NORM_TETRIS;
+    h4.level = static_cast<uint32_t>(lvl);
+    h4.flags = das::TB_FLAG_DISCOUNT_PER_LINE;
+    h4.numDasBuckets = 2;
+    das::fillHeaderV4MoveFields(h4, mc);
+    h4.gamma = 0.975;
+    h4.emptyBoardValue = ev;
+    h4.bellmanResidual = 1e-6;
+    std::string err;
+    REQUIRE(das::writeTablebaseV4(path, keys, vals, h4, &err));
+  };
+  writeV4(tb18Path, 18, vals18, 8.0);
+  writeV4(tb19Path, 19, vals19, 6.5);
+
+  das::TinyDasNet net18, net19;
+  net18.initRandom(16, 8, das::RngMode::Nes, 1818ULL, 14);
+  net19.initRandom(16, 8, das::RngMode::Nes, 1919ULL, 14);
+  REQUIRE(net18.save(nn18Path));
+  REQUIRE(net19.save(nn19Path));
+
+  das::InspectorContext ictx;
+  ictx.dualRegime = true;
+  ictx.configuredTbPath = tb18Path;
+  ictx.configuredNnPath = nn18Path;
+  ictx.configuredTbL19Path = tb19Path;
+  ictx.configuredNnL19Path = nn19Path;
+  std::string err;
+  REQUIRE(ictx.reloadConfigured(&err));
+
+  // /ping reports dualRegime + V_RT + both regimes.
+  const auto rPing = das::inspector::handleApiRequest("/ping", "", ictx);
+  REQUIRE(rPing.status == 200);
+  CHECK(rPing.body.find("\"dualRegime\":true") != std::string::npos);
+  CHECK(rPing.body.find("\"isRt\":true") != std::string::npos);
+  CHECK(rPing.body.find("\"l18\":{") != std::string::npos);
+  CHECK(rPing.body.find("\"l19\":{") != std::string::npos);
+
+  // /state-info routes level=18 to L18 TB (8.0) and level=19 to L19 TB (6.5).
+  const auto rInfo18 =
+      das::inspector::handleApiRequest("/state-info", "board=empty&next=T&level=18&das=16", ictx);
+  REQUIRE(rInfo18.status == 200);
+  CHECK(rInfo18.body.find("\"activeRegime\":\"L18\"") != std::string::npos);
+  CHECK(rInfo18.body.find("\"expectedTb\":8") != std::string::npos);
+
+  const auto rInfo19 = das::inspector::handleApiRequest(
+      "/state-info", "board=empty&next=T&level=19&das=5&summary=0", ictx);
+  REQUIRE(rInfo19.status == 200);
+  CHECK(rInfo19.body.find("\"activeRegime\":\"L19+\"") != std::string::npos);
+  CHECK(rInfo19.body.find("\"expectedTb\":6.5") != std::string::npos);
+  CHECK(rInfo19.body.find("\"dasBucket\":0") != std::string::npos);
+  CHECK(rInfo19.body.find("\"pieceSummary\"") == std::string::npos);
+
+  // /moves works across L18, L19, and L29 killscreen gravity=1, fast=0 and fast=1, rt=0 and rt=18.
+  for (const char *q : {
+           "board=empty&piece=I&next=T&level=18&lines=0&das=0&rt=0&ply=3&margin=0.15",
+           "board=empty&piece=T&next=J&level=18&lines=40&das=16&rt=18&ply=3&margin=0.15&fast=1",
+           "board=empty&piece=L&next=O&level=19&lines=130&das=15&rt=18&ply=3&margin=0.15",
+           "board=empty&piece=S&next=Z&level=29&lines=230&das=10&rt=18&ply=3&margin=0.15&fast=1",
+       }) {
+    const auto rMoves = das::inspector::handleApiRequest("/moves", q, ictx);
+    REQUIRE(rMoves.status == 200);
+    CHECK(rMoves.body.find("\"isRt\":true") != std::string::npos);
+    CHECK(rMoves.body.find("\"isHybridBest\":true") != std::string::npos);
+    CHECK(rMoves.body.find("\"afterDas\":") != std::string::npos);
+    CHECK(rMoves.body.find("\"cells\":[[") != std::string::npos);
+    if (std::string_view(q).find("rt=18") != std::string_view::npos) {
+      CHECK(rMoves.body.find("\"hybPhantom\":{") != std::string::npos);
+      CHECK(rMoves.body.find("\"hybAdjTargets\":[{") != std::string::npos);
+      CHECK(rMoves.body.find("\"isActualNext\":true") != std::string::npos);
+    } else {
+      CHECK(rMoves.body.find("\"hybPhantom\":null") != std::string::npos);
+      CHECK(rMoves.body.find("\"hybAdjTargets\":[]") != std::string::npos);
+    }
+  }
+
+  // /step-disagreement works in V_RT mode (both tb-vs-eval and tb-vs-nn 2-ply capped).
+  const auto rStep = das::inspector::handleApiRequest(
+      "/step-disagreement",
+      "board=empty&piece=T&next=I&mode=tb-vs-eval&maxSteps=10&level=18&das=16", ictx);
+  CHECK(rStep.status == 200);
+  CHECK(rStep.body.find("\"das\":") != std::string::npos);
+  const auto rStepNn = das::inspector::handleApiRequest(
+      "/step-disagreement",
+      "board=empty&piece=T&next=I&mode=tb-vs-nn&maxSteps=3&level=18&das=16&ply=3", ictx);
+  CHECK(rStepNn.status == 200);
+
+  // Strict validation rejects bad level/das/rt/fast.
+  CHECK(
+      das::inspector::handleApiRequest("/moves", "board=empty&piece=T&next=I&level=17", ictx).status
+      == 400);
+  CHECK(
+      das::inspector::handleApiRequest("/moves", "board=empty&piece=T&next=I&level=30", ictx).status
+      == 400);
+  CHECK(das::inspector::handleApiRequest("/moves", "board=empty&piece=T&next=I&das=17", ictx).status
+        == 400);
+  CHECK(das::inspector::handleApiRequest("/moves", "board=empty&piece=T&next=I&rt=12", ictx).status
+        == 400);
+  CHECK(das::inspector::handleApiRequest("/moves", "board=empty&piece=T&next=I&fast=2", ictx).status
+        == 400);
+
+  // Dual-regime reloadConfigured validation: rejects mixed V3/V4, mismatched rngMode, and
+  // mismatched SRTBV004 enableTucks/quicktapDelayFrames.
+  {
+    const std::string tb19V3Path = (tmpDir / "tb19_v3.tb.bin").string();
+    std::vector<double> valsV3(das::NUM_PIECES, 5.0);
+    das::TablebaseHeaderV3 h3{};
+    h3.rngMode = static_cast<uint32_t>(das::RngMode::Nes);
+    h3.rewardMode = das::REWARD_MODE_NORM_TETRIS;
+    h3.level = 19;
+    h3.flags = das::TB_FLAG_DISCOUNT_PER_LINE;
+    h3.gamma = 0.975;
+    h3.emptyBoardValue = 5.0;
+    h3.bellmanResidual = 0.0;
+    REQUIRE(das::writeTablebaseV3(tb19V3Path, keys, valsV3, h3));
+    das::InspectorContext badMix;
+    badMix.dualRegime = true;
+    badMix.configuredTbPath = tb18Path;
+    badMix.configuredTbL19Path = tb19V3Path;
+    std::string badErr;
+    CHECK(!badMix.reloadConfigured(&badErr));
+    CHECK(badErr.find("mix RT") != std::string::npos);
+
+    auto writeV4Custom = [&](const std::string &path, das::RngMode rm,
+                             const das::MoveSearchConfig &mc) {
+      das::TablebaseHeaderV4 h4{};
+      h4.rngMode = static_cast<uint32_t>(rm);
+      h4.rewardMode = das::REWARD_MODE_NORM_TETRIS;
+      h4.level = 19;
+      h4.flags = das::TB_FLAG_DISCOUNT_PER_LINE;
+      h4.numDasBuckets = 2;
+      das::fillHeaderV4MoveFields(h4, mc);
+      h4.gamma = 0.975;
+      h4.emptyBoardValue = 6.5;
+      h4.bellmanResidual = 1e-6;
+      REQUIRE(das::writeTablebaseV4(path, keys, vals19, h4));
+    };
+
+    das::MoveSearchConfig cfg19{};
+    cfg19.gravity = das::getGravity20(19);
+    cfg19.reactionTime = 18;
+    cfg19.enableQuicktaps = false;
+
+    const std::string tb19UniformPath = (tmpDir / "tb19_unif.tb.bin").string();
+    writeV4Custom(tb19UniformPath, das::RngMode::Uniform, cfg19);
+    das::InspectorContext badRng;
+    badRng.dualRegime = true;
+    badRng.configuredTbPath = tb18Path;
+    badRng.configuredTbL19Path = tb19UniformPath;
+    badErr.clear();
+    CHECK(!badRng.reloadConfigured(&badErr));
+    CHECK(badErr.find("rngMode") != std::string::npos);
+
+    das::MoveSearchConfig cfg19NoTucks = cfg19;
+    cfg19NoTucks.enableTucks = false;
+    const std::string tb19NoTucksPath = (tmpDir / "tb19_notucks.tb.bin").string();
+    writeV4Custom(tb19NoTucksPath, das::RngMode::Nes, cfg19NoTucks);
+    das::InspectorContext badCfg;
+    badCfg.dualRegime = true;
+    badCfg.configuredTbPath = tb18Path;
+    badCfg.configuredTbL19Path = tb19NoTucksPath;
+    badErr.clear();
+    CHECK(!badCfg.reloadConfigured(&badErr));
+    CHECK(badErr.find("move-search") != std::string::npos);
+
+    // Non-RT SRTBV003 /moves?fast=1 skips NN/eval fields while preserving isHybridBest.
+    das::InspectorContext v3Ctx;
+    v3Ctx.configuredTbPath = tb19V3Path;
+    REQUIRE(v3Ctx.reloadConfigured(&err));
+    const auto rFastV3 = das::inspector::handleApiRequest(
+        "/moves", "board=empty&piece=I&next=T&level=19&fast=1", v3Ctx);
+    REQUIRE(rFastV3.status == 200);
+    CHECK(rFastV3.body.find("\"isHybridBest\":true") != std::string::npos);
+    CHECK(rFastV3.body.find("\"nnQ1\":null") != std::string::npos);
+    CHECK(rFastV3.body.find("\"evalQ\":null") != std::string::npos);
+    v3Ctx.tb.close();
+  }
+
+  // NN-only RT defaults effectiveDefaultPly() to 2 (not 3).
+  {
+    das::InspectorContext nnOnlyCtx;
+    nnOnlyCtx.configuredNnPath = nn18Path;
+    REQUIRE(nnOnlyCtx.reloadConfigured(&err));
+    CHECK(nnOnlyCtx.anyRtLoaded());
+    CHECK(!nnOnlyCtx.anyRtTbLoaded());
+    CHECK(nnOnlyCtx.effectiveDefaultPly() == 2);
+  }
+
+  ictx.rtTb.close();
+  ictx.rtTbL19.close();
+  fs::remove_all(tmpDir);
+}
+
+TEST_CASE("RtDecisionWorkspace::chooseActionRuntime tie-breaking") {
+  das::MoveSearchConfig cfg18{};
+  cfg18.gravity = 3;
+  cfg18.reactionTime = 18;
+  das::DasRtMoveTables tables18(cfg18);
+
+  das::RtDecisionWorkspace ws;
+  const int startDas = 0;
+  const int pieceO = 1;
+  ws.search(tables18, das::Board20::empty(), pieceO, &startDas, 1, /*forceZeroRt=*/false);
+  REQUIRE(ws.numCells() > 0);
+  // Give O at center x=3 (col 4..5) value 10.0 across all (next, bucket) and all other cells 1.0.
+  int targetCell = -1;
+  for (int i = 0; i < ws.numCells(); ++i) {
+    const auto &cl = ws.cell(i);
+    const bool isCenter = (cl.x == 3 && cl.rot == 0);
+    if (isCenter)
+      targetCell = i;
+    double *qc = ws.q(i);
+    for (int o = 0; o < das::NUM_PIECES * 2; ++o) {
+      qc[o] = isCenter ? 10.0 : 1.0;
+    }
+  }
+  REQUIRE(targetCell >= 0);
+  const auto transProb = das::detail::buildTransitionProbMatrix(das::RngMode::Nes);
+  const auto chRt = ws.chooseActionRuntime(0, 2, transProb[pieceO]);
+  REQUIRE(chRt.any);
+  REQUIRE(!chRt.isEarly);
+  const das::DasStartState &phi = ws.result(0).adjStates[chRt.index];
+  CHECK(static_cast<int>(phi.x) == 3);
+  CHECK(chRt.cellForNext[0] == targetCell);
+}

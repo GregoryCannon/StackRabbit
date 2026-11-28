@@ -5,7 +5,9 @@
 //       -o build/das_inspector
 //
 // Run:
-//   ./build/das_inspector --tb=PATH [--nn=PATH] [--level=19|18] [--port=3030]
+//   Single regime: ./build/das_inspector [--tb=PATH] [--nn=PATH] [--level=19|18] [--port=3030]
+//   Dual regime:   ./build/das_inspector [--tb-l18=PATH] [--nn-l18=PATH]
+//                      [--tb-l19=PATH] [--nn-l19=PATH] [--port=3030]
 
 #ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
@@ -256,7 +258,13 @@ void handleConnection(SocketFd fd, das::InspectorContext &ctx, const std::string
 }
 
 void printUsage(FILE *stream, const char *prog) {
-  fprintf(stream, "Usage: %s [--tb=PATH] [--nn=PATH] [--level=19|18] [--port=3030]\n", prog);
+  fprintf(stream,
+          "Usage:\n"
+          "  Single regime: %s [--tb=PATH] [--nn=PATH] [--level=19|18] [--port=3030]\n"
+          "  Dual regime:   %s [--tb-l18=PATH] [--nn-l18=PATH] [--tb-l19=PATH] [--nn-l19=PATH] "
+          "[--port=3030]\n"
+          "                 (dual regime requires at least one L18 model and one L19 model)\n",
+          prog, prog);
 }
 
 } // namespace
@@ -270,6 +278,8 @@ int main(int argc, char **argv) {
 
   int port = DEFAULT_PORT;
   bool levelExplicit = false;
+  bool hasSingleFlag = false;
+  bool hasDualFlag = false;
   das::InspectorContext ctx;
 
   for (int i = 1; i < argc; ++i) {
@@ -286,20 +296,30 @@ int main(int argc, char **argv) {
       return false;
     };
     std::string_view val;
-    if (tryPrefix("--tb=", val)) {
+    auto tryPathFlag = [&](std::string_view prefix, const char *flagName, std::string &dest,
+                           bool &groupFlag, bool &badEmpty) -> bool {
+      if (!tryPrefix(prefix, val)) {
+        return false;
+      }
       if (val.empty()) {
-        fprintf(stderr, "das_inspector: empty --tb path\n");
+        fprintf(stderr, "das_inspector: empty %s path\n", flagName);
+        badEmpty = true;
+        return true;
+      }
+      dest = std::string(val);
+      groupFlag = true;
+      return true;
+    };
+    bool badEmpty = false;
+    if (tryPathFlag("--tb=", "--tb", ctx.configuredTbPath, hasSingleFlag, badEmpty)
+        || tryPathFlag("--nn=", "--nn", ctx.configuredNnPath, hasSingleFlag, badEmpty)
+        || tryPathFlag("--tb-l18=", "--tb-l18", ctx.configuredTbPath, hasDualFlag, badEmpty)
+        || tryPathFlag("--nn-l18=", "--nn-l18", ctx.configuredNnPath, hasDualFlag, badEmpty)
+        || tryPathFlag("--tb-l19=", "--tb-l19", ctx.configuredTbL19Path, hasDualFlag, badEmpty)
+        || tryPathFlag("--nn-l19=", "--nn-l19", ctx.configuredNnL19Path, hasDualFlag, badEmpty)) {
+      if (badEmpty) {
         return 1;
       }
-      ctx.configuredTbPath = std::string(val);
-      continue;
-    }
-    if (tryPrefix("--nn=", val)) {
-      if (val.empty()) {
-        fprintf(stderr, "das_inspector: empty --nn path\n");
-        return 1;
-      }
-      ctx.configuredNnPath = std::string(val);
       continue;
     }
     if (tryPrefix("--level=", val)) {
@@ -323,35 +343,73 @@ int main(int argc, char **argv) {
     return 1;
   }
 
+  if (hasSingleFlag && hasDualFlag) {
+    fprintf(stderr,
+            "das_inspector: cannot mix --tb/--nn with --tb-l18/--nn-l18/--tb-l19/--nn-l19\n");
+    return 1;
+  }
+  if (hasDualFlag) {
+    if (levelExplicit) {
+      fprintf(stderr, "das_inspector: cannot combine --level with dual-regime flags\n");
+      return 1;
+    }
+    if (ctx.configuredTbPath.empty() && ctx.configuredNnPath.empty()) {
+      fprintf(stderr, "das_inspector: dual regime requires --tb-l18 and/or --nn-l18\n");
+      return 1;
+    }
+    if (ctx.configuredTbL19Path.empty() && ctx.configuredNnL19Path.empty()) {
+      fprintf(stderr, "das_inspector: dual regime requires --tb-l19 and/or --nn-l19\n");
+      return 1;
+    }
+    ctx.dualRegime = true;
+    ctx.level = 18;
+  }
+
   std::string err;
-  if (!ctx.configuredTbPath.empty() || !ctx.configuredNnPath.empty()) {
+  if (hasSingleFlag || hasDualFlag) {
     if (!ctx.reloadConfigured(&err)) {
       fprintf(stderr, "das_inspector: %s\n", err.c_str());
       return 1;
     }
   }
-  if (ctx.isTbLoaded() && levelExplicit && ctx.tb.level() != ctx.level) {
-    fprintf(stderr, "das_inspector: --level=%d does not match --tb level (%d)\n", ctx.level,
-            ctx.tb.level());
-    return 1;
+  if (!ctx.dualRegime && ctx.isTbLoaded() && levelExplicit) {
+    const int loadedLevel = ctx.primaryRegime().tbLevel();
+    if (loadedLevel != ctx.level) {
+      fprintf(stderr, "das_inspector: --level=%d does not match --tb level (%d)\n", ctx.level,
+              loadedLevel);
+      return 1;
+    }
   }
-  if (ctx.isTbLoaded() && ctx.isNnLoaded() && ctx.tb.rngMode() != ctx.nn.rngMode) {
-    fprintf(stderr, "das_inspector: --tb rng (%s) does not match --nn rng (%s)\n",
-            das::rngModeName(ctx.tb.rngMode()), das::rngModeName(ctx.nn.rngMode));
-    return 1;
-  }
-  if (ctx.isTbLoaded()) {
-    printf("das_inspector: loaded SRTBV003 (%llu boards, L%d, rng=%s, gamma=%.4f, E[V(0)]=%.5f, "
-           "res=%.2e) from %s\n",
-           static_cast<unsigned long long>(ctx.tb.size()), ctx.tb.level(),
-           das::rngModeName(ctx.tb.rngMode()), ctx.tb.gamma(), ctx.tb.emptyBoardValue(),
-           ctx.tb.bellmanResidual(), ctx.configuredTbPath.c_str());
-  }
-  if (ctx.isNnLoaded()) {
-    printf("das_inspector: loaded TinyDasNet (%dx%d, %zu params, %.1f KB, rng=%s) from %s\n",
-           ctx.nn.h1, ctx.nn.h2, ctx.nn.params.size(),
-           static_cast<double>(ctx.nn.params.size() * sizeof(float)) / 1024.0,
-           das::rngModeName(ctx.nn.rngMode), ctx.configuredNnPath.c_str());
+
+  auto logRegime = [&](const char *tag, const das::InspectorRegimeView &r,
+                       const std::string &tbPath, const std::string &nnPath) {
+    if (r.hasRtTb()) {
+      printf("das_inspector [%s]: loaded SRTBV004 (%llu boards, L%d, K=%d, rt=%df, rng=%s, "
+             "gamma=%.4f [%s], E[V(0,full)]=%.5f, res=%.2e) from %s\n",
+             tag, static_cast<unsigned long long>(r.boardCount()), r.tbLevel(), r.numDasBuckets(),
+             ctx.rtMoveCfg.reactionTime, das::rngModeName(r.rngMode()), r.gamma(),
+             das::discountModeName(r.discountMode()), r.emptyBoardValue(), r.bellmanResidual(),
+             tbPath.c_str());
+    } else if (r.hasV3Tb()) {
+      printf("das_inspector [%s]: loaded SRTBV003 (%llu boards, L%d, rng=%s, gamma=%.4f [%s], "
+             "E[V(0)]=%.5f, res=%.2e) from %s\n",
+             tag, static_cast<unsigned long long>(r.boardCount()), r.tbLevel(),
+             das::rngModeName(r.rngMode()), r.gamma(), das::discountModeName(r.discountMode()),
+             r.emptyBoardValue(), r.bellmanResidual(), tbPath.c_str());
+    }
+    if (r.hasNn()) {
+      printf("das_inspector [%s]: loaded TinyDasNet (%dx%d -> %d, %zu params, %.1f KB, rng=%s) "
+             "from %s\n",
+             tag, r.nn->h1, r.nn->h2, r.nn->outDim, r.nn->params.size(),
+             static_cast<double>(r.nn->params.size() * sizeof(float)) / 1024.0,
+             das::rngModeName(r.nn->rngMode), nnPath.c_str());
+    }
+  };
+  if (ctx.dualRegime) {
+    logRegime("L18", ctx.primaryRegime(), ctx.configuredTbPath, ctx.configuredNnPath);
+    logRegime("L19+", ctx.l19Regime(), ctx.configuredTbL19Path, ctx.configuredNnL19Path);
+  } else {
+    logRegime("Single", ctx.primaryRegime(), ctx.configuredTbPath, ctx.configuredNnPath);
   }
 
   const SocketFd listenFd = ::socket(AF_INET, SOCK_STREAM, 0);

@@ -8,6 +8,7 @@
     --bg: #0f131a; --panel: #171d27; --border: #2a3342;
     --text: #e6edf3; --muted: #8b949e; --accent: #58a6ff;
     --good: #3fb950; --warn: #d29922; --bad: #f85149; --purple: #bc8cff;
+    --cyan: #39c5cf;
   }
   * { box-sizing: border-box; }
   body {
@@ -16,25 +17,27 @@
     font-size: 13px;
   }
   header {
-    display: flex; flex-wrap: wrap; gap: 10px; align-items: center;
+    display: flex; flex-wrap: wrap; gap: 8px; align-items: center;
     padding: 10px 14px; background: var(--panel); border: 1px solid var(--border);
     border-radius: 8px; margin-bottom: 12px;
   }
-  header h1 { margin: 0; font-size: 16px; color: var(--accent); margin-right: 10px; }
+  header h1 { margin: 0; font-size: 16px; color: var(--accent); margin-right: 8px; }
   .pill {
     padding: 3px 8px; border-radius: 999px; font-size: 11px;
     background: #212836; border: 1px solid var(--border); color: var(--muted);
     font-variant-numeric: tabular-nums;
   }
   .pill.on { color: var(--good); border-color: #2c5b37; background: #14281b; }
+  .pill.l18 { color: var(--cyan); border-color: #24687a; background: #102a33; }
+  .pill.l19 { color: var(--purple); border-color: #593b8a; background: #241938; }
   .layout {
     display: grid;
-    grid-template-columns: 378px 268px minmax(460px, 1fr);
+    grid-template-columns: 392px 278px minmax(480px, 1fr);
     gap: 12px;
     align-items: start;
   }
   @media (max-width: 1180px) {
-    .layout { grid-template-columns: 378px 1fr; }
+    .layout { grid-template-columns: 392px 1fr; }
     .col-moves { grid-column: 1 / -1; }
   }
   @media (max-width: 720px) {
@@ -49,6 +52,23 @@
     margin: 0 0 8px 0; font-size: 13px; text-transform: uppercase;
     letter-spacing: 0.5px; color: var(--muted);
   }
+  .hud-grid {
+    display: grid; grid-template-columns: repeat(4, 1fr); gap: 6px;
+    margin-bottom: 10px;
+  }
+  .hud-box {
+    background: #0b0f16; border: 1px solid var(--border); border-radius: 6px;
+    padding: 6px 6px; text-align: center; font-variant-numeric: tabular-nums;
+  }
+  .hud-label {
+    font-size: 9px; font-weight: 700; text-transform: uppercase;
+    letter-spacing: 0.7px; color: var(--muted);
+  }
+  .hud-val {
+    font-size: 14px; font-weight: 800; color: var(--text); margin-top: 2px;
+  }
+  .hud-val.score { color: var(--good); }
+  .hud-val.maxout { color: #f0b942; }
   .board-stage {
     display: flex; align-items: flex-start; justify-content: center; gap: 10px;
   }
@@ -58,8 +78,8 @@
     flex-shrink: 0;
   }
   .piece-sidebar {
-    width: 96px; display: flex; flex-direction: column; gap: 10px;
-    padding-top: 26px; flex-shrink: 0;
+    width: 104px; display: flex; flex-direction: column; gap: 8px;
+    padding-top: 4px; flex-shrink: 0;
   }
   .nes-box {
     background: #090c10; border: 2px solid var(--border); border-radius: 6px;
@@ -78,6 +98,22 @@
   canvas.piece-preview {
     display: block; margin: 0 auto; background: #090c10; border: none;
   }
+  .side-stat {
+    background: #090c10; border: 1px solid var(--border); border-radius: 6px;
+    padding: 6px 7px; font-size: 11px; font-variant-numeric: tabular-nums;
+  }
+  .side-stat-row {
+    display: flex; justify-content: space-between; margin: 2px 0;
+  }
+  .side-stat-k { color: var(--muted); }
+  .side-stat-v { font-weight: 700; color: var(--text); }
+  .game-banner {
+    display: none; margin-bottom: 8px; padding: 6px 10px; border-radius: 6px;
+    font-size: 12px; font-weight: 700; text-align: center;
+    background: #143622; border: 1px solid #2c5b37; color: var(--good);
+  }
+  .game-banner.show { display: block; }
+  .game-banner.topout { background: #36191a; border-color: #6a2a2c; color: var(--bad); }
   .btn-row { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; align-items: center; }
   .btn-row:first-of-type { margin-top: 0; }
   .btn-row.fill > button { flex: 1; }
@@ -100,9 +136,10 @@
   }
   th { color: var(--muted); font-weight: 600; background: #131822; position: sticky; top: 0; }
   td:first-child, th:first-child { text-align: left; }
-  .scroll { max-height: 560px; overflow-y: auto; }
+  .scroll { max-height: 580px; overflow-y: auto; }
   tr.move-row { cursor: pointer; }
   tr.move-row:hover { background: #202a3c; }
+  tr.move-row.hyb-row { background: rgba(63, 185, 80, 0.08); }
   .badge {
     display: inline-block; padding: 1px 5px; border-radius: 4px;
     font-size: 10px; font-weight: 700; margin-left: 3px;
@@ -111,13 +148,14 @@
   .b-nn { background: #291d3f; color: var(--purple); border: 1px solid #593b8a; }
   .b-eval { background: #3b2a10; color: var(--warn); border: 1px solid #6b4b1a; }
   .b-out { background: #36191a; color: var(--bad); border: 1px solid #6a2a2c; }
-  .b-tb2 { background: #13323b; color: #39c5cf; border: 1px solid #24687a; }
+  .b-tb2 { background: #13323b; color: var(--cyan); border: 1px solid #24687a; }
   .err-pos { color: #58a6ff; }
   .err-neg { color: #f85149; }
   .err-ok { color: var(--good); }
   .meta-line { font-size: 12px; color: var(--muted); margin: 4px 0; }
   .controls-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; margin-top: 8px; }
   label { font-size: 11px; color: var(--muted); display: flex; flex-direction: column; gap: 3px; }
+  label.inline { flex-direction: row; align-items: center; gap: 6px; cursor: pointer; }
   .divider { border: none; border-top: 1px solid var(--border); margin: 10px 0; }
   details.card.collapsible { padding: 0; overflow: hidden; }
   details.card.collapsible > summary {
@@ -138,9 +176,11 @@
 </style>
 </head>
 <body>
+
 <header>
   <h1>20×10 DAS Tablebase + NNUE Inspector</h1>
   <span id="pillTb" class="pill">TB: loading...</span>
+  <span id="pillTbL19" class="pill" style="display:none">L19 TB: —</span>
   <span id="pillNn" class="pill">NN: loading...</span>
   <span id="pillMeta" class="pill">L19</span>
   <button id="btnReload">Reload TB/NN</button>
@@ -148,26 +188,52 @@
 </header>
 
 <div class="layout">
-  <!-- Column 1: 20x10 Board Canvas + NES-style Current/Next Piece Display -->
+  <!-- Column 1: Live Game HUD + 20x10 Board Canvas + Piece Sidebar -->
   <div class="card">
-    <h2>20×10 Board (Click/Drag to Edit)</h2>
+    <div id="gameBanner" class="game-banner"></div>
+    <div class="hud-grid">
+      <div class="hud-box">
+        <div class="hud-label">Score</div>
+        <div id="hudScore" class="hud-val score">0</div>
+      </div>
+      <div class="hud-box">
+        <div class="hud-label">Lines</div>
+        <div id="hudLines" class="hud-val">0</div>
+      </div>
+      <div class="hud-box">
+        <div class="hud-label">Level</div>
+        <div id="hudLevel" class="hud-val">18</div>
+      </div>
+      <div class="hud-box">
+        <div class="hud-label">TRT</div>
+        <div id="hudTrt" class="hud-val">—</div>
+      </div>
+    </div>
+
     <div class="board-stage">
       <canvas id="boardCanvas" width="240" height="480"></canvas>
       <div class="piece-sidebar">
         <div class="nes-box">
           <div class="nes-box-label"><span>CUR</span><span id="curPieceLetter" class="nes-box-letter">I</span></div>
-          <canvas id="curPieceCanvas" class="piece-preview" width="80" height="52"></canvas>
+          <canvas id="curPieceCanvas" class="piece-preview" width="84" height="52"></canvas>
         </div>
         <div class="nes-box next-box">
           <div class="nes-box-label"><span>NEXT</span><span id="nextPieceLetter" class="nes-box-letter">T</span></div>
-          <canvas id="nextPieceCanvas" class="piece-preview" width="80" height="52"></canvas>
+          <canvas id="nextPieceCanvas" class="piece-preview" width="84" height="52"></canvas>
+        </div>
+        <div class="side-stat">
+          <div class="side-stat-row"><span class="side-stat-k">Regime</span><span id="sideRegime" class="side-stat-v">L18</span></div>
+          <div class="side-stat-row"><span class="side-stat-k">DAS</span><span id="sideDas" class="side-stat-v">16</span></div>
+          <div class="side-stat-row"><span class="side-stat-k">Pieces</span><span id="sidePieces" class="side-stat-v">0</span></div>
+          <div class="side-stat-row"><span class="side-stat-k">TB Hit</span><span id="sideHit" class="side-stat-v">—</span></div>
         </div>
       </div>
     </div>
     <div id="boardStats" class="meta-line" style="text-align:center;margin-top:8px;">H=0 | Holes=0 | In TB: —</div>
-    <div id="hoverInfo" class="meta-line" style="text-align:center;min-height:30px;line-height:1.35;"></div>
+    <div id="lastMoveInfo" class="meta-line" style="text-align:center;min-height:18px;color:#c9d1d9;"></div>
+    <div id="hoverInfo" class="meta-line" style="text-align:center;min-height:28px;line-height:1.35;"></div>
 
-    <div style="margin-top:8px;">
+    <div style="margin-top:6px;">
       <div class="meta-line">Current Piece</div>
       <div id="curPieceBar" class="piece-bar"></div>
       <div class="meta-line">Next Piece</div>
@@ -175,7 +241,7 @@
     </div>
   </div>
 
-  <!-- Column 2: Play / History / Disagreement Controls + Collapsed Next-Box Values -->
+  <!-- Column 2: Play / Speed / History / Parameters + Collapsed Values -->
   <div class="col-stack">
     <div class="card">
       <h2>Controls</h2>
@@ -184,12 +250,70 @@
         <button id="btnAutoplay">Autoplay</button>
       </div>
       <div class="btn-row">
+        <button id="btnNewGame" style="flex:1">New Game</button>
+        <button id="btnClear" class="danger" style="flex:1">Clear Board</button>
+      </div>
+      <div class="btn-row">
         <button id="btnUndo" title="Undo (Ctrl/Cmd+Z)" style="flex:1" disabled>◀ Back</button>
         <button id="btnRedo" title="Redo (Ctrl/Cmd+Shift+Z)" style="flex:1" disabled>Forward ▶</button>
         <span id="historyPos" class="pill">1/1</span>
       </div>
-      <div class="btn-row fill">
-        <button id="btnClear" class="danger">Clear Board</button>
+
+      <div class="controls-grid">
+        <label>Autoplay Speed
+          <select id="selSpeed">
+            <option value="360">Slow (360ms)</option>
+            <option value="140" selected>Normal (140ms)</option>
+            <option value="45">Fast (45ms)</option>
+            <option value="5">Turbo (max)</option>
+          </select>
+        </label>
+        <label>Active Level
+          <select id="selLevel">
+            <option value="18">L18 (g=3)</option>
+            <option value="19" selected>L19 (g=2)</option>
+            <option value="20">L20 (g=2)</option>
+            <option value="25">L25 (g=2)</option>
+            <option value="28">L28 (g=2)</option>
+            <option value="29">L29 (g=1)</option>
+          </select>
+        </label>
+      </div>
+      <div class="btn-row" style="margin-top:6px;">
+        <label class="inline">
+          <input id="chkStop230" type="checkbox" checked>
+          <span>Pause Autoplay at 230 lines (Killscreen)</span>
+        </label>
+      </div>
+      <div class="btn-row" style="margin-top:4px;">
+        <label class="inline">
+          <input id="chkShowPhantom" type="checkbox" checked>
+          <span>Show RT Phantom, planned lock &amp; branches</span>
+        </label>
+      </div>
+
+      <hr class="divider">
+
+      <div class="controls-grid" style="margin-top:0;">
+        <label>Out Margin
+          <input id="inpMargin" type="number" step="0.05" min="0" value="0.15">
+        </label>
+        <label>Out Ply
+          <select id="selPly">
+            <option value="3" selected>3-ply [allout]</option>
+            <option value="2">2-ply</option>
+            <option value="1">1-ply</option>
+          </select>
+        </label>
+        <label id="lblRt">Reaction Time
+          <select id="selRt">
+            <option value="18" selected>18f (live)</option>
+            <option value="0">0f (instant)</option>
+          </select>
+        </label>
+        <label id="lblDas">Start DAS (0–16)
+          <input id="inpDas" type="number" min="0" max="16" step="1" value="16">
+        </label>
       </div>
 
       <hr class="divider">
@@ -206,27 +330,13 @@
         <button id="btnStepDisagree">Step Disagreement</button>
       </div>
 
-      <hr class="divider">
-
-      <div class="controls-grid" style="margin-top:0;">
-        <label>Out Margin
-          <input id="inpMargin" type="number" step="0.05" min="0" value="0.25">
-        </label>
-        <label>Out Ply
-          <select id="selPly">
-            <option value="2" selected>2-ply</option>
-            <option value="1">1-ply</option>
-          </select>
-        </label>
-      </div>
-
       <div class="meta-line" style="margin-top:10px;">
         Hover a move to preview (<span style="color:#58a6ff;">cyan</span> = 1st piece, <span style="color:#d2a8ff;">purple</span> = Hybrid 2nd, <span style="color:#f0b942;">amber</span> = eval.cpp 2nd). Click to play.
       </div>
     </div>
 
     <details id="nbValuesDetails" class="card collapsible">
-      <summary>Next-Box Values V(b, c)</summary>
+      <summary id="nbValuesSummary">Next-Box Values V(b, c)</summary>
       <div class="details-body">
         <div id="expectedSummary" class="meta-line" style="margin:8px 0;">E[V_tb]=— | E[V_nn]=— | Err=—</div>
         <table>
@@ -241,13 +351,14 @@
 
   <!-- Column 3: Legal Moves Comparison -->
   <div class="card col-moves">
-    <h2 id="movesHeader">Legal 10 Hz Moves</h2>
+    <h2 id="movesHeader">Legal Moves</h2>
     <div class="scroll">
       <table>
         <thead>
           <tr>
             <th>Move</th>
             <th>LC</th>
+            <th id="thDas" style="display:none">DAS'</th>
             <th>TB Q</th>
             <th>Hybrid Q</th>
             <th>NN 2p Q</th>
@@ -264,27 +375,18 @@
 
 <script>
 const PIECES = ['I', 'O', 'L', 'J', 'T', 'S', 'Z'];
-// NES spawn-orientation (rot=0) tetromino cell coordinates [col, row] and distinct colors:
 const PIECE_SHAPES = [
   [[0, 0], [1, 0], [2, 0], [3, 0]], // I
   [[0, 0], [1, 0], [0, 1], [1, 1]], // O
-  [[0, 0], [1, 0], [2, 0], [0, 1]], // L (NES spawn: flat top, left leg down)
-  [[0, 0], [1, 0], [2, 0], [2, 1]], // J (NES spawn: flat top, right leg down)
-  [[0, 0], [1, 0], [2, 0], [1, 1]], // T (NES spawn: flat top, stem down)
+  [[0, 0], [1, 0], [2, 0], [0, 1]], // L
+  [[0, 0], [1, 0], [2, 0], [2, 1]], // J
+  [[0, 0], [1, 0], [2, 0], [1, 1]], // T
   [[1, 0], [2, 0], [0, 1], [1, 1]], // S
   [[0, 0], [1, 0], [1, 1], [2, 1]], // Z
 ];
 const PIECE_COLORS = [
-  '#39c5cf', // I - cyan
-  '#e3b341', // O - gold
-  '#f0883e', // L - orange
-  '#58a6ff', // J - blue
-  '#bc8cff', // T - purple
-  '#3fb950', // S - green
-  '#f85149', // Z - red
+  '#39c5cf', '#e3b341', '#f0883e', '#58a6ff', '#bc8cff', '#3fb950', '#f85149',
 ];
-
-// Exact NES transition weights in I,O,L,J,T,S,Z order (each row sums to 64):
 const NES_W = [
   [2,10,10,10,10,12,10],
   [10,4,10,10,10,10,10],
@@ -294,16 +396,31 @@ const NES_W = [
   [10,10,10,10,10,4,10],
   [10,10,10,12,10,10,2],
 ];
+const NES_BASE_SCORE = [0, 40, 100, 300, 1200];
 
-const MAX_HISTORY = 500;
+const MAX_HISTORY = 1000;
 let history = [];
 let historyIdx = -1;
 
 let board = new Uint8Array(200);
 let curPiece = 0;
 let nextPiece = 4;
+let gameLevel = 18;
+let gameLines = 0;
+let gameScore = 0;
+let gameTetrises = 0;
+let gamePieces = 0;
+let gameTbHits = 0;
+let gameDas = 0;
+let scoreAt130 = null;
+let lastPlay = null; // { piece, rot, x, y, lc }
+
+let serverInfo = { dualRegime: false, isRt: false, defaultRt: 0, level: 19, dasBuckets: 1 };
 let previewMove = null;
 let lastMoves = [];
+let lastMoveMeta = null;
+let movesReady = false;
+let stepInFlight = false;
 let autoplayTimer = null;
 let autoplayRunId = 0;
 let reqSeq = 0;
@@ -319,18 +436,96 @@ function boardToStr(arr) {
   for (let i = 0; i < 200; i++) s += arr[i] ? '1' : '0';
   return s;
 }
-
 function strToBoard(s) {
   const arr = new Uint8Array(200);
   for (let i = 0; i < 200 && i < s.length; i++) arr[i] = (s[i] === '1') ? 1 : 0;
   return arr;
 }
-
 function boardsEqual(a, b) {
-  for (let i = 0; i < 200; i++) {
-    if (a[i] !== b[i]) return false;
-  }
+  for (let i = 0; i < 200; i++) if (a[i] !== b[i]) return false;
   return true;
+}
+function isEmptyBoard(arr) {
+  for (let i = 0; i < 200; i++) if (arr[i]) return false;
+  return true;
+}
+
+function nextLevelAfterClears(curLvl, prevLines, cleared) {
+  if (!serverInfo.dualRegime || cleared <= 0) return curLvl;
+  const newLines = prevLines + cleared;
+  if (newLines < 130) return Math.max(curLvl, 18);
+  return Math.max(curLvl, 19 + Math.floor((newLines - 130) / 10));
+}
+
+function queryLevelForApi() {
+  return Math.min(29, Math.max(18, gameLevel));
+}
+function queryLinesForApi() {
+  return Math.min(999, Math.max(0, gameLines));
+}
+function selectedRtForApi() {
+  if (!serverInfo.isRt) return 0;
+  return parseInt(document.getElementById('selRt').value, 10) || 0;
+}
+
+function effectiveRtForQuery() {
+  if (!serverInfo.isRt) return 0;
+  // Match benchmark_20row: first piece of a fresh game starts with 0f RT (opening preview known).
+  if (gamePieces === 0 && isEmptyBoard(board)) return 0;
+  return selectedRtForApi();
+}
+
+function syncLevelSelector() {
+  const sel = document.getElementById('selLevel');
+  const clamped = Math.max(18, Math.min(29, gameLevel));
+  if ([...sel.options].some(o => Number(o.value) === clamped)) {
+    sel.value = String(clamped);
+  } else {
+    const opt = document.createElement('option');
+    opt.value = String(clamped);
+    opt.textContent = `L${clamped} (g=${clamped >= 29 ? 1 : (clamped >= 19 ? 2 : 3)})`;
+    sel.appendChild(opt);
+    sel.value = String(clamped);
+  }
+}
+
+function updateHud() {
+  const scoreEl = document.getElementById('hudScore');
+  scoreEl.textContent = gameScore.toLocaleString();
+  scoreEl.className = 'hud-val ' + (gameScore >= 999999 ? 'maxout' : 'score');
+  document.getElementById('hudLines').textContent =
+    serverInfo.dualRegime ? `${gameLines}/230` : String(gameLines);
+  document.getElementById('hudLevel').textContent = String(gameLevel);
+  document.getElementById('hudTrt').textContent =
+    gameLines > 0 ? `${(400 * gameTetrises / gameLines).toFixed(1)}%` : '—';
+  const regEl = document.getElementById('sideRegime');
+  regEl.textContent = gameLevel >= 19 ? 'L19+' : 'L18';
+  regEl.style.color = gameLevel >= 19 ? '#bc8cff' : '#39c5cf';
+  const dasEl = document.getElementById('sideDas');
+  const activeBuckets = (serverInfo.dualRegime && gameLevel >= 19 && serverInfo.l19 && serverInfo.l19.dasBuckets)
+    ? serverInfo.l19.dasBuckets
+    : serverInfo.dasBuckets;
+  const bucketLbl = serverInfo.isRt
+    ? (gameDas >= 15 ? ' (Full)' : (activeBuckets === 3 && gameDas >= 10 ? ' (Mid)' : ' (Min)'))
+    : '';
+  dasEl.textContent = `${gameDas}${bucketLbl}`;
+  dasEl.style.color = gameDas >= 15 ? '#3fb950' : '#d29922';
+  document.getElementById('inpDas').value = String(gameDas);
+  document.getElementById('sidePieces').textContent = String(gamePieces);
+  document.getElementById('sideHit').textContent =
+    gamePieces > 0 ? `${(100 * gameTbHits / gamePieces).toFixed(1)}%` : '—';
+  syncLevelSelector();
+}
+
+function showBanner(text, isTopout = false) {
+  const el = document.getElementById('gameBanner');
+  if (!text) {
+    el.className = 'game-banner';
+    el.textContent = '';
+    return;
+  }
+  el.textContent = text;
+  el.className = 'game-banner show' + (isTopout ? ' topout' : '');
 }
 
 function updateUndoRedoButtons() {
@@ -343,37 +538,55 @@ function updateUndoRedoButtons() {
 function pushHistory() {
   if (historyIdx >= 0) {
     const cur = history[historyIdx];
-    if (cur.curPiece === curPiece && cur.nextPiece === nextPiece && boardsEqual(cur.board, board)) {
+    if (cur.curPiece === curPiece && cur.nextPiece === nextPiece
+        && cur.gameLevel === gameLevel && cur.gameLines === gameLines
+        && cur.gameScore === gameScore && cur.gameDas === gameDas
+        && boardsEqual(cur.board, board)) {
       updateUndoRedoButtons();
       return;
     }
   }
   history.length = historyIdx + 1;
-  history.push({ board: new Uint8Array(board), curPiece, nextPiece });
-  if (history.length > MAX_HISTORY) {
-    history.shift();
-  }
+  history.push({
+    board: new Uint8Array(board), curPiece, nextPiece,
+    gameLevel, gameLines, gameScore, gameTetrises, gamePieces, gameTbHits, gameDas, scoreAt130,
+    lastPlay: lastPlay ? { ...lastPlay } : null,
+  });
+  if (history.length > MAX_HISTORY) history.shift();
   historyIdx = history.length - 1;
   updateUndoRedoButtons();
 }
 
 function restoreHistoryAt(idx) {
   if (idx < 0 || idx >= history.length) return;
-  stopAutoplay();
+  stopAutoplay(false);
   historyIdx = idx;
-  const snap = history[historyIdx];
-  board = new Uint8Array(snap.board);
-  curPiece = snap.curPiece;
-  nextPiece = snap.nextPiece;
-  renderPieceBars();
+  const s = history[historyIdx];
+  board = new Uint8Array(s.board);
+  curPiece = s.curPiece;
+  nextPiece = s.nextPiece;
+  gameLevel = s.gameLevel;
+  gameLines = s.gameLines;
+  gameScore = s.gameScore;
+  gameTetrises = s.gameTetrises;
+  gamePieces = s.gamePieces;
+  gameTbHits = s.gameTbHits;
+  gameDas = s.gameDas;
+  scoreAt130 = s.scoreAt130;
+  lastPlay = s.lastPlay ? { ...s.lastPlay } : null;
+  showBanner('');
   updateUndoRedoButtons();
-  refreshAll();
+  updateLastMoveInfo();
+  updateHud();
+  renderPieceBars();
+  refreshAll(false);
 }
 
+function sampleNesOpening() {
+  return Math.floor(Math.random() * 7);
+}
 function sampleNesNext(prev) {
-  if (serverRngMode === 'uniform') {
-    return Math.floor(Math.random() * 7);
-  }
+  if (serverRngMode === 'uniform') return Math.floor(Math.random() * 7);
   const row = NES_W[prev];
   let r = Math.floor(Math.random() * 64);
   for (let i = 0; i < 7; i++) {
@@ -383,7 +596,8 @@ function sampleNesNext(prev) {
   return 6;
 }
 
-function stopAutoplay() {
+function stopAutoplay(doFullRefresh = true) {
+  const wasRunning = autoplayTimer !== null;
   autoplayRunId++;
   if (autoplayTimer !== null) {
     clearTimeout(autoplayTimer);
@@ -392,6 +606,9 @@ function stopAutoplay() {
   const btn = document.getElementById('btnAutoplay');
   btn.classList.remove('active');
   btn.textContent = 'Autoplay';
+  if (wasRunning && doFullRefresh) {
+    refreshAll(false);
+  }
 }
 
 function drawPieceBox(canvasId, letterId, pieceIdx) {
@@ -408,17 +625,14 @@ function drawPieceBox(canvasId, letterId, pieceIdx) {
     if (c > maxC) maxC = c;
     if (r > maxR) maxR = r;
   }
-  const wPx = (maxC + 1) * sz;
-  const hPx = (maxR + 1) * sz;
-  const ox = Math.floor((pCanvas.width - wPx) / 2);
-  const oy = Math.floor((pCanvas.height - hPx) / 2);
+  const ox = Math.floor((pCanvas.width - (maxC + 1) * sz) / 2);
+  const oy = Math.floor((pCanvas.height - (maxR + 1) * sz) / 2);
 
   for (const [c, r] of cells) {
     const x = ox + c * sz;
     const y = oy + r * sz;
     pCtx.fillStyle = color;
     pCtx.fillRect(x + 1, y + 1, sz - 2, sz - 2);
-    // Subtle NES-style inner highlight/bevel
     pCtx.fillStyle = 'rgba(255, 255, 255, 0.32)';
     pCtx.fillRect(x + 2, y + 2, sz - 4, 3);
     pCtx.fillRect(x + 2, y + 2, 3, sz - 4);
@@ -438,7 +652,6 @@ function drawPiecePreviews() {
 function samePly2Placement(a, b) {
   return Boolean(a && b && a.rot === b.rot && a.x === b.x && a.y === b.y);
 }
-
 function fmtPly2Desc(p2) {
   const tuck = (p2.tuckInput && p2.tuckInput !== '.' && p2.tuckInput !== 'N') ? ` ${p2.tuckInput}` : '';
   const lcStr = p2.lc > 0 ? ` LC=${p2.lc}` : '';
@@ -447,10 +660,7 @@ function fmtPly2Desc(p2) {
 
 function updateHoverInfo() {
   const el = document.getElementById('hoverInfo');
-  if (!previewMove) {
-    el.innerHTML = '';
-    return;
-  }
+  if (!previewMove) { el.innerHTML = ''; return; }
   const hp2 = previewMove.ply2Move;
   const ep2 = previewMove.evalPly2Move;
   const lines = [];
@@ -465,18 +675,199 @@ function updateHoverInfo() {
   el.innerHTML = lines.join('');
 }
 
+function cellsCentroid(cells) {
+  if (!Array.isArray(cells) || cells.length === 0) return null;
+  let sr = 0, sc = 0;
+  for (const [r, c] of cells) { sr += r; sc += c; }
+  return { x: (sc / cells.length + 0.5) * CELL, y: (sr / cells.length + 0.5) * CELL };
+}
+
+function updateLastMoveInfo() {
+  const el = document.getElementById('lastMoveInfo');
+  const parts = [];
+  if (lastPlay) {
+    const pName = PIECES[lastPlay.piece];
+    const pCol = PIECE_COLORS[lastPlay.piece];
+    const lcTag = lastPlay.lc > 0 ? ` <span style="color:#f0b942;">(LC=${lastPlay.lc})</span>` : '';
+    parts.push(`Last: <b style="color:${pCol};">${pName}</b> r${lastPlay.rot}(${lastPlay.x},${lastPlay.y})${lcTag}`);
+  }
+  const hybBest = lastMoves.find(m => m.isHybridBest) || lastMoves[0];
+  if (hybBest && lastMoveMeta) {
+    const cName = PIECES[curPiece];
+    const cCol = PIECE_COLORS[curPiece];
+    if (lastMoveMeta.hybPhantom) {
+      const ph = lastMoveMeta.hybPhantom;
+      const adjTxt = ph.adjusted
+        ? `<span style="color:#39c5cf;">adj →</span>`
+        : `<span style="color:#8b949e;">drop →</span>`;
+      const branches = (lastMoveMeta.hybAdjTargets || []).length;
+      const brTxt = branches > 1 ? ` <span style="color:#d2a8ff;">(${branches} branches)</span>` : '';
+      const phFrame = ph.frame || lastMoveMeta.rt || 18;
+      parts.push(`Plan: <b style="color:${cCol};">${cName}</b> ${phFrame}f φ r${ph.rot}(${ph.x},${ph.y}) ${adjTxt} r${hybBest.rot}(${hybBest.x},${hybBest.y})${brTxt}`);
+    } else if (lastMoveMeta.hybEarlyLock) {
+      parts.push(`Plan: <b style="color:${cCol};">${cName}</b> <span style="color:#d29922;">early lock</span> r${hybBest.rot}(${hybBest.x},${hybBest.y})`);
+    } else {
+      parts.push(`Plan: <b style="color:${cCol};">${cName}</b> r${hybBest.rot}(${hybBest.x},${hybBest.y})`);
+    }
+  }
+  el.innerHTML = parts.join(' &nbsp;|&nbsp; ');
+}
+
+function drawBranchPill(labelText, cells, isActual, usedRects) {
+  if (!Array.isArray(cells) || cells.length === 0) return;
+  let minR = 20, minC = 10, maxC = 0;
+  for (const [r, c] of cells) {
+    if (r < minR) minR = r;
+    if (c < minC) minC = c;
+    if (c > maxC) maxC = c;
+  }
+  ctx2d.save();
+  ctx2d.font = 'bold 10px -apple-system, BlinkMacSystemFont, sans-serif';
+  const textW = ctx2d.measureText(labelText).width;
+  const padX = 5;
+  const pillW = Math.ceil(textW) + padX * 2;
+  const pillH = 15;
+  const centerX = ((minC + maxC + 1) * 0.5) * CELL;
+  let px = Math.round(centerX - pillW * 0.5);
+  px = Math.max(2, Math.min(canvas.width - pillW - 2, px));
+  let py = Math.max(2, minR * CELL - pillH - 3);
+
+  // Avoid overlapping previously placed pills
+  for (let guard = 0; guard < 6; guard++) {
+    let hit = false;
+    for (const rc of usedRects) {
+      if (px < rc.x + rc.w + 2 && px + pillW + 2 > rc.x && py < rc.y + rc.h + 2 && py + pillH + 2 > rc.y) {
+        py = Math.max(2, rc.y - pillH - 2);
+        hit = true;
+        break;
+      }
+    }
+    if (!hit) break;
+  }
+  usedRects.push({ x: px, y: py, w: pillW, h: pillH });
+
+  ctx2d.fillStyle = isActual ? 'rgba(15, 23, 34, 0.94)' : 'rgba(15, 20, 28, 0.88)';
+  ctx2d.strokeStyle = isActual ? '#39c5cf' : '#d29922';
+  ctx2d.lineWidth = isActual ? 1.5 : 1;
+  ctx2d.beginPath();
+  ctx2d.roundRect(px, py, pillW, pillH, 4);
+  ctx2d.fill();
+  ctx2d.stroke();
+
+  ctx2d.fillStyle = isActual ? '#79c0ff' : '#f0b942';
+  ctx2d.textAlign = 'center';
+  ctx2d.textBaseline = 'middle';
+  ctx2d.fillText(labelText, px + pillW * 0.5, py + pillH * 0.5 + 0.5);
+  ctx2d.restore();
+}
+
+function drawPhantomGhost(phantom, targetCells, pieceIdx, altTargets, showAltBranches) {
+  if (!phantom || !Array.isArray(phantom.cells) || phantom.cells.length === 0) return;
+  const pCol = PIECE_COLORS[pieceIdx] || '#39c5cf';
+  const strokeCol = phantom.adjusted ? '#39c5cf' : 'rgba(230, 237, 243, 0.78)';
+  const cFrom = cellsCentroid(phantom.cells);
+
+  // Alternate next-piece adjustment branches (rendered when paused).
+  const usedPills = [];
+  if (showAltBranches && Array.isArray(altTargets) && altTargets.length > 1) {
+    for (const br of altTargets) {
+      if (br.isActualNext || !Array.isArray(br.cells) || br.cells.length === 0) continue;
+      const cAlt = cellsCentroid(br.cells);
+      if (cFrom && cAlt) {
+        ctx2d.save();
+        ctx2d.strokeStyle = 'rgba(240, 185, 66, 0.45)';
+        ctx2d.lineWidth = 1.5;
+        ctx2d.setLineDash([3, 3]);
+        ctx2d.beginPath();
+        ctx2d.moveTo(cFrom.x, cFrom.y);
+        ctx2d.lineTo(cAlt.x, cAlt.y);
+        ctx2d.stroke();
+        ctx2d.restore();
+      }
+      ctx2d.save();
+      for (const [r, c] of br.cells) {
+        if (r < 0 || r >= 20 || c < 0 || c >= 10) continue;
+        ctx2d.fillStyle = 'rgba(240, 185, 66, 0.22)';
+        ctx2d.fillRect(c * CELL + 2, r * CELL + 2, CELL - 4, CELL - 4);
+        ctx2d.strokeStyle = 'rgba(240, 185, 66, 0.85)';
+        ctx2d.lineWidth = 1.5;
+        ctx2d.setLineDash([3, 2]);
+        ctx2d.strokeRect(c * CELL + 2, r * CELL + 2, CELL - 4, CELL - 4);
+      }
+      ctx2d.restore();
+      drawBranchPill(br.nextPieces.join(','), br.cells, false, usedPills);
+    }
+  }
+
+  // Connector from 18f phantom centroid to actual-next final placement centroid
+  const cTo = cellsCentroid(targetCells);
+  if (cFrom && cTo) {
+    ctx2d.save();
+    ctx2d.strokeStyle = phantom.adjusted ? 'rgba(57, 197, 207, 0.82)' : 'rgba(139, 148, 158, 0.40)';
+    ctx2d.lineWidth = phantom.adjusted ? 2 : 1.5;
+    ctx2d.setLineDash([4, 3]);
+    ctx2d.beginPath();
+    ctx2d.moveTo(cFrom.x, cFrom.y);
+    ctx2d.lineTo(cTo.x, cTo.y);
+    ctx2d.stroke();
+    ctx2d.restore();
+  }
+
+  // Label the actual-next placement too when paused and there are multiple branches
+  if (showAltBranches && Array.isArray(altTargets) && altTargets.length > 1) {
+    const actBr = altTargets.find(b => b.isActualNext);
+    if (actBr && Array.isArray(actBr.cells)) {
+      drawBranchPill(actBr.nextPieces.join(','), actBr.cells, true, usedPills);
+    }
+  }
+
+  // Mid-air dashed phantom ghost for the current piece at the reaction-time frame.
+  ctx2d.save();
+  let minR = 20, maxC = 0;
+  for (const [r, c] of phantom.cells) {
+    if (r < 0 || r >= 20 || c < 0 || c >= 10) continue;
+    if (r < minR) minR = r;
+    if (c > maxC) maxC = c;
+    ctx2d.fillStyle = pCol;
+    ctx2d.globalAlpha = 0.22;
+    ctx2d.fillRect(c * CELL + 2, r * CELL + 2, CELL - 4, CELL - 4);
+    ctx2d.globalAlpha = 1.0;
+    ctx2d.strokeStyle = strokeCol;
+    ctx2d.lineWidth = 2;
+    ctx2d.setLineDash([4, 3]);
+    ctx2d.strokeRect(c * CELL + 2, r * CELL + 2, CELL - 4, CELL - 4);
+  }
+  ctx2d.setLineDash([]);
+  if (minR < 20) {
+    const tx = Math.min(canvas.width - 24, (maxC + 1) * CELL + 3);
+    const ty = Math.max(10, minR * CELL + 10);
+    ctx2d.font = 'bold 9px -apple-system, sans-serif';
+    ctx2d.fillStyle = strokeCol;
+    ctx2d.fillText(`${phantom.frame || 18}f`, tx, ty);
+  }
+  ctx2d.restore();
+}
+
 function drawBoard() {
   ctx2d.clearRect(0, 0, canvas.width, canvas.height);
-  const src = previewMove ? strToBoard(previewMove.afterBoard) : board;
+  const showExtras = document.getElementById('chkShowPhantom').checked;
+  const isPaused = autoplayTimer === null;
+  const hybBest = lastMoves.find(m => m.isHybridBest) || lastMoves[0] || null;
+  // Show hovered Legal Moves row when active; otherwise show the planned best placement for nextPiece.
+  const activeMove = previewMove || (showExtras ? hybBest : null);
+  const isHoverPreview = Boolean(previewMove);
+
+  // Draw the current settled board uniformly.
+  const baseSrc = isHoverPreview ? strToBoard(previewMove.afterBoard) : board;
   for (let r = 0; r < 20; r++) {
     for (let c = 0; c < 10; c++) {
       const idx = r * 10 + c;
-      const filled = src[idx] === 1;
+      const filled = baseSrc[idx] === 1;
       const origFilled = board[idx] === 1;
       ctx2d.fillStyle = (c === 9) ? '#11161f' : '#0b0f16';
       ctx2d.fillRect(c * CELL, r * CELL, CELL, CELL);
       if (filled) {
-        if (previewMove && !origFilled) {
+        if (isHoverPreview && !origFilled) {
           ctx2d.fillStyle = '#58a6ff';
         } else {
           ctx2d.fillStyle = (r < 6) ? '#d29922' : '#3fb950';
@@ -488,35 +879,58 @@ function drawBoard() {
       ctx2d.strokeRect(c * CELL + 0.5, r * CELL + 0.5, CELL - 1, CELL - 1);
     }
   }
-  if (!previewMove) return;
-  const hp2 = previewMove.ply2Move;
-  const ep2 = previewMove.evalPly2Move;
-  // Overlay Hybrid implied 2nd piece (purple, teal outline for TB2)
+
+  // When not hovering, overlay the planned best placement for curPiece -> actual nextPiece
+  // using the same cyan highlight style as the Legal Moves table hover.
+  if (!isHoverPreview && activeMove && Array.isArray(activeMove.cells)) {
+    ctx2d.save();
+    for (const [r, c] of activeMove.cells) {
+      if (r < 0 || r >= 20 || c < 0 || c >= 10) continue;
+      ctx2d.fillStyle = 'rgba(88, 166, 255, 0.78)';
+      ctx2d.fillRect(c * CELL + 1, r * CELL + 1, CELL - 2, CELL - 2);
+      ctx2d.strokeStyle = '#79c0ff';
+      ctx2d.lineWidth = 2;
+      ctx2d.strokeRect(c * CELL + 1.5, r * CELL + 1.5, CELL - 3, CELL - 3);
+    }
+    ctx2d.restore();
+  }
+
+  // Overlay the reaction-time phantom ghost and (when paused) alternate next-piece branches.
+  if (showExtras && activeMove && activeMove.isHybridBest && lastMoveMeta && lastMoveMeta.hybPhantom) {
+    const showAlt = isPaused && !isHoverPreview;
+    drawPhantomGhost(
+      lastMoveMeta.hybPhantom,
+      activeMove.cells,
+      curPiece,
+      lastMoveMeta.hybAdjTargets,
+      showAlt
+    );
+  }
+
+  // Overlay implied 2nd piece (purple Hybrid 2nd, amber eval.cpp 2nd) when hovered OR paused
+  if (!activeMove || (!isHoverPreview && !isPaused)) return;
+  const hp2 = activeMove.ply2Move;
+  const ep2 = activeMove.evalPly2Move;
   if (hp2 && Array.isArray(hp2.cells)) {
     for (const [r, c] of hp2.cells) {
       if (r < 0 || r >= 20 || c < 0 || c >= 10) continue;
-      const x = c * CELL;
-      const y = r * CELL;
       ctx2d.fillStyle = hp2.inTb ? 'rgba(188, 140, 255, 0.85)' : 'rgba(188, 140, 255, 0.68)';
-      ctx2d.fillRect(x + 2, y + 2, CELL - 4, CELL - 4);
+      ctx2d.fillRect(c * CELL + 2, r * CELL + 2, CELL - 4, CELL - 4);
       ctx2d.strokeStyle = hp2.inTb ? '#39c5cf' : '#e2c5ff';
       ctx2d.lineWidth = 2;
-      ctx2d.strokeRect(x + 2, y + 2, CELL - 4, CELL - 4);
+      ctx2d.strokeRect(c * CELL + 2, r * CELL + 2, CELL - 4, CELL - 4);
     }
   }
-  // Overlay eval.cpp implied 2nd piece (amber outline/tint; dashed if overlapping Hybrid 2nd)
-  if (ep2 && Array.isArray(ep2.cells) && !samePly2Placement(hp2, ep2)) {
+  if (isHoverPreview && ep2 && Array.isArray(ep2.cells) && !samePly2Placement(hp2, ep2)) {
     ctx2d.save();
     for (const [r, c] of ep2.cells) {
       if (r < 0 || r >= 20 || c < 0 || c >= 10) continue;
-      const x = c * CELL;
-      const y = r * CELL;
       ctx2d.fillStyle = hp2 ? 'rgba(240, 185, 66, 0.28)' : 'rgba(240, 185, 66, 0.50)';
-      ctx2d.fillRect(x + 3, y + 3, CELL - 6, CELL - 6);
+      ctx2d.fillRect(c * CELL + 3, r * CELL + 3, CELL - 6, CELL - 6);
       ctx2d.strokeStyle = '#f0b942';
       ctx2d.lineWidth = 2;
       if (hp2) ctx2d.setLineDash([4, 2]);
-      ctx2d.strokeRect(x + 3, y + 3, CELL - 6, CELL - 6);
+      ctx2d.strokeRect(c * CELL + 3, r * CELL + 3, CELL - 6, CELL - 6);
     }
     ctx2d.restore();
   }
@@ -532,11 +946,11 @@ function renderPieceBars() {
     b1.className = 'piece-btn' + (idx === curPiece ? ' sel' : '');
     b1.textContent = ch;
     b1.onclick = () => {
-      stopAutoplay();
+      stopAutoplay(false);
       curPiece = idx;
       pushHistory();
       renderPieceBars();
-      refreshAll();
+      refreshAll(false);
     };
     curBar.appendChild(b1);
 
@@ -544,11 +958,11 @@ function renderPieceBars() {
     b2.className = 'piece-btn' + (idx === nextPiece ? ' sel' : '');
     b2.textContent = ch;
     b2.onclick = () => {
-      stopAutoplay();
+      stopAutoplay(false);
       nextPiece = idx;
       pushHistory();
       renderPieceBars();
-      refreshAll();
+      refreshAll(false);
     };
     nextBar.appendChild(b2);
   });
@@ -559,153 +973,312 @@ function fmt(v, digits = 3) {
   return (v === null || v === undefined || Number.isNaN(v)) ? '—' : Number(v).toFixed(digits);
 }
 
-async function fetchPing() {
+async function fetchPing(applyDefaults = false) {
   try {
     const res = await fetch('/ping');
     const d = await res.json();
+    serverInfo = d;
+    if (d.rngMode) serverRngMode = d.rngMode;
+
     const pTb = document.getElementById('pillTb');
+    const pTb19 = document.getElementById('pillTbL19');
     const pNn = document.getElementById('pillNn');
     const pMeta = document.getElementById('pillMeta');
-    pTb.textContent = d.tbLoaded
-      ? `TB: ${(d.boardCount/1e6).toFixed(2)}M | E[V(0)]=${fmt(d.emptyBoardValue, 4)}`
-      : 'TB: none';
-    pTb.className = 'pill' + (d.tbLoaded ? ' on' : '');
+
+    if (d.dualRegime && d.l18 && d.l19) {
+      pTb.textContent = `L18: ${(d.l18.boardCount/1e6).toFixed(1)}M | E[V]=${fmt(d.l18.emptyBoardValue, 3)}`;
+      pTb.className = 'pill l18';
+      pTb19.style.display = '';
+      pTb19.textContent = `L19+: ${(d.l19.boardCount/1e6).toFixed(1)}M | E[V]=${fmt(d.l19.emptyBoardValue, 3)}`;
+      pTb19.className = 'pill l19';
+    } else {
+      pTb19.style.display = 'none';
+      pTb.textContent = d.tbLoaded
+        ? `TB: ${(d.boardCount/1e6).toFixed(2)}M | E[V(0)]=${fmt(d.emptyBoardValue, 4)}`
+        : 'TB: none';
+      pTb.className = 'pill' + (d.tbLoaded ? ' on' : '');
+    }
     pNn.textContent = d.nnLoaded
-      ? `NN: ${d.nnHidden[0]}x${d.nnHidden[1]} (${(d.nnParamCount*4/1024).toFixed(0)} KB)`
+      ? `NN: ${d.nnHidden[0]}x${d.nnHidden[1]}→${d.nnOutDim || 7} (${(d.nnParamCount*4/1024).toFixed(0)} KB)`
       : 'NN: none';
     pNn.className = 'pill' + (d.nnLoaded ? ' on' : '');
-    pMeta.textContent = `L${d.level} | γ=${d.gamma} | ${d.rngMode}`;
-    if (d.rngMode) serverRngMode = d.rngMode;
+    const modeLbl = d.isRt ? `V_RT K=${d.dasBuckets} (${d.defaultRt}f)` : '0f';
+    pMeta.textContent = `${d.dualRegime ? 'Full 18→29' : ('L' + d.level)} | ${modeLbl} | γ=${d.gamma} [${d.discountMode}]`;
+
+    document.getElementById('lblRt').style.display = d.isRt ? '' : 'none';
+    document.getElementById('lblDas').style.display = d.isRt ? '' : 'none';
+    document.getElementById('thDas').style.display = d.isRt ? '' : 'none';
+
+    const selRt = document.getElementById('selRt');
+    if (d.isRt && d.defaultRt > 0) {
+      selRt.options[0].hidden = false;
+      selRt.options[0].disabled = false;
+      selRt.options[0].value = String(d.defaultRt);
+      selRt.options[0].textContent = `${d.defaultRt}f (live)`;
+      if (applyDefaults || (selRt.value !== '0' && selRt.value !== String(d.defaultRt))) {
+        selRt.value = String(d.defaultRt);
+      }
+    } else {
+      selRt.options[0].hidden = true;
+      selRt.options[0].disabled = true;
+      selRt.value = '0';
+    }
+
+    if (applyDefaults) {
+      gameLevel = d.level || 18;
+      gameDas = d.isRt ? 0 : 16;
+      document.getElementById('inpMargin').value = String(d.defaultMargin ?? 0.15);
+      document.getElementById('selPly').value = String(d.defaultPly ?? (d.isRt ? 3 : 2));
+      updateHud();
+    }
   } catch (e) {
     document.getElementById('statusMsg').textContent = 'Ping error: ' + e.message;
   }
 }
 
-async function refreshAll() {
+async function refreshAll(fastMode = false) {
   const mySeq = ++reqSeq;
+  movesReady = false;
+  lastMoves = [];
+  lastMoveMeta = null;
   previewMove = null;
   updateHoverInfo();
-  drawBoard();
+  if (!fastMode) {
+    drawBoard();
+  }
   const bStr = boardToStr(board);
-  const margin = document.getElementById('inpMargin').value || '0.25';
-  const ply = document.getElementById('selPly').value || '2';
+  const margin = document.getElementById('inpMargin').value || '0.15';
+  const ply = document.getElementById('selPly').value || '3';
+  const rt = effectiveRtForQuery();
+  const qLvl = queryLevelForApi();
+  const qLines = queryLinesForApi();
+  const qCommon = `board=${bStr}&next=${nextPiece}&margin=${encodeURIComponent(margin)}&ply=${ply}&level=${qLvl}&das=${gameDas}&rt=${rt}`;
+  const wantSummary = document.getElementById('nbValuesDetails').open ? 1 : 0;
+  const movesUrl = `/moves?${qCommon}&piece=${curPiece}&lines=${qLines}&fast=${fastMode ? 1 : 0}`;
 
   try {
-    const [infoRes, movesRes] = await Promise.all([
-      fetch(`/state-info?board=${bStr}&next=${nextPiece}&margin=${encodeURIComponent(margin)}&ply=${ply}`),
-      fetch(`/moves?board=${bStr}&piece=${curPiece}&next=${nextPiece}&margin=${encodeURIComponent(margin)}&ply=${ply}`)
-    ]);
-    if (mySeq !== reqSeq) return; // Discard stale response
-    const info = await infoRes.json();
-    const mvData = await movesRes.json();
-    if (mySeq !== reqSeq) return; // Discard stale response after JSON parse
-    if (info.error) throw new Error(info.error);
+    let info = null;
+    let mvData = null;
+    if (fastMode) {
+      const movesRes = await fetch(movesUrl);
+      if (mySeq !== reqSeq) return false;
+      mvData = await movesRes.json();
+    } else {
+      const [infoRes, movesRes] = await Promise.all([
+        fetch(`/state-info?${qCommon}&summary=${wantSummary}`),
+        fetch(movesUrl),
+      ]);
+      if (mySeq !== reqSeq) return false;
+      info = await infoRes.json();
+      mvData = await movesRes.json();
+    }
+    if (mySeq !== reqSeq) return false;
+    if (info && info.error) throw new Error(info.error);
     if (mvData.error) throw new Error(mvData.error);
 
-    document.getElementById('boardStats').textContent =
-      `MaxH=${info.maxHeight} | Holes=${info.holes} | K16=${info.fitsKey ? 'yes' : 'no'} | In TB=${info.inTablebase ? 'YES' : 'OUT'}`;
-    document.getElementById('expectedSummary').textContent =
-      `E[V_tb]=${fmt(info.expectedTb, 4)} | E[V_nn]=${fmt(info.expectedNn, 4)} | Err=${fmt(info.expectedErr, 4)}`;
+    if (info) {
+      const dasTxt = info.isRt ? ` | DAS=${info.das}(b${info.dasBucket})` : '';
+      document.getElementById('boardStats').textContent =
+        `MaxH=${info.maxHeight} | Holes=${info.holes} | K16=${info.fitsKey ? 'yes' : 'no'} | In TB=${info.inTablebase ? 'YES' : 'OUT'}${dasTxt}`;
+      document.getElementById('nbValuesSummary').textContent =
+        info.isRt ? `Next-Box Values V_RT(b, c, b${info.dasBucket})` : 'Next-Box Values V(b, c)';
+      document.getElementById('expectedSummary').textContent =
+        `E[V_tb]=${fmt(info.expectedTb, 4)} | E[V_nn]=${fmt(info.expectedNn, 4)} | Err=${fmt(info.expectedErr, 4)}`;
 
-    const vtBody = document.getElementById('valTableBody');
-    vtBody.innerHTML = '';
-    for (let c = 0; c < 7; c++) {
-      const tbV = info.tbValues ? info.tbValues[c] : null;
-      const nnV = info.nnValues ? info.nnValues[c] : null;
-      const err = (tbV !== null && nnV !== null) ? (nnV - tbV) : null;
-      const ps = info.pieceSummary ? info.pieceSummary[c] : null;
-      const errCls = err === null ? '' : (Math.abs(err) < 0.15 ? 'err-ok' : (err > 0 ? 'err-pos' : 'err-neg'));
-      const badges = [];
-      if (ps && ps.diffEval) badges.push('<span class="badge b-eval">≠EVAL</span>');
-      if (ps && ps.diffNn) badges.push('<span class="badge b-nn">≠NN</span>');
-      const tr = document.createElement('tr');
-      tr.style.cursor = 'pointer';
-      if (c === curPiece) tr.style.background = '#1e2736';
-      tr.innerHTML = `<td><b>${PIECES[c]}</b></td><td>${fmt(tbV, 3)}</td><td>${fmt(nnV, 3)}</td><td class="${errCls}">${err === null ? '—' : (err >= 0 ? '+' : '') + fmt(err, 3)}</td><td>${badges.join('')}</td>`;
-      tr.onclick = () => {
-        stopAutoplay();
-        curPiece = c;
-        pushHistory();
-        renderPieceBars();
-        refreshAll();
-      };
-      vtBody.appendChild(tr);
+      const vtBody = document.getElementById('valTableBody');
+      vtBody.innerHTML = '';
+      for (let c = 0; c < 7; c++) {
+        const tbV = info.tbValues ? info.tbValues[c] : null;
+        const nnV = info.nnValues ? info.nnValues[c] : null;
+        const err = (tbV !== null && nnV !== null) ? (nnV - tbV) : null;
+        const ps = info.pieceSummary ? info.pieceSummary[c] : null;
+        const errCls = err === null ? '' : (Math.abs(err) < 0.15 ? 'err-ok' : (err > 0 ? 'err-pos' : 'err-neg'));
+        const badges = [];
+        if (ps && ps.diffEval) badges.push('<span class="badge b-eval">≠EVAL</span>');
+        if (ps && ps.diffNn) badges.push('<span class="badge b-nn">≠NN</span>');
+        const tr = document.createElement('tr');
+        tr.style.cursor = 'pointer';
+        if (c === curPiece) tr.style.background = '#1e2736';
+        tr.innerHTML = `<td><b>${PIECES[c]}</b></td><td>${fmt(tbV, 3)}</td><td>${fmt(nnV, 3)}</td><td class="${errCls}">${err === null ? '—' : (err >= 0 ? '+' : '') + fmt(err, 3)}</td><td>${badges.join('')}</td>`;
+        tr.onclick = () => {
+          stopAutoplay(false);
+          curPiece = c;
+          pushHistory();
+          renderPieceBars();
+          refreshAll(false);
+        };
+        vtBody.appendChild(tr);
+      }
+    } else if (mvData.boardMaxHeight !== undefined) {
+      const dasTxt = mvData.isRt ? ` | DAS=${mvData.das}(b${mvData.dasBucket})` : '';
+      document.getElementById('boardStats').textContent =
+        `MaxH=${mvData.boardMaxHeight} | Holes=${mvData.boardHoles} | K16=${mvData.boardFitsKey ? 'yes' : 'no'} | In TB=${mvData.boardInTb ? 'YES' : 'OUT'}${dasTxt}`;
     }
 
+    lastMoveMeta = mvData;
     lastMoves = mvData.moves || [];
-    lastMoves.sort((a, b) => b.hybridQ - a.hybridQ);
-    document.getElementById('movesHeader').textContent =
-      `Legal 10 Hz Moves (${lastMoves.length}) — ${PIECES[curPiece]} → ${PIECES[nextPiece]}`;
-
-    const mtBody = document.getElementById('movesTableBody');
-    mtBody.innerHTML = '';
-    lastMoves.forEach((m) => {
-      const tr = document.createElement('tr');
-      tr.className = 'move-row';
-      let bHtml = '';
-      if (m.isHybridBest) bHtml += '<span class="badge b-hyb">HYB</span>';
-      if (m.isNnBest) bHtml += '<span class="badge b-nn">NN</span>';
-      if (m.isEvalBest) bHtml += '<span class="badge b-eval">EVAL</span>';
-      if (!m.afterInTb) {
-        bHtml += m.ply2ReenteredTb
-          ? '<span class="badge b-tb2" title="Ply-1 is out of TB, but best ply-2 reply re-enters TB with exact V_tb">OUT→TB2</span>'
-          : '<span class="badge b-out">OUT</span>';
+    movesReady = true;
+    lastMoves.sort((a, b) => {
+      if (a.isHybridBest !== b.isHybridBest && mvData.isRt && mvData.rt > 0) {
+        return a.isHybridBest ? -1 : 1;
       }
-      const tuck = (m.tuckInput && m.tuckInput !== '.' && m.tuckInput !== 'N') ? ` ${m.tuckInput}` : '';
-      tr.innerHTML =
-        `<td>r${m.rot} (${m.x},${m.y})${tuck}${bHtml}</td>` +
-        `<td>${m.linesCleared}</td>` +
-        `<td>${fmt(m.tbQ, 3)}</td>` +
-        `<td><b>${fmt(m.hybridQ, 3)}</b></td>` +
-        `<td>${fmt(m.nnQ2, 3)}</td>` +
-        `<td>${fmt(m.nnQ1, 3)}</td>` +
-        `<td>${fmt(m.evalQ, 1)}</td>` +
-        `<td>${m.afterMaxHeight}/${m.afterHoles}</td>`;
-      tr.onmouseenter = () => { previewMove = m; drawBoard(); updateHoverInfo(); };
-      tr.onmouseleave = () => { previewMove = null; drawBoard(); updateHoverInfo(); };
-      tr.onclick = () => {
-        stopAutoplay();
-        board = strToBoard(m.afterBoard);
-        curPiece = nextPiece;
-        nextPiece = sampleNesNext(curPiece);
-        pushHistory();
-        renderPieceBars();
-        refreshAll();
-      };
-      mtBody.appendChild(tr);
+      return b.hybridQ - a.hybridQ;
     });
+
+    const rtTag = mvData.isRt ? `${mvData.rt}f RT · DAS ${mvData.das}` : '10 Hz 0f';
+    const ply3Tag = mvData.hybUsedPly3 ? ' · 3-ply' : '';
+    document.getElementById('movesHeader').textContent =
+      `Legal Moves (${lastMoves.length}) — ${PIECES[curPiece]} → ${PIECES[nextPiece]} [${mvData.activeRegime} · ${rtTag}${ply3Tag}]`;
+    updateLastMoveInfo();
+    drawBoard();
+
+    if (!fastMode) {
+      const mtBody = document.getElementById('movesTableBody');
+      mtBody.innerHTML = '';
+      lastMoves.forEach((m) => {
+        const tr = document.createElement('tr');
+        tr.className = 'move-row' + (m.isHybridBest ? ' hyb-row' : '');
+        let bHtml = '';
+        if (m.isHybridBest) bHtml += '<span class="badge b-hyb">HYB</span>';
+        if (m.isNnBest) bHtml += '<span class="badge b-nn">NN</span>';
+        if (m.isEvalBest) bHtml += '<span class="badge b-eval">EVAL</span>';
+        if (!m.afterInTb) {
+          bHtml += m.ply2ReenteredTb
+            ? '<span class="badge b-tb2" title="Ply-1 is out of TB, but best ply-2 reply re-enters TB">OUT→TB2</span>'
+            : '<span class="badge b-out">OUT</span>';
+        }
+        const tuck = (m.tuckInput && m.tuckInput !== '.' && m.tuckInput !== 'N') ? ` ${m.tuckInput}` : '';
+        const dasCell = mvData.isRt ? `<td>${m.afterDas}</td>` : '';
+        tr.innerHTML =
+          `<td>r${m.rot} (${m.x},${m.y})${tuck}${bHtml}</td>` +
+          `<td>${m.linesCleared}</td>` +
+          dasCell +
+          `<td>${fmt(m.tbQ, 3)}</td>` +
+          `<td><b>${fmt(m.hybridQ, 3)}</b></td>` +
+          `<td>${fmt(m.nnQ2, 3)}</td>` +
+          `<td>${fmt(m.nnQ1, 3)}</td>` +
+          `<td>${fmt(m.evalQ, 1)}</td>` +
+          `<td>${m.afterMaxHeight}/${m.afterHoles}</td>`;
+        tr.onmouseenter = () => { previewMove = m; drawBoard(); updateHoverInfo(); };
+        tr.onmouseleave = () => { previewMove = null; drawBoard(); updateHoverInfo(); };
+        tr.onclick = () => {
+          if (!movesReady || mySeq !== reqSeq) return;
+          stopAutoplay(false);
+          applyMoveState(m);
+          pushHistory();
+          updateHud();
+          renderPieceBars();
+          refreshAll(false);
+        };
+        mtBody.appendChild(tr);
+      });
+    }
     document.getElementById('statusMsg').textContent = '';
+    return true;
   } catch (e) {
     if (mySeq === reqSeq) {
       document.getElementById('statusMsg').textContent = 'Error: ' + e.message;
     }
+    return false;
   }
+}
+
+function applyMoveState(m) {
+  const prevLines = gameLines;
+  const lc = m.linesCleared || 0;
+  lastPlay = { piece: curPiece, rot: m.rot, x: m.x, y: m.y, lc };
+  if (lc > 0 && lc <= 4) {
+    gameLevel = nextLevelAfterClears(gameLevel, prevLines, lc);
+    gameLines += lc;
+    gameScore += NES_BASE_SCORE[lc] * (gameLevel + 1);
+    if (lc === 4) gameTetrises++;
+    if (prevLines < 130 && gameLines >= 130) {
+      scoreAt130 = gameScore;
+    }
+  }
+  gamePieces++;
+  if (m.afterInTb) gameTbHits++;
+  if (serverInfo.isRt && m.afterDas !== undefined) {
+    gameDas = m.afterDas;
+  }
+  board = strToBoard(m.afterBoard);
+  curPiece = nextPiece;
+  nextPiece = sampleNesNext(curPiece);
+  movesReady = false;
+  lastMoves = [];
+  lastMoveMeta = null;
+  updateLastMoveInfo();
 }
 
 function playHybridOnce() {
   const best = lastMoves.find(m => m.isHybridBest) || lastMoves[0];
   if (!best) {
-    stopAutoplay();
+    showBanner(`TOP OUT — Score: ${gameScore.toLocaleString()} | ${gameLines} lines (L${gameLevel})`, true);
+    stopAutoplay(true);
     return false;
   }
-  board = strToBoard(best.afterBoard);
-  curPiece = nextPiece;
-  nextPiece = sampleNesNext(curPiece);
+  applyMoveState(best);
   pushHistory();
+  updateHud();
   renderPieceBars();
+  if (serverInfo.dualRegime && document.getElementById('chkStop230').checked && gameLines >= 230) {
+    const t130 = scoreAt130 !== null ? ` | @130: ${scoreAt130.toLocaleString()}` : '';
+    const maxTag = gameScore >= 999999 ? 'MAXOUT! ' : '';
+    showBanner(`${maxTag}KILLSCREEN REACHED! Score: ${gameScore.toLocaleString()} (${gameLines}L${t130})`, false);
+    stopAutoplay(true);
+    return false;
+  }
   return true;
 }
 
 async function autoplayTick(runId) {
   if (runId !== autoplayRunId) return;
+  const t0 = performance.now();
+  if (!movesReady) {
+    const readyOk = await refreshAll(true);
+    if (!readyOk || runId !== autoplayRunId) {
+      if (runId === autoplayRunId) stopAutoplay(false);
+      return;
+    }
+  }
   if (!playHybridOnce()) return;
-  await refreshAll();
-  if (runId === autoplayRunId) {
-    autoplayTimer = setTimeout(() => autoplayTick(runId), 220);
+  // Always use fast=1 during autoplay so every speed (Slow/Normal/Fast/Turbo) matches its timer;
+  // full /state-info + eval.cpp refreshes automatically when Autoplay stops.
+  const ok = await refreshAll(true);
+  if (ok && runId === autoplayRunId) {
+    const delayMs = parseInt(document.getElementById('selSpeed').value, 10) || 140;
+    const waitMs = Math.max(0, delayMs - (performance.now() - t0));
+    autoplayTimer = setTimeout(() => autoplayTick(runId), waitMs);
+  } else if (runId === autoplayRunId) {
+    stopAutoplay(false);
   }
 }
 
-// Canvas cell painting (each drag stroke records a single undo snapshot on mouseup)
+function startNewGame() {
+  stopAutoplay(false);
+  board.fill(0);
+  gameLevel = serverInfo.dualRegime ? 18 : (serverInfo.level || 19);
+  gameLines = 0;
+  gameScore = 0;
+  gameTetrises = 0;
+  gamePieces = 0;
+  gameTbHits = 0;
+  gameDas = serverInfo.isRt ? 0 : 16;
+  scoreAt130 = null;
+  lastPlay = null;
+  curPiece = sampleNesOpening();
+  nextPiece = sampleNesNext(curPiece);
+  history = [];
+  historyIdx = -1;
+  showBanner('');
+  updateLastMoveInfo();
+  pushHistory();
+  updateHud();
+  renderPieceBars();
+  refreshAll(false);
+}
+
+// Canvas cell painting
 let isPainting = false;
 let paintVal = 1;
 let paintDirty = false;
@@ -717,7 +1290,7 @@ function cellFromEvent(ev) {
   return r * 10 + c;
 }
 canvas.addEventListener('mousedown', (ev) => {
-  stopAutoplay();
+  stopAutoplay(false);
   const idx = cellFromEvent(ev);
   if (idx < 0) return;
   isPainting = true;
@@ -740,11 +1313,8 @@ canvas.addEventListener('mousemove', (ev) => {
 window.addEventListener('mouseup', () => {
   if (isPainting) {
     isPainting = false;
-    if (paintDirty) {
-      paintDirty = false;
-      pushHistory();
-    }
-    refreshAll();
+    if (paintDirty) { paintDirty = false; pushHistory(); }
+    refreshAll(false);
   }
 });
 
@@ -755,60 +1325,107 @@ window.addEventListener('keydown', (ev) => {
   if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
   const mod = ev.metaKey || ev.ctrlKey;
   if (mod && ev.key.toLowerCase() === 'z' && !ev.shiftKey) {
-    ev.preventDefault();
-    restoreHistoryAt(historyIdx - 1);
+    ev.preventDefault(); restoreHistoryAt(historyIdx - 1);
   } else if ((mod && ev.key.toLowerCase() === 'z' && ev.shiftKey) || (ev.ctrlKey && ev.key.toLowerCase() === 'y')) {
+    ev.preventDefault(); restoreHistoryAt(historyIdx + 1);
+  } else if (ev.key === ' ') {
     ev.preventDefault();
-    restoreHistoryAt(historyIdx + 1);
+    document.getElementById('btnAutoplay').click();
   }
 });
 
+document.getElementById('btnNewGame').onclick = () => startNewGame();
 document.getElementById('btnClear').onclick = () => {
-  stopAutoplay();
+  stopAutoplay(false);
   board.fill(0);
+  lastPlay = null;
+  showBanner('');
+  updateLastMoveInfo();
   pushHistory();
-  refreshAll();
+  refreshAll(false);
 };
-document.getElementById('btnStepHyb').onclick = () => {
-  stopAutoplay();
-  if (playHybridOnce()) refreshAll();
+document.getElementById('chkShowPhantom').onchange = () => { drawBoard(); };
+document.getElementById('nbValuesDetails').addEventListener('toggle', () => {
+  if (document.getElementById('nbValuesDetails').open && autoplayTimer === null) {
+    refreshAll(false);
+  }
+});
+document.getElementById('btnStepHyb').onclick = async () => {
+  if (stepInFlight) return;
+  stepInFlight = true;
+  try {
+    stopAutoplay(false);
+    if (!movesReady) {
+      const ok = await refreshAll(false);
+      if (!ok || !movesReady) return;
+    }
+    if (playHybridOnce()) {
+      await refreshAll(false);
+    }
+  } finally {
+    stepInFlight = false;
+  }
 };
 document.getElementById('btnAutoplay').onclick = () => {
   if (autoplayTimer !== null) {
-    stopAutoplay();
+    stopAutoplay(true);
   } else {
+    showBanner('');
     const runId = ++autoplayRunId;
     const btn = document.getElementById('btnAutoplay');
     btn.classList.add('active');
     btn.textContent = 'Stop';
-    autoplayTimer = setTimeout(() => autoplayTick(runId), 50);
+    autoplayTimer = setTimeout(() => autoplayTick(runId), 20);
   }
 };
-document.getElementById('inpMargin').onchange = () => { stopAutoplay(); refreshAll(); };
-document.getElementById('selPly').onchange = () => { stopAutoplay(); refreshAll(); };
+document.getElementById('inpMargin').onchange = () => { stopAutoplay(false); refreshAll(false); };
+document.getElementById('selPly').onchange = () => { stopAutoplay(false); refreshAll(false); };
+document.getElementById('selRt').onchange = () => { stopAutoplay(false); refreshAll(false); };
+document.getElementById('inpDas').onchange = () => {
+  stopAutoplay(false);
+  gameDas = Math.max(0, Math.min(16, parseInt(document.getElementById('inpDas').value, 10) || 0));
+  updateHud();
+  pushHistory();
+  refreshAll(false);
+};
+document.getElementById('selLevel').onchange = () => {
+  stopAutoplay(false);
+  gameLevel = parseInt(document.getElementById('selLevel').value, 10) || 18;
+  updateHud();
+  pushHistory();
+  refreshAll(false);
+};
 document.getElementById('btnReload').onclick = async () => {
-  stopAutoplay();
+  stopAutoplay(false);
   document.getElementById('statusMsg').textContent = 'Reloading...';
   try {
     const res = await fetch('/reload');
     const d = await res.json();
     if (d.error) throw new Error(d.error);
-    await fetchPing();
-    await refreshAll();
-    document.getElementById('statusMsg').textContent = 'Reloaded cleanly.';
+    await fetchPing(false);
+    const ok = await refreshAll(false);
+    if (ok) {
+      document.getElementById('statusMsg').textContent = 'Reloaded cleanly.';
+    }
   } catch (e) {
     document.getElementById('statusMsg').textContent = 'Reload failed (live state preserved): ' + e.message;
   }
 };
 document.getElementById('btnStepDisagree').onclick = async () => {
-  stopAutoplay();
+  stopAutoplay(false);
   const mySeq = ++reqSeq;
   const mode = document.getElementById('selDisagreeMode').value;
-  const margin = document.getElementById('inpMargin').value || '0.25';
-  const ply = document.getElementById('selPly').value || '2';
+  const margin = document.getElementById('inpMargin').value || '0.15';
+  const ply = document.getElementById('selPly').value || '3';
+  const rt = selectedRtForApi();
+  const qLvl = queryLevelForApi();
   document.getElementById('statusMsg').textContent = `Searching (${mode})...`;
   try {
-    const res = await fetch(`/step-disagreement?board=${boardToStr(board)}&piece=${curPiece}&next=${nextPiece}&mode=${mode}&seed=${disagreeSeed}&margin=${encodeURIComponent(margin)}&ply=${ply}`);
+    const res = await fetch(
+      `/step-disagreement?board=${boardToStr(board)}&piece=${curPiece}&next=${nextPiece}` +
+      `&mode=${mode}&seed=${disagreeSeed}&margin=${encodeURIComponent(margin)}&ply=${ply}` +
+      `&level=${qLvl}&das=${gameDas}&rt=${rt}`
+    );
     if (mySeq !== reqSeq) return;
     const d = await res.json();
     if (mySeq !== reqSeq) return;
@@ -816,12 +1433,15 @@ document.getElementById('btnStepDisagree').onclick = async () => {
     board = strToBoard(d.board);
     curPiece = d.piece;
     nextPiece = d.next;
+    if (d.das !== undefined) gameDas = d.das;
     disagreeSeed = d.nextSeed || (disagreeSeed + 1);
+    lastPlay = null;
+    showBanner('');
+    updateHud();
     pushHistory();
     renderPieceBars();
-    await refreshAll();
-    const afterRefreshSeq = reqSeq;
-    if (afterRefreshSeq !== mySeq + 1) return;
+    const ok = await refreshAll(false);
+    if (!ok || reqSeq !== mySeq + 1) return;
     document.getElementById('statusMsg').textContent = d.found
       ? `Found ${mode} disagreement in ${d.stepsTaken} steps`
       : `No ${mode} disagreement in ${d.stepsTaken} steps`;
@@ -830,10 +1450,10 @@ document.getElementById('btnStepDisagree').onclick = async () => {
   }
 };
 
-pushHistory();
-renderPieceBars();
-fetchPing();
-refreshAll();
+(async () => {
+  await fetchPing(true);
+  startNewGame();
+})();
 </script>
 </body>
 </html>

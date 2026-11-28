@@ -2,13 +2,14 @@
 #define DAS_TABLEBASE_INSPECTOR_ROUTES_HPP
 
 // HTTP route handlers for the 20x10 DAS Tablebase + NNUE browser inspector.
-// Supports /ping, /reload (transactional), /state-info, /moves, and /step-disagreement.
+// Supports single-regime (SRTBV003 0-frame or SRTBV004 V_RT) and dual-regime (L18 + L19+)
+// configurations across /ping, /reload (transactional), /state-info, /moves, and
+// /step-disagreement.
 
-#include "eval_adapter.hpp"
-#include "nnue_20row.hpp"
-#include "tablebase_io_20row.hpp"
+#include "tbnn_precompute_adapter.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cctype>
 #include <charconv>
 #include <cmath>
@@ -17,6 +18,7 @@
 #include <cstdlib>
 #include <limits>
 #include <map>
+#include <memory>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -30,51 +32,353 @@ struct HttpRouteResult {
   std::string body;
 };
 
+struct InspectorRegimeView {
+  const MappedDasTablebase *tb = nullptr;
+  const MappedDasRtTablebase *rtTb = nullptr;
+  const TinyDasNet *nn = nullptr;
+  double fallbackGamma = 0.995;
+  bool isL19Regime = false;
+
+  bool hasV3Tb() const noexcept { return tb != nullptr && tb->isLoaded(); }
+  bool hasRtTb() const noexcept { return rtTb != nullptr && rtTb->isLoaded(); }
+  bool hasTb() const noexcept { return hasV3Tb() || hasRtTb(); }
+  bool hasNn() const noexcept { return nn != nullptr && nn->isLoaded(); }
+  bool useRtPath() const noexcept {
+    return hasRtTb() || (!hasV3Tb() && hasNn() && nn->outDim > NUM_PIECES);
+  }
+  int numDasBuckets() const noexcept {
+    if (hasRtTb())
+      return rtTb->numDasBuckets();
+    if (hasNn() && nn->numDasBuckets() >= 2)
+      return nn->numDasBuckets();
+    return 1;
+  }
+  uint64_t boardCount() const noexcept {
+    if (hasRtTb())
+      return rtTb->size();
+    if (hasV3Tb())
+      return tb->size();
+    return 0;
+  }
+  double emptyBoardValue() const noexcept {
+    if (hasRtTb())
+      return rtTb->emptyBoardValue();
+    if (hasV3Tb())
+      return tb->emptyBoardValue();
+    return MISSING_BOARD_VALUE;
+  }
+  double bellmanResidual() const noexcept {
+    if (hasRtTb())
+      return rtTb->header().bellmanResidual;
+    if (hasV3Tb())
+      return tb->bellmanResidual();
+    return 0.0;
+  }
+  double gamma() const noexcept {
+    if (hasRtTb())
+      return rtTb->gamma();
+    if (hasV3Tb())
+      return tb->gamma();
+    return fallbackGamma;
+  }
+  DiscountMode discountMode() const noexcept {
+    if (hasRtTb())
+      return rtTb->discountMode();
+    if (hasV3Tb())
+      return tb->discountMode();
+    return DiscountMode::PerPiece;
+  }
+  RngMode rngMode() const noexcept {
+    if (hasRtTb())
+      return rtTb->rngMode();
+    if (hasV3Tb())
+      return tb->rngMode();
+    if (hasNn())
+      return nn->rngMode;
+    return RngMode::Nes;
+  }
+  int tbLevel() const noexcept {
+    if (hasRtTb())
+      return rtTb->level();
+    if (hasV3Tb())
+      return tb->level();
+    return isL19Regime ? 19 : 18;
+  }
+};
+
 struct InspectorContext {
+  // Primary regime (single-regime mode, or Level 18 regime in dual-regime mode).
   MappedDasTablebase tb;
+  MappedDasRtTablebase rtTb;
   TinyDasNet nn;
-  BackendContexts bc = BackendContexts::make10Hz();
   std::string configuredTbPath;
   std::string configuredNnPath;
+
+  // Secondary Level 19+ regime (used when dualRegime == true and level >= 19).
+  bool dualRegime = false;
+  MappedDasTablebase tbL19;
+  MappedDasRtTablebase rtTbL19;
+  TinyDasNet nnL19;
+  std::string configuredTbL19Path;
+  std::string configuredNnL19Path;
+
+  BackendContexts bc = BackendContexts::make10Hz();
+  std::array<std::unique_ptr<DasRtMoveTables>, 4> rtTablesByGrav{};
+  mutable std::unique_ptr<RtDecisionWorkspace> rtWs;
+  MoveSearchConfig rtMoveCfg{};
+
   int level = 19;
   AggressionLevel aggro = AGGRO;
   double defaultMargin = 0.25;
   int defaultOutPly = 2;
   double defaultGamma = 0.995;
 
-  bool isTbLoaded() const noexcept { return tb.isLoaded(); }
+  bool isTbLoaded() const noexcept { return tb.isLoaded() || rtTb.isLoaded(); }
   bool isNnLoaded() const noexcept { return nn.isLoaded(); }
-  int activeLevel() const noexcept { return tb.isLoaded() ? tb.level() : level; }
-  int activeGravity() const noexcept { return getGravity20(activeLevel()); }
-  double activeGamma() const noexcept { return tb.isLoaded() ? tb.gamma() : defaultGamma; }
-  DiscountMode activeDiscountMode() const noexcept {
-    return tb.isLoaded() ? tb.discountMode() : DiscountMode::PerPiece;
+
+  InspectorRegimeView primaryRegime() const noexcept {
+    return {&tb, &rtTb, &nn, defaultGamma, false};
   }
-  RngMode activeRngMode() const noexcept {
-    if (tb.isLoaded())
-      return tb.rngMode();
-    if (nn.isLoaded())
-      return nn.rngMode;
-    return RngMode::Nes;
+  InspectorRegimeView l19Regime() const noexcept {
+    return {&tbL19, &rtTbL19, &nnL19, defaultGamma, true};
+  }
+  InspectorRegimeView regimeForLevel(int reqLevel) const noexcept {
+    if (dualRegime && reqLevel >= 19) {
+      return l19Regime();
+    }
+    return primaryRegime();
   }
 
-  // Transactional reload: stages both TB and NN before committing either so any error preserves
-  // the currently live state cleanly.
+  bool anyRtLoaded() const noexcept {
+    return primaryRegime().useRtPath() || (dualRegime && l19Regime().useRtPath());
+  }
+  bool anyRtTbLoaded() const noexcept {
+    return primaryRegime().hasRtTb() || (dualRegime && l19Regime().hasRtTb());
+  }
+  int activeLevel() const noexcept {
+    if (dualRegime)
+      return 18;
+    const InspectorRegimeView r = primaryRegime();
+    return r.hasTb() ? r.tbLevel() : level;
+  }
+  double activeGamma() const noexcept { return primaryRegime().gamma(); }
+  DiscountMode activeDiscountMode() const noexcept { return primaryRegime().discountMode(); }
+  RngMode activeRngMode() const noexcept { return primaryRegime().rngMode(); }
+  int configuredRtFrames() const noexcept { return anyRtLoaded() ? rtMoveCfg.reactionTime : 0; }
+  double effectiveDefaultMargin() const noexcept {
+    return anyRtLoaded() ? std::min(defaultMargin, 0.15) : defaultMargin;
+  }
+  // Only default to selective 3-ply when an SRTBV004 tablebase is loaded; pure NN-only RT runs
+  // without TB grounding and stays at 2-ply by default to avoid un-prescreened 3-ply stalls.
+  int effectiveDefaultPly() const noexcept { return anyRtTbLoaded() ? 3 : defaultOutPly; }
+
+  const DasRtMoveTables *rtTablesForLevel(int reqLevel) const noexcept {
+    const int g = getGravity20(reqLevel);
+    if (g < 1 || g > 3)
+      return nullptr;
+    return rtTablesByGrav[static_cast<size_t>(g)].get();
+  }
+
+  RtDecisionWorkspace &workspace() const {
+    if (!rtWs) {
+      rtWs = std::make_unique<RtDecisionWorkspace>();
+    }
+    return *rtWs;
+  }
+
+  // Transactional reload: stages all TBs, NNUEs, and RT move tables before committing so any error
+  // preserves the currently live state cleanly.
   bool reloadConfigured(std::string *errOut = nullptr) {
-    MappedDasTablebase stagedTb;
-    if (!configuredTbPath.empty() && !stagedTb.open(configuredTbPath, errOut)) {
+    struct StagedRegime {
+      MappedDasTablebase v3;
+      MappedDasRtTablebase v4;
+      TinyDasNet net;
+    };
+
+    auto stageOne = [&](const std::string &tbPath, const std::string &nnPath, const char *label,
+                        StagedRegime &out) -> bool {
+      if (!tbPath.empty()) {
+        const std::string magic = peekFileMagic(tbPath);
+        if (magic.empty()) {
+          if (errOut)
+            *errOut = std::string(label) + ": failed to open or read header of " + tbPath;
+          return false;
+        }
+        if (magic == "SRTBV004") {
+          if (!out.v4.open(tbPath, errOut)) {
+            return false;
+          }
+          out.v4.adviseRandom();
+        } else if (magic == "SRTBV003") {
+          if (!out.v3.open(tbPath, errOut)) {
+            return false;
+          }
+          out.v3.adviseRandom();
+        } else {
+          if (errOut) {
+            *errOut = std::string(label)
+                      + ": unsupported tablebase format '"
+                      + magic
+                      + "' (expected SRTBV003 or SRTBV004)";
+          }
+          return false;
+        }
+      }
+      if (!nnPath.empty()) {
+        if (!out.net.load(nnPath, errOut)) {
+          return false;
+        }
+      }
+      if (out.v4.isLoaded() && out.net.isLoaded()) {
+        if (out.v4.rngMode() != out.net.rngMode) {
+          if (errOut)
+            *errOut = std::string(label) + ": TB rngMode does not match NNUE rngMode";
+          return false;
+        }
+        if (!nnSupportsDasBuckets(out.net, out.v4.numDasBuckets())) {
+          if (errOut)
+            *errOut = std::string(label) + ": NNUE outDim is incompatible with SRTBV004 K";
+          return false;
+        }
+      }
+      if (out.v3.isLoaded() && out.net.isLoaded()) {
+        if (out.v3.rngMode() != out.net.rngMode) {
+          if (errOut)
+            *errOut = std::string(label) + ": TB rngMode does not match NNUE rngMode";
+          return false;
+        }
+        if (out.net.outDim != NUM_PIECES) {
+          if (errOut)
+            *errOut = std::string(label) + ": SRTBV003 requires 7-output NNUE";
+          return false;
+        }
+      }
+      return true;
+    };
+
+    StagedRegime primary;
+    if (!stageOne(configuredTbPath, configuredNnPath, dualRegime ? "L18" : "Primary", primary)) {
       return false;
     }
-    TinyDasNet stagedNn;
-    if (!configuredNnPath.empty() && !stagedNn.load(configuredNnPath, errOut)) {
-      return false;
+    StagedRegime secondary;
+    if (dualRegime) {
+      if (!stageOne(configuredTbL19Path, configuredNnL19Path, "L19", secondary)) {
+        return false;
+      }
+      if (primary.v4.isLoaded() && primary.v4.level() != 18) {
+        if (errOut)
+          *errOut = "Dual-regime --tb-l18 must be a Level 18 tablebase";
+        return false;
+      }
+      if (primary.v3.isLoaded() && primary.v3.level() != 18) {
+        if (errOut)
+          *errOut = "Dual-regime --tb-l18 must be a Level 18 tablebase";
+        return false;
+      }
+      if (secondary.v4.isLoaded() && secondary.v4.level() != 19) {
+        if (errOut)
+          *errOut = "Dual-regime --tb-l19 must be a Level 19 tablebase";
+        return false;
+      }
+      if (secondary.v3.isLoaded() && secondary.v3.level() != 19) {
+        if (errOut)
+          *errOut = "Dual-regime --tb-l19 must be a Level 19 tablebase";
+        return false;
+      }
+      auto stagedUsesRt = [](const StagedRegime &sr) noexcept -> bool {
+        if (sr.v4.isLoaded())
+          return true;
+        if (sr.v3.isLoaded())
+          return false;
+        return sr.net.isLoaded() && sr.net.outDim > NUM_PIECES;
+      };
+      auto stagedHasRng = [](const StagedRegime &sr) noexcept -> bool {
+        return sr.v4.isLoaded() || sr.v3.isLoaded() || sr.net.isLoaded();
+      };
+      auto stagedRngMode = [](const StagedRegime &sr) noexcept -> RngMode {
+        if (sr.v4.isLoaded())
+          return sr.v4.rngMode();
+        if (sr.v3.isLoaded())
+          return sr.v3.rngMode();
+        return sr.net.rngMode;
+      };
+      if (stagedUsesRt(primary) != stagedUsesRt(secondary)) {
+        if (errOut)
+          *errOut = "Dual-regime cannot mix RT (SRTBV004/multi-bucket NN) with non-RT (SRTBV003)";
+        return false;
+      }
+      if (stagedHasRng(primary)
+          && stagedHasRng(secondary)
+          && stagedRngMode(primary) != stagedRngMode(secondary)) {
+        if (errOut)
+          *errOut = "Dual-regime L18 and L19 rngMode do not match";
+        return false;
+      }
+      if (primary.v4.isLoaded() && secondary.v4.isLoaded()) {
+        const MoveSearchConfig c18 = moveConfigFromHeaderV4(primary.v4.header());
+        const MoveSearchConfig c19 = moveConfigFromHeaderV4(secondary.v4.header());
+        if (c18.reactionTime != c19.reactionTime
+            || c18.enableQuicktaps != c19.enableQuicktaps
+            || c18.quicktapDelayFrames != c19.quicktapDelayFrames
+            || c18.enableSlowTaps != c19.enableSlowTaps
+            || c18.enablePoleVaults != c19.enablePoleVaults
+            || c18.enableTucks != c19.enableTucks
+            || c18.dpadGapFrames != c19.dpadGapFrames
+            || c18.rotGapFrames != c19.rotGapFrames) {
+          if (errOut)
+            *errOut = "Dual-regime SRTBV004 move-search configs (rt/taps/tucks/gaps) do not match";
+          return false;
+        }
+      }
     }
+
+    const bool needRtTables =
+        primary.v4.isLoaded()
+        || (!primary.v3.isLoaded() && primary.net.isLoaded() && primary.net.outDim > NUM_PIECES)
+        || (dualRegime
+            && (secondary.v4.isLoaded()
+                || (!secondary.v3.isLoaded()
+                    && secondary.net.isLoaded()
+                    && secondary.net.outDim > NUM_PIECES)));
+    MoveSearchConfig stagedMoveCfg{};
+    if (primary.v4.isLoaded()) {
+      stagedMoveCfg = moveConfigFromHeaderV4(primary.v4.header());
+    } else if (dualRegime && secondary.v4.isLoaded()) {
+      stagedMoveCfg = moveConfigFromHeaderV4(secondary.v4.header());
+    }
+    std::array<std::unique_ptr<DasRtMoveTables>, 4> stagedTables{};
+    if (needRtTables) {
+      for (int g = 1; g <= 3; ++g) {
+        MoveSearchConfig mc = stagedMoveCfg;
+        mc.gravity = g;
+        if (!mc.isValid()) {
+          if (errOut)
+            *errOut = "Invalid RT MoveSearchConfig in SRTBV004 header";
+          return false;
+        }
+        stagedTables[static_cast<size_t>(g)] = std::make_unique<DasRtMoveTables>(mc);
+      }
+    }
+
+    // Commit staged state atomically.
     if (!configuredTbPath.empty()) {
-      tb = std::move(stagedTb);
+      tb = std::move(primary.v3);
+      rtTb = std::move(primary.v4);
     }
     if (!configuredNnPath.empty()) {
-      nn = std::move(stagedNn);
+      nn = std::move(primary.net);
     }
+    if (dualRegime) {
+      if (!configuredTbL19Path.empty()) {
+        tbL19 = std::move(secondary.v3);
+        rtTbL19 = std::move(secondary.v4);
+      }
+      if (!configuredNnL19Path.empty()) {
+        nnL19 = std::move(secondary.net);
+      }
+    }
+    rtMoveCfg = stagedMoveCfg;
+    rtTablesByGrav = std::move(stagedTables);
     return true;
   }
 };
@@ -349,8 +653,24 @@ inline int parsePlyParam(const std::map<std::string, std::string> &params, int f
     return 1;
   if (it->second == "2")
     return 2;
+  if (it->second == "3")
+    return 3;
   ok = false;
   return fallback;
+}
+
+inline int parseOptionalIntRange(const std::map<std::string, std::string> &params, const char *key,
+                                 int lo, int hi, int fallback, bool &ok) {
+  ok = true;
+  auto it = params.find(key);
+  if (it == params.end())
+    return fallback;
+  int v = fallback;
+  if (!parseQueryIntStrict(it->second, v) || v < lo || v > hi) {
+    ok = false;
+    return fallback;
+  }
+  return v;
 }
 
 inline void appendFloatArrayOrNull(std::string &json, const float *vals, bool present) {
@@ -442,32 +762,72 @@ inline Eval2PlyMoveInfo eval2PlyForAfterBoard(const GameState &parentGs, const B
   return out;
 }
 
+inline void appendRegimeSummaryJson(std::string &json, const InspectorRegimeView &r) {
+  json += "{\"tbLoaded\":";
+  json += (r.hasTb() ? "true" : "false");
+  json += ",\"isRt\":";
+  json += (r.useRtPath() ? "true" : "false");
+  json += ",\"dasBuckets\":" + std::to_string(r.numDasBuckets());
+  json += ",\"boardCount\":" + std::to_string(r.boardCount());
+  json += ",\"gamma\":" + fmtDouble(r.gamma());
+  json += ",\"discountMode\":\"" + std::string(discountModeName(r.discountMode())) + "\"";
+  json += ",\"emptyBoardValue\":"
+          + (r.hasTb() && r.emptyBoardValue() >= 0.0 ? fmtDouble(r.emptyBoardValue()) : "null");
+  json += ",\"bellmanResidual\":" + (r.hasTb() ? fmtSci(r.bellmanResidual()) : "null");
+  json += ",\"nnLoaded\":";
+  json += (r.hasNn() ? "true" : "false");
+  if (r.hasNn()) {
+    json += ",\"nnHidden\":[" + std::to_string(r.nn->h1) + "," + std::to_string(r.nn->h2) + "]";
+    json += ",\"nnOutDim\":" + std::to_string(r.nn->outDim);
+    json += ",\"nnParamCount\":" + std::to_string(r.nn->params.size());
+  } else {
+    json += ",\"nnHidden\":null,\"nnOutDim\":0,\"nnParamCount\":0";
+  }
+  json += "}";
+}
+
 inline HttpRouteResult handlePing(const std::map<std::string, std::string> &params,
                                   const InspectorContext &ctx) {
   if (!params.empty())
     return jsonError(400, "/ping does not accept query parameters");
+  const InspectorRegimeView prim = ctx.primaryRegime();
   std::string json = "{\"ok\":true";
   json += ",\"level\":" + std::to_string(ctx.activeLevel());
   json += ",\"gamma\":" + fmtDouble(ctx.activeGamma());
   json += ",\"discountMode\":\"" + std::string(discountModeName(ctx.activeDiscountMode())) + "\"";
   json += ",\"rngMode\":\"" + std::string(rngModeName(ctx.activeRngMode())) + "\"";
+  json += ",\"dualRegime\":";
+  json += (ctx.dualRegime ? "true" : "false");
+  json += ",\"isRt\":";
+  json += (ctx.anyRtLoaded() ? "true" : "false");
+  json += ",\"dasBuckets\":" + std::to_string(prim.numDasBuckets());
+  json += ",\"defaultRt\":" + std::to_string(ctx.configuredRtFrames());
+  json += ",\"defaultMargin\":" + fmtDouble(ctx.effectiveDefaultMargin());
+  json += ",\"defaultPly\":" + std::to_string(ctx.effectiveDefaultPly());
   json += ",\"tbLoaded\":";
-  json += (ctx.isTbLoaded() ? "true" : "false");
+  json += (prim.hasTb() ? "true" : "false");
   json += ",\"configuredTbPath\":\"" + jsonEscape(ctx.configuredTbPath) + "\"";
-  json += ",\"boardCount\":" + std::to_string(ctx.tb.size());
-  json +=
-      ",\"emptyBoardValue\":"
-      + (ctx.isTbLoaded() && ctx.tb.emptyBoardValue() >= 0.0 ? fmtDouble(ctx.tb.emptyBoardValue())
-                                                             : "null");
-  json += ",\"bellmanResidual\":" + (ctx.isTbLoaded() ? fmtSci(ctx.tb.bellmanResidual()) : "null");
+  json += ",\"boardCount\":" + std::to_string(prim.boardCount());
+  json += ",\"emptyBoardValue\":"
+          + (prim.hasTb() && prim.emptyBoardValue() >= 0.0 ? fmtDouble(prim.emptyBoardValue())
+                                                           : "null");
+  json += ",\"bellmanResidual\":" + (prim.hasTb() ? fmtSci(prim.bellmanResidual()) : "null");
   json += ",\"nnLoaded\":";
-  json += (ctx.isNnLoaded() ? "true" : "false");
+  json += (prim.hasNn() ? "true" : "false");
   json += ",\"configuredNnPath\":\"" + jsonEscape(ctx.configuredNnPath) + "\"";
-  if (ctx.isNnLoaded()) {
-    json += ",\"nnHidden\":[" + std::to_string(ctx.nn.h1) + "," + std::to_string(ctx.nn.h2) + "]";
-    json += ",\"nnParamCount\":" + std::to_string(ctx.nn.params.size());
+  if (prim.hasNn()) {
+    json +=
+        ",\"nnHidden\":[" + std::to_string(prim.nn->h1) + "," + std::to_string(prim.nn->h2) + "]";
+    json += ",\"nnOutDim\":" + std::to_string(prim.nn->outDim);
+    json += ",\"nnParamCount\":" + std::to_string(prim.nn->params.size());
   } else {
-    json += ",\"nnHidden\":null,\"nnParamCount\":0";
+    json += ",\"nnHidden\":null,\"nnOutDim\":0,\"nnParamCount\":0";
+  }
+  if (ctx.dualRegime) {
+    json += ",\"l18\":";
+    appendRegimeSummaryJson(json, prim);
+    json += ",\"l19\":";
+    appendRegimeSummaryJson(json, ctx.l19Regime());
   }
   json += "}";
   return {200, "application/json; charset=utf-8", std::move(json)};
@@ -477,7 +837,10 @@ inline HttpRouteResult handleReload(const std::map<std::string, std::string> &pa
                                     InspectorContext &ctx) {
   if (!params.empty())
     return jsonError(400, "/reload does not accept query parameters");
-  if (ctx.configuredTbPath.empty() && ctx.configuredNnPath.empty()) {
+  if (ctx.configuredTbPath.empty()
+      && ctx.configuredNnPath.empty()
+      && ctx.configuredTbL19Path.empty()
+      && ctx.configuredNnL19Path.empty()) {
     return jsonError(400, "No TB or NNUE path was configured at server startup");
   }
   std::string err;
@@ -487,10 +850,203 @@ inline HttpRouteResult handleReload(const std::map<std::string, std::string> &pa
   return handlePing(params, ctx);
 }
 
+struct CommonQueryParams {
+  int level = 19;
+  InspectorRegimeView reg{};
+  bool useRt = false;
+  double margin = 0.25;
+  int ply = 2;
+  int das = DAS_CHARGE_MAX;
+  int rt = 0;
+};
+
+inline bool parseCommonQueryParams(const std::map<std::string, std::string> &params,
+                                   const InspectorContext &ctx, CommonQueryParams &out,
+                                   HttpRouteResult &errOut) {
+  bool ok = true;
+  out.level = parseOptionalIntRange(params, "level", 18, 29, ctx.activeLevel(), ok);
+  if (!ok) {
+    errOut = jsonError(400, "Invalid 'level' (expected 18..29)");
+    return false;
+  }
+  out.reg = ctx.regimeForLevel(out.level);
+  out.useRt = out.reg.useRtPath();
+
+  out.margin = parseMarginParam(params, ctx.effectiveDefaultMargin(), ok);
+  if (!ok) {
+    errOut = jsonError(400, "Invalid 'margin'");
+    return false;
+  }
+  out.ply = parsePlyParam(params, ctx.effectiveDefaultPly(), ok);
+  if (!ok) {
+    errOut = jsonError(400, "Invalid 'ply' (expected 1, 2, or 3)");
+    return false;
+  }
+  out.das = parseOptionalIntRange(params, "das", 0, DAS_CHARGE_MAX, DAS_CHARGE_MAX, ok);
+  if (!ok) {
+    errOut = jsonError(400, "Invalid 'das' (expected 0..16)");
+    return false;
+  }
+  const int defaultRt = out.useRt ? ctx.configuredRtFrames() : 0;
+  out.rt = parseOptionalIntRange(params, "rt", 0, 60, defaultRt, ok);
+  if (!ok || (out.useRt && out.rt != 0 && out.rt != defaultRt) || (!out.useRt && out.rt != 0)) {
+    errOut = jsonError(400, "Invalid 'rt' for active tablebase");
+    return false;
+  }
+  return true;
+}
+
+inline void appendPieceSummaryEntryJson(std::string &json, int c, bool found, bool chosenInTb,
+                                        bool diffEval, bool diffNn, bool hasScore, double score) {
+  json += "{\"piece\":" + std::to_string(c);
+  json += ",\"pieceChar\":\"";
+  json.push_back(PIECE_CHARS[c]);
+  json += "\",\"found\":";
+  json += (found ? "true" : "false");
+  json += ",\"chosenInTb\":";
+  json += (chosenInTb ? "true" : "false");
+  json += ",\"diffEval\":";
+  json += (diffEval ? "true" : "false");
+  json += ",\"diffNn\":";
+  json += (diffNn ? "true" : "false");
+  json += ",\"hybridScore\":" + (hasScore ? fmtDouble(score) : "null");
+  json += "}";
+}
+
+inline void appendPly2MoveJson(std::string &json, int nextPiece, const CompactPlacement &p2,
+                               uint8_t lc2, bool inTb2, char tuckInput) {
+  json += "{\"rot\":" + std::to_string(p2.rot);
+  json += ",\"x\":" + std::to_string(p2.x);
+  json += ",\"y\":" + std::to_string(p2.y);
+  json += ",\"tuckInput\":\"";
+  json.push_back(tuckInput);
+  json += "\",\"lc\":" + std::to_string(lc2);
+  json += ",\"inTb\":";
+  json += (inTb2 ? "true" : "false");
+  json += ",\"cells\":";
+  appendPlacementCellsJson(json, nextPiece, p2.rot, p2.x, p2.y);
+  json += "}";
+}
+
+inline void appendEvalPly2MoveJson(std::string &json, int nextPiece,
+                                   const Eval2PlyMoveInfo &evalInfo) {
+  json += "{\"rot\":" + std::to_string(evalInfo.rot);
+  json += ",\"x\":" + std::to_string(evalInfo.x);
+  json += ",\"y\":" + std::to_string(evalInfo.y);
+  json += ",\"tuckInput\":\"";
+  json.push_back(evalInfo.tuckInput);
+  json += "\",\"lc\":" + std::to_string(evalInfo.lc);
+  json += ",\"cells\":";
+  appendPlacementCellsJson(json, nextPiece, evalInfo.rot, evalInfo.x, evalInfo.y);
+  json += "}";
+}
+
+struct MoveJsonFields {
+  int index = 0;
+  int curPiece = 0;
+  int nextPiece = 0;
+  int rot = 0;
+  int x = 0;
+  int y = 0;
+  char tuckInput = '.';
+  bool includeAfterDas = false;
+  int afterDas = 0;
+  uint8_t lc = 0;
+  const uint16_t *afterRows = nullptr;
+  bool fitsKey = false;
+  bool inTb = false;
+  bool ply2ReenteredTb = false;
+  bool includePly2Move = false;
+  CompactPlacement p2{};
+  uint8_t lc2 = 0;
+  bool inTb2 = false;
+  char p2TuckInput = '.';
+  bool includeEvalPly2 = false;
+  const Eval2PlyMoveInfo *evalInfo = nullptr;
+  double tbQ = 0.0;
+  double hybridQ = 0.0;
+  bool includeNn = false;
+  double nnQ1 = 0.0;
+  double nnQ2 = 0.0;
+  bool includeEvalQ = false;
+  double evalQ = 0.0;
+  bool isHybridBest = false;
+  bool isNnBest = false;
+  bool isEvalBest = false;
+};
+
+inline void appendMoveEntryJson(std::string &json, const MoveJsonFields &f) {
+  json += "{\"index\":" + std::to_string(f.index);
+  json += ",\"rot\":" + std::to_string(f.rot);
+  json += ",\"x\":" + std::to_string(f.x);
+  json += ",\"y\":" + std::to_string(f.y);
+  json += ",\"tuckInput\":\"";
+  json.push_back(f.tuckInput);
+  json += "\"";
+  if (f.includeAfterDas) {
+    json += ",\"afterDas\":" + std::to_string(f.afterDas);
+  }
+  json += ",\"linesCleared\":" + std::to_string(f.lc);
+  json += ",\"cells\":";
+  appendPlacementCellsJson(json, f.curPiece, f.rot, f.x, f.y);
+  json += ",\"afterBoard\":\"" + formatBoard200(f.afterRows) + "\"";
+  json += ",\"afterFitsKey\":";
+  json += (f.fitsKey ? "true" : "false");
+  json += ",\"afterInTb\":";
+  json += (f.inTb ? "true" : "false");
+  json += ",\"ply2ReenteredTb\":";
+  json += (f.ply2ReenteredTb ? "true" : "false");
+  json += ",\"ply2Move\":";
+  if (f.includePly2Move) {
+    appendPly2MoveJson(json, f.nextPiece, f.p2, f.lc2, f.inTb2, f.p2TuckInput);
+  } else {
+    json += "null";
+  }
+  json += ",\"evalPly2Move\":";
+  if (f.includeEvalPly2 && f.evalInfo != nullptr) {
+    appendEvalPly2MoveJson(json, f.nextPiece, *f.evalInfo);
+  } else {
+    json += "null";
+  }
+  json += ",\"afterHoles\":" + std::to_string(countBoardHoles20(f.afterRows));
+  json += ",\"afterMaxHeight\":" + std::to_string(boardMaxHeight20(f.afterRows));
+  json += ",\"tbQ\":" + (f.inTb ? fmtDouble(f.tbQ) : "null");
+  json += ",\"hybridQ\":" + fmtDouble(f.hybridQ);
+  json += ",\"nnQ1\":" + (f.includeNn ? fmtDouble(f.nnQ1) : "null");
+  json += ",\"nnQ2\":" + (f.includeNn ? fmtDouble(f.nnQ2) : "null");
+  json += ",\"evalQ\":" + (f.includeEvalQ ? fmtDouble(f.evalQ) : "null");
+  json += ",\"isHybridBest\":";
+  json += (f.isHybridBest ? "true" : "false");
+  json += ",\"isNnBest\":";
+  json += (f.isNnBest ? "true" : "false");
+  json += ",\"isEvalBest\":";
+  json += (f.isEvalBest ? "true" : "false");
+  json += "}";
+}
+
+inline HttpRouteResult buildStepDisagreementResponse(bool found, int stepsTaken,
+                                                     const Board20 &board, int curP, int nextP,
+                                                     bool includeDas, int curDas,
+                                                     uint64_t nextSeed) {
+  std::string json = "{\"found\":";
+  json += (found ? "true" : "false");
+  json += ",\"stepsTaken\":" + std::to_string(stepsTaken);
+  json += ",\"board\":\"" + formatBoard200(board.rows()) + "\"";
+  json += ",\"piece\":" + std::to_string(curP);
+  json += ",\"next\":" + std::to_string(nextP);
+  if (includeDas) {
+    json += ",\"das\":" + std::to_string(curDas);
+  }
+  json += ",\"nextSeed\":" + std::to_string(nextSeed);
+  json += "}";
+  return {200, "application/json; charset=utf-8", std::move(json)};
+}
+
 inline HttpRouteResult handleStateInfo(const std::map<std::string, std::string> &params,
                                        const InspectorContext &ctx) {
   std::string badKey;
-  if (!rejectUnknownParams(params, {"board", "next", "margin", "ply"}, badKey)) {
+  if (!rejectUnknownParams(
+          params, {"board", "next", "margin", "ply", "level", "das", "rt", "summary"}, badKey)) {
     return jsonError(400, "Unknown query parameter: " + badKey);
   }
   auto bIt = params.find("board");
@@ -507,28 +1063,69 @@ inline HttpRouteResult handleStateInfo(const std::map<std::string, std::string> 
       return jsonError(400, "Invalid 'next' piece");
     }
   }
+  CommonQueryParams q;
+  HttpRouteResult errRes;
+  if (!parseCommonQueryParams(params, ctx, q, errRes)) {
+    return errRes;
+  }
   bool ok = true;
-  const double margin = parseMarginParam(params, ctx.defaultMargin, ok);
+  const int wantSummary = parseOptionalIntRange(params, "summary", 0, 1, 1, ok);
   if (!ok)
-    return jsonError(400, "Invalid 'margin'");
-  const int ply = parsePlyParam(params, ctx.defaultOutPly, ok);
-  if (!ok)
-    return jsonError(400, "Invalid 'ply' (expected 1 or 2)");
+    return jsonError(400, "Invalid 'summary' (expected 0 or 1)");
+
+  const InspectorRegimeView &reg = q.reg;
+  const bool useRt = q.useRt;
+  const int reqLevel = q.level;
+  const int reqDas = q.das;
+  const int reqRt = q.rt;
+  const double margin = q.margin;
+  const int ply = q.ply;
 
   const Board20 board = Board20::fromRows(rows);
   BoardKey key{};
   const bool fitsKey = encodeBoardKey(rows, key, board.topNonEmptyRow);
+  const int K = reg.numDasBuckets();
+  const int dasBucket = useRt ? dasChargeToBucket(reqDas, K) : 0;
+
   float tbRow[NUM_PIECES] = {};
-  const bool inTb = ctx.isTbLoaded() && fitsKey && ctx.tb.lookup(key, tbRow);
-  float nnRow[NUM_PIECES] = {};
-  if (ctx.isNnLoaded()) {
-    ctx.nn.evalAll(rows, nnRow);
+  bool inTb = false;
+  if (useRt && reg.hasRtTb() && fitsKey) {
+    float rtRaw[MAX_RT_VALUES_PER_BOARD] = {};
+    if (reg.rtTb->lookup(key, rtRaw)) {
+      inTb = true;
+      for (int c = 0; c < NUM_PIECES; ++c) {
+        tbRow[c] = rtRaw[rtValueIndex(c, dasBucket, K)];
+      }
+    }
+  } else if (!useRt && reg.hasV3Tb() && fitsKey && reg.tb->lookup(key, tbRow)) {
+    inTb = true;
   }
-  const RngMode rngMode = ctx.activeRngMode();
+
+  float nnRow[NUM_PIECES] = {};
+  if (reg.hasNn()) {
+    if (useRt) {
+      float nnRaw[MAX_RT_VALUES_PER_BOARD] = {};
+      evalNnRtRow(*reg.nn, rows, K, nnRaw);
+      for (int c = 0; c < NUM_PIECES; ++c) {
+        nnRow[c] = nnRaw[rtValueIndex(c, dasBucket, K)];
+      }
+    } else {
+      reg.nn->evalAll(rows, nnRow);
+    }
+  }
+
+  const RngMode rngMode = reg.rngMode();
   const double eTb = inTb ? expectedValueFromRow(tbRow, rngMode) : 0.0;
-  const double eNn = ctx.isNnLoaded() ? expectedValueFromRow(nnRow, rngMode) : 0.0;
+  const double eNn = reg.hasNn() ? expectedValueFromRow(nnRow, rngMode) : 0.0;
 
   std::string json = "{\"board\":\"" + formatBoard200(rows) + "\"";
+  json += ",\"level\":" + std::to_string(reqLevel);
+  json += ",\"activeRegime\":\"" + std::string(reqLevel >= 19 ? "L19+" : "L18") + "\"";
+  json += ",\"isRt\":";
+  json += (useRt ? "true" : "false");
+  json += ",\"das\":" + std::to_string(reqDas);
+  json += ",\"dasBucket\":" + std::to_string(dasBucket);
+  json += ",\"dasBuckets\":" + std::to_string(K);
   json += ",\"fitsKey\":";
   json += (fitsKey ? "true" : "false");
   json += ",\"inTablebase\":";
@@ -538,61 +1135,99 @@ inline HttpRouteResult handleStateInfo(const std::map<std::string, std::string> 
   json += ",\"tbValues\":";
   appendFloatArrayOrNull(json, tbRow, inTb);
   json += ",\"nnValues\":";
-  appendFloatArrayOrNull(json, nnRow, ctx.isNnLoaded());
+  appendFloatArrayOrNull(json, nnRow, reg.hasNn());
   json += ",\"expectedTb\":" + (inTb ? fmtDouble(eTb) : "null");
-  json += ",\"expectedNn\":" + (ctx.isNnLoaded() ? fmtDouble(eNn) : "null");
-  json += ",\"expectedErr\":" + ((inTb && ctx.isNnLoaded()) ? fmtDouble(eNn - eTb) : "null");
+  json += ",\"expectedNn\":" + (reg.hasNn() ? fmtDouble(eNn) : "null");
+  json += ",\"expectedErr\":" + ((inTb && reg.hasNn()) ? fmtDouble(eNn - eTb) : "null");
 
-  // If nextPiece is provided, also report per-current-piece top-move agreement summary.
-  if (nextPiece >= 0) {
-    const int level = ctx.activeLevel();
-    const int gravity = ctx.activeGravity();
-    const double gamma = ctx.activeGamma();
-    const DiscountMode discountMode = ctx.activeDiscountMode();
-    const int startLines = (level == 19) ? 130 : 0;
-    const GameState gs = board20ToGameState(board, level, startLines, ctx.bc, ctx.aggro);
+  // If nextPiece is provided and summary=1, report per-current-piece top-move agreement summary.
+  if (nextPiece >= 0 && wantSummary != 0) {
+    const int gravity = getGravity20(reqLevel);
+    const double gamma = reg.gamma();
+    const DiscountMode discountMode = reg.discountMode();
+    const int startLines = (reqLevel >= 19) ? 130 : 0;
+    const GameState gs = board20ToGameState(board, reqLevel, startLines, ctx.bc, ctx.aggro);
     std::vector<LockPlacement> m1, m2;
-    const NnSearchConfig20 outCfg{ply, NN_DEFAULT_3PLY_TOPK};
+    const NnSearchConfig20 outCfg{ply, NN_DEFAULT_3PLY_TOPK, OutPly3Trigger::AllOut};
 
     json += ",\"pieceSummary\":[";
-    for (int c = 0; c < NUM_PIECES; ++c) {
-      if (c > 0)
-        json.push_back(',');
-      const HybridMoveChoice20 hyb = chooseHybridMove20(
-          board, c, nextPiece, gravity, gamma, ctx.isTbLoaded() ? &ctx.tb : nullptr,
-          ctx.isNnLoaded() ? &ctx.nn : nullptr, margin, rngMode, outCfg, discountMode);
-      const HybridMoveChoice20 nnOnly =
-          ctx.isNnLoaded() ? chooseHybridMove20(board, c, nextPiece, gravity, gamma,
-                                                static_cast<const MappedDasTablebase *>(nullptr),
-                                                &ctx.nn, margin, rngMode, outCfg, discountMode)
-                           : HybridMoveChoice20{};
-      const Eval2PlyResult ev =
-          chooseEval2PlyMove10Hz(gs, c, nextPiece, ctx.bc, ctx.aggro, true, m1, m2);
+    if (useRt) {
+      const DasRtMoveTables *tables = ctx.rtTablesForLevel(reqLevel);
+      RtDecisionWorkspace &ws = ctx.workspace();
+      TbNnPrecomputeOptions opts;
+      opts.dasCharge = reqDas;
+      opts.reactionTime = reqRt;
+      opts.gamma = gamma;
+      opts.discountMode = discountMode;
+      opts.outMargin = margin;
+      opts.outCfg = outCfg;
+      opts.rngMode = rngMode;
+      opts.aggro = ctx.aggro;
+      opts.stationaryLevel = true;
+      // Cap NN-only RT comparisons at 2-ply so summary=1 never triggers un-prescreened 3-ply
+      // across all 7 pieces on the single-threaded inspector server.
+      TbNnPrecomputeOptions nnOpts = opts;
+      nnOpts.outCfg.ply = std::min(ply, 2);
 
-      const bool diffEval = hyb.found
-                            && ev.hasMove
-                            && (hyb.placement.rot != ev.bestMove.rotationIndex
-                                || hyb.placement.x != ev.bestMove.x
-                                || hyb.placement.y != ev.bestMove.y);
-      const bool diffNn = hyb.found
-                          && nnOnly.found
-                          && (hyb.placement.rot != nnOnly.placement.rot
-                              || hyb.placement.x != nnOnly.placement.x
-                              || hyb.placement.y != nnOnly.placement.y);
+      for (int c = 0; c < NUM_PIECES; ++c) {
+        if (c > 0)
+          json.push_back(',');
+        const TbNnPrecomputeResult hyb =
+            (tables != nullptr)
+                ? chooseTbNnRtMove(gs, c, nextPiece, reg.hasRtTb() ? reg.rtTb : nullptr,
+                                   reg.hasNn() ? reg.nn : nullptr, *tables, ws,
+                                   reg.hasRtTb() ? opts : nnOpts, ctx.bc)
+                : TbNnPrecomputeResult{};
+        const TbNnPrecomputeResult nnOnly =
+            (tables != nullptr && reg.hasNn())
+                ? chooseTbNnRtMove(gs, c, nextPiece,
+                                   static_cast<const MappedDasRtTablebase *>(nullptr), reg.nn,
+                                   *tables, ws, nnOpts, ctx.bc)
+                : TbNnPrecomputeResult{};
+        const Eval2PlyResult ev =
+            chooseEval2PlyMove10Hz(gs, c, nextPiece, ctx.bc, ctx.aggro, true, m1, m2);
 
-      json += "{\"piece\":" + std::to_string(c);
-      json += ",\"pieceChar\":\"";
-      json.push_back(PIECE_CHARS[c]);
-      json += "\",\"found\":";
-      json += (hyb.found ? "true" : "false");
-      json += ",\"chosenInTb\":";
-      json += (hyb.chosenInTb ? "true" : "false");
-      json += ",\"diffEval\":";
-      json += (diffEval ? "true" : "false");
-      json += ",\"diffNn\":";
-      json += (diffNn ? "true" : "false");
-      json += ",\"hybridScore\":" + (hyb.found ? fmtDouble(hyb.score) : "null");
-      json += "}";
+        const bool diffEval = hyb.hasMove
+                              && ev.hasMove
+                              && (hyb.rot != ev.bestMove.rotationIndex
+                                  || hyb.x != ev.bestMove.x
+                                  || hyb.y != ev.bestMove.y);
+        const bool diffNn = hyb.hasMove
+                            && nnOnly.hasMove
+                            && (hyb.rot != nnOnly.rot || hyb.x != nnOnly.x || hyb.y != nnOnly.y);
+
+        appendPieceSummaryEntryJson(json, c, hyb.hasMove, hyb.chosenInTb, diffEval, diffNn, false,
+                                    0.0);
+      }
+    } else {
+      for (int c = 0; c < NUM_PIECES; ++c) {
+        if (c > 0)
+          json.push_back(',');
+        const HybridMoveChoice20 hyb = chooseHybridMove20(
+            board, c, nextPiece, gravity, gamma, reg.hasV3Tb() ? reg.tb : nullptr,
+            reg.hasNn() ? reg.nn : nullptr, margin, rngMode, outCfg, discountMode);
+        const HybridMoveChoice20 nnOnly =
+            reg.hasNn() ? chooseHybridMove20(board, c, nextPiece, gravity, gamma,
+                                             static_cast<const MappedDasTablebase *>(nullptr),
+                                             reg.nn, margin, rngMode, outCfg, discountMode)
+                        : HybridMoveChoice20{};
+        const Eval2PlyResult ev =
+            chooseEval2PlyMove10Hz(gs, c, nextPiece, ctx.bc, ctx.aggro, true, m1, m2);
+
+        const bool diffEval = hyb.found
+                              && ev.hasMove
+                              && (hyb.placement.rot != ev.bestMove.rotationIndex
+                                  || hyb.placement.x != ev.bestMove.x
+                                  || hyb.placement.y != ev.bestMove.y);
+        const bool diffNn = hyb.found
+                            && nnOnly.found
+                            && (hyb.placement.rot != nnOnly.placement.rot
+                                || hyb.placement.x != nnOnly.placement.x
+                                || hyb.placement.y != nnOnly.placement.y);
+
+        appendPieceSummaryEntryJson(json, c, hyb.found, hyb.chosenInTb, diffEval, diffNn, hyb.found,
+                                    hyb.score);
+      }
     }
     json += "]";
   }
@@ -601,10 +1236,361 @@ inline HttpRouteResult handleStateInfo(const std::map<std::string, std::string> 
   return {200, "application/json; charset=utf-8", std::move(json)};
 }
 
+inline HttpRouteResult handleMovesRt(const Board20 &board, const uint16_t rows[BOARD_ROWS],
+                                     int curPiece, int nextPiece, int reqLevel, int reqLines,
+                                     int reqDas, int reqRt, double margin, int ply, bool fast,
+                                     const InspectorRegimeView &reg, const InspectorContext &ctx) {
+  const DasRtMoveTables *tables = ctx.rtTablesForLevel(reqLevel);
+  if (tables == nullptr) {
+    return jsonError(500, "RT move tables unavailable for requested level");
+  }
+  const int K = reg.numDasBuckets();
+  const double gamma = reg.gamma();
+  const DiscountMode discountMode = reg.discountMode();
+  const StepDiscountTable20 disc = StepDiscountTable20::make(gamma, discountMode);
+  const RngMode rngMode = reg.rngMode();
+  const GameState parentGs = board20ToGameState(board, reqLevel, reqLines, ctx.bc, ctx.aggro);
+
+  const NnSearchConfig20 outCfg{ply, NN_DEFAULT_3PLY_TOPK, OutPly3Trigger::AllOut};
+  TbNnPrecomputeOptions opts;
+  opts.dasCharge = reqDas;
+  opts.reactionTime = reqRt;
+  opts.gamma = gamma;
+  opts.discountMode = discountMode;
+  opts.outMargin = margin;
+  opts.outCfg = outCfg;
+  opts.rngMode = rngMode;
+  opts.aggro = ctx.aggro;
+  opts.stationaryLevel = !ctx.dualRegime;
+
+  RtDecisionWorkspace &ws = ctx.workspace();
+  const TbNnPrecomputeResult hybBest =
+      chooseTbNnRtMove(parentGs, curPiece, nextPiece, reg.hasRtTb() ? reg.rtTb : nullptr,
+                       reg.hasNn() ? reg.nn : nullptr, *tables, ws, opts, ctx.bc);
+
+  const int nCells = hybBest.hasMove ? ws.numCells() : 0;
+
+  // chooseTbNnRtMove leaves `ws` populated for ply-1 (its cells and Q-table), so we recover the
+  // committed reaction-time phantom (or early-lock status) and all per-next-piece adjustment
+  // targets directly from `ws` with zero extra search work.
+  bool hybHasPhantom = false;
+  bool hybEarlyLock = false;
+  DasStartState hybPhantom{};
+  struct AdjBranch {
+    int cellIdx = -1;
+    uint8_t nextMask = 0U;
+  };
+  std::vector<AdjBranch> adjBranches;
+  if (hybBest.hasMove && reqRt > 0) {
+    const auto transProb = detail::buildTransitionProbMatrix(rngMode);
+    const RtDecisionWorkspace::Choice ch =
+        ws.chooseActionRuntime(0, K, transProb[static_cast<size_t>(curPiece)]);
+    if (ch.any) {
+      if (ch.isEarly) {
+        hybEarlyLock = true;
+      } else if (ch.index >= 0 && ch.index < ws.result(0).numAdjStates) {
+        hybPhantom = ws.result(0).adjStates[ch.index];
+        hybHasPhantom = true;
+        for (int n = 0; n < NUM_PIECES; ++n) {
+          const int cid = ch.cellForNext[n];
+          if (cid < 0 || cid >= nCells)
+            continue;
+          bool merged = false;
+          for (AdjBranch &br : adjBranches) {
+            if (br.cellIdx == cid) {
+              br.nextMask = static_cast<uint8_t>(br.nextMask | (1U << n));
+              merged = true;
+              break;
+            }
+          }
+          if (!merged) {
+            adjBranches.push_back({cid, static_cast<uint8_t>(1U << n)});
+          }
+        }
+      }
+    }
+  }
+
+  BoardKey curBoardKey{};
+  const bool curFitsKey = encodeBoardKey(rows, curBoardKey, board.topNonEmptyRow);
+  bool curInTb = false;
+  if (reg.hasRtTb() && curFitsKey) {
+    float tmpRow[MAX_RT_VALUES_PER_BOARD];
+    curInTb = reg.rtTb->lookup(curBoardKey, tmpRow);
+  }
+
+  // Recover each reachable cell's best ending DAS charge from ws.result(0).
+  std::vector<int> cellBestDas(static_cast<size_t>(nCells), 0);
+  if (nCells > 0) {
+    const DasRtSearchResult &sr = ws.result(0);
+    for (int e = 0; e < sr.numEarlyMoves; ++e) {
+      const int cl = ws.localCellOf(0, sr.earlyMoves[e].cellIdx);
+      if (cl >= 0 && cl < nCells) {
+        cellBestDas[static_cast<size_t>(cl)] = std::max(
+            cellBestDas[static_cast<size_t>(cl)], static_cast<int>(sr.earlyMoves[e].dasAfter));
+      }
+    }
+    const int totalAdj = sr.adjMoveOffset[sr.numAdjStates];
+    for (int e = 0; e < totalAdj; ++e) {
+      const int cl = ws.localCellOf(0, sr.adjEdges[e].cellIdx);
+      if (cl >= 0 && cl < nCells) {
+        cellBestDas[static_cast<size_t>(cl)] = std::max(cellBestDas[static_cast<size_t>(cl)],
+                                                        static_cast<int>(sr.adjEdges[e].dasAfter));
+      }
+    }
+  }
+
+  struct RtMoveView {
+    int rot = 0;
+    int x = 0;
+    int y = 0;
+    int afterDas = 0;
+    uint8_t lc = 0;
+    uint16_t afterRows[BOARD_ROWS] = {};
+    bool fitsKey = false;
+    bool inTb = false;
+    bool isHybBest = false;
+    bool ply2ReenteredTb = false;
+    double tbQ = 0.0;
+    double hybridQ = 0.0;
+    double nnQ1 = 0.0;
+    double nnQ2 = 0.0;
+    detail::Ply2HybridEval20 ply2{};
+    Eval2PlyMoveInfo evalInfo{};
+  };
+
+  std::vector<RtMoveView> views(static_cast<size_t>(nCells));
+  bool anyInTb = false;
+  for (int i = 0; i < nCells; ++i) {
+    auto &mv = views[static_cast<size_t>(i)];
+    const RtDecisionWorkspace::Cell &cl = ws.cell(i);
+    mv.rot = static_cast<int>(cl.rot);
+    mv.x = static_cast<int>(cl.x);
+    mv.y = static_cast<int>(cl.y);
+    mv.isHybBest =
+        hybBest.hasMove && mv.rot == hybBest.rot && mv.x == hybBest.x && mv.y == hybBest.y;
+    mv.afterDas = mv.isHybBest ? hybBest.dasChargeAfter : cellBestDas[static_cast<size_t>(i)];
+    mv.lc = applyPlacement20(board, curPiece, mv.rot, mv.x, mv.y, mv.afterRows);
+    const int sr =
+        (mv.lc == 0) ? std::max(0, std::min(static_cast<int>(board.topNonEmptyRow), mv.y)) : 0;
+    BoardKey ak{};
+    mv.fitsKey = encodeBoardKey(mv.afterRows, ak, sr);
+    const int kb = dasChargeToBucket(mv.afterDas, K);
+    const double rew = REWARD_NORM_TETRIS[mv.lc];
+    const double dFac = disc.f[mv.lc];
+    if (reg.hasRtTb() && mv.fitsKey) {
+      float tbRow[MAX_RT_VALUES_PER_BOARD] = {};
+      if (reg.rtTb->lookup(ak, tbRow)) {
+        mv.inTb = true;
+        anyInTb = true;
+        mv.tbQ = rew + dFac * static_cast<double>(tbRow[rtValueIndex(nextPiece, kb, K)]);
+      }
+    }
+    mv.hybridQ = ws.q(i)[rtValueIndex(nextPiece, kb, K)];
+  }
+
+  bool anyTbGrounded = anyInTb;
+  if (!fast && ply >= 2 && nCells > 0) {
+    DasMoveList pl2;
+    for (int i = 0; i < nCells; ++i) {
+      auto &mv = views[static_cast<size_t>(i)];
+      if (!mv.inTb) {
+        const int kb = dasChargeToBucket(mv.afterDas, K);
+        detail::Ply2HybridEval20 p2Arr[MAX_DAS_BUCKETS];
+        detail::bestReplyHybrid2PlyRtMultiBucket20(
+            Board20::fromRows(mv.afterRows), nextPiece, static_cast<uint8_t>(1U << kb), K, *tables,
+            disc, reg.hasRtTb() ? reg.rtTb : nullptr, reg.hasNn() ? reg.nn : nullptr, margin,
+            rngMode, pl2, anyTbGrounded, p2Arr);
+        mv.ply2 = p2Arr[kb];
+        if (mv.ply2.anyInTb) {
+          anyTbGrounded = true;
+        }
+      }
+    }
+  }
+
+  std::vector<LockPlacement> m2Buf;
+  if (!fast)
+    m2Buf.reserve(64);
+  DasMoveList nnPl2;
+  int bestNnIdx = -1, bestEvalIdx = -1;
+  double bestNnQ = -std::numeric_limits<double>::infinity();
+  double bestEvalQ = -std::numeric_limits<double>::infinity();
+
+  for (int i = 0; i < nCells; ++i) {
+    auto &mv = views[static_cast<size_t>(i)];
+    const int kb = dasChargeToBucket(mv.afterDas, K);
+    const double rew = REWARD_NORM_TETRIS[mv.lc];
+    const double dFac = disc.f[mv.lc];
+    if (!mv.inTb && !fast && ply >= 2) {
+      mv.ply2ReenteredTb = anyTbGrounded && mv.ply2.bestGroundedFromTb;
+    }
+    if (!fast && reg.hasNn()) {
+      const Board20 bAfter = Board20::fromRows(mv.afterRows);
+      float nnRaw[MAX_RT_VALUES_PER_BOARD] = {};
+      evalNnRtRow(*reg.nn, mv.afterRows, K, nnRaw);
+      const bool canSpawn =
+          !collides20(bAfter, nextPiece, SPAWN_COL, PIECES_20[nextPiece].initialY, 0);
+      mv.nnQ1 =
+          rew
+          + dFac
+                * (canSpawn
+                       ? std::max(0.0, static_cast<double>(nnRaw[rtValueIndex(nextPiece, kb, K)]))
+                       : 0.0);
+      mv.nnQ2 = rew
+                + dFac
+                      * detail::bestReplyNn2PlyRt20(bAfter, nextPiece, kb, K, *tables, disc,
+                                                    *reg.nn, rngMode, nnPl2);
+      const double chosenNnQ = (ply >= 2) ? mv.nnQ2 : mv.nnQ1;
+      if (bestNnIdx < 0 || chosenNnQ > bestNnQ) {
+        bestNnQ = chosenNnQ;
+        bestNnIdx = i;
+      }
+    }
+    if (!fast) {
+      mv.evalInfo = eval2PlyForAfterBoard(parentGs, Board20::fromRows(mv.afterRows), mv.lc,
+                                          nextPiece, ctx, m2Buf);
+      if (bestEvalIdx < 0 || mv.evalInfo.score > bestEvalQ) {
+        bestEvalQ = mv.evalInfo.score;
+        bestEvalIdx = i;
+      }
+    }
+  }
+
+  std::string json;
+  json.reserve(640 + static_cast<size_t>(nCells) * 440);
+  json += "{\"board\":\"" + formatBoard200(rows) + "\"";
+  json += ",\"piece\":" + std::to_string(curPiece);
+  json += ",\"pieceChar\":\"";
+  json.push_back(PIECE_CHARS[curPiece]);
+  json += "\",\"next\":" + std::to_string(nextPiece);
+  json += ",\"nextChar\":\"";
+  json.push_back(PIECE_CHARS[nextPiece]);
+  json += "\",\"level\":" + std::to_string(reqLevel);
+  json += ",\"activeRegime\":\"" + std::string(reqLevel >= 19 ? "L19+" : "L18") + "\"";
+  json += ",\"isRt\":true";
+  json += ",\"rt\":" + std::to_string(reqRt);
+  json += ",\"das\":" + std::to_string(reqDas);
+  json += ",\"dasBucket\":" + std::to_string(dasChargeToBucket(reqDas, K));
+  json += ",\"dasBuckets\":" + std::to_string(K);
+  json += ",\"hybChosenInTb\":";
+  json += (hybBest.chosenInTb ? "true" : "false");
+  json += ",\"hybUsedAllOut\":";
+  json += (hybBest.usedAllOutFallback ? "true" : "false");
+  json += ",\"hybUsedPly3\":";
+  json += (hybBest.usedPly3 ? "true" : "false");
+  json += ",\"hybDasAfter\":" + std::to_string(hybBest.hasMove ? hybBest.dasChargeAfter : reqDas);
+  json += ",\"hybEarlyLock\":";
+  json += (hybEarlyLock ? "true" : "false");
+  json += ",\"hybPhantom\":";
+  if (hybHasPhantom) {
+    const bool adjusted = (static_cast<int>(hybPhantom.rot) != hybBest.rot
+                           || static_cast<int>(hybPhantom.x) != hybBest.x);
+    json += "{\"rot\":" + std::to_string(hybPhantom.rot);
+    json += ",\"x\":" + std::to_string(hybPhantom.x);
+    json += ",\"y\":" + std::to_string(hybPhantom.y);
+    json += ",\"frame\":" + std::to_string(hybPhantom.frame);
+    json += ",\"das\":" + std::to_string(hybPhantom.dasCharge);
+    json += ",\"adjusted\":";
+    json += (adjusted ? "true" : "false");
+    json += ",\"cells\":";
+    appendPlacementCellsJson(json, curPiece, static_cast<int>(hybPhantom.rot),
+                             static_cast<int>(hybPhantom.x), static_cast<int>(hybPhantom.y));
+    json += "}";
+  } else {
+    json += "null";
+  }
+  json += ",\"hybAdjTargets\":[";
+  for (size_t bi = 0; bi < adjBranches.size(); ++bi) {
+    if (bi > 0)
+      json.push_back(',');
+    const AdjBranch &br = adjBranches[bi];
+    const RtDecisionWorkspace::Cell &cl = ws.cell(br.cellIdx);
+    const bool isActual = ((br.nextMask >> nextPiece) & 1U) != 0U;
+    json += "{\"rot\":" + std::to_string(cl.rot);
+    json += ",\"x\":" + std::to_string(cl.x);
+    json += ",\"y\":" + std::to_string(cl.y);
+    json += ",\"isActualNext\":";
+    json += (isActual ? "true" : "false");
+    json += ",\"nextPieces\":[";
+    bool firstN = true;
+    for (int n = 0; n < NUM_PIECES; ++n) {
+      if (((br.nextMask >> n) & 1U) == 0U)
+        continue;
+      if (!firstN)
+        json.push_back(',');
+      firstN = false;
+      json.push_back('"');
+      json.push_back(PIECE_CHARS[n]);
+      json.push_back('"');
+    }
+    json += "],\"cells\":";
+    appendPlacementCellsJson(json, curPiece, static_cast<int>(cl.rot), static_cast<int>(cl.x),
+                             static_cast<int>(cl.y));
+    json += "}";
+  }
+  json += "]";
+  json += ",\"boardMaxHeight\":" + std::to_string(boardMaxHeight20(rows));
+  json += ",\"boardHoles\":" + std::to_string(countBoardHoles20(rows));
+  json += ",\"boardFitsKey\":";
+  json += (curFitsKey ? "true" : "false");
+  json += ",\"boardInTb\":";
+  json += (curInTb ? "true" : "false");
+  json += ",\"anyInTb\":";
+  json += (anyInTb ? "true" : "false");
+  json += ",\"moves\":[";
+
+  for (int i = 0; i < nCells; ++i) {
+    if (i > 0)
+      json.push_back(',');
+    const auto &mv = views[static_cast<size_t>(i)];
+    MoveJsonFields f;
+    f.index = i;
+    f.curPiece = curPiece;
+    f.nextPiece = nextPiece;
+    f.rot = mv.rot;
+    f.x = mv.x;
+    f.y = mv.y;
+    f.tuckInput = '.';
+    f.includeAfterDas = true;
+    f.afterDas = mv.afterDas;
+    f.lc = mv.lc;
+    f.afterRows = mv.afterRows;
+    f.fitsKey = mv.fitsKey;
+    f.inTb = mv.inTb;
+    f.ply2ReenteredTb = mv.ply2ReenteredTb;
+    f.includePly2Move = (!fast && !mv.inTb && ply >= 2 && mv.ply2.hasMove);
+    if (f.includePly2Move) {
+      f.p2 = anyTbGrounded ? mv.ply2.bestGroundedMove : mv.ply2.bestAllOutMove;
+      f.lc2 = anyTbGrounded ? mv.ply2.bestGroundedLc : mv.ply2.bestAllOutLc;
+      f.inTb2 = anyTbGrounded && mv.ply2.bestGroundedFromTb;
+      f.p2TuckInput = '.';
+    }
+    f.includeEvalPly2 = (!fast && mv.evalInfo.hasMove);
+    f.evalInfo = &mv.evalInfo;
+    f.tbQ = mv.tbQ;
+    f.hybridQ = mv.hybridQ;
+    f.includeNn = (!fast && reg.hasNn());
+    f.nnQ1 = mv.nnQ1;
+    f.nnQ2 = mv.nnQ2;
+    f.includeEvalQ = !fast;
+    f.evalQ = mv.evalInfo.score;
+    f.isHybridBest = mv.isHybBest;
+    f.isNnBest = (!fast && i == bestNnIdx);
+    f.isEvalBest = (!fast && i == bestEvalIdx);
+    appendMoveEntryJson(json, f);
+  }
+  json += "]}";
+  return {200, "application/json; charset=utf-8", std::move(json)};
+}
+
 inline HttpRouteResult handleMoves(const std::map<std::string, std::string> &params,
                                    const InspectorContext &ctx) {
   std::string badKey;
-  if (!rejectUnknownParams(params, {"board", "piece", "next", "margin", "ply"}, badKey)) {
+  if (!rejectUnknownParams(
+          params,
+          {"board", "piece", "next", "margin", "ply", "level", "lines", "das", "rt", "fast"},
+          badKey)) {
     return jsonError(400, "Unknown query parameter: " + badKey);
   }
   auto bIt = params.find("board");
@@ -622,31 +1608,46 @@ inline HttpRouteResult handleMoves(const std::map<std::string, std::string> &par
   if (!parsePieceStrict(nIt->second, nextPiece))
     return jsonError(400, "Invalid 'next'");
 
+  CommonQueryParams q;
+  HttpRouteResult errRes;
+  if (!parseCommonQueryParams(params, ctx, q, errRes)) {
+    return errRes;
+  }
   bool ok = true;
-  const double margin = parseMarginParam(params, ctx.defaultMargin, ok);
+  const int defaultLines = (q.level >= 19) ? 130 : 0;
+  const int reqLines = parseOptionalIntRange(params, "lines", 0, 999, defaultLines, ok);
   if (!ok)
-    return jsonError(400, "Invalid 'margin'");
-  const int ply = parsePlyParam(params, ctx.defaultOutPly, ok);
+    return jsonError(400, "Invalid 'lines' (expected 0..999)");
+  const int fastFlag = parseOptionalIntRange(params, "fast", 0, 1, 0, ok);
   if (!ok)
-    return jsonError(400, "Invalid 'ply'");
+    return jsonError(400, "Invalid 'fast' (expected 0 or 1)");
+
+  const bool fast = (fastFlag != 0);
+  const InspectorRegimeView &reg = q.reg;
+  const int reqLevel = q.level;
+  const double margin = q.margin;
+  const int ply = q.ply;
 
   const Board20 board = Board20::fromRows(rows);
-  const int level = ctx.activeLevel();
-  const int gravity = ctx.activeGravity();
-  const double gamma = ctx.activeGamma();
-  const DiscountMode discountMode = ctx.activeDiscountMode();
+  if (q.useRt) {
+    return handleMovesRt(board, rows, curPiece, nextPiece, reqLevel, reqLines, q.das, q.rt, margin,
+                         ply, fast, reg, ctx);
+  }
+
+  const int gravity = getGravity20(reqLevel);
+  const double gamma = reg.gamma();
+  const DiscountMode discountMode = reg.discountMode();
   const StepDiscountTable20 disc = StepDiscountTable20::make(gamma, discountMode);
-  const RngMode rngMode = ctx.activeRngMode();
-  const int startLines = (level == 19) ? 130 : 0;
-  const GameState parentGs = board20ToGameState(board, level, startLines, ctx.bc, ctx.aggro);
+  const RngMode rngMode = reg.rngMode();
+  const GameState parentGs = board20ToGameState(board, reqLevel, reqLines, ctx.bc, ctx.aggro);
 
   PlacementList pl;
   findPlacements10Hz(board, curPiece, gravity, pl);
 
-  const NnSearchConfig20 outCfg{ply, NN_DEFAULT_3PLY_TOPK};
+  const NnSearchConfig20 outCfg{ply, NN_DEFAULT_3PLY_TOPK, OutPly3Trigger::AllOut};
   const HybridMoveChoice20 hybBest = chooseHybridMove20(
-      board, curPiece, nextPiece, gravity, gamma, ctx.isTbLoaded() ? &ctx.tb : nullptr,
-      ctx.isNnLoaded() ? &ctx.nn : nullptr, margin, rngMode, outCfg, discountMode);
+      board, curPiece, nextPiece, gravity, gamma, reg.hasV3Tb() ? reg.tb : nullptr,
+      reg.hasNn() ? reg.nn : nullptr, margin, rngMode, outCfg, discountMode);
 
   struct MoveView {
     CompactPlacement p;
@@ -677,21 +1678,21 @@ inline HttpRouteResult handleMoves(const std::map<std::string, std::string> &par
     mv.inTb = false;
     mv.ply2ReenteredTb = false;
     mv.tbVal = 0.0f;
-    if (ctx.isTbLoaded() && mv.fitsKey && ctx.tb.lookupPiece(ak, nextPiece, mv.tbVal)) {
+    if (reg.hasV3Tb() && mv.fitsKey && reg.tb->lookupPiece(ak, nextPiece, mv.tbVal)) {
       mv.inTb = true;
       anyInTb = true;
     }
   }
 
   bool anyTbGrounded = anyInTb;
-  if (ply == 2) {
+  if (!fast && ply >= 2) {
     PlacementList pl2;
     for (int i = 0; i < pl.count; ++i) {
       auto &mv = views[static_cast<size_t>(i)];
       if (!mv.inTb) {
         mv.ply2 = detail::bestReplyHybrid2Ply20(
-            mv.afterRows, nextPiece, gravity, gamma, ctx.isTbLoaded() ? &ctx.tb : nullptr,
-            ctx.isNnLoaded() ? &ctx.nn : nullptr, margin, rngMode, pl2, discountMode);
+            mv.afterRows, nextPiece, gravity, gamma, reg.hasV3Tb() ? reg.tb : nullptr,
+            reg.hasNn() ? reg.nn : nullptr, margin, rngMode, pl2, discountMode);
         if (mv.ply2.anyInTb) {
           anyTbGrounded = true;
         }
@@ -700,7 +1701,8 @@ inline HttpRouteResult handleMoves(const std::map<std::string, std::string> &par
   }
 
   std::vector<LockPlacement> m2Buf;
-  m2Buf.reserve(64);
+  if (!fast)
+    m2Buf.reserve(64);
   int bestNnIdx = -1, bestEvalIdx = -1;
   double bestNnQ = -std::numeric_limits<double>::infinity();
   double bestEvalQ = -std::numeric_limits<double>::infinity();
@@ -710,43 +1712,48 @@ inline HttpRouteResult handleMoves(const std::map<std::string, std::string> &par
     const double rew = REWARD_NORM_TETRIS[mv.lc];
     const double dFac = disc.f[mv.lc];
     mv.tbQ = mv.inTb ? (rew + dFac * static_cast<double>(mv.tbVal)) : rew;
-    mv.nnQ1 = ctx.isNnLoaded() ? scoreMoveNn1Ply20(mv.afterRows, mv.lc, nextPiece, gravity, gamma,
-                                                   ctx.nn, discountMode)
-                               : 0.0;
-    mv.nnQ2 = ctx.isNnLoaded() ? scoreMoveNn2Ply20(mv.afterRows, mv.lc, nextPiece, gravity, gamma,
-                                                   ctx.nn, rngMode, discountMode)
-                               : 0.0;
-    const double chosenNnQ = (ply == 2) ? mv.nnQ2 : mv.nnQ1;
-    if (mv.inTb) {
-      mv.hybridQ = mv.tbQ;
-    } else if (ply == 2) {
-      mv.hybridQ = rew + dFac * (anyTbGrounded ? mv.ply2.bestIfTbGrounded : mv.ply2.bestIfAllOut);
-      mv.ply2ReenteredTb = anyTbGrounded && mv.ply2.bestGroundedFromTb;
-    } else if (ctx.isNnLoaded()) {
-      if (anyInTb) {
-        if (std::isfinite(margin)) {
-          const double estCont = std::max(0.0, (chosenNnQ - rew) / std::max(1e-12, dFac));
-          mv.hybridQ = rew + dFac * std::max(0.0, estCont - std::max(0.0, margin));
+    if (!fast) {
+      mv.nnQ1 = reg.hasNn() ? scoreMoveNn1Ply20(mv.afterRows, mv.lc, nextPiece, gravity, gamma,
+                                                *reg.nn, discountMode)
+                            : 0.0;
+      mv.nnQ2 = reg.hasNn() ? scoreMoveNn2Ply20(mv.afterRows, mv.lc, nextPiece, gravity, gamma,
+                                                *reg.nn, rngMode, discountMode)
+                            : 0.0;
+      const double chosenNnQ = (ply >= 2) ? mv.nnQ2 : mv.nnQ1;
+      if (mv.inTb) {
+        mv.hybridQ = mv.tbQ;
+      } else if (ply >= 2) {
+        mv.hybridQ = rew + dFac * (anyTbGrounded ? mv.ply2.bestIfTbGrounded : mv.ply2.bestIfAllOut);
+        mv.ply2ReenteredTb = anyTbGrounded && mv.ply2.bestGroundedFromTb;
+      } else if (reg.hasNn()) {
+        if (anyInTb) {
+          if (std::isfinite(margin)) {
+            const double estCont = std::max(0.0, (chosenNnQ - rew) / std::max(1e-12, dFac));
+            mv.hybridQ = rew + dFac * std::max(0.0, estCont - std::max(0.0, margin));
+          } else {
+            mv.hybridQ = rew;
+          }
         } else {
-          mv.hybridQ = rew;
+          mv.hybridQ = chosenNnQ;
         }
       } else {
-        mv.hybridQ = chosenNnQ;
+        mv.hybridQ = rew;
+      }
+
+      mv.evalInfo = eval2PlyForAfterBoard(parentGs, Board20::fromRows(mv.afterRows), mv.lc,
+                                          nextPiece, ctx, m2Buf);
+      if (bestEvalIdx < 0 || mv.evalInfo.score > bestEvalQ) {
+        bestEvalQ = mv.evalInfo.score;
+        bestEvalIdx = i;
+      }
+      if (reg.hasNn() && (bestNnIdx < 0 || chosenNnQ > bestNnQ)) {
+        bestNnQ = chosenNnQ;
+        bestNnIdx = i;
       }
     } else {
-      mv.hybridQ = rew;
-    }
-
-    mv.evalInfo = eval2PlyForAfterBoard(parentGs, Board20::fromRows(mv.afterRows), mv.lc, nextPiece,
-                                        ctx, m2Buf);
-
-    if (ctx.isNnLoaded() && (bestNnIdx < 0 || chosenNnQ > bestNnQ)) {
-      bestNnQ = chosenNnQ;
-      bestNnIdx = i;
-    }
-    if (bestEvalIdx < 0 || mv.evalInfo.score > bestEvalQ) {
-      bestEvalQ = mv.evalInfo.score;
-      bestEvalIdx = i;
+      mv.nnQ1 = 0.0;
+      mv.nnQ2 = 0.0;
+      mv.hybridQ = mv.inTb ? mv.tbQ : rew;
     }
   }
 
@@ -759,7 +1766,9 @@ inline HttpRouteResult handleMoves(const std::map<std::string, std::string> &par
   json += "\",\"next\":" + std::to_string(nextPiece);
   json += ",\"nextChar\":\"";
   json.push_back(PIECE_CHARS[nextPiece]);
-  json += "\",\"level\":" + std::to_string(level);
+  json += "\",\"level\":" + std::to_string(reqLevel);
+  json += ",\"activeRegime\":\"" + std::string(reqLevel >= 19 ? "L19+" : "L18") + "\"";
+  json += ",\"isRt\":false,\"rt\":0,\"das\":16";
   json += ",\"anyInTb\":";
   json += (anyInTb ? "true" : "false");
   json += ",\"moves\":[";
@@ -772,67 +1781,40 @@ inline HttpRouteResult handleMoves(const std::map<std::string, std::string> &par
                            && mv.p.rot == hybBest.placement.rot
                            && mv.p.x == hybBest.placement.x
                            && mv.p.y == hybBest.placement.y;
-    json += "{\"index\":" + std::to_string(i);
-    json += ",\"rot\":" + std::to_string(mv.p.rot);
-    json += ",\"x\":" + std::to_string(mv.p.x);
-    json += ",\"y\":" + std::to_string(mv.p.y);
-    json += ",\"tuckInput\":\"";
-    json.push_back(mv.p.tuckInput);
-    json += "\",\"linesCleared\":" + std::to_string(mv.lc);
-    json += ",\"afterBoard\":\"" + formatBoard200(mv.afterRows) + "\"";
-    json += ",\"afterFitsKey\":";
-    json += (mv.fitsKey ? "true" : "false");
-    json += ",\"afterInTb\":";
-    json += (mv.inTb ? "true" : "false");
-    json += ",\"ply2ReenteredTb\":";
-    json += (mv.ply2ReenteredTb ? "true" : "false");
-    json += ",\"ply2Move\":";
-    if (!mv.inTb && ply == 2 && mv.ply2.hasMove) {
-      const CompactPlacement p2 = anyTbGrounded ? mv.ply2.bestGroundedMove : mv.ply2.bestAllOutMove;
-      const uint8_t lc2 = anyTbGrounded ? mv.ply2.bestGroundedLc : mv.ply2.bestAllOutLc;
-      const bool inTb2 = anyTbGrounded && mv.ply2.bestGroundedFromTb;
-      json += "{\"rot\":" + std::to_string(p2.rot);
-      json += ",\"x\":" + std::to_string(p2.x);
-      json += ",\"y\":" + std::to_string(p2.y);
-      json += ",\"tuckInput\":\"";
-      json.push_back(p2.tuckInput);
-      json += "\",\"lc\":" + std::to_string(lc2);
-      json += ",\"inTb\":";
-      json += (inTb2 ? "true" : "false");
-      json += ",\"cells\":";
-      appendPlacementCellsJson(json, nextPiece, p2.rot, p2.x, p2.y);
-      json += "}";
-    } else {
-      json += "null";
+    MoveJsonFields f;
+    f.index = i;
+    f.curPiece = curPiece;
+    f.nextPiece = nextPiece;
+    f.rot = mv.p.rot;
+    f.x = mv.p.x;
+    f.y = mv.p.y;
+    f.tuckInput = mv.p.tuckInput;
+    f.includeAfterDas = false;
+    f.lc = mv.lc;
+    f.afterRows = mv.afterRows;
+    f.fitsKey = mv.fitsKey;
+    f.inTb = mv.inTb;
+    f.ply2ReenteredTb = mv.ply2ReenteredTb;
+    f.includePly2Move = (!fast && !mv.inTb && ply >= 2 && mv.ply2.hasMove);
+    if (f.includePly2Move) {
+      f.p2 = anyTbGrounded ? mv.ply2.bestGroundedMove : mv.ply2.bestAllOutMove;
+      f.lc2 = anyTbGrounded ? mv.ply2.bestGroundedLc : mv.ply2.bestAllOutLc;
+      f.inTb2 = anyTbGrounded && mv.ply2.bestGroundedFromTb;
+      f.p2TuckInput = f.p2.tuckInput;
     }
-    json += ",\"evalPly2Move\":";
-    if (mv.evalInfo.hasMove) {
-      json += "{\"rot\":" + std::to_string(mv.evalInfo.rot);
-      json += ",\"x\":" + std::to_string(mv.evalInfo.x);
-      json += ",\"y\":" + std::to_string(mv.evalInfo.y);
-      json += ",\"tuckInput\":\"";
-      json.push_back(mv.evalInfo.tuckInput);
-      json += "\",\"lc\":" + std::to_string(mv.evalInfo.lc);
-      json += ",\"cells\":";
-      appendPlacementCellsJson(json, nextPiece, mv.evalInfo.rot, mv.evalInfo.x, mv.evalInfo.y);
-      json += "}";
-    } else {
-      json += "null";
-    }
-    json += ",\"afterHoles\":" + std::to_string(countBoardHoles20(mv.afterRows));
-    json += ",\"afterMaxHeight\":" + std::to_string(boardMaxHeight20(mv.afterRows));
-    json += ",\"tbQ\":" + (mv.inTb ? fmtDouble(mv.tbQ) : "null");
-    json += ",\"hybridQ\":" + fmtDouble(mv.hybridQ);
-    json += ",\"nnQ1\":" + (ctx.isNnLoaded() ? fmtDouble(mv.nnQ1) : "null");
-    json += ",\"nnQ2\":" + (ctx.isNnLoaded() ? fmtDouble(mv.nnQ2) : "null");
-    json += ",\"evalQ\":" + fmtDouble(mv.evalInfo.score);
-    json += ",\"isHybridBest\":";
-    json += (isHybBest ? "true" : "false");
-    json += ",\"isNnBest\":";
-    json += (i == bestNnIdx ? "true" : "false");
-    json += ",\"isEvalBest\":";
-    json += (i == bestEvalIdx ? "true" : "false");
-    json += "}";
+    f.includeEvalPly2 = (!fast && mv.evalInfo.hasMove);
+    f.evalInfo = &mv.evalInfo;
+    f.tbQ = mv.tbQ;
+    f.hybridQ = mv.hybridQ;
+    f.includeNn = (!fast && reg.hasNn());
+    f.nnQ1 = mv.nnQ1;
+    f.nnQ2 = mv.nnQ2;
+    f.includeEvalQ = !fast;
+    f.evalQ = mv.evalInfo.score;
+    f.isHybridBest = isHybBest;
+    f.isNnBest = (!fast && i == bestNnIdx);
+    f.isEvalBest = (!fast && i == bestEvalIdx);
+    appendMoveEntryJson(json, f);
   }
   json += "]}";
   return {200, "application/json; charset=utf-8", std::move(json)};
@@ -844,7 +1826,8 @@ inline HttpRouteResult handleStepDisagreement(const std::map<std::string, std::s
                                               const InspectorContext &ctx) {
   std::string badKey;
   if (!rejectUnknownParams(params,
-                           {"board", "piece", "next", "mode", "seed", "maxSteps", "margin", "ply"},
+                           {"board", "piece", "next", "mode", "seed", "maxSteps", "margin", "ply",
+                            "level", "das", "rt"},
                            badKey)) {
     return jsonError(400, "Unknown query parameter: " + badKey);
   }
@@ -863,6 +1846,18 @@ inline HttpRouteResult handleStepDisagreement(const std::map<std::string, std::s
   if (!parsePieceStrict(nIt->second, nextP))
     return jsonError(400, "Invalid 'next'");
 
+  CommonQueryParams q;
+  HttpRouteResult errRes;
+  if (!parseCommonQueryParams(params, ctx, q, errRes)) {
+    return errRes;
+  }
+  const InspectorRegimeView &reg = q.reg;
+  const bool useRt = q.useRt;
+  const int reqLevel = q.level;
+  const double margin = q.margin;
+  const int ply = q.ply;
+  int curDas = q.das;
+
   std::string mode = "tb-vs-eval";
   auto mIt = params.find("mode");
   if (mIt != params.end()) {
@@ -871,7 +1866,7 @@ inline HttpRouteResult handleStepDisagreement(const std::map<std::string, std::s
     }
     mode = mIt->second;
   }
-  if ((mode == "tb-vs-nn" || mode == "nn-vs-eval") && !ctx.isNnLoaded()) {
+  if ((mode == "tb-vs-nn" || mode == "nn-vs-eval") && !reg.hasNn()) {
     return jsonError(400, "Requested mode requires a loaded NNUE model");
   }
 
@@ -890,33 +1885,83 @@ inline HttpRouteResult handleStepDisagreement(const std::map<std::string, std::s
     }
   }
 
-  bool ok = true;
-  const double margin = parseMarginParam(params, ctx.defaultMargin, ok);
-  if (!ok)
-    return jsonError(400, "Invalid 'margin'");
-  const int ply = parsePlyParam(params, ctx.defaultOutPly, ok);
-  if (!ok)
-    return jsonError(400, "Invalid 'ply'");
+  const int gravity = getGravity20(reqLevel);
+  const double gamma = reg.gamma();
+  const DiscountMode discountMode = reg.discountMode();
+  const RngMode rngMode = reg.rngMode();
+  const int startLines = (reqLevel >= 19) ? 130 : 0;
+  const NnSearchConfig20 outCfg{ply, NN_DEFAULT_3PLY_TOPK, OutPly3Trigger::AllOut};
 
-  const int level = ctx.activeLevel();
-  const int gravity = ctx.activeGravity();
-  const double gamma = ctx.activeGamma();
-  const DiscountMode discountMode = ctx.activeDiscountMode();
-  const RngMode rngMode = ctx.activeRngMode();
-  const int startLines = (level == 19) ? 130 : 0;
-  const NnSearchConfig20 outCfg{ply, NN_DEFAULT_3PLY_TOPK};
+  const DasRtMoveTables *tables = useRt ? ctx.rtTablesForLevel(reqLevel) : nullptr;
+  if (useRt && tables == nullptr) {
+    return jsonError(500, "RT move tables unavailable for requested level");
+  }
+  TbNnPrecomputeOptions rtOpts;
+  rtOpts.reactionTime = q.rt;
+  rtOpts.gamma = gamma;
+  rtOpts.discountMode = discountMode;
+  rtOpts.outMargin = margin;
+  rtOpts.outCfg = outCfg;
+  rtOpts.rngMode = rngMode;
+  rtOpts.aggro = ctx.aggro;
+  rtOpts.stationaryLevel = true;
+  // Cap NN-only RT comparisons at 2-ply so disagreement search stays responsive.
+  TbNnPrecomputeOptions rtNnOpts = rtOpts;
+  rtNnOpts.outCfg.ply = std::min(ply, 2);
 
   Board20 board = Board20::fromRows(rows);
   Rng rng(seed);
   std::vector<LockPlacement> m1, m2;
 
+  struct SimpleMove {
+    bool found = false;
+    int rot = 0;
+    int x = 0;
+    int y = 0;
+    Board20 afterBoard = Board20::empty();
+    int dasAfter = DAS_CHARGE_MAX;
+  };
+  auto runPolicy = [&](const Board20 &b, int cp, int np, int dasIn, bool allowTb) -> SimpleMove {
+    SimpleMove out;
+    if (useRt) {
+      RtDecisionWorkspace &ws = ctx.workspace();
+      const bool withTb = allowTb && reg.hasRtTb();
+      TbNnPrecomputeOptions o = withTb ? rtOpts : rtNnOpts;
+      o.dasCharge = dasIn;
+      const GameState gs = board20ToGameState(b, reqLevel, startLines, ctx.bc, ctx.aggro);
+      const TbNnPrecomputeResult r =
+          chooseTbNnRtMove(gs, cp, np, withTb ? reg.rtTb : nullptr, reg.hasNn() ? reg.nn : nullptr,
+                           *tables, ws, o, ctx.bc);
+      if (r.hasMove) {
+        out.found = true;
+        out.rot = r.rot;
+        out.x = r.x;
+        out.y = r.y;
+        out.afterBoard = gameStateToBoard20(r.afterState);
+        out.dasAfter = r.dasChargeAfter;
+      }
+      return out;
+    }
+    const HybridMoveChoice20 h =
+        chooseHybridMove20(b, cp, np, gravity, gamma, (allowTb && reg.hasV3Tb()) ? reg.tb : nullptr,
+                           reg.hasNn() ? reg.nn : nullptr, margin, rngMode, outCfg, discountMode);
+    if (h.found) {
+      out.found = true;
+      out.rot = h.placement.rot;
+      out.x = h.placement.x;
+      out.y = h.placement.y;
+      out.afterBoard = Board20::fromRows(h.afterRows);
+      out.dasAfter = DAS_CHARGE_MAX;
+    }
+    return out;
+  };
+
   for (int step = 0; step < maxSteps; ++step) {
-    const HybridMoveChoice20 hyb = chooseHybridMove20(
-        board, curP, nextP, gravity, gamma, ctx.isTbLoaded() ? &ctx.tb : nullptr,
-        ctx.isNnLoaded() ? &ctx.nn : nullptr, margin, rngMode, outCfg, discountMode);
+    const SimpleMove hyb = runPolicy(board, curP, nextP, curDas, true);
     if (!hyb.found) {
-      // Restart from empty board on top-out so stepping always keeps searching smoothly.
+      // Restart from empty board on top-out so stepping keeps searching smoothly.
       board = Board20::empty();
+      curDas = useRt ? 0 : DAS_CHARGE_MAX;
       curP = rng.sampleOpeningPiece(rngMode);
       nextP = rng.sampleNextPiece(rngMode, curP);
       continue;
@@ -925,58 +1970,42 @@ inline HttpRouteResult handleStepDisagreement(const std::map<std::string, std::s
     if (step > 0) {
       bool disagree = false;
       if (mode == "tb-vs-eval") {
-        const GameState gs = board20ToGameState(board, level, startLines, ctx.bc, ctx.aggro);
+        const GameState gs = board20ToGameState(board, reqLevel, startLines, ctx.bc, ctx.aggro);
         const Eval2PlyResult ev =
             chooseEval2PlyMove10Hz(gs, curP, nextP, ctx.bc, ctx.aggro, true, m1, m2);
         disagree = ev.hasMove
-                   && (hyb.placement.rot != ev.bestMove.rotationIndex
-                       || hyb.placement.x != ev.bestMove.x
-                       || hyb.placement.y != ev.bestMove.y);
-      } else if (mode == "tb-vs-nn" && ctx.isNnLoaded()) {
-        const HybridMoveChoice20 nnOnly = chooseHybridMove20(
-            board, curP, nextP, gravity, gamma, static_cast<const MappedDasTablebase *>(nullptr),
-            &ctx.nn, margin, rngMode, outCfg, discountMode);
-        disagree = nnOnly.found
-                   && (hyb.placement.rot != nnOnly.placement.rot
-                       || hyb.placement.x != nnOnly.placement.x
-                       || hyb.placement.y != nnOnly.placement.y);
-      } else if (mode == "nn-vs-eval" && ctx.isNnLoaded()) {
-        const HybridMoveChoice20 nnOnly = chooseHybridMove20(
-            board, curP, nextP, gravity, gamma, static_cast<const MappedDasTablebase *>(nullptr),
-            &ctx.nn, margin, rngMode, outCfg, discountMode);
-        const GameState gs = board20ToGameState(board, level, startLines, ctx.bc, ctx.aggro);
+                   && (hyb.rot != ev.bestMove.rotationIndex
+                       || hyb.x != ev.bestMove.x
+                       || hyb.y != ev.bestMove.y);
+      } else if (mode == "tb-vs-nn" && reg.hasNn()) {
+        const SimpleMove nnOnly = runPolicy(board, curP, nextP, curDas, false);
+        disagree =
+            nnOnly.found && (hyb.rot != nnOnly.rot || hyb.x != nnOnly.x || hyb.y != nnOnly.y);
+      } else if (mode == "nn-vs-eval" && reg.hasNn()) {
+        const SimpleMove nnOnly = runPolicy(board, curP, nextP, curDas, false);
+        const GameState gs = board20ToGameState(board, reqLevel, startLines, ctx.bc, ctx.aggro);
         const Eval2PlyResult ev =
             chooseEval2PlyMove10Hz(gs, curP, nextP, ctx.bc, ctx.aggro, true, m1, m2);
         disagree = nnOnly.found
                    && ev.hasMove
-                   && (nnOnly.placement.rot != ev.bestMove.rotationIndex
-                       || nnOnly.placement.x != ev.bestMove.x
-                       || nnOnly.placement.y != ev.bestMove.y);
+                   && (nnOnly.rot != ev.bestMove.rotationIndex
+                       || nnOnly.x != ev.bestMove.x
+                       || nnOnly.y != ev.bestMove.y);
       }
-
       if (disagree) {
-        std::string json = "{\"found\":true,\"stepsTaken\":" + std::to_string(step);
-        json += ",\"board\":\"" + formatBoard200(board.rows()) + "\"";
-        json += ",\"piece\":" + std::to_string(curP);
-        json += ",\"next\":" + std::to_string(nextP);
-        json += ",\"nextSeed\":" + std::to_string(rng.nextU64() & 0xFFFFFFFFULL);
-        json += "}";
-        return {200, "application/json; charset=utf-8", std::move(json)};
+        return buildStepDisagreementResponse(true, step, board, curP, nextP, useRt, curDas,
+                                             rng.nextU64() & 0xFFFFFFFFULL);
       }
     }
 
-    board = Board20::fromRows(hyb.afterRows);
+    board = hyb.afterBoard;
+    curDas = hyb.dasAfter;
     curP = nextP;
     nextP = rng.sampleNextPiece(rngMode, curP);
   }
 
-  std::string json = "{\"found\":false,\"stepsTaken\":" + std::to_string(maxSteps);
-  json += ",\"board\":\"" + formatBoard200(board.rows()) + "\"";
-  json += ",\"piece\":" + std::to_string(curP);
-  json += ",\"next\":" + std::to_string(nextP);
-  json += ",\"nextSeed\":" + std::to_string(rng.nextU64() & 0xFFFFFFFFULL);
-  json += "}";
-  return {200, "application/json; charset=utf-8", std::move(json)};
+  return buildStepDisagreementResponse(false, maxSteps, board, curP, nextP, useRt, curDas,
+                                       rng.nextU64() & 0xFFFFFFFFULL);
 }
 
 inline HttpRouteResult handleApiRequest(std::string_view path, std::string_view query,
