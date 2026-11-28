@@ -420,14 +420,63 @@ Prove the full 4-pillar flywheel on Stationary Level 19 (`gravity = 2`, 10 Hz) a
       - **Paired `500g` Full `18 → 29` (`230`-line cap, `l18_rt2_15m` 15M + `rt2_15m` 15M, `m = 0.10`, `120 → 130` — NEW ALL-TIME RECORD):** **`1,135,181 ± 7,671`** (**`+13.6k`** over unblended `15M + 15M`, **`+63.4k`** over prod `200 ms` `scoreAt230`, **`+60.5k`** over uncapped!; **`med = 1,171,620`** [`+92.9k` over prod!], `p90 = 1,253,398`, `max = 1,346,920`, `97.8%` trans / **`91.0%` ks** / **`92.4%` maxout** [`+4.0%`!], `488/489 = 99.8%` `120 → 140` survival, `deaths = 11 / 0 / 1 / 33` [`45` total vs. `61` unblended], **`75.1%` TRT**, **`95.69%` hit**, **`1.991 ms/mv`** — **`108×` faster** than prod `200 ms`, faster than unblended `2.187 ms/mv`, and #1 on every metric!).
       - **Paired `500g` Full `18 → 29` (`l18_rt2_r1` 5M + `rt2_15m` 15M, `m = 0.15`, `120 → 130`):** `1,126,918 ± 6,912` (`med = 1,160,080`, `98.4%` trans / `89.4%` ks / `90.4%` maxout, `487/492 = 99.0%` `120 → 140` survival, `deaths = 8 / 0 / 5 / 40`, `avgH@120/@130 = 5.57/5.33`, `2.686 ms/mv` — `-5.8k` / `~0.8 SE` vs. unblended `5M + 15M` since `5M` L18 already entered lower before 120).
     - **Key Phase 4 → Phase 5 finding:** Removing `15M` L18's transition height cliff via linear `120 → 130` blending eliminated `12/13` transition deaths and vaulted `15M + 15M` to our #1 all-time mark (`1,135.2k`, `92.4%` maxout, `1.99 ms/mv`), confirming that exact transition-aware finite-horizon play in **Phase 5 (`L = 229 → 130` & `L = 129 → 0`)** will unlock both exact `20× → 29×` scoring ramps and exact transition preparation without heuristics.
+  - [x] Wired `--trans-blend-start` into `das_inspector` (`inspector_routes.hpp`, `inspector_server.cpp`, `inspector.html`, `das_tb_test.cpp`) with parallel 3-reviewer sign-off (**Logic**, **Perf & Scale**, **Readability** — all HIGH/MEDIUM findings resolved, `23/23` `das_tb_test` [`11,438,897` assertions], `80/80` `cpp_test_unit`, `0` lint; committed `d7d28c2`).
   - [x] Updated [docs/tetris_20row_tablebase_retrospective.md](tetris_20row_tablebase_retrospective.md) with complete Phase 4 & `120 → 130` transition-blend results. **Phase 4 EXIT GATE PASSED!**
 
 ---
 
-## Horizon 4 (Future Roadmap — Detailed Design Deferred Until Phase 4 Complete)
+## Horizon 4 (Active): Phase 5 — Finite-Horizon Multi-Level Backward Induction (`L = 229 → 0`)
 
-- [ ] **Phase 5 — Finite-Horizon Multi-Level Backward Induction (`L = 229 → 130` & `L = 129 → 0`)**:
-  - Shared-key exact undiscounted (`γ = 1.0`) backward induction across Levels 19–28 (`20× → 29×` multipliers, terminal `0.0` at `L >= 230`, sharing `rt2_15m.states.bin`) and Level 18 → 19 transition (`L = 129 → 0`, `19×` into `V(b, c, d, L = 130)`, sharing `l18_rt2_15m.states.bin`), plus unified line-count-aware NNUE `V_nn(b, c, d, L)`.
-- [ ] **Phase 6 — Untouched Held-Out Evaluation (`seed = 700,000`) & Production Integration Proposal**:
-  - Head-to-head full NTSC **18 → topout** pure 10 Hz DAS evaluation vs. production StackRabbit `200 ms b=-2` (`1,074,642 ± 13,120`) on untouched `seed = 700,000` + `docs/benchmark_hard_positions.md`.
-  - Production integration proposal (Path B: mmap TB + NNUE in `live_game_server`; Path A: standalone WASM NNUE) with full `AGENTS.md` verification matrix, and final retrospective update.
+*Goal:* Replace stationary `PerLine γ = 0.975` discounting and the `120 → 130` heuristic with **exact undiscounted (`γ = 1.0`) NES-point backward induction** `V_RT(b, c, d, L)` across `L = 229 → 0` (terminal `0.0` at `L >= 230`), starting with a fast, high-ROI **`5M` `L = 220 → 229` killscreen-endgame pilot** before scaling to `15M` and all `230` slices.
+
+### Locked Phase 5 Architecture & Design Decisions
+
+1. **Exact Single-Pass `popcount`-Descending DAG Solver (`solver_fh_20row.hpp`, `solve_fh_20row.cpp`):**
+   - Bellman equation at line count `L ∈ [0, 229]` (`K = 2` `{15, 5}`, `rt = 18f`, `7.5 Hz` pure DAS):
+     $$V_{\text{RT}}(b, c, d, L) = \max_{\text{action}} \mathbb{E}_{n}\Big[\text{nesRawScore}(\text{lc},\,\text{levelAfter}(L, \text{lc})) + V_{\text{RT}}(b', n, d', L + \text{lc})\Big]$$
+     with `V_RT(..., L' >= 230) = 0.0` (exact `30×` / `36,000` Tetris reward on `226..229 → 230+` clears; exact `20×` on `126..129 → 130+` clears).
+   - **Zero cycles inside any slice `L`:** Every `lc == 0` move strictly increases `popcount(b') = popcount(b) + 4` (`popcount ∈ [0, 180]`), and every `lc ∈ {1..4}` move strictly increases `L' = L + lc`. Sorting the `N` boards once by `popcount` descending lets **one single pass per slice** solve `V_RT(b, c, d, L)` to exact machine precision (`0.0` Bellman residual — zero outer iterations, zero inner sweeps, zero `PolicyActionStore`).
+   - **1-Time Cached Transition Graph (`data/fh/*.graph.bin`, temp SSD cache):** Because all slices of a speed regime share the same state set and gravity (`g = 2` for `L = 130..229`; `g = 3` for `L = 0..129`), precompute legal early locks, 18f phantoms, adjustment edges, `childId`, `lc`, `dasBucketAfter`, and static out-of-TB boundary scores **once** per `(stateSet, gravity)`, then stream sequentially from NVMe (`~3 GB/s`) for every slice (`~5–10s/slice` at `5M`, `~20–30s/slice` at `15M`).
+   - **RAM budget (`<= 4.5 GB` peak at `15M`):** Keep only `5` slices (`L .. L + 4`) in RAM (`5 × N × 14 × float` = `1.4 GB` at `5M`, `4.2 GB` at `15M`). No `FlatBoardIndex` is needed during slice sweeps because the cached graph stores `uint32_t childId` directly.
+
+2. **Multi-Slice Binary Format (`SRTBS001`, `tablebase_fh_20row.hpp`):**
+   - Single file per regime: header (`magic = "SRTBS001"`, `version`, `levelBand`, `K`, `MoveSearchConfig` fields, `rngMode`, `boardCount`, `numSlices`, `minLines`, `maxLines`) + shared sorted `BoardKey[N]` array + slice directory (`lineCount`, `float scale = maxV / 65535.0`, `double emptyBoardValue`, `uint64_t byteOffset`) + per-slice `uint16_t[N * 14]` linear-quantized values (`raw * scale`).
+   - **Why per-slice `uint16_t` linear quantization (not IEEE `fp16`):** Standard `fp16` overflows at `65,504` (NES values reach `~1.3M`). Per-slice `uint16_t` represents exact `0.0`, gives `~0.55`-pt resolution at `L = 229` and `~20`-pt resolution at `L = 0`, never overflows, decodes in one multiply, and cuts disk/RAM in half (`140 MB/slice` at `5M`, `420 MB/slice` at `15M`).
+   - Supports both **exact slice lookup** (contiguous slices) and **linear interpolation across sparse anchor slices** for compact runtime deployment (`~15–20` slices = `6–8 GB` at `15M`).
+
+3. **Out-of-TB Soft Boundary & Verification Invariants (Strictly Obeying Section 0):**
+   - During graph build, compute each out-of-TB `fitsKey == true` child's stationary NNUE margin score `u = max(0, V_nn_stat(b', n, k') - m_stat)` **once** (`!fitsKey` and `!canSpawn` strictly `0.0`; zero silent value clamping).
+   - At slice `L`, scale `u` dynamically into NES points via `B(b', n, k', L') = u * (E_est(L') / E[V_stat(0)])`, where `E_est(L') = 0.0` for `L' >= 230`, `E[V(0, L')]` for already-solved `L' > L`, and `E[V(0, L + 1)] + estOneLine(L)` for `lc == 0` out-of-TB moves at slice `L`.
+   - Every slice runs an unmasked `maxVBoard` sanity check (`holes`, `H`, `surf`, `maxV <= theoreticalFiniteMax(L)`), and every solve verifies **Finite-Horizon RT Soft-MC** (`z <= 2.0` from `(empty, minLines)` to `L >= 230`).
+
+4. **Line-Aware NNUE (`V_nn_l19(b, c, d, L)` & `V_nn_l18(b, c, d, L)`):**
+   - Two separate `128×64` nets (`~175 KB` each, keeping fast `< 4 KB` inference buffers), appending normalized line-progress features (`L`, `L % 10`, `linesToNextLevel`, `linesToCap`) and predicting scale-normalized value `V(b, c, d, L) / E[V(0, L)]` so targets stay in `[0, ~1.1]` across all `230` lines. (Step 5.1 pilot starts with `L'`-scaled stationary NNUE first to isolate pure TB lift before training line-aware NNUEs in Steps 5.2–5.3.)
+
+### Staged Phase 5 Milestones
+
+- [ ] **5.0 — Finite-Horizon Engine (`SRTBS001`, `solve_fh_20row`, Runtime Selector & Verification Gate)**:
+  - [ ] Implement `tablebase_fh_20row.hpp` (`SRTBS001` writer, `mmap` reader, `IndexedFhDasTablebase`, exact & anchor-interpolated lookup, hostile header/offset validation).
+  - [ ] Implement `solver_fh_20row.hpp` + `solve_fh_20row.cpp` (1-time SSD transition graph builder, `popcount`-descending single-pass DAG solver, terminal slice handoff for `L = 129 → 130`, per-slice `maxVBoard` sanity check, and Finite-Horizon RT Soft-MC verifier).
+  - [ ] Add `chooseTbNnFhRtMove` in `tbnn_precompute_adapter.hpp` and `--tb-fh-l19` / `--tb-fh-l18` + `Endgame220-230:` diagnostics (`scoreAt220`, `dScore(220->230)`, `surv220->230`, `avgEndLines`, `hit220-229`) in `benchmark_20row.cpp`.
+  - [ ] Pin exactness in `das_tb_test.cpp` (DAG == iterative Bellman to `1e-12`, exact `229 → 233` `30×` Tetris setup, `uint16` quantization round-trip, hostile `SRTBS001` checks, tiny-set Soft-MC `z <= 2.0`), run full verification suite + parallel **3-reviewer sign-off (Logic, Perf & Scale, Readability)**.
+- [ ] **5.1 — High-ROI `5M` Killscreen Endgame Pilot (`L = 220 → 229` on `rt2_r3.states.bin`, `~10–15 min`)**:
+  - [ ] Build `5M` L19 transition graph (`~6–7 min`) and solve `10` exact DAG slices `L = 229 → 220` (`~1–2 min`, `1.4 GB` `data/fh/fh_l19_5m_220_229.tbs.bin`); verify `maxVBoard` (`L = 229` `<= 36,000`) and Finite-Horizon Soft-MC (`L = 220 → 230`, `z <= 2.0`).
+  - [ ] Run paired `500g` Full `18 → 29` A/B (`seed = 30,000,000`, bit-identical through `L = 219`): Phase 4 champion (`1,135,181`) vs. Phase 4 + `5M` `L = 220..229` exact endgame. Inspect `dScore(220->230)`, `avgEndLines`, `surv220->230`, and `hit220-229` (checking whether endgame sell-outs stay in-TB or benefit from endgame-sampled states / line-aware NNUE).
+  - [ ] *Scale-up check (if `5M` pilot wins):* Build `15M` L19 transition graph (`rt2_15m.states.bin`, `~20–25 min`, retained for Step 5.2!) and solve `15M` `L = 220..229` (`~4 min`, `4.2 GB`) to quantify `5M → 15M` endgame scaling immediately.
+- [ ] **5.2 — Full `15M` Level 19–28 Backward Induction (`L = 229 → 130`, `rt2_15m.states.bin`)**:
+  - [ ] Reuse cached `15M` L19 graph from 5.1, sweep all `100` exact DAG slices (`~40–55 min`, `42 GB` `SRTBS001`), verify Finite-Horizon Soft-MC (`L = 130 → 230`, `z <= 2.0`).
+  - [ ] Train line-aware `128×64` `V_nn_l19(b, c, d, L)` and benchmark `500g` `L = 130 → 230` (`seed = 30,000,000`) vs. stationary `rt2_15m` (`20× → 29×` real NES scoring); check whether a 2nd boundary pass with `V_nn_l19` is warranted.
+- [ ] **5.3 — Full `15M` Level 18 → 19 Backward Induction (`L = 129 → 0`, `l18_rt2_15m.states.bin`)**:
+  - [ ] Build `15M` L18 transition graph (`~25–30 min`), terminate `L + lc >= 130` into exact solved `V_19(b', n, k', 130..133)` (falling back to `V_nn_l19` for boards not in `rt2_15m`), sweep all `130` exact DAG slices (`~50–70 min`, `54.6 GB` `SRTBS001`), verify Soft-MC (`L = 0 → 230`, `z <= 2.0`), and train line-aware `128×64` `V_nn_l18(b, c, d, L)`.
+- [ ] **5.4 — Full `18 → 29` Exit Gate, Slice-Stride Ablation & Inspector Integration (`seed = 30,000,000`)**:
+  - [ ] Paired `500g` Full `18 → 29` comparison: Phase 4 champion (`1,135.2k`, `92.4%` maxout) vs. Phase 5 full `230`-slice oracle (`96.6 GB` `mmap`) vs. compact non-uniform anchor subset (`~15–20` slices, `6–8 GB` `mmap`) vs. standalone line-aware NNUE (`~350 KB`).
+  - [ ] Wire `SRTBS001` into `das_inspector`, update retrospective doc, and record 3-reviewer sign-off.
+
+---
+
+## Horizon 5: Phase 6 — Untouched Held-Out Evaluation (`seed = 700,000`) & Production Integration Proposal
+
+- [ ] **6.1 — Untouched Held-Out Head-to-Head (`seed = 700,000`)**:
+  - Full NTSC **18 → topout** pure 10 Hz DAS evaluation (`1,000` paired games) vs. production StackRabbit `200 ms b = -2` (`1,074,642 ± 13,120`) + `docs/benchmark_hard_positions.md`.
+- [ ] **6.2 — Production Integration Proposal**:
+  - Propose Path B (`mmap` TB + NNUE in `live_game_server`) and/or Path A (standalone WASM NNUE) with full `AGENTS.md` verification matrix (`src/` touched only upon explicit user approval), and write final retrospective update.
