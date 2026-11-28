@@ -618,6 +618,410 @@ chooseTbNnPrecomputeMove(const GameState &state, int curPieceIdx, int nextPieceI
   return res;
 }
 
+// Non-owning bundle of tablebase, NNUE, out-of-TB continuation move tables, and discount schedule
+// for one V_RT speed regime. Passed into chooseTbNnRtBlendedMove; its gamma and discountMode
+// supersede TbNnPrecomputeOptions::gamma and TbNnPrecomputeOptions::discountMode.
+template <typename RtTbType> struct RtEvalRegime {
+  const RtTbType *rtTb = nullptr;
+  const TinyDasNet *nn = nullptr;
+  const DasRtMoveTables *contTables = nullptr;
+  double gamma = 0.995;
+  DiscountMode discountMode = DiscountMode::PerPiece;
+};
+
+// Returns the explicit DAS bucket count declared by a loaded SRTBV004 tablebase or multi-bucket
+// NNUE (>= 2 buckets), or 0 when the regime is wildcard/broadcastable (7-output NNUE or empty).
+template <typename RtTbType>
+inline int resolveExplicitRtBucketCount(const RtTbType *rtTb, const TinyDasNet *nn) noexcept {
+  if (rtTb != nullptr && rtTb->isLoaded()) {
+    return rtTb->numDasBuckets();
+  }
+  if (nn != nullptr && nn->isLoaded() && nn->numDasBuckets() >= 2) {
+    return nn->numDasBuckets();
+  }
+  return 0;
+}
+
+// Resolves a single regime's DAS bucket count, falling back to MAX_DAS_BUCKETS when wildcard.
+template <typename RtTbType>
+inline int resolveRtBucketCount(const RtTbType *rtTb, const TinyDasNet *nn) noexcept {
+  const int explicitK = resolveExplicitRtBucketCount(rtTb, nn);
+  return (explicitK > 0) ? explicitK : MAX_DAS_BUCKETS;
+}
+
+namespace detail {
+
+// Intentionally uninitialized POD so buildRtCellGeom only touches active cells [0..nCells-1].
+struct RtCellGeom {
+  uint8_t lc;
+  uint8_t bucketMask;
+  int8_t bestOverallDas;
+  bool fitsKey;
+  BoardKey afterKey;
+  uint16_t afterRows[BOARD_ROWS];
+};
+
+struct RtRegimeScoreMeta {
+  bool inTb[DAS_MAX_LOCK_MOVES];
+  bool anyInTbOverall = false;
+  bool anyTbGroundedForPiece[NUM_PIECES] = {};
+  bool anyPly3Used = false;
+  bool usePly2HybridPath = false;
+
+  bool isGroundedForPiece(int nextPieceIdx) const noexcept {
+    return usePly2HybridPath ? anyTbGroundedForPiece[nextPieceIdx] : anyInTbOverall;
+  }
+};
+
+// Heap-owned per-workspace scratch for V_RT evaluation. Allocated once per RtDecisionWorkspace
+// (keeping worker-thread stack usage small and eliminating per-move 215+ KB dead initializations).
+struct RtEvalScratch {
+  RtCellGeom cells[DAS_MAX_LOCK_MOVES];
+  float tbRows[DAS_MAX_LOCK_MOVES][MAX_RT_VALUES_PER_BOARD];
+  Ply2HybridEval20 ply2[DAS_MAX_LOCK_MOVES][NUM_PIECES][MAX_DAS_BUCKETS];
+  double qAlt[DAS_MAX_LOCK_MOVES * MAX_RT_VALUES_PER_BOARD];
+};
+
+inline void buildRtCellGeom(const Board20 &board20, int curPieceIdx, int K, bool zeroRt,
+                            RtDecisionWorkspace &ws, RtCellGeom cells[DAS_MAX_LOCK_MOVES]) {
+  const int nCells = ws.numCells();
+  for (int i = 0; i < nCells; ++i) {
+    cells[i].bucketMask = 0U;
+    cells[i].bestOverallDas = 0;
+  }
+  const DasRtSearchResult &sr = ws.result(0);
+  for (int e = 0; e < sr.numEarlyMoves; ++e) {
+    const int cl = ws.localCellOf(0, sr.earlyMoves[e].cellIdx);
+    const int dasAfter = static_cast<int>(sr.earlyMoves[e].dasAfter);
+    const int kb = dasChargeToBucket(dasAfter, K);
+    RtCellGeom &u = cells[cl];
+    u.bucketMask = static_cast<uint8_t>(u.bucketMask | (1U << kb));
+    if (dasAfter > u.bestOverallDas) {
+      u.bestOverallDas = static_cast<int8_t>(dasAfter);
+    }
+  }
+  const int totalAdjEdges = sr.adjMoveOffset[sr.numAdjStates];
+  for (int e = 0; e < totalAdjEdges; ++e) {
+    const int cl = ws.localCellOf(0, sr.adjEdges[e].cellIdx);
+    const int dasAfter = static_cast<int>(sr.adjEdges[e].dasAfter);
+    const int kb = dasChargeToBucket(dasAfter, K);
+    RtCellGeom &u = cells[cl];
+    u.bucketMask = static_cast<uint8_t>(u.bucketMask | (1U << kb));
+    if (dasAfter > u.bestOverallDas) {
+      u.bestOverallDas = static_cast<int8_t>(dasAfter);
+    }
+  }
+  if (zeroRt) {
+    for (int i = 0; i < nCells; ++i) {
+      RtCellGeom &u = cells[i];
+      u.bucketMask = static_cast<uint8_t>(1U << dasChargeToBucket(u.bestOverallDas, K));
+    }
+  }
+  for (int i = 0; i < nCells; ++i) {
+    RtCellGeom &u = cells[i];
+    u.lc = ws.computeAfterRows(board20, curPieceIdx, i, u.afterRows);
+    const int startRow = (u.lc == 0)
+                             ? std::max(0, std::min(static_cast<int>(board20.topNonEmptyRow),
+                                                    static_cast<int>(ws.cell(i).y)))
+                             : 0;
+    u.fitsKey = encodeBoardKey(u.afterRows, u.afterKey, startRow);
+  }
+}
+
+// Scores every reachable lock cell in `cells[0..nCells-1]` under one V_RT regime into `qOut`
+// (stride MAX_RT_VALUES_PER_BOARD). Uses `regime.gamma`, `regime.discountMode`, and
+// `regime.contTables` (out-of-TB ply-2/3 continuation only), superseding `opts.gamma` and
+// `opts.discountMode`.
+template <typename RtTbType>
+inline void scoreRtCellsForRegime(const Board20 &board20,
+                                  const RtCellGeom cells[DAS_MAX_LOCK_MOVES], int nCells, int K,
+                                  int nLo, int nHi, const RtEvalRegime<RtTbType> &regime,
+                                  const TbNnPrecomputeOptions &opts, RtEvalScratch &scratch,
+                                  double *qOut, RtRegimeScoreMeta &meta) {
+  std::fill_n(meta.inTb, nCells, false);
+  meta.anyInTbOverall = false;
+  meta.anyPly3Used = false;
+  const RtTbType *rtTb = regime.rtTb;
+  const TinyDasNet *nn = regime.nn;
+  const DasRtMoveTables &contTables = *regime.contTables;
+  const bool hasTb = (rtTb != nullptr && rtTb->isLoaded());
+  const bool hasNn = (nn != nullptr && nnSupportsDasBuckets(*nn, K));
+  const int vpb = NUM_PIECES * K;
+  const StepDiscountTable20 disc = StepDiscountTable20::make(regime.gamma, regime.discountMode);
+
+  double bestInTbForPiece[NUM_PIECES];
+  for (int n = 0; n < NUM_PIECES; ++n) {
+    bestInTbForPiece[n] = -std::numeric_limits<double>::infinity();
+  }
+
+  for (int i = 0; i < nCells; ++i) {
+    const RtCellGeom &u = cells[i];
+    if (hasTb && u.fitsKey && rtTb->lookup(u.afterKey, scratch.tbRows[i])) {
+      meta.inTb[i] = true;
+      meta.anyInTbOverall = true;
+      const double rew = REWARD_NORM_TETRIS[u.lc];
+      const double dFac = disc.f[u.lc];
+      for (int n = nLo; n <= nHi; ++n) {
+        for (int kb = 0; kb < K; ++kb) {
+          if (((u.bucketMask >> kb) & 1U) == 0U)
+            continue;
+          const double q =
+              rew + dFac * static_cast<double>(scratch.tbRows[i][rtValueIndex(n, kb, K)]);
+          if (q > bestInTbForPiece[n]) {
+            bestInTbForPiece[n] = q;
+          }
+        }
+      }
+    }
+  }
+
+  const bool finiteMargin = std::isfinite(opts.outMargin);
+  const double clampedMargin = finiteMargin ? std::max(0.0, opts.outMargin) : 0.0;
+  meta.usePly2HybridPath = opts.outCfg.usesPly2HybridPath(hasTb);
+  const bool isHighRisk = opts.outCfg.isPly3HighRisk(board20);
+  const bool needSelectivePly3 = meta.usePly2HybridPath && opts.outCfg.ply >= 3 && hasNn;
+  const bool needRiskPrescreen = needSelectivePly3 && isHighRisk && finiteMargin;
+
+  double bestTbGroundedForPiece[NUM_PIECES];
+  double bestAllOutForPiece[NUM_PIECES];
+  for (int n = 0; n < NUM_PIECES; ++n) {
+    meta.anyTbGroundedForPiece[n] = meta.anyInTbOverall;
+    bestTbGroundedForPiece[n] = bestInTbForPiece[n];
+    bestAllOutForPiece[n] = -std::numeric_limits<double>::infinity();
+  }
+
+  if (meta.usePly2HybridPath) {
+    DasMoveList pl2;
+    for (int i = 0; i < nCells; ++i) {
+      if (meta.inTb[i]) {
+        continue;
+      }
+      const RtCellGeom &u = cells[i];
+      const double rew = REWARD_NORM_TETRIS[u.lc];
+      const double dFac = disc.f[u.lc];
+      const Board20 bAfter = Board20::fromRows(u.afterRows);
+      for (int n = nLo; n <= nHi; ++n) {
+        bestReplyHybrid2PlyRtMultiBucket20(bAfter, n, u.bucketMask, K, contTables, disc, rtTb, nn,
+                                           opts.outMargin, opts.rngMode, pl2,
+                                           meta.anyTbGroundedForPiece[n], scratch.ply2[i][n]);
+        for (int kb = 0; kb < K; ++kb) {
+          if (((u.bucketMask >> kb) & 1U) == 0U)
+            continue;
+          const auto &p2 = scratch.ply2[i][n][kb];
+          if (p2.anyInTb && needRiskPrescreen) {
+            const double tbOnlyQ = rew + dFac * p2.bestTbOnly;
+            if (tbOnlyQ > bestTbGroundedForPiece[n]) {
+              bestTbGroundedForPiece[n] = tbOnlyQ;
+            }
+          }
+          if (needSelectivePly3) {
+            const double aoQ = rew + dFac * p2.bestIfAllOut;
+            if (aoQ > bestAllOutForPiece[n]) {
+              bestAllOutForPiece[n] = aoQ;
+            }
+          }
+        }
+      }
+    }
+  }
+
+  const double tieEps = 1e-12;
+  for (int i = 0; i < nCells; ++i) {
+    const RtCellGeom &u = cells[i];
+    const double rew = REWARD_NORM_TETRIS[u.lc];
+    const double dFac = disc.f[u.lc];
+    double *qc = qOut + static_cast<size_t>(i) * MAX_RT_VALUES_PER_BOARD;
+    for (int o = 0; o < vpb; ++o) {
+      qc[o] = rew;
+    }
+
+    if (meta.inTb[i]) {
+      for (int o = 0; o < vpb; ++o) {
+        qc[o] = rew + dFac * static_cast<double>(scratch.tbRows[i][o]);
+      }
+      continue;
+    }
+
+    float nnRtRow[MAX_RT_VALUES_PER_BOARD] = {};
+    const bool needNn1 = !meta.usePly2HybridPath
+                         && hasNn
+                         && opts.outCfg.ply == 1
+                         && (!meta.anyInTbOverall || finiteMargin);
+    const bool topClear =
+        ((u.afterRows[0] | u.afterRows[1] | u.afterRows[2]) & FULL_ROW_MASK) == 0U;
+    const Board20 bAfter = (!meta.usePly2HybridPath && hasNn && (!topClear || opts.outCfg.ply >= 2))
+                               ? Board20::fromRows(u.afterRows)
+                               : Board20::empty();
+    if (needNn1) {
+      evalNnRtRow(*nn, u.afterRows, K, nnRtRow);
+    }
+
+    for (int n = nLo; n <= nHi; ++n) {
+      const bool canSpawn1 =
+          !needNn1 || topClear || !collides20(bAfter, n, SPAWN_COL, PIECES_20[n].initialY, 0);
+      for (int kb = 0; kb < K; ++kb) {
+        if (((u.bucketMask >> kb) & 1U) == 0U)
+          continue;
+        const int o = rtValueIndex(n, kb, K);
+        double qVal = rew;
+        if (meta.usePly2HybridPath) {
+          const auto &p2 = scratch.ply2[i][n][kb];
+          const bool groundedPiece = meta.anyTbGroundedForPiece[n];
+          qVal = rew + dFac * (groundedPiece ? p2.bestIfTbGrounded : p2.bestIfAllOut);
+          if (needSelectivePly3 && p2.hasMove) {
+            if (!groundedPiece) {
+              if (qVal + NN_3PLY_PRESCREEN_SLACK >= bestAllOutForPiece[n]) {
+                meta.anyPly3Used = true;
+                const double est3 =
+                    bestReplyNn3PlyTopKRt20(u.afterRows, n, kb, K, contTables, regime.gamma, *nn,
+                                            opts.rngMode, opts.outCfg.topK, regime.discountMode);
+                qVal = rew + dFac * est3;
+              }
+            } else if (needRiskPrescreen
+                       && !p2.bestGroundedFromTb
+                       && qVal + NN_3PLY_PRESCREEN_SLACK >= bestTbGroundedForPiece[n]) {
+              meta.anyPly3Used = true;
+              const double est3 =
+                  bestReplyNn3PlyTopKRt20(u.afterRows, n, kb, K, contTables, regime.gamma, *nn,
+                                          opts.rngMode, opts.outCfg.topK, regime.discountMode);
+              double cont = std::max(0.0, est3 - clampedMargin);
+              if (p2.anyInTb && p2.bestTbOnly >= cont - tieEps) {
+                cont = p2.bestTbOnly;
+              }
+              qVal = rew + dFac * cont;
+            }
+          }
+        } else if (hasNn && (!meta.anyInTbOverall || finiteMargin)) {
+          double estCont = 0.0;
+          if (opts.outCfg.ply >= 3) {
+            DasMoveList pl2Local;
+            if (meta.anyInTbOverall) {
+              const double est2 = bestReplyNn2PlyRt20(bAfter, n, kb, K, contTables, disc, *nn,
+                                                      opts.rngMode, pl2Local);
+              if (rew + dFac * std::max(0.0, est2 - clampedMargin) + NN_3PLY_PRESCREEN_SLACK
+                  < bestInTbForPiece[n]) {
+                estCont = est2;
+              } else {
+                meta.anyPly3Used = true;
+                estCont =
+                    bestReplyNn3PlyTopKRt20(u.afterRows, n, kb, K, contTables, regime.gamma, *nn,
+                                            opts.rngMode, opts.outCfg.topK, regime.discountMode);
+              }
+            } else {
+              meta.anyPly3Used = true;
+              estCont =
+                  bestReplyNn3PlyTopKRt20(u.afterRows, n, kb, K, contTables, regime.gamma, *nn,
+                                          opts.rngMode, opts.outCfg.topK, regime.discountMode);
+            }
+          } else if (opts.outCfg.ply == 2) {
+            DasMoveList pl2Local;
+            estCont = bestReplyNn2PlyRt20(bAfter, n, kb, K, contTables, disc, *nn, opts.rngMode,
+                                          pl2Local);
+          } else if (canSpawn1) {
+            estCont = std::max(0.0, static_cast<double>(nnRtRow[o]));
+          }
+          qVal = meta.anyInTbOverall ? (rew + dFac * std::max(0.0, estCont - clampedMargin))
+                                     : (rew + dFac * estCont);
+        }
+        qc[o] = qVal;
+      }
+    }
+  }
+}
+
+// Collapses Q values in `ws.q(0..nCells-1)` into a concrete move and advances `GameState`.
+// In zero-RT mode, breaks exact 1e-12 value ties by preferring more in-TB regimes (`inTbA[i] +
+// inTbB[i]` in {0,1,2}) and then higher ending DAS. For `chosenInTb`, reports `inTbA[chosenCell]`
+// in single-regime mode (`inTbB == nullptr`) or `inTbA[chosenCell] && inTbB[chosenCell]` in
+// blended mode.
+inline TbNnPrecomputeResult
+finalizeRtMoveChoice(const GameState &state, int curPieceIdx, int nextPieceIdx, int K, bool zeroRt,
+                     const RtDecisionWorkspace &ws, const RtCellGeom cells[DAS_MAX_LOCK_MOVES],
+                     const bool *inTbA, const bool *inTbB, bool usedAllOutFallback, bool usedPly3,
+                     const TbNnPrecomputeOptions &opts, const BackendContexts &bc) {
+  TbNnPrecomputeResult res{};
+  const int nCells = ws.numCells();
+  const double tieEps = 1e-12;
+  int chosenCell = -1;
+  int chosenDas = DAS_CHARGE_MAX;
+
+  if (zeroRt) {
+    double bestQ = -std::numeric_limits<double>::infinity();
+    int bestInTbScore = -1;
+    for (int i = 0; i < nCells; ++i) {
+      const RtCellGeom &u = cells[i];
+      const int dasAfter = static_cast<int>(u.bestOverallDas);
+      const int kb = dasChargeToBucket(dasAfter, K);
+      const double q = ws.q(i)[rtValueIndex(nextPieceIdx, kb, K)];
+      const int tieScore = (inTbA[i] ? 1 : 0) + ((inTbB != nullptr && inTbB[i]) ? 1 : 0);
+      const bool strictlyBetter = (chosenCell < 0 || q > bestQ + tieEps);
+      const bool tieBetter =
+          !strictlyBetter
+          && (std::abs(q - bestQ) <= tieEps)
+          && ((tieScore > bestInTbScore) || (tieScore == bestInTbScore && dasAfter > chosenDas));
+      if (strictlyBetter || tieBetter) {
+        chosenCell = i;
+        chosenDas = dasAfter;
+        bestQ = q;
+        bestInTbScore = tieScore;
+      }
+    }
+  } else {
+    const auto transProb = buildTransitionProbMatrix(opts.rngMode);
+    const RtDecisionWorkspace::Choice ch =
+        ws.chooseActionRuntime(0, K, transProb[static_cast<size_t>(curPieceIdx)]);
+    if (!ch.any) {
+      return res;
+    }
+    chosenCell = ch.cellForNext[nextPieceIdx];
+    chosenDas = ch.dasAfterForNext[nextPieceIdx];
+  }
+  if (chosenCell < 0) {
+    return res;
+  }
+
+  const RtDecisionWorkspace::Cell &cl = ws.cell(chosenCell);
+  res.chosenInTb = inTbA[chosenCell] && (inTbB == nullptr || inTbB[chosenCell]);
+  res.usedAllOutFallback = usedAllOutFallback;
+  res.usedPly3 = usedPly3;
+
+  const EvalContext ctx = getEvalContext(state, bc.lookup, false, opts.aggro);
+  LockPlacement lp = {static_cast<int>(cl.x), static_cast<int>(cl.y),  static_cast<int>(cl.rot), -1,
+                      NO_TUCK_NOTATION,       &PIECE_LIST[curPieceIdx]};
+  GameState after = advanceGameState(state, lp, &ctx);
+  const int cleared = after.lines - state.lines;
+  const int nextLines = opts.stationaryLevel ? state.lines : after.lines;
+  const int nextLevel = opts.stationaryLevel ? state.level : after.level;
+
+  res.hasMove = true;
+  res.rot = static_cast<int>(cl.rot);
+  res.x = static_cast<int>(cl.x);
+  res.y = static_cast<int>(cl.y);
+  res.dasChargeAfter = chosenDas;
+  res.linesCleared = cleared;
+  res.afterState =
+      board20ToGameState(gameStateToBoard20(after), nextLevel, nextLines, bc, opts.aggro);
+  return res;
+}
+
+template <typename RtTbType>
+inline TbNnPrecomputeResult scoreAndFinalizeSingleRtRegime(
+    const GameState &state, const Board20 &board20, int curPieceIdx, int nextPieceIdx, int K,
+    bool zeroRt, const RtEvalRegime<RtTbType> &regime, RtDecisionWorkspace &ws,
+    RtEvalScratch &scratch, const TbNnPrecomputeOptions &opts, const BackendContexts &bc) {
+  const int nCells = ws.numCells();
+  const int nLo = zeroRt ? nextPieceIdx : 0;
+  const int nHi = zeroRt ? nextPieceIdx : (NUM_PIECES - 1);
+  RtRegimeScoreMeta meta;
+  scoreRtCellsForRegime(board20, scratch.cells, nCells, K, nLo, nHi, regime, opts, scratch, ws.q(0),
+                        meta);
+  return finalizeRtMoveChoice(state, curPieceIdx, nextPieceIdx, K, zeroRt, ws, scratch.cells,
+                              meta.inTb, nullptr, !meta.isGroundedForPiece(nextPieceIdx),
+                              meta.anyPly3Used, opts, bc);
+}
+
+} // namespace detail
+
 // Native V_RT(b', n, d') + DasRtMoveTables reaction-time move selector:
 //   - Generates early locks + reaction-time phantoms and their post-RT adjustment moves in one pass
 //     via DasRtMoveTables (`ws.search`).
@@ -639,16 +1043,10 @@ chooseTbNnRtMove(const GameState &state, int curPieceIdx, int nextPieceIdx, cons
     return res;
   }
 
-  const bool hasTb = (rtTb != nullptr && rtTb->isLoaded());
-  const int K =
-      hasTb ? rtTb->numDasBuckets()
-            : ((nn != nullptr && nn->isLoaded() && nn->numDasBuckets() >= 2) ? nn->numDasBuckets()
-                                                                             : MAX_DAS_BUCKETS);
+  const int K = resolveRtBucketCount(rtTb, nn);
   if (!isValidDasBucketCount(K)) {
     return res;
   }
-  const bool hasNn = (nn != nullptr && nnSupportsDasBuckets(*nn, K));
-  const int vpb = NUM_PIECES * K;
   const int startDas = std::clamp(opts.dasCharge, 0, DAS_CHARGE_MAX);
   const Board20 board20 = gameStateToBoard20(state);
   const bool zeroRt = (opts.reactionTime <= 0);
@@ -659,297 +1057,112 @@ chooseTbNnRtMove(const GameState &state, int curPieceIdx, int nextPieceIdx, cons
     return res;
   }
 
-  struct RtCellMeta {
-    uint8_t lc = 0;
-    uint8_t bucketMask = 0;
-    int8_t bestOverallDas = 0;
-    bool fitsKey = false;
-    bool inTb = false;
-    BoardKey afterKey = EMPTY_KEY;
-    uint16_t afterRows[BOARD_ROWS] = {};
-    float tbRow[MAX_RT_VALUES_PER_BOARD] = {};
-  };
-  RtCellMeta cells[DAS_MAX_LOCK_MOVES];
+  detail::RtEvalScratch &scratch = ws.getOrCreateAuxScratch<detail::RtEvalScratch>();
+  detail::buildRtCellGeom(board20, curPieceIdx, K, zeroRt, ws, scratch.cells);
+  const RtEvalRegime<RtTbType> regime{rtTb, nn, &tables, opts.gamma, opts.discountMode};
+  return detail::scoreAndFinalizeSingleRtRegime(state, board20, curPieceIdx, nextPieceIdx, K,
+                                                zeroRt, regime, ws, scratch, opts, bc);
+}
 
-  const DasRtSearchResult &sr = ws.result(0);
-  for (int e = 0; e < sr.numEarlyMoves; ++e) {
-    const int cl = ws.localCellOf(0, sr.earlyMoves[e].cellIdx);
-    const int dasAfter = static_cast<int>(sr.earlyMoves[e].dasAfter);
-    const int kb = dasChargeToBucket(dasAfter, K);
-    RtCellMeta &u = cells[cl];
-    u.bucketMask = static_cast<uint8_t>(u.bucketMask | (1U << kb));
-    if (dasAfter > u.bestOverallDas) {
-      u.bestOverallDas = static_cast<int8_t>(dasAfter);
-    }
-  }
-  const int totalAdjEdges = sr.adjMoveOffset[sr.numAdjStates];
-  for (int e = 0; e < totalAdjEdges; ++e) {
-    const int cl = ws.localCellOf(0, sr.adjEdges[e].cellIdx);
-    const int dasAfter = static_cast<int>(sr.adjEdges[e].dasAfter);
-    const int kb = dasChargeToBucket(dasAfter, K);
-    RtCellMeta &u = cells[cl];
-    u.bucketMask = static_cast<uint8_t>(u.bucketMask | (1U << kb));
-    if (dasAfter > u.bestOverallDas) {
-      u.bestOverallDas = static_cast<int8_t>(dasAfter);
-    }
-  }
-  if (zeroRt) {
-    for (int i = 0; i < nCells; ++i) {
-      RtCellMeta &u = cells[i];
-      u.bucketMask = static_cast<uint8_t>(1U << dasChargeToBucket(u.bestOverallDas, K));
-    }
-  }
-
-  const StepDiscountTable20 disc = StepDiscountTable20::make(opts.gamma, opts.discountMode);
-  const int nLo = zeroRt ? nextPieceIdx : 0;
-  const int nHi = zeroRt ? nextPieceIdx : (NUM_PIECES - 1);
-  double bestInTbForPiece[NUM_PIECES];
-  for (int n = 0; n < NUM_PIECES; ++n) {
-    bestInTbForPiece[n] = -std::numeric_limits<double>::infinity();
-  }
-
-  bool anyInTbOverall = false;
-  for (int i = 0; i < nCells; ++i) {
-    RtCellMeta &u = cells[i];
-    u.lc = ws.computeAfterRows(board20, curPieceIdx, i, u.afterRows);
-    const int startRow = (u.lc == 0)
-                             ? std::max(0, std::min(static_cast<int>(board20.topNonEmptyRow),
-                                                    static_cast<int>(ws.cell(i).y)))
-                             : 0;
-    u.fitsKey = encodeBoardKey(u.afterRows, u.afterKey, startRow);
-    if (hasTb && u.fitsKey && rtTb->lookup(u.afterKey, u.tbRow)) {
-      u.inTb = true;
-      anyInTbOverall = true;
-      const double rew = REWARD_NORM_TETRIS[u.lc];
-      const double dFac = disc.f[u.lc];
-      for (int n = nLo; n <= nHi; ++n) {
-        for (int kb = 0; kb < K; ++kb) {
-          if (((u.bucketMask >> kb) & 1U) == 0U)
-            continue;
-          const double q = rew + dFac * static_cast<double>(u.tbRow[rtValueIndex(n, kb, K)]);
-          if (q > bestInTbForPiece[n]) {
-            bestInTbForPiece[n] = q;
-          }
-        }
-      }
-    }
-  }
-
-  const bool finiteMargin = std::isfinite(opts.outMargin);
-  const double clampedMargin = finiteMargin ? std::max(0.0, opts.outMargin) : 0.0;
-  const bool usePly2HybridPath = opts.outCfg.usesPly2HybridPath(hasTb);
-  const bool isHighRisk = opts.outCfg.isPly3HighRisk(board20);
-  const bool needSelectivePly3 = usePly2HybridPath && opts.outCfg.ply >= 3 && hasNn;
-  const bool needRiskPrescreen = needSelectivePly3 && isHighRisk && finiteMargin;
-
-  bool anyTbGroundedForPiece[NUM_PIECES];
-  double bestTbGroundedForPiece[NUM_PIECES];
-  double bestAllOutForPiece[NUM_PIECES];
-  for (int n = 0; n < NUM_PIECES; ++n) {
-    anyTbGroundedForPiece[n] = anyInTbOverall;
-    bestTbGroundedForPiece[n] = bestInTbForPiece[n];
-    bestAllOutForPiece[n] = -std::numeric_limits<double>::infinity();
-  }
-
-  detail::Ply2HybridEval20 ply2[DAS_MAX_LOCK_MOVES][NUM_PIECES][MAX_DAS_BUCKETS];
-  if (usePly2HybridPath) {
-    DasMoveList pl2;
-    for (int i = 0; i < nCells; ++i) {
-      const RtCellMeta &u = cells[i];
-      if (u.inTb) {
-        continue;
-      }
-      const double rew = REWARD_NORM_TETRIS[u.lc];
-      const double dFac = disc.f[u.lc];
-      const Board20 bAfter = Board20::fromRows(u.afterRows);
-      for (int n = nLo; n <= nHi; ++n) {
-        detail::bestReplyHybrid2PlyRtMultiBucket20(bAfter, n, u.bucketMask, K, tables, disc, rtTb,
-                                                   nn, opts.outMargin, opts.rngMode, pl2,
-                                                   anyTbGroundedForPiece[n], ply2[i][n]);
-        for (int kb = 0; kb < K; ++kb) {
-          if (((u.bucketMask >> kb) & 1U) == 0U)
-            continue;
-          const auto &p2 = ply2[i][n][kb];
-          if (p2.anyInTb && needRiskPrescreen) {
-            const double tbOnlyQ = rew + dFac * p2.bestTbOnly;
-            if (tbOnlyQ > bestTbGroundedForPiece[n]) {
-              bestTbGroundedForPiece[n] = tbOnlyQ;
-            }
-          }
-          if (needSelectivePly3) {
-            const double aoQ = rew + dFac * p2.bestIfAllOut;
-            if (aoQ > bestAllOutForPiece[n]) {
-              bestAllOutForPiece[n] = aoQ;
-            }
-          }
-        }
-      }
-    }
-  }
-
-  const double tieEps = 1e-12;
-  bool anyPly3Used = false;
-
-  for (int i = 0; i < nCells; ++i) {
-    const RtCellMeta &u = cells[i];
-    const double rew = REWARD_NORM_TETRIS[u.lc];
-    const double dFac = disc.f[u.lc];
-    double *qc = ws.q(i);
-    for (int o = 0; o < vpb; ++o) {
-      qc[o] = rew;
-    }
-
-    if (u.inTb) {
-      for (int o = 0; o < vpb; ++o) {
-        qc[o] = rew + dFac * static_cast<double>(u.tbRow[o]);
-      }
-      continue;
-    }
-
-    float nnRtRow[MAX_RT_VALUES_PER_BOARD] = {};
-    const bool needNn1 =
-        !usePly2HybridPath && hasNn && opts.outCfg.ply == 1 && (!anyInTbOverall || finiteMargin);
-    const bool topClear =
-        ((u.afterRows[0] | u.afterRows[1] | u.afterRows[2]) & FULL_ROW_MASK) == 0U;
-    const Board20 bAfter = (!usePly2HybridPath && hasNn && (!topClear || opts.outCfg.ply >= 2))
-                               ? Board20::fromRows(u.afterRows)
-                               : Board20::empty();
-    if (needNn1) {
-      evalNnRtRow(*nn, u.afterRows, K, nnRtRow);
-    }
-
-    for (int n = nLo; n <= nHi; ++n) {
-      const bool canSpawn1 =
-          !needNn1 || topClear || !collides20(bAfter, n, SPAWN_COL, PIECES_20[n].initialY, 0);
-      for (int kb = 0; kb < K; ++kb) {
-        if (((u.bucketMask >> kb) & 1U) == 0U)
-          continue;
-        const int o = rtValueIndex(n, kb, K);
-        double qVal = rew;
-        if (usePly2HybridPath) {
-          const auto &p2 = ply2[i][n][kb];
-          const bool groundedPiece = anyTbGroundedForPiece[n];
-          qVal = rew + dFac * (groundedPiece ? p2.bestIfTbGrounded : p2.bestIfAllOut);
-          if (needSelectivePly3 && p2.hasMove) {
-            if (!groundedPiece) {
-              if (qVal + NN_3PLY_PRESCREEN_SLACK >= bestAllOutForPiece[n]) {
-                anyPly3Used = true;
-                const double est3 = detail::bestReplyNn3PlyTopKRt20(
-                    u.afterRows, n, kb, K, tables, opts.gamma, *nn, opts.rngMode, opts.outCfg.topK,
-                    opts.discountMode);
-                qVal = rew + dFac * est3;
-              }
-            } else if (needRiskPrescreen
-                       && !p2.bestGroundedFromTb
-                       && qVal + NN_3PLY_PRESCREEN_SLACK >= bestTbGroundedForPiece[n]) {
-              anyPly3Used = true;
-              const double est3 = detail::bestReplyNn3PlyTopKRt20(
-                  u.afterRows, n, kb, K, tables, opts.gamma, *nn, opts.rngMode, opts.outCfg.topK,
-                  opts.discountMode);
-              double cont = std::max(0.0, est3 - clampedMargin);
-              if (p2.anyInTb && p2.bestTbOnly >= cont - tieEps) {
-                cont = p2.bestTbOnly;
-              }
-              qVal = rew + dFac * cont;
-            }
-          }
-        } else if (hasNn && (!anyInTbOverall || finiteMargin)) {
-          double estCont = 0.0;
-          if (opts.outCfg.ply >= 3) {
-            DasMoveList pl2Local;
-            if (anyInTbOverall) {
-              const double est2 = detail::bestReplyNn2PlyRt20(bAfter, n, kb, K, tables, disc, *nn,
-                                                              opts.rngMode, pl2Local);
-              if (rew + dFac * std::max(0.0, est2 - clampedMargin) + NN_3PLY_PRESCREEN_SLACK
-                  < bestInTbForPiece[n]) {
-                estCont = est2;
-              } else {
-                anyPly3Used = true;
-                estCont = detail::bestReplyNn3PlyTopKRt20(u.afterRows, n, kb, K, tables, opts.gamma,
-                                                          *nn, opts.rngMode, opts.outCfg.topK,
-                                                          opts.discountMode);
-              }
-            } else {
-              anyPly3Used = true;
-              estCont = detail::bestReplyNn3PlyTopKRt20(u.afterRows, n, kb, K, tables, opts.gamma,
-                                                        *nn, opts.rngMode, opts.outCfg.topK,
-                                                        opts.discountMode);
-            }
-          } else if (opts.outCfg.ply == 2) {
-            DasMoveList pl2Local;
-            estCont = detail::bestReplyNn2PlyRt20(bAfter, n, kb, K, tables, disc, *nn, opts.rngMode,
-                                                  pl2Local);
-          } else if (canSpawn1) {
-            estCont = std::max(0.0, static_cast<double>(nnRtRow[o]));
-          }
-          qVal = anyInTbOverall ? (rew + dFac * std::max(0.0, estCont - clampedMargin))
-                                : (rew + dFac * estCont);
-        }
-        qc[o] = qVal;
-      }
-    }
-  }
-
-  int chosenCell = -1;
-  int chosenDas = DAS_CHARGE_MAX;
-  if (zeroRt) {
-    double bestQ = -std::numeric_limits<double>::infinity();
-    bool bestInTb = false;
-    for (int i = 0; i < nCells; ++i) {
-      const RtCellMeta &u = cells[i];
-      const int dasAfter = static_cast<int>(u.bestOverallDas);
-      const int kb = dasChargeToBucket(dasAfter, K);
-      const double q = ws.q(i)[rtValueIndex(nextPieceIdx, kb, K)];
-      const bool strictlyBetter = (chosenCell < 0 || q > bestQ + tieEps);
-      const bool tieBetter =
-          !strictlyBetter
-          && (std::abs(q - bestQ) <= tieEps)
-          && ((u.inTb && !bestInTb) || (u.inTb == bestInTb && dasAfter > chosenDas));
-      if (strictlyBetter || tieBetter) {
-        chosenCell = i;
-        chosenDas = dasAfter;
-        bestQ = q;
-        bestInTb = u.inTb;
-      }
-    }
-  } else {
-    const auto transProb = detail::buildTransitionProbMatrix(opts.rngMode);
-    const RtDecisionWorkspace::Choice ch =
-        ws.chooseActionRuntime(0, K, transProb[static_cast<size_t>(curPieceIdx)]);
-    if (!ch.any) {
-      return res;
-    }
-    chosenCell = ch.cellForNext[nextPieceIdx];
-    chosenDas = ch.dasAfterForNext[nextPieceIdx];
-  }
-  if (chosenCell < 0) {
+// Transition-window blended V_RT move selector:
+//   - Generates ply-1 legal placements and reaction-time phantoms once under `moveTables`
+//     (e.g. Level 18 gravity=3).
+//   - Scores each reachable lock cell independently under `regimeA` and `regimeB` (using each
+//     regime's own `contTables`, `gamma`, and `discountMode`, which supersede `opts.gamma` and
+//     `opts.discountMode`), linearly blends `Q = (1 - alphaB) * Q_A + alphaB * Q_B` across all
+//     `NUM_PIECES * K` slots, and collapses the RT decision on the blended Q matrix.
+//   - Validates `alphaB` is finite in `[0.0, 1.0]`, non-null `contTables` on active regimes, and
+//     compatible explicit DAS bucket counts `K` (broadcastable 7-output nets inherit the paired
+//     regime's `K`).
+//   - Telemetry contract for `0 < alphaB < 1`: `chosenInTb = inTbA && inTbB`,
+//     `usedAllOutFallback = !groundedA && !groundedB`, `usedPly3 = ply3A || ply3B`. At exact
+//     endpoints (`alphaB == 0.0` or `1.0`), only the active regime runs and reports its own stats.
+template <typename RtTbType>
+inline TbNnPrecomputeResult
+chooseTbNnRtBlendedMove(const GameState &state, int curPieceIdx, int nextPieceIdx,
+                        const RtEvalRegime<RtTbType> &regimeA,
+                        const RtEvalRegime<RtTbType> &regimeB, double alphaB,
+                        const DasRtMoveTables &moveTables, RtDecisionWorkspace &ws,
+                        const TbNnPrecomputeOptions &opts, const BackendContexts &bc) {
+  TbNnPrecomputeResult res{};
+  if (curPieceIdx < 0
+      || curPieceIdx >= NUM_PIECES
+      || nextPieceIdx < 0
+      || nextPieceIdx >= NUM_PIECES
+      || opts.dasCharge < 0
+      || !std::isfinite(alphaB)
+      || alphaB < 0.0
+      || alphaB > 1.0) {
     return res;
   }
 
-  const RtDecisionWorkspace::Cell &cl = ws.cell(chosenCell);
-  const RtCellMeta &chosenMeta = cells[chosenCell];
-  res.chosenInTb = chosenMeta.inTb;
-  res.usedAllOutFallback =
-      !(usePly2HybridPath ? anyTbGroundedForPiece[nextPieceIdx] : anyInTbOverall);
-  res.usedPly3 = anyPly3Used;
+  const double wB = alphaB;
+  const double wA = 1.0 - alphaB;
+  if ((wA > 0.0 && regimeA.contTables == nullptr) || (wB > 0.0 && regimeB.contTables == nullptr)) {
+    return res;
+  }
 
-  const EvalContext ctx = getEvalContext(state, bc.lookup, false, opts.aggro);
-  LockPlacement lp = {static_cast<int>(cl.x), static_cast<int>(cl.y),  static_cast<int>(cl.rot), -1,
-                      NO_TUCK_NOTATION,       &PIECE_LIST[curPieceIdx]};
-  GameState after = advanceGameState(state, lp, &ctx);
-  const int cleared = after.lines - state.lines;
-  const int nextLines = opts.stationaryLevel ? state.lines : after.lines;
-  const int nextLevel = opts.stationaryLevel ? state.level : after.level;
+  const int expKA = resolveExplicitRtBucketCount(regimeA.rtTb, regimeA.nn);
+  const int expKB = resolveExplicitRtBucketCount(regimeB.rtTb, regimeB.nn);
+  int K = MAX_DAS_BUCKETS;
+  if (expKA > 0 && expKB > 0) {
+    if (expKA != expKB) {
+      return res;
+    }
+    K = expKA;
+  } else if (expKA > 0) {
+    K = expKA;
+  } else if (expKB > 0) {
+    K = expKB;
+  }
+  if (!isValidDasBucketCount(K)) {
+    return res;
+  }
 
-  res.hasMove = true;
-  res.rot = static_cast<int>(cl.rot);
-  res.x = static_cast<int>(cl.x);
-  res.y = static_cast<int>(cl.y);
-  res.dasChargeAfter = chosenDas;
-  res.linesCleared = cleared;
-  res.afterState =
-      board20ToGameState(gameStateToBoard20(after), nextLevel, nextLines, bc, opts.aggro);
-  return res;
+  const int startDas = std::clamp(opts.dasCharge, 0, DAS_CHARGE_MAX);
+  const Board20 board20 = gameStateToBoard20(state);
+  const bool zeroRt = (opts.reactionTime <= 0);
+
+  ws.search(moveTables, board20, curPieceIdx, &startDas, 1, /*forceZeroRt=*/zeroRt);
+  const int nCells = ws.numCells();
+  if (nCells == 0 || nCells > DAS_MAX_LOCK_MOVES) {
+    return res;
+  }
+
+  detail::RtEvalScratch &scratch = ws.getOrCreateAuxScratch<detail::RtEvalScratch>();
+  detail::buildRtCellGeom(board20, curPieceIdx, K, zeroRt, ws, scratch.cells);
+
+  if (wB == 0.0) {
+    return detail::scoreAndFinalizeSingleRtRegime(state, board20, curPieceIdx, nextPieceIdx, K,
+                                                  zeroRt, regimeA, ws, scratch, opts, bc);
+  }
+  if (wA == 0.0) {
+    return detail::scoreAndFinalizeSingleRtRegime(state, board20, curPieceIdx, nextPieceIdx, K,
+                                                  zeroRt, regimeB, ws, scratch, opts, bc);
+  }
+
+  const int nLo = zeroRt ? nextPieceIdx : 0;
+  const int nHi = zeroRt ? nextPieceIdx : (NUM_PIECES - 1);
+  detail::RtRegimeScoreMeta metaA;
+  detail::scoreRtCellsForRegime(board20, scratch.cells, nCells, K, nLo, nHi, regimeA, opts, scratch,
+                                ws.q(0), metaA);
+  detail::RtRegimeScoreMeta metaB;
+  detail::scoreRtCellsForRegime(board20, scratch.cells, nCells, K, nLo, nHi, regimeB, opts, scratch,
+                                scratch.qAlt, metaB);
+
+  const int vpb = NUM_PIECES * K;
+  for (int i = 0; i < nCells; ++i) {
+    double *qc = ws.q(i);
+    const double *qb = scratch.qAlt + static_cast<size_t>(i) * MAX_RT_VALUES_PER_BOARD;
+    for (int o = 0; o < vpb; ++o) {
+      qc[o] = wA * qc[o] + wB * qb[o];
+    }
+  }
+  const bool allOutBoth =
+      !metaA.isGroundedForPiece(nextPieceIdx) && !metaB.isGroundedForPiece(nextPieceIdx);
+  return detail::finalizeRtMoveChoice(state, curPieceIdx, nextPieceIdx, K, zeroRt, ws,
+                                      scratch.cells, metaA.inTb, metaB.inTb, allOutBoth,
+                                      (metaA.anyPly3Used || metaB.anyPly3Used), opts, bc);
 }
 
 } // namespace das

@@ -239,6 +239,19 @@ public:
   }
   RtSearchScratch *scratch() noexcept { return search_.get(); }
 
+  // Lazily allocates one heap-owned auxiliary scratch object bound to this workspace's lifetime.
+  // Keeps large per-thread evaluation buffers off worker thread stacks without coupling this header
+  // to higher-level adapter types.
+  template <typename T> T &getOrCreateAuxScratch() {
+    if (!auxScratch_) {
+      auxScratch_ = std::unique_ptr<void, void (*)(void *)>(
+          new T(), [](void *p) { delete static_cast<T *>(p); });
+      auxTypeTag_ = &auxTypeTagFor<T>;
+    }
+    assert(auxTypeTag_ == &auxTypeTagFor<T>);
+    return *static_cast<T *>(auxScratch_.get());
+  }
+
   // Applies cell i to board, stores the line-clear count on the cell, and returns it.
   uint8_t computeAfterRows(const Board20 &board, int piece, int i,
                            uint16_t outRows[BOARD_ROWS]) noexcept {
@@ -462,6 +475,10 @@ private:
   std::unique_ptr<DasRtSearchResult[]> res_;
   std::vector<double> q_;
   std::vector<uint32_t> word_;
+  static void noopAuxDeleter(void *) noexcept {}
+  template <typename T> static void auxTypeTagFor() noexcept {}
+  std::unique_ptr<void, void (*)(void *)> auxScratch_{nullptr, &noopAuxDeleter};
+  void (*auxTypeTag_)() noexcept = nullptr;
   int16_t cellSlot_[rt_detail::LockMoveTable::TOTAL];
   Cell cells_[MAX_CELLS];
   uint16_t localOf_[MAX_DAS_BUCKETS][DAS_MAX_LOCK_MOVES];

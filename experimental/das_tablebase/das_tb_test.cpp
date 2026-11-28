@@ -3951,3 +3951,393 @@ TEST_CASE("RtDecisionWorkspace::chooseActionRuntime tie-breaking") {
   CHECK(static_cast<int>(phi.x) == 3);
   CHECK(chRt.cellForNext[0] == targetCell);
 }
+
+TEST_CASE(
+    "chooseTbNnRtBlendedMove matches endpoints, interpolates Q, and honors regime contracts") {
+  namespace fs = std::filesystem;
+  const fs::path tmpDir = fs::temp_directory_path() / "das_tb_blend_test";
+  fs::remove_all(tmpDir);
+  fs::create_directories(tmpDir);
+
+  das::MoveSearchConfig cfg18{};
+  cfg18.gravity = das::GRAVITY_L18;
+  cfg18.reactionTime = 18;
+  cfg18.enableQuicktaps = false;
+  das::MoveSearchConfig cfg19 = cfg18;
+  cfg19.gravity = das::GRAVITY_L19;
+  das::DasRtMoveTables tables18(cfg18);
+  das::DasRtMoveTables tables19(cfg19);
+
+  const int pieceO = 1;
+  const int pieceI = 0;
+  const int pieceT = 4;
+  const das::Board20 emptyB = das::Board20::empty();
+  const das::BackendContexts bc = das::BackendContexts::make10Hz();
+  das::RtDecisionWorkspace ws;
+
+  // Discover exact reachable O lock cells on emptyB (avoids hardcoding bounding-box y offsets).
+  const int startDasFull = 16;
+  ws.search(tables18, emptyB, pieceO, &startDasFull, 1, /*forceZeroRt=*/true);
+  REQUIRE(ws.numCells() >= 5);
+  int leftCell = -1;
+  int midCell = -1;
+  int rightCell = -1;
+  int leftX = 0, midX = 0, rightX = 0;
+  das::BoardKey keyLeft = das::EMPTY_KEY;
+  das::BoardKey keyMid = das::EMPTY_KEY;
+  das::BoardKey keyRight = das::EMPTY_KEY;
+  for (int i = 0; i < ws.numCells(); ++i) {
+    const auto &cl = ws.cell(i);
+    uint16_t rows[das::BOARD_ROWS] = {};
+    REQUIRE(ws.computeAfterRows(emptyB, pieceO, i, rows) == 0);
+    das::BoardKey k = das::EMPTY_KEY;
+    REQUIRE(das::encodeBoardKey(rows, k));
+    if (cl.x == 0 && leftCell < 0) {
+      leftCell = i;
+      leftX = cl.x;
+      keyLeft = k;
+    } else if (cl.x == 3 && midCell < 0) {
+      midCell = i;
+      midX = cl.x;
+      keyMid = k;
+    } else if (cl.x == 6 && rightCell < 0) {
+      rightCell = i;
+      rightX = cl.x;
+      keyRight = k;
+    }
+  }
+  REQUIRE(leftCell >= 0);
+  REQUIRE(midCell >= 0);
+  REQUIRE(rightCell >= 0);
+  REQUIRE(keyLeft != keyMid);
+  REQUIRE(keyMid != keyRight);
+  REQUIRE(keyLeft != keyRight);
+
+  auto writeSmallV4 = [&](const std::string &path, int lvl, const das::MoveSearchConfig &mc,
+                          const std::vector<das::BoardKey> &ks, const std::vector<double> &vals,
+                          int K, double gamma = 0.975,
+                          uint32_t flags = das::TB_FLAG_DISCOUNT_PER_LINE) {
+    const size_t nKeys = ks.size();
+    const size_t stride = static_cast<size_t>(das::NUM_PIECES * K);
+    REQUIRE(vals.size() == nKeys * stride);
+    std::vector<size_t> order(nKeys);
+    for (size_t i = 0; i < nKeys; ++i)
+      order[i] = i;
+    std::sort(order.begin(), order.end(), [&](size_t a, size_t b) { return ks[a] < ks[b]; });
+    std::vector<das::BoardKey> sortedKs(nKeys);
+    std::vector<double> sortedVals(vals.size());
+    for (size_t i = 0; i < nKeys; ++i) {
+      sortedKs[i] = ks[order[i]];
+      std::copy_n(vals.data() + order[i] * stride, stride, sortedVals.data() + i * stride);
+    }
+    das::TablebaseHeaderV4 h{};
+    h.rngMode = static_cast<uint32_t>(das::RngMode::Nes);
+    h.rewardMode = das::REWARD_MODE_NORM_TETRIS;
+    h.level = static_cast<uint32_t>(lvl);
+    h.flags = flags;
+    h.numDasBuckets = static_cast<uint32_t>(K);
+    das::fillHeaderV4MoveFields(h, mc);
+    h.gamma = gamma;
+    h.emptyBoardValue = 7.0;
+    h.bellmanResidual = 1e-6;
+    REQUIRE(das::writeTablebaseV4(path, sortedKs, sortedVals, h));
+  };
+
+  // Subcase 1: Linear Q interpolation + endpoint parity + non-constant (nextPiece, dasBucket) slots
+  // at both rt=0 and rt=18, plus strict boundary rejection.
+  {
+    const std::vector<das::BoardKey> keys = {keyLeft, keyRight};
+    const int vpb = das::NUM_PIECES * 2;
+    std::vector<double> valsA(2 * vpb, 0.0);
+    std::vector<double> valsB(2 * vpb, 0.0);
+    for (int n = 0; n < das::NUM_PIECES; ++n) {
+      for (int kb = 0; kb < 2; ++kb) {
+        const int o = das::rtValueIndex(n, kb, 2);
+        const double slotDelta = 0.02 * n + 0.1 * kb;
+        valsA[o] = 8.0 + slotDelta;
+        valsA[vpb + o] = 6.0 + slotDelta;
+        valsB[o] = 5.0 + slotDelta;
+        valsB[vpb + o] = 8.5 + slotDelta;
+      }
+    }
+
+    const std::string pathA = (tmpDir / "l18.tb.bin").string();
+    const std::string pathB = (tmpDir / "l19.tb.bin").string();
+    const std::string pathK3 = (tmpDir / "l19_k3.tb.bin").string();
+    writeSmallV4(pathA, 18, cfg18, keys, valsA, 2);
+    writeSmallV4(pathB, 19, cfg19, keys, valsB, 2);
+    writeSmallV4(pathK3, 19, cfg19, keys, std::vector<double>(2 * das::NUM_PIECES * 3, 5.0), 3);
+
+    das::MappedDasRtTablebase tbA, tbB, tbK3;
+    std::string err;
+    REQUIRE(tbA.open(pathA, &err));
+    REQUIRE(tbB.open(pathB, &err));
+    REQUIRE(tbK3.open(pathK3, &err));
+
+    const GameState st18 = das::board20ToGameState(emptyB, 18, 125, bc, AGGRO);
+    const das::RtEvalRegime<das::MappedDasRtTablebase> regA{&tbA, nullptr, &tables18, 0.975,
+                                                            das::DiscountMode::PerLine};
+    const das::RtEvalRegime<das::MappedDasRtTablebase> regB{&tbB, nullptr, &tables19, 0.975,
+                                                            das::DiscountMode::PerLine};
+
+    for (int rtFrames : {0, 18}) {
+      das::TbNnPrecomputeOptions opts;
+      opts.dasCharge = 16;
+      opts.reactionTime = rtFrames;
+      opts.gamma = 0.975;
+      opts.discountMode = das::DiscountMode::PerLine;
+      opts.outMargin = 0.15;
+      opts.outCfg = das::NnSearchConfig20::ply2();
+      opts.stationaryLevel = false;
+
+      auto callBlend = [&](double alpha, const auto &rA, const auto &rB) {
+        return das::chooseTbNnRtBlendedMove(st18, pieceO, pieceI, rA, rB, alpha, tables18, ws, opts,
+                                            bc);
+      };
+
+      const auto refA =
+          das::chooseTbNnRtMove(st18, pieceO, pieceI, &tbA, nullptr, tables18, ws, opts, bc);
+      const auto blend0 = callBlend(0.0, regA, regB);
+      REQUIRE(refA.hasMove);
+      REQUIRE(blend0.hasMove);
+      CHECK(blend0.x == leftX);
+      CHECK(blend0.x == refA.x);
+      CHECK(blend0.y == refA.y);
+      CHECK(blend0.rot == refA.rot);
+      CHECK(blend0.dasChargeAfter == refA.dasChargeAfter);
+      CHECK(blend0.chosenInTb == refA.chosenInTb);
+
+      const auto blend20 = callBlend(0.2, regA, regB);
+      REQUIRE(blend20.hasMove);
+      CHECK(blend20.x == leftX);
+      CHECK(blend20.chosenInTb);
+
+      const auto blend50 = callBlend(0.5, regA, regB);
+      REQUIRE(blend50.hasMove);
+      CHECK(blend50.x == rightX);
+      CHECK(blend50.chosenInTb);
+
+      const auto refB =
+          das::chooseTbNnRtMove(st18, pieceO, pieceI, &tbB, nullptr, tables18, ws, opts, bc);
+      const auto blend100 = callBlend(1.0, regA, regB);
+      REQUIRE(refB.hasMove);
+      REQUIRE(blend100.hasMove);
+      CHECK(blend100.x == rightX);
+      CHECK(blend100.x == refB.x);
+      CHECK(blend100.y == refB.y);
+      CHECK(blend100.rot == refB.rot);
+      CHECK(blend100.dasChargeAfter == refB.dasChargeAfter);
+      CHECK(blend100.chosenInTb == refB.chosenInTb);
+
+      // Boundary rejections: NaN, +/-inf, < 0, > 1, null contTables, and mismatched explicit K.
+      CHECK(!callBlend(std::numeric_limits<double>::quiet_NaN(), regA, regB).hasMove);
+      CHECK(!callBlend(std::numeric_limits<double>::infinity(), regA, regB).hasMove);
+      CHECK(!callBlend(-std::numeric_limits<double>::infinity(), regA, regB).hasMove);
+      CHECK(!callBlend(-0.01, regA, regB).hasMove);
+      CHECK(!callBlend(1.01, regA, regB).hasMove);
+      const das::RtEvalRegime<das::MappedDasRtTablebase> regNullTbl{&tbB, nullptr, nullptr, 0.975,
+                                                                    das::DiscountMode::PerLine};
+      CHECK(!callBlend(0.5, regA, regNullTbl).hasMove);
+      const das::RtEvalRegime<das::MappedDasRtTablebase> regK3{&tbK3, nullptr, &tables19, 0.975,
+                                                               das::DiscountMode::PerLine};
+      CHECK(!callBlend(0.5, regA, regK3).hasMove);
+    }
+
+    tbA.close();
+    tbB.close();
+    tbK3.close();
+  }
+
+  // Subcase 2: Asymmetric IN/OUT TB coverage (chosenInTb intersection, usedAllOutFallback,
+  // zeroRt inTbTieScore 2 > 1 > 0).
+  {
+    const int vpb = das::NUM_PIECES * 2;
+    std::vector<das::BoardKey> keysA = {keyLeft, keyMid};
+    std::vector<double> valsA(2 * vpb, 0.0);
+    for (int o = 0; o < vpb; ++o) {
+      valsA[o] = 16.0;
+      valsA[vpb + o] = 8.0;
+    }
+    std::vector<das::BoardKey> keysB = {keyMid};
+    std::vector<double> valsB(vpb, 8.0);
+
+    const std::string pA = (tmpDir / "asym_a.tb.bin").string();
+    const std::string pB = (tmpDir / "asym_b.tb.bin").string();
+    writeSmallV4(pA, 18, cfg18, keysA, valsA, 2);
+    writeSmallV4(pB, 19, cfg19, keysB, valsB, 2);
+    das::MappedDasRtTablebase tbA, tbB;
+    std::string err;
+    REQUIRE(tbA.open(pA, &err));
+    REQUIRE(tbB.open(pB, &err));
+
+    const GameState st18 = das::board20ToGameState(emptyB, 18, 125, bc, AGGRO);
+    das::TbNnPrecomputeOptions opts;
+    opts.dasCharge = 16;
+    opts.reactionTime = 0;
+    opts.outMargin = 0.15;
+    opts.outCfg = das::NnSearchConfig20::ply1();
+    const das::RtEvalRegime<das::MappedDasRtTablebase> regA{&tbA, nullptr, &tables18, 0.975,
+                                                            das::DiscountMode::PerLine};
+    const das::RtEvalRegime<das::MappedDasRtTablebase> regB{&tbB, nullptr, &tables19, 0.975,
+                                                            das::DiscountMode::PerLine};
+
+    // Exact Q tie (8.0 vs 8.0): keyMid is in both TBs (tieScore=2) > keyLeft (tieScore=1).
+    const auto tieRes =
+        das::chooseTbNnRtBlendedMove(st18, pieceO, pieceI, regA, regB, 0.5, tables18, ws, opts, bc);
+    REQUIRE(tieRes.hasMove);
+    CHECK(tieRes.x == midX);
+    CHECK(tieRes.chosenInTb);
+    CHECK(!tieRes.usedAllOutFallback);
+
+    // At alpha=0.2, keyLeft wins strictly (0.8*16 = 12.8 > 8.0), but is only in tbA -> chosenInTb
+    // is false while usedAllOutFallback stays false (both regimes have at least one TB hit).
+    const auto asymWin =
+        das::chooseTbNnRtBlendedMove(st18, pieceO, pieceI, regA, regB, 0.2, tables18, ws, opts, bc);
+    REQUIRE(asymWin.hasMove);
+    CHECK(asymWin.x == leftX);
+    CHECK(!asymWin.chosenInTb);
+    CHECK(!asymWin.usedAllOutFallback);
+
+    tbA.close();
+    tbB.close();
+  }
+
+  // Subcase 3: Distinct regime gamma/discountMode supersede opts on a line-clearing move, AND
+  // contTablesA vs contTablesB (g=3 vs g=2) govern out-of-TB ply-2 continuation independently of
+  // moveTables.
+  {
+    uint16_t rowsLine[das::BOARD_ROWS] = {};
+    rowsLine[19] = static_cast<uint16_t>(das::FULL_ROW_MASK & ~0x3U); // cols 2..9 filled
+    const das::Board20 bLine = das::Board20::fromRows(rowsLine);
+    ws.search(tables18, bLine, pieceO, &startDasFull, 1, /*forceZeroRt=*/true);
+    int clearCell = -1, noClearCell = -1;
+    int clearX = 0, noClearX = 0;
+    das::BoardKey keyClear = das::EMPTY_KEY, keyNoClear = das::EMPTY_KEY;
+    for (int i = 0; i < ws.numCells(); ++i) {
+      uint16_t afterR[das::BOARD_ROWS] = {};
+      const uint8_t lc = ws.computeAfterRows(bLine, pieceO, i, afterR);
+      das::BoardKey k = das::EMPTY_KEY;
+      if (!das::encodeBoardKey(afterR, k))
+        continue;
+      if (lc == 1 && clearCell < 0) {
+        clearCell = i;
+        clearX = ws.cell(i).x;
+        keyClear = k;
+      } else if (lc == 0 && noClearCell < 0 && ws.cell(i).x >= 3) {
+        noClearCell = i;
+        noClearX = ws.cell(i).x;
+        keyNoClear = k;
+      }
+    }
+    REQUIRE(clearCell >= 0);
+    REQUIRE(noClearCell >= 0);
+
+    // Identical continuation value 10.0 on both keys:
+    //   PerLine gamma=0.90: clear Q = 1/30 + 0.90*10 = 9.033 < noClear Q = 0 + 0.999999*10
+    //   PerPiece gamma=0.99: clear Q = 1/30 + 0.99*10 = 9.933 > noClear Q = 0 + 0.99*10 = 9.9
+    const int vpb = das::NUM_PIECES * 2;
+    const std::string pG = (tmpDir / "gamma_test.tb.bin").string();
+    writeSmallV4(pG, 18, cfg18, {keyClear, keyNoClear}, std::vector<double>(2 * vpb, 10.0), 2);
+    das::MappedDasRtTablebase tbG;
+    std::string err;
+    REQUIRE(tbG.open(pG, &err));
+
+    const GameState stLine = das::board20ToGameState(bLine, 18, 125, bc, AGGRO);
+    das::TbNnPrecomputeOptions opts;
+    opts.dasCharge = 16;
+    opts.reactionTime = 0;
+    opts.gamma = 0.90;
+    opts.discountMode = das::DiscountMode::PerLine;
+    opts.outCfg = das::NnSearchConfig20::ply1();
+
+    const das::RtEvalRegime<das::MappedDasRtTablebase> regPerLine{&tbG, nullptr, &tables18, 0.90,
+                                                                  das::DiscountMode::PerLine};
+    const das::RtEvalRegime<das::MappedDasRtTablebase> regPerPiece{&tbG, nullptr, &tables19, 0.99,
+                                                                   das::DiscountMode::PerPiece};
+    const auto rLine = das::chooseTbNnRtBlendedMove(stLine, pieceO, pieceI, regPerLine, regPerPiece,
+                                                    0.0, tables18, ws, opts, bc);
+    const auto rPiece = das::chooseTbNnRtBlendedMove(stLine, pieceO, pieceI, regPerLine,
+                                                     regPerPiece, 1.0, tables18, ws, opts, bc);
+    REQUIRE(rLine.hasMove);
+    REQUIRE(rPiece.hasMove);
+    CHECK(rLine.x == noClearX);
+    CHECK(rPiece.x == clearX);
+    tbG.close();
+
+    // Find a col-7 barrier height where nextPiece T can cross over at g=3 (tables18) but not at
+    // g=2 (tables19). Putting a g=3-only ply-2 board in tbPly2 tests contTablesA vs contTablesB.
+    das::Board20 bBar = das::Board20::empty();
+    das::BoardKey g3OnlyKey = das::EMPTY_KEY;
+    for (int hBar = 8; hBar <= 16 && g3OnlyKey == das::EMPTY_KEY; ++hBar) {
+      uint16_t barrierRows[das::BOARD_ROWS] = {};
+      for (int r = das::BOARD_ROWS - hBar; r < das::BOARD_ROWS; ++r) {
+        barrierRows[r] = das::colBitMask(7);
+      }
+      const das::Board20 candBar = das::Board20::fromRows(barrierRows);
+      ws.search(tables18, candBar, pieceO, &startDasFull, 1, /*forceZeroRt=*/true);
+      int barLeftCell = -1;
+      uint16_t afterBarLeft[das::BOARD_ROWS] = {};
+      for (int i = 0; i < ws.numCells(); ++i) {
+        if (ws.cell(i).x == 0 && barLeftCell < 0) {
+          barLeftCell = i;
+          ws.computeAfterRows(candBar, pieceO, i, afterBarLeft);
+        }
+      }
+      if (barLeftCell < 0)
+        continue;
+
+      const das::Board20 bAfterBarLeft = das::Board20::fromRows(afterBarLeft);
+      das::DasMoveList pl18, pl19;
+      tables18.searchMoves(bAfterBarLeft, pieceT, das::DasStartState::spawn(pieceT, 15), pl18);
+      tables19.searchMoves(bAfterBarLeft, pieceT, das::DasStartState::spawn(pieceT, 15), pl19);
+      for (int i = 0; i < pl18.count; ++i) {
+        const auto &m18 = pl18.data[i];
+        bool in19 = false;
+        for (int j = 0; j < pl19.count; ++j) {
+          const auto &m19 = pl19.data[j];
+          if (m18.rot == m19.rot && m18.x == m19.x && m18.y == m19.y) {
+            in19 = true;
+            break;
+          }
+        }
+        if (!in19) {
+          uint16_t after2[das::BOARD_ROWS] = {};
+          das::applyPlacement20(bAfterBarLeft, pieceT, m18.rot, m18.x, m18.y, after2);
+          if (das::encodeBoardKey(after2, g3OnlyKey)) {
+            bBar = candBar;
+            break;
+          }
+        }
+      }
+    }
+    REQUIRE(g3OnlyKey != das::EMPTY_KEY);
+
+    const std::string pPly2 = (tmpDir / "ply2_cont.tb.bin").string();
+    writeSmallV4(pPly2, 18, cfg18, {g3OnlyKey}, std::vector<double>(vpb, 9.0), 2);
+    das::MappedDasRtTablebase tbPly2;
+    REQUIRE(tbPly2.open(pPly2, &err));
+
+    const GameState stBar = das::board20ToGameState(bBar, 18, 125, bc, AGGRO);
+    das::TbNnPrecomputeOptions optsP2;
+    optsP2.dasCharge = 16;
+    optsP2.reactionTime = 0;
+    optsP2.outMargin = 0.15;
+    optsP2.outCfg = das::NnSearchConfig20::ply2();
+
+    const das::RtEvalRegime<das::MappedDasRtTablebase> regG3{&tbPly2, nullptr, &tables18, 0.975,
+                                                             das::DiscountMode::PerLine};
+    const das::RtEvalRegime<das::MappedDasRtTablebase> regG2{&tbPly2, nullptr, &tables19, 0.975,
+                                                             das::DiscountMode::PerLine};
+    const auto rContA = das::chooseTbNnRtBlendedMove(stBar, pieceO, pieceT, regG3, regG2, 0.0,
+                                                     tables18, ws, optsP2, bc);
+    const auto rContB = das::chooseTbNnRtBlendedMove(stBar, pieceO, pieceT, regG3, regG2, 1.0,
+                                                     tables18, ws, optsP2, bc);
+    REQUIRE(rContA.hasMove);
+    REQUIRE(rContB.hasMove);
+    CHECK(!rContA.usedAllOutFallback);
+    CHECK(rContB.usedAllOutFallback);
+    tbPly2.close();
+  }
+
+  fs::remove_all(tmpDir);
+}

@@ -29,6 +29,11 @@
 
 namespace {
 
+constexpr int FULL18_TRANS_WINDOW_LO = 120;
+constexpr int FULL18_TRANSITION_LINES = 130;
+constexpr int FULL18_TRANS_WINDOW_HI = 140;
+constexpr int FULL18_KILLSCREEN_LINES = 230;
+
 enum class BenchMode {
   L19,    // Stationary Level 19 (default 100 lines; stationary eval lines=130)
   L18,    // Stationary Level 18 (default 130 lines; stationary eval lines=0)
@@ -82,6 +87,8 @@ struct BenchConfig {
   bool hasTbNnFlag = false;
   bool gammaSet = false;
   bool discountModeSet = false;
+  bool hasTransBlendStart = false;
+  int transBlendStart = 0; // 0 = off; 1..128 = linearly blend L18->L19 on lines (start+1..129)
 };
 
 // Loaded tablebase (at most one of tb or rtTb) and optional NNUE for a single speed regime.
@@ -121,21 +128,29 @@ struct ActiveModels {
 
 struct GameOutcome {
   uint64_t score = 0;
-  // Unconditional milestone scores: games topping out before 130 or 230 lines record final score.
+  // Unconditional milestone scores: games topping out before a milestone record final score.
+  uint64_t scoreAt120 = 0;
   uint64_t scoreAt130 = 0;
+  uint64_t scoreAt140 = 0;
   uint64_t scoreAt230 = 0;
   double normTetris = 0.0;
-  int lines = 0;
-  int pieces = 0;
   uint64_t tbHits = 0;
   uint64_t allOutMoves = 0;
   uint64_t ply3Moves = 0;
   uint64_t sumMaxHeight = 0;
+  int lines = 0;
+  int pieces = 0;
   int tetrisCount = 0;
+  int8_t maxHAt120 = -1;
+  int8_t maxHAt130 = -1;
+  int8_t maxHAt140 = -1;
+  bool reached120 = false;
   bool reachedTransition = false;
+  bool reached140 = false;
   bool reachedGoal = false;
   bool reachedKillscreen = false;
   bool reachedMaxout = false;
+  bool toppedOut = false;
 };
 
 const char *modeName(BenchMode m) {
@@ -245,6 +260,12 @@ runSingleGame(const BenchConfig &cfg, const das::BackendContexts &bc, double cal
 
   const das::NnSearchConfig20 outCfg{cfg.outPly, cfg.outTopK, cfg.outPly3Mode, cfg.outPly3MinHeight,
                                      cfg.outPly3MinHoles};
+  const bool canTransBlend = (cfg.mode == BenchMode::Full18)
+                             && (cfg.transBlendStart > 0)
+                             && (models.l18 != nullptr)
+                             && (models.l19Plus != nullptr)
+                             && models.l18->useRtPath()
+                             && models.l19Plus->useRtPath();
 
   GameOutcome out = {};
   while (out.pieces < cfg.maxPieces) {
@@ -260,8 +281,10 @@ runSingleGame(const BenchConfig &cfg, const das::BackendContexts &bc, double cal
       out.sumMaxHeight += static_cast<uint64_t>(boardMaxHeight(das::gameStateToBoard20(st)));
       das::Eval2PlyResult er =
           das::chooseEval2PlyMove10Hz(st, curP, nextP, bc, cfg.aggro, stationary, m1, m2);
-      if (!er.hasMove)
+      if (!er.hasMove) {
+        out.toppedOut = true;
         break;
+      }
       cleared = er.linesCleared;
       st = er.afterState;
       curLevel = st.level;
@@ -278,8 +301,10 @@ runSingleGame(const BenchConfig &cfg, const das::BackendContexts &bc, double cal
       opts.stationaryLevel = stationary;
 
       das::PrecomputeMoveResult pr = das::chooseProductionPrecomputeMove(st, curP, nextP, opts, bc);
-      if (!pr.hasMove)
+      if (!pr.hasMove) {
+        out.toppedOut = true;
         break;
+      }
       cleared = pr.linesCleared;
       dasCharge = cfg.useDas ? pr.dasChargeAfter : -1;
       st = pr.afterState;
@@ -294,8 +319,10 @@ runSingleGame(const BenchConfig &cfg, const das::BackendContexts &bc, double cal
       das::HybridMoveChoice20 ch = das::chooseHybridMove20(
           b20, curP, nextP, gravity, activeModel->gamma, activeModel->tbPtr(), activeModel->nnPtr(),
           cfg.outMargin, cfg.rngMode, outCfg, activeModel->discountMode);
-      if (!ch.found)
+      if (!ch.found) {
+        out.toppedOut = true;
         break;
+      }
       cleared = ch.linesCleared;
       if (ch.chosenInTb)
         out.tbHits++;
@@ -337,13 +364,40 @@ runSingleGame(const BenchConfig &cfg, const das::BackendContexts &bc, double cal
         if (curRtTables == nullptr)
           break;
       }
-      das::TbNnPrecomputeResult pr =
-          useRtTbPath ? das::chooseTbNnRtMove(st, curP, nextP, activeModel->rtTbPtr(),
-                                              activeModel->nnPtr(), *curRtTables, *rtWs, opts, bc)
-                      : das::chooseTbNnPrecomputeMove(st, curP, nextP, activeModel->tbPtr(),
-                                                      activeModel->nnPtr(), opts, bc);
-      if (!pr.hasMove)
+      const bool useTransBlend = canTransBlend
+                                 && useRtTbPath
+                                 && (curLevel <= 18)
+                                 && (out.lines > cfg.transBlendStart)
+                                 && (out.lines < FULL18_TRANSITION_LINES);
+      das::TbNnPrecomputeResult pr{};
+      if (useTransBlend) {
+        const das::DasRtMoveTables *l19RtTables =
+            rtTablesByGrav[static_cast<size_t>(das::GRAVITY_L19)].get();
+        assert(l19RtTables != nullptr);
+        if (l19RtTables == nullptr)
+          break;
+        const double blendAlpha =
+            static_cast<double>(out.lines - cfg.transBlendStart)
+            / static_cast<double>(FULL18_TRANSITION_LINES - cfg.transBlendStart);
+        const das::RtEvalRegime<das::IndexedDasRtTablebase> regL18{
+            models.l18->rtTbPtr(), models.l18->nnPtr(), curRtTables, models.l18->gamma,
+            models.l18->discountMode};
+        const das::RtEvalRegime<das::IndexedDasRtTablebase> regL19{
+            models.l19Plus->rtTbPtr(), models.l19Plus->nnPtr(), l19RtTables, models.l19Plus->gamma,
+            models.l19Plus->discountMode};
+        pr = das::chooseTbNnRtBlendedMove(st, curP, nextP, regL18, regL19, blendAlpha, *curRtTables,
+                                          *rtWs, opts, bc);
+      } else if (useRtTbPath) {
+        pr = das::chooseTbNnRtMove(st, curP, nextP, activeModel->rtTbPtr(), activeModel->nnPtr(),
+                                   *curRtTables, *rtWs, opts, bc);
+      } else {
+        pr = das::chooseTbNnPrecomputeMove(st, curP, nextP, activeModel->tbPtr(),
+                                           activeModel->nnPtr(), opts, bc);
+      }
+      if (!pr.hasMove) {
+        out.toppedOut = true;
         break;
+      }
       cleared = pr.linesCleared;
       dasCharge = cfg.useDas ? pr.dasChargeAfter : -1;
       if (pr.chosenInTb)
@@ -360,11 +414,32 @@ runSingleGame(const BenchConfig &cfg, const das::BackendContexts &bc, double cal
       const int prevLines = out.lines;
       out.lines += cleared;
       out.score += static_cast<uint64_t>(das::nesRawScore(cleared, curLevel));
-      if (cfg.mode == BenchMode::Full18 && prevLines < 130 && out.lines >= 130) {
-        out.scoreAt130 = out.score;
-      }
-      if (cfg.mode == BenchMode::Full18 && prevLines < 230 && out.lines >= 230) {
-        out.scoreAt230 = out.score;
+      if (cfg.mode == BenchMode::Full18) {
+        const bool crossed120 =
+            (prevLines < FULL18_TRANS_WINDOW_LO && out.lines >= FULL18_TRANS_WINDOW_LO);
+        const bool crossed130 =
+            (prevLines < FULL18_TRANSITION_LINES && out.lines >= FULL18_TRANSITION_LINES);
+        const bool crossed140 =
+            (prevLines < FULL18_TRANS_WINDOW_HI && out.lines >= FULL18_TRANS_WINDOW_HI);
+        const int8_t postMaxH = (crossed120 || crossed130 || crossed140)
+                                    ? static_cast<int8_t>(boardMaxHeight(
+                                          b20Authoritative ? b20 : das::gameStateToBoard20(st)))
+                                    : static_cast<int8_t>(-1);
+        if (crossed120) {
+          out.scoreAt120 = out.score;
+          out.maxHAt120 = postMaxH;
+        }
+        if (crossed130) {
+          out.scoreAt130 = out.score;
+          out.maxHAt130 = postMaxH;
+        }
+        if (crossed140) {
+          out.scoreAt140 = out.score;
+          out.maxHAt140 = postMaxH;
+        }
+        if (prevLines < FULL18_KILLSCREEN_LINES && out.lines >= FULL18_KILLSCREEN_LINES) {
+          out.scoreAt230 = out.score;
+        }
       }
       out.normTetris += das::REWARD_NORM_TETRIS[cleared];
       if (cleared == 4)
@@ -375,14 +450,20 @@ runSingleGame(const BenchConfig &cfg, const das::BackendContexts &bc, double cal
     nextP = rng.sampleNextPiece(cfg.rngMode, curP);
   }
 
-  if (cfg.mode == BenchMode::Full18 && out.lines < 130) {
-    out.scoreAt130 = out.score;
+  if (cfg.mode == BenchMode::Full18) {
+    if (out.lines < FULL18_TRANS_WINDOW_LO)
+      out.scoreAt120 = out.score;
+    if (out.lines < FULL18_TRANSITION_LINES)
+      out.scoreAt130 = out.score;
+    if (out.lines < FULL18_TRANS_WINDOW_HI)
+      out.scoreAt140 = out.score;
+    if (out.lines < FULL18_KILLSCREEN_LINES)
+      out.scoreAt230 = out.score;
   }
-  if (cfg.mode == BenchMode::Full18 && out.lines < 230) {
-    out.scoreAt230 = out.score;
-  }
-  out.reachedTransition = (cfg.mode != BenchMode::L19) && (out.lines >= 130);
-  out.reachedKillscreen = (cfg.mode == BenchMode::Full18) && (out.lines >= 230);
+  out.reached120 = (cfg.mode == BenchMode::Full18) && (out.lines >= FULL18_TRANS_WINDOW_LO);
+  out.reachedTransition = (cfg.mode != BenchMode::L19) && (out.lines >= FULL18_TRANSITION_LINES);
+  out.reached140 = (cfg.mode == BenchMode::Full18) && (out.lines >= FULL18_TRANS_WINDOW_HI);
+  out.reachedKillscreen = (cfg.mode == BenchMode::Full18) && (out.lines >= FULL18_KILLSCREEN_LINES);
   out.reachedGoal = (lineGoal > 0) && (out.lines >= lineGoal);
   out.reachedMaxout = (out.score >= 999999ULL);
   return out;
@@ -406,6 +487,9 @@ struct StagedRegimeTb {
 
   bool useRtPath(const RegimeModel &model) const noexcept {
     return mappedRtTb.isLoaded() || (model.nn.isLoaded() && model.nn.outDim > das::NUM_PIECES);
+  }
+  int dasBuckets(const RegimeModel &model) const noexcept {
+    return das::resolveRtBucketCount(mappedRtTb.isLoaded() ? &mappedRtTb : nullptr, model.nnPtr());
   }
 };
 
@@ -522,7 +606,9 @@ int main(int argc, char **argv) {
              "  --gamma=F --discount-mode=piece|line --out-margin=F|inf --out-ply=1|2|3 "
              "--out-topk=N\n"
              "  --out-ply3-mode=always|allout|risk --out-ply3-min-h=0..21 "
-             "--out-ply3-min-holes=0..200\n",
+             "--out-ply3-min-holes=0..200\n"
+             "  --trans-blend-start=0..128 (0 disables; dual full18 V_RT linearly blends L18->L19 "
+             "on lines start+1..129)\n",
              argv[0]);
       return 0;
     }
@@ -776,6 +862,18 @@ int main(int argc, char **argv) {
       cfg.hasTbNnFlag = true;
       continue;
     }
+    if (tryPrefix("--trans-blend-start=", val)) {
+      if (!parseStrictInt(val, cfg.transBlendStart)
+          || cfg.transBlendStart < 0
+          || cfg.transBlendStart >= FULL18_TRANSITION_LINES - 1) {
+        fprintf(stderr,
+                "Error: invalid --trans-blend-start (expected integer in 0..128; 0 disables)\n");
+        return 1;
+      }
+      cfg.hasTransBlendStart = true;
+      cfg.hasTbNnFlag = true;
+      continue;
+    }
     fprintf(stderr, "Error: unknown arg '%.*s'\n", static_cast<int>(arg.size()), arg.data());
     return 1;
   }
@@ -791,7 +889,7 @@ int main(int argc, char **argv) {
   }
   if (!isTbNnAgent && cfg.hasTbNnFlag) {
     fprintf(stderr, "Error: --tb*/--nn*/--gamma/--discount-mode/--out-margin/--out-ply/--out-topk/"
-                    "--out-ply3-* require tbnn or tbnn-precompute\n");
+                    "--out-ply3-*/--trans-blend-start require tbnn or tbnn-precompute\n");
     return 1;
   }
   if (cfg.hasOutTopK && cfg.outPly != 3) {
@@ -829,6 +927,11 @@ int main(int argc, char **argv) {
   }
   if (hasDualModel && cfg.tbL19Path.empty() && cfg.nnL19Path.empty()) {
     fprintf(stderr, "Error: dual full18 mode requires --tb-l19 and/or --nn-l19\n");
+    return 1;
+  }
+  if (cfg.hasTransBlendStart && (!hasDualModel || cfg.mode != BenchMode::Full18)) {
+    fprintf(stderr, "Error: --trans-blend-start requires --mode=full18 with dual L18 + L19 "
+                    "models\n");
     return 1;
   }
   if (cfg.hasOutPly3Mode) {
@@ -887,6 +990,34 @@ int main(int argc, char **argv) {
       return 1;
     }
     needRtTables = stagedL18.useRtPath(modelL18) || stagedL19.useRtPath(modelL19);
+    if (cfg.transBlendStart > 0) {
+      if (!stagedL18.useRtPath(modelL18) || !stagedL19.useRtPath(modelL19)) {
+        fprintf(stderr, "Error: --trans-blend-start requires V_RT models (SRTBV004 or multi-bucket "
+                        "NNUE) on both L18 and L19\n");
+        return 1;
+      }
+      if (stagedL18.dasBuckets(modelL18) != stagedL19.dasBuckets(modelL19)) {
+        fprintf(stderr,
+                "Error: --trans-blend-start requires matching DAS bucket counts K on L18 "
+                "(%d) and L19 (%d)\n",
+                stagedL18.dasBuckets(modelL18), stagedL19.dasBuckets(modelL19));
+        return 1;
+      }
+      if (modelL18.discountMode != modelL19.discountMode) {
+        fprintf(stderr,
+                "Error: --trans-blend-start requires matching discount modes on L18 (%s) and L19 "
+                "(%s)\n",
+                das::discountModeName(modelL18.discountMode),
+                das::discountModeName(modelL19.discountMode));
+        return 1;
+      }
+      if (std::abs(modelL18.gamma - modelL19.gamma) > 1e-6) {
+        fprintf(stderr,
+                "Error: --trans-blend-start requires matching gamma on L18 (%.5f) and L19 (%.5f)\n",
+                modelL18.gamma, modelL19.gamma);
+        return 1;
+      }
+    }
     if (needRtTables && !cfg.useDas) {
       fprintf(stderr,
               "Error: --das=0 is unsupported with SRTBV004 tablebases or multi-bucket NNUE\n");
@@ -940,10 +1071,12 @@ int main(int argc, char **argv) {
         buildForGravity(das::GRAVITY_L18, *models.l18);
       }
       if (models.l19Plus != nullptr && models.l19Plus->useRtPath()) {
-        if (lineGoal == 0 || lineGoal > 130) {
+        if (lineGoal == 0
+            || lineGoal > FULL18_TRANSITION_LINES
+            || (cfg.transBlendStart > 0 && lineGoal > cfg.transBlendStart + 1)) {
           buildForGravity(das::GRAVITY_L19, *models.l19Plus);
         }
-        if (lineGoal == 0 || lineGoal > 230) {
+        if (lineGoal == 0 || lineGoal > FULL18_KILLSCREEN_LINES) {
           buildForGravity(das::GRAVITY_L29, *models.l19Plus);
         }
       }
@@ -1010,11 +1143,14 @@ int main(int argc, char **argv) {
   const double elapsed =
       std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
 
-  double sumScore = 0.0, sumScore130 = 0.0, sumScore230 = 0.0, sumNorm = 0.0, sumLines = 0.0,
-         sumPieces = 0.0;
+  double sumScore = 0.0, sumScore120 = 0.0, sumScore130 = 0.0, sumScore140 = 0.0, sumScore230 = 0.0,
+         sumNorm = 0.0, sumLines = 0.0, sumPieces = 0.0;
   uint64_t totalPieces = 0, totalTbHits = 0, totalAllOut = 0, totalPly3 = 0, totalHeightSum = 0;
   uint64_t totalTetrisLines = 0;
-  int transCount = 0, ksCount = 0, goalCount = 0, maxoutCount = 0;
+  int count120 = 0, transCount = 0, count140 = 0, ksCount = 0, goalCount = 0, maxoutCount = 0;
+  int deathsLt120 = 0, deaths120to129 = 0, deaths130to139 = 0, deaths140plus = 0;
+  uint64_t sumH120 = 0, sumH130 = 0, sumH140 = 0;
+  int cntH120 = 0, cntH130 = 0, cntH140 = 0;
   std::vector<double> scores;
   scores.reserve(outcomes.size());
 
@@ -1022,7 +1158,9 @@ int main(int argc, char **argv) {
     const double sc = static_cast<double>(o.score);
     scores.push_back(sc);
     sumScore += sc;
+    sumScore120 += static_cast<double>(o.scoreAt120);
     sumScore130 += static_cast<double>(o.scoreAt130);
+    sumScore140 += static_cast<double>(o.scoreAt140);
     sumScore230 += static_cast<double>(o.scoreAt230);
     sumNorm += o.normTetris;
     sumLines += o.lines;
@@ -1033,14 +1171,40 @@ int main(int argc, char **argv) {
     totalPly3 += o.ply3Moves;
     totalHeightSum += o.sumMaxHeight;
     totalTetrisLines += static_cast<uint64_t>(o.tetrisCount) * 4ULL;
+    if (o.reached120)
+      count120++;
     if (o.reachedTransition)
       transCount++;
+    if (o.reached140)
+      count140++;
     if (o.reachedKillscreen)
       ksCount++;
     if (o.reachedGoal)
       goalCount++;
     if (o.reachedMaxout)
       maxoutCount++;
+    if (o.maxHAt120 >= 0) {
+      sumH120 += static_cast<uint64_t>(o.maxHAt120);
+      cntH120++;
+    }
+    if (o.maxHAt130 >= 0) {
+      sumH130 += static_cast<uint64_t>(o.maxHAt130);
+      cntH130++;
+    }
+    if (o.maxHAt140 >= 0) {
+      sumH140 += static_cast<uint64_t>(o.maxHAt140);
+      cntH140++;
+    }
+    if (o.toppedOut) {
+      if (o.lines < 120)
+        deathsLt120++;
+      else if (o.lines < 130)
+        deaths120to129++;
+      else if (o.lines < 140)
+        deaths130to139++;
+      else
+        deaths140plus++;
+    }
   }
 
   const double n = static_cast<double>(cfg.games);
@@ -1095,6 +1259,9 @@ int main(int argc, char **argv) {
       }
     }
     if (hasDualModel) {
+      if (cfg.transBlendStart > 0) {
+        printf(" transBlend=%d->130", cfg.transBlendStart);
+      }
       printf(" gamma=l18:%.4f[%s],l19:%.4f[%s] tb=dual(l18=%s,l19=%s) nn=dual(l18=%s,l19=%s) "
              "threads=%d\n",
              modelL18.gamma, das::discountModeName(modelL18.discountMode), modelL19.gamma,
@@ -1116,6 +1283,35 @@ int main(int argc, char **argv) {
            "scoreAt130=%.0f | scoreAt230=%.0f\n",
            100.0 * transCount / n, 100.0 * ksCount / n, 100.0 * maxoutCount / n, sumScore130 / n,
            sumScore230 / n);
+    if (lineGoal == 0 || lineGoal >= FULL18_TRANS_WINDOW_HI) {
+      const double surv120to140 =
+          (count120 > 0) ? (100.0 * static_cast<double>(count140) / static_cast<double>(count120))
+                         : 0.0;
+      auto fmtAvgH = [](uint64_t sum, int cnt) -> std::string {
+        if (cnt <= 0)
+          return "n/a";
+        char buf[16];
+        std::snprintf(buf, sizeof(buf), "%.2f",
+                      static_cast<double>(sum) / static_cast<double>(cnt));
+        return std::string(buf);
+      };
+      const std::string h120 = fmtAvgH(sumH120, cntH120);
+      const std::string h130 = fmtAvgH(sumH130, cntH130);
+      const std::string h140 = fmtAvgH(sumH140, cntH140);
+      printf("  Trans:      surv120->140=%d/%d (%.1f%%) | ", count140, count120, surv120to140);
+      if (lineGoal == FULL18_TRANS_WINDOW_HI) {
+        printf("deaths(<120/120-129/130-139)=%d/%d/%d", deathsLt120, deaths120to129,
+               deaths130to139);
+      } else if (lineGoal > FULL18_TRANS_WINDOW_HI) {
+        printf("deaths(<120/120-129/130-139/140-%d)=%d/%d/%d/%d", lineGoal - 1, deathsLt120,
+               deaths120to129, deaths130to139, deaths140plus);
+      } else {
+        printf("deaths(<120/120-129/130-139/140+)=%d/%d/%d/%d", deathsLt120, deaths120to129,
+               deaths130to139, deaths140plus);
+      }
+      printf(" | avgH(@120/@130/@140)=%s/%s/%s | scoreAt120=%.0f scoreAt140=%.0f\n", h120.c_str(),
+             h130.c_str(), h140.c_str(), sumScore120 / n, sumScore140 / n);
+    }
   } else {
     printf("  Rates:      goal(%dl)=%.1f%% | maxout(>=1M)=%.1f%%\n", lineGoal,
            100.0 * goalCount / n, 100.0 * maxoutCount / n);
