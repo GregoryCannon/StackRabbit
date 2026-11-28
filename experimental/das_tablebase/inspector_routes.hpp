@@ -26,6 +26,8 @@
 
 namespace das {
 
+inline constexpr int L18_TRANSITION_LINES = 130;
+
 struct HttpRouteResult {
   int status = 200;
   std::string contentType = "application/json; charset=utf-8";
@@ -37,6 +39,7 @@ struct InspectorRegimeView {
   const MappedDasRtTablebase *rtTb = nullptr;
   const TinyDasNet *nn = nullptr;
   double fallbackGamma = 0.995;
+  DiscountMode fallbackDiscountMode = DiscountMode::PerPiece;
   bool isL19Regime = false;
 
   bool hasV3Tb() const noexcept { return tb != nullptr && tb->isLoaded(); }
@@ -86,7 +89,7 @@ struct InspectorRegimeView {
       return rtTb->discountMode();
     if (hasV3Tb())
       return tb->discountMode();
-    return DiscountMode::PerPiece;
+    return fallbackDiscountMode;
   }
   RngMode rngMode() const noexcept {
     if (hasRtTb())
@@ -114,8 +117,10 @@ struct InspectorContext {
   std::string configuredTbPath;
   std::string configuredNnPath;
 
-  // Secondary Level 19+ regime (used when dualRegime == true and level >= 19).
+  // Secondary Level 19+ regime (used when dualRegime == true for level >= 19, and blended with L18
+  // on lines transBlendStart+1..129 when transBlendStart > 0).
   bool dualRegime = false;
+  int transBlendStart = 0; // 0 = disabled; 1..128 = linearly blend L18->L19 on lines start+1..129
   MappedDasTablebase tbL19;
   MappedDasRtTablebase rtTbL19;
   TinyDasNet nnL19;
@@ -132,21 +137,38 @@ struct InspectorContext {
   double defaultMargin = 0.25;
   int defaultOutPly = 2;
   double defaultGamma = 0.995;
+  DiscountMode defaultDiscountMode = DiscountMode::PerPiece;
 
   bool isTbLoaded() const noexcept { return tb.isLoaded() || rtTb.isLoaded(); }
   bool isNnLoaded() const noexcept { return nn.isLoaded(); }
 
   InspectorRegimeView primaryRegime() const noexcept {
-    return {&tb, &rtTb, &nn, defaultGamma, false};
+    return {&tb, &rtTb, &nn, defaultGamma, defaultDiscountMode, false};
   }
   InspectorRegimeView l19Regime() const noexcept {
-    return {&tbL19, &rtTbL19, &nnL19, defaultGamma, true};
+    return {&tbL19, &rtTbL19, &nnL19, defaultGamma, defaultDiscountMode, true};
   }
   InspectorRegimeView regimeForLevel(int reqLevel) const noexcept {
     if (dualRegime && reqLevel >= 19) {
       return l19Regime();
     }
     return primaryRegime();
+  }
+  bool isTransBlendActive(int reqLevel, int reqLines) const noexcept {
+    return dualRegime
+           && transBlendStart > 0
+           && transBlendStart <= L18_TRANSITION_LINES - 2
+           && reqLevel <= 18
+           && reqLines > transBlendStart
+           && reqLines < L18_TRANSITION_LINES
+           && primaryRegime().useRtPath()
+           && l19Regime().useRtPath();
+  }
+  double transBlendAlpha(int reqLevel, int reqLines) const noexcept {
+    if (!isTransBlendActive(reqLevel, reqLines))
+      return 0.0;
+    return static_cast<double>(reqLines - transBlendStart)
+           / static_cast<double>(L18_TRANSITION_LINES - transBlendStart);
   }
 
   bool anyRtLoaded() const noexcept {
@@ -256,6 +278,17 @@ struct InspectorContext {
       return true;
     };
 
+    if (transBlendStart < 0 || transBlendStart > L18_TRANSITION_LINES - 2) {
+      if (errOut)
+        *errOut = "Invalid transBlendStart (expected 0..128; 0 disables)";
+      return false;
+    }
+    if (transBlendStart > 0 && !dualRegime) {
+      if (errOut)
+        *errOut = "transBlendStart > 0 requires dual-regime L18 + L19 models";
+      return false;
+    }
+
     StagedRegime primary;
     if (!stageOne(configuredTbPath, configuredNnPath, dualRegime ? "L18" : "Primary", primary)) {
       return false;
@@ -330,6 +363,68 @@ struct InspectorContext {
           return false;
         }
       }
+      if (transBlendStart > 0) {
+        if (!stagedUsesRt(primary) || !stagedUsesRt(secondary)) {
+          if (errOut)
+            *errOut = "transBlendStart requires V_RT (SRTBV004 or multi-bucket NNUE) on both L18 "
+                      "and L19";
+          return false;
+        }
+        const int k18 = resolveRtBucketCount(primary.v4.isLoaded() ? &primary.v4 : nullptr,
+                                             primary.net.isLoaded() ? &primary.net : nullptr);
+        const int k19 = resolveRtBucketCount(secondary.v4.isLoaded() ? &secondary.v4 : nullptr,
+                                             secondary.net.isLoaded() ? &secondary.net : nullptr);
+        if (k18 != k19) {
+          if (errOut) {
+            *errOut = "transBlendStart requires matching DAS bucket counts K on L18 ("
+                      + std::to_string(k18)
+                      + ") and L19 ("
+                      + std::to_string(k19)
+                      + ")";
+          }
+          return false;
+        }
+        if (primary.v4.isLoaded() && secondary.v4.isLoaded()) {
+          if (primary.v4.discountMode() != secondary.v4.discountMode()) {
+            if (errOut) {
+              *errOut = std::string("transBlendStart requires matching discount modes on L18 (")
+                        + discountModeName(primary.v4.discountMode())
+                        + ") and L19 ("
+                        + discountModeName(secondary.v4.discountMode())
+                        + ")";
+            }
+            return false;
+          }
+          if (std::abs(primary.v4.gamma() - secondary.v4.gamma()) > 1e-6) {
+            if (errOut) {
+              char buf[128];
+              std::snprintf(buf, sizeof(buf),
+                            "transBlendStart requires matching gamma on L18 (%.5f) and L19 (%.5f)",
+                            primary.v4.gamma(), secondary.v4.gamma());
+              *errOut = buf;
+            }
+            return false;
+          }
+        }
+      }
+    }
+
+    // Inherit fallback gamma/discountMode from a loaded sibling TB so asymmetric (TB + NN-only)
+    // dual-regime setups evaluate the NN-only side under the same Bellman discount schedule.
+    double stagedFallbackGamma = defaultGamma;
+    DiscountMode stagedFallbackDisc = defaultDiscountMode;
+    if (primary.v4.isLoaded()) {
+      stagedFallbackGamma = primary.v4.gamma();
+      stagedFallbackDisc = primary.v4.discountMode();
+    } else if (primary.v3.isLoaded()) {
+      stagedFallbackGamma = primary.v3.gamma();
+      stagedFallbackDisc = primary.v3.discountMode();
+    } else if (dualRegime && secondary.v4.isLoaded()) {
+      stagedFallbackGamma = secondary.v4.gamma();
+      stagedFallbackDisc = secondary.v4.discountMode();
+    } else if (dualRegime && secondary.v3.isLoaded()) {
+      stagedFallbackGamma = secondary.v3.gamma();
+      stagedFallbackDisc = secondary.v3.discountMode();
     }
 
     const bool needRtTables =
@@ -377,6 +472,8 @@ struct InspectorContext {
         nnL19 = std::move(secondary.net);
       }
     }
+    defaultGamma = stagedFallbackGamma;
+    defaultDiscountMode = stagedFallbackDisc;
     rtMoveCfg = stagedMoveCfg;
     rtTablesByGrav = std::move(stagedTables);
     return true;
@@ -798,6 +895,7 @@ inline HttpRouteResult handlePing(const std::map<std::string, std::string> &para
   json += ",\"rngMode\":\"" + std::string(rngModeName(ctx.activeRngMode())) + "\"";
   json += ",\"dualRegime\":";
   json += (ctx.dualRegime ? "true" : "false");
+  json += ",\"transBlendStart\":" + std::to_string(ctx.transBlendStart);
   json += ",\"isRt\":";
   json += (ctx.anyRtLoaded() ? "true" : "false");
   json += ",\"dasBuckets\":" + std::to_string(prim.numDasBuckets());
@@ -1042,11 +1140,25 @@ inline HttpRouteResult buildStepDisagreementResponse(bool found, int stepsTaken,
   return {200, "application/json; charset=utf-8", std::move(json)};
 }
 
+inline const char *activeRegimeLabel(bool useBlend, int reqLevel) noexcept {
+  if (useBlend)
+    return "L18->L19";
+  return (reqLevel >= 19) ? "L19+" : "L18";
+}
+
+inline RtEvalRegime<MappedDasRtTablebase> makeRtEvalRegime(const InspectorRegimeView &r,
+                                                           const DasRtMoveTables *contTables,
+                                                           bool includeTb = true) noexcept {
+  return {(includeTb && r.hasRtTb()) ? r.rtTb : nullptr, r.hasNn() ? r.nn : nullptr, contTables,
+          r.gamma(), r.discountMode()};
+}
+
 inline HttpRouteResult handleStateInfo(const std::map<std::string, std::string> &params,
                                        const InspectorContext &ctx) {
   std::string badKey;
   if (!rejectUnknownParams(
-          params, {"board", "next", "margin", "ply", "level", "das", "rt", "summary"}, badKey)) {
+          params, {"board", "next", "margin", "ply", "level", "lines", "das", "rt", "summary"},
+          badKey)) {
     return jsonError(400, "Unknown query parameter: " + badKey);
   }
   auto bIt = params.find("board");
@@ -1076,10 +1188,18 @@ inline HttpRouteResult handleStateInfo(const std::map<std::string, std::string> 
   const InspectorRegimeView &reg = q.reg;
   const bool useRt = q.useRt;
   const int reqLevel = q.level;
+  const int defaultLines = (reqLevel >= 19) ? L18_TRANSITION_LINES : 0;
+  const int reqLines = parseOptionalIntRange(params, "lines", 0, 999, defaultLines, ok);
+  if (!ok)
+    return jsonError(400, "Invalid 'lines' (expected 0..999)");
   const int reqDas = q.das;
   const int reqRt = q.rt;
   const double margin = q.margin;
   const int ply = q.ply;
+
+  const double blendAlpha = useRt ? ctx.transBlendAlpha(reqLevel, reqLines) : 0.0;
+  const bool useBlend = (blendAlpha > 0.0);
+  const InspectorRegimeView reg19 = ctx.l19Regime();
 
   const Board20 board = Board20::fromRows(rows);
   BoardKey key{};
@@ -1092,9 +1212,22 @@ inline HttpRouteResult handleStateInfo(const std::map<std::string, std::string> 
   if (useRt && reg.hasRtTb() && fitsKey) {
     float rtRaw[MAX_RT_VALUES_PER_BOARD] = {};
     if (reg.rtTb->lookup(key, rtRaw)) {
-      inTb = true;
-      for (int c = 0; c < NUM_PIECES; ++c) {
-        tbRow[c] = rtRaw[rtValueIndex(c, dasBucket, K)];
+      if (useBlend) {
+        float rtRaw19[MAX_RT_VALUES_PER_BOARD] = {};
+        if (reg19.hasRtTb() && reg19.rtTb->lookup(key, rtRaw19)) {
+          inTb = true;
+          const double wA = 1.0 - blendAlpha;
+          for (int c = 0; c < NUM_PIECES; ++c) {
+            const int o = rtValueIndex(c, dasBucket, K);
+            tbRow[c] = static_cast<float>(wA * static_cast<double>(rtRaw[o])
+                                          + blendAlpha * static_cast<double>(rtRaw19[o]));
+          }
+        }
+      } else {
+        inTb = true;
+        for (int c = 0; c < NUM_PIECES; ++c) {
+          tbRow[c] = rtRaw[rtValueIndex(c, dasBucket, K)];
+        }
       }
     }
   } else if (!useRt && reg.hasV3Tb() && fitsKey && reg.tb->lookup(key, tbRow)) {
@@ -1102,12 +1235,24 @@ inline HttpRouteResult handleStateInfo(const std::map<std::string, std::string> 
   }
 
   float nnRow[NUM_PIECES] = {};
-  if (reg.hasNn()) {
+  const bool hasDisplayNn = useBlend ? (reg.hasNn() && reg19.hasNn()) : reg.hasNn();
+  if (hasDisplayNn) {
     if (useRt) {
       float nnRaw[MAX_RT_VALUES_PER_BOARD] = {};
       evalNnRtRow(*reg.nn, rows, K, nnRaw);
-      for (int c = 0; c < NUM_PIECES; ++c) {
-        nnRow[c] = nnRaw[rtValueIndex(c, dasBucket, K)];
+      if (useBlend) {
+        float nnRaw19[MAX_RT_VALUES_PER_BOARD] = {};
+        evalNnRtRow(*reg19.nn, rows, K, nnRaw19);
+        const double wA = 1.0 - blendAlpha;
+        for (int c = 0; c < NUM_PIECES; ++c) {
+          const int o = rtValueIndex(c, dasBucket, K);
+          nnRow[c] = static_cast<float>(wA * static_cast<double>(nnRaw[o])
+                                        + blendAlpha * static_cast<double>(nnRaw19[o]));
+        }
+      } else {
+        for (int c = 0; c < NUM_PIECES; ++c) {
+          nnRow[c] = nnRaw[rtValueIndex(c, dasBucket, K)];
+        }
       }
     } else {
       reg.nn->evalAll(rows, nnRow);
@@ -1116,11 +1261,12 @@ inline HttpRouteResult handleStateInfo(const std::map<std::string, std::string> 
 
   const RngMode rngMode = reg.rngMode();
   const double eTb = inTb ? expectedValueFromRow(tbRow, rngMode) : 0.0;
-  const double eNn = reg.hasNn() ? expectedValueFromRow(nnRow, rngMode) : 0.0;
+  const double eNn = hasDisplayNn ? expectedValueFromRow(nnRow, rngMode) : 0.0;
 
   std::string json = "{\"board\":\"" + formatBoard200(rows) + "\"";
   json += ",\"level\":" + std::to_string(reqLevel);
-  json += ",\"activeRegime\":\"" + std::string(reqLevel >= 19 ? "L19+" : "L18") + "\"";
+  json += ",\"activeRegime\":\"" + std::string(activeRegimeLabel(useBlend, reqLevel)) + "\"";
+  json += ",\"transBlendAlpha\":" + fmtDouble(blendAlpha);
   json += ",\"isRt\":";
   json += (useRt ? "true" : "false");
   json += ",\"das\":" + std::to_string(reqDas);
@@ -1135,24 +1281,24 @@ inline HttpRouteResult handleStateInfo(const std::map<std::string, std::string> 
   json += ",\"tbValues\":";
   appendFloatArrayOrNull(json, tbRow, inTb);
   json += ",\"nnValues\":";
-  appendFloatArrayOrNull(json, nnRow, reg.hasNn());
+  appendFloatArrayOrNull(json, nnRow, hasDisplayNn);
   json += ",\"expectedTb\":" + (inTb ? fmtDouble(eTb) : "null");
-  json += ",\"expectedNn\":" + (reg.hasNn() ? fmtDouble(eNn) : "null");
-  json += ",\"expectedErr\":" + ((inTb && reg.hasNn()) ? fmtDouble(eNn - eTb) : "null");
+  json += ",\"expectedNn\":" + (hasDisplayNn ? fmtDouble(eNn) : "null");
+  json += ",\"expectedErr\":" + ((inTb && hasDisplayNn) ? fmtDouble(eNn - eTb) : "null");
 
   // If nextPiece is provided and summary=1, report per-current-piece top-move agreement summary.
   if (nextPiece >= 0 && wantSummary != 0) {
     const int gravity = getGravity20(reqLevel);
     const double gamma = reg.gamma();
     const DiscountMode discountMode = reg.discountMode();
-    const int startLines = (reqLevel >= 19) ? 130 : 0;
-    const GameState gs = board20ToGameState(board, reqLevel, startLines, ctx.bc, ctx.aggro);
+    const GameState gs = board20ToGameState(board, reqLevel, reqLines, ctx.bc, ctx.aggro);
     std::vector<LockPlacement> m1, m2;
     const NnSearchConfig20 outCfg{ply, NN_DEFAULT_3PLY_TOPK, OutPly3Trigger::AllOut};
 
     json += ",\"pieceSummary\":[";
     if (useRt) {
       const DasRtMoveTables *tables = ctx.rtTablesForLevel(reqLevel);
+      const DasRtMoveTables *l19Tables = useBlend ? ctx.rtTablesForLevel(19) : nullptr;
       RtDecisionWorkspace &ws = ctx.workspace();
       TbNnPrecomputeOptions opts;
       opts.dasCharge = reqDas;
@@ -1169,21 +1315,31 @@ inline HttpRouteResult handleStateInfo(const std::map<std::string, std::string> 
       TbNnPrecomputeOptions nnOpts = opts;
       nnOpts.outCfg.ply = std::min(ply, 2);
 
+      const bool hybAllHaveTb = useBlend ? (reg.hasRtTb() && reg19.hasRtTb()) : reg.hasRtTb();
+
       for (int c = 0; c < NUM_PIECES; ++c) {
         if (c > 0)
           json.push_back(',');
-        const TbNnPrecomputeResult hyb =
-            (tables != nullptr)
-                ? chooseTbNnRtMove(gs, c, nextPiece, reg.hasRtTb() ? reg.rtTb : nullptr,
-                                   reg.hasNn() ? reg.nn : nullptr, *tables, ws,
-                                   reg.hasRtTb() ? opts : nnOpts, ctx.bc)
-                : TbNnPrecomputeResult{};
-        const TbNnPrecomputeResult nnOnly =
-            (tables != nullptr && reg.hasNn())
-                ? chooseTbNnRtMove(gs, c, nextPiece,
-                                   static_cast<const MappedDasRtTablebase *>(nullptr), reg.nn,
-                                   *tables, ws, nnOpts, ctx.bc)
-                : TbNnPrecomputeResult{};
+        TbNnPrecomputeResult hyb{};
+        if (useBlend && tables != nullptr && l19Tables != nullptr) {
+          hyb = chooseTbNnRtBlendedMove(gs, c, nextPiece, makeRtEvalRegime(reg, tables, true),
+                                        makeRtEvalRegime(reg19, l19Tables, true), blendAlpha,
+                                        *tables, ws, hybAllHaveTb ? opts : nnOpts, ctx.bc);
+        } else if (tables != nullptr) {
+          hyb = chooseTbNnRtMove(gs, c, nextPiece, reg.hasRtTb() ? reg.rtTb : nullptr,
+                                 reg.hasNn() ? reg.nn : nullptr, *tables, ws,
+                                 hybAllHaveTb ? opts : nnOpts, ctx.bc);
+        }
+        TbNnPrecomputeResult nnOnly{};
+        if (useBlend && tables != nullptr && l19Tables != nullptr && reg.hasNn() && reg19.hasNn()) {
+          nnOnly = chooseTbNnRtBlendedMove(gs, c, nextPiece, makeRtEvalRegime(reg, tables, false),
+                                           makeRtEvalRegime(reg19, l19Tables, false), blendAlpha,
+                                           *tables, ws, nnOpts, ctx.bc);
+        } else if (!useBlend && tables != nullptr && reg.hasNn()) {
+          nnOnly =
+              chooseTbNnRtMove(gs, c, nextPiece, static_cast<const MappedDasRtTablebase *>(nullptr),
+                               reg.nn, *tables, ws, nnOpts, ctx.bc);
+        }
         const Eval2PlyResult ev =
             chooseEval2PlyMove10Hz(gs, c, nextPiece, ctx.bc, ctx.aggro, true, m1, m2);
 
@@ -1263,16 +1419,37 @@ inline HttpRouteResult handleMovesRt(const Board20 &board, const uint16_t rows[B
   opts.aggro = ctx.aggro;
   opts.stationaryLevel = !ctx.dualRegime;
 
+  const double blendAlpha = ctx.transBlendAlpha(reqLevel, reqLines);
+  const bool useBlend = (blendAlpha > 0.0);
+  const InspectorRegimeView reg19 = ctx.l19Regime();
+  const DasRtMoveTables *l19Tables = useBlend ? ctx.rtTablesForLevel(19) : nullptr;
+  if (useBlend && l19Tables == nullptr) {
+    return jsonError(500, "Level 19 RT move tables unavailable for transition blend");
+  }
+  const StepDiscountTable20 disc19 =
+      useBlend ? StepDiscountTable20::make(reg19.gamma(), reg19.discountMode()) : disc;
+  // Cap at 2-ply if any active regime lacks an RT TB, avoiding un-prescreened 3-ply stalls.
+  const bool hybAllHaveTb = useBlend ? (reg.hasRtTb() && reg19.hasRtTb()) : reg.hasRtTb();
+  if (!hybAllHaveTb) {
+    opts.outCfg.ply = std::min(ply, 2);
+  }
+
   RtDecisionWorkspace &ws = ctx.workspace();
-  const TbNnPrecomputeResult hybBest =
-      chooseTbNnRtMove(parentGs, curPiece, nextPiece, reg.hasRtTb() ? reg.rtTb : nullptr,
-                       reg.hasNn() ? reg.nn : nullptr, *tables, ws, opts, ctx.bc);
+  TbNnPrecomputeResult hybBest{};
+  if (useBlend) {
+    hybBest = chooseTbNnRtBlendedMove(
+        parentGs, curPiece, nextPiece, makeRtEvalRegime(reg, tables, true),
+        makeRtEvalRegime(reg19, l19Tables, true), blendAlpha, *tables, ws, opts, ctx.bc);
+  } else {
+    hybBest = chooseTbNnRtMove(parentGs, curPiece, nextPiece, reg.hasRtTb() ? reg.rtTb : nullptr,
+                               reg.hasNn() ? reg.nn : nullptr, *tables, ws, opts, ctx.bc);
+  }
 
   const int nCells = hybBest.hasMove ? ws.numCells() : 0;
 
-  // chooseTbNnRtMove leaves `ws` populated for ply-1 (its cells and Q-table), so we recover the
-  // committed reaction-time phantom (or early-lock status) and all per-next-piece adjustment
-  // targets directly from `ws` with zero extra search work.
+  // The ply-1 RT search (single-regime or blended) leaves `ws` populated with cells and Q values,
+  // so we recover the committed reaction-time phantom (or early-lock status) and all per-next-piece
+  // adjustment targets directly from `ws` with zero extra search work.
   bool hybHasPhantom = false;
   bool hybEarlyLock = false;
   DasStartState hybPhantom{};
@@ -1315,8 +1492,14 @@ inline HttpRouteResult handleMovesRt(const Board20 &board, const uint16_t rows[B
   const bool curFitsKey = encodeBoardKey(rows, curBoardKey, board.topNonEmptyRow);
   bool curInTb = false;
   if (reg.hasRtTb() && curFitsKey) {
-    float tmpRow[MAX_RT_VALUES_PER_BOARD];
-    curInTb = reg.rtTb->lookup(curBoardKey, tmpRow);
+    const bool in18 = (reg.rtTb->findIndex(curBoardKey) != MappedDasRtTablebase::NOT_FOUND);
+    if (useBlend) {
+      curInTb = in18
+                && reg19.hasRtTb()
+                && (reg19.rtTb->findIndex(curBoardKey) != MappedDasRtTablebase::NOT_FOUND);
+    } else {
+      curInTb = in18;
+    }
   }
 
   // Recover each reachable cell's best ending DAS charge from ws.result(0).
@@ -1348,18 +1531,27 @@ inline HttpRouteResult handleMovesRt(const Board20 &board, const uint16_t rows[B
     uint8_t lc = 0;
     uint16_t afterRows[BOARD_ROWS] = {};
     bool fitsKey = false;
+    bool inTb18 = false;
+    bool inTb19 = false;
     bool inTb = false;
     bool isHybBest = false;
     bool ply2ReenteredTb = false;
+    bool hasPly2Preview = false;
+    CompactPlacement ply2Move{};
+    uint8_t ply2Lc = 0;
+    bool ply2InTb = false;
     double tbQ = 0.0;
     double hybridQ = 0.0;
     double nnQ1 = 0.0;
     double nnQ2 = 0.0;
     detail::Ply2HybridEval20 ply2{};
+    detail::Ply2HybridEval20 ply2L19{};
     Eval2PlyMoveInfo evalInfo{};
   };
 
   std::vector<RtMoveView> views(static_cast<size_t>(nCells));
+  bool anyInTb18 = false;
+  bool anyInTb19 = false;
   bool anyInTb = false;
   for (int i = 0; i < nCells; ++i) {
     auto &mv = views[static_cast<size_t>(i)];
@@ -1371,39 +1563,86 @@ inline HttpRouteResult handleMovesRt(const Board20 &board, const uint16_t rows[B
         hybBest.hasMove && mv.rot == hybBest.rot && mv.x == hybBest.x && mv.y == hybBest.y;
     mv.afterDas = mv.isHybBest ? hybBest.dasChargeAfter : cellBestDas[static_cast<size_t>(i)];
     mv.lc = applyPlacement20(board, curPiece, mv.rot, mv.x, mv.y, mv.afterRows);
-    const int sr =
-        (mv.lc == 0) ? std::max(0, std::min(static_cast<int>(board.topNonEmptyRow), mv.y)) : 0;
-    BoardKey ak{};
-    mv.fitsKey = encodeBoardKey(mv.afterRows, ak, sr);
     const int kb = dasChargeToBucket(mv.afterDas, K);
-    const double rew = REWARD_NORM_TETRIS[mv.lc];
-    const double dFac = disc.f[mv.lc];
-    if (reg.hasRtTb() && mv.fitsKey) {
-      float tbRow[MAX_RT_VALUES_PER_BOARD] = {};
-      if (reg.rtTb->lookup(ak, tbRow)) {
+    if (fast) {
+      // Autoplay only consumes the winning move's chosenInTb flag, avoiding redundant mmap lookups.
+      mv.inTb = mv.isHybBest ? hybBest.chosenInTb : false;
+      if (mv.inTb) {
+        anyInTb = true;
+      }
+    } else {
+      const int sr =
+          (mv.lc == 0) ? std::max(0, std::min(static_cast<int>(board.topNonEmptyRow), mv.y)) : 0;
+      BoardKey ak{};
+      mv.fitsKey = encodeBoardKey(mv.afterRows, ak, sr);
+      const double rew = REWARD_NORM_TETRIS[mv.lc];
+      double q18 = 0.0;
+      if (reg.hasRtTb() && mv.fitsKey) {
+        float tbRow[MAX_RT_VALUES_PER_BOARD] = {};
+        if (reg.rtTb->lookup(ak, tbRow)) {
+          mv.inTb18 = true;
+          anyInTb18 = true;
+          q18 = rew + disc.f[mv.lc] * static_cast<double>(tbRow[rtValueIndex(nextPiece, kb, K)]);
+        }
+      }
+      if (useBlend) {
+        double q19 = 0.0;
+        if (reg19.hasRtTb() && mv.fitsKey) {
+          float tbRow19[MAX_RT_VALUES_PER_BOARD] = {};
+          if (reg19.rtTb->lookup(ak, tbRow19)) {
+            mv.inTb19 = true;
+            anyInTb19 = true;
+            q19 = rew
+                  + disc19.f[mv.lc] * static_cast<double>(tbRow19[rtValueIndex(nextPiece, kb, K)]);
+          }
+        }
+        if (mv.inTb18 && mv.inTb19) {
+          mv.inTb = true;
+          anyInTb = true;
+          mv.tbQ = (1.0 - blendAlpha) * q18 + blendAlpha * q19;
+        }
+      } else if (mv.inTb18) {
         mv.inTb = true;
         anyInTb = true;
-        mv.tbQ = rew + dFac * static_cast<double>(tbRow[rtValueIndex(nextPiece, kb, K)]);
+        mv.tbQ = q18;
       }
     }
     mv.hybridQ = ws.q(i)[rtValueIndex(nextPiece, kb, K)];
   }
 
-  bool anyTbGrounded = anyInTb;
+  bool anyTbGrounded18 = anyInTb18;
+  bool anyTbGrounded19 = anyInTb19;
   if (!fast && ply >= 2 && nCells > 0) {
     DasMoveList pl2;
     for (int i = 0; i < nCells; ++i) {
       auto &mv = views[static_cast<size_t>(i)];
-      if (!mv.inTb) {
-        const int kb = dasChargeToBucket(mv.afterDas, K);
+      const int kb = dasChargeToBucket(mv.afterDas, K);
+      const bool need18 = !mv.inTb18;
+      const bool need19 = useBlend && !mv.inTb19;
+      if (!need18 && !need19) {
+        continue;
+      }
+      const Board20 bAfter = Board20::fromRows(mv.afterRows);
+      if (need18) {
         detail::Ply2HybridEval20 p2Arr[MAX_DAS_BUCKETS];
         detail::bestReplyHybrid2PlyRtMultiBucket20(
-            Board20::fromRows(mv.afterRows), nextPiece, static_cast<uint8_t>(1U << kb), K, *tables,
-            disc, reg.hasRtTb() ? reg.rtTb : nullptr, reg.hasNn() ? reg.nn : nullptr, margin,
-            rngMode, pl2, anyTbGrounded, p2Arr);
+            bAfter, nextPiece, static_cast<uint8_t>(1U << kb), K, *tables, disc,
+            reg.hasRtTb() ? reg.rtTb : nullptr, reg.hasNn() ? reg.nn : nullptr, margin, rngMode,
+            pl2, anyTbGrounded18, p2Arr);
         mv.ply2 = p2Arr[kb];
         if (mv.ply2.anyInTb) {
-          anyTbGrounded = true;
+          anyTbGrounded18 = true;
+        }
+      }
+      if (need19) {
+        detail::Ply2HybridEval20 p2Arr19[MAX_DAS_BUCKETS];
+        detail::bestReplyHybrid2PlyRtMultiBucket20(
+            bAfter, nextPiece, static_cast<uint8_t>(1U << kb), K, *l19Tables, disc19,
+            reg19.hasRtTb() ? reg19.rtTb : nullptr, reg19.hasNn() ? reg19.nn : nullptr, margin,
+            rngMode, pl2, anyTbGrounded19, p2Arr19);
+        mv.ply2L19 = p2Arr19[kb];
+        if (mv.ply2L19.anyInTb) {
+          anyTbGrounded19 = true;
         }
       }
     }
@@ -1413,6 +1652,7 @@ inline HttpRouteResult handleMovesRt(const Board20 &board, const uint16_t rows[B
   if (!fast)
     m2Buf.reserve(64);
   DasMoveList nnPl2;
+  const bool includeMoveNn = !fast && (useBlend ? (reg.hasNn() && reg19.hasNn()) : reg.hasNn());
   int bestNnIdx = -1, bestEvalIdx = -1;
   double bestNnQ = -std::numeric_limits<double>::infinity();
   double bestEvalQ = -std::numeric_limits<double>::infinity();
@@ -1421,26 +1661,62 @@ inline HttpRouteResult handleMovesRt(const Board20 &board, const uint16_t rows[B
     auto &mv = views[static_cast<size_t>(i)];
     const int kb = dasChargeToBucket(mv.afterDas, K);
     const double rew = REWARD_NORM_TETRIS[mv.lc];
-    const double dFac = disc.f[mv.lc];
     if (!mv.inTb && !fast && ply >= 2) {
-      mv.ply2ReenteredTb = anyTbGrounded && mv.ply2.bestGroundedFromTb;
+      if (useBlend) {
+        const bool re18 = mv.inTb18 || (anyTbGrounded18 && mv.ply2.bestGroundedFromTb);
+        const bool re19 = mv.inTb19 || (anyTbGrounded19 && mv.ply2L19.bestGroundedFromTb);
+        mv.ply2ReenteredTb = re18 && re19;
+        // Preview the ply-2 reply from whichever regime stepped out of TB (or the dominant blend
+        // side when both stepped out).
+        const bool showL19 = mv.inTb18 ? true : (mv.inTb19 ? false : (blendAlpha >= 0.5));
+        const detail::Ply2HybridEval20 &src = showL19 ? mv.ply2L19 : mv.ply2;
+        const bool srcGrounded = showL19 ? anyTbGrounded19 : anyTbGrounded18;
+        if (src.hasMove) {
+          mv.hasPly2Preview = true;
+          mv.ply2Move = srcGrounded ? src.bestGroundedMove : src.bestAllOutMove;
+          mv.ply2Lc = srcGrounded ? src.bestGroundedLc : src.bestAllOutLc;
+          mv.ply2InTb = srcGrounded && src.bestGroundedFromTb;
+        }
+      } else {
+        mv.ply2ReenteredTb = anyTbGrounded18 && mv.ply2.bestGroundedFromTb;
+        if (mv.ply2.hasMove) {
+          mv.hasPly2Preview = true;
+          mv.ply2Move = anyTbGrounded18 ? mv.ply2.bestGroundedMove : mv.ply2.bestAllOutMove;
+          mv.ply2Lc = anyTbGrounded18 ? mv.ply2.bestGroundedLc : mv.ply2.bestAllOutLc;
+          mv.ply2InTb = anyTbGrounded18 && mv.ply2.bestGroundedFromTb;
+        }
+      }
     }
-    if (!fast && reg.hasNn()) {
+    if (includeMoveNn) {
       const Board20 bAfter = Board20::fromRows(mv.afterRows);
-      float nnRaw[MAX_RT_VALUES_PER_BOARD] = {};
-      evalNnRtRow(*reg.nn, mv.afterRows, K, nnRaw);
       const bool canSpawn =
           !collides20(bAfter, nextPiece, SPAWN_COL, PIECES_20[nextPiece].initialY, 0);
-      mv.nnQ1 =
-          rew
-          + dFac
-                * (canSpawn
-                       ? std::max(0.0, static_cast<double>(nnRaw[rtValueIndex(nextPiece, kb, K)]))
-                       : 0.0);
-      mv.nnQ2 = rew
-                + dFac
-                      * detail::bestReplyNn2PlyRt20(bAfter, nextPiece, kb, K, *tables, disc,
-                                                    *reg.nn, rngMode, nnPl2);
+      const double nn1A = canSpawn ? std::max(0.0, static_cast<double>(evalNnPieceBucket(
+                                                       *reg.nn, mv.afterRows, nextPiece, kb, K)))
+                                   : 0.0;
+      const double nnQ1A = rew + disc.f[mv.lc] * nn1A;
+      const double nnQ2A = rew
+                           + disc.f[mv.lc]
+                                 * detail::bestReplyNn2PlyRt20(bAfter, nextPiece, kb, K, *tables,
+                                                               disc, *reg.nn, rngMode, nnPl2);
+      if (useBlend) {
+        const double nn1B =
+            canSpawn ? std::max(0.0, static_cast<double>(evalNnPieceBucket(*reg19.nn, mv.afterRows,
+                                                                           nextPiece, kb, K)))
+                     : 0.0;
+        const double nnQ1B = rew + disc19.f[mv.lc] * nn1B;
+        const double nnQ2B =
+            rew
+            + disc19.f[mv.lc]
+                  * detail::bestReplyNn2PlyRt20(bAfter, nextPiece, kb, K, *l19Tables, disc19,
+                                                *reg19.nn, rngMode, nnPl2);
+        const double wA = 1.0 - blendAlpha;
+        mv.nnQ1 = wA * nnQ1A + blendAlpha * nnQ1B;
+        mv.nnQ2 = wA * nnQ2A + blendAlpha * nnQ2B;
+      } else {
+        mv.nnQ1 = nnQ1A;
+        mv.nnQ2 = nnQ2A;
+      }
       const double chosenNnQ = (ply >= 2) ? mv.nnQ2 : mv.nnQ1;
       if (bestNnIdx < 0 || chosenNnQ > bestNnQ) {
         bestNnQ = chosenNnQ;
@@ -1467,7 +1743,8 @@ inline HttpRouteResult handleMovesRt(const Board20 &board, const uint16_t rows[B
   json += ",\"nextChar\":\"";
   json.push_back(PIECE_CHARS[nextPiece]);
   json += "\",\"level\":" + std::to_string(reqLevel);
-  json += ",\"activeRegime\":\"" + std::string(reqLevel >= 19 ? "L19+" : "L18") + "\"";
+  json += ",\"activeRegime\":\"" + std::string(activeRegimeLabel(useBlend, reqLevel)) + "\"";
+  json += ",\"transBlendAlpha\":" + fmtDouble(blendAlpha);
   json += ",\"isRt\":true";
   json += ",\"rt\":" + std::to_string(reqRt);
   json += ",\"das\":" + std::to_string(reqDas);
@@ -1559,18 +1836,18 @@ inline HttpRouteResult handleMovesRt(const Board20 &board, const uint16_t rows[B
     f.fitsKey = mv.fitsKey;
     f.inTb = mv.inTb;
     f.ply2ReenteredTb = mv.ply2ReenteredTb;
-    f.includePly2Move = (!fast && !mv.inTb && ply >= 2 && mv.ply2.hasMove);
+    f.includePly2Move = mv.hasPly2Preview;
     if (f.includePly2Move) {
-      f.p2 = anyTbGrounded ? mv.ply2.bestGroundedMove : mv.ply2.bestAllOutMove;
-      f.lc2 = anyTbGrounded ? mv.ply2.bestGroundedLc : mv.ply2.bestAllOutLc;
-      f.inTb2 = anyTbGrounded && mv.ply2.bestGroundedFromTb;
+      f.p2 = mv.ply2Move;
+      f.lc2 = mv.ply2Lc;
+      f.inTb2 = mv.ply2InTb;
       f.p2TuckInput = '.';
     }
     f.includeEvalPly2 = (!fast && mv.evalInfo.hasMove);
     f.evalInfo = &mv.evalInfo;
     f.tbQ = mv.tbQ;
     f.hybridQ = mv.hybridQ;
-    f.includeNn = (!fast && reg.hasNn());
+    f.includeNn = includeMoveNn;
     f.nnQ1 = mv.nnQ1;
     f.nnQ2 = mv.nnQ2;
     f.includeEvalQ = !fast;
@@ -1767,7 +2044,8 @@ inline HttpRouteResult handleMoves(const std::map<std::string, std::string> &par
   json += ",\"nextChar\":\"";
   json.push_back(PIECE_CHARS[nextPiece]);
   json += "\",\"level\":" + std::to_string(reqLevel);
-  json += ",\"activeRegime\":\"" + std::string(reqLevel >= 19 ? "L19+" : "L18") + "\"";
+  json += ",\"activeRegime\":\"" + std::string(activeRegimeLabel(false, reqLevel)) + "\"";
+  json += ",\"transBlendAlpha\":0";
   json += ",\"isRt\":false,\"rt\":0,\"das\":16";
   json += ",\"anyInTb\":";
   json += (anyInTb ? "true" : "false");

@@ -499,8 +499,17 @@ function updateHud() {
   document.getElementById('hudTrt').textContent =
     gameLines > 0 ? `${(400 * gameTetrises / gameLines).toFixed(1)}%` : '—';
   const regEl = document.getElementById('sideRegime');
-  regEl.textContent = gameLevel >= 19 ? 'L19+' : 'L18';
-  regEl.style.color = gameLevel >= 19 ? '#bc8cff' : '#39c5cf';
+  const blendStart = Number(serverInfo.transBlendStart) || 0;
+  const isBlending = serverInfo.dualRegime && serverInfo.isRt && blendStart > 0
+    && gameLevel <= 18 && gameLines > blendStart && gameLines < 130;
+  if (isBlending) {
+    const pct = Math.round(100 * (gameLines - blendStart) / (130 - blendStart));
+    regEl.textContent = `L18→L19 (${pct}%)`;
+    regEl.style.color = '#f0883e';
+  } else {
+    regEl.textContent = gameLevel >= 19 ? 'L19+' : 'L18';
+    regEl.style.color = gameLevel >= 19 ? '#bc8cff' : '#39c5cf';
+  }
   const dasEl = document.getElementById('sideDas');
   const activeBuckets = (serverInfo.dualRegime && gameLevel >= 19 && serverInfo.l19 && serverInfo.l19.dasBuckets)
     ? serverInfo.l19.dasBuckets
@@ -1003,7 +1012,8 @@ async function fetchPing(applyDefaults = false) {
       : 'NN: none';
     pNn.className = 'pill' + (d.nnLoaded ? ' on' : '');
     const modeLbl = d.isRt ? `V_RT K=${d.dasBuckets} (${d.defaultRt}f)` : '0f';
-    pMeta.textContent = `${d.dualRegime ? 'Full 18→29' : ('L' + d.level)} | ${modeLbl} | γ=${d.gamma} [${d.discountMode}]`;
+    const blendLbl = (d.dualRegime && d.transBlendStart > 0) ? ` | blend ${d.transBlendStart}→130` : '';
+    pMeta.textContent = `${d.dualRegime ? 'Full 18→29' : ('L' + d.level)} | ${modeLbl}${blendLbl} | γ=${d.gamma} [${d.discountMode}]`;
 
     document.getElementById('lblRt').style.display = d.isRt ? '' : 'none';
     document.getElementById('lblDas').style.display = d.isRt ? '' : 'none';
@@ -1065,7 +1075,7 @@ async function refreshAll(fastMode = false) {
       mvData = await movesRes.json();
     } else {
       const [infoRes, movesRes] = await Promise.all([
-        fetch(`/state-info?${qCommon}&summary=${wantSummary}`),
+        fetch(`/state-info?${qCommon}&lines=${qLines}&summary=${wantSummary}`),
         fetch(movesUrl),
       ]);
       if (mySeq !== reqSeq) return false;
@@ -1080,8 +1090,11 @@ async function refreshAll(fastMode = false) {
       const dasTxt = info.isRt ? ` | DAS=${info.das}(b${info.dasBucket})` : '';
       document.getElementById('boardStats').textContent =
         `MaxH=${info.maxHeight} | Holes=${info.holes} | K16=${info.fitsKey ? 'yes' : 'no'} | In TB=${info.inTablebase ? 'YES' : 'OUT'}${dasTxt}`;
+      const blendNote = (info.transBlendAlpha > 0)
+        ? ` [L18→L19 (${Math.round(info.transBlendAlpha * 100)}%)]`
+        : '';
       document.getElementById('nbValuesSummary').textContent =
-        info.isRt ? `Next-Box Values V_RT(b, c, b${info.dasBucket})` : 'Next-Box Values V(b, c)';
+        (info.isRt ? `Next-Box Values V_RT(b, c, b${info.dasBucket})` : 'Next-Box Values V(b, c)') + blendNote;
       document.getElementById('expectedSummary').textContent =
         `E[V_tb]=${fmt(info.expectedTb, 4)} | E[V_nn]=${fmt(info.expectedNn, 4)} | Err=${fmt(info.expectedErr, 4)}`;
 
@@ -1127,8 +1140,11 @@ async function refreshAll(fastMode = false) {
 
     const rtTag = mvData.isRt ? `${mvData.rt}f RT · DAS ${mvData.das}` : '10 Hz 0f';
     const ply3Tag = mvData.hybUsedPly3 ? ' · 3-ply' : '';
+    const regDisplay = (mvData.transBlendAlpha > 0)
+      ? `L18→L19 (${Math.round(mvData.transBlendAlpha * 100)}%)`
+      : mvData.activeRegime;
     document.getElementById('movesHeader').textContent =
-      `Legal Moves (${lastMoves.length}) — ${PIECES[curPiece]} → ${PIECES[nextPiece]} [${mvData.activeRegime} · ${rtTag}${ply3Tag}]`;
+      `Legal Moves (${lastMoves.length}) — ${PIECES[curPiece]} → ${PIECES[nextPiece]} [${regDisplay} · ${rtTag}${ply3Tag}]`;
     updateLastMoveInfo();
     drawBoard();
 

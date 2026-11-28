@@ -3914,6 +3914,242 @@ TEST_CASE("Inspector HTTP routes: SRTBV004 V_RT & dual-regime L18/L19 routing an
     CHECK(nnOnlyCtx.effectiveDefaultPly() == 2);
   }
 
+  // Dual-regime transition linear blend (120 -> 130) routes, blended move/value accuracy, and
+  // cross-regime reloadConfigured validation.
+  {
+    ictx.transBlendStart = 120;
+    REQUIRE(ictx.reloadConfigured(&err));
+    const auto rPingB = das::inspector::handleApiRequest("/ping", "", ictx);
+    REQUIRE(rPingB.status == 200);
+    CHECK(rPingB.body.find("\"transBlendStart\":120") != std::string::npos);
+
+    // At lines=120 and level=18&lines=130: inactive (alpha=0, L18).
+    for (const char *qInactive : {
+             "board=empty&piece=I&next=T&level=18&lines=120&das=16&rt=18&ply=3&margin=0.15",
+             "board=empty&piece=I&next=T&level=18&lines=130&das=16&rt=18&ply=3&margin=0.15",
+         }) {
+      const auto rIn = das::inspector::handleApiRequest("/moves", qInactive, ictx);
+      REQUIRE(rIn.status == 200);
+      CHECK(rIn.body.find("\"activeRegime\":\"L18\"") != std::string::npos);
+      CHECK(rIn.body.find("\"transBlendAlpha\":0") != std::string::npos);
+    }
+
+    // At lines=125: active (alpha=0.5, L18->L19) on both /moves and /state-info, with exact
+    // blended expectedTb = 0.5 * 8.0 + 0.5 * 6.5 = 7.25.
+    const auto rMv125 = das::inspector::handleApiRequest(
+        "/moves", "board=empty&piece=I&next=T&level=18&lines=125&das=16&rt=18&ply=3&margin=0.15",
+        ictx);
+    REQUIRE(rMv125.status == 200);
+    CHECK(rMv125.body.find("\"activeRegime\":\"L18->L19\"") != std::string::npos);
+    CHECK(rMv125.body.find("\"transBlendAlpha\":0.5") != std::string::npos);
+    CHECK(rMv125.body.find("\"isHybridBest\":true") != std::string::npos);
+
+    const auto rInfo125 = das::inspector::handleApiRequest(
+        "/state-info",
+        "board=empty&next=T&level=18&lines=125&das=16&rt=18&ply=3&margin=0.15&summary=1", ictx);
+    REQUIRE(rInfo125.status == 200);
+    CHECK(rInfo125.body.find("\"activeRegime\":\"L18->L19\"") != std::string::npos);
+    CHECK(rInfo125.body.find("\"transBlendAlpha\":0.5") != std::string::npos);
+    CHECK(rInfo125.body.find("\"expectedTb\":7.25") != std::string::npos);
+    CHECK(rInfo125.body.find("\"pieceSummary\":[") != std::string::npos);
+
+    // At level=19&lines=130: inactive (L19+).
+    const auto rMv130 = das::inspector::handleApiRequest(
+        "/moves", "board=empty&piece=I&next=T&level=19&lines=130&das=16&rt=18&ply=3&margin=0.15",
+        ictx);
+    REQUIRE(rMv130.status == 200);
+    CHECK(rMv130.body.find("\"activeRegime\":\"L19+\"") != std::string::npos);
+    CHECK(rMv130.body.find("\"transBlendAlpha\":0") != std::string::npos);
+
+    // Invalid /state-info lines rejected.
+    CHECK(das::inspector::handleApiRequest("/state-info", "board=empty&level=18&lines=1000", ictx)
+              .status
+          == 400);
+
+    // Multi-board behavioral test: L18 prefers O at x=0 (8.0 vs 6.0), L19 prefers O at x=6
+    // (5.0 vs 8.5); verify /moves flips winner and emits interpolated tbQ/hybridQ at lines=125.
+    {
+      das::MoveSearchConfig mc18{};
+      mc18.gravity = das::GRAVITY_L18;
+      mc18.reactionTime = 18;
+      mc18.enableQuicktaps = false;
+      das::MoveSearchConfig mc19 = mc18;
+      mc19.gravity = das::GRAVITY_L19;
+      das::DasRtMoveTables t18(mc18);
+      das::RtDecisionWorkspace tmpWs;
+      const int fullDas = 16;
+      tmpWs.search(t18, das::Board20::empty(), 1, &fullDas, 1, /*forceZeroRt=*/true);
+      das::BoardKey kL = das::EMPTY_KEY, kR = das::EMPTY_KEY;
+      int xL = -1, xR = -1;
+      for (int i = 0; i < tmpWs.numCells(); ++i) {
+        uint16_t rr[das::BOARD_ROWS] = {};
+        tmpWs.computeAfterRows(das::Board20::empty(), 1, i, rr);
+        das::BoardKey k = das::EMPTY_KEY;
+        if (!das::encodeBoardKey(rr, k))
+          continue;
+        if (tmpWs.cell(i).x == 0 && xL < 0) {
+          xL = 0;
+          kL = k;
+        } else if (tmpWs.cell(i).x == 6 && xR < 0) {
+          xR = 6;
+          kR = k;
+        }
+      }
+      REQUIRE(xL == 0);
+      REQUIRE(xR == 6);
+      const bool lFirst = (kL < kR);
+      std::vector<das::BoardKey> bKeys =
+          lFirst ? std::vector<das::BoardKey>{kL, kR} : std::vector<das::BoardKey>{kR, kL};
+      const int vpb2 = das::NUM_PIECES * 2;
+      std::vector<double> vA(2 * vpb2, 0.0), vB(2 * vpb2, 0.0);
+      for (int o = 0; o < vpb2; ++o) {
+        vA[(lFirst ? 0 : vpb2) + o] = 8.0;
+        vA[(lFirst ? vpb2 : 0) + o] = 6.0;
+        vB[(lFirst ? 0 : vpb2) + o] = 5.0;
+        vB[(lFirst ? vpb2 : 0) + o] = 8.5;
+      }
+      auto writeDualV4 = [&](const std::string &p, int lvl, const das::MoveSearchConfig &mc,
+                             const std::vector<double> &vs, int K = 2, double g = 0.975,
+                             uint32_t fl = das::TB_FLAG_DISCOUNT_PER_LINE) {
+        das::TablebaseHeaderV4 h{};
+        h.rngMode = static_cast<uint32_t>(das::RngMode::Nes);
+        h.rewardMode = das::REWARD_MODE_NORM_TETRIS;
+        h.level = static_cast<uint32_t>(lvl);
+        h.flags = fl;
+        h.numDasBuckets = static_cast<uint32_t>(K);
+        das::fillHeaderV4MoveFields(h, mc);
+        h.gamma = g;
+        h.emptyBoardValue = 7.0;
+        h.bellmanResidual = 1e-6;
+        REQUIRE(das::writeTablebaseV4(p, bKeys, vs, h));
+      };
+      const std::string p18 = (tmpDir / "b_l18.tb.bin").string();
+      const std::string p19 = (tmpDir / "b_l19.tb.bin").string();
+      writeDualV4(p18, 18, mc18, vA);
+      writeDualV4(p19, 19, mc19, vB);
+
+      das::InspectorContext bCtx;
+      bCtx.dualRegime = true;
+      bCtx.transBlendStart = 120;
+      bCtx.configuredTbPath = p18;
+      bCtx.configuredTbL19Path = p19;
+      REQUIRE(bCtx.reloadConfigured(&err));
+
+      auto extractWinnerX = [](const std::string &body) -> int {
+        const size_t pos = body.find("\"isHybridBest\":true");
+        if (pos == std::string::npos)
+          return -99;
+        const size_t objStart = body.rfind("{\"index\":", pos);
+        if (objStart == std::string::npos)
+          return -99;
+        const size_t xPos = body.find("\"x\":", objStart);
+        if (xPos == std::string::npos || xPos > pos)
+          return -99;
+        return std::atoi(body.c_str() + xPos + 4);
+      };
+
+      auto extractWinnerDouble = [](const std::string &body, const char *key) -> double {
+        const size_t pos = body.find("\"isHybridBest\":true");
+        if (pos == std::string::npos)
+          return -1.0;
+        const size_t objStart = body.rfind("{\"index\":", pos);
+        if (objStart == std::string::npos)
+          return -1.0;
+        const size_t kPos = body.find(key, objStart);
+        if (kPos == std::string::npos || kPos > pos)
+          return -1.0;
+        return std::atof(body.c_str() + kPos + std::strlen(key));
+      };
+
+      // At lines=120 (pure L18): x=0 wins (8.0 > 6.0).
+      const auto r120 = das::inspector::handleApiRequest(
+          "/moves", "board=empty&piece=O&next=I&level=18&lines=120&das=16&rt=0&ply=1&margin=0.15",
+          bCtx);
+      REQUIRE(r120.status == 200);
+      CHECK(extractWinnerX(r120.body) == 0);
+      // At lines=125 (50/50 blend): x=6 wins (7.25 > 6.5) with interpolated tbQ & hybridQ ~= 7.25.
+      const auto r125 = das::inspector::handleApiRequest(
+          "/moves", "board=empty&piece=O&next=I&level=18&lines=125&das=16&rt=0&ply=1&margin=0.15",
+          bCtx);
+      REQUIRE(r125.status == 200);
+      CHECK(extractWinnerX(r125.body) == 6);
+      CHECK(std::abs(extractWinnerDouble(r125.body, "\"tbQ\":") - 7.25) < 1e-3);
+      CHECK(std::abs(extractWinnerDouble(r125.body, "\"hybridQ\":") - 7.25) < 1e-3);
+      // Fast=1 autoplay preserves winner & hybChosenInTb=true.
+      const auto r125Fast = das::inspector::handleApiRequest(
+          "/moves",
+          "board=empty&piece=O&next=I&level=18&lines=125&das=16&rt=0&ply=1&margin=0.15&fast=1",
+          bCtx);
+      REQUIRE(r125Fast.status == 200);
+      CHECK(extractWinnerX(r125Fast.body) == 6);
+      CHECK(r125Fast.body.find("\"hybChosenInTb\":true") != std::string::npos);
+      // At level=19&lines=130 (pure L19): x=6 wins (8.5 > 5.0).
+      const auto r130 = das::inspector::handleApiRequest(
+          "/moves", "board=empty&piece=O&next=I&level=19&lines=130&das=16&rt=0&ply=1&margin=0.15",
+          bCtx);
+      REQUIRE(r130.status == 200);
+      CHECK(extractWinnerX(r130.body) == 6);
+
+      // Cross-regime reloadConfigured rejection checks: K, discountMode, gamma, -1, 129, !dual, V3.
+      const std::string p19K3 = (tmpDir / "b_l19_k3.tb.bin").string();
+      writeDualV4(p19K3, 19, mc19, std::vector<double>(2 * das::NUM_PIECES * 3, 6.0), 3);
+      const std::string p19Piece = (tmpDir / "b_l19_piece.tb.bin").string();
+      writeDualV4(p19Piece, 19, mc19, vB, 2, 0.975, 0U);
+      const std::string p19G98 = (tmpDir / "b_l19_g98.tb.bin").string();
+      writeDualV4(p19G98, 19, mc19, vB, 2, 0.980, das::TB_FLAG_DISCOUNT_PER_LINE);
+
+      auto checkReloadFails = [&](das::InspectorContext &c, const char *needle) {
+        std::string bErr;
+        CHECK(!c.reloadConfigured(&bErr));
+        CHECK(bErr.find(needle) != std::string::npos);
+      };
+
+      das::InspectorContext badC;
+      badC.dualRegime = true;
+      badC.configuredTbPath = p18;
+      badC.configuredTbL19Path = p19;
+      badC.transBlendStart = 129;
+      checkReloadFails(badC, "transBlendStart");
+      badC.transBlendStart = -1;
+      checkReloadFails(badC, "transBlendStart");
+
+      badC.dualRegime = false;
+      badC.transBlendStart = 120;
+      checkReloadFails(badC, "dual-regime");
+
+      badC.dualRegime = true;
+      badC.configuredTbL19Path = p19K3;
+      checkReloadFails(badC, "bucket");
+
+      badC.configuredTbL19Path = p19Piece;
+      checkReloadFails(badC, "discount");
+
+      badC.configuredTbL19Path = p19G98;
+      checkReloadFails(badC, "gamma");
+
+      // Asymmetric (L18 V4 TB + L19 multi-bucket NN-only) inherits L18's PerLine 0.975 schedule
+      // and loads + serves blended /moves cleanly without stalling.
+      das::InspectorContext asymCtx;
+      asymCtx.dualRegime = true;
+      asymCtx.transBlendStart = 120;
+      asymCtx.configuredTbPath = p18;
+      asymCtx.configuredNnL19Path = nn19Path;
+      REQUIRE(asymCtx.reloadConfigured(&err));
+      CHECK(asymCtx.l19Regime().discountMode() == das::DiscountMode::PerLine);
+      CHECK(std::abs(asymCtx.l19Regime().gamma() - 0.975) < 1e-9);
+      const auto rAsym = das::inspector::handleApiRequest(
+          "/moves", "board=empty&piece=O&next=I&level=18&lines=125&das=16&rt=0&ply=3&margin=0.15",
+          asymCtx);
+      REQUIRE(rAsym.status == 200);
+      CHECK(rAsym.body.find("\"nnQ1\":null") != std::string::npos);
+      asymCtx.rtTb.close();
+      bCtx.rtTb.close();
+      bCtx.rtTbL19.close();
+    }
+
+    ictx.transBlendStart = 0;
+  }
+
   ictx.rtTb.close();
   ictx.rtTbL19.close();
   fs::remove_all(tmpDir);

@@ -258,13 +258,15 @@ void handleConnection(SocketFd fd, das::InspectorContext &ctx, const std::string
 }
 
 void printUsage(FILE *stream, const char *prog) {
-  fprintf(stream,
-          "Usage:\n"
-          "  Single regime: %s [--tb=PATH] [--nn=PATH] [--level=19|18] [--port=3030]\n"
-          "  Dual regime:   %s [--tb-l18=PATH] [--nn-l18=PATH] [--tb-l19=PATH] [--nn-l19=PATH] "
-          "[--port=3030]\n"
-          "                 (dual regime requires at least one L18 model and one L19 model)\n",
-          prog, prog);
+  fprintf(
+      stream,
+      "Usage:\n"
+      "  Single regime: %s [--tb=PATH] [--nn=PATH] [--level=19|18] [--port=3030]\n"
+      "  Dual regime:   %s [--tb-l18=PATH] [--nn-l18=PATH] [--tb-l19=PATH] [--nn-l19=PATH]\n"
+      "                 [--trans-blend-start=0..128] [--port=3030]\n"
+      "                 (dual regime requires at least one L18 model and one L19 model;\n"
+      "                  --trans-blend-start=N blends L18->L19 on lines N+1..129, 0 disables)\n",
+      prog, prog);
 }
 
 } // namespace
@@ -280,6 +282,7 @@ int main(int argc, char **argv) {
   bool levelExplicit = false;
   bool hasSingleFlag = false;
   bool hasDualFlag = false;
+  bool hasTransBlendFlag = false;
   das::InspectorContext ctx;
 
   for (int i = 1; i < argc; ++i) {
@@ -337,6 +340,17 @@ int main(int argc, char **argv) {
       }
       continue;
     }
+    if (tryPrefix("--trans-blend-start=", val)) {
+      if (!parseStrictInt(val, ctx.transBlendStart)
+          || ctx.transBlendStart < 0
+          || ctx.transBlendStart >= 129) {
+        fprintf(stderr,
+                "das_inspector: invalid --trans-blend-start (expected 0..128; 0 disables)\n");
+        return 1;
+      }
+      hasTransBlendFlag = true;
+      continue;
+    }
     fprintf(stderr, "das_inspector: unknown option '%.*s'\n", static_cast<int>(arg.size()),
             arg.data());
     printUsage(stderr, argv[0]);
@@ -346,6 +360,11 @@ int main(int argc, char **argv) {
   if (hasSingleFlag && hasDualFlag) {
     fprintf(stderr,
             "das_inspector: cannot mix --tb/--nn with --tb-l18/--nn-l18/--tb-l19/--nn-l19\n");
+    return 1;
+  }
+  if (hasTransBlendFlag && ctx.transBlendStart > 0 && !hasDualFlag) {
+    fprintf(stderr,
+            "das_inspector: --trans-blend-start > 0 requires dual-regime L18 + L19 flags\n");
     return 1;
   }
   if (hasDualFlag) {
@@ -408,6 +427,11 @@ int main(int argc, char **argv) {
   if (ctx.dualRegime) {
     logRegime("L18", ctx.primaryRegime(), ctx.configuredTbPath, ctx.configuredNnPath);
     logRegime("L19+", ctx.l19Regime(), ctx.configuredTbL19Path, ctx.configuredNnL19Path);
+    if (ctx.transBlendStart > 0) {
+      printf("das_inspector [Blend]: linear L18->L19 blend active on lines %d..129 "
+             "(--trans-blend-start=%d)\n",
+             ctx.transBlendStart + 1, ctx.transBlendStart);
+    }
   } else {
     logRegime("Single", ctx.primaryRegime(), ctx.configuredTbPath, ctx.configuredNnPath);
   }
