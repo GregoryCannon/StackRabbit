@@ -347,6 +347,9 @@ int main(int argc, char **argv) {
     return 1;
   }
 
+  const das::MaxValueBoardSummary20 maxVSummary =
+      das::summarizeMaxValueBoard20(keys, res.values, 1, cfg.gamma, cfg.discountMode);
+
   // Free large solver buffers before optional Soft-MC verification so RAM never overlaps.
   std::vector<double>().swap(res.values);
   std::vector<das::BoardKey>().swap(keys);
@@ -357,6 +360,7 @@ int main(int argc, char **argv) {
          outPath.c_str(), res.converged ? "YES" : "NO", res.outerIterations, res.totalInnerSweeps,
          res.warmStartMatched, res.usedDiskPolicyCache ? "disk" : "ram", res.emptyBoardValue,
          res.maxValue, res.bellmanResidual, res.elapsedSeconds);
+  das::printMaxValueBoardSummary20(maxVSummary, 1);
   fflush(stdout);
 
   if (mcGames > 0) {
@@ -379,6 +383,13 @@ int main(int argc, char **argv) {
       fprintf(stderr, "ERROR: Soft-MC verification exceeded 3.5 sigma (z=%.2f)!\n", mc.zScore);
       return 2;
     }
+  }
+  if (maxVSummary.exceedsTheoreticalMax) {
+    fprintf(stderr,
+            "ERROR: saved %s, halting downstream stages because maxV (%.4f) exceeds theoretical "
+            "upper bound (%.4f)\n",
+            outPath.c_str(), maxVSummary.maxValue, maxVSummary.theoreticalMax);
+    return 3;
   }
   return 0;
 }

@@ -961,6 +961,114 @@ struct SolveResult20 {
   bool usedDiskPolicyCache = false;
 };
 
+// Mathematical upper bound on stationary normalized-Tetris value (100% Tetrises forever).
+// Returns +inf when gamma >= 1.0 (undiscounted).
+inline double theoreticalMaxStationaryValue20(double gamma, DiscountMode mode) noexcept {
+  if (!std::isfinite(gamma) || gamma <= 0.0 || gamma >= 1.0) {
+    return std::numeric_limits<double>::infinity();
+  }
+  const double stepDecay = (mode == DiscountMode::PerLine) ? std::pow(gamma, 4.0) : gamma;
+  return (stepDecay < 1.0) ? (1.0 / (1.0 - stepDecay)) : std::numeric_limits<double>::infinity();
+}
+
+// Diagnostic snapshot of the highest-value entry in a solved tablebase (no clamping or masking).
+struct MaxValueBoardSummary20 {
+  bool found = false;
+  double maxValue = 0.0;
+  double theoreticalMax = std::numeric_limits<double>::infinity();
+  size_t boardIndex = 0;
+  int pieceIndex = 0;
+  int dasBucket = 0;
+  int maxHeight = 0;
+  int numHoles = 0;
+  std::array<int, BOARD_WIDTH> surface{};
+  bool hasHoles = false;
+  bool exceedsTheoreticalMax = false;
+};
+
+inline MaxValueBoardSummary20 summarizeMaxValueBoard20(const std::vector<BoardKey> &keys,
+                                                       const std::vector<double> &values,
+                                                       int numBuckets, double gamma,
+                                                       DiscountMode mode) noexcept {
+  MaxValueBoardSummary20 out{};
+  out.theoreticalMax = theoreticalMaxStationaryValue20(gamma, mode);
+  if (keys.empty() || numBuckets <= 0) {
+    return out;
+  }
+  const size_t vpb = static_cast<size_t>(NUM_PIECES) * static_cast<size_t>(numBuckets);
+  if (values.size() < keys.size() * vpb) {
+    return out;
+  }
+
+  double bestV = -std::numeric_limits<double>::infinity();
+  size_t bestIdx = 0;
+  size_t bestOffset = 0;
+  for (size_t i = 0; i < keys.size(); ++i) {
+    const size_t base = i * vpb;
+    for (size_t o = 0; o < vpb; ++o) {
+      const double v = values[base + o];
+      if (std::isfinite(v) && v > bestV) {
+        bestV = v;
+        bestIdx = i;
+        bestOffset = o;
+      }
+    }
+  }
+  if (!std::isfinite(bestV)) {
+    return out;
+  }
+
+  out.found = true;
+  out.maxValue = bestV;
+  out.boardIndex = bestIdx;
+  out.pieceIndex = static_cast<int>(bestOffset / static_cast<size_t>(numBuckets));
+  out.dasBucket = static_cast<int>(bestOffset % static_cast<size_t>(numBuckets));
+  const BoardKey key = keys[bestIdx];
+  uint64_t s = key.lo;
+  int maxH = 0;
+  for (int c = 0; c < BOARD_WIDTH; ++c) {
+    const int h = static_cast<int>(s & 0x1FULL);
+    s >>= 5;
+    out.surface[static_cast<size_t>(c)] = h;
+    if (h > maxH) {
+      maxH = h;
+    }
+  }
+  out.maxHeight = maxH;
+  out.numHoles = boardKeyNumHoles(key);
+  out.hasHoles = (out.numHoles > 0);
+  out.exceedsTheoreticalMax =
+      std::isfinite(out.theoreticalMax) && (out.maxValue > out.theoreticalMax + 1e-3);
+  return out;
+}
+
+inline void printMaxValueBoardSummary20(const MaxValueBoardSummary20 &s, int numBuckets) {
+  if (!s.found) {
+    return;
+  }
+  printf("  maxVBoard: H=%d holes=%d surf=[%d,%d,%d,%d,%d,%d,%d,%d,%d,%d] piece=%d", s.maxHeight,
+         s.numHoles, s.surface[0], s.surface[1], s.surface[2], s.surface[3], s.surface[4],
+         s.surface[5], s.surface[6], s.surface[7], s.surface[8], s.surface[9], s.pieceIndex);
+  if (numBuckets > 1) {
+    printf(" bucket=%d", s.dasBucket);
+  }
+  if (std::isfinite(s.theoreticalMax)) {
+    printf(" (theoreticalMax=%.3f)", s.theoreticalMax);
+  }
+  printf("\n");
+  if (s.exceedsTheoreticalMax) {
+    fprintf(stderr,
+            "WARNING: maxV (%.4f) exceeds theoretical upper bound (%.4f) on H=%d holes=%d — "
+            "probable OOD NNUE boundary hallucination!\n",
+            s.maxValue, s.theoreticalMax, s.maxHeight, s.numHoles);
+  } else if (s.hasHoles) {
+    fprintf(stderr,
+            "WARNING: maxV (%.4f) sits on a %d-hole board (H=%d) instead of a clean 0-hole stack "
+            "— inspect for OOD boundary overestimation!\n",
+            s.maxValue, s.numHoles, s.maxHeight);
+  }
+}
+
 // Solves stationary 20-row Next-Box MDP V(b, c) using Modified Policy Iteration with optional
 // warm-start (`initTb`) and optional frozen soft-boundary evaluator (`boundaryFn`).
 template <typename BoundaryFn = NoOpBoundaryEval20>

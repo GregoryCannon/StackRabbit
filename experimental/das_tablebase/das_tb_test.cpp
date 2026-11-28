@@ -3186,4 +3186,51 @@ TEST_CASE("solve20RtMPI: brute-force oracle parity (hard & soft boundary, K = 2 
     cfg.move.gravity = 3; // mismatches level 19
     CHECK(!das::solve20RtMPI(keys, cfg).ok);
   }
+
+  // 6. maxVBoard sanity check (clean 0-hole stack vs. holed board vs. >theoreticalMax detection).
+  {
+    uint16_t cleanRows[das::BOARD_ROWS] = {};
+    for (int r = 16; r < das::BOARD_ROWS; ++r) {
+      cleanRows[r] = 0x3FEU; // 9 cols filled, right well empty (H=4, holes=0)
+    }
+    uint16_t holedRows[das::BOARD_ROWS] = {};
+    holedRows[18] = 0x100U; // col 1 filled above empty r19 (H=2, holes=1)
+    das::BoardKey cleanKey{}, holedKey{};
+    REQUIRE(das::encodeBoardKey(cleanRows, cleanKey));
+    REQUIRE(das::encodeBoardKey(holedRows, holedKey));
+
+    const std::vector<das::BoardKey> testKeys = {cleanKey, holedKey};
+    // K=2: 14 values per board; peak on cleanKey piece=0 bucket=1 at 7.5 (< 10.383).
+    std::vector<double> vals(2 * 14, 1.0);
+    vals[0 * 14 + 0 * 2 + 1] = 7.5;
+    const auto sClean =
+        das::summarizeMaxValueBoard20(testKeys, vals, 2, 0.975, das::DiscountMode::PerLine);
+    REQUIRE(sClean.found);
+    CHECK(sClean.boardIndex == 0U);
+    CHECK(sClean.pieceIndex == 0);
+    CHECK(sClean.dasBucket == 1);
+    CHECK(sClean.maxHeight == 4);
+    CHECK(sClean.numHoles == 0);
+    CHECK(!sClean.hasHoles);
+    CHECK(!sClean.exceedsTheoreticalMax);
+    CHECK(sClean.theoreticalMax == doctest::Approx(1.0 / (1.0 - std::pow(0.975, 4.0))));
+
+    // Peak on holedKey piece=3 bucket=0 at 10.8 (> 10.383 theoretical max).
+    vals[1 * 14 + 3 * 2 + 0] = 10.8;
+    const auto sBad =
+        das::summarizeMaxValueBoard20(testKeys, vals, 2, 0.975, das::DiscountMode::PerLine);
+    REQUIRE(sBad.found);
+    CHECK(sBad.boardIndex == 1U);
+    CHECK(sBad.pieceIndex == 3);
+    CHECK(sBad.dasBucket == 0);
+    CHECK(sBad.maxHeight == 2);
+    CHECK(sBad.numHoles == 1);
+    CHECK(sBad.hasHoles);
+    CHECK(sBad.exceedsTheoreticalMax);
+
+    // PerPiece theoretical max = 1 / (1 - gamma), and gamma == 1.0 returns +inf.
+    CHECK(das::theoreticalMaxStationaryValue20(0.995, das::DiscountMode::PerPiece)
+          == doctest::Approx(200.0));
+    CHECK(!std::isfinite(das::theoreticalMaxStationaryValue20(1.0, das::DiscountMode::PerLine)));
+  }
 }
