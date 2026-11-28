@@ -12,6 +12,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cassert>
 #include <charconv>
 #include <chrono>
 #include <cmath>
@@ -60,9 +61,13 @@ struct BenchConfig {
   AggressionLevel aggro = AGGRO;
   das::RngMode rngMode = das::RngMode::Nes;
 
-  // TB + NNUE options
+  // TB + NNUE options (single regime, or dual --tb-l18/--nn-l18 + --tb-l19/--nn-l19 for full18)
   std::string tbPath;
   std::string nnPath;
+  std::string tbL18Path;
+  std::string nnL18Path;
+  std::string tbL19Path;
+  std::string nnL19Path;
   double gamma = 0.995;
   das::DiscountMode discountMode = das::DiscountMode::PerPiece;
   double outMargin = 0.25;
@@ -79,8 +84,45 @@ struct BenchConfig {
   bool discountModeSet = false;
 };
 
+// Loaded tablebase (at most one of tb or rtTb) and optional NNUE for a single speed regime.
+struct RegimeModel {
+  RegimeModel() = default;
+  RegimeModel(const RegimeModel &) = delete;
+  RegimeModel &operator=(const RegimeModel &) = delete;
+
+  das::IndexedDasTablebase tb;
+  das::IndexedDasRtTablebase rtTb;
+  das::TinyDasNet nn;
+  double gamma = 0.995;
+  das::DiscountMode discountMode = das::DiscountMode::PerPiece;
+
+  bool isLoaded() const noexcept { return tb.isLoaded() || rtTb.isLoaded() || nn.isLoaded(); }
+  bool useRtPath() const noexcept {
+    return rtTb.isLoaded() || (nn.isLoaded() && nn.outDim > das::NUM_PIECES);
+  }
+  const das::IndexedDasTablebase *tbPtr() const noexcept { return tb.isLoaded() ? &tb : nullptr; }
+  const das::IndexedDasRtTablebase *rtTbPtr() const noexcept {
+    return rtTb.isLoaded() ? &rtTb : nullptr;
+  }
+  const das::TinyDasNet *nnPtr() const noexcept { return nn.isLoaded() ? &nn : nullptr; }
+  const char *tbLabel() const noexcept {
+    return rtTb.isLoaded() ? "v4" : (tb.isLoaded() ? "v3" : "off");
+  }
+};
+
+// Non-owning per-regime model pointers for a benchmark run (both point to the same RegimeModel
+// in single-model mode, or distinct L18 and L19+ RegimeModels in dual full18 mode).
+struct ActiveModels {
+  const RegimeModel *l18 = nullptr;
+  const RegimeModel *l19Plus = nullptr;
+
+  const RegimeModel *forLevel(int level) const noexcept { return (level <= 18) ? l18 : l19Plus; }
+};
+
 struct GameOutcome {
   uint64_t score = 0;
+  // Unconditional milestone scores: games topping out before 130 or 230 lines record final score.
+  uint64_t scoreAt130 = 0;
   uint64_t scoreAt230 = 0;
   double normTetris = 0.0;
   int lines = 0;
@@ -181,8 +223,7 @@ int boardMaxHeight(const das::Board20 &b) noexcept {
 
 GameOutcome
 runSingleGame(const BenchConfig &cfg, const das::BackendContexts &bc, double calibratedMovesPerMs7T,
-              const das::IndexedDasTablebase *tb, const das::IndexedDasRtTablebase *rtTb,
-              const das::TinyDasNet *nn,
+              const ActiveModels &models,
               const std::array<std::unique_ptr<das::DasRtMoveTables>, 4> &rtTablesByGrav,
               das::RtDecisionWorkspace *rtWs, int gameIdx, std::vector<LockPlacement> &m1,
               std::vector<LockPlacement> &m2) {
@@ -191,12 +232,11 @@ runSingleGame(const BenchConfig &cfg, const das::BackendContexts &bc, double cal
   const int startLevel = (cfg.mode == BenchMode::L19) ? 19 : 18;
   const int startLines = (cfg.mode == BenchMode::L19) ? 130 : 0;
   const int lineGoal = resolvedLineGoal(cfg);
-  const bool useRtTbPath = (rtTb != nullptr && rtTb->isLoaded())
-                           || (nn != nullptr && nn->isLoaded() && nn->outDim > das::NUM_PIECES);
 
   GameState st =
       das::board20ToGameState(das::Board20::empty(), startLevel, startLines, bc, cfg.aggro);
   das::Board20 b20 = das::Board20::empty();
+  bool b20Authoritative = false;
   int curLevel = startLevel;
 
   int curP = rng.sampleOpeningPiece(cfg.rngMode);
@@ -213,6 +253,9 @@ runSingleGame(const BenchConfig &cfg, const das::BackendContexts &bc, double cal
     }
 
     int cleared = 0;
+    const RegimeModel *activeModel = models.forLevel(curLevel);
+    const bool useRtTbPath = (activeModel != nullptr) && activeModel->useRtPath();
+
     if (cfg.agent == AgentKind::Eval2Ply) {
       out.sumMaxHeight += static_cast<uint64_t>(boardMaxHeight(das::gameStateToBoard20(st)));
       das::Eval2PlyResult er =
@@ -242,11 +285,15 @@ runSingleGame(const BenchConfig &cfg, const das::BackendContexts &bc, double cal
       st = pr.afterState;
       curLevel = st.level;
     } else if (cfg.agent == AgentKind::TbNn && !useRtTbPath) {
+      if (!b20Authoritative) {
+        b20 = das::gameStateToBoard20(st);
+        b20Authoritative = true;
+      }
       out.sumMaxHeight += static_cast<uint64_t>(boardMaxHeight(b20));
       const int gravity = das::getGravity20(curLevel);
-      das::HybridMoveChoice20 ch =
-          das::chooseHybridMove20(b20, curP, nextP, gravity, cfg.gamma, tb, nn, cfg.outMargin,
-                                  cfg.rngMode, outCfg, cfg.discountMode);
+      das::HybridMoveChoice20 ch = das::chooseHybridMove20(
+          b20, curP, nextP, gravity, activeModel->gamma, activeModel->tbPtr(), activeModel->nnPtr(),
+          cfg.outMargin, cfg.rngMode, outCfg, activeModel->discountMode);
       if (!ch.found)
         break;
       cleared = ch.linesCleared;
@@ -261,12 +308,19 @@ runSingleGame(const BenchConfig &cfg, const das::BackendContexts &bc, double cal
         curLevel = das::getLevelAfterLineClears20(curLevel, out.lines, cleared);
       }
     } else {
+      if (b20Authoritative) {
+        st = das::board20ToGameState(b20, curLevel, out.lines, bc, cfg.aggro);
+        if (cfg.useDas) {
+          dasCharge = DAS_CHARGE_MAX;
+        }
+        b20Authoritative = false;
+      }
       out.sumMaxHeight += static_cast<uint64_t>(boardMaxHeight(das::gameStateToBoard20(st)));
       das::TbNnPrecomputeOptions opts;
       opts.dasCharge = dasCharge;
       opts.reactionTime = (cfg.agent == AgentKind::TbNn || out.pieces == 0) ? 0 : cfg.reactionTime;
-      opts.gamma = cfg.gamma;
-      opts.discountMode = cfg.discountMode;
+      opts.gamma = activeModel->gamma;
+      opts.discountMode = activeModel->discountMode;
       opts.outMargin = cfg.outMargin;
       opts.outCfg = outCfg;
       opts.rngMode = cfg.rngMode;
@@ -278,10 +332,16 @@ runSingleGame(const BenchConfig &cfg, const das::BackendContexts &bc, double cal
           (useRtTbPath && curGrav >= 1 && curGrav <= 3)
               ? rtTablesByGrav[static_cast<size_t>(curGrav)].get()
               : nullptr;
+      if (useRtTbPath) {
+        assert(curRtTables != nullptr);
+        if (curRtTables == nullptr)
+          break;
+      }
       das::TbNnPrecomputeResult pr =
-          useRtTbPath
-              ? das::chooseTbNnRtMove(st, curP, nextP, rtTb, nn, *curRtTables, *rtWs, opts, bc)
-              : das::chooseTbNnPrecomputeMove(st, curP, nextP, tb, nn, opts, bc);
+          useRtTbPath ? das::chooseTbNnRtMove(st, curP, nextP, activeModel->rtTbPtr(),
+                                              activeModel->nnPtr(), *curRtTables, *rtWs, opts, bc)
+                      : das::chooseTbNnPrecomputeMove(st, curP, nextP, activeModel->tbPtr(),
+                                                      activeModel->nnPtr(), opts, bc);
       if (!pr.hasMove)
         break;
       cleared = pr.linesCleared;
@@ -300,6 +360,9 @@ runSingleGame(const BenchConfig &cfg, const das::BackendContexts &bc, double cal
       const int prevLines = out.lines;
       out.lines += cleared;
       out.score += static_cast<uint64_t>(das::nesRawScore(cleared, curLevel));
+      if (cfg.mode == BenchMode::Full18 && prevLines < 130 && out.lines >= 130) {
+        out.scoreAt130 = out.score;
+      }
       if (cfg.mode == BenchMode::Full18 && prevLines < 230 && out.lines >= 230) {
         out.scoreAt230 = out.score;
       }
@@ -312,6 +375,9 @@ runSingleGame(const BenchConfig &cfg, const das::BackendContexts &bc, double cal
     nextP = rng.sampleNextPiece(cfg.rngMode, curP);
   }
 
+  if (cfg.mode == BenchMode::Full18 && out.lines < 130) {
+    out.scoreAt130 = out.score;
+  }
   if (cfg.mode == BenchMode::Full18 && out.lines < 230) {
     out.scoreAt230 = out.score;
   }
@@ -332,6 +398,114 @@ double percentileSorted(const std::vector<double> &sortedVals, double q) {
   return sortedVals[lo] * (1.0 - frac) + sortedVals[hi] * frac;
 }
 
+// Holds an O(1) memory-mapped tablebase handle during header/CLI validation so large
+// FlatBoardIndex builds only run after all regimes and flags pass validation.
+struct StagedRegimeTb {
+  das::MappedDasTablebase mappedTb;
+  das::MappedDasRtTablebase mappedRtTb;
+
+  bool useRtPath(const RegimeModel &model) const noexcept {
+    return mappedRtTb.isLoaded() || (model.nn.isLoaded() && model.nn.outDim > das::NUM_PIECES);
+  }
+};
+
+bool stageRegimeModel(const std::string &tbPath, const std::string &nnPath,
+                      std::optional<int> expectedLevel, const char *tbFlag, const char *nnFlag,
+                      const BenchConfig &cfg, RegimeModel &out, StagedRegimeTb &staged) {
+  out.gamma = cfg.gamma;
+  out.discountMode = cfg.discountMode;
+  if (!tbPath.empty()) {
+    auto openAndValidateMapped = [&](auto &mapped, const char *fmtPrefix) -> bool {
+      std::string err;
+      if (!mapped.open(tbPath, &err, /*verifyRecords=*/false)) {
+        fprintf(stderr, "Error loading %s%s: %s\n", fmtPrefix, tbFlag, err.c_str());
+        return false;
+      }
+      if (mapped.rngMode() != cfg.rngMode) {
+        fprintf(stderr, "Error: %s rng (%s) does not match --rng=%s\n", tbFlag,
+                das::rngModeName(mapped.rngMode()), das::rngModeName(cfg.rngMode));
+        return false;
+      }
+      if (expectedLevel.has_value() && mapped.level() != *expectedLevel) {
+        fprintf(stderr, "Error: %s level (%d) does not match expected level %d\n", tbFlag,
+                mapped.level(), *expectedLevel);
+        return false;
+      }
+      if (cfg.gammaSet && std::abs(mapped.gamma() - cfg.gamma) > 1e-9) {
+        fprintf(stderr, "Error: --gamma (%.5f) does not match %s gamma (%.5f)\n", cfg.gamma, tbFlag,
+                mapped.gamma());
+        return false;
+      }
+      if (cfg.discountModeSet && mapped.discountMode() != cfg.discountMode) {
+        fprintf(stderr, "Error: --discount-mode (%s) does not match %s (%s)\n",
+                das::discountModeName(cfg.discountMode), tbFlag,
+                das::discountModeName(mapped.discountMode()));
+        return false;
+      }
+      out.gamma = mapped.gamma();
+      out.discountMode = mapped.discountMode();
+      return true;
+    };
+
+    const std::string magic = das::peekFileMagic(tbPath);
+    if (magic == std::string(das::TABLEBASE_V4_MAGIC, 8)) {
+      if (!openAndValidateMapped(staged.mappedRtTb, "SRTBV004 "))
+        return false;
+    } else {
+      if (!openAndValidateMapped(staged.mappedTb, ""))
+        return false;
+    }
+  }
+  if (!nnPath.empty()) {
+    std::string err;
+    if (!out.nn.load(nnPath, &err)) {
+      fprintf(stderr, "Error loading %s: %s\n", nnFlag, err.c_str());
+      return false;
+    }
+    if (out.nn.rngMode != cfg.rngMode) {
+      fprintf(stderr, "Error: %s rng (%s) does not match --rng=%s\n", nnFlag,
+              das::rngModeName(out.nn.rngMode), das::rngModeName(cfg.rngMode));
+      return false;
+    }
+    if (staged.mappedRtTb.isLoaded()
+        && !das::nnSupportsDasBuckets(out.nn, staged.mappedRtTb.numDasBuckets())) {
+      fprintf(stderr, "Error: %s outDim (%d) is incompatible with SRTBV004 %s K=%d\n", nnFlag,
+              out.nn.outDim, tbFlag, staged.mappedRtTb.numDasBuckets());
+      return false;
+    }
+    if (staged.mappedTb.isLoaded() && out.nn.outDim != das::NUM_PIECES) {
+      fprintf(stderr, "Error: %s outDim (%d) must be %d when paired with SRTBV003 %s\n", nnFlag,
+              out.nn.outDim, das::NUM_PIECES, tbFlag);
+      return false;
+    }
+  }
+  return true;
+}
+
+bool finishIndexRegimeModel(const char *tbFlag, StagedRegimeTb &staged, RegimeModel &out) {
+  std::string err;
+  if (staged.mappedRtTb.isLoaded()) {
+    staged.mappedRtTb.adviseSequential();
+    const bool ok = out.rtTb.buildFromMapped(staged.mappedRtTb, &err);
+    staged.mappedRtTb.adviseDontNeed();
+    staged.mappedRtTb.close();
+    if (!ok) {
+      fprintf(stderr, "Error indexing SRTBV004 %s: %s\n", tbFlag, err.c_str());
+      return false;
+    }
+  } else if (staged.mappedTb.isLoaded()) {
+    staged.mappedTb.adviseSequential();
+    const bool ok = out.tb.buildFromMapped(staged.mappedTb, &err);
+    staged.mappedTb.adviseDontNeed();
+    staged.mappedTb.close();
+    if (!ok) {
+      fprintf(stderr, "Error indexing %s: %s\n", tbFlag, err.c_str());
+      return false;
+    }
+  }
+  return true;
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -343,8 +517,10 @@ int main(int argc, char **argv) {
              "[options]\n"
              "  --games=N --seed=U64 --threads=N --rng=nes|uniform --max-lines=N|uncapped\n"
              "  --rt=0..60 --das=0|1 --playouts=N --playout-len=N --breadth=-2..1156\n"
-             "  --tb=PATH --nn=PATH --gamma=F --discount-mode=piece|line --out-margin=F|inf "
-             "--out-ply=1|2|3 --out-topk=N\n"
+             "  --tb=PATH --nn=PATH (single regime) OR --tb-l18=PATH --nn-l18=PATH --tb-l19=PATH "
+             "--nn-l19=PATH (dual full18)\n"
+             "  --gamma=F --discount-mode=piece|line --out-margin=F|inf --out-ply=1|2|3 "
+             "--out-topk=N\n"
              "  --out-ply3-mode=always|allout|risk --out-ply3-min-h=0..21 "
              "--out-ply3-min-holes=0..200\n",
              argv[0]);
@@ -399,22 +575,28 @@ int main(int argc, char **argv) {
       cfg.aggro = HYPER;
       continue;
     }
-    if (tryPrefix("--tb=", val)) {
+    auto tryPathFlag = [&](std::string_view prefix, const char *flagName, std::string &dst,
+                           bool &hadError) -> bool {
+      if (!tryPrefix(prefix, val))
+        return false;
       if (val.empty()) {
-        fprintf(stderr, "Error: empty --tb path\n");
-        return 1;
+        fprintf(stderr, "Error: empty %s path\n", flagName);
+        hadError = true;
+        return true;
       }
-      cfg.tbPath = std::string(val);
+      dst = std::string(val);
       cfg.hasTbNnFlag = true;
-      continue;
-    }
-    if (tryPrefix("--nn=", val)) {
-      if (val.empty()) {
-        fprintf(stderr, "Error: empty --nn path\n");
+      return true;
+    };
+    bool pathFlagErr = false;
+    if (tryPathFlag("--tb=", "--tb", cfg.tbPath, pathFlagErr)
+        || tryPathFlag("--nn=", "--nn", cfg.nnPath, pathFlagErr)
+        || tryPathFlag("--tb-l18=", "--tb-l18", cfg.tbL18Path, pathFlagErr)
+        || tryPathFlag("--nn-l18=", "--nn-l18", cfg.nnL18Path, pathFlagErr)
+        || tryPathFlag("--tb-l19=", "--tb-l19", cfg.tbL19Path, pathFlagErr)
+        || tryPathFlag("--nn-l19=", "--nn-l19", cfg.nnL19Path, pathFlagErr)) {
+      if (pathFlagErr)
         return 1;
-      }
-      cfg.nnPath = std::string(val);
-      cfg.hasTbNnFlag = true;
       continue;
     }
     if (tryPrefix("--rng=", val)) {
@@ -608,7 +790,7 @@ int main(int argc, char **argv) {
     return 1;
   }
   if (!isTbNnAgent && cfg.hasTbNnFlag) {
-    fprintf(stderr, "Error: --tb/--nn/--gamma/--discount-mode/--out-margin/--out-ply/--out-topk/"
+    fprintf(stderr, "Error: --tb*/--nn*/--gamma/--discount-mode/--out-margin/--out-ply/--out-topk/"
                     "--out-ply3-* require tbnn or tbnn-precompute\n");
     return 1;
   }
@@ -627,9 +809,35 @@ int main(int argc, char **argv) {
         "Error: --out-ply3-min-h/--out-ply3-min-holes require --out-ply=3 --out-ply3-mode=risk\n");
     return 1;
   }
-  if (cfg.hasOutPly3Mode && cfg.nnPath.empty()) {
-    fprintf(stderr, "Error: --out-ply3-mode requires --nn\n");
+  const bool hasSingleModel = !cfg.tbPath.empty() || !cfg.nnPath.empty();
+  const bool hasDualModel = !cfg.tbL18Path.empty()
+                            || !cfg.nnL18Path.empty()
+                            || !cfg.tbL19Path.empty()
+                            || !cfg.nnL19Path.empty();
+  if (hasSingleModel && hasDualModel) {
+    fprintf(stderr, "Error: --tb/--nn are mutually exclusive with --tb-l18/--nn-l18/--tb-l19/"
+                    "--nn-l19\n");
     return 1;
+  }
+  if (hasDualModel && cfg.mode != BenchMode::Full18) {
+    fprintf(stderr, "Error: --tb-l18/--nn-l18/--tb-l19/--nn-l19 require --mode=full18\n");
+    return 1;
+  }
+  if (hasDualModel && cfg.tbL18Path.empty() && cfg.nnL18Path.empty()) {
+    fprintf(stderr, "Error: dual full18 mode requires --tb-l18 and/or --nn-l18\n");
+    return 1;
+  }
+  if (hasDualModel && cfg.tbL19Path.empty() && cfg.nnL19Path.empty()) {
+    fprintf(stderr, "Error: dual full18 mode requires --tb-l19 and/or --nn-l19\n");
+    return 1;
+  }
+  if (cfg.hasOutPly3Mode) {
+    const bool nnMissing =
+        hasDualModel ? (cfg.nnL18Path.empty() || cfg.nnL19Path.empty()) : cfg.nnPath.empty();
+    if (nnMissing) {
+      fprintf(stderr, "Error: --out-ply3-mode requires --nn (or both --nn-l18 and --nn-l19)\n");
+      return 1;
+    }
   }
   if (cfg.outPly == 3
       && cfg.outPly3Mode == das::OutPly3Trigger::Risk
@@ -647,8 +855,10 @@ int main(int argc, char **argv) {
                     "(requires --rng=nes)\n");
     return 1;
   }
-  if (isTbNnAgent && cfg.tbPath.empty() && cfg.nnPath.empty()) {
-    fprintf(stderr, "Error: --agent=%s requires --tb and/or --nn\n", agentName(cfg.agent));
+  if (isTbNnAgent && !hasSingleModel && !hasDualModel) {
+    fprintf(stderr,
+            "Error: --agent=%s requires --tb/--nn or dual --tb-l18/--nn-l18 + --tb-l19/--nn-l19\n",
+            agentName(cfg.agent));
     return 1;
   }
   if (cfg.agent == AgentKind::Precompute) {
@@ -662,117 +872,81 @@ int main(int argc, char **argv) {
     }
   }
 
-  das::IndexedDasTablebase tb;
-  das::IndexedDasRtTablebase rtTb;
-  if (!cfg.tbPath.empty()) {
-    std::string err;
-    const std::string magic = das::peekFileMagic(cfg.tbPath);
-    if (magic == std::string(das::TABLEBASE_V4_MAGIC, 8)) {
-      if (!rtTb.open(cfg.tbPath, &err)) {
-        fprintf(stderr, "Error loading SRTBV004 --tb: %s\n", err.c_str());
-        return 1;
-      }
-      if (rtTb.rngMode() != cfg.rngMode) {
-        fprintf(stderr, "Error: --tb rng (%s) does not match --rng=%s\n",
-                das::rngModeName(rtTb.rngMode()), das::rngModeName(cfg.rngMode));
-        return 1;
-      }
-      if ((cfg.mode == BenchMode::L19 && rtTb.level() != 19)
-          || (cfg.mode == BenchMode::L18 && rtTb.level() != 18)) {
-        fprintf(stderr, "Error: --tb level (%d) does not match --mode=%s\n", rtTb.level(),
-                modeName(cfg.mode));
-        return 1;
-      }
-      if (cfg.gammaSet && std::abs(rtTb.gamma() - cfg.gamma) > 1e-9) {
-        fprintf(stderr, "Error: --gamma (%.5f) does not match --tb gamma (%.5f)\n", cfg.gamma,
-                rtTb.gamma());
-        return 1;
-      }
-      if (cfg.discountModeSet && rtTb.discountMode() != cfg.discountMode) {
-        fprintf(stderr, "Error: --discount-mode (%s) does not match --tb (%s)\n",
-                das::discountModeName(cfg.discountMode),
-                das::discountModeName(rtTb.discountMode()));
-        return 1;
-      }
-      cfg.gamma = rtTb.gamma();
-      cfg.discountMode = rtTb.discountMode();
-    } else {
-      if (!tb.open(cfg.tbPath, &err)) {
-        fprintf(stderr, "Error loading --tb: %s\n", err.c_str());
-        return 1;
-      }
-      if (tb.rngMode() != cfg.rngMode) {
-        fprintf(stderr, "Error: --tb rng (%s) does not match --rng=%s\n",
-                das::rngModeName(tb.rngMode()), das::rngModeName(cfg.rngMode));
-        return 1;
-      }
-      if ((cfg.mode == BenchMode::L19 && tb.level() != 19)
-          || (cfg.mode == BenchMode::L18 && tb.level() != 18)) {
-        fprintf(stderr, "Error: --tb level (%d) does not match --mode=%s\n", tb.level(),
-                modeName(cfg.mode));
-        return 1;
-      }
-      if (cfg.gammaSet && std::abs(tb.gamma() - cfg.gamma) > 1e-9) {
-        fprintf(stderr, "Error: --gamma (%.5f) does not match --tb gamma (%.5f)\n", cfg.gamma,
-                tb.gamma());
-        return 1;
-      }
-      if (cfg.discountModeSet && tb.discountMode() != cfg.discountMode) {
-        fprintf(stderr, "Error: --discount-mode (%s) does not match --tb (%s)\n",
-                das::discountModeName(cfg.discountMode), das::discountModeName(tb.discountMode()));
-        return 1;
-      }
-      cfg.gamma = tb.gamma();
-      cfg.discountMode = tb.discountMode();
-    }
-  }
-  das::TinyDasNet nn;
-  if (!cfg.nnPath.empty()) {
-    std::string err;
-    if (!nn.load(cfg.nnPath, &err)) {
-      fprintf(stderr, "Error loading --nn: %s\n", err.c_str());
+  RegimeModel modelSingle;
+  RegimeModel modelL18;
+  RegimeModel modelL19;
+  ActiveModels models{};
+  bool needRtTables = false;
+  if (hasDualModel) {
+    StagedRegimeTb stagedL18;
+    StagedRegimeTb stagedL19;
+    if (!stageRegimeModel(cfg.tbL18Path, cfg.nnL18Path, 18, "--tb-l18", "--nn-l18", cfg, modelL18,
+                          stagedL18)
+        || !stageRegimeModel(cfg.tbL19Path, cfg.nnL19Path, 19, "--tb-l19", "--nn-l19", cfg,
+                             modelL19, stagedL19)) {
       return 1;
     }
-    if (nn.rngMode != cfg.rngMode) {
-      fprintf(stderr, "Error: --nn rng (%s) does not match --rng=%s\n",
-              das::rngModeName(nn.rngMode), das::rngModeName(cfg.rngMode));
+    needRtTables = stagedL18.useRtPath(modelL18) || stagedL19.useRtPath(modelL19);
+    if (needRtTables && !cfg.useDas) {
+      fprintf(stderr,
+              "Error: --das=0 is unsupported with SRTBV004 tablebases or multi-bucket NNUE\n");
       return 1;
     }
-    if (rtTb.isLoaded() && !das::nnSupportsDasBuckets(nn, rtTb.numDasBuckets())) {
-      fprintf(stderr, "Error: --nn outDim (%d) is incompatible with SRTBV004 K=%d\n", nn.outDim,
-              rtTb.numDasBuckets());
+    if (!finishIndexRegimeModel("--tb-l18", stagedL18, modelL18)
+        || !finishIndexRegimeModel("--tb-l19", stagedL19, modelL19)) {
       return 1;
     }
-    if (tb.isLoaded() && nn.outDim != das::NUM_PIECES) {
-      fprintf(stderr, "Error: --nn outDim (%d) must be %d when paired with SRTBV003 --tb\n",
-              nn.outDim, das::NUM_PIECES);
+    models = {&modelL18, &modelL19};
+  } else if (hasSingleModel) {
+    std::optional<int> expectedLevel;
+    if (cfg.mode == BenchMode::L19)
+      expectedLevel = 19;
+    else if (cfg.mode == BenchMode::L18)
+      expectedLevel = 18;
+    StagedRegimeTb stagedSingle;
+    if (!stageRegimeModel(cfg.tbPath, cfg.nnPath, expectedLevel, "--tb", "--nn", cfg, modelSingle,
+                          stagedSingle)) {
       return 1;
     }
+    needRtTables = stagedSingle.useRtPath(modelSingle);
+    if (needRtTables && !cfg.useDas) {
+      fprintf(stderr,
+              "Error: --das=0 is unsupported with SRTBV004 tablebases or multi-bucket NNUE\n");
+      return 1;
+    }
+    if (!finishIndexRegimeModel("--tb", stagedSingle, modelSingle)) {
+      return 1;
+    }
+    models = {&modelSingle, &modelSingle};
   }
 
-  const bool needRtTables = rtTb.isLoaded() || (nn.isLoaded() && nn.outDim > das::NUM_PIECES);
-  if (needRtTables && !cfg.useDas) {
-    fprintf(stderr, "Error: --das=0 is unsupported with SRTBV004 --tb or multi-bucket --nn\n");
-    return 1;
-  }
-  das::MoveSearchConfig rtMoveCfg =
-      rtTb.isLoaded() ? das::moveConfigFromHeaderV4(rtTb.header()) : das::MoveSearchConfig{};
-  rtMoveCfg.reactionTime = (cfg.agent == AgentKind::TbNn) ? 0 : cfg.reactionTime;
+  const int lineGoal = resolvedLineGoal(cfg);
   std::array<std::unique_ptr<das::DasRtMoveTables>, 4> rtTablesByGrav{};
   if (needRtTables) {
-    const auto buildForGravity = [&](int g) {
-      das::MoveSearchConfig gc = rtMoveCfg;
+    const auto buildForGravity = [&](int g, const RegimeModel &src) {
+      das::MoveSearchConfig gc = src.rtTb.isLoaded()
+                                     ? das::moveConfigFromHeaderV4(src.rtTb.header())
+                                     : das::MoveSearchConfig{};
+      gc.reactionTime = (cfg.agent == AgentKind::TbNn) ? 0 : cfg.reactionTime;
       gc.gravity = g;
       rtTablesByGrav[static_cast<size_t>(g)] = std::make_unique<das::DasRtMoveTables>(gc);
     };
     if (cfg.mode == BenchMode::L19) {
-      buildForGravity(das::GRAVITY_L19);
+      buildForGravity(das::GRAVITY_L19, *models.l19Plus);
     } else if (cfg.mode == BenchMode::L18) {
-      buildForGravity(das::GRAVITY_L18);
+      buildForGravity(das::GRAVITY_L18, *models.l18);
     } else {
-      buildForGravity(das::GRAVITY_L18);
-      buildForGravity(das::GRAVITY_L19);
-      buildForGravity(das::GRAVITY_L29);
+      if (models.l18 != nullptr && models.l18->useRtPath()) {
+        buildForGravity(das::GRAVITY_L18, *models.l18);
+      }
+      if (models.l19Plus != nullptr && models.l19Plus->useRtPath()) {
+        if (lineGoal == 0 || lineGoal > 130) {
+          buildForGravity(das::GRAVITY_L19, *models.l19Plus);
+        }
+        if (lineGoal == 0 || lineGoal > 230) {
+          buildForGravity(das::GRAVITY_L29, *models.l19Plus);
+        }
+      }
     }
   }
 
@@ -816,10 +990,8 @@ int main(int argc, char **argv) {
           const int g = nextGame.fetch_add(1, std::memory_order_relaxed);
           if (g >= cfg.games)
             break;
-          outcomes[static_cast<size_t>(g)] =
-              runSingleGame(cfg, bc, calibratedMovesPerMs7T, tb.isLoaded() ? &tb : nullptr,
-                            rtTb.isLoaded() ? &rtTb : nullptr, nn.isLoaded() ? &nn : nullptr,
-                            rtTablesByGrav, rtWs.get(), g, m1, m2);
+          outcomes[static_cast<size_t>(g)] = runSingleGame(cfg, bc, calibratedMovesPerMs7T, models,
+                                                           rtTablesByGrav, rtWs.get(), g, m1, m2);
           const int done = doneGames.fetch_add(1, std::memory_order_relaxed) + 1;
           if (cfg.agent == AgentKind::Precompute
               && cfg.games >= 20
@@ -838,7 +1010,8 @@ int main(int argc, char **argv) {
   const double elapsed =
       std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
 
-  double sumScore = 0.0, sumScore230 = 0.0, sumNorm = 0.0, sumLines = 0.0, sumPieces = 0.0;
+  double sumScore = 0.0, sumScore130 = 0.0, sumScore230 = 0.0, sumNorm = 0.0, sumLines = 0.0,
+         sumPieces = 0.0;
   uint64_t totalPieces = 0, totalTbHits = 0, totalAllOut = 0, totalPly3 = 0, totalHeightSum = 0;
   uint64_t totalTetrisLines = 0;
   int transCount = 0, ksCount = 0, goalCount = 0, maxoutCount = 0;
@@ -849,6 +1022,7 @@ int main(int argc, char **argv) {
     const double sc = static_cast<double>(o.score);
     scores.push_back(sc);
     sumScore += sc;
+    sumScore130 += static_cast<double>(o.scoreAt130);
     sumScore230 += static_cast<double>(o.scoreAt230);
     sumNorm += o.normTetris;
     sumLines += o.lines;
@@ -887,7 +1061,6 @@ int main(int argc, char **argv) {
   const double medScore = percentileSorted(scores, 0.50);
   const double p90Score = percentileSorted(scores, 0.90);
   const double maxScore = scores.empty() ? 0.0 : scores.back();
-  const int lineGoal = resolvedLineGoal(cfg);
   const double trtPct =
       (sumLines > 0.0) ? (100.0 * static_cast<double>(totalTetrisLines) / sumLines) : 0.0;
   const double avgMaxH =
@@ -921,24 +1094,28 @@ int main(int argc, char **argv) {
         printf("[%s,k=%d]", das::outPly3TriggerName(cfg.outPly3Mode), cfg.outTopK);
       }
     }
-    printf(" gamma=%.4f[%s] tb=%s nn=%s threads=%d\n", cfg.gamma,
-           das::discountModeName(cfg.discountMode),
-           rtTb.isLoaded() ? "v4" : (tb.isLoaded() ? "on" : "off"), nn.isLoaded() ? "on" : "off",
-           numThreads);
+    if (hasDualModel) {
+      printf(" gamma=l18:%.4f[%s],l19:%.4f[%s] tb=dual(l18=%s,l19=%s) nn=dual(l18=%s,l19=%s) "
+             "threads=%d\n",
+             modelL18.gamma, das::discountModeName(modelL18.discountMode), modelL19.gamma,
+             das::discountModeName(modelL19.discountMode), modelL18.tbLabel(), modelL19.tbLabel(),
+             modelL18.nn.isLoaded() ? "on" : "off", modelL19.nn.isLoaded() ? "on" : "off",
+             numThreads);
+    } else {
+      printf(" gamma=%.4f[%s] tb=%s nn=%s threads=%d\n", modelSingle.gamma,
+             das::discountModeName(modelSingle.discountMode), modelSingle.tbLabel(),
+             modelSingle.nn.isLoaded() ? "on" : "off", numThreads);
+    }
   }
   printf("  Score:      %.0f +/- %.0f | med=%.0f p90=%.0f max=%.0f\n", meanScore, seScore, medScore,
          p90Score, maxScore);
   printf("  NormTetris: %.3f +/- %.3f | lines=%.2f pieces=%.1f | TRT=%.1f%% | avgMaxH=%.2f\n",
          meanNorm, seNorm, sumLines / n, sumPieces / n, trtPct, avgMaxH);
   if (cfg.mode == BenchMode::Full18) {
-    if (cfg.uncappedLines) {
-      printf("  Rates:      trans(L>=130)=%.1f%% | ks(L>=230)=%.1f%% | maxout(>=1M)=%.1f%% | "
-             "scoreAt230=%.0f\n",
-             100.0 * transCount / n, 100.0 * ksCount / n, 100.0 * maxoutCount / n, sumScore230 / n);
-    } else {
-      printf("  Rates:      trans(L>=130)=%.1f%% | ks(L>=230)=%.1f%% | maxout(>=1M)=%.1f%%\n",
-             100.0 * transCount / n, 100.0 * ksCount / n, 100.0 * maxoutCount / n);
-    }
+    printf("  Rates:      trans(L>=130)=%.1f%% | ks(L>=230)=%.1f%% | maxout(>=1M)=%.1f%% | "
+           "scoreAt130=%.0f | scoreAt230=%.0f\n",
+           100.0 * transCount / n, 100.0 * ksCount / n, 100.0 * maxoutCount / n, sumScore130 / n,
+           sumScore230 / n);
   } else {
     printf("  Rates:      goal(%dl)=%.1f%% | maxout(>=1M)=%.1f%%\n", lineGoal,
            100.0 * goalCount / n, 100.0 * maxoutCount / n);
