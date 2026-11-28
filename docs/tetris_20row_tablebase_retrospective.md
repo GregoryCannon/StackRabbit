@@ -1,6 +1,6 @@
 # 20-Row NES Tetris (Level 18 / 19 DAS) Tablebase + Neural Network Retrospective
 
-*Status: Living retrospective covering **Phases 0, 1, 2, 2B (2B.1–2B.7), and all of Phase 3 (Steps 3.0–3.4)** (through the 20M-board 0-frame PerLine γ = 0.975 milestone at **450.3k / 97.4% survival / 70.2% TRT**, the fast bitboard 18-frame move generator, native `V_RT(b, c, d)` solving, and the **15M-board 2-bucket V_RT milestone at 419.3k / 91.2% survival / 66.4% TRT / 94.8% TB hit at 2.49–2.57 ms/move** — plus **410.0k at 1.16 ms/move** on pure 2-ply, **+81.0k ahead** of production 200 ms StackRabbit). Sections for Phases 4–6 will be appended as those stages complete.*
+*Status: Living retrospective covering **Phases 0, 1, 2, 2B (2B.1–2B.7), all of Phase 3 (Steps 3.0–3.4), Phase 4 in progress (Steps 4.0, 4.1 diagnostics & guardrails, and Step 4.3 Dual-TB prototype), and the Section 10 Runtime Audit** — through the 20M-board 0-frame PerLine γ = 0.975 milestone (**450.3k / 97.4% survival / 70.2% TRT**), the **15M-board Level 19 2-bucket V_RT milestone (419.3k / 91.2% survival / 66.4% TRT / 94.8% TB hit at 2.49–2.57 ms/move; 410.0k at 1.16 ms/move on pure 2-ply)**, and our first **Dual-TB Full 18 → 29 prototype (1,082.7k / 88.0% maxout at 2.54 ms/move — 77× faster than production 200 ms)**. Remaining Phase 4 results and Phases 5–6 will be appended as those stages complete.*
 
 This retrospective documents how we transferred our Hybrid Tablebase + Neural Network architecture from a 4-row survival testbed (4×10 Very Low Lineout) onto a **full 20-row Nintendo Entertainment System (NES) Tetris board** under pure **10 Hz Delayed Auto Shift (DAS)** rules (no quicktaps, 18-frame reaction time), with the long-term goal of beating production StackRabbit on average score in full **Level 18 → Level 29 killscreen** games.
 
@@ -42,6 +42,7 @@ Companion documents:
 5. **Debugging per-line discounting, adding selective runtime 3-ply, and scaling to 20M boards unlocked a +88.4k breakthrough (450,345 0-frame, 70.2% TRT, 97.4% survival; 395,360 / 90.0% survival on live 18-frame DAS).** Switching from PerPiece (γ = 0.995, 54.0% TRT) to PerLine initially crashed until we found and fixed (a) a high-stack / topout NNUE training blind spot (+123.8k NN-only), (b) a permanent **uncorrectable reward-hacking sink on >= 10-hole (`!fitsKey`) boards** that can never enter `K16-Opt2c` (eliminated by gating Soft-Boundary continuation on `fitsKey == true`), and (c) slow `V(0)` warm-up at γ = 0.99. Bracketing the full PerLine horizon curve (0.985 → 0.980 → 0.975 → 0.970) locked **PerLine γ = 0.975 (m = 0.15 solver / 0.10–0.15 runtime)** as the peak (436.3k at 5M ply = 2), selective runtime 3-ply on top of OUT → TB2 pushed 5M to 443.3k (97.8% survival), and scaling to **20M boards** quadrupled in-TB run length (27.2 → 108.8 moves, 94.6% hit rate!), reaching **450,345 ± 2,676** (70.2% TRT, 97.4% goal, 0.470 ms/move; **449,257** at 0.204 ms/move in `allout` mode) and vaulting live 18-frame DAS to **395,360 ± 6,769 (90.0% goal, 63.3% TRT, 6.14 ms/move)** — already **+57.1k ahead** of production 200 ms b = -2 (338.3k, 81.2% goal) at **32× faster speed**, even before adding reaction-time or DAS buckets!
 6. **Production 200 ms baselines give us crisp targets and validate our Phase 4 endgame assumption.** On full uncapped **Level 18 → agent topout** (10 Hz pure DAS, 18-frame reaction time, 200 ms), production StackRabbit averages **1,074,642 ± 13,120** (100.0% transition, 95.0% killscreen, 82.5% maxout) — and **1,071,786** of that score (99.73%) is already earned upon entering Level 29 at line 230 (+2,856 average on killscreen). Treating L >= 230 as terminal 0.0 in Phase 5 backward induction is therefore virtually exact.
 7. **Native 18-frame + DAS tablebases (V_RT, Phase 3.0–3.4) vaulted live 18-frame play to 419,274 ± 3,804 (66.4% TRT, 94.8% TB hit) at 2.57 ms/move — and 410,004 at 1.16 ms/move on pure 2-ply.** Building a bit-verified 7.5 Hz bitboard 18-frame move generator (2.8×–4.0× faster than legacy), baking both 18-frame precompute commitments and starting/ending DAS buckets directly into the Bellman solver (`SRTBV004`) and multi-bucket NNUE, and scaling pure visits >= 2 live-18f states to 15M boards (1.03 GB) delivered **+81.0k over production 200 ms b = -2 (338.3k) at ~76× faster speed**, **+23.9k over 20M Phase 2B (395.4k) at 2.4× faster speed**, and **+31.9k over 5M Phase 2B (387.4k)**. Crucially, **2 DAS buckets ({15, 5}) decisively beat 3 DAS buckets ({15, 10, 5})** on efficiency, **128×64 NNUE beat 256×64**, and scaling 5M → 15M jumped pure 2-ply by **+17.3k** (392.7k → 410.0k) and cut ply = 3[allout] latency nearly in half (4.42 → 2.49–2.57 ms/move) while revealing diminishing returns on ply = 3 mean score (417.1k → 419.3k), confirming 5M–15M is the ideal stationary sweet spot before Phase 4 (Level 18) and Phase 5 (multi-level backward induction).
+8. **Phase 4 (in progress) already beat production 200 ms on a 50-game Dual-TB Full 18 → 29 preview (1,082,694 vs. 1,074,642, 88.0% maxout at 2.54 ms/move — 77× faster) and surfaced two crucial training invariants.** On Stationary Level 18 (130 lines), production 49×2 averages 610,459 (99.0% goal, 78.6% TRT) and 200 ms b = -2 averages 594,928 (100.0% goal, 75.6% TRT). Our initial L19-seeded Level 18 5M V_RT prototype (`l18_975_r2`) reached 588,238 (95.8% goal, 76.0% TRT, 94.4% hit, 3.60 ms/move) and paired with `rt2_15m` for 1,082.7k on Full 18 → 29, while a 7-way paired diagnostic proved its -22k L18 gap came from an upward boundary cliff baked in by cross-level L19 seeding. A subsequent cold-hard-boundary 0-frame PerLine attempt (`l18_0f_r0..r4`) blew up via out-of-distribution spire hallucinations (maxV = 10.837 > 10.383 theoretical ceiling), leading us to ship an unmasked `maxVBoard` solver sanity check and codify all 18 empirical training invariants into a mandatory Pre-Flight Checklist (`docs/tetris_20row_tablebase_plan.md` Section 0, enforced via `AGENTS.md`) before relaunching clean 0-frame → V_RT Level 18 training.
 
 ### Headline Comparison Table (Validation Split, seed = 30,000,000, Pure 10 Hz DAS)
 
@@ -72,9 +73,13 @@ Companion documents:
 | Our 5M 2-Bucket V_RT Round 3 (`rt2_r3 + 128×64`, ply=2, m=0.25) | L19 (100 lines) | 18 frames / DAS | 500 | 392,689 ± 5,056 | 83.2% goal | 65.1% | 1.19 ms/move |
 | **Our 15M 2-Bucket V_RT (`rt2_15m + 128×64`, 1.03 GB, ply=3[allout], m=0.10)** | **L19 (100 lines)** | **18 frames / DAS** | **500** | **419,274 ± 3,804** | **91.2% goal** | **66.4%** | **2.57 ms/move** (2.49 @ m=0.25) |
 | **Our 15M 2-Bucket V_RT (`rt2_15m + 128×64`, 1.03 GB, ply=2, m=0.25)** | **L19 (100 lines)** | **18 frames / DAS** | **500** | **410,004 ± 4,383** | **86.8% goal** | **66.4%** | **1.16 ms/move** |
+| Production precompute 49×2 b=20 (Stationary L18) | L18 (130 lines) | 18 frames / DAS | 100 | 610,459 ± 6,196 | 99.0% goal | 78.6% | 7.82 ms/move |
+| Production precompute 200ms b=-2 (Stationary L18) | L18 (130 lines) | 18 frames / DAS | 30 | 594,928 ± 7,854 | 100.0% goal | 75.6% | 195.69 ms/move |
+| Our 5M L18 2-Bucket V_RT Round 2 (`l18_975_r2`, L19-seeded prototype) | L18 (130 lines) | 18 frames / DAS | 500 | 588,238 ± 3,619 | 95.8% goal | 76.0% | 3.60 ms/move |
 | Production `eval2ply` (0-frame baseline) | Full 18→29 | 0 frames / no DAS | 500 | 640,950 ± 13,570 | 72.6% transition / 27.6% killscreen | — | fast |
 | Production precompute 49×2 b=20 (capped 230 lines) | Full 18→29 | 18 frames / DAS | 50 | 1,042,307 ± 29,312 | 98.0% transition / 76.0% killscreen | 71.5% | 9.34 ms/move |
 | **Production precompute 200ms b=-2 (uncapped topout)** | **Full 18→topout** | **18 frames / DAS** | **40** | **1,074,642 ± 13,120** | **100% transition / 95.0% killscreen / 82.5% maxout** | **67.8%** | **214.28 ms/move** |
+| **Our Dual-TB Prototype (`l18_975_r2` 5M + `rt2_15m` 15M, preview)** | **Full 18→29** | **18 frames / DAS** | **50** | **1,082,694 ± 21,344** | **98.0% transition / 88.0% killscreen / 88.0% maxout** | — | **2.54 ms/move** |
 
 ---
 
@@ -495,8 +500,130 @@ Why 15M boards rather than 20M? Because `FlatBoardIndex` uses power-of-two bucke
 
 ---
 
-## 9. Restructured Three-Horizon Roadmap (To Be Appended)
+## 9. Phase 4 (In Progress): Stationary Level 18 V_RT, Dual-TB Prototype & 0-Frame Bootstrap Pivot
+
+### Glossary for Section 9
+- **Stationary Level 18 (gravity = 3, 130 lines)**: Playing at constant Level 18 speed (1 row drop every 3 frames, 59 frames empty-board fall vs. 39 on Level 19) and constant 19× Tetris scoring (22,800 per Tetris) up to the 130-line transition goal.
+- **Dual-TB Full 18 → 29 (`--tb-l18` + `--tb-l19`)**: Playing a full NES Tetris game from Level 18 (L = 0) to killscreen (L = 230) by dispatching to a dedicated Level 18 tablebase + NNUE for L < 130 and switching cleanly to a Level 19 tablebase + NNUE at L >= 130, with exact 19× and 20× → 29× scoring and direct `scoreAt130` vs. `scoreAt230` reporting.
+- **Upward boundary cliff**: When a soft-boundary solver's in-TB values climb sharply above the frozen neural network trained on a lower-value prior round, every out-of-TB child suffers an exaggerated penalty equal to `(in-TB value - stale boundary NNUE) + boundary margin`. If that cliff exceeds the cost of burning a single line, the solver learns to burn singles or accept holes just to avoid stepping out of the tablebase.
+- **`allOut` move**: A turn where *no* legal placement lands inside the tablebase, forcing the agent to rely entirely on the NNUE (plus 3-ply lookahead).
+- **Theoretical Maximum Stationary Value (`1 / (1 − γ^4)`)**: The mathematical ceiling on discounted Normalized Tetris return achievable by an impossible ideal player scoring back-to-back Tetrises forever without a single burn or topout. At PerLine γ = 0.975, that ceiling is `1 / (1 − 0.975^4) = 10.383`; any solved board exceeding it proves out-of-distribution neural network hallucination has leaked into the tablebase.
+- **`maxVBoard` Sanity Check**: A read-only post-solve audit printed immediately after saving `.tb.bin` that decodes the single highest-value board in the tablebase (`H`, `holes`, column skyline `surf`, piece, and `theoreticalMax`). A healthy `maxV` board is always a clean 0-hole Tetris stack well below `theoreticalMax`; a spire or multi-hole board flags reward hacking immediately without masking or clamping values.
+
+### Step 4.0: Stationary Level 18 Production Baselines (seed = 30,000,000, 130 lines, rt = 18, das = 1, `AGGRO`)
+After an end-to-end `--level=18` command-line smoke check passed cleanly (z = 0.06), we measured live-18-frame production StackRabbit baselines on Stationary Level 18 (10 Hz pure DAS):
+
+| Production Baseline (Stationary L18, 130l) | Games | Mean Score ± SE | Median / p90 / Max | Goal (130l) | TRT | `avgMaxH` | Wall Speed |
+|---|---:|---:|---|---:|---:|---:|---:|
+| **49×2 b = 20** | 100 | **610,459 ± 6,196** | 618.1k / 659.9k / 712.9k | **99.0%** | **78.6%** | 7.53 | 7.82 ms/move |
+| **200 ms b = -2** (1T, 112.1 mv/ms) | 30 | **594,928 ± 7,854** | 602.1k / 636.1k / 675.3k | **100.0%** | 75.6% | 7.49 | 195.69 ms/move |
+
+### Step 4.3 Tooling & First Dual-TB Full 18 → 29 Prototype
+In parallel with Level 18 training, we added dual-regime support (`--tb-l18`/`--nn-l18` + `--tb-l19`/`--nn-l19`, two-phase memory-mapped header validation before indexing, mixed-path board sync, and unconditional `scoreAt130` reporting alongside `scoreAt230`) to our internal C++ benchmark tool (`experimental/das_tablebase/benchmark_20row.cpp`), leaving production `src/` and the debug web UI untouched. It passed bit-for-bit dual-vs-single parity tests and 3-reviewer sign-off (**Logic**, **Perf & Scale**, **Readability**).
+
+### Step 4.1 (First Attempt): Direct Live-RT Seeding From Level 19 & Why It Under-Performed
+To skip 0-frame training, we tried launching Level 18 directly in 2-bucket V_RT (γ = 0.975 [line]):
+- **Round 1 (`l18_975_r1`, 5M `eval.cpp` `AGGRO` states, conservative L19 `rt2_15m` NNUE boundary):** Converged to E[V(0, full)] = 6.9295 (z = 0.11, steps = 86.3), 128×64 NNUE valMAE = 0.0623 / top1 = 83.12% / regret = 0.0130, scoring **573,892 ± 3,992** (95.4% goal, 73.8% TRT, avgMaxH = 6.96, 91.86% hit, 5.11 ms/move) on 500 games.
+- **Round 2 (`l18_975_r2`, 5M pure live-RT L18 states, L19 dropped, using Round 1's L18 NNUE as boundary):** `E[V(0, full)]` jumped **+0.366 → 7.2954** (z = 1.60, steps = 122.1), 128×64 NNUE valMAE = 0.0623 / top1 = 82.87% / regret = 0.0125, lifting 500-game score by **+14.3k** to **588,238 ± 3,619** (med = 600.6k, 95.8% goal, 76.0% TRT, avgMaxH = 7.14, **94.40% hit**, **3.60 ms/move** — 54× faster than 200 ms).
+- **First Dual-TB Full 18 → 29 Preview (50g, `l18_975_r2` 5M + `rt2_15m` 15M, seed = 30,000,000):** Even with the uncalibrated 5M L18 model, the combined dual-TB agent already scored **1,082,694 ± 21,344** (**med = 1,117,050**, p90 = 1,186,888, max = 1,231,940, **scoreAt130 = 586,764**, **L19–28 = +495,930**, 98.0% transition, 88.0% killscreen, **88.0% maxout**, 94.85% hit, **2.54 ms/move** — 77× faster than production 200 ms's 1,074,642 / 82.5% maxout).
+
+#### Root-Cause Diagnostic: Why Did `l18_975_r2` Trail 49×2 (588.2k vs. 610.5k) on Level 18?
+Notice the striking paradox: `l18_975_r2` had **lower** height (7.14 vs. 7.53), **lower** TRT (76.0% vs. 78.6%), AND **lower** goal rate (95.8% vs. 99.0%) than 49×2 — a genuine skill issue rather than excess aggression. Before spending hours on a γ = 0.985 sweep, we ran a paired 100-game ablation suite on the exact same seeds (seed = 30,000,000, games 0..99):
+
+| Paired 100g Ablation (Stationary L18, exact same seeds 0..99) | Mean Score ± SE | Surviving Mean (>= 130l) | Goal | TRT | `avgMaxH` | `avgHoles` | Burn Lines / Game |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| **Prod 49×2 b = 20 (10 Hz)** | **610,459 ± 6,196** | **614,951** | **99.0%** | **78.6%** | 7.53 | 0.27 | 27.93 |
+| TB baseline (`l18_975_r2`, 7.5 Hz, m = 0.25, ply = 3[allout]) | 587,761 ± 5,880 | 593,378 | 98.0% | 74.8% | 7.15 | 0.37 | 32.82 |
+| TB 10 Hz (dpadGap = 5, rotGap = 5, m = 0.25) | 590,702 ± 4,621 | 593,264 *(-114)* | 99.0% | 75.1% | 7.14 | 0.39 | 32.44 |
+| TB (m = 0.00) (zero runtime out-of-TB penalty) | 583,330 ± 6,700 | 593,560 *(+182)* | 96.0% | 74.5% | 7.15 | 0.39 | 33.09 |
+| TB (m = inf) (strict stay-in-TB) | 566,508 ± 11,152 | 591,947 | 94.0% | 74.1% | 7.19 | 0.50 | 32.71 |
+| TB + 49×2 fallback **only on `allOut` moves** (2.25%) | 584,421 ± 6,323 | 591,179 | 98.0% | 74.6% | 7.15 | 0.27 | 33.04 |
+| TB + 49×2 fallback on **any out-of-TB move** (6.97%) | 596,535 ± 6,147 | 601,770 *(+8.4k)* | 99.0% | 76.4% | 7.24 | 0.23 | 30.71 |
+
+The height- and hole-stratified histograms pinned down the exact cause:
+1. **Physics (7.5 Hz vs. 10 Hz) was not the culprit:** Switching to 10 Hz changed surviving-game mean by -114 points (593.4k → 593.3k).
+2. **Runtime margin (m = 0.00) was not the culprit:** Removing runtime penalties changed surviving mean by +182 points (and increased deaths 2 → 4), proving the over-burning was **baked into `l18_975_r2.tb.bin`'s solver values themselves**.
+3. **Smoking gun — 4.4× more burns and 1.8× more holes at low height (H = 4–6, 96.0% TB hit):**
+   - At H = 4–6, `l18_975_r2` burned 3.85 times per 100 moves (67.2% TRT) and created 8.58 holes/100mv, compared to 49×2's 0.87 burns/100mv (91.2% TRT) and 4.69 holes/100mv.
+   - *Why?* Because Round 1's conservative L19 boundary artificially depressed Round 1 to E[V] = 6.930. When Round 2 dropped L19, in-TB values climbed +0.366 to 7.295 while Round 2's soft boundary stayed frozen at Round 1's NNUE (6.930 - 0.15 = 6.780) — creating a massive **-0.515 upward boundary cliff** inside the solver, **3.5× larger than the -0.149 cost of burning a single line**! That cliff made burning singles or taking awkward holes at H = 4–6 look better than stepping onto any unvisited board, and kept `l18_975_r2` away from tall H = 13–15 stacks (0.4% vs. 2.2% of moves).
+4. **Secondary factor — messy out-of-TB recovery (holes >= 10, `!fitsKey`):** Both deaths in the 100-game diagnostic happened after crossing > 9 holes (allOut = 10/10 final moves, where TB spends 0.9% of moves vs. 49×2's 0.1%). Swapping all 6.97% non-TB moves to 49×2 recovered **+8.4k** (~40% of the surviving gap) and cut `avgHoles` from 0.37 → 0.23, confirming the remaining **~60% (+13.2k)** sits purely inside the distorted in-TB values.
+
+### Strategic Pivot: 0-Frame Level 18 Bootstrap (`solve_20row`) → V_RT From Above
+Instead of climbing *upward* against a depressed Level 19 boundary in slow 90–146 min `solve_rt_20row` rounds, we pivoted to match what worked so cleanly on Level 19 (Phase 2B → Phase 3): converge Level 18 first in fast 0-frame `solve_20row` (~8–10 min per 5M round with `bestOutStore`) at full Level 18 aggression, then port that converged Level 18 TB + NNUE into 2-bucket `solve_rt_20row` from *above* so V_RT settles cleanly downward with zero upward boundary cliff.
+
+#### First 0-Frame Attempt (`l18_0f_r0..r4`) & The Spire Hallucination Post-Mortem
+Our first 0-frame Level 18 run (`l18_0f_r0..r4`, PerLine γ = 0.975) collapsed to **376,821** on 500 games (41.4% goal, avgMaxH = 7.90, allOut = 9.88%) — far worse than even our L19-seeded V_RT prototype! Inspecting `maxV` across rounds exposed a textbook out-of-distribution neural network hallucination spiral exceeding the mathematical ceiling (`1 / (1 − 0.975^4) = 10.383` for infinite 100% Tetrises):
+
+| Round (`l18_0f`, 5M boards, PerLine γ = 0.975) | `E[V(0)]` | `maxV` | Boards > 8 / > 9 / > 10 | NNUE `valMAE` | 0-Frame Score (m = 0.25) | 0-Frame Score (m = inf, stay-in-TB) |
+|---|---:|---:|---|---:|---:|---:|
+| `l18_0f_r0` (hard V = 0 on `l18_r1.states.bin`) | 4.561 | 5.627 | 0 / 0 / 0 | 0.2375 | 246k (15% goal, 100g) | **462k (75% goal, 100g)** |
+| `l18_0f_r1` (m = 0.25 on `l18_r1.states.bin`) | 5.926 | 6.876 | 0 / 0 / 0 | 0.1620 | 170k (5% goal, 100g) | **519k (86% goal, 100g)** |
+| `l18_0f_r2` (m = 0.25, omitted `--merge`) | 7.012 | **9.233** | 123 / 7 / 0 | 0.1210 | 158k (7% goal, 100g) | — |
+| `l18_0f_r3` (m = 0.20, omitted `--merge`) | 7.222 | **10.423** | 3,593 / 129 / 13 | 0.0938 | — | — |
+| `l18_0f_r4` (m = 0.20) | 7.413 | **10.837** | 3,905 / 209 / 23 | 0.0809 | 377k (41% goal, 500g) | **472k (66% goal, 100g)** |
+
+Decoding the highest-value boards directly pinned down the failure:
+- In `l18_0f_r2`, the #1 board (maxV = 9.233) was an **8-hole, H = 8 overhang** (`surf = [4, 4, 6, 5, 7, 7, 7, 8, 0, 0]`).
+- By `l18_0f_r4`, the #1 board (maxV = 10.837) was a **9-hole, H = 10 overhang** (`surf = [0, 9, 4, 0, 0, 0, 0, 10, 10, 0]`) and #2 (maxV = 10.794) was an **11-tall single-column spire** (`surf = [0, 11, 3, 3, 0, 0, 0, 1, 1, 2]`). Because the Bellman `max` across ~35 legal moves aggressively hunts for positive prediction errors, those 7 hallucinated mirages in Round 2 exploded into 3,905 poisoned boards by Round 4, making the agent literally dive out of the tablebase into dead spires!
+
+Four compounding mistakes caused this spiral — all of which violated lessons we had already proved in earlier phases:
+1. **Started PerLine cold from hard V = 0 (`l18_0f_r0`):** Triggered Discovery 3 (`V(0)` coupling slow creep) and produced a noisy 0.2375 MAE Round-0 NNUE (0.1620 on Round 1).
+2. **Paired a thin boundary margin (m = 0.25 / 0.20) with a high-MAE net:** At ~1.0–1.5× `valMAE` (far below Phase 2B's >= 3× `valMAE` safety rule), out-of-distribution spikes cleared the margin easily.
+3. **Omitted `--merge` in Rounds 2–3:** Evicted clean and recovery stacks from prior rounds, concentrating state generation around the hallucinated boundary frontier.
+4. **Chained four blind rounds without an intermediate health gate:** Nobody inspected `maxVBoard` between Rounds 1 and 2, letting 7 mirages compound unchecked through Rounds 3–4.
+
+#### Why We Rejected Two Tempting Quick Fixes — and What We Built Permanently Instead
+During post-mortem design review, we explicitly rejected two tempting shortcuts that would have caused worse long-term damage:
+- **Rejected: clamping or capping soft-boundary NNUE values at `theoreticalMax`:** Silent value clamping masks hallucinations instead of flagging and halting them! Even if a spire were clamped to 7.8, a spire valued at `7.8 > E[V(0)]` would *still* trick the solver into building spires.
+- **Rejected: labeling stranded `fitsKey == true` out-of-TB boards as 0.0 during NNUE training:** Doing so directly fights `--nn-error`, which deliberately excludes well-predicted *good* boards (like clean tall Tetris stacks) from the 5M TB. Only spawn collisions (`!nextCanPlay`) and unrepresentable >= 10-hole boards (`!fitsKey`) deserve 0.0 targets.
+
+Instead, we landed two permanent structural fixes (`7122143`, `e3ccfdd`) before relaunching Step 4.1b:
+1. **Unmasked `maxVBoard` sanity check in `solve_20row` and `solve_rt_20row` (`solver_20row.hpp`, `das_tb_test.cpp`):** Immediately after persisting `.tb.bin` (never discarding completed work), both solvers decode and print the exact highest-value board (`H`, `holes`, `surf`, `piece`, and `theoreticalMax`), emit a loud `WARNING` if the top board has any holes or exceeds `theoreticalMax`, and exit with code 3 after Soft-MC if `maxV > theoreticalMax` so downstream pipelines halt automatically — with **zero** value clamping.
+2. **18-Invariant Pre-Flight Checklist (`docs/tetris_20row_tablebase_plan.md` Section 0, enforced via `AGENTS.md`):** Consolidated every empirically proven solver, state-generation, NNUE, hardware, and evaluation invariant across Phases 0–4 into a compact pre-flight table that every agent must verify before proposing or launching any training or benchmark command — preventing context compaction from ever repeating these mistakes.
+
+With the guardrails committed and poisoned `l18_0f_r0..r4*` marked for deletion, Step 4.1b is ready to relaunch cleanly using 100% same-level Level 18 boundaries (`l18_975_r2_128x64.nn.bin` at m = 0.25 >= 4× `valMAE` on clean `l18_r1.states.bin`, followed by `--merge` on-policy rounds with mandatory `maxVBoard` + `valMAE` health gates after Rounds 1 and 2).
+
+---
+
+## 10. Tablebase Solve & Pipeline Runtime Audit (Phases 2–4)
+
+### Glossary for Section 10
+- **Bitboard `core_20row` (0-frame `fastMoveSearch`-equivalent)**: Our custom bitboard move generator used in Phase 2 (`solve_20row`), assuming instant 0-frame reaction time, 10 Hz taps, and a single stateless value per `(board, piece)` (no DAS carryover). We never ran StackRabbit's legacy `fullMoveSearch` inside any tablebase solver because it is ~100× slower per call.
+- **Bitboard `DasRtMoveTables` (18-frame reaction-time + DAS)**: Our custom optimized bitboard reaction-time and DAS move/phantom generator (`c6e6f26`, Phase 3.0+) used by `solve_rt_20row`, modeling 18-frame reaction time, 7.5 Hz independent-thumb limits, pole vaults, wall-charge tucks, and K DAS buckets ({15, 5} for K = 2, {15, 10, 5} for K = 3).
+- **`bestOutStore` (out-of-TB boundary cache)**: An optimization in Phase 2's `solve_20row` that caches out-of-TB NNUE scores on Outer Iteration 1 so Outers 2+ never re-run the neural network. Not yet ported to `solve_rt_20row`.
+- **Dirty-child skipping**: An exact optimization in `solve_rt_20row` (`17d8622`) that skips policy improvement for any `(board, piece)` whose in-TB children did not change value on the prior outer iteration.
+- **Wall-clock / Reported Ratio**: Total elapsed wall-clock time measured from conversation transcript timestamps divided by the sum of all stage durations reported by the binaries (`generate_20row` + `solve_*` + `train_nn_20row` + benchmarks). A 1.00×–1.01× ratio confirms zero underreporting or silent operating-system sleep pauses.
+
+### Full Tablebase Runtime History (Phases 2A–4.1)
+
+All runs below ran on a 10-core Apple Silicon laptop (`--threads=10`). Every multi-stage task was cross-checked against transcript timestamps to confirm reported durations match true wall-clock time.
+
+| Phase | Run (`output`) | Level & Gravity | Reaction Time & DAS | Move Search & Solver Engine | Boards & Discount | Outers / Inners | Reported Solve Time | Full Task Wall-Clock *(all stages)* | Wall / Reported |
+|---|---|---|---|---|---:|---:|---:|---:|---:|
+| **2A** | `r0.tb.bin` | Level 19 (g = 2) | 0f, 10 Hz, K = 1 | Bitboard `core_20row` + `solve_20row` (RAM, `bestOutStore`) | 5.0M (γ=0.995 piece) | 14 / 453 | **11.1 min** | 17.1 min | 1.00× |
+| **2A** | `r5.tb.bin` | Level 19 (g = 2) | 0f, 10 Hz, K = 1 | Bitboard `core_20row` + `solve_20row` (RAM, `bestOutStore`) | 5.0M (γ=0.995 piece) | 15 / 452 | **29.1 min** | 35.6 min | 1.00× |
+| **2B** | `perline_c1.tb.bin` | Level 19 (g = 2) | 0f, 10 Hz, K = 1 | Bitboard `core_20row` + `solve_20row` (RAM, `bestOutStore`) | 5.0M (γ=0.99 line) | 14 / 623 | **8.2 min** | 10.3 min | 1.01× |
+| **2B** | `perline975_r2.tb.bin` | Level 19 (g = 2) | 0f, 10 Hz, K = 1 | Bitboard `core_20row` + `solve_20row` (RAM, `bestOutStore`) | 5.0M (γ=0.975 line) | 11 / 123 | **7.6 min** | 26.4 min *(r2+r3)* | 1.01× |
+| **2B** | `perline975_r3.tb.bin` | Level 19 (g = 2) | 0f, 10 Hz, K = 1 | Bitboard `core_20row` + `solve_20row` (RAM, `bestOutStore`) | 5.0M (γ=0.975 line) | 11 / 149 | **9.5 min** | *(same task)* | 1.01× |
+| **2B** | `perline975_20m.tb.bin` | Level 19 (g = 2) | 0f, 10 Hz, K = 1 | Bitboard `core_20row` + `solve_20row` (disk, `bestOutStore`) | **20.0M** (γ=0.975 line) | 17 / 457 | **61.0 min** | 94.7 min | 1.01× |
+| **3.3** | `rt3_r1.tb.bin` | Level 19 (g = 2) | 18f, 7.5 Hz, K = 3 | Bitboard `DasRtMoveTables` + `solve_rt_20row` (disk, dirty-skip) | 5.0M (γ=0.975 line) | 7 / 169 | **73.9 min** | 74.0 min | 1.00× |
+| **3.3** | `rt2_r1.tb.bin` | Level 19 (g = 2) | 18f, 7.5 Hz, K = 2 | Bitboard `DasRtMoveTables` + `solve_rt_20row` (disk, dirty-skip 66%) | 5.0M (γ=0.975 line) | 7 / 167 | **25.5 min** | 40.7 min | 1.00× |
+| **3.3** | `rt2_r2.tb.bin` | Level 19 (g = 2) | 18f, 7.5 Hz, K = 2 | Bitboard `DasRtMoveTables` + `solve_rt_20row` (disk, dirty-skip 37%) | 3.6M (γ=0.975 line) | 9 / 455 | **63.6 min** | 81.0 min | 1.00× |
+| **3.3** | `rt2_r3.tb.bin` | Level 19 (g = 2) | 18f, 7.5 Hz, K = 2 | Bitboard `DasRtMoveTables` + `solve_rt_20row` (disk, dirty-skip 44%) | 5.0M (γ=0.975 line) | 7 / 250 | **59.9 min** | 86.8 min | 1.00× |
+| **3.4** | `rt2_15m.tb.bin` | Level 19 (g = 2) | 18f, 7.5 Hz, K = 2 | Bitboard `DasRtMoveTables` + `solve_rt_20row` (disk, 450M-edge dirty-skip 36%) | **15.0M** (γ=0.975 line) | 10 / 830 | **235.8 min** *(3h 56m)* | 291.8 min *(4h 52m)* | 1.00× |
+| **4.1** | `l18_975_r1.tb.bin` | **Level 18 (g = 3)** | 18f, 7.5 Hz, K = 2 | Bitboard `DasRtMoveTables` + `solve_rt_20row` (disk, cold, dirty-skip 43%) | 5.0M (γ=0.975 line) | 11 / 667 | **146.3 min** *(2h 26m)* | 351.3 min *(r1+r2)* | 1.00× |
+| **4.1** | `l18_975_r2.tb.bin` | **Level 18 (g = 3)** | 18f, 7.5 Hz, K = 2 | Bitboard `DasRtMoveTables` + `solve_rt_20row` (disk, warm, dirty-skip 39%) | 5.0M (γ=0.975 line) | 9 / 716 | **89.8 min** *(1h 30m)* | *(same task)* | 1.00× |
+
+### Why 5M Solves Slowed From ~8 min (Phase 2B) → ~60 min (Phase 3) → ~90–146 min (Phase 4)
+1. **No out-of-TB boundary cache in `solve_rt_20row` (biggest factor):** In Phase 2 (`solve_20row`), Outer 1 took ~3.5 min to score out-of-TB moves with the NNUE and cached them in `bestOutStore`, dropping Outers 2–14 to **16–29 seconds each** (~8–12× faster). In Phases 3–4 (`solve_rt_20row`), out-of-TB NNUE scores are not cached across outers, and `curBoardDirty` marks a board dirty whenever its value changes by even 1e-16 — so `skip` plateaus at ~36–44% (only zero-in-TB-child boards) all the way through Outers 2–11, re-running `DasRtMoveTables` and the 128×64 NNUE for ~60% of the tablebase on every outer pass (~7.5–10 min per outer).
+2. **18-frame reaction-time + K = 2 DAS physics:** Generating mid-air reaction-time phantoms, adjustment trees, pole vaults, and wall-charge tucks across K = 2 starting DAS states is inherently heavier per board than 0-frame K = 1 search. (Notice `rt2_r1` finished in 25.5 min only because its 0-frame state set had 66% zero-in-TB-child skips; once live-RT states increased in-TB connectivity in `rt2_r2`/`rt2_r3`, `skip` fell to 37–44% and solve time rose to 60 min.)
+3. **Level 18 (gravity = 3) branching factor and state generation:** Slower gravity (59-frame fall vs. 39-frame fall on Level 19) yields more legal placements and reaction-time adjustment states per piece, adding another ~1.5× per outer iteration plus extra outers (9–11 vs. 7). State generation also grew from 0.5–0.8 min (Phase 2B 0-frame 5M) → 6.1 min (Phase 3 live-RT L19 5M) → 31.1–43.4 min (Phase 4 L18 5M, where Round 1 used 2-ply `eval.cpp` seeding and Round 2 ran 2M games to gather 5M unique boards under Level 18's cleaner revisitation).
+4. **Actionable optimization headroom:** Porting a compact out-of-TB boundary cache and/or a sub-tolerance dirty threshold (`tol * 0.1`) to `solve_rt_20row` could cut future 5M and 15M live-RT solves by **~2–4×** before scaling Level 18 to 15M or running Phase 5.
+
+---
+
+## 11. Restructured Three-Horizon Roadmap (To Be Appended)
 
 - **Horizon 1 — Complete (Phase 2B, Pure Stationary L19 Next-Box Stacking, rt = 0, no DAS)**: Crushed every target with **20M boards (PerLine γ = 0.975) + selective runtime 3-ply**: **450,345 ± 2,676** (97.4% goal, 70.2% TRT, 94.6% hit, 0.470 ms/move, ply = 3[risk]), **449,257** at 0.204 ms/move (ply = 3[allout]), and **395,360 ± 6,769** (90.0% goal, 63.3% TRT, 6.14 ms/move) on live 18-frame DAS before V_RT.
 - **Horizon 2 — Complete (Phase 3, Live 18-Frame RT & DAS on L19)**: Fast bitboard 18-frame move generator, `SRTBV004` solver with dirty-child skipping, multi-bucket NNUE, 3-vs-2 bucket ablation, and 15M capacity scaling are all complete — **15M 2-bucket V_RT ({15, 5}) + 128×64 NNUE** reached **419,274 ± 3,804** (66.4% TRT, 94.8% TB hit, **2.49–2.57 ms/move**, **+81.0k ahead** of production 200 ms b = -2 at ~78× faster speed, and **410,004** at **1.16 ms/move** on pure 2-ply).
-- **Horizon 3 — Up Next (Phases 4–6)**: Stationary L18 (gravity = 3, L = 0..129) 2-bucket V_RT flywheel, exact undiscounted multi-level backward induction (L = 229 → 130 & L = 129 → 0) with unified `V_nn(b, c, d, L)`, and final untouched held-out seed = 700,000 evaluation & production integration proposal.
+- **Horizon 3 — In Progress (Phases 4–6)**: Phase 4.0 Level 18 baselines, Phase 4.3 dual-TB tooling (1,082.7k / 88.0% maxout 50g preview at 2.54 ms/move), Phase 4.1 diagnostics (upward boundary cliff + cold-PerLine spire post-mortem), unmasked `maxVBoard` solver checks, and the 18-invariant Pre-Flight Checklist are complete; up next are clean 0-frame → V_RT Level 18 training (`l18_0f` → `l18_rt2_15m`), 500g Dual-TB Full 18 → 29 evaluation, Phase 5 exact undiscounted multi-level backward induction (L = 229 → 130 & L = 129 → 0) with unified `V_nn(b, c, d, L)`, and Phase 6 final untouched held-out seed = 700,000 evaluation & production integration proposal.

@@ -10,42 +10,82 @@ Companion references (read before starting):
 
 ---
 
+## 0. Non-Negotiable Tablebase Training Invariants & Pre-Flight Checklist
+
+Check **every** item below before proposing or launching any `generate_20row`, `solve_20row`, `solve_rt_20row`, `train_nn_20row`, or `benchmark_20row` run (survives context compaction; do not override from memory):
+
+### Solver & Objective Invariants
+
+| Invariant | Mandatory Rule | Failure Mode Prevented |
+|---|---|---|
+| **Boundary margin scaling** | Keep solver `--boundary-margin >= 3×` the boundary NNUE's `valMAE` (`0.50–0.60` when `valMAE >= 0.15`; tighten to `0.15–0.20` only once `valMAE <= 0.06`). Never pair `m = 0.20–0.25` with a `> 0.12` MAE net. | OOD overestimation spiral (`l18_0f_r2..r4` spire `maxV = 10.84 > 10.383`, collapsing score to `376.8k`). |
+| **Same-level boundaries only** | Never use a harder/faster level's NNUE as a boundary for an easier/slower level (e.g., never seed L18 with an L19 NNUE). | Injects false height pessimism (`H = 10–14` looks fatal) and depresses Round 1 `E[V(0)]`. |
+| **Bootstrap `V_RT` from above** | Bootstrap any new `V_RT` level in fast 0-frame `solve_20row` (`~8–10 min`/round) first, then port into `solve_rt_20row` from *above* so `V_RT` settles downward. Never climb upward inside slow `solve_rt_20row` (`60–146 min`/round). | Upward boundary cliff (`-0.515` on `l18_975_r2` → `4.4×` extra burning and `1.8×` more holes at `H = 4–6`) plus `10–15×` slower iteration. |
+| **No cold `PerLine` from `V = 0`** | Never start `PerLine` cold from hard `V = 0`. Start `PerLine` from an equilibrium-scale **same-level** model (2–3 fast `PerPiece` rounds at dynamic `m >= 3× valMAE`, min `0.60`, until `E[V(0)] >= ~7.5`, or a clean same-level NNUE). | `Discovery 3` (`V(0)` coupling stalls burn penalty) + noisy `~0.24` MAE early NNUE. |
+| **No fixed burn penalty `c`** | Never add a fixed per-line burn penalty `c` to `PerPiece`; use `PerLine` discounting instead (and account for `(1 - γ) · V(0)` coupling at high `γ >= 0.985`). | Collapses `V(0) → 0` and distorts survival vs. scoring gambles `~2×`. *(Retro Sec. 7, Discovery 3)* |
+| **Keep `!fitsKey -> 0.0` gate** | Gate Soft-Boundary NN continuation strictly on `fitsKey == true` (`>= 10` holes `-> 0.0`) inside `solve_*` and `generate_20row`; leave runtime `OUT → TB2` untouched. | Permanent uncorrectable reward-hacking sink on `>= 10`-hole boards that can never enter `K16-Opt2c` (`6.3 → 10.4` across rounds). *(Retro Sec. 7, Discovery 2)* |
+| **No silent value clamping** | Never clamp or silently mask NNUE hallucinations in solvers. Inspect the `maxVBoard` line (`H`, `holes`, `surf`, `theoreticalMax`) after every solve; healthy `maxV` is a `0`-hole Tetris stack well below `theoreticalMax`. | Silently hides spire / multi-hole OOD blowups instead of halting and diagnosing. |
+| **Verify Soft-MC `z` & `steps`** | Require Soft-MC `z <= 3.5` (healthy runs `<= 1.71`) and check `steps` (in-TB run length) after every solve. | Catches value inflation, Bellman bugs, and state-coverage regressions immediately. *(Retro Sec. 4, 7, 8)* |
+| **Intermediate health gates** | Never chain 3–4 blind rounds on a new regime. Inspect `maxVBoard` (`holes == 0`, `maxV < theoreticalMax`), `valMAE`, `E[V(0)]`, and Soft-MC after Round 1–2 before continuing. | Prevents wasting hours compounding a poisoned early round (`l18_0f_r0..r4`). |
+
+### State Generation & NNUE Invariants
+
+| Invariant | Mandatory Rule | Failure Mode Prevented |
+|---|---|---|
+| **Always `--merge` on `r >= 2`** | Pass `--merge=<prior.states.bin>` on same-regime flywheel rounds `r >= 2` (omit only when discarding poisoned states, replacing an off-policy `eval.cpp` seed with a verified full-size on-policy set, or transitioning from 0-frame states to the first pure live-RT state set like `rt2_r2`). | Evicts clean and recovery boards from prior rounds (`perline_c2/c3` shrank `5M → 1.4M`, `l18_0f_r2/r3` lost clean stacks). |
+| **Pure `visits >= 2` only** | Never pad state sets with `--min-visits=1`. Size with live `--target-boards` + save-on-fail `--min-boards` (multi-pass `--merge` if needed). | Padding `rt2_r3` with 1.36M once-visited boards gave `+0.74%` hit and flat/worse score for `+37%` RAM/disk/solve time. *(Retro Sec. 8)* |
+| **On-policy & live-RT states** | Drop `eval.cpp` after Round 0/1, and always generate live-RT on-policy states for `V_RT` rounds `r >= 2`. | Live 18f visits distinct mid-height/recovery surfaces (`761k` live-RT at `410.9k` beat `5M` 0f-state `rt2_r1` at `402.8k`). *(Retro Sec. 4, 8)* |
+| **No `0.0` labels on `fitsKey` OUT** | Never label stranded `fitsKey == true` out-of-TB boards as `0.0` in NNUE training. Only `!nextCanPlay` (spawn collision) and `!fitsKey` (`>= 10` holes) are `0.0`. | Directly fights `--nn-error`, which deliberately excludes well-predicted good stacks from the TB. |
+| **Danger-zone + topout labels** | Keep danger-zone rollouts (`12%–20%` high-ε games), `hasRankingSignal` pure-terminal (`childValTarget = 0.0`) supervision, and balanced validation split stratification active in NNUE distillation. | Clean rollouts have `0.00%` `H >= 12` boards → NNUE predicts `+3.19` on dead stacks (`-123.8k` NN-only). *(Retro Sec. 7, Discovery 1)* |
+| **Default to warm `128×64` NNUE** | Default to warm-started `128×64` NNUE rather than `256×64` for stationary single-level regimes (only revisit `256×64` for multi-level `V_nn(b, c, d, L)` with `>= 80` epochs). | Cold `256×64` repeatedly underfit (`-6.2k` on `rt2_r3`, `-7k` on `r5`, `250.8k` at 35 ep) and ran `~2×` slower. *(Retro Sec. 4, 7, 8)* |
+
+### Hardware, Scaling & Evaluation Invariants
+
+| Invariant | Mandatory Rule | Failure Mode Prevented |
+|---|---|---|
+| **macOS sleep & RAM safety** | Wrap long jobs in `caffeinate -i`, and always pass `--policy-cache=disk` (+ `--inner-stop-ratio=5e-4`) on `solve_rt_20row` and any `> 6M` solve. | macOS idle sleep (`sleep = 1`) stalls solves for hours; `--policy-cache=ram` causes `6.5 GB` swap thrashing on this 16 GB machine. *(Retro Sec. 8)* |
+| **Bucket & capacity cliffs** | Lock `K = 2` (`{15, 5}`), cap stationary `V_RT` at `15M` (inside `FlatBoardIndex`'s `2^22` / `536 MB` tier and `<= 6 GB` RAM), and stay below `~94M` raw uniques per state-gen pass (use two-pass `--merge` for `15M+`). | `K = 3` gave noise (`+2.9k ± 5.3k`) for `+39%` RAM and `2.9×` solve time; `> 17.6M` doubles hash index to `1.07 GB`; `> 15M` hits stationary `ply=3[allout]` diminishing returns (`417k → 419k`). *(Retro Sec. 8)* |
+| **Runtime eval & seed hygiene** | Tune runtime `--out-margin` (`~2–3× valMAE`, e.g., `0.10–0.25`) separately from solver `--boundary-margin`; never add solver `--boundary-ply=2` (`~150×` outer-1 cost — use runtime `OUT → TB2` + `ply=3[allout]`); always run 7T calibration (`calibratePrecomputeSpeed7T`) before `b = -2` benchmarks; keep `seed = 700,000` untouched until Phase 6. | Over-tight runtime `m = 0.40` lost `+10.1k`; uncalibrated `b = -2` overshot `50 ms → 264 ms/mv` (`265.7k` bogus baseline); test-set leakage. *(Retro Sec. 3, 5, 7)* |
+
+---
+
 ## 1. Locked Design Decisions & Constraints
 
 ### Target Ruleset & Headline Metric
 - **Game mode**: NTSC NES Tetris (`IS_PAL = false`), Level 18 start (`L = 0..129`, gravity `3`), Level 19–28 (`L = 130..229`, gravity `2`), Level 29 killscreen terminal (`L >= 230`, continuation value `0.0`).
-- **Input rules**: **No quicktaps** — pure 10 Hz DAS (`INPUT_TIMELINE = "X....."`). Offline move search assumes full DAS (`"X....."`), which matches 10 Hz no-quicktap live DAS play closely; live/final evaluation still uses `src/backend/full_move_search.cpp` + `dasPenaltyLookupMap` for exact parity.
+- **Input rules**: **No quicktaps** — pure DAS. Offline 0-frame move search (`core_20row.hpp`) assumes 10 Hz `"X....."` full DAS; live 18-frame `V_RT` training & evaluation (`das_rt_move_gen.hpp`, Phase 3+) uses our bit-verified **7.5 Hz independent-thumb pure-DAS model** (no quicktaps, native slow-taps & pole vaults), while production StackRabbit baselines use `src/backend/full_move_search.cpp` (`"X....."`).
 - **Reaction time**: **`18` frames** (`REACTION_TIME_FRAMES = 18`). On Level 19 (`gravity = 2`), a piece drops `9` rows and executes up to `3` shifts before reaction; on Level 18 (`gravity = 3`), `6` rows.
-- **Headline metric**: **Average NES score on held-out NTSC 18 → 29 DAS games** (18-frame reaction time, 10 Hz) vs. production StackRabbit (`precompute` tournament `-2` real-time deadline and fixed playout baselines, e.g., `160×8` / `300×6`). Secondary metrics: Level 19 start score, maxout rate, `docs/benchmark_hard_positions.md` accuracy.
+- **Headline metric**: **Average NES score on held-out NTSC 18 → 29 DAS games** (18-frame reaction time, pure DAS) vs. production StackRabbit (`precompute` tournament `200 ms b = -2` and `49×2 b = 20`). Secondary metrics: Level 19 transition score (`scoreAt130`), maxout rate, `docs/benchmark_hard_positions.md` accuracy.
 - **Primary deployment target**: **Hybrid TB + NNUE** (desktop / `live_game_server`). Standalone NNUE (for WASM) is a secondary follow-up after TB+NNUE wins.
 
-### Proven Architecture (Port from `experimental/tablebase/`)
-1. **Native 1-Piece Next-Box `V(b, c)` (`7` floats/board) + Exact 7×7 NES RNG**:
+### Proven Architecture (Ported From `experimental/tablebase/` & Extended in Phases 1–3)
+1. **Native 1-Piece Next-Box `V(b, c)` (`SRTBV003`, `7` floats/board) & Live 2-Bucket `V_RT(b, c, d)` (`SRTBV004`, `K = 2` `{15, 5}`, `14` floats/board) + Exact 7×7 NES RNG**:
    - Remap `src/backend/piece_rng.cpp` (`T,J,Z,O,S,L,I`) → `PIECE_LIST` (`I,O,L,J,T,S,Z`); weight openings by exact stationary $\pi_{\text{NES}}$.
-   - Generate `Moves(b, c)` and hash children **once** per `(b, c)` and reuse across all 7 next pieces `n = 0..6`.
-2. **Soft-Boundary Value-Bootstrapped MPI + `bestOutStore`**:
-   - Frozen NN boundary payoff `B(b', n) = max(0, V_nn(b', n) - m)` precomputed into `bestOutStore` once on outer iteration 1 (`15×` speedup), disk-streamed `PolicyActionStore` (`49 × 4 B = 196 B/board`), `double` working buffers `vCur`/`vNext` (`112 B/board`), adaptive inner early-stop (`innerDiff <= max(tol * 0.05, outerDiff * 0.05)`), warm-start (`--init`), `maxValueDivergenceGuard`, and automatic Soft-MC verification (`<= 3.5σ` vs `E[V(0)]`).
+   - Generate `Moves(b, c)` / unique lock cells and hash children **once** per `(b, c)` and reuse across all 7 next pieces `n = 0..6` (and all DAS buckets `d` in `V_RT`).
+2. **Soft-Boundary Value-Bootstrapped MPI + Unmasked Verification**:
+   - Frozen NN boundary payoff `B(b', n) = max(0, V_nn(b', n) - m)` strictly gated on `fitsKey == true` (`>= 10` holes `-> 0.0` in solver & state gen), `bestOutStore` in 0-frame `solve_20row`, exact dirty-child skipping in `solve_rt_20row`, disk-streamed `PolicyActionStore20`, `double` working buffers `vCur`/`vNext`, adaptive inner early-stop, warm-start (`--init`), unmasked `maxVBoard` sanity check (no value clamping; post-save exit code `3` if `maxV > theoreticalMax`), and automatic Soft-MC verification (`z <= 3.5` vs. `E[V(0)]`).
 3. **NN-Guided `nn-error` State Selection Under Board Cap**:
-   - Round 0 seeded via thin read-only adapter to `src/backend/eval.cpp`; **drop `eval.cpp` completely from Round 1 onward**.
-   - 50/50 exploration split (TB runner-ups + NN frontier probes excluding greedy TB move) + core sibling expansion + `protectedCore` + `nn-error` priority eviction (only enable non-visit eviction once Soft-Boundary MPI is active).
-4. **Pure-Supervised Multi-Task NNUE (`SRNNV001`, `featureVersion = 2`) + Calibrated Partial-OUT**:
-   - On-policy trajectory sampling (`70%` greedy TB + `30%` `ε`-recovery — never uniform over `.tb.bin`).
-   - Mandatory 4-part loss: parent 7-output Huber + candidate-child Huber + explicit ply-2 top-out supervision (`Q* = r_m + 0.0`) + Boltzmann move-ranking CE.
-   - `128×64` (`~175 KB`) for fast flywheel rounds; `256×64` (`~345 KB`) for final 2-ply play (keep fast stack buffer `< 4 KB` to avoid `___chkstk_darwin`).
-   - Runtime Partial-OUT selector: all-OUT ranks directly via NN without clamping; mixed IN/OUT prices OUT at `r_m + max(0, estCont(b'_m, n) - m)` (in-TB wins ties; runtime `m` lighter than solver `m`).
+   - Round 0 seeded via thin read-only adapter to `src/backend/eval.cpp`; **drop `eval.cpp` completely once on-policy generation starts**.
+   - Pure `visits >= 2` via live `--target-boards` + save-on-fail `--min-boards`, `--merge` on same-regime rounds `r >= 2`, 50/50 exploration split + core sibling expansion + `protectedCore` + `nn-error` priority eviction.
+4. **Pure-Supervised Multi-Task NNUE (`SRNNV001`, `featureVersion = 2`) + `OUT → TB2` & Selective `ply = 3[allout]`**:
+   - On-policy trajectory sampling (greedy + `25%` `ε`-recovery + `12%–20%` high-ε danger-zone rollouts — never uniform over `.tb.bin`).
+   - Mandatory 4-part loss: parent `7`/`14`-output Huber + candidate-child Huber + explicit ply-2 top-out & `hasRankingSignal` pure-terminal (`0.0`) supervision + Boltzmann move-ranking CE.
+   - **Warm-started `128×64` (`~172 KB`) locked for stationary 7-out and 14-out `V_RT`** (revisit `256×64` only for Phase 5 multi-level `V_nn(b, c, d, L)` with `>= 80` epochs; keep fast stack buffer `< 4 KB` to avoid `___chkstk_darwin`).
+   - Runtime selector: `OUT → TB2` ply-2 TB re-entry + selective `ply = 3[allout]`; all-OUT ranks directly via NN without clamping; mixed IN/OUT prices OUT at `r_m + max(0, estCont(b'_m, n) - m)` (`m ~ 2–3× valMAE`, in-TB wins ties).
 
 ### Explicitly Excluded From v1
 - **No self-play RL (`TD(λ)` / Monte Carlo / Expert Iteration)** — lost to pure supervised 2-ply on 4×10 (`-5.21` lines) with severe margin/scale fragility.
-- **No structural enumeration**, **no NNB `V(b) + 2-ply`**, **no horizontal board-mirroring augmentation** (asymmetric NES spawn/kicks/RNG), **no MSE-only linear fits**.
+- **No structural enumeration**, **no NNB `V(b) + 2-ply`**, **no horizontal board-mirroring augmentation** (asymmetric NES spawn/kicks/RNG), **no MSE-only linear fits**, **no fixed per-line burn penalty `c`**, **no silent boundary value clamping**.
 
-### Reward Formulation & 4-Regime Staging
-- **Stationary regimes (Phases 2–3: Level 19, Level 18)**:
+### Reward Formulation & 6-Phase Staging
+- **Stationary regimes (Phases 2–4: Level 19 0f & `V_RT`, Level 18 0f & `V_RT`)**:
   - Normalized NES line-clear points: `r(0..4) = {0.0, 1/30, 1/12, 1/4, 1.0}` (`40/100/300/1200` ratio).
-  - Discount $\gamma \approx 0.995$ (sweep `0.992..0.997` on validation).
-  - Rescaled value-unit hyperparameters (vs. 4×10 lines): `boundaryMargin ≈ 0.5–1.0`, `huberDelta ≈ 0.5–1.0`, `Boltzmann T ≈ 0.3–0.5`, `errCap ≈ 3.0`, `prescreenSlack ≈ 1.5–2.0`.
-- **Finite-horizon backward induction (Phases 4–5)**:
-  - **Phase 4 (`L = 229 → 130`, all 100 Level 19–28 slices)**: **Undiscounted ($\gamma = 1.0$) exact NES points** (`{0, 40, 100, 300, 1200} × (levelAfter + 1)`, stored in `1,000`-point or `1,200`-point units so fixed-point terminal words stay high-resolution without overflow). Shared `states.bin` across the band → zero cross-slice hashing, only 5 slices (`L..L+4`) in RAM at once, terminal `0.0` at `L >= 230`. `V(b, c, L)` directly reconstructs exact expected remaining NES score to killscreen with exact `20× → 29×` level-up multipliers and boundary-crossing Tetris bonuses.
-  - **Phase 5 (`L = 129 → 0` / transition band `L = 129 → ~115` + Stationary 18)**: Constant `19×` multiplier throughout Level 18, terminating cleanly into Phase 4's exact `V(b, c, 130)` at `L >= 130`. Distill all regimes into one line-count-aware NNUE `V_nn(b, c, L)` (plus evaluate how many slices to retain on disk for Hybrid TB+NNUE vs. NNUE-only).
+  - Warm up each new level from scratch in 0-frame `PerPiece γ = 0.995` until `E[V(0)]` reaches equilibrium scale, then switch to **`PerLine γ = 0.975`** (verifying `0.980/0.985` on L18 in Step 4.1c) before porting into 2-bucket `V_RT` from *above*.
+  - Calibrated hyperparameters: solver `--boundary-margin >= 3× valMAE` (`0.60+` early → `0.15–0.20` once `valMAE <= 0.06`), runtime `--out-margin ~ 2–3× valMAE` (`0.10–0.25`), `huberDelta = 0.5`, `Boltzmann T = 0.35`.
+- **Finite-horizon backward induction (Phase 5: `L = 229 → 130` & `L = 129 → 0`)**:
+  - **Level 19–28 band (`L = 229 → 130`, 100 slices, sharing `rt2_15m.states.bin`)**: **Undiscounted ($\gamma = 1.0$) exact NES points** (`{0, 40, 100, 300, 1200} × (levelAfter + 1)`), only 5 slices (`L..L+4`) in RAM at once, terminal `0.0` at `L >= 230` (verified `99.73%` exact against uncapped `200 ms` play). `V_RT(b, c, d, L)` reconstructs exact expected remaining NES score to killscreen with exact `20× → 29×` multipliers.
+  - **Level 18 → 19 band (`L = 129 → 0`, sharing `l18_rt2_15m.states.bin`)**: Constant `19×` multiplier throughout Level 18, terminating cleanly into `V_RT(b, c, d, 130)` at `L >= 130`. Distill all regimes into one line-count-aware NNUE `V_nn(b, c, d, L)` and evaluate slice-retention stride for Hybrid TB+NNUE.
+- **Untouched held-out test & production integration (Phase 6)**: Final evaluation on `seed = 700,000` + `docs/benchmark_hard_positions.md`, followed by production integration proposal (`src/` touched only upon explicit user approval).
 
 ### Locked Board Key Encoding & `20M–50M` Scale Requirement
 - **Locked key (`K16-Opt2c`, `16 B = uint64_t[2]`, 128 bits)** — selected from Phase 0 data (`99.98%–99.99%` of revisited boards, `98.3%` of all live moves, zero well-column assumption, pure bit-shift encode/decode):
@@ -57,7 +97,7 @@ Companion references (read before starting):
 - **Scale requirement (`20M–50M` boards)**: Every data structure (`FlatBoardIndex`, `ShardedVisitCounter`, `PrioritizedBoard`, `PolicyActionStore`, `bestOutStore`, `SRSTV002`/`SRTBV003`/`SRTBS001` I/O) **must be designed and audited for `20M–50M` boards** (16 GB RAM budget, 64-bit file offsets `off_t`/`uint64_t`, zero `size_t` / 32-bit multiplication overflows, strict buffer lifetime scoping so solver & evaluator arrays never overlap in RAM, uncorrelated shard/slot hashes, and disk-streamed policy caching above `~6M` boards):
   - Per-board footprint (`K16-Opt2c`): `168 B/board` stationary solver RAM (`boards[16] + FlatBoardIndex SoA[~40] + vCur/vNext[112]`), `44 B/board` `.tb.bin`, `196 B/board` SSD policy cache (`28-bit childId` supports up to `268M` boards).
   - Concrete budgets: **`5M`** (`0.84 GB` RAM, `220 MB` `.tb.bin`, ~5 min warm solve — fast early iteration & 18-frame `V_RT` checks) → **`20M`** (`3.36 GB` RAM, `880 MB` `.tb.bin`, ~20–30 min warm solve) → **`40M–50M`** (`6.7–8.4 GB` RAM, `1.76–2.20 GB` `.tb.bin`, still fits in 16 GB RAM).
-  - Multi-slice Phases 4–5 (`1` active `double[7]` + `4` frozen `float[7]` = `224 B/board` RAM, `28 B/board` per slice on disk): size the shared state set (`10M–20M`) and slice-retention stride to stay within disk/RAM budgets.
+  - Multi-slice Phase 5 (`K = 2` `V_RT`: `1` active `double[14]` + `4` frozen `float[14]` = `336 B/board` RAM, `56 B/board` per slice on disk): share the `15M` `rt2_15m.states.bin` / `l18_rt2_15m.states.bin` state sets and pick slice-retention stride to fit disk/RAM budgets.
 
 ### Isolation, Verification & Seed Hygiene
 - **Strict isolation**: Put all new code in `experimental/das_tablebase/` (data in gitignored `experimental/das_tablebase/data/`). Keep `git diff --stat -- src/` empty and `experimental/tablebase/` untouched & passing through Phase 5. Only touch `src/` in an explicit user-approved integration step.
@@ -65,7 +105,7 @@ Companion references (read before starting):
   - Training / state generation: `seed = 10,000,000+`
   - Validation (margin/$\gamma$/hyperparam sweeps only): `seed = 30,000,000` (`500` games for full 18→29 / slow `precompute`; up to `2,000` for fast stationary checks)
   - Held-out test (final reported numbers only, never tune on it): `seed = 700,000` (`1,000` paired games for full 18→29 & `precompute` comparisons; up to `2,000–5,000` for fast stationary checks)
-- **Per-phase gates**: `npm run format_cpp` (revert drift on untouched files), `-Wall -Wextra -Werror` + `-DNDEBUG -fsyntax-only`, full unit-test suite, `npm run cpp_test_unit`, `npm run precompute_static_lint`, and parallel subagent reviews (`logic_reviewer` 4-point seam checklist audited at `N = 50M` + `readability_reviewer`, plus `perf_scale_reviewer` on Phases 1, 2, 4).
+- **Per-phase gates**: `npm run format_cpp` (revert drift on untouched files), `-Wall -Wextra -Werror` + `-DNDEBUG -fsyntax-only`, full unit-test suite, `npm run cpp_test_unit`, `npm run precompute_static_lint`, and parallel 3-reviewer sign-off (**Logic**, **Perf & Scale**, **Readability**) on all non-trivial code changes per `AGENTS.md`.
 
 ---
 
@@ -161,7 +201,7 @@ Prove the full 4-pillar flywheel on Stationary Level 19 (`gravity = 2`, 10 Hz) a
 
 ---
 
-## Horizon 1 (Active Focus): Phase 2B — Pure Stationary Level 19 Next-Box Stacking (`rt = 0`, no DAS)
+## Horizon 1 (Complete): Phase 2B — Pure Stationary Level 19 Next-Box Stacking (`rt = 0`, no DAS)
 
 *Goal:* Iterate deeply in our fastest, cleanest sandbox (`~5–8 min/round`, pure 0-frame 10 Hz Level 19 Next-Box stacking) until 0-frame L19 stacking is genuinely elite (target: **`>= 410k+` mean score**, **`60–65%` TRT**, **`>= 93–95%` 100-line survival**, clean `H = 14..18` NNUE extrapolation, and strong standalone NNUE) **before** multiplying complexity for DAS/RT or multi-level backward induction. Every code change in Phase 2B requires a parallel 3-reviewer subagent pass per `AGENTS.md`.
 
@@ -233,7 +273,7 @@ Prove the full 4-pillar flywheel on Stationary Level 19 (`gravity = 2`, 10 Hz) a
 
 ---
 
-## Horizon 2 (Active Planning — Ready to Build): Phase 3 — Live 18-Frame Reaction Time & DAS Integration (Stationary L19)
+## Horizon 2 (Complete): Phase 3 — Live 18-Frame Reaction Time & DAS Integration (Stationary L19)
 
 *Goal:* Close the remaining **`-55k` gap** between our 0-frame `20M` ceiling (`450.3k`, `97.4%` goal) and live 18-frame DAS (`395.4k`, `90.0%` goal, `6.14 ms/mv`), targeting **`~415k–430k+`** (`93–96%` goal) at **`~1–3 ms/mv`** (already `+57.1k` ahead of production `200 ms b = -2`'s `338.3k`, and eliminating `~70%` of runtime latency by baking DAS carryover into `V_RT`). Every code milestone requires a parallel 3-reviewer pass per `AGENTS.md`.
 
@@ -312,7 +352,7 @@ Prove the full 4-pillar flywheel on Stationary Level 19 (`gravity = 2`, 10 Hz) a
         - `m = 0.35`: `415,317 ± 3,784` (`med = 435,600`, `p90 = 481,600`, `max = 523,200`, `91.8%` goal, `65.4%` TRT, `91.09%` hit, `allOut = 4.36%`, `ply3 = 5.99%`, `3.996 ms/mv`).
       - **`500g` Live 18f DAS (`ply = 3[allout]`, `m = 0.25`, cold-started `256×64` NNUE, `87k` params, `60` ep, `valMAE = 0.0575 / top1 = 82.88% / regret = 0.0112`):** `409,135 ± 4,234` (`med = 429,000`, `p90 = 482,400`, `max = 523,200`, `90.0%` goal, `65.5%` TRT, `90.67%` hit, `allOut = 4.61%`, `ply3 = 6.26%`, `7.619 ms/mv` — `-6,231` / `1.10 SE` worse and `~1.9×` slower than `128×64`; `128×64` locked for 2-bucket `V_RT`).
       - **`500g` Live 18f DAS (`ply = 2`, `m = 0.25`, `128×64`):** `392,689 ± 5,056` (`med = 426,800`, `83.2%` goal, `65.1%` TRT, `89.69%` hit, **`1.189 ms/mv`** — `4×` faster than Phase 2B and `164×` faster than production!).
-    - **Decision point for 3.3 → 3.4:** 2-bucket (`{15, 5}`, `128×64`, `m ∈ [0.10, 0.25]`) leads cleanly (`415k–418k`, `+28k–30.5k` over `5M` Phase 2B, `343 MB`, `~3.9–4.4 ms/mv`); 3-bucket Round 2 paused by user. Ready to confirm closing 3.3 and scaling 2-bucket `V_RT` to `15M–20M` (with `--min-visits=2`, `--min-boards`, and pre-generation game-length probe) in Step 3.4.
+    - **Decision closed (3.3 → 3.4):** Locked 2-bucket (`{15, 5}`, `128×64`, `m ∈ [0.10, 0.25]`, `415k–418k`, `+28k–30.5k` over `5M` Phase 2B, `343 MB`, `~3.9–4.4 ms/mv`), paused 3-bucket Round 2, and scaled 2-bucket `V_RT` to `15M` pure `visits >= 2` boards in Step 3.4.
 - [x] **3.4 — Capacity Scaling (`15M` 2-Bucket `V_RT`) & Phase 3 Exit Gate**:
   - **Tooling hardened before scaling (3-reviewer sign-off: Logic, Perf & Scale, Readability; `18/18` `das_tb_test` / `11,438,393` assertions, `80/80` `cpp_test_unit`, `0` lint):**
     - Raised `MAX_IN_TB_CHILD_EDGES` (`100M → 450M`) in `solver_rt_20row.hpp` so exact dirty-child skipping stayed active at `15M` boards.
@@ -329,30 +369,41 @@ Prove the full 4-pillar flywheel on Stationary Level 19 (`gravity = 2`, 10 Hz) a
 
 ---
 
-## Horizon 3 (Active Planning — Ready to Execute): Phase 4 — Stationary Level 18 2-Bucket `V_RT` (`gravity = 3`, `L = 0..129`)
+## Horizon 3 (Active Focus): Phase 4 — Stationary Level 18 2-Bucket `V_RT` (`gravity = 3`, `L = 0..129`)
 
 *Goal:* Build an elite live-18f **2-bucket `V_RT`** Level 18 tablebase + `128×64` NNUE (`data/l18/`), produce the **`15M`** pure `visits >= 2` shared Level 18 state set for Phase 5 (`L = 129 → 0`), and run our first live-18f **Full `18 → 29`** dual-TB benchmark (`l18_rt2_15m` + `rt2_15m`) against production StackRabbit `200 ms b = -2` (`1,074,642 ± 13,120`) on `seed = 30,000,000` (keeping `seed = 700,000` untouched).
 
-### Locked Phase 4 Design Decisions
-- **Direct 2-Bucket `V_RT` + `128×64` + `PerLine` (Zero Detours):** Start straight in `SRTBV004` (`K = 2`, `{15, 5}`, `rt = 18`, `quicktaps = 0`, `7.5 Hz`, `128×64` 14-output NNUE, `DiscountMode::PerLine`, `--min-visits=2`, live `--target-boards`, save-on-fail `--min-boards`, `--policy-cache=disk`, `--inner-stop-ratio=5e-4`, `caffeinate -i`). Skip 0-frame `SRTBV003`, 3-bucket, and `256×64`.
-- **Tall Round-1 State Seeding + Conservative Round-1 Boundary:**
-  - Seed Round 1 states (`5M`) with `--seed-eval --level=18 --aggro=aggro` so tall `H = 9..13` Level 18 Tetris stacks are well-populated from the start (avoiding L19's lower-stack bias).
-  - Pass `--boundary-nn=experimental/das_tablebase/data/l19/rt2_15m_128x64.nn.bin` (`m = 0.15`) **on Round 1 solve only** as a safe, strictly conservative soft boundary to skip a weak `V = 0` Round 0. Train L18's own `l18_r1_128x64.nn.bin` immediately after Round 1 and **drop L19 completely from Round 2 onward**.
-- **Level 18 `PerLine γ` Calibration (`0.975` vs. `0.985` [and `0.990` if warranted]):** Because an L18 topout forfeits the entire `~420k–515k` L19–28 half, target **`~98–100%` 130-line survival** alongside high TRT (`75%+`). Test `γ = 0.975` vs. `γ = 0.985` at `5M` (and `0.990` with a 1-time Round-1 boundary jumpstart only if `0.985` clearly dominates `0.975`).
-- **Locked Final Capacity Target (`15M`, Matching `rt2_15m`):** Scale to **`15M`** pure `visits >= 2` boards (`l18_rt2_15m.states.bin`, `1.03 GB` `.tb.bin`, inside `FlatBoardIndex`'s `2^22` / `536 MB` bucket tier and `<= 6 GB` solver RAM) for apples-to-apples consistency with Phase 3 (`rt2_15m`) and maximum coverage for Phase 5's shared Level 18 state set (`L = 129 → 0`), while retaining the `5M` model for size/speed comparison.
+### Revised Phase 4 Design Decisions (Updated After Step 4.1 Diagnostic)
+- **From-Scratch 0-Frame Level 18 Bootstrap First (`solve_20row`, `~65–80 min` total) → `V_RT` (`solve_rt_20row`):**
+  - *Why we pivoted from direct L19-boundary `V_RT` seeding:* Paired `100g` ablations on `l18_975_r2` (`588.2k`, `95.8%` goal, `76.0%` TRT) vs. production `49×2` (`610.5k`, `99.0%` goal, `78.6%` TRT) proved that neither `7.5 Hz` vs. `10 Hz` physics (`-114` pts on surviving games), runtime `--out-margin=0.00` (`+182` pts), nor `49×2` fallback on `allOut` moves caused the `-22k` / `-2.6%` TRT gap. Instead, `l18_975_r2` burned `4.4×` more often and created `1.8×` more holes at low heights (`H = 4–6`, `96%` TB hit) because climbing *upward* from an artificially depressed L19 boundary (`6.930 - 0.15 = 6.780` vs. `7.295` in-TB) created a **`-0.515` solver out-of-TB cliff** (`3.5×` the `-0.149` cost of a 1-line burn).
+  - *Fix (locked Plan B — strictly obeying Section 0 Pre-Flight Checklist):* Poisoned `l18_0f_r0..r4*` files have been deleted. Bootstrap Level 18 completely from scratch in fast 0-frame `SRTBV003` (`solve_20row`, `~8–12 min` per `5M` round with `bestOutStore`) using our proven Level 19 Phase 2A → 2B recipe with **zero** inheritance from L19 or `l18_975_r2`: run 2–3 fast `PerPiece γ = 0.995` rounds (`l18_pp_r0 → r2/r3`, dynamic `m >= 3× valMAE`, `--merge` on `r >= 3`, `maxVBoard` + Soft-MC + `valMAE` health gate every round) until `E[V(0)]` reaches `PerLine γ = 0.975`'s equilibrium scale (`>= ~7.5`), then switch to `PerLine γ = 0.975` (`l18_0f_r1 → r3`, `--merge` every round, dynamic `m >= 3× valMAE`) until converged cleanly at full L18 aggression (`~80%+` TRT). Only *after* proving an elite 0-frame Level 18 NextBox model, land Optimization 1 (sub-tolerance dirty threshold + exact final pass) in `solve_rt_20row` and port into 2-bucket `V_RT` from *above* with zero upward boundary cliff.
+- **Fast `γ` Calibration in 0-Frame (`0.975` vs. `0.980/0.985` or `0.970`):** Verify the optimal L18 stationary `γ` (130-line horizon vs. L19's 100-line horizon) in fast 0-frame (`~10–15 min` per test) before locking `γ` for the `V_RT` transfer and `15M` scale-up.
+- **Locked Final Capacity Target (`15M`, Matching `rt2_15m`):** Scale the winning 2-bucket `V_RT` L18 config to **`15M`** pure `visits >= 2` boards (`l18_rt2_15m.states.bin`, `1.03 GB` `.tb.bin`, inside `FlatBoardIndex`'s `2^22` / `536 MB` bucket tier and `<= 6 GB` solver RAM) via two-pass `--merge` (`< 94M` raw uniques/pass) for apples-to-apples consistency with Phase 3 (`rt2_15m`) and maximum coverage for Phase 5's shared Level 18 state set (`L = 129 → 0`).
 
 ### Staged Phase 4 Milestones
-- [ ] **4.0 — Level 18 Production Baselines & `--level=18` CLI Smoke Check**:
-  - Record live-18f production StackRabbit baselines on Stationary Level 18 (`130` lines, `seed = 30,000,000`, `rt = 18, das = 1`, `10 Hz` pure DAS): `precompute 49×2 b = 20` (`100g`) and calibrated `precompute 200 ms b = -2` (`60–80g`).
-  - Run a fast `--level=18` end-to-end smoke check (`generate_20row` → `solve_rt_20row` → `train_nn_20row` → `benchmark_20row --mode=l18`) to verify all Level 18 (`gravity = 3`) code paths before multi-hour runs.
-- [ ] **4.1 — `5M` Live-RT Level 18 Flywheel & `γ` Calibration (`data/l18/`)**:
-  - Generate `5M` Round-1 states (`--seed-eval --level=18 --min-visits=2 --target-boards=5000000`), solve Round 1 under `gravity = 3` with `rt2_15m_128x64.nn.bin` as conservative Round-1 boundary, then run 2 on-policy live-18f L18 rounds (`l18_r2`, `l18_r3`) with L18's own NNUE.
-  - Compare `PerLine γ = 0.975` vs. `0.985` (`500g` Stationary L18, `seed = 30,000,000`, `rt = 18, das = 1`) on mean score, `130`-line survival, TRT, `avgMaxH`, and TB hit rate; lock winning `γ`.
-- [ ] **4.2 — Capacity Scaling (`15M` Pure `visits >= 2` L18 2-Bucket `V_RT`)**:
-  - Scale winning L18 config to **`15M`** pure `visits >= 2` boards (`l18_rt2_15m.states.bin`, zero single-visit padding, live `--target-boards` + save-on-fail), solve to `tol = 1e-5` (`Soft-MC z <= 3.5`), train warm-started `128×64` NNUE, and benchmark `500g` Stationary L18 (`ply = 3[allout]` at `m = 0.10/0.25` and `ply = 2` at `m = 0.25`).
+- [x] **4.0 — Level 18 Production Baselines & `--level=18` CLI Smoke Check**:
+  - End-to-end `--level=18` smoke check (`generate_20row` → `solve_rt_20row` `z = 0.06` → `train_nn_20row` → `benchmark_20row --mode=l18`) passed cleanly.
+  - Recorded live-18f production StackRabbit baselines on Stationary Level 18 (`130` lines, `seed = 30,000,000`, `rt = 18, das = 1`, `10 Hz` pure DAS, `AGGRO`):
+    - **`49×2 b = 20` (`100g`):** **`610,459 ± 6,196`** (`med = 618,070`, `p90 = 659,946`, `max = 712,880`, `26.775` normT, `130.41l`, `334.5` pcs, **`99.0%` goal**, **`78.6%` TRT**, `avgMaxH = 7.53`, `7.819 ms/mv`).
+    - **`200 ms b = -2` (`30g`, `1T`, calibrated `112.1 mv/ms`):** **`594,928 ± 7,854`** (`med = 602,110`, `p90 = 636,082`, `max = 675,260`, `26.093` normT, `131.30l`, `337.2` pcs, **`100.0%` goal**, **`75.6%` TRT**, `avgMaxH = 7.49`, `195.691 ms/mv`).
+- [ ] **4.1 — `5M` Level 18 0-Frame Bootstrap (`l18_0f`) → Live-RT Flywheel & `γ` Calibration (`data/l18/`)**:
+  - [x] **4.1a — Direct-`V_RT` diagnostic baseline, paired `100g` ablation & Section 0 guardrails**: Ran `l18_975_r1` (`573.9k`), `l18_975_r2` (`588.2k`, `95.8%` goal, `76.0%` TRT, `94.4%` hit, `3.60 ms/mv`), `50g` dual-TB `full18` preview (`1,082,694`, `med = 1,117,050`, `88.0%` maxout, `2.54 ms/mv`), 7-way paired `100g` ablation proving the `-0.515` upward solver cliff, and spire post-mortem on aborted cold-`PerLine` `l18_0f_r0..r4` (deleted); shipped unmasked `maxVBoard` sanity check (`7122143`) + 18-invariant Section 0 Pre-Flight Checklist (`e3ccfdd`).
+  - [ ] **4.1b — From-Scratch 0-Frame L18 Bootstrap (`Plan B`: `PerPiece γ = 0.995` → `PerLine γ = 0.975`, `5M`, strictly obeying Section 0, `caffeinate -i`)**:
+    1. **Stage 1 (`l18_pp_r0`, ~12 min):** Hard-boundary (`V = 0`) `solve_20row --level=18 --rng=nes --gamma=0.995 --discount-mode=piece --tol=1e-5 --mc-games=5000` on clean `eval.cpp` `l18_r1.states.bin` (`5M`) + cold-start 7-output `128×64` NNUE (`500k` dec, `20k` val, `30` ep, `--recover-frac=0.25 --recover-eps=0.08 --danger-frac=0.20 --danger-eps=0.40 --seed=18100000`). **Health gate #1:** inspect `maxVBoard` (`holes == 0`), Soft-MC `z <= 3.5` & `steps`, `E[V(0)]`, and measure actual `r0 valMAE` to set `r1`'s exact `--boundary-margin >= 3× valMAE` (min `0.60`).
+    2. **Stage 2 (`l18_pp_r1`, ~12 min):** Soft-boundary `PerPiece γ = 0.995` on `l18_r1.states.bin` (`--init=l18_pp_r0.tb.bin`, `--boundary-nn=l18_pp_r0_128x64.nn.bin`, `m >= 3× r0 valMAE`, min `0.60`) + warm-start `128×64` NNUE (`--init-nn`, `--guide-nn`, `--rollout-margin=<solver m>`). **Health gate #2:** verify `maxVBoard` (`holes == 0`), Soft-MC `z <= 3.5` & `steps`, `E[V(0)]`, `valMAE`.
+    3. **Stage 3 (`l18_pp_r2`, plus `l18_pp_r3` if `E[V(0)] < ~7.5`, ~12–15 min/round):** Generate `5M` pure `visits >= 2` on-policy 0-frame states (`eval.cpp` dropped on `r2`; **`--merge=<prior.states.bin>`** mandatory on `r3+`; `--eps=0.10 --min-visits=2 --target-boards=5000000 --min-boards=5000000 --sibling-min-visits=4 --priority-mode=nn-error --protected-core=500000`) → soft-boundary solve (`m >= 3× prior valMAE`) + warm-start `128×64` NNUE (`--rollout-margin=<solver m>`). **PerPiece → PerLine transition gate:** `E[V(0)] >= ~7.5`, clean `0`-hole `maxVBoard`, Soft-MC `z <= 3.5`.
+    4. **Stage 4 (`l18_0f_r1 → r3`, `PerLine γ = 0.975`, ~35 min):** Switch directly to `--discount-mode=line --gamma=0.975` on `l18_pp`'s converged state set (`--init` + `--boundary-nn` from final `l18_pp`, setting `m >= 3× l18_pp valMAE` on `r1` — do NOT jump straight to `0.15` while `valMAE > 0.06` — and tightening to `0.15–0.20` only once `valMAE <= 0.06`). Pass **`--merge=<prior.states.bin>`** on every on-policy `PerLine` round (`r2`, `r3`, ...; `--eps=0.10 --min-visits=2 --target-boards=5000000 --min-boards=5000000`) with a `maxVBoard` (`holes == 0`, `< 10.383`) + Soft-MC + `valMAE` health gate after every round until `ΔE[V(0)] < 0.05`.
+    5. **0-Frame Exit Gate:** Benchmark converged `l18_0f` (`500g` Stationary L18, `seed = 30,000,000`, `ply = 3[allout]`, runtime `m ∈ {0.10, 0.25}`) on both 0-frame (`--agent=tbnn`, expecting `> 630k`, `~99%+` goal, `~80%+` TRT) and live-18f (`--agent=tbnn-precompute`).
+  - [ ] **4.1c — Fast 0-Frame `γ` Verification (`~10–15 min/test`, if warranted)**: On converged `l18_0f` states, test `γ = 0.980`/`0.985` (if survival or 130-line horizon leaves headroom) or `γ = 0.970` (if survival `>= 99.5%` with TRT headroom) before locking `γ` for `V_RT`.
+  - [ ] **4.1d — Optimize `solve_rt_20row` (Dirty Threshold + Exact Final Pass) & Port Converged 0-Frame L18 → `5M` 2-Bucket `V_RT` From Above (`l18_rt2_r1 → r2`, `caffeinate -i`, `--policy-cache=disk`, `--inner-stop-ratio=5e-4`)**:
+    0. *(Pre-4.1d speedup, ~30–45 min + 3-reviewer sign-off):* Add sub-tolerance dirty threshold + exact final `0.0`-threshold verification pass to `solver_rt_20row.hpp` (zero extra RAM/disk, verified within `--tol` in `das_tb_test`) before running L18 `V_RT` solves.
+    1. `l18_rt2_r1`: Solve `5M` 2-bucket `V_RT` (`solve_rt_20row --level=18 --das-buckets=2 --rt=18 --quicktaps=0`) on converged `l18_0f` states, warm-started from `l18_0f.tb.bin` (broadcast across `K = 2`) with `l18_0f_128x64.nn.bin` (`m >= 3× valMAE`, e.g., `0.15–0.20`) so `V_RT` settles cleanly *downward* with zero upward cliff; train `14`-output `l18_rt2_r1_128x64.nn.bin` + health gate (`maxVBoard`, Soft-MC `z <= 3.5`) + `500g` live-18f benchmark.
+    2. `l18_rt2_r2`: Generate `5M` pure `visits >= 2` on-policy live-18f L18 states (dropping 0-frame states, matching Phase 3 `rt2_r2`; `--target-boards`, `--min-boards`; **`--merge`** mandatory on any `r3` live-RT round) → solve `l18_rt2_r2.tb.bin` (warm-start `r1`, boundary `r1` NNUE `m >= 3× valMAE`) → train `l18_rt2_r2_128x64.nn.bin` → health gate + `500g` live-18f benchmark (`m = 0.25` & `0.10`); verify gate (`> 610k`, `~99%` goal, `~78%+` TRT) before scaling to `15M`.
+- [ ] **4.2 — Capacity Scaling (`15M` Pure `visits >= 2` L18 2-Bucket `V_RT`, `caffeinate -i`, `--policy-cache=disk`, `--inner-stop-ratio=5e-4`)**:
+  - Scale winning L18 config to **`15M`** pure `visits >= 2` boards (`l18_rt2_15m.states.bin`, zero single-visit padding, two-pass `--merge` staying `< 94M` raw uniques/pass, live `--target-boards` + save-on-fail `--min-boards`), solve to `tol = 1e-5` (health gate: clean `0`-hole `maxVBoard`, `Soft-MC z <= 3.5` & `steps`), train warm-started `128×64` NNUE, and benchmark `500g` Stationary L18 (`ply = 3[allout]` at `m = 0.10/0.25` and `ply = 2` at `m = 0.25`).
 - [ ] **4.3 — Dual-TB Full `18 → 29` Prototype Benchmark & Phase 4 Exit Gate**:
-  - Add clean dual-regime support (`--tb-l18` / `--nn-l18` + `--tb-l19` / `--nn-l19`, switching at `lines >= 130` with exact NTSC `19×` and `20× → 29×` scoring) and `scoreAt130` reporting alongside `scoreAt230` (to measure the exact L18 vs. L19–28 split directly) to `benchmark_20row.cpp`, with unit tests and parallel 3-reviewer sign-off (**Logic**, **Perf & Scale**, **Readability**).
-  - Benchmark dual-TB `l18_rt2_15m + rt2_15m` (and `5M` comparison if useful) on `500g` Full `18 → 29` (`seed = 30,000,000`, `rt = 18, das = 1`) vs. production `200 ms b = -2` (`1,074,642`, `100%` transition, `95%` killscreen, `82.5%` maxout), and update [docs/tetris_20row_tablebase_retrospective.md](tetris_20row_tablebase_retrospective.md).
+  - [x] Added dual-regime support (`--tb-l18` / `--nn-l18` + `--tb-l19` / `--nn-l19`, switching at `lines >= 130` with exact NTSC `19×` and `20× → 29×` scoring, two-phase mmap header validation, mixed-path `b20`/`st` sync) and unconditional `scoreAt130` reporting alongside `scoreAt230` to `benchmark_20row.cpp`; verified with CLI negative/parity smoke tests (`dual-NN == single-NN` bit-for-bit), `cpp_test_unit` (`80/80`), `precompute_static_lint` (`0`), and parallel 3-reviewer sign-off (**Logic**, **Perf & Scale**, **Readability** — `1 HIGH` mixed-path sync bug + all `MEDIUM` findings fixed).
+  - [ ] Benchmark dual-TB `l18_rt2_15m + rt2_15m` (and `5M` comparison if useful) on `500g` Full `18 → 29` (`seed = 30,000,000`, `rt = 18, das = 1`) vs. production `200 ms b = -2` (`1,074,642`, `100%` transition, `95%` killscreen, `82.5%` maxout), and update [docs/tetris_20row_tablebase_retrospective.md](tetris_20row_tablebase_retrospective.md).
 
 ---
 
