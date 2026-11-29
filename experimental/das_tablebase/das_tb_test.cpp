@@ -6183,3 +6183,353 @@ TEST_CASE("Asymmetric Huber loss (overestWeight) and clean-vs-messy NN calibrati
     CHECK(std::abs(asymCal1.messy.p90 - asymCal4.messy.p90) < 1e-12);
   }
 }
+
+TEST_CASE("Finite-horizon solver OUT->TB2 re-entry: 9-slot ring, parity, cache, rankTb, K=3 & "
+          "Soft-MC") {
+  const std::filesystem::path tmpDir =
+      std::filesystem::temp_directory_path() / "das_tb_test_fh_out_tb2";
+  std::error_code ec;
+  std::filesystem::remove_all(tmpDir, ec);
+  std::filesystem::create_directories(tmpDir, ec);
+  struct Cleanup {
+    std::filesystem::path dir;
+    ~Cleanup() {
+      std::error_code e;
+      std::filesystem::remove_all(dir, e);
+    }
+  } cleanup{tmpDir};
+
+  // Build a small state set containing empty board + 4-row Tetris-ready well (clearing back to
+  // empty!), while deliberately omitting some intermediate 1-piece boards so ply-1 placements
+  // leave the TB and ply-2 placements land right back in TB (including lc1 + lc2 > 4).
+  std::vector<das::BoardKey> keys;
+  keys.push_back(das::EMPTY_BOARD_KEY);
+
+  // Add clean right-well stacks of heights 1, 2, 3, and 8 (0 holes) while DELIBERATELY omitting
+  // height 4: from rightWell(8) an I-piece clears 4 lines (lc1 = 4) into the omitted rightWell(4)
+  // (OUT), and a ply-2 I-piece clears 4 MORE lines (lc2 = 4, lc1 + lc2 = 8) straight back to
+  // EMPTY_BOARD_KEY, exercising the full 9-slot vRing and strict monotonicity.
+  das::BoardKey rightWell8Key = das::EMPTY_KEY;
+  auto addRightWell = [&](int h, das::BoardKey *outKey = nullptr) {
+    uint16_t rows[das::BOARD_ROWS] = {};
+    for (int r = das::BOARD_ROWS - h; r < das::BOARD_ROWS; ++r) {
+      rows[r] = 0b1111111110U;
+    }
+    das::BoardKey k{};
+    if (das::encodeBoardKey(rows, k)) {
+      keys.push_back(k);
+      if (outKey) {
+        *outKey = k;
+      }
+    }
+  };
+  addRightWell(1);
+  addRightWell(2);
+  addRightWell(3);
+  addRightWell(8, &rightWell8Key);
+  REQUIRE(rightWell8Key != das::EMPTY_KEY);
+
+  // Also add a 2-ply chain from EMPTY_BOARD_KEY through an OMITTED 1-piece board:
+  //   EMPTY --(I flat cols 0..3)--> b1 [OMITTED] --(I flat cols 4..7)--> b2 [IN TB]
+  //   b2 --(O cols 8..9)--> clears 1 line (+800 pts!) -> b3 [IN TB]
+  // so EMPTY_BOARD_KEY itself gets strictly higher value with enableOutTb2 = true.
+  {
+    uint16_t rows2[das::BOARD_ROWS] = {};
+    rows2[das::BOARD_ROWS - 1] = 0b1111111100U;
+    das::BoardKey k2{};
+    REQUIRE(das::encodeBoardKey(rows2, k2));
+    keys.push_back(k2);
+
+    uint16_t rows3[das::BOARD_ROWS] = {};
+    rows3[das::BOARD_ROWS - 1] = 0b0000000011U;
+    das::BoardKey k3{};
+    REQUIRE(das::encodeBoardKey(rows3, k3));
+    keys.push_back(k3);
+  }
+
+  // Also add ~80 reachable 2-piece boards from empty (skipping half of 1-piece boards, and
+  // explicitly keeping b1 = 0b1111000000 omitted).
+  uint16_t omittedB1Rows[das::BOARD_ROWS] = {};
+  omittedB1Rows[das::BOARD_ROWS - 1] = 0b1111000000U;
+  das::BoardKey omittedB1Key{};
+  REQUIRE(das::encodeBoardKey(omittedB1Rows, omittedB1Key));
+
+  das::MoveSearchConfig mcfg{};
+  mcfg.gravity = das::GRAVITY_L19;
+  mcfg.reactionTime = 18;
+  mcfg.enableQuicktaps = false;
+  const das::DasRtMoveTables tables19(mcfg);
+  das::DasMoveList pl1, pl2;
+  uint16_t r1[das::BOARD_ROWS], r2[das::BOARD_ROWS];
+  for (int p1 = 0; p1 < das::NUM_PIECES; ++p1) {
+    tables19.searchMoves(das::Board20::empty(), p1, das::DasStartState::spawn(p1, 15), pl1);
+    for (int i = 0; i < std::min(pl1.count, 6); ++i) {
+      const auto &m1 = pl1.data[i];
+      das::applyPlacement20(das::Board20::empty(), p1, m1.rot, m1.x, m1.y, r1);
+      if ((i % 2) == 0) {
+        das::BoardKey k1{};
+        if (das::encodeBoardKey(r1, k1) && k1 != omittedB1Key) {
+          keys.push_back(k1);
+        }
+      }
+      // Always include selected 2-piece boards so omitted odd 1-piece boards can re-enter on ply 2.
+      const das::Board20 b1 = das::Board20::fromRows(r1);
+      const int p2 = (p1 + 1) % das::NUM_PIECES;
+      tables19.searchMoves(b1, p2, das::DasStartState::spawn(p2, 15), pl2);
+      for (int j = 0; j < std::min(pl2.count, 3); ++j) {
+        const auto &m2 = pl2.data[j];
+        das::applyPlacement20(b1, p2, m2.rot, m2.x, m2.y, r2);
+        das::BoardKey k2{};
+        if (das::encodeBoardKey(r2, k2) && k2 != omittedB1Key) {
+          keys.push_back(k2);
+        }
+      }
+    }
+  }
+  std::sort(keys.begin(), keys.end());
+  keys.erase(std::unique(keys.begin(), keys.end()), keys.end());
+  REQUIRE(keys.size() >= 40);
+
+  // Small stationary NNUE for boundary + ranking.
+  das::TinyDasNet nn;
+  nn.initRandom(16, 8, das::RngMode::Nes, 7777ULL, 14, /*horizonNormalized=*/false);
+  for (size_t i = nn.offB3(); i < nn.params.size(); ++i) {
+    nn.params[i] = 2.0f;
+  }
+
+  das::SolveFhConfig20 baseCfg{};
+  baseCfg.levelBand = 19;
+  baseCfg.minLines = 220;
+  baseCfg.maxLines = 229;
+  baseCfg.terminalLines = 230;
+  baseCfg.numDasBuckets = 2;
+  baseCfg.rngMode = das::RngMode::Nes;
+  baseCfg.move = mcfg;
+  baseCfg.boundaryMargin = 0.25;
+  baseCfg.statEmptyVal = 6.5;
+  baseCfg.numThreads = 1;
+  baseCfg.verbose = false;
+
+  // 1. Compare outTb2 = false vs outTb2 = true (1T RAM, 4T RAM, 4T Disk + cache).
+  const std::string pathOff = (tmpDir / "off.tbs.bin").string();
+  const std::string pathOn1T = (tmpDir / "on1t.tbs.bin").string();
+  const std::string pathOn4T = (tmpDir / "on4t.tbs.bin").string();
+  const std::string pathOnDisk = (tmpDir / "ondisk.tbs.bin").string();
+  const std::string cachePath = (tmpDir / "tb2.graph.bin").string();
+
+  const das::SolveFhResult20 resOff = das::solveFh20(keys, baseCfg, pathOff, &nn);
+  REQUIRE(resOff.ok);
+
+  das::SolveFhConfig20 cfg1T = baseCfg;
+  cfg1T.enableOutTb2 = true;
+  const das::SolveFhResult20 res1T = das::solveFh20(keys, cfg1T, pathOn1T, &nn);
+  REQUIRE(res1T.ok);
+  CHECK(!res1T.anySliceExceededTheoreticalMax);
+
+  das::SolveFhConfig20 cfg4T = cfg1T;
+  cfg4T.numThreads = 4;
+  const das::SolveFhResult20 res4T = das::solveFh20(keys, cfg4T, pathOn4T, &nn);
+  REQUIRE(res4T.ok);
+
+  das::SolveFhConfig20 cfgDisk = cfg4T;
+  cfgDisk.forceDiskGraph = true;
+  cfgDisk.graphCachePath = cachePath;
+  const das::SolveFhResult20 resDisk = das::solveFh20(keys, cfgDisk, pathOnDisk, &nn);
+  REQUIRE(resDisk.ok);
+  CHECK(resDisk.usedDiskGraph);
+  CHECK(!resDisk.reusedGraphCache);
+
+  // Re-opening same cache with enableOutTb2 = true succeeds; with enableOutTb2 = false fails.
+  const std::string pathReuse = (tmpDir / "reuse.tbs.bin").string();
+  const das::SolveFhResult20 resReuse = das::solveFh20(keys, cfgDisk, pathReuse, &nn);
+  REQUIRE(resReuse.ok);
+  CHECK(resReuse.reusedGraphCache);
+
+  das::SolveFhConfig20 cfgMismatch = cfgDisk;
+  cfgMismatch.enableOutTb2 = false;
+  const das::SolveFhResult20 resMismatch =
+      das::solveFh20(keys, cfgMismatch, (tmpDir / "bad.tbs.bin").string(), &nn);
+  CHECK(!resMismatch.ok);
+
+  // Verify 1T == 4T == Disk == Reuse bit-exact on every slice and monotonicity vs outTb2=false.
+  das::MappedFhDasTablebase tbOff, tb1T, tb4T, tbDisk, tbReuse;
+  std::string err;
+  REQUIRE(tbOff.open(pathOff, &err));
+  REQUIRE(tb1T.open(pathOn1T, &err));
+  REQUIRE(tb4T.open(pathOn4T, &err));
+  REQUIRE(tbDisk.open(pathOnDisk, &err));
+  REQUIRE(tbReuse.open(pathReuse, &err));
+
+  bool anyStrictlyHigher = false;
+  for (int l = 220; l <= 229; ++l) {
+    CHECK(std::abs(tb1T.emptyBoardValueAt(l) - tb4T.emptyBoardValueAt(l)) < 1e-6);
+    CHECK(std::abs(tb1T.emptyBoardValueAt(l) - tbDisk.emptyBoardValueAt(l)) < 1e-6);
+    CHECK(std::abs(tb1T.emptyBoardValueAt(l) - tbReuse.emptyBoardValueAt(l)) < 1e-6);
+    CHECK(tb1T.emptyBoardValueAt(l) >= tbOff.emptyBoardValueAt(l) - 1e-3);
+    if (tb1T.emptyBoardValueAt(l) > tbOff.emptyBoardValueAt(l) + 1.0) {
+      anyStrictlyHigher = true;
+    }
+  }
+  CHECK(anyStrictlyHigher);
+
+  // Verify the lc1 = 4, lc2 = 4 (8-line 9-slot ring!) re-entry path and non-empty row parity on
+  // rightWell(8).
+  {
+    float rowOff[das::MAX_RT_VALUES_PER_BOARD] = {};
+    float row1T[das::MAX_RT_VALUES_PER_BOARD] = {};
+    float row4T[das::MAX_RT_VALUES_PER_BOARD] = {};
+    float rowDisk[das::MAX_RT_VALUES_PER_BOARD] = {};
+    float rowReuse[das::MAX_RT_VALUES_PER_BOARD] = {};
+    REQUIRE(tbOff.lookupSlice(220, rightWell8Key, rowOff));
+    REQUIRE(tb1T.lookupSlice(220, rightWell8Key, row1T));
+    REQUIRE(tb4T.lookupSlice(220, rightWell8Key, row4T));
+    REQUIRE(tbDisk.lookupSlice(220, rightWell8Key, rowDisk));
+    REQUIRE(tbReuse.lookupSlice(220, rightWell8Key, rowReuse));
+    for (int o = 0; o < das::NUM_PIECES * 2; ++o) {
+      CHECK(std::abs(row1T[o] - row4T[o]) < 1e-3f);
+      CHECK(std::abs(row1T[o] - rowDisk[o]) < 1e-3f);
+      CHECK(std::abs(row1T[o] - rowReuse[o]) < 1e-3f);
+    }
+    // Piece 0 (I-piece) with high DAS (bucket 1) clears 4 -> rightWell(4) OUT -> 4 -> EMPTY!
+    const int idxIHigh = das::rtValueIndex(0, 1, 2);
+    CHECK(row1T[idxIHigh] > rowOff[idxIHigh] + 1000.0f);
+  }
+
+  // 2. Hard-boundary OUT->TB2 (no NNUE at all) + Soft-MC exact parity on both Mapped & Indexed TB.
+  das::SolveFhConfig20 cfgHard = cfg4T;
+  cfgHard.statEmptyVal = 0.0;
+  const std::string pathHard = (tmpDir / "hard_tb2.tbs.bin").string();
+  const das::SolveFhResult20 resHard = das::solveFh20(keys, cfgHard, pathHard, nullptr);
+  REQUIRE(resHard.ok);
+  das::MappedFhDasTablebase tbHardMap;
+  das::IndexedFhDasTablebase tbHardIdx;
+  REQUIRE(tbHardMap.open(pathHard, &err));
+  REQUIRE(tbHardIdx.open(pathHard, &err));
+  CHECK(tbHardIdx.emptyBoardValueAt(220) > 0.0);
+
+  const das::SoftMcFhResult20 mcIdx = das::evaluateSoftBoundaryMcFhRt20(
+      tbHardIdx, tables19, 220, 4000, 99123ULL, 4, nullptr, 0.0, 0.0,
+      das::FH_DEFAULT_OUT_BOUNDARY_SCALE, nullptr, 2000, /*enableOutTb2=*/true);
+  CHECK(mcIdx.zScore <= 3.0);
+
+  const das::SoftMcFhResult20 mcMap = das::evaluateSoftBoundaryMcFhRt20(
+      tbHardMap, tables19, 220, 4000, 99123ULL, 4, nullptr, 0.0, 0.0,
+      das::FH_DEFAULT_OUT_BOUNDARY_SCALE, nullptr, 2000, /*enableOutTb2=*/true);
+  CHECK(std::abs(mcIdx.meanReturn - mcMap.meanReturn) < 1e-9);
+
+  // 3. Soft-boundary OUT->TB2 Soft-MC parity with boundary NNUE.
+  das::IndexedFhDasTablebase tbSoftIdx;
+  REQUIRE(tbSoftIdx.open(pathOn4T, &err));
+  const das::SoftMcFhResult20 mcSoft = das::evaluateSoftBoundaryMcFhRt20(
+      tbSoftIdx, tables19, 220, 4000, 55555ULL, 4, &nn, baseCfg.boundaryMargin,
+      baseCfg.statEmptyVal, baseCfg.outBoundaryScale, nullptr, 2000, /*enableOutTb2=*/true);
+  CHECK(mcSoft.zScore <= 3.0);
+
+  // 4. Reject enableOutTb2 + terminalTb cleanly in both solver and Soft-MC.
+  das::SolveFhConfig20 cfgTerm = cfg1T;
+  cfgTerm.minLines = 215;
+  cfgTerm.maxLines = 219;
+  cfgTerm.terminalLines = 220;
+  const das::SolveFhResult20 resTerm =
+      das::solveFh20(keys, cfgTerm, (tmpDir / "term_bad.tbs.bin").string(), &nn, &tbOff);
+  CHECK(!resTerm.ok);
+  const das::SoftMcFhResult20 mcTermBad = das::evaluateSoftBoundaryMcFhRt20(
+      tbSoftIdx, tables19, 220, 100, 12345ULL, 1, &nn, baseCfg.boundaryMargin, baseCfg.statEmptyVal,
+      baseCfg.outBoundaryScale, &tbOff, 2000, /*enableOutTb2=*/true);
+  CHECK(mcTermBad.numGames == 0);
+
+  // 5. Stationary SRTBV004 rankTb (FhStatRankTable), cache invalidation, validation & Soft-MC.
+  {
+    const std::string rankPath = (tmpDir / "rank_l19.tb.bin").string();
+    const std::string badLevelRankPath = (tmpDir / "rank_l18.tb.bin").string();
+    das::TablebaseHeaderV4 rHdr{};
+    rHdr.rngMode = static_cast<uint32_t>(das::RngMode::Nes);
+    rHdr.flags = das::TB_FLAG_DISCOUNT_PER_LINE;
+    rHdr.level = 19;
+    rHdr.gamma = 0.975;
+    rHdr.emptyBoardValue = 3.1;
+    rHdr.numDasBuckets = 2;
+    das::fillHeaderV4MoveFields(rHdr, mcfg);
+    std::vector<double> vals(keys.size() * static_cast<size_t>(das::NUM_PIECES * 2), 0.0);
+    for (size_t i = 0; i < keys.size(); ++i) {
+      for (int o = 0; o < das::NUM_PIECES * 2; ++o) {
+        vals[i * static_cast<size_t>(das::NUM_PIECES * 2) + static_cast<size_t>(o)] =
+            3.0 + 0.02 * static_cast<double>((i + static_cast<size_t>(o)) % 17);
+      }
+    }
+    REQUIRE(das::writeTablebaseV4(rankPath, keys, vals, rHdr, &err));
+    rHdr.level = 18;
+    REQUIRE(das::writeTablebaseV4(badLevelRankPath, keys, vals, rHdr, &err));
+
+    das::MappedDasRtTablebase rankTb, badRankTb;
+    REQUIRE(rankTb.open(rankPath, &err));
+    REQUIRE(badRankTb.open(badLevelRankPath, &err));
+
+    // Reject mismatched-level rankTb cleanly in solver and Soft-MC.
+    const das::SolveFhResult20 resBadRank = das::solveFh20(
+        keys, cfg1T, (tmpDir / "bad_rank.tbs.bin").string(), &nn, nullptr, &badRankTb);
+    CHECK(!resBadRank.ok);
+
+    // Solve with rankTb + cache, verify cache reuse with same rankTb and mismatch without rankTb.
+    das::SolveFhConfig20 cfgRank = cfg4T;
+    cfgRank.forceDiskGraph = true;
+    cfgRank.graphCachePath = (tmpDir / "rank_tb2.graph.bin").string();
+    const std::string pathRank = (tmpDir / "rank_tb2.tbs.bin").string();
+    const das::SolveFhResult20 resRank =
+        das::solveFh20(keys, cfgRank, pathRank, &nn, nullptr, &rankTb);
+    REQUIRE(resRank.ok);
+    CHECK(!resRank.reusedGraphCache);
+
+    const das::SolveFhResult20 resRankReuse = das::solveFh20(
+        keys, cfgRank, (tmpDir / "rank_tb2_reuse.tbs.bin").string(), &nn, nullptr, &rankTb);
+    REQUIRE(resRankReuse.ok);
+    CHECK(resRankReuse.reusedGraphCache);
+
+    const das::SolveFhResult20 resRankMismatch = das::solveFh20(
+        keys, cfgRank, (tmpDir / "rank_tb2_mismatch.tbs.bin").string(), &nn, nullptr, nullptr);
+    CHECK(!resRankMismatch.ok);
+
+    das::IndexedFhDasTablebase tbRankIdx;
+    REQUIRE(tbRankIdx.open(pathRank, &err));
+    const das::SoftMcFhResult20 mcRank = das::evaluateSoftBoundaryMcFhRt20(
+        tbRankIdx, tables19, 220, 4000, 77777ULL, 4, &nn, baseCfg.boundaryMargin,
+        baseCfg.statEmptyVal, baseCfg.outBoundaryScale, nullptr, 2000, /*enableOutTb2=*/true,
+        &rankTb);
+    CHECK(mcRank.zScore <= 3.0);
+  }
+
+  // 6. K = 3 OUT->TB2 (21-bit tb2Mask + 14-bit dupMask + k2 == 2): 1T == 4T == Disk == Soft-MC.
+  {
+    das::TinyDasNet nnK3;
+    nnK3.initRandom(16, 8, das::RngMode::Nes, 8888ULL, 21, /*horizonNormalized=*/false);
+    for (size_t i = nnK3.offB3(); i < nnK3.params.size(); ++i) {
+      nnK3.params[i] = 2.0f;
+    }
+    das::SolveFhConfig20 cfgK3 = baseCfg;
+    cfgK3.numDasBuckets = 3;
+    cfgK3.enableOutTb2 = true;
+    cfgK3.numThreads = 1;
+    const std::string pathK31T = (tmpDir / "k3_1t.tbs.bin").string();
+    const std::string pathK3Disk = (tmpDir / "k3_disk.tbs.bin").string();
+    const das::SolveFhResult20 resK31T = das::solveFh20(keys, cfgK3, pathK31T, &nnK3);
+    REQUIRE(resK31T.ok);
+
+    das::SolveFhConfig20 cfgK3Disk = cfgK3;
+    cfgK3Disk.numThreads = 4;
+    cfgK3Disk.forceDiskGraph = true;
+    cfgK3Disk.graphCachePath = (tmpDir / "k3_tb2.graph.bin").string();
+    const das::SolveFhResult20 resK3Disk = das::solveFh20(keys, cfgK3Disk, pathK3Disk, &nnK3);
+    REQUIRE(resK3Disk.ok);
+
+    das::IndexedFhDasTablebase tbK31T, tbK3Disk;
+    REQUIRE(tbK31T.open(pathK31T, &err));
+    REQUIRE(tbK3Disk.open(pathK3Disk, &err));
+    for (int l = 220; l <= 229; ++l) {
+      CHECK(std::abs(tbK31T.emptyBoardValueAt(l) - tbK3Disk.emptyBoardValueAt(l)) < 1e-6);
+    }
+    const das::SoftMcFhResult20 mcK3 = das::evaluateSoftBoundaryMcFhRt20(
+        tbK3Disk, tables19, 220, 4000, 33333ULL, 4, &nnK3, cfgK3.boundaryMargin, cfgK3.statEmptyVal,
+        cfgK3.outBoundaryScale, nullptr, 2000, /*enableOutTb2=*/true);
+    CHECK(mcK3.zScore <= 3.0);
+  }
+}

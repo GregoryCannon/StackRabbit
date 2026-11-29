@@ -2124,6 +2124,51 @@ public:
                         allCovered, maxWalkRow, table, tuckCols, out);
   }
 
+  // Reusable per-thread scratch for `searchSpawnMovesAllPiecesMultiDas`.
+  struct SpawnMoveBatchScratch {
+    rt_detail::LockMoveTable table;
+    rt_detail::TuckColumnTable tuckCols;
+    bool initialized = false;
+  };
+
+  // Batch spawn-move search across all 7 pieces and `numBuckets` starting DAS values on one
+  // board (`outFlat` has size `NUM_PIECES * numBuckets`, indexed `pieceIdx * numBuckets + b`).
+  // Shares `loadBoard5`, per-piece `BoardPieceCache`, and a single `LockMoveTable` via
+  // `sparseReset`, producing bit-identical move lists to calling `searchMoves` per `(piece, b)`.
+  void searchSpawnMovesAllPiecesMultiDas(const Board20 &board, const int *startDasValues,
+                                         int numBuckets, DasMoveList *outFlat,
+                                         SpawnMoveBatchScratch &scratch) const noexcept {
+    assert(numBuckets >= 1 && startDasValues != nullptr && outFlat != nullptr);
+    if (!scratch.initialized) {
+      scratch.table.initOnce();
+      scratch.initialized = true;
+    }
+    uint64_t b5[5];
+    rt_detail::loadBoard5(board, b5);
+    for (int p = 0; p < NUM_PIECES; ++p) {
+      const int spawnY = PIECES_20[p].initialY;
+      if (collides20(board, p, SPAWN_COL, spawnY, 0)) {
+        for (int b = 0; b < numBuckets; ++b) {
+          outFlat[p * numBuckets + b].clear();
+        }
+        continue;
+      }
+      rt_detail::BoardPieceCache bpCache;
+      bpCache.build(board, p);
+      for (int b = 0; b < numBuckets; ++b) {
+        DasMoveList &out = outFlat[p * numBuckets + b];
+        out.clear();
+        const DasStartState start = DasStartState::spawn(p, startDasValues[b]);
+        const int cls = dasToClass(start.dasCharge);
+        searchStateInternal(board, bpCache, b5, p, start, spawnWalkMetas_[p][cls].data(),
+                            spawnWalkMasks_[p][cls].data(),
+                            static_cast<int>(spawnWalkMetas_[p][cls].size()),
+                            &spawnPreScheds_[p][cls], spawnAllCellsCovered_[p][cls],
+                            spawnMaxWalkRow_[p][cls], scratch.table, scratch.tuckCols, out);
+      }
+    }
+  }
+
   void searchRt(const Board20 &board, int pieceIdx, int startDas, DasRtSearchResult &res,
                 RtSearchScratch *scratch = nullptr) const noexcept {
     searchRtMultiDas(board, pieceIdx, &startDas, 1, &res, scratch);

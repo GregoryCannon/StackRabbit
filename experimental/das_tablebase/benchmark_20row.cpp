@@ -100,6 +100,8 @@ struct BenchConfig {
   bool discountModeSet = false;
   bool hasTransBlendStart = false;
   int transBlendStart = 0; // 0 = off; 1..128 = linearly blend L18->L19 on lines (start+1..129)
+  bool hasFhMinLine = false;
+  int fhMinLine = 0; // Optional floor restricting FH TB activation to gameLines >= fhMinLine
 };
 
 // Loaded tablebases (stationary tb/rtTb and/or finite-horizon fhTb) and NNUEs (stationary nn and
@@ -473,7 +475,8 @@ void advanceGameUntil(GameSimSlot &gs, int stopAtGameLines, const BenchConfig &c
                                && useRtTbPath
                                && (activeModel != nullptr)
                                && activeModel->hasFhTb()
-                               && activeModel->fhTb.hasLineCount(gameLines);
+                               && activeModel->fhTb.hasLineCount(gameLines)
+                               && (!cfg.hasFhMinLine || gameLines >= cfg.fhMinLine);
       const bool useTransBlend = !useFhTbPath
                                  && canTransBlend
                                  && useRtTbPath
@@ -928,7 +931,9 @@ int main(int argc, char **argv) {
           "  --out-ply3-mode=always|allout|risk --out-ply3-min-h=0..21 "
           "--out-ply3-min-holes=0..200\n"
           "  --trans-blend-start=0..128 (0 disables; dual full18 V_RT linearly blends L18->L19 "
-          "on lines start+1..129)\n",
+          "on lines start+1..129)\n"
+          "  --fh-min-line=N (restrict FH TB activation to gameLines >= N; requires stationary "
+          "fallback below N)\n",
           argv[0]);
       return 0;
     }
@@ -1216,6 +1221,18 @@ int main(int argc, char **argv) {
       cfg.hasTbNnFlag = true;
       continue;
     }
+    if (tryPrefix("--fh-min-line=", val)) {
+      if (!parseStrictInt(val, cfg.fhMinLine)
+          || cfg.fhMinLine < 0
+          || cfg.fhMinLine > das::FH_MAX_SUPPORTED_LINES) {
+        fprintf(stderr, "Error: invalid --fh-min-line (expected integer in 0..%d)\n",
+                das::FH_MAX_SUPPORTED_LINES);
+        return 1;
+      }
+      cfg.hasFhMinLine = true;
+      cfg.hasTbNnFlag = true;
+      continue;
+    }
     fprintf(stderr, "Error: unknown arg '%.*s'\n", static_cast<int>(arg.size()), arg.data());
     return 1;
   }
@@ -1231,7 +1248,8 @@ int main(int argc, char **argv) {
   }
   if (!isTbNnAgent && cfg.hasTbNnFlag) {
     fprintf(stderr, "Error: --tb*/--nn*/--gamma/--discount-mode/--out-margin/--out-ply/--out-topk/"
-                    "--out-ply3-*/--trans-blend-start require tbnn or tbnn-precompute\n");
+                    "--out-ply3-*/--trans-blend-start/--fh-min-line require tbnn or "
+                    "tbnn-precompute\n");
     return 1;
   }
   if (cfg.hasOutTopK && cfg.outPly != 3) {
@@ -1357,6 +1375,30 @@ int main(int argc, char **argv) {
     return true;
   };
 
+  auto validateFhMinLine = [&](const StagedRegimeTb *fhReg, const RegimeModel *fhMdl) -> bool {
+    if (!cfg.hasFhMinLine) {
+      return true;
+    }
+    if (fhReg == nullptr || !fhReg->mappedFhTb.isLoaded()) {
+      fprintf(stderr, "Error: --fh-min-line requires an SRTBS001 finite-horizon TB\n");
+      return false;
+    }
+    if (cfg.fhMinLine < fhReg->mappedFhTb.minLines()
+        || cfg.fhMinLine > fhReg->mappedFhTb.maxLines()) {
+      fprintf(stderr, "Error: --fh-min-line=%d outside FH TB slice range [%d..%d]\n", cfg.fhMinLine,
+              fhReg->mappedFhTb.minLines(), fhReg->mappedFhTb.maxLines());
+      return false;
+    }
+    if (cfg.fhMinLine > fhReg->mappedFhTb.minLines() && !fhReg->hasStationaryFallback(*fhMdl)) {
+      fprintf(stderr,
+              "Error: --fh-min-line=%d exceeds FH TB minLines=%d without a stationary fallback "
+              "TB/NN\n",
+              cfg.fhMinLine, fhReg->mappedFhTb.minLines());
+      return false;
+    }
+    return true;
+  };
+
   if (hasDualModel) {
     StagedRegimeTb stagedL18;
     StagedRegimeTb stagedL19;
@@ -1373,6 +1415,21 @@ int main(int argc, char **argv) {
     if (cfg.hasOutMarginFh && !modelL18.hasFhHorizonNn() && !modelL19.hasFhHorizonNn()) {
       fprintf(stderr, "Error: --out-margin-fh requires an SRNNF001 finite-horizon NNUE\n");
       return 1;
+    }
+    if (cfg.hasFhMinLine) {
+      if (stagedL18.mappedFhTb.isLoaded() && stagedL19.mappedFhTb.isLoaded()) {
+        fprintf(stderr,
+                "Error: --fh-min-line is ambiguous when both --tb-fh-l18 and --tb-fh-l19 are "
+                "loaded\n");
+        return 1;
+      }
+      const StagedRegimeTb *fhReg = stagedL19.mappedFhTb.isLoaded()
+                                        ? &stagedL19
+                                        : (stagedL18.mappedFhTb.isLoaded() ? &stagedL18 : nullptr);
+      const RegimeModel *fhMdl = stagedL19.mappedFhTb.isLoaded() ? &modelL19 : &modelL18;
+      if (!validateFhMinLine(fhReg, fhMdl)) {
+        return 1;
+      }
     }
     const int reqL18Max = (lineGoal > 0) ? std::min(FULL18_TRANSITION_LINES - 1, lineGoal - 1)
                                          : (FULL18_TRANSITION_LINES - 1);
@@ -1457,6 +1514,9 @@ int main(int argc, char **argv) {
     }
     if (cfg.hasOutMarginFh && !modelSingle.hasFhHorizonNn()) {
       fprintf(stderr, "Error: --out-margin-fh requires an SRNNF001 finite-horizon NNUE\n");
+      return 1;
+    }
+    if (!validateFhMinLine(&stagedSingle, &modelSingle)) {
       return 1;
     }
     if (cfg.mode == BenchMode::L19To28) {
@@ -1609,8 +1669,12 @@ int main(int argc, char **argv) {
 
     constexpr int BAND_WIDTH = 4;
     auto sweepFhTb = [&](const das::IndexedFhDasTablebase &fhTb) {
-      const int minL = fhTb.minLines();
+      const int minL =
+          cfg.hasFhMinLine ? std::max(fhTb.minLines(), cfg.fhMinLine) : fhTb.minLines();
       const int maxL = fhTb.maxLines();
+      if (minL > maxL) {
+        return;
+      }
       runBandTo(minL);
       const int initHi = std::min(maxL, minL + BAND_WIDTH + 3);
       for (int l = minL; l <= initHi; ++l) {
@@ -1809,6 +1873,9 @@ int main(int argc, char **argv) {
       } else {
         printf("[%s,k=%d]", das::outPly3TriggerName(cfg.outPly3Mode), cfg.outTopK);
       }
+    }
+    if (cfg.hasFhMinLine) {
+      printf(" fhMin=%d", cfg.fhMinLine);
     }
     if (hasDualModel) {
       if (cfg.transBlendStart > 0) {

@@ -1468,6 +1468,17 @@ public:
     return mapped_.isLoaded() && index_.find(key) != INVALID_BOARD_ID;
   }
 
+  void adviseSequentialKeys() const noexcept { mapped_.adviseSequentialKeys(); }
+  void adviseDontNeedKeys() const noexcept { mapped_.adviseDontNeedKeys(); }
+
+  BoardKey keyAt(uint64_t idx) const noexcept { return mapped_.keyAt(idx); }
+
+  bool decodeRowForLine(int lineCount, uint64_t boardIdx, float *outRow) const noexcept {
+    return mapped_.decodeRowForLine(lineCount, boardIdx, outRow);
+  }
+
+  const FlatBoardIndex &flatIndex() const noexcept { return index_; }
+
   bool lookupSlice(int lineCount, BoardKey key, float *outRow) const noexcept {
     if (!mapped_.hasLineCount(lineCount)) {
       return false;
