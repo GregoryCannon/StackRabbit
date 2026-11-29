@@ -759,9 +759,9 @@ inline DistillDataset20 sampleDistillDatasetRt20(const RtTbType &tb, const DasRt
 
 struct FhDistillSampleConfig20 {
   DistillSampleConfig20 base{};
-  // Slices >= endgameStartLine are kept at 100%; slices < endgameStartLine keep 1 in every
-  // midgameKeepStride steps (staggered deterministically per game) so tall endgame sell-outs get
-  // ~40% of the training budget while preserving authentic midgame->endgame board distributions.
+  // Slices >= endgameStartLine (and danger-zone games with dangerEpsilon > 0) are kept at 100%;
+  // other midgame steps keep 1 in every midgameKeepStride steps (staggered deterministically per
+  // game) so tall endgame sell-outs and danger-zone recovery/top-out boards stay well-represented.
   int endgameStartLine = 215;
   int midgameKeepStride = 4;
   // Optional stationary E[V(0, full)] used when `guideNn` is a stationary SRNNV001 net (computed
@@ -1029,7 +1029,10 @@ inline void sampleTrainAndValDistillFhRt20(const FhTbType &fhTb, const DasRtMove
                 }
               }
 
+              // Always retain active danger-zone games at 100% since they top out early in midgame
+              // slices and supply the high-stack/holed/top-out calibration examples.
               const bool keepStep = (curLines >= trainCfg.endgameStartLine)
+                                    || (gs.isDanger && gs.eps > 0.0)
                                     || (midgameStride <= 1)
                                     || ((gs.step % midgameStride) == (gs.gameId % midgameStride));
 

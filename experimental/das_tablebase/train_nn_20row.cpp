@@ -80,11 +80,13 @@ void printUsage(FILE *stream, const char *prog) {
       "  --huber-delta=F          Huber transition delta (default 0.5 stationary, 0.08 FH)\n"
       "  --temp=F                 Boltzmann ranking temperature (default 0.35 stationary, 0.05 "
       "FH)\n"
-      "  --val-weight=F           Parent (7 or 7*K)-output Huber weight (default 1.0)\n"
-      "  --child-val-weight=F     Candidate-child Huber weight (default 1.0)\n"
+      "  --val-weight=F           Parent (7 or 7*K)-output Huber weight (default 1.0 stationary,\n"
+      "                           44.0 FH to preserve stationary Huber-vs-rank gradient ratio)\n"
+      "  --child-val-weight=F     Candidate-child Huber weight (default 1.0 stationary, 44.0 FH)\n"
       "  --rank-weight=F          Boltzmann move-ranking CE weight (default 4.0)\n"
       "  --endgame-start=N        (SRTBS001 only) Line count kept at 100%% rate (default 215)\n"
-      "  --midgame-stride=N       (SRTBS001 only) Keep 1 of N midgame steps (default 4)\n"
+      "  --midgame-stride=N       (SRTBS001 only) Keep 1 of N non-danger midgame steps (default "
+      "4)\n"
       "  --stat-tb=PATH           (SRTBS001 only) Optional SRTBV004 for exact statEmptyVal\n"
       "  --seed=U64               Base RNG seed (default 20000000)\n"
       "  --threads=N              Worker threads (default auto)\n",
@@ -103,6 +105,8 @@ int main(int argc, char **argv) {
   bool hasRolloutMargin = false;
   bool hasHuberDelta = false;
   bool hasTemp = false;
+  bool hasValWeight = false;
+  bool hasChildValWeight = false;
   bool hasFhOnlyFlag = false;
 
   das::FhDistillSampleConfig20 fhSampleCfg{};
@@ -323,6 +327,7 @@ int main(int argc, char **argv) {
         fprintf(stderr, "Error: invalid --val-weight\n");
         return 1;
       }
+      hasValWeight = true;
       continue;
     }
     if (tryPrefix("--child-val-weight=", val)) {
@@ -330,6 +335,7 @@ int main(int argc, char **argv) {
         fprintf(stderr, "Error: invalid --child-val-weight\n");
         return 1;
       }
+      hasChildValWeight = true;
       continue;
     }
     if (tryPrefix("--rank-weight=", val)) {
@@ -402,6 +408,15 @@ int main(int argc, char **argv) {
     }
     if (!hasTemp) {
       trainCfg.temperature = 0.05;
+    }
+    // Targets are normalized by S ~= E[V_stat(0)] (~6.64), so Huber gradients shrink by 1/S while
+    // ranking CE gradients (1/T) grow by S; scaling Huber weights by S^2 (~44) preserves the
+    // exact stationary calibration-vs-ranking gradient balance.
+    if (!hasValWeight) {
+      trainCfg.valWeight = 44.0;
+    }
+    if (!hasChildValWeight) {
+      trainCfg.childValWeight = 44.0;
     }
     trainCfg.isHorizonNormalized = true;
   }
@@ -653,11 +668,12 @@ int main(int argc, char **argv) {
   const size_t nParams =
       das::TinyDasNet::totalParams(das::NN_INPUT_DIM, trainCfg.h1, trainCfg.h2, trainCfg.outDim);
   printf("Training TinyDasNet (%dx%d -> %d, %s, %zu params, %.1f KB, epochs=%d, bs=%d, lr=%.1e, "
-         "T=%.3f, delta=%.3f)...\n",
+         "T=%.3f, delta=%.3f, vw=%.1f, cvw=%.1f, rw=%.1f)...\n",
          trainCfg.h1, trainCfg.h2, trainCfg.outDim,
          trainCfg.isHorizonNormalized ? "SRNNF001" : "SRNNV001", nParams,
          static_cast<double>(nParams * sizeof(float)) / 1024.0, trainCfg.epochs, trainCfg.batchSize,
-         trainCfg.lr, trainCfg.temperature, trainCfg.huberDelta);
+         trainCfg.lr, trainCfg.temperature, trainCfg.huberDelta, trainCfg.valWeight,
+         trainCfg.childValWeight, trainCfg.rankWeight);
   fflush(stdout);
 
   das::TinyDasNet trained = das::trainTinyDasNet(trainDs.decisions, valDs.decisions, rngMode,
