@@ -121,6 +121,20 @@ inline double huberLossAndGrad(double err, double delta, double &outDeriv) noexc
   return delta * (absErr - 0.5 * delta);
 }
 
+// Asymmetric Huber loss weighting overestimation (`err = pred - target > 0`) by `overestWeight`
+// (>= 1.0). C1-smooth at err = 0; bit-identical to huberLossAndGrad when overestWeight == 1.0.
+inline double asymmetricHuberLossAndGrad(double err, double delta, double overestWeight,
+                                         double &outDeriv) noexcept {
+  double baseDeriv = 0.0;
+  const double baseLoss = huberLossAndGrad(err, delta, baseDeriv);
+  if (err > 0.0 && overestWeight != 1.0) {
+    outDeriv = overestWeight * baseDeriv;
+    return overestWeight * baseLoss;
+  }
+  outDeriv = baseDeriv;
+  return baseLoss;
+}
+
 } // namespace detail
 
 // Valid output widths: 7 (one value per piece) or 7 * K for a valid DAS bucket count K.
@@ -1923,8 +1937,9 @@ struct NnTrainConfig20 {
   double valWeight = 1.0;
   double childValWeight = 1.0;
   double rankWeight = 4.0;
-  double huberDelta = 0.5;   // Scaled for normalized Tetris-equivalents
-  double temperature = 0.35; // Boltzmann move-ranking temperature
+  double huberDelta = 0.5;    // Scaled for normalized Tetris-equivalents
+  double overestWeight = 1.0; // Multiplier on positive Huber error (pred > target); 1.0 = symmetric
+  double temperature = 0.35;  // Boltzmann move-ranking temperature
   double gamma = 0.995;
   DiscountMode discountMode = DiscountMode::PerPiece;
   int outDim = NUM_PIECES;          // 7 or 7 * numDasBuckets (see isValidNnOutDim)
@@ -1938,6 +1953,44 @@ struct NnEvalMetrics20 {
   double valMae = 0.0;
   double top1ExactPct = 0.0;
   double meanRegret = 0.0;
+  double valAsymMae = 0.0;
+
+  static NnEvalMetrics20 allNan() noexcept {
+    const double nan = std::numeric_limits<double>::quiet_NaN();
+    return {nan, nan, nan, nan};
+  }
+};
+
+// Height cutoff (with zero holes) separating clean vs. messy/tall boards in calibration stats.
+inline constexpr int NN_CALIBRATION_CLEAN_MAX_H = 8;
+
+struct NnCalibrationGroup20 {
+  size_t decisions = 0;
+  size_t outputs = 0;
+  double meanBias = 0.0; // mean(pred - target)
+  double mae = 0.0;
+  double overestPct = 0.0; // percentage of outputs with pred > target
+  double p10 = 0.0;
+  double p50 = 0.0;
+  double p90 = 0.0;
+  double p95 = 0.0;
+  double p99 = 0.0;
+
+  static NnCalibrationGroup20 allNan() noexcept {
+    const double nan = std::numeric_limits<double>::quiet_NaN();
+    return {0, 0, nan, nan, nan, nan, nan, nan, nan, nan};
+  }
+};
+
+struct NnCalibrationStats20 {
+  NnCalibrationGroup20 all{};
+  NnCalibrationGroup20 clean{}; // holes == 0 && maxH <= NN_CALIBRATION_CLEAN_MAX_H
+  NnCalibrationGroup20 messy{}; // holes > 0 || maxH > NN_CALIBRATION_CLEAN_MAX_H
+
+  static NnCalibrationStats20 allNan() noexcept {
+    return {NnCalibrationGroup20::allNan(), NnCalibrationGroup20::allNan(),
+            NnCalibrationGroup20::allNan()};
+  }
 };
 
 namespace detail {
@@ -2121,7 +2174,8 @@ inline double computeBatchSliceLossAndGrad(const TinyDasNet &net,
         double deriv = 0.0;
         const double err =
             static_cast<double>(pred) - static_cast<double>(d.vStar[static_cast<size_t>(p)]);
-        totalLoss += scale * huberLossAndGrad(err, cfg.huberDelta, deriv);
+        totalLoss +=
+            scale * asymmetricHuberLossAndGrad(err, cfg.huberDelta, cfg.overestWeight, deriv);
         dOut[p] = scale * deriv;
       }
       backpropCached(parentX, sc.parentA1.data(), sc.parentA2.data(), dOut, 0, outD);
@@ -2205,8 +2259,9 @@ inline double computeBatchSliceLossAndGrad(const TinyDasNet &net,
         double dPiece = 0.0;
         if (doChildVal && mv.superviseChildVal) {
           double deriv = 0.0;
-          totalLoss +=
-              childScale * huberLossAndGrad(sc.predV[m] - mv.childValTarget, cfg.huberDelta, deriv);
+          totalLoss += childScale
+                       * asymmetricHuberLossAndGrad(sc.predV[m] - mv.childValTarget, cfg.huberDelta,
+                                                    cfg.overestWeight, deriv);
           dPiece += childScale * deriv;
         }
         if (doRank && contScale != 0.0) {
@@ -2235,11 +2290,10 @@ inline double computeBatchSliceLossAndGrad(const TinyDasNet &net,
   return computeBatchSliceLossAndGrad(net, data, indices, count, cfg, gradOut, sc);
 }
 
-inline NnEvalMetrics20
-evaluateNnOnDecisions20Unchecked(const TinyDasNet &net,
-                                 const std::vector<LabeledDecision20> &valData, double gamma,
-                                 PersistentWorkerPool *pool = nullptr,
-                                 DiscountMode discountMode = DiscountMode::PerPiece) noexcept {
+inline NnEvalMetrics20 evaluateNnOnDecisions20Unchecked(
+    const TinyDasNet &net, const std::vector<LabeledDecision20> &valData, double gamma,
+    PersistentWorkerPool *pool = nullptr, DiscountMode discountMode = DiscountMode::PerPiece,
+    double overestWeight = 1.0) noexcept {
   NnEvalMetrics20 m{};
   if (!net.isLoaded() || valData.empty())
     return m;
@@ -2249,6 +2303,7 @@ evaluateNnOnDecisions20Unchecked(const TinyDasNet &net,
 
   struct alignas(128) EvalAccum {
     double maeSum = 0.0;
+    double asymMaeSum = 0.0;
     uint64_t maeCnt = 0;
     uint64_t exactHits = 0;
     double regretSum = 0.0;
@@ -2265,8 +2320,10 @@ evaluateNnOnDecisions20Unchecked(const TinyDasNet &net,
       if (d.boardInTb) {
         net.evalAllRt(d.rows.data(), pred, d.hasHorizon ? d.horizon.data() : nullptr);
         for (int p = 0; p < outD; ++p) {
-          a.maeSum += std::abs(static_cast<double>(pred[p])
-                               - static_cast<double>(d.vStar[static_cast<size_t>(p)]));
+          const double err =
+              static_cast<double>(pred[p]) - static_cast<double>(d.vStar[static_cast<size_t>(p)]);
+          a.maeSum += std::abs(err);
+          a.asymMaeSum += (err > 0.0) ? (overestWeight * err) : (-err);
           a.maeCnt++;
         }
       }
@@ -2310,16 +2367,18 @@ evaluateNnOnDecisions20Unchecked(const TinyDasNet &net,
     runRange(0, 0, valData.size());
   }
 
-  double maeSum = 0.0, regretSum = 0.0;
+  double maeSum = 0.0, asymMaeSum = 0.0, regretSum = 0.0;
   uint64_t maeCnt = 0, exactHits = 0, rankCnt = 0;
   for (const auto &a : accs) {
     maeSum += a.maeSum;
+    asymMaeSum += a.asymMaeSum;
     maeCnt += a.maeCnt;
     exactHits += a.exactHits;
     regretSum += a.regretSum;
     rankCnt += a.rankCnt;
   }
   m.valMae = maeCnt ? (maeSum / static_cast<double>(maeCnt)) : 0.0;
+  m.valAsymMae = maeCnt ? (asymMaeSum / static_cast<double>(maeCnt)) : 0.0;
   m.top1ExactPct =
       rankCnt ? (100.0 * static_cast<double>(exactHits) / static_cast<double>(rankCnt)) : 0.0;
   m.meanRegret = rankCnt ? (regretSum / static_cast<double>(rankCnt)) : 0.0;
@@ -2331,21 +2390,160 @@ evaluateNnOnDecisions20Unchecked(const TinyDasNet &net,
 // Parent MAE over all net.outDim outputs; ranking scores each candidate with its effective output
 // (LabeledMoveCand20::outIdx). Returns NaN metrics if valData has outIdx/vStarDim values invalid
 // for net.
-inline NnEvalMetrics20
-evaluateNnOnDecisions20(const TinyDasNet &net, const std::vector<LabeledDecision20> &valData,
-                        double gamma, detail::PersistentWorkerPool *pool = nullptr,
-                        DiscountMode discountMode = DiscountMode::PerPiece) noexcept {
+inline NnEvalMetrics20 evaluateNnOnDecisions20(const TinyDasNet &net,
+                                               const std::vector<LabeledDecision20> &valData,
+                                               double gamma,
+                                               detail::PersistentWorkerPool *pool = nullptr,
+                                               DiscountMode discountMode = DiscountMode::PerPiece,
+                                               double overestWeight = 1.0) noexcept {
   NnEvalMetrics20 m{};
   if (!net.isLoaded() || valData.empty())
     return m;
-  if (!validateDecisionOutIdx20(valData, net.outDim, nullptr, net.isHorizonNormalized ? 1 : 0)) {
-    const double nan = std::numeric_limits<double>::quiet_NaN();
-    m.valMae = nan;
-    m.top1ExactPct = nan;
-    m.meanRegret = nan;
-    return m;
+  if (!std::isfinite(overestWeight)
+      || overestWeight < 1.0
+      || !validateDecisionOutIdx20(valData, net.outDim, nullptr, net.isHorizonNormalized ? 1 : 0)) {
+    return NnEvalMetrics20::allNan();
   }
-  return detail::evaluateNnOnDecisions20Unchecked(net, valData, gamma, pool, discountMode);
+  return detail::evaluateNnOnDecisions20Unchecked(net, valData, gamma, pool, discountMode,
+                                                  overestWeight);
+}
+
+// Evaluates signed error quantiles (`pred - target`) split by clean (holes == 0 &&
+// maxH <= NN_CALIBRATION_CLEAN_MAX_H) vs. messy/tall in-TB validation boards for
+// lower-confidence-bound auditing. Returns all-NaN stats if `valData` fails output-index/horizon
+// validation (or encounters non-finite predictions), and zeroed stats if `net` is unloaded or
+// `valData` is empty.
+inline NnCalibrationStats20 evaluateNnCalibration20(const TinyDasNet &net,
+                                                    const std::vector<LabeledDecision20> &valData,
+                                                    int numThreads = 1) {
+  NnCalibrationStats20 stats{};
+  if (!net.isLoaded() || valData.empty())
+    return stats;
+  if (!validateDecisionOutIdx20(valData, net.outDim, nullptr, net.isHorizonNormalized ? 1 : 0)) {
+    return NnCalibrationStats20::allNan();
+  }
+  const int outD = net.outDim;
+  const int threads = std::max(1, numThreads);
+
+  struct alignas(128) WorkerCal {
+    std::vector<float> cleanErrs;
+    std::vector<float> messyErrs;
+    size_t cleanDec = 0;
+    size_t messyDec = 0;
+  };
+  std::vector<WorkerCal> workers(static_cast<size_t>(threads));
+
+  auto runRange = [&](int tid, size_t begin, size_t end) {
+    WorkerCal &w = workers[static_cast<size_t>(tid)];
+    float pred[NN_MAX_OUT_DIM];
+    for (size_t idx = begin; idx < end; ++idx) {
+      const auto &d = valData[idx];
+      if (!d.boardInTb)
+        continue;
+      int maxH = 0;
+      uint32_t covered = 0U;
+      int holes = 0;
+      for (int r = 0; r < BOARD_ROWS; ++r) {
+        const uint32_t row = static_cast<uint32_t>(d.rows[static_cast<size_t>(r)] & FULL_ROW_MASK);
+        if (row != 0U && maxH == 0) {
+          maxH = BOARD_ROWS - r;
+        }
+        holes += __builtin_popcount((~row) & covered);
+        covered |= row;
+      }
+      const bool isClean = (holes == 0 && maxH <= NN_CALIBRATION_CLEAN_MAX_H);
+      auto &dst = isClean ? w.cleanErrs : w.messyErrs;
+      if (isClean)
+        w.cleanDec++;
+      else
+        w.messyDec++;
+      net.evalAllRt(d.rows.data(), pred, d.hasHorizon ? d.horizon.data() : nullptr);
+      for (int p = 0; p < outD; ++p) {
+        dst.push_back(pred[p] - d.vStar[static_cast<size_t>(p)]);
+      }
+    }
+  };
+
+  if (threads > 1 && valData.size() >= 256) {
+    detail::PersistentWorkerPool pool(threads);
+    pool.runSubrange(0, valData.size(), 256, runRange);
+  } else {
+    runRange(0, 0, valData.size());
+  }
+
+  std::vector<float> cleanErrs, messyErrs, allErrs;
+  size_t cleanDec = 0, messyDec = 0;
+  for (const auto &w : workers) {
+    cleanDec += w.cleanDec;
+    messyDec += w.messyDec;
+  }
+  cleanErrs.reserve(cleanDec * static_cast<size_t>(outD));
+  messyErrs.reserve(messyDec * static_cast<size_t>(outD));
+  for (const auto &w : workers) {
+    cleanErrs.insert(cleanErrs.end(), w.cleanErrs.begin(), w.cleanErrs.end());
+    messyErrs.insert(messyErrs.end(), w.messyErrs.begin(), w.messyErrs.end());
+  }
+  workers.clear();
+  workers.shrink_to_fit();
+
+  auto summarizeSorted = [](std::vector<float> &errs, size_t decCount,
+                            bool alreadySorted) -> NnCalibrationGroup20 {
+    NnCalibrationGroup20 g{};
+    g.decisions = decCount;
+    g.outputs = errs.size();
+    if (errs.empty())
+      return g;
+    double sum = 0.0, absSum = 0.0;
+    size_t overCnt = 0;
+    for (float e : errs) {
+      if (!std::isfinite(e)) {
+        NnCalibrationGroup20 bad = NnCalibrationGroup20::allNan();
+        bad.decisions = decCount;
+        bad.outputs = errs.size();
+        return bad;
+      }
+      const double ed = static_cast<double>(e);
+      sum += ed;
+      absSum += std::abs(ed);
+      if (ed > 0.0)
+        overCnt++;
+    }
+    if (!alreadySorted) {
+      std::sort(errs.begin(), errs.end());
+    }
+    auto pct = [&](double q) -> double {
+      const double pos = q * static_cast<double>(errs.size() - 1);
+      const size_t lo = static_cast<size_t>(pos);
+      const size_t hi = std::min(errs.size() - 1, lo + 1);
+      const double frac = pos - static_cast<double>(lo);
+      return static_cast<double>(errs[lo]) * (1.0 - frac) + static_cast<double>(errs[hi]) * frac;
+    };
+    const double invN = 1.0 / static_cast<double>(errs.size());
+    g.meanBias = sum * invN;
+    g.mae = absSum * invN;
+    g.overestPct = 100.0 * static_cast<double>(overCnt) * invN;
+    g.p10 = pct(0.10);
+    g.p50 = pct(0.50);
+    g.p90 = pct(0.90);
+    g.p95 = pct(0.95);
+    g.p99 = pct(0.99);
+    return g;
+  };
+
+  stats.clean = summarizeSorted(cleanErrs, cleanDec, /*alreadySorted=*/false);
+  stats.messy = summarizeSorted(messyErrs, messyDec, /*alreadySorted=*/false);
+  if ((stats.clean.outputs > 0 && !std::isfinite(stats.clean.meanBias))
+      || (stats.messy.outputs > 0 && !std::isfinite(stats.messy.meanBias))) {
+    stats.all = NnCalibrationGroup20::allNan();
+    stats.all.decisions = cleanDec + messyDec;
+    stats.all.outputs = cleanErrs.size() + messyErrs.size();
+    return stats;
+  }
+  allErrs.resize(cleanErrs.size() + messyErrs.size());
+  std::merge(cleanErrs.begin(), cleanErrs.end(), messyErrs.begin(), messyErrs.end(),
+             allErrs.begin());
+  stats.all = summarizeSorted(allErrs, cleanDec + messyDec, /*alreadySorted=*/true);
+  return stats;
 }
 
 struct NnSplitEvalMetrics20 {
@@ -2361,16 +2559,18 @@ struct NnSplitEvalMetrics20 {
 inline NnSplitEvalMetrics20
 evaluateNnSplitOnDecisions20(const TinyDasNet &net, const std::vector<LabeledDecision20> &valData,
                              double gamma, int splitLine, int numThreads = 1,
-                             DiscountMode discountMode = DiscountMode::PerPiece) noexcept {
+                             DiscountMode discountMode = DiscountMode::PerPiece,
+                             double overestWeight = 1.0) noexcept {
   NnSplitEvalMetrics20 res{};
   if (!net.isLoaded() || valData.empty()) {
     return res;
   }
-  if (!validateDecisionOutIdx20(valData, net.outDim, nullptr, net.isHorizonNormalized ? 1 : 0)) {
-    const double nan = std::numeric_limits<double>::quiet_NaN();
-    res.overall = {nan, nan, nan};
-    res.midgame = {nan, nan, nan};
-    res.endgame = {nan, nan, nan};
+  if (!std::isfinite(overestWeight)
+      || overestWeight < 1.0
+      || !validateDecisionOutIdx20(valData, net.outDim, nullptr, net.isHorizonNormalized ? 1 : 0)) {
+    res.overall = NnEvalMetrics20::allNan();
+    res.midgame = NnEvalMetrics20::allNan();
+    res.endgame = NnEvalMetrics20::allNan();
     return res;
   }
   const int threads = std::max(1, numThreads);
@@ -2379,6 +2579,7 @@ evaluateNnSplitOnDecisions20(const TinyDasNet &net, const std::vector<LabeledDec
 
   struct BucketAcc {
     double maeSum = 0.0;
+    double asymMaeSum = 0.0;
     uint64_t maeCnt = 0;
     uint64_t exactHits = 0;
     double regretSum = 0.0;
@@ -2402,8 +2603,10 @@ evaluateNnSplitOnDecisions20(const TinyDasNet &net, const std::vector<LabeledDec
       if (d.boardInTb) {
         net.evalAllRt(d.rows.data(), pred, d.hasHorizon ? d.horizon.data() : nullptr);
         for (int p = 0; p < outD; ++p) {
-          a.maeSum += std::abs(static_cast<double>(pred[p])
-                               - static_cast<double>(d.vStar[static_cast<size_t>(p)]));
+          const double err =
+              static_cast<double>(pred[p]) - static_cast<double>(d.vStar[static_cast<size_t>(p)]);
+          a.maeSum += std::abs(err);
+          a.asymMaeSum += (err > 0.0) ? (overestWeight * err) : (-err);
           a.maeCnt++;
         }
       }
@@ -2452,6 +2655,7 @@ evaluateNnSplitOnDecisions20(const TinyDasNet &net, const std::vector<LabeledDec
   for (const auto &wa : accs) {
     for (int bi = 0; bi < 2; ++bi) {
       tot[bi].maeSum += wa.b[bi].maeSum;
+      tot[bi].asymMaeSum += wa.b[bi].asymMaeSum;
       tot[bi].maeCnt += wa.b[bi].maeCnt;
       tot[bi].exactHits += wa.b[bi].exactHits;
       tot[bi].regretSum += wa.b[bi].regretSum;
@@ -2462,6 +2666,7 @@ evaluateNnSplitOnDecisions20(const TinyDasNet &net, const std::vector<LabeledDec
   auto finalize = [](const BucketAcc &b) -> NnEvalMetrics20 {
     NnEvalMetrics20 m{};
     m.valMae = b.maeCnt ? (b.maeSum / static_cast<double>(b.maeCnt)) : 0.0;
+    m.valAsymMae = b.maeCnt ? (b.asymMaeSum / static_cast<double>(b.maeCnt)) : 0.0;
     m.top1ExactPct =
         b.rankCnt ? (100.0 * static_cast<double>(b.exactHits) / static_cast<double>(b.rankCnt))
                   : 0.0;
@@ -2470,6 +2675,7 @@ evaluateNnSplitOnDecisions20(const TinyDasNet &net, const std::vector<LabeledDec
   };
   BucketAcc all{};
   all.maeSum = tot[0].maeSum + tot[1].maeSum;
+  all.asymMaeSum = tot[0].asymMaeSum + tot[1].asymMaeSum;
   all.maeCnt = tot[0].maeCnt + tot[1].maeCnt;
   all.exactHits = tot[0].exactHits + tot[1].exactHits;
   all.regretSum = tot[0].regretSum + tot[1].regretSum;
@@ -2492,6 +2698,9 @@ inline TinyDasNet trainTinyDasNet(const std::vector<LabeledDecision20> &trainDat
                                   const TinyDasNet *warmStart = nullptr) {
   if (!isValidNnOutDim(cfg.outDim)) {
     throw std::invalid_argument("trainTinyDasNet: invalid outDim " + std::to_string(cfg.outDim));
+  }
+  if (!std::isfinite(cfg.overestWeight) || cfg.overestWeight < 1.0) {
+    throw std::invalid_argument("trainTinyDasNet: overestWeight must be finite and >= 1.0");
   }
   std::string dataErr;
   const int expectedH = cfg.isHorizonNormalized ? 1 : 0;
@@ -2627,19 +2836,34 @@ inline TinyDasNet trainTinyDasNet(const std::vector<LabeledDecision20> &trainDat
 
     const double epSec =
         std::chrono::duration<double>(std::chrono::steady_clock::now() - epStart).count();
-    const NnEvalMetrics20 vm =
-        detail::evaluateNnOnDecisions20Unchecked(net, valData, cfg.gamma, &pool, cfg.discountMode);
+    const NnEvalMetrics20 vm = detail::evaluateNnOnDecisions20Unchecked(
+        net, valData, cfg.gamma, &pool, cfg.discountMode, cfg.overestWeight);
+    const bool isAsym = (cfg.overestWeight > 1.0);
+    // Asymmetric (LCB) training prioritizes reducing weighted overestimation (`valAsymMae`, scaled
+    // 20x vs symmetric MAE so warm-started early epochs with lower symmetric MAE cannot win over
+    // properly calibrated later epochs) while still rewarding top-1 accuracy and low regret.
     const double valScore = cfg.isHorizonNormalized
-                                ? (vm.top1ExactPct - 60.0 * vm.meanRegret - 3.0 * vm.valMae)
-                                : (vm.top1ExactPct - 10.0 * vm.meanRegret - 0.5 * vm.valMae);
+                                ? (vm.top1ExactPct
+                                   - 60.0 * vm.meanRegret
+                                   - (isAsym ? 60.0 * vm.valAsymMae : 3.0 * vm.valMae))
+                                : (vm.top1ExactPct
+                                   - 10.0 * vm.meanRegret
+                                   - (isAsym ? 10.0 * vm.valAsymMae : 0.5 * vm.valMae));
     if (valData.empty() || valScore > bestValScore) {
       bestValScore = valScore;
       bestNet = net;
     }
     if (cfg.verbose && (ep == 1 || ep == cfg.epochs || ep % 5 == 0)) {
-      printf("  [NN ep=%2d/%d] trainLoss=%.4f | valMAE=%.4f top1=%.2f%% regret=%.4f (%.2fs)\n", ep,
-             cfg.epochs, epochLoss / static_cast<double>(trainData.size()), vm.valMae,
-             vm.top1ExactPct, vm.meanRegret, epSec);
+      if (isAsym) {
+        printf("  [NN ep=%2d/%d] trainLoss=%.4f | valMAE=%.4f asymMAE=%.4f top1=%.2f%% "
+               "regret=%.4f (%.2fs)\n",
+               ep, cfg.epochs, epochLoss / static_cast<double>(trainData.size()), vm.valMae,
+               vm.valAsymMae, vm.top1ExactPct, vm.meanRegret, epSec);
+      } else {
+        printf("  [NN ep=%2d/%d] trainLoss=%.4f | valMAE=%.4f top1=%.2f%% regret=%.4f (%.2fs)\n",
+               ep, cfg.epochs, epochLoss / static_cast<double>(trainData.size()), vm.valMae,
+               vm.top1ExactPct, vm.meanRegret, epSec);
+      }
       fflush(stdout);
     }
   }

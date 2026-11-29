@@ -5912,3 +5912,274 @@ TEST_CASE("Finite-Horizon NNUE (SRNNF001): horizon features, FH gradient check, 
 
   fs::remove_all(tmpDir);
 }
+
+TEST_CASE("Asymmetric Huber loss (overestWeight) and clean-vs-messy NN calibration diagnostics") {
+  // 1. Unit checks for asymmetricHuberLossAndGrad.
+  {
+    double gSym = 0.0, gAsym = 0.0;
+    for (double err : {-1.2, -0.3, -0.05, 0.0, 0.05, 0.3, 1.2}) {
+      const double lSym = das::detail::huberLossAndGrad(err, 0.5, gSym);
+      const double lAsym1 = das::detail::asymmetricHuberLossAndGrad(err, 0.5, 1.0, gAsym);
+      CHECK(lAsym1 == lSym);
+      CHECK(gAsym == gSym);
+
+      const double lAsym4 = das::detail::asymmetricHuberLossAndGrad(err, 0.5, 4.0, gAsym);
+      const double expectedScale = (err > 0.0) ? 4.0 : 1.0;
+      CHECK(std::abs(lAsym4 - expectedScale * lSym) < 1e-12);
+      CHECK(std::abs(gAsym - expectedScale * gSym) < 1e-12);
+    }
+  }
+
+  // 2. Central finite-difference gradient check with overestWeight = 4.0 on mixed +/- errors.
+  {
+    das::TinyDasNet net;
+    net.initRandom(16, 8, das::RngMode::Nes, 7777ULL, 14, /*horizonNormalized=*/false);
+
+    std::vector<das::LabeledDecision20> ds(2);
+    // Clean board (H=4, 0 holes) with targets below predictions -> positive errors.
+    for (int r = 16; r < 20; ++r)
+      ds[0].rows[static_cast<size_t>(r)] = 0x3FEU;
+    ds[0].boardInTb = true;
+    ds[0].vStarDim = 14;
+    ds[0].curPiece = 0;
+    ds[0].nextPiece = 1;
+    ds[0].hasRankingSignal = true;
+    for (int o = 0; o < 14; ++o)
+      ds[0].vStar[static_cast<size_t>(o)] = (o % 2 == 0) ? -1.5f : 1.5f;
+    das::LabeledMoveCand20 c0{}, c1{};
+    c0.afterRows = ds[0].rows;
+    c0.outIdx = 2;
+    c0.linesCleared = 0;
+    c0.superviseChildVal = true;
+    c0.childValTarget = -1.2;
+    c0.qStar = -1.1;
+    c1.afterRows = ds[0].rows;
+    c1.afterRows[15] = 0x0F0U;
+    c1.outIdx = 3;
+    c1.linesCleared = 1;
+    c1.superviseChildVal = true;
+    c1.childValTarget = 1.8;
+    c1.qStar = 1.9;
+    ds[0].bestQStar = 1.9;
+    ds[0].moves = {c0, c1};
+
+    // Messy board (1 hole, H=10) with mixed +/- errors.
+    for (int r = 10; r < 20; ++r)
+      ds[1].rows[static_cast<size_t>(r)] = 0x3FEU;
+    ds[1].rows[18] = 0x3DEU;
+    ds[1].boardInTb = true;
+    ds[1].vStarDim = 14;
+    ds[1].curPiece = 2;
+    ds[1].nextPiece = 3;
+    ds[1].hasRankingSignal = true;
+    for (int o = 0; o < 14; ++o)
+      ds[1].vStar[static_cast<size_t>(o)] = (o % 3 == 0) ? -2.0f : 2.0f;
+    das::LabeledMoveCand20 c2 = c0, c3 = c1;
+    c2.outIdx = 6;
+    c2.childValTarget = 0.0;
+    c2.qStar = 0.0;
+    c3.outIdx = 7;
+    c3.childValTarget = 2.5;
+    c3.qStar = 2.6;
+    ds[1].bestQStar = 2.6;
+    ds[1].moves = {c2, c3};
+
+    das::NnTrainConfig20 cfg{};
+    cfg.h1 = 16;
+    cfg.h2 = 8;
+    cfg.outDim = 14;
+    cfg.valWeight = 1.5;
+    cfg.childValWeight = 1.2;
+    cfg.rankWeight = 2.0;
+    cfg.huberDelta = 0.4;
+    cfg.overestWeight = 4.0;
+    cfg.temperature = 0.35;
+    cfg.gamma = 0.975;
+    cfg.discountMode = das::DiscountMode::PerLine;
+
+    const int indices[2] = {0, 1};
+    std::vector<double> grad(net.params.size(), 0.0);
+    const double baseLoss =
+        das::detail::computeBatchSliceLossAndGrad(net, ds, indices, 2, cfg, grad);
+
+    const float eps = 1e-3f;
+    std::vector<double> scratchGrad(net.params.size(), 0.0);
+    size_t checked = 0;
+    // Sweep b3, W3, b2, W2, b1, and W1 non-zero gradient entries, skipping ReLU kinks cleanly.
+    const std::pair<size_t, size_t> blocks[] = {
+        {net.offB3(), net.params.size()}, {net.offW3(), net.offB3()}, {net.offB2(), net.offW3()},
+        {net.offW2(), net.offB2()},       {net.offB1(), net.offW2()}, {net.offW1(), net.offB1()},
+    };
+    for (auto [lo, hi] : blocks) {
+      size_t blockChecked = 0;
+      for (size_t p = lo; p < hi && blockChecked < 6; ++p) {
+        if (std::abs(grad[p]) < 0.02)
+          continue;
+        const float orig = net.params[p];
+        const float pPlus = orig + eps;
+        const float pMinus = orig - eps;
+        const double hPos = static_cast<double>(pPlus) - static_cast<double>(orig);
+        const double hNeg = static_cast<double>(orig) - static_cast<double>(pMinus);
+        das::TinyDasNet netP = net;
+        das::TinyDasNet netM = net;
+        netP.params[p] = pPlus;
+        netM.params[p] = pMinus;
+        std::fill(scratchGrad.begin(), scratchGrad.end(), 0.0);
+        const double lp =
+            das::detail::computeBatchSliceLossAndGrad(netP, ds, indices, 2, cfg, scratchGrad);
+        std::fill(scratchGrad.begin(), scratchGrad.end(), 0.0);
+        const double lm =
+            das::detail::computeBatchSliceLossAndGrad(netM, ds, indices, 2, cfg, scratchGrad);
+        const double fdPos = (lp - baseLoss) / hPos;
+        const double fdNeg = (baseLoss - lm) / hNeg;
+        if (std::abs(fdPos - fdNeg) / std::max(1e-6, std::abs(grad[p])) > 5e-3) {
+          continue;
+        }
+        const double fd = (lp - lm) / (hPos + hNeg);
+        const double rel =
+            std::abs(grad[p] - fd) / std::max({1e-6, std::abs(grad[p]), std::abs(fd)});
+        CHECK(rel < 2e-3);
+        blockChecked++;
+        checked++;
+      }
+      CHECK(blockChecked > 0);
+    }
+    CHECK(checked >= 15);
+
+    // 3. Invalid overestWeight rejected cleanly by trainTinyDasNet.
+    for (double badW : {0.5, 0.0, -2.0, std::numeric_limits<double>::quiet_NaN(),
+                        std::numeric_limits<double>::infinity()}) {
+      das::NnTrainConfig20 badCfg = cfg;
+      badCfg.overestWeight = badW;
+      CHECK_THROWS_AS(das::trainTinyDasNet(ds, ds, das::RngMode::Nes, badCfg),
+                      std::invalid_argument);
+    }
+  }
+
+  // 4. Asymmetric training shifts bias downward & evaluateNnCalibration20 splits clean vs messy.
+  {
+    // Use 300 decisions (>= 256) so 4T calibration exercises PersistentWorkerPool::runSubrange.
+    std::vector<das::LabeledDecision20> noisyDs;
+    noisyDs.reserve(300);
+    das::Rng rng(123456ULL);
+    for (int i = 0; i < 300; ++i) {
+      das::LabeledDecision20 d{};
+      const bool makeClean = (i % 2 == 0);
+      if (makeClean) {
+        // Exercises empty board (h=0) through exact boundary h=NN_CALIBRATION_CLEAN_MAX_H (8).
+        const int h = (i / 2) % (das::NN_CALIBRATION_CLEAN_MAX_H + 1);
+        for (int r = das::BOARD_ROWS - h; r < das::BOARD_ROWS; ++r)
+          d.rows[static_cast<size_t>(r)] = 0x3FEU;
+      } else {
+        // Mix of tall clean (h=9, just over clean cap) and holed boards (h=6, 1 hole).
+        const bool tallNoHole = ((i / 2) % 3 == 0);
+        const int h = tallNoHole ? (das::NN_CALIBRATION_CLEAN_MAX_H + 1) : (6 + (i % 5));
+        for (int r = das::BOARD_ROWS - h; r < das::BOARD_ROWS; ++r)
+          d.rows[static_cast<size_t>(r)] = 0x3FEU;
+        if (!tallNoHole)
+          d.rows[18] = 0x3DEU;
+      }
+      d.boardInTb = true;
+      d.vStarDim = 14;
+      d.curPiece = i % das::NUM_PIECES;
+      d.nextPiece = (i + 1) % das::NUM_PIECES;
+      // Inject irreducible target noise (+/- 0.8 on messy, +/- 0.15 on clean) so LCB shifts more
+      // on noisy/messy boards than on clean boards.
+      const double base = makeClean ? 1.5 : 1.0;
+      const double amp = makeClean ? 0.15 : 0.80;
+      for (int o = 0; o < 14; ++o) {
+        const double noise = (rng.nextUniform01() * 2.0 - 1.0) * amp;
+        d.vStar[static_cast<size_t>(o)] = static_cast<float>(base + noise);
+      }
+      noisyDs.push_back(d);
+    }
+
+    das::NnTrainConfig20 symCfg{};
+    symCfg.h1 = 16;
+    symCfg.h2 = 8;
+    symCfg.outDim = 14;
+    symCfg.epochs = 60;
+    symCfg.batchSize = 32;
+    symCfg.lr = 1e-2;
+    symCfg.minLr = 1e-3;
+    symCfg.rankWeight = 0.0;
+    symCfg.childValWeight = 0.0;
+    symCfg.valWeight = 1.0;
+    symCfg.overestWeight = 1.0;
+    symCfg.seed = 99ULL;
+    symCfg.numThreads = 2;
+    symCfg.verbose = false;
+
+    das::NnTrainConfig20 asymCfg = symCfg;
+    asymCfg.overestWeight = 5.0;
+
+    const das::TinyDasNet symNet =
+        das::trainTinyDasNet(noisyDs, noisyDs, das::RngMode::Nes, symCfg);
+    const das::TinyDasNet asymNet =
+        das::trainTinyDasNet(noisyDs, noisyDs, das::RngMode::Nes, asymCfg);
+
+    // Check valAsymMae on evaluateNnOnDecisions20 and evaluateNnSplitOnDecisions20 + invalid
+    // guards.
+    const das::NnEvalMetrics20 mSym1 =
+        das::evaluateNnOnDecisions20(symNet, noisyDs, 0.975, nullptr, das::DiscountMode::PerLine,
+                                     /*overestWeight=*/1.0);
+    const das::NnEvalMetrics20 mSym5 =
+        das::evaluateNnOnDecisions20(symNet, noisyDs, 0.975, nullptr, das::DiscountMode::PerLine,
+                                     /*overestWeight=*/5.0);
+    const das::NnEvalMetrics20 mAsym5 =
+        das::evaluateNnOnDecisions20(asymNet, noisyDs, 0.975, nullptr, das::DiscountMode::PerLine,
+                                     /*overestWeight=*/5.0);
+    CHECK(std::abs(mSym1.valAsymMae - mSym1.valMae) < 1e-12);
+    CHECK(mAsym5.valAsymMae < mSym5.valAsymMae - 0.10);
+
+    const das::NnSplitEvalMetrics20 spAsym = das::evaluateNnSplitOnDecisions20(
+        asymNet, noisyDs, 0.975, 215, 2, das::DiscountMode::PerLine, 5.0);
+    CHECK(std::abs(spAsym.overall.valAsymMae - mAsym5.valAsymMae) < 1e-12);
+
+    // Invalid overestWeight and mismatched dataset must return all-NaN across all fields.
+    const das::NnEvalMetrics20 mBadW =
+        das::evaluateNnOnDecisions20(asymNet, noisyDs, 0.975, nullptr, das::DiscountMode::PerLine,
+                                     /*overestWeight=*/0.5);
+    CHECK(std::isnan(mBadW.valMae));
+    CHECK(std::isnan(mBadW.valAsymMae));
+    CHECK(std::isnan(mBadW.top1ExactPct));
+    CHECK(std::isnan(mBadW.meanRegret));
+
+    std::vector<das::LabeledDecision20> badDs = noisyDs;
+    badDs[0].hasHorizon = true;
+    const das::NnSplitEvalMetrics20 spBad =
+        das::evaluateNnSplitOnDecisions20(asymNet, badDs, 0.975, 215, 2);
+    CHECK(std::isnan(spBad.overall.valMae));
+    CHECK(std::isnan(spBad.overall.valAsymMae));
+    CHECK(std::isnan(spBad.overall.top1ExactPct));
+    CHECK(std::isnan(spBad.overall.meanRegret));
+    const das::NnCalibrationStats20 calBad = das::evaluateNnCalibration20(asymNet, badDs, 2);
+    CHECK(std::isnan(calBad.all.meanBias));
+    CHECK(std::isnan(calBad.clean.p95));
+    CHECK(std::isnan(calBad.messy.p90));
+
+    // boardInTb == false decisions must be skipped cleanly.
+    std::vector<das::LabeledDecision20> withOut = noisyDs;
+    das::LabeledDecision20 outDec{};
+    outDec.boardInTb = false;
+    outDec.vStarDim = 14;
+    withOut.push_back(outDec);
+
+    const das::NnCalibrationStats20 symCal = das::evaluateNnCalibration20(symNet, noisyDs, 1);
+    const das::NnCalibrationStats20 asymCal1 = das::evaluateNnCalibration20(asymNet, withOut, 1);
+    const das::NnCalibrationStats20 asymCal4 = das::evaluateNnCalibration20(asymNet, withOut, 4);
+
+    CHECK(symCal.all.decisions == 300);
+    CHECK(symCal.clean.decisions == 150);
+    CHECK(symCal.messy.decisions == 150);
+    CHECK(asymCal1.all.decisions == 300);
+    CHECK(asymCal1.all.meanBias < symCal.all.meanBias - 0.10);
+    CHECK(asymCal1.all.overestPct < symCal.all.overestPct - 15.0);
+    // Larger noise on messy boards produces stronger downward LCB shift than on clean boards.
+    CHECK(asymCal1.messy.meanBias < asymCal1.clean.meanBias - 0.15);
+    // 1T == 4T exact calibration parity (exercising PersistentWorkerPool >= 256).
+    CHECK(std::abs(asymCal1.all.meanBias - asymCal4.all.meanBias) < 1e-12);
+    CHECK(std::abs(asymCal1.clean.p95 - asymCal4.clean.p95) < 1e-12);
+    CHECK(std::abs(asymCal1.messy.p90 - asymCal4.messy.p90) < 1e-12);
+  }
+}

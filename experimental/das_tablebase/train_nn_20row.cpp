@@ -78,6 +78,8 @@ void printUsage(FILE *stream, const char *prog) {
       "  --min-lr=F               Cosine floor learning rate (default 1e-4)\n"
       "  --weight-decay=F         L2 weight decay (default 1e-5)\n"
       "  --huber-delta=F          Huber transition delta (default 0.5 stationary, 0.08 FH)\n"
+      "  --overest-weight=F       Multiplier on positive Huber error pred > target (>= 1.0,\n"
+      "                           default 1.0 = symmetric; > 1.0 trains pessimistic LCB boundary)\n"
       "  --temp=F                 Boltzmann ranking temperature (default 0.35 stationary, 0.05 "
       "FH)\n"
       "  --val-weight=F           Parent (7 or 7*K)-output Huber weight (default 1.0 stationary,\n"
@@ -286,6 +288,13 @@ int main(int argc, char **argv) {
         return 1;
       }
       hasHuberDelta = true;
+      continue;
+    }
+    if (tryPrefix("--overest-weight=", val)) {
+      if (!parseStrictDouble(val, trainCfg.overestWeight) || trainCfg.overestWeight < 1.0) {
+        fprintf(stderr, "Error: invalid --overest-weight (expected finite value >= 1.0)\n");
+        return 1;
+      }
       continue;
     }
     if (tryPrefix("--temp=", val)) {
@@ -668,12 +677,12 @@ int main(int argc, char **argv) {
   const size_t nParams =
       das::TinyDasNet::totalParams(das::NN_INPUT_DIM, trainCfg.h1, trainCfg.h2, trainCfg.outDim);
   printf("Training TinyDasNet (%dx%d -> %d, %s, %zu params, %.1f KB, epochs=%d, bs=%d, lr=%.1e, "
-         "T=%.3f, delta=%.3f, vw=%.1f, cvw=%.1f, rw=%.1f)...\n",
+         "T=%.3f, delta=%.3f, overW=%.2f, vw=%.1f, cvw=%.1f, rw=%.1f)...\n",
          trainCfg.h1, trainCfg.h2, trainCfg.outDim,
          trainCfg.isHorizonNormalized ? "SRNNF001" : "SRNNV001", nParams,
          static_cast<double>(nParams * sizeof(float)) / 1024.0, trainCfg.epochs, trainCfg.batchSize,
-         trainCfg.lr, trainCfg.temperature, trainCfg.huberDelta, trainCfg.valWeight,
-         trainCfg.childValWeight, trainCfg.rankWeight);
+         trainCfg.lr, trainCfg.temperature, trainCfg.huberDelta, trainCfg.overestWeight,
+         trainCfg.valWeight, trainCfg.childValWeight, trainCfg.rankWeight);
   fflush(stdout);
 
   das::TinyDasNet trained = das::trainTinyDasNet(trainDs.decisions, valDs.decisions, rngMode,
@@ -686,30 +695,79 @@ int main(int argc, char **argv) {
 
   const double totalSec =
       std::chrono::duration<double>(std::chrono::steady_clock::now() - tStart).count();
+  const bool isAsym = (trainCfg.overestWeight > 1.0);
   if (isFhTb && !valDs.decisions.empty()) {
     const das::NnSplitEvalMetrics20 splitVal = das::evaluateNnSplitOnDecisions20(
         trained, valDs.decisions, trainCfg.gamma, fhSampleCfg.endgameStartLine, trainCfg.numThreads,
-        trainCfg.discountMode);
-    printf("DONE train_nn_20row -> %s\n"
-           "  Final val: MAE=%.4f | top1=%.2f%% | regret=%.4f | total=%.2fs\n",
-           outPath.c_str(), splitVal.overall.valMae, splitVal.overall.top1ExactPct,
-           splitVal.overall.meanRegret, totalSec);
+        trainCfg.discountMode, trainCfg.overestWeight);
+    printf("DONE train_nn_20row -> %s\n", outPath.c_str());
+    if (isAsym) {
+      printf("  Final val: MAE=%.4f | asymMAE=%.4f | top1=%.2f%% | regret=%.4f | total=%.2fs\n",
+             splitVal.overall.valMae, splitVal.overall.valAsymMae, splitVal.overall.top1ExactPct,
+             splitVal.overall.meanRegret, totalSec);
+    } else {
+      printf("  Final val: MAE=%.4f | top1=%.2f%% | regret=%.4f | total=%.2fs\n",
+             splitVal.overall.valMae, splitVal.overall.top1ExactPct, splitVal.overall.meanRegret,
+             totalSec);
+    }
     if (splitVal.midCount > 0) {
-      printf("  Midgame val (L<%d, n=%zu):  MAE=%.4f | top1=%.2f%% | regret=%.4f\n",
-             fhSampleCfg.endgameStartLine, splitVal.midCount, splitVal.midgame.valMae,
-             splitVal.midgame.top1ExactPct, splitVal.midgame.meanRegret);
+      if (isAsym) {
+        printf(
+            "  Midgame val (L<%d, n=%zu):  MAE=%.4f | asymMAE=%.4f | top1=%.2f%% | regret=%.4f\n",
+            fhSampleCfg.endgameStartLine, splitVal.midCount, splitVal.midgame.valMae,
+            splitVal.midgame.valAsymMae, splitVal.midgame.top1ExactPct,
+            splitVal.midgame.meanRegret);
+      } else {
+        printf("  Midgame val (L<%d, n=%zu):  MAE=%.4f | top1=%.2f%% | regret=%.4f\n",
+               fhSampleCfg.endgameStartLine, splitVal.midCount, splitVal.midgame.valMae,
+               splitVal.midgame.top1ExactPct, splitVal.midgame.meanRegret);
+      }
     }
     if (splitVal.endCount > 0) {
-      printf("  Endgame val (L>=%d, n=%zu): MAE=%.4f | top1=%.2f%% | regret=%.4f\n",
-             fhSampleCfg.endgameStartLine, splitVal.endCount, splitVal.endgame.valMae,
-             splitVal.endgame.top1ExactPct, splitVal.endgame.meanRegret);
+      if (isAsym) {
+        printf(
+            "  Endgame val (L>=%d, n=%zu): MAE=%.4f | asymMAE=%.4f | top1=%.2f%% | regret=%.4f\n",
+            fhSampleCfg.endgameStartLine, splitVal.endCount, splitVal.endgame.valMae,
+            splitVal.endgame.valAsymMae, splitVal.endgame.top1ExactPct,
+            splitVal.endgame.meanRegret);
+      } else {
+        printf("  Endgame val (L>=%d, n=%zu): MAE=%.4f | top1=%.2f%% | regret=%.4f\n",
+               fhSampleCfg.endgameStartLine, splitVal.endCount, splitVal.endgame.valMae,
+               splitVal.endgame.top1ExactPct, splitVal.endgame.meanRegret);
+      }
     }
   } else {
-    const das::NnEvalMetrics20 finalVal = das::evaluateNnOnDecisions20(
-        trained, valDs.decisions, trainCfg.gamma, nullptr, trainCfg.discountMode);
-    printf("DONE train_nn_20row -> %s\n"
-           "  Final val: MAE=%.4f | top1=%.2f%% | regret=%.4f | total=%.2fs\n",
-           outPath.c_str(), finalVal.valMae, finalVal.top1ExactPct, finalVal.meanRegret, totalSec);
+    const das::NnEvalMetrics20 finalVal =
+        das::evaluateNnOnDecisions20(trained, valDs.decisions, trainCfg.gamma, nullptr,
+                                     trainCfg.discountMode, trainCfg.overestWeight);
+    printf("DONE train_nn_20row -> %s\n", outPath.c_str());
+    if (isAsym) {
+      printf("  Final val: MAE=%.4f | asymMAE=%.4f | top1=%.2f%% | regret=%.4f | total=%.2fs\n",
+             finalVal.valMae, finalVal.valAsymMae, finalVal.top1ExactPct, finalVal.meanRegret,
+             totalSec);
+    } else {
+      printf("  Final val: MAE=%.4f | top1=%.2f%% | regret=%.4f | total=%.2fs\n", finalVal.valMae,
+             finalVal.top1ExactPct, finalVal.meanRegret, totalSec);
+    }
+  }
+  if (!valDs.decisions.empty()) {
+    const das::NnCalibrationStats20 cal =
+        das::evaluateNnCalibration20(trained, valDs.decisions, trainCfg.numThreads);
+    auto printCal = [](const char *label, const das::NnCalibrationGroup20 &g) {
+      if (g.outputs == 0)
+        return;
+      printf("  Cal %-18s (n=%5zu): bias=%+.4f MAE=%.4f over=%.1f%% | "
+             "p10=%+.4f p50=%+.4f p90=%+.4f p95=%+.4f p99=%+.4f\n",
+             label, g.decisions, g.meanBias, g.mae, g.overestPct, g.p10, g.p50, g.p90, g.p95,
+             g.p99);
+    };
+    char cleanLabel[32];
+    char messyLabel[32];
+    snprintf(cleanLabel, sizeof(cleanLabel), "Clean (0h,H<=%d)", das::NN_CALIBRATION_CLEAN_MAX_H);
+    snprintf(messyLabel, sizeof(messyLabel), "Messy (h>0|H>%d)", das::NN_CALIBRATION_CLEAN_MAX_H);
+    printCal("All in-TB", cal.all);
+    printCal(cleanLabel, cal.clean);
+    printCal(messyLabel, cal.messy);
   }
   return 0;
 }
