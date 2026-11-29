@@ -250,6 +250,12 @@ struct InspectorContext {
         if (!out.net.load(nnPath, errOut)) {
           return false;
         }
+        if (out.net.isHorizonNormalized) {
+          if (errOut)
+            *errOut = std::string(label)
+                      + ": SRNNF001 finite-horizon NNUE is not supported by stationary inspector";
+          return false;
+        }
       }
       if (out.v4.isLoaded() && out.net.isLoaded()) {
         if (out.v4.rngMode() != out.net.rngMode) {

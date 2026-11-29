@@ -1719,6 +1719,22 @@ inline bool loadInputBoardKeysAnyFormat(const std::string &path, std::vector<Boa
   return loadInputBoardKeys(path, outKeys, errOut);
 }
 
+// Fills the 3 reserved featureVersion=2 horizon slots [NN_FEAT_HORIZON_OFF .. +2]:
+//   out[0] = max(0, terminalLines - lines) / 100.0f   (remaining lines to cap)
+//   out[1] = cos(pi * r / 2)                          (cyclic mod-4 burn-alignment phase)
+//   out[2] = sin(pi * r / 2)
+// where r = (terminalLines - 1 - lines) % 4 in {0, 1, 2, 3} for lines < terminalLines
+// (r = 0 at L = 229 -> 233 Tetris, r = 1 at 228, r = 2 at 227, r = 3 at 226).
+inline void fillFhHorizonFeatures(int lines, int terminalLines, float out[3]) noexcept {
+  const int rem = std::max(0, terminalLines - lines);
+  out[0] = static_cast<float>(rem) * 0.01f;
+  const int r = (rem > 0) ? ((rem - 1) & 3) : 0;
+  static constexpr float COS_MOD4[4] = {1.0f, 0.0f, -1.0f, 0.0f};
+  static constexpr float SIN_MOD4[4] = {0.0f, 1.0f, 0.0f, -1.0f};
+  out[1] = COS_MOD4[r];
+  out[2] = SIN_MOD4[r];
+}
+
 } // namespace das
 
 #endif // DAS_TABLEBASE_IO_20ROW_HPP

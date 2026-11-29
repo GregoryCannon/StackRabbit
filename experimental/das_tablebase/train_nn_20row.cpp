@@ -1,11 +1,12 @@
-// train_nn_20row.cpp — Pure-supervised on-policy multi-task NNUE distillation CLI (SRNNV001 v2/v3).
-// Samples greedy + recovery + danger-zone trajectories from an SRTBV003 (7-output) or SRTBV004
-// (7 * K-output V_RT) tablebase (optionally guided on out-of-TB steps by a prior NNUE) and trains
-// TinyDasNet with 4-part multi-task Adam loss:
-//   parent 7/7*K-output Huber + child Huber + ply-2 top-out target (0.0) + Boltzmann ranking CE.
+// train_nn_20row.cpp — Pure-supervised on-policy multi-task NNUE distillation CLI.
+// Samples greedy + recovery + danger-zone trajectories from an SRTBV003 (7-output), SRTBV004
+// (7 * K-output V_RT), or SRTBS001 (finite-horizon multi-slice V_RT -> SRNNF001) tablebase and
+// trains TinyDasNet with 4-part multi-task Adam loss:
+//   parent Huber + child Huber + ply-2 top-out target (0.0) + Boltzmann ranking CE.
 
 #include "nnue_20row.hpp"
 #include "rt_nn_boundary_20row.hpp"
+#include "tablebase_fh_20row.hpp"
 #include "tablebase_io_20row.hpp"
 
 #include <algorithm>
@@ -55,8 +56,11 @@ void printUsage(FILE *stream, const char *prog) {
   fprintf(
       stream,
       "Usage: %s --tb=TB_PATH --out=NN_PATH [options]\n"
-      "  --guide-nn=PATH          Optional prior SRNNV001 NNUE for out-of-TB rollout guidance\n"
-      "  --init-nn=PATH           Optional warm-start SRNNV001 NNUE (matching h1/h2)\n"
+      "  --guide-nn=PATH          Optional prior NNUE for out-of-TB guidance (SRNNV001; or\n"
+      "                           SRNNV001/SRNNF001 when --tb is SRTBS001)\n"
+      "  --init-nn=PATH           Optional warm-start NNUE matching h1/h2 (SRNNV001 is "
+      "auto-scaled\n"
+      "                           to normalized SRNNF001 when --tb is SRTBS001)\n"
       "  --h1=N                   Hidden layer 1 width (default 128)\n"
       "  --h2=N                   Hidden layer 2 width (default 64)\n"
       "  --games=N                Rollout games for training dataset (default 4000)\n"
@@ -66,17 +70,22 @@ void printUsage(FILE *stream, const char *prog) {
       "  --recover-eps=F          Epsilon during recovery games (default 0.08)\n"
       "  --danger-frac=F          Fraction of uniform danger-zone rollout games (default 0.12)\n"
       "  --danger-eps=F           Epsilon during danger-zone games (default 0.35)\n"
-      "  --rollout-margin=F       Partial-OUT margin when --guide-nn is set (default 0.6)\n"
+      "  --rollout-margin=F       Partial-OUT margin when --guide-nn is set (default 0.6 for\n"
+      "                           SRNNV001 guide, 0.09 for SRNNF001 guide)\n"
       "  --epochs=N               Training epochs (default 25)\n"
       "  --batch-size=N           Adam mini-batch size (default 256)\n"
       "  --lr=F                   Initial learning rate (default 2e-3)\n"
       "  --min-lr=F               Cosine floor learning rate (default 1e-4)\n"
       "  --weight-decay=F         L2 weight decay (default 1e-5)\n"
-      "  --huber-delta=F          Huber transition delta (default 0.5)\n"
-      "  --temp=F                 Boltzmann ranking temperature (default 0.35)\n"
+      "  --huber-delta=F          Huber transition delta (default 0.5 stationary, 0.08 FH)\n"
+      "  --temp=F                 Boltzmann ranking temperature (default 0.35 stationary, 0.05 "
+      "FH)\n"
       "  --val-weight=F           Parent (7 or 7*K)-output Huber weight (default 1.0)\n"
       "  --child-val-weight=F     Candidate-child Huber weight (default 1.0)\n"
       "  --rank-weight=F          Boltzmann move-ranking CE weight (default 4.0)\n"
+      "  --endgame-start=N        (SRTBS001 only) Line count kept at 100%% rate (default 215)\n"
+      "  --midgame-stride=N       (SRTBS001 only) Keep 1 of N midgame steps (default 4)\n"
+      "  --stat-tb=PATH           (SRTBS001 only) Optional SRTBV004 for exact statEmptyVal\n"
       "  --seed=U64               Base RNG seed (default 20000000)\n"
       "  --threads=N              Worker threads (default auto)\n",
       prog);
@@ -88,11 +97,16 @@ int main(int argc, char **argv) {
   std::string tbPath;
   std::string guideNnPath;
   std::string initNnPath;
+  std::string statTbPath;
   std::string outPath;
   int valDecisions = 15000;
   bool hasRolloutMargin = false;
+  bool hasHuberDelta = false;
+  bool hasTemp = false;
+  bool hasFhOnlyFlag = false;
 
-  das::DistillSampleConfig20 sampleCfg{};
+  das::FhDistillSampleConfig20 fhSampleCfg{};
+  das::DistillSampleConfig20 &sampleCfg = fhSampleCfg.base;
   das::NnTrainConfig20 trainCfg{};
   trainCfg.seed = sampleCfg.baseSeed ^ 0x517CC1B727220A95ULL;
   trainCfg.numThreads = 0;
@@ -267,6 +281,7 @@ int main(int argc, char **argv) {
         fprintf(stderr, "Error: invalid --huber-delta\n");
         return 1;
       }
+      hasHuberDelta = true;
       continue;
     }
     if (tryPrefix("--temp=", val)) {
@@ -274,6 +289,33 @@ int main(int argc, char **argv) {
         fprintf(stderr, "Error: invalid --temp\n");
         return 1;
       }
+      hasTemp = true;
+      continue;
+    }
+    if (tryPrefix("--endgame-start=", val)) {
+      if (!parseStrictInt(val, fhSampleCfg.endgameStartLine) || fhSampleCfg.endgameStartLine < 0) {
+        fprintf(stderr, "Error: invalid --endgame-start (expected integer >= 0)\n");
+        return 1;
+      }
+      hasFhOnlyFlag = true;
+      continue;
+    }
+    if (tryPrefix("--midgame-stride=", val)) {
+      if (!parseStrictInt(val, fhSampleCfg.midgameKeepStride)
+          || fhSampleCfg.midgameKeepStride < 1) {
+        fprintf(stderr, "Error: invalid --midgame-stride (expected integer >= 1)\n");
+        return 1;
+      }
+      hasFhOnlyFlag = true;
+      continue;
+    }
+    if (tryPrefix("--stat-tb=", val)) {
+      if (val.empty()) {
+        fprintf(stderr, "Error: empty --stat-tb path\n");
+        return 1;
+      }
+      statTbPath = std::string(val);
+      hasFhOnlyFlag = true;
       continue;
     }
     if (tryPrefix("--val-weight=", val)) {
@@ -330,8 +372,9 @@ int main(int argc, char **argv) {
   }
   if (das::detail::isSameFilePath(tbPath, outPath)
       || das::detail::isSameFilePath(guideNnPath, outPath)
-      || das::detail::isSameFilePath(initNnPath, outPath)) {
-    fprintf(stderr, "Error: --out must not alias --tb, --guide-nn, or --init-nn\n");
+      || das::detail::isSameFilePath(initNnPath, outPath)
+      || das::detail::isSameFilePath(statTbPath, outPath)) {
+    fprintf(stderr, "Error: --out must not alias --tb, --guide-nn, --init-nn, or --stat-tb\n");
     return 1;
   }
   if (sampleCfg.recoverFrac + sampleCfg.dangerFrac > 1.0 + 1e-9) {
@@ -348,25 +391,58 @@ int main(int argc, char **argv) {
   std::string err;
   const std::string tbMagic = das::peekFileMagic(tbPath);
   const bool isRtTb = (tbMagic == std::string(das::TABLEBASE_V4_MAGIC, 8));
+  const bool isFhTb = (tbMagic == std::string(das::TABLEBASE_FH_MAGIC, 8));
+  if (hasFhOnlyFlag && !isFhTb) {
+    fprintf(stderr, "Error: --endgame-start/--midgame-stride/--stat-tb require an SRTBS001 --tb\n");
+    return 1;
+  }
+  if (isFhTb) {
+    if (!hasHuberDelta) {
+      trainCfg.huberDelta = 0.08;
+    }
+    if (!hasTemp) {
+      trainCfg.temperature = 0.05;
+    }
+    trainCfg.isHorizonNormalized = true;
+  }
 
   das::IndexedDasTablebase tb;
   das::IndexedDasRtTablebase rtTb;
+  das::IndexedFhDasTablebase fhTb;
+  das::MappedFhDasTablebase stagedFhTb;
   das::RngMode rngMode = das::RngMode::Nes;
-  if (isRtTb) {
+  int tbDasBuckets = 1;
+
+  if (isFhTb) {
+    if (!stagedFhTb.open(tbPath, &err, /*verifyKeys=*/false)) {
+      fprintf(stderr, "Error loading SRTBS001 --tb: %s\n", err.c_str());
+      return 1;
+    }
+    if (stagedFhTb.levelBand() != 19) {
+      fprintf(stderr,
+              "Error: SRTBS001 distillation currently supports zero-continuation L19 killscreen "
+              "tablebases only (got levelBand=%d)\n",
+              stagedFhTb.levelBand());
+      return 1;
+    }
+    rngMode = stagedFhTb.rngMode();
+    tbDasBuckets = stagedFhTb.numDasBuckets();
+    trainCfg.outDim = das::NUM_PIECES * tbDasBuckets;
+  } else if (isRtTb) {
     if (!rtTb.open(tbPath, &err)) {
       fprintf(stderr, "Error loading SRTBV004 --tb: %s\n", err.c_str());
       return 1;
     }
     rngMode = rtTb.rngMode();
+    tbDasBuckets = rtTb.numDasBuckets();
     trainCfg.gamma = rtTb.gamma();
     trainCfg.discountMode = rtTb.discountMode();
-    trainCfg.outDim = das::NUM_PIECES * rtTb.numDasBuckets();
+    trainCfg.outDim = das::NUM_PIECES * tbDasBuckets;
     printf("Indexed V_RT TB %s (%llu boards, L%d, K=%d [%d outputs], rt=%uf, rng=%s, "
            "gamma=%.5f [%s], E[V(0,full)]=%.5f)\n",
-           tbPath.c_str(), static_cast<unsigned long long>(rtTb.size()), rtTb.level(),
-           rtTb.numDasBuckets(), trainCfg.outDim, rtTb.header().reactionTimeFrames,
-           das::rngModeName(rngMode), rtTb.gamma(), das::discountModeName(rtTb.discountMode()),
-           rtTb.emptyBoardValue());
+           tbPath.c_str(), static_cast<unsigned long long>(rtTb.size()), rtTb.level(), tbDasBuckets,
+           trainCfg.outDim, rtTb.header().reactionTimeFrames, das::rngModeName(rngMode),
+           rtTb.gamma(), das::discountModeName(rtTb.discountMode()), rtTb.emptyBoardValue());
   } else {
     if (!tb.open(tbPath, &err)) {
       fprintf(stderr, "Error loading --tb: %s\n", err.c_str());
@@ -382,10 +458,39 @@ int main(int argc, char **argv) {
            tb.emptyBoardValue());
   }
 
+  double statEmptyVal = 0.0;
+  if (!statTbPath.empty()) {
+    das::MappedDasRtTablebase statMapped;
+    if (!statMapped.open(statTbPath, &err, /*verifyRecords=*/false)) {
+      fprintf(stderr, "Error loading SRTBV004 --stat-tb: %s\n", err.c_str());
+      return 1;
+    }
+    if (statMapped.rngMode() != rngMode || statMapped.numDasBuckets() != tbDasBuckets) {
+      fprintf(stderr, "Error: --stat-tb rng/K (%s, K=%d) does not match --tb (%s, K=%d)\n",
+              das::rngModeName(statMapped.rngMode()), statMapped.numDasBuckets(),
+              das::rngModeName(rngMode), tbDasBuckets);
+      return 1;
+    }
+    statEmptyVal = statMapped.emptyBoardValue();
+    statMapped.close();
+    if (!(statEmptyVal > 0.0) || !std::isfinite(statEmptyVal)) {
+      fprintf(stderr, "Error: --stat-tb has invalid emptyBoardValue (%.5f)\n", statEmptyVal);
+      return 1;
+    }
+    fhSampleCfg.guideStatEmptyVal = statEmptyVal;
+    printf("Loaded stationary scale from --stat-tb %s (E[V_stat(0,full)]=%.5f)\n",
+           statTbPath.c_str(), statEmptyVal);
+  }
+
   das::TinyDasNet guideNn;
   if (!guideNnPath.empty()) {
     if (!guideNn.load(guideNnPath, &err)) {
       fprintf(stderr, "Error loading --guide-nn: %s\n", err.c_str());
+      return 1;
+    }
+    if (!isFhTb && guideNn.isHorizonNormalized) {
+      fprintf(stderr, "Error: --guide-nn is an SRNNF001 finite-horizon net (requires SRTBS001 "
+                      "--tb)\n");
       return 1;
     }
     if (guideNn.rngMode != rngMode) {
@@ -393,10 +498,10 @@ int main(int argc, char **argv) {
               das::rngModeName(guideNn.rngMode), das::rngModeName(rngMode));
       return 1;
     }
-    if (isRtTb) {
-      if (!das::nnSupportsDasBuckets(guideNn, rtTb.numDasBuckets())) {
+    if (isRtTb || isFhTb) {
+      if (!das::nnSupportsDasBuckets(guideNn, tbDasBuckets)) {
         fprintf(stderr, "Error: --guide-nn outDim (%d) is incompatible with %d DAS buckets\n",
-                guideNn.outDim, rtTb.numDasBuckets());
+                guideNn.outDim, tbDasBuckets);
         return 1;
       }
     } else if (guideNn.outDim != das::NUM_PIECES) {
@@ -404,13 +509,22 @@ int main(int argc, char **argv) {
               guideNn.outDim, das::NUM_PIECES);
       return 1;
     }
-    printf("Loaded guide NNUE %s (%dx%d, out=%d)\n", guideNnPath.c_str(), guideNn.h1, guideNn.h2,
-           guideNn.outDim);
+    if (guideNn.isHorizonNormalized && !hasRolloutMargin) {
+      sampleCfg.rolloutMargin = 0.09;
+    }
+    printf("Loaded guide NNUE %s (%dx%d, out=%d, %s, rolloutMargin=%.3f)\n", guideNnPath.c_str(),
+           guideNn.h1, guideNn.h2, guideNn.outDim,
+           guideNn.isHorizonNormalized ? "SRNNF001" : "SRNNV001", sampleCfg.rolloutMargin);
   }
   das::TinyDasNet initNn;
   if (!initNnPath.empty()) {
     if (!initNn.load(initNnPath, &err)) {
       fprintf(stderr, "Error loading --init-nn: %s\n", err.c_str());
+      return 1;
+    }
+    if (!isFhTb && initNn.isHorizonNormalized) {
+      fprintf(stderr, "Error: --init-nn is an SRNNF001 finite-horizon net (requires SRTBS001 "
+                      "--tb)\n");
       return 1;
     }
     if (initNn.h1 != trainCfg.h1 || initNn.h2 != trainCfg.h2) {
@@ -428,8 +542,39 @@ int main(int argc, char **argv) {
               initNn.outDim, trainCfg.outDim);
       return 1;
     }
-    printf("Loaded warm-start NNUE %s (%dx%d, out=%d)\n", initNnPath.c_str(), initNn.h1, initNn.h2,
-           initNn.outDim);
+    if (isFhTb && !initNn.isHorizonNormalized) {
+      double scaleDenom = statEmptyVal;
+      if (!(scaleDenom > 0.0)) {
+        scaleDenom = das::evalNnEmptyBoardExpectedRt(initNn, tbDasBuckets, rngMode);
+      }
+      if (!(scaleDenom > 0.0) || !std::isfinite(scaleDenom)) {
+        fprintf(stderr, "Error: could not determine positive stationary empty scale for "
+                        "--init-nn (pass --stat-tb)\n");
+        return 1;
+      }
+      initNn = initNn.scaledOutputCopy(static_cast<float>(1.0 / scaleDenom),
+                                       /*horizonNormalized=*/true);
+      printf("Loaded warm-start NNUE %s (%dx%d, out=%d, scaled SRNNV001 output by 1/%.5f -> "
+             "SRNNF001)\n",
+             initNnPath.c_str(), initNn.h1, initNn.h2, initNn.outDim, scaleDenom);
+    } else {
+      printf("Loaded warm-start NNUE %s (%dx%d, out=%d, %s)\n", initNnPath.c_str(), initNn.h1,
+             initNn.h2, initNn.outDim, initNn.isHorizonNormalized ? "SRNNF001" : "SRNNV001");
+    }
+  }
+
+  if (isFhTb) {
+    if (!fhTb.buildFromMapped(std::move(stagedFhTb), &err)) {
+      fprintf(stderr, "Error indexing SRTBS001 --tb: %s\n", err.c_str());
+      return 1;
+    }
+    printf("Indexed FH V_RT TB %s (%llu boards, L%d [%d..%d/%d slices, term=%d], K=%d [%d "
+           "outputs], rt=%uf, rng=%s, E[V(0,%d)]=%.1f, E[V(0,%d)]=%.1f)\n",
+           tbPath.c_str(), static_cast<unsigned long long>(fhTb.size()), fhTb.levelBand(),
+           fhTb.minLines(), fhTb.maxLines(), fhTb.numSlices(), fhTb.terminalLines(), tbDasBuckets,
+           trainCfg.outDim, fhTb.header().reactionTimeFrames, das::rngModeName(rngMode),
+           fhTb.minLines(), fhTb.emptyBoardValueAt(fhTb.minLines()), fhTb.maxLines(),
+           fhTb.emptyBoardValueAt(fhTb.maxLines()));
   }
 
   printf(
@@ -440,7 +585,19 @@ int main(int argc, char **argv) {
   const auto tSamp = std::chrono::steady_clock::now();
   das::DistillDataset20 trainDs;
   das::DistillDataset20 valDs;
-  if (isRtTb) {
+  if (isFhTb) {
+    const das::DasRtMoveTables tables(das::moveConfigFromHeaderFh(fhTb.header()));
+    das::FhDistillSampleConfig20 valFhCfg = fhSampleCfg;
+    if (valDecisions > 0) {
+      valFhCfg.base.numGames = std::max(100, std::min(sampleCfg.numGames, valDecisions / 35 + 100));
+      valFhCfg.base.maxDecisions = valDecisions;
+      valFhCfg.base.baseSeed = sampleCfg.baseSeed + 5000000ULL;
+    }
+    das::sampleTrainAndValDistillFhRt20(fhTb, tables, guideNn.isLoaded() ? &guideNn : nullptr,
+                                        fhSampleCfg, (valDecisions > 0) ? &valFhCfg : nullptr,
+                                        trainDs, valDs);
+    fhTb.clear();
+  } else if (isRtTb) {
     const das::DasRtMoveTables tables(das::moveConfigFromHeaderV4(rtTb.header()));
     trainDs = das::sampleDistillDatasetRt20(rtTb, tables, guideNn.isLoaded() ? &guideNn : nullptr,
                                             sampleCfg);
@@ -470,13 +627,35 @@ int main(int argc, char **argv) {
          trainDs.decisions.size(), static_cast<unsigned long long>(trainDs.totalSteps),
          static_cast<unsigned long long>(trainDs.skippedIncomplete), valDs.decisions.size(),
          sampSec);
+  if (isFhTb && !trainDs.decisions.empty()) {
+    size_t trEndgame = 0, vaEndgame = 0;
+    for (const auto &d : trainDs.decisions) {
+      if (d.lineCount >= fhSampleCfg.endgameStartLine) {
+        trEndgame++;
+      }
+    }
+    for (const auto &d : valDs.decisions) {
+      if (d.lineCount >= fhSampleCfg.endgameStartLine) {
+        vaEndgame++;
+      }
+    }
+    printf("  FH split (L>=%d): train=%zu/%zu (%.1f%%) | val=%zu/%zu (%.1f%%)\n",
+           fhSampleCfg.endgameStartLine, trEndgame, trainDs.decisions.size(),
+           100.0 * static_cast<double>(trEndgame) / static_cast<double>(trainDs.decisions.size()),
+           vaEndgame, valDs.decisions.size(),
+           valDs.decisions.empty() ? 0.0
+                                   : (100.0
+                                      * static_cast<double>(vaEndgame)
+                                      / static_cast<double>(valDs.decisions.size())));
+  }
   fflush(stdout);
 
   const size_t nParams =
       das::TinyDasNet::totalParams(das::NN_INPUT_DIM, trainCfg.h1, trainCfg.h2, trainCfg.outDim);
-  printf("Training TinyDasNet (%dx%d -> %d, %zu params, %.1f KB, epochs=%d, bs=%d, lr=%.1e, "
-         "T=%.2f, delta=%.2f)...\n",
-         trainCfg.h1, trainCfg.h2, trainCfg.outDim, nParams,
+  printf("Training TinyDasNet (%dx%d -> %d, %s, %zu params, %.1f KB, epochs=%d, bs=%d, lr=%.1e, "
+         "T=%.3f, delta=%.3f)...\n",
+         trainCfg.h1, trainCfg.h2, trainCfg.outDim,
+         trainCfg.isHorizonNormalized ? "SRNNF001" : "SRNNV001", nParams,
          static_cast<double>(nParams * sizeof(float)) / 1024.0, trainCfg.epochs, trainCfg.batchSize,
          trainCfg.lr, trainCfg.temperature, trainCfg.huberDelta);
   fflush(stdout);
@@ -489,12 +668,32 @@ int main(int argc, char **argv) {
     return 1;
   }
 
-  const das::NnEvalMetrics20 finalVal = das::evaluateNnOnDecisions20(
-      trained, valDs.decisions, trainCfg.gamma, nullptr, trainCfg.discountMode);
   const double totalSec =
       std::chrono::duration<double>(std::chrono::steady_clock::now() - tStart).count();
-  printf("DONE train_nn_20row -> %s\n"
-         "  Final val: MAE=%.4f | top1=%.2f%% | regret=%.4f | total=%.2fs\n",
-         outPath.c_str(), finalVal.valMae, finalVal.top1ExactPct, finalVal.meanRegret, totalSec);
+  if (isFhTb && !valDs.decisions.empty()) {
+    const das::NnSplitEvalMetrics20 splitVal = das::evaluateNnSplitOnDecisions20(
+        trained, valDs.decisions, trainCfg.gamma, fhSampleCfg.endgameStartLine, trainCfg.numThreads,
+        trainCfg.discountMode);
+    printf("DONE train_nn_20row -> %s\n"
+           "  Final val: MAE=%.4f | top1=%.2f%% | regret=%.4f | total=%.2fs\n",
+           outPath.c_str(), splitVal.overall.valMae, splitVal.overall.top1ExactPct,
+           splitVal.overall.meanRegret, totalSec);
+    if (splitVal.midCount > 0) {
+      printf("  Midgame val (L<%d, n=%zu):  MAE=%.4f | top1=%.2f%% | regret=%.4f\n",
+             fhSampleCfg.endgameStartLine, splitVal.midCount, splitVal.midgame.valMae,
+             splitVal.midgame.top1ExactPct, splitVal.midgame.meanRegret);
+    }
+    if (splitVal.endCount > 0) {
+      printf("  Endgame val (L>=%d, n=%zu): MAE=%.4f | top1=%.2f%% | regret=%.4f\n",
+             fhSampleCfg.endgameStartLine, splitVal.endCount, splitVal.endgame.valMae,
+             splitVal.endgame.top1ExactPct, splitVal.endgame.meanRegret);
+    }
+  } else {
+    const das::NnEvalMetrics20 finalVal = das::evaluateNnOnDecisions20(
+        trained, valDs.decisions, trainCfg.gamma, nullptr, trainCfg.discountMode);
+    printf("DONE train_nn_20row -> %s\n"
+           "  Final val: MAE=%.4f | top1=%.2f%% | regret=%.4f | total=%.2fs\n",
+           outPath.c_str(), finalVal.valMae, finalVal.top1ExactPct, finalVal.meanRegret, totalSec);
+  }
   return 0;
 }

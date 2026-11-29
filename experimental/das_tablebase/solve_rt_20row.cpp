@@ -265,6 +265,11 @@ int main(int argc, char **argv) {
       fprintf(stderr, "Error loading --boundary-nn: %s\n", err.c_str());
       return 1;
     }
+    if (boundaryNn.isHorizonNormalized) {
+      fprintf(stderr, "Error: --boundary-nn is an SRNNF001 finite-horizon net (requires stationary "
+                      "SRNNV001)\n");
+      return 1;
+    }
     if (boundaryNn.rngMode != cfg.base.rngMode || !das::nnSupportsDasBuckets(boundaryNn, K)) {
       fprintf(stderr, "Error: --boundary-nn rng/outDim (%d) incompatible with K=%d\n",
               boundaryNn.outDim, K);

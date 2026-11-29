@@ -7,6 +7,7 @@
 
 #include "nnue_20row.hpp"
 #include "solver_rt_20row.hpp"
+#include "tablebase_fh_20row.hpp"
 #include "tablebase_io_20row.hpp"
 
 #include <algorithm>
@@ -29,7 +30,8 @@ inline bool nnSupportsDasBuckets(const TinyDasNet &net, int numBuckets) noexcept
 
 // Raw (un-margined, un-gated) NN predictions in [n * K + k] layout.
 inline void evalNnRtRow(const TinyDasNet &net, const uint16_t rows[BOARD_ROWS], int numBuckets,
-                        float out[MAX_RT_VALUES_PER_BOARD]) noexcept {
+                        float out[MAX_RT_VALUES_PER_BOARD],
+                        const float horizon[3] = nullptr) noexcept {
   if (!nnSupportsDasBuckets(net, numBuckets)) {
     const int nOut = (numBuckets > 0 && numBuckets <= MAX_DAS_BUCKETS) ? (NUM_PIECES * numBuckets)
                                                                        : MAX_RT_VALUES_PER_BOARD;
@@ -39,13 +41,13 @@ inline void evalNnRtRow(const TinyDasNet &net, const uint16_t rows[BOARD_ROWS], 
   }
   if (net.outDim == NUM_PIECES) {
     float v[NUM_PIECES];
-    net.evalAll(rows, v);
+    net.evalAll(rows, v, horizon);
     for (int n = 0; n < NUM_PIECES; ++n)
       for (int k = 0; k < numBuckets; ++k)
         out[n * numBuckets + k] = v[n];
     return;
   }
-  net.evalAllRt(rows, out);
+  net.evalAllRt(rows, out, horizon);
 }
 
 struct NnSoftBoundaryEvalRt20 {
@@ -79,7 +81,8 @@ struct NnSoftBoundaryEvalRt20 {
 
 // Single-(piece, bucket) raw NN prediction; broadcasts 7-output nets across all buckets.
 inline float evalNnPieceBucket(const TinyDasNet &net, const uint16_t rows[BOARD_ROWS], int piece,
-                               int bucket, int numBuckets) noexcept {
+                               int bucket, int numBuckets,
+                               const float horizon[3] = nullptr) noexcept {
   if (!nnSupportsDasBuckets(net, numBuckets)
       || piece < 0
       || piece >= NUM_PIECES
@@ -88,16 +91,16 @@ inline float evalNnPieceBucket(const TinyDasNet &net, const uint16_t rows[BOARD_
     return 0.0f;
   }
   if (net.outDim == NUM_PIECES) {
-    return net.evalPiece(rows, piece);
+    return net.evalPiece(rows, piece, horizon);
   }
-  return net.evalPieceBucket(rows, piece, bucket);
+  return net.evalPieceBucket(rows, piece, bucket, horizon);
 }
 
 // Expected NN value over the next piece when `curPiece`'s lock leaves the next piece in `bucket`.
 // Uses TinyDasNet::evalBucket so only the 7 Layer-3 outputs for `bucket` are computed.
 inline double evalNnNextPieceExpectedRt(const TinyDasNet &net, const uint16_t rows[BOARD_ROWS],
-                                        RngMode mode, int curPiece, int bucket,
-                                        int numBuckets) noexcept {
+                                        RngMode mode, int curPiece, int bucket, int numBuckets,
+                                        const float horizon[3] = nullptr) noexcept {
   if (!nnSupportsDasBuckets(net, numBuckets)
       || curPiece < 0
       || curPiece >= NUM_PIECES
@@ -106,11 +109,31 @@ inline double evalNnNextPieceExpectedRt(const TinyDasNet &net, const uint16_t ro
     return 0.0;
   }
   float v7[NUM_PIECES];
-  net.evalBucket(rows, bucket, numBuckets, v7);
+  net.evalBucket(rows, bucket, numBuckets, v7, horizon);
   double acc = 0.0;
   for (int nx = 0; nx < NUM_PIECES; ++nx) {
     const double val = std::max(0.0, static_cast<double>(v7[nx]));
     acc += pieceTransitionProb(mode, curPiece, nx) * val;
+  }
+  return acc;
+}
+
+// Estimates E[V_stat(empty, full)] directly from a stationary NNUE when no stationary TB header is
+// available (avoids loading a redundant 1+ GB stationary TB just for its empty-board scale).
+inline double evalNnEmptyBoardExpectedRt(const TinyDasNet &net, int numBuckets,
+                                         RngMode rngMode) noexcept {
+  if (!nnSupportsDasBuckets(net, numBuckets) || net.isHorizonNormalized) {
+    return 0.0;
+  }
+  uint16_t emptyRows[BOARD_ROWS] = {};
+  float nnRow[MAX_RT_VALUES_PER_BOARD] = {};
+  evalNnRtRow(net, emptyRows, numBuckets, nnRow);
+  double acc = 0.0;
+  for (int c = 0; c < NUM_PIECES; ++c) {
+    const double v = static_cast<double>(nnRow[rtValueIndex(c, numBuckets - 1, numBuckets)]);
+    if (std::isfinite(v) && v > 0.0) {
+      acc += openingPieceProb(rngMode, c) * v;
+    }
   }
   return acc;
 }
@@ -448,7 +471,10 @@ inline DistillDataset20 sampleDistillDatasetRt20(const RtTbType &tb, const DasRt
                                                  const TinyDasNet *guideNn,
                                                  const DistillSampleConfig20 &cfg) {
   DistillDataset20 out{};
-  if (!tb.isLoaded() || cfg.numGames <= 0 || cfg.maxDecisions <= 0) {
+  if (!tb.isLoaded()
+      || cfg.numGames <= 0
+      || cfg.maxDecisions <= 0
+      || (guideNn != nullptr && guideNn->isHorizonNormalized)) {
     return out;
   }
   const int K = tb.numDasBuckets();
@@ -729,6 +755,574 @@ inline DistillDataset20 sampleDistillDatasetRt20(const RtTbType &tb, const DasRt
     }
   }
   return out;
+}
+
+struct FhDistillSampleConfig20 {
+  DistillSampleConfig20 base{};
+  // Slices >= endgameStartLine are kept at 100%; slices < endgameStartLine keep 1 in every
+  // midgameKeepStride steps (staggered deterministically per game) so tall endgame sell-outs get
+  // ~40% of the training budget while preserving authentic midgame->endgame board distributions.
+  int endgameStartLine = 215;
+  int midgameKeepStride = 4;
+  // Optional stationary E[V(0, full)] used when `guideNn` is a stationary SRNNV001 net (computed
+  // directly from `guideNn` on an empty board when <= 0).
+  double guideStatEmptyVal = 0.0;
+};
+
+// Deterministic (1T == MT) lockstep-line-band on-policy trajectory sampler for finite-horizon
+// SRTBS001 tablebases. Advances games in narrow line-count bands so a multi-slice mmap (e.g. 41 GB
+// across 100 slices) stays resident in RAM with ~1 sequential sweep per mega-batch, releasing
+// Deterministic (1T == MT) lockstep-line-band on-policy trajectory sampler for finite-horizon
+// SRTBS001 tablebases. Runs training and optional validation games together in ONE sequential
+// sweep across line bands (prefetching upcoming slices via MADV_WILLNEED and releasing completed
+// slices via sparse-anchor-safe adviseSlicesDontNeedBefore), keeping peak page-cache working set
+// ~3.5 GB even for 41 GB 100-slice tables. Targets are normalized by E[V(0, full, L)] into
+// [0, ~1.1] with exact featureVersion=2 horizon features [269..271].
+template <typename FhTbType>
+inline void sampleTrainAndValDistillFhRt20(const FhTbType &fhTb, const DasRtMoveTables &tables,
+                                           const TinyDasNet *guideNn,
+                                           const FhDistillSampleConfig20 &trainCfg,
+                                           const FhDistillSampleConfig20 *valCfg,
+                                           DistillDataset20 &trainOut, DistillDataset20 &valOut) {
+  trainOut = DistillDataset20{};
+  valOut = DistillDataset20{};
+  const DistillSampleConfig20 &tBase = trainCfg.base;
+  const bool wantTrain = (tBase.numGames > 0 && tBase.maxDecisions > 0);
+  const bool wantVal =
+      (valCfg != nullptr && valCfg->base.numGames > 0 && valCfg->base.maxDecisions > 0);
+  if (!fhTb.isLoaded() || (!wantTrain && !wantVal)) {
+    return;
+  }
+  const int K = fhTb.numDasBuckets();
+  const int vpb = NUM_PIECES * K;
+  const RngMode rngMode = fhTb.rngMode();
+  const int minLines = fhTb.minLines();
+  const int maxLines = fhTb.maxLines();
+  const int terminalLines = fhTb.terminalLines();
+  if (minLines < 0 || maxLines < minLines || terminalLines <= maxLines) {
+    return;
+  }
+
+  const auto transProb = detail::buildTransitionProbMatrix(rngMode);
+  const int threads = std::max(1, tBase.numThreads);
+  const int dangerMod = std::clamp(static_cast<int>(std::lround(tBase.dangerFrac * 100.0)), 0, 100);
+  const int recoverMod =
+      std::clamp(static_cast<int>(std::lround(tBase.recoverFrac * 100.0)), 0, 100 - dangerMod);
+  const int midgameStride = std::max(1, trainCfg.midgameKeepStride);
+  const bool hasGuide = (guideNn != nullptr && nnSupportsDasBuckets(*guideNn, K));
+  double guideStatEmpty =
+      (std::isfinite(trainCfg.guideStatEmptyVal) && trainCfg.guideStatEmptyVal > 0.0)
+          ? trainCfg.guideStatEmptyVal
+          : 0.0;
+  if (hasGuide && !guideNn->isHorizonNormalized && !(guideStatEmpty > 0.0)) {
+    guideStatEmpty = evalNnEmptyBoardExpectedRt(*guideNn, K, rngMode);
+  }
+  const bool useGuide = hasGuide && (guideNn->isHorizonNormalized || guideStatEmpty > 0.0);
+
+  // Precompute E[V(0, full, L)] and theoretical max score for L in [minLines .. maxLines].
+  const int lineSpan = maxLines - minLines + 1;
+  std::vector<double> emptyByOff(static_cast<size_t>(lineSpan), 0.0);
+  std::vector<double> theoMaxByOff(static_cast<size_t>(lineSpan), 0.0);
+  for (int l = minLines; l <= maxLines; ++l) {
+    const size_t off = static_cast<size_t>(l - minLines);
+    const double ev = fhTb.emptyBoardValueAt(l);
+    emptyByOff[off] = (std::isfinite(ev) && ev > 0.0) ? ev : 0.0;
+    theoMaxByOff[off] = fhTheoreticalMaxScore(l, terminalLines, 0.0);
+  }
+
+  constexpr int BAND_WIDTH = 4;
+  constexpr int MAX_MEGA_BATCH_GAMES = 16384;
+  const int totalTrainGames = wantTrain ? tBase.numGames : 0;
+  const int totalValGames = wantVal ? valCfg->base.numGames : 0;
+
+  struct GameSlot {
+    Rng rng{0ULL};
+    Board20 board = Board20::empty();
+    int curP = 0;
+    int nextP = 0;
+    int bucket = 0;
+    int lines = 0;
+    int step = 0;
+    int gameId = 0;
+    bool isVal = false;
+    bool isDanger = false;
+    double eps = 0.0;
+    bool alive = false;
+    uint64_t steps = 0;
+    uint64_t skipped = 0;
+  };
+
+  if (wantTrain) {
+    trainOut.decisions.reserve(static_cast<size_t>(tBase.maxDecisions));
+  }
+  if (wantVal) {
+    valOut.decisions.reserve(static_cast<size_t>(valCfg->base.maxDecisions));
+  }
+  detail::PersistentWorkerPool pool(threads);
+
+  struct alignas(128) WorkerScratch {
+    std::unique_ptr<RtDecisionWorkspace> ws;
+    std::vector<std::array<uint16_t, BOARD_ROWS>> cellRows;
+    std::vector<uint8_t> cellLc;
+    std::vector<int> bestBucketForCell;
+    std::vector<uint8_t> cellIsGuidedOut;
+    std::vector<double> inTbQ;
+    std::vector<double> rawNnQ;
+    std::vector<LabeledMoveCand20> candsBuf;
+    std::vector<int> order;
+  };
+  std::vector<WorkerScratch> workerScratch(static_cast<size_t>(threads));
+  for (auto &w : workerScratch) {
+    w.ws = std::make_unique<RtDecisionWorkspace>();
+    w.cellRows.resize(RtDecisionWorkspace::MAX_CELLS);
+    w.cellLc.resize(RtDecisionWorkspace::MAX_CELLS, 0);
+    w.bestBucketForCell.resize(RtDecisionWorkspace::MAX_CELLS, 0);
+    w.cellIsGuidedOut.resize(RtDecisionWorkspace::MAX_CELLS, 0);
+    if (useGuide) {
+      w.inTbQ.resize(static_cast<size_t>(RtDecisionWorkspace::MAX_CELLS) * MAX_RT_VALUES_PER_BOARD,
+                     0.0);
+      w.rawNnQ.resize(static_cast<size_t>(RtDecisionWorkspace::MAX_CELLS) * MAX_RT_VALUES_PER_BOARD,
+                      0.0);
+    }
+    w.candsBuf.reserve(RtDecisionWorkspace::MAX_CELLS);
+    w.order.resize(RtDecisionWorkspace::MAX_CELLS);
+  }
+
+  auto initGameSlot = [&](GameSlot &gs, int g, bool isVal, uint64_t baseSeed) {
+    const int gMod = static_cast<int>((static_cast<uint64_t>(g) * 37ULL) % 100ULL);
+    const bool isDanger = (gMod < dangerMod);
+    const bool isRecover = (!isDanger && gMod < dangerMod + recoverMod);
+    gs.rng = Rng(baseSeed + static_cast<uint64_t>(g) * 1009ULL);
+    gs.board = Board20::empty();
+    gs.curP = gs.rng.sampleOpeningPiece(rngMode);
+    gs.nextP = gs.rng.sampleNextPiece(rngMode, gs.curP);
+    gs.bucket = K - 1;
+    gs.lines = minLines;
+    gs.step = 0;
+    gs.gameId = g;
+    gs.isVal = isVal;
+    gs.isDanger = isDanger;
+    gs.eps = isDanger ? tBase.dangerEpsilon : (isRecover ? tBase.recoverEpsilon : 0.0);
+    gs.alive = true;
+    gs.steps = 0;
+    gs.skipped = 0;
+  };
+
+  int nextTrainG = 0;
+  int nextValG = 0;
+  std::vector<GameSlot> games;
+  std::vector<std::vector<LabeledDecision20>> perGame;
+
+  while (true) {
+    const bool needMoreTrain =
+        wantTrain
+        && (nextTrainG < totalTrainGames)
+        && (static_cast<int>(trainOut.decisions.size()) < tBase.maxDecisions);
+    const bool needMoreVal =
+        wantVal
+        && (nextValG < totalValGames)
+        && (static_cast<int>(valOut.decisions.size()) < valCfg->base.maxDecisions);
+    if (!needMoreTrain && !needMoreVal) {
+      break;
+    }
+
+    // Schedule validation games alongside the first training mega-batch so both share one sweep.
+    const int valTake = needMoreVal ? std::min(totalValGames - nextValG, MAX_MEGA_BATCH_GAMES) : 0;
+    const int trainTake = needMoreTrain ? std::min(totalTrainGames - nextTrainG,
+                                                   std::max(0, MAX_MEGA_BATCH_GAMES - valTake))
+                                        : 0;
+    const int batchCount = trainTake + valTake;
+    if (batchCount <= 0) {
+      break;
+    }
+
+    games.resize(static_cast<size_t>(batchCount));
+    perGame.resize(static_cast<size_t>(batchCount));
+    for (int i = 0; i < trainTake; ++i) {
+      initGameSlot(games[static_cast<size_t>(i)], nextTrainG + i, /*isVal=*/false, tBase.baseSeed);
+      perGame[static_cast<size_t>(i)].clear();
+    }
+    for (int i = 0; i < valTake; ++i) {
+      const int idx = trainTake + i;
+      initGameSlot(games[static_cast<size_t>(idx)], nextValG + i, /*isVal=*/true,
+                   valCfg->base.baseSeed);
+      perGame[static_cast<size_t>(idx)].clear();
+    }
+    nextTrainG += trainTake;
+    nextValG += valTake;
+
+    // Prefetch initial active window [minLines .. minLines + BAND_WIDTH + 3].
+    const int initPrefetchHi = std::min(maxLines, minLines + BAND_WIDTH + 3);
+    for (int l = minLines; l <= initPrefetchHi; ++l) {
+      fhTb.adviseSliceWillNeed(l);
+    }
+
+    for (int bandStart = minLines; bandStart <= maxLines; bandStart += BAND_WIDTH) {
+      const int bandEnd = std::min(maxLines + 1, bandStart + BAND_WIDTH);
+      // Prefetch upcoming slices needed by the next band so NVMe reads overlap compute.
+      const int prefLo = bandStart + BAND_WIDTH + 4;
+      const int prefHi = std::min(maxLines, bandEnd + BAND_WIDTH + 3);
+      for (int l = prefLo; l <= prefHi; ++l) {
+        fhTb.adviseSliceWillNeed(l);
+      }
+
+      std::atomic<int> nextLocal{0};
+      pool.run([&](int tid) {
+        WorkerScratch &w = workerScratch[static_cast<size_t>(tid)];
+        RtDecisionWorkspace *ws = w.ws.get();
+        float parentRow[MAX_RT_VALUES_PER_BOARD];
+        float childRow[MAX_RT_VALUES_PER_BOARD];
+        float nnRow[MAX_RT_VALUES_PER_BOARD];
+        float curHorizon[3];
+        float childHorizon[3];
+
+        while (true) {
+          const int chunkStart = nextLocal.fetch_add(4, std::memory_order_relaxed);
+          if (chunkStart >= batchCount) {
+            break;
+          }
+          const int chunkEnd = std::min(batchCount, chunkStart + 4);
+          for (int local = chunkStart; local < chunkEnd; ++local) {
+            GameSlot &gs = games[static_cast<size_t>(local)];
+            if (!gs.alive || gs.lines >= bandEnd) {
+              continue;
+            }
+            auto &gameVec = perGame[static_cast<size_t>(local)];
+
+            while (gs.alive && gs.lines < bandEnd && gs.step < tBase.maxPiecesPerGame) {
+              const int curLines = gs.lines;
+              if (curLines < minLines || curLines > maxLines || !fhTb.hasLineCount(curLines)) {
+                gs.alive = false;
+                break;
+              }
+              const double emptyCur = emptyByOff[static_cast<size_t>(curLines - minLines)];
+              if (!(emptyCur > 0.0)) {
+                gs.alive = false;
+                break;
+              }
+
+              const int repDas = dasBucketRepresentativeCharge(gs.bucket, K);
+              ws->search(tables, gs.board, gs.curP, &repDas, 1);
+              const int nCells = ws->numCells();
+              if (nCells == 0) {
+                gs.alive = false;
+                break;
+              }
+
+              const DasRtSearchResult &sr = ws->result(0);
+              for (int i = 0; i < nCells; ++i) {
+                w.bestBucketForCell[static_cast<size_t>(i)] = 0;
+              }
+              for (int e = 0; e < sr.numEarlyMoves; ++e) {
+                const int cl = ws->localCellOf(0, sr.earlyMoves[e].cellIdx);
+                const int kb = dasChargeToBucket(sr.earlyMoves[e].dasAfter, K);
+                if (kb > w.bestBucketForCell[static_cast<size_t>(cl)]) {
+                  w.bestBucketForCell[static_cast<size_t>(cl)] = kb;
+                }
+              }
+              const int totalAdjEdges = sr.adjMoveOffset[sr.numAdjStates];
+              for (int e = 0; e < totalAdjEdges; ++e) {
+                const int cl = ws->localCellOf(0, sr.adjEdges[e].cellIdx);
+                const int kb = dasChargeToBucket(sr.adjEdges[e].dasAfter, K);
+                if (kb > w.bestBucketForCell[static_cast<size_t>(cl)]) {
+                  w.bestBucketForCell[static_cast<size_t>(cl)] = kb;
+                }
+              }
+
+              const bool keepStep = (curLines >= trainCfg.endgameStartLine)
+                                    || (midgameStride <= 1)
+                                    || ((gs.step % midgameStride) == (gs.gameId % midgameStride));
+
+              double stepRew[5] = {};
+              double stepContScale[5] = {};
+              if (keepStep) {
+                for (int lc = 0; lc <= 4; ++lc) {
+                  stepRew[lc] = fhRewardAtLines18Start(curLines, lc) / emptyCur;
+                  const int nl = curLines + lc;
+                  if (nl < terminalLines && nl >= minLines && nl <= maxLines) {
+                    const double eNext = emptyByOff[static_cast<size_t>(nl - minLines)];
+                    stepContScale[lc] = (eNext > 0.0) ? (eNext / emptyCur) : 0.0;
+                  } else {
+                    stepContScale[lc] = 0.0;
+                  }
+                }
+              }
+
+              double bestQ = -std::numeric_limits<double>::infinity();
+              double minQ = std::numeric_limits<double>::infinity();
+              bool hasTerminalCand = false;
+              bool anyNonZeroContScale = false;
+              bool anyInTb = false;
+              w.candsBuf.clear();
+
+              for (int i = 0; i < nCells; ++i) {
+                auto &afterRows = w.cellRows[static_cast<size_t>(i)];
+                const uint8_t lc = ws->computeAfterRows(gs.board, gs.curP, i, afterRows.data());
+                w.cellLc[static_cast<size_t>(i)] = lc;
+                const double rew = fhRewardAtLines18Start(curLines, lc);
+                const int nextLines = curLines + static_cast<int>(lc);
+                const int kb = w.bestBucketForCell[static_cast<size_t>(i)];
+                const int outIdx = rtValueIndex(gs.nextP, kb, K);
+                double *qc = ws->q(i);
+                w.cellIsGuidedOut[static_cast<size_t>(i)] = 0;
+
+                if (nextLines >= terminalLines) {
+                  anyInTb = true;
+                  for (int o = 0; o < vpb; ++o) {
+                    qc[o] = rew;
+                  }
+                  if (keepStep) {
+                    const double qNorm = stepRew[lc];
+                    LabeledMoveCand20 cand{};
+                    cand.afterRows = afterRows;
+                    cand.linesCleared = lc;
+                    cand.outIdx = static_cast<uint8_t>(outIdx);
+                    cand.superviseChildVal = false;
+                    cand.qStar = qNorm;
+                    cand.childValTarget = 0.0;
+                    w.candsBuf.push_back(cand);
+                    if (qNorm > bestQ)
+                      bestQ = qNorm;
+                    if (qNorm < minQ)
+                      minQ = qNorm;
+                  }
+                  continue;
+                }
+
+                const int startRow =
+                    (lc == 0) ? std::max(0, std::min(static_cast<int>(gs.board.topNonEmptyRow),
+                                                     static_cast<int>(ws->cell(i).y)))
+                              : 0;
+                BoardKey afterKey;
+                const bool fitsKey = encodeBoardKey(afterRows.data(), afterKey, startRow);
+                const bool inTb = fitsKey && fhTb.lookupSlice(nextLines, afterKey, childRow);
+                const double emptyNext = (nextLines >= minLines && nextLines <= maxLines)
+                                             ? emptyByOff[static_cast<size_t>(nextLines - minLines)]
+                                             : 0.0;
+
+                if (inTb) {
+                  anyInTb = true;
+                  for (int o = 0; o < vpb; ++o) {
+                    qc[o] = rew + static_cast<double>(childRow[o]);
+                  }
+                  if (keepStep && emptyNext > 0.0) {
+                    const double childNorm = static_cast<double>(childRow[outIdx]) / emptyNext;
+                    const double qNorm = stepRew[lc] + stepContScale[lc] * childNorm;
+                    LabeledMoveCand20 cand{};
+                    cand.afterRows = afterRows;
+                    cand.linesCleared = lc;
+                    cand.outIdx = static_cast<uint8_t>(outIdx);
+                    cand.superviseChildVal = true;
+                    cand.qStar = qNorm;
+                    cand.childValTarget = childNorm;
+                    w.candsBuf.push_back(cand);
+                    anyNonZeroContScale = true;
+                    if (qNorm > bestQ)
+                      bestQ = qNorm;
+                    if (qNorm < minQ)
+                      minQ = qNorm;
+                  }
+                } else {
+                  for (int o = 0; o < vpb; ++o) {
+                    qc[o] = rew;
+                  }
+                  const bool topClear =
+                      ((afterRows[0] | afterRows[1] | afterRows[2]) & FULL_ROW_MASK) == 0U;
+                  const Board20 bAfter =
+                      topClear ? Board20::empty() : Board20::fromRows(afterRows.data());
+                  const bool nextCanPlay =
+                      topClear
+                      || !collides20(bAfter, gs.nextP, SPAWN_COL, PIECES_20[gs.nextP].initialY, 0);
+                  if (keepStep
+                      && !nextCanPlay
+                      && tBase.includeTerminalOutMoves
+                      && emptyNext > 0.0) {
+                    hasTerminalCand = true;
+                    anyNonZeroContScale = true;
+                    const double rewNorm = stepRew[lc];
+                    LabeledMoveCand20 cand{};
+                    cand.afterRows = afterRows;
+                    cand.linesCleared = lc;
+                    cand.outIdx = static_cast<uint8_t>(outIdx);
+                    cand.superviseChildVal = true;
+                    cand.qStar = rewNorm;
+                    cand.childValTarget = 0.0;
+                    w.candsBuf.push_back(cand);
+                    if (rewNorm > bestQ)
+                      bestQ = rewNorm;
+                    if (rewNorm < minQ)
+                      minQ = rewNorm;
+                  }
+                  if (useGuide && fitsKey && emptyNext > 0.0) {
+                    w.cellIsGuidedOut[static_cast<size_t>(i)] = 1;
+                    double *inDst = &w.inTbQ[static_cast<size_t>(i) * MAX_RT_VALUES_PER_BOARD];
+                    double *rawDst = &w.rawNnQ[static_cast<size_t>(i) * MAX_RT_VALUES_PER_BOARD];
+                    for (int o = 0; o < vpb; ++o) {
+                      inDst[o] = rew;
+                      rawDst[o] = rew;
+                    }
+                    const float *hPtr = nullptr;
+                    if (guideNn->isHorizonNormalized) {
+                      fillFhHorizonFeatures(nextLines, terminalLines, childHorizon);
+                      hPtr = childHorizon;
+                    }
+                    evalNnRtRow(*guideNn, afterRows.data(), K, nnRow, hPtr);
+                    const double scalePts =
+                        guideNn->isHorizonNormalized ? emptyNext : (emptyNext / guideStatEmpty);
+                    const double capPts = theoMaxByOff[static_cast<size_t>(nextLines - minLines)];
+                    for (int n = 0; n < NUM_PIECES; ++n) {
+                      const bool canSpawn =
+                          (n == gs.nextP)
+                              ? nextCanPlay
+                              : (topClear
+                                 || !collides20(bAfter, n, SPAWN_COL, PIECES_20[n].initialY, 0));
+                      if (!canSpawn) {
+                        continue;
+                      }
+                      for (int k = 0; k < K; ++k) {
+                        const int o = rtValueIndex(n, k, K);
+                        const double est = std::max(0.0, static_cast<double>(nnRow[o]));
+                        rawDst[o] = rew + std::min(capPts, est * scalePts);
+                        inDst[o] =
+                            rew
+                            + std::min(capPts, std::max(0.0, est - tBase.rolloutMargin) * scalePts);
+                      }
+                    }
+                  }
+                }
+              }
+
+              if (useGuide) {
+                for (int i = 0; i < nCells; ++i) {
+                  if (w.cellIsGuidedOut[static_cast<size_t>(i)] == 0U) {
+                    continue;
+                  }
+                  const double *src =
+                      anyInTb ? &w.inTbQ[static_cast<size_t>(i) * MAX_RT_VALUES_PER_BOARD]
+                              : &w.rawNnQ[static_cast<size_t>(i) * MAX_RT_VALUES_PER_BOARD];
+                  std::memcpy(ws->q(i), src, static_cast<size_t>(vpb) * sizeof(double));
+                }
+              }
+
+              if (keepStep) {
+                const bool hasRank =
+                    (w.candsBuf.size() >= 2 && bestQ > minQ + 1e-9 && anyNonZeroContScale);
+                if (!hasRank && !hasTerminalCand) {
+                  gs.skipped++;
+                } else {
+                  LabeledDecision20 sample{};
+                  std::memcpy(sample.rows.data(), gs.board.rows(), sizeof(uint16_t) * BOARD_ROWS);
+                  sample.curPiece = gs.curP;
+                  sample.nextPiece = gs.nextP;
+                  sample.lineCount = curLines;
+                  sample.terminalLines = terminalLines;
+                  sample.hasRankingSignal = hasRank;
+                  sample.hasHorizon = true;
+                  sample.vStarDim = static_cast<uint8_t>(vpb);
+                  fillFhHorizonFeatures(curLines, terminalLines, curHorizon);
+                  sample.horizon = {curHorizon[0], curHorizon[1], curHorizon[2]};
+                  for (int lc = 0; lc <= 4; ++lc) {
+                    sample.stepRew[static_cast<size_t>(lc)] = stepRew[lc];
+                    sample.stepContScale[static_cast<size_t>(lc)] = stepContScale[lc];
+                  }
+                  BoardKey parentKey;
+                  if (encodeBoardKey(gs.board.rows(), parentKey, gs.board.topNonEmptyRow)
+                      && fhTb.lookupSlice(curLines, parentKey, parentRow)) {
+                    sample.boardInTb = true;
+                    for (int o = 0; o < vpb; ++o) {
+                      sample.vStar[static_cast<size_t>(o)] =
+                          static_cast<float>(static_cast<double>(parentRow[o]) / emptyCur);
+                    }
+                  }
+                  sample.bestQStar = bestQ;
+                  sample.moves.assign(w.candsBuf.begin(), w.candsBuf.end());
+                  gameVec.push_back(std::move(sample));
+                }
+              }
+
+              // Advance rollout state.
+              int pickCell = 0;
+              int pickBucket = w.bestBucketForCell[0];
+              if (gs.eps > 0.0 && nCells > 1 && gs.rng.nextUniform01() < gs.eps) {
+                if (gs.isDanger) {
+                  pickCell = gs.rng.nextInt(nCells);
+                  pickBucket = w.bestBucketForCell[static_cast<size_t>(pickCell)];
+                } else {
+                  for (int i = 0; i < nCells; ++i) {
+                    w.order[static_cast<size_t>(i)] = i;
+                  }
+                  const int hi = std::min(nCells, std::max(2, tBase.exploreTopK));
+                  std::partial_sort(
+                      w.order.begin(), w.order.begin() + hi, w.order.begin() + nCells,
+                      [&](int a, int b) {
+                        const double sa = ws->q(a)[rtValueIndex(
+                            gs.nextP, w.bestBucketForCell[static_cast<size_t>(a)], K)];
+                        const double sb = ws->q(b)[rtValueIndex(
+                            gs.nextP, w.bestBucketForCell[static_cast<size_t>(b)], K)];
+                        return (sa != sb) ? (sa > sb) : (a < b);
+                      });
+                  pickCell = w.order[static_cast<size_t>(1 + gs.rng.nextInt(hi - 1))];
+                  pickBucket = w.bestBucketForCell[static_cast<size_t>(pickCell)];
+                }
+              } else {
+                const RtDecisionWorkspace::Choice ch =
+                    ws->chooseAction(0, K, transProb[static_cast<size_t>(gs.curP)]);
+                if (!ch.any) {
+                  gs.alive = false;
+                  break;
+                }
+                pickCell = ch.cellForNext[gs.nextP];
+                pickBucket = ch.bucketForNext[gs.nextP];
+              }
+
+              gs.board = Board20::fromRows(w.cellRows[static_cast<size_t>(pickCell)].data());
+              gs.bucket = pickBucket;
+              gs.lines += static_cast<int>(w.cellLc[static_cast<size_t>(pickCell)]);
+              gs.step++;
+              gs.steps++;
+              gs.curP = gs.nextP;
+              gs.nextP = gs.rng.sampleNextPiece(rngMode, gs.curP);
+              if (gs.lines >= terminalLines || !fhTb.hasLineCount(gs.lines)) {
+                gs.alive = false;
+              }
+            }
+          }
+        }
+      });
+
+      // Sparse-anchor-safe eviction of slices no longer needed at lines >= bandEnd.
+      fhTb.adviseSlicesDontNeedBefore(bandStart, bandEnd);
+    }
+
+    for (int local = 0; local < batchCount; ++local) {
+      const GameSlot &gs = games[static_cast<size_t>(local)];
+      DistillDataset20 &dst = gs.isVal ? valOut : trainOut;
+      const int maxDec = gs.isVal ? valCfg->base.maxDecisions : tBase.maxDecisions;
+      if (static_cast<int>(dst.decisions.size()) >= maxDec) {
+        perGame[static_cast<size_t>(local)].clear();
+        continue;
+      }
+      dst.totalSteps += gs.steps;
+      dst.skippedIncomplete += gs.skipped;
+      for (auto &s : perGame[static_cast<size_t>(local)]) {
+        if (static_cast<int>(dst.decisions.size()) >= maxDec) {
+          break;
+        }
+        dst.decisions.push_back(std::move(s));
+      }
+      perGame[static_cast<size_t>(local)].clear();
+    }
+  }
+}
+
+template <typename FhTbType>
+inline DistillDataset20
+sampleDistillDatasetFhRt20(const FhTbType &fhTb, const DasRtMoveTables &tables,
+                           const TinyDasNet *guideNn, const FhDistillSampleConfig20 &fhCfg) {
+  DistillDataset20 trainOut{};
+  DistillDataset20 valUnused{};
+  sampleTrainAndValDistillFhRt20(fhTb, tables, guideNn, fhCfg, nullptr, trainOut, valUnused);
+  return trainOut;
 }
 
 } // namespace das

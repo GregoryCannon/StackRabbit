@@ -973,6 +973,100 @@ public:
 #endif
   }
 
+  // Releases interior pages of an exact slice's payload by directory index.
+  void adviseSliceIdxDontNeed(int sIdx) const noexcept {
+#ifndef _WIN32
+    if (mapAddr_ == nullptr
+        || sIdx < 0
+        || sIdx >= static_cast<int>(dir_.size())
+        || header_.numBoards == 0) {
+      return;
+    }
+    const long ps = ::sysconf(_SC_PAGESIZE);
+    if (ps <= 0) {
+      return;
+    }
+    const uint64_t page = static_cast<uint64_t>(ps);
+    const uint64_t sliceBytes = header_.numBoards * static_cast<uint64_t>(vpb_) * sizeof(uint16_t);
+    const uint64_t off = dir_[static_cast<size_t>(sIdx)].dataOffset;
+    const uint64_t start = ((off + page - 1ULL) / page) * page;
+    const uint64_t end = ((off + sliceBytes) / page) * page;
+    if (end > start && end <= static_cast<uint64_t>(mapSize_)) {
+      ::madvise(static_cast<uint8_t *>(mapAddr_) + start, static_cast<size_t>(end - start),
+                MADV_DONTNEED);
+    }
+#else
+    (void)sIdx;
+#endif
+  }
+
+  // Releases interior pages of an exact slice's payload (used during lockstep-band sweeps).
+  void adviseSliceDontNeed(int lineCount) const noexcept {
+    adviseSliceIdxDontNeed(exactSliceIndex(lineCount));
+  }
+
+  // Releases exact slices that are no longer needed for any lookup at `line >= nextMinLine`
+  // (sparse-anchor safe: keeps an anchor slice resident while higher lines still interpolate it).
+  void adviseSlicesDontNeedBefore(int prevBandStart, int nextMinLine) const noexcept {
+    if (!loaded_) {
+      return;
+    }
+    for (int s = 0; s < static_cast<int>(dir_.size()); ++s) {
+      const int l = static_cast<int>(dir_[static_cast<size_t>(s)].lineCount);
+      if (l >= nextMinLine) {
+        break;
+      }
+      const bool nextStillNeeds =
+          (s + 1 < static_cast<int>(dir_.size()))
+          && (static_cast<int>(dir_[static_cast<size_t>(s + 1)].lineCount) > nextMinLine);
+      if (nextStillNeeds) {
+        continue;
+      }
+      const bool wasAlreadyEvicted =
+          (l < prevBandStart)
+          && (s + 1 == static_cast<int>(dir_.size())
+              || static_cast<int>(dir_[static_cast<size_t>(s + 1)].lineCount) <= prevBandStart);
+      if (!wasAlreadyEvicted) {
+        adviseSliceIdxDontNeed(s);
+      }
+    }
+  }
+
+  // Prefetches the exact slice(s) required for `lineCount` via MADV_WILLNEED so lockstep-band
+  // sweeps stream sequential NVMe reads instead of incurring synchronous 16 KB major page faults.
+  void adviseSliceWillNeed(int lineCount) const noexcept {
+#ifndef _WIN32
+    if (!loaded_ || mapAddr_ == nullptr || !hasLineCount(lineCount) || header_.numBoards == 0) {
+      return;
+    }
+    const long ps = ::sysconf(_SC_PAGESIZE);
+    if (ps <= 0) {
+      return;
+    }
+    const uint64_t page = static_cast<uint64_t>(ps);
+    const uint64_t sliceBytes = header_.numBoards * static_cast<uint64_t>(vpb_) * sizeof(uint16_t);
+    auto prefetchIdx = [&](int sIdx) {
+      if (sIdx < 0 || sIdx >= static_cast<int>(dir_.size())) {
+        return;
+      }
+      const uint64_t off = dir_[static_cast<size_t>(sIdx)].dataOffset;
+      const uint64_t start = (off / page) * page;
+      const uint64_t end = std::min<uint64_t>(static_cast<uint64_t>(mapSize_), off + sliceBytes);
+      if (end > start) {
+        ::madvise(static_cast<uint8_t *>(mapAddr_) + start, static_cast<size_t>(end - start),
+                  MADV_WILLNEED);
+      }
+    };
+    const LineInterpEntry &e = lineInterp_[static_cast<size_t>(lineCount - minLines())];
+    prefetchIdx(e.loIdx);
+    if (e.hiIdx != e.loIdx) {
+      prefetchIdx(e.hiIdx);
+    }
+#else
+    (void)lineCount;
+#endif
+  }
+
   bool isLoaded() const noexcept { return loaded_; }
   const TablebaseHeaderFh &header() const noexcept { return header_; }
   uint64_t size() const noexcept { return loaded_ ? header_.numBoards : 0; }
@@ -1364,6 +1458,11 @@ public:
   double emptyBoardValueAt(int lineCount) const noexcept {
     return mapped_.emptyBoardValueAt(lineCount);
   }
+  void adviseSliceDontNeed(int lineCount) const noexcept { mapped_.adviseSliceDontNeed(lineCount); }
+  void adviseSlicesDontNeedBefore(int prevBandStart, int nextMinLine) const noexcept {
+    mapped_.adviseSlicesDontNeedBefore(prevBandStart, nextMinLine);
+  }
+  void adviseSliceWillNeed(int lineCount) const noexcept { mapped_.adviseSliceWillNeed(lineCount); }
 
   bool contains(BoardKey key) const noexcept {
     return mapped_.isLoaded() && index_.find(key) != INVALID_BOARD_ID;

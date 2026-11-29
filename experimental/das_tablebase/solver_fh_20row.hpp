@@ -260,6 +260,8 @@ inline const char *validateSolveFhConfig(const SolveFhConfig20 &cfg,
   if (!std::isfinite(cfg.outBoundaryScale) || cfg.outBoundaryScale <= 0.0f)
     return "Invalid outBoundaryScale (must be finite > 0)";
   if (boundaryNn != nullptr && boundaryNn->isLoaded()) {
+    if (boundaryNn->isHorizonNormalized)
+      return "Boundary NNUE must be a stationary SRNNV001 net (SRNNF001 is unsupported)";
     if (boundaryNn->rngMode != cfg.rngMode)
       return "Boundary NNUE rngMode does not match solver rngMode";
     if (!nnSupportsDasBuckets(*boundaryNn, cfg.numDasBuckets))

@@ -628,6 +628,11 @@ int main(int argc, char **argv) {
         fprintf(stderr, "Error loading --nn: %s\n", err.c_str());
         return 1;
       }
+      if (nn.isHorizonNormalized) {
+        fprintf(stderr,
+                "Error: --nn is an SRNNF001 finite-horizon net (requires stationary SRNNV001)\n");
+        return 1;
+      }
       if (nn.rngMode != cli.gen.rngMode) {
         fprintf(stderr, "Error: --nn rng (%s) does not match CLI (%s)\n",
                 das::rngModeName(nn.rngMode), das::rngModeName(cli.gen.rngMode));

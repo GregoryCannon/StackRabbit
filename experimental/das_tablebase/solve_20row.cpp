@@ -293,6 +293,11 @@ int main(int argc, char **argv) {
       fprintf(stderr, "Error loading --boundary-nn: %s\n", err.c_str());
       return 1;
     }
+    if (boundaryNn.isHorizonNormalized) {
+      fprintf(stderr, "Error: --boundary-nn is an SRNNF001 finite-horizon net (requires stationary "
+                      "SRNNV001)\n");
+      return 1;
+    }
     if (boundaryNn.rngMode != cfg.rngMode) {
       fprintf(stderr, "Error: --boundary-nn rng (%s) does not match CLI (%s)\n",
               das::rngModeName(boundaryNn.rngMode), das::rngModeName(cfg.rngMode));

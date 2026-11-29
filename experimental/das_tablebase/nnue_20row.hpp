@@ -42,12 +42,15 @@ namespace das {
 //                clearability, transitions, wells, right-well Tetris readiness, L19 tap reach)
 //   [269..271] : 3 line-count horizon features (0.0 in stationary mode)
 //
-// Weight layout (SRNNV001):
+// Weight layout (SRNNV001 / SRNNF001):
 //   W1: [inDim x h1]  (skips zero cells & zero features; contiguous SIMD over h1)
 //   W2: [h1 x h2]     (branchless SIMD over h2; specialized for 128x64 and 256x64)
 //   W3: [outDim x h2] (contiguous 4-lane dot product over h2; evalPiece reads 1 row)
 
 inline constexpr char NN_FILE_MAGIC[8] = {'S', 'R', 'N', 'N', 'V', '0', '0', '1'};
+// Finite-horizon line-aware NNUE predicting normalized V(b, c, d, L) / E[V(0, full, L)] using the
+// 3 reserved featureVersion=2 horizon slots [NN_FEAT_HORIZON_OFF .. +2].
+inline constexpr char NN_FH_FILE_MAGIC[8] = {'S', 'R', 'N', 'N', 'F', '0', '0', '1'};
 inline constexpr uint32_t NN_FEATURE_VERSION_20 = 2U;
 inline constexpr int NN_FEAT_CELLS_OFF = 0;
 inline constexpr int NN_FEAT_HEIGHTS_OFF = 200;
@@ -347,6 +350,7 @@ public:
   int h2 = 0;
   int outDim = NUM_PIECES;
   RngMode rngMode = RngMode::Nes;
+  bool isHorizonNormalized = false;
   std::vector<float> params;
 
   static size_t totalParams(int inD, int hid1, int hid2, int outD = NUM_PIECES) noexcept {
@@ -386,7 +390,8 @@ public:
     return offW3() + static_cast<size_t>(outDim) * static_cast<size_t>(h2);
   }
 
-  void initRandom(int hid1, int hid2, RngMode mode, uint64_t seed, int outD = NUM_PIECES) {
+  void initRandom(int hid1, int hid2, RngMode mode, uint64_t seed, int outD = NUM_PIECES,
+                  bool horizonNormalized = false) {
     assert(hid1 > 0 && hid1 <= NN_MAX_HIDDEN_DIM);
     assert(hid2 > 0 && hid2 <= NN_MAX_HIDDEN_DIM);
     assert(isValidNnOutDim(outD));
@@ -395,6 +400,7 @@ public:
     h2 = hid2;
     outDim = outD;
     rngMode = mode;
+    isHorizonNormalized = horizonNormalized;
     params.assign(totalParams(inDim, h1, h2, outDim), 0.0f);
 
     Rng rng(seed);
@@ -427,6 +433,7 @@ public:
     out.h2 = h2;
     out.outDim = NUM_PIECES * numBuckets;
     out.rngMode = rngMode;
+    out.isHorizonNormalized = isHorizonNormalized;
     out.params.assign(totalParams(out.inDim, out.h1, out.h2, out.outDim), 0.0f);
     // W1, b1, W2, b2 share offsets; only the output layer is widened.
     std::copy(params.begin(), params.begin() + static_cast<std::ptrdiff_t>(offW3()),
@@ -440,6 +447,21 @@ public:
                   out.params.begin() + static_cast<std::ptrdiff_t>(out.offW3() + o * rowLen));
         out.params[out.offB3() + o] = params[offB3() + static_cast<size_t>(c)];
       }
+    }
+    return out;
+  }
+
+  // Returns a copy with Layer-3 weights and biases scaled by `scale` (used to warm-start a
+  // normalized finite-horizon net directly from a stationary SRNNV001 checkpoint).
+  TinyDasNet scaledOutputCopy(float scale, bool horizonNormalized) const {
+    TinyDasNet out;
+    if (!isLoaded() || !std::isfinite(scale) || !(scale > 0.0f)) {
+      return out;
+    }
+    out = *this;
+    out.isHorizonNormalized = horizonNormalized;
+    for (size_t i = out.offW3(); i < out.params.size(); ++i) {
+      out.params[i] *= scale;
     }
     return out;
   }
@@ -571,7 +593,8 @@ public:
       return false;
     }
     TinyNnHeader hdr{};
-    std::memcpy(hdr.magic, NN_FILE_MAGIC, sizeof(NN_FILE_MAGIC));
+    std::memcpy(hdr.magic, isHorizonNormalized ? NN_FH_FILE_MAGIC : NN_FILE_MAGIC,
+                sizeof(NN_FILE_MAGIC));
     hdr.featureVersion = NN_FEATURE_VERSION_20;
     hdr.inDim = static_cast<uint32_t>(inDim);
     hdr.h1 = static_cast<uint32_t>(h1);
@@ -606,9 +629,13 @@ public:
     in.seekg(0, std::ios::beg);
     TinyNnHeader hdr{};
     in.read(reinterpret_cast<char *>(&hdr), sizeof(hdr));
-    if (!in.good() || std::memcmp(hdr.magic, NN_FILE_MAGIC, sizeof(NN_FILE_MAGIC)) != 0) {
+    const bool isStatMagic =
+        in.good() && std::memcmp(hdr.magic, NN_FILE_MAGIC, sizeof(NN_FILE_MAGIC)) == 0;
+    const bool isFhMagic =
+        in.good() && std::memcmp(hdr.magic, NN_FH_FILE_MAGIC, sizeof(NN_FH_FILE_MAGIC)) == 0;
+    if (!isStatMagic && !isFhMagic) {
       if (errOut)
-        *errOut = "Invalid SRNNV001 magic in: " + path;
+        *errOut = "Invalid SRNNV001/SRNNF001 magic in: " + path;
       return false;
     }
     if (hdr.featureVersion != NN_FEATURE_VERSION_20
@@ -654,6 +681,7 @@ public:
     h2 = static_cast<int>(hdr.h2);
     outDim = static_cast<int>(hdr.outDim);
     rngMode = (hdr.rngMode == 1U) ? RngMode::Nes : RngMode::Uniform;
+    isHorizonNormalized = isFhMagic;
     params = std::move(loaded);
     return true;
   }
@@ -1162,7 +1190,11 @@ chooseHybridMove20(const Board20 &board, int curPiece, int nextPiece, int gravit
                    NnSearchConfig20 outCfg = {},
                    DiscountMode discountMode = DiscountMode::PerPiece) noexcept {
   HybridMoveChoice20 out{};
-  if (curPiece < 0 || curPiece >= NUM_PIECES || nextPiece < 0 || nextPiece >= NUM_PIECES) {
+  if (curPiece < 0
+      || curPiece >= NUM_PIECES
+      || nextPiece < 0
+      || nextPiece >= NUM_PIECES
+      || (nn != nullptr && nn->isHorizonNormalized)) {
     return out;
   }
   PlacementList pl;
@@ -1512,17 +1544,30 @@ struct LabeledMoveCand20 {
   // Net output supervised by childValTarget / ranked by qStar. NN_OUT_IDX_NEXT_PIECE selects the
   // 7-value output of the decision's nextPiece; otherwise must be < the trained net's outDim.
   uint8_t outIdx = NN_OUT_IDX_NEXT_PIECE;
-  double qStar = 0.0;          // r_m + gamma * V_tb(b', nextPiece) (or r_m + 0.0 for ply-2 top-out)
-  double childValTarget = 0.0; // V_tb(b', nextPiece) (or 0.0 for ply-2 top-out)
+  // False for exact-terminal clears (L' >= terminalLines) so child Huber skips post-cap boards
+  // while Boltzmann ranking still compares against their exact terminal reward.
+  bool superviseChildVal = true;
+  double qStar = 0.0;          // r_m + contScale * V_tb(b', ...) (or r_m for terminal/top-out)
+  double childValTarget = 0.0; // V_tb(b', ...) (or 0.0 for ply-2 top-out)
 };
+static_assert(sizeof(LabeledMoveCand20) == 64, "Keep LabeledMoveCand20 compact at 64 bytes");
 
 struct LabeledDecision20 {
   std::array<uint16_t, BOARD_ROWS> rows{};
   int curPiece = 0;
   int nextPiece = 0;
+  int lineCount = -1;    // Line count L >= 0 for finite-horizon decisions (-1 stationary)
+  int terminalLines = 0; // Terminal line cap (e.g. 230) when hasHorizon is true
   bool boardInTb = false;
   bool hasRankingSignal = true;  // False for pure-terminal top-out supervision (childVal loss only)
+  bool hasHorizon = false;       // True: pass horizon/childHorizon & use stepRew/stepContScale
   uint8_t vStarDim = NUM_PIECES; // Number of valid parent vStar entries (7 or 7 * numDasBuckets)
+  std::array<float, 3> horizon{}; // Parent horizon features [269..271] when hasHorizon is true
+  // Per-line-clear (lc in 0..4) normalized reward and continuation scale when hasHorizon is true:
+  //   stepRew[lc]       = fhRewardAtLines18Start(L, lc) / E[V(0, full, L)]
+  //   stepContScale[lc] = (L + lc < terminalLines) ? E[V(0, full, L + lc)] / E[V(0, full, L)] : 0
+  std::array<double, 5> stepRew{};
+  std::array<double, 5> stepContScale{};
   // Parent value targets; the first net.outDim entries are supervised (index c * K + k).
   std::array<float, NN_MAX_OUT_DIM> vStar{};
   double bestQStar = 0.0;
@@ -1541,12 +1586,36 @@ inline int effectiveOutIdx20(const TinyDasNet &net, const LabeledDecision20 &d,
 
 } // namespace detail
 
-// Returns false (with a message) if any decision's vStarDim (when boardInTb) or any candidate's
-// output index is invalid for a net with `outDim` outputs.
+// Returns false (with a message) if any decision's vStarDim (when boardInTb), horizon mode (when
+// expectedHorizon >= 0: 0 = stationary, 1 = finite-horizon), or candidate outIdx/linesCleared is
+// invalid for a net with `outDim` outputs.
 inline bool validateDecisionOutIdx20(const std::vector<LabeledDecision20> &data, int outDim,
-                                     std::string *errOut = nullptr) {
+                                     std::string *errOut = nullptr, int expectedHorizon = -1) {
   for (size_t i = 0; i < data.size(); ++i) {
     const auto &d = data[i];
+    if (expectedHorizon >= 0 && d.hasHorizon != (expectedHorizon != 0)) {
+      if (errOut) {
+        *errOut = "Decision "
+                  + std::to_string(i)
+                  + " hasHorizon="
+                  + (d.hasHorizon ? "true" : "false")
+                  + " does not match expected "
+                  + (expectedHorizon != 0 ? "true" : "false");
+      }
+      return false;
+    }
+    if (d.hasHorizon && (d.lineCount < 0 || d.terminalLines <= d.lineCount)) {
+      if (errOut) {
+        *errOut = "Decision "
+                  + std::to_string(i)
+                  + " has invalid FH lineCount/terminalLines ("
+                  + std::to_string(d.lineCount)
+                  + "/"
+                  + std::to_string(d.terminalLines)
+                  + ")";
+      }
+      return false;
+    }
     if (d.boardInTb && static_cast<int>(d.vStarDim) != outDim) {
       if (errOut) {
         *errOut = "Decision "
@@ -1559,6 +1628,15 @@ inline bool validateDecisionOutIdx20(const std::vector<LabeledDecision20> &data,
       return false;
     }
     for (const auto &mv : d.moves) {
+      if (mv.linesCleared > 4) {
+        if (errOut) {
+          *errOut = "Decision "
+                    + std::to_string(i)
+                    + " has invalid linesCleared "
+                    + std::to_string(mv.linesCleared);
+        }
+        return false;
+      }
       const bool ok = (mv.outIdx == NN_OUT_IDX_NEXT_PIECE)
                           ? (d.nextPiece >= 0 && d.nextPiece < NUM_PIECES)
                           : (static_cast<int>(mv.outIdx) < outDim);
@@ -1607,7 +1685,10 @@ template <typename TbType>
 inline DistillDataset20 sampleDistillDataset20(const TbType &tb, const TinyDasNet *guideNn,
                                                const DistillSampleConfig20 &cfg) {
   DistillDataset20 out{};
-  if (!tb.isLoaded() || cfg.numGames <= 0 || cfg.maxDecisions <= 0) {
+  if (!tb.isLoaded()
+      || cfg.numGames <= 0
+      || cfg.maxDecisions <= 0
+      || (guideNn != nullptr && guideNn->isHorizonNormalized)) {
     return out;
   }
   const RngMode rngMode = tb.rngMode();
@@ -1846,7 +1927,8 @@ struct NnTrainConfig20 {
   double temperature = 0.35; // Boltzmann move-ranking temperature
   double gamma = 0.995;
   DiscountMode discountMode = DiscountMode::PerPiece;
-  int outDim = NUM_PIECES; // 7 or 7 * numDasBuckets (see isValidNnOutDim)
+  int outDim = NUM_PIECES;          // 7 or 7 * numDasBuckets (see isValidNnOutDim)
+  bool isHorizonNormalized = false; // True: train/save SRNNF001 normalized finite-horizon net
   uint64_t seed = 42ULL;
   int numThreads = 1;
   bool verbose = true;
@@ -2028,7 +2110,7 @@ inline double computeBatchSliceLossAndGrad(const TinyDasNet &net,
 
     // 1. Parent outDim-output Huber value loss (single extract + single forward)
     if (d.boardInTb && cfg.valWeight > 0.0) {
-      extractNnFeatures20(d.rows.data(), parentX);
+      extractNnFeatures20(d.rows.data(), parentX, d.hasHorizon ? d.horizon.data() : nullptr);
       forwardHidden(parentX, sc.parentA1.data(), sc.parentA2.data());
       double dOut[NN_MAX_OUT_DIM] = {};
       const double scale = cfg.valWeight / static_cast<double>(outD);
@@ -2048,7 +2130,15 @@ inline double computeBatchSliceLossAndGrad(const TinyDasNet &net,
     // 2 & 3 & 4. Candidate-child Huber + Terminal ply-2 top-out + Boltzmann move-ranking CE
     const size_t mCnt = d.moves.size();
     const bool doRank = (d.hasRankingSignal && mCnt >= 2 && cfg.rankWeight > 0.0);
-    const bool doChildVal = (mCnt >= 1 && cfg.childValWeight > 0.0);
+    size_t childValCount = 0;
+    if (cfg.childValWeight > 0.0) {
+      for (size_t m = 0; m < mCnt; ++m) {
+        if (d.moves[m].superviseChildVal) {
+          childValCount++;
+        }
+      }
+    }
+    const bool doChildVal = (childValCount > 0 && cfg.childValWeight > 0.0);
     if (doChildVal || doRank) {
       sc.ensureCands(mCnt, h1, h2);
 
@@ -2058,16 +2148,29 @@ inline double computeBatchSliceLossAndGrad(const TinyDasNet &net,
         const auto &mv = d.moves[m];
         const int oi = effectiveOutIdx20(net, d, mv);
         assert(oi >= 0 && oi < outD);
-        float *mx = sc.candX.data() + m * NN_INPUT_DIM;
-        float *ma1 = sc.candA1.data() + m * static_cast<size_t>(h1);
-        float *ma2 = sc.candA2.data() + m * static_cast<size_t>(h2);
-        extractNnFeatures20(mv.afterRows.data(), mx);
-        forwardHidden(mx, ma1, ma2);
-        const float *__restrict__ w3Row = w3 + static_cast<size_t>(oi) * static_cast<size_t>(h2);
-        const double vPred = static_cast<double>(b3[oi] + dotProduct4(w3Row, ma2, h2));
+        const double rewTerm =
+            d.hasHorizon ? d.stepRew[mv.linesCleared] : REWARD_NORM_TETRIS[mv.linesCleared];
+        const double contScale =
+            d.hasHorizon ? d.stepContScale[mv.linesCleared] : disc.f[mv.linesCleared];
+        const bool needEval = (doChildVal && mv.superviseChildVal) || (doRank && contScale != 0.0);
+        double vPred = 0.0;
+        if (needEval) {
+          float *mx = sc.candX.data() + m * NN_INPUT_DIM;
+          float *ma1 = sc.candA1.data() + m * static_cast<size_t>(h1);
+          float *ma2 = sc.candA2.data() + m * static_cast<size_t>(h2);
+          float childH[3];
+          if (d.hasHorizon) {
+            fillFhHorizonFeatures(d.lineCount + static_cast<int>(mv.linesCleared), d.terminalLines,
+                                  childH);
+          }
+          extractNnFeatures20(mv.afterRows.data(), mx, d.hasHorizon ? childH : nullptr);
+          forwardHidden(mx, ma1, ma2);
+          const float *__restrict__ w3Row = w3 + static_cast<size_t>(oi) * static_cast<size_t>(h2);
+          vPred = static_cast<double>(b3[oi] + dotProduct4(w3Row, ma2, h2));
+        }
         sc.predV[m] = vPred;
         if (doRank) {
-          sc.predQ[m] = REWARD_NORM_TETRIS[mv.linesCleared] + disc.f[mv.linesCleared] * vPred;
+          sc.predQ[m] = rewTerm + contScale * vPred;
           sc.trueQ[m] = mv.qStar;
           if (sc.trueQ[m] > maxTrue)
             maxTrue = sc.trueQ[m];
@@ -2093,18 +2196,21 @@ inline double computeBatchSliceLossAndGrad(const TinyDasNet &net,
         }
       }
 
-      const double childScale = cfg.childValWeight / static_cast<double>(mCnt);
+      const double childScale =
+          doChildVal ? (cfg.childValWeight / static_cast<double>(childValCount)) : 0.0;
       for (size_t m = 0; m < mCnt; ++m) {
         const auto &mv = d.moves[m];
+        const double contScale =
+            d.hasHorizon ? d.stepContScale[mv.linesCleared] : disc.f[mv.linesCleared];
         double dPiece = 0.0;
-        if (doChildVal) {
+        if (doChildVal && mv.superviseChildVal) {
           double deriv = 0.0;
           totalLoss +=
               childScale * huberLossAndGrad(sc.predV[m] - mv.childValTarget, cfg.huberDelta, deriv);
           dPiece += childScale * deriv;
         }
-        if (doRank) {
-          dPiece += cfg.rankWeight * (sc.probQ[m] - sc.probP[m]) * invT * disc.f[mv.linesCleared];
+        if (doRank && contScale != 0.0) {
+          dPiece += cfg.rankWeight * (sc.probQ[m] - sc.probP[m]) * invT * contScale;
         }
         if (dPiece != 0.0) {
           const int oi = effectiveOutIdx20(net, d, mv);
@@ -2157,7 +2263,7 @@ evaluateNnOnDecisions20Unchecked(const TinyDasNet &net,
     for (size_t idx = begin; idx < end; ++idx) {
       const auto &d = valData[idx];
       if (d.boardInTb) {
-        net.evalAllRt(d.rows.data(), pred);
+        net.evalAllRt(d.rows.data(), pred, d.hasHorizon ? d.horizon.data() : nullptr);
         for (int p = 0; p < outD; ++p) {
           a.maeSum += std::abs(static_cast<double>(pred[p])
                                - static_cast<double>(d.vStar[static_cast<size_t>(p)]));
@@ -2169,10 +2275,21 @@ evaluateNnOnDecisions20Unchecked(const TinyDasNet &net,
         double bestSc = -std::numeric_limits<double>::infinity();
         for (size_t i = 0; i < d.moves.size(); ++i) {
           const auto &mv = d.moves[i];
-          extractNnFeatures20(mv.afterRows.data(), x);
-          const float v = net.forwardFeaturesOutput(x, effectiveOutIdx20(net, d, mv));
-          const double sc = REWARD_NORM_TETRIS[mv.linesCleared]
-                            + disc.f[mv.linesCleared] * static_cast<double>(v);
+          const double rewTerm =
+              d.hasHorizon ? d.stepRew[mv.linesCleared] : REWARD_NORM_TETRIS[mv.linesCleared];
+          const double contScale =
+              d.hasHorizon ? d.stepContScale[mv.linesCleared] : disc.f[mv.linesCleared];
+          double sc = rewTerm;
+          if (contScale != 0.0) {
+            float childH[3];
+            if (d.hasHorizon) {
+              fillFhHorizonFeatures(d.lineCount + static_cast<int>(mv.linesCleared),
+                                    d.terminalLines, childH);
+            }
+            extractNnFeatures20(mv.afterRows.data(), x, d.hasHorizon ? childH : nullptr);
+            const float v = net.forwardFeaturesOutput(x, effectiveOutIdx20(net, d, mv));
+            sc += contScale * static_cast<double>(v);
+          }
           if (i == 0 || sc > bestSc) {
             bestSc = sc;
             bestIdx = static_cast<int>(i);
@@ -2221,7 +2338,7 @@ evaluateNnOnDecisions20(const TinyDasNet &net, const std::vector<LabeledDecision
   NnEvalMetrics20 m{};
   if (!net.isLoaded() || valData.empty())
     return m;
-  if (!validateDecisionOutIdx20(valData, net.outDim)) {
+  if (!validateDecisionOutIdx20(valData, net.outDim, nullptr, net.isHorizonNormalized ? 1 : 0)) {
     const double nan = std::numeric_limits<double>::quiet_NaN();
     m.valMae = nan;
     m.top1ExactPct = nan;
@@ -2229,6 +2346,140 @@ evaluateNnOnDecisions20(const TinyDasNet &net, const std::vector<LabeledDecision
     return m;
   }
   return detail::evaluateNnOnDecisions20Unchecked(net, valData, gamma, pool, discountMode);
+}
+
+struct NnSplitEvalMetrics20 {
+  NnEvalMetrics20 overall{};
+  NnEvalMetrics20 midgame{};
+  NnEvalMetrics20 endgame{};
+  size_t midCount = 0;
+  size_t endCount = 0;
+};
+
+// Single-pass multi-threaded evaluation splitting decisions by `lineCount >= splitLine` without
+// copying `valData`.
+inline NnSplitEvalMetrics20
+evaluateNnSplitOnDecisions20(const TinyDasNet &net, const std::vector<LabeledDecision20> &valData,
+                             double gamma, int splitLine, int numThreads = 1,
+                             DiscountMode discountMode = DiscountMode::PerPiece) noexcept {
+  NnSplitEvalMetrics20 res{};
+  if (!net.isLoaded() || valData.empty()) {
+    return res;
+  }
+  if (!validateDecisionOutIdx20(valData, net.outDim, nullptr, net.isHorizonNormalized ? 1 : 0)) {
+    const double nan = std::numeric_limits<double>::quiet_NaN();
+    res.overall = {nan, nan, nan};
+    res.midgame = {nan, nan, nan};
+    res.endgame = {nan, nan, nan};
+    return res;
+  }
+  const int threads = std::max(1, numThreads);
+  const int outD = net.outDim;
+  const StepDiscountTable20 disc = StepDiscountTable20::make(gamma, discountMode);
+
+  struct BucketAcc {
+    double maeSum = 0.0;
+    uint64_t maeCnt = 0;
+    uint64_t exactHits = 0;
+    double regretSum = 0.0;
+    uint64_t rankCnt = 0;
+    size_t decCnt = 0;
+  };
+  struct alignas(128) WorkerAcc {
+    BucketAcc b[2]; // 0 = midgame (< splitLine), 1 = endgame (>= splitLine)
+  };
+  std::vector<WorkerAcc> accs(static_cast<size_t>(threads));
+  detail::PersistentWorkerPool pool(threads);
+
+  auto runRange = [&](int tid, size_t begin, size_t end) {
+    WorkerAcc &wa = accs[static_cast<size_t>(tid)];
+    float pred[NN_MAX_OUT_DIM];
+    float x[NN_INPUT_DIM];
+    for (size_t idx = begin; idx < end; ++idx) {
+      const auto &d = valData[idx];
+      BucketAcc &a = wa.b[(d.lineCount >= splitLine) ? 1 : 0];
+      a.decCnt++;
+      if (d.boardInTb) {
+        net.evalAllRt(d.rows.data(), pred, d.hasHorizon ? d.horizon.data() : nullptr);
+        for (int p = 0; p < outD; ++p) {
+          a.maeSum += std::abs(static_cast<double>(pred[p])
+                               - static_cast<double>(d.vStar[static_cast<size_t>(p)]));
+          a.maeCnt++;
+        }
+      }
+      if (d.hasRankingSignal && d.moves.size() >= 2) {
+        int bestIdx = 0;
+        double bestSc = -std::numeric_limits<double>::infinity();
+        for (size_t i = 0; i < d.moves.size(); ++i) {
+          const auto &mv = d.moves[i];
+          const double rewTerm =
+              d.hasHorizon ? d.stepRew[mv.linesCleared] : REWARD_NORM_TETRIS[mv.linesCleared];
+          const double contScale =
+              d.hasHorizon ? d.stepContScale[mv.linesCleared] : disc.f[mv.linesCleared];
+          double sc = rewTerm;
+          if (contScale != 0.0) {
+            float childH[3];
+            if (d.hasHorizon) {
+              fillFhHorizonFeatures(d.lineCount + static_cast<int>(mv.linesCleared),
+                                    d.terminalLines, childH);
+            }
+            extractNnFeatures20(mv.afterRows.data(), x, d.hasHorizon ? childH : nullptr);
+            const float v = net.forwardFeaturesOutput(x, detail::effectiveOutIdx20(net, d, mv));
+            sc += contScale * static_cast<double>(v);
+          }
+          if (i == 0 || sc > bestSc) {
+            bestSc = sc;
+            bestIdx = static_cast<int>(i);
+          }
+        }
+        const double reg = std::max(0.0, d.bestQStar - d.moves[static_cast<size_t>(bestIdx)].qStar);
+        if (reg <= 1e-5) {
+          a.exactHits++;
+        }
+        a.regretSum += reg;
+        a.rankCnt++;
+      }
+    }
+  };
+
+  if (threads > 1 && valData.size() >= 256) {
+    pool.runSubrange(0, valData.size(), 256, runRange);
+  } else {
+    runRange(0, 0, valData.size());
+  }
+
+  BucketAcc tot[2];
+  for (const auto &wa : accs) {
+    for (int bi = 0; bi < 2; ++bi) {
+      tot[bi].maeSum += wa.b[bi].maeSum;
+      tot[bi].maeCnt += wa.b[bi].maeCnt;
+      tot[bi].exactHits += wa.b[bi].exactHits;
+      tot[bi].regretSum += wa.b[bi].regretSum;
+      tot[bi].rankCnt += wa.b[bi].rankCnt;
+      tot[bi].decCnt += wa.b[bi].decCnt;
+    }
+  }
+  auto finalize = [](const BucketAcc &b) -> NnEvalMetrics20 {
+    NnEvalMetrics20 m{};
+    m.valMae = b.maeCnt ? (b.maeSum / static_cast<double>(b.maeCnt)) : 0.0;
+    m.top1ExactPct =
+        b.rankCnt ? (100.0 * static_cast<double>(b.exactHits) / static_cast<double>(b.rankCnt))
+                  : 0.0;
+    m.meanRegret = b.rankCnt ? (b.regretSum / static_cast<double>(b.rankCnt)) : 0.0;
+    return m;
+  };
+  BucketAcc all{};
+  all.maeSum = tot[0].maeSum + tot[1].maeSum;
+  all.maeCnt = tot[0].maeCnt + tot[1].maeCnt;
+  all.exactHits = tot[0].exactHits + tot[1].exactHits;
+  all.regretSum = tot[0].regretSum + tot[1].regretSum;
+  all.rankCnt = tot[0].rankCnt + tot[1].rankCnt;
+  res.overall = finalize(all);
+  res.midgame = finalize(tot[0]);
+  res.endgame = finalize(tot[1]);
+  res.midCount = tot[0].decCnt;
+  res.endCount = tot[1].decCnt;
+  return res;
 }
 
 // Deterministic (1T == MT) multi-task Adam trainer for TinyDasNet with cfg.outDim outputs.
@@ -2243,14 +2494,20 @@ inline TinyDasNet trainTinyDasNet(const std::vector<LabeledDecision20> &trainDat
     throw std::invalid_argument("trainTinyDasNet: invalid outDim " + std::to_string(cfg.outDim));
   }
   std::string dataErr;
-  if (!validateDecisionOutIdx20(trainData, cfg.outDim, &dataErr)
-      || !validateDecisionOutIdx20(valData, cfg.outDim, &dataErr)) {
+  const int expectedH = cfg.isHorizonNormalized ? 1 : 0;
+  if (!validateDecisionOutIdx20(trainData, cfg.outDim, &dataErr, expectedH)
+      || !validateDecisionOutIdx20(valData, cfg.outDim, &dataErr, expectedH)) {
     throw std::invalid_argument("trainTinyDasNet: " + dataErr);
   }
   TinyDasNet net;
   if (warmStart != nullptr) {
     if (!warmStart->isLoaded() || warmStart->h1 != cfg.h1 || warmStart->h2 != cfg.h2) {
       throw std::invalid_argument("trainTinyDasNet: warmStart is unloaded or h1/h2 mismatch");
+    }
+    if (warmStart->isHorizonNormalized != cfg.isHorizonNormalized) {
+      throw std::invalid_argument(
+          "trainTinyDasNet: warmStart isHorizonNormalized does not match cfg (use "
+          "scaledOutputCopy() when warm-starting FH from a stationary net)");
     }
     if (warmStart->outDim == cfg.outDim) {
       net = *warmStart;
@@ -2262,7 +2519,7 @@ inline TinyDasNet trainTinyDasNet(const std::vector<LabeledDecision20> &trainDat
       throw std::invalid_argument("trainTinyDasNet: warmStart outDim incompatible with cfg.outDim");
     }
   } else {
-    net.initRandom(cfg.h1, cfg.h2, rngMode, cfg.seed, cfg.outDim);
+    net.initRandom(cfg.h1, cfg.h2, rngMode, cfg.seed, cfg.outDim, cfg.isHorizonNormalized);
   }
   if (trainData.empty() || cfg.epochs <= 0) {
     return net;
@@ -2372,7 +2629,9 @@ inline TinyDasNet trainTinyDasNet(const std::vector<LabeledDecision20> &trainDat
         std::chrono::duration<double>(std::chrono::steady_clock::now() - epStart).count();
     const NnEvalMetrics20 vm =
         detail::evaluateNnOnDecisions20Unchecked(net, valData, cfg.gamma, &pool, cfg.discountMode);
-    const double valScore = vm.top1ExactPct - 10.0 * vm.meanRegret - 0.5 * vm.valMae;
+    const double valScore = cfg.isHorizonNormalized
+                                ? (vm.top1ExactPct - 60.0 * vm.meanRegret - 3.0 * vm.valMae)
+                                : (vm.top1ExactPct - 10.0 * vm.meanRegret - 0.5 * vm.valMae);
     if (valData.empty() || valScore > bestValScore) {
       bestValScore = valScore;
       bestNet = net;

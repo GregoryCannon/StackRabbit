@@ -5362,3 +5362,553 @@ TEST_CASE("solveFh20 DAG exactness vs iterative Bellman, 229->233 Tetris, graph 
   tbSoft.clear();
   fs::remove_all(tmpDir);
 }
+
+TEST_CASE("Finite-Horizon NNUE (SRNNF001): horizon features, FH gradient check, lockstep "
+          "distillation, and runtime selector") {
+  namespace fs = std::filesystem;
+  const fs::path tmpDir = fs::temp_directory_path() / "sr_das_fh_nnue_test";
+  fs::remove_all(tmpDir);
+  fs::create_directories(tmpDir);
+
+  // 1. Exact fillFhHorizonFeatures across midgame, endgame mod-4 cycle, L >= cap, and L=130 cap.
+  {
+    float h[3] = {};
+    das::fillFhHorizonFeatures(229, 230, h);
+    CHECK(std::abs(h[0] - 0.01f) < 1e-7f);
+    CHECK(h[1] == 1.0f);
+    CHECK(h[2] == 0.0f);
+
+    das::fillFhHorizonFeatures(228, 230, h);
+    CHECK(std::abs(h[0] - 0.02f) < 1e-7f);
+    CHECK(h[1] == 0.0f);
+    CHECK(h[2] == 1.0f);
+
+    das::fillFhHorizonFeatures(227, 230, h);
+    CHECK(std::abs(h[0] - 0.03f) < 1e-7f);
+    CHECK(h[1] == -1.0f);
+    CHECK(h[2] == 0.0f);
+
+    das::fillFhHorizonFeatures(226, 230, h);
+    CHECK(std::abs(h[0] - 0.04f) < 1e-7f);
+    CHECK(h[1] == 0.0f);
+    CHECK(h[2] == -1.0f);
+
+    das::fillFhHorizonFeatures(225, 230, h);
+    CHECK(std::abs(h[0] - 0.05f) < 1e-7f);
+    CHECK(h[1] == 1.0f);
+    CHECK(h[2] == 0.0f);
+
+    das::fillFhHorizonFeatures(130, 230, h);
+    CHECK(std::abs(h[0] - 1.00f) < 1e-7f);
+    CHECK(h[1] == 0.0f);
+    CHECK(h[2] == -1.0f);
+
+    das::fillFhHorizonFeatures(230, 230, h);
+    CHECK(h[0] == 0.0f);
+    CHECK(h[1] == 1.0f);
+    CHECK(h[2] == 0.0f);
+
+    das::fillFhHorizonFeatures(233, 230, h);
+    CHECK(h[0] == 0.0f);
+    CHECK(h[1] == 1.0f);
+    CHECK(h[2] == 0.0f);
+
+    das::fillFhHorizonFeatures(129, 130, h);
+    CHECK(std::abs(h[0] - 0.01f) < 1e-7f);
+    CHECK(h[1] == 1.0f);
+    CHECK(h[2] == 0.0f);
+  }
+
+  // 2. SRNNF001 save/load round-trip, scaledOutputCopy & expandedToBuckets, and stationary guards.
+  {
+    das::TinyDasNet statNet;
+    statNet.initRandom(16, 8, das::RngMode::Nes, 4242ULL, 14, /*horizonNormalized=*/false);
+    CHECK(!statNet.isHorizonNormalized);
+
+    const float scale = 1.0f / 6.5f;
+    const das::TinyDasNet fhNet = statNet.scaledOutputCopy(scale, /*horizonNormalized=*/true);
+    REQUIRE(fhNet.isLoaded());
+    CHECK(fhNet.isHorizonNormalized);
+
+    // Invalid scaledOutputCopy inputs must return an unloaded net.
+    CHECK(!statNet.scaledOutputCopy(0.0f, true).isLoaded());
+    CHECK(!statNet.scaledOutputCopy(-1.0f, true).isLoaded());
+    CHECK(!statNet.scaledOutputCopy(std::numeric_limits<float>::quiet_NaN(), true).isLoaded());
+    CHECK(!statNet.scaledOutputCopy(std::numeric_limits<float>::infinity(), true).isLoaded());
+    das::TinyDasNet emptyNet;
+    CHECK(!emptyNet.scaledOutputCopy(1.0f, true).isLoaded());
+
+    // expandedToBuckets must preserve isHorizonNormalized.
+    das::TinyDasNet fh7;
+    fh7.initRandom(16, 8, das::RngMode::Nes, 1234ULL, 7, /*horizonNormalized=*/true);
+    const das::TinyDasNet fh14 = fh7.expandedToBuckets(2);
+    REQUIRE(fh14.isLoaded());
+    CHECK(fh14.isHorizonNormalized);
+    CHECK(fh14.outDim == 14);
+
+    uint16_t emptyRows[das::BOARD_ROWS] = {};
+    float sOut[das::MAX_RT_VALUES_PER_BOARD] = {};
+    float fOut[das::MAX_RT_VALUES_PER_BOARD] = {};
+    statNet.evalAllRt(emptyRows, sOut);
+    fhNet.evalAllRt(emptyRows, fOut);
+    for (int o = 0; o < 14; ++o) {
+      CHECK(std::abs(fOut[o] - sOut[o] * scale) < 1e-5f);
+    }
+
+    const std::string fhNnPath = (tmpDir / "test_fh.nn.bin").string();
+    std::string err;
+    REQUIRE(fhNet.save(fhNnPath, &err));
+    CHECK(das::peekFileMagic(fhNnPath) == std::string(das::NN_FH_FILE_MAGIC, 8));
+
+    das::TinyDasNet reloaded;
+    REQUIRE(reloaded.load(fhNnPath, &err));
+    CHECK(reloaded.isHorizonNormalized);
+    CHECK(reloaded.params == fhNet.params);
+
+    // Stationary runtime selectors, helpers, and inspector must reject SRNNF001 cleanly.
+    CHECK(das::evalNnEmptyBoardExpectedRt(reloaded, 2, das::RngMode::Nes) == 0.0);
+    const auto rHyb = das::chooseHybridMove20<das::IndexedDasTablebase>(
+        das::Board20::empty(), 0, 4, das::GRAVITY_L19, 0.995, nullptr, &reloaded, 0.1,
+        das::RngMode::Nes);
+    CHECK(!rHyb.found);
+
+    const das::BackendContexts bc = das::BackendContexts::make10Hz();
+    const GameState st0 = das::board20ToGameState(das::Board20::empty(), 19, 130, bc, AGGRO);
+    das::TbNnPrecomputeOptions opts;
+    opts.dasCharge = 16;
+    opts.reactionTime = 18;
+    das::MoveSearchConfig mc{};
+    mc.gravity = das::GRAVITY_L19;
+    mc.reactionTime = 18;
+    const das::DasRtMoveTables tables19(mc);
+    das::RtDecisionWorkspace ws;
+
+    const auto rPre = das::chooseTbNnPrecomputeMove<das::IndexedDasTablebase>(st0, 0, 4, nullptr,
+                                                                              &reloaded, opts, bc);
+    CHECK(!rPre.hasMove);
+    const auto rRt = das::chooseTbNnRtMove<das::IndexedDasRtTablebase>(
+        st0, 0, 4, nullptr, &reloaded, tables19, ws, opts, bc);
+    CHECK(!rRt.hasMove);
+    const das::RtEvalRegime<das::IndexedDasRtTablebase> regBad{nullptr, &reloaded, &tables19, 0.975,
+                                                               das::DiscountMode::PerLine};
+    const das::RtEvalRegime<das::IndexedDasRtTablebase> regOk{nullptr, &statNet, &tables19, 0.975,
+                                                              das::DiscountMode::PerLine};
+    const auto rBlend =
+        das::chooseTbNnRtBlendedMove(st0, 0, 4, regOk, regBad, 0.5, tables19, ws, opts, bc);
+    CHECK(!rBlend.hasMove);
+
+    das::InspectorContext badInsp;
+    badInsp.configuredNnPath = fhNnPath;
+    std::string inspErr;
+    CHECK(!badInsp.reloadConfigured(&inspErr));
+    CHECK(inspErr.find("SRNNF001") != std::string::npos);
+
+    // solveFh20 must reject SRNNF001 boundary NNUE.
+    {
+      das::SolveFhConfig20 badSolve{};
+      badSolve.levelBand = 19;
+      badSolve.minLines = 229;
+      badSolve.maxLines = 229;
+      badSolve.terminalLines = 230;
+      badSolve.numDasBuckets = 2;
+      badSolve.move = mc;
+      badSolve.statEmptyVal = 6.5;
+      const auto badRes = das::solveFh20({das::EMPTY_BOARD_KEY}, badSolve,
+                                         (tmpDir / "bad.tbs.bin").string(), &reloaded);
+      CHECK(!badRes.ok);
+    }
+
+    // Mismatched warm-start isHorizonNormalized in BOTH directions must throw.
+    das::NnTrainConfig20 tcfg{};
+    tcfg.h1 = 16;
+    tcfg.h2 = 8;
+    tcfg.outDim = 14;
+    tcfg.epochs = 1;
+    tcfg.verbose = false;
+    {
+      tcfg.isHorizonNormalized = true;
+      bool threw = false;
+      try {
+        (void)das::trainTinyDasNet({}, {}, das::RngMode::Nes, tcfg, &statNet);
+      } catch (const std::invalid_argument &) {
+        threw = true;
+      }
+      CHECK(threw);
+    }
+    {
+      tcfg.isHorizonNormalized = false;
+      bool threw = false;
+      try {
+        (void)das::trainTinyDasNet({}, {}, das::RngMode::Nes, tcfg, &reloaded);
+      } catch (const std::invalid_argument &) {
+        threw = true;
+      }
+      CHECK(threw);
+    }
+  }
+
+  // 3. Central finite-difference analytical gradient check for FH decisions (including
+  //    superviseChildVal=false exact-terminal clear, non-zero horizon features [269..271], and
+  //    all-terminal childValCount == 0 guard).
+  {
+    das::TinyDasNet net;
+    net.initRandom(8, 6, das::RngMode::Nes, 7777ULL, 14, /*horizonNormalized=*/true);
+
+    das::LabeledDecision20 dec{};
+    dec.rows[19] = 0x3F0U;
+    dec.rows[18] = 0x1E0U;
+    dec.curPiece = 0;
+    dec.nextPiece = 4;
+    dec.lineCount = 228;
+    dec.terminalLines = 230;
+    dec.boardInTb = true;
+    dec.hasRankingSignal = true;
+    dec.hasHorizon = true;
+    dec.vStarDim = 14;
+    das::fillFhHorizonFeatures(228, 230, dec.horizon.data());
+    dec.stepRew = {0.0, 0.034, 0.10, 0.25, 1.045};
+    dec.stepContScale = {1.0, 0.94, 0.0, 0.0, 0.0};
+    for (int o = 0; o < 14; ++o) {
+      dec.vStar[static_cast<size_t>(o)] = 0.5f + 0.03f * static_cast<float>(o);
+    }
+
+    // Move 0: normal in-TB non-terminal move (L' = 229 < 230).
+    das::LabeledMoveCand20 m0{};
+    m0.afterRows = dec.rows;
+    m0.afterRows[17] = 0x00FU;
+    m0.linesCleared = 1;
+    m0.outIdx = static_cast<uint8_t>(das::rtValueIndex(4, 1, 2));
+    m0.superviseChildVal = true;
+    m0.childValTarget = 0.85;
+    m0.qStar = dec.stepRew[1] + dec.stepContScale[1] * m0.childValTarget;
+
+    // Move 1: exact-terminal clear (L' = 232 >= 230 -> superviseChildVal=false, contScale=0).
+    das::LabeledMoveCand20 m1{};
+    m1.afterRows = dec.rows;
+    m1.afterRows[19] = 0x001U;
+    m1.linesCleared = 4;
+    m1.outIdx = static_cast<uint8_t>(das::rtValueIndex(4, 1, 2));
+    m1.superviseChildVal = false;
+    m1.childValTarget = 0.0;
+    m1.qStar = dec.stepRew[4];
+
+    // Move 2: ply-2 top-out move (L' = 228 < 230, childValTarget=0.0, superviseChildVal=true).
+    das::LabeledMoveCand20 m2{};
+    m2.afterRows = dec.rows;
+    m2.afterRows[0] = 0x3FFU;
+    m2.linesCleared = 0;
+    m2.outIdx = static_cast<uint8_t>(das::rtValueIndex(4, 0, 2));
+    m2.superviseChildVal = true;
+    m2.childValTarget = 0.0;
+    m2.qStar = dec.stepRew[0];
+
+    dec.bestQStar = m1.qStar;
+    dec.moves = {m0, m1, m2};
+
+    const std::vector<das::LabeledDecision20> ds = {dec};
+    das::NnTrainConfig20 cfg{};
+    cfg.h1 = 8;
+    cfg.h2 = 6;
+    cfg.outDim = 14;
+    cfg.isHorizonNormalized = true;
+    cfg.huberDelta = 0.08;
+    cfg.temperature = 0.05;
+    cfg.valWeight = 1.0;
+    cfg.childValWeight = 1.0;
+    cfg.rankWeight = 4.0;
+
+    std::vector<double> grad(net.params.size(), 0.0);
+    const int idx0 = 0;
+    (void)das::detail::computeBatchSliceLossAndGrad(net, ds, &idx0, 1, cfg, grad);
+
+    std::vector<size_t> probeIdx;
+    for (int f = das::NN_FEAT_HORIZON_OFF; f < das::NN_INPUT_DIM; ++f) {
+      for (int j = 0; j < net.h1; ++j) {
+        probeIdx.push_back(net.offW1() + static_cast<size_t>(f * net.h1 + j));
+      }
+    }
+    for (size_t i = 0; i < 8; ++i) {
+      probeIdx.push_back(net.offW2() + i * 5);
+      probeIdx.push_back(net.offW3() + i * 7);
+    }
+    for (int o = 0; o < net.outDim; ++o) {
+      probeIdx.push_back(net.offB3() + static_cast<size_t>(o));
+    }
+
+    int nonZeroHorizonGrads = 0;
+    std::vector<double> scratchGrad(net.params.size(), 0.0);
+    const float eps = 1e-3f;
+    for (size_t pi : probeIdx) {
+      const float orig = net.params[pi];
+      net.params[pi] = orig + eps;
+      const double lp =
+          das::detail::computeBatchSliceLossAndGrad(net, ds, &idx0, 1, cfg, scratchGrad);
+      net.params[pi] = orig - eps;
+      const double lm =
+          das::detail::computeBatchSliceLossAndGrad(net, ds, &idx0, 1, cfg, scratchGrad);
+      net.params[pi] = orig;
+      const double num = (lp - lm) / (2.0 * static_cast<double>(eps));
+      const double ana = grad[pi];
+      if (pi >= net.offW1() + static_cast<size_t>(das::NN_FEAT_HORIZON_OFF * net.h1)
+          && pi < net.offB1()
+          && std::abs(ana) > 1e-5) {
+        nonZeroHorizonGrads++;
+      }
+      const double tol = 2e-3 + 2e-2 * std::max(std::abs(num), std::abs(ana));
+      CHECK(std::abs(num - ana) <= tol);
+    }
+    CHECK(nonZeroHorizonGrads > 0);
+
+    // All-terminal decision (childValCount == 0): finite loss, zero child gradient (parent-only).
+    das::LabeledDecision20 decAllTerm = dec;
+    decAllTerm.boardInTb = false;
+    decAllTerm.hasRankingSignal = false;
+    decAllTerm.moves = {m1};
+    std::vector<double> gZero(net.params.size(), 0.0);
+    const std::vector<das::LabeledDecision20> dsTerm = {decAllTerm};
+    const double lTerm =
+        das::detail::computeBatchSliceLossAndGrad(net, dsTerm, &idx0, 1, cfg, gZero);
+    CHECK(lTerm == 0.0);
+    for (double gv : gZero) {
+      CHECK(gv == 0.0);
+    }
+
+    // Dataset horizon-mode mismatch in evaluateNnOnDecisions20 returns NaN.
+    das::TinyDasNet statChk;
+    statChk.initRandom(8, 6, das::RngMode::Nes, 7777ULL, 14, /*horizonNormalized=*/false);
+    const auto badMetrics = das::evaluateNnOnDecisions20(statChk, ds, 0.995);
+    CHECK(std::isnan(badMetrics.valMae));
+  }
+
+  // 4 & 5 & 6. Build an 8-slice soft-boundary FH tablebase (L = 222..229), verify 1T == 4T
+  //            lockstep sampling (stationary guide, SRNNF001 guide, nullptr guide, and combined
+  //            train+val sweep), scaled warm-start training, FhRuntimeNnScaler, and horizon-aware
+  //            runtime play.
+  {
+    std::vector<das::BoardKey> keys;
+    keys.push_back(das::EMPTY_BOARD_KEY);
+    uint16_t wellRows[das::BOARD_ROWS] = {};
+    for (int r = 16; r < 20; ++r) {
+      wellRows[r] = 0x3FEU; // right well col 9 empty
+    }
+    das::BoardKey wellKey{};
+    REQUIRE(das::encodeBoardKey(wellRows, wellKey, 16));
+    keys.push_back(wellKey);
+    das::MoveSearchConfig mc{};
+    mc.gravity = das::GRAVITY_L19;
+    mc.reactionTime = 18;
+    mc.enableQuicktaps = false;
+    const das::DasRtMoveTables tables19(mc);
+    das::DasMoveList pl;
+    for (int p = 0; p < das::NUM_PIECES; ++p) {
+      tables19.searchMoves(das::Board20::empty(), p, das::DasStartState::spawn(p, 16), pl);
+      for (int m = 0; m < pl.count; ++m) {
+        uint16_t ar[das::BOARD_ROWS];
+        das::applyPlacement20(das::Board20::empty(), p, pl.data[m].rot, pl.data[m].x, pl.data[m].y,
+                              ar);
+        das::BoardKey k{};
+        if (das::encodeBoardKey(ar, k, 0)) {
+          keys.push_back(k);
+        }
+      }
+    }
+    std::sort(keys.begin(), keys.end());
+    keys.erase(std::unique(keys.begin(), keys.end()), keys.end());
+
+    // Positive-output stationary guide NNUE so soft-boundary FH solve has E[V(0, 222..229)] > 0.
+    das::TinyDasNet guideStat;
+    guideStat.initRandom(16, 8, das::RngMode::Nes, 9001ULL, 14, /*horizonNormalized=*/false);
+    for (int o = 0; o < 14; ++o) {
+      guideStat.params[guideStat.offB3() + static_cast<size_t>(o)] += 4.5f;
+    }
+    const double statEmpty = das::evalNnEmptyBoardExpectedRt(guideStat, 2, das::RngMode::Nes);
+    REQUIRE(statEmpty > 1.0);
+
+    das::SolveFhConfig20 scfg{};
+    scfg.levelBand = 19;
+    scfg.minLines = 222;
+    scfg.maxLines = 229;
+    scfg.terminalLines = 230;
+    scfg.numDasBuckets = 2;
+    scfg.rngMode = das::RngMode::Nes;
+    scfg.move = mc;
+    scfg.boundaryMargin = 0.15;
+    scfg.statEmptyVal = statEmpty;
+    scfg.numThreads = 2;
+    scfg.verbose = false;
+    const std::string fhPath = (tmpDir / "mini_fh.tbs.bin").string();
+    const auto sres = das::solveFh20(keys, scfg, fhPath, &guideStat);
+    REQUIRE(sres.ok);
+
+    das::IndexedFhDasTablebase fhTb;
+    std::string err;
+    REQUIRE(fhTb.open(fhPath, &err));
+    REQUIRE(fhTb.emptyBoardValueAt(222) > 0.0);
+    REQUIRE(fhTb.emptyBoardValueAt(229) > 0.0);
+
+    das::FhDistillSampleConfig20 fcfg{};
+    fcfg.base.numGames = 80;
+    fcfg.base.maxDecisions = 600;
+    fcfg.base.maxPiecesPerGame = 80;
+    fcfg.base.baseSeed = 123456ULL;
+    fcfg.base.numThreads = 1;
+    fcfg.endgameStartLine = 226;
+    fcfg.midgameKeepStride = 4;
+    fcfg.guideStatEmptyVal = statEmpty;
+
+    const auto ds1 = das::sampleDistillDatasetFhRt20(fhTb, tables19, &guideStat, fcfg);
+    fcfg.base.numThreads = 4;
+    const auto ds4 = das::sampleDistillDatasetFhRt20(fhTb, tables19, &guideStat, fcfg);
+
+    REQUIRE(!ds1.decisions.empty());
+    REQUIRE(ds1.decisions.size() == ds4.decisions.size());
+    CHECK(ds1.totalSteps == ds4.totalSteps);
+    CHECK(ds1.skippedIncomplete == ds4.skippedIncomplete);
+
+    for (size_t i = 0; i < ds1.decisions.size(); ++i) {
+      const auto &a = ds1.decisions[i];
+      const auto &b = ds4.decisions[i];
+      CHECK(a.lineCount == b.lineCount);
+      CHECK(a.terminalLines == 230);
+      CHECK(a.hasHorizon);
+      CHECK(a.horizon == b.horizon);
+      CHECK(a.boardInTb == b.boardInTb);
+      CHECK(a.moves.size() == b.moves.size());
+      for (size_t m = 0; m < a.moves.size(); ++m) {
+        CHECK(a.moves[m].superviseChildVal == b.moves[m].superviseChildVal);
+        CHECK(std::abs(a.moves[m].qStar - b.moves[m].qStar) < 1e-12);
+        if (!a.moves[m].superviseChildVal) {
+          CHECK(a.stepContScale[a.moves[m].linesCleared] == 0.0);
+        }
+      }
+    }
+
+    // Combined train + val single-sweep sampler must match separate calls bit-for-bit.
+    das::FhDistillSampleConfig20 vcfg = fcfg;
+    vcfg.base.numGames = 20;
+    vcfg.base.maxDecisions = 120;
+    vcfg.base.baseSeed = fcfg.base.baseSeed + 5000000ULL;
+    const auto valSep = das::sampleDistillDatasetFhRt20(fhTb, tables19, &guideStat, vcfg);
+    das::DistillDataset20 trComb, valComb;
+    das::sampleTrainAndValDistillFhRt20(fhTb, tables19, &guideStat, fcfg, &vcfg, trComb, valComb);
+    REQUIRE(trComb.decisions.size() == ds4.decisions.size());
+    REQUIRE(valComb.decisions.size() == valSep.decisions.size());
+    CHECK(trComb.totalSteps == ds4.totalSteps);
+    CHECK(valComb.totalSteps == valSep.totalSteps);
+
+    // Null-guide sampling works cleanly.
+    const auto dsNull = das::sampleDistillDatasetFhRt20(fhTb, tables19, nullptr, vcfg);
+    CHECK(!dsNull.decisions.empty());
+
+    // Train SRNNF001 warm-started from scaled stationary net (shifted by +0.25 so initial MAE is
+    // non-trivial); verify 1T == 4T determinism and clear MAE reduction.
+    das::TinyDasNet initFh =
+        guideStat.scaledOutputCopy(static_cast<float>(1.0 / statEmpty), /*horizonNormalized=*/true);
+    for (int o = 0; o < 14; ++o) {
+      initFh.params[initFh.offB3() + static_cast<size_t>(o)] += 0.25f;
+    }
+
+    das::NnTrainConfig20 tcfg{};
+    tcfg.h1 = 16;
+    tcfg.h2 = 8;
+    tcfg.outDim = 14;
+    tcfg.isHorizonNormalized = true;
+    tcfg.epochs = 4;
+    tcfg.batchSize = 32;
+    tcfg.lr = 2e-3;
+    tcfg.huberDelta = 0.08;
+    tcfg.temperature = 0.05;
+    tcfg.seed = 555ULL;
+    tcfg.verbose = false;
+
+    const auto mBefore = das::evaluateNnOnDecisions20(initFh, ds1.decisions, tcfg.gamma);
+    tcfg.numThreads = 1;
+    const das::TinyDasNet tr1 =
+        das::trainTinyDasNet(ds1.decisions, valSep.decisions, das::RngMode::Nes, tcfg, &initFh);
+    tcfg.numThreads = 4;
+    const das::TinyDasNet tr4 =
+        das::trainTinyDasNet(ds1.decisions, valSep.decisions, das::RngMode::Nes, tcfg, &initFh);
+
+    REQUIRE(tr1.isLoaded());
+    CHECK(tr1.isHorizonNormalized);
+    CHECK(tr1.params == tr4.params);
+    const auto mAfter = das::evaluateNnOnDecisions20(tr1, ds1.decisions, tcfg.gamma);
+    CHECK(mAfter.valMae < mBefore.valMae);
+
+    // Single-pass split evaluation must match overall evaluateNnOnDecisions20.
+    const auto splitEval =
+        das::evaluateNnSplitOnDecisions20(tr1, ds1.decisions, tcfg.gamma, 226, 4);
+    CHECK(std::abs(splitEval.overall.valMae - mAfter.valMae) < 1e-12);
+    CHECK(std::abs(splitEval.overall.top1ExactPct - mAfter.top1ExactPct) < 1e-12);
+    CHECK(splitEval.midCount + splitEval.endCount == ds1.decisions.size());
+
+    // SRNNF001 self-distillation guide sampling works cleanly.
+    auto fhGuideCfg = vcfg;
+    fhGuideCfg.base.rolloutMargin = 0.09;
+    const auto dsSelfGuide = das::sampleDistillDatasetFhRt20(fhTb, tables19, &tr1, fhGuideCfg);
+    CHECK(!dsSelfGuide.decisions.empty());
+
+    // Direct FhRuntimeNnScaler unit checks for SRNNF001 (unitScale=1, scalePts=emptyL,
+    // prescreenSlack=0.27*emptyL, non-null horizonAt).
+    {
+      das::detail::FhRuntimeNnScaler<das::IndexedFhDasTablebase> sc;
+      sc.init(&fhTb, nullptr, &tr1, 2, das::RngMode::Nes, /*statEmpty=*/999.0, 0.03, 225);
+      CHECK(sc.useHorizonFeatures);
+      CHECK(sc.nnUnitScale == 1.0);
+      const double empty226 = fhTb.emptyBoardValueAt(226);
+      REQUIRE(sc.horizonAt(226) != nullptr);
+      float expH[3];
+      das::fillFhHorizonFeatures(226, 230, expH);
+      CHECK(sc.horizonAt(226)[0] == expH[0]);
+      CHECK(sc.horizonAt(226)[1] == expH[1]);
+      CHECK(sc.horizonAt(226)[2] == expH[2]);
+      CHECK(std::abs(sc.toPtsAllOut(226, 0.5) - 0.5 * empty226) < 1e-6);
+      CHECK(std::abs(sc.toPtsGrounded(226, 0.5) - (0.5 - 0.03) * empty226) < 1e-6);
+      CHECK(std::abs(sc.prescreenSlackPts(226) - 0.27 * empty226) < 1e-6);
+    }
+
+    // Runtime chooseTbNnFhRtMove with SRNNF001 across ply 1/2/3 (exact terminal + out-of-TB +
+    // horizon-feature sensitivity check).
+    const das::BackendContexts bc = das::BackendContexts::make10Hz();
+    das::RtDecisionWorkspace ws;
+    das::TbNnPrecomputeOptions opts;
+    opts.dasCharge = 16;
+    opts.reactionTime = 18;
+    opts.outMargin = 0.03;
+    opts.rngMode = das::RngMode::Nes;
+    opts.stationaryLevel = false;
+
+    const GameState stWell229 =
+        das::board20ToGameState(das::Board20::fromRows(wellRows), 28, 229, bc, AGGRO);
+    for (const das::NnSearchConfig20 &ncfg : {
+             das::NnSearchConfig20::ply1(),
+             das::NnSearchConfig20::ply2(),
+             das::NnSearchConfig20::ply3(4, das::OutPly3Trigger::AllOut),
+             das::NnSearchConfig20::ply3(4, das::OutPly3Trigger::Risk, 0, 0),
+             das::NnSearchConfig20::ply3(4, das::OutPly3Trigger::Always),
+         }) {
+      opts.outCfg = ncfg;
+      const auto mv = das::chooseTbNnFhRtMove(stWell229, 0 /*I*/, 4 /*T*/, &fhTb, &tr1, 0.0,
+                                              tables19, ws, opts, bc);
+      REQUIRE(mv.hasMove);
+      CHECK(mv.linesCleared == 4);
+      CHECK(mv.afterState.lines == 233);
+      CHECK(mv.afterState.level == 29);
+      CHECK(mv.chosenInTb);
+    }
+
+    uint16_t messyRows[das::BOARD_ROWS] = {};
+    messyRows[19] = 0x2ABU;
+    messyRows[18] = 0x155U;
+    const GameState stMessy =
+        das::board20ToGameState(das::Board20::fromRows(messyRows), 28, 226, bc, AGGRO);
+    opts.outCfg = das::NnSearchConfig20::ply3(4, das::OutPly3Trigger::AllOut);
+    const auto mvMessy = das::chooseTbNnFhRtMove(stMessy, 4 /*T*/, 2 /*L*/, &fhTb, &tr1, 0.0,
+                                                 tables19, ws, opts, bc);
+    REQUIRE(mvMessy.hasMove);
+
+    fhTb.clear();
+  }
+
+  fs::remove_all(tmpDir);
+}

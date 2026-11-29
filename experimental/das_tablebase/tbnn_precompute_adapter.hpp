@@ -237,6 +237,9 @@ chooseTbNnPrecomputeMove(const GameState &state, int curPieceIdx, int nextPieceI
                          const TbType *tb, const TinyDasNet *nn, const TbNnPrecomputeOptions &opts,
                          const BackendContexts &bc) {
   TbNnPrecomputeResult res{};
+  if (nn != nullptr && nn->isHorizonNormalized) {
+    return res;
+  }
   const Piece *curPiece = &PIECE_LIST[curPieceIdx];
   const int numOrientations = detail::numOrientations20(curPiece);
 
@@ -1040,7 +1043,8 @@ chooseTbNnRtMove(const GameState &state, int curPieceIdx, int nextPieceIdx, cons
       || curPieceIdx >= NUM_PIECES
       || nextPieceIdx < 0
       || nextPieceIdx >= NUM_PIECES
-      || opts.dasCharge < 0) {
+      || opts.dasCharge < 0
+      || (nn != nullptr && nn->isHorizonNormalized)) {
     return res;
   }
 
@@ -1091,6 +1095,8 @@ chooseTbNnRtBlendedMove(const GameState &state, int curPieceIdx, int nextPieceId
       || nextPieceIdx < 0
       || nextPieceIdx >= NUM_PIECES
       || opts.dasCharge < 0
+      || (regimeA.nn != nullptr && regimeA.nn->isHorizonNormalized)
+      || (regimeB.nn != nullptr && regimeB.nn->isHorizonNormalized)
       || !std::isfinite(alphaB)
       || alphaB < 0.0
       || alphaB > 1.0) {
@@ -1168,33 +1174,23 @@ chooseTbNnRtBlendedMove(const GameState &state, int curPieceIdx, int nextPieceId
 
 namespace detail {
 
-// Estimates E[V_stat(empty, full)] directly from a stationary NNUE when no stationary TB header is
-// available (avoids loading a redundant 1+ GB stationary TB just for its empty-board scale).
-inline double evalNnEmptyBoardExpectedRt(const TinyDasNet &net, int K, RngMode rngMode) noexcept {
-  uint16_t emptyRows[BOARD_ROWS] = {};
-  float nnRow[MAX_RT_VALUES_PER_BOARD] = {};
-  evalNnRtRow(net, emptyRows, K, nnRow);
-  double acc = 0.0;
-  for (int c = 0; c < NUM_PIECES; ++c) {
-    const double v = static_cast<double>(nnRow[rtValueIndex(c, K - 1, K)]);
-    if (std::isfinite(v) && v > 0.0) {
-      acc += openingPieceProb(rngMode, c) * v;
-    }
-  }
-  return acc;
-}
-
-// Converts stationary normalized-Tetris NNUE values into finite-horizon NES points at line counts
-// [baseLines .. baseLines + 12] (covering all 3 plies of a single move) via O(1) precomputed
-// lookup tables populated once per move in init().
+// Converts stationary (SRNNV001) or horizon-normalized (SRNNF001) NNUE values into finite-horizon
+// NES points at line counts [baseLines .. baseLines + 12] (covering all 3 plies of a single move)
+// via O(1) precomputed lookup tables populated once per move in init().
 template <typename FhTbType> struct FhRuntimeNnScaler {
   static constexpr int MAX_HORIZON_OFFSETS = 13; // 3 plies * max 4 lines/ply + 1
+  // Normalized-unit 3-ply prescreen slack matching stationary 1.8 / ~6.64 (~27% of E[V(0, L)]).
+  static constexpr double FH_NORM_3PLY_PRESCREEN_SLACK = 0.27;
 
   const FhTbType *fhTb = nullptr;
   const FhTbType *terminalTb = nullptr;
-  double statEmptyVal = 0.0;
+  // Divisor mapping NNUE output units to fraction of empty-board value:
+  //   1.0 for horizon-normalized SRNNF001 nets (already in V / E[V(0, full, L)] units),
+  //   E[V_stat(0, full)] for stationary SRNNV001 nets (in normalized Tetris-equivalents).
+  double nnUnitScale = 0.0;
   double clampedMargin = 0.0;
   bool finiteMargin = true;
+  bool useHorizonFeatures = false;
   int baseLines = 0;
   int terminalLines = FH_DEFAULT_TERMINAL_LINES;
   int effectiveTerminalLines = FH_DEFAULT_TERMINAL_LINES;
@@ -1202,14 +1198,20 @@ template <typename FhTbType> struct FhRuntimeNnScaler {
   double scalePts_[MAX_HORIZON_OFFSETS] = {};
   double theoMax_[MAX_HORIZON_OFFSETS] = {};
   double groundedCap_[MAX_HORIZON_OFFSETS] = {};
+  float horizon_[MAX_HORIZON_OFFSETS][3] = {};
 
-  void init(const FhTbType *tb, const FhTbType *termTb, const TinyDasNet *nnStat, int K,
+  void init(const FhTbType *tb, const FhTbType *termTb, const TinyDasNet *nn, int K,
             RngMode rngMode, double statEmpty, double outMargin, int curLines) {
     fhTb = tb;
     terminalTb = (termTb != nullptr && termTb->isLoaded()) ? termTb : nullptr;
-    statEmptyVal = (std::isfinite(statEmpty) && statEmpty > 0.0) ? statEmpty : 0.0;
-    if (statEmptyVal <= 0.0 && nnStat != nullptr && nnSupportsDasBuckets(*nnStat, K)) {
-      statEmptyVal = evalNnEmptyBoardExpectedRt(*nnStat, K, rngMode);
+    useHorizonFeatures = (nn != nullptr && nn->isLoaded() && nn->isHorizonNormalized);
+    if (useHorizonFeatures) {
+      nnUnitScale = 1.0;
+    } else {
+      nnUnitScale = (std::isfinite(statEmpty) && statEmpty > 0.0) ? statEmpty : 0.0;
+      if (nnUnitScale <= 0.0 && nn != nullptr && nnSupportsDasBuckets(*nn, K)) {
+        nnUnitScale = evalNnEmptyBoardExpectedRt(*nn, K, rngMode);
+      }
     }
     finiteMargin = std::isfinite(outMargin);
     clampedMargin = finiteMargin ? std::max(0.0, outMargin) : 0.0;
@@ -1220,27 +1222,32 @@ template <typename FhTbType> struct FhRuntimeNnScaler {
     termHandoffMax = fhTerminalHandoffMax(terminalTb, terminalLines);
 
     const double mFrac =
-        (statEmptyVal > 0.0) ? std::clamp(1.0 - (clampedMargin / statEmptyVal), 0.5, 1.0) : 1.0;
+        (nnUnitScale > 0.0) ? std::clamp(1.0 - (clampedMargin / nnUnitScale), 0.5, 1.0) : 1.0;
     for (int d = 0; d < MAX_HORIZON_OFFSETS; ++d) {
       scalePts_[d] = 0.0;
       theoMax_[d] = 0.0;
       groundedCap_[d] = 0.0;
+      horizon_[d][0] = 0.0f;
+      horizon_[d][1] = 0.0f;
+      horizon_[d][2] = 0.0f;
       const int l = curLines + d;
-      if (l < 0 || statEmptyVal <= 0.0) {
+      if (l < 0 || nnUnitScale <= 0.0) {
         continue;
       }
       if (l >= terminalLines) {
         if (terminalTb != nullptr && terminalTb->hasLineCount(l)) {
+          fillFhHorizonFeatures(l, terminalTb->terminalLines(), horizon_[d]);
           const double termEmpty = terminalTb->emptyBoardValueAt(l);
           const double tMax = fhTheoreticalMaxScore(l, terminalTb->terminalLines(), 0.0);
           theoMax_[d] = tMax;
           if (termEmpty > 0.0 && std::isfinite(termEmpty)) {
-            scalePts_[d] = termEmpty / statEmptyVal;
+            scalePts_[d] = termEmpty / nnUnitScale;
           }
           groundedCap_[d] = std::min(terminalTb->maxValueBoundAt(l), tMax) * mFrac;
         }
         continue;
       }
+      fillFhHorizonFeatures(l, terminalLines, horizon_[d]);
       const double tMax = fhTheoreticalMaxScore(l, terminalLines, termHandoffMax);
       theoMax_[d] = tMax;
       double emptyL = (fhTb != nullptr && fhTb->hasLineCount(l)) ? fhTb->emptyBoardValueAt(l)
@@ -1248,7 +1255,7 @@ template <typename FhTbType> struct FhRuntimeNnScaler {
       if (!(emptyL > 0.0) || !std::isfinite(emptyL)) {
         emptyL = FH_FALLBACK_SCORING_EFFICIENCY * tMax;
       }
-      scalePts_[d] = emptyL / statEmptyVal;
+      scalePts_[d] = emptyL / nnUnitScale;
       groundedCap_[d] = tMax * mFrac;
     }
   }
@@ -1258,6 +1265,14 @@ template <typename FhTbType> struct FhRuntimeNnScaler {
     return (d >= 0 && d < MAX_HORIZON_OFFSETS) ? d : -1;
   }
 
+  const float *horizonAt(int lines) const noexcept {
+    if (!useHorizonFeatures) {
+      return nullptr;
+    }
+    const int d = offsetIdx(lines);
+    return (d >= 0) ? horizon_[d] : nullptr;
+  }
+
   bool isPastHorizon(int lines) const noexcept {
     if (lines >= effectiveTerminalLines) {
       return true;
@@ -1265,22 +1280,22 @@ template <typename FhTbType> struct FhRuntimeNnScaler {
     return (lines >= terminalLines) && (terminalTb == nullptr || !terminalTb->hasLineCount(lines));
   }
 
-  double toPtsAllOut(int lines, double evStat) const noexcept {
-    if (!(evStat > 0.0) || !std::isfinite(evStat)) {
+  double toPtsAllOut(int lines, double evNn) const noexcept {
+    if (!(evNn > 0.0) || !std::isfinite(evNn)) {
       return 0.0;
     }
     const int d = offsetIdx(lines);
     if (d < 0 || !(scalePts_[d] > 0.0)) {
       return 0.0;
     }
-    return std::min(theoMax_[d], evStat * scalePts_[d]);
+    return std::min(theoMax_[d], evNn * scalePts_[d]);
   }
 
-  double toPtsGrounded(int lines, double evStat) const noexcept {
+  double toPtsGrounded(int lines, double evNn) const noexcept {
     if (!finiteMargin) {
       return 0.0;
     }
-    const double u = evStat - clampedMargin;
+    const double u = evNn - clampedMargin;
     if (!(u > 0.0) || !std::isfinite(u)) {
       return 0.0;
     }
@@ -1298,7 +1313,9 @@ template <typename FhTbType> struct FhRuntimeNnScaler {
 
   double prescreenSlackPts(int lines) const noexcept {
     const int d = offsetIdx(lines);
-    return (d >= 0 && scalePts_[d] > 0.0) ? (NN_3PLY_PRESCREEN_SLACK * scalePts_[d]) : 0.0;
+    const double slack =
+        useHorizonFeatures ? FH_NORM_3PLY_PRESCREEN_SLACK : NN_3PLY_PRESCREEN_SLACK;
+    return (d >= 0 && scalePts_[d] > 0.0) ? (slack * scalePts_[d]) : 0.0;
   }
 
   // Exact lookup in fhTb (or terminalTb when lines >= terminalLines).
@@ -1337,7 +1354,8 @@ inline double bestReplyNn2PlyFhRt20(const Board20 &b20, int piece, int startBuck
     double cont = 0.0;
     if (!sc.isPastHorizon(nl)) {
       const int kAfter = dasChargeToBucket(p.dasChargeAfter, K);
-      const double evStat = evalNnNextPieceExpectedRt(net, afterRows, mode, piece, kAfter, K);
+      const double evStat =
+          evalNnNextPieceExpectedRt(net, afterRows, mode, piece, kAfter, K, sc.horizonAt(nl));
       cont = sc.toPtsAllOut(nl, evStat);
     }
     const double val = rew + cont;
@@ -1379,7 +1397,8 @@ bestReplyNn3PlyTopKFhRt20(const uint16_t after1[BOARD_ROWS], int nextPiece, int 
     const int nl2 = curLines + static_cast<int>(cands[i].lc);
     double cont2 = 0.0;
     if (!sc.isPastHorizon(nl2)) {
-      const double evStat = evalNnNextPieceExpectedRt(net, cands[i].rows, mode, nextPiece, k2, K);
+      const double evStat =
+          evalNnNextPieceExpectedRt(net, cands[i].rows, mode, nextPiece, k2, K, sc.horizonAt(nl2));
       cont2 = sc.toPtsAllOut(nl2, evStat);
     }
     cands[i].score = rew2 + cont2;
@@ -1432,7 +1451,7 @@ bestReplyHybrid2PlyFhRtMultiBucket20(const Board20 &b20, int nextPiece, uint8_t 
     return;
   }
 
-  const bool hasNn = (nn != nullptr && nnSupportsDasBuckets(*nn, K) && sc.statEmptyVal > 0.0);
+  const bool hasNn = (nn != nullptr && nnSupportsDasBuckets(*nn, K) && sc.nnUnitScale > 0.0);
   const double tieEps = 1e-9; // NES-point tie epsilon (~1e-9 pts)
   const bool multiBucket = (bucketMask & (bucketMask - 1U)) != 0U;
 
@@ -1504,7 +1523,8 @@ bestReplyHybrid2PlyFhRtMultiBucket20(const Board20 &b20, int nextPiece, uint8_t 
           if (needOutNn) {
             if (((ce.nnFilledMask >> k2) & 1U) == 0U) {
               applyPlacement20(b20, nextPiece, p.rot, p.x, p.y, after2);
-              const double evStat = evalNnNextPieceExpectedRt(*nn, after2, mode, nextPiece, k2, K);
+              const double evStat =
+                  evalNnNextPieceExpectedRt(*nn, after2, mode, nextPiece, k2, K, sc.horizonAt(nl2));
               ce.qAllOutNn[k2] = rew2 + sc.toPtsAllOut(nl2, evStat);
               ce.qGroundedNn[k2] = rew2 + sc.toPtsGrounded(nl2, evStat);
               ce.nnFilledMask = static_cast<uint8_t>(ce.nnFilledMask | (1U << k2));
@@ -1561,7 +1581,8 @@ bestReplyHybrid2PlyFhRtMultiBucket20(const Board20 &b20, int nextPiece, uint8_t 
           }
         } else {
           if (needOutNn) {
-            const double evStat = evalNnNextPieceExpectedRt(*nn, after2, mode, nextPiece, k2, K);
+            const double evStat =
+                evalNnNextPieceExpectedRt(*nn, after2, mode, nextPiece, k2, K, sc.horizonAt(nl2));
             qAllOut = rew2 + sc.toPtsAllOut(nl2, evStat);
             qGrounded = rew2 + sc.toPtsGrounded(nl2, evStat);
           }
@@ -1625,15 +1646,17 @@ bestReplyHybrid2PlyFhRtMultiBucket20(const Board20 &b20, int nextPiece, uint8_t 
 //   - At `curLines = state.lines`, scores each reachable lock cell `i` at `L' = curLines + lc`
 //     using exact NES points `fhRewardAtLines18Start(curLines, lc)` + `fhTb->lookupSlice(L', ...)`
 //     (or exact `0.0` continuation when `L' >= fhTb->terminalLines()` and no `terminalTb` applies).
-//   - For out-of-TB cells, scales stationary NNUE values into NES points at `L'` (applying
-//     `opts.outMargin` in stationary normalized-Tetris units when grounded) and supports 1-ply,
-//     2-ply `OUT -> TB2 / NN`, and selective 3-ply Top-K re-entry.
+//   - For out-of-TB cells, supports both horizon-normalized SRNNF001 nets (passes featureVersion=2
+//     horizon slots [269..271], multiplies normalized V/E[V(0,L')] by E[V(0,L')], applies
+//     `opts.outMargin` in normalized units, ignores `statEmptyVal`) and stationary SRNNV001 nets
+//     (scales by E[V(0,L')] / statEmptyVal, applies `opts.outMargin` in stationary Tetris units),
+//     across 1-ply, 2-ply `OUT -> TB2 / NN`, and selective 3-ply Top-K re-entry.
 //   - Note: exact terminal clears (`L' >= terminalLines` with no `terminalTb`) count as grounded
 //     and exact (`chosenInTb = true`) since their continuation is known exact 0.0.
 template <typename FhTbType>
 inline TbNnPrecomputeResult
 chooseTbNnFhRtMove(const GameState &state, int curPieceIdx, int nextPieceIdx, const FhTbType *fhTb,
-                   const TinyDasNet *nnStat, double statEmptyVal, const DasRtMoveTables &tables,
+                   const TinyDasNet *nn, double statEmptyVal, const DasRtMoveTables &tables,
                    RtDecisionWorkspace &ws, const TbNnPrecomputeOptions &opts,
                    const BackendContexts &bc, const FhTbType *terminalTb = nullptr) {
   TbNnPrecomputeResult res{};
@@ -1673,9 +1696,8 @@ chooseTbNnFhRtMove(const GameState &state, int curPieceIdx, int nextPieceIdx, co
   detail::buildRtCellGeom(board20, curPieceIdx, K, zeroRt, ws, scratch.cells);
 
   detail::FhRuntimeNnScaler<FhTbType> sc;
-  sc.init(fhTb, terminalTb, nnStat, K, opts.rngMode, statEmptyVal, opts.outMargin, curLines);
-  const bool hasNn =
-      (nnStat != nullptr && nnSupportsDasBuckets(*nnStat, K) && sc.statEmptyVal > 0.0);
+  sc.init(fhTb, terminalTb, nn, K, opts.rngMode, statEmptyVal, opts.outMargin, curLines);
+  const bool hasNn = (nn != nullptr && nnSupportsDasBuckets(*nn, K) && sc.nnUnitScale > 0.0);
   const int vpb = NUM_PIECES * K;
   const int nLo = zeroRt ? nextPieceIdx : 0;
   const int nHi = zeroRt ? nextPieceIdx : (NUM_PIECES - 1);
@@ -1739,7 +1761,7 @@ chooseTbNnFhRtMove(const GameState &state, int curPieceIdx, int nextPieceIdx, co
       const Board20 bAfter = Board20::fromRows(u.afterRows);
       for (int n = nLo; n <= nHi; ++n) {
         detail::bestReplyHybrid2PlyFhRtMultiBucket20(
-            bAfter, n, u.bucketMask, K, nl, tables, nnStat, sc, opts.rngMode, pl2,
+            bAfter, n, u.bucketMask, K, nl, tables, nn, sc, opts.rngMode, pl2,
             meta.anyTbGroundedForPiece[n], scratch.ply2[i][n]);
         for (int kb = 0; kb < K; ++kb) {
           if (((u.bucketMask >> kb) & 1U) == 0U)
@@ -1792,7 +1814,7 @@ chooseTbNnFhRtMove(const GameState &state, int curPieceIdx, int nextPieceIdx, co
                                ? Board20::fromRows(u.afterRows)
                                : Board20::empty();
     if (needNn1) {
-      evalNnRtRow(*nnStat, u.afterRows, K, nnRtRow);
+      evalNnRtRow(*nn, u.afterRows, K, nnRtRow, sc.horizonAt(nl));
     }
     const double slackPts =
         (needSelectivePly3
@@ -1818,7 +1840,7 @@ chooseTbNnFhRtMove(const GameState &state, int curPieceIdx, int nextPieceIdx, co
               if (qVal + slackPts >= bestAllOutForPiece[n]) {
                 meta.anyPly3Used = true;
                 const double est3 = detail::bestReplyNn3PlyTopKFhRt20(
-                    u.afterRows, n, kb, K, nl, tables, *nnStat, sc, opts.rngMode, opts.outCfg.topK);
+                    u.afterRows, n, kb, K, nl, tables, *nn, sc, opts.rngMode, opts.outCfg.topK);
                 qVal = rew + est3;
               }
             } else if (needRiskPrescreen
@@ -1826,7 +1848,7 @@ chooseTbNnFhRtMove(const GameState &state, int curPieceIdx, int nextPieceIdx, co
                        && qVal + slackPts >= bestTbGroundedForPiece[n]) {
               meta.anyPly3Used = true;
               const double est3 = detail::bestReplyNn3PlyTopKFhRt20(
-                  u.afterRows, n, kb, K, nl, tables, *nnStat, sc, opts.rngMode, opts.outCfg.topK);
+                  u.afterRows, n, kb, K, nl, tables, *nn, sc, opts.rngMode, opts.outCfg.topK);
               double cont = std::max(0.0, est3 - marginPts);
               if (p2.anyInTb && p2.bestTbOnly >= cont - tieEps) {
                 cont = p2.bestTbOnly;
@@ -1839,29 +1861,29 @@ chooseTbNnFhRtMove(const GameState &state, int curPieceIdx, int nextPieceIdx, co
           if (opts.outCfg.ply >= 3) {
             DasMoveList pl2Local;
             if (meta.anyInTbOverall) {
-              const double est2 = detail::bestReplyNn2PlyFhRt20(
-                  bAfter, n, kb, K, nl, tables, *nnStat, sc, opts.rngMode, pl2Local);
+              const double est2 = detail::bestReplyNn2PlyFhRt20(bAfter, n, kb, K, nl, tables, *nn,
+                                                                sc, opts.rngMode, pl2Local);
               if (rew + std::max(0.0, est2 - marginPts) + slackPts < bestInTbForPiece[n]) {
                 cont = std::max(0.0, est2 - marginPts);
               } else {
                 meta.anyPly3Used = true;
                 const double est3 = detail::bestReplyNn3PlyTopKFhRt20(
-                    u.afterRows, n, kb, K, nl, tables, *nnStat, sc, opts.rngMode, opts.outCfg.topK);
+                    u.afterRows, n, kb, K, nl, tables, *nn, sc, opts.rngMode, opts.outCfg.topK);
                 cont = std::max(0.0, est3 - marginPts);
               }
             } else {
               meta.anyPly3Used = true;
-              cont = detail::bestReplyNn3PlyTopKFhRt20(u.afterRows, n, kb, K, nl, tables, *nnStat,
-                                                       sc, opts.rngMode, opts.outCfg.topK);
+              cont = detail::bestReplyNn3PlyTopKFhRt20(u.afterRows, n, kb, K, nl, tables, *nn, sc,
+                                                       opts.rngMode, opts.outCfg.topK);
             }
           } else if (opts.outCfg.ply == 2) {
             DasMoveList pl2Local;
-            const double est2 = detail::bestReplyNn2PlyFhRt20(bAfter, n, kb, K, nl, tables, *nnStat,
-                                                              sc, opts.rngMode, pl2Local);
+            const double est2 = detail::bestReplyNn2PlyFhRt20(bAfter, n, kb, K, nl, tables, *nn, sc,
+                                                              opts.rngMode, pl2Local);
             cont = meta.anyInTbOverall ? std::max(0.0, est2 - marginPts) : est2;
           } else if (canSpawn1) {
-            const double evStat = static_cast<double>(nnRtRow[o]);
-            cont = meta.anyInTbOverall ? sc.toPtsGrounded(nl, evStat) : sc.toPtsAllOut(nl, evStat);
+            const double evNn = static_cast<double>(nnRtRow[o]);
+            cont = meta.anyInTbOverall ? sc.toPtsGrounded(nl, evNn) : sc.toPtsAllOut(nl, evNn);
           }
           qVal = rew + cont;
         }
