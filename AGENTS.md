@@ -134,6 +134,6 @@ You will often to be asked to work autonomously. When doing so, you should alway
 
 - Always run code review agents after every major code change
 - Before proposing or launching any tablebase training or benchmark run (`generate_20row`, `solve_20row`, `solve_rt_20row`, `train_nn_20row`, `benchmark_20row`), verify the command against the **Non-Negotiable Tablebase Training Invariants & Pre-Flight Checklist** in `docs/tetris_20row_tablebase_plan.md` (Section 0)
-- Run a 30 minute timer and provide text updates on the current in-progress work, as well as an updated ETA for the current step and the overall project.
+- Run a 60 minute timer and provide text updates on the current in-progress work, as well as an updated ETA for the current step and the overall project. Each time you give an update, check for stale background processes that should be killed.
 - If a job fails or produces unexpected results, pause and brainstorm why it failed; don't simply retry it and brute force through the step. Fix any related tooling and make sure the system is resilient against the root cause of the mistake.
 - Never discard expensive computation results. Any stage that takes more than a few minutes and produces resumable/additive outputs (state sets, checkpoints, training datasets) must persist its output before exiting non-zero to halt downstream stages — never throw away completed work just to fail fast.
