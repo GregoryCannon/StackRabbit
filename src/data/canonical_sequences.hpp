@@ -2,6 +2,7 @@
 #define CANONICAL_SEQUENCES_H
 
 #include "../backend/config.hpp"
+#include <cstdint>
 
 /*
  * Piece-sequence data used by getPlayoutScore (src/backend/playout.cpp) to play out
@@ -24,26 +25,27 @@
  * at 12/64, all others 10/64.
  */
 
-extern const int
+extern const uint8_t
     canonicalSequencesNoLastPieceKnown[CANONICAL_SEQUENCE_BATCH_SIZE * SEQUENCE_LENGTH];
-extern const int canonicalSequencesAfterI[CANONICAL_SEQUENCE_BATCH_SIZE * SEQUENCE_LENGTH];
-extern const int canonicalSequencesAfterO[CANONICAL_SEQUENCE_BATCH_SIZE * SEQUENCE_LENGTH];
-extern const int canonicalSequencesAfterL[CANONICAL_SEQUENCE_BATCH_SIZE * SEQUENCE_LENGTH];
-extern const int canonicalSequencesAfterJ[CANONICAL_SEQUENCE_BATCH_SIZE * SEQUENCE_LENGTH];
-extern const int canonicalSequencesAfterT[CANONICAL_SEQUENCE_BATCH_SIZE * SEQUENCE_LENGTH];
-extern const int canonicalSequencesAfterS[CANONICAL_SEQUENCE_BATCH_SIZE * SEQUENCE_LENGTH];
-extern const int canonicalSequencesAfterZ[CANONICAL_SEQUENCE_BATCH_SIZE * SEQUENCE_LENGTH];
+extern const uint8_t canonicalSequencesAfterI[CANONICAL_SEQUENCE_BATCH_SIZE * SEQUENCE_LENGTH];
+extern const uint8_t canonicalSequencesAfterO[CANONICAL_SEQUENCE_BATCH_SIZE * SEQUENCE_LENGTH];
+extern const uint8_t canonicalSequencesAfterL[CANONICAL_SEQUENCE_BATCH_SIZE * SEQUENCE_LENGTH];
+extern const uint8_t canonicalSequencesAfterJ[CANONICAL_SEQUENCE_BATCH_SIZE * SEQUENCE_LENGTH];
+extern const uint8_t canonicalSequencesAfterT[CANONICAL_SEQUENCE_BATCH_SIZE * SEQUENCE_LENGTH];
+extern const uint8_t canonicalSequencesAfterS[CANONICAL_SEQUENCE_BATCH_SIZE * SEQUENCE_LENGTH];
+extern const uint8_t canonicalSequencesAfterZ[CANONICAL_SEQUENCE_BATCH_SIZE * SEQUENCE_LENGTH];
 
 /*
  * Batch lookup by lastSeenPiece index in PIECE_LIST order (I,O,L,J,T,S,Z).
  */
-extern const int *canonicalPieceSequencesForLastPiece[7];
+extern const uint8_t *canonicalPieceSequencesForLastPiece[7];
 
 /**
  * A list of all possible piece sequences of length 1 - 4.
  * Ordered such that the first 7 entries contains all sequences of length 1, the first 7^2 entries
  * contain all of length 2, etc.
  */
-extern const int exhaustivePieceSequences[EXHAUSTIVE_SEQUENCE_COUNT * EXHAUSTIVE_SEQUENCE_LENGTH];
+extern const uint8_t
+    exhaustivePieceSequences[EXHAUSTIVE_SEQUENCE_COUNT * EXHAUSTIVE_SEQUENCE_LENGTH];
 
 #endif
