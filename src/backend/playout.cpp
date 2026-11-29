@@ -30,7 +30,7 @@ LockPlacement pickLockPlacement(GameState gameState, const EvalContext *evalCont
  * @returns the total value of the playout (intermediate rewards + eval of the final board)
  */
 float playSequence(GameState gameState, const PieceRangeContext pieceRangeContextLookup[3],
-                   const int pieceSequence[SEQUENCE_LENGTH], int playoutLength,
+                   const uint8_t pieceSequence[SEQUENCE_LENGTH], int playoutLength,
                    AggressionLevel aggressionLevel, AiMode originalAiMode,
                    OUT vector<PlayoutData> *playoutDataList, OUT int *outMovesExecuted = nullptr) {
   PlayoutData newPlayoutData;
@@ -177,9 +177,9 @@ float getPlayoutScore(GameState gameState, int playoutCount, int playoutLength,
 
   // Sequence batching based on the last known piece given by the in-game randomizer.
   // See canonical_sequences.hpp for the batch layout and the online-validated NES table.
-  const int *lastPieceSequences = firstPieceIndex < 0
-                                      ? canonicalSequencesNoLastPieceKnown
-                                      : canonicalPieceSequencesForLastPiece[firstPieceIndex];
+  const uint8_t *lastPieceSequences = firstPieceIndex < 0
+                                          ? canonicalSequencesNoLastPieceKnown
+                                          : canonicalPieceSequencesForLastPiece[firstPieceIndex];
 
   // Special case: if the playout count is equal to the full count of possible sequences at the
   // requested length, use the exahustive sequence list, as opposed to randomly generated ones.
@@ -195,7 +195,7 @@ float getPlayoutScore(GameState gameState, int playoutCount, int playoutLength,
       break;
     }
     // Do one playout
-    const int *pieceSequence =
+    const uint8_t *pieceSequence =
         useExhaustiveSequences
             ? exhaustivePieceSequences
                   + i * EXHAUSTIVE_SEQUENCE_LENGTH // Index into the exhaustive list of possible
