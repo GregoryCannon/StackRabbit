@@ -60,6 +60,19 @@ Throughout Phases 1–5, our data pipeline uses seven self-describing binary fil
 
 At runtime, the engine builds **one** hash index (`BoardKey → board_id`, ~490 MB RAM) from that single key array, then reads only the active slices L..L+4 on demand through the `mmap` (~2 GB RAM total during live play).
 
+### 20-Row Neural Network Output Evolution
+
+Every 20-row NNUE across Phases 2–5 shares the same 272-input layout (`featureVersion = 2`: 200 board cells + 40 per-column features + 29 global features + 3 horizon slots `[269..271]`) and `128×64` hidden layers (~171–174 KB on disk, with a few `256×64` ~340 KB ablations). What evolved across phases is **how many outputs the final layer produces and what units those outputs represent**:
+
+| Phase / Generation | Format Magic | Active Inputs | Outputs (`outDim`) | Output Layout | What Each Output Predicts (Units) | Empty-Board Output (`E[V(0)]`) | Representative Checkpoints |
+|---|---|---|---|---|---|---|---|
+| **Phase 2A** (0-frame, PerPiece) | `SRNNV001` | 269 (`[269..271]` = 0) | **7** (K = 1) | `[piece]` (I, O, T, S, Z, J, L) | Stationary PerPiece γ = 0.995 discounted Tetris-equivalents (0-frame, no DAS) | ~6.95 (`r5`) | `r0..r5_128x64.nn.bin` (171 KB), `r5_256x64` (339 KB) |
+| **Phase 2B** (0-frame, PerLine) | `SRNNV001` | 269 (`[269..271]` = 0) | **7** (K = 1) | `[piece]` | Stationary PerLine γ = 0.975 discounted Tetris-equivalents (0-frame, no DAS) | 6.54 (5M) → 6.79 (20M) | `perline975_r3_128x64_cal.nn.bin`, `perline975_20m_128x64.nn.bin` (171 KB) |
+| **Phase 3 (3-Bucket Ablation)** (L19 V_RT) | `SRNNV001` | 269 (`[269..271]` = 0) | **21** (K = 3) | `[piece * 3 + dasBucket]` (low / mid / full) | Stationary PerLine γ = 0.975 discounted Tetris-equivalents under 18-frame reaction time + 3 DAS buckets | 6.37 (full DAS) | `rt3_r1_128x64.nn.bin` (174 KB) |
+| **Phase 3 (L19 Winner)** (L19 V_RT) | `SRNNV001` | 269 (`[269..271]` = 0) | **14** (K = 2) | `[piece * 2 + dasBucket]` (low / full) | Stationary PerLine γ = 0.975 discounted Tetris-equivalents under 18-frame reaction time + 2 DAS buckets ({5, 15}) | 6.38 (5M) → **6.64** (15M, full DAS) | `rt2_r1..r3_128x64`, **`rt2_15m_128x64.nn.bin`** (172 KB) |
+| **Phase 4 (L18 Warmup + Winner)** (L18 V_RT) | `SRNNV001` | 269 (`[269..271]` = 0) | **7** (0-frame) → **14** (K = 2) | `[piece]` → `[piece * 2 + dasBucket]` | Stationary L18 (g = 3) PerLine γ = 0.975 discounted Tetris-equivalents under 18-frame reaction time + 2 DAS buckets | 8.01 (5M) → **8.26** (15M, full DAS) | `l18_0f_r1..r4`, `l18_rt2_r1..r2`, **`l18_rt2_15m_128x64.nn.bin`** (172 KB) |
+| **Phase 5.2 (Line-Aware Finite-Horizon)** (L19–28) | **`SRNNF001`** | **All 272** (`[269..271]` = `(230−L)/100`, `cos`, `sin` of mod-4 phase) | **14** (K = 2) | `[piece * 2 + dasBucket]` | **Normalized finite-horizon remaining score:** `V(b, c, d, L) / E[V(0, full, L)]` (γ = 1.0 exact NES points ÷ slice empty value; multiplied back by `E[V(0, full, L)]` at runtime) | **~1.00** at *every* line L = 130..229 | **`fh_l19_15m_128x64.nn.bin`** (172 KB) |
+
 ---
 
 ## 1. Executive Summary: Where We Stand After Phase 5.2
