@@ -58,6 +58,12 @@ rebuilding on disk does not update it. Rebuild and restart `live_game_server`
   the diff. Launch them *in parallel* while smoke tests or long training/solve jobs run
   so review adds zero wall-clock delay, fix HIGH/MEDIUM findings before launching the
   next iteration, and record review sign-off explicitly in the plan doc checklist.
+- **Mandatory Section 0 pre-flight check before any tablebase run (interactive or autonomous).**
+  Before proposing or launching any `generate_20row`, `solve_20row`, `solve_rt_20row`,
+  `solve_fh_20row`, `train_nn_20row`, or `benchmark_20row` command, re-read Section 0
+  (**Non-Negotiable Tablebase Training Invariants & Pre-Flight Checklist**) of
+  `docs/tetris_20row_tablebase_plan.md` — never verify from memory — and include a concise
+  pre-flight check against every applicable invariant alongside the proposed command.
 - **Code comments describe end-state behavior, not process.** Never reference
   migration phases/steps or retired implementations in code comments — that
   context belongs in the docs (`TESTING.md`, `docs/*.md`). Unintuitive temporary
@@ -133,7 +139,6 @@ The target audience is humans, so comprehensibility is the #1 priority.
 You will often to be asked to work autonomously. When doing so, you should always be following an existing plan doc, and your goal should be to make as much progress as you can through the stated plan while working autonomously. Other guidelines:
 
 - Always run code review agents after every major code change
-- Before proposing or launching any tablebase training or benchmark run (`generate_20row`, `solve_20row`, `solve_rt_20row`, `train_nn_20row`, `benchmark_20row`), verify the command against the **Non-Negotiable Tablebase Training Invariants & Pre-Flight Checklist** in `docs/tetris_20row_tablebase_plan.md` (Section 0)
 - Run a 60 minute timer and provide text updates on the current in-progress work, as well as an updated ETA for the current step and the overall project. Each time you give an update, check for stale background processes that should be killed.
 - If a job fails or produces unexpected results, pause and brainstorm why it failed; don't simply retry it and brute force through the step. Fix any related tooling and make sure the system is resilient against the root cause of the mistake.
 - Never discard expensive computation results. Any stage that takes more than a few minutes and produces resumable/additive outputs (state sets, checkpoints, training datasets) must persist its output before exiting non-zero to halt downstream stages — never throw away completed work just to fail fast.
