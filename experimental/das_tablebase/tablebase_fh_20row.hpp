@@ -113,11 +113,12 @@ struct FhOutBoundaryScale {
 
 // Computes deterministic out-of-TB boundary scale & physical cap for landing at line `nextLines`
 // from slice `curLines` (`lc = nextLines - curLines in 0..4`).
-//   - `emptyValAtNext`: exact solved E[V(0, full, nextLines)] when lc >= 1 and nextLines < terminal
-//     (pass MISSING_BOARD_VALUE if unavailable).
+//   - `emptyValAtNext`: exact solved (or refined) E[V(0, full, nextLines)] >= 0.0 for
+//     `nextLines < terminalLines` (used for both lc >= 1 and lc == 0 when provided; pass
+//     MISSING_BOARD_VALUE if unavailable).
 //   - `emptyValAtCurPlus1`: exact solved E[V(0, full, curLines + 1)] (including terminal handoff
-//     empty value when curLines + 1 == terminalLines) used to estimate empty value at curLines when
-//     lc == 0 (pass MISSING_BOARD_VALUE if unavailable).
+//     empty value when curLines + 1 == terminalLines) used as the lc == 0 fallback when
+//     `emptyValAtNext` is unavailable (pass MISSING_BOARD_VALUE if unavailable).
 inline FhOutBoundaryScale fhComputeOutBoundaryScale(int curLines, int lc, int terminalLines,
                                                     double emptyValAtNext,
                                                     double emptyValAtCurPlus1, double statEmptyVal,
@@ -136,7 +137,7 @@ inline FhOutBoundaryScale fhComputeOutBoundaryScale(int curLines, int lc, int te
     return out;
   }
   double estEmpty = 0.0;
-  if (lc >= 1 && emptyValAtNext > 0.0 && std::isfinite(emptyValAtNext)) {
+  if (emptyValAtNext >= 0.0 && std::isfinite(emptyValAtNext)) {
     estEmpty = emptyValAtNext;
   } else if (lc == 0 && emptyValAtCurPlus1 > 0.0 && std::isfinite(emptyValAtCurPlus1)) {
     const double dpPlus1 = fhTheoreticalMaxScore(curLines + 1, terminalLines, terminalHandoffMax);

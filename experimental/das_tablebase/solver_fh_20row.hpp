@@ -241,6 +241,7 @@ struct FhSliceSummary20 {
   int maxBoardHeight = 0;
   int maxBoardHoles = 0;
   std::array<int, BOARD_WIDTH> maxBoardSurface{};
+  int lc0Passes = 1; // slice evaluation passes for lc == 0 boundary-scale convergence (1 if hard)
   double elapsedSeconds = 0.0;
 };
 
@@ -2028,6 +2029,218 @@ inline bool evalFhGraphBatch(const uint8_t *data, size_t byteSize, uint32_t expe
                                 outScaleByLc, ringByDelta, terminalTb, qBuf, errOut);
 }
 
+// Same mod-4 phase Pass-0 estimate of E[V(0, full, curLines)] for lc == 0 boundary scaling,
+// avoiding the cross-phase dp(L)/dp(L+1) sawtooth overshoot on Tetris-aligned L === 1 (mod 4)
+// slices before self-consistent refinement converges. Returns MISSING_BOARD_VALUE if no
+// same-phase higher slice is solved yet.
+inline double estimateInitialLc0EmptyVal(int curLines, int terminalLines,
+                                         const std::vector<double> &solvedEmptyByLine,
+                                         double emptyPlus1, double terminalHandoffMax) noexcept {
+  if (curLines < 0) {
+    return MISSING_BOARD_VALUE;
+  }
+  const size_t idx4 = static_cast<size_t>(curLines + 4);
+  if (idx4 >= solvedEmptyByLine.size()) {
+    return MISSING_BOARD_VALUE;
+  }
+  const double e4 = solvedEmptyByLine[idx4];
+  if (!(e4 > 0.0) || !std::isfinite(e4)) {
+    return MISSING_BOARD_VALUE;
+  }
+  const double dpCur = fhTheoreticalMaxScore(curLines, terminalLines, terminalHandoffMax);
+  double est0 = MISSING_BOARD_VALUE;
+  const size_t idx8 = static_cast<size_t>(curLines + 8);
+  const size_t idx12 = static_cast<size_t>(curLines + 12);
+  if (idx8 < solvedEmptyByLine.size()) {
+    const double e8 = solvedEmptyByLine[idx8];
+    if (e8 > 0.0 && std::isfinite(e8)) {
+      if (idx12 < solvedEmptyByLine.size()) {
+        const double e12 = solvedEmptyByLine[idx12];
+        if (e12 > 0.0 && std::isfinite(e12)) {
+          // 3-point quadratic same-phase extrapolation removes O(h^2) concavity bias.
+          est0 = 3.0 * e4 - 3.0 * e8 + e12;
+        }
+      }
+      if (!(est0 > 0.0) || !std::isfinite(est0)) {
+        est0 = 2.0 * e4 - e8;
+      }
+    }
+  }
+  if (!(est0 > 0.0) || !std::isfinite(est0)) {
+    const double dp4 = fhTheoreticalMaxScore(curLines + 4, terminalLines, terminalHandoffMax);
+    est0 = e4 + FH_FALLBACK_SCORING_EFFICIENCY * std::max(0.0, dpCur - dp4);
+  }
+  if (emptyPlus1 > 0.0 && std::isfinite(emptyPlus1)) {
+    est0 = std::max(emptyPlus1, est0);
+  }
+  if (dpCur > 0.0 && std::isfinite(dpCur)) {
+    est0 = std::min(est0, dpCur);
+  }
+  return (est0 > 0.0 && std::isfinite(est0)) ? est0 : MISSING_BOARD_VALUE;
+}
+
+struct FhDiskStreamSlot {
+  size_t batchIdx = 0;
+  std::vector<uint8_t> data;
+};
+
+// Executes one full popcount-descending DAG pass (pc = 200..0) for slice `curLines`, overwriting
+// `ringByDelta[0]` unconditionally for every board.
+template <typename SliceValT>
+inline bool runFhSlicePopcountSweep(
+    const FhGraphStore &graph, uint32_t numBoardsU32, int curLines, int terminalLines, int K,
+    bool hasTermInGraph, bool hasOutTb2InGraph, float outBoundaryScale,
+    const detail::TransitionProbMatrix &transProb, const std::array<double, 5> &rewByLc,
+    const std::array<std::array<double, 5>, 5> &rew2ByLc1Lc2,
+    const std::array<FhOutBoundaryScale, 5> &outScaleByLc,
+    const std::array<SliceValT *, FH_RING_SLOTS_2PLY> &ringByDelta,
+    const MappedFhDasTablebase *terminalTb, int threads, detail::PersistentWorkerPool &pool,
+    std::vector<std::vector<double>> &workerQBufs, std::vector<std::string> &workerErrs,
+    std::vector<FhDiskStreamSlot> &slotPool, std::string &errOut) {
+  for (int pc = FH_MAX_POPCOUNT; pc >= 0; --pc) {
+    const std::pair<size_t, size_t> layerRange = graph.layerRange(pc);
+    const size_t bStart = layerRange.first;
+    const size_t bEnd = layerRange.second;
+    if (bStart >= bEnd)
+      continue;
+    std::fill(workerErrs.begin(), workerErrs.end(), std::string());
+
+    if (!graph.isDisk()) {
+      std::atomic<size_t> nextBatch{bStart};
+      pool.run([&](int tid) {
+        auto &qBuf = workerQBufs[static_cast<size_t>(tid)];
+        std::string localErr;
+        while (true) {
+          const size_t bi = nextBatch.fetch_add(1, std::memory_order_relaxed);
+          if (bi >= bEnd)
+            break;
+          const FhGraphBatchMeta &bm = graph.batches()[bi];
+          if (!evalFhGraphBatch<SliceValT>(
+                  graph.ramBatchPtr(bi), bm.byteSize, bm.numBoards, numBoardsU32, curLines,
+                  terminalLines, K, hasTermInGraph, hasOutTb2InGraph, outBoundaryScale, transProb,
+                  rewByLc, rew2ByLc1Lc2, outScaleByLc, ringByDelta, terminalTb, qBuf, &localErr)) {
+            workerErrs[static_cast<size_t>(tid)] = std::move(localErr);
+            break;
+          }
+        }
+      });
+    } else if (threads == 1 || (bEnd - bStart) == 1) {
+      for (size_t bi = bStart; bi < bEnd; ++bi) {
+        if (!graph.readBatch(bi, slotPool[0].data, &errOut)) {
+          return false;
+        }
+        const FhGraphBatchMeta &bm = graph.batches()[bi];
+        if (!evalFhGraphBatch<SliceValT>(slotPool[0].data.data(), slotPool[0].data.size(),
+                                         bm.numBoards, numBoardsU32, curLines, terminalLines, K,
+                                         hasTermInGraph, hasOutTb2InGraph, outBoundaryScale,
+                                         transProb, rewByLc, rew2ByLc1Lc2, outScaleByLc,
+                                         ringByDelta, terminalTb, workerQBufs[0], &errOut)) {
+          return false;
+        }
+      }
+    } else {
+      // Overlapped sequential reader (tid == 0) + continuous worker pool (tid == 1..threads-1)
+      // across the entire popcount layer [bStart, bEnd), eliminating per-wave barriers and I/O
+      // stalls.
+      std::mutex qMu;
+      std::condition_variable cvReady;
+      std::condition_variable cvFree;
+      std::deque<size_t> freeSlots;
+      std::deque<size_t> readySlots;
+      for (size_t s = 0; s < slotPool.size(); ++s) {
+        freeSlots.push_back(s);
+      }
+      bool readerDone = false;
+      std::atomic<bool> anyErr{false};
+
+      pool.run([&](int tid) {
+        if (tid == 0) {
+          std::string rErr;
+          for (size_t bi = bStart; bi < bEnd && !anyErr.load(std::memory_order_relaxed); ++bi) {
+            size_t sIdx = 0;
+            {
+              std::unique_lock<std::mutex> lk(qMu);
+              cvFree.wait(lk, [&]() {
+                return !freeSlots.empty() || anyErr.load(std::memory_order_relaxed);
+              });
+              if (anyErr.load(std::memory_order_relaxed))
+                break;
+              sIdx = freeSlots.front();
+              freeSlots.pop_front();
+            }
+            if (!graph.readBatch(bi, slotPool[sIdx].data, &rErr)) {
+              workerErrs[0] = std::move(rErr);
+              anyErr.store(true, std::memory_order_relaxed);
+              std::lock_guard<std::mutex> lk(qMu);
+              freeSlots.push_back(sIdx);
+              break;
+            }
+            slotPool[sIdx].batchIdx = bi;
+            {
+              std::lock_guard<std::mutex> lk(qMu);
+              readySlots.push_back(sIdx);
+            }
+            cvReady.notify_one();
+          }
+          {
+            std::lock_guard<std::mutex> lk(qMu);
+            readerDone = true;
+          }
+          cvReady.notify_all();
+        } else {
+          auto &qBuf = workerQBufs[static_cast<size_t>(tid)];
+          std::string wErr;
+          while (true) {
+            size_t sIdx = 0;
+            {
+              std::unique_lock<std::mutex> lk(qMu);
+              cvReady.wait(lk, [&]() {
+                return !readySlots.empty() || readerDone || anyErr.load(std::memory_order_relaxed);
+              });
+              if (anyErr.load(std::memory_order_relaxed))
+                break;
+              if (readySlots.empty()) {
+                if (readerDone)
+                  break;
+                continue;
+              }
+              sIdx = readySlots.front();
+              readySlots.pop_front();
+            }
+            const size_t bi = slotPool[sIdx].batchIdx;
+            const FhGraphBatchMeta &bm = graph.batches()[bi];
+            const bool ok = evalFhGraphBatch<SliceValT>(
+                slotPool[sIdx].data.data(), slotPool[sIdx].data.size(), bm.numBoards, numBoardsU32,
+                curLines, terminalLines, K, hasTermInGraph, hasOutTb2InGraph, outBoundaryScale,
+                transProb, rewByLc, rew2ByLc1Lc2, outScaleByLc, ringByDelta, terminalTb, qBuf,
+                &wErr);
+            {
+              std::lock_guard<std::mutex> lk(qMu);
+              freeSlots.push_back(sIdx);
+            }
+            cvFree.notify_one();
+            if (!ok) {
+              workerErrs[static_cast<size_t>(tid)] = std::move(wErr);
+              anyErr.store(true, std::memory_order_relaxed);
+              cvFree.notify_all();
+              cvReady.notify_all();
+              break;
+            }
+          }
+        }
+      });
+    }
+
+    for (const std::string &we : workerErrs) {
+      if (!we.empty()) {
+        errOut = we;
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
 template <typename SliceValT>
 inline bool runFhSliceSweep(const std::vector<BoardKey> &sortedKeys, const SolveFhConfig20 &cfg,
                             const FhGraphStore &graph, const MappedFhDasTablebase *terminalTb,
@@ -2112,12 +2325,8 @@ inline bool runFhSliceSweep(const std::vector<BoardKey> &sortedKeys, const Solve
   std::vector<std::string> workerErrs(static_cast<size_t>(threads));
 
   // Bounded ring of batch buffers for overlapped disk reader + worker evaluation.
-  struct StreamSlot {
-    size_t batchIdx = 0;
-    std::vector<uint8_t> data;
-  };
   const size_t streamSlots = static_cast<size_t>(threads) + 4;
-  std::vector<StreamSlot> slotPool(streamSlots);
+  std::vector<FhDiskStreamSlot> slotPool(streamSlots);
 
   struct ThreadMaxStat {
     double maxV = -1.0;
@@ -2150,6 +2359,7 @@ inline bool runFhSliceSweep(const std::vector<BoardKey> &sortedKeys, const Solve
       ringByDelta[static_cast<size_t>(d)] =
           (nl < cfg.terminalLines) ? ringPtrs[static_cast<size_t>(nl % ringSize)] : nullptr;
     }
+    const double dpCur = fhTheoreticalMaxScore(curLines, cfg.terminalLines, terminalHandoffMax);
     for (int lc = 0; lc <= 4; ++lc) {
       rewByLc[static_cast<size_t>(lc)] = fhRewardAtLines18Start(curLines, lc);
       const int nl = curLines + lc;
@@ -2159,7 +2369,11 @@ inline bool runFhSliceSweep(const std::vector<BoardKey> &sortedKeys, const Solve
       }
       if (hasBoundary) {
         if (nl < cfg.terminalLines) {
-          const double emptyAtNext = solvedEmptyByLine[static_cast<size_t>(nl)];
+          double emptyAtNext = solvedEmptyByLine[static_cast<size_t>(nl)];
+          if (lc == 0 && !(emptyAtNext >= 0.0)) {
+            emptyAtNext = estimateInitialLc0EmptyVal(curLines, cfg.terminalLines, solvedEmptyByLine,
+                                                     emptyPlus1, terminalHandoffMax);
+          }
           outScaleByLc[static_cast<size_t>(lc)] =
               fhComputeOutBoundaryScale(curLines, lc, cfg.terminalLines, emptyAtNext, emptyPlus1,
                                         cfg.statEmptyVal, cfg.boundaryMargin, terminalHandoffMax);
@@ -2170,171 +2384,73 @@ inline bool runFhSliceSweep(const std::vector<BoardKey> &sortedKeys, const Solve
       }
     }
 
-    // Sweep popcount layers strictly descending (200 down to 0).
-    for (int pc = FH_MAX_POPCOUNT; pc >= 0; --pc) {
-      const std::pair<size_t, size_t> layerRange = graph.layerRange(pc);
-      const size_t bStart = layerRange.first;
-      const size_t bEnd = layerRange.second;
-      if (bStart >= bEnd)
-        continue;
-      std::fill(workerErrs.begin(), workerErrs.end(), std::string());
-
-      if (!graph.isDisk()) {
-        std::atomic<size_t> nextBatch{bStart};
-        pool.run([&](int tid) {
-          auto &qBuf = workerQBufs[static_cast<size_t>(tid)];
-          std::string localErr;
-          while (true) {
-            const size_t bi = nextBatch.fetch_add(1, std::memory_order_relaxed);
-            if (bi >= bEnd)
-              break;
-            const FhGraphBatchMeta &bm = graph.batches()[bi];
-            if (!evalFhGraphBatch<SliceValT>(graph.ramBatchPtr(bi), bm.byteSize, bm.numBoards,
-                                             numBoardsU32, curLines, cfg.terminalLines, K,
-                                             hasTermInGraph, hasOutTb2InGraph, outBoundaryScale,
-                                             transProb, rewByLc, rew2ByLc1Lc2, outScaleByLc,
-                                             ringByDelta, terminalTb, qBuf, &localErr)) {
-              workerErrs[static_cast<size_t>(tid)] = std::move(localErr);
-              break;
-            }
-          }
-        });
-      } else if (threads == 1 || (bEnd - bStart) == 1) {
-        for (size_t bi = bStart; bi < bEnd; ++bi) {
-          if (!graph.readBatch(bi, slotPool[0].data, &err)) {
-            res.error = err;
-            writer.abort();
-            return false;
-          }
-          const FhGraphBatchMeta &bm = graph.batches()[bi];
-          if (!evalFhGraphBatch<SliceValT>(slotPool[0].data.data(), slotPool[0].data.size(),
-                                           bm.numBoards, numBoardsU32, curLines, cfg.terminalLines,
-                                           K, hasTermInGraph, hasOutTb2InGraph, outBoundaryScale,
-                                           transProb, rewByLc, rew2ByLc1Lc2, outScaleByLc,
-                                           ringByDelta, terminalTb, workerQBufs[0], &err)) {
-            res.error = err;
-            writer.abort();
-            return false;
-          }
-        }
-      } else {
-        // Overlapped sequential reader (tid == 0) + continuous worker pool (tid == 1..threads-1)
-        // across the entire popcount layer [bStart, bEnd), eliminating per-wave barriers and I/O
-        // stalls.
-        std::mutex qMu;
-        std::condition_variable cvReady;
-        std::condition_variable cvFree;
-        std::deque<size_t> freeSlots;
-        std::deque<size_t> readySlots;
-        for (size_t s = 0; s < streamSlots; ++s) {
-          freeSlots.push_back(s);
-        }
-        bool readerDone = false;
-        std::atomic<bool> anyErr{false};
-
-        pool.run([&](int tid) {
-          if (tid == 0) {
-            std::string rErr;
-            for (size_t bi = bStart; bi < bEnd && !anyErr.load(std::memory_order_relaxed); ++bi) {
-              size_t sIdx = 0;
-              {
-                std::unique_lock<std::mutex> lk(qMu);
-                cvFree.wait(lk, [&]() {
-                  return !freeSlots.empty() || anyErr.load(std::memory_order_relaxed);
-                });
-                if (anyErr.load(std::memory_order_relaxed))
-                  break;
-                sIdx = freeSlots.front();
-                freeSlots.pop_front();
-              }
-              if (!graph.readBatch(bi, slotPool[sIdx].data, &rErr)) {
-                workerErrs[0] = std::move(rErr);
-                anyErr.store(true, std::memory_order_relaxed);
-                std::lock_guard<std::mutex> lk(qMu);
-                freeSlots.push_back(sIdx);
-                break;
-              }
-              slotPool[sIdx].batchIdx = bi;
-              {
-                std::lock_guard<std::mutex> lk(qMu);
-                readySlots.push_back(sIdx);
-              }
-              cvReady.notify_one();
-            }
-            {
-              std::lock_guard<std::mutex> lk(qMu);
-              readerDone = true;
-            }
-            cvReady.notify_all();
-          } else {
-            auto &qBuf = workerQBufs[static_cast<size_t>(tid)];
-            std::string wErr;
-            while (true) {
-              size_t sIdx = 0;
-              {
-                std::unique_lock<std::mutex> lk(qMu);
-                cvReady.wait(lk, [&]() {
-                  return !readySlots.empty()
-                         || readerDone
-                         || anyErr.load(std::memory_order_relaxed);
-                });
-                if (anyErr.load(std::memory_order_relaxed))
-                  break;
-                if (readySlots.empty()) {
-                  if (readerDone)
-                    break;
-                  continue;
-                }
-                sIdx = readySlots.front();
-                readySlots.pop_front();
-              }
-              const size_t bi = slotPool[sIdx].batchIdx;
-              const FhGraphBatchMeta &bm = graph.batches()[bi];
-              const bool ok = evalFhGraphBatch<SliceValT>(
-                  slotPool[sIdx].data.data(), slotPool[sIdx].data.size(), bm.numBoards,
-                  numBoardsU32, curLines, cfg.terminalLines, K, hasTermInGraph, hasOutTb2InGraph,
-                  outBoundaryScale, transProb, rewByLc, rew2ByLc1Lc2, outScaleByLc, ringByDelta,
-                  terminalTb, qBuf, &wErr);
-              {
-                std::lock_guard<std::mutex> lk(qMu);
-                freeSlots.push_back(sIdx);
-              }
-              cvFree.notify_one();
-              if (!ok) {
-                workerErrs[static_cast<size_t>(tid)] = std::move(wErr);
-                anyErr.store(true, std::memory_order_relaxed);
-                cvFree.notify_all();
-                cvReady.notify_all();
-                break;
-              }
-            }
-          }
-        });
-      }
-
-      for (const std::string &we : workerErrs) {
-        if (!we.empty()) {
-          res.error = we;
-          writer.abort();
-          return false;
-        }
-      }
-    }
-
-    // Parallel unmasked (maxV, maxB, maxC, maxK) + non-finite validation pass.
+    // Sweep popcount layers strictly descending (200 down to 0). When a soft boundary NNUE is
+    // active and EMPTY_BOARD_KEY is present, refine lc == 0's boundary scale self-consistently
+    // (with secant/Aitken acceleration) so E_est(L) matches solved E[V(0, full, L)].
+    static constexpr int MAX_LC0_REFINE_PASSES = 8;
+    static constexpr double LC0_CONVERGE_REL_TOL = 1e-3;
+    const int maxSlicePasses = (hasBoundary && emptyIdx < n) ? MAX_LC0_REFINE_PASSES : 1;
     const std::vector<SliceValT> &curSlice = vRing[static_cast<size_t>(curLines % ringSize)];
     double emptyVal = MISSING_BOARD_VALUE;
-    if (emptyIdx < n) {
-      double acc = 0.0;
-      const SliceValT *eRow = &curSlice[emptyIdx * static_cast<size_t>(vpb)];
-      for (int c = 0; c < NUM_PIECES; ++c) {
-        acc += openProbs[static_cast<size_t>(c)]
-               * static_cast<double>(eRow[rtValueIndex(c, K - 1, K)]);
+    int lc0Passes = 0;
+    double prevUsedEst = -1.0;
+    double prevEmptyVal = -1.0;
+
+    for (int slicePass = 0; slicePass < maxSlicePasses; ++slicePass) {
+      lc0Passes = slicePass + 1;
+      if (!runFhSlicePopcountSweep<SliceValT>(
+              graph, numBoardsU32, curLines, cfg.terminalLines, K, hasTermInGraph, hasOutTb2InGraph,
+              outBoundaryScale, transProb, rewByLc, rew2ByLc1Lc2, outScaleByLc, ringByDelta,
+              terminalTb, threads, pool, workerQBufs, workerErrs, slotPool, err)) {
+        res.error = err;
+        writer.abort();
+        return false;
       }
-      emptyVal = acc;
+
+      emptyVal = MISSING_BOARD_VALUE;
+      if (emptyIdx < n) {
+        double acc = 0.0;
+        const SliceValT *eRow = &curSlice[emptyIdx * static_cast<size_t>(vpb)];
+        for (int c = 0; c < NUM_PIECES; ++c) {
+          acc += openProbs[static_cast<size_t>(c)]
+                 * static_cast<double>(eRow[rtValueIndex(c, K - 1, K)]);
+        }
+        emptyVal = acc;
+      }
+
+      if (slicePass + 1 >= maxSlicePasses || emptyIdx >= n || !std::isfinite(emptyVal)) {
+        break;
+      }
+      const double usedEst = outScaleByLc[0].scalePts * cfg.statEmptyVal;
+      const double relDiff =
+          std::abs(emptyVal - usedEst) / std::max(1.0, std::max(emptyVal, usedEst));
+      if (relDiff <= LC0_CONVERGE_REL_TOL) {
+        break;
+      }
+      double nextEst = std::max(0.0, emptyVal);
+      if (slicePass >= 1) {
+        const double dx = usedEst - prevUsedEst;
+        if (std::abs(dx) > 1e-3) {
+          const double slope = (emptyVal - prevEmptyVal) / dx;
+          // Secant / Aitken jump for monotone contraction F(x) ~= R + s*x (0 < s < 1).
+          if (std::isfinite(slope) && slope > 0.05 && slope < 0.98) {
+            const double xSec = usedEst + (emptyVal - usedEst) / (1.0 - slope);
+            if (std::isfinite(xSec)) {
+              nextEst = (dpCur > 0.0 && std::isfinite(dpCur)) ? std::clamp(xSec, 0.0, dpCur)
+                                                              : std::max(0.0, xSec);
+            }
+          }
+        }
+      }
+      prevUsedEst = usedEst;
+      prevEmptyVal = emptyVal;
+      outScaleByLc[0] =
+          fhComputeOutBoundaryScale(curLines, 0, cfg.terminalLines, nextEst, emptyPlus1,
+                                    cfg.statEmptyVal, cfg.boundaryMargin, terminalHandoffMax);
     }
     solvedEmptyByLine[static_cast<size_t>(curLines)] = emptyVal;
 
+    // Parallel unmasked (maxV, maxB, maxC, maxK) + non-finite validation pass.
     std::fill(threadMax.begin(), threadMax.end(), ThreadMaxStat{});
     pool.runSubrange(0, n, 4096, [&](int tid, size_t bLo, size_t bHi) {
       ThreadMaxStat st{};
@@ -2393,7 +2509,7 @@ inline bool runFhSliceSweep(const std::vector<BoardKey> &sortedKeys, const Solve
     sum.lineCount = curLines;
     sum.emptyBoardValue = emptyVal;
     sum.maxValue = maxV;
-    sum.theoreticalMax = fhTheoreticalMaxScore(curLines, cfg.terminalLines, terminalHandoffMax);
+    sum.theoreticalMax = dpCur;
     sum.exceedsTheoreticalMax = (maxV > sum.theoreticalMax + 1e-2);
     sum.maxBoardIdx = static_cast<uint64_t>(maxB);
     sum.maxPiece = maxC;
@@ -2414,6 +2530,7 @@ inline bool runFhSliceSweep(const std::vector<BoardKey> &sortedKeys, const Solve
         sum.maxBoardSurface[static_cast<size_t>(x)] = colH;
       }
     }
+    sum.lc0Passes = lc0Passes;
     sum.elapsedSeconds =
         std::chrono::duration<double>(std::chrono::steady_clock::now() - tSlice0).count();
     if (sum.exceedsTheoreticalMax) {
@@ -2429,14 +2546,19 @@ inline bool runFhSliceSweep(const std::vector<BoardKey> &sortedKeys, const Solve
       } else {
         std::snprintf(emptyStr, sizeof(emptyStr), "%9.1f", emptyVal);
       }
+      char passStr[16] = "";
+      if (lc0Passes > 1) {
+        std::snprintf(passStr, sizeof(passStr), " (%dp)", lc0Passes);
+      }
       printf("  [FH L=%3d] E[V(0,full)]=%s | maxV=%9.1f (theo<=%9.1f%s) | "
-             "maxVBoard: H=%2d holes=%d c=%c k=%d surf=[%d,%d,%d,%d,%d,%d,%d,%d,%d,%d] | %.2fs\n",
+             "maxVBoard: H=%2d holes=%d c=%c k=%d surf=[%d,%d,%d,%d,%d,%d,%d,%d,%d,%d] | "
+             "%.2fs%s\n",
              curLines, emptyStr, maxV, sum.theoreticalMax,
              sum.exceedsTheoreticalMax ? " EXCEED!" : "", sum.maxBoardHeight, sum.maxBoardHoles,
              PIECE_CHAR[maxC], maxK, sum.maxBoardSurface[0], sum.maxBoardSurface[1],
              sum.maxBoardSurface[2], sum.maxBoardSurface[3], sum.maxBoardSurface[4],
              sum.maxBoardSurface[5], sum.maxBoardSurface[6], sum.maxBoardSurface[7],
-             sum.maxBoardSurface[8], sum.maxBoardSurface[9], sum.elapsedSeconds);
+             sum.maxBoardSurface[8], sum.maxBoardSurface[9], sum.elapsedSeconds, passStr);
       fflush(stdout);
     }
   }

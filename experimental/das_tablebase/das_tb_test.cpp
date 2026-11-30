@@ -4898,6 +4898,30 @@ TEST_CASE("solveFh20 DAG exactness vs iterative Bellman, 229->233 Tetris, graph 
   REQUIRE(das::encodeBoardKey(highRows, highKey));
   keys.push_back(highKey);
 
+  // Also include a non-repeat 3-piece line-clear chain from EMPTY_BOARD_KEY:
+  //   EMPTY --(I cols 0..3)--> chain1 --(O cols 4..5)--> chain2 --(I cols 6..9 clears 1 line)-->
+  //   chain3
+  // so EMPTY_BOARD_KEY has a non-zero in-TB line-clearing continuation (R_clear > 0) for
+  // non-vacuous self-consistent lc==0 fixed-point convergence and Soft-MC tests.
+  das::BoardKey chain1Key{}, chain2Key{}, chain3Key{};
+  {
+    uint16_t r1[das::BOARD_ROWS] = {};
+    r1[das::BOARD_ROWS - 1] = 0b1111000000U;
+    REQUIRE(das::encodeBoardKey(r1, chain1Key));
+    keys.push_back(chain1Key);
+
+    uint16_t r2[das::BOARD_ROWS] = {};
+    r2[das::BOARD_ROWS - 1] = 0b1111110000U;
+    r2[das::BOARD_ROWS - 2] = 0b0000110000U;
+    REQUIRE(das::encodeBoardKey(r2, chain2Key));
+    keys.push_back(chain2Key);
+
+    uint16_t r3[das::BOARD_ROWS] = {};
+    r3[das::BOARD_ROWS - 1] = 0b0000110000U;
+    REQUIRE(das::encodeBoardKey(r3, chain3Key));
+    keys.push_back(chain3Key);
+  }
+
   // Include 1-ply children of empty board (I, O, T) + high board (I), and 2-ply O children.
   {
     das::RtDecisionWorkspace ws;
@@ -5104,7 +5128,19 @@ TEST_CASE("solveFh20 DAG exactness vs iterative Bellman, 229->233 Tetris, graph 
   CHECK(mcHardMap.meanReturn == mcHardIdx.meanReturn);
   CHECK(mcHardMap.zScore <= 2.5);
 
-  // 4. Soft-boundary NNUE solve + Finite-Horizon RT Soft-MC verification (z <= 2.5).
+  // 4. Soft-boundary NNUE solve + self-consistent lc==0 boundary scale + Soft-MC (z <= 2.5).
+  {
+    // Direct check: fhComputeOutBoundaryScale must use exact emptyValAtNext for lc==0 when
+    // provided (avoiding the cross-phase dp(L)/dp(L+1) overshoot at L===1 mod 4), and fall back to
+    // emptyValAtCurPlus1 * dp(L)/dp(L+1) only when emptyValAtNext is missing.
+    const auto scExact = das::fhComputeOutBoundaryScale(213, 0, 230, 142000.0, 127200.0, 6.64, 0.0);
+    const auto scFallback =
+        das::fhComputeOutBoundaryScale(213, 0, 230, das::MISSING_BOARD_VALUE, 127200.0, 6.64, 0.0);
+    CHECK(std::abs(scExact.scalePts - (142000.0 / 6.64)) < 1e-9);
+    CHECK(scFallback.scalePts > scExact.scalePts * 1.04); // +4.75% sawtooth overshoot when missing
+    const auto scZero = das::fhComputeOutBoundaryScale(213, 0, 230, 0.0, 127200.0, 6.64, 0.0);
+    CHECK(scZero.scalePts == 0.0);
+  }
   das::TinyDasNet softNn;
   softNn.initRandom(16, 8, das::RngMode::Nes, 777ULL, vpb);
   for (size_t i = softNn.offW3(); i < softNn.offB3(); ++i)
@@ -5112,13 +5148,31 @@ TEST_CASE("solveFh20 DAG exactness vs iterative Bellman, 229->233 Tetris, graph 
   for (size_t i = softNn.offB3(); i < softNn.params.size(); ++i)
     softNn.params[i] = 4.0f; // positive stationary values (~4.0)
   const std::string outSoft = (tmpDir / "fh_soft.tbs.bin").string();
+  const std::string outSoft1T = (tmpDir / "fh_soft_1t.tbs.bin").string();
   das::SolveFhConfig20 softCfg = cfg;
   softCfg.graphCachePath.clear();
-  softCfg.boundaryMargin = 0.15;
+  softCfg.boundaryMargin = 0.0;
   softCfg.statEmptyVal = 6.38;
   const auto resSoft = das::solveFh20(keys, softCfg, outSoft, &softNn);
   REQUIRE(resSoft.ok);
   CHECK(!resSoft.anySliceExceededTheoreticalMax);
+  // 1T == 4T determinism across self-consistent lc==0 refinement passes.
+  das::SolveFhConfig20 softCfg1T = softCfg;
+  softCfg1T.numThreads = 1;
+  const auto resSoft1T = das::solveFh20(keys, softCfg1T, outSoft1T, &softNn);
+  REQUIRE(resSoft1T.ok);
+  REQUIRE(resSoft.slices.size() == resSoft1T.slices.size());
+  bool sawMultiPass = false;
+  for (size_t si = 0; si < resSoft.slices.size(); ++si) {
+    CHECK(std::abs(resSoft.slices[si].emptyBoardValue - resSoft1T.slices[si].emptyBoardValue)
+          < 1e-6);
+    CHECK(resSoft.slices[si].lc0Passes == resSoft1T.slices[si].lc0Passes);
+    if (resSoft.slices[si].lc0Passes > 1) {
+      sawMultiPass = true;
+    }
+  }
+  CHECK(sawMultiPass);
+  CHECK(resSoft.slices.front().emptyBoardValue > 10.0); // non-degenerate positive fixed point
   das::IndexedFhDasTablebase tbSoft;
   REQUIRE(tbSoft.open(outSoft, &err));
   const auto mcSoft =
@@ -5129,10 +5183,15 @@ TEST_CASE("solveFh20 DAG exactness vs iterative Bellman, 229->233 Tetris, graph 
   // 5. Disjoint-keyset terminal handoff test (L = 128..129 -> terminalLines = 130 with both
   //    L18 \ L19 and L19 \ L18 boards, soft boundary NNUE, and sparse-anchor terminalTb).
   {
-    // Build disjoint subsets that both contain EMPTY_BOARD_KEY and well4Key, but split other keys.
+    // Build disjoint subsets that share EMPTY_BOARD_KEY, well4Key, and the 3-piece clear chain,
+    // while splitting all other keys cleanly between L18 and L19.
     std::vector<das::BoardKey> l18Keys, l19Keys;
     for (size_t i = 0; i < keys.size(); ++i) {
-      if (keys[i] == das::EMPTY_BOARD_KEY || keys[i] == well4Key) {
+      if (keys[i] == das::EMPTY_BOARD_KEY
+          || keys[i] == well4Key
+          || keys[i] == chain1Key
+          || keys[i] == chain2Key
+          || keys[i] == chain3Key) {
         l18Keys.push_back(keys[i]);
         l19Keys.push_back(keys[i]);
       } else if ((i & 1U) == 0U) {
@@ -6295,30 +6354,38 @@ TEST_CASE("Finite-horizon solver OUT->TB2 re-entry: 9-slot ring, parity, cache, 
   addRightWell(8, &rightWell8Key);
   REQUIRE(rightWell8Key != das::EMPTY_KEY);
 
-  // Also add a 2-ply chain from EMPTY_BOARD_KEY through an OMITTED 1-piece board:
-  //   EMPTY --(I flat cols 0..3)--> b1 [OMITTED] --(I flat cols 4..7)--> b2 [IN TB]
-  //   b2 --(O cols 8..9)--> clears 1 line (+800 pts!) -> b3 [IN TB]
-  // so EMPTY_BOARD_KEY itself gets strictly higher value with enableOutTb2 = true.
+  // Also add a non-repeat 2-ply chain from EMPTY_BOARD_KEY through an OMITTED 1-piece board:
+  //   EMPTY --(I flat cols 0..3)--> b1 [OMITTED] --(O cols 4..5)--> b2 [IN TB]
+  //   b2 --(I flat cols 6..9)--> clears 1 line (+1,200 pts @ L229!) -> b3 [IN TB]
+  // so EMPTY_BOARD_KEY itself gets strictly higher value (> +1.0) with enableOutTb2 = true.
   {
     uint16_t rows2[das::BOARD_ROWS] = {};
-    rows2[das::BOARD_ROWS - 1] = 0b1111111100U;
+    rows2[das::BOARD_ROWS - 1] = 0b1111110000U;
+    rows2[das::BOARD_ROWS - 2] = 0b0000110000U;
     das::BoardKey k2{};
     REQUIRE(das::encodeBoardKey(rows2, k2));
     keys.push_back(k2);
 
     uint16_t rows3[das::BOARD_ROWS] = {};
-    rows3[das::BOARD_ROWS - 1] = 0b0000000011U;
+    rows3[das::BOARD_ROWS - 1] = 0b0000110000U;
     das::BoardKey k3{};
     REQUIRE(das::encodeBoardKey(rows3, k3));
     keys.push_back(k3);
   }
 
   // Also add ~80 reachable 2-piece boards from empty (skipping half of 1-piece boards, and
-  // explicitly keeping b1 = 0b1111000000 omitted).
+  // explicitly omitting both 1-piece predecessors of b2 so reaching b2 from EMPTY requires
+  // OUT->TB2 re-entry).
   uint16_t omittedB1Rows[das::BOARD_ROWS] = {};
   omittedB1Rows[das::BOARD_ROWS - 1] = 0b1111000000U;
   das::BoardKey omittedB1Key{};
   REQUIRE(das::encodeBoardKey(omittedB1Rows, omittedB1Key));
+
+  uint16_t omittedBORows[das::BOARD_ROWS] = {};
+  omittedBORows[das::BOARD_ROWS - 1] = 0b0000110000U;
+  omittedBORows[das::BOARD_ROWS - 2] = 0b0000110000U;
+  das::BoardKey omittedBOKey{};
+  REQUIRE(das::encodeBoardKey(omittedBORows, omittedBOKey));
 
   das::MoveSearchConfig mcfg{};
   mcfg.gravity = das::GRAVITY_L19;
@@ -6332,11 +6399,15 @@ TEST_CASE("Finite-horizon solver OUT->TB2 re-entry: 9-slot ring, parity, cache, 
     for (int i = 0; i < std::min(pl1.count, 6); ++i) {
       const auto &m1 = pl1.data[i];
       das::applyPlacement20(das::Board20::empty(), p1, m1.rot, m1.x, m1.y, r1);
-      if ((i % 2) == 0) {
-        das::BoardKey k1{};
-        if (das::encodeBoardKey(r1, k1) && k1 != omittedB1Key) {
-          keys.push_back(k1);
+      das::BoardKey k1Full{};
+      const bool k1Valid = das::encodeBoardKey(r1, k1Full);
+      if ((i % 2) == 0 && p1 != 0) {
+        if (k1Valid && k1Full != omittedB1Key && k1Full != omittedBOKey) {
+          keys.push_back(k1Full);
         }
+      }
+      if (k1Valid && k1Full == omittedB1Key) {
+        continue; // keep b2 as the unique in-TB O-child of omittedB1
       }
       // Always include selected 2-piece boards so omitted odd 1-piece boards can re-enter on ply 2.
       const das::Board20 b1 = das::Board20::fromRows(r1);
@@ -6346,7 +6417,7 @@ TEST_CASE("Finite-horizon solver OUT->TB2 re-entry: 9-slot ring, parity, cache, 
         const auto &m2 = pl2.data[j];
         das::applyPlacement20(b1, p2, m2.rot, m2.x, m2.y, r2);
         das::BoardKey k2{};
-        if (das::encodeBoardKey(r2, k2) && k2 != omittedB1Key) {
+        if (das::encodeBoardKey(r2, k2) && k2 != omittedB1Key && k2 != omittedBOKey) {
           keys.push_back(k2);
         }
       }
