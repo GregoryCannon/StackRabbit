@@ -294,6 +294,8 @@ struct StateGenStats20 {
   size_t outputBoards = 0;
   size_t priorRetained = 0;
   size_t newBoardsAdmitted = 0;
+  // Kept TIER_SIBLING boards (core siblings with visits < minVisits, excluding Pin priors).
+  size_t siblingFillersKept = 0;
   double elapsedSeconds = 0.0;
 };
 
@@ -689,7 +691,8 @@ struct PrioritizedBoard20 {
   static constexpr uint8_t TIER_PRIOR = 1;
   static constexpr uint8_t TIER_CORE = 2;
   static constexpr uint8_t TIER_SCORED = 3;
-  static constexpr uint8_t TIER_PRIOR_FILLER = 4;
+  static constexpr uint8_t TIER_SIBLING = 4;
+  static constexpr uint8_t TIER_PRIOR_FILLER = 5;
 
   BoardKey key;
   double score;
@@ -738,12 +741,16 @@ inline std::vector<BoardKey>
 mergeFilterAndCap20(std::vector<std::pair<BoardKey, uint32_t>> &rawEntries,
                     const std::vector<BoardKey> &priorBoards, std::vector<BoardKey> &coreSiblings,
                     const StateGenConfig20 &cfg, const TbType *fastTb, const TinyDasNet *nn,
-                    int fhScoreLine = -1, double fhStatScale = 0.0) {
+                    int fhScoreLine = -1, double fhStatScale = 0.0,
+                    size_t *siblingFillersKeptOut = nullptr) {
   static_assert(std::is_same_v<TbType, IndexedDasTablebase>
                     || std::is_same_v<TbType, IndexedDasRtTablebase>
                     || std::is_same_v<TbType, IndexedFhDasTablebase>,
                 "mergeFilterAndCap20 supports IndexedDasTablebase, IndexedDasRtTablebase, or "
                 "IndexedFhDasTablebase");
+  if (siblingFillersKeptOut != nullptr) {
+    *siblingFillersKeptOut = 0;
+  }
   std::sort(rawEntries.begin(), rawEntries.end(),
             [](const auto &a, const auto &b) { return a.first < b.first; });
 
@@ -821,6 +828,13 @@ mergeFilterAndCap20(std::vector<std::pair<BoardKey, uint32_t>> &rawEntries,
       const bool isEmptyBoard = (cur == EMPTY_BOARD_KEY);
       if (!isEmptyBoard && !inPrior && !inSib && visits < cfg.minVisits)
         continue;
+      if (!isEmptyBoard
+          && !(inPrior && cfg.mergeMode == MergeMode::Pin)
+          && inSib
+          && visits < cfg.minVisits
+          && siblingFillersKeptOut != nullptr) {
+        (*siblingFillersKeptOut)++;
+      }
       out.push_back(cur);
     }
     std::vector<std::pair<BoardKey, uint32_t>>().swap(rawEntries);
@@ -832,6 +846,8 @@ mergeFilterAndCap20(std::vector<std::pair<BoardKey, uint32_t>> &rawEntries,
   items.reserve(exactCount);
   sawEmpty = false;
   size_t visitedScoredCount = 0;
+  size_t nonScoredCount = 0;
+  size_t nonSiblingCount = 0;
   size_t nonFillerCount = 0;
   {
     size_t ir = 0, ip = 0, is = 0;
@@ -869,12 +885,23 @@ mergeFilterAndCap20(std::vector<std::pair<BoardKey, uint32_t>> &rawEntries,
         tier = PrioritizedBoard20::TIER_EMPTY;
       } else if (inPrior && cfg.mergeMode == MergeMode::Pin) {
         tier = PrioritizedBoard20::TIER_PRIOR;
+      } else if (inSib && visits < cfg.minVisits) {
+        // Core siblings below minVisits rank strictly below real visited boards (and above stale
+        // unvisited prior boards in Compete mode) so 0/1-visit frontier siblings can never evict
+        // real visits >= minVisits boards.
+        tier = PrioritizedBoard20::TIER_SIBLING;
       } else if (inPrior && !inSib && visits == 0U && cfg.mergeMode == MergeMode::Compete) {
         // Stale unvisited prior boards rank below all current-round visited boards and core
         // siblings, backfilling remaining slots up to maxBoards so the state set never shrinks.
         tier = PrioritizedBoard20::TIER_PRIOR_FILLER;
       }
-      if (tier != PrioritizedBoard20::TIER_PRIOR_FILLER) {
+      if (tier < PrioritizedBoard20::TIER_SCORED) {
+        nonScoredCount++;
+      }
+      if (tier < PrioritizedBoard20::TIER_SIBLING) {
+        nonSiblingCount++;
+      }
+      if (tier < PrioritizedBoard20::TIER_PRIOR_FILLER) {
         nonFillerCount++;
       }
       if (tier == PrioritizedBoard20::TIER_SCORED && visits > 0U) {
@@ -884,6 +911,8 @@ mergeFilterAndCap20(std::vector<std::pair<BoardKey, uint32_t>> &rawEntries,
     }
     if (!sawEmpty) {
       items.push_back({EMPTY_BOARD_KEY, 0.0, 0U, PrioritizedBoard20::TIER_EMPTY});
+      nonScoredCount++;
+      nonSiblingCount++;
       nonFillerCount++;
     }
   }
@@ -917,17 +946,24 @@ mergeFilterAndCap20(std::vector<std::pair<BoardKey, uint32_t>> &rawEntries,
       for (size_t i = 0; i < kCore; ++i) {
         items[eligible[i]].tier = PrioritizedBoard20::TIER_CORE;
       }
+      nonScoredCount += kCore;
     }
   }
 
-  // Score remaining TIER_SCORED items in parallel (and TIER_PRIOR_FILLER only when needed to
-  // backfill remaining slots below maxBoards). Deterministic per-item pure function.
+  // Score only the single boundary tier actually being cut by maxBoards (skipping NN scoring
+  // altogether if maxBoards lands cleanly on an exact tier boundary):
+  //   - nonScoredCount < maxBoards && nonSiblingCount > maxBoards => cut inside TIER_SCORED
+  //   - nonSiblingCount < maxBoards && nonFillerCount > maxBoards => cut inside TIER_SIBLING
+  //   - nonFillerCount < maxBoards                                => cut inside TIER_PRIOR_FILLER
+  // Deterministic per-item pure function.
   // For SRTBV004, nn-error averages |E_c[V_tb(b, c, k)] - E_c[V_nn(b, c, k)]| across DAS buckets k.
   // For SRTBS001, nn-error evaluates slice `fhScoreLine`, compares normalized V_tb / E[V(0, L)] vs.
   // V_nn, and scales into Tetris-equivalents so --nn-error-weight / --err-cap stay scale-matched.
   constexpr bool IS_RT_TB = std::is_same_v<TbType, IndexedDasRtTablebase>;
   constexpr bool IS_FH_TB = std::is_same_v<TbType, IndexedFhDasTablebase>;
   const bool tbActive = (fastTb != nullptr && fastTb->isLoaded());
+  const bool scoreScored = (nonScoredCount < cfg.maxBoards && nonSiblingCount > cfg.maxBoards);
+  const bool scoreSibling = (nonSiblingCount < cfg.maxBoards && nonFillerCount > cfg.maxBoards);
   const bool scoreFiller = (nonFillerCount < cfg.maxBoards);
   const int rtK = [&]() {
     if constexpr (IS_RT_TB) {
@@ -988,7 +1024,10 @@ mergeFilterAndCap20(std::vector<std::pair<BoardKey, uint32_t>> &rawEntries,
       return true;
     }
   }();
-  if (useNnErr) {
+  if (useNnErr && (scoreScored || scoreSibling || scoreFiller)) {
+    const uint8_t targetTier = scoreScored    ? PrioritizedBoard20::TIER_SCORED
+                               : scoreSibling ? PrioritizedBoard20::TIER_SIBLING
+                                              : PrioritizedBoard20::TIER_PRIOR_FILLER;
     if constexpr (IS_FH_TB) {
       if (tbActive) {
         fastTb->adviseLineRangeWillNeed(fhScoreLine, fhScoreLine);
@@ -1007,14 +1046,18 @@ mergeFilterAndCap20(std::vector<std::pair<BoardKey, uint32_t>> &rawEntries,
         const size_t e = std::min(items.size(), s + 1024);
         for (size_t i = s; i < e; ++i) {
           if constexpr (IS_FH_TB) {
-            if (tbActive && i + 8 < e) {
+            if (tbActive && i + 8 < e && items[i + 8].tier == targetTier) {
               fastTb->flatIndex().prefetch(items[i + 8].key);
             }
           }
-          const bool isFiller = (items[i].tier == PrioritizedBoard20::TIER_PRIOR_FILLER);
-          if (items[i].tier != PrioritizedBoard20::TIER_SCORED && !(isFiller && scoreFiller))
+          if (items[i].tier != targetTier) {
             continue;
-          const double vCount = static_cast<double>(std::max<uint32_t>(1U, items[i].visits));
+          }
+          // Weight 0-visit siblings at 0.5 so 1-visit siblings strictly outscore 0-visit siblings
+          // when error/frontier status is equal.
+          const double vCount = (scoreSibling && items[i].visits == 0U)
+                                    ? 0.5
+                                    : static_cast<double>(std::max<uint32_t>(1U, items[i].visits));
           const bool hitTb = [&]() {
             if (!tbActive) {
               return false;
@@ -1063,7 +1106,7 @@ mergeFilterAndCap20(std::vector<std::pair<BoardKey, uint32_t>> &rawEntries,
             }
             items[i].score = vCount * (1.0 + cfg.nnErrorWeight * err);
           } else {
-            items[i].score = isFiller ? 1.0 : (vCount * (1.0 + cfg.frontierBoost));
+            items[i].score = scoreFiller ? 1.0 : (vCount * (1.0 + cfg.frontierBoost));
           }
         }
       }
@@ -1090,8 +1133,16 @@ mergeFilterAndCap20(std::vector<std::pair<BoardKey, uint32_t>> &rawEntries,
 
   std::vector<BoardKey> out;
   out.reserve(items.size());
-  for (const auto &it : items)
+  size_t sibKept = 0;
+  for (const auto &it : items) {
+    if (it.tier == PrioritizedBoard20::TIER_SIBLING) {
+      sibKept++;
+    }
     out.push_back(it.key);
+  }
+  if (siblingFillersKeptOut != nullptr) {
+    *siblingFillersKeptOut = sibKept;
+  }
   std::vector<PrioritizedBoard20>().swap(items);
   std::sort(out.begin(), out.end());
   return out;
@@ -1113,8 +1164,9 @@ finalizeStateGen20(std::vector<std::pair<BoardKey, uint32_t>> &rawEntries,
   statsOut.rawUniqueBoards = rawEntries.size();
   statsOut.siblingBoardsAdded = coreSiblings.size();
 
-  std::vector<BoardKey> result = mergeFilterAndCap20(rawEntries, priorBoards, coreSiblings, cfg,
-                                                     fastTb, nn, fhScoreLine, fhStatScale);
+  std::vector<BoardKey> result =
+      mergeFilterAndCap20(rawEntries, priorBoards, coreSiblings, cfg, fastTb, nn, fhScoreLine,
+                          fhStatScale, &statsOut.siblingFillersKept);
   statsOut.outputBoards = result.size();
   statsOut.priorRetained = countSortedIntersection20(result, priorBoards);
   statsOut.newBoardsAdmitted = result.size() - statsOut.priorRetained;

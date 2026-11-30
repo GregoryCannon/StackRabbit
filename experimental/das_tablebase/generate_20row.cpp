@@ -968,11 +968,12 @@ int main(int argc, char **argv) {
   const double inKeyPct =
       stats.totalMoves ? (100.0 * static_cast<double>(stats.inKeyMoves) / stats.totalMoves) : 0.0;
   printf("%s generate_20row -> %s\n"
-         "  Games: %d/%d (%s) | Moves: %llu (in-K16: %.2f%%) | rawUnique: %zu | siblings: %zu | "
-         "output: %zu (%.1f MB)",
+         "  Games: %d/%d (%s) | Moves: %llu (in-K16: %.2f%%) | rawUnique: %zu | siblings: %zu "
+         "(sibFill: %zu) | output: %zu (%.1f MB)",
          belowMin ? "PARTIAL" : "DONE", cli.outPath.c_str(), stats.gamesPlayed, cli.gen.numGames,
          stopReason, static_cast<unsigned long long>(stats.totalMoves), inKeyPct,
-         stats.rawUniqueBoards, stats.siblingBoardsAdded, stats.outputBoards,
+         stats.rawUniqueBoards, stats.siblingBoardsAdded, stats.siblingFillersKept,
+         stats.outputBoards,
          static_cast<double>(stats.outputBoards * sizeof(das::BoardKey)) / (1024.0 * 1024.0));
   if (!cli.mergePath.empty()) {
     printf(" | priorKept: %zu new: %zu", stats.priorRetained, stats.newBoardsAdmitted);

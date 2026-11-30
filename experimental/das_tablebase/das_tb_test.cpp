@@ -3408,8 +3408,8 @@ TEST_CASE("MergeMode: Pin vs Compete eviction, filler tier, and stats") {
   }
 
   // 5. protectedCore visits > 0U guard (non-vacuous): with loaded idxTb, nnErrorWeight=0.0, and
-  // protectedCore=100, an unvisited in-TB sibling pLo (key < sibC, visits=0, in-TB score=1.0)
-  // must NOT be promoted to TIER_CORE ahead of higher-key out-of-TB sibling sibC (score=3.0).
+  // protectedCore=100, an unvisited in-TB sibling pLo (key < sibC, visits=0, score=0.5) must NOT
+  // be promoted to TIER_CORE ahead of higher-key out-of-TB sibling sibC (score=1.5).
   {
     das::StateGenConfig20 mcfg{};
     mcfg.maxBoards = 3; // EMPTY + newA (visits=5, TIER_CORE) + 1 remaining slot -> must pick sibC
@@ -3420,13 +3420,62 @@ TEST_CASE("MergeMode: Pin vs Compete eviction, filler tier, and stats") {
     mcfg.frontierBoost = 2.0;
     mcfg.mergeMode = das::MergeMode::Compete;
     std::vector<std::pair<das::BoardKey, uint32_t>> raw = {{newA, 5U}};
-    std::vector<das::BoardKey> sibs = {pLo, sibC}; // both unvisited siblings (TIER_SCORED)
-    const auto outCore = das::detail::mergeFilterAndCap20(raw, prior, sibs, mcfg, &idxTb, &testNet);
+    std::vector<das::BoardKey> sibs = {pLo, sibC}; // both unvisited siblings (TIER_SIBLING)
+    size_t sibKept = 999;
+    const auto outCore = das::detail::mergeFilterAndCap20(raw, prior, sibs, mcfg, &idxTb, &testNet,
+                                                          -1, 0.0, &sibKept);
     REQUIRE(outCore.size() == 3U);
+    CHECK(sibKept == 1U);
     CHECK(std::binary_search(outCore.begin(), outCore.end(), das::EMPTY_BOARD_KEY));
     CHECK(std::binary_search(outCore.begin(), outCore.end(), newA));
     CHECK(std::binary_search(outCore.begin(), outCore.end(), sibC));
     CHECK(!std::binary_search(outCore.begin(), outCore.end(), pLo));
+  }
+
+  // 5b. TIER_SIBLING isolation (regression test): out-of-TB core siblings with visits < minVisits
+  // (0 or 1 visit, frontierBoost=2.0 -> score 1.5/3.0) must NEVER evict real visits >= minVisits
+  // in-TB boards (pLo, visits=2, nnErrorWeight=0.0 -> score 2.0). When capacity remains below
+  // maxBoards, TIER_SIBLING backfills with visits=1 out-of-TB beating visits=0 out-of-TB.
+  {
+    das::StateGenConfig20 mcfg{};
+    mcfg.maxBoards = 3; // EMPTY + newA (visits=5) + pLo (visits=2, in-TB) -> 0 sibling slots
+    mcfg.minVisits = 2;
+    mcfg.priorityMode = das::BoardPriorityMode::NnError;
+    mcfg.protectedCore = 0;
+    mcfg.nnErrorWeight = 0.0;
+    mcfg.frontierBoost = 2.0;
+    mcfg.mergeMode = das::MergeMode::Compete;
+    std::vector<std::pair<das::BoardKey, uint32_t>> raw = {
+        {newA, 5U}, {pLo, 2U}, {newB, 1U}}; // newB is 1-visit out-of-TB sibling
+    std::vector<das::BoardKey> sibs = {newB, sibC};
+    std::sort(sibs.begin(), sibs.end());
+    size_t sibKept = 999;
+    const auto outNoEvict =
+        das::detail::mergeFilterAndCap20(raw, {}, sibs, mcfg, &idxTb, &testNet, -1, 0.0, &sibKept);
+    REQUIRE(outNoEvict.size() == 3U);
+    CHECK(sibKept == 0U);
+    CHECK(std::binary_search(outNoEvict.begin(), outNoEvict.end(), das::EMPTY_BOARD_KEY));
+    CHECK(std::binary_search(outNoEvict.begin(), outNoEvict.end(), newA));
+    CHECK(std::binary_search(outNoEvict.begin(), outNoEvict.end(), pLo));
+    CHECK(!std::binary_search(outNoEvict.begin(), outNoEvict.end(), newB));
+    CHECK(!std::binary_search(outNoEvict.begin(), outNoEvict.end(), sibC));
+
+    // With 1 remaining slot (maxBoards=4) and frontierBoost=0.5 / nnErrorWeight=0.0, a 1-visit
+    // in-TB sibling pMid (score=1.0) strictly beats a 0-visit out-of-TB sibling sibC (score=0.5 *
+    // 1.5 = 0.75; would have lost 1.0 < 1.5 without the 0.5 weight), and siblingFillersKept == 1.
+    mcfg.maxBoards = 4;
+    mcfg.frontierBoost = 0.5;
+    raw = {{newA, 5U}, {pLo, 2U}, {pMid, 1U}};
+    sibs = {pMid, sibC};
+    std::sort(sibs.begin(), sibs.end());
+    sibKept = 999;
+    const auto outFill1 =
+        das::detail::mergeFilterAndCap20(raw, {}, sibs, mcfg, &idxTb, &testNet, -1, 0.0, &sibKept);
+    REQUIRE(outFill1.size() == 4U);
+    CHECK(sibKept == 1U);
+    CHECK(std::binary_search(outFill1.begin(), outFill1.end(), pLo));
+    CHECK(std::binary_search(outFill1.begin(), outFill1.end(), pMid));
+    CHECK(!std::binary_search(outFill1.begin(), outFill1.end(), sibC));
   }
 
   // 6. Fast path (exactCount <= maxBoards), shrinking (prior.size() > maxBoards), and prior
@@ -3438,12 +3487,28 @@ TEST_CASE("MergeMode: Pin vs Compete eviction, filler tier, and stats") {
     mcfg.minVisits = 2;
     mcfg.mergeMode = das::MergeMode::Compete;
     std::vector<std::pair<das::BoardKey, uint32_t>> raw = {{newA, 3U}};
-    std::vector<das::BoardKey> sibs;
-    const auto outFast =
-        das::detail::mergeFilterAndCap20(raw, priorNoEmpty, sibs, mcfg, &idxTb, &testNet);
-    REQUIRE(outFast.size() == 5U);
+    std::vector<das::BoardKey> sibs = {pLo, sibC};
+    std::sort(sibs.begin(), sibs.end());
+    size_t sibKeptFast = 999;
+    const auto outFast = das::detail::mergeFilterAndCap20(raw, priorNoEmpty, sibs, mcfg, &idxTb,
+                                                          &testNet, -1, 0.0, &sibKeptFast);
+    REQUIRE(outFast.size() == 6U);
+    CHECK(sibKeptFast == 2U); // both pLo (Compete prior) and sibC are visits=0 siblings
     CHECK(std::binary_search(outFast.begin(), outFast.end(), das::EMPTY_BOARD_KEY));
     CHECK(das::detail::countSortedIntersection20(outFast, priorNoEmpty) == 3U);
+
+    // Pin fast path: prior board pLo in sibs is TIER_PRIOR (not TIER_SIBLING), so sibKept == 1.
+    mcfg.mergeMode = das::MergeMode::Pin;
+    raw = {{newA, 3U}};
+    sibs = {pLo, sibC};
+    std::sort(sibs.begin(), sibs.end());
+    size_t sibKeptPin = 999;
+    const auto outFastPin = das::detail::mergeFilterAndCap20(raw, priorNoEmpty, sibs, mcfg, &idxTb,
+                                                             &testNet, -1, 0.0, &sibKeptPin);
+    REQUIRE(outFastPin.size() == 6U);
+    CHECK(sibKeptPin == 1U);
+    mcfg.mergeMode = das::MergeMode::Compete;
+    sibs.clear();
 
     // Shrink cap below prior.size(): keeps EMPTY + newA (visits=4) only.
     mcfg.maxBoards = 2;
@@ -3481,6 +3546,7 @@ TEST_CASE("MergeMode: Pin vs Compete eviction, filler tier, and stats") {
     CHECK(res1.size() == 4U);
     CHECK(st1.priorRetained == st4.priorRetained);
     CHECK(st1.newBoardsAdmitted == st4.newBoardsAdmitted);
+    CHECK(st1.siblingFillersKept == st4.siblingFillersKept);
     CHECK(st1.priorRetained + st1.newBoardsAdmitted == res1.size());
     CHECK(st1.newBoardsAdmitted > 0U);
 
