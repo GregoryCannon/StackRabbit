@@ -1,7 +1,8 @@
 // generate_20row.cpp — State-set generator (SRSTV002) for 20-row NES Tetris.
 // Supports:
 //   - Round 0 seeding via production eval.cpp 2-ply (--seed-eval)
-//   - Rounds 1+ via 0-frame TB+NNUE (SRTBV003) or live-RT V_RT+NNUE (SRTBV004 / multi-bucket NN)
+//   - Stationary 0-frame TB+NNUE (SRTBV003) and live-RT V_RT+NNUE (SRTBV004 / multi-bucket NN)
+//   - Finite-horizon multi-slice V_RT (--tb-fh SRTBS001 + optional stationary --prefix-tb warm-up)
 //     50/50 exploration + core sibling expansion + nn-error eviction
 //
 // Example (Round 0):
@@ -16,6 +17,7 @@
 #include "eval_adapter.hpp"
 #include "nnue_20row.hpp"
 #include "state_gen_20row.hpp"
+#include "tablebase_fh_20row.hpp"
 #include "tablebase_io_20row.hpp"
 
 #include <algorithm>
@@ -65,7 +67,11 @@ bool parseStrictDouble(std::string_view s, double &out) {
 struct GenCliConfig {
   bool seedEval = false;
   std::string tbPath;
+  std::string tbFhPath;
   std::string nnPath;
+  std::string statTbPath;
+  std::string prefixTbPath;
+  std::string prefixNnPath;
   std::string mergePath;
   std::string outPath;
   size_t minBoards = 0; // Exit nonzero (after saving --out) if outputBoards < minBoards (0 = off)
@@ -79,7 +85,21 @@ void printUsage(FILE *stream, const char *prog) {
       "Usage: %s --out=PATH [options]\n"
       "  --seed-eval               Seed states via 2-ply eval.cpp (Round 0 only)\n"
       "  --tb=PATH                 SRTBV003 or SRTBV004 tablebase for rollouts & nn-error scoring\n"
-      "  --nn=PATH                 SRNNV001 NNUE (7 or 7*K outputs) for probes & nn-error scoring\n"
+      "  --tb-fh=PATH              SRTBS001 finite-horizon tablebase for lockstep-band FH "
+      "rollouts\n"
+      "  --fh-min-line=N           (--tb-fh only) Start line of FH recording window (default "
+      "minLines)\n"
+      "  --nn=PATH                 SRNNV001 NNUE (or SRNNF001/SRNNV001 when --tb-fh is set)\n"
+      "  --stat-tb=PATH            (--tb-fh only) Optional SRTBV004 for exact statEmptyVal\n"
+      "                            (auto-inherited from --prefix-tb when omitted)\n"
+      "  --prefix-tb=PATH          (--tb-fh only) Optional stationary SRTBV004 warm-up prefix so\n"
+      "                            games enter fhMinLine on realistic stationary stacks\n"
+      "  --prefix-nn=PATH          (--prefix-tb only) Optional stationary SRNNV001 for prefix\n"
+      "  --prefix-lines=N          (--prefix-tb only) Warm-up lines before FH window (default 20)\n"
+      "  --prefix-margin=F         (--prefix-nn only) Partial-OUT margin in warm-up (default "
+      "0.10)\n"
+      "  --prefix-empty-frac=F     (--prefix-tb only) Empty-start fraction in [0, 1) (default "
+      "0.05)\n"
       "  --merge=PATH              Prior SRSTV002/SRTBV003/SRTBV004 board set to merge\n"
       "  --merge-mode=pin|compete  How --merge prior boards behave under --max-boards:\n"
       "                            pin (default, for growing prior < max-boards): keep all prior\n"
@@ -96,7 +116,8 @@ void printUsage(FILE *stream, const char *prog) {
       "  --max-pieces=N            Piece cap per rollout game (default 500)\n"
       "  --epsilon=F               Exploration rate (default 0.12)\n"
       "  --top-k=N                 Exploration runner-up beam (default 6)\n"
-      "  --out-margin=F            Partial-OUT margin during rollouts (default 0.6)\n"
+      "  --out-margin=F            Partial-OUT margin during rollouts (default 0.6 stationary / "
+      "0.04 SRNNF001)\n"
       "  --min-visits=N            Minimum visit filter (default 2)\n"
       "  --target-boards=N         Stop rollouts early once qualified boards (--merge prior U "
       "{empty} +\n"
@@ -245,6 +266,10 @@ int main(int argc, char **argv) {
   bool gammaSet = false;
   bool gamesSet = false;
   bool mergeModeSet = false;
+  bool outMarginSet = false;
+  bool hasFhOnlyFlag = false;
+  bool hasPrefixOptFlag = false;
+  bool hasPrefixMargin = false;
   cli.gen.numThreads = 0;
 
   for (int i = 1; i < argc; ++i) {
@@ -284,6 +309,83 @@ int main(int argc, char **argv) {
         return 1;
       }
       cli.tbPath = std::string(val);
+      continue;
+    }
+    if (tryPrefix("--tb-fh=", val)) {
+      if (val.empty()) {
+        fprintf(stderr, "Error: empty --tb-fh path\n");
+        return 1;
+      }
+      cli.tbFhPath = std::string(val);
+      continue;
+    }
+    if (tryPrefix("--fh-min-line=", val)) {
+      if (!parseStrictInt(val, cli.gen.fhMinLine)
+          || cli.gen.fhMinLine < 0
+          || cli.gen.fhMinLine > das::FH_MAX_SUPPORTED_LINES) {
+        fprintf(stderr, "Error: invalid --fh-min-line (expected integer in [0, %d])\n",
+                das::FH_MAX_SUPPORTED_LINES);
+        return 1;
+      }
+      hasFhOnlyFlag = true;
+      continue;
+    }
+    if (tryPrefix("--stat-tb=", val)) {
+      if (val.empty()) {
+        fprintf(stderr, "Error: empty --stat-tb path\n");
+        return 1;
+      }
+      cli.statTbPath = std::string(val);
+      hasFhOnlyFlag = true;
+      continue;
+    }
+    if (tryPrefix("--prefix-tb=", val)) {
+      if (val.empty()) {
+        fprintf(stderr, "Error: empty --prefix-tb path\n");
+        return 1;
+      }
+      cli.prefixTbPath = std::string(val);
+      hasFhOnlyFlag = true;
+      continue;
+    }
+    if (tryPrefix("--prefix-nn=", val)) {
+      if (val.empty()) {
+        fprintf(stderr, "Error: empty --prefix-nn path\n");
+        return 1;
+      }
+      cli.prefixNnPath = std::string(val);
+      hasFhOnlyFlag = true;
+      hasPrefixOptFlag = true;
+      continue;
+    }
+    if (tryPrefix("--prefix-lines=", val)) {
+      if (!parseStrictInt(val, cli.gen.prefix.prefixLines) || cli.gen.prefix.prefixLines < 1) {
+        fprintf(stderr, "Error: invalid --prefix-lines (expected integer >= 1)\n");
+        return 1;
+      }
+      hasFhOnlyFlag = true;
+      hasPrefixOptFlag = true;
+      continue;
+    }
+    if (tryPrefix("--prefix-margin=", val)) {
+      if (!parseStrictDouble(val, cli.gen.prefix.outMargin) || cli.gen.prefix.outMargin < 0.0) {
+        fprintf(stderr, "Error: invalid --prefix-margin (expected finite value >= 0.0)\n");
+        return 1;
+      }
+      hasFhOnlyFlag = true;
+      hasPrefixOptFlag = true;
+      hasPrefixMargin = true;
+      continue;
+    }
+    if (tryPrefix("--prefix-empty-frac=", val)) {
+      if (!parseStrictDouble(val, cli.gen.prefix.emptyStartFrac)
+          || cli.gen.prefix.emptyStartFrac < 0.0
+          || cli.gen.prefix.emptyStartFrac >= 1.0) {
+        fprintf(stderr, "Error: invalid --prefix-empty-frac (expected finite value in [0, 1))\n");
+        return 1;
+      }
+      hasFhOnlyFlag = true;
+      hasPrefixOptFlag = true;
       continue;
     }
     if (tryPrefix("--nn=", val)) {
@@ -391,6 +493,7 @@ int main(int argc, char **argv) {
         fprintf(stderr, "Error: invalid --out-margin\n");
         return 1;
       }
+      outMarginSet = true;
       continue;
     }
     if (tryPrefix("--min-visits=", val)) {
@@ -478,12 +581,35 @@ int main(int argc, char **argv) {
     fprintf(stderr, "Error: --out=PATH is required\n");
     return 1;
   }
-  if (cli.seedEval && (!cli.tbPath.empty() || !cli.nnPath.empty())) {
-    fprintf(stderr, "Error: --seed-eval is mutually exclusive with --tb and --nn\n");
+  const bool hasFh = !cli.tbFhPath.empty();
+  if (cli.seedEval && (!cli.tbPath.empty() || !cli.nnPath.empty() || hasFh)) {
+    fprintf(stderr, "Error: --seed-eval is mutually exclusive with --tb, --tb-fh, and --nn\n");
     return 1;
   }
-  if (!cli.seedEval && cli.tbPath.empty() && cli.nnPath.empty()) {
-    fprintf(stderr, "Error: specify --seed-eval OR at least one of --tb / --nn\n");
+  if (hasFh && !cli.tbPath.empty()) {
+    fprintf(stderr, "Error: --tb-fh is mutually exclusive with --tb\n");
+    return 1;
+  }
+  if (!cli.seedEval && cli.tbPath.empty() && cli.nnPath.empty() && !hasFh) {
+    fprintf(stderr, "Error: specify --seed-eval, --tb-fh, OR at least one of --tb / --nn\n");
+    return 1;
+  }
+  if (hasFhOnlyFlag && !hasFh) {
+    fprintf(stderr, "Error: --fh-min-line/--stat-tb/--prefix-* require --tb-fh=PATH\n");
+    return 1;
+  }
+  if (hasPrefixOptFlag && cli.prefixTbPath.empty()) {
+    fprintf(stderr, "Error: --prefix-nn/--prefix-lines/--prefix-margin/--prefix-empty-frac "
+                    "require --prefix-tb=PATH\n");
+    return 1;
+  }
+  if (hasPrefixMargin && cli.prefixNnPath.empty()) {
+    fprintf(stderr, "Error: --prefix-margin requires --prefix-nn=PATH\n");
+    return 1;
+  }
+  if (hasFh && (gammaSet || maxLinesSet)) {
+    fprintf(stderr, "Error: --gamma and --max-lines are not valid with --tb-fh "
+                    "(use --fh-min-line and the SRTBS001 slice range)\n");
     return 1;
   }
   if (mergeModeSet && cli.mergePath.empty()) {
@@ -520,9 +646,13 @@ int main(int argc, char **argv) {
             cli.gen.targetBoards, cli.gen.maxBoards);
   }
   if (das::detail::isSameFilePath(cli.tbPath, cli.outPath)
+      || das::detail::isSameFilePath(cli.tbFhPath, cli.outPath)
       || das::detail::isSameFilePath(cli.nnPath, cli.outPath)
+      || das::detail::isSameFilePath(cli.statTbPath, cli.outPath)
+      || das::detail::isSameFilePath(cli.prefixTbPath, cli.outPath)
+      || das::detail::isSameFilePath(cli.prefixNnPath, cli.outPath)
       || das::detail::isSameFilePath(cli.mergePath, cli.outPath)) {
-    fprintf(stderr, "Error: --out must not alias --tb, --nn, or --merge\n");
+    fprintf(stderr, "Error: --out must not alias any input tablebase, NNUE, or --merge path\n");
     return 1;
   }
 
@@ -574,10 +704,157 @@ int main(int argc, char **argv) {
            cli.gen.maxBoards, cli.gen.numThreads);
     fflush(stdout);
     boards = runSeedEvalGeneration(cli, priorBoards, stats);
+  } else if (hasFh) {
+    std::string err;
+    das::MappedFhDasTablebase stagedFhTb;
+    if (!stagedFhTb.open(cli.tbFhPath, &err, /*verifyKeys=*/false)) {
+      fprintf(stderr, "Error loading SRTBS001 --tb-fh: %s\n", err.c_str());
+      return 1;
+    }
+    if (stagedFhTb.levelBand() != 19) {
+      fprintf(stderr,
+              "Error: --tb-fh state generation currently supports zero-continuation L19 killscreen "
+              "tablebases only (got levelBand=%d)\n",
+              stagedFhTb.levelBand());
+      return 1;
+    }
+    if (stagedFhTb.levelBand() != cli.gen.level || stagedFhTb.rngMode() != cli.gen.rngMode) {
+      fprintf(stderr, "Error: --tb-fh level/rng (%d/%s) does not match CLI (%d/%s)\n",
+              stagedFhTb.levelBand(), das::rngModeName(stagedFhTb.rngMode()), cli.gen.level,
+              das::rngModeName(cli.gen.rngMode));
+      return 1;
+    }
+    const int fhMinLine = (cli.gen.fhMinLine >= 0) ? cli.gen.fhMinLine : stagedFhTb.minLines();
+    if (fhMinLine < stagedFhTb.minLines() || fhMinLine > stagedFhTb.maxLines()) {
+      fprintf(stderr, "Error: --fh-min-line=%d outside --tb-fh slice range [%d..%d]\n", fhMinLine,
+              stagedFhTb.minLines(), stagedFhTb.maxLines());
+      return 1;
+    }
+    cli.gen.fhMinLine = fhMinLine;
+    const int fhK = stagedFhTb.numDasBuckets();
+
+    if (!cli.statTbPath.empty()) {
+      das::MappedDasRtTablebase statMapped;
+      if (!statMapped.open(cli.statTbPath, &err, /*verifyRecords=*/false)) {
+        fprintf(stderr, "Error loading SRTBV004 --stat-tb: %s\n", err.c_str());
+        return 1;
+      }
+      if (statMapped.level() != stagedFhTb.levelBand()
+          || statMapped.rngMode() != cli.gen.rngMode
+          || statMapped.numDasBuckets() != fhK) {
+        fprintf(stderr, "Error: --stat-tb L%d/%s/K=%d does not match --tb-fh L%d/%s/K=%d\n",
+                statMapped.level(), das::rngModeName(statMapped.rngMode()),
+                statMapped.numDasBuckets(), stagedFhTb.levelBand(),
+                das::rngModeName(cli.gen.rngMode), fhK);
+        return 1;
+      }
+      const double ev = statMapped.emptyBoardValue();
+      statMapped.close();
+      if (!(ev > 0.0) || !std::isfinite(ev)) {
+        fprintf(stderr, "Error: --stat-tb has invalid emptyBoardValue (%.5f)\n", ev);
+        return 1;
+      }
+      cli.gen.guideStatEmptyVal = ev;
+      printf("Loaded stationary scale from --stat-tb %s (E[V_stat(0,full)]=%.5f)\n",
+             cli.statTbPath.c_str(), ev);
+    }
+
+    das::MappedDasRtTablebase stagedPrefixTb;
+    das::IndexedDasRtTablebase prefixTb;
+    das::TinyDasNet prefixNn;
+    if (!cli.prefixTbPath.empty()) {
+      if (!stagedPrefixTb.open(cli.prefixTbPath, &err, /*verifyRecords=*/false)) {
+        fprintf(stderr, "Error loading SRTBV004 --prefix-tb: %s\n", err.c_str());
+        return 1;
+      }
+      if (!cli.prefixNnPath.empty()) {
+        if (!prefixNn.load(cli.prefixNnPath, &err)) {
+          fprintf(stderr, "Error loading --prefix-nn: %s\n", err.c_str());
+          return 1;
+        }
+      }
+      if (!das::detail::validateFhPrefixInputs(stagedFhTb, &stagedPrefixTb,
+                                               prefixNn.isLoaded() ? &prefixNn : nullptr,
+                                               cli.gen.prefix, &err)) {
+        fprintf(stderr, "Error validating --prefix-tb/--prefix-nn: %s\n", err.c_str());
+        return 1;
+      }
+      if (!(cli.gen.guideStatEmptyVal > 0.0)) {
+        cli.gen.guideStatEmptyVal = stagedPrefixTb.emptyBoardValue();
+      }
+      if (prefixNn.isLoaded()) {
+        printf("Loaded prefix NNUE %s (%dx%d, out=%d, SRNNV001, prefixMargin=%.3f)\n",
+               cli.prefixNnPath.c_str(), prefixNn.h1, prefixNn.h2, prefixNn.outDim,
+               cli.gen.prefix.outMargin);
+      }
+    }
+
+    das::TinyDasNet nn;
+    if (!cli.nnPath.empty()) {
+      if (!nn.load(cli.nnPath, &err)) {
+        fprintf(stderr, "Error loading --nn: %s\n", err.c_str());
+        return 1;
+      }
+      if (nn.rngMode != cli.gen.rngMode) {
+        fprintf(stderr, "Error: --nn rng (%s) does not match CLI (%s)\n",
+                das::rngModeName(nn.rngMode), das::rngModeName(cli.gen.rngMode));
+        return 1;
+      }
+      if (!das::nnSupportsDasBuckets(nn, fhK)) {
+        fprintf(stderr, "Error: --nn outDim (%d) is incompatible with SRTBS001 K=%d\n", nn.outDim,
+                fhK);
+        return 1;
+      }
+      if (nn.isHorizonNormalized && !outMarginSet) {
+        cli.gen.outMargin = 0.04;
+      }
+      printf("Loaded NNUE %s (%dx%d, out=%d, %s, outMargin=%.3f)\n", cli.nnPath.c_str(), nn.h1,
+             nn.h2, nn.outDim, nn.isHorizonNormalized ? "SRNNF001" : "SRNNV001", cli.gen.outMargin);
+    }
+
+    if (stagedPrefixTb.isLoaded()) {
+      if (!das::detail::indexAndReleaseMappedPrefixTb(stagedPrefixTb, prefixTb, &err)) {
+        fprintf(stderr, "Error indexing SRTBV004 --prefix-tb: %s\n", err.c_str());
+        return 1;
+      }
+      printf("Indexed prefix V_RT TB %s (%llu boards, L%d, K=%d, E[V_stat(0)]=%.5f, "
+             "prefixLines=%d, emptyFrac=%.2f)\n",
+             cli.prefixTbPath.c_str(), static_cast<unsigned long long>(prefixTb.size()),
+             prefixTb.level(), prefixTb.numDasBuckets(), prefixTb.emptyBoardValue(),
+             cli.gen.prefix.prefixLines, cli.gen.prefix.emptyStartFrac);
+    }
+
+    das::IndexedFhDasTablebase fhTb;
+    if (!fhTb.buildFromMapped(std::move(stagedFhTb), &err)) {
+      fprintf(stderr, "Error indexing SRTBS001 --tb-fh: %s\n", err.c_str());
+      return 1;
+    }
+    printf("Indexed FH V_RT TB %s (%llu boards, L%d [%d..%d/%d slices, term=%d], K=%d, rt=%uf, "
+           "window=[%d..%d])\n",
+           cli.tbFhPath.c_str(), static_cast<unsigned long long>(fhTb.size()), fhTb.levelBand(),
+           fhTb.minLines(), fhTb.maxLines(), fhTb.numSlices(), fhTb.terminalLines(), fhK,
+           fhTb.header().reactionTimeFrames, fhMinLine, fhTb.maxLines());
+
+    const das::DasRtMoveTables tables(das::moveConfigFromHeaderFh(fhTb.header()));
+    printf("Generating FH live-RT states (L%d [%d..%d], games=%d, targetBoards=%zu, eps=%.2f, "
+           "mode=%s, core=%zu, maxBoards=%zu, threads=%d)...\n",
+           fhTb.levelBand(), fhMinLine, fhTb.maxLines(), cli.gen.numGames, cli.gen.targetBoards,
+           cli.gen.epsilon, das::boardPriorityModeName(cli.gen.priorityMode), cli.gen.protectedCore,
+           cli.gen.maxBoards, cli.gen.numThreads);
+    fflush(stdout);
+    boards = das::generateStateSetFhRt20(cli.gen, fhTb, tables, nn.isLoaded() ? &nn : nullptr,
+                                         prefixTb.isLoaded() ? &prefixTb : nullptr,
+                                         prefixNn.isLoaded() ? &prefixNn : nullptr, priorBoards,
+                                         stats, [&]() { prefixTb.clear(); });
+    prefixTb.clear();
   } else {
-    const bool isRtTb =
-        !cli.tbPath.empty()
-        && (das::peekFileMagic(cli.tbPath) == std::string(das::TABLEBASE_V4_MAGIC, 8));
+    const std::string tbMagic =
+        !cli.tbPath.empty() ? das::peekFileMagic(cli.tbPath) : std::string();
+    if (tbMagic == std::string(das::TABLEBASE_FH_MAGIC, 8)) {
+      fprintf(stderr, "Error: --tb points to an SRTBS001 file (use --tb-fh=PATH instead)\n");
+      return 1;
+    }
+    const bool isRtTb = !cli.tbPath.empty() && (tbMagic == std::string(das::TABLEBASE_V4_MAGIC, 8));
     das::IndexedDasTablebase fastTb;
     das::IndexedDasRtTablebase rtTb;
     if (isRtTb) {
@@ -701,6 +978,10 @@ int main(int argc, char **argv) {
     printf(" | priorKept: %zu new: %zu", stats.priorRetained, stats.newBoardsAdmitted);
   }
   printf(" | %.2fs\n", stats.elapsedSeconds);
+  const das::StateGenDistribution20 dist = das::computeStateSetDistribution20(boards);
+  printf("  Dist: avgMaxH=%.2f | H>=10: %.1f%% | H>=12: %.1f%% | H>=14: %.1f%% | holes>0: %.1f%%\n",
+         dist.avgMaxHeight, dist.pctHeightGe10, dist.pctHeightGe12, dist.pctHeightGe14,
+         dist.pctWithHoles);
   fflush(stdout);
 
   if (belowMin) {

@@ -88,6 +88,19 @@ struct MoveSearchConfig {
   bool enableQuicktaps = false; // final-shift quicktap track (off for pure-DAS training)
   bool enableTucks = true;      // real overhang tucks & spins (Phase C)
 
+  bool operator==(const MoveSearchConfig &o) const noexcept {
+    return gravity == o.gravity
+           && reactionTime == o.reactionTime
+           && dpadGapFrames == o.dpadGapFrames
+           && rotGapFrames == o.rotGapFrames
+           && quicktapDelayFrames == o.quicktapDelayFrames
+           && enableSlowTaps == o.enableSlowTaps
+           && enablePoleVaults == o.enablePoleVaults
+           && enableQuicktaps == o.enableQuicktaps
+           && enableTucks == o.enableTucks;
+  }
+  bool operator!=(const MoveSearchConfig &o) const noexcept { return !(*this == o); }
+
   bool isValid() const noexcept {
     return gravity >= 1
            && gravity <= 3

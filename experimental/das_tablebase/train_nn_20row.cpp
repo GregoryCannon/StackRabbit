@@ -90,6 +90,15 @@ void printUsage(FILE *stream, const char *prog) {
       "  --midgame-stride=N       (SRTBS001 only) Keep 1 of N non-danger midgame steps (default "
       "4)\n"
       "  --stat-tb=PATH           (SRTBS001 only) Optional SRTBV004 for exact statEmptyVal\n"
+      "                           (auto-inherited from --prefix-tb when omitted)\n"
+      "  --prefix-tb=PATH         (SRTBS001 only) Optional stationary SRTBV004 warm-up prefix so\n"
+      "                           compact specialists train from realistic entry stacks\n"
+      "  --prefix-nn=PATH         (--prefix-tb only) Optional stationary SRNNV001 for prefix\n"
+      "  --prefix-lines=N         (--prefix-tb only) Warm-up lines before FH window (default 20)\n"
+      "  --prefix-margin=F        (--prefix-nn only) Partial-OUT margin in warm-up (default "
+      "0.10)\n"
+      "  --prefix-empty-frac=F    (--prefix-tb only) Empty-start fraction in [0, 1) (default "
+      "0.05)\n"
       "  --seed=U64               Base RNG seed (default 20000000)\n"
       "  --threads=N              Worker threads (default auto)\n",
       prog);
@@ -102,6 +111,8 @@ int main(int argc, char **argv) {
   std::string guideNnPath;
   std::string initNnPath;
   std::string statTbPath;
+  std::string prefixTbPath;
+  std::string prefixNnPath;
   std::string outPath;
   int valDecisions = 15000;
   bool hasRolloutMargin = false;
@@ -110,6 +121,8 @@ int main(int argc, char **argv) {
   bool hasValWeight = false;
   bool hasChildValWeight = false;
   bool hasFhOnlyFlag = false;
+  bool hasPrefixOptFlag = false;
+  bool hasPrefixMargin = false;
 
   das::FhDistillSampleConfig20 fhSampleCfg{};
   das::DistillSampleConfig20 &sampleCfg = fhSampleCfg.base;
@@ -331,6 +344,57 @@ int main(int argc, char **argv) {
       hasFhOnlyFlag = true;
       continue;
     }
+    if (tryPrefix("--prefix-tb=", val)) {
+      if (val.empty()) {
+        fprintf(stderr, "Error: empty --prefix-tb path\n");
+        return 1;
+      }
+      prefixTbPath = std::string(val);
+      hasFhOnlyFlag = true;
+      continue;
+    }
+    if (tryPrefix("--prefix-nn=", val)) {
+      if (val.empty()) {
+        fprintf(stderr, "Error: empty --prefix-nn path\n");
+        return 1;
+      }
+      prefixNnPath = std::string(val);
+      hasFhOnlyFlag = true;
+      hasPrefixOptFlag = true;
+      continue;
+    }
+    if (tryPrefix("--prefix-lines=", val)) {
+      if (!parseStrictInt(val, fhSampleCfg.prefix.prefixLines)
+          || fhSampleCfg.prefix.prefixLines < 1) {
+        fprintf(stderr, "Error: invalid --prefix-lines (expected integer >= 1)\n");
+        return 1;
+      }
+      hasFhOnlyFlag = true;
+      hasPrefixOptFlag = true;
+      continue;
+    }
+    if (tryPrefix("--prefix-margin=", val)) {
+      if (!parseStrictDouble(val, fhSampleCfg.prefix.outMargin)
+          || fhSampleCfg.prefix.outMargin < 0.0) {
+        fprintf(stderr, "Error: invalid --prefix-margin (expected finite value >= 0.0)\n");
+        return 1;
+      }
+      hasFhOnlyFlag = true;
+      hasPrefixOptFlag = true;
+      hasPrefixMargin = true;
+      continue;
+    }
+    if (tryPrefix("--prefix-empty-frac=", val)) {
+      if (!parseStrictDouble(val, fhSampleCfg.prefix.emptyStartFrac)
+          || fhSampleCfg.prefix.emptyStartFrac < 0.0
+          || fhSampleCfg.prefix.emptyStartFrac >= 1.0) {
+        fprintf(stderr, "Error: invalid --prefix-empty-frac (expected finite value in [0, 1))\n");
+        return 1;
+      }
+      hasFhOnlyFlag = true;
+      hasPrefixOptFlag = true;
+      continue;
+    }
     if (tryPrefix("--val-weight=", val)) {
       if (!parseStrictDouble(val, trainCfg.valWeight) || trainCfg.valWeight < 0.0) {
         fprintf(stderr, "Error: invalid --val-weight\n");
@@ -381,6 +445,15 @@ int main(int argc, char **argv) {
     fprintf(stderr, "Error: --rollout-margin requires --guide-nn\n");
     return 1;
   }
+  if (hasPrefixOptFlag && prefixTbPath.empty()) {
+    fprintf(stderr, "Error: --prefix-nn/--prefix-lines/--prefix-margin/--prefix-empty-frac "
+                    "require --prefix-tb\n");
+    return 1;
+  }
+  if (hasPrefixMargin && prefixNnPath.empty()) {
+    fprintf(stderr, "Error: --prefix-margin requires --prefix-nn\n");
+    return 1;
+  }
   if (trainCfg.minLr > trainCfg.lr) {
     fprintf(stderr, "Error: --min-lr (%.3e) must be <= --lr (%.3e)\n", trainCfg.minLr, trainCfg.lr);
     return 1;
@@ -388,8 +461,11 @@ int main(int argc, char **argv) {
   if (das::detail::isSameFilePath(tbPath, outPath)
       || das::detail::isSameFilePath(guideNnPath, outPath)
       || das::detail::isSameFilePath(initNnPath, outPath)
-      || das::detail::isSameFilePath(statTbPath, outPath)) {
-    fprintf(stderr, "Error: --out must not alias --tb, --guide-nn, --init-nn, or --stat-tb\n");
+      || das::detail::isSameFilePath(statTbPath, outPath)
+      || das::detail::isSameFilePath(prefixTbPath, outPath)
+      || das::detail::isSameFilePath(prefixNnPath, outPath)) {
+    fprintf(stderr, "Error: --out must not alias --tb, --guide-nn, --init-nn, --stat-tb, "
+                    "--prefix-tb, or --prefix-nn\n");
     return 1;
   }
   if (sampleCfg.recoverFrac + sampleCfg.dangerFrac > 1.0 + 1e-9) {
@@ -408,7 +484,8 @@ int main(int argc, char **argv) {
   const bool isRtTb = (tbMagic == std::string(das::TABLEBASE_V4_MAGIC, 8));
   const bool isFhTb = (tbMagic == std::string(das::TABLEBASE_FH_MAGIC, 8));
   if (hasFhOnlyFlag && !isFhTb) {
-    fprintf(stderr, "Error: --endgame-start/--midgame-stride/--stat-tb require an SRTBS001 --tb\n");
+    fprintf(stderr, "Error: --endgame-start/--midgame-stride/--stat-tb/--prefix-* require an "
+                    "SRTBS001 --tb\n");
     return 1;
   }
   if (isFhTb) {
@@ -434,6 +511,9 @@ int main(int argc, char **argv) {
   das::IndexedDasRtTablebase rtTb;
   das::IndexedFhDasTablebase fhTb;
   das::MappedFhDasTablebase stagedFhTb;
+  das::MappedDasRtTablebase stagedPrefixTb;
+  das::IndexedDasRtTablebase prefixTb;
+  das::TinyDasNet prefixNn;
   das::RngMode rngMode = das::RngMode::Nes;
   int tbDasBuckets = 1;
 
@@ -489,10 +569,13 @@ int main(int argc, char **argv) {
       fprintf(stderr, "Error loading SRTBV004 --stat-tb: %s\n", err.c_str());
       return 1;
     }
-    if (statMapped.rngMode() != rngMode || statMapped.numDasBuckets() != tbDasBuckets) {
-      fprintf(stderr, "Error: --stat-tb rng/K (%s, K=%d) does not match --tb (%s, K=%d)\n",
-              das::rngModeName(statMapped.rngMode()), statMapped.numDasBuckets(),
-              das::rngModeName(rngMode), tbDasBuckets);
+    if (statMapped.level() != stagedFhTb.levelBand()
+        || statMapped.rngMode() != rngMode
+        || statMapped.numDasBuckets() != tbDasBuckets) {
+      fprintf(stderr, "Error: --stat-tb L%d/%s/K=%d does not match --tb L%d/%s/K=%d\n",
+              statMapped.level(), das::rngModeName(statMapped.rngMode()),
+              statMapped.numDasBuckets(), stagedFhTb.levelBand(), das::rngModeName(rngMode),
+              tbDasBuckets);
       return 1;
     }
     statEmptyVal = statMapped.emptyBoardValue();
@@ -504,6 +587,34 @@ int main(int argc, char **argv) {
     fhSampleCfg.guideStatEmptyVal = statEmptyVal;
     printf("Loaded stationary scale from --stat-tb %s (E[V_stat(0,full)]=%.5f)\n",
            statTbPath.c_str(), statEmptyVal);
+  }
+
+  if (!prefixTbPath.empty()) {
+    if (!stagedPrefixTb.open(prefixTbPath, &err, /*verifyRecords=*/false)) {
+      fprintf(stderr, "Error loading SRTBV004 --prefix-tb: %s\n", err.c_str());
+      return 1;
+    }
+    if (!prefixNnPath.empty()) {
+      if (!prefixNn.load(prefixNnPath, &err)) {
+        fprintf(stderr, "Error loading --prefix-nn: %s\n", err.c_str());
+        return 1;
+      }
+    }
+    if (!das::detail::validateFhPrefixInputs(stagedFhTb, &stagedPrefixTb,
+                                             prefixNn.isLoaded() ? &prefixNn : nullptr,
+                                             fhSampleCfg.prefix, &err)) {
+      fprintf(stderr, "Error validating --prefix-tb/--prefix-nn: %s\n", err.c_str());
+      return 1;
+    }
+    if (!(statEmptyVal > 0.0)) {
+      statEmptyVal = stagedPrefixTb.emptyBoardValue();
+      fhSampleCfg.guideStatEmptyVal = statEmptyVal;
+    }
+    if (prefixNn.isLoaded()) {
+      printf("Loaded prefix NNUE %s (%dx%d, out=%d, SRNNV001, prefixMargin=%.3f)\n",
+             prefixNnPath.c_str(), prefixNn.h1, prefixNn.h2, prefixNn.outDim,
+             fhSampleCfg.prefix.outMargin);
+    }
   }
 
   das::TinyDasNet guideNn;
@@ -588,6 +699,17 @@ int main(int argc, char **argv) {
   }
 
   if (isFhTb) {
+    if (stagedPrefixTb.isLoaded()) {
+      if (!das::detail::indexAndReleaseMappedPrefixTb(stagedPrefixTb, prefixTb, &err)) {
+        fprintf(stderr, "Error indexing SRTBV004 --prefix-tb: %s\n", err.c_str());
+        return 1;
+      }
+      printf("Indexed prefix V_RT TB %s (%llu boards, L%d, K=%d, E[V_stat(0)]=%.5f, "
+             "prefixLines=%d, emptyFrac=%.2f)\n",
+             prefixTbPath.c_str(), static_cast<unsigned long long>(prefixTb.size()),
+             prefixTb.level(), prefixTb.numDasBuckets(), prefixTb.emptyBoardValue(),
+             fhSampleCfg.prefix.prefixLines, fhSampleCfg.prefix.emptyStartFrac);
+    }
     if (!fhTb.buildFromMapped(std::move(stagedFhTb), &err)) {
       fprintf(stderr, "Error indexing SRTBS001 --tb: %s\n", err.c_str());
       return 1;
@@ -613,14 +735,30 @@ int main(int argc, char **argv) {
     const das::DasRtMoveTables tables(das::moveConfigFromHeaderFh(fhTb.header()));
     das::FhDistillSampleConfig20 valFhCfg = fhSampleCfg;
     if (valDecisions > 0) {
-      valFhCfg.base.numGames = std::max(100, std::min(sampleCfg.numGames, valDecisions / 35 + 100));
+      // Account for endgameStartLine, midgameKeepStride, and ~1.5-line prefix overshoot so
+      // compact or strided FH windows schedule enough validation games to hit --val-decisions.
+      const int egLo =
+          std::clamp(fhSampleCfg.endgameStartLine, fhTb.minLines(), fhTb.maxLines() + 1);
+      const int egLines = std::max(0, fhTb.maxLines() - egLo + 1);
+      const int midLines = std::max(0, egLo - fhTb.minLines());
+      const double effLines =
+          std::max(1.0, static_cast<double>(egLines)
+                            + static_cast<double>(midLines)
+                                  / static_cast<double>(std::max(1, fhSampleCfg.midgameKeepStride))
+                            - (prefixTb.isLoaded() ? 1.5 : 0.0));
+      const int estDecPerGame = std::clamp(static_cast<int>(std::lround(effLines * 1.4)), 3, 25);
+      valFhCfg.base.numGames =
+          std::min(sampleCfg.numGames, std::max(100, valDecisions / estDecPerGame + 150));
       valFhCfg.base.maxDecisions = valDecisions;
       valFhCfg.base.baseSeed = sampleCfg.baseSeed + 5000000ULL;
     }
     das::sampleTrainAndValDistillFhRt20(fhTb, tables, guideNn.isLoaded() ? &guideNn : nullptr,
                                         fhSampleCfg, (valDecisions > 0) ? &valFhCfg : nullptr,
-                                        trainDs, valDs);
+                                        trainDs, valDs, prefixTb.isLoaded() ? &prefixTb : nullptr,
+                                        prefixNn.isLoaded() ? &prefixNn : nullptr,
+                                        [&]() { prefixTb.clear(); });
     fhTb.clear();
+    prefixTb.clear();
   } else if (isRtTb) {
     const das::DasRtMoveTables tables(das::moveConfigFromHeaderV4(rtTb.header()));
     trainDs = das::sampleDistillDatasetRt20(rtTb, tables, guideNn.isLoaded() ? &guideNn : nullptr,

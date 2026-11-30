@@ -15,8 +15,10 @@
 #include <atomic>
 #include <cmath>
 #include <cstring>
+#include <functional>
 #include <limits>
 #include <memory>
+#include <string>
 #include <vector>
 
 namespace das {
@@ -462,6 +464,108 @@ inline void bestReplyHybrid2PlyRtMultiBucket20(
   }
 }
 
+// Records the highest ending DAS bucket reaching each unique lock cell in ws.result(0).
+inline void computeBestBucketForCells(const RtDecisionWorkspace &ws, int numBuckets,
+                                      int *bestBucketOut) noexcept {
+  const int nCells = ws.numCells();
+  for (int i = 0; i < nCells; ++i) {
+    bestBucketOut[i] = 0;
+  }
+  const DasRtSearchResult &sr = ws.result(0);
+  for (int e = 0; e < sr.numEarlyMoves; ++e) {
+    const int cl = ws.localCellOf(0, sr.earlyMoves[e].cellIdx);
+    const int kb = dasChargeToBucket(sr.earlyMoves[e].dasAfter, numBuckets);
+    if (kb > bestBucketOut[cl]) {
+      bestBucketOut[cl] = kb;
+    }
+  }
+  const int totalAdjEdges = sr.adjMoveOffset[sr.numAdjStates];
+  for (int e = 0; e < totalAdjEdges; ++e) {
+    const int cl = ws.localCellOf(0, sr.adjEdges[e].cellIdx);
+    const int kb = dasChargeToBucket(sr.adjEdges[e].dasAfter, numBuckets);
+    if (kb > bestBucketOut[cl]) {
+      bestBucketOut[cl] = kb;
+    }
+  }
+}
+
+// Picks the greedy (cell, ending bucket) maximizing ws.q(i)[nextP, bestBucketForCell[i]] on
+// zero-RT steps (piece 0 with full next-box visibility from frame 0).
+inline void chooseZeroRtGreedyCell(const RtDecisionWorkspace &ws,
+                                   const std::vector<int> &bestBucketForCell, int nextP,
+                                   int numBuckets, int &cellOut, int &bucketOut) noexcept {
+  const int nCells = ws.numCells();
+  cellOut = 0;
+  bucketOut = bestBucketForCell[0];
+  double bestSc = ws.q(0)[rtValueIndex(nextP, bucketOut, numBuckets)];
+  for (int i = 1; i < nCells; ++i) {
+    const int kb = bestBucketForCell[static_cast<size_t>(i)];
+    const double sc = ws.q(i)[rtValueIndex(nextP, kb, numBuckets)];
+    if (sc > bestSc) {
+      bestSc = sc;
+      cellOut = i;
+      bucketOut = kb;
+    }
+  }
+}
+
+// Populates both partial-OUT (margined) and all-OUT (raw) NES-point continuation arrays for an
+// out-of-TB `fitsKey == true` finite-horizon cell.
+inline void fillFhGuidedOutCellQ(const TinyDasNet &nn, const uint16_t afterRows[BOARD_ROWS],
+                                 int numBuckets, int nextLines, int terminalLines, double rew,
+                                 double emptyNext, double capPts, double guideStatEmpty,
+                                 double outMargin, bool topClear, const Board20 &bAfter,
+                                 int knownPiece, bool knownCanSpawn, double *inDst,
+                                 double *rawDst) noexcept {
+  const int vpb = NUM_PIECES * numBuckets;
+  for (int o = 0; o < vpb; ++o) {
+    inDst[o] = rew;
+    rawDst[o] = rew;
+  }
+  float childHorizon[3];
+  const float *hPtr = nullptr;
+  if (nn.isHorizonNormalized) {
+    fillFhHorizonFeatures(nextLines, terminalLines, childHorizon);
+    hPtr = childHorizon;
+  }
+  float nnRow[MAX_RT_VALUES_PER_BOARD];
+  evalNnRtRow(nn, afterRows, numBuckets, nnRow, hPtr);
+  const double scalePts = nn.isHorizonNormalized ? emptyNext : (emptyNext / guideStatEmpty);
+  for (int n = 0; n < NUM_PIECES; ++n) {
+    const bool canSpawn =
+        (n == knownPiece)
+            ? knownCanSpawn
+            : (topClear || !collides20(bAfter, n, SPAWN_COL, PIECES_20[n].initialY, 0));
+    if (!canSpawn) {
+      continue;
+    }
+    for (int k = 0; k < numBuckets; ++k) {
+      const int o = rtValueIndex(n, k, numBuckets);
+      const double est = std::max(0.0, static_cast<double>(nnRow[o]));
+      rawDst[o] = rew + std::min(capPts, est * scalePts);
+      inDst[o] = rew + std::min(capPts, std::max(0.0, est - outMargin) * scalePts);
+    }
+  }
+}
+
+// Copies precomputed guided-OUT Q rows into ws.q(i), selecting partial-OUT (margined) when any
+// legal move lands in TB and raw NN values when all legal moves are out-of-TB.
+inline void applyGuidedOutCellsQ(RtDecisionWorkspace &ws,
+                                 const std::vector<uint8_t> &cellIsGuidedOut,
+                                 const std::vector<double> &inTbQ,
+                                 const std::vector<double> &rawNnQ, bool anyInTb,
+                                 int vpb) noexcept {
+  const int nCells = ws.numCells();
+  for (int i = 0; i < nCells; ++i) {
+    if (cellIsGuidedOut[static_cast<size_t>(i)] == 0U) {
+      continue;
+    }
+    const double *src = anyInTb ? &inTbQ[static_cast<size_t>(i) * MAX_RT_VALUES_PER_BOARD]
+                                : &rawNnQ[static_cast<size_t>(i) * MAX_RT_VALUES_PER_BOARD];
+    std::memcpy(ws.q(i), src, static_cast<size_t>(vpb) * sizeof(double));
+  }
+}
+
 } // namespace detail
 
 // Deterministic (1T == MT) on-policy live-RT + DAS-bucket trajectory sampler for supervised
@@ -553,25 +657,7 @@ inline DistillDataset20 sampleDistillDatasetRt20(const RtTbType &tb, const DasRt
             break;
 
           // Record the best ending DAS bucket reaching each unique lock cell.
-          const DasRtSearchResult &sr = ws->result(0);
-          for (int i = 0; i < nCells; ++i) {
-            bestBucketForCell[static_cast<size_t>(i)] = 0;
-          }
-          for (int e = 0; e < sr.numEarlyMoves; ++e) {
-            const int cl = ws->localCellOf(0, sr.earlyMoves[e].cellIdx);
-            const int kb = dasChargeToBucket(sr.earlyMoves[e].dasAfter, K);
-            if (kb > bestBucketForCell[static_cast<size_t>(cl)]) {
-              bestBucketForCell[static_cast<size_t>(cl)] = kb;
-            }
-          }
-          const int totalAdjEdges = sr.adjMoveOffset[sr.numAdjStates];
-          for (int e = 0; e < totalAdjEdges; ++e) {
-            const int cl = ws->localCellOf(0, sr.adjEdges[e].cellIdx);
-            const int kb = dasChargeToBucket(sr.adjEdges[e].dasAfter, K);
-            if (kb > bestBucketForCell[static_cast<size_t>(cl)]) {
-              bestBucketForCell[static_cast<size_t>(cl)] = kb;
-            }
-          }
+          detail::computeBestBucketForCells(*ws, K, bestBucketForCell.data());
 
           double bestQ = -std::numeric_limits<double>::infinity();
           double minQ = std::numeric_limits<double>::infinity();
@@ -757,6 +843,21 @@ inline DistillDataset20 sampleDistillDatasetRt20(const RtTbType &tb, const DasRt
   return out;
 }
 
+struct FhPrefixWarmupConfig20 {
+  // Number of stationary lines cleared before entering the finite-horizon window (>= 1 when
+  // prefixTb is loaded). Clear overshoot (0..3) shifts the FH entry line to fhMinLine + overshoot
+  // so real-game line-crossing phase is preserved.
+  int prefixLines = 20;
+  // Maximum warm-up pieces per game (0 = auto-scale max(200, prefixLines * 6 + 80); positive
+  // values must satisfy maxPrefixPieces >= ceil(2.5 * prefixLines)).
+  int maxPrefixPieces = 0;
+  // Fraction of games in [0, 1) that skip warm-up and start on an empty board at fhMinLine
+  // (keeps low-height opening & Soft-MC trees covered alongside steady-state entry boards).
+  double emptyStartFrac = 0.05;
+  // Partial-OUT safety margin for prefixNn during stationary warm-up.
+  double outMargin = 0.10;
+};
+
 struct FhDistillSampleConfig20 {
   DistillSampleConfig20 base{};
   // Slices >= endgameStartLine (and danger-zone games with dangerEpsilon > 0) are kept at 100%;
@@ -767,23 +868,260 @@ struct FhDistillSampleConfig20 {
   // Optional stationary E[V(0, full)] used when `guideNn` is a stationary SRNNV001 net (computed
   // directly from `guideNn` on an empty board when <= 0).
   double guideStatEmptyVal = 0.0;
+  // Stationary warm-up prefix parameters (active only when prefixTb != nullptr).
+  FhPrefixWarmupConfig20 prefix{};
 };
 
+namespace detail {
+
+inline constexpr int effectiveMaxPrefixPieces(const FhPrefixWarmupConfig20 &cfg) noexcept {
+  return (cfg.maxPrefixPieces > 0) ? cfg.maxPrefixPieces : std::max(200, cfg.prefixLines * 6 + 80);
+}
+
+// Deterministic, thread-invariant empty-start selector uncorrelated with (g * 37) % 100
+// danger/recovery stratification.
+inline bool shouldSkipPrefixWarmup(int gameId, double emptyStartFrac) noexcept {
+  if (!(emptyStartFrac > 0.0)) {
+    return false;
+  }
+  if (emptyStartFrac >= 1.0) {
+    return true;
+  }
+  const uint64_t h = splitmix64Mix(static_cast<uint64_t>(gameId) ^ 0x9E3779B97F4A7C15ULL);
+  const double u = static_cast<double>(h >> 11) * (1.0 / 9007199254740992.0);
+  return u < emptyStartFrac;
+}
+
+// Validates that an optional stationary prefix TB (+ optional stationary prefix NN) matches the
+// target finite-horizon tablebase and warm-up config. Single source of truth for CLIs & libraries.
+template <typename FhTbType, typename PrefixTbType>
+inline bool validateFhPrefixInputs(const FhTbType &fhTb, const PrefixTbType *prefixTb,
+                                   const TinyDasNet *prefixNn,
+                                   const FhPrefixWarmupConfig20 &prefixCfg,
+                                   std::string *errOut = nullptr) {
+  auto fail = [&](std::string msg) -> bool {
+    if (errOut != nullptr) {
+      *errOut = std::move(msg);
+    }
+    return false;
+  };
+  if (prefixTb == nullptr) {
+    return (prefixNn == nullptr) ? true : fail("prefixNn requires prefixTb");
+  }
+  if (!prefixTb->isLoaded()) {
+    return fail("prefixTb is not loaded");
+  }
+  if (prefixTb->level() != fhTb.levelBand()
+      || prefixTb->rngMode() != fhTb.rngMode()
+      || prefixTb->numDasBuckets() != fhTb.numDasBuckets()) {
+    return fail("prefixTb level/rng/K does not match FH tablebase");
+  }
+  if (moveConfigFromHeaderV4(prefixTb->header()) != moveConfigFromHeaderFh(fhTb.header())) {
+    return fail("prefixTb move-search config (rt/taps/tucks/gaps) does not match FH tablebase");
+  }
+  if (!(prefixTb->emptyBoardValue() > 0.0) || !std::isfinite(prefixTb->emptyBoardValue())) {
+    return fail("prefixTb has invalid emptyBoardValue");
+  }
+  if (prefixCfg.prefixLines < 1) {
+    return fail("prefixLines must be >= 1");
+  }
+  if (prefixCfg.maxPrefixPieces < 0) {
+    return fail("maxPrefixPieces must be >= 0");
+  }
+  const int effMaxPieces = effectiveMaxPrefixPieces(prefixCfg);
+  const int minPhysPieces = (prefixCfg.prefixLines * 5 + 1) / 2;
+  if (effMaxPieces < minPhysPieces) {
+    return fail("maxPrefixPieces is physically too small for prefixLines");
+  }
+  if (!std::isfinite(prefixCfg.emptyStartFrac)
+      || prefixCfg.emptyStartFrac < 0.0
+      || prefixCfg.emptyStartFrac >= 1.0) {
+    return fail("emptyStartFrac must be finite and in [0, 1)");
+  }
+  if (!std::isfinite(prefixCfg.outMargin) || prefixCfg.outMargin < 0.0) {
+    return fail("prefix outMargin must be finite and >= 0");
+  }
+  if (prefixNn != nullptr) {
+    if (!prefixNn->isLoaded()) {
+      return fail("prefixNn is not loaded");
+    }
+    if (prefixNn->isHorizonNormalized) {
+      return fail("prefixNn must be a stationary SRNNV001 net (got SRNNF001)");
+    }
+    if (prefixNn->rngMode != fhTb.rngMode()) {
+      return fail("prefixNn rngMode does not match FH tablebase");
+    }
+    if (!nnSupportsDasBuckets(*prefixNn, fhTb.numDasBuckets())) {
+      return fail("prefixNn outDim is incompatible with FH tablebase DAS buckets");
+    }
+  }
+  return true;
+}
+
+// Helper for CLIs to sequentially index a staged MappedDasRtTablebase prefix and immediately
+// release its mmap pages before paging in the multi-slice FH tablebase.
+inline bool indexAndReleaseMappedPrefixTb(MappedDasRtTablebase &stagedPrefixTb,
+                                          IndexedDasRtTablebase &prefixTbOut,
+                                          std::string *errOut = nullptr) {
+  stagedPrefixTb.adviseSequential();
+  const bool ok = prefixTbOut.buildFromMapped(stagedPrefixTb, errOut);
+  stagedPrefixTb.adviseDontNeed();
+  stagedPrefixTb.close();
+  return ok;
+}
+
+// Reusable per-worker scratch for stationary prefix warm-up (avoids per-call allocations and
+// keeps runStationaryPrefixWarmupRt20's signature concise).
+struct RtPrefixWarmupScratch {
+  RtDecisionWorkspace *ws = nullptr;
+  std::vector<std::array<uint16_t, BOARD_ROWS>> *cellRows = nullptr;
+  std::vector<int> *bestBucketForCell = nullptr;
+  std::vector<uint8_t> *cellIsGuidedOut = nullptr;
+};
+
+// Plays greedy stationary live-RT moves on `prefixTb` (+ optional stationary `prefixNn`) until
+// clearing at least `prefixCfg.prefixLines` lines, leaving `(board, curP, nextP, bucket)` in the
+// authentic steady-state entry distribution and reporting clear overshoot (0..3) in `overshootOut`.
+// Returns false if the game tops out or hits `effectiveMaxPrefixPieces` before reaching
+// `prefixLines`.
+template <typename PrefixTbType>
+inline bool runStationaryPrefixWarmupRt20(
+    Board20 &board, int &curP, int &nextP, int &bucket, Rng &rng, const PrefixTbType &prefixTb,
+    const TinyDasNet *prefixNn, const DasRtMoveTables &tables, const StepDiscountTable20 &disc,
+    const std::array<std::array<double, NUM_PIECES>, NUM_PIECES> &transProb,
+    const FhPrefixWarmupConfig20 &prefixCfg, RtPrefixWarmupScratch &scratch,
+    int &overshootOut) noexcept {
+  overshootOut = 0;
+  RtDecisionWorkspace &ws = *scratch.ws;
+  auto &cellRows = *scratch.cellRows;
+  auto &bestBucketForCell = *scratch.bestBucketForCell;
+  auto &cellIsGuidedOut = *scratch.cellIsGuidedOut;
+
+  const int K = prefixTb.numDasBuckets();
+  const int vpb = NUM_PIECES * K;
+  const RngMode rngMode = prefixTb.rngMode();
+  const bool hasNn =
+      (prefixNn != nullptr && !prefixNn->isHorizonNormalized && nnSupportsDasBuckets(*prefixNn, K));
+  const int maxPieces = effectiveMaxPrefixPieces(prefixCfg);
+  float childRow[MAX_RT_VALUES_PER_BOARD];
+  float nnRow[MAX_RT_VALUES_PER_BOARD];
+
+  int warmLines = 0;
+  for (int pStep = 0; pStep < maxPieces && warmLines < prefixCfg.prefixLines; ++pStep) {
+    const int repDas = dasBucketRepresentativeCharge(bucket, K);
+    const bool zeroRt = (pStep == 0);
+    ws.search(tables, board, curP, &repDas, 1, /*forceZeroRt=*/zeroRt);
+    const int nCells = ws.numCells();
+    if (nCells == 0) {
+      return false;
+    }
+
+    // Write raw continuation directly into ws.q(i); apply outMargin in-place when anyInTb is true.
+    bool anyInTb = false;
+    for (int i = 0; i < nCells; ++i) {
+      auto &afterRows = cellRows[static_cast<size_t>(i)];
+      const uint8_t lc = ws.computeAfterRows(board, curP, i, afterRows.data());
+      const double rew = REWARD_NORM_TETRIS[lc];
+      const double dFac = disc.f[lc];
+      const int startRow = (lc == 0) ? std::max(0, std::min(static_cast<int>(board.topNonEmptyRow),
+                                                            static_cast<int>(ws.cell(i).y)))
+                                     : 0;
+      BoardKey afterKey;
+      const bool fitsKey = encodeBoardKey(afterRows.data(), afterKey, startRow);
+      double *qc = ws.q(i);
+      cellIsGuidedOut[static_cast<size_t>(i)] = 0;
+
+      if (fitsKey && prefixTb.lookup(afterKey, childRow)) {
+        anyInTb = true;
+        for (int o = 0; o < vpb; ++o) {
+          qc[o] = rew + dFac * static_cast<double>(childRow[o]);
+        }
+      } else {
+        for (int o = 0; o < vpb; ++o) {
+          qc[o] = rew;
+        }
+        if (hasNn && fitsKey) {
+          cellIsGuidedOut[static_cast<size_t>(i)] = 1;
+          const bool topClear =
+              ((afterRows[0] | afterRows[1] | afterRows[2]) & FULL_ROW_MASK) == 0U;
+          const Board20 bAfter = topClear ? Board20::empty() : Board20::fromRows(afterRows.data());
+          evalNnRtRow(*prefixNn, afterRows.data(), K, nnRow);
+          for (int n = 0; n < NUM_PIECES; ++n) {
+            const bool canSpawn =
+                topClear || !collides20(bAfter, n, SPAWN_COL, PIECES_20[n].initialY, 0);
+            if (!canSpawn) {
+              continue;
+            }
+            for (int k = 0; k < K; ++k) {
+              const int o = rtValueIndex(n, k, K);
+              const double est = std::max(0.0, static_cast<double>(nnRow[o]));
+              qc[o] = rew + dFac * est;
+            }
+          }
+        }
+      }
+    }
+
+    if (hasNn && anyInTb && prefixCfg.outMargin > 0.0) {
+      for (int i = 0; i < nCells; ++i) {
+        if (cellIsGuidedOut[static_cast<size_t>(i)] == 0U) {
+          continue;
+        }
+        const uint8_t lc = ws.cell(i).lc;
+        const double rew = REWARD_NORM_TETRIS[lc];
+        const double marginDelta = disc.f[lc] * prefixCfg.outMargin;
+        double *qc = ws.q(i);
+        for (int o = 0; o < vpb; ++o) {
+          qc[o] = std::max(rew, qc[o] - marginDelta);
+        }
+      }
+    }
+
+    int pickCell = 0;
+    int pickBucket = 0;
+    if (zeroRt) {
+      computeBestBucketForCells(ws, K, bestBucketForCell.data());
+      chooseZeroRtGreedyCell(ws, bestBucketForCell, nextP, K, pickCell, pickBucket);
+    } else {
+      const RtDecisionWorkspace::Choice ch =
+          ws.chooseAction(0, K, transProb[static_cast<size_t>(curP)]);
+      if (!ch.any) {
+        return false;
+      }
+      pickCell = ch.cellForNext[nextP];
+      pickBucket = ch.bucketForNext[nextP];
+    }
+
+    warmLines += static_cast<int>(ws.cell(pickCell).lc);
+    board = Board20::fromRows(cellRows[static_cast<size_t>(pickCell)].data());
+    bucket = pickBucket;
+    curP = nextP;
+    nextP = rng.sampleNextPiece(rngMode, curP);
+  }
+
+  if (warmLines < prefixCfg.prefixLines) {
+    return false;
+  }
+  overshootOut = warmLines - prefixCfg.prefixLines;
+  return true;
+}
+
+} // namespace detail
+
 // Deterministic (1T == MT) lockstep-line-band on-policy trajectory sampler for finite-horizon
-// SRTBS001 tablebases. Advances games in narrow line-count bands so a multi-slice mmap (e.g. 41 GB
-// across 100 slices) stays resident in RAM with ~1 sequential sweep per mega-batch, releasing
-// Deterministic (1T == MT) lockstep-line-band on-policy trajectory sampler for finite-horizon
-// SRTBS001 tablebases. Runs training and optional validation games together in ONE sequential
-// sweep across line bands (prefetching upcoming slices via MADV_WILLNEED and releasing completed
-// slices via sparse-anchor-safe adviseSlicesDontNeedBefore), keeping peak page-cache working set
-// ~3.5 GB even for 41 GB 100-slice tables. Targets are normalized by E[V(0, full, L)] into
-// [0, ~1.1] with exact featureVersion=2 horizon features [269..271].
-template <typename FhTbType>
-inline void sampleTrainAndValDistillFhRt20(const FhTbType &fhTb, const DasRtMoveTables &tables,
-                                           const TinyDasNet *guideNn,
-                                           const FhDistillSampleConfig20 &trainCfg,
-                                           const FhDistillSampleConfig20 *valCfg,
-                                           DistillDataset20 &trainOut, DistillDataset20 &valOut) {
+// SRTBS001 tablebases. Runs training and optional validation games together across narrow 2-line
+// bands (prefetching upcoming slices via adviseLineRangeWillNeed and releasing completed slices via
+// sparse-anchor-safe adviseSlicesDontNeedBefore), capping active page cache at 8 slices (~3.4 GB
+// at 15M K=2). When `prefixTb` is provided, games warm up on the stationary regime before entering
+// `fhTb.minLines()`, and `onPrefixComplete` (if set) runs as soon as the final mega-batch's prefix
+// phase ends so the caller can reclaim prefixTb RAM before the FH sweep. Targets are normalized by
+// E[V(0, full, L)] into [0, ~1.1] with exact featureVersion=2 horizon features [269..271].
+template <typename FhTbType, typename PrefixTbType = IndexedDasRtTablebase>
+inline void sampleTrainAndValDistillFhRt20(
+    const FhTbType &fhTb, const DasRtMoveTables &tables, const TinyDasNet *guideNn,
+    const FhDistillSampleConfig20 &trainCfg, const FhDistillSampleConfig20 *valCfg,
+    DistillDataset20 &trainOut, DistillDataset20 &valOut, const PrefixTbType *prefixTb = nullptr,
+    const TinyDasNet *prefixNn = nullptr, const std::function<void()> &onPrefixComplete = {}) {
   trainOut = DistillDataset20{};
   valOut = DistillDataset20{};
   const DistillSampleConfig20 &tBase = trainCfg.base;
@@ -791,6 +1129,12 @@ inline void sampleTrainAndValDistillFhRt20(const FhTbType &fhTb, const DasRtMove
   const bool wantVal =
       (valCfg != nullptr && valCfg->base.numGames > 0 && valCfg->base.maxDecisions > 0);
   if (!fhTb.isLoaded() || (!wantTrain && !wantVal)) {
+    return;
+  }
+  if (wantTrain && !detail::validateFhPrefixInputs(fhTb, prefixTb, prefixNn, trainCfg.prefix)) {
+    return;
+  }
+  if (wantVal && !detail::validateFhPrefixInputs(fhTb, prefixTb, prefixNn, valCfg->prefix)) {
     return;
   }
   const int K = fhTb.numDasBuckets();
@@ -809,13 +1153,23 @@ inline void sampleTrainAndValDistillFhRt20(const FhTbType &fhTb, const DasRtMove
   const int recoverMod =
       std::clamp(static_cast<int>(std::lround(tBase.recoverFrac * 100.0)), 0, 100 - dangerMod);
   const int midgameStride = std::max(1, trainCfg.midgameKeepStride);
+  const bool hasPrefix = (prefixTb != nullptr && prefixTb->isLoaded());
+  const StepDiscountTable20 prefixDisc =
+      hasPrefix ? StepDiscountTable20::make(prefixTb->gamma(), prefixTb->discountMode())
+                : StepDiscountTable20::make(0.975, DiscountMode::PerLine);
   const bool hasGuide = (guideNn != nullptr && nnSupportsDasBuckets(*guideNn, K));
   double guideStatEmpty =
       (std::isfinite(trainCfg.guideStatEmptyVal) && trainCfg.guideStatEmptyVal > 0.0)
           ? trainCfg.guideStatEmptyVal
           : 0.0;
   if (hasGuide && !guideNn->isHorizonNormalized && !(guideStatEmpty > 0.0)) {
-    guideStatEmpty = evalNnEmptyBoardExpectedRt(*guideNn, K, rngMode);
+    if (hasPrefix
+        && std::isfinite(prefixTb->emptyBoardValue())
+        && prefixTb->emptyBoardValue() > 0.0) {
+      guideStatEmpty = prefixTb->emptyBoardValue();
+    } else {
+      guideStatEmpty = evalNnEmptyBoardExpectedRt(*guideNn, K, rngMode);
+    }
   }
   const bool useGuide = hasGuide && (guideNn->isHorizonNormalized || guideStatEmpty > 0.0);
 
@@ -830,14 +1184,32 @@ inline void sampleTrainAndValDistillFhRt20(const FhTbType &fhTb, const DasRtMove
     theoMaxByOff[off] = fhTheoreticalMaxScore(l, terminalLines, 0.0);
   }
 
-  constexpr int BAND_WIDTH = 4;
+  // BAND_WIDTH=2 keeps active(2) + clear-lookahead(4) + next-band prefetch(2) = 8 slices (~3.4 GB
+  // at 15M K=2). Batch size is capped by projected perGame decision memory (~<= 1.4 GB) while
+  // letting normal runs complete in a single pass.
+  constexpr int BAND_WIDTH = 2;
   constexpr int MAX_MEGA_BATCH_GAMES = 16384;
+  const int egLo = std::clamp(trainCfg.endgameStartLine, minLines, maxLines + 1);
+  const int egLines = std::max(0, maxLines - egLo + 1);
+  const int midLines = std::max(0, egLo - minLines);
+  const double effKeptLines =
+      std::max(1.0, static_cast<double>(egLines)
+                        + static_cast<double>(midLines) / static_cast<double>(midgameStride)
+                        - (hasPrefix ? 1.5 : 0.0));
+  const double estDecPerGame = std::max(2.0, effKeptLines * 2.2);
+  const int maxBatchByRam =
+      std::clamp(static_cast<int>(500000.0 / estDecPerGame), 512, MAX_MEGA_BATCH_GAMES);
+
   const int totalTrainGames = wantTrain ? tBase.numGames : 0;
   const int totalValGames = wantVal ? valCfg->base.numGames : 0;
 
+  // Board20 (alignas(64)) first avoids interior alignment padding.
   struct GameSlot {
-    Rng rng{0ULL};
     Board20 board = Board20::empty();
+    Rng rng{0ULL};
+    double eps = 0.0;
+    uint64_t steps = 0;
+    uint64_t skipped = 0;
     int curP = 0;
     int nextP = 0;
     int bucket = 0;
@@ -846,10 +1218,8 @@ inline void sampleTrainAndValDistillFhRt20(const FhTbType &fhTb, const DasRtMove
     int gameId = 0;
     bool isVal = false;
     bool isDanger = false;
-    double eps = 0.0;
+    bool usePrefix = false;
     bool alive = false;
-    uint64_t steps = 0;
-    uint64_t skipped = 0;
   };
 
   if (wantTrain) {
@@ -863,7 +1233,6 @@ inline void sampleTrainAndValDistillFhRt20(const FhTbType &fhTb, const DasRtMove
   struct alignas(128) WorkerScratch {
     std::unique_ptr<RtDecisionWorkspace> ws;
     std::vector<std::array<uint16_t, BOARD_ROWS>> cellRows;
-    std::vector<uint8_t> cellLc;
     std::vector<int> bestBucketForCell;
     std::vector<uint8_t> cellIsGuidedOut;
     std::vector<double> inTbQ;
@@ -875,7 +1244,6 @@ inline void sampleTrainAndValDistillFhRt20(const FhTbType &fhTb, const DasRtMove
   for (auto &w : workerScratch) {
     w.ws = std::make_unique<RtDecisionWorkspace>();
     w.cellRows.resize(RtDecisionWorkspace::MAX_CELLS);
-    w.cellLc.resize(RtDecisionWorkspace::MAX_CELLS, 0);
     w.bestBucketForCell.resize(RtDecisionWorkspace::MAX_CELLS, 0);
     w.cellIsGuidedOut.resize(RtDecisionWorkspace::MAX_CELLS, 0);
     if (useGuide) {
@@ -892,6 +1260,7 @@ inline void sampleTrainAndValDistillFhRt20(const FhTbType &fhTb, const DasRtMove
     const int gMod = static_cast<int>((static_cast<uint64_t>(g) * 37ULL) % 100ULL);
     const bool isDanger = (gMod < dangerMod);
     const bool isRecover = (!isDanger && gMod < dangerMod + recoverMod);
+    const FhPrefixWarmupConfig20 &pcfg = isVal ? valCfg->prefix : trainCfg.prefix;
     gs.rng = Rng(baseSeed + static_cast<uint64_t>(g) * 1009ULL);
     gs.board = Board20::empty();
     gs.curP = gs.rng.sampleOpeningPiece(rngMode);
@@ -902,6 +1271,7 @@ inline void sampleTrainAndValDistillFhRt20(const FhTbType &fhTb, const DasRtMove
     gs.gameId = g;
     gs.isVal = isVal;
     gs.isDanger = isDanger;
+    gs.usePrefix = hasPrefix && !detail::shouldSkipPrefixWarmup(g, pcfg.emptyStartFrac);
     gs.eps = isDanger ? tBase.dangerEpsilon : (isRecover ? tBase.recoverEpsilon : 0.0);
     gs.alive = true;
     gs.steps = 0;
@@ -910,6 +1280,7 @@ inline void sampleTrainAndValDistillFhRt20(const FhTbType &fhTb, const DasRtMove
 
   int nextTrainG = 0;
   int nextValG = 0;
+  bool prefixReleased = false;
   std::vector<GameSlot> games;
   std::vector<std::vector<LabeledDecision20>> perGame;
 
@@ -927,9 +1298,26 @@ inline void sampleTrainAndValDistillFhRt20(const FhTbType &fhTb, const DasRtMove
     }
 
     // Schedule validation games alongside the first training mega-batch so both share one sweep.
-    const int valTake = needMoreVal ? std::min(totalValGames - nextValG, MAX_MEGA_BATCH_GAMES) : 0;
-    const int trainTake = needMoreTrain ? std::min(totalTrainGames - nextTrainG,
-                                                   std::max(0, MAX_MEGA_BATCH_GAMES - valTake))
+    const int remValDec =
+        needMoreVal
+            ? std::max(0, valCfg->base.maxDecisions - static_cast<int>(valOut.decisions.size()))
+            : 0;
+    const int remTrainDec =
+        needMoreTrain
+            ? std::max(0, tBase.maxDecisions - static_cast<int>(trainOut.decisions.size()))
+            : 0;
+    const int estValGames =
+        needMoreVal ? std::max(256, static_cast<int>(std::ceil(
+                                        static_cast<double>(remValDec) * 1.5 / estDecPerGame)))
+                    : 0;
+    const int estTrainGames =
+        needMoreTrain ? std::max(512, static_cast<int>(std::ceil(
+                                          static_cast<double>(remTrainDec) * 1.5 / estDecPerGame)))
+                      : 0;
+    const int valTake =
+        needMoreVal ? std::min({totalValGames - nextValG, estValGames, maxBatchByRam}) : 0;
+    const int trainTake = needMoreTrain ? std::min({totalTrainGames - nextTrainG, estTrainGames,
+                                                    std::max(0, maxBatchByRam - valTake)})
                                         : 0;
     const int batchCount = trainTake + valTake;
     if (batchCount <= 0) {
@@ -951,40 +1339,85 @@ inline void sampleTrainAndValDistillFhRt20(const FhTbType &fhTb, const DasRtMove
     nextTrainG += trainTake;
     nextValG += valTake;
 
-    // Prefetch initial active window [minLines .. minLines + BAND_WIDTH + 3].
-    const int initPrefetchHi = std::min(maxLines, minLines + BAND_WIDTH + 3);
-    for (int l = minLines; l <= initPrefetchHi; ++l) {
-      fhTb.adviseSliceWillNeed(l);
+    // Warm up prefix-enabled games on the stationary regime before touching any FH mmap slices.
+    if (hasPrefix) {
+      std::atomic<int> nextWarm{0};
+      pool.run([&](int tid) {
+        WorkerScratch &w = workerScratch[static_cast<size_t>(tid)];
+        detail::RtPrefixWarmupScratch scratch{w.ws.get(), &w.cellRows, &w.bestBucketForCell,
+                                              &w.cellIsGuidedOut};
+        while (true) {
+          const int chunkStart = nextWarm.fetch_add(16, std::memory_order_relaxed);
+          if (chunkStart >= batchCount) {
+            break;
+          }
+          const int chunkEnd = std::min(batchCount, chunkStart + 16);
+          for (int local = chunkStart; local < chunkEnd; ++local) {
+            GameSlot &gs = games[static_cast<size_t>(local)];
+            if (!gs.alive || !gs.usePrefix) {
+              continue;
+            }
+            const FhPrefixWarmupConfig20 &pcfg = gs.isVal ? valCfg->prefix : trainCfg.prefix;
+            int overshoot = 0;
+            const bool survived = detail::runStationaryPrefixWarmupRt20(
+                gs.board, gs.curP, gs.nextP, gs.bucket, gs.rng, *prefixTb, prefixNn, tables,
+                prefixDisc, transProb, pcfg, scratch, overshoot);
+            if (!survived) {
+              gs.alive = false;
+              continue;
+            }
+            gs.lines = minLines + overshoot;
+            if (gs.lines >= terminalLines || !fhTb.hasLineCount(gs.lines)) {
+              gs.alive = false;
+            }
+          }
+        }
+      });
+      if (!prefixReleased
+          && nextTrainG >= totalTrainGames
+          && nextValG >= totalValGames
+          && onPrefixComplete) {
+        onPrefixComplete();
+        prefixReleased = true;
+      }
     }
 
+    // Prefetch initial active window [minLines .. minLines + BAND_WIDTH + 3].
+    fhTb.adviseLineRangeWillNeed(minLines, std::min(maxLines, minLines + BAND_WIDTH + 3));
+
+    int stoppedBandEnd = maxLines + 1;
     for (int bandStart = minLines; bandStart <= maxLines; bandStart += BAND_WIDTH) {
       const int bandEnd = std::min(maxLines + 1, bandStart + BAND_WIDTH);
       // Prefetch upcoming slices needed by the next band so NVMe reads overlap compute.
       const int prefLo = bandStart + BAND_WIDTH + 4;
       const int prefHi = std::min(maxLines, bandEnd + BAND_WIDTH + 3);
-      for (int l = prefLo; l <= prefHi; ++l) {
-        fhTb.adviseSliceWillNeed(l);
+      if (prefLo <= prefHi) {
+        fhTb.adviseLineRangeWillNeed(prefLo, prefHi);
       }
 
       std::atomic<int> nextLocal{0};
+      std::atomic<bool> anyAliveAfterBand{false};
       pool.run([&](int tid) {
         WorkerScratch &w = workerScratch[static_cast<size_t>(tid)];
         RtDecisionWorkspace *ws = w.ws.get();
         float parentRow[MAX_RT_VALUES_PER_BOARD];
         float childRow[MAX_RT_VALUES_PER_BOARD];
-        float nnRow[MAX_RT_VALUES_PER_BOARD];
         float curHorizon[3];
-        float childHorizon[3];
+        bool localAnyAlive = false;
 
         while (true) {
-          const int chunkStart = nextLocal.fetch_add(4, std::memory_order_relaxed);
+          const int chunkStart = nextLocal.fetch_add(16, std::memory_order_relaxed);
           if (chunkStart >= batchCount) {
             break;
           }
-          const int chunkEnd = std::min(batchCount, chunkStart + 4);
+          const int chunkEnd = std::min(batchCount, chunkStart + 16);
           for (int local = chunkStart; local < chunkEnd; ++local) {
             GameSlot &gs = games[static_cast<size_t>(local)];
-            if (!gs.alive || gs.lines >= bandEnd) {
+            if (!gs.alive) {
+              continue;
+            }
+            if (gs.lines >= bandEnd) {
+              localAnyAlive = true;
               continue;
             }
             auto &gameVec = perGame[static_cast<size_t>(local)];
@@ -1009,32 +1442,23 @@ inline void sampleTrainAndValDistillFhRt20(const FhTbType &fhTb, const DasRtMove
                 break;
               }
 
-              const DasRtSearchResult &sr = ws->result(0);
-              for (int i = 0; i < nCells; ++i) {
-                w.bestBucketForCell[static_cast<size_t>(i)] = 0;
-              }
-              for (int e = 0; e < sr.numEarlyMoves; ++e) {
-                const int cl = ws->localCellOf(0, sr.earlyMoves[e].cellIdx);
-                const int kb = dasChargeToBucket(sr.earlyMoves[e].dasAfter, K);
-                if (kb > w.bestBucketForCell[static_cast<size_t>(cl)]) {
-                  w.bestBucketForCell[static_cast<size_t>(cl)] = kb;
-                }
-              }
-              const int totalAdjEdges = sr.adjMoveOffset[sr.numAdjStates];
-              for (int e = 0; e < totalAdjEdges; ++e) {
-                const int cl = ws->localCellOf(0, sr.adjEdges[e].cellIdx);
-                const int kb = dasChargeToBucket(sr.adjEdges[e].dasAfter, K);
-                if (kb > w.bestBucketForCell[static_cast<size_t>(cl)]) {
-                  w.bestBucketForCell[static_cast<size_t>(cl)] = kb;
-                }
-              }
-
               // Always retain active danger-zone games at 100% since they top out early in midgame
               // slices and supply the high-stack/holed/top-out calibration examples.
               const bool keepStep = (curLines >= trainCfg.endgameStartLine)
                                     || (gs.isDanger && gs.eps > 0.0)
                                     || (midgameStride <= 1)
                                     || ((gs.step % midgameStride) == (gs.gameId % midgameStride));
+
+              bool bestBucketsReady = false;
+              auto ensureBestBuckets = [&]() noexcept {
+                if (!bestBucketsReady) {
+                  bestBucketsReady = true;
+                  detail::computeBestBucketForCells(*ws, K, w.bestBucketForCell.data());
+                }
+              };
+              if (keepStep) {
+                ensureBestBuckets();
+              }
 
               double stepRew[5] = {};
               double stepContScale[5] = {};
@@ -1061,11 +1485,12 @@ inline void sampleTrainAndValDistillFhRt20(const FhTbType &fhTb, const DasRtMove
               for (int i = 0; i < nCells; ++i) {
                 auto &afterRows = w.cellRows[static_cast<size_t>(i)];
                 const uint8_t lc = ws->computeAfterRows(gs.board, gs.curP, i, afterRows.data());
-                w.cellLc[static_cast<size_t>(i)] = lc;
                 const double rew = fhRewardAtLines18Start(curLines, lc);
                 const int nextLines = curLines + static_cast<int>(lc);
-                const int kb = w.bestBucketForCell[static_cast<size_t>(i)];
-                const int outIdx = rtValueIndex(gs.nextP, kb, K);
+                const int outIdx =
+                    keepStep
+                        ? rtValueIndex(gs.nextP, w.bestBucketForCell[static_cast<size_t>(i)], K)
+                        : 0;
                 double *qc = ws->q(i);
                 w.cellIsGuidedOut[static_cast<size_t>(i)] = 0;
 
@@ -1126,9 +1551,6 @@ inline void sampleTrainAndValDistillFhRt20(const FhTbType &fhTb, const DasRtMove
                       minQ = qNorm;
                   }
                 } else {
-                  for (int o = 0; o < vpb; ++o) {
-                    qc[o] = rew;
-                  }
                   const bool topClear =
                       ((afterRows[0] | afterRows[1] | afterRows[2]) & FULL_ROW_MASK) == 0U;
                   const Board20 bAfter =
@@ -1158,53 +1580,23 @@ inline void sampleTrainAndValDistillFhRt20(const FhTbType &fhTb, const DasRtMove
                   }
                   if (useGuide && fitsKey && emptyNext > 0.0) {
                     w.cellIsGuidedOut[static_cast<size_t>(i)] = 1;
-                    double *inDst = &w.inTbQ[static_cast<size_t>(i) * MAX_RT_VALUES_PER_BOARD];
-                    double *rawDst = &w.rawNnQ[static_cast<size_t>(i) * MAX_RT_VALUES_PER_BOARD];
+                    detail::fillFhGuidedOutCellQ(
+                        *guideNn, afterRows.data(), K, nextLines, terminalLines, rew, emptyNext,
+                        theoMaxByOff[static_cast<size_t>(nextLines - minLines)], guideStatEmpty,
+                        tBase.rolloutMargin, topClear, bAfter, gs.nextP, nextCanPlay,
+                        &w.inTbQ[static_cast<size_t>(i) * MAX_RT_VALUES_PER_BOARD],
+                        &w.rawNnQ[static_cast<size_t>(i) * MAX_RT_VALUES_PER_BOARD]);
+                  } else {
                     for (int o = 0; o < vpb; ++o) {
-                      inDst[o] = rew;
-                      rawDst[o] = rew;
-                    }
-                    const float *hPtr = nullptr;
-                    if (guideNn->isHorizonNormalized) {
-                      fillFhHorizonFeatures(nextLines, terminalLines, childHorizon);
-                      hPtr = childHorizon;
-                    }
-                    evalNnRtRow(*guideNn, afterRows.data(), K, nnRow, hPtr);
-                    const double scalePts =
-                        guideNn->isHorizonNormalized ? emptyNext : (emptyNext / guideStatEmpty);
-                    const double capPts = theoMaxByOff[static_cast<size_t>(nextLines - minLines)];
-                    for (int n = 0; n < NUM_PIECES; ++n) {
-                      const bool canSpawn =
-                          (n == gs.nextP)
-                              ? nextCanPlay
-                              : (topClear
-                                 || !collides20(bAfter, n, SPAWN_COL, PIECES_20[n].initialY, 0));
-                      if (!canSpawn) {
-                        continue;
-                      }
-                      for (int k = 0; k < K; ++k) {
-                        const int o = rtValueIndex(n, k, K);
-                        const double est = std::max(0.0, static_cast<double>(nnRow[o]));
-                        rawDst[o] = rew + std::min(capPts, est * scalePts);
-                        inDst[o] =
-                            rew
-                            + std::min(capPts, std::max(0.0, est - tBase.rolloutMargin) * scalePts);
-                      }
+                      qc[o] = rew;
                     }
                   }
                 }
               }
 
               if (useGuide) {
-                for (int i = 0; i < nCells; ++i) {
-                  if (w.cellIsGuidedOut[static_cast<size_t>(i)] == 0U) {
-                    continue;
-                  }
-                  const double *src =
-                      anyInTb ? &w.inTbQ[static_cast<size_t>(i) * MAX_RT_VALUES_PER_BOARD]
-                              : &w.rawNnQ[static_cast<size_t>(i) * MAX_RT_VALUES_PER_BOARD];
-                  std::memcpy(ws->q(i), src, static_cast<size_t>(vpb) * sizeof(double));
-                }
+                detail::applyGuidedOutCellsQ(*ws, w.cellIsGuidedOut, w.inTbQ, w.rawNnQ, anyInTb,
+                                             vpb);
               }
 
               if (keepStep) {
@@ -1245,8 +1637,9 @@ inline void sampleTrainAndValDistillFhRt20(const FhTbType &fhTb, const DasRtMove
 
               // Advance rollout state.
               int pickCell = 0;
-              int pickBucket = w.bestBucketForCell[0];
+              int pickBucket = 0;
               if (gs.eps > 0.0 && nCells > 1 && gs.rng.nextUniform01() < gs.eps) {
+                ensureBestBuckets();
                 if (gs.isDanger) {
                   pickCell = gs.rng.nextInt(nCells);
                   pickBucket = w.bestBucketForCell[static_cast<size_t>(pickCell)];
@@ -1280,7 +1673,7 @@ inline void sampleTrainAndValDistillFhRt20(const FhTbType &fhTb, const DasRtMove
 
               gs.board = Board20::fromRows(w.cellRows[static_cast<size_t>(pickCell)].data());
               gs.bucket = pickBucket;
-              gs.lines += static_cast<int>(w.cellLc[static_cast<size_t>(pickCell)]);
+              gs.lines += static_cast<int>(ws->cell(pickCell).lc);
               gs.step++;
               gs.steps++;
               gs.curP = gs.nextP;
@@ -1289,12 +1682,25 @@ inline void sampleTrainAndValDistillFhRt20(const FhTbType &fhTb, const DasRtMove
                 gs.alive = false;
               }
             }
+            if (gs.alive && gs.step < tBase.maxPiecesPerGame) {
+              localAnyAlive = true;
+            }
           }
+        }
+        if (localAnyAlive) {
+          anyAliveAfterBand.store(true, std::memory_order_relaxed);
         }
       });
 
       // Sparse-anchor-safe eviction of slices no longer needed at lines >= bandEnd.
       fhTb.adviseSlicesDontNeedBefore(bandStart, bandEnd);
+      if (!anyAliveAfterBand.load(std::memory_order_relaxed)) {
+        stoppedBandEnd = bandEnd;
+        break;
+      }
+    }
+    if (stoppedBandEnd <= maxLines) {
+      fhTb.adviseLineRangeDontNeed(stoppedBandEnd, maxLines);
     }
 
     for (int local = 0; local < batchCount; ++local) {
@@ -1316,15 +1722,21 @@ inline void sampleTrainAndValDistillFhRt20(const FhTbType &fhTb, const DasRtMove
       perGame[static_cast<size_t>(local)].clear();
     }
   }
+  if (hasPrefix && !prefixReleased && onPrefixComplete) {
+    onPrefixComplete();
+    prefixReleased = true;
+  }
 }
 
-template <typename FhTbType>
-inline DistillDataset20
-sampleDistillDatasetFhRt20(const FhTbType &fhTb, const DasRtMoveTables &tables,
-                           const TinyDasNet *guideNn, const FhDistillSampleConfig20 &fhCfg) {
+template <typename FhTbType, typename PrefixTbType = IndexedDasRtTablebase>
+inline DistillDataset20 sampleDistillDatasetFhRt20(
+    const FhTbType &fhTb, const DasRtMoveTables &tables, const TinyDasNet *guideNn,
+    const FhDistillSampleConfig20 &fhCfg, const PrefixTbType *prefixTb = nullptr,
+    const TinyDasNet *prefixNn = nullptr, const std::function<void()> &onPrefixComplete = {}) {
   DistillDataset20 trainOut{};
   DistillDataset20 valUnused{};
-  sampleTrainAndValDistillFhRt20(fhTb, tables, guideNn, fhCfg, nullptr, trainOut, valUnused);
+  sampleTrainAndValDistillFhRt20(fhTb, tables, guideNn, fhCfg, nullptr, trainOut, valUnused,
+                                 prefixTb, prefixNn, onPrefixComplete);
   return trainOut;
 }
 

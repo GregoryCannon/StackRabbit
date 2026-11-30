@@ -6533,3 +6533,602 @@ TEST_CASE("Finite-horizon solver OUT->TB2 re-entry: 9-slot ring, parity, cache, 
     CHECK(mcK3.zScore <= 3.0);
   }
 }
+
+TEST_CASE("FH on-policy state generation and stationary prefix warm-up distillation") {
+  const std::filesystem::path tmpDir =
+      std::filesystem::temp_directory_path() / "das_tb_test_fh_state_gen_prefix";
+  std::error_code ec;
+  std::filesystem::remove_all(tmpDir, ec);
+  std::filesystem::create_directories(tmpDir, ec);
+  struct Cleanup {
+    std::filesystem::path dir;
+    ~Cleanup() {
+      std::error_code e;
+      std::filesystem::remove_all(dir, e);
+    }
+  } cleanup{tmpDir};
+
+  das::MoveSearchConfig mcfg{};
+  mcfg.gravity = das::GRAVITY_L19;
+  mcfg.reactionTime = 18;
+  mcfg.enableQuicktaps = false;
+  const das::DasRtMoveTables tables19(mcfg);
+
+  // Small stationary NNUE (14-output SRNNV001) + FH NNUE (14-output SRNNF001).
+  das::TinyDasNet statNn;
+  statNn.initRandom(16, 8, das::RngMode::Nes, 4101ULL, 14, /*horizonNormalized=*/false);
+  for (size_t i = statNn.offB3(); i < statNn.params.size(); ++i) {
+    statNn.params[i] = 3.0f;
+  }
+  das::TinyDasNet fhNn = statNn.scaledOutputCopy(1.0f / 3.0f, /*horizonNormalized=*/true);
+
+  // Generate clean reachable L19 trajectories covering the test seeds via a lightweight
+  // flatness/clear heuristic (without truncating after sort) so greedy stationary prefix rollouts
+  // stay in-TB and reliably clear 4+ lines (including multi-line clear overshoots).
+  std::vector<das::BoardKey> keys;
+  keys.push_back(das::EMPTY_BOARD_KEY);
+  {
+    das::DasMoveList ml;
+    uint16_t afterRows[das::BOARD_ROWS];
+    const uint64_t seedBases[] = {500001ULL, 510001ULL, 520001ULL, 610001ULL, 620001ULL};
+    for (uint64_t sBase : seedBases) {
+      for (int g = 0; g < 60; ++g) {
+        das::Rng rng(sBase + static_cast<uint64_t>(g) * 1009ULL);
+        das::Board20 b = das::Board20::empty();
+        int curP = rng.sampleOpeningPiece(das::RngMode::Nes);
+        int nextP = rng.sampleNextPiece(das::RngMode::Nes, curP);
+        int lines = 0;
+        for (int step = 0; step < 50 && lines < 10; ++step) {
+          tables19.searchMoves(b, curP, das::DasStartState::spawn(curP, 15), ml);
+          if (ml.count == 0) {
+            break;
+          }
+          double bestSc = -1e18;
+          double secondSc = -1e18;
+          das::BoardKey bestKey = das::EMPTY_KEY;
+          das::BoardKey secondKey = das::EMPTY_KEY;
+          uint16_t bestRows[das::BOARD_ROWS] = {};
+          uint8_t bestLc = 0;
+          for (int i = 0; i < ml.count; ++i) {
+            const auto &mv = ml.data[i];
+            const uint8_t lc = das::applyPlacement20(b, curP, mv.rot, mv.x, mv.y, afterRows);
+            das::BoardKey k{};
+            if (!das::encodeBoardKey(afterRows, k)) {
+              continue;
+            }
+            const int holes = das::boardKeyNumHoles(k);
+            int sumH = 0, maxH = 0, bump = 0, prevH = 0;
+            for (int c = 0; c < das::BOARD_WIDTH; ++c) {
+              const int h = das::boardKeySurfaceCol(k, c);
+              sumH += h;
+              if (h > maxH)
+                maxH = h;
+              if (c > 0)
+                bump += std::abs(h - prevH);
+              prevH = h;
+            }
+            const double sc = 2.5 * static_cast<double>(lc)
+                              - 3.5 * holes
+                              - 0.35 * maxH
+                              - 0.12 * sumH
+                              - 0.15 * bump;
+            if (sc > bestSc) {
+              secondSc = bestSc;
+              secondKey = bestKey;
+              bestSc = sc;
+              bestKey = k;
+              bestLc = lc;
+              std::memcpy(bestRows, afterRows, sizeof(afterRows));
+            } else if (sc > secondSc) {
+              secondSc = sc;
+              secondKey = k;
+            }
+          }
+          if (bestSc < -1e17) {
+            break;
+          }
+          if (bestKey != das::EMPTY_KEY) {
+            keys.push_back(bestKey);
+          }
+          if (lines >= 4 && secondKey != das::EMPTY_KEY) {
+            keys.push_back(secondKey);
+          }
+          b = das::Board20::fromRows(bestRows);
+          lines += bestLc;
+          curP = nextP;
+          nextP = rng.sampleNextPiece(das::RngMode::Nes, curP);
+        }
+      }
+    }
+    std::sort(keys.begin(), keys.end());
+    keys.erase(std::unique(keys.begin(), keys.end()), keys.end());
+  }
+  REQUIRE(keys.size() >= 300);
+
+  // Build synthetic stationary SRTBV004 prefix TB with smooth flatness/hole/height values so
+  // greedy warm-up rollouts cleanly clear 4+ lines and produce real non-empty steady-state stacks.
+  const std::string prefixTbPath = (tmpDir / "prefix_l19.tb.bin").string();
+  const std::string badLevelPrefixPath = (tmpDir / "prefix_l18.tb.bin").string();
+  const std::string badRtPrefixPath = (tmpDir / "prefix_l19_rt0.tb.bin").string();
+  std::string err;
+  {
+    das::TablebaseHeaderV4 pHdr{};
+    pHdr.rngMode = static_cast<uint32_t>(das::RngMode::Nes);
+    pHdr.flags = das::TB_FLAG_DISCOUNT_PER_LINE;
+    pHdr.level = 19;
+    pHdr.gamma = 0.975;
+    pHdr.emptyBoardValue = 6.0;
+    pHdr.numDasBuckets = 2;
+    das::fillHeaderV4MoveFields(pHdr, mcfg);
+    std::vector<double> vals(keys.size() * static_cast<size_t>(das::NUM_PIECES * 2), 0.0);
+    for (size_t i = 0; i < keys.size(); ++i) {
+      const int maxH = das::boardKeyMaxHeight(keys[i]);
+      const int holes = das::boardKeyNumHoles(keys[i]);
+      int sumH = 0;
+      for (int c = 0; c < das::BOARD_WIDTH; ++c) {
+        sumH += das::boardKeySurfaceCol(keys[i], c);
+      }
+      const double baseV = std::max(0.2, 6.0 - 0.14 * maxH - 0.03 * sumH - 0.60 * holes);
+      for (int o = 0; o < das::NUM_PIECES * 2; ++o) {
+        vals[i * static_cast<size_t>(das::NUM_PIECES * 2) + static_cast<size_t>(o)] =
+            baseV + 0.01 * static_cast<double>(o % 2);
+      }
+    }
+    REQUIRE(das::writeTablebaseV4(prefixTbPath, keys, vals, pHdr, &err));
+    pHdr.level = 18;
+    REQUIRE(das::writeTablebaseV4(badLevelPrefixPath, keys, vals, pHdr, &err));
+    pHdr.level = 19;
+    das::MoveSearchConfig badRtCfg = mcfg;
+    badRtCfg.reactionTime = 0;
+    das::fillHeaderV4MoveFields(pHdr, badRtCfg);
+    REQUIRE(das::writeTablebaseV4(badRtPrefixPath, keys, vals, pHdr, &err));
+  }
+  das::IndexedDasRtTablebase prefixTb, badLevelPrefixTb, badRtPrefixTb;
+  REQUIRE(prefixTb.open(prefixTbPath, &err));
+  REQUIRE(badLevelPrefixTb.open(badLevelPrefixPath, &err));
+  REQUIRE(badRtPrefixTb.open(badRtPrefixPath, &err));
+
+  // Solve a dense 15-slice finite-horizon SRTBS001 (L = 215..229) and a sparse-anchor copy.
+  const std::string fhPath = (tmpDir / "fh_215_229.tbs.bin").string();
+  const std::string fhSparsePath = (tmpDir / "fh_215_229_sparse.tbs.bin").string();
+  {
+    das::SolveFhConfig20 fcfg{};
+    fcfg.levelBand = 19;
+    fcfg.minLines = 215;
+    fcfg.maxLines = 229;
+    fcfg.terminalLines = 230;
+    fcfg.numDasBuckets = 2;
+    fcfg.rngMode = das::RngMode::Nes;
+    fcfg.move = mcfg;
+    fcfg.boundaryMargin = 0.20;
+    fcfg.statEmptyVal = 6.0;
+    fcfg.numThreads = 4;
+    fcfg.verbose = false;
+    REQUIRE(das::solveFh20(keys, fcfg, fhPath, &statNn).ok);
+  }
+  das::IndexedFhDasTablebase fhTb, fhSparseTb;
+  REQUIRE(fhTb.open(fhPath, &err));
+  {
+    das::FhTablebaseWriter sw;
+    das::TablebaseHeaderFh sh = fhTb.header();
+    const size_t vpb = static_cast<size_t>(das::NUM_PIECES * 2);
+    REQUIRE(sw.open(fhSparsePath, keys, sh, 4, &err));
+    for (int sl : {215, 220, 225, 229}) {
+      std::vector<float> vals(keys.size() * vpb, 0.0f);
+      for (size_t i = 0; i < keys.size(); ++i) {
+        fhTb.decodeRowForLine(sl, static_cast<uint64_t>(i), &vals[i * vpb]);
+      }
+      REQUIRE(sw.writeSlice(static_cast<uint32_t>(sl), vals, fhTb.emptyBoardValueAt(sl), nullptr,
+                            &err));
+    }
+    REQUIRE(sw.finalize(&err));
+  }
+  REQUIRE(fhSparseTb.open(fhSparsePath, &err));
+  REQUIRE(fhTb.minLines() == 215);
+  REQUIRE(fhTb.maxLines() == 229);
+  REQUIRE(fhSparseTb.numSlices() < fhTb.numSlices());
+
+  auto isEmptyRows = [](const std::array<uint16_t, das::BOARD_ROWS> &rows) noexcept {
+    for (int r = 0; r < das::BOARD_ROWS; ++r) {
+      if (rows[static_cast<size_t>(r)] != 0U) {
+        return false;
+      }
+    }
+    return true;
+  };
+
+  // 1. FH state generation: 1T == 4T determinism (no prefix, TB-only, prefix + fhMinLine +
+  //    nn-error with both SRNNF001 and SRNNV001, EMPTY_BOARD_KEY retention under emptyStartFrac=0,
+  //    onPrefixComplete firing, and overshoot past fhMaxLine/terminalLines).
+  {
+    das::StateGenConfig20 gcfg{};
+    gcfg.level = 19;
+    gcfg.rngMode = das::RngMode::Nes;
+    gcfg.numGames = 80;
+    gcfg.maxPiecesPerGame = 60;
+    gcfg.epsilon = 0.15;
+    gcfg.outMargin = 0.04;
+    gcfg.minVisits = 1;
+    gcfg.maxBoards = 400;
+    gcfg.siblingMinVisits = 2;
+    gcfg.priorityMode = das::BoardPriorityMode::Visits;
+    gcfg.baseSeed = 500001ULL;
+    gcfg.verbose = false;
+
+    das::StateGenStats20 st1{}, st4{};
+    gcfg.numThreads = 1;
+    const auto out1 =
+        das::generateStateSetFhRt20(gcfg, fhTb, tables19, &fhNn, nullptr, nullptr, {}, st1);
+    gcfg.numThreads = 4;
+    const auto out4 =
+        das::generateStateSetFhRt20(gcfg, fhTb, tables19, &fhNn, nullptr, nullptr, {}, st4);
+    REQUIRE(!out1.empty());
+    CHECK(out1 == out4);
+    CHECK(st1.gamesPlayed == gcfg.numGames);
+    CHECK(st4.gamesPlayed == gcfg.numGames);
+    CHECK(st1.totalMoves == st4.totalMoves);
+    CHECK(st1.inKeyMoves == st4.inKeyMoves);
+    CHECK(st1.siblingBoardsAdded == st4.siblingBoardsAdded);
+    CHECK(st1.siblingBoardsAdded > 0);
+    CHECK(std::is_sorted(out1.begin(), out1.end()));
+    CHECK(std::binary_search(out1.begin(), out1.end(), das::EMPTY_BOARD_KEY));
+
+    // TB-only (nn == nullptr) FH state gen: 1T == 4T.
+    gcfg.numThreads = 1;
+    const auto tbOnly1 =
+        das::generateStateSetFhRt20(gcfg, fhTb, tables19, nullptr, nullptr, nullptr, {}, st1);
+    gcfg.numThreads = 4;
+    const auto tbOnly4 =
+        das::generateStateSetFhRt20(gcfg, fhTb, tables19, nullptr, nullptr, nullptr, {}, st4);
+    REQUIRE(!tbOnly1.empty());
+    CHECK(tbOnly1 == tbOnly4);
+
+    // Stationary prefix + sub-window fhMinLine=220 + emptyStartFrac=0.0 + active nn-error eviction
+    // (proves EMPTY_BOARD_KEY is retained via TIER_EMPTY even when rollouts start non-empty, and
+    // onPrefixComplete fires exactly once).
+    gcfg.numGames = 120;
+    gcfg.fhMinLine = 220;
+    gcfg.prefix.prefixLines = 4;
+    gcfg.prefix.emptyStartFrac = 0.0;
+    gcfg.prefix.outMargin = 0.10;
+    gcfg.priorityMode = das::BoardPriorityMode::NnError;
+    gcfg.protectedCore = 8;
+    gcfg.maxBoards = 40;
+    int releaseCalls = 0;
+    gcfg.numThreads = 1;
+    const auto pOut1 = das::generateStateSetFhRt20(gcfg, fhTb, tables19, &fhNn, &prefixTb, nullptr,
+                                                   {}, st1, [&]() { releaseCalls++; });
+    gcfg.numThreads = 4;
+    const auto pOut4 =
+        das::generateStateSetFhRt20(gcfg, fhTb, tables19, &fhNn, &prefixTb, nullptr, {}, st4);
+    REQUIRE(pOut1.size() == 40);
+    CHECK(st1.rawUniqueBoards > 40);
+    CHECK(pOut1 == pOut4);
+    CHECK(releaseCalls == 1);
+    CHECK(st1.gamesPlayed == gcfg.numGames);
+    CHECK(st4.gamesPlayed == gcfg.numGames);
+    CHECK(st1.inKeyMoves == st4.inKeyMoves);
+    CHECK(std::binary_search(pOut1.begin(), pOut1.end(), das::EMPTY_BOARD_KEY));
+    const das::StateGenDistribution20 dist = das::computeStateSetDistribution20(pOut1);
+    CHECK(dist.avgMaxHeight > 0.0);
+    CHECK(std::isfinite(dist.pctHeightGe10));
+
+    // Stationary SRNNV001 + prefixNn + nn-error (1T == 4T).
+    gcfg.outMargin = 0.20;
+    gcfg.numThreads = 1;
+    const auto sOut1 =
+        das::generateStateSetFhRt20(gcfg, fhTb, tables19, &statNn, &prefixTb, &statNn, {}, st1);
+    gcfg.numThreads = 4;
+    const auto sOut4 =
+        das::generateStateSetFhRt20(gcfg, fhTb, tables19, &statNn, &prefixTb, &statNn, {}, st4);
+    REQUIRE(sOut1.size() == 40);
+    CHECK(sOut1 == sOut4);
+
+    // Overshoot past fhMaxLine/terminalLines (fhMinLine=228 on 215..229) exits cleanly without OOB.
+    das::StateGenConfig20 overCfg = gcfg;
+    overCfg.fhMinLine = 228;
+    overCfg.numGames = 40;
+    overCfg.maxBoards = 0;
+    das::StateGenStats20 overSt{};
+    const auto overOut =
+        das::generateStateSetFhRt20(overCfg, fhTb, tables19, &fhNn, &prefixTb, nullptr, {}, overSt);
+    CHECK(!overOut.empty());
+    CHECK(overSt.gamesPlayed == overCfg.numGames);
+  }
+
+  // 2. Prefix isolation: warm-up moves must NOT be recorded into totalMoves/rawUnique.
+  {
+    das::StateGenConfig20 isoCfg{};
+    isoCfg.level = 19;
+    isoCfg.rngMode = das::RngMode::Nes;
+    isoCfg.numGames = 40;
+    isoCfg.maxPiecesPerGame = 1; // Only record the single entry board at L >= 225!
+    isoCfg.fhMinLine = 225;
+    isoCfg.prefix.prefixLines = 4;
+    isoCfg.prefix.emptyStartFrac = 0.0;
+    isoCfg.minVisits = 1;
+    isoCfg.maxBoards = 0;
+    isoCfg.siblingMinVisits = 0;
+    isoCfg.epsilon = 0.0;
+    isoCfg.baseSeed = 510001ULL;
+    isoCfg.numThreads = 4;
+    isoCfg.verbose = false;
+    das::StateGenStats20 isoStats{};
+    const auto isoOut = das::generateStateSetFhRt20(isoCfg, fhTb, tables19, &fhNn, &prefixTb,
+                                                    nullptr, {}, isoStats);
+    CHECK(isoStats.gamesPlayed == isoCfg.numGames);
+    CHECK(isoStats.totalMoves > 0);
+    CHECK(isoStats.totalMoves <= static_cast<uint64_t>(isoCfg.numGames));
+    const das::StateGenDistribution20 isoDist = das::computeStateSetDistribution20(isoOut);
+    CHECK(isoDist.avgMaxHeight > 0.5);
+  }
+
+  // 3. Target-boards early stop + Pin / Compete merge + sparse-anchor adviseLineRange.
+  {
+    das::StateGenConfig20 tcfg{};
+    tcfg.level = 19;
+    tcfg.rngMode = das::RngMode::Nes;
+    tcfg.numGames = 4000;
+    tcfg.maxPiecesPerGame = 40;
+    tcfg.fhMinLine = 220;
+    tcfg.prefix.prefixLines = 3;
+    tcfg.prefix.emptyStartFrac = 0.20;
+    tcfg.minVisits = 2;
+    tcfg.targetBoards = 50;
+    tcfg.maxBoards = 200;
+    tcfg.siblingMinVisits = 0;
+    tcfg.epsilon = 0.15;
+    tcfg.baseSeed = 520001ULL;
+    tcfg.numThreads = 4;
+    tcfg.verbose = false;
+    das::StateGenStats20 tStats{};
+    const auto tOut =
+        das::generateStateSetFhRt20(tcfg, fhTb, tables19, &fhNn, &prefixTb, &statNn, {}, tStats);
+    CHECK(tStats.targetBoardsReached);
+    CHECK(tStats.gamesPlayed < tcfg.numGames);
+    CHECK(tOut.size() >= tcfg.targetBoards);
+
+    // Pin retains 100% of priorBoards; Compete lets new boards evict unvisited prior boards.
+    std::vector<das::BoardKey> prior(keys.begin(), keys.begin() + 40);
+    das::StateGenConfig20 mergeCfg = tcfg;
+    mergeCfg.targetBoards = 0;
+    mergeCfg.numGames = 80;
+    mergeCfg.minVisits = 1;
+    mergeCfg.maxBoards = 100;
+    mergeCfg.mergeMode = das::MergeMode::Pin;
+    das::StateGenStats20 pinStats{};
+    const auto pinOut = das::generateStateSetFhRt20(mergeCfg, fhTb, tables19, &fhNn, &prefixTb,
+                                                    nullptr, prior, pinStats);
+    CHECK(pinStats.priorRetained == prior.size());
+    CHECK(pinOut.size() <= mergeCfg.maxBoards);
+
+    mergeCfg.mergeMode = das::MergeMode::Compete;
+    mergeCfg.maxBoards = 40;
+    mergeCfg.priorityMode = das::BoardPriorityMode::NnError;
+    mergeCfg.protectedCore = 5;
+    das::StateGenStats20 compStats{};
+    const auto compOut = das::generateStateSetFhRt20(mergeCfg, fhTb, tables19, &fhNn, &prefixTb,
+                                                     nullptr, prior, compStats);
+    CHECK(compOut.size() == 40);
+    CHECK(compStats.newBoardsAdmitted > 0);
+
+    // Sparse-anchor SRTBS001 exercises adviseLineRangeWillNeed/DontNeed on interpolated slices.
+    fhSparseTb.adviseLineRangeWillNeed(217, 223);
+    fhSparseTb.adviseLineRangeDontNeed(217, 223);
+    das::StateGenStats20 spStats{};
+    const auto spOut = das::generateStateSetFhRt20(mergeCfg, fhSparseTb, tables19, &fhNn, &prefixTb,
+                                                   nullptr, {}, spStats);
+    CHECK(spOut.size() == 40);
+  }
+
+  // 4. Reject invalid FH state-gen inputs cleanly (each check copies an immutable base config).
+  {
+    das::StateGenConfig20 validBase{};
+    validBase.level = 19;
+    validBase.rngMode = das::RngMode::Nes;
+    validBase.fhMinLine = 215;
+    validBase.numGames = 10;
+    validBase.verbose = false;
+    das::StateGenStats20 bStats{};
+
+    das::TinyDasNet badRngNn, badBucketNn;
+    badRngNn.initRandom(16, 8, das::RngMode::Uniform, 4102ULL, 14, /*horizonNormalized=*/true);
+    badBucketNn.initRandom(16, 8, das::RngMode::Nes, 4103ULL, 21, /*horizonNormalized=*/true);
+
+    {
+      auto c = validBase;
+      c.fhMinLine = 210;
+      CHECK(das::generateStateSetFhRt20(c, fhTb, tables19, &fhNn, &prefixTb, &statNn, {}, bStats)
+                .empty());
+    }
+    {
+      auto c = validBase;
+      c.level = 18;
+      CHECK(das::generateStateSetFhRt20(c, fhTb, tables19, &fhNn, &prefixTb, &statNn, {}, bStats)
+                .empty());
+    }
+    {
+      auto c = validBase;
+      c.rngMode = das::RngMode::Uniform;
+      CHECK(das::generateStateSetFhRt20(c, fhTb, tables19, &fhNn, &prefixTb, &statNn, {}, bStats)
+                .empty());
+    }
+    CHECK(das::generateStateSetFhRt20(validBase, fhTb, tables19, &badRngNn, nullptr, nullptr, {},
+                                      bStats)
+              .empty());
+    CHECK(das::generateStateSetFhRt20(validBase, fhTb, tables19, &badBucketNn, nullptr, nullptr, {},
+                                      bStats)
+              .empty());
+    CHECK(das::generateStateSetFhRt20(validBase, fhTb, tables19, &fhNn, &badLevelPrefixTb, &statNn,
+                                      {}, bStats)
+              .empty());
+    CHECK(das::generateStateSetFhRt20(validBase, fhTb, tables19, &fhNn, &badRtPrefixTb, &statNn, {},
+                                      bStats)
+              .empty());
+    CHECK(
+        das::generateStateSetFhRt20(validBase, fhTb, tables19, &fhNn, nullptr, &statNn, {}, bStats)
+            .empty());
+    CHECK(
+        das::generateStateSetFhRt20(validBase, fhTb, tables19, &fhNn, &prefixTb, &fhNn, {}, bStats)
+            .empty());
+    {
+      auto c = validBase;
+      c.prefix.prefixLines = 0;
+      CHECK(das::generateStateSetFhRt20(c, fhTb, tables19, &fhNn, &prefixTb, &statNn, {}, bStats)
+                .empty());
+    }
+    {
+      auto c = validBase;
+      c.prefix.prefixLines = 10;
+      c.prefix.maxPrefixPieces = 5; // Physically impossible: < ceil(2.5 * 10)
+      CHECK(das::generateStateSetFhRt20(c, fhTb, tables19, &fhNn, &prefixTb, &statNn, {}, bStats)
+                .empty());
+    }
+    {
+      auto c = validBase;
+      c.prefix.emptyStartFrac = 1.0;
+      CHECK(das::generateStateSetFhRt20(c, fhTb, tables19, &fhNn, &prefixTb, &statNn, {}, bStats)
+                .empty());
+    }
+    {
+      auto c = validBase;
+      c.prefix.emptyStartFrac = -0.1;
+      CHECK(das::generateStateSetFhRt20(c, fhTb, tables19, &fhNn, &prefixTb, &statNn, {}, bStats)
+                .empty());
+    }
+    {
+      auto c = validBase;
+      c.prefix.outMargin = -0.05;
+      CHECK(das::generateStateSetFhRt20(c, fhTb, tables19, &fhNn, &prefixTb, &statNn, {}, bStats)
+                .empty());
+    }
+  }
+
+  // 5. SRTBS001 distillation with stationary prefix warm-up: 1T == 4T determinism (train & val),
+  //    true entry-board + clear-overshoot proof (maxPiecesPerGame=1), TB-only prefix,
+  //    onPrefixComplete firing, and hostile-input rejection (including valCfg->prefix).
+  {
+    das::FhDistillSampleConfig20 dCfg{};
+    dCfg.base.numGames = 80;
+    dCfg.base.maxDecisions = 800;
+    dCfg.base.maxPiecesPerGame = 60;
+    dCfg.base.recoverFrac = 0.25;
+    dCfg.base.dangerFrac = 0.12;
+    dCfg.base.rolloutMargin = 0.04;
+    dCfg.base.baseSeed = 610001ULL;
+    dCfg.endgameStartLine = 215;
+    dCfg.midgameKeepStride = 1;
+    dCfg.prefix.prefixLines = 4;
+    dCfg.prefix.emptyStartFrac = 0.0;
+    dCfg.prefix.outMargin = 0.10;
+
+    das::FhDistillSampleConfig20 vCfg = dCfg;
+    vCfg.base.numGames = 24;
+    vCfg.base.maxDecisions = 200;
+    vCfg.base.baseSeed = 620001ULL;
+
+    das::DistillDataset20 tr1, va1, tr4, va4;
+    int distillReleaseCalls = 0;
+    dCfg.base.numThreads = 1;
+    vCfg.base.numThreads = 1;
+    das::sampleTrainAndValDistillFhRt20(fhTb, tables19, &fhNn, dCfg, &vCfg, tr1, va1, &prefixTb,
+                                        nullptr, [&]() { distillReleaseCalls++; });
+    dCfg.base.numThreads = 4;
+    vCfg.base.numThreads = 4;
+    das::sampleTrainAndValDistillFhRt20(fhTb, tables19, &fhNn, dCfg, &vCfg, tr4, va4, &prefixTb,
+                                        nullptr);
+
+    CHECK(distillReleaseCalls == 1);
+    REQUIRE(tr1.decisions.size() >= 60);
+    REQUIRE(va1.decisions.size() >= 20);
+    REQUIRE(tr1.decisions.size() == tr4.decisions.size());
+    REQUIRE(va1.decisions.size() == va4.decisions.size());
+    CHECK(tr1.totalSteps == tr4.totalSteps);
+    CHECK(va1.totalSteps == va4.totalSteps);
+
+    auto checkDatasetsEqual = [](const das::DistillDataset20 &aDs,
+                                 const das::DistillDataset20 &bDs) {
+      REQUIRE(aDs.decisions.size() == bDs.decisions.size());
+      for (size_t i = 0; i < aDs.decisions.size(); ++i) {
+        const auto &a = aDs.decisions[i];
+        const auto &b = bDs.decisions[i];
+        CHECK(a.lineCount == b.lineCount);
+        CHECK(a.curPiece == b.curPiece);
+        CHECK(a.nextPiece == b.nextPiece);
+        CHECK(a.rows == b.rows);
+        CHECK(a.hasHorizon);
+        CHECK(a.lineCount >= 215);
+        CHECK(a.lineCount <= 229);
+        CHECK(a.terminalLines == 230);
+        CHECK(std::abs(a.bestQStar - b.bestQStar) < 1e-12);
+      }
+    };
+    checkDatasetsEqual(tr1, tr4);
+    checkDatasetsEqual(va1, va4);
+
+    // True entry-board & overshoot proof: maxPiecesPerGame=1 means EVERY emitted decision is
+    // strictly the game's first FH decision right after stationary warm-up (TB-only prefix too).
+    das::FhDistillSampleConfig20 entryCfg = dCfg;
+    entryCfg.base.numGames = 160;
+    entryCfg.base.maxDecisions = 200;
+    entryCfg.base.maxPiecesPerGame = 1;
+    entryCfg.prefix.emptyStartFrac = 0.0;
+    const das::DistillDataset20 entryDs =
+        das::sampleDistillDatasetFhRt20(fhTb, tables19, &fhNn, entryCfg, &prefixTb, nullptr);
+    REQUIRE(!entryDs.decisions.empty());
+    bool sawNonEmptyEntry = false;
+    bool sawOvershootEntry = false;
+    for (const auto &d : entryDs.decisions) {
+      CHECK(d.lineCount >= 215);
+      CHECK(d.lineCount <= 218); // prefixLines overshoot is strictly in 0..3
+      if (!isEmptyRows(d.rows)) {
+        sawNonEmptyEntry = true;
+      }
+      if (d.lineCount > 215) {
+        sawOvershootEntry = true;
+      }
+    }
+    CHECK(sawNonEmptyEntry);
+    CHECK(sawOvershootEntry);
+
+    // With emptyStartFrac = 0.25, empty-board entry decisions at minLines == 215 also appear.
+    entryCfg.prefix.emptyStartFrac = 0.25;
+    const das::DistillDataset20 mixDs =
+        das::sampleDistillDatasetFhRt20(fhTb, tables19, &fhNn, entryCfg, &prefixTb, &statNn);
+    REQUIRE(!mixDs.decisions.empty());
+    bool sawEmptyAtMin = false;
+    for (const auto &d : mixDs.decisions) {
+      if (d.lineCount == 215 && isEmptyRows(d.rows)) {
+        sawEmptyAtMin = true;
+        break;
+      }
+    }
+    CHECK(sawEmptyAtMin);
+
+    // Hostile prefix inputs (including invalid valCfg.prefix) return empty datasets cleanly.
+    das::DistillDataset20 badTr, badVa;
+    das::sampleTrainAndValDistillFhRt20(fhTb, tables19, &fhNn, dCfg, &vCfg, badTr, badVa,
+                                        &badLevelPrefixTb, &statNn);
+    CHECK(badTr.decisions.empty());
+    CHECK(badVa.decisions.empty());
+
+    das::sampleTrainAndValDistillFhRt20(fhTb, tables19, &fhNn, dCfg, &vCfg, badTr, badVa, &prefixTb,
+                                        &fhNn);
+    CHECK(badTr.decisions.empty());
+    CHECK(badVa.decisions.empty());
+
+    das::FhDistillSampleConfig20 badCfg = dCfg;
+    badCfg.prefix.prefixLines = 0;
+    das::sampleTrainAndValDistillFhRt20(fhTb, tables19, &fhNn, badCfg, &vCfg, badTr, badVa,
+                                        &prefixTb, &statNn);
+    CHECK(badTr.decisions.empty());
+
+    das::FhDistillSampleConfig20 badValCfg = vCfg;
+    badValCfg.prefix.prefixLines = 10;
+    badValCfg.prefix.maxPrefixPieces = 5;
+    das::sampleTrainAndValDistillFhRt20(fhTb, tables19, &fhNn, dCfg, &badValCfg, badTr, badVa,
+                                        &prefixTb, &statNn);
+    CHECK(badTr.decisions.empty());
+    CHECK(badVa.decisions.empty());
+  }
+}

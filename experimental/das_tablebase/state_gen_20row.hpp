@@ -4,6 +4,7 @@
 #include "core_20row.hpp"
 #include "nnue_20row.hpp"
 #include "rt_nn_boundary_20row.hpp"
+#include "tablebase_fh_20row.hpp"
 #include "tablebase_io_20row.hpp"
 
 #include <algorithm>
@@ -235,9 +236,53 @@ struct StateGenConfig20 {
   double priorityErrCap = 3.0;   // Scaled for normalized Tetris-equivalents
   double frontierBoost = 2.0;    // Bonus for newly discovered out-of-TB frontier boards
   size_t protectedCore = 500000; // Top-K most-visited boards immune to nn-error eviction
+  // Finite-horizon (--tb-fh) state generation parameters (gamma/maxLinesPerGame are stationary).
+  int fhMinLine = -1;             // Optional FH recording start line (< 0 = fhTb.minLines())
+  double guideStatEmptyVal = 0.0; // Optional E[V_stat(0, full)] for FH SRNNV001 / nn-error scale
+  FhPrefixWarmupConfig20 prefix{};
   int numThreads = 1;
   bool verbose = true;
 };
+
+struct StateGenDistribution20 {
+  double avgMaxHeight = 0.0;
+  double pctHeightGe10 = 0.0;
+  double pctHeightGe12 = 0.0;
+  double pctHeightGe14 = 0.0;
+  double pctWithHoles = 0.0;
+};
+
+inline StateGenDistribution20
+computeStateSetDistribution20(const std::vector<BoardKey> &boards) noexcept {
+  StateGenDistribution20 out{};
+  if (boards.empty()) {
+    return out;
+  }
+  uint64_t sumH = 0;
+  uint64_t ge10 = 0;
+  uint64_t ge12 = 0;
+  uint64_t ge14 = 0;
+  uint64_t withHoles = 0;
+  for (const BoardKey k : boards) {
+    const int h = boardKeyMaxHeight(k);
+    sumH += static_cast<uint64_t>(h);
+    if (h >= 10)
+      ge10++;
+    if (h >= 12)
+      ge12++;
+    if (h >= 14)
+      ge14++;
+    if (boardKeyNumHoles(k) > 0)
+      withHoles++;
+  }
+  const double denom = static_cast<double>(boards.size());
+  out.avgMaxHeight = static_cast<double>(sumH) / denom;
+  out.pctHeightGe10 = 100.0 * static_cast<double>(ge10) / denom;
+  out.pctHeightGe12 = 100.0 * static_cast<double>(ge12) / denom;
+  out.pctHeightGe14 = 100.0 * static_cast<double>(ge14) / denom;
+  out.pctWithHoles = 100.0 * static_cast<double>(withHoles) / denom;
+  return out;
+}
 
 struct StateGenStats20 {
   int gamesPlayed = 0;
@@ -422,7 +467,8 @@ public:
   VisitBatchRecorder20(ShardedVisitCounter20 &counter, LiveStateGenProgress20 &progress, int tid)
       : counter_(counter), progress_(progress), trackMinVisits_(progress.effectiveTrackMinVisits()),
         flushBatchSize_(progress.flushBatchSize()), flushEachGame_(progress.flushEachGame()),
-        shardStart_(static_cast<size_t>(std::max(0, tid))) {
+        shardStart_((static_cast<size_t>(std::max(0, tid)) * 11U)
+                    & (ShardedVisitCounter20::NUM_SHARDS - 1U)) {
     batch_.reserve(flushBatchSize_);
     if (trackMinVisits_ > 0U) {
       crossed_.reserve(flushBatchSize_);
@@ -431,7 +477,10 @@ public:
 
   bool shouldStop() const noexcept { return progress_.targetReached(); }
 
-  void recordStep(bool hasKey, BoardKey key) {
+  // Records a board visit without incrementing per-game move counters (used by lockstep-band FH
+  // rollouts that accumulate move counts on each GameSlot and call progress.onGameFinished once
+  // per game at mega-batch completion).
+  void recordBoard(bool hasKey, BoardKey key) {
     if (hasKey) {
       batch_.push_back(key);
       inKeyMoves_++;
@@ -439,6 +488,10 @@ public:
         flush();
       }
     }
+  }
+
+  void recordStep(bool hasKey, BoardKey key) {
+    recordBoard(hasKey, key);
     gameMoves_++;
   }
 
@@ -476,6 +529,29 @@ private:
   uint64_t gameMoves_ = 0;
   uint64_t inKeyMoves_ = 0;
 };
+
+// Pairwise set_union frees thread vectors incrementally, avoiding concat RAM spikes at 20M-50M.
+inline std::vector<BoardKey> mergeSortedKeyVectors(std::vector<std::vector<BoardKey>> &perThread) {
+  while (perThread.size() > 1) {
+    std::vector<std::vector<BoardKey>> nextLevel;
+    nextLevel.reserve((perThread.size() + 1) / 2);
+    for (size_t i = 0; i < perThread.size(); i += 2) {
+      if (i + 1 == perThread.size()) {
+        nextLevel.push_back(std::move(perThread[i]));
+      } else {
+        std::vector<BoardKey> u;
+        u.reserve(std::max(perThread[i].size(), perThread[i + 1].size()));
+        std::set_union(perThread[i].begin(), perThread[i].end(), perThread[i + 1].begin(),
+                       perThread[i + 1].end(), std::back_inserter(u));
+        std::vector<BoardKey>().swap(perThread[i]);
+        std::vector<BoardKey>().swap(perThread[i + 1]);
+        nextLevel.push_back(std::move(u));
+      }
+    }
+    perThread.swap(nextLevel);
+  }
+  return perThread.empty() ? std::vector<BoardKey>{} : std::move(perThread[0]);
+}
 
 // Collects unique greedy TB + NN sibling children on core boards (visits >= siblingMinVisits)
 // with geometric per-worker dedup watermarks and pairwise set_union to prevent RAM spikes & O(N^2).
@@ -605,26 +681,7 @@ expandCoreSiblings20(const std::vector<std::pair<BoardKey, uint32_t>> &rawEntrie
     out.erase(std::unique(out.begin(), out.end()), out.end());
   });
 
-  // Pairwise set_union frees thread vectors incrementally, avoiding concat RAM spikes at 20M-50M.
-  while (perThread.size() > 1) {
-    std::vector<std::vector<BoardKey>> nextLevel;
-    nextLevel.reserve((perThread.size() + 1) / 2);
-    for (size_t i = 0; i < perThread.size(); i += 2) {
-      if (i + 1 == perThread.size()) {
-        nextLevel.push_back(std::move(perThread[i]));
-      } else {
-        std::vector<BoardKey> u;
-        u.reserve(std::max(perThread[i].size(), perThread[i + 1].size()));
-        std::set_union(perThread[i].begin(), perThread[i].end(), perThread[i + 1].begin(),
-                       perThread[i + 1].end(), std::back_inserter(u));
-        std::vector<BoardKey>().swap(perThread[i]);
-        std::vector<BoardKey>().swap(perThread[i + 1]);
-        nextLevel.push_back(std::move(u));
-      }
-    }
-    perThread.swap(nextLevel);
-  }
-  return perThread.empty() ? std::vector<BoardKey>{} : std::move(perThread[0]);
+  return mergeSortedKeyVectors(perThread);
 }
 
 struct PrioritizedBoard20 {
@@ -674,15 +731,19 @@ inline size_t countSortedIntersection20(const std::vector<BoardKey> &a,
 
 // Deterministic 3-way merge (rawEntries + priorBoards + coreSiblings), prioritized eviction under
 // maxBoards, and strict ascending sort. Thread-count invariant (1T == MT).
-// Supports both IndexedDasTablebase (SRTBV003) and IndexedDasRtTablebase (SRTBV004).
+// Supports IndexedDasTablebase (SRTBV003), IndexedDasRtTablebase (SRTBV004), and
+// IndexedFhDasTablebase (SRTBS001).
 template <typename TbType = IndexedDasTablebase>
 inline std::vector<BoardKey>
 mergeFilterAndCap20(std::vector<std::pair<BoardKey, uint32_t>> &rawEntries,
                     const std::vector<BoardKey> &priorBoards, std::vector<BoardKey> &coreSiblings,
-                    const StateGenConfig20 &cfg, const TbType *fastTb, const TinyDasNet *nn) {
+                    const StateGenConfig20 &cfg, const TbType *fastTb, const TinyDasNet *nn,
+                    int fhScoreLine = -1, double fhStatScale = 0.0) {
   static_assert(std::is_same_v<TbType, IndexedDasTablebase>
-                    || std::is_same_v<TbType, IndexedDasRtTablebase>,
-                "mergeFilterAndCap20 supports IndexedDasTablebase or IndexedDasRtTablebase");
+                    || std::is_same_v<TbType, IndexedDasRtTablebase>
+                    || std::is_same_v<TbType, IndexedFhDasTablebase>,
+                "mergeFilterAndCap20 supports IndexedDasTablebase, IndexedDasRtTablebase, or "
+                "IndexedFhDasTablebase");
   std::sort(rawEntries.begin(), rawEntries.end(),
             [](const auto &a, const auto &b) { return a.first < b.first; });
 
@@ -862,27 +923,77 @@ mergeFilterAndCap20(std::vector<std::pair<BoardKey, uint32_t>> &rawEntries,
   // Score remaining TIER_SCORED items in parallel (and TIER_PRIOR_FILLER only when needed to
   // backfill remaining slots below maxBoards). Deterministic per-item pure function.
   // For SRTBV004, nn-error averages |E_c[V_tb(b, c, k)] - E_c[V_nn(b, c, k)]| across DAS buckets k.
+  // For SRTBS001, nn-error evaluates slice `fhScoreLine`, compares normalized V_tb / E[V(0, L)] vs.
+  // V_nn, and scales into Tetris-equivalents so --nn-error-weight / --err-cap stay scale-matched.
   constexpr bool IS_RT_TB = std::is_same_v<TbType, IndexedDasRtTablebase>;
+  constexpr bool IS_FH_TB = std::is_same_v<TbType, IndexedFhDasTablebase>;
   const bool tbActive = (fastTb != nullptr && fastTb->isLoaded());
   const bool scoreFiller = (nonFillerCount < cfg.maxBoards);
   const int rtK = [&]() {
     if constexpr (IS_RT_TB) {
       return resolveRtDasBuckets(fastTb, nn);
+    } else if constexpr (IS_FH_TB) {
+      return tbActive ? fastTb->numDasBuckets() : resolveRtDasBuckets(nullptr, nn);
     } else {
       return 1;
     }
   }();
+  // Approximate L19 stationary E[V_stat(0, full)] used to keep normalized [0, 1] FH errors on
+  // the same dimensionless scale as stationary --nn-error-weight / --err-cap defaults.
+  static constexpr double FH_DEFAULT_STAT_EMPTY_SCALE = 6.64;
+  double fhEmptyRef = 0.0;
+  double fhNnDenom = 1.0;
+  double fhErrScale = FH_DEFAULT_STAT_EMPTY_SCALE;
+  float fhScoreHorizon[3] = {};
+  bool fhNnIsHorizon = false;
+  if constexpr (IS_FH_TB) {
+    if (tbActive && fastTb->hasLineCount(fhScoreLine)) {
+      const double ev = fastTb->emptyBoardValueAt(fhScoreLine);
+      if (std::isfinite(ev) && ev > 0.0) {
+        fhEmptyRef = ev;
+      }
+      fillFhHorizonFeatures(fhScoreLine, fastTb->terminalLines(), fhScoreHorizon);
+    }
+    if (nn != nullptr && nn->isLoaded()) {
+      fhNnIsHorizon = nn->isHorizonNormalized;
+      if (fhNnIsHorizon) {
+        fhNnDenom = 1.0;
+        fhErrScale = (std::isfinite(fhStatScale) && fhStatScale > 0.0)
+                         ? fhStatScale
+                         : FH_DEFAULT_STAT_EMPTY_SCALE;
+      } else {
+        const double st = (std::isfinite(fhStatScale) && fhStatScale > 0.0)
+                              ? fhStatScale
+                              : evalNnEmptyBoardExpectedRt(*nn, rtK, cfg.rngMode);
+        fhNnDenom = (std::isfinite(st) && st > 0.0) ? st : 0.0;
+        fhErrScale = fhNnDenom;
+      }
+    }
+  } else {
+    (void)fhScoreLine;
+    (void)fhStatScale;
+  }
   const bool useNnErr = [&]() {
     if (cfg.priorityMode != BoardPriorityMode::NnError || nn == nullptr || !nn->isLoaded()) {
       return false;
     }
     if constexpr (IS_RT_TB) {
       return nnSupportsDasBuckets(*nn, rtK);
+    } else if constexpr (IS_FH_TB) {
+      if (!nnSupportsDasBuckets(*nn, rtK) || !(fhNnDenom > 0.0)) {
+        return false;
+      }
+      return !tbActive || (fhEmptyRef > 0.0);
     } else {
       return true;
     }
   }();
   if (useNnErr) {
+    if constexpr (IS_FH_TB) {
+      if (tbActive) {
+        fastTb->adviseLineRangeWillNeed(fhScoreLine, fhScoreLine);
+      }
+    }
     const int threads = std::max(1, cfg.numThreads);
     std::atomic<size_t> nextIdx{0};
     runWorkerPool(threads, items.size(), 4096, [&](int /*tid*/) {
@@ -895,15 +1006,31 @@ mergeFilterAndCap20(std::vector<std::pair<BoardKey, uint32_t>> &rawEntries,
           break;
         const size_t e = std::min(items.size(), s + 1024);
         for (size_t i = s; i < e; ++i) {
+          if constexpr (IS_FH_TB) {
+            if (tbActive && i + 8 < e) {
+              fastTb->flatIndex().prefetch(items[i + 8].key);
+            }
+          }
           const bool isFiller = (items[i].tier == PrioritizedBoard20::TIER_PRIOR_FILLER);
           if (items[i].tier != PrioritizedBoard20::TIER_SCORED && !(isFiller && scoreFiller))
             continue;
           const double vCount = static_cast<double>(std::max<uint32_t>(1U, items[i].visits));
-          if (tbActive && fastTb->lookup(items[i].key, tbRow)) {
+          const bool hitTb = [&]() {
+            if (!tbActive) {
+              return false;
+            }
+            if constexpr (IS_FH_TB) {
+              return fastTb->lookupSlice(fhScoreLine, items[i].key, tbRow);
+            } else {
+              return fastTb->lookup(items[i].key, tbRow);
+            }
+          }();
+          if (hitTb) {
             double err = 0.0;
-            if constexpr (IS_RT_TB) {
+            if constexpr (IS_RT_TB || IS_FH_TB) {
               decodeBoardKey(items[i].key, rows);
-              evalNnRtRow(*nn, rows, rtK, nnRow);
+              const float *hPtr = (IS_FH_TB && fhNnIsHorizon) ? fhScoreHorizon : nullptr;
+              evalNnRtRow(*nn, rows, rtK, nnRow, hPtr);
               double sumErr = 0.0;
               for (int k = 0; k < rtK; ++k) {
                 double tbExp = 0.0;
@@ -918,7 +1045,11 @@ mergeFilterAndCap20(std::vector<std::pair<BoardKey, uint32_t>> &rawEntries,
                   nnExp += p * nv;
                 }
                 if (std::isfinite(tbExp) && std::isfinite(nnExp)) {
-                  sumErr += std::abs(tbExp - nnExp);
+                  if constexpr (IS_FH_TB) {
+                    sumErr += std::abs(tbExp / fhEmptyRef - nnExp / fhNnDenom) * fhErrScale;
+                  } else {
+                    sumErr += std::abs(tbExp - nnExp);
+                  }
                 }
               }
               err = std::min(cfg.priorityErrCap, sumErr / static_cast<double>(rtK));
@@ -937,6 +1068,11 @@ mergeFilterAndCap20(std::vector<std::pair<BoardKey, uint32_t>> &rawEntries,
         }
       }
     });
+    if constexpr (IS_FH_TB) {
+      if (tbActive) {
+        fastTb->adviseLineRangeDontNeed(fhScoreLine, fhScoreLine);
+      }
+    }
   }
 
   auto cmpKeep = [](const PrioritizedBoard20 &a, const PrioritizedBoard20 &b) noexcept {
@@ -961,14 +1097,15 @@ mergeFilterAndCap20(std::vector<std::pair<BoardKey, uint32_t>> &rawEntries,
   return out;
 }
 
-// Shared merge/cap/stats finalization across 0-frame, live-RT, and eval.cpp state generators.
+// Shared merge/cap/stats finalization across 0-frame, live-RT, FH, and eval.cpp state generators.
 template <typename TbType = IndexedDasTablebase>
 inline std::vector<BoardKey>
 finalizeStateGen20(std::vector<std::pair<BoardKey, uint32_t>> &rawEntries,
                    const std::vector<BoardKey> &priorBoards, std::vector<BoardKey> &coreSiblings,
                    const StateGenConfig20 &cfg, const TbType *fastTb, const TinyDasNet *nn,
                    const LiveStateGenProgress20 &progress, uint64_t inKeyMoves,
-                   std::chrono::steady_clock::time_point t0, StateGenStats20 &statsOut) {
+                   std::chrono::steady_clock::time_point t0, StateGenStats20 &statsOut,
+                   int fhScoreLine = -1, double fhStatScale = 0.0) {
   statsOut.gamesPlayed = progress.gamesCompleted();
   statsOut.targetBoardsReached = progress.targetReached();
   statsOut.totalMoves = progress.totalMoves();
@@ -976,8 +1113,8 @@ finalizeStateGen20(std::vector<std::pair<BoardKey, uint32_t>> &rawEntries,
   statsOut.rawUniqueBoards = rawEntries.size();
   statsOut.siblingBoardsAdded = coreSiblings.size();
 
-  std::vector<BoardKey> result =
-      mergeFilterAndCap20(rawEntries, priorBoards, coreSiblings, cfg, fastTb, nn);
+  std::vector<BoardKey> result = mergeFilterAndCap20(rawEntries, priorBoards, coreSiblings, cfg,
+                                                     fastTb, nn, fhScoreLine, fhStatScale);
   statsOut.outputBoards = result.size();
   statsOut.priorRetained = countSortedIntersection20(result, priorBoards);
   statsOut.newBoardsAdmitted = result.size() - statsOut.priorRetained;
@@ -1192,6 +1329,7 @@ expandCoreSiblingsRt20(const std::vector<std::pair<BoardKey, uint32_t>> &rawEntr
     return {};
   }
 
+  assert(rawEntries.size() <= std::numeric_limits<uint32_t>::max());
   std::vector<uint32_t> coreIdx;
   for (size_t i = 0; i < rawEntries.size(); ++i) {
     if (rawEntries[i].second >= cfg.siblingMinVisits) {
@@ -1310,7 +1448,7 @@ expandCoreSiblingsRt20(const std::vector<std::pair<BoardKey, uint32_t>> &rawEntr
         if (out.size() >= nextDedupAt) {
           std::sort(out.begin(), out.end());
           out.erase(std::unique(out.begin(), out.end()), out.end());
-          nextDedupAt = out.size() + LOCAL_DEDUP_STEP;
+          nextDedupAt = std::max(out.size() + out.size() / 4, out.size() + LOCAL_DEDUP_STEP);
         }
       }
     }
@@ -1319,25 +1457,7 @@ expandCoreSiblingsRt20(const std::vector<std::pair<BoardKey, uint32_t>> &rawEntr
     out.shrink_to_fit();
   });
 
-  while (perThread.size() > 1) {
-    std::vector<std::vector<BoardKey>> nextLevel;
-    nextLevel.reserve((perThread.size() + 1) / 2);
-    for (size_t i = 0; i < perThread.size(); i += 2) {
-      if (i + 1 == perThread.size()) {
-        nextLevel.push_back(std::move(perThread[i]));
-      } else {
-        std::vector<BoardKey> u;
-        u.reserve(std::max(perThread[i].size(), perThread[i + 1].size()));
-        std::set_union(perThread[i].begin(), perThread[i].end(), perThread[i + 1].begin(),
-                       perThread[i + 1].end(), std::back_inserter(u));
-        std::vector<BoardKey>().swap(perThread[i]);
-        std::vector<BoardKey>().swap(perThread[i + 1]);
-        nextLevel.push_back(std::move(u));
-      }
-    }
-    perThread.swap(nextLevel);
-  }
-  return perThread.empty() ? std::vector<BoardKey>{} : std::move(perThread[0]);
+  return mergeSortedKeyVectors(perThread);
 }
 
 } // namespace detail
@@ -1414,25 +1534,7 @@ generateStateSetRt20(const StateGenConfig20 &cfg, const IndexedDasRtTablebase *r
           if (bestBucketsReady)
             return;
           bestBucketsReady = true;
-          const DasRtSearchResult &sr = ws->result(0);
-          for (int i = 0; i < nCells; ++i) {
-            bestBucketForCell[static_cast<size_t>(i)] = 0;
-          }
-          for (int e = 0; e < sr.numEarlyMoves; ++e) {
-            const int cl = ws->localCellOf(0, sr.earlyMoves[e].cellIdx);
-            const int kb = dasChargeToBucket(sr.earlyMoves[e].dasAfter, K);
-            if (kb > bestBucketForCell[static_cast<size_t>(cl)]) {
-              bestBucketForCell[static_cast<size_t>(cl)] = kb;
-            }
-          }
-          const int totalAdjEdges = sr.adjMoveOffset[sr.numAdjStates];
-          for (int e = 0; e < totalAdjEdges; ++e) {
-            const int cl = ws->localCellOf(0, sr.adjEdges[e].cellIdx);
-            const int kb = dasChargeToBucket(sr.adjEdges[e].dasAfter, K);
-            if (kb > bestBucketForCell[static_cast<size_t>(cl)]) {
-              bestBucketForCell[static_cast<size_t>(cl)] = kb;
-            }
-          }
+          detail::computeBestBucketForCells(*ws, K, bestBucketForCell.data());
         };
 
         // Write raw continuation directly into ws->q(i); if anyInTb is true after scanning all
@@ -1504,17 +1606,8 @@ generateStateSetRt20(const StateGenConfig20 &cfg, const IndexedDasRtTablebase *r
         int greedyBucket = 0;
         if (zeroRt) {
           ensureBestBuckets();
-          greedyBucket = bestBucketForCell[0];
-          double bestSc = ws->q(0)[rtValueIndex(nextP, greedyBucket, K)];
-          for (int i = 1; i < nCells; ++i) {
-            const int kb = bestBucketForCell[static_cast<size_t>(i)];
-            const double sc = ws->q(i)[rtValueIndex(nextP, kb, K)];
-            if (sc > bestSc) {
-              bestSc = sc;
-              greedyCell = i;
-              greedyBucket = kb;
-            }
-          }
+          detail::chooseZeroRtGreedyCell(*ws, bestBucketForCell, nextP, K, greedyCell,
+                                         greedyBucket);
         } else {
           const RtDecisionWorkspace::Choice ch =
               ws->chooseAction(0, K, transProb[static_cast<size_t>(curP)]);
@@ -1596,6 +1689,709 @@ generateStateSetRt20(const StateGenConfig20 &cfg, const IndexedDasRtTablebase *r
       detail::expandCoreSiblingsRt20(rawEntries, cfg, rtTb, tables, nn);
   return detail::finalizeStateGen20(rawEntries, priorBoards, coreSiblings, cfg, rtTb, nn, progress,
                                     inKeyMoves.load(), t0, statsOut);
+}
+
+namespace detail {
+
+// Collects unique greedy finite-horizon V_RT + NN sibling children on core boards
+// (visits >= siblingMinVisits) at `refLine`, prefetching and releasing only that 5-slice window so
+// multi-slice mmaps stay RAM-bounded (sparse-anchor safe).
+inline std::vector<BoardKey>
+expandCoreSiblingsFhRt20(const std::vector<std::pair<BoardKey, uint32_t>> &rawEntries,
+                         const StateGenConfig20 &cfg, const IndexedFhDasTablebase &fhTb,
+                         int refLine, const DasRtMoveTables &tables, const TinyDasNet *nn,
+                         double guideStatEmpty) {
+  if (cfg.siblingMinVisits == 0 || !fhTb.isLoaded() || !fhTb.hasLineCount(refLine)) {
+    return {};
+  }
+  const int maxLines = fhTb.maxLines();
+  const int terminalLines = fhTb.terminalLines();
+
+  assert(rawEntries.size() <= std::numeric_limits<uint32_t>::max());
+  assert(rawEntries.size() <= std::numeric_limits<uint32_t>::max());
+  std::vector<uint32_t> coreIdx;
+  for (size_t i = 0; i < rawEntries.size(); ++i) {
+    if (rawEntries[i].second >= cfg.siblingMinVisits) {
+      coreIdx.push_back(static_cast<uint32_t>(i));
+    }
+  }
+  if (coreIdx.empty()) {
+    return {};
+  }
+
+  const int threads = std::max(1, cfg.numThreads);
+  const int K = fhTb.numDasBuckets();
+  const int vpb = NUM_PIECES * K;
+  const RngMode rngMode = fhTb.rngMode();
+  const auto transProb = buildTransitionProbMatrix(rngMode);
+  const bool useNn =
+      (nn != nullptr
+       && nnSupportsDasBuckets(*nn, K)
+       && (nn->isHorizonNormalized || (std::isfinite(guideStatEmpty) && guideStatEmpty > 0.0)));
+  int startDas[MAX_DAS_BUCKETS];
+  for (int k = 0; k < K; ++k) {
+    startDas[k] = dasBucketRepresentativeCharge(k, K);
+  }
+
+  double rewByLc[5] = {};
+  double emptyNextByLc[5] = {};
+  double theoMaxByLc[5] = {};
+  float horizonByLc[5][3] = {};
+  for (int lc = 0; lc <= 4; ++lc) {
+    rewByLc[lc] = fhRewardAtLines18Start(refLine, lc);
+    const int nl = refLine + lc;
+    if (nl < terminalLines && fhTb.hasLineCount(nl)) {
+      const double ev = fhTb.emptyBoardValueAt(nl);
+      emptyNextByLc[lc] = (std::isfinite(ev) && ev > 0.0) ? ev : 0.0;
+      theoMaxByLc[lc] = fhTheoreticalMaxScore(nl, terminalLines, 0.0);
+      fillFhHorizonFeatures(nl, terminalLines, horizonByLc[lc]);
+    }
+  }
+
+  const int prefHi = std::min(maxLines, refLine + 4);
+  fhTb.adviseLineRangeWillNeed(refLine, prefHi);
+
+  constexpr size_t LOCAL_DEDUP_STEP = 1000000;
+  std::vector<std::vector<BoardKey>> perThread(static_cast<size_t>(threads));
+  std::atomic<size_t> nextPos{0};
+
+  runWorkerPool(threads, coreIdx.size(), 256, [&](int tid) {
+    auto &out = perThread[static_cast<size_t>(tid)];
+    size_t nextDedupAt = LOCAL_DEDUP_STEP;
+    auto ws = std::make_unique<RtDecisionWorkspace>();
+    std::vector<BoardKey> cellKeys(RtDecisionWorkspace::MAX_CELLS, EMPTY_KEY);
+    uint16_t afterRows[BOARD_ROWS];
+    float childRow[MAX_RT_VALUES_PER_BOARD];
+
+    while (true) {
+      const size_t start = nextPos.fetch_add(256, std::memory_order_relaxed);
+      if (start >= coreIdx.size()) {
+        break;
+      }
+      const size_t end = std::min(coreIdx.size(), start + 256);
+
+      for (size_t idx = start; idx < end; ++idx) {
+        const BoardKey parentKey = rawEntries[coreIdx[idx]].first;
+        const Board20 board = Board20::fromKey(parentKey);
+
+        for (int c = 0; c < NUM_PIECES; ++c) {
+          ws->search(tables, board, c, startDas, K);
+          const int nCells = ws->numCells();
+          if (nCells == 0) {
+            continue;
+          }
+
+          bool anyInTb = false;
+          bool haveNnBest = false;
+          double bestNnQ = -std::numeric_limits<double>::infinity();
+          BoardKey bestNnKey = EMPTY_KEY;
+
+          for (int i = 0; i < nCells; ++i) {
+            const uint8_t lc = ws->computeAfterRows(board, c, i, afterRows);
+            const int sr = (lc == 0) ? std::max(0, std::min(static_cast<int>(board.topNonEmptyRow),
+                                                            static_cast<int>(ws->cell(i).y)))
+                                     : 0;
+            const int nextLines = refLine + static_cast<int>(lc);
+            const double rew = rewByLc[lc];
+            double *qc = ws->q(i);
+
+            if (nextLines >= terminalLines) {
+              anyInTb = true;
+              cellKeys[static_cast<size_t>(i)] = EMPTY_KEY;
+              for (int o = 0; o < vpb; ++o) {
+                qc[o] = rew;
+              }
+              continue;
+            }
+
+            BoardKey childKey;
+            const bool fits = encodeBoardKey(afterRows, childKey, sr);
+            cellKeys[static_cast<size_t>(i)] = fits ? childKey : EMPTY_KEY;
+            if (fits && fhTb.lookupSlice(nextLines, childKey, childRow)) {
+              anyInTb = true;
+              for (int o = 0; o < vpb; ++o) {
+                qc[o] = rew + static_cast<double>(childRow[o]);
+              }
+            } else {
+              for (int o = 0; o < vpb; ++o) {
+                qc[o] = rew;
+              }
+            }
+
+            if (useNn && fits && emptyNextByLc[lc] > 0.0) {
+              const float *hPtr = nn->isHorizonNormalized ? horizonByLc[lc] : nullptr;
+              const double nnVal =
+                  evalNnNextPieceExpectedRt(*nn, afterRows, rngMode, c, K - 1, K, hPtr);
+              const double scalePts = nn->isHorizonNormalized
+                                          ? emptyNextByLc[lc]
+                                          : (emptyNextByLc[lc] / guideStatEmpty);
+              const double qNn = rew + std::min(theoMaxByLc[lc], nnVal * scalePts);
+              if (!haveNnBest || qNn > bestNnQ) {
+                haveNnBest = true;
+                bestNnQ = qNn;
+                bestNnKey = childKey;
+              }
+            }
+          }
+
+          BoardKey emitted[NUM_PIECES * MAX_DAS_BUCKETS + 1];
+          int emitCnt = 0;
+          if (haveNnBest && bestNnKey != EMPTY_KEY) {
+            emitted[emitCnt++] = bestNnKey;
+            out.push_back(bestNnKey);
+          }
+          if (anyInTb) {
+            for (int k = 0; k < K; ++k) {
+              const RtDecisionWorkspace::Choice ch =
+                  ws->chooseAction(k, K, transProb[static_cast<size_t>(c)]);
+              if (!ch.any || ch.value <= 0.0) {
+                continue;
+              }
+              for (int n = 0; n < NUM_PIECES; ++n) {
+                const BoardKey ck = cellKeys[static_cast<size_t>(ch.cellForNext[n])];
+                if (ck != EMPTY_KEY
+                    && std::find(emitted, emitted + emitCnt, ck) == emitted + emitCnt) {
+                  emitted[emitCnt++] = ck;
+                  out.push_back(ck);
+                }
+              }
+            }
+          }
+        }
+
+        if (out.size() >= nextDedupAt) {
+          std::sort(out.begin(), out.end());
+          out.erase(std::unique(out.begin(), out.end()), out.end());
+          nextDedupAt = std::max(out.size() + out.size() / 4, out.size() + LOCAL_DEDUP_STEP);
+        }
+      }
+    }
+    std::sort(out.begin(), out.end());
+    out.erase(std::unique(out.begin(), out.end()), out.end());
+    out.shrink_to_fit();
+  });
+
+  fhTb.adviseLineRangeDontNeed(refLine, prefHi);
+  return mergeSortedKeyVectors(perThread);
+}
+
+// 50/50 finite-horizon exploration selector (half NN frontier probes reusing rawNnQ on out-of-TB
+// cells, half TB/hybrid runner-ups), excluding `greedyCell`.
+inline void chooseFhExploreMove(
+    const RtDecisionWorkspace &ws, const std::vector<std::array<uint16_t, BOARD_ROWS>> &cellRows,
+    const std::vector<int> &bestBucketForCell, const std::vector<uint8_t> &cellIsGuidedOut,
+    const std::vector<uint8_t> &cellFitsKey, const std::vector<double> &rawNnQ,
+    std::vector<double> &nnScores, std::vector<int> &order, const TinyDasNet *nn, bool useGuide,
+    double guideStatEmpty, const std::vector<double> &emptyByOff,
+    const std::vector<double> &theoMaxByOff, int fhMinLine, int fhMaxLine, int terminalLines,
+    int curLines, int nextP, int K, int exploreTopK, int greedyCell, Rng &rng, int &chosenCell,
+    int &chosenBucket) noexcept {
+  const int nCells = ws.numCells();
+  const bool useNnProbe = useGuide && (rng.nextUniform01() < 0.5);
+  order.clear();
+  for (int i = 0; i < nCells; ++i) {
+    if (i != greedyCell) {
+      order.push_back(i);
+    }
+  }
+  if (useNnProbe) {
+    float childHorizon[3];
+    for (int i : order) {
+      const int kb = bestBucketForCell[static_cast<size_t>(i)];
+      if (cellIsGuidedOut[static_cast<size_t>(i)] != 0U) {
+        nnScores[static_cast<size_t>(i)] =
+            rawNnQ[static_cast<size_t>(i) * MAX_RT_VALUES_PER_BOARD + rtValueIndex(nextP, kb, K)];
+        continue;
+      }
+      const auto &afterRows = cellRows[static_cast<size_t>(i)];
+      const uint8_t lc = ws.cell(i).lc;
+      const double rew = fhRewardAtLines18Start(curLines, lc);
+      const int nextLines = curLines + static_cast<int>(lc);
+      double contPts = 0.0;
+      if (nextLines < terminalLines
+          && nextLines >= fhMinLine
+          && nextLines <= fhMaxLine
+          && cellFitsKey[static_cast<size_t>(i)] != 0U) {
+        const double emptyNext = emptyByOff[static_cast<size_t>(nextLines - fhMinLine)];
+        if (emptyNext > 0.0) {
+          const bool topClear =
+              ((afterRows[0] | afterRows[1] | afterRows[2]) & FULL_ROW_MASK) == 0U;
+          const bool canSpawn = topClear
+                                || !collides20(Board20::fromRows(afterRows.data()), nextP,
+                                               SPAWN_COL, PIECES_20[nextP].initialY, 0);
+          if (canSpawn) {
+            const float *hPtr = nullptr;
+            if (nn->isHorizonNormalized) {
+              fillFhHorizonFeatures(nextLines, terminalLines, childHorizon);
+              hPtr = childHorizon;
+            }
+            const double est = std::max(0.0, static_cast<double>(evalNnPieceBucket(
+                                                 *nn, afterRows.data(), nextP, kb, K, hPtr)));
+            const double scalePts =
+                nn->isHorizonNormalized ? emptyNext : (emptyNext / guideStatEmpty);
+            const double capPts = theoMaxByOff[static_cast<size_t>(nextLines - fhMinLine)];
+            contPts = std::min(capPts, est * scalePts);
+          }
+        }
+      }
+      nnScores[static_cast<size_t>(i)] = rew + contPts;
+    }
+    const int hi = std::min<int>(static_cast<int>(order.size()), std::max(1, exploreTopK));
+    std::partial_sort(order.begin(), order.begin() + hi, order.end(), [&](int a, int b) {
+      const double sa = nnScores[static_cast<size_t>(a)];
+      const double sb = nnScores[static_cast<size_t>(b)];
+      return (sa != sb) ? (sa > sb) : (a < b);
+    });
+    chosenCell = order[static_cast<size_t>(rng.nextInt(hi))];
+    chosenBucket = bestBucketForCell[static_cast<size_t>(chosenCell)];
+  } else {
+    const int hi = std::min<int>(static_cast<int>(order.size()), std::max(1, exploreTopK - 1));
+    std::partial_sort(order.begin(), order.begin() + hi, order.end(), [&](int a, int b) {
+      const double sa = ws.q(a)[rtValueIndex(nextP, bestBucketForCell[static_cast<size_t>(a)], K)];
+      const double sb = ws.q(b)[rtValueIndex(nextP, bestBucketForCell[static_cast<size_t>(b)], K)];
+      return (sa != sb) ? (sa > sb) : (a < b);
+    });
+    chosenCell = order[static_cast<size_t>(rng.nextInt(hi))];
+    chosenBucket = bestBucketForCell[static_cast<size_t>(chosenCell)];
+  }
+}
+
+} // namespace detail
+
+// On-policy finite-horizon live-RT state generator (SRTBS001 + optional SRNNF001/SRNNV001 +
+// optional stationary SRTBV004 warm-up prefix). Runs games in lockstep 2-line bands (capping
+// active FH page cache at 8 slices = ~3.4 GB at 15M K=2), records ONLY boards visited inside
+// [fhMinLine .. fhTb.maxLines()], expands core FH siblings, and merges/evicts down to
+// cfg.maxBoards (deterministic 1T == MT when cfg.targetBoards == 0). When `onPrefixComplete` is
+// provided, it fires once as soon as the final mega-batch finishes Phase A (and before
+// finalization) so callers can immediately reclaim prefixTb RAM.
+// Precondition: priorBoards is strictly sorted and unique.
+inline std::vector<BoardKey>
+generateStateSetFhRt20(const StateGenConfig20 &cfg, const IndexedFhDasTablebase &fhTb,
+                       const DasRtMoveTables &tables, const TinyDasNet *nn,
+                       const IndexedDasRtTablebase *prefixTb, const TinyDasNet *prefixNn,
+                       const std::vector<BoardKey> &priorBoards, StateGenStats20 &statsOut,
+                       const std::function<void()> &onPrefixComplete = {}) {
+  const auto t0 = std::chrono::steady_clock::now();
+  statsOut = {};
+  if (!fhTb.isLoaded() || fhTb.levelBand() != 19) {
+    return {};
+  }
+  if (cfg.level != fhTb.levelBand() || cfg.rngMode != fhTb.rngMode()) {
+    return {};
+  }
+  const int fhMinLine = (cfg.fhMinLine >= 0) ? cfg.fhMinLine : fhTb.minLines();
+  const int fhMaxLine = fhTb.maxLines();
+  const int terminalLines = fhTb.terminalLines();
+  if (fhMinLine < fhTb.minLines() || fhMinLine > fhMaxLine || terminalLines <= fhMaxLine) {
+    return {};
+  }
+  if (!detail::validateFhPrefixInputs(fhTb, prefixTb, prefixNn, cfg.prefix)) {
+    return {};
+  }
+  const int K = fhTb.numDasBuckets();
+  const int vpb = NUM_PIECES * K;
+  const RngMode rngMode = fhTb.rngMode();
+  if (nn != nullptr && nn->isLoaded()) {
+    if (nn->rngMode != rngMode || !nnSupportsDasBuckets(*nn, K)) {
+      return {};
+    }
+  }
+
+  const bool hasPrefix = (prefixTb != nullptr && prefixTb->isLoaded());
+  const StepDiscountTable20 prefixDisc =
+      hasPrefix ? StepDiscountTable20::make(prefixTb->gamma(), prefixTb->discountMode())
+                : StepDiscountTable20::make(0.975, DiscountMode::PerLine);
+  const bool hasGuide = (nn != nullptr && nn->isLoaded() && nnSupportsDasBuckets(*nn, K));
+  double guideStatEmpty = (std::isfinite(cfg.guideStatEmptyVal) && cfg.guideStatEmptyVal > 0.0)
+                              ? cfg.guideStatEmptyVal
+                              : 0.0;
+  if (!(guideStatEmpty > 0.0)
+      && hasPrefix
+      && std::isfinite(prefixTb->emptyBoardValue())
+      && prefixTb->emptyBoardValue() > 0.0) {
+    guideStatEmpty = prefixTb->emptyBoardValue();
+  }
+  if (hasGuide && !nn->isHorizonNormalized && !(guideStatEmpty > 0.0)) {
+    guideStatEmpty = evalNnEmptyBoardExpectedRt(*nn, K, rngMode);
+  }
+  const bool useGuide = hasGuide && (nn->isHorizonNormalized || guideStatEmpty > 0.0);
+
+  const int lineSpan = fhMaxLine - fhMinLine + 1;
+  std::vector<double> emptyByOff(static_cast<size_t>(lineSpan), 0.0);
+  std::vector<double> theoMaxByOff(static_cast<size_t>(lineSpan), 0.0);
+  for (int l = fhMinLine; l <= fhMaxLine; ++l) {
+    const size_t off = static_cast<size_t>(l - fhMinLine);
+    const double ev = fhTb.emptyBoardValueAt(l);
+    emptyByOff[off] = (std::isfinite(ev) && ev > 0.0) ? ev : 0.0;
+    theoMaxByOff[off] = fhTheoreticalMaxScore(l, terminalLines, 0.0);
+  }
+
+  const int threads = std::max(1, cfg.numThreads);
+  const auto transProb = detail::buildTransitionProbMatrix(rngMode);
+
+  ShardedVisitCounter20 counter;
+  detail::LiveStateGenProgress20 progress(priorBoards, cfg, t0);
+  detail::PersistentWorkerPool pool(threads);
+
+  // Board20 (alignas(64)) placed first packs GameSlot cleanly to 128 bytes (2 cache lines).
+  // `started` & `recordedMoves` defer progress.onGameFinished to mega-batch end so each game is
+  // counted once across all 2-line bands without double-counting.
+  struct GameSlot {
+    Board20 board = Board20::empty();
+    Rng rng{0ULL};
+    uint64_t recordedMoves = 0;
+    int curP = 0;
+    int nextP = 0;
+    int bucket = 0;
+    int lines = 0;
+    int step = 0;
+    bool usePrefix = false;
+    bool started = false;
+    bool alive = false;
+  };
+  static_assert(sizeof(GameSlot) <= 128, "GameSlot should stay packed within 128 bytes");
+
+  struct alignas(128) WorkerScratch {
+    std::unique_ptr<RtDecisionWorkspace> ws;
+    std::unique_ptr<detail::VisitBatchRecorder20> recorder;
+    std::vector<std::array<uint16_t, BOARD_ROWS>> cellRows;
+    std::vector<int> bestBucketForCell;
+    std::vector<uint8_t> cellIsGuidedOut;
+    std::vector<uint8_t> cellFitsKey;
+    std::vector<double> inTbQ;
+    std::vector<double> rawNnQ;
+    std::vector<double> nnScores;
+    std::vector<int> order;
+  };
+  std::vector<WorkerScratch> workerScratch(static_cast<size_t>(threads));
+  for (int tid = 0; tid < threads; ++tid) {
+    auto &w = workerScratch[static_cast<size_t>(tid)];
+    w.ws = std::make_unique<RtDecisionWorkspace>();
+    w.recorder = std::make_unique<detail::VisitBatchRecorder20>(counter, progress, tid);
+    w.cellRows.resize(RtDecisionWorkspace::MAX_CELLS);
+    w.bestBucketForCell.resize(RtDecisionWorkspace::MAX_CELLS, 0);
+    w.cellIsGuidedOut.resize(RtDecisionWorkspace::MAX_CELLS, 0);
+    w.cellFitsKey.resize(RtDecisionWorkspace::MAX_CELLS, 0);
+    if (useGuide) {
+      w.inTbQ.resize(static_cast<size_t>(RtDecisionWorkspace::MAX_CELLS) * MAX_RT_VALUES_PER_BOARD,
+                     0.0);
+      w.rawNnQ.resize(static_cast<size_t>(RtDecisionWorkspace::MAX_CELLS) * MAX_RT_VALUES_PER_BOARD,
+                      0.0);
+    }
+    w.nnScores.resize(RtDecisionWorkspace::MAX_CELLS, 0.0);
+    w.order.reserve(RtDecisionWorkspace::MAX_CELLS);
+  }
+
+  // BAND_WIDTH=2 bounds active FH page cache to 8 slices (~3.4 GB at 15M K=2). Large mega-batches
+  // (up to 262,144 games = 32 MB of GameSlots for fixed runs; scaled with targetBoards otherwise)
+  // amortize NVMe sweeps so multi-slice files are streamed only 1-few times total.
+  constexpr int BAND_WIDTH = 2;
+  const int megaBatchCap =
+      (cfg.targetBoards == 0U)
+          ? std::max(1, std::min(cfg.numGames, 262144))
+          : ((cfg.targetBoards < 100000U) ? 256 : ((cfg.targetBoards < 1000000U) ? 16384 : 65536));
+  bool prefixReleased = false;
+  std::vector<GameSlot> games;
+
+  for (int baseG = 0; baseG < cfg.numGames; baseG += megaBatchCap) {
+    if (cfg.targetBoards > 0U && progress.targetReached()) {
+      break;
+    }
+    const int batchCount = std::min(megaBatchCap, cfg.numGames - baseG);
+    games.resize(static_cast<size_t>(batchCount));
+    for (int local = 0; local < batchCount; ++local) {
+      const int g = baseG + local;
+      GameSlot &gs = games[static_cast<size_t>(local)];
+      gs.rng = Rng(cfg.baseSeed + static_cast<uint64_t>(g) * 1009ULL);
+      gs.board = Board20::empty();
+      gs.curP = gs.rng.sampleOpeningPiece(rngMode);
+      gs.nextP = gs.rng.sampleNextPiece(rngMode, gs.curP);
+      gs.bucket = K - 1;
+      gs.lines = fhMinLine;
+      gs.step = 0;
+      gs.usePrefix = hasPrefix && !detail::shouldSkipPrefixWarmup(g, cfg.prefix.emptyStartFrac);
+      gs.started = false;
+      gs.alive = true;
+      gs.recordedMoves = 0;
+    }
+
+    // Phase A: warm up prefix-enabled games on stationary TB before paging in FH slices.
+    if (hasPrefix) {
+      std::atomic<int> nextWarm{0};
+      pool.run([&](int tid) {
+        WorkerScratch &w = workerScratch[static_cast<size_t>(tid)];
+        detail::RtPrefixWarmupScratch scratch{w.ws.get(), &w.cellRows, &w.bestBucketForCell,
+                                              &w.cellIsGuidedOut};
+        while (true) {
+          const int chunkStart = nextWarm.fetch_add(16, std::memory_order_relaxed);
+          if (chunkStart >= batchCount) {
+            break;
+          }
+          const int chunkEnd = std::min(batchCount, chunkStart + 16);
+          for (int local = chunkStart; local < chunkEnd; ++local) {
+            GameSlot &gs = games[static_cast<size_t>(local)];
+            if (!gs.alive || !gs.usePrefix) {
+              continue;
+            }
+            int overshoot = 0;
+            const bool survived = detail::runStationaryPrefixWarmupRt20(
+                gs.board, gs.curP, gs.nextP, gs.bucket, gs.rng, *prefixTb, prefixNn, tables,
+                prefixDisc, transProb, cfg.prefix, scratch, overshoot);
+            if (!survived) {
+              gs.alive = false;
+              gs.started = true;
+              continue;
+            }
+            gs.lines = fhMinLine + overshoot;
+            if (gs.lines >= terminalLines || gs.lines > fhMaxLine || !fhTb.hasLineCount(gs.lines)) {
+              gs.alive = false;
+              gs.started = true;
+            }
+          }
+        }
+      });
+      if (!prefixReleased && (baseG + batchCount >= cfg.numGames) && onPrefixComplete) {
+        onPrefixComplete();
+        prefixReleased = true;
+      }
+    }
+
+    // Phase B: lockstep 2-line band sweep across [fhMinLine .. fhMaxLine].
+    fhTb.adviseLineRangeWillNeed(fhMinLine, std::min(fhMaxLine, fhMinLine + BAND_WIDTH + 3));
+
+    int stoppedBandEnd = fhMaxLine + 1;
+    for (int bandStart = fhMinLine; bandStart <= fhMaxLine; bandStart += BAND_WIDTH) {
+      if (cfg.targetBoards > 0U && progress.targetReached()) {
+        stoppedBandEnd = bandStart;
+        break;
+      }
+      const int bandEnd = std::min(fhMaxLine + 1, bandStart + BAND_WIDTH);
+      const int prefLo = bandStart + BAND_WIDTH + 4;
+      const int prefHi = std::min(fhMaxLine, bandEnd + BAND_WIDTH + 3);
+      if (prefLo <= prefHi) {
+        fhTb.adviseLineRangeWillNeed(prefLo, prefHi);
+      }
+
+      std::atomic<int> nextLocal{0};
+      std::atomic<bool> anyAliveAfterBand{false};
+      pool.run([&](int tid) {
+        WorkerScratch &w = workerScratch[static_cast<size_t>(tid)];
+        RtDecisionWorkspace *ws = w.ws.get();
+        detail::VisitBatchRecorder20 &rec = *w.recorder;
+        float childRow[MAX_RT_VALUES_PER_BOARD];
+        bool localAnyAlive = false;
+
+        while (true) {
+          if (cfg.targetBoards > 0U && rec.shouldStop()) {
+            break;
+          }
+          const int chunkStart = nextLocal.fetch_add(16, std::memory_order_relaxed);
+          if (chunkStart >= batchCount) {
+            break;
+          }
+          const int chunkEnd = std::min(batchCount, chunkStart + 16);
+          for (int local = chunkStart; local < chunkEnd; ++local) {
+            if (cfg.targetBoards > 0U && rec.shouldStop()) {
+              break;
+            }
+            GameSlot &gs = games[static_cast<size_t>(local)];
+            if (!gs.alive) {
+              continue;
+            }
+            if (gs.lines >= bandEnd) {
+              localAnyAlive = true;
+              continue;
+            }
+            gs.started = true;
+
+            while (gs.alive && gs.lines < bandEnd && gs.step < cfg.maxPiecesPerGame) {
+              const int curLines = gs.lines;
+              if (curLines < fhMinLine || curLines > fhMaxLine || !fhTb.hasLineCount(curLines)) {
+                gs.alive = false;
+                break;
+              }
+
+              BoardKey curKey{};
+              const bool hasKey = encodeBoardKey(gs.board.rows(), curKey, gs.board.topNonEmptyRow);
+              rec.recordBoard(hasKey, curKey);
+              gs.recordedMoves++;
+
+              // Warmed-up games continue mid-game under live RT; empty starts get piece-0 zeroRt.
+              const int repDas = dasBucketRepresentativeCharge(gs.bucket, K);
+              const bool zeroRt = (!gs.usePrefix && gs.step == 0);
+              ws->search(tables, gs.board, gs.curP, &repDas, 1, /*forceZeroRt=*/zeroRt);
+              const int nCells = ws->numCells();
+              if (nCells == 0) {
+                gs.alive = false;
+                break;
+              }
+
+              bool bestBucketsReady = false;
+              auto ensureBestBuckets = [&]() noexcept {
+                if (!bestBucketsReady) {
+                  bestBucketsReady = true;
+                  detail::computeBestBucketForCells(*ws, K, w.bestBucketForCell.data());
+                }
+              };
+
+              bool anyInTb = false;
+              for (int i = 0; i < nCells; ++i) {
+                auto &afterRows = w.cellRows[static_cast<size_t>(i)];
+                const uint8_t lc = ws->computeAfterRows(gs.board, gs.curP, i, afterRows.data());
+                const double rew = fhRewardAtLines18Start(curLines, lc);
+                const int nextLines = curLines + static_cast<int>(lc);
+                double *qc = ws->q(i);
+                w.cellIsGuidedOut[static_cast<size_t>(i)] = 0;
+                w.cellFitsKey[static_cast<size_t>(i)] = 0;
+
+                if (nextLines >= terminalLines) {
+                  anyInTb = true;
+                  for (int o = 0; o < vpb; ++o) {
+                    qc[o] = rew;
+                  }
+                  continue;
+                }
+
+                const int startRow =
+                    (lc == 0) ? std::max(0, std::min(static_cast<int>(gs.board.topNonEmptyRow),
+                                                     static_cast<int>(ws->cell(i).y)))
+                              : 0;
+                BoardKey afterKey;
+                const bool fitsKey = encodeBoardKey(afterRows.data(), afterKey, startRow);
+                w.cellFitsKey[static_cast<size_t>(i)] = fitsKey ? 1 : 0;
+
+                if (fitsKey && fhTb.lookupSlice(nextLines, afterKey, childRow)) {
+                  anyInTb = true;
+                  for (int o = 0; o < vpb; ++o) {
+                    qc[o] = rew + static_cast<double>(childRow[o]);
+                  }
+                } else {
+                  const double emptyNext =
+                      (nextLines >= fhMinLine && nextLines <= fhMaxLine)
+                          ? emptyByOff[static_cast<size_t>(nextLines - fhMinLine)]
+                          : 0.0;
+                  // Gate NN continuation strictly on fitsKey (!fitsKey / >= 10 holes -> 0.0).
+                  if (useGuide && fitsKey && emptyNext > 0.0) {
+                    w.cellIsGuidedOut[static_cast<size_t>(i)] = 1;
+                    const bool topClear =
+                        ((afterRows[0] | afterRows[1] | afterRows[2]) & FULL_ROW_MASK) == 0U;
+                    const Board20 bAfter =
+                        topClear ? Board20::empty() : Board20::fromRows(afterRows.data());
+                    detail::fillFhGuidedOutCellQ(
+                        *nn, afterRows.data(), K, nextLines, terminalLines, rew, emptyNext,
+                        theoMaxByOff[static_cast<size_t>(nextLines - fhMinLine)], guideStatEmpty,
+                        cfg.outMargin, topClear, bAfter, /*knownPiece=*/-1, /*knownCanSpawn=*/false,
+                        &w.inTbQ[static_cast<size_t>(i) * MAX_RT_VALUES_PER_BOARD],
+                        &w.rawNnQ[static_cast<size_t>(i) * MAX_RT_VALUES_PER_BOARD]);
+                  } else {
+                    for (int o = 0; o < vpb; ++o) {
+                      qc[o] = rew;
+                    }
+                  }
+                }
+              }
+
+              if (useGuide) {
+                detail::applyGuidedOutCellsQ(*ws, w.cellIsGuidedOut, w.inTbQ, w.rawNnQ, anyInTb,
+                                             vpb);
+              }
+
+              int greedyCell = 0;
+              int greedyBucket = 0;
+              if (zeroRt) {
+                ensureBestBuckets();
+                detail::chooseZeroRtGreedyCell(*ws, w.bestBucketForCell, gs.nextP, K, greedyCell,
+                                               greedyBucket);
+              } else {
+                const RtDecisionWorkspace::Choice ch =
+                    ws->chooseAction(0, K, transProb[static_cast<size_t>(gs.curP)]);
+                if (!ch.any) {
+                  gs.alive = false;
+                  break;
+                }
+                greedyCell = ch.cellForNext[gs.nextP];
+                greedyBucket = ch.bucketForNext[gs.nextP];
+              }
+
+              int chosenCell = greedyCell;
+              int chosenBucket = greedyBucket;
+              if (cfg.epsilon > 0.0 && nCells > 1 && gs.rng.nextUniform01() < cfg.epsilon) {
+                ensureBestBuckets();
+                detail::chooseFhExploreMove(
+                    *ws, w.cellRows, w.bestBucketForCell, w.cellIsGuidedOut, w.cellFitsKey,
+                    w.rawNnQ, w.nnScores, w.order, nn, useGuide, guideStatEmpty, emptyByOff,
+                    theoMaxByOff, fhMinLine, fhMaxLine, terminalLines, curLines, gs.nextP, K,
+                    cfg.exploreTopK, greedyCell, gs.rng, chosenCell, chosenBucket);
+              }
+
+              gs.board = Board20::fromRows(w.cellRows[static_cast<size_t>(chosenCell)].data());
+              gs.bucket = chosenBucket;
+              gs.lines += static_cast<int>(ws->cell(chosenCell).lc);
+              gs.step++;
+              gs.curP = gs.nextP;
+              gs.nextP = gs.rng.sampleNextPiece(rngMode, gs.curP);
+              if (gs.lines >= terminalLines
+                  || gs.lines > fhMaxLine
+                  || !fhTb.hasLineCount(gs.lines)) {
+                gs.alive = false;
+              }
+            }
+            if (gs.alive && gs.step < cfg.maxPiecesPerGame) {
+              localAnyAlive = true;
+            }
+          }
+        }
+        if (cfg.targetBoards > 0U) {
+          rec.flush();
+        }
+        if (localAnyAlive) {
+          anyAliveAfterBand.store(true, std::memory_order_relaxed);
+        }
+      });
+
+      fhTb.adviseSlicesDontNeedBefore(bandStart, bandEnd);
+      if (cfg.verbose && batchCount >= 16384 && (((bandStart - fhMinLine) / BAND_WIDTH) % 4 == 3)) {
+        const double elapsed =
+            std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+        printf("  [gen-fh] batch %d..%d/%d | band L=%d..%d | %.1fs\n", baseG + 1,
+               baseG + batchCount, cfg.numGames, bandStart, bandEnd - 1, elapsed);
+        fflush(stdout);
+      }
+      if (!anyAliveAfterBand.load(std::memory_order_relaxed)) {
+        stoppedBandEnd = bandEnd;
+        break;
+      }
+    }
+
+    if (stoppedBandEnd <= fhMaxLine) {
+      fhTb.adviseLineRangeDontNeed(stoppedBandEnd, fhMaxLine);
+    }
+    for (int local = 0; local < batchCount; ++local) {
+      if (games[static_cast<size_t>(local)].started) {
+        progress.onGameFinished(games[static_cast<size_t>(local)].recordedMoves);
+      }
+    }
+  }
+
+  if (hasPrefix && !prefixReleased && onPrefixComplete) {
+    onPrefixComplete();
+    prefixReleased = true;
+  }
+
+  uint64_t totalInKeyMoves = 0;
+  for (auto &w : workerScratch) {
+    w.recorder->flush();
+    totalInKeyMoves += w.recorder->inKeyMoves();
+  }
+  workerScratch.clear();
+
+  const int anchorLine = std::min(fhMaxLine, std::max(fhMinLine, (fhMinLine + fhMaxLine) / 2));
+  std::vector<std::pair<BoardKey, uint32_t>> rawEntries = counter.drainAndRelease();
+  std::vector<BoardKey> coreSiblings = detail::expandCoreSiblingsFhRt20(
+      rawEntries, cfg, fhTb, anchorLine, tables, nn, guideStatEmpty);
+  return detail::finalizeStateGen20(rawEntries, priorBoards, coreSiblings, cfg, &fhTb, nn, progress,
+                                    totalInKeyMoves, t0, statsOut, anchorLine, guideStatEmpty);
 }
 
 } // namespace das

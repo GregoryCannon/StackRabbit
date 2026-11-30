@@ -1067,6 +1067,59 @@ public:
 #endif
   }
 
+  // Prefetches every unique anchor slice covering `[loLine .. hiLine]` exactly once (safe on both
+  // dense and sparse-anchor tablebases without duplicate MADV_WILLNEED kernel VM walks).
+  void adviseLineRangeWillNeed(int loLine, int hiLine) const noexcept {
+#ifndef _WIN32
+    if (!loaded_ || mapAddr_ == nullptr || header_.numBoards == 0) {
+      return;
+    }
+    const int lo = std::max(loLine, minLines());
+    const int hi = std::min(hiLine, maxLines());
+    if (lo > hi) {
+      return;
+    }
+    const long ps = ::sysconf(_SC_PAGESIZE);
+    if (ps <= 0) {
+      return;
+    }
+    const uint64_t page = static_cast<uint64_t>(ps);
+    const uint64_t sliceBytes = header_.numBoards * static_cast<uint64_t>(vpb_) * sizeof(uint16_t);
+    const int sLo = lineInterp_[static_cast<size_t>(lo - minLines())].loIdx;
+    const int sHi = lineInterp_[static_cast<size_t>(hi - minLines())].hiIdx;
+    for (int s = std::max(0, sLo); s <= std::min(static_cast<int>(dir_.size()) - 1, sHi); ++s) {
+      const uint64_t off = dir_[static_cast<size_t>(s)].dataOffset;
+      const uint64_t start = (off / page) * page;
+      const uint64_t end = std::min<uint64_t>(static_cast<uint64_t>(mapSize_), off + sliceBytes);
+      if (end > start) {
+        ::madvise(static_cast<uint8_t *>(mapAddr_) + start, static_cast<size_t>(end - start),
+                  MADV_WILLNEED);
+      }
+    }
+#else
+    (void)loLine;
+    (void)hiLine;
+#endif
+  }
+
+  // Releases every unique anchor slice covering `[loLine .. hiLine]` (including bracketing anchors
+  // on sparse-anchor tables) after a bounded lookup phase finishes.
+  void adviseLineRangeDontNeed(int loLine, int hiLine) const noexcept {
+    if (!loaded_ || header_.numBoards == 0) {
+      return;
+    }
+    const int lo = std::max(loLine, minLines());
+    const int hi = std::min(hiLine, maxLines());
+    if (lo > hi) {
+      return;
+    }
+    const int sLo = lineInterp_[static_cast<size_t>(lo - minLines())].loIdx;
+    const int sHi = lineInterp_[static_cast<size_t>(hi - minLines())].hiIdx;
+    for (int s = std::max(0, sLo); s <= std::min(static_cast<int>(dir_.size()) - 1, sHi); ++s) {
+      adviseSliceIdxDontNeed(s);
+    }
+  }
+
   bool isLoaded() const noexcept { return loaded_; }
   const TablebaseHeaderFh &header() const noexcept { return header_; }
   uint64_t size() const noexcept { return loaded_ ? header_.numBoards : 0; }
@@ -1463,6 +1516,12 @@ public:
     mapped_.adviseSlicesDontNeedBefore(prevBandStart, nextMinLine);
   }
   void adviseSliceWillNeed(int lineCount) const noexcept { mapped_.adviseSliceWillNeed(lineCount); }
+  void adviseLineRangeWillNeed(int loLine, int hiLine) const noexcept {
+    mapped_.adviseLineRangeWillNeed(loLine, hiLine);
+  }
+  void adviseLineRangeDontNeed(int loLine, int hiLine) const noexcept {
+    mapped_.adviseLineRangeDontNeed(loLine, hiLine);
+  }
 
   bool contains(BoardKey key) const noexcept {
     return mapped_.isLoaded() && index_.find(key) != INVALID_BOARD_ID;
