@@ -8,6 +8,7 @@ Companion references:
 - [docs/tetris_20row_tablebase_plan.md](tetris_20row_tablebase_plan.md) — **Section 0 Non-Negotiable Invariants & Pre-Flight Checklist** (mandatory before every CLI run), `K16-Opt2c`, `SRTBV003`, `SRNNV001`, Phase 2A/2B & Phase 4.1b recipes.
 - [docs/tetris_20row_tablebase_retrospective.md](tetris_20row_tablebase_retrospective.md) — PerPiece → PerLine (`γ = 0.975`) mechanics, `!fitsKey -> 0.0` guard, danger-zone NNUE distillation, runtime budgets.
 - [docs/tablebase_retrospective.md](tablebase_retrospective.md) — 4×10 NES vs. Uniform 2×2 cross-evaluation & NNB/NB findings.
+- [docs/remote_vm_compute.md](remote_vm_compute.md) — Hetzner CCX ephemeral-VM provisioning, one-command bootstrap, `tmux` orchestration, and checkpoint sync workflow.
 - [AGENTS.md](../AGENTS.md) — verification matrix, boundary validation, mandatory 3-reviewer gate.
 
 ---
@@ -281,32 +282,15 @@ All forensic probes ran via temporary scratch harnesses (zero repo edits) on `bp
 
 ---
 
-### Phase NNB-4: Machine-Transfer Handoff & Next Steps (`15M–30M` Scale-Up on Faster Hardware)
+### Phase NNB-4: Cloud Scale-Up & Next Steps (`15M–30M` on Hetzner CCX)
 
 *(Note: The 4-arm randomizer comparison was retired by user decision — `V(b, prev)` with true NES RNG is clearly the right model.)*
 
-#### Target Hardware Profile (For Cloud VM / Faster Machine Selection)
-- **Pure multi-threaded CPU — no GPU needed:** `128×64` NNUE (`171 KB`) fits in L2 cache and trains in `~2 min` on CPU; a GPU sits idle.
-- **Cores & SIMD (#1 speedup):** `16–32` dedicated non-burstable vCPUs (AMD EPYC Genoa/Turin, Intel Emerald Rapids AVX-512, or ARM64 Graviton4 / Google Axion; compile with **`-march=native`** on Linux). Scales near-linearly to `~32` threads (`5M` rounds drop `~15–20 min → ~3–5 min`).
-- **RAM & Memory Bandwidth:** **`32 GB`** keeps `5M–20M` fully in RAM (`--policy-cache=ram`, generous OS page cache); **`64 GB`** handles `30M–50M` cleanly. Large L3 cache + DDR5 bandwidth speed up `FlatBoardIndex` and inner policy-eval sweeps.
-- **Storage:** `100–250 GB` NVMe SSD (`15M` NNB TB is `660 MB`, `.states.bin` is `240 MB`; Spot/Preemptible instances work well since every round writes atomic checkpoints).
-
-#### Transfer Checklist (Exact Files to Copy Over)
-1. **Git code:** Commit or sync `experimental/das_tablebase/nnb/`, `docs/tetris_20row_nnb_plan.md`, and `docs/tetris_20row_tablebase_plan.md` (zero edits to any existing `src/` or parent `experimental/das_tablebase/*.{hpp,cpp}` files).
-2. **Minimal data checkpoints (`~287 MB` total) from gitignored `experimental/das_tablebase/data/l19_nnb/`:**
-   - `bp5m_pl95_r2.states.bin` (`76 MB`) — best pure `visits >= 2` (`0` sibFillers) on-policy `γ = 0.950` `5M` state set
-   - `bp5m_pl95_r2.nnb.tb.bin` (`210 MB`) — best `5M` `V(b, prev)` `γ = 0.950` TB (`E[V(0)] = 2.6146`)
-   - `bp5m_pl95_r2.nn.bin` (`171 KB`) — low-MAE (`0.0313`) solver boundary net
-   - `bp5m_pl95_r1.nn.bin` (`171 KB`) — survival-biased high-danger (`H16 = -0.039`) runtime net (`338.2k` paired with `r2.tb`)
-   - *(Optional baseline reference: `bp5m_pl_r3.{states,nnb.tb,nn}.bin`, `286 MB`, if also probing `γ = 0.955–0.960` at `15M`.)*
-3. **Rebuild & verify all 5 NNB binaries on target machine (add `-march=native` on Linux/x86_64/Graviton):**
-   ```bash
-   for f in solve_nnb_20row train_nn_nnb_20row generate_nnb_20row benchmark_nnb_20row nnb_tb_test; do
-     clang++ -O3 -march=native -std=c++17 -pthread -Wall -Wextra -Werror -I. \
-       experimental/das_tablebase/nnb/$f.cpp -o build/$f
-   done
-   ./build/nnb_tb_test   # expect 7/7 suites (28,805 assertions)
-   ```
+#### Remote Compute & Transfer Workflow
+- Full Hetzner CCX provisioning, sizing (`CCX43`/`CCX53`), one-command bootstrap (`~90s`), `tmux` job orchestration, and teardown runbook live in **[docs/remote_vm_compute.md](remote_vm_compute.md)** (backed by [`hetzner_cloud_init.yaml`](../experimental/das_tablebase/nnb/hetzner_cloud_init.yaml) and [`remote_nnb.sh`](../experimental/das_tablebase/nnb/remote_nnb.sh)).
+- **Minimal Phase NNB-4 seed bundle (`~287 MB`, pushed automatically by `remote_nnb.sh push-seed` / `bootstrap`):**
+  - `bp5m_pl95_r2.states.bin` (`76 MB`), `bp5m_pl95_r2.nnb.tb.bin` (`210 MB`), `bp5m_pl95_r2.nn.bin` (`171 KB`), and `bp5m_pl95_r1.nn.bin` (`171 KB`).
+  - *(Optional baseline reference: `bp5m_pl_r3.{states,nnb.tb,nn}.bin`, `286 MB`, if also probing `γ = 0.955–0.960` at `15M`.)*
 
 #### Recommended Execution Order on the Faster Machine
 1. **Code upgrades (with unit tests + parallel 3-reviewer sign-off):**

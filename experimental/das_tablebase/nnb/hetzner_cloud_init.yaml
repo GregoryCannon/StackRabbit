@@ -1,0 +1,84 @@
+#cloud-config
+# Hetzner Cloud (Ubuntu 24.04 LTS x86_64 CCX) bootstrap for StackRabbit NNB training.
+#
+# Usage:
+#   1. In Hetzner Cloud Console -> Create Server -> Ubuntu 24.04 (x86_64), pick CCX33/43/53.
+#   2. Select your uploaded SSH public key under "SSH keys".
+#   3. Paste this entire file into "Cloud config" and create the server.
+#   4. On your Mac:
+#        ./experimental/das_tablebase/nnb/remote_nnb.sh setup-host <VM_IP> ~/.ssh/id_ed25519_hetzner
+#        ./experimental/das_tablebase/nnb/remote_nnb.sh bootstrap
+
+package_update: true
+package_upgrade: false
+
+packages:
+  - build-essential
+  - clang
+  - g++
+  - clang-format
+  - make
+  - git
+  - tmux
+  - rsync
+  - zstd
+  - htop
+  - jq
+  - python3
+  - nodejs
+  - npm
+  - ufw
+  - ca-certificates
+
+users:
+  - default
+  - name: dev
+    groups: [sudo]
+    shell: /bin/bash
+    sudo: ALL=(ALL) NOPASSWD:ALL
+
+write_files:
+  # OpenSSH uses first-match-wins; prefix "10-" ensures this precedes 50-cloud-init.conf.
+  - path: /etc/ssh/sshd_config.d/10-nnb-hardening.conf
+    permissions: "0644"
+    content: |
+      PasswordAuthentication no
+      KbdInteractiveAuthentication no
+      PermitRootLogin prohibit-password
+
+runcmd:
+  - |
+    set -eux
+
+    # Copy Console-selected SSH key(s) from root/ubuntu into dev.
+    install -d -m 700 -o dev -g dev /home/dev/.ssh
+    if [ -s /root/.ssh/authorized_keys ]; then
+      cp /root/.ssh/authorized_keys /home/dev/.ssh/authorized_keys
+    elif [ -s /home/ubuntu/.ssh/authorized_keys ]; then
+      cp /home/ubuntu/.ssh/authorized_keys /home/dev/.ssh/authorized_keys
+    fi
+    if [ -s /home/dev/.ssh/authorized_keys ]; then
+      chown dev:dev /home/dev/.ssh/authorized_keys
+      chmod 600 /home/dev/.ssh/authorized_keys
+    fi
+
+    # Prepare workspace and log directories (Mac remains source of truth).
+    # Use mkdir -p + chown -R so intermediate dirs are owned by dev:dev (not root).
+    mkdir -p \
+      /home/dev/StackRabbit/build \
+      /home/dev/StackRabbit/experimental/das_tablebase/data/l19_nnb \
+      /home/dev/logs
+    chown -R dev:dev /home/dev/StackRabbit /home/dev/logs
+
+    # Minimal host firewall (SSH only) + reload hardened sshd config safely.
+    ufw default deny incoming
+    ufw default allow outgoing
+    ufw allow 22/tcp
+    ufw --force enable
+    if sshd -t; then
+      systemctl reload ssh || systemctl reload sshd || true
+    fi
+
+    # Ready sentinel checked by remote_nnb.sh wait-ready / bootstrap.
+    date -u +"%Y-%m-%dT%H:%M:%SZ" > /home/dev/.nnb_cloud_init_done
+    chown dev:dev /home/dev/.nnb_cloud_init_done
