@@ -3,7 +3,8 @@
 // Supports:
 //   - eval1ply  : production StackRabbit 1-ply eval.cpp (10 Hz pure DAS)
 //   - tbnn-nnb  : Hybrid SRTBN002 + SRNNN002 (or Standalone SRNNN002 / TB-only), with optional
-//                 --allout-ply2-top-k 2-ply expectimax on allOut turns and --project-scalar-nn.
+//                 --allout-ply2-top-k 2-ply expectimax, --allout-ply3-beam selective 3-ply rescue,
+//                 and --project-scalar-nn.
 // Reports exact stationary NES scores, goal/survival, TRT, TB hit %, allOut %, wall ms/move,
 // and empirical discounted PerLine (gamma=0.975 and 0.985) returns for PerPiece -> PerLine scaling.
 
@@ -40,6 +41,8 @@ void printUsage(FILE *stream, const char *prog) {
           "  --out-margin=F             Mixed IN/OUT safety margin (default 0.15)\n"
           "  --allout-ply2-top-k=K|all  2-ply expectimax on allOut turns (0=off [default], "
           "K=top-K, all=all legal moves)\n"
+          "  --allout-ply3-beam=K1xK2   Selective 3-ply beam on allOut ply-2 TB-misses "
+          "(0x0=off [default]; requires --allout-ply2-top-k >= K1; 1<=K1<=%d, 1<=K2<=%d)\n"
           "  --gamma=F                  Discount factor when NN-only (default from TB or 0.975)\n"
           "  --discount-mode=piece|line Discount mode when NN-only (default from TB or line)\n"
           "  --level=19|18              Stationary level (default 19)\n"
@@ -49,7 +52,7 @@ void printUsage(FILE *stream, const char *prog) {
           "  --games=N                  Number of paired games (default 2000)\n"
           "  --seed=U64                 Base RNG seed (default 30000000)\n"
           "  --threads=N                Worker threads (default auto)\n",
-          prog);
+          prog, das::nnb::MAX_PLY3_BEAM_K1, das::nnb::MAX_PLY3_BEAM_K2);
 }
 
 struct GameOutcome {
@@ -63,6 +66,8 @@ struct GameOutcome {
   uint64_t allOutMoves = 0;
   uint64_t ply2Moves = 0;
   uint64_t ply2TbReentries = 0;
+  uint64_t ply3Moves = 0;
+  uint64_t ply3TbReentries = 0;
   double empPerLine975 = 0.0;
   double empPerLine985 = 0.0;
 };
@@ -110,6 +115,9 @@ int main(int argc, char **argv) {
   bool hasOutMargin = false;
   int allOutPly2TopK = 0;
   bool hasAllOutPly2 = false;
+  int allOutPly3BeamK1 = 0;
+  int allOutPly3BeamK2 = 0;
+  bool hasAllOutPly3 = false;
   double gamma = 0.975;
   bool hasGamma = false;
   das::DiscountMode discMode = das::DiscountMode::PerLine;
@@ -192,14 +200,27 @@ int main(int argc, char **argv) {
       if (!markUniqueFlag(seenFlags, "--allout-ply2-top-k")) {
         return 1;
       }
-      if (val == "all") {
-        allOutPly2TopK = das::nnb::ALL_OUT_PLY2_ALL_MOVES;
-      } else if (!parseStrictInt(val, allOutPly2TopK) || allOutPly2TopK < 0) {
+      if (!parseAllOutPly2TopK(val, das::nnb::ALL_OUT_PLY2_ALL_MOVES, allOutPly2TopK)) {
         fprintf(stderr,
                 "Error: invalid --allout-ply2-top-k (expected non-negative integer or 'all')\n");
         return 1;
       }
       hasAllOutPly2 = true;
+      continue;
+    }
+    if (tryPrefix(arg, "--allout-ply3-beam=", val)) {
+      if (!markUniqueFlag(seenFlags, "--allout-ply3-beam")) {
+        return 1;
+      }
+      if (!parsePly3Beam(val, das::nnb::MAX_PLY3_BEAM_K1, das::nnb::MAX_PLY3_BEAM_K2,
+                         allOutPly3BeamK1, allOutPly3BeamK2)) {
+        fprintf(stderr,
+                "Error: invalid --allout-ply3-beam (expected 0x0 or K1xK2 with 1<=K1<=%d, "
+                "1<=K2<=%d)\n",
+                das::nnb::MAX_PLY3_BEAM_K1, das::nnb::MAX_PLY3_BEAM_K2);
+        return 1;
+      }
+      hasAllOutPly3 = true;
       continue;
     }
     if (tryPrefix(arg, "--gamma=", val)) {
@@ -310,16 +331,26 @@ int main(int argc, char **argv) {
         || projectScalarNn
         || hasOutMargin
         || hasAllOutPly2
+        || hasAllOutPly3
         || hasGamma
         || hasDiscMode) {
       fprintf(stderr,
-              "Error: --tb/--nn/--project-scalar-nn/--out-margin/--allout-ply2-top-k/--gamma/"
-              "--discount-mode cannot be used with --agent=eval1ply\n");
+              "Error: --tb/--nn/--project-scalar-nn/--out-margin/--allout-ply2-top-k/"
+              "--allout-ply3-beam/--gamma/--discount-mode cannot be used with --agent=eval1ply\n");
       return 1;
     }
   } else {
     if (hasAggro) {
       fprintf(stderr, "Error: --aggro can only be used with --agent=eval1ply\n");
+      return 1;
+    }
+    if (allOutPly3BeamK1 > 0 && allOutPly2TopK == 0) {
+      fprintf(stderr, "Error: --allout-ply3-beam requires --allout-ply2-top-k > 0\n");
+      return 1;
+    }
+    if (allOutPly3BeamK1 > 0 && allOutPly3BeamK1 > allOutPly2TopK) {
+      fprintf(stderr, "Error: --allout-ply3-beam K1 (%d) exceeds --allout-ply2-top-k (%d)\n",
+              allOutPly3BeamK1, allOutPly2TopK);
       return 1;
     }
     if (tbPath.empty() && nnPath.empty()) {
@@ -433,6 +464,8 @@ int main(int argc, char **argv) {
     opts.projectScalarNn = projectScalarNn;
     opts.gateNonKeyToZero = false;
     opts.allOutPly2TopK = allOutPly2TopK;
+    opts.allOutPly3BeamK1 = allOutPly3BeamK1;
+    opts.allOutPly3BeamK2 = allOutPly3BeamK2;
 
     while (true) {
       const int g = nextGame.fetch_add(1, std::memory_order_relaxed);
@@ -486,6 +519,12 @@ int main(int argc, char **argv) {
               ++out.ply2TbReentries;
             }
           }
+          if (ch.usedPly3) {
+            ++out.ply3Moves;
+            if (ch.ply3HasTbBranch) {
+              ++out.ply3TbReentries;
+            }
+          }
           board = ch.afterBoard;
           recordStep(out, static_cast<int>(ch.linesCleared), board.topNonEmptyRow, pow975, pow985);
           curPiece = rng.sampleNextPiece(envRng, curPiece);
@@ -502,6 +541,7 @@ int main(int argc, char **argv) {
   std::vector<int64_t> scores(static_cast<size_t>(numGames));
   uint64_t totalLines = 0, totalTetrisLines = 0, totalPieces = 0;
   uint64_t totalMaxH = 0, totalTbHits = 0, totalAllOut = 0, totalPly2 = 0, totalPly2TbReentry = 0;
+  uint64_t totalPly3 = 0, totalPly3TbReentry = 0;
   int goalCount = 0;
 
   for (int g = 0; g < numGames; ++g) {
@@ -515,6 +555,8 @@ int main(int argc, char **argv) {
     totalAllOut += o.allOutMoves;
     totalPly2 += o.ply2Moves;
     totalPly2TbReentry += o.ply2TbReentries;
+    totalPly3 += o.ply3Moves;
+    totalPly3TbReentry += o.ply3TbReentries;
     if (o.reachedGoal) {
       ++goalCount;
     }
@@ -541,14 +583,22 @@ int main(int argc, char **argv) {
       (totalPieces > 0) ? (100.0 * static_cast<double>(totalAllOut) / totalPieces) : 0.0;
   const double ply2ReentryPct =
       (totalPly2 > 0) ? (100.0 * static_cast<double>(totalPly2TbReentry) / totalPly2) : 0.0;
+  const double ply3Pct =
+      (totalPieces > 0) ? (100.0 * static_cast<double>(totalPly3) / totalPieces) : 0.0;
+  const double ply3ReentryPct =
+      (totalPly3 > 0) ? (100.0 * static_cast<double>(totalPly3TbReentry) / totalPly3) : 0.0;
   const double avgMaxH = (totalPieces > 0) ? (static_cast<double>(totalMaxH) / totalPieces) : 0.0;
   const double msPerMove =
       (totalPieces > 0) ? (1000.0 * elapsed / static_cast<double>(totalPieces)) : 0.0;
-  std::string ply2Tag;
-  if (allOutPly2TopK >= das::nnb::ALL_OUT_PLY2_ALL_MOVES) {
-    ply2Tag = ", allOutPly2=all";
-  } else if (allOutPly2TopK > 0) {
-    ply2Tag = ", allOutPly2=top" + std::to_string(allOutPly2TopK);
+  std::string searchTag;
+  const std::string ply2Part =
+      formatAllOutPly2Tag(allOutPly2TopK, das::nnb::ALL_OUT_PLY2_ALL_MOVES);
+  if (!ply2Part.empty()) {
+    searchTag = ", " + ply2Part;
+  }
+  if (allOutPly3BeamK1 > 0) {
+    searchTag +=
+        ", allOutPly3=" + std::to_string(allOutPly3BeamK1) + "x" + std::to_string(allOutPly3BeamK2);
   }
 
   if (agent == NnbBenchAgent::Eval1Ply) {
@@ -559,13 +609,13 @@ int main(int argc, char **argv) {
     printf("NNB Bench (tbnn-nnb, L%d, envRng=%s, maxLines=%d, games=%d, seed=%llu, m=%.3f%s%s):\n",
            level, das::rngModeName(envRng), maxLines, numGames,
            static_cast<unsigned long long>(seed), outMargin,
-           projectScalarNn ? ", projScalarNN" : "", ply2Tag.c_str());
+           projectScalarNn ? ", projScalarNN" : "", searchTag.c_str());
   } else {
     printf("NNB Bench (tbnn-nnb standaloneNN, L%d, envRng=%s, maxLines=%d, games=%d, "
            "seed=%llu%s%s):\n",
            level, das::rngModeName(envRng), maxLines, numGames,
            static_cast<unsigned long long>(seed), projectScalarNn ? ", projScalarNN" : "",
-           ply2Tag.c_str());
+           searchTag.c_str());
   }
   if (tb.isLoaded()) {
     printf("  TB: mode=%s rng=%s boards=%zu gamma=%.4f [%s] E[V(0)]=%.4f\n",
@@ -583,13 +633,19 @@ int main(int argc, char **argv) {
          goalLines, 100.0 * goalCount / dn, static_cast<double>(totalLines) / dn,
          static_cast<double>(totalPieces) / dn, trtPct, avgMaxH);
   if (agent == NnbBenchAgent::TbNnNnb && tb.isLoaded()) {
-    if (allOutPly2TopK > 0) {
+    if (allOutPly3BeamK1 > 0) {
+      printf("  TB Hit: %.2f%% | allOut: %.2f%% (ply2AnyTB2=%.2f%%) | ply3: %.2f%% "
+             "(ply3AnyTB3=%.2f%%) | Wall: %.2fs (%.4f ms/mv)\n",
+             hitPct, allOutPct, ply2ReentryPct, ply3Pct, ply3ReentryPct, elapsed, msPerMove);
+    } else if (allOutPly2TopK > 0) {
       printf("  TB Hit: %.2f%% | allOut: %.2f%% (ply2AnyTB2=%.2f%%) | Wall: %.2fs (%.4f ms/mv)\n",
              hitPct, allOutPct, ply2ReentryPct, elapsed, msPerMove);
     } else {
       printf("  TB Hit: %.2f%% | allOut: %.2f%% | Wall: %.2fs (%.4f ms/mv)\n", hitPct, allOutPct,
              elapsed, msPerMove);
     }
+  } else if (agent == NnbBenchAgent::TbNnNnb && allOutPly3BeamK1 > 0) {
+    printf("  ply3: %.2f%% | Wall: %.2fs (%.4f ms/mv)\n", ply3Pct, elapsed, msPerMove);
   } else {
     printf("  Wall: %.2fs (%.4f ms/mv)\n", elapsed, msPerMove);
   }

@@ -47,6 +47,8 @@ void printUsage(FILE *stream, const char *prog) {
       "  --epsilon=F               Exploration rate (default 0.12)\n"
       "  --top-k=N                 Exploration runner-up beam (default 6)\n"
       "  --out-margin=F            Partial-OUT margin during --tb rollouts (default 0.6)\n"
+      "  --allout-ply2-top-k=K|all 2-ply expectimax on greedy allOut moves during --tb rollouts "
+      "(0=off [default], K=top-K, all=all legal moves)\n"
       "  --min-visits=N            Minimum visit filter (default 2)\n"
       "  --target-boards=N         Early-stop once qualified boards >= N (default 0=off)\n"
       "  --min-boards=N            Exit nonzero (after saving --out) if output < N (default 0)\n"
@@ -503,11 +505,15 @@ std::vector<das::BoardKey> runSeedEvalNnb(const das::StateGenConfig20 &cfg, Aggr
 
 std::vector<das::BoardKey> runTbNnNnbGen(const das::StateGenConfig20 &cfg,
                                          das::nnb::IndexedNnbTablebase &tb,
-                                         const das::nnb::NnbDasNet *nn,
+                                         const das::nnb::NnbDasNet *nn, int allOutPly2TopK,
                                          const std::vector<das::BoardKey> &priorBoards,
-                                         das::StateGenStats20 &statsOut) {
+                                         das::StateGenStats20 &statsOut,
+                                         uint64_t *ply2MovesOut = nullptr) {
   const auto t0 = std::chrono::steady_clock::now();
   statsOut = {};
+  if (ply2MovesOut != nullptr) {
+    *ply2MovesOut = 0;
+  }
 
   const int gravity = das::getGravity20(cfg.level);
   const double gamma = tb.gamma();
@@ -523,6 +529,7 @@ std::vector<das::BoardKey> runTbNnNnbGen(const das::StateGenConfig20 &cfg,
   std::atomic<int> nextGame{0};
   std::atomic<uint64_t> totalMoves{0};
   std::atomic<uint64_t> inKeyMoves{0};
+  std::atomic<uint64_t> totalPly2Moves{0};
 
   das::detail::PersistentWorkerPool pool(threads);
   pool.run([&](int tid) {
@@ -531,10 +538,14 @@ std::vector<das::BoardKey> runTbNnNnbGen(const das::StateGenConfig20 &cfg,
     std::vector<das::nnb::ScoredNnbMove20> scored;
     uint16_t outIdxs[das::MAX_PLACEMENTS];
     uint16_t afterRows[das::BOARD_ROWS];
-    const das::nnb::HybridNnbOptions20 opts{/*projectScalarNn=*/false, /*gateNonKeyToZero=*/true,
-                                            nullptr};
+    das::nnb::HybridNnbOptions20 optsGreedy{};
+    optsGreedy.gateNonKeyToZero = true;
+    optsGreedy.allOutPly2TopK = allOutPly2TopK;
+    das::nnb::HybridNnbOptions20 optsExplore{};
+    optsExplore.gateNonKeyToZero = true;
     uint64_t localMoves = 0;
     uint64_t localInKey = 0;
+    uint64_t localPly2 = 0;
 
     while (!progress.targetReached()) {
       const int g = nextGame.fetch_add(1, std::memory_order_relaxed);
@@ -551,11 +562,14 @@ std::vector<das::BoardKey> runTbNnNnbGen(const das::StateGenConfig20 &cfg,
           break;
         }
         const bool explore = (cfg.epsilon > 0.0 && rng.nextUniform01() < cfg.epsilon);
-        const auto ch = das::nnb::chooseHybridNnbMove20(board, curPiece, gravity, gamma, discMode,
-                                                        &tb, hasNn ? nn : nullptr, cfg.outMargin,
-                                                        pl, opts, explore ? &scored : nullptr);
+        const auto ch = das::nnb::chooseHybridNnbMove20(
+            board, curPiece, gravity, gamma, discMode, &tb, hasNn ? nn : nullptr, cfg.outMargin, pl,
+            explore ? optsExplore : optsGreedy, explore ? &scored : nullptr);
         if (!ch.hasMove) {
           break;
+        }
+        if (ch.usedPly2) {
+          ++localPly2;
         }
 
         bool hasKey = false;
@@ -618,12 +632,16 @@ std::vector<das::BoardKey> runTbNnNnbGen(const das::StateGenConfig20 &cfg,
     recorder.flush();
     totalMoves.fetch_add(localMoves, std::memory_order_relaxed);
     inKeyMoves.fetch_add(localInKey, std::memory_order_relaxed);
+    totalPly2Moves.fetch_add(localPly2, std::memory_order_relaxed);
   });
 
   statsOut.gamesPlayed = progress.gamesCompleted();
   statsOut.targetBoardsReached = progress.targetReached();
   statsOut.totalMoves = totalMoves.load();
   statsOut.inKeyMoves = inKeyMoves.load();
+  if (ply2MovesOut != nullptr) {
+    *ply2MovesOut = totalPly2Moves.load();
+  }
 
   auto rawEntries = counter.drainAndRelease();
   statsOut.rawUniqueBoards = rawEntries.size();
@@ -662,6 +680,8 @@ int main(int argc, char **argv) {
   bool hasMergeMode = false;
   bool hasAggro = false;
   bool hasOutMargin = false;
+  int allOutPly2TopK = 0;
+  bool hasAllOutPly2 = false;
   bool hasSiblingMinVisits = false;
   bool hasPriorityMode = false;
   bool hasProtectedCore = false;
@@ -806,6 +826,18 @@ int main(int argc, char **argv) {
         return 1;
       }
       hasOutMargin = true;
+      continue;
+    }
+    if (tryPrefix(arg, "--allout-ply2-top-k=", val)) {
+      if (!markUniqueFlag(seenFlags, "--allout-ply2-top-k")) {
+        return 1;
+      }
+      if (!parseAllOutPly2TopK(val, das::nnb::ALL_OUT_PLY2_ALL_MOVES, allOutPly2TopK)) {
+        fprintf(stderr,
+                "Error: invalid --allout-ply2-top-k (expected non-negative integer or 'all')\n");
+        return 1;
+      }
+      hasAllOutPly2 = true;
       continue;
     }
     if (tryPrefix(arg, "--min-visits=", val)) {
@@ -976,6 +1008,7 @@ int main(int argc, char **argv) {
       return 1;
     }
     if (hasOutMargin
+        || hasAllOutPly2
         || hasSiblingMinVisits
         || hasPriorityMode
         || hasProtectedCore
@@ -983,8 +1016,9 @@ int main(int argc, char **argv) {
         || hasErrCap
         || hasFrontierBoost) {
       fprintf(stderr,
-              "Error: --out-margin/--sibling-min-visits/--priority-mode/--protected-core/"
-              "--nn-error-weight/--err-cap/--frontier-boost cannot be used with --seed-eval-nnb\n");
+              "Error: --out-margin/--allout-ply2-top-k/--sibling-min-visits/--priority-mode/"
+              "--protected-core/--nn-error-weight/--err-cap/--frontier-boost cannot be used with "
+              "--seed-eval-nnb\n");
       return 1;
     }
   } else {
@@ -1028,6 +1062,7 @@ int main(int argc, char **argv) {
 
   std::vector<das::BoardKey> outKeys;
   das::StateGenStats20 stats{};
+  uint64_t ply2Moves = 0;
   if (seedEvalNnb) {
     outKeys = runSeedEvalNnb(cfg, aggro, priorBoards, stats);
   } else {
@@ -1065,7 +1100,8 @@ int main(int argc, char **argv) {
         return 1;
       }
     }
-    outKeys = runTbNnNnbGen(cfg, tb, nn.isLoaded() ? &nn : nullptr, priorBoards, stats);
+    outKeys = runTbNnNnbGen(cfg, tb, nn.isLoaded() ? &nn : nullptr, allOutPly2TopK, priorBoards,
+                            stats, &ply2Moves);
   }
 
   // Always persist generated state set before checking --min-boards.
@@ -1093,16 +1129,26 @@ int main(int argc, char **argv) {
   const double inKeyPct = (stats.totalMoves > 0)
                               ? (100.0 * static_cast<double>(stats.inKeyMoves) / stats.totalMoves)
                               : 0.0;
+  std::string ply2Tag;
+  const std::string ply2Part =
+      formatAllOutPly2Tag(allOutPly2TopK, das::nnb::ALL_OUT_PLY2_ALL_MOVES);
+  if (!ply2Part.empty()) {
+    char buf[96];
+    const double ply2Pct =
+        (stats.totalMoves > 0) ? (100.0 * static_cast<double>(ply2Moves) / stats.totalMoves) : 0.0;
+    std::snprintf(buf, sizeof(buf), " %s(%.2f%%)", ply2Part.c_str(), ply2Pct);
+    ply2Tag = buf;
+  }
   printf("Generated NNB states -> %s in %.2fs:\n"
-         "  games=%d (targetReached=%s) moves=%llu (inK16=%.2f%%) rawUnique=%zu siblings=%zu\n"
+         "  games=%d (targetReached=%s) moves=%llu (inK16=%.2f%%) rawUnique=%zu siblings=%zu%s\n"
          "  output=%zu (priorRetained=%zu new=%zu sibFillers=%zu)\n"
          "  dist: avgMaxH=%.2f H>=10=%.1f%% H>=12=%.1f%% H>=14=%.1f%% withHoles=%.1f%%\n",
          outPath.c_str(), stats.elapsedSeconds, stats.gamesPlayed,
          stats.targetBoardsReached ? "yes" : "no",
          static_cast<unsigned long long>(stats.totalMoves), inKeyPct, stats.rawUniqueBoards,
-         stats.siblingBoardsAdded, outKeys.size(), priorRetained, outKeys.size() - priorRetained,
-         stats.siblingFillersKept, dist.avgMaxHeight, dist.pctHeightGe10, dist.pctHeightGe12,
-         dist.pctHeightGe14, dist.pctWithHoles);
+         stats.siblingBoardsAdded, ply2Tag.c_str(), outKeys.size(), priorRetained,
+         outKeys.size() - priorRetained, stats.siblingFillersKept, dist.avgMaxHeight,
+         dist.pctHeightGe10, dist.pctHeightGe12, dist.pctHeightGe14, dist.pctWithHoles);
 
   if (minBoards > 0 && outKeys.size() < minBoards) {
     fprintf(stderr, "ERROR: output=%zu < --min-boards=%zu (saved output anyway)\n", outKeys.size(),

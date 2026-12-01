@@ -6,6 +6,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <limits>
 #include <string>
 #include <string_view>
 #include <type_traits>
@@ -71,6 +72,59 @@ inline bool parseNonEmptyPath(std::string_view val, const char *flagName, std::s
   }
   out = std::string(val);
   return true;
+}
+
+inline bool parseAllOutPly2TopK(std::string_view val, int allMovesVal, int &out) {
+  if (val == "all") {
+    out = allMovesVal;
+    return true;
+  }
+  unsigned int parsed = 0;
+  if (!parseStrictInt(val, parsed)
+      || parsed > static_cast<unsigned int>(std::numeric_limits<int>::max())) {
+    return false;
+  }
+  out = static_cast<int>(parsed);
+  return true;
+}
+
+inline bool parsePly3Beam(std::string_view val, int maxK1, int maxK2, int &k1Out, int &k2Out) {
+  const size_t xPos = val.find('x');
+  if (xPos == std::string_view::npos
+      || xPos == 0
+      || xPos + 1 >= val.size()
+      || val.find('x', xPos + 1) != std::string_view::npos) {
+    return false;
+  }
+  unsigned int k1 = 0;
+  unsigned int k2 = 0;
+  if (!parseStrictInt(val.substr(0, xPos), k1) || !parseStrictInt(val.substr(xPos + 1), k2)) {
+    return false;
+  }
+  if (k1 == 0U && k2 == 0U) {
+    k1Out = 0;
+    k2Out = 0;
+    return true;
+  }
+  if (k1 < 1U
+      || k1 > static_cast<unsigned int>(maxK1)
+      || k2 < 1U
+      || k2 > static_cast<unsigned int>(maxK2)) {
+    return false;
+  }
+  k1Out = static_cast<int>(k1);
+  k2Out = static_cast<int>(k2);
+  return true;
+}
+
+inline std::string formatAllOutPly2Tag(int ply2TopK, int allMovesVal) {
+  if (ply2TopK >= allMovesVal) {
+    return "allOutPly2=all";
+  }
+  if (ply2TopK > 0) {
+    return "allOutPly2=top" + std::to_string(ply2TopK);
+  }
+  return {};
 }
 
 } // namespace das::nnb::cli

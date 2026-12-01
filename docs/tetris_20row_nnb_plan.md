@@ -68,15 +68,29 @@ All new headers and CLIs live in **`experimental/das_tablebase/nnb/`** and `#inc
 ### 1.4 Historical Seed Progression
 - Generated shared neutral `1M` pure `visits >= 2` seed (`seed_1m.states.bin`, `eval1ply` `ε=0.10`, `12.8s`) for the `1M` `V(b)` pilot, then pivoted to `5M` seeding `vb5m_pp_r0` read-only from main-project `data/l19/r5.states.bin` → `vb5m_pp_r5.states.bin` (`89.5%` NES hit) → `bc5m_pp_r1..r4` → `bp5m_pp_r5` → `bp5m_pl_r2..r3` → `bp5m_pl95_r2.states.bin` (`0` sibFillers, `100%` genuine on-policy `visits >= 2`).
 
-### 1.5 Runtime Move Selection & Evaluation Metrics (`benchmark_nnb_20row`)
-- **Hybrid 1-ply + Selective 2-Ply Expectimax on `allOut` Turns (`--allout-ply2-top-k=K|all`):**
-  - In-TB child `b'`: `r + δ * V_tb(b', c)` (single float lookup).
-  - Mixed IN/OUT turn: OUT child priced at `r + δ * max(0, estCont - outMargin)` (in-TB wins ties).
-  - `allOut` turn (`0` in-TB children):
-    - `top-k = 0` (1-ply): rank raw `r + δ * estCont` without margin/clamping.
-    - `top-k = K | all` (2-ply expectimax, `detail::refineAllOutMovePly2`, `DAS_NN_NOINLINE`, `< 4 KB` stack, zero `___chkstk_darwin`, zero heap allocs): takes the top-`K` (or all) 1-ply candidates and evaluates the exact 7-piece NES expectation over `nextPiece`'s best reply (hitting the TB on ply 2 whenever possible; `top-6` at `0.03–0.04 ms/mv`, `all` at `0.10–0.15 ms/mv`).
+### 1.5 Runtime Move Selection Configurations & Evaluation Metrics (`benchmark_nnb_20row`)
+All runtime search modes live in `chooseHybridNnbMove20` (`nnb_nnue_20row.hpp`) and require zero TB/NNUE format changes:
+
+- **1-Ply Hybrid (default, `--allout-ply2-top-k=0`, `--out-margin=F`):**
+  - In-TB child `b'`: `r + δ · V_tb(b', c)` (single float lookup).
+  - Mixed IN/OUT turn: OUT child priced at `r + δ · max(0, estCont − outMargin)` (in-TB wins ties; tune runtime `--out-margin` separately from solver margin — `0.05` is optimal when `valMAE <= 0.05`).
+  - `allOut` turn (`0` in-TB children): rank raw `r + δ · estCont` without margin/clamping (`~0.05 ms/mv` 1T).
+- **Standalone NNUE (`--nn` only, zero TB):** Evaluates every placement via raw 1-ply `r + δ · V_nn(b', c)` (`171 KB` model; optional `--project-scalar-nn` averages across $\pi_{\text{NES}}$).
+- **Stage 1 — 2-Ply Expectimax on `allOut` Turns (`--allout-ply2-top-k=K|all`, implemented in `benchmark_nnb_20row` & `generate_nnb_20row`):**
+  - Fires **only** when `allOut == true` (`0` in-TB ply-1 children; skipped on `explore` steps and `expandCoreSiblingsNnb20` in `generate_nnb_20row`).
+  - Ranks ply-1 placements by 1-ply `qAllOut` and expands the top `K` (or `all` = `MAX_PLACEMENTS`) moves over all `7` next pieces `n` weighted by $P_{\text{NES}}(n \mid c)$ (`~6–8 ms` 1T per `allOut` turn at `all`; amortized `0.03–0.04 ms/mv` 8T wall at `top-6`, `0.10–0.15 ms/mv` at `all`).
+  - Ply-2 replies check the TB first (mixed IN/OUT at ply 2 applies `outMargin`; all-OUT ply-2 ranks raw) and set `ply2HasTbBranch = true` iff at least one next-piece branch of the chosen ply-1 move hit the TB.
+  - Perf contract: outlined `detail::refineAllOutMovePly2Impl<EnablePly3>` (`DAS_NN_NOINLINE`), `< 4 KB` stack frame (`960 B` total when `EnablePly3 == false`, `2,880 B` when `true`), zero `___chkstk_darwin`, zero heap allocations (`std::partial_sort` on fixed stack arrays).
+- **Stage 2 — Selective 3-Ply Beam on `allOut` Ply-2 Misses (`--allout-ply3-beam=K1xK2`, implemented in `nnb_nnue_20row.hpp` & `benchmark_nnb_20row`):**
+  - **Two-stage iterative deepening & trigger:** Runs strictly *after* Stage 1 (`--allout-ply2-top-k` must be `> 0`; CLI rejects `--allout-ply3-beam` when `--allout-ply2-top-k=0` or when `K1 > allOutPly2TopK`). Triggers **only** on double-miss turns where `allOut == true && !ply2HasTbBranch` (`~5.5%` of moves on `bp5m_pl95_r2`, projected `~1.5%–2%` at `15M`; zero cost on all other turns).
+  - **Score reuse (no redundant 2-ply pass):** Selects the top `K1` (`<= MAX_PLY3_BEAM_K1 = 32`) ply-1 moves using Stage 1's **already-computed Depth-2 expectimax scores** via strict weak ordering (`insertTopK20`), pinning Stage 1's exact winner at slot `0`.
+  - **Ply-2 beam (`K2`) & unpruned Ply-3 leaves:** For each of the `K1` ply-1 boards `b1` and each of the `7` next pieces `n` (weighted by $P_{\text{NES}}(n \mid c)$), screens all `M` legal replies via 1-ply NNUE and expands only the top `K2` (`<= MAX_PLY3_BEAM_K2 = 32`, skipping the screen buffer when `M <= K2`) ply-2 boards `b2`. Each `b2` evaluates full **unpruned** 1-ply expectimax over all `7` third pieces `n2` (weighted by $P_{\text{NES}}(n_2 \mid n)$) × all `M` legal placements `b3` (TB lookup first to find 3-move digs back into the TB, NNUE fallback otherwise).
+  - **Complexity & latency:** Each ply-1 move evaluates $7 \cdot K_2 \cdot 7 \cdot M$ ply-3 leaves (`+ 7·M` ply-2 screens); full turn evaluates $K_1 \cdot 49 \cdot K_2 \cdot M$ leaves (`15,680` at `4×4, M=20` vs. `392,000` exhaustive — `25×` reduction). Measured `7T` wall latency on `bp5m_pl95_r2` (`5.5%` trigger): `0.506–0.593 ms/mv` (`4×4`/`3×5`/`8×2`/`6×3`).
+  - **Asymmetric ranker nuance & beam-shape sweep:** Because `K1` is ranked by Stage 1's 2-ply expectimax while `K2` is ranked only by noisy 1-ply NNUE, compare equal-cost shapes (`8×2`, `6×3`, `4×4`, `3×5`) on full `2,000g` paired benchmarks at `15M`.
+  - **Perf & test contract (verified):** Outlined `DAS_NN_NOINLINE` `detail::refineAllOutMovePly3Beam` (`2,432 B` frame, zero `___chkstk_darwin`, zero heap allocs, all register args via `HybridSearchCtx20`), default off (`0x0`), strict unsigned CLI validation (`nnb_cli_utils.hpp`), and full unit tests in `nnb_tb_test.cpp` (Test 6).
+- **Deferred / Not Needed Runtime Modes:** `2-ply OUT->TB2` on mixed turns and `2-ply EVERY move` (Step 3C forensics showed `2-ply allOut` already captures `~92%` of full 2-ply gain at `~10×` lower cost).
 - **Standard validation suite (`2,000` paired games, `seed = 30,000,000`, `1009ULL` per-game PRNG stride, L19 `100l` cap + uncapped `maxLines = 0`):**
-  - Report Hybrid 1-ply, 2-ply `top-6`, 2-ply `all`, Uncapped 1-ply, and Standalone 171 KB NNUE (`Mean ± SE`, `Median / p90 / Max`, `Goal (100l)`, `Mean Lines`, `TRT`, `TB Hit %`, `allOut %`, `ply2AnyTB2 %`, `avgMaxH`, `Wall ms/mv`, and `empPerLine975` / `empPerLine985`).
+  - Report Hybrid 1-ply, 2-ply `top-6`, 2-ply `all`, 3-ply `allOut-miss`, Uncapped 1-ply, and Standalone 171 KB NNUE (`Mean ± SE`, `Median / p90 / Max`, `Goal (100l)`, `Mean Lines`, `TRT`, `TB Hit %`, `allOut %`, `ply2AnyTB2 %`, `ply3 %`, `avgMaxH`, `Wall ms/mv`, and `empPerLine975` / `empPerLine985`).
   - Keep held-out **`seed = 700,000`** strictly untouched until the final Phase NNB-4 gate.
 
 ---
@@ -293,9 +307,16 @@ All forensic probes ran via temporary scratch harnesses (zero repo edits) on `bp
   - *(Optional baseline reference: `bp5m_pl_r3.{states,nnb.tb,nn}.bin`, `286 MB`, if also probing `γ = 0.955–0.960` at `15M`.)*
 
 #### Recommended Execution Order on the Faster Machine
-1. **Code upgrades (with unit tests + parallel 3-reviewer sign-off):**
-   - Add `--allout-ply2-top-k=K` to `generate_nnb_20row` so state-gen rollouts survive droughts (`80%+` Goal) and pack clean `H = 8..12` + `1-hole` boards into `15M–30M`.
-   - Add selective `--allout-ply3-beam=K1xK2` (fires only on `allOut` turns where ply-2 has zero TB hits; already proved **`+9.4k / +2.5%` Goal** on `bp5m_pl_r3` at `3.57%` trigger rate) to `nnb_nnue_20row.hpp` + `benchmark_nnb_20row.cpp`.
+1. **[x] Code upgrades (completed & verified locally before `15M` scale-up):**
+   - Added `--allout-ply2-top-k=K|all` to `generate_nnb_20row.cpp` (greedy moves only; skips `explore` steps and `expandCoreSiblingsNnb20`; rejected with `--seed-eval-nnb`; logs `allOutPly2=...(%moves)`).
+   - Added selective Stage-2 `--allout-ply3-beam=K1xK2` to `nnb_nnue_20row.hpp` + `benchmark_nnb_20row.cpp` + shared strict unsigned CLI helpers in `nnb_cli_utils.hpp`, plus comprehensive unit tests (Test 6: CLI parsers, transitive `insertTopK20`, trigger guards, exact 3-ply TB3 re-entry + `K1`/`K2` pruning, asymmetric NES Markov `P(n2|n)` & `prev=n2` slot lookup, non-vacuous ply-3 spawn-death avoidance) in `nnb_tb_test.cpp`.
+   - **Verification & 3-Reviewer Sign-Off:** `./build/nnb_tb_test` (`8/8` suites, `28,877` assertions PASS), `npm run cpp_test_unit` (`80/80` PASS), `npm run precompute_static_lint` (`0` offenses), `-Wall -Wextra -Werror` & `-DNDEBUG` clean, zero `___chkstk_darwin` / zero heap allocs (`chooseHybridNnbMove20`: `2,640 B`, `evalPostLockExpectimax1Ply`: `1,200 B`, `refineAllOutMovePly2Impl<false>`: `960 B`, `<true>`: `2,880 B`, `refineAllOutMovePly3Beam`: `2,432 B`), zero edits outside `experimental/das_tablebase/nnb/`. **Logic (`PASS`), Perf & Scale (`PASS`), Readability (`PASS`)** — `0` HIGH / `0` MEDIUM / `0` LOW across all three re-audits.
+   - **Paired `200g` beam-shape smoke on `bp5m_pl95_r2 + r1.nn` (`seed = 30,000,000`, `m = 0.15`, `allOutPly2=all`, `7T`):**
+     - `2-ply all` (`0x0`): `332,558 ± 7,866` (`med 367.2k`, `Goal 75.5%`, `0.150 ms/mv`)
+     - `+ 3-ply 4×4`: **`340,360 ± 7,258` (`+7.8k`)**, `med 375.6k`, `Goal 80.5% (+5.0%)`, `ply3 5.54%`, `ply3AnyTB3 46.14%`, `0.507 ms/mv`
+     - `+ 3-ply 8×2`: **`340,754 ± 7,324` (`+8.2k`)**, `med 376.4k`, `Goal 81.0% (+5.5%)`, `ply3 5.55%`, `ply3AnyTB3 45.27%`, `0.522 ms/mv`
+     - `+ 3-ply 6×3`: **`339,886 ± 7,223` (`+7.3k`)**, `med 375.6k`, `Goal 79.5% (+4.0%)`, `ply3 5.52%`, `ply3AnyTB3 45.05%`, `0.593 ms/mv`
+     - `+ 3-ply 3×5`: **`341,074 ± 7,208` (`+8.5k`)**, `med 375.6k`, `Goal 80.5% (+5.0%)`, `ply3 5.59%`, `ply3AnyTB3 46.05%`, `0.506 ms/mv`
 2. **Scale `γ = 0.950` (and optionally check `γ = 0.955–0.960` at `15M`, where less margin compounding may shift the peak slightly upward) to `15M–30M` pure `visits >= 2` boards:**
    - Enforce Section 0 invariants: `--merge-mode=pin` when growing (`5M → 15M`, `--sibling-min-visits=0` on multi-pass growth), `--merge-mode=compete` on same-cap rounds, `--policy-cache=disk` above `6M` if RAM-constrained (or `--policy-cache=ram` with `>= 32 GB` RAM), `--boundary-margin >= 3× valMAE`, **never `--boundary-scale > 1.0`**, verify `maxVBoard` (`holes == 0`), OOD monotonicity, & Soft-MC `z <= 3.5`.
 3. **Optional runtime rescue NNUE test at `15M`:** Test pairing the converged `γ = 0.950` TB with a dedicated survival-biased / out-of-TB-heavy, warm LCB (`--overest-weight`), or higher-`γ` runtime rescue NNUE (building on the `r2.tb + r1.nn` `+4k–6k` finding), cleanly separated from the low-MAE symmetric solver boundary NNUE.
