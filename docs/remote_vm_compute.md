@@ -56,6 +56,7 @@ Pure multi-threaded CPU workload (`-O3 -march=native` on AMD EPYC measured `~1.1
    ./experimental/das_tablebase/nnb/remote_nnb.sh bootstrap
    ```
    - `setup-host` updates a managed `Host hetzner-tb` block in `~/.ssh/config` (with `ControlMaster` multiplexing + keepalives) and clears any stale `known_hosts` entry or control socket for reused cloud IPs.
+   - *(Forgot Cloud config?)* Run `./experimental/das_tablebase/nnb/remote_nnb.sh init-vm <VM_IP> ~/.ssh/id_ed25519_hetzner` first instead of deleting the VM — it installs the identical toolchain, `dev` user, firewall, and sentinel over `root` SSH, then proceed straight to `bootstrap`.
    - `bootstrap` runs `wait-ready` → `sync` → `build` (parallel `clang++ -O3 -march=native` + `./build/nnb_tb_test`) → `push-seed` (`~287 MB`: `bp5m_pl95_r2.{states,nnb.tb,nn}.bin` + `bp5m_pl95_r1.nn.bin`) → `verify-parity` (`200g` deterministic benchmark).
 3. Interactive shell anytime:
    ```bash
@@ -73,6 +74,7 @@ Environment overrides (optional): `NNB_REMOTE_HOST` (default `hetzner-tb`), `NNB
 | Command | Behavior |
 |---|---|
 | `setup-host <ip> [key]` | Point `~/.ssh/config` `hetzner-tb` at a fresh VM IP; clear stale `known_hosts` / socket |
+| `init-vm <ip> [key]` | Fallback: bootstrap a plain Ubuntu VM over `root` SSH if `hetzner_cloud_init.yaml` was omitted at creation (installs toolchain, `dev` user, `ufw`, sentinel) |
 | `wait-ready [timeout]` | Wait for SSH + `~/.nnb_cloud_init_done` sentinel; print CPU, SIMD flags, compiler, RAM, NVMe |
 | `sync` | One-way `rsync --delete` (Mac → VM), excluding & preserving remote `build/` and `*/data/` |
 | `build [--no-test] [--compiler=clang++\|g++]` | Parallel `-O3 -march=native -Wall -Wextra -Werror` build of all 5 NNB binaries + `./build/nnb_tb_test` |

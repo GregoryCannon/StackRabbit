@@ -36,6 +36,7 @@ Environment overrides:
 
 Fresh VM setup:
   setup-host <ip> [ssh_key]    Write/update ~/.ssh/config block for hetzner-tb & clear stale known_hosts
+  init-vm <ip> [ssh_key]       Fallback: bootstrap a plain Ubuntu VM over root SSH if cloud-init was omitted
   wait-ready [timeout_sec]     Wait for SSH + cloud-init sentinel, then print remote CPU/RAM/disk
   bootstrap [--no-parity]      One-shot fresh VM setup: wait-ready -> sync -> build -> push-seed -> verify-parity
 
@@ -201,6 +202,118 @@ PY
 
   printf '[remote-nnb] Configured SSH host "%s" -> %s@%s (key: %s)\n' \
     "$REMOTE_HOST" "$REMOTE_USER" "$ip" "$key_path"
+}
+
+cmd_init_vm() {
+  if [ $# -lt 1 ] || [ $# -gt 2 ]; then
+    die "usage: remote_nnb.sh init-vm <ip> [ssh_key]"
+  fi
+  local ip="$1"
+  local key_path="${2:-}"
+
+  case "$ip" in
+    ""|*[[:space:]]*) die "invalid host/IP '$ip'" ;;
+  esac
+  case "$REMOTE_USER" in
+    ""|*[!a-z0-9_-]*) die "invalid REMOTE_USER '$REMOTE_USER'" ;;
+  esac
+
+  if [ -z "$key_path" ]; then
+    if [ -f "$HOME/.ssh/id_ed25519_hetzner" ]; then
+      key_path="$HOME/.ssh/id_ed25519_hetzner"
+    elif [ -f "$HOME/.ssh/id_ed25519" ]; then
+      key_path="$HOME/.ssh/id_ed25519"
+    else
+      die "no SSH key found; pass one explicitly"
+    fi
+  fi
+  case "$key_path" in
+    "~"/*) key_path="$HOME/${key_path#~/}" ;;
+  esac
+  if [ ! -f "$key_path" ]; then
+    die "SSH private key not found: $key_path"
+  fi
+
+  # Clear stale known_hosts / ControlMaster before connecting as root.
+  cmd_setup_host "$ip" "$key_path"
+
+  printf '[remote-nnb] Running fallback cloud-init setup on root@%s (user=%s)...\n' \
+    "$ip" "$REMOTE_USER"
+
+  ssh -i "$key_path" \
+    -o IdentitiesOnly=yes \
+    -o BatchMode=yes \
+    -o ConnectTimeout=15 \
+    -o StrictHostKeyChecking=accept-new \
+    -o ControlMaster=no \
+    "root@${ip}" "bash -s -- '$REMOTE_USER'" <<'EOF'
+set -euo pipefail
+TARGET_USER="$1"
+export DEBIAN_FRONTEND=noninteractive
+
+# Wait briefly if unattended-upgrades or initial cloud-init holds dpkg lock.
+for _ in $(seq 1 30); do
+  if ! fuser /var/lib/dpkg/lock-frontend >/dev/null 2>&1; then
+    break
+  fi
+  sleep 2
+done
+
+apt-get update -qq
+apt-get install -y -qq \
+  build-essential clang g++ clang-format make git tmux rsync zstd \
+  htop jq python3 nodejs npm ufw ca-certificates
+
+if ! id -u "$TARGET_USER" >/dev/null 2>&1; then
+  useradd -m -s /bin/bash -G sudo "$TARGET_USER"
+fi
+
+SUDOERS_TMP="/etc/sudoers.d/.90-nnb-${TARGET_USER}.tmp"
+SUDOERS_DST="/etc/sudoers.d/90-nnb-${TARGET_USER}"
+printf '%s ALL=(ALL) NOPASSWD:ALL\n' "$TARGET_USER" > "$SUDOERS_TMP"
+chmod 440 "$SUDOERS_TMP"
+visudo -cf "$SUDOERS_TMP" >/dev/null
+mv "$SUDOERS_TMP" "$SUDOERS_DST"
+
+cat > /etc/ssh/sshd_config.d/10-nnb-hardening.conf <<'SSHD'
+PasswordAuthentication no
+KbdInteractiveAuthentication no
+PermitRootLogin prohibit-password
+SSHD
+chmod 644 /etc/ssh/sshd_config.d/10-nnb-hardening.conf
+
+USER_HOME="$(getent passwd "$TARGET_USER" | cut -d: -f6)"
+install -d -m 700 -o "$TARGET_USER" -g "$TARGET_USER" "$USER_HOME/.ssh"
+if [ -s /root/.ssh/authorized_keys ]; then
+  cp /root/.ssh/authorized_keys "$USER_HOME/.ssh/authorized_keys"
+elif [ -s /home/ubuntu/.ssh/authorized_keys ]; then
+  cp /home/ubuntu/.ssh/authorized_keys "$USER_HOME/.ssh/authorized_keys"
+fi
+if [ -s "$USER_HOME/.ssh/authorized_keys" ]; then
+  chown "$TARGET_USER:$TARGET_USER" "$USER_HOME/.ssh/authorized_keys"
+  chmod 600 "$USER_HOME/.ssh/authorized_keys"
+fi
+
+mkdir -p \
+  "$USER_HOME/StackRabbit/build" \
+  "$USER_HOME/StackRabbit/experimental/das_tablebase/data/l19_nnb" \
+  "$USER_HOME/logs"
+chown -R "$TARGET_USER:$TARGET_USER" "$USER_HOME/StackRabbit" "$USER_HOME/logs"
+
+ufw default deny incoming >/dev/null
+ufw default allow outgoing >/dev/null
+ufw allow 22/tcp >/dev/null
+ufw --force enable >/dev/null
+if sshd -t; then
+  systemctl reload ssh || systemctl reload sshd || true
+fi
+
+date -u +"%Y-%m-%dT%H:%M:%SZ" > "$USER_HOME/.nnb_cloud_init_done"
+chown "$TARGET_USER:$TARGET_USER" "$USER_HOME/.nnb_cloud_init_done"
+echo "[init-vm] Completed package install, user setup, firewall, and sentinel."
+EOF
+
+  printf '[remote-nnb] init-vm finished for %s. Next: remote_nnb.sh bootstrap\n' "$REMOTE_HOST"
 }
 
 cmd_wait_ready() {
@@ -566,6 +679,7 @@ main() {
   case "$cmd" in
     -h|--help|help) usage ;;
     setup-host)     cmd_setup_host "$@" ;;
+    init-vm)        cmd_init_vm "$@" ;;
     wait-ready)     cmd_wait_ready "$@" ;;
     sync)           cmd_sync "$@" ;;
     build)          cmd_build "$@" ;;
