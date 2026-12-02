@@ -9,6 +9,7 @@
 #include "../tablebase_io_20row.hpp"
 #include "nnb_cli_utils.hpp"
 #include "nnb_dig_suite_20row.hpp"
+#include "nnb_dig_teacher_20row.hpp"
 #include "nnb_eval_20row.hpp"
 #include "nnb_io_20row.hpp"
 #include "nnb_nnue_20row.hpp"
@@ -2095,6 +2096,299 @@ void testDigSuiteFormatAndPlayability(const std::filesystem::path &tmpDir) {
   printf("  [PASS] Test 8: SRDIG001 dig suite I/O, !fitsKey preservation & playability guards\n");
 }
 
+void testDigTeacherFormatAndWeightedGrad(const std::filesystem::path &tmpDir) {
+  ++gTestsRun;
+
+  // 1. Build a 2-decision SRDIGT01 dataset (game 0 -> val under valMod=2, game 1 -> train),
+  //    including a >=10-hole !fitsKey board and distinct Bellman vs Rollout rankings on Tier 3.
+  das::nnb::DigTeacherDataset ds{};
+  das::nnb::DigTeacherDecisionRec d0{};
+  d0.rows[18] = 0x3F0U;
+  d0.rows[19] = 0x3E0U;
+  d0.moveOffset = 0U;
+  d0.moveCount = 2U;
+  d0.curPiece = 4; // T
+  d0.crisisTier = 1U;
+  d0.hasRolloutQ = 0U;
+  d0.sourceGame = 0U;
+  d0.vParentBellman = 2.1f;
+
+  das::nnb::DigTeacherDecisionRec d1{};
+  for (int r = 8; r < das::BOARD_ROWS; ++r) {
+    d1.rows[r] = (r == 8) ? 0x3FEU : 0x2AAU; // >=10 holes (!fitsKey)
+  }
+  das::BoardKey kCheck{};
+  CHECK(!das::encodeBoardKey(d1.rows, kCheck));
+  d1.moveOffset = 2U;
+  d1.moveCount = 2U;
+  d1.curPiece = 0; // I
+  d1.crisisTier = 3U;
+  d1.hasRolloutQ = 1U;
+  d1.sourceGame = 1U;
+  d1.vParentBellman = 1.4f;
+
+  das::nnb::DigTeacherMoveRec m0{};
+  m0.afterRows[19] = 0x3E0U;
+  m0.linesCleared = 1U;
+  m0.flags = das::nnb::DIG_MOVE_FLAG_IN_TB | das::nnb::DIG_MOVE_FLAG_SUPERVISED;
+  m0.contBellman = 2.10f;
+  m0.qBellman = 2.0283333f;
+  m0.qRollout = 0.0f;
+
+  das::nnb::DigTeacherMoveRec m1{};
+  m1.afterRows[18] = 0x3F0U;
+  m1.afterRows[19] = 0x3E0U;
+  m1.linesCleared = 0U;
+  m1.flags = das::nnb::DIG_MOVE_FLAG_SUPERVISED;
+  m1.contBellman = 1.50f;
+  m1.qBellman = 1.50f;
+  m1.qRollout = 0.0f;
+
+  das::nnb::DigTeacherMoveRec m2{};
+  std::memcpy(m2.afterRows, d1.rows, sizeof(d1.rows));
+  m2.linesCleared = 0U;
+  m2.flags = das::nnb::DIG_MOVE_FLAG_SUPERVISED;
+  m2.contBellman = 1.40f;
+  m2.qBellman = 1.40f;
+  m2.qRollout = 0.80f; // Rollout ranks m3 above m2, Bellman ranks m2 above m3!
+
+  das::nnb::DigTeacherMoveRec m3{};
+  m3.afterRows[17] = 0x3FEU;
+  m3.afterRows[18] = 0x2AAU;
+  m3.afterRows[19] = 0x2AAU;
+  m3.linesCleared = 1U;
+  m3.flags = das::nnb::DIG_MOVE_FLAG_SUPERVISED;
+  m3.contBellman = 1.10f;
+  m3.qBellman = 1.0783333f;
+  m3.qRollout = 1.65f;
+
+  ds.decisions = {d0, d1};
+  ds.moves = {m0, m1, m2, m3};
+  ds.header =
+      das::nnb::makeDigTeacherHeader(2U, 4U, 19, das::RngMode::Nes, das::DiscountMode::PerLine,
+                                     das::nnb::NnbMode::Piece, 0.95, 60000000ULL, 10U, 64U);
+
+  const std::string path = (tmpDir / "test_dig_teacher.bin").string();
+  std::string err;
+  CHECK(das::nnb::writeDigTeacherDataset(path, ds, &err));
+
+  das::nnb::DigTeacherDataset loaded{};
+  CHECK(das::nnb::loadDigTeacherDataset(path, loaded, &err));
+  CHECK(loaded.header.numDecisions == 2U && loaded.header.totalMoves == 4U);
+  CHECK(std::memcmp(&loaded.decisions[1], &d1, sizeof(d1)) == 0);
+  CHECK(std::memcmp(&loaded.moves[2], &m2, sizeof(m2)) == 0);
+
+  // 2. Symmetric writer rejection & raw-byte hostile-file transactional load preservation.
+  const std::string badPath = (tmpDir / "bad_dig_teacher.bin").string();
+  {
+    auto badDs = ds;
+    badDs.moves[0].contBellman = -0.1f;
+    CHECK(!das::nnb::writeDigTeacherDataset(badPath, badDs, &err));
+
+    auto badFull = ds;
+    badFull.moves[1].afterRows[19] = das::FULL_ROW_MASK;
+    CHECK(!das::nnb::writeDigTeacherDataset(badPath, badFull, &err));
+
+    auto badOff = ds;
+    badOff.decisions[1].moveOffset = 3U;
+    CHECK(!das::nnb::writeDigTeacherDataset(badPath, badOff, &err));
+  }
+  auto writeRawT = [&](const das::nnb::DigTeacherDataset &x, size_t extra = 0) {
+    std::ofstream out(badPath, std::ios::binary | std::ios::trunc);
+    out.write(reinterpret_cast<const char *>(&x.header), sizeof(x.header));
+    out.write(
+        reinterpret_cast<const char *>(x.decisions.data()),
+        static_cast<std::streamsize>(x.decisions.size() * sizeof(das::nnb::DigTeacherDecisionRec)));
+    out.write(reinterpret_cast<const char *>(x.moves.data()),
+              static_cast<std::streamsize>(x.moves.size() * sizeof(das::nnb::DigTeacherMoveRec)));
+    for (size_t i = 0; i < extra; ++i) {
+      out.put('\0');
+    }
+  };
+  auto checkHostilePreserves = [&]() {
+    CHECK(!das::nnb::loadDigTeacherDataset(badPath, loaded, &err));
+    CHECK(loaded.header.numDecisions == 2U
+          && loaded.decisions.size() == 2U
+          && loaded.moves.size() == 4U);
+  };
+  {
+    auto x = ds;
+    x.header.magic[7] = '9';
+    writeRawT(x);
+    checkHostilePreserves();
+  }
+  {
+    auto x = ds;
+    x.header.reserved0 = 1U;
+    writeRawT(x);
+    checkHostilePreserves();
+  }
+  {
+    auto x = ds;
+    x.moves[2].qRollout = std::numeric_limits<float>::quiet_NaN();
+    writeRawT(x);
+    checkHostilePreserves();
+  }
+  {
+    writeRawT(ds, 1); // Oversized
+    checkHostilePreserves();
+  }
+
+  // 3. Disjoint split & Bellman vs Rollout rank-source check.
+  std::vector<das::nnb::NnbLabeledDecision20> trBell, vaBell, trRoll, vaRoll;
+  std::vector<uint8_t> vaTiers;
+  das::nnb::DigTeacherSplitStats stBell{}, stRoll{};
+  das::nnb::splitDigTeacherToLabeled(loaded, das::nnb::DigRankSource::Bellman, 2U, trBell, vaBell,
+                                     &vaTiers, &stBell);
+  das::nnb::splitDigTeacherToLabeled(loaded, das::nnb::DigRankSource::Rollout, 2U, trRoll, vaRoll,
+                                     nullptr, &stRoll);
+  CHECK(trBell.size() == 1U && vaBell.size() == 1U && vaTiers.size() == 1U && vaTiers[0] == 1U);
+  CHECK(stBell.rolloutRankedCount == 0U && stRoll.rolloutRankedCount == 1U);
+  // Bellman keeps qBellman; Rollout switches qStar to qRollout while preserving contBellman!
+  CHECK(std::abs(trBell[0].moves[0].qStar - 1.40) < 1e-5);
+  CHECK(std::abs(trRoll[0].moves[0].qStar - 0.80) < 1e-5);
+  CHECK(std::abs(trRoll[0].moves[1].qStar - 1.65) < 1e-5);
+  CHECK(std::abs(trRoll[0].moves[0].childValTarget - 1.40) < 1e-5);
+  CHECK(std::abs(trRoll[0].moves[1].childValTarget - 1.10) < 1e-5);
+
+  // 4. Exact finite-difference gradient check with non-unit sampleWeight (0.5 and 3.25).
+  das::nnb::NnbDasNet net;
+  net.initRandom(8, 6, 7, das::RngMode::Nes, 7777ULL);
+  std::vector<das::nnb::NnbLabeledDecision20> wData = {vaBell[0], trRoll[0]};
+  wData[0].boardInTb = true;
+  for (int p = 0; p < das::NUM_PIECES; ++p) {
+    wData[0].vStar[static_cast<size_t>(p)] = 2.0f + 0.05f * static_cast<float>(p);
+  }
+  wData[0].sampleWeight = 0.5f;
+  wData[1].sampleWeight = 3.25f;
+
+  das::NnTrainConfig20 tcfg{};
+  tcfg.h1 = 8;
+  tcfg.h2 = 6;
+  tcfg.gamma = 0.95;
+  tcfg.discountMode = das::DiscountMode::PerLine;
+  tcfg.valWeight = 1.5;
+  tcfg.childValWeight = 1.0;
+  tcfg.rankWeight = 4.0;
+  tcfg.huberDelta = 0.5;
+  tcfg.overestWeight = 1.0;
+  tcfg.temperature = 0.35;
+
+  const int idxs[2] = {0, 1};
+  std::vector<double> grad(net.params.size(), 0.0);
+  das::detail::WorkerTrainScratch sc;
+  const double baseLoss =
+      das::nnb::detail::computeNnbBatchSliceLossAndGrad(net, wData, idxs, 2, tcfg, grad, sc);
+  CHECK(std::isfinite(baseLoss) && baseLoss > 0.0);
+
+  // Exact algebraic linearity check across ALL parameters:
+  // L(w0*d0 + w1*d1) == w0*L(d0) + w1*L(d1) and grad == w0*g0 + w1*g1 down to 1e-11!
+  std::vector<das::nnb::NnbLabeledDecision20> unitData = wData;
+  unitData[0].sampleWeight = 1.0f;
+  unitData[1].sampleWeight = 1.0f;
+  const int idx0[1] = {0};
+  const int idx1[1] = {1};
+  std::vector<double> g0(net.params.size(), 0.0), g1(net.params.size(), 0.0);
+  const double l0 =
+      das::nnb::detail::computeNnbBatchSliceLossAndGrad(net, unitData, idx0, 1, tcfg, g0, sc);
+  const double l1 =
+      das::nnb::detail::computeNnbBatchSliceLossAndGrad(net, unitData, idx1, 1, tcfg, g1, sc);
+  CHECK(std::abs(baseLoss - (0.5 * l0 + 3.25 * l1)) < 1e-11);
+  for (size_t pIdx = 0; pIdx < net.params.size(); ++pIdx) {
+    CHECK(std::abs(grad[pIdx] - (0.5 * g0[pIdx] + 3.25 * g1[pIdx])) < 1e-11);
+  }
+
+  // Smooth finite-difference parity check across sampled indices in all 6 blocks.
+  constexpr float eps = 2e-4f;
+  std::vector<double> dummyGrad(net.params.size(), 0.0);
+  int smoothChecked = 0;
+  for (size_t pIdx = 0; pIdx < net.params.size(); pIdx += 19) {
+    const float orig = net.params[pIdx];
+    net.params[pIdx] = orig + eps;
+    const double lp =
+        das::nnb::detail::computeNnbBatchSliceLossAndGrad(net, wData, idxs, 2, tcfg, dummyGrad, sc);
+    net.params[pIdx] = orig - eps;
+    const double lm =
+        das::nnb::detail::computeNnbBatchSliceLossAndGrad(net, wData, idxs, 2, tcfg, dummyGrad, sc);
+    net.params[pIdx] = orig;
+    const double numG = (lp - lm) / (2.0 * static_cast<double>(eps));
+    const double fwdG = (lp - baseLoss) / static_cast<double>(eps);
+    const double bwdG = (baseLoss - lm) / static_cast<double>(eps);
+    const double anaG = grad[pIdx];
+    const double tol = 3e-3 * (1.0 + std::max(std::abs(anaG), std::abs(numG)));
+    if (std::abs(fwdG - bwdG) <= 2.0 * tol) {
+      CHECK(std::abs(numG - anaG) <= tol);
+      ++smoothChecked;
+    }
+  }
+  CHECK(smoothChecked >= 50);
+
+  // Verify sampleWeight == 0.0f skips the decision completely and valMod == 0 routes all to train.
+  {
+    auto zeroW = wData;
+    zeroW[1].sampleWeight = 0.0f;
+    std::vector<double> gZ(net.params.size(), 0.0);
+    const double lZ =
+        das::nnb::detail::computeNnbBatchSliceLossAndGrad(net, zeroW, idxs, 2, tcfg, gZ, sc);
+    CHECK(std::abs(lZ - 0.5 * l0) < 1e-11);
+    for (size_t pIdx = 0; pIdx < net.params.size(); ++pIdx) {
+      CHECK(std::abs(gZ[pIdx] - 0.5 * g0[pIdx]) < 1e-11);
+    }
+    std::vector<das::nnb::NnbLabeledDecision20> trAll, vaNone;
+    das::nnb::splitDigTeacherToLabeled(loaded, das::nnb::DigRankSource::Bellman, 0U, trAll, vaNone);
+    CHECK(trAll.size() == 2U && vaNone.empty());
+  }
+
+  // Verify evaluateDigTeacherSplit (including defensive tier=0 non-double-count).
+  const auto rep =
+      das::nnb::evaluateDigTeacherSplit(net, vaBell, vaTiers, 0.95, das::DiscountMode::PerLine, 2);
+  CHECK(rep.all.decisions == 1U && rep.all.children == 2U && std::isfinite(rep.all.childMae));
+  CHECK(rep.tier[1].decisions == 1U && rep.tier[1].children == 2U);
+  const std::vector<uint8_t> zeroTier = {0U};
+  const auto repZero =
+      das::nnb::evaluateDigTeacherSplit(net, vaBell, zeroTier, 0.95, das::DiscountMode::PerLine, 1);
+  CHECK(repZero.all.decisions == 1U && repZero.all.children == 2U);
+
+  // Verify evalPostLockExpectimax2PlyBeam direct TB short-circuit & anyBestTb propagation.
+  {
+    const das::Board20 empty = das::Board20::empty();
+    das::PlacementList plO;
+    das::findPlacements10Hz(empty, 1 /*O*/, das::GRAVITY_L19, plO);
+    uint16_t rO[das::BOARD_ROWS];
+    das::applyPlacement20(empty, 1, plO.data[0].rot, plO.data[0].x, plO.data[0].y, rO);
+    das::BoardKey kO{};
+    CHECK(das::encodeBoardKey(rO, kO));
+    std::vector<double> valsO(das::NUM_PIECES, 0.0);
+    valsO[1 /*O*/] = 10.0;
+    das::nnb::IndexedNnbTablebase tbO;
+    writeAndLoadTestTb(tmpDir, "beam2ply_tb_shortcircuit.nnb.tb.bin", das::nnb::NnbMode::Piece,
+                       das::RngMode::Nes, 0.95, das::DiscountMode::PerLine, {kO}, valsO, tbO);
+    const das::nnb::NnbDasNet zeroNn = makeConstTestNet(7, das::RngMode::Nes, 0.0f, 925ULL);
+    das::nnb::HybridNnbOptions20 hOpts{};
+    das::nnb::detail::HybridSearchCtx20 ctx{};
+    ctx.disc = das::StepDiscountTable20::make(0.95, das::DiscountMode::PerLine);
+    ctx.tb = &tbO;
+    ctx.nn = &zeroNn;
+    ctx.opts = &hOpts;
+    ctx.clampedMargin = 0.05;
+    ctx.gravity = das::GRAVITY_L19;
+    ctx.modelRng = das::RngMode::Nes;
+    ctx.hasTb = true;
+    ctx.hasNn = true;
+    ctx.needKey = true;
+    ctx.finiteMargin = true;
+    ctx.isPieceModel = true;
+    const auto ex = das::nnb::detail::evalPostLockExpectimax2PlyBeam(empty, 4 /*T*/, ctx, 2);
+    const double pTO = das::pieceTransitionProb(das::RngMode::Nes, 4, 1);
+    const double expectedQ = pTO * ctx.disc.f[0] * 10.0;
+    CHECK(ex.anyBestTb);
+    CHECK(std::abs(ex.expGrounded - expectedQ) < 1e-5);
+    CHECK(std::abs(ex.expNonNeg - expectedQ) < 1e-5);
+  }
+
+  printf("  [PASS] Test 9: SRDIGT01 teacher I/O, split/rank-source & weighted gradient parity\n");
+}
+
 } // namespace
 
 int main() {
@@ -2109,6 +2403,7 @@ int main() {
   testAllOutPly3BeamExpectimax(tmpDir);
   testDistillationTrainingAndEvaluation(tmpDir);
   testDigSuiteFormatAndPlayability(tmpDir);
+  testDigTeacherFormatAndWeightedGrad(tmpDir);
 
   std::error_code ec;
   std::filesystem::remove_all(tmpDir, ec);

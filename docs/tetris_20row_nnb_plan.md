@@ -506,9 +506,66 @@ All forensic probes ran via temporary scratch harnesses (zero repo edits) on `bp
 
 ---
 
-### Phase NNB-5B — Digout Teacher Distillation & Data vs. Architecture (Planned Next)
+### Phase NNB-5B — Digout Teacher Distillation & Data vs. Architecture (Detailed Design)
 
-1. **[ ] Build Digout Teacher Dataset:** Harvest real `allOut`/digout states (strictly disjoint from `dig_suite_l19_500` `seed=40M`, validation `30M`, and held-out `700k`) labeled with multi-ply (`2-ply`/`3-ply`) and TB-grounded `Eval-AGGRO` rollout targets (`L = 10`, exact `PerLine γ = 0.95` Bellman return) alongside clean TB supervision.
-2. **[ ] Experiment 1 (Pure Data Control):** Retrain the existing `128×64` NNUE (`272` features) on the enriched digout dataset; benchmark on `dig_suite_l19_500.dig.bin` (`nn-only` `0.15s`, `2-ply all` `26s`, `3-ply 4×4` `2.5m`) and full `2,000g` validation (`seed = 30,000,000`) to isolate pure data starvation vs. architecture capacity.
-3. **[ ] Experiment 2 (Option 1 — `eval.cpp`-Inspired NNUE Features):** Add compact local dig/reachability features (true vs. partial/tuckable hole geometry, L19 gravity reachability/spires, spawn-corridor heights, burn-to-highest-hole distance) while preserving `~1.5 µs` hot-path speed.
-4. **[ ] Experiment 3 (Option 2 — 2D CNN on Raw `20×10` Cells):** Benchmark a lightweight `3×3` conv front-end (`~3 µs`) and/or a deeper 2D ResNet crisis evaluator (`allOut` / `DoubleMiss` / `TripleMiss` turns) on the exact same digout dataset to test spatial weight-sharing generalization on messy boards.
+**Root Cause Targeted:** In `experimental/das_tablebase/nnb/nnb_nnue_20row.hpp` (`sampleNnbDistillDataset20`), every playable out-of-TB child (`fitsKey == true`, `cid == INVALID_BOARD_ID`, next piece can spawn) is currently **dropped from supervision** (only in-TB boards get `V_TB` and dead/`>=10`-hole boards get `0.0`). Consequently, `bp15m_pl95_r2.nn.bin` has **zero supervised value or ranking targets anywhere on the messy `H = 9–15`, `2–6`-hole digout manifold**.
+
+**Core Experimental Principle:** Freeze **one shared digout teacher dataset (`SRDIGT01`)** on disk so Experiments **5B.1 (Data Control)**, **5B.2 (NNUE Dig Features)**, and **5B.3 (2D CNN)** train on identical boards and targets, cleanly decoupling **data starvation** from **feature engineering** and **spatial architecture**.
+
+#### 0. Seed Hygiene & Evaluation Contract (Non-Negotiable)
+- **Disjoint seeds:** Clean TB distillation `20,000,000` | Full validation `30,000,000` | Dig Suite harvest `40,000,000` | Dig Suite eval `50,000,000` | **Digout Teacher harvest `60,000,000`** | **Held-out gate `700,000` (STRICTLY UNTOUCHED)**.
+- **Standard evaluation ladder for every trained checkpoint:**
+  1. Offline calibration: Clean TB `valMAE` / `top1` / `regret`, Digout Teacher held-out `digValMAE` / `digTop1` (by Tier 1/2/3), and strict OOD monotonicity (`clean_H12 > clean_H14 >= clean_H16`, near/below `0`).
+  2. Fast Dig Suite screen (`dig_suite_l19_500.dig.bin`, `500×4 = 2,000` paired episodes, `seed = 50,000,000`): `nn-only` (`0.15s`), `2-ply all` (`26s`), and `3-ply 4×4` (`2.5m` on top candidates).
+  3. Full `2,000g` Level 19 `100l` paired validation (`seed = 30,000,000`, `m = 0.05` + `m` sweep if needed): report unconditional ΔScore/Goal/TRT **and** conditional ΔScore/Goal on active `allOut` / `DoubleMiss` / `TripleMiss` subsets (accounting for the `54.7%` zero-diff triple-miss split).
+
+#### 1. Shared Frozen Digout Teacher Dataset (`SRDIGT01`)
+- **Files:** `experimental/das_tablebase/nnb/nnb_dig_teacher_20row.hpp` (binary format, strict symmetric write/load validation, atomic `.tmp.<pid>` + `rename`) and `experimental/das_tablebase/nnb/harvest_dig_teacher_nnb_20row.cpp` (deterministic batched `1T == MT` parallel harvester).
+- **Binary layout (`experimental/das_tablebase/data/l19_nnb/dig_teacher_l19.bin`, gitignored, `~87 MB` for `60k` decisions):**
+  - `DigTeacherHeader` (`64 B`): `magic="SRDIGT01"`, `version=1`, `numDecisions`, `totalMoves`, `level`, `rngMode`, `discountMode`, `nnbMode`, `reserved0=0`, `gamma`, `harvestSeed`, `rolloutHorizon`, `rolloutCount`.
+  - `DigTeacherDecisionRec[numDecisions]` (`56 B` each): raw `uint16_t rows[20]` (preserves `!fitsKey` boards), `moveOffset`, `moveCount`, `curPiece`, `crisisTier` (`1 = allOut/ply2TB2`, `2 = DoubleMiss/ply3TB3`, `3 = TripleMiss`), `hasRolloutQ`, `sourceGame` (enables exact game-level train/val split with zero board correlation leakage!), `vParentBellman`.
+  - `DigTeacherMoveRec[totalMoves]` (`56 B` each): raw `uint16_t afterRows[20]`, `linesCleared`, `flags` (`inTb`, `isTerminal`, `childSupervised`), `contBellman` (`float`), `qBellman` (`float`), `qRollout` (`float`).
+- **Harvest policy (`~60,000` decisions = `~1.5M` labeled child boards, `~4–5 min` one-time on Mac `8T`):**
+  - Play `bp15m_pl95_r2` (`allOutPly2=all`, `allOutPly3=4x4`, `m=0.05`) on `seed = 60,000,000` (`80%` greedy + `20%` recovery/danger `ε = 0.15` for broad `H = 8..16`, `1..8`-hole coverage).
+  - Cap `<= 8` captured decisions per game (spaced along digout streaks) so `60k` decisions span `~15,000–25,000` independent games with low autocorrelation.
+  - Balanced tier quotas: **`~30%` Tier 1 (`allOut` with `ply2TB2`)**, **`~30%` Tier 2 (`DoubleMiss` with `ply3TB3`)**, **`~40%` Tier 3 (`TripleMiss`)**.
+  - Reserve `sourceGame % 12 == 0` (`~5,000` decisions from disjoint games) as the held-out Digout validation split.
+- **Exact dual teacher targets stored per legal move `m = 0..pl.count-1`:**
+  1. **Bellman multi-ply continuation (`contBellman`, `qBellman = rew + dFac * contBellman`):**
+     - `inTb` → exact `tb.continuationById(cid, curPiece)`.
+     - `isTerminal` (`!fitsKey || !anyPieceHasLegalMove10Hz`) → exact `0.0`.
+     - Playable OUT child → exact `evalPostLockExpectimax1Ply(b1, curPiece, ctx)` (`expGrounded` if `anyBestTb` else `expNonNeg`) on Tier 1 and lower-ranked moves, and **2-ply post-lock beam (`3-ply` total depth, `k2 = 4`)** on top-`K1` (`K1 = 6`) moves of Tier 2 & Tier 3. Strictly on `V_TB`'s scale (`[0, theoreticalMax]`), zero `eval.cpp` dependency, iteratable across rounds.
+  2. **Long-horizon rollout ranking (`qRollout`, Tier 3 `TripleMiss`):**
+     - `N = 64` paired `Eval-AGGRO` TB-grounded rollouts (`L = 10`, early-stop on TB hit with exact `V_TB`, `0` on top-out, `max(0, V_nn - 0.05)` at horizon `L = 10`, deterministic board-hashed paired NES sequences) on every legal move.
+     - Used **strictly for shift-invariant Boltzmann move-ranking CE** (`--dig-rank-source=rollout`), transferring `10`-piece digout instincts without depressing absolute value calibration on mixed IN/OUT turns.
+
+#### 2. Training Integration (`train_nn_nnb_20row.cpp` + `nnb_nnue_20row.hpp`)
+- Add `float sampleWeight = 1.0f` to `NnbLabeledDecision20` (default `1.0f` for 100% backward compatibility) and support mixing `--dig-teacher=PATH` with `--dig-frac=F` (`0.0..0.9`) and `--dig-rank-source=bellman|rollout`:
+  - Keep full clean TB distillation set (`~300k` decisions) AND all `~55k` unique training digout decisions in memory simultaneously; normalize per-decision weights so total clean gradient share = `1 - digFrac` and total digout gradient share = `digFrac` (zero duplicate-struct RAM bloat).
+  - Validate `--dig-teacher` header (`level`, `rngMode`, `discountMode`, `nnbMode`, `gamma`) strictly against `--tb`; reject `--dig-frac` / `--dig-rank-source` without `--dig-teacher`.
+  - Log separate clean-TB and digout-teacher (Tier 1/2/3) validation metrics every run.
+- **Verification & 3-Reviewer Gate (before training):** Add Test 9 in `nnb_tb_test.cpp` (`SRDIGT01` symmetric I/O & hostile-file rejection, `sampleWeight` finite-difference gradient check, teacher Bellman/rollout invariants), verify `1T == 4T` harvest determinism, zero `___chkstk_darwin`, `cpp_test_unit` (`80/80`), `precompute_static_lint` (`0`), and **Logic / Perf & Scale / Readability** reviewer sign-off.
+
+#### 3. Step-by-Step Experiment Ladder
+1. **[ ] Experiment 5B.1 — Pure Data Control (Existing `128×64` NNUE, `272` features, `SRNNN002`):**
+   - Warm-start from `bp15m_pl95_r2.nn.bin` (`~90s` per run on Mac `8T`).
+   - Sweep **clean/dirty mix ratio `digFrac ∈ {0.25, 0.50, 0.70}`** × **ranking source `{bellman, rollout}`** (`6` runs, `~9 min` total):
+     - **5B.1a (`bellman`):** `75/25`, `50/50`, `30/70` (100% `eval.cpp`-free).
+     - **5B.1b (`rollout`):** `75/25`, `50/50`, `30/70` (Bellman Huber values + `Eval-AGGRO` rollout ranking on Tier 3).
+   - Screen all `6` on `dig_suite_l19_500.dig.bin` (`nn-only` + `2-ply all`, `< 3 min`), then evaluate top `2–3` on `3-ply 4×4` + full `2,000g` validation (`seed = 30,000,000`), plus 1 cold-start sanity check on the winner.
+   - **Follow-ups if 5B.1 succeeds:**
+     - **Round-2 Iterative Bellman Bootstrapping:** Re-label `dig_teacher_l19_r2.bin` using 5B.1's winning NNUE at the 2-ply/3-ply leaves (propagates TB values `4–6` plies deep without `eval.cpp`).
+     - **Split-Net Check (if `digFrac >= 0.70` loosens clean frontier `valMAE`):** Test pairing `bp15m_pl95_r2.nn.bin` (mixed IN/OUT) with a `digFrac = 0.70..0.90` Dig Specialist NNUE (`allOut` only).
+2. **[ ] Experiment 5B.2 — Option 1: `eval.cpp`-Inspired Dig Features in NNUE (`featureVersion = 3`):**
+   - Train on the **exact same frozen `dig_teacher_l19.bin`** + winning `digFrac` & `dig-rank-source` from 5B.1.
+   - Add `~36` compact local dig/reachability features (`inDim ≈ 308`, preserving `~1.5–2 µs` inference and `< 4 KB` stack):
+     - Per-column true vs. partial/tuckable hole counts (via `computeTuckSetupInfo`).
+     - Per-column highest-hole row & count of filled minos covering the highest hole.
+     - L19 10 Hz gravity reachability / spire-cliff & I/J/L dependency indicators + center spawn-corridor (`cols 3..6`) height/clearance.
+     - Near-complete burnable rows (`8` or `9` filled cells) at or above the highest hole.
+   - Compare `128×64` and `192×64` directly against 5B.1 on `dig_suite_l19_500.dig.bin` (`nn-only`, `2-ply all`, `3-ply 4×4`) and `2,000g` validation (`seed = 30,000,000`).
+3. **[ ] Experiment 5B.3 — Option 2: 2D CNN on Raw `20×10` Board Cells:**
+   - Train on the **exact same frozen `dig_teacher_l19.bin`** (+ clean TB split) to measure true spatial weight-sharing gain over 5B.1 and 5B.2:
+     - **5B.3a (Fast C++ `3×3` Conv-NNUE, `~3–5 µs`):** `20×10×4` input (`occupied`, `isHole`, `aboveHole`, `rowFill`) → `16`-channel `3×3` conv + ReLU → pooled spatial summary + global features → `64 → 7` MLP (usable inside `2-ply` and `3-ply`).
+     - **5B.3b (Deeper 2D ResNet Crisis Evaluator, `4–6` residual blocks, `32–48` channels):** Trained in a local Python `.venv` with PyTorch on Apple Silicon `MPS` reading `SRDIGT01` directly, exported to a lightweight C++ forward loader evaluated on `allOut` / `DoubleMiss` / `TripleMiss` turns (`~50–150 µs/board`).
+4. **[ ] Promotion Gate:** Only promote a 5B winner to final untouched held-out testing (`seed = 700,000`) if it beats `bp15m_pl95_r2` (`350.8k` `3-ply 4×4` on `seed = 30,000,000`; `59.45%` / `1.4788` on `dig_suite_l19_500.dig.bin`) cleanly on both benchmarks with monotonic OOD calibration (`H12 > H14 >= H16`).

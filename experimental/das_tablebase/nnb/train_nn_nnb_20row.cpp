@@ -2,6 +2,7 @@
 // (SRNNN002, outDim == 1 for Scalar V(b), outDim == 7 for Piece V(b, prev)).
 
 #include "nnb_cli_utils.hpp"
+#include "nnb_dig_teacher_20row.hpp"
 #include "nnb_io_20row.hpp"
 #include "nnb_nnue_20row.hpp"
 
@@ -46,6 +47,13 @@ void printUsage(FILE *stream, const char *prog) {
           "  --val-weight=F           Parent Huber weight (default 1.0)\n"
           "  --child-val-weight=F     Candidate-child Huber weight (default 1.0)\n"
           "  --rank-weight=F          Boltzmann move-ranking CE weight (default 4.0)\n"
+          "  --dig-teacher=PATH       Optional frozen SRDIGT01 digout teacher dataset\n"
+          "  --dig-frac=F             Gradient weight fraction for digout data in (0, 0.95] "
+          "(default 0.50; requires --dig-teacher)\n"
+          "  --dig-rank-source=SRC    Tier-3 ranking source: bellman|rollout (default bellman; "
+          "requires --dig-teacher)\n"
+          "  --dig-val-mod=N          Game-ID modulus for disjoint digout val split (default 12; "
+          "0=all train, >=2=split; requires --dig-teacher)\n"
           "  --seed=U64               Base RNG seed (default 20000000)\n"
           "  --threads=N              Worker threads (default auto)\n",
           prog);
@@ -109,9 +117,16 @@ int main(int argc, char **argv) {
   std::string tbPath;
   std::string guideNnPath;
   std::string initNnPath;
+  std::string digTeacherPath;
   std::string outPath;
   double initScale = 1.0;
   bool hasInitScale = false;
+  double digFrac = 0.50;
+  bool hasDigFrac = false;
+  das::nnb::DigRankSource digRankSource = das::nnb::DigRankSource::Bellman;
+  bool hasDigRankSource = false;
+  int digValMod = 12;
+  bool hasDigValMod = false;
   int valDecisions = 15000;
 
   das::nnb::NnbDistillSampleConfig20 sampleCfg{};
@@ -386,6 +401,50 @@ int main(int argc, char **argv) {
       }
       continue;
     }
+    if (tryPrefix(arg, "--dig-teacher=", val)) {
+      if (!markUniqueFlag(seenFlags, "--dig-teacher")
+          || !parseNonEmptyPath(val, "--dig-teacher", digTeacherPath)) {
+        return 1;
+      }
+      continue;
+    }
+    if (tryPrefix(arg, "--dig-frac=", val)) {
+      if (!markUniqueFlag(seenFlags, "--dig-frac")) {
+        return 1;
+      }
+      if (!parseStrictDouble(val, digFrac) || digFrac <= 0.0 || digFrac > 0.95) {
+        fprintf(stderr, "Error: invalid --dig-frac (expected in (0.0, 0.95])\n");
+        return 1;
+      }
+      hasDigFrac = true;
+      continue;
+    }
+    if (tryPrefix(arg, "--dig-rank-source=", val)) {
+      if (!markUniqueFlag(seenFlags, "--dig-rank-source")) {
+        return 1;
+      }
+      if (val == "bellman") {
+        digRankSource = das::nnb::DigRankSource::Bellman;
+      } else if (val == "rollout") {
+        digRankSource = das::nnb::DigRankSource::Rollout;
+      } else {
+        fprintf(stderr, "Error: invalid --dig-rank-source (expected bellman or rollout)\n");
+        return 1;
+      }
+      hasDigRankSource = true;
+      continue;
+    }
+    if (tryPrefix(arg, "--dig-val-mod=", val)) {
+      if (!markUniqueFlag(seenFlags, "--dig-val-mod")) {
+        return 1;
+      }
+      if (!parseStrictInt(val, digValMod) || digValMod < 0 || digValMod == 1) {
+        fprintf(stderr, "Error: invalid --dig-val-mod (expected 0 or integer >= 2)\n");
+        return 1;
+      }
+      hasDigValMod = true;
+      continue;
+    }
     if (tryPrefix(arg, "--seed=", val)) {
       if (!markUniqueFlag(seenFlags, "--seed")) {
         return 1;
@@ -419,6 +478,11 @@ int main(int argc, char **argv) {
     fprintf(stderr, "Error: --init-scale requires --init-nn\n");
     return 1;
   }
+  if ((hasDigFrac || hasDigRankSource || hasDigValMod) && digTeacherPath.empty()) {
+    fprintf(stderr,
+            "Error: --dig-frac, --dig-rank-source, and --dig-val-mod require --dig-teacher\n");
+    return 1;
+  }
   if (trainCfg.minLr > trainCfg.lr) {
     fprintf(stderr, "Error: --min-lr (%.6g) must be <= --lr (%.6g)\n", trainCfg.minLr, trainCfg.lr);
     return 1;
@@ -429,8 +493,9 @@ int main(int argc, char **argv) {
   }
   if (das::detail::isSameFilePath(tbPath, outPath)
       || das::detail::isSameFilePath(guideNnPath, outPath)
-      || das::detail::isSameFilePath(initNnPath, outPath)) {
-    fprintf(stderr, "Error: --out must not alias --tb, --guide-nn, or --init-nn\n");
+      || das::detail::isSameFilePath(initNnPath, outPath)
+      || das::detail::isSameFilePath(digTeacherPath, outPath)) {
+    fprintf(stderr, "Error: --out must not alias --tb, --guide-nn, --init-nn, or --dig-teacher\n");
     return 1;
   }
   if (trainCfg.numThreads == 0) {
@@ -493,6 +558,47 @@ int main(int argc, char **argv) {
     }
   }
 
+  // Load and validate --dig-teacher upfront before running clean TB sampling so invalid files
+  // or mismatched metadata fail fast.
+  std::vector<das::nnb::NnbLabeledDecision20> digTrainData;
+  std::vector<das::nnb::NnbLabeledDecision20> digValData;
+  std::vector<uint8_t> digValTiers;
+  das::nnb::DigTeacherSplitStats digStats{};
+  if (!digTeacherPath.empty()) {
+    das::nnb::DigTeacherDataset digDs;
+    if (!das::nnb::loadDigTeacherDataset(digTeacherPath, digDs, &err)) {
+      fprintf(stderr, "Error loading --dig-teacher: %s\n", err.c_str());
+      return 1;
+    }
+    const auto &dh = digDs.header;
+    if (static_cast<int>(dh.level) != tb.level()
+        || static_cast<das::RngMode>(dh.rngMode) != tb.rngMode()
+        || static_cast<das::DiscountMode>(dh.discountMode) != trainCfg.discountMode
+        || static_cast<das::nnb::NnbMode>(dh.nnbMode) != tb.mode()
+        || std::abs(dh.gamma - trainCfg.gamma) > 1e-9) {
+      fprintf(stderr,
+              "Error: --dig-teacher metadata (L%u %s %s %s gamma=%.4f) does not match --tb "
+              "(L%d %s %s %s gamma=%.4f)\n",
+              dh.level, das::nnb::nnbModeName(static_cast<das::nnb::NnbMode>(dh.nnbMode)),
+              das::rngModeName(static_cast<das::RngMode>(dh.rngMode)),
+              das::discountModeName(static_cast<das::DiscountMode>(dh.discountMode)), dh.gamma,
+              tb.level(), das::nnb::nnbModeName(tb.mode()), das::rngModeName(tb.rngMode()),
+              das::discountModeName(trainCfg.discountMode), trainCfg.gamma);
+      return 1;
+    }
+    if (digRankSource == das::nnb::DigRankSource::Rollout && dh.rolloutCount == 0U) {
+      fprintf(stderr,
+              "Error: --dig-rank-source=rollout requested but --dig-teacher has rolloutCount=0\n");
+      return 1;
+    }
+    das::nnb::splitDigTeacherToLabeled(digDs, digRankSource, static_cast<uint32_t>(digValMod),
+                                       digTrainData, digValData, &digValTiers, &digStats);
+    if (digTrainData.empty()) {
+      fprintf(stderr, "Error: --dig-teacher produced 0 training decisions\n");
+      return 1;
+    }
+  }
+
   const auto t0 = std::chrono::steady_clock::now();
   std::vector<das::nnb::NnbLabeledDecision20> trainData;
   das::nnb::NnbDistillSampleStats20 trStats{};
@@ -515,17 +621,50 @@ int main(int argc, char **argv) {
   const das::nnb::NnbMode tbMode = tb.mode();
   tb.clear();
 
+  double cleanWeight = 1.0;
+  double digWeight = 1.0;
+  if (!digTrainData.empty()) {
+    const size_t nClean = trainData.size();
+    const size_t nDig = digTrainData.size();
+    const size_t nTot = nClean + nDig;
+    if (nClean > 0) {
+      cleanWeight = ((1.0 - digFrac) * static_cast<double>(nTot)) / static_cast<double>(nClean);
+      digWeight = (digFrac * static_cast<double>(nTot)) / static_cast<double>(nDig);
+      for (auto &d : trainData) {
+        d.sampleWeight = static_cast<float>(cleanWeight);
+      }
+    } else {
+      digWeight = 1.0;
+    }
+    for (auto &d : digTrainData) {
+      d.sampleWeight = static_cast<float>(digWeight);
+    }
+    trainData.reserve(nTot);
+    for (auto &d : digTrainData) {
+      trainData.push_back(std::move(d));
+    }
+    digTrainData.clear();
+    digTrainData.shrink_to_fit();
+  }
+
   const double sampleSec =
       std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
   printf("Sampled NNB distillation (%s, rng=%s, outDim=%d, E[V_tb(0)]=%.4f) in %.2fs:\n"
-         "  train=%zu dec (games=%d, parentInTb=%zu, rank=%zu, supChild=%zu, termChild=%zu, "
-         "H>=12=%zu)\n"
+         "  train=%zu dec (clean=%zu w=%.3f, games=%d, parentInTb=%zu, rank=%zu, supChild=%zu, "
+         "termChild=%zu, H>=12=%zu)\n"
          "  val=%zu dec (parentInTb=%zu, rank=%zu, H>=12=%zu)\n",
          das::nnb::nnbModeName(tbMode), das::rngModeName(tbRng), outDim, tbEmptyVal, sampleSec,
-         trStats.decisions, trStats.gamesSimulated, trStats.parentInTb, trStats.withRanking,
-         trStats.supervisedChildren, trStats.terminalChildren, trStats.highHeightDecisions,
-         valStats.decisions, valStats.parentInTb, valStats.withRanking,
-         valStats.highHeightDecisions);
+         trainData.size(), trStats.decisions, cleanWeight, trStats.gamesSimulated,
+         trStats.parentInTb, trStats.withRanking, trStats.supervisedChildren,
+         trStats.terminalChildren, trStats.highHeightDecisions, valStats.decisions,
+         valStats.parentInTb, valStats.withRanking, valStats.highHeightDecisions);
+  if (!digTeacherPath.empty()) {
+    printf("  digTeacher (%s, digFrac=%.2f, w=%.3f): train=%zu val=%zu (T1=%zu T2=%zu T3=%zu, "
+           "rolloutRanked=%zu, supChild=%zu)\n",
+           das::nnb::digRankSourceName(digRankSource), digFrac, digWeight, digStats.trainCount,
+           digStats.valCount, digStats.tierCounts[1], digStats.tierCounts[2],
+           digStats.tierCounts[3], digStats.rolloutRankedCount, digStats.totalSupervisedChildren);
+  }
   fflush(stdout);
 
   if (trainData.empty()) {
@@ -564,5 +703,21 @@ int main(int argc, char **argv) {
     }
   }
   printOodProbes(net);
+  if (!digValData.empty()) {
+    const auto drep = das::nnb::evaluateDigTeacherSplit(
+        net, digValData, digValTiers, trainCfg.gamma, trainCfg.discountMode, trainCfg.numThreads);
+    printf("DigVal ALL (%zu dec, %zu ch): childMAE=%.4f RMSE=%.4f bias=%+.4f top1=%.2f%% "
+           "regret=%.4f\n",
+           drep.all.decisions, drep.all.children, drep.all.childMae, drep.all.childRmse,
+           drep.all.childBias, drep.all.top1Pct, drep.all.meanRegret);
+    for (int t = 1; t <= 3; ++t) {
+      if (drep.tier[t].children > 0 || drep.tier[t].decisions > 0) {
+        printf("  DigVal T%d (%zu dec, %zu ch): childMAE=%.4f bias=%+.4f top1=%.2f%% "
+               "regret=%.4f\n",
+               t, drep.tier[t].decisions, drep.tier[t].children, drep.tier[t].childMae,
+               drep.tier[t].childBias, drep.tier[t].top1Pct, drep.tier[t].meanRegret);
+      }
+    }
+  }
   return 0;
 }

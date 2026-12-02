@@ -887,6 +887,132 @@ evalPostLockExpectimax1Ply(const Board20 &bPost, int prevPiece,
   return res;
 }
 
+// Evaluates 2-ply beam expectimax continuation of a post-lock board over all 7 next pieces
+// (direct TB replies scored immediately at exact V_TB; top-kNextCap OUT replies expanded via
+// exact 1-ply expectimax). Outlined (noinline) with bounded < 4 KB stack frame.
+DAS_NN_NOINLINE inline PostLockExpectimax20
+evalPostLockExpectimax2PlyBeam(const Board20 &bPost, int prevPiece, const HybridSearchCtx20 &ctx,
+                               int kNextCap) noexcept {
+  const int cappedK = std::clamp(kNextCap, 1, MAX_PLY3_BEAM_K2);
+  PostLockExpectimax20 res{};
+  const TuckSetupInfo tucks = computeTuckSetupInfo(bPost);
+  PlacementList plNext;
+  uint16_t afterNextRows[BOARD_ROWS];
+  Ply2ScreenCand20 topOut[MAX_PLY3_BEAM_K2];
+
+  const bool needKeyNext = ctx.hasTb || ctx.opts->gateNonKeyToZero;
+  for (int n = 0; n < NUM_PIECES; ++n) {
+    const double wn = ctx.isPieceModel ? pieceTransitionProb(ctx.modelRng, prevPiece, n)
+                                       : openingPieceProb(ctx.modelRng, n);
+    if (wn <= 0.0) {
+      continue;
+    }
+    findPlacements10Hz(bPost, tucks, n, ctx.gravity, plNext);
+    if (plNext.count == 0) {
+      res.expRaw += wn * SPAWN_DEATH_RAW_PENALTY;
+      continue;
+    }
+
+    bool hasBest = false;
+    double bestG = -std::numeric_limits<double>::infinity();
+    double bestNN = -std::numeric_limits<double>::infinity();
+    double bestR = -std::numeric_limits<double>::infinity();
+    bool bestGTb = false;
+
+    auto foldCand = [&](double qG, double qNN, double qR, bool hitTb) noexcept {
+      if (!hasBest) {
+        hasBest = true;
+        bestG = qG;
+        bestGTb = hitTb;
+        bestNN = qNN;
+        bestR = qR;
+        return;
+      }
+      if (qG > bestG + HYBRID_TIE_EPS
+          || (std::abs(qG - bestG) <= HYBRID_TIE_EPS && hitTb && !bestGTb)) {
+        bestG = qG;
+        bestGTb = hitTb;
+      }
+      if (qNN > bestNN) {
+        bestNN = qNN;
+      }
+      if (qR > bestR) {
+        bestR = qR;
+      }
+    };
+
+    int outCount = 0;
+    const bool useScreen = (plNext.count > cappedK);
+    for (int j = 0; j < plNext.count; ++j) {
+      const CompactPlacement &pNext = plNext.data[j];
+      const uint8_t lcNext = applyPlacement20(bPost, n, pNext.rot, pNext.x, pNext.y, afterNextRows);
+      const double rewNext = REWARD_NORM_TETRIS[lcNext];
+      const double dFacNext = ctx.disc.f[lcNext];
+      const int srNext = (lcNext == 0)
+                             ? std::max(0, std::min(static_cast<int>(bPost.topNonEmptyRow),
+                                                    static_cast<int>(pNext.y)))
+                             : 0;
+      BoardKey keyNext{};
+      const bool skipKey =
+          (lcNext == 0 && bPost.numHoles > KEY_MAX_HOLES && pNext.tuckInput == '.');
+      const bool fitsNext =
+          (!skipKey && needKeyNext) ? encodeBoardKey(afterNextRows, keyNext, srNext) : false;
+      const uint32_t cidNext =
+          (ctx.hasTb && fitsNext) ? ctx.tb->findBoardId(keyNext) : INVALID_BOARD_ID;
+
+      if (cidNext != INVALID_BOARD_ID) {
+        const double qTb = rewNext + dFacNext * ctx.tb->continuationById(cidNext, n);
+        foldCand(qTb, qTb, qTb, true);
+        continue;
+      }
+
+      if (!useScreen) {
+        PostLockExpectimax20 plyChild{};
+        if (dFacNext != 0.0) {
+          const Board20 bChild = Board20::fromRows(afterNextRows);
+          plyChild = evalPostLockExpectimax1Ply(bChild, n, ctx);
+        }
+        foldCand(rewNext + dFacNext * plyChild.expGrounded, rewNext + dFacNext * plyChild.expNonNeg,
+                 rewNext + dFacNext * plyChild.expRaw, plyChild.anyBestTb);
+        continue;
+      }
+
+      double qScreen = rewNext;
+      if (ctx.hasNn && dFacNext != 0.0 && (!ctx.opts->gateNonKeyToZero || fitsNext)) {
+        qScreen = rewNext
+                  + dFacNext
+                        * ctx.nn->evalContinuationRaw(afterNextRows, ctx.nn->rngMode, n,
+                                                      ctx.opts->projectScalarNn, ctx.gravity);
+      }
+      insertTopK20(topOut, outCount, cappedK, Ply2ScreenCand20{qScreen, j},
+                   strictBetterPly2Screen20);
+    }
+
+    for (int cj = 0; cj < outCount; ++cj) {
+      const CompactPlacement &pNext = plNext.data[topOut[cj].idx];
+      const uint8_t lcNext = applyPlacement20(bPost, n, pNext.rot, pNext.x, pNext.y, afterNextRows);
+      const double rewNext = REWARD_NORM_TETRIS[lcNext];
+      const double dFacNext = ctx.disc.f[lcNext];
+
+      PostLockExpectimax20 plyChild{};
+      if (dFacNext != 0.0) {
+        const Board20 bChild = Board20::fromRows(afterNextRows);
+        plyChild = evalPostLockExpectimax1Ply(bChild, n, ctx);
+      }
+      foldCand(rewNext + dFacNext * plyChild.expGrounded, rewNext + dFacNext * plyChild.expNonNeg,
+               rewNext + dFacNext * plyChild.expRaw, plyChild.anyBestTb);
+    }
+
+    if (bestGTb) {
+      res.anyBestTb = true;
+    }
+    res.expGrounded += wn * bestG;
+    res.expNonNeg += wn * bestNN;
+    res.expRaw += wn * bestR;
+  }
+  return res;
+}
+
 // Stage-2 selective 3-ply beam search on double-miss turns (allOut && !ply2HasTbBranch).
 // Expands Stage-1's top-K1 ply-1 candidates, screens top-K2 ply-2 replies per next piece n,
 // and evaluates unpruned 1-ply expectimax over third piece n2 at every leaf (checking TB first).
@@ -1354,6 +1480,7 @@ struct NnbLabeledDecision20 {
   uint8_t curPiece = 0;
   bool boardInTb = false;
   bool hasRankingSignal = false;
+  float sampleWeight = 1.0f;
   std::array<float, NUM_PIECES> vStar{}; // [0] for Scalar, [0..6] for Piece
   std::vector<NnbLabeledMoveCand20> moves;
 };
@@ -1771,13 +1898,17 @@ inline double computeNnbBatchSliceLossAndGrad(const NnbDasNet &net,
 
   for (int idx = 0; idx < count; ++idx) {
     const NnbLabeledDecision20 &d = data[static_cast<size_t>(indices[idx])];
+    const double sw = static_cast<double>(d.sampleWeight);
+    if (!(sw > 0.0)) {
+      continue;
+    }
 
     // 1. Parent Huber value loss (1 output for Scalar, 7 outputs for Piece).
     if (d.boardInTb && cfg.valWeight > 0.0) {
       extractNnFeatures20(d.rows.data(), parentX, nullptr);
       net.computeHidden(parentX, sc.parentA1.data(), sc.parentA2.data());
       double dOut[NUM_PIECES] = {};
-      const double scale = cfg.valWeight / static_cast<double>(outD);
+      const double scale = (sw * cfg.valWeight) / static_cast<double>(outD);
       for (int p = 0; p < outD; ++p) {
         const float pred =
             b3[p]
@@ -1848,6 +1979,7 @@ inline double computeNnbBatchSliceLossAndGrad(const NnbDasNet &net,
       }
     }
 
+    const double effRankWeight = sw * cfg.rankWeight;
     if (doRank) {
       double sumP = 0.0;
       double sumQ = 0.0;
@@ -1867,11 +1999,11 @@ inline double computeNnbBatchSliceLossAndGrad(const NnbDasNet &net,
           klLoss += sc.probP[m] * std::log(sc.probP[m] / std::max(1e-15, sc.probQ[m]));
         }
       }
-      totalLoss += cfg.rankWeight * klLoss;
+      totalLoss += effRankWeight * klLoss;
     }
 
     const double childScale =
-        doChildVal ? (cfg.childValWeight / static_cast<double>(childValCount)) : 0.0;
+        doChildVal ? ((sw * cfg.childValWeight) / static_cast<double>(childValCount)) : 0.0;
     for (size_t m = 0; m < mCnt; ++m) {
       const auto &mv = d.moves[m];
       const double contScale = disc.f[mv.linesCleared];
@@ -1885,7 +2017,7 @@ inline double computeNnbBatchSliceLossAndGrad(const NnbDasNet &net,
         dLdu += childScale * deriv;
       }
       if (doRank && contScale != 0.0) {
-        dLdu += cfg.rankWeight * (sc.probQ[m] - sc.probP[m]) * invT * contScale;
+        dLdu += effRankWeight * (sc.probQ[m] - sc.probP[m]) * invT * contScale;
       }
       if (dLdu != 0.0) {
         double dOut[NUM_PIECES] = {};
