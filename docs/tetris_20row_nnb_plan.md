@@ -438,3 +438,77 @@ All forensic probes ran via temporary scratch harnesses (zero repo edits) on `bp
 | `15M` Uncapped 1-ply (`2,000g`) | `656,095 ± 14,313` | `451.2k / 1.57M / 3.33M` | `55.85%` | `168.84` | `57.83%` | `89.79%` | `9.31%` | — | `5.408` | `0.0028` |
 | `15M` Uncapped 2-ply `all` (`200g`) | **`1,213,090 ± 66,809`** | `971.6k / 2.94M / 3.28M` | `79.50%` | `316.92` | `56.63%` | `90.09%` | `8.97% (51.7%)` | — | `6.015` | `0.0525` |
 | `15M` Standalone 171 KB NNUE | **`277,316 ± 3,118`** | `332.8k / 422.0k / 540.4k` | `48.80%` | `73.00` | `56.15%` | — | — | — | `4.924` | `0.0033` |
+
+---
+
+### Phase NNB-5 — Dig Crisis Benchmark Suite & Crisis Search Investigation (Local Mac, `8T` / `4` P-cores)
+
+**Objective:** Diagnose why `bp15m_pl95_r2` (`351.8k`, `80.6%` Goal) plateaus despite `1-ply → 2-ply → 3-ply` still showing big jumps, build a fast isolated triple-miss **Dig Crisis Benchmark Suite** (`SRDIG001`), and systematically benchmark pure-search crisis specialists before designing neural-evaluator upgrades. Held-out **`seed = 700,000`** remains strictly untouched.
+
+#### 1. [x] Pre-Suite Diagnostic Probes (`scratch/tt_probe.cpp`, `scratch/ply3_trigger_ab.cpp`)
+- **Transposition duplicate rate on 50 real `15M` double-miss turns:** `b2` nodes `2.2%`, `b3` OUT leaves `11.7%` (`1.13×` theoretical speedup cap), `4-ply K3=3` `b3` nodes `21.3%` (`1.27×` cap). Conclusion: transposition tables are NOT worth the complexity at 3-ply.
+- **Ply-3 trigger scope A/B (`400g` paired, `seed = 30,000,000`, `bp15m_pl95_r2`, `m = 0.05`, `4×4`):**
+  - Histogram of ply-2 TB-hitting next pieces on `allOut` turns (`n = 7,662`): `0/7: 45.5%`, `1/7: 14.6%`, `2/7: 14.2%`, `3/7: 11.3%`, `4/7: 8.7%`, `5/7: 3.9%`, `6/7: 1.5%`, `7/7: 0.3%`.
+  - Current `0/7` double-miss trigger: `352,451` (`81.75%` Goal, `0.226 ms/mv`) vs. all-`allOut` missing pieces: `352,981` (`+530`, `82.25%`, `0.415 ms/mv`) vs. all-`allOut` all OUT ply-2: `353,194` (`+743`, `82.25%`, `0.472 ms/mv`). Current `0/7` trigger already captures `~94%` of full `allOut` 3-ply gain at half the cost.
+
+#### 2. [x] Dig Crisis Benchmark Suite (`SRDIG001`, commit `75dc648`)
+- **Files:** `experimental/das_tablebase/nnb/nnb_dig_suite_20row.hpp`, `experimental/das_tablebase/nnb/dig_benchmark_nnb_20row.cpp`, Test 8 in `experimental/das_tablebase/nnb/nnb_tb_test.cpp`.
+- **Verification & 3-Reviewer Sign-Off:** `nnb_tb_test` (`9/9` suites, `28,924` assertions PASS), `npm run cpp_test_unit` (`80/80` PASS), `npm run precompute_static_lint` (`0` offenses), `-Wall -Wextra -Werror` & `-DNDEBUG` clean, `1T == 4T` harvest bit-identical & eval identical, zero `___chkstk_darwin`. **Logic**, **Perf & Scale**, **Readability** findings all fixed (removed `Timeout` self-grading NNUE fallback, unified physical `sampleNextPiece` environment transitions, dynamic atomic work-stealing + adaptive harvest batching, symmetric `SRDIG001` record validation & hostile-file tests).
+- **Harvested Suite (`experimental/das_tablebase/data/l19_nnb/dig_suite_l19_500.dig.bin`, gitignored):**
+  - `500` independent triple-miss positions (`<= 1` per game, objective `isPlayableDigState20` filter) harvested from `1,020` games (`49.0%` yield, `22.27s` on `8T`) on disjoint `seed = 40,000,000` using `bp15m_pl95_r2` (`allOutPly2=all`, `allOutPly3=4x4`, `m=0.05`).
+  - Distribution: `avgMaxH = 10.71` (`H>=10: 69.2%`, `H>=12: 39.8%`, `H>=14: 13.2%`), `avgHoles = 2.57`, **`fitsK16 = 100.0%`** (`>=10h: 0.0%`).
+- **Scoring Contract:** Paired futures on disjoint `seed = 50,000,000` (domain-XOR + `splitmix64`), `maxPieces = 60`, authoritative `bp15m_pl95_r2.nnb.tb.bin` healthy recovery floor `V_TB(b', cur) >= 2.00`, exact discounted Bellman return `RecoveryVal = earnedNorm + discSoFar * V_TB` (`0.0` continuation on `TopOut` or unrecovered `Timeout` — zero self-grading), cluster-robust SE across the `500` independent boards.
+
+#### 3. [x] Dig Suite Search Ladder (`dig_suite_l19_500.dig.bin`, `bp15m_pl95_r2`, `m = 0.05`, `seed = 50,000,000`)
+
+##### A. Full `500 × 4 = 2,000` Paired Episodes (Expectimax Depth/Width Ladder + Legacy `eval1ply`)
+| Agent | `RecoveryVal` (± cluster-SE) | `Recovered (V≥2.0)` | `TopOut` | `Timeout` | `AnyTB` | `Cond. Pieces / Lines` | `ms/mv` (`8T` wall) |
+|---|---:|---:|---:|---:|---:|---|---:|
+| `tb-only` (1-ply, no NN) | `0.1396 ± 0.0088` | `0.15% ± 0.09%` | `99.85%` | `0.00%` | `0.80%` | `4.7 / 3.3` | `0.0003` |
+| Legacy `eval1ply (AGGRO)` | `0.7940 ± 0.0276` | `27.70% ± 1.30%` | `70.30%` | `2.00%` | `30.75%` | `14.9 / 7.7` | `0.001` |
+| Legacy `eval1ply (SAFE)` | `0.7937 ± 0.0275` | `28.70% ± 1.32%` | `68.70%` | `2.60%` | `31.75%` | `15.1 / 7.9` | `0.001` |
+| Standalone `171 KB NNUE` (`--nn-only`, 1-ply) | `0.7789 ± 0.0283` | `29.05% ± 1.35%` | `70.70%` | `0.25%` | `31.65%` | `11.4 / 6.3` | `0.0053` |
+| Hybrid `1-ply` | `0.7782 ± 0.0284` | `28.95% ± 1.35%` | `70.85%` | `0.20%` | `31.60%` | `11.2 / 6.2` | `0.0055` |
+| Hybrid `2-ply all` | `1.3178 ± 0.0288` | `52.50% ± 1.53%` | `46.70%` | `0.80%` | `53.70%` | `14.1 / 7.7` | `0.7788` |
+| Hybrid `3-ply 4×4` (champ) | `1.4788 ± 0.0281` | `59.45% ± 1.54%` | `39.50%` | `1.05%` | `60.45%` | `14.2 / 7.8` | `4.4709` |
+| Hybrid `3-ply 6×6` | `1.4982 ± 0.0273` | `60.50% ± 1.51%` | `38.40%` | `1.10%` | `61.50%` | `14.3 / 7.8` | `10.1889` |
+| Hybrid `3-ply 8×6` | `1.5009 ± 0.0272` | `60.65% ± 1.51%` | `38.10%` | `1.25%` | `61.70%` | `14.4 / 7.8` | `13.3641` |
+| `3-ply 4×4 + 4-ply 2×2×1` *(reverted)* | `1.4897 ± 0.0273` | `59.90% ± 1.53%` | `39.30%` | `0.80%` | `60.75%` | `14.3 / 7.8` | `10.5693` |
+| `3-ply 4×4 + 4-ply 3×2×1` *(reverted)* | `1.4968 ± 0.0271` | `60.45% ± 1.53%` | `38.70%` | `0.85%` | `61.30%` | `14.3 / 7.9` | `13.8156` |
+
+*Note on Stage-3 4-ply beam:* Cleanly verified (`10/10` suites, `28,965` assertions, Logic PASS, Perf & Scale PASS, zero `___chkstk_darwin`), then **reverted** after `4-ply 3×2×1` (`60.45%`, `13.8 ms/mv`) failed to beat `3-ply 6×6` (`60.50%`, `10.2 ms/mv`) due to 1-ply NNUE interior screening blindness (`K2=2, K3=1`) and `75.7%` of ply-4 turns still missing the TB (`ply4AnyTB4 = 24.33%`).
+
+##### B. Paired `500 × 1 = 500` Episodes (Legacy StackRabbit `200ms b=-2` NNB vs. TB-Grounded Paired Rollouts)
+| Agent (`500 × 1` identical paired futures) | `RecoveryVal` | `Recovered (V≥2.0)` | `TopOut` | `Timeout` | `AnyTB` | `Cond. P / L` | Wall |
+|---|---:|---:|---:|---:|---:|---|---:|
+| Hybrid `3-ply 4×4` (reference) | `1.4527 ± 0.0439` | `58.80% ± 2.20%` | `40.40%` | `0.80%` | `60.20%` | `13.9 / 7.7` | `33.8s` (`8T`) |
+| Legacy SR `200ms b=-2` (`len=8`, `AGGRO`, NNB `rt=60` path) | `1.4629 ± 0.0402` | **`64.40% ± 2.14%`** | **`31.60%`** | `4.00%` | **`65.40%`** | `19.3 / 10.2` | `517.1s` (`4T`, `193.5 ms/mv` 1T) |
+| `[1]` `Eval-AGGRO` rollouts (`TripleMiss`, `all→top6`, `32+96`, `L=10`, `TB+NN`) | **`1.5516 ± 0.0420`** | `62.80% ± 2.16%` | `34.40%` | `2.80%` | `64.40%` | `15.2 / 8.1` | `69.0s` (`8T`) |
+| `[2]` `Eval-SAFE` rollouts (`TripleMiss`, `all→top6`, `32+96`, `L=10`, `TB+NN`) | `1.5407 ± 0.0418` | `62.20% ± 2.17%` | `35.40%` | `2.40%` | `63.80%` | `15.2 / 8.2` | `73.8s` (`8T`) |
+| `[3]` `Eval-AGGRO` rollouts (`TripleMiss`, `all→top6`, `32+96`, `L=14`, `TB+NN`) | `1.5216 ± 0.0415` | `62.60% ± 2.17%` | `34.80%` | `2.60%` | `64.00%` | `16.5 / 8.8` | `95.6s` (`8T`) |
+| `[4]` `Eval-AGGRO` rollouts (`DoubleMiss` no 3-ply, `all→top6`, `32+96`, `L=10`, `TB+NN`) | `1.5462 ± 0.0421` | `61.60% ± 2.18%` | `35.20%` | `3.20%` | `62.80%` | `15.7 / 8.4` | `66.7s` (`8T`) |
+| `[5]` `Hybrid-1ply NNUE` rollouts (`TripleMiss`, `top8→top4`, `16+48`, `L=10`, `TB+NN`) | `1.4566 ± 0.0426` | `58.40% ± 2.21%` | `41.20%` | `0.40%` | `59.80%` | `14.2 / 7.7` | `135.3s` (`8T`) |
+
+#### 4. [x] Full-Game Paired Validation (`1,000g`, `seed = 30,000,000`, L19 `100l`, `8T`) & Zero-Diff Game Split
+| Arm (`bp15m_pl95_r2`, `m = 0.05`) | Mean Score | Paired `ΔScore` vs Base | Goal % (`ΔGoal`) | TRT % | `RollTurns` | `ms/mv` (`8T`) |
+|---|---:|---:|---:|---:|---:|---:|
+| `[Base]` Hybrid `3-ply 4×4` | `350,702 ± 3,299` | — | `80.80%` | `57.20%` | `0.00%` | `0.236` |
+| **`[1A]` `TripleMiss` `Eval-AGGRO` (`32+96`, `L=10`, `TB+NN`)** | **`352,427 ± 3,227`** | **`+1,725 ± 2,085` (`z=+0.83`)** | **`82.40%` (`+1.60%`)** | `56.88%` | `2.08%` | `0.415` |
+| `[1B]` `TripleMiss` `Eval-AGGRO` FAST (`16+48`, `L=10`, `TB+NN`) | `350,850 ± 3,238` | `+147 ± 2,209` (`z=+0.07`) | `81.50%` (`+0.70%`) | `56.84%` | `2.19%` | `0.378` |
+| `[1C]` `DoubleMiss` NO-3PLY (`32+96`, `L=10`, `TB+NN`) | `351,354 ± 3,236` | `+651 ± 2,589` (`z=+0.25`) | `81.60%` (`+0.80%`) | `56.89%` | `4.21%` | `0.461` |
+| `[1D]` `TripleMiss` `Eval-AGGRO` (`32+96`, `L=8`, Legacy `fastEval` leaf) | `347,576 ± 3,354` | `-3,126 ± 2,201` (`z=-1.42`) | `81.90%` (`+1.10%`) | `56.68%` | `1.77%` | `0.427` |
+
+- **Game-level crisis exposure breakdown (`seed = 30,000,000`, `1,000g` `[Base]` `3-ply 4×4`):**
+  - `Any allOut`: **`98.2%`** (`982/1000`) | `Any DoubleMiss`: **`74.3%`** (`743/1000`) | `Any TripleMiss`: **`45.3%`** (`453/1000`).
+  - **NO Triple-Miss (`547/1000 = 54.7%`):** **`Goal = 100.00%` (`547/547`)**, `MeanScore = 400,631` — **100% zero-diff for any triple-miss-only specialist!**
+  - **HIT Triple-Miss (`453/1000 = 45.3%`):** `Goal = 57.62%` (`261/453`), `MeanScore = 290,413` (`192/192` losses). Conditional on these `453` active games, `[1A]` delivered **`+3,808` pts/game** and **`+3.53%` Goal** (`57.62% → 61.15%`).
+- **Benchmarking rule going forward:** Because `54.7%` of 100-line games never hit a triple-miss, screen crisis/dig improvements first on `dig_suite_l19_500.dig.bin` (`100%` active signal, `±1.5%` SE at `500×4`), and when validating on full games report both unconditional paired `ΔScore` and conditional `ΔScore` on the active/diverged game subset (plus `allOut`/`DoubleMiss` incidence when changing the neural evaluator).
+
+---
+
+### Phase NNB-5B — Digout Teacher Distillation & Data vs. Architecture (Planned Next)
+
+1. **[ ] Build Digout Teacher Dataset:** Harvest real `allOut`/digout states (strictly disjoint from `dig_suite_l19_500` `seed=40M`, validation `30M`, and held-out `700k`) labeled with multi-ply (`2-ply`/`3-ply`) and TB-grounded `Eval-AGGRO` rollout targets (`L = 10`, exact `PerLine γ = 0.95` Bellman return) alongside clean TB supervision.
+2. **[ ] Experiment 1 (Pure Data Control):** Retrain the existing `128×64` NNUE (`272` features) on the enriched digout dataset; benchmark on `dig_suite_l19_500.dig.bin` (`nn-only` `0.15s`, `2-ply all` `26s`, `3-ply 4×4` `2.5m`) and full `2,000g` validation (`seed = 30,000,000`) to isolate pure data starvation vs. architecture capacity.
+3. **[ ] Experiment 2 (Option 1 — `eval.cpp`-Inspired NNUE Features):** Add compact local dig/reachability features (true vs. partial/tuckable hole geometry, L19 gravity reachability/spires, spawn-corridor heights, burn-to-highest-hole distance) while preserving `~1.5 µs` hot-path speed.
+4. **[ ] Experiment 3 (Option 2 — 2D CNN on Raw `20×10` Cells):** Benchmark a lightweight `3×3` conv front-end (`~3 µs`) and/or a deeper 2D ResNet crisis evaluator (`allOut` / `DoubleMiss` / `TripleMiss` turns) on the exact same digout dataset to test spatial weight-sharing generalization on messy boards.

@@ -166,3 +166,69 @@ Just as we saw in our Next-Box `5M → 20M` scaling, **selective 3-ply search + 
 - **One wrapper script prevents cloud footguns:** Routing every remote action through [remote_nnb.sh](../experimental/das_tablebase/nnb/remote_nnb.sh) (remote login config management, one-way code sync protecting `data/` and `build/`, detached `tmux` jobs with exit-code sentinels, resumable transfers, and an `init-vm` fallback if Cloud Config is forgotten) let us run a 6-hour burst sprint cleanly with zero lost artifacts (`1.7 GB` of checkpoints + `85 KB` of verbatim logs archived locally before deleting the VM).
 - **Mandatory parallel code reviews paid off immediately:** Running independent Logic, Performance, and Readability reviews before launching our 15M sprint caught a subtle non-transitive epsilon-tie bug in top-K beam insertion, eliminated ~320 dead stack-prologue stores, and shrank the 2-ply-only stack frame by 70% (`3,200 B → 960 B`) with zero stack-probe overhead.
 - **Matched calibrated NNUEs beat mismatched rescue nets once scaled:** At 5M, pairing `r2`'s tablebase with `r1`'s noisier survival-biased NNUE gave `+4k–6k` because `r2`'s NNUE had an inverted `H16 > H14` out-of-distribution bump. Once 15M `r2`'s matched NNUE achieved clean negative monotonicity (`H14 = -0.309`, `H16 = -0.318`) with `--danger-frac=0.35 --danger-eps=0.50`, it beat the old 5M rescue net by `+2.7k–3.0k` across every configuration.
+
+---
+
+## 6. Breaking the Plateau: The Dig Crisis Benchmark Suite & Why Long-Horizon Digging Matters
+
+### Glossary for Section 6
+- **Triple-Miss Turn:** A crisis turn where the current move (`ply 1`), all 2-ply replies (`ply 2`), and the 3-ply beam search (`ply 3`) all fail to find a single path back into the 15-million-board tablebase.
+- **Dig Crisis Benchmark Suite (`SRDIG001`):** A dedicated benchmark of 500 independent, objectively playable triple-miss positions (`dig_suite_l19_500.dig.bin`), harvested from real games on a separate random seed (`40,000,000`) and evaluated on paired future piece streams (`seed = 50,000,000`). It concentrates crisis turns by more than 20× so "dig specialist" ideas can be tested in seconds to minutes instead of running thousands of full games.
+- **Healthy Recovery (`V_TB ≥ 2.00`) & Recovery Value:** Rather than rewarding any accidental touch of the tablebase (even a nearly dead board), an episode counts as *recovered* only when it reaches a tablebase board whose optimal expected value is at least `2.00` (~73% of an empty board's value `2.74`). *Recovery Value* is the exact discounted Bellman score earned along the dig plus the discounted tablebase value upon recovery (`0` continuation on top-out or timeout, graded strictly by the authoritative tablebase — never by the evaluated agent's own NNUE).
+- **Transposition Table:** A cache that avoids re-evaluating identical boards reached via different piece orders (for example, placing `S` then `Z` versus `Z` then `S`).
+- **Paired Monte Carlo Rollouts:** Simulating dozens of complete multi-piece continuations (`8–14` pieces deep) from each candidate first placement using the *exact same* random NES piece sequences across all candidates, so random piece luck cancels out when comparing moves.
+- **Zero-Diff Game Subset:** Games in a paired benchmark that never trigger a specialized component (here, games that never hit a triple-miss turn), producing identically zero score difference between baseline and experimental arms.
+
+### Why We Built an Isolated Dig Benchmark
+After reaching `351.8k` (`80.6%` 100-line goal) at 15M boards, adding more tablebase states or tweaking solver margins showed clear diminishing returns — yet jumping from 1-ply (`298k`) → 2-ply (`340k`) → 3-ply (`352k`) still produced large gains. That proved the game was nowhere near solved; our bottleneck was specifically **how the engine plays messy digout crises far outside the tablebase**.
+
+Two quick diagnostic probes narrowed the design space before we built the benchmark:
+1. **Transposition tables aren't worth the complexity at 3-ply:** Measuring exact board duplicates across 50 real 15M double-miss turns showed only `2.2%` duplication at ply 2, `11.7%` at ply-3 leaves (`1.13×` theoretical speedup cap), and `21.3%` even at 4-ply (`1.27×` cap).
+2. **Our `0/7` double-miss 3-ply trigger already captures ~94% of the full gain:** On `allOut` turns, `45.5%` have zero ply-2 tablebase hits (`0/7`), `14.6%` have `1/7`, and `14.2%` have `2/7`. Expanding 3-ply to *every* `allOut` turn doubled latency (`0.226 → 0.472 ms/move`) for only `+743` points on 400 paired games.
+
+We then harvested **500 independent triple-miss boards** (`dig_suite_l19_500.dig.bin`, at most 1 per game from 1,020 games = `49.0%` yield). Importantly, these are **not** hopeless ruins: average stack height is `10.71` rows (`39.8%` at height `≥ 12`), average holes is `2.57`, and **100.0% of all 500 boards fit inside our compact tablebase key format** (`< 10` holes). They are genuine mid-game messes that simply lie more than 2 moves away from our 15M memorized states.
+
+### What the 500-Board Dig Suite Revealed: Search Depth, Width, and Legacy StackRabbit
+Evaluating the full baseline ladder (`500 × 4 = 2,000` paired dig episodes) alongside a head-to-head comparison against legacy StackRabbit (`500 × 1` identical paired futures, forcing No-Next-Box play via `reactionTime = 60` / `depth = 8` / `200 ms` tournament search) produced three eye-opening discoveries:
+
+| Agent on `dig_suite_l19_500.dig.bin` | Paired Set | Recovery Value | Recovered (`V_TB ≥ 2.0`) | Top-Out Rate | Lines to Recover | Compute / Move |
+|---|---|---:|---:|---:|---:|---:|
+| Tablebase-only (1-ply, no NNUE) | `500 × 4` | `0.1396 ± 0.0088` | `0.15%` | `99.85%` | `3.3` | `0.0003 ms` (8 threads) |
+| Legacy StackRabbit `eval1ply` (`aggro`) | `500 × 4` | `0.7940 ± 0.0276` | `27.70%` | `70.30%` | `7.7` | `0.001 ms` (8 threads) |
+| Standalone 171 KB NNUE (1-ply) | `500 × 4` | `0.7789 ± 0.0283` | `29.05%` | `70.70%` | `6.3` | `0.0053 ms` (8 threads) |
+| Hybrid 2-ply `all` | `500 × 4` | `1.3178 ± 0.0288` | `52.50%` | `46.70%` | `7.7` | `0.78 ms` (8 threads) |
+| Hybrid 3-ply `4×4` (current champ) | `500 × 4` | `1.4788 ± 0.0281` | `59.45%` | `39.50%` | `7.8` | `4.47 ms` (8 threads) |
+| Hybrid 3-ply `6×6` / `8×6` | `500 × 4` | `1.4982` / `1.5009` | `60.50%` / `60.65%` | `38.4%` / `38.1%` | `7.8` | `10.2` / `13.4 ms` (8 threads) |
+| Hybrid 3-ply `4×4` + 4-ply `3×2×1` *(reverted)* | `500 × 4` | `1.4968 ± 0.0271` | `60.45%` | `38.70%` | `7.9` | `13.82 ms` (8 threads) |
+| *Head-to-head subset:* Hybrid 3-ply `4×4` | `500 × 1` | `1.4527 ± 0.0439` | `58.80%` | `40.40%` | `7.7` | `4.09 ms` (8 threads) |
+| **Legacy StackRabbit `200 ms` (`depth = 8`, No-Next-Box)** | `500 × 1` | `1.4629 ± 0.0402` | **`64.40%`** | **`31.60%`** | `10.2` | `193.5 ms` (1 thread) |
+| **TB-Grounded `eval.cpp` Rollouts (`TripleMiss`, `L = 10`)** | `500 × 1` | **`1.5516 ± 0.0420`** | **`62.80%`** | **`34.40%`** | **`8.1`** | `8.60 ms` (8 threads) |
+| Pure NNUE 1-ply Rollouts (`TripleMiss`, `L = 10`) | `500 × 1` | `1.4566 ± 0.0426` | `58.40%` | `41.20%` | `7.7` | `16.83 ms` (8 threads) |
+
+**The three core insights from this table:**
+
+1. **Full-tree 4-ply beam search hit a wall (`60.45%` vs. `60.50%` for 3-ply `6×6`):** Because recovering from a triple-miss crisis takes **`14` pieces (`~8` lines)** on average, `75.7%` of 4-ply turns still end without touching the tablebase. Worse, keeping 4-ply within a ~13 ms budget forces aggressive interior pruning (`K2 = 2, K3 = 1`) guided by our 1-ply NNUE — which only recovers `29.1%` of these messy boards on its own — so noisy 1-ply screening prunes away genuine digout lines before ply 4 ever sees them. We reverted the 4-ply code to keep the engine lean.
+2. **Legacy StackRabbit `200 ms` (`depth = 8` Monte Carlo rollouts) beat 3-ply `4×4` by `+5.6%` recovery (`64.4%` vs. `58.8%`) and cut top-outs by `-8.8%` (`31.6%` vs. `40.4%`)** — despite starting from a weaker 1-ply heuristic (`27.7%` vs. `29.1%`) and having zero tablebase! Why? Because **paired Monte Carlo rollouts bypass the `7^d` expectimax branching wall**, looking `8–10` pieces deep at `~4 microseconds` per step to directly see which moves survive into clean shapes vs. suffocate at pieces 5–8. Legacy StackRabbit's only weakness was ignoring line-clear opportunity cost (burning `10.2` lines to recover vs. `7.7`, which kept its Recovery Value flat at `1.463`).
+3. **Combining both worlds — TB-Grounded `eval.cpp` Paired Rollouts strictly on triple-miss turns — shattered the Recovery Value record (`1.5516`, `+0.099` over 3-ply `4×4`, `-6.0%` top-outs, only `8.1` lines burned):**
+   - Rolling out with legacy `eval.cpp` (`DIG` mode) while terminating immediately on any hit to our 15M tablebase (`earned + disc × V_TB`, falling back to `V_nn` at depth `L = 10`) achieved true ensemble complementarity — cutting top-outs sharply without over-burning.
+   - By contrast, rolling out with our **own** 1-ply NNUE (`1.4566`, `58.4%`) gave zero gain in twice the time, proving that our current clean-stack-trained NNUE has correlated out-of-distribution blind spots on messy `2–5`-hole boards.
+
+### Full-Game Validation & The 54.7% Zero-Diff Split
+Cross-checking our best rollout variants on `1,000` paired full Level 19 games (`seed = 30,000,000`, `100` lines) confirmed both the Dig Suite's predictive accuracy and an important benchmarking insight:
+
+| Full-Game Arm (`1,000` Paired Games, `seed = 30,000,000`) | Mean Score | Paired ΔScore vs. Base | 100-Line Goal | Tetris Rate | `ms/move` (8 threads) |
+|---|---:|---:|---:|---:|---:|
+| `[Base]` Hybrid 3-ply `4×4` | `350,702 ± 3,299` | — | `80.80%` | `57.20%` | `0.236 ms` |
+| **`[1A]` `TripleMiss` `eval.cpp` Rollouts (`32+96`, `L = 10`, TB + NNUE leaf)** | **`352,427 ± 3,227`** | **`+1,725 ± 2,085`** | **`82.40%` (`+1.60%`)** | `56.88%` | `0.415 ms` |
+| `[1B]` Faster `TripleMiss` (`16+48`, `L = 10`, TB + NNUE leaf) | `350,850 ± 3,238` | `+147 ± 2,209` | `81.50%` (`+0.70%`) | `56.84%` | `0.378 ms` |
+| `[1C]` `DoubleMiss` (no 3-ply, `32+96`, `L = 10`, TB + NNUE leaf) | `351,354 ± 3,236` | `+651 ± 2,589` | `81.60%` (`+0.80%`) | `56.89%` | `0.461 ms` |
+| `[1D]` `TripleMiss` (`32+96`, `L = 8`, Legacy `fastEval` leaf) | `347,576 ± 3,354` | `-3,126 ± 2,201` | `81.90%` (`+1.10%`) | `56.68%` | `0.427 ms` |
+
+- **Why Recovery Value beat raw survival:** Arm `[1D]` (scoring rollout leaves with legacy `fastEval` instead of our tablebase + NNUE) boosted Goal rate by `+1.1%` yet *lost* `-3,126` points because it burned away Tetris lines (`56.68%` Tetris rate). Arm `[1A]` (tablebase + NNUE leaf) beat `[1D]` by `+4,851` points and delivered `+1.60%` Goal (`+1,725` overall).
+- **The 54.7% Zero-Diff Split (important for future benchmarks):** Measuring crisis exposure across all `1,000` baseline games showed:
+  - **`547 / 1,000` (`54.7%`) never hit a single triple-miss turn** — all `547` reached 100 lines (`100.0%` goal, `400,631` average score) and are identically zero-diff for any triple-miss specialist.
+  - **`453 / 1,000` (`45.3%`) hit at least one triple-miss turn** (`57.6%` goal, `290,413` average score — containing all `192` losses). Conditional on these `453` active games, `[1A]` actually added **`+3,808` points/game** and **`+3.53%` goal** (`57.6% → 61.2%`).
+  - Meanwhile, **`98.2%`** of games hit at least one `allOut` turn and **`74.3%`** hit a double-miss turn.
+
+### Strategic Conclusion & Next Frontier
+Pure search tweaks on triple-miss turns alone are bounded by a `~+2k` to `+4k` full-game ceiling because **both** available 1-ply evaluators (`eval.cpp` at `27.7%` and our clean-stack `128×64` NNUE at `29.1%`) are still weak on messy boards. The biggest remaining breakthrough is **upgrading the neural value function itself on messy digout boards** — first by distilling long-horizon digout targets (`3-ply` + TB-grounded rollouts) into our existing NNUE to isolate data starvation, and then comparing **`eval.cpp`-inspired dig/reachability NNUE features** (preserving `~1.5 µs` hot-path speed) against a **2D Convolutional Neural Network** operating directly on the `20 × 10` board grid for spatial weight sharing across overhangs, holes, and dependencies. Because `98.2%` of games hit `allOut` and `74.3%` hit double-miss, a stronger messy-board neural evaluator both rescues deep triple-miss crises *and* prevents clean games from slipping into crises in the first place.
