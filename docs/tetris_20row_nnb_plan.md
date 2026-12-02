@@ -606,14 +606,31 @@ All forensic probes ran via temporary scratch harnesses (zero repo edits) on `bp
      - **Margin check (`m = 0.08` vs `0.05` on `dig5b1_r3_bell50_warm`, `2,000g`, `seed = 30,000,000`):** Raising `m` to `0.08` restored `TB Hit` to `90.60%` (`allOut = 8.38%`, `ply3 = 3.86%`) and sped up `3-ply 4×4` (`0.300 ms/mv`), but dropped `3-ply 4×4` to `359,094 ± 2,150` (`Goal = 84.70%`, `TRT = 57.34%`; `2-ply all = 353,600`, `Goal = 82.35%`) vs `m = 0.05`'s `361,086` (`85.05%` Goal, `57.47%` TRT). Conclusion: `r3_bell50_warm` is accurate enough that the extra `~0.5%` out-of-TB exits at `m = 0.05` are genuinely profitable; keep `m = 0.05` as standard going into 5B.2/5B.3.
    - **Immediate Next Follow-ups:**
      - **[ ]** Optional **Split-Net Check** (`bp15m_pl95_r2.nn` mixed IN/OUT + `r3_bell` `allOut`).
-2. **[ ] Experiment 5B.2 — Option 1: `eval.cpp`-Inspired Dig Features in NNUE (`featureVersion = 3`):**
-   - Train on the **exact same frozen `dig_teacher_l19.bin`** (and `r2`) using `bellman 0.50` & `rollout 0.25` from 5B.1.
-   - Add `~36` compact local dig/reachability features (`inDim ≈ 308`, preserving `~1.5–2 µs` inference and `< 4 KB` stack):
-     - Per-column true vs. partial/tuckable hole counts (via `computeTuckSetupInfo`).
-     - Per-column highest-hole row & count of filled minos covering the highest hole.
-     - L19 10 Hz gravity reachability / spire-cliff & I/J/L dependency indicators + center spawn-corridor (`cols 3..6`) height/clearance.
-     - Near-complete burnable rows (`8` or `9` filled cells) at or above the highest hole.
-   - Compare `128×64` and `192×64` directly against 5B.1 on `dig_suite_l19_500.dig.bin` (`nn-only`, `2-ply all`, `3-ply 4×4`) and `2,000g` validation (`seed = 30,000,000`).
+2. **[x] Experiment 5B.2 — Option 1: `eval.cpp`-Inspired Dig Features in NNUE (`featureVersion = 3`, `inDim = 335`):**
+   - **Implementation & 3-Reviewer Gate (commit `1f0eaa1`):** Added `featureVersion = 3` (`272` v2 base + `63` purely objective dig/surface/reachability floats, 100% `eval.cpp`-free, backward-compatible with `v2` `SRNNN002`, zero-padded `expandV2ToV3()`, outlined `DAS_NN_NOINLINE extractNnbV3Suffix20` for zero `v2` overhead, single bottom-up `buriedCols` pass, `computeHiddenFixed<192, 64>`):
+     - **Hole burial & Swiss cheese (`37`):** `holeWeight` (`/20`), `perColBurial[10]` (`/20`, scanning all filled rows above lowest true hole), `isHoleWeightRow[20]`, `trueHoles` vs `openOverhangs` (exact sky-open adjacent-col check), `holeCapRows` & `holeCapCount`, and mutually-exclusive consecutive-row diagonal shift counts `diagAdjHoles1` (`|Δc|=1`) & `diagAdjHoles2` (`|Δc|=2`).
+     - **Surface geometry (`20`):** `colDiff[9]` (signed clamped `[-6, 6]`), `colWellDepth[10]`, `flatSpotCount` (all heights `0..20`).
+     - **Exact L19 10 Hz trajectory reachability (`6`, from `piece_ranges.cpp`):** `left5Excess` + `isLeft5Blocked`, `leftLExcess` + `isLeftLBlocked`, `right4Excess` + `isRight4Blocked`.
+     - Verified by **Logic / Perf & Scale / Readability** reviewers (all HIGH/MEDIUM findings fixed), `11/11` NNB test suites (`33,993` assertions including Test 10 strict active smooth FD grads & `<128,64>`/`<192,64>` fast-path parity), `80/80` `cpp_test_unit`, `0` `precompute_static_lint`, and zero hot `___chkstk_darwin`.
+   - **Head-to-Head on Frozen `dig_teacher_l19_r3.bin` (`20,000` pure-Bellman dec, `digFrac = 0.50`, `seed = 20,000,000`):**
+
+| Model (`eval.cpp`-free) | Teacher | Clean `valMAE` / `top1` | Dig `nn-only` | Dig `2-ply all` | Dig `3-ply 4×4` | `2,000g` L19 `2-ply all` | `2,000g` L19 `3-ply 4×4` |
+|---|---|---:|---:|---:|---:|---:|---:|
+| **Baseline `v2` `bp15m_pl95_r2`** | clean TB | `0.036 / 90.4%` | `0.7789` (`29.05%`) | `1.3178` (`52.50%`) | `1.4788` (`59.45%`, `39.5%` TO) | `342,121` (`~77.5%`) | `350,770` (`80.25%`) |
+| `v2` `r3_bell50_warm` (`272×128×64`) | R3 | `0.0418 / 89.57%` | `1.3841` (`54.20%`) | `1.5838` (`64.90%`) | `1.6603` (`67.85%`, `30.4%` TO) | `354,013` (`81.65%`) | `361,086` (`85.05%`, `57.47%` TRT) |
+| `v3` `dig5b2_v3_128_warmR2` (`335×128×64`) | R3 | `0.0411 / 89.65%` | `1.4117` (`55.90%`) | `1.6095` (`65.65%`) | `1.6689` (`68.65%`, `30.3%` TO) | `356,374` (`82.85%`) | `360,919` (`85.05%`, `57.48%` TRT) |
+| `v3` `dig5b2_v3_128_warmR3` (`335×128×64`) | R3 | **`0.0406 / 90.00%`** | `1.4279` (`56.65%`) | `1.6146` (`66.15%`) | `1.6761` (`68.95%`, `30.0%` TO) | `356,246` (`82.85%`) | `360,723` (`85.10%`, `57.51%` TRT) |
+| `v3` `dig5b2_v3_128_cold` (`335×128×64`, `35`ep) | R3 | `0.0509 / 87.99%` | `1.4258` (`57.05%`) | `1.6279` (`67.05%`) | — | `357,062` (`83.60%`, `57.55%` TRT) | — |
+| `v3` `dig5b2_v3_192_cold` (`335×192×64`, `35`ep) | R3 | `0.0488 / 88.62%` | `1.4408` (`58.25%`) | `1.6253` (`67.45%`) | `1.6786` (`69.55%`, `29.6%` TO) | `360,126` (`84.10%`, `57.67%` TRT) | `363,429` (`85.20%`, `57.73%` TRT) |
+| **`v3` `dig5b2_r4_v3_128_warm` (`335×128×64`)** | **R4** | `0.0472 / 88.00%` | `1.4863` (**`59.90%`**) | `1.6442` (`67.25%`) | **`1.7058` (`70.30%`, `28.25%` TO!!)** | — | `363,248` (`85.50%`, `57.66%` TRT) |
+| **`v3` `dig5b2_r4_v3_192_warm` (`335×192×64`)** | **R4** | `0.0461 / 88.45%` | **`1.4962` (`59.55%`!)** | **`1.6532` (`68.10%`, `30.3%` TO!)** | `1.6916` (`69.75%`, `29.15%` TO) | **`361,531` (`85.20%`, `57.55%` TRT!)** | **`364,488 ± 2,033` (`85.80%`, `93.94l`, `57.61%` TRT!!)** |
+
+   - **Round-4 Teacher (`dig_teacher_l19_r4.bin`):** Harvested `16,000` pure-Bellman decisions (`328,692` moves across `2,987` disjoint games on `seed = 63,000,000`, `621.6s` on `8T`, `--tier2-ply3-k2=3 --rollout-n=0`) using `dig5b2_v3_192_cold.nn.bin` at the leaves; warm-fine-tuned both `r4_v3_192_warm` and `r4_v3_128_warm` at `digFrac = 0.45`, `20` ep, `lr = 8e-4 -> 4e-5`.
+   - **Key 5B.2 + Round-4 Takeaways:**
+     - **Cold-start + `v3` + `h1 = 192` + Round-4 Bellman all stacked cleanly:** `dig5b2_r4_v3_192_warm` (`3-ply 4×4`, `0.65 ms/mv`) hit **`364,488 ± 2,033` (`normT = 15.187`), `85.80%` Goal, `93.94` avg lines, `empPerLine985 = 8.0493`** — **`+13,718` unconditional Score (`~+30.3k` on active Triple-Miss games!) and `+5.55%` unconditional Goal (`~+12.3%` on active Triple-Miss games!)** over baseline `bp15m_pl95_r2`, 100% `eval.cpp`-free!
+     - **1-ply `nn-only` (`0.24–0.36s`) beat baseline `3-ply 4×4` (`149s`):** `r4_v3_128_warm` (`59.90%` / `1.4863`) and `r4_v3_192_warm` (`59.55%` / `1.4962`) both surpassed original `15M`-TB `3-ply 4×4` (`59.45%` / `1.4788`) with zero lookahead and zero TB!
+     - **Pure `2-ply all` (`0.20 ms/mv`) beat `v2` R3 `3-ply 4×4`:** `r4_v3_192_warm` `2-ply all` scored `361,531` / `85.20%` Goal (vs `v2` R3 `3-ply 4×4`'s `361,086` / `85.05%`) at `2×` faster speed.
+     - **First model past `70%` / `1.70` on the Dig Crisis Suite:** `r4_v3_128_warm` `3-ply 4×4` (`0.42 ms/mv` full-game) reached **`70.30% ± 1.43%` recovery / `1.7058 ± 0.0257` RecoveryVal / `28.25%` TopOut** (`-11.25%` fewer top-outs than baseline `39.50%`), alongside `363,248` / `85.50%` Goal on `2,000g` Level 19 `100l`.
 3. **[ ] Experiment 5B.3 — Option 2: 2D CNN on Raw `20×10` Board Cells:**
    - Train on the **exact same frozen `dig_teacher_l19.bin`** (+ clean TB split) to measure true spatial weight-sharing gain over 5B.1 and 5B.2:
      - **5B.3a (Fast C++ `3×3` Conv-NNUE, `~3–5 µs`):** `20×10×4` input (`occupied`, `isHole`, `aboveHole`, `rowFill`) → `16`-channel `3×3` conv + ReLU → pooled spatial summary + global features → `64 → 7` MLP (usable inside `2-ply` and `3-ply`).
