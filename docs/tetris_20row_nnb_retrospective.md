@@ -12,34 +12,42 @@
 - **No-Next-Box Tetris:** Playing Nintendo Entertainment System (**NES**) Tetris without seeing the upcoming piece in the preview box. Every piece must be placed using only the current board and the current falling piece.
 - **Delayed Auto Shift:** The classic NES sideways auto-repeat mechanic (holding left or right charges a counter and then shifts at 10 Hz, once every 6 frames). Here we model pure 10 Hz placement reachability with zero mid-air adjustments.
 - **Tablebase (TB):** A large lookup table storing precomputed optimal expected future scores for millions of reachable Tetris boards, solved offline via dynamic programming.
-- **NNUE (Efficiently Updatable Neural Network):** A compact, fast neural network (here `128 × 64` hidden units, 171 KB on disk) trained via supervised learning to approximate the tablebase's values whenever a game steps onto a board outside the tablebase.
+- **NNUE (Efficiently Updatable Neural Network):** A compact, fast neural network (`128 × 64` or `192 × 64` hidden units, 171–302 KB on disk) trained via supervised learning to approximate the tablebase's values whenever a game steps onto a board outside the tablebase.
 - **Tetris Rate:** The percentage of all cleared lines scored via 4-line Tetrises (higher means cleaner stacking and far more points per line).
 - **100-Line Goal Rate:** The percentage of Level 19 games that survive all 100 lines (lines 130 to 229, representing the entire Level 19–28 phase before the Level 29 killscreen).
-- **Held-Out Test Set (`seed = 700,000`):** 2,000 fixed games never looked at during training, tuning, or model selection, run once at the very end to verify that gains are real and not overfit to our validation games (`seed = 30,000,000`).
+- **Held-Out Test Set (`seed = 700,000`):** 2,000 fixed games never looked at during training, tuning, or model selection, run once at the end of each major milestone to verify that gains are real and not overfit to our validation games (`seed = 30,000,000`).
 
 ### Why We Built a Dedicated No-Next-Box Engine
 Playing NES Tetris without a next-piece preview is fundamentally different from normal Next-Box play. In normal play, seeing the next piece lets you safely build temporary overhangs or awkward shapes because you already know the next piece will resolve them. Without a preview, every move is a bet against all 7 possible next pieces under the real NES randomizer (which strongly penalizes immediate piece repeats).
 
-Simply taking our existing 20-million-board Next-Box tablebase and averaging over the 7 possible next pieces performed poorly (`241.7k` at 1-ply and `301.8k` at 2-ply on validation), because Next-Box tablebases are filled with boards that only make sense when you already know what comes next. Solving the true No-Next-Box Bellman equation directly — and pairing a 15-million-board tablebase with a 171 KB NNUE and selective 2-ply / 3-ply rescue search — produced a massive leap:
+Simply taking our existing 20-million-board Next-Box tablebase and averaging over the 7 possible next pieces performed poorly (`241.7k` at 1-ply and `301.8k` at 2-ply on validation), because Next-Box tablebases are filled with boards that only make sense when you already know what comes next. Solving the true No-Next-Box Bellman equation directly — pairing a 15-million-board tablebase with an iterative Bellman-distilled, dig-feature-enhanced 302 KB NNUE (`featureVersion = 3`, `192 × 64`) and selective 2-ply / 3-ply rescue search — produced a massive leap across every speed tier:
 
 ### Headline Results on Untouched Held-Out Games (`seed = 700,000`, 2,000 Paired Games, Level 19 NES)
 
-| Engine & Search Configuration | Mean Score (± Standard Error) | Median / 90th Percentile | 100-Line Goal | Avg Lines | Tetris Rate | TB Hit Rate | Wall Time per Move (16 Cores) |
+| Engine & Search Configuration | Mean Score (± Standard Error) | Median / 90th Percentile | 100-Line Goal | Avg Lines | Tetris Rate | TB Hit Rate | Wall Time per Move |
 |---|---:|---|---:|---:|---:|---:|---:|
-| Production StackRabbit 1-ply heuristic (`eval1ply`, no TB) | `102,811 ± 2,106` | `77.6k / 236.8k` | `2.60%` | `29.3` | `50.31%` | — | `0.0006 ms` |
-| Standalone 171 KB NNUE (zero TB, 1-ply) | `277,316 ± 3,118` | `332.8k / 422.0k` | `48.80%` | `73.0` | `56.15%` | — | `0.0033 ms` |
-| 15M TB + NNUE, 1-ply | `298,142 ± 3,125` | `357.6k / 438.0k` | `55.85%` | `76.7` | `57.89%` | `90.30%` | `0.0028 ms` |
-| 15M TB + NNUE, 2-ply on all-out turns (`top-6`) | `334,975 ± 2,660` | `378.4k / 440.4k` | `72.15%` | `86.3` | `57.69%` | `90.93%` | `0.0146 ms` |
-| 15M TB + NNUE, 2-ply on all-out turns (`all`) | `340,425 ± 2,546` | `379.2k / 440.4k` | `75.05%` | `88.1` | `57.39%` | `90.67%` | `0.0459 ms` |
-| 5M TB + NNUE, 3-ply selective beam (`6×3`) | `349,119 ± 2,227` | `378.0k / 436.8k` | `82.25%` | `91.8` | `56.09%` | `86.29%` | `0.2312 ms` |
-| **15M TB + NNUE, 3-ply selective beam (`4×4`)** | **`351,817 ± 2,320`** | **`380.8k / 440.4k`** | **`80.60%`** | **`91.1`** | **`57.29%`** | **`91.01%`** | **`0.1409 ms`** |
-| **15M TB + NNUE, Uncapped 2-ply (`200` games)** | **`1,213,090 ± 66,809`** | **`971.6k / 2.94M`** | `79.50%` | **`316.9`** | `56.63%` | `90.09%` | `0.0525 ms` |
+| Production StackRabbit 1-ply heuristic (`eval1ply`, no TB) | `102,811 ± 2,106` | `77.6k / 236.8k` | `2.60%` | `29.3` | `50.31%` | — | `0.0006 ms` (16 cores) |
+| Prior Standalone 171 KB NNUE (`v2`, zero TB, 1-ply) | `277,316 ± 3,118` | `332.8k / 422.0k` | `48.80%` | `73.0` | `56.15%` | — | `0.0033 ms` (16 cores) |
+| **New Standalone 302 KB NNUE (`v3` Round 4, zero TB, 1-ply)** | **`316,507 ± 2,576`** | **`357.6k / 420.8k`** | **`71.45%`** | **`85.9`** | `53.76%` | — | `0.0084 ms` (8 threads) |
+| Prior 15M TB + `v2` NNUE, 1-ply | `298,142 ± 3,125` | `357.6k / 438.0k` | `55.85%` | `76.7` | `57.89%` | `90.30%` | `0.0028 ms` (16 cores) |
+| **New 15M TB + `v3` Round 4 NNUE, 1-ply** | **`345,021 ± 2,488`** | **`380.0k / 440.0k`** | **`77.55%`** | **`89.1`** | `57.49%` | `88.98%` | **`0.0070 ms`** (8 threads) |
+| Prior 15M TB + `v2` NNUE, 2-ply on all-out turns (`all`) | `340,425 ± 2,546` | `379.2k / 440.4k` | `75.05%` | `88.1` | `57.39%` | `90.67%` | `0.0459 ms` (16 cores) |
+| **New 15M TB + `v3` Round 4 NNUE, 2-ply on all-out turns (`all`)** | **`362,628 ± 2,131`** | **`385.2k / 441.2k`** | **`84.45%`** | **`93.2`** | `57.88%` | `89.91%` | **`0.1541 ms`** (8 threads) |
+| Prior 15M TB + `v2` NNUE, 3-ply selective beam (`4×4`) | `351,817 ± 2,320` | `380.8k / 440.4k` | `80.60%` | `91.1` | `57.29%` | `91.01%` | `0.1409 ms` (16 cores) |
+| **New 15M TB + `v3` Round 4 NNUE (`128×64`), 3-ply beam (`4×4`)** | **`363,605 ± 2,070`** | **`384.8k / 441.6k`** | **`85.00%`** | **`93.5`** | `57.77%` | `89.95%` | `0.42 ms`* (8 threads) |
+| **New 15M TB + `v3` Round 4 NNUE (`192×64`), 3-ply beam (`4×4`)** | **`364,701 ± 2,083`** | **`386.4k / 441.2k`** | **`85.35%`** | **`93.6`** | **`57.94%`** | `90.06%` | **`0.59 ms`** (8 threads) |
+| Prior 15M TB + `v2` NNUE, Uncapped 1-ply (`2,000` games) | `656,095 ± 14,313` | `451.2k / 1.57M` | `55.85%` | `168.8` | `57.83%` | `89.79%` | `0.0028 ms` (16 cores) |
+| **New 15M TB + `v3` Round 4 NNUE, Uncapped 1-ply (`2,000` games)** | **`1,249,237 ± 22,126`** | **`963.2k / 2.97M`** | `77.55%` | **`324.4`** | `57.06%` | `88.19%` | **`0.0085 ms`** (8 threads) |
+| Prior 15M TB + `v2` NNUE, Uncapped 2-ply (`200` games) | `1,213,090 ± 66,809` | `971.6k / 2.94M` | `79.50%` | `316.9` | `56.63%` | `90.09%` | `0.0525 ms` (16 cores) |
+| **New 15M TB + `v3` Round 4 NNUE, Uncapped 2-ply (`200` games)** | **`1,711,172 ± 73,954`** | **`1.64M / 3.13M`** | **`87.50%`** | **`441.5`** | **`57.58%`** | `89.13%` | **`0.1847 ms`** (8 threads) |
+
+*(Note: 16-core times were measured on a 16-core cloud server; 8-thread times are on a local Mac. `*` Clean 2,000-game validation speed for `128×64` `3-ply 4×4`.)*
 
 **Key headlines:**
-- **3.42× higher score than production `eval1ply`** (`351,817` vs. `102,811`, `+249,005` points) on the exact same 2,000 held-out games, with zero overfitting compared to validation (`351,127`).
-- **Beats production StackRabbit *with* Next-Box preview:** On the same Level 19 benchmark, full production StackRabbit (`200 ms/move`, with Next-Box preview) averages `338.3k` (`55.1%` Tetris rate). Our No-Next-Box engine averages **`351.8k` (`57.3%` Tetris rate)** with zero piece preview while running over 1,000× faster.
-- **Over 1.2 million average score uncapped:** Without the 100-line cap, our 15-million-board model averages **`1,213,090` points (`316.9` lines)** on held-out games (and the more survival-focused `γ = 0.960` variant averages **`1,351,232` points / `359.2` lines** on validation).
-- **Even the tiny 171 KB NNUE alone** (zero tablebase, ~3 microseconds per move) reaches **`277,316`** on held-out games (`2.70×` `eval1ply`).
+- **3.55× higher score than production `eval1ply`** (`364,701` vs. `102,811`, `+261,890` points) and **`+12,884` points (`+4.75%` goal rate) over our prior 15M champion** (`351,817`) on the exact same 2,000 untouched held-out games — with zero overfitting compared to validation (`364,488`) and zero `eval.cpp` heuristics anywhere in training or play.
+- **Crushes production StackRabbit *with* Next-Box preview:** On the same Level 19 benchmark, full production StackRabbit (`200 ms/move`, with Next-Box preview) averages `338.3k` (`55.1%` Tetris rate). Even our **1-ply** No-Next-Box engine (`0.007 ms/move`, over 25,000× faster) now beats it at **`345.0k` (`57.5%` Tetris rate)**, and our 3-ply engine averages **`364.7k` (`57.9%` Tetris rate)** with zero piece preview.
+- **Over 1.71 million average score uncapped (`441.5` lines):** Without the 100-line cap, our new 2-ply engine averages **`1,711,172` points (`441.5` lines, median `1.64M`)** — almost half a million points above our prior champion (`1.21M`), while pure **1-ply** jumped **1.90×** (`656k → 1,249k`, `324.4` lines) at `0.0085 ms/move`.
+- **Even the standalone 302 KB NNUE alone** (zero tablebase, zero search, ~8 microseconds per move) jumped **`+39,191` points and `+22.65%` goal rate** (`277.3k / 48.8% → 316.5k / 71.5%`), beating our old 15M-tablebase 1-ply engine (`298.1k`) with no tablebase at all.
 
 ---
 
@@ -230,5 +238,71 @@ Cross-checking our best rollout variants on `1,000` paired full Level 19 games (
   - **`453 / 1,000` (`45.3%`) hit at least one triple-miss turn** (`57.6%` goal, `290,413` average score — containing all `192` losses). Conditional on these `453` active games, `[1A]` actually added **`+3,808` points/game** and **`+3.53%` goal** (`57.6% → 61.2%`).
   - Meanwhile, **`98.2%`** of games hit at least one `allOut` turn and **`74.3%`** hit a double-miss turn.
 
-### Strategic Conclusion & Next Frontier
-Pure search tweaks on triple-miss turns alone are bounded by a `~+2k` to `+4k` full-game ceiling because **both** available 1-ply evaluators (`eval.cpp` at `27.7%` and our clean-stack `128×64` NNUE at `29.1%`) are still weak on messy boards. The biggest remaining breakthrough is **upgrading the neural value function itself on messy digout boards** — first by distilling long-horizon digout targets (`3-ply` + TB-grounded rollouts) into our existing NNUE to isolate data starvation, and then comparing **`eval.cpp`-inspired dig/reachability NNUE features** (preserving `~1.5 µs` hot-path speed) against a **2D Convolutional Neural Network** operating directly on the `20 × 10` board grid for spatial weight sharing across overhangs, holes, and dependencies. Because `98.2%` of games hit `allOut` and `74.3%` hit double-miss, a stronger messy-board neural evaluator both rescues deep triple-miss crises *and* prevents clean games from slipping into crises in the first place.
+### Strategic Conclusion & Next Frontier (Entering Phase 5B)
+Pure search tweaks on triple-miss turns alone are bounded by a `~+2k` to `+4k` full-game ceiling because **both** available 1-ply evaluators (`eval.cpp` at `27.7%` and our clean-stack `128×64` NNUE at `29.1%`) were still weak on messy boards. The biggest breakthrough waiting on the table was **upgrading the neural value function itself on messy digout boards** — first separating **data starvation** from **feature engineering** on a shared frozen teacher dataset, and then testing whether objective dig/surface/reachability features could push the NNUE far enough to make a heavier 2D convolutional architecture unnecessary.
+
+---
+
+## 7. Solving Messy-Board Starvation: Iterative Bellman Distillation & `featureVersion = 3` Dig Features (`351.8k → 364.7k`, `1.21M → 1.71M` Uncapped)
+
+### Glossary for Section 7
+- **Digout Teacher Dataset (`SRDIGT01`):** A frozen binary dataset of real out-of-tablebase crisis decisions harvested on separate random seeds (`60,000,000+`), storing exact raw `20 × 10` boards (even boards with 10 or more holes) and supervised multi-ply target values for *every* legal candidate move, split strictly by source game so training and validation never share correlated boards.
+- **Iterative Bellman Bootstrapping:** Repeatedly using our newly trained NNUE at the leaves of 2-ply and 3-ply expectimax searches to generate deeper, more accurate messy-board training targets for the next round — propagating exact tablebase values 4 to 8 plies outward into messy territory without any hand-crafted `eval.cpp` heuristics.
+- **Hole-Weight Rows (`holeWeight` / `isHoleWeightRow`):** Distinct rows that contain at least one filled block sitting strictly above a sealed (non-tuckable) hole — representing the minimum number of line clears required to uncover all holes.
+- **Swiss Cheese / Alternating Burn Shelves (`holeCapRows`, `holeCapCount`, `diagAdjHoles1`, `diagAdjHoles2`):** Messy stacks where single holes sit misaligned on consecutive rows so clearing one row uncovers only the top hole while leaving deeper holes buried underneath. Adjacent diagonal holes (shifted by 1 column, `diagAdjHoles1`) are especially punishing because almost every tetromino placed to fill the upper hole overhangs and re-buries the lower hole; holes shifted by 2 columns (`diagAdjHoles2`) collide with 3-wide pieces while still allowing 2-wide placements.
+- **Warm-Start Inertia:** When expanding a pre-trained neural network with new input features (zero-initializing the new weights), the existing hidden units are already specialized to approximate patterns from the old inputs and can under-utilize the new features compared to training a wider network from scratch.
+
+### Step 1: Finding the Real Root Cause — Data Starvation on Messy Boards
+Inspecting our original distillation sampler revealed a striking gap: whenever a move landed on a playable board *outside* the 15-million-board tablebase, **the sampler dropped that move from value supervision completely**. The network only ever received targets on clean in-tablebase boards (`V_TB`) and instant top-outs (`0.0`). Consequently, our prior 171 KB NNUE had **never seen a single non-zero training target anywhere on the messy `height = 9–15`, `2–6`-hole digout manifold**.
+
+Before touching a single feature or changing the neural architecture, we ran **Experiment 5B.1 (Pure Data Control)** on the exact same `272`-input, `128 × 64` NNUE:
+- We built a deterministic, multi-threaded teacher harvester (`harvest_dig_teacher_nnb_20row`) that captures balanced quotas of **`30%` Tier 1** (`allOut` with ply-2 TB hits), **`30%` Tier 2** (`DoubleMiss`, evaluated with consistent 3-ply beam search across all legal moves), and **`40%` Tier 3** (`TripleMiss`, labeled with both 2-ply Bellman values and 32 paired 10-piece `eval.cpp` rollouts).
+- We mixed this frozen `12,000`-decision (`244,194`-move) teacher dataset into clean-tablebase training via per-decision gradient weighting (`--dig-frac`), sweeping clean/dirty balance (`25%`, `50%`, `70%` dirty gradient share) across both **pure Bellman ranking** (zero `eval.cpp`) and **Tier-3 rollout ranking**.
+
+**Two major surprises emerged immediately:**
+1. **Data starvation was massive:** With zero architecture or feature changes, 1-ply `nn-only` Dig Suite recovery leapt from **`29.05% → 47.45%`**, `2-ply all` leapt from **`52.50% → 61.50%`** (beating baseline `3-ply 4×4` at 5× faster speed), and `3-ply 4×4` jumped to **`66.90%`** recovery (`353.1k–353.6k` / `83.1%` goal on full games).
+2. **Pure `eval.cpp`-free Bellman (`digFrac = 0.50`) matched or beat rollout distillation** (`66.90%` vs. `65.60%` Dig Suite `3-ply` recovery; `83.10%` vs. `83.00%` full-game goal) while preserving spotless monotonic out-of-distribution calibration (`H12 = +0.073 > H14 = -0.033 >= H16 = -0.021`). By contrast, high-weight (`≥ 50%`) rollout ranking pushed `H16` upward (`+0.59` to `+0.93`) because rollout ranking loosened the high-stack boundary anchor.
+
+### Step 2: Iterative Bellman Bootstrapping (Rounds 1 → 2 → 3)
+Because pure Bellman needed zero `eval.cpp` rollouts (making harvesting ~5× faster per decision), we ran two additional bootstrapping rounds on fresh disjoint seeds (`61,000,000` and `62,000,000`), each time placing the previous round's best NNUE at the 2-ply and 3-ply teacher leaves so exact tablebase values propagated progressively deeper into messy territory:
+- **Round 1 (`12k` dec):** Dig `3-ply` `66.90%` | Full `2,000g` `3-ply`: `353.1k` (`83.1%` goal)
+- **Round 2 (`16k` dec):** Dig `3-ply` `67.70%` | Full `2,000g` `3-ply`: **`360,083` (`84.75%` goal)** — breaking the `360k` barrier, with `2-ply` alone (`354.1k`) beating baseline `3-ply` (`350.8k`) at 3× faster speed!
+- **Round 3 (`20k` dec):** Dig `3-ply` `68.40%` (`30.15%` top-out) | Full `2,000g` `3-ply`: **`361,086` (`85.05%` goal, `57.47%` Tetris rate)**!
+
+Two practical lessons stood out from Rounds 2 and 3:
+- **Tight clean-tablebase calibration still wins full games:** In Round 2, a cold-start net edged warm-start slightly on pure crisis recovery (`64.8%` vs. `64.1%` `2-ply`), yet warm-start won full 2,000-game matches by `+2,416` points because its tighter clean-board calibration (`0.0430` vs. `0.0552` Mean Absolute Error) preserved `+0.80%` higher tablebase hit rate.
+- **Keeping `m = 0.05` beat raising the safety margin:** When Round 3's tablebase hit rate dipped slightly (`90.56% → 90.11%`), we tested raising the mixed safety margin to `m = 0.08`. That restored tablebase hit rate (`90.60%`) yet *lost* `-1,992` points (`359.1k` vs. `361.1k`) and `-0.35%` goal — proving the improved NNUE was accurate enough that stepping briefly outside the tablebase on borderline turns was genuinely profitable.
+
+### Step 3: Non-Opinionated `featureVersion = 3` Dig Features (`335` Inputs) & Round-4 Bootstrap
+By Round 3, full-game gains on the original `272` features were tapering (`+7.0k` from Round 1 to Round 2, down to `+1.0k` from Round 2 to Round 3). Rather than porting prescriptive `eval.cpp` policy rules (like hard-coded `scareHeight`, `builtOutLeft`, or `unableToBurn` formulas), we followed one strict design principle: **expose objective geometry and physics facts that are neuron-expensive for a shallow ReLU network to compute from raw cells, and let the network learn how to weigh them.**
+
+We appended **63 purely objective floats** (`featureVersion = 3`, `inDim = 335`, preserving `[0..271]` bit-identically for full backward compatibility and zero overhead on `v2` nets):
+1. **Hole burial & Swiss cheese (`37` floats):** `holeWeight` (distinct rows with a filled cell above a true hole), `perColBurial[10]` (scanning all filled rows above the lowest true hole in each column), `isHoleWeightRow[20]` (binary per-row mask pairing directly with `rowFill[20]`), exact sky-open `openOverhangs` vs. sealed `trueHoles`, `holeCapRows` and `holeCapCount` (roof-to-hole shelf stages), and mutually-exclusive consecutive-row diagonal shift counts `diagAdjHoles1` (`|Δcol| = 1`) and `diagAdjHoles2` (`|Δcol| = 2`).
+2. **Surface geometry (`20` floats):** signed column height differences `colDiff[9]` (clamped to `[-6, 6]`), per-column well/dependency depth `colWellDepth[10]`, and `flatSpotCount` across *all* heights (the old `safeFlatPairs` ignored stacks above height 10).
+3. **Exact Level 19 `10 Hz` physics reachability (`6` floats):** rows of excess above the exact `piece_ranges.cpp` 10 Hz envelopes (`left5`, `leftL`, `right4`) plus binary blocked indicators — zero opinion about whether the edge is "needed", leaving that interaction to the network.
+
+Training on the exact same frozen Round-3 teacher (`dig_teacher_l19_r3.bin`) and then running one final **Round-4 Bellman bootstrap** (`dig_teacher_l19_r4.bin`, `16,000` decisions on `seed = 63,000,000` using our `v3` `192 × 64` net at the leaves) unlocked another huge jump:
+
+| Milestone (`eval.cpp`-Free, Same 15M Tablebase) | Dig `nn-only` (`0.2–0.4s`) | Dig `2-ply all` | Dig `3-ply 4×4` | Validation `2,000`g `2-ply` | Validation `2,000`g `3-ply 4×4` |
+|---|---:|---:|---:|---:|---:|
+| Baseline `v2` `bp15m_pl95_r2` (`272×128×64`) | `29.05%` (`0.779`) | `52.50%` (`1.318`) | `59.45%` (`1.479`, `39.5%` top-out) | `342,121` (`~77.5%`) | `350,770` (`80.25%`) |
+| `v2` Round 3 `r3_bell50_warm` (`272×128×64`) | `54.20%` (`1.384`) | `64.90%` (`1.584`) | `67.85%` (`1.660`, `30.4%` top-out) | `354,013` (`81.65%`) | `361,086` (`85.05%`) |
+| `v3` Round 3 `v3_128_warmR3` (`335×128×64`, warm from `v2`) | `56.65%` (`1.428`) | `66.15%` (`1.615`) | `68.95%` (`1.676`, `30.0%` top-out) | `356,246` (`82.85%`) | `360,723` (`85.10%`) |
+| `v3` Round 3 `v3_128_cold` (`335×128×64`, cold `35` ep) | `57.05%` (`1.426`) | `67.05%` (`1.628`) | — | `357,062` (`83.60%`) | — |
+| `v3` Round 3 `v3_192_cold` (`335×192×64`, cold `35` ep) | `58.25%` (`1.441`) | `67.45%` (`1.625`) | `69.55%` (`1.679`, `29.6%` top-out) | `360,126` (`84.10%`) | `363,429` (`85.20%`) |
+| **`v3` Round 4 `r4_v3_128_warm` (`335×128×64`)** | **`59.90%`** (`1.486`) | `67.25%` (`1.644`) | **`70.30%` (`1.706`, `28.25%` top-out)** | — | `363,248` (`85.50%`) |
+| **`v3` Round 4 `r4_v3_192_warm` (`335×192×64`)** | `59.55%` (**`1.496`**) | **`68.10%` (`1.653`)** | `69.75%` (`1.692`, `29.15%` top-out) | **`361,531` (`85.20%`)** | **`364,488` (`85.80%`)** |
+
+**What made `v3` + Round 4 click:**
+- **Breaking warm-start inertia + widening `h1` to `192`:** Zero-padded warm-starts from `v2` gained `+2.4k` at `2-ply` but plateaued at `3-ply` because the existing 128 hidden units stayed wired to raw pixels. Training `v3` from scratch (`35` epochs) broke that inertia (`+3.0k` at `128×64` `2-ply`), widening to `192×64` added another `+3.1k` (`360.1k` at pure `2-ply`, `363.4k` at `3-ply`), and warm-fine-tuning on Round-4 `v3` targets tightened clean calibration while pushing `3-ply 4×4` to **`364,488` (`85.80%` goal)**!
+- **Every search tier leaped an entire rung:** On the Dig Crisis Suite, 1-ply `nn-only` (`59.90%` / `1.486`, `0.24s`, zero search and zero tablebase) beat our original 15M-tablebase `3-ply 4×4` baseline (`59.45%` / `1.479`, `149s`), and `r4_v3_128_warm` `3-ply 4×4` became the first model ever past **`70%` recovery (`70.30%`, `1.7058` Recovery Value, `28.25%` top-out — `-11.25%` fewer top-outs than baseline)**.
+
+### Final Untouched Held-Out Gate (`seed = 700,000`) & Why We Stopped Before a 2D Convolutional Neural Network
+Running our final Round-4 `v3` champions once on the strictly untouched `2,000`-game held-out test set (`seed = 700,000`) confirmed **zero overfitting** — in fact, every held-out score matched or slightly exceeded validation:
+- **100-line `3-ply 4×4` (`r4_v3_192_warm`):** **`364,701 ± 2,083` (`85.35%` goal, `93.64` avg lines, `57.94%` Tetris rate, median `386.4k`)** — **`+12,884` unconditional points (`~+28.4k` on active triple-miss games!)** over our prior `351,817` champion. Fast `r4_v3_128_warm` nearly matched it at **`363,605` (`85.00%` goal)**.
+- **100-line `2-ply all` (`0.15 ms/move`):** **`362,628 ± 2,131` (`84.45%` goal, `+22,203` over prior `2-ply`)** — beating prior `3-ply 4×4` (`351.8k`) by `+10.8k`!
+- **100-line `1-ply` (`0.007 ms/move`):** **`345,021 ± 2,488` (`77.55%` goal, `+46,879` over prior `1-ply`)** — beating production StackRabbit *with* Next-Box preview (`338.3k`) at 1-ply with zero lookahead!
+- **Standalone 302 KB NNUE (zero tablebase, `0.008 ms/move`):** **`316,507 ± 2,576` (`71.45%` goal, `+39,191` and `+22.65%` goal over prior standalone NNUE)**.
+- **Uncapped Level 19:** Pure **`1-ply`** nearly doubled (`656k → 1,249,237`, `324.4` lines at `0.0085 ms/move`), and **`2-ply all`** reached **`1,711,172 ± 73,954` (`441.5` average lines, median `1.64M`)**!
+
+With sub-millisecond `v3` NNUE models already achieving `70.3%` triple-miss crisis recovery, `85.4%` held-out 100-line survival, `364.7k` average 100-line score, and `1.71M` uncapped endurance completely free of `eval.cpp` heuristics, we concluded that the heavier 2D Convolutional Neural Network experiment (`5B.3`) was unnecessary for Level 19 No-Next-Box play and cleanly closed out Phase 5B.

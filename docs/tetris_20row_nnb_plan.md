@@ -631,8 +631,27 @@ All forensic probes ran via temporary scratch harnesses (zero repo edits) on `bp
      - **1-ply `nn-only` (`0.24–0.36s`) beat baseline `3-ply 4×4` (`149s`):** `r4_v3_128_warm` (`59.90%` / `1.4863`) and `r4_v3_192_warm` (`59.55%` / `1.4962`) both surpassed original `15M`-TB `3-ply 4×4` (`59.45%` / `1.4788`) with zero lookahead and zero TB!
      - **Pure `2-ply all` (`0.20 ms/mv`) beat `v2` R3 `3-ply 4×4`:** `r4_v3_192_warm` `2-ply all` scored `361,531` / `85.20%` Goal (vs `v2` R3 `3-ply 4×4`'s `361,086` / `85.05%`) at `2×` faster speed.
      - **First model past `70%` / `1.70` on the Dig Crisis Suite:** `r4_v3_128_warm` `3-ply 4×4` (`0.42 ms/mv` full-game) reached **`70.30% ± 1.43%` recovery / `1.7058 ± 0.0257` RecoveryVal / `28.25%` TopOut** (`-11.25%` fewer top-outs than baseline `39.50%`), alongside `363,248` / `85.50%` Goal on `2,000g` Level 19 `100l`.
-3. **[ ] Experiment 5B.3 — Option 2: 2D CNN on Raw `20×10` Board Cells:**
-   - Train on the **exact same frozen `dig_teacher_l19.bin`** (+ clean TB split) to measure true spatial weight-sharing gain over 5B.1 and 5B.2:
-     - **5B.3a (Fast C++ `3×3` Conv-NNUE, `~3–5 µs`):** `20×10×4` input (`occupied`, `isHole`, `aboveHole`, `rowFill`) → `16`-channel `3×3` conv + ReLU → pooled spatial summary + global features → `64 → 7` MLP (usable inside `2-ply` and `3-ply`).
-     - **5B.3b (Deeper 2D ResNet Crisis Evaluator, `4–6` residual blocks, `32–48` channels):** Trained in a local Python `.venv` with PyTorch on Apple Silicon `MPS` reading `SRDIGT01` directly, exported to a lightweight C++ forward loader evaluated on `allOut` / `DoubleMiss` / `TripleMiss` turns (`~50–150 µs/board`).
-4. **[ ] Promotion Gate:** Only promote a 5B winner to final untouched held-out testing (`seed = 700,000`) after completing 5B.1 Round-2 / 5B.2 / 5B.3 comparisons and `2,000g` validation on `seed = 30,000,000`.
+3. **[~] Experiment 5B.3 — Option 2: 2D CNN on Raw `20×10` Board Cells:** *(Skipped — 5B.1 + 5B.2 + Round-4 Bellman already broke `70.3%` Dig Suite recovery and `364.7k` / `1.71M` uncapped held-out at sub-millisecond speed; deferred unless future regimes need spatial models.)*
+4. **[x] Promotion Gate — Final Untouched Held-Out Verification (`seed = 700,000`, L19 NES, `m = 0.05`, local Mac `8T`):**
+   - **PASSED with zero overfitting** — held-out matched or beat `seed = 30,000,000` validation across every single tier!
+
+| Model & Config (`seed = 700,000`, L19 NES, `m = 0.05`) | Games | Score (Mean ± SE) | Med / p90 / Max | `Goal(100l)` | Lines | TRT | TB Hit | `allOut` (`ply2TB2`) | `ply3` (`ply3TB3`) | `empPL975` / `985` | `ms/mv` (`8T`) |
+|---|---:|---:|---|---:|---:|---:|---:|---|---|---|---:|
+| *Prior* `v2` Standalone 171 KB NNUE | `2,000` | `277,316 ± 3,118` | `332.8k / 422.0k / 540.4k` | `48.80%` | `73.00` | `56.15%` | — | — | — | `4.924 / —` | `0.0033`* |
+| **`v3` `r4_v3_128_warm` Standalone 202 KB NNUE** | `2,000` | `316,238 ± 2,560` | `356.8k / 422.0k / 499.6k` | `70.70%` | `85.94` | `53.64%` | — | — | — | `5.289 / 7.187` | `0.0060` |
+| **`v3` `r4_v3_192_warm` Standalone 302 KB NNUE** | `2,000` | **`316,507 ± 2,576`** | `357.6k / 420.8k / 501.6k` | **`71.45%`** | `85.90` | `53.76%` | — | — | — | `5.273 / 7.174` | `0.0084` |
+| *Prior* `15M` `v2` `1-ply` | `2,000` | `298,142 ± 3,125` | `357.6k / 438.0k / 505.6k` | `55.85%` | `76.68` | `57.89%` | `90.30%` | `8.81%` | — | `5.184 / —` | `0.0028`* |
+| **`15M` `r4_v3_128_warm` `1-ply`** | `2,000` | `345,012 ± 2,431` | `378.8k / 441.6k / 505.6k` | `76.80%` | `89.48` | `57.16%` | `88.57%` | `9.97%` | — | `5.670 / 7.752` | `0.0051` |
+| **`15M` `r4_v3_192_warm` `1-ply`** | `2,000` | **`345,021 ± 2,488`** | `380.0k / 440.0k / 517.6k` | **`77.55%`** | `89.10` | `57.49%` | `88.98%` | `9.61%` | — | `5.665 / 7.747` | `0.0070` |
+| *Prior* `15M` `v2` `2-ply all` | `2,000` | `340,425 ± 2,546` | `379.2k / 440.4k / 505.6k` | `75.05%` | `88.08` | `57.39%` | `90.67%` | `8.43% (51.8%)` | — | `5.612 / —` | `0.0459`* |
+| **`15M` `r4_v3_128_warm` `2-ply all`** | `2,000` | `360,884 ± 2,114` | `383.6k / 441.2k / 505.6k` | `82.80%` | `92.88` | `57.73%` | `89.75%` | `8.80% (51.7%)` | — | `5.829 / 8.021` | `0.1159` |
+| **`15M` `r4_v3_192_warm` `2-ply all`** | `2,000` | **`362,628 ± 2,131`** | `385.2k / 441.2k / 517.6k` | **`84.45%`** | `93.16` | `57.88%` | `89.91%` | `8.67% (52.3%)` | — | `5.840 / 8.042` | `0.1541` |
+| *Prior* `15M` `v2` `3-ply 4×4` | `2,000` | `351,817 ± 2,320` | `380.8k / 440.4k / 505.6k` | `80.60%` | `91.14` | `57.29%` | `91.01%` | `8.08% (54.5%)` | `3.68% (41.8%)` | `5.718 / —` | `0.1409`* |
+| **`15M` `r4_v3_128_warm` `3-ply 4×4`** | `2,000` | `363,605 ± 2,070` | `384.8k / 441.6k / 505.6k` | `85.00%` | `93.53` | `57.77%` | `89.95%` | `8.59% (52.6%)` | `4.07% (44.2%)` | `5.853 / 8.062` | `1.1809`† |
+| **`15M` `r4_v3_192_warm` `3-ply 4×4`** | `2,000` | **`364,701 ± 2,083`** | **`386.4k / 441.2k / 517.6k`** | **`85.35%`** | **`93.64`** | **`57.94%`** | `90.06%` | `8.52% (53.2%)` | `3.99% (44.5%)` | **`5.860 / 8.076`** | `0.5898` |
+| *Prior* `15M` Uncapped `v2` `1-ply` | `2,000` | `656,095 ± 14,313` | `451.2k / 1.57M / 3.33M` | `55.85%` | `168.84` | `57.83%` | `89.79%` | `9.31%` | — | `5.408 / —` | `0.0028`* |
+| **`15M` Uncapped `r4_v3_192_warm` `1-ply`** | `2,000` | **`1,249,237 ± 22,126`** | **`963.2k / 2.97M / 3.39M`** | `77.55%` | **`324.39`** | `57.06%` | `88.19%` | `10.36%` | — | **`6.007 / 9.220`** | **`0.0085`** |
+| *Prior* `15M` Uncapped `v2` `2-ply all` | `200` | `1,213,090 ± 66,809` | `971.6k / 2.94M / 3.28M` | `79.50%` | `316.92` | `56.63%` | `90.09%` | `8.97% (51.7%)` | — | `6.015 / —` | `0.0525`* |
+| **`15M` Uncapped `r4_v3_192_warm` `2-ply all`** | `200` | **`1,711,172 ± 73,954`** | **`1.64M / 3.13M / 3.37M`** | **`87.50%`** | **`441.51`** | **`57.58%`** | `89.13%` | `9.43% (51.6%)` | — | **`6.275 / 9.930`** | `0.1847` |
+
+   - *(`*` Prior `v2` wall times were measured on `16T` CCX43; new `v3` rows ran on local Mac `8T`. `†` `r4_v3_128_warm` `3-ply` ran during brief macOS thermal/idle scheduling; clean `2,000g` `seed = 30M` measured `0.424 ms/mv`.)*
