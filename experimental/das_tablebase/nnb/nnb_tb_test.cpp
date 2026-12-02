@@ -8,6 +8,7 @@
 #include "../nnue_20row.hpp"
 #include "../tablebase_io_20row.hpp"
 #include "nnb_cli_utils.hpp"
+#include "nnb_dig_suite_20row.hpp"
 #include "nnb_eval_20row.hpp"
 #include "nnb_io_20row.hpp"
 #include "nnb_nnue_20row.hpp"
@@ -1925,6 +1926,175 @@ void testDistillationTrainingAndEvaluation(const std::filesystem::path &tmpDir) 
   printf("  [PASS] Test 7: Distillation sampling (Round 0 & guided), training, & evaluation\n");
 }
 
+void testDigSuiteFormatAndPlayability(const std::filesystem::path &tmpDir) {
+  ++gTestsRun;
+
+  // Build two states: one clean playable board and one >=10-hole board outside K16-Opt2c.
+  das::nnb::DigState20 s0{};
+  s0.rows[18] = 0x3F0U;
+  s0.rows[19] = 0x3E0U;
+  s0.curPiece = 4;  // T
+  s0.prevPiece = 1; // O
+  s0.maxHeight = das::nnb::boardMaxHeight20(s0.rows);
+  s0.numHoles = das::nnb::countBoardHoles20(s0.rows);
+  s0.sourceGame = 7U;
+  CHECK(s0.maxHeight == 2 && s0.numHoles == 1);
+  CHECK(das::nnb::isPlayableDigState20(das::Board20::fromRows(s0.rows), s0.curPiece,
+                                       das::GRAVITY_L19));
+
+  das::nnb::DigState20 s1{};
+  for (int r = 8; r < das::BOARD_ROWS; ++r) {
+    s1.rows[r] = (r == 8) ? 0x3FEU : 0x2AAU; // 11 rows x 4 holes under row 8 -> >10 holes!
+  }
+  s1.curPiece = 0; // I
+  s1.prevPiece = -1;
+  s1.maxHeight = das::nnb::boardMaxHeight20(s1.rows);
+  s1.numHoles = das::nnb::countBoardHoles20(s1.rows);
+  s1.sourceGame = 42U;
+  CHECK(s1.maxHeight == 12 && s1.numHoles >= 10);
+  das::BoardKey k1{};
+  CHECK(!das::encodeBoardKey(s1.rows, k1)); // Confirms raw SRDIG001 preserves !fitsKey boards!
+  CHECK(das::nnb::isPlayableDigState20(das::Board20::fromRows(s1.rows), s1.curPiece,
+                                       das::GRAVITY_L19));
+
+  // Case (a): 0 legal moves (solid board) fails isPlayableDigState20.
+  uint16_t deadRows[das::BOARD_ROWS];
+  std::fill(deadRows, deadRows + das::BOARD_ROWS, das::FULL_ROW_MASK);
+  CHECK(!das::nnb::isPlayableDigState20(das::Board20::fromRows(deadRows), 0, das::GRAVITY_L19));
+
+  // Case (b): Exactly 1 legal move (O-piece trapped in 2-wide center shaft cols 4..5) fails.
+  uint16_t oneMoveRows[das::BOARD_ROWS];
+  std::fill(oneMoveRows, oneMoveRows + das::BOARD_ROWS, static_cast<uint16_t>(0x3CFU));
+  const das::Board20 oneMoveBoard = das::Board20::fromRows(oneMoveRows);
+  das::PlacementList plCheck;
+  das::findPlacements10Hz(oneMoveBoard, 1 /*O*/, das::GRAVITY_L19, plCheck);
+  CHECK(plCheck.count == 1);
+  CHECK(!das::nnb::isPlayableDigState20(oneMoveBoard, 1 /*O*/, das::GRAVITY_L19));
+
+  // Case (c): >=2 legal ply-1 moves, but every landing blocks spawn cols 4..5 on row 0 so all
+  // 7 next pieces die on ply 2 -> must fail isPlayableDigState20.
+  uint16_t ply2DeadRows[das::BOARD_ROWS];
+  ply2DeadRows[0] = 0x000U;
+  for (int r = 1; r < das::BOARD_ROWS; ++r) {
+    ply2DeadRows[r] = 0x3FEU; // Row 1 blocks cols 0..8; I-piece horizontal lands on row 0!
+  }
+  const das::Board20 ply2DeadBoard = das::Board20::fromRows(ply2DeadRows);
+  das::findPlacements10Hz(ply2DeadBoard, 0 /*I*/, das::GRAVITY_L19, plCheck);
+  CHECK(plCheck.count >= 2);
+  CHECK(!das::nnb::isPlayableDigState20(ply2DeadBoard, 0 /*I*/, das::GRAVITY_L19));
+
+  // Round-trip write & load via makeDigSuiteHeader.
+  const das::nnb::DigSuiteHeader hdr = das::nnb::makeDigSuiteHeader(
+      2U, 19, das::RngMode::Nes, das::DiscountMode::PerLine, 0.95, 40000000ULL);
+  const std::string path = (tmpDir / "test_dig.dig.bin").string();
+  std::string err;
+  CHECK(das::nnb::writeDigSuite(path, hdr, {s0, s1}, &err));
+  das::nnb::DigSuiteHeader loadedHdr{};
+  std::vector<das::nnb::DigState20> loaded;
+  CHECK(das::nnb::loadDigSuite(path, loadedHdr, loaded, &err));
+  CHECK(loadedHdr.count == 2U && loaded.size() == 2U && loadedHdr.gamma == 0.95);
+  CHECK(std::memcmp(&loaded[0], &s0, sizeof(s0)) == 0);
+  CHECK(std::memcmp(&loaded[1], &s1, sizeof(s1)) == 0);
+
+  // Symmetric writer validation rejects invalid records and headers upfront.
+  const std::string badPath = (tmpDir / "bad_dig.dig.bin").string();
+  {
+    das::nnb::DigState20 badBits = s0;
+    badBits.rows[19] = 0x400U;
+    CHECK(!das::nnb::writeDigSuite(badPath, hdr, {badBits, s1}, &err));
+
+    das::nnb::DigState20 fullRow = s0;
+    fullRow.rows[19] = das::FULL_ROW_MASK;
+    CHECK(!das::nnb::writeDigSuite(badPath, hdr, {fullRow, s1}, &err));
+
+    das::nnb::DigState20 badPiece = s0;
+    badPiece.curPiece = 7;
+    CHECK(!das::nnb::writeDigSuite(badPath, hdr, {badPiece, s1}, &err));
+
+    das::nnb::DigSuiteHeader badMagic = hdr;
+    badMagic.magic[7] = '9';
+    CHECK(!das::nnb::writeDigSuite(badPath, badMagic, {s0, s1}, &err));
+
+    das::nnb::DigSuiteHeader badRes = hdr;
+    badRes.reserved0 = 1U;
+    CHECK(!das::nnb::writeDigSuite(badPath, badRes, {s0, s1}, &err));
+  }
+
+  // Hostile raw-file rejection & transactional preservation of loadedHdr/loaded on every failure.
+  auto writeRaw = [&](const das::nnb::DigSuiteHeader &h, const std::vector<das::nnb::DigState20> &v,
+                      size_t extraBytes = 0) {
+    std::ofstream out(badPath, std::ios::binary | std::ios::trunc);
+    out.write(reinterpret_cast<const char *>(&h), sizeof(h));
+    if (!v.empty()) {
+      out.write(reinterpret_cast<const char *>(v.data()),
+                static_cast<std::streamsize>(v.size() * sizeof(das::nnb::DigState20)));
+    }
+    for (size_t i = 0; i < extraBytes; ++i) {
+      out.put('\0');
+    }
+  };
+  auto checkHostileFailsTransactionally = [&]() {
+    CHECK(!das::nnb::loadDigSuite(badPath, loadedHdr, loaded, &err));
+    CHECK(loadedHdr.count == 2U && loaded.size() == 2U);
+    CHECK(std::memcmp(&loaded[0], &s0, sizeof(s0)) == 0);
+  };
+
+  {
+    das::nnb::DigSuiteHeader h = hdr;
+    h.magic[0] = 'X';
+    writeRaw(h, {s0, s1});
+    checkHostileFailsTransactionally();
+  }
+  {
+    das::nnb::DigSuiteHeader h = hdr;
+    h.version = 99U;
+    writeRaw(h, {s0, s1});
+    checkHostileFailsTransactionally();
+  }
+  {
+    das::nnb::DigSuiteHeader h = hdr;
+    h.count = 0U;
+    writeRaw(h, {});
+    checkHostileFailsTransactionally();
+  }
+  {
+    das::nnb::DigSuiteHeader h = hdr;
+    h.reserved0 = 42U;
+    writeRaw(h, {s0, s1});
+    checkHostileFailsTransactionally();
+  }
+  {
+    das::nnb::DigSuiteHeader h = hdr;
+    h.gamma = std::numeric_limits<double>::quiet_NaN();
+    writeRaw(h, {s0, s1});
+    checkHostileFailsTransactionally();
+  }
+  {
+    writeRaw(hdr, {s0, s1}, 1); // Oversized file
+    checkHostileFailsTransactionally();
+  }
+  {
+    das::nnb::DigState20 badBits = s0;
+    badBits.rows[19] = 0x400U;
+    writeRaw(hdr, {badBits, s1});
+    checkHostileFailsTransactionally();
+  }
+  {
+    das::nnb::DigState20 fullRow = s0;
+    fullRow.rows[19] = das::FULL_ROW_MASK;
+    writeRaw(hdr, {fullRow, s1});
+    checkHostileFailsTransactionally();
+  }
+  {
+    das::nnb::DigState20 badPiece = s0;
+    badPiece.prevPiece = 7;
+    writeRaw(hdr, {badPiece, s1});
+    checkHostileFailsTransactionally();
+  }
+
+  printf("  [PASS] Test 8: SRDIG001 dig suite I/O, !fitsKey preservation & playability guards\n");
+}
+
 } // namespace
 
 int main() {
@@ -1938,6 +2108,7 @@ int main() {
   testAllOutPly2Expectimax(tmpDir);
   testAllOutPly3BeamExpectimax(tmpDir);
   testDistillationTrainingAndEvaluation(tmpDir);
+  testDigSuiteFormatAndPlayability(tmpDir);
 
   std::error_code ec;
   std::filesystem::remove_all(tmpDir, ec);
