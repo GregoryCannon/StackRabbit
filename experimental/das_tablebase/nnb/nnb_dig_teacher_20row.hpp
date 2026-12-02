@@ -517,7 +517,7 @@ inline DigTieredValReport evaluateDigTeacherSplit(const NnbDasNet &net,
     const size_t end =
         (valData.size() * static_cast<size_t>(tid + 1)) / static_cast<size_t>(threads);
     Acc loc{};
-    float x[NN_INPUT_DIM];
+    float x[NNB_MAX_INPUT_DIM];
     auto addChildErr = [&](int b, double err) noexcept {
       loc.absErr[b] += std::abs(err);
       loc.sqErr[b] += err * err;
@@ -543,7 +543,7 @@ inline DigTieredValReport evaluateDigTeacherSplit(const NnbDasNet &net,
 
       for (size_t m = 0; m < d.moves.size(); ++m) {
         const auto &mv = d.moves[m];
-        extractNnFeatures20(mv.afterRows.data(), x, nullptr);
+        extractNnbFeatures20(mv.afterRows.data(), net.featureVersion, x);
         const double uPred = static_cast<double>(net.forwardFeaturesSlot(x, slot));
         if (!std::isfinite(uPred)) {
           loc.sawNonFinite = true;

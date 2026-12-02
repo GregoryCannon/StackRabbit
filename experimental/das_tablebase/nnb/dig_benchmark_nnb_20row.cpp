@@ -475,8 +475,9 @@ int runEval(const das::nnb::DigSuiteHeader &hdr, const std::vector<das::nnb::Dig
          das::nnb::nnbModeName(tb.mode()), tb.size(), tb.gamma(),
          das::discountModeName(tb.discountMode()));
   if (nn != nullptr) {
-    printf("  Agent NN:  mode=%s, arch=%dx%dx%d, rng=%s\n", das::nnb::nnbModeName(nn->mode()),
-           nn->h1, nn->h2, nn->outDim, das::rngModeName(nn->rngMode));
+    printf("  Agent NN:  mode=%s, fv=%u, arch=%dx%dx%dx%d, rng=%s\n",
+           das::nnb::nnbModeName(nn->mode()), nn->featureVersion, nn->inDim, nn->h1, nn->h2,
+           nn->outDim, das::rngModeName(nn->rngMode));
   }
   printf("  RecoveryVal: %.4f +/- %.4f (cluster-SE over %zu boards)\n", meanVal, valSe, nStates);
   printf("  Recovered(V>=%.2f): %.2f%% +/- %.2f%% | TopOut: %.2f%% | Timeout: %.2f%% | AnyTB: "

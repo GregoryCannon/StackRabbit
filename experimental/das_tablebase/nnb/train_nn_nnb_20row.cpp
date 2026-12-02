@@ -24,8 +24,11 @@ void printUsage(FILE *stream, const char *prog) {
   fprintf(stream,
           "Usage: %s --tb=NNB_TB_PATH --out=OUT_NN_PATH [options]\n"
           "  --guide-nn=PATH          Optional prior SRNNN002 NNUE for out-of-TB guidance\n"
-          "  --init-nn=PATH           Optional warm-start SRNNN002 matching mode & h1/h2\n"
+          "  --init-nn=PATH           Optional warm-start SRNNN002 matching mode & h1/h2 "
+          "(v2 auto-expands to v3 when --feature-version=3)\n"
           "  --init-scale=F           Optional W3+b3 scale for --init-nn (default 1.0)\n"
+          "  --feature-version=2|3    Input feature version: 2=272 base, 3=335 dig+surface+reach "
+          "(default 2, or matches --init-nn)\n"
           "  --h1=N                   Hidden layer 1 width (default 128)\n"
           "  --h2=N                   Hidden layer 2 width (default 64)\n"
           "  --games=N                Rollout games for training dataset (default 4000)\n"
@@ -121,6 +124,8 @@ int main(int argc, char **argv) {
   std::string outPath;
   double initScale = 1.0;
   bool hasInitScale = false;
+  uint32_t featureVersion = das::nnb::NNB_FEATURE_VERSION_V2;
+  bool hasFeatureVersion = false;
   double digFrac = 0.50;
   bool hasDigFrac = false;
   das::nnb::DigRankSource digRankSource = das::nnb::DigRankSource::Bellman;
@@ -171,6 +176,21 @@ int main(int argc, char **argv) {
         return 1;
       }
       hasInitScale = true;
+      continue;
+    }
+    if (tryPrefix(arg, "--feature-version=", val)) {
+      if (!markUniqueFlag(seenFlags, "--feature-version")) {
+        return 1;
+      }
+      int fvInt = 0;
+      if (!parseStrictInt(val, fvInt)
+          || fvInt < 0
+          || !das::nnb::isValidNnbFeatureVersion(static_cast<uint32_t>(fvInt))) {
+        fprintf(stderr, "Error: invalid --feature-version (expected 2 or 3)\n");
+        return 1;
+      }
+      featureVersion = static_cast<uint32_t>(fvInt);
+      hasFeatureVersion = true;
       continue;
     }
     if (tryPrefix(arg, "--out=", val)) {
@@ -539,13 +559,28 @@ int main(int argc, char **argv) {
       return 1;
     }
     if (net.outDim != outDim || net.h1 != trainCfg.h1 || net.h2 != trainCfg.h2) {
-      fprintf(stderr, "Error: --init-nn dims (%dx%dx%d) do not match (%dx%dx%d)\n", net.h1, net.h2,
-              net.outDim, trainCfg.h1, trainCfg.h2, outDim);
+      fprintf(stderr, "Error: --init-nn h1/h2/outDim (%dx%dx%d) do not match (%dx%dx%d)\n", net.h1,
+              net.h2, net.outDim, trainCfg.h1, trainCfg.h2, outDim);
       return 1;
     }
     if (net.rngMode != tb.rngMode()) {
       fprintf(stderr, "Error: --init-nn rng (%s) does not match --tb rng (%s)\n",
               das::rngModeName(net.rngMode), das::rngModeName(tb.rngMode()));
+      return 1;
+    }
+    if (!hasFeatureVersion) {
+      featureVersion = net.featureVersion;
+    } else if (net.featureVersion == das::nnb::NNB_FEATURE_VERSION_V2
+               && featureVersion == das::nnb::NNB_FEATURE_VERSION_V3) {
+      net = net.expandV2ToV3();
+      if (!net.isLoaded()) {
+        fprintf(stderr, "Error: failed expanding --init-nn from v2 to v3\n");
+        return 1;
+      }
+      fprintf(stderr, "[nnb-nn] Expanded --init-nn from fv=2 (272) -> fv=3 (335) zero-padded\n");
+    } else if (net.featureVersion != featureVersion) {
+      fprintf(stderr, "Error: --init-nn featureVersion (%u) cannot be converted to %u\n",
+              net.featureVersion, featureVersion);
       return 1;
     }
     if (initScale != 1.0) {
@@ -649,15 +684,18 @@ int main(int argc, char **argv) {
 
   const double sampleSec =
       std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-  printf("Sampled NNB distillation (%s, rng=%s, outDim=%d, E[V_tb(0)]=%.4f) in %.2fs:\n"
+  printf("Sampled NNB distillation (%s, rng=%s, fv=%u, arch=%dx%dx%dx%d, E[V_tb(0)]=%.4f) in "
+         "%.2fs:\n"
          "  train=%zu dec (clean=%zu w=%.3f, games=%d, parentInTb=%zu, rank=%zu, supChild=%zu, "
          "termChild=%zu, H>=12=%zu)\n"
          "  val=%zu dec (parentInTb=%zu, rank=%zu, H>=12=%zu)\n",
-         das::nnb::nnbModeName(tbMode), das::rngModeName(tbRng), outDim, tbEmptyVal, sampleSec,
-         trainData.size(), trStats.decisions, cleanWeight, trStats.gamesSimulated,
-         trStats.parentInTb, trStats.withRanking, trStats.supervisedChildren,
-         trStats.terminalChildren, trStats.highHeightDecisions, valStats.decisions,
-         valStats.parentInTb, valStats.withRanking, valStats.highHeightDecisions);
+         das::nnb::nnbModeName(tbMode), das::rngModeName(tbRng), featureVersion,
+         das::nnb::nnbInputDimForFeatureVersion(featureVersion), trainCfg.h1, trainCfg.h2, outDim,
+         tbEmptyVal, sampleSec, trainData.size(), trStats.decisions, cleanWeight,
+         trStats.gamesSimulated, trStats.parentInTb, trStats.withRanking,
+         trStats.supervisedChildren, trStats.terminalChildren, trStats.highHeightDecisions,
+         valStats.decisions, valStats.parentInTb, valStats.withRanking,
+         valStats.highHeightDecisions);
   if (!digTeacherPath.empty()) {
     printf("  digTeacher (%s, digFrac=%.2f, w=%.3f): train=%zu val=%zu (T1=%zu T2=%zu T3=%zu, "
            "rolloutRanked=%zu, supChild=%zu)\n",
@@ -672,7 +710,7 @@ int main(int argc, char **argv) {
     return 1;
   }
 
-  das::nnb::trainNnbDasNet(net, trainData, valData, trainCfg, outDim, tbRng);
+  das::nnb::trainNnbDasNet(net, trainData, valData, trainCfg, outDim, tbRng, featureVersion);
 
   das::NnCalibrationStats20 cal{};
   const auto finalVal = das::nnb::evaluateNnbDasNet(
@@ -683,8 +721,8 @@ int main(int argc, char **argv) {
   }
   const double totalSec =
       std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-  printf("Saved SRNNN002 (%dx%dx%d, %zu params) -> %s in %.2fs\n", net.h1, net.h2, net.outDim,
-         net.params.size(), outPath.c_str(), totalSec);
+  printf("Saved SRNNN002 (fv=%u, %dx%dx%dx%d, %zu params) -> %s in %.2fs\n", net.featureVersion,
+         net.inDim, net.h1, net.h2, net.outDim, net.params.size(), outPath.c_str(), totalSec);
   printf("Final val: MAE=%.4f RMSE=%.4f top1=%.2f%% regret=%.4f\n", finalVal.valMae,
          finalVal.valRmse, finalVal.top1ExactPct, finalVal.meanRegret);
   if (cal.all.outputs > 0) {

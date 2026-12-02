@@ -623,8 +623,8 @@ int main(int argc, char **argv) {
            das::discountModeName(tb.discountMode()), tb.emptyBoardValue());
   }
   if (nn.isLoaded()) {
-    printf("  NN: mode=%s rng=%s (%dx%dx%d)\n", das::nnb::nnbModeName(nn.mode()),
-           das::rngModeName(nn.rngMode), nn.h1, nn.h2, nn.outDim);
+    printf("  NN: mode=%s rng=%s (fv=%u, %dx%dx%dx%d)\n", das::nnb::nnbModeName(nn.mode()),
+           das::rngModeName(nn.rngMode), nn.featureVersion, nn.inDim, nn.h1, nn.h2, nn.outDim);
   }
   printf("  Score: %.1f +/- %.1f (med=%lld p90=%lld max=%lld, normT=%.3f)\n", scoreStats.mean,
          scoreStats.se, static_cast<long long>(median), static_cast<long long>(p90),

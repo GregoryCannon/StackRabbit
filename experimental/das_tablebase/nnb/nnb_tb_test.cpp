@@ -2389,6 +2389,457 @@ void testDigTeacherFormatAndWeightedGrad(const std::filesystem::path &tmpDir) {
   printf("  [PASS] Test 9: SRDIGT01 teacher I/O, split/rank-source & weighted gradient parity\n");
 }
 
+// ============================================================================
+// Test 10: featureVersion=3 digout/surface/reachability features, v2->v3 expansion,
+// fast-path 128x64/192x64 parity, SRNNN002 v3 I/O & hostile guards, and smooth active FD grads.
+// ============================================================================
+void testFeatureVersion3DigFeaturesAndGrads(const std::filesystem::path &tmpDir) {
+  ++gTestsRun;
+  auto nearF = [](float a, float b) { return std::abs(a - b) < 1e-5f; };
+  auto bit = [](int c) -> uint16_t { return static_cast<uint16_t>(1U << (9 - c)); };
+  auto makeRow = [](const char (&s)[11]) -> uint16_t {
+    uint16_t m = 0U;
+    for (int c = 0; c < 10; ++c) {
+      if (s[c] == '#') {
+        m |= static_cast<uint16_t>(1U << (9 - c));
+      }
+    }
+    return m;
+  };
+
+  // 1. Clean empty board: v3 [0..271] bit-identical to v2, every appended slot 0 except flats=1.
+  {
+    uint16_t empty[das::BOARD_ROWS] = {};
+    float x2[das::nnb::NNB_INPUT_DIM_V2];
+    float x3[das::nnb::NNB_INPUT_DIM_V3];
+    das::nnb::extractNnbFeatures20(empty, das::nnb::NNB_FEATURE_VERSION_V2, x2);
+    das::nnb::extractNnbFeatures20(empty, das::nnb::NNB_FEATURE_VERSION_V3, x3);
+    CHECK(std::memcmp(x2, x3, sizeof(x2)) == 0);
+    for (int i = das::nnb::NNB_INPUT_DIM_V2; i < das::nnb::NNB_INPUT_DIM_V3; ++i) {
+      const float expected = (i == das::nnb::NNB_V3_FLAT_SPOTS_OFF) ? 1.0f : 0.0f;
+      CHECK(nearF(x3[i], expected));
+    }
+  }
+
+  // 2. Full upward burial scan skipping intermediate empty hole row in same column.
+  {
+    uint16_t rows[das::BOARD_ROWS] = {};
+    rows[14] = makeRow(".###......"); // col 2 filled (burial #1, hw row 14)
+    rows[15] = makeRow(".###......"); // col 2 filled (burial #2, hw row 15)
+    rows[16] = makeRow(".#.#......"); // col 2 hole (not filled -> not hw row)
+    rows[17] = makeRow(".###......"); // col 2 filled (burial #3, hw row 17)
+    rows[18] = makeRow(".#.#......"); // col 2 lowest true hole
+    rows[19] = makeRow("########.#");
+    float x3[das::nnb::NNB_INPUT_DIM_V3];
+    das::nnb::extractNnbFeatures20(rows, das::nnb::NNB_FEATURE_VERSION_V3, x3);
+    CHECK(nearF(x3[das::nnb::NNB_V3_HOLE_WEIGHT_OFF], 3.0f / 20.0f));
+    CHECK(nearF(x3[das::nnb::NNB_V3_COL_BURIAL_OFF + 2], 3.0f / 20.0f));
+    CHECK(nearF(x3[das::nnb::NNB_V3_HW_ROW_MASK_OFF + 14], 1.0f));
+    CHECK(nearF(x3[das::nnb::NNB_V3_HW_ROW_MASK_OFF + 15], 1.0f));
+    CHECK(nearF(x3[das::nnb::NNB_V3_HW_ROW_MASK_OFF + 16], 0.0f));
+    CHECK(nearF(x3[das::nnb::NNB_V3_HW_ROW_MASK_OFF + 17], 1.0f));
+    CHECK(nearF(x3[das::nnb::NNB_V3_HW_ROW_MASK_OFF + 18], 0.0f));
+    CHECK(nearF(x3[das::nnb::NNB_V3_TRUE_HOLES_OFF], 2.0f / 10.0f));
+    CHECK(nearF(x3[das::nnb::NNB_V3_OPEN_OVERHANG_OFF], 0.0f));
+  }
+
+  // 3. Sky-open overhang vs. sealed 3-wide cave + col 0 / col 9 no-wraparound guard.
+  {
+    uint16_t openRows[das::BOARD_ROWS] = {};
+    openRows[18] = makeRow("...#......");
+    openRows[19] = makeRow("###.......");
+    float xOpen[das::nnb::NNB_INPUT_DIM_V3];
+    das::nnb::extractNnbFeatures20(openRows, das::nnb::NNB_FEATURE_VERSION_V3, xOpen);
+    CHECK(nearF(xOpen[das::nnb::NNB_V3_OPEN_OVERHANG_OFF], 1.0f / 10.0f));
+    CHECK(nearF(xOpen[das::nnb::NNB_V3_TRUE_HOLES_OFF], 0.0f));
+    CHECK(nearF(xOpen[das::nnb::NNB_V3_HOLE_WEIGHT_OFF], 0.0f));
+
+    uint16_t caveRows[das::BOARD_ROWS] = {};
+    caveRows[17] = makeRow("...#####..");
+    caveRows[18] = makeRow("...#...#..");
+    caveRows[19] = makeRow("#########.");
+    float xCave[das::nnb::NNB_INPUT_DIM_V3];
+    das::nnb::extractNnbFeatures20(caveRows, das::nnb::NNB_FEATURE_VERSION_V3, xCave);
+    CHECK(nearF(xCave[das::nnb::NNB_V3_OPEN_OVERHANG_OFF], 0.0f));
+    CHECK(nearF(xCave[das::nnb::NNB_V3_TRUE_HOLES_OFF], 3.0f / 10.0f));
+    CHECK(nearF(xCave[das::nnb::NNB_V3_HOLE_WEIGHT_OFF], 1.0f / 20.0f));
+
+    // Col 0 hole with col 1 filled and col 9 sky-open must NOT wrap around into an open overhang.
+    uint16_t wrapOpen[das::BOARD_ROWS] = {};
+    wrapOpen[17] = makeRow("#########."); // col 9 sky-open
+    wrapOpen[18] = makeRow(".########."); // col 0 true hole, col 9 still sky-open
+    wrapOpen[19] = makeRow("#########.");
+    float xWrapOpen[das::nnb::NNB_INPUT_DIM_V3];
+    das::nnb::extractNnbFeatures20(wrapOpen, das::nnb::NNB_FEATURE_VERSION_V3, xWrapOpen);
+    CHECK(nearF(xWrapOpen[das::nnb::NNB_V3_OPEN_OVERHANG_OFF], 0.0f));
+    CHECK(nearF(xWrapOpen[das::nnb::NNB_V3_TRUE_HOLES_OFF], 1.0f / 10.0f));
+
+    // Consecutive-row holes at col 0 (row 18) and col 9 (row 19) must NOT wrap into diag1/diag2.
+    uint16_t wrapDiag[das::BOARD_ROWS] = {};
+    wrapDiag[17] = makeRow("########.#"); // cols 0..7 and 9 filled
+    wrapDiag[18] = makeRow(".#########"); // only col 0 is a hole
+    wrapDiag[19] = makeRow("#########."); // only col 9 is a hole
+    float xWrapDiag[das::nnb::NNB_INPUT_DIM_V3];
+    das::nnb::extractNnbFeatures20(wrapDiag, das::nnb::NNB_FEATURE_VERSION_V3, xWrapDiag);
+    CHECK(nearF(xWrapDiag[das::nnb::NNB_V3_OPEN_OVERHANG_OFF], 0.0f));
+    CHECK(nearF(xWrapDiag[das::nnb::NNB_V3_TRUE_HOLES_OFF], 2.0f / 10.0f));
+    CHECK(nearF(xWrapDiag[das::nnb::NNB_V3_DIAG_ADJ1_OFF], 0.0f));
+    CHECK(nearF(xWrapDiag[das::nnb::NNB_V3_DIAG_ADJ2_OFF], 0.0f));
+  }
+
+  // 4. Swiss cheese, vertical shaft, single-row multi-hole, tight/2-apart/far alternating shelves.
+  {
+    uint16_t singleRow[das::BOARD_ROWS] = {};
+    singleRow[18] = makeRow("#########.");
+    singleRow[19] = makeRow("##....###.");
+    float xS[das::nnb::NNB_INPUT_DIM_V3];
+    das::nnb::extractNnbFeatures20(singleRow, das::nnb::NNB_FEATURE_VERSION_V3, xS);
+    CHECK(nearF(xS[das::nnb::NNB_V3_HOLE_CAP_ROWS_OFF], 1.0f / 10.0f));
+    CHECK(nearF(xS[das::nnb::NNB_V3_HOLE_CAP_COUNT_OFF], 4.0f / 10.0f));
+    CHECK(nearF(xS[das::nnb::NNB_V3_DIAG_ADJ1_OFF], 0.0f));
+    CHECK(nearF(xS[das::nnb::NNB_V3_DIAG_ADJ2_OFF], 0.0f));
+
+    uint16_t shaft[das::BOARD_ROWS] = {};
+    shaft[15] = makeRow("#########.");
+    for (int r = 16; r <= 19; ++r) {
+      shaft[r] = makeRow("##.######.");
+    }
+    float xV[das::nnb::NNB_INPUT_DIM_V3];
+    das::nnb::extractNnbFeatures20(shaft, das::nnb::NNB_FEATURE_VERSION_V3, xV);
+    CHECK(nearF(xV[das::nnb::NNB_V3_HOLE_CAP_ROWS_OFF], 1.0f / 10.0f));
+    CHECK(nearF(xV[das::nnb::NNB_V3_HOLE_CAP_COUNT_OFF], 1.0f / 10.0f));
+    CHECK(nearF(xV[das::nnb::NNB_V3_DIAG_ADJ1_OFF], 0.0f));
+    CHECK(nearF(xV[das::nnb::NNB_V3_DIAG_ADJ2_OFF], 0.0f));
+
+    uint16_t tight[das::BOARD_ROWS] = {};
+    tight[15] = makeRow("#######...");
+    tight[16] = makeRow("##.####...");
+    tight[17] = makeRow("#.#####...");
+    tight[18] = makeRow("##.####...");
+    tight[19] = makeRow("#.#######.");
+    float xT[das::nnb::NNB_INPUT_DIM_V3];
+    das::nnb::extractNnbFeatures20(tight, das::nnb::NNB_FEATURE_VERSION_V3, xT);
+    CHECK(nearF(xT[das::nnb::NNB_V3_HOLE_CAP_ROWS_OFF], 4.0f / 10.0f));
+    CHECK(nearF(xT[das::nnb::NNB_V3_HOLE_CAP_COUNT_OFF], 4.0f / 10.0f));
+    CHECK(nearF(xT[das::nnb::NNB_V3_DIAG_ADJ1_OFF], 3.0f / 10.0f));
+    CHECK(nearF(xT[das::nnb::NNB_V3_DIAG_ADJ2_OFF], 0.0f));
+
+    uint16_t twoApart[das::BOARD_ROWS] = {};
+    twoApart[15] = makeRow("#######...");
+    twoApart[16] = makeRow("###.###...");
+    twoApart[17] = makeRow("#.#####...");
+    twoApart[18] = makeRow("###.###...");
+    twoApart[19] = makeRow("#.#######.");
+    float x2A[das::nnb::NNB_INPUT_DIM_V3];
+    das::nnb::extractNnbFeatures20(twoApart, das::nnb::NNB_FEATURE_VERSION_V3, x2A);
+    CHECK(nearF(x2A[das::nnb::NNB_V3_HOLE_CAP_ROWS_OFF], 4.0f / 10.0f));
+    CHECK(nearF(x2A[das::nnb::NNB_V3_HOLE_CAP_COUNT_OFF], 4.0f / 10.0f));
+    CHECK(nearF(x2A[das::nnb::NNB_V3_DIAG_ADJ1_OFF], 0.0f));
+    CHECK(nearF(x2A[das::nnb::NNB_V3_DIAG_ADJ2_OFF], 3.0f / 10.0f));
+
+    uint16_t farApart[das::BOARD_ROWS] = {};
+    farApart[15] = makeRow("#######...");
+    farApart[16] = makeRow("#####.#...");
+    farApart[17] = makeRow("#.#####...");
+    farApart[18] = makeRow("#####.#...");
+    farApart[19] = makeRow("#.#######.");
+    float xFar[das::nnb::NNB_INPUT_DIM_V3];
+    das::nnb::extractNnbFeatures20(farApart, das::nnb::NNB_FEATURE_VERSION_V3, xFar);
+    CHECK(nearF(xFar[das::nnb::NNB_V3_HOLE_CAP_ROWS_OFF], 4.0f / 10.0f));
+    CHECK(nearF(xFar[das::nnb::NNB_V3_HOLE_CAP_COUNT_OFF], 4.0f / 10.0f));
+    CHECK(nearF(xFar[das::nnb::NNB_V3_DIAG_ADJ1_OFF], 0.0f));
+    CHECK(nearF(xFar[das::nnb::NNB_V3_DIAG_ADJ2_OFF], 0.0f));
+
+    // Mutual exclusivity: hole at col 1 below holes at cols 2 & 3 counts in diag1 only, not diag2.
+    uint16_t mutexRows[das::BOARD_ROWS] = {};
+    mutexRows[17] = makeRow("#########.");
+    mutexRows[18] = makeRow("##..#####.");
+    mutexRows[19] = makeRow("#.#######.");
+    float xM[das::nnb::NNB_INPUT_DIM_V3];
+    das::nnb::extractNnbFeatures20(mutexRows, das::nnb::NNB_FEATURE_VERSION_V3, xM);
+    CHECK(nearF(xM[das::nnb::NNB_V3_DIAG_ADJ1_OFF], 1.0f / 10.0f));
+    CHECK(nearF(xM[das::nnb::NNB_V3_DIAG_ADJ2_OFF], 0.0f));
+  }
+
+  // 5. Surface colDiff (clamped [-6, 6]), colWellDepth, and all-height flatSpotCount (H=12..13).
+  {
+    const int hs[10] = {5, 5, 1, 5, 4, 4, 4, 4, 12, 0};
+    uint16_t rows[das::BOARD_ROWS] = {};
+    for (int c = 0; c < 10; ++c) {
+      for (int r = das::BOARD_ROWS - hs[c]; r < das::BOARD_ROWS; ++r) {
+        rows[r] |= bit(c);
+      }
+    }
+    float x3[das::nnb::NNB_INPUT_DIM_V3];
+    das::nnb::extractNnbFeatures20(rows, das::nnb::NNB_FEATURE_VERSION_V3, x3);
+    CHECK(nearF(x3[das::nnb::NNB_V3_COL_DIFF_OFF + 0], 0.0f));
+    CHECK(nearF(x3[das::nnb::NNB_V3_COL_DIFF_OFF + 1], -4.0f / 6.0f));
+    CHECK(nearF(x3[das::nnb::NNB_V3_COL_DIFF_OFF + 2], 4.0f / 6.0f));
+    CHECK(nearF(x3[das::nnb::NNB_V3_COL_DIFF_OFF + 7], 1.0f));
+    CHECK(nearF(x3[das::nnb::NNB_V3_COL_DIFF_OFF + 8], -1.0f));
+    CHECK(nearF(x3[das::nnb::NNB_V3_COL_WELL_OFF + 2], 4.0f / 10.0f));
+    CHECK(nearF(x3[das::nnb::NNB_V3_COL_WELL_OFF + 9], 1.0f));
+    CHECK(nearF(x3[das::nnb::NNB_V3_FLAT_SPOTS_OFF], 4.0f / 9.0f));
+
+    // High-stack sawtooth (H=12..13): 0 flat spots; high-stack paired steps (H=12..13): 4 flat.
+    uint16_t saw[das::BOARD_ROWS] = {};
+    uint16_t highFlat[das::BOARD_ROWS] = {};
+    for (int r = 8; r < 20; ++r) {
+      saw[r] = makeRow("#########.");
+      highFlat[r] = makeRow("#########.");
+    }
+    saw[7] = makeRow(".#.#.#.#..");
+    highFlat[7] = makeRow(".##..##..."); // pairs (1,2),(3,4),(5,6),(7,8) all at H=12 or H=13
+    float xSaw[das::nnb::NNB_INPUT_DIM_V3];
+    float xHighFlat[das::nnb::NNB_INPUT_DIM_V3];
+    das::nnb::extractNnbFeatures20(saw, das::nnb::NNB_FEATURE_VERSION_V3, xSaw);
+    das::nnb::extractNnbFeatures20(highFlat, das::nnb::NNB_FEATURE_VERSION_V3, xHighFlat);
+    CHECK(nearF(xSaw[das::nnb::NNB_V3_FLAT_SPOTS_OFF], 0.0f));
+    CHECK(nearF(xHighFlat[das::nnb::NNB_V3_FLAT_SPOTS_OFF], 4.0f / 9.0f));
+  }
+
+  // 6. Exact L19 10Hz left5 / leftL / right4 envelopes.
+  {
+    uint16_t rL[das::BOARD_ROWS] = {};
+    for (int r = 13; r < 20; ++r) {
+      rL[r] = bit(0);
+    }
+    float xL[das::nnb::NNB_INPUT_DIM_V3];
+    das::nnb::extractNnbFeatures20(rL, das::nnb::NNB_FEATURE_VERSION_V3, xL);
+    CHECK(nearF(xL[das::nnb::NNB_V3_LEFT5_EXCESS_OFF], 1.0f / 10.0f));
+    CHECK(nearF(xL[das::nnb::NNB_V3_LEFT5_BLOCKED_OFF], 1.0f));
+    CHECK(nearF(xL[das::nnb::NNB_V3_LEFTL_EXCESS_OFF], 0.0f));
+    CHECK(nearF(xL[das::nnb::NNB_V3_LEFTL_BLOCKED_OFF], 0.0f));
+    CHECK(nearF(xL[das::nnb::NNB_V3_RIGHT4_BLOCKED_OFF], 0.0f));
+
+    uint16_t rB[das::BOARD_ROWS] = {};
+    for (int r = 7; r < 20; ++r) {
+      rB[r] |= bit(3);
+    }
+    for (int r = 3; r < 20; ++r) {
+      rB[r] |= bit(6);
+    }
+    float xB[das::nnb::NNB_INPUT_DIM_V3];
+    das::nnb::extractNnbFeatures20(rB, das::nnb::NNB_FEATURE_VERSION_V3, xB);
+    CHECK(nearF(xB[das::nnb::NNB_V3_LEFT5_EXCESS_OFF], 3.0f / 10.0f));
+    CHECK(nearF(xB[das::nnb::NNB_V3_LEFT5_BLOCKED_OFF], 1.0f));
+    CHECK(nearF(xB[das::nnb::NNB_V3_LEFTL_EXCESS_OFF], 3.0f / 10.0f));
+    CHECK(nearF(xB[das::nnb::NNB_V3_LEFTL_BLOCKED_OFF], 1.0f));
+    CHECK(nearF(xB[das::nnb::NNB_V3_RIGHT4_EXCESS_OFF], 2.0f / 10.0f));
+    CHECK(nearF(xB[das::nnb::NNB_V3_RIGHT4_BLOCKED_OFF], 1.0f));
+  }
+
+  uint16_t probe[das::BOARD_ROWS] = {};
+  probe[15] = makeRow("#######...");
+  probe[16] = makeRow("##.####...");
+  probe[17] = makeRow("#.#####...");
+  probe[18] = makeRow("##.####...");
+  probe[19] = makeRow("#.#######.");
+
+  // 7. expandV2ToV3() bit-exact parity, scaledOutputCopy(), and SRNNN002 v3 I/O & hostile guards.
+  {
+    das::nnb::NnbDasNet netV2;
+    netV2.initRandom(128, 64, 7, das::RngMode::Nes, 1001ULL, das::nnb::NNB_FEATURE_VERSION_V2);
+    das::nnb::NnbDasNet netV3 = netV2.expandV2ToV3();
+    CHECK(netV3.isLoaded());
+    CHECK(netV3.featureVersion == das::nnb::NNB_FEATURE_VERSION_V3);
+    CHECK(netV3.inDim == das::nnb::NNB_INPUT_DIM_V3);
+    CHECK(!netV3.expandV2ToV3().isLoaded());
+
+    const das::nnb::NnbDasNet scaledV3 = netV3.scaledOutputCopy(0.5f);
+    CHECK(scaledV3.isLoaded());
+    CHECK(scaledV3.featureVersion == das::nnb::NNB_FEATURE_VERSION_V3);
+    CHECK(scaledV3.inDim == das::nnb::NNB_INPUT_DIM_V3);
+
+    float out2[das::NUM_PIECES], out3[das::NUM_PIECES];
+    netV2.evalPieceAll(probe, out2);
+    netV3.evalPieceAll(probe, out3);
+    for (int p = 0; p < das::NUM_PIECES; ++p) {
+      CHECK(out2[p] == out3[p]);
+    }
+
+    const std::string v3Path = (tmpDir / "test_v3.nn.bin").string();
+    std::string err;
+    CHECK(netV3.save(v3Path, &err));
+    das::nnb::NnbDasNet reloaded;
+    CHECK(reloaded.load(v3Path, &err));
+    CHECK(reloaded.featureVersion == das::nnb::NNB_FEATURE_VERSION_V3);
+    CHECK(reloaded.inDim == das::nnb::NNB_INPUT_DIM_V3);
+    CHECK(reloaded.params == netV3.params);
+
+    std::ifstream src(v3Path, std::ios::binary);
+    const std::vector<char> origBytes((std::istreambuf_iterator<char>(src)),
+                                      std::istreambuf_iterator<char>());
+    auto checkRejectHeader = [&](const char *fname, uint32_t fv, uint32_t dim) {
+      std::vector<char> bytes = origBytes;
+      std::memcpy(bytes.data() + offsetof(das::TinyNnHeader, featureVersion), &fv, sizeof(fv));
+      std::memcpy(bytes.data() + offsetof(das::TinyNnHeader, inDim), &dim, sizeof(dim));
+      const std::string p = (tmpDir / fname).string();
+      {
+        std::ofstream dst(p, std::ios::binary | std::ios::trunc);
+        dst.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+      }
+      das::nnb::NnbDasNet badNet;
+      CHECK(!badNet.load(p, &err));
+      CHECK(!badNet.isLoaded());
+    };
+    checkRejectHeader("test_v3_bad_fv2_335.nn.bin", 2U, 335U);
+    checkRejectHeader("test_v3_bad_fv3_272.nn.bin", 3U, 272U);
+    checkRejectHeader("test_v3_bad_fv4_335.nn.bin", 4U, 335U);
+  }
+
+  // 8. Verify computeHiddenFixed<128, 64> and <192, 64> read all 335 inputs (not truncated at 272).
+  {
+    auto checkFastPathParity = [&](int h1, int h2, uint64_t seed) {
+      das::nnb::NnbDasNet net;
+      net.initRandom(h1, h2, 7, das::RngMode::Nes, seed, das::nnb::NNB_FEATURE_VERSION_V3);
+      float x[das::nnb::NNB_INPUT_DIM_V3];
+      das::nnb::extractNnbFeatures20(probe, das::nnb::NNB_FEATURE_VERSION_V3, x);
+      float fastOut[das::NUM_PIECES];
+      net.evalPieceAll(probe, fastOut);
+
+      // Independent scalar reference over all 335 inputs (plus confirm v3 rows affect output).
+      std::vector<double> a1(static_cast<size_t>(h1), 0.0);
+      for (int j = 0; j < h1; ++j) {
+        double s = static_cast<double>(net.params[net.offB1() + static_cast<size_t>(j)]);
+        for (int i = 0; i < net.inDim; ++i) {
+          s += static_cast<double>(x[i])
+               * static_cast<double>(net.params[net.offW1()
+                                                + static_cast<size_t>(i) * static_cast<size_t>(h1)
+                                                + static_cast<size_t>(j)]);
+        }
+        a1[static_cast<size_t>(j)] = std::max(0.0, s);
+      }
+      std::vector<double> a2(static_cast<size_t>(h2), 0.0);
+      for (int k = 0; k < h2; ++k) {
+        double s = static_cast<double>(net.params[net.offB2() + static_cast<size_t>(k)]);
+        for (int j = 0; j < h1; ++j) {
+          s += a1[static_cast<size_t>(j)]
+               * static_cast<double>(net.params[net.offW2()
+                                                + static_cast<size_t>(j) * static_cast<size_t>(h2)
+                                                + static_cast<size_t>(k)]);
+        }
+        a2[static_cast<size_t>(k)] = std::max(0.0, s);
+      }
+      double maxDiff = 0.0;
+      for (int o = 0; o < 7; ++o) {
+        double s = static_cast<double>(net.params[net.offB3() + static_cast<size_t>(o)]);
+        for (int k = 0; k < h2; ++k) {
+          s += a2[static_cast<size_t>(k)]
+               * static_cast<double>(net.params[net.offW3()
+                                                + static_cast<size_t>(o) * static_cast<size_t>(h2)
+                                                + static_cast<size_t>(k)]);
+        }
+        maxDiff = std::max(maxDiff, std::abs(s - static_cast<double>(fastOut[o])));
+      }
+      CHECK(maxDiff < 1e-4);
+
+      // Zeroing W1[272..334] must measurably change the fast-path output.
+      das::nnb::NnbDasNet zeroTail = net;
+      const size_t tailOff =
+          static_cast<size_t>(das::nnb::NNB_INPUT_DIM_V2) * static_cast<size_t>(h1);
+      std::fill(zeroTail.params.begin() + static_cast<std::ptrdiff_t>(tailOff),
+                zeroTail.params.begin() + static_cast<std::ptrdiff_t>(zeroTail.offB1()), 0.0f);
+      float truncOut[das::NUM_PIECES];
+      zeroTail.evalPieceAll(probe, truncOut);
+      double delta = 0.0;
+      for (int o = 0; o < 7; ++o) {
+        delta = std::max(delta, std::abs(static_cast<double>(fastOut[o] - truncOut[o])));
+      }
+      CHECK(delta > 1e-4);
+    };
+    checkFastPathParity(128, 64, 1010ULL);
+    checkFastPathParity(192, 64, 1011ULL);
+  }
+
+  // 9. Smooth active finite-difference gradient check on appended v3 W1[272..334] weights
+  //    + trainNnbDasNet (default featureVersion preserves loaded v3) / evaluateNnbDasNet / DigVal.
+  {
+    das::nnb::NnbDasNet gNet;
+    gNet.initRandom(16, 8, 7, das::RngMode::Nes, 1002ULL, das::nnb::NNB_FEATURE_VERSION_V3);
+    das::nnb::NnbLabeledDecision20 dec{};
+    std::memcpy(dec.rows.data(), probe, sizeof(probe));
+    dec.curPiece = 4;
+    dec.boardInTb = true;
+    dec.hasRankingSignal = true;
+    for (int p = 0; p < 7; ++p) {
+      dec.vStar[static_cast<size_t>(p)] = 1.2f + 0.1f * static_cast<float>(p);
+    }
+    for (int m = 0; m < 2; ++m) {
+      das::nnb::NnbLabeledMoveCand20 mv{};
+      std::memcpy(mv.afterRows.data(), probe, sizeof(probe));
+      mv.afterRows[14] = (m == 0) ? makeRow("###.......") : makeRow("...###....");
+      mv.linesCleared = 0;
+      mv.superviseChildVal = true;
+      mv.childValTarget = 0.8 + 0.3 * static_cast<double>(m);
+      mv.qStar = mv.childValTarget;
+      dec.moves.push_back(mv);
+    }
+    const std::vector<das::nnb::NnbLabeledDecision20> ds = {dec};
+    const int idx0 = 0;
+    das::NnTrainConfig20 cfg{};
+    cfg.gamma = 0.95;
+    cfg.discountMode = das::DiscountMode::PerLine;
+    cfg.valWeight = 1.0;
+    cfg.childValWeight = 1.0;
+    cfg.rankWeight = 2.0;
+
+    std::vector<double> grad(gNet.params.size(), 0.0);
+    std::vector<double> gTmp(gNet.params.size(), 0.0);
+    das::detail::WorkerTrainScratch sc;
+    const double baseLoss =
+        das::nnb::detail::computeNnbBatchSliceLossAndGrad(gNet, ds, &idx0, 1, cfg, grad, sc);
+
+    // Strictly verify smooth finite-difference agreement on ACTIVE non-zero v3 W1 weights.
+    const size_t w1V3Begin =
+        static_cast<size_t>(das::nnb::NNB_INPUT_DIM_V2) * static_cast<size_t>(gNet.h1);
+    const size_t w1V3End = gNet.offB1();
+    int activeSmoothChecked = 0;
+    constexpr float eps = 2e-4f;
+    for (size_t pi = w1V3Begin; pi < w1V3End; ++pi) {
+      if (std::abs(grad[pi]) <= 1e-5) {
+        continue;
+      }
+      const float orig = gNet.params[pi];
+      gNet.params[pi] = orig + eps;
+      const double lp =
+          das::nnb::detail::computeNnbBatchSliceLossAndGrad(gNet, ds, &idx0, 1, cfg, gTmp, sc);
+      gNet.params[pi] = orig - eps;
+      const double lm =
+          das::nnb::detail::computeNnbBatchSliceLossAndGrad(gNet, ds, &idx0, 1, cfg, gTmp, sc);
+      gNet.params[pi] = orig;
+
+      const double fwdGrad = (lp - baseLoss) / static_cast<double>(eps);
+      const double bwdGrad = (baseLoss - lm) / static_cast<double>(eps);
+      const double numGrad = (lp - lm) / (2.0 * static_cast<double>(eps));
+      const double scale = std::max({1.0, std::abs(grad[pi]), std::abs(numGrad)});
+      const bool isSmooth = std::abs(fwdGrad - bwdGrad) <= 1e-2 * scale;
+      if (isSmooth) {
+        CHECK(std::abs(grad[pi] - numGrad) <= 2e-3 * scale);
+        ++activeSmoothChecked;
+      }
+    }
+    CHECK(activeSmoothChecked >= 40);
+
+    // Verify default 6-arg trainNnbDasNet preserves pre-loaded v3 net and evaluates cleanly.
+    cfg.h1 = 16;
+    cfg.h2 = 8;
+    cfg.epochs = 1;
+    cfg.batchSize = 1;
+    cfg.verbose = false;
+    das::nnb::trainNnbDasNet(gNet, ds, ds, cfg, 7, das::RngMode::Nes);
+    CHECK(gNet.isLoaded() && gNet.featureVersion == das::nnb::NNB_FEATURE_VERSION_V3);
+    const auto vm = das::nnb::evaluateNnbDasNet(gNet, ds, cfg.gamma, cfg.discountMode, 1);
+    CHECK(std::isfinite(vm.valMae));
+    const std::vector<uint8_t> tiers = {3U};
+    const auto drep =
+        das::nnb::evaluateDigTeacherSplit(gNet, ds, tiers, cfg.gamma, cfg.discountMode, 1);
+    CHECK(drep.all.decisions == 1U && std::isfinite(drep.all.childMae));
+  }
+
+  printf("  [PASS] Test 10: featureVersion=3 dig/surface/reach features, v2->v3 expand & grad\n");
+}
+
 } // namespace
 
 int main() {
@@ -2404,6 +2855,7 @@ int main() {
   testDistillationTrainingAndEvaluation(tmpDir);
   testDigSuiteFormatAndPlayability(tmpDir);
   testDigTeacherFormatAndWeightedGrad(tmpDir);
+  testFeatureVersion3DigFeaturesAndGrads(tmpDir);
 
   std::error_code ec;
   std::filesystem::remove_all(tmpDir, ec);
