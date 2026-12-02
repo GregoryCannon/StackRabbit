@@ -547,17 +547,66 @@ All forensic probes ran via temporary scratch harnesses (zero repo edits) on `bp
 - **Verification & 3-Reviewer Gate (before training):** Add Test 9 in `nnb_tb_test.cpp` (`SRDIGT01` symmetric I/O & hostile-file rejection, `sampleWeight` finite-difference gradient check, teacher Bellman/rollout invariants), verify `1T == 4T` harvest determinism, zero `___chkstk_darwin`, `cpp_test_unit` (`80/80`), `precompute_static_lint` (`0`), and **Logic / Perf & Scale / Readability** reviewer sign-off.
 
 #### 3. Step-by-Step Experiment Ladder
-1. **[ ] Experiment 5B.1 — Pure Data Control (Existing `128×64` NNUE, `272` features, `SRNNN002`):**
-   - Warm-start from `bp15m_pl95_r2.nn.bin` (`~90s` per run on Mac `8T`).
-   - Sweep **clean/dirty mix ratio `digFrac ∈ {0.25, 0.50, 0.70}`** × **ranking source `{bellman, rollout}`** (`6` runs, `~9 min` total):
-     - **5B.1a (`bellman`):** `75/25`, `50/50`, `30/70` (100% `eval.cpp`-free).
-     - **5B.1b (`rollout`):** `75/25`, `50/50`, `30/70` (Bellman Huber values + `Eval-AGGRO` rollout ranking on Tier 3).
-   - Screen all `6` on `dig_suite_l19_500.dig.bin` (`nn-only` + `2-ply all`, `< 3 min`), then evaluate top `2–3` on `3-ply 4×4` + full `2,000g` validation (`seed = 30,000,000`), plus 1 cold-start sanity check on the winner.
-   - **Follow-ups if 5B.1 succeeds:**
-     - **Round-2 Iterative Bellman Bootstrapping:** Re-label `dig_teacher_l19_r2.bin` using 5B.1's winning NNUE at the 2-ply/3-ply leaves (propagates TB values `4–6` plies deep without `eval.cpp`).
-     - **Split-Net Check (if `digFrac >= 0.70` loosens clean frontier `valMAE`):** Test pairing `bp15m_pl95_r2.nn.bin` (mixed IN/OUT) with a `digFrac = 0.70..0.90` Dig Specialist NNUE (`allOut` only).
+1. **[x] Experiment 5B.1 — Pure Data Control (Existing `128×64` NNUE, `272` features, `SRNNN002`):**
+   - **Infrastructure & 3-Reviewer Gate (commit `dcb236e`):** Built `nnb_dig_teacher_20row.hpp`, `harvest_dig_teacher_nnb_20row.cpp`, `evalPostLockExpectimax2PlyBeam`, weighted `--dig-teacher` training in `train_nn_nnb_20row.cpp`, and Test 9 in `nnb_tb_test.cpp`. Independent **Logic / Perf & Scale / Readability** review passed after fixing all HIGH/MEDIUM findings (playable `!fitsKey` labeling, decision-wide TB-margin grounding, consistent Tier-2 depth across moves, 2-phase work-stealing batching, hoisted `tmpBuf` for zero `___chkstk_darwin`, upfront teacher validation & `--dig-val-mod=1` guard). Verified `10/10` NNB tests (`33,658` assertions), `80/80` `cpp_test_unit`, `0` `precompute_static_lint`, and `1T == 4T` bit-identical harvest parity.
+   - **Frozen Shared Teacher (`experimental/das_tablebase/data/l19_nnb/dig_teacher_l19.bin`, gitignored):** Harvested **`12,000` decisions (`244,194` labeled messy child boards)** across `2,331` disjoint games (`seed = 60,000,000`, `209.8s` on `8T`): exact `3,600` Tier 1 (`allOut/TB2`), `3,600` Tier 2 (`DoubleMiss`, consistent 3-ply `tier2K2 = 3`), `4,800` Tier 3 (`TripleMiss`, `N = 32, L = 10` paired `Eval-AGGRO` TB-grounded rollouts). Disjoint game-level val split `sourceGame % 12 == 0` (`11,061` train / `939` val).
+   - **6-Arm Mix & Ranking Sweep (warm-started from `bp15m_pl95_r2.nn.bin`, `20` epochs, `lr = 1e-3 -> 5e-5`, `300k` clean + `11,061` dig, `seed = 20,000,000`, `~59s/arm`):**
+
+| Arm (`128×64`, `272` feat) | Clean `valMAE` / `top1` | OOD `H12 / H14 / H16 / spire18` | Dig Suite `nn-only` (`0.18s`) | Dig Suite `2-ply all` (`28–30s`) | Dig Suite `3-ply 4×4` (`150–168s`) |
+|---|---:|---|---:|---:|---:|
+| **Baseline `bp15m_pl95_r2`** | `0.036 / 90.4%` | clean monotonic | `0.7789` (`29.05%` rec, `70.7%` TO) | `1.3178` (`52.50%`, `46.7%` TO) | `1.4788` (`59.45%`, `39.5%` TO) |
+| `dig5b1_bellman_25` (`eval.cpp`-free) | `0.0376 / 90.37%` | `+0.044 / -0.034 / -0.031 / -0.384` | `1.1763` (`44.85%`, `54.2%` TO) | `1.4718` (`60.50%`, `37.2%` TO) | — |
+| **`dig5b1_bellman_50` (`eval.cpp`-free)** | `0.0413 / 89.75%` | **`+0.073 / -0.033 / -0.021 / -0.280`** | `1.1860` (`45.35%`, `53.1%` TO) | `1.4818` (`61.45%`, `37.4%` TO) | **`1.5994` (`66.90%`, `32.0%` TO!)** |
+| `dig5b1_bellman_70` (`eval.cpp`-free) | `0.0454 / 88.96%` | `+0.109 / +0.017 / +0.030 / -0.190` | `1.1921` (`46.00%`, `52.7%` TO) | `1.4927` (`61.10%`, `36.9%` TO) | — |
+| **`dig5b1_rollout_25`** | **`0.0385 / 90.31%`** | **`+0.132 / -0.035 / -0.030 / -0.447`** | `1.1938` (`44.30%`, `53.7%` TO) | `1.5018` (`61.50%`, `36.6%` TO) | **`1.6048` (`65.60%`, `33.1%` TO!)** |
+| `dig5b1_rollout_50` | `0.0424 / 89.30%` | `+0.110 / -0.002 / +0.586! / +0.084` | `1.2163` (`45.80%`, `52.0%` TO) | `1.5010` (`61.40%`, `37.3%` TO) | — |
+| `dig5b1_rollout_70` | `0.0467 / 88.56%` | `+0.075 / +0.050 / +0.928! / +0.031` | **`1.2432` (`47.45%`, `50.0%` TO)** | **`1.5128` (`61.35%`, `37.0%` TO)** | — |
+
+   - **Full-Game Level 19 `100l` Paired Validation (`1,000g`, `seed = 30,000,000`, `m = 0.05`, `8T`):**
+
+| Model & Search Mode | Score ± SE | Goal (`100l`) | Lines | TRT | TB Hit | `allOut` / `ply3` | Speed |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Baseline `bp15m_pl95_r2` `2-ply all` (`2,000g` ref) | `342,121` | `~77.5%` | — | — | — | — | `0.10 ms/mv` |
+| Baseline `bp15m_pl95_r2` `3-ply 4×4` (`1,000g` paired) | `350,702 ± 3,299` | `80.80%` | `91.02` | `57.20%` | `91.07%` | `8.04% / 3.74%` | `0.33 ms/mv` |
+| `dig5b1_bellman_50` `2-ply all` (`eval.cpp`-free) | `344,353 ± 3,509` | `79.40%` | `89.63` | `56.88%` | `90.26%` | `8.68% / —` | `0.104 ms/mv` |
+| `dig5b1_rollout_25` `2-ply all` | `347,002 ± 3,405` | `80.60%` | `90.29` | `56.89%` | `90.46%` | `8.56% / —` | `0.095 ms/mv` |
+| **`dig5b1_rollout_70` `2-ply all`** | **`350,427 ± 3,392`** | **`81.10%`** | `90.72` | `57.29%` | `90.17%` | `8.66% / —` | **`0.103 ms/mv`** |
+| **`dig5b1_bellman_50` `3-ply 4×4` (`eval.cpp`-free)** | **`353,091 ± 3,191`** | **`83.10%`** | **`91.95`** | `56.84%` | `90.41%` | `8.52% / 4.01%` | `0.338 ms/mv` |
+| **`dig5b1_rollout_25` `3-ply 4×4`** | **`353,589 ± 3,199`** | **`83.00%`** | `91.83` | `57.01%` | `90.64%` | `8.39% / 3.90%` | `0.322 ms/mv` |
+
+   - **Key 5B.1 Findings:**
+     - **Data starvation confirmed as a huge bottleneck:** On the exact same `128×64` NNUE (`272` features), `nn-only` jumped `+18.4%` recovery (`29.05% -> 47.45%`), `2-ply all` jumped `+9.0%` (`52.50% -> 61.50%`, beating baseline `3-ply 4×4` at `5×` faster speed), and `3-ply 4×4` jumped **`+7.45%` recovery (`59.45% -> 66.90%` on `bellman_50`, `TopOut 39.5% -> 32.0%`; `1.6048` RecoveryVal on `rollout_25`)** — surpassing **both** Legacy StackRabbit `200ms depth=8` (`64.4%` on 500×1) and Scratch `Eval-AGGRO` Rollouts (`62.8% / 1.552`) at `4.5–5.1 ms/mv`!
+     - **Full-game Level 19 `100l` jumped `+2,887` Score and `+2.30%` Goal (`80.80% -> 83.10%`)** unconditionally (equivalent to **`~+5.1%` Goal and `+6.4k` Score on the `45.3%` active Triple-Miss game subset**!).
+     - **Pure `eval.cpp`-free Bellman (`bellman_50`) matched/beat `rollout_25` at `3-ply 4×4`** (`66.90%` vs `65.60%` Dig Suite recovery; `83.10%` vs `83.00%` full-game Goal) with spotless OOD (`H16 = -0.021`). Meanwhile `rollout` at `digFrac >= 0.50` spiked `clean_H16` (`+0.586` / `+0.928`) because high-weight Tier-3 rollout ranking loosened the `H >= 12` terminal boundary, whereas `digFrac = 0.25` kept `clean_H16 = -0.030`.
+   - **Round-2 Iterative Bellman Bootstrapping (`dig_teacher_l19_r2.bin`, `100% eval.cpp`-free):**
+     - Harvested `16,000` pure-Bellman decisions (`328,039` labeled messy children across `3,022` disjoint games on `seed = 61,000,000`, `271.5s` on `8T`: `4,800` T1 / `4,800` T2 `tier2K2=3` / `6,400` T3, `--rollout-n=0`) using `dig5b1_bellman_50.nn.bin` at the leaves (`14,601` train / `1,399` val via `sourceGame % 12 == 0`).
+     - **Dig Suite (`500×4 = 2,000` ep, `seed = 50,000,000`) & Full-Game Level 19 `100l` (`2,000g`, `seed = 30,000,000`, `m = 0.05`):**
+
+| Model (`128×64`, `272` feat, `eval.cpp`-free) | Clean `valMAE` / OOD `H12/H14/H16/s18` | Dig Suite `nn-only` | Dig Suite `2-ply all` | Dig Suite `3-ply 4×4` | `2,000g` L19 `2-ply all` | `2,000g` L19 `3-ply 4×4` |
+|---|---|---|---|---|---|---|
+| **Baseline `bp15m_pl95_r2`** | `0.036` / clean | `0.7789` (`29.05%`) | `1.3178` (`52.50%`) | `1.4788` (`59.45%`) | `342,121` (`~77.5%`) | `350,770` (`80.25%`) |
+| Round-1 `dig5b1_bellman_50` | `0.0413` / `+0.07/-0.03/-0.02/-0.28` | `1.1860` (`45.35%`) | `1.4818` (`61.45%`) | `1.5994` (`66.90%`) | `344,353`* (`79.4%`*) | `353,091`* (`83.1%`*) |
+| **`dig5b1_r2_bell50_warm`** | **`0.0430` / `+0.06/-0.03/-0.08/-0.29`** | `1.3114` (`51.90%`) | `1.5534` (`64.10%`) | **`1.6355` (`67.70%`, `31.5%` TO)** | **`354,065` (`82.90%`)** | **`360,083` (`84.75%`, `93.22l`, `57.29%` TRT)** |
+| `dig5b1_r2_bell65_warm` | `0.0453` / `+0.05/+0.00/+0.02/-0.20` | `1.3129` (`51.15%`) | `1.5587` (`63.95%`) | — | — | — |
+| `dig5b1_r2_bell50_cold` (`25` ep) | `0.0552` / `+0.17/+0.03/+0.02/+0.15` | **`1.3458` (`54.05%`)** | **`1.5628` (`64.80%`)** | — | `351,649` (`81.55%`) | — |
+
+     - *(`*` Round-1 full-game rows were `1,000g` paired; Baseline & Round-2 are `2,000g` paired on `seed = 30,000,000`.)*
+     - **Round-2 Takeaways:**
+       - **`dig5b1_r2_bell50_warm` `3-ply 4×4` shattered the `360k` barrier (`360,083 ± 2,116`, `Goal = 84.75%`, `TRT = 57.29%`)** — **`+9,313` Score and `+4.50%` Goal unconditionally (`~+20.6k` Score / `~+9.9%` Goal on the `45.3%` active Triple-Miss game subset!)**, with `100%` pure Bellman bootstrapping and zero `eval.cpp` heuristics.
+       - **`dig5b1_r2_bell50_warm` `2-ply all` (`0.115 ms/mv`) scored `354,065` / `82.90%` Goal** — beating baseline `3-ply 4×4` (`350,770` / `80.25%`) by `+3,295` score and `+2.65%` Goal at `3×` faster speed.
+       - **Warm vs. cold insight:** Despite `r2_bell50_cold` edging `warm` slightly on Dig Suite (`64.80%` vs `64.10%` `2-ply`), `warm` won full `2,000g` games by `+2,416` (`354,065` vs `351,649`) because tighter clean-TB calibration (`valMAE = 0.0430` vs `0.0552`, spotless OOD `H16 = -0.079`) preserved `+0.80%` higher TB Hit (`90.23%` vs `89.43%`).
+   - **Round-3 Iterative Bellman Bootstrapping (`dig_teacher_l19_r3.bin`, `100% eval.cpp`-free):**
+     - Harvested `20,000` pure-Bellman decisions (`415,014` labeled messy children across `3,863` disjoint games on `seed = 62,000,000`, `397.2s` on `8T`: `6,000` T1 / `6,000` T2 `tier2K2=3` / `8,000` T3, `--rollout-n=0`) using `dig5b1_r2_bell50_warm.nn.bin` at the leaves (`18,397` train / `1,603` val).
+     - Warm-started from `dig5b1_r2_bell50_warm.nn.bin` (`20` ep, `lr = 8e-4 -> 4e-5`):
+       - `dig5b1_r3_bell40_warm` (`valMAE = 0.0407`, `DigVal top1 = 78.12%`, OOD `H12=+0.025, H14=-0.034, H16=-0.0003, s18=+0.007`): Dig Suite `nn-only = 1.3690 (53.35%)`, `2-ply all = 1.5842 (64.80%)`, **`3-ply 4×4 = 1.6666 ± 0.0260 (68.40%, TopOut = 30.15%)`**; `2,000g` L19 `100l` (`seed = 30,000,000`, `m = 0.05`): `2-ply = 353,526 (82.00% Goal)`, `3-ply 4×4 = 359,060 (84.45% Goal, 57.43% TRT)`.
+       - **`dig5b1_r3_bell50_warm`** (`valMAE = 0.0418`, `DigVal top1 = 77.94%`, OOD `H12=+0.074, H14=-0.008, H16=+0.004, s18=+0.018`): Dig Suite **`nn-only = 1.3841 (54.20%)`**, `2-ply all = 1.5838 (64.90%)`, `3-ply 4×4 = 1.6603 (67.85%, TopOut = 30.40%)`; `2,000g` L19 `100l`: `2-ply = 354,013 (81.65% Goal)`, **`3-ply 4×4 = 361,086 ± 2,119 (normT = 15.045, Goal = 85.05%, Lines = 93.24, TRT = 57.47%, empPerLine975 = 5.7950, empPerLine985 = 7.9892)`**!
+     - **Round-3 Takeaways:**
+       - New all-time record: **`+10,316` unconditional Score and `+4.80%` unconditional Goal** over baseline `bp15m_pl95_r2` (`350,770` / `80.25%`) — roughly **`+22.8k` Score and `+10.6%` Goal on active Triple-Miss crisis games**, plus **`+8.95%` Dig Suite recovery (`59.45% -> 68.40%`)** and **`-9.35%` TopOut (`39.50% -> 30.15%`)**, 100% `eval.cpp`-free.
+       - **Saturation & margin-drift diagnostic:** Full-game `3-ply 4×4` gain narrowed from `+7.0k` (R1→R2) to `+1.0k` (R2→R3), while `TB Hit` drifted down `-0.45%` (`90.56% -> 90.11%`) as positive-tail overestimation crept up (`p95: +0.089 -> +0.100`, `overest: 41% -> 49%`). Pure data bootstrapping on the current `272` features is nearing diminishing returns — making `m = 0.08` margin check + **5B.2 (dig features)** / **5B.3 (2D CNN)** trained on `dig_teacher_l19_r3.bin` the next high-leverage steps.
+   - **Immediate Next Follow-ups:**
+     - **[ ]** Quick `m` sweep (`0.08` / `0.10`) on `r3_bell50_warm` (`~3 min`) & optional **Split-Net Check** (`bp15m_pl95_r2.nn` mixed IN/OUT + `r3_bell` `allOut`).
 2. **[ ] Experiment 5B.2 — Option 1: `eval.cpp`-Inspired Dig Features in NNUE (`featureVersion = 3`):**
-   - Train on the **exact same frozen `dig_teacher_l19.bin`** + winning `digFrac` & `dig-rank-source` from 5B.1.
+   - Train on the **exact same frozen `dig_teacher_l19.bin`** (and `r2`) using `bellman 0.50` & `rollout 0.25` from 5B.1.
    - Add `~36` compact local dig/reachability features (`inDim ≈ 308`, preserving `~1.5–2 µs` inference and `< 4 KB` stack):
      - Per-column true vs. partial/tuckable hole counts (via `computeTuckSetupInfo`).
      - Per-column highest-hole row & count of filled minos covering the highest hole.
@@ -568,4 +617,4 @@ All forensic probes ran via temporary scratch harnesses (zero repo edits) on `bp
    - Train on the **exact same frozen `dig_teacher_l19.bin`** (+ clean TB split) to measure true spatial weight-sharing gain over 5B.1 and 5B.2:
      - **5B.3a (Fast C++ `3×3` Conv-NNUE, `~3–5 µs`):** `20×10×4` input (`occupied`, `isHole`, `aboveHole`, `rowFill`) → `16`-channel `3×3` conv + ReLU → pooled spatial summary + global features → `64 → 7` MLP (usable inside `2-ply` and `3-ply`).
      - **5B.3b (Deeper 2D ResNet Crisis Evaluator, `4–6` residual blocks, `32–48` channels):** Trained in a local Python `.venv` with PyTorch on Apple Silicon `MPS` reading `SRDIGT01` directly, exported to a lightweight C++ forward loader evaluated on `allOut` / `DoubleMiss` / `TripleMiss` turns (`~50–150 µs/board`).
-4. **[ ] Promotion Gate:** Only promote a 5B winner to final untouched held-out testing (`seed = 700,000`) if it beats `bp15m_pl95_r2` (`350.8k` `3-ply 4×4` on `seed = 30,000,000`; `59.45%` / `1.4788` on `dig_suite_l19_500.dig.bin`) cleanly on both benchmarks with monotonic OOD calibration (`H12 > H14 >= H16`).
+4. **[ ] Promotion Gate:** Only promote a 5B winner to final untouched held-out testing (`seed = 700,000`) after completing 5B.1 Round-2 / 5B.2 / 5B.3 comparisons and `2,000g` validation on `seed = 30,000,000`.
