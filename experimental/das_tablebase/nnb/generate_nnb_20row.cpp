@@ -113,8 +113,7 @@ expandCoreSiblingsNnb20(const std::vector<std::pair<das::BoardKey, uint32_t>> &r
     for (size_t i = begin; i < end; ++i) {
       const das::Board20 board = das::Board20::fromKey(rawEntries[hotIdxs[i]].first);
       const das::TuckSetupInfo tucks = das::computeTuckSetupInfo(board);
-      const das::nnb::HybridNnbOptions20 opts{/*projectScalarNn=*/false,
-                                              /*gateNonKeyToZero=*/true, &tucks};
+      const das::nnb::HybridNnbOptions20 opts{/*gateNonKeyToZero=*/true, &tucks};
       for (int c = 0; c < das::NUM_PIECES; ++c) {
         const auto ch = das::nnb::chooseHybridNnbMove20(
             board, c, gravity, gamma, discMode, hasTb ? tb : nullptr, hasNn ? nn : nullptr,
@@ -519,9 +518,6 @@ std::vector<das::BoardKey> runTbNnNnbGen(const das::StateGenConfig20 &cfg,
   const double gamma = tb.gamma();
   const das::DiscountMode discMode = tb.discountMode();
   const bool hasNn = (nn != nullptr && nn->isLoaded());
-  // Scalar tablebases assume i.i.d. piece draws matching openingPieceProb(rngMode); Piece
-  // tablebases follow Markov piece transitions.
-  const bool scalarIid = tb.isScalar();
   const int threads = std::max(1, cfg.numThreads);
 
   das::ShardedVisitCounter20 counter;
@@ -624,8 +620,7 @@ std::vector<das::BoardKey> runTbNnNnbGen(const das::StateGenConfig20 &cfg,
           ++localInKey;
         }
         recorder.recordStep(hasKey, k);
-        curPiece = scalarIid ? rng.sampleOpeningPiece(cfg.rngMode)
-                             : rng.sampleNextPiece(cfg.rngMode, curPiece);
+        curPiece = rng.sampleNextPiece(cfg.rngMode, curPiece);
       }
       recorder.finishGame();
     }
@@ -1087,11 +1082,6 @@ int main(int argc, char **argv) {
     if (!nnPath.empty()) {
       if (!nn.load(nnPath, &err)) {
         fprintf(stderr, "Error loading --nn: %s\n", err.c_str());
-        return 1;
-      }
-      if (nn.mode() != tb.mode()) {
-        fprintf(stderr, "Error: --nn mode (%s) != --tb mode (%s)\n",
-                das::nnb::nnbModeName(nn.mode()), das::nnb::nnbModeName(tb.mode()));
         return 1;
       }
       if (nn.rngMode != tb.rngMode()) {

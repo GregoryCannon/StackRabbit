@@ -100,6 +100,29 @@ constexpr bool parseRngMode(std::string_view s, RngMode &out) noexcept {
   return false;
 }
 
+// Explicit play mode separating Next-Box (preview visible) and No-Next-Box (no mid-air adjustments)
+// across tablebases, NNUEs, dig datasets, solvers, and the unified engine router.
+enum class PlayMode : uint8_t {
+  NextBox = 0U,
+  NoNextBox = 1U,
+};
+
+constexpr const char *playModeName(PlayMode mode) noexcept {
+  return (mode == PlayMode::NoNextBox) ? "nnb" : "nb";
+}
+
+constexpr bool parsePlayMode(std::string_view s, PlayMode &out) noexcept {
+  if (s == "nb" || s == "nextbox") {
+    out = PlayMode::NextBox;
+    return true;
+  }
+  if (s == "nnb" || s == "nonextbox") {
+    out = PlayMode::NoNextBox;
+    return true;
+  }
+  return false;
+}
+
 // Normalized NES line-clear score in Tetris-equivalents (40 / 100 / 300 / 1200 ratio).
 inline constexpr double REWARD_NORM_TETRIS[5] = {
     0.0, 40.0 / 1200.0, 100.0 / 1200.0, 300.0 / 1200.0, 1.0,

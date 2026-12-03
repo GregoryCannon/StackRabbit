@@ -1,5 +1,5 @@
 // train_nn_nnb_20row.cpp — Pure-supervised on-policy multi-task NNB NNUE distillation CLI
-// (SRNNN002, outDim == 1 for Scalar V(b), outDim == 7 for Piece V(b, prev)).
+// (SRNNN002, outDim == 7 for V(b, prev)).
 
 #include "nnb_cli_utils.hpp"
 #include "nnb_dig_teacher_20row.hpp"
@@ -24,7 +24,7 @@ void printUsage(FILE *stream, const char *prog) {
   fprintf(stream,
           "Usage: %s --tb=NNB_TB_PATH --out=OUT_NN_PATH [options]\n"
           "  --guide-nn=PATH          Optional prior SRNNN002 NNUE for out-of-TB guidance\n"
-          "  --init-nn=PATH           Optional warm-start SRNNN002 matching mode & h1/h2 "
+          "  --init-nn=PATH           Optional warm-start SRNNN002 matching rng & h1/h2 "
           "(v2 auto-expands to v3 when --feature-version=3)\n"
           "  --init-scale=F           Optional W3+b3 scale for --init-nn (default 1.0)\n"
           "  --feature-version=2|3    Input feature version: 2=272 base, 3=335 dig+surface+reach "
@@ -609,15 +609,15 @@ int main(int argc, char **argv) {
     if (static_cast<int>(dh.level) != tb.level()
         || static_cast<das::RngMode>(dh.rngMode) != tb.rngMode()
         || static_cast<das::DiscountMode>(dh.discountMode) != trainCfg.discountMode
-        || static_cast<das::nnb::NnbMode>(dh.nnbMode) != tb.mode()
+        || dh.nnbMode != das::nnb::DIG_TEACHER_NNB_PIECE_MODE
         || std::abs(dh.gamma - trainCfg.gamma) > 1e-9) {
       fprintf(stderr,
-              "Error: --dig-teacher metadata (L%u %s %s %s gamma=%.4f) does not match --tb "
-              "(L%d %s %s %s gamma=%.4f)\n",
-              dh.level, das::nnb::nnbModeName(static_cast<das::nnb::NnbMode>(dh.nnbMode)),
+              "Error: --dig-teacher metadata (L%u nnbMode=%u %s %s gamma=%.4f) does not match --tb "
+              "(L%d %s %s gamma=%.4f)\n",
+              dh.level, static_cast<unsigned>(dh.nnbMode),
               das::rngModeName(static_cast<das::RngMode>(dh.rngMode)),
               das::discountModeName(static_cast<das::DiscountMode>(dh.discountMode)), dh.gamma,
-              tb.level(), das::nnb::nnbModeName(tb.mode()), das::rngModeName(tb.rngMode()),
+              tb.level(), das::rngModeName(tb.rngMode()),
               das::discountModeName(trainCfg.discountMode), trainCfg.gamma);
       return 1;
     }
@@ -653,7 +653,6 @@ int main(int argc, char **argv) {
   // Free indexed TB before training so RAM stays minimal.
   const double tbEmptyVal = tb.emptyBoardValue();
   const das::RngMode tbRng = tb.rngMode();
-  const das::nnb::NnbMode tbMode = tb.mode();
   tb.clear();
 
   double cleanWeight = 1.0;
@@ -684,12 +683,12 @@ int main(int argc, char **argv) {
 
   const double sampleSec =
       std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-  printf("Sampled NNB distillation (%s, rng=%s, fv=%u, arch=%dx%dx%dx%d, E[V_tb(0)]=%.4f) in "
+  printf("Sampled NNB distillation (rng=%s, fv=%u, arch=%dx%dx%dx%d, E[V_tb(0)]=%.4f) in "
          "%.2fs:\n"
          "  train=%zu dec (clean=%zu w=%.3f, games=%d, parentInTb=%zu, rank=%zu, supChild=%zu, "
          "termChild=%zu, H>=12=%zu)\n"
          "  val=%zu dec (parentInTb=%zu, rank=%zu, H>=12=%zu)\n",
-         das::nnb::nnbModeName(tbMode), das::rngModeName(tbRng), featureVersion,
+         das::rngModeName(tbRng), featureVersion,
          das::nnb::nnbInputDimForFeatureVersion(featureVersion), trainCfg.h1, trainCfg.h2, outDim,
          tbEmptyVal, sampleSec, trainData.size(), trStats.decisions, cleanWeight,
          trStats.gamesSimulated, trStats.parentInTb, trStats.withRanking,

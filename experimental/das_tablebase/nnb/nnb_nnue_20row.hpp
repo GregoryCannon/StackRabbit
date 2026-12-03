@@ -4,9 +4,9 @@
 // Isolated No-Next-Box (no mid-air adjustments) NNUE format (SRNNN002), hybrid move selector
 // (1-ply + optional 2-ply allOut), soft-boundary adapter, on-policy distillation sampler, and
 // 4-part multi-task Adam trainer.
-// Supports both outDim == 1 (scalar V(b)) and outDim == 7 (exact V(b, prev)).
-// Reuses extractNnFeatures20, dotProduct4, Huber helpers, and PersistentWorkerPool read-only
-// from experimental/das_tablebase/ with zero modifications to main-project files.
+// Supports outDim == 7 (exact V(b, prev)).
+// Reuses extractNnFeatures20, dotProduct4, Huber helpers, and PersistentWorkerPool
+// from experimental/das_tablebase/.
 
 #include "../core_20row.hpp"
 #include "../nnue_20row.hpp"
@@ -89,9 +89,7 @@ constexpr int nnbInputDimForFeatureVersion(uint32_t fv) noexcept {
   return 0;
 }
 
-constexpr bool isValidNnbNnOutDim(int outDim) noexcept {
-  return outDim == 1 || outDim == NUM_PIECES;
-}
+constexpr bool isValidNnbNnOutDim(int outDim) noexcept { return outDim == NUM_PIECES; }
 
 namespace detail {
 
@@ -275,13 +273,13 @@ inline bool anyPieceHasLegalMove10Hz(const uint16_t rows[BOARD_ROWS], int gravit
   return false;
 }
 
-// Compact cache-resident NNB NNUE (SRNNN002, v2=272 or v3=335 inputs, outDim in {1, 7}).
+// Compact cache-resident NNB NNUE (SRNNN002, v2=272 or v3=335 inputs, outDim == 7).
 struct NnbDasNet {
   uint32_t featureVersion = NNB_FEATURE_VERSION_V2;
   int inDim = NNB_INPUT_DIM_V2;
   int h1 = 128;
   int h2 = 64;
-  int outDim = 1;
+  int outDim = NUM_PIECES;
   RngMode rngMode = RngMode::Uniform;
   std::vector<float> params;
 
@@ -296,9 +294,6 @@ struct NnbDasNet {
            && h2 <= NN_MAX_HIDDEN_DIM
            && params.size() == totalParams(inDim, h1, h2, outDim);
   }
-  bool isScalar() const noexcept { return outDim == 1; }
-  bool isPiece() const noexcept { return outDim == NUM_PIECES; }
-  NnbMode mode() const noexcept { return isScalar() ? NnbMode::Scalar : NnbMode::Piece; }
 
   static size_t totalParams(int inD, int hid1, int hid2, int outD) noexcept {
     return static_cast<size_t>(inD) * static_cast<size_t>(hid1)
@@ -461,13 +456,6 @@ struct NnbDasNet {
     return forwardSlotLarge(x, slot);
   }
 
-  float evalScalar(const uint16_t rows[BOARD_ROWS]) const noexcept {
-    assert(isLoaded() && outDim == 1);
-    float x[NNB_MAX_INPUT_DIM];
-    extractNnbFeatures20(rows, featureVersion, x);
-    return forwardFeaturesSlot(x, 0);
-  }
-
   void evalPieceAll(const uint16_t rows[BOARD_ROWS], float out[NUM_PIECES]) const noexcept {
     assert(isLoaded() && outDim == NUM_PIECES);
     float x[NNB_MAX_INPUT_DIM];
@@ -477,94 +465,82 @@ struct NnbDasNet {
 
   // Single-pass post-lock continuation evaluator computing both unclamped (raw, for all-OUT
   // ranking) and non-negative clamped (for mixed IN/OUT safety-margin pricing) values from one
-  // forward pass.
-  //   - outDim == 1: predicts scalar V(b) directly.
-  //   - outDim == 7: predicts V(b, prev) directly, reading slot `prevPiece` (the piece just locked
-  //     to reach `rows`), or the stationary expectation sum_p openingPieceProb(mode, p) * V(b, p)
-  //     when projectScalar == true.
+  // forward pass, reading slot `prevPiece` (the piece just locked to reach `rows`).
   // When gravity >= 0 and the top 3 rows are occupied, guaranteed spawn-death boards (no piece can
   // legally move) are gated to 0.0 (non-negative) and <= 0.0 (raw) for parity with
   // NnbSoftBoundaryEval20.
-  void evalContinuationPair(const uint16_t rows[BOARD_ROWS], RngMode mode, int prevPiece,
-                            bool projectScalar, double &outRaw, double &outNonNeg,
-                            int gravity = -1) const noexcept {
+  void evalContinuationPair(const uint16_t rows[BOARD_ROWS], int prevPiece, double &outRaw,
+                            double &outNonNeg, int gravity = -1) const noexcept {
     outRaw = 0.0;
     outNonNeg = 0.0;
     if (!isLoaded()) {
       return;
     }
+    assert(prevPiece >= 0 && prevPiece < NUM_PIECES);
     const bool checkSpawn =
         (gravity >= 0) && (((rows[0] | rows[1] | rows[2]) & FULL_ROW_MASK) != 0U);
     float x[NNB_MAX_INPUT_DIM];
     extractNnbFeatures20(rows, featureVersion, x);
 
     const bool deadSpawn = checkSpawn && !anyPieceHasLegalMove10Hz(rows, gravity);
-    if (outDim == 1 || !projectScalar) {
-      const int slot = (outDim == 1) ? 0 : prevPiece;
-      assert(slot >= 0 && slot < outDim);
-      const float vSlot = forwardFeaturesSlot(x, slot);
-      const double raw = std::isfinite(vSlot) ? static_cast<double>(vSlot) : 0.0;
-      if (deadSpawn) {
-        outRaw = std::min(0.0, raw);
-        outNonNeg = 0.0;
-      } else {
-        outRaw = raw;
-        outNonNeg = (raw > 0.0) ? raw : 0.0;
-      }
-      return;
+    const float vSlot = forwardFeaturesSlot(x, prevPiece);
+    const double raw = std::isfinite(vSlot) ? static_cast<double>(vSlot) : 0.0;
+    if (deadSpawn) {
+      outRaw = std::min(0.0, raw);
+      outNonNeg = 0.0;
+    } else {
+      outRaw = raw;
+      outNonNeg = (raw > 0.0) ? raw : 0.0;
     }
-
-    float v[NUM_PIECES];
-    forwardFeaturesAll(x, v);
-    double evRaw = 0.0;
-    double evNonNeg = 0.0;
-    for (int p = 0; p < NUM_PIECES; ++p) {
-      const double w = openingPieceProb(mode, p);
-      const double vp = std::isfinite(v[p]) ? static_cast<double>(v[p]) : 0.0;
-      if (deadSpawn) {
-        evRaw += w * std::min(0.0, vp);
-      } else {
-        evRaw += w * vp;
-        if (vp > 0.0) {
-          evNonNeg += w * vp;
-        }
-      }
-    }
-    outRaw = evRaw;
-    outNonNeg = evNonNeg;
   }
 
   // Stationary expected value E[V(b)] (non-negative clamped per output).
   double evalExpected(const uint16_t rows[BOARD_ROWS], RngMode mode) const noexcept {
-    double raw = 0.0;
-    double nonNeg = 0.0;
-    evalContinuationPair(rows, mode, /*prevPiece=*/0, /*projectScalar=*/true, raw, nonNeg);
-    return nonNeg;
+    if (!isLoaded()) {
+      return 0.0;
+    }
+    float v[NUM_PIECES];
+    evalPieceAll(rows, v);
+    double ev = 0.0;
+    for (int p = 0; p < NUM_PIECES; ++p) {
+      const double vp = std::isfinite(v[p]) ? static_cast<double>(v[p]) : 0.0;
+      if (vp > 0.0) {
+        ev += openingPieceProb(mode, p) * vp;
+      }
+    }
+    return ev;
   }
 
   // Stationary expected value E[V(b)] (raw unclamped, e.g. for diagnostics/calibration checks).
   double evalExpectedRaw(const uint16_t rows[BOARD_ROWS], RngMode mode) const noexcept {
-    double raw = 0.0;
-    double nonNeg = 0.0;
-    evalContinuationPair(rows, mode, /*prevPiece=*/0, /*projectScalar=*/true, raw, nonNeg);
-    return raw;
+    if (!isLoaded()) {
+      return 0.0;
+    }
+    float v[NUM_PIECES];
+    evalPieceAll(rows, v);
+    double ev = 0.0;
+    for (int p = 0; p < NUM_PIECES; ++p) {
+      const double vp = std::isfinite(v[p]) ? static_cast<double>(v[p]) : 0.0;
+      ev += openingPieceProb(mode, p) * vp;
+    }
+    return ev;
   }
 
   // Raw (unclamped) post-lock continuation for all-OUT move ranking.
-  double evalContinuationRaw(const uint16_t rows[BOARD_ROWS], RngMode mode, int prevPiece,
-                             bool projectScalar = false, int gravity = -1) const noexcept {
+  double evalContinuationRaw(const uint16_t rows[BOARD_ROWS], int prevPiece,
+                             int gravity = -1) const noexcept {
     double raw = 0.0;
     double nonNeg = 0.0;
-    evalContinuationPair(rows, mode, prevPiece, projectScalar, raw, nonNeg, gravity);
+    evalContinuationPair(rows, prevPiece, raw, nonNeg, gravity);
     return raw;
   }
 
   // Non-negative post-lock continuation for mixed IN/OUT partial-OUT margin pricing.
-  double evalContinuationNonNeg(const uint16_t rows[BOARD_ROWS], RngMode mode, int prevPiece,
-                                bool projectScalar = false, int gravity = -1) const noexcept {
+  double evalContinuationNonNeg(const uint16_t rows[BOARD_ROWS], int prevPiece,
+                                int gravity = -1) const noexcept {
     double raw = 0.0;
     double nonNeg = 0.0;
-    evalContinuationPair(rows, mode, prevPiece, projectScalar, raw, nonNeg, gravity);
+    evalContinuationPair(rows, prevPiece, raw, nonNeg, gravity);
     return nonNeg;
   }
 
@@ -803,26 +779,19 @@ struct NnbSoftBoundaryEval20 {
 
   double margin() const noexcept { return boundaryMargin; }
 
-  void evalScaledNonNeg(const uint16_t afterRows[BOARD_ROWS], NnbMode mode,
+  void evalScaledNonNeg(const uint16_t afterRows[BOARD_ROWS],
                         double outVals[NUM_PIECES]) const noexcept {
-    const int count = (mode == NnbMode::Scalar) ? 1 : NUM_PIECES;
-    for (int i = 0; i < count; ++i) {
+    for (int i = 0; i < NUM_PIECES; ++i) {
       outVals[i] = 0.0;
     }
     if (net == nullptr
         || !net->isLoaded()
-        || net->mode() != mode
         || !std::isfinite(boundaryScale)
         || boundaryScale <= 0.0) {
       return;
     }
     const bool topClear = ((afterRows[0] | afterRows[1] | afterRows[2]) & FULL_ROW_MASK) == 0U;
     if (!topClear && !anyPieceHasLegalMove10Hz(afterRows, gravity)) {
-      return;
-    }
-    if (mode == NnbMode::Scalar) {
-      const double pred = boundaryScale * static_cast<double>(net->evalScalar(afterRows));
-      outVals[0] = (std::isfinite(pred) && pred > 0.0) ? pred : 0.0;
       return;
     }
 
@@ -853,7 +822,6 @@ struct ScoredNnbMove20 {
 };
 
 struct HybridNnbOptions20 {
-  bool projectScalarNn = false;
   bool gateNonKeyToZero = false;
   const TuckSetupInfo *precomputedTucks = nullptr;
   // Stage-1 2-ply expectimax on allOut turns: 0 = 1-ply only; >0 = expand up to top-K moves
@@ -906,7 +874,6 @@ struct HybridSearchCtx20 {
   bool hasNn;
   bool needKey;
   bool finiteMargin;
-  bool isPieceModel;
 };
 
 // Uninitialized POD structs avoid dead prologue stores in bounded stack arrays; use worst() for
@@ -1056,7 +1023,7 @@ inline void commitPlyChoice20(const Board20 &board, int curPiece, const HybridSe
 }
 
 // Evaluates exact 1-ply expectimax continuation of a post-lock board over all 7 next pieces
-// (weighted by P(n | prevPiece) for Piece models or openingPieceProb for Scalar models).
+// weighted by P(n | prevPiece).
 // Outlined (noinline) to keep caller stack frames strictly < 4 KB with zero ___chkstk_darwin.
 DAS_NN_NOINLINE inline PostLockExpectimax20
 evalPostLockExpectimax1Ply(const Board20 &bPost, int prevPiece,
@@ -1067,8 +1034,7 @@ evalPostLockExpectimax1Ply(const Board20 &bPost, int prevPiece,
   uint16_t afterNextRows[BOARD_ROWS];
 
   for (int n = 0; n < NUM_PIECES; ++n) {
-    const double wn = ctx.isPieceModel ? pieceTransitionProb(ctx.modelRng, prevPiece, n)
-                                       : openingPieceProb(ctx.modelRng, n);
+    const double wn = pieceTransitionProb(ctx.modelRng, prevPiece, n);
     if (wn <= 0.0) {
       continue;
     }
@@ -1115,8 +1081,7 @@ evalPostLockExpectimax1Ply(const Board20 &bPost, int prevPiece,
       } else if (ctx.hasNn && dFacNext != 0.0 && (!ctx.opts->gateNonKeyToZero || fitsNext)) {
         double contRaw = 0.0;
         double contNonNeg = 0.0;
-        ctx.nn->evalContinuationPair(afterNextRows, ctx.nn->rngMode, n, ctx.opts->projectScalarNn,
-                                     contRaw, contNonNeg, ctx.gravity);
+        ctx.nn->evalContinuationPair(afterNextRows, n, contRaw, contNonNeg, ctx.gravity);
         qR = rewNext + dFacNext * contRaw;
         qNN = rewNext + dFacNext * contNonNeg;
         qG = ctx.finiteMargin ? (rewNext + dFacNext * std::max(0.0, contNonNeg - ctx.clampedMargin))
@@ -1162,8 +1127,7 @@ evalPostLockExpectimax2PlyBeam(const Board20 &bPost, int prevPiece, const Hybrid
 
   const bool needKeyNext = ctx.hasTb || ctx.opts->gateNonKeyToZero;
   for (int n = 0; n < NUM_PIECES; ++n) {
-    const double wn = ctx.isPieceModel ? pieceTransitionProb(ctx.modelRng, prevPiece, n)
-                                       : openingPieceProb(ctx.modelRng, n);
+    const double wn = pieceTransitionProb(ctx.modelRng, prevPiece, n);
     if (wn <= 0.0) {
       continue;
     }
@@ -1239,10 +1203,7 @@ evalPostLockExpectimax2PlyBeam(const Board20 &bPost, int prevPiece, const Hybrid
 
       double qScreen = rewNext;
       if (ctx.hasNn && dFacNext != 0.0 && (!ctx.opts->gateNonKeyToZero || fitsNext)) {
-        qScreen = rewNext
-                  + dFacNext
-                        * ctx.nn->evalContinuationRaw(afterNextRows, ctx.nn->rngMode, n,
-                                                      ctx.opts->projectScalarNn, ctx.gravity);
+        qScreen = rewNext + dFacNext * ctx.nn->evalContinuationRaw(afterNextRows, n, ctx.gravity);
       }
       insertTopK20(topOut, outCount, cappedK, Ply2ScreenCand20{qScreen, j},
                    strictBetterPly2Screen20);
@@ -1289,8 +1250,7 @@ refineAllOutMovePly3Beam(const Board20 &board, int curPiece, const HybridSearchC
 
   double nextW[NUM_PIECES];
   for (int n = 0; n < NUM_PIECES; ++n) {
-    nextW[n] = ctx.isPieceModel ? pieceTransitionProb(ctx.modelRng, curPiece, n)
-                                : openingPieceProb(ctx.modelRng, n);
+    nextW[n] = pieceTransitionProb(ctx.modelRng, curPiece, n);
   }
 
   bool anyCandHitTb3 = false;
@@ -1345,10 +1305,7 @@ refineAllOutMovePly3Beam(const Board20 &board, int curPiece, const HybridSearchC
           if (cid2 != INVALID_BOARD_ID) {
             qScreen = rew2 + dFac2 * ctx.tb->continuationById(cid2, n);
           } else if (ctx.hasNn && dFac2 != 0.0 && (!ctx.opts->gateNonKeyToZero || fits2)) {
-            qScreen = rew2
-                      + dFac2
-                            * ctx.nn->evalContinuationRaw(after2Rows, ctx.nn->rngMode, n,
-                                                          ctx.opts->projectScalarNn, ctx.gravity);
+            qScreen = rew2 + dFac2 * ctx.nn->evalContinuationRaw(after2Rows, n, ctx.gravity);
           }
 
           insertTopK20(top2, k2Count, k2Cap, Ply2ScreenCand20{qScreen, j},
@@ -1611,8 +1568,7 @@ chooseHybridNnbMove20(const Board20 &board, int curPiece, int gravity, double ga
     } else if (hasNn && dFac != 0.0 && (!opts.gateNonKeyToZero || fitsKey)) {
       double contRaw = 0.0;
       double contNonNeg = 0.0;
-      nn->evalContinuationPair(afterRows, nn->rngMode, curPiece, opts.projectScalarNn, contRaw,
-                               contNonNeg, gravity);
+      nn->evalContinuationPair(afterRows, curPiece, contRaw, contNonNeg, gravity);
       qAllOut = rew + dFac * contRaw;
       qGrounded = finiteMargin ? (rew + dFac * std::max(0.0, contNonNeg - clampedMargin)) : rew;
     }
@@ -1691,7 +1647,6 @@ chooseHybridNnbMove20(const Board20 &board, int curPiece, int gravity, double ga
       hasNn,
       needKey,
       finiteMargin,
-      hasTb ? tb->isPiece() : (hasNn && nn->isPiece() && !opts.projectScalarNn),
   };
   if (opts.allOutPly3BeamK1 > 0 && opts.allOutPly3BeamK2 > 0) {
     detail::refineAllOutMovePly2Impl<true>(board, curPiece, ctx, pl, candQ1AllOut, choice);
@@ -1741,7 +1696,7 @@ struct NnbLabeledDecision20 {
   bool boardInTb = false;
   bool hasRankingSignal = false;
   float sampleWeight = 1.0f;
-  std::array<float, NUM_PIECES> vStar{}; // [0] for Scalar, [0..6] for Piece
+  std::array<float, NUM_PIECES> vStar{}; // V(b, prev) for prev in 0..6
   std::vector<NnbLabeledMoveCand20> moves;
 };
 
@@ -1785,7 +1740,6 @@ inline void sampleDistillDatasetNnb20(const IndexedNnbTablebase &tb, const NnbDa
   const double gamma = tb.gamma();
   const DiscountMode discountMode = tb.discountMode();
   const RngMode rngMode = tb.rngMode();
-  const bool scalarIid = tb.isScalar();
   const StepDiscountTable20 disc = StepDiscountTable20::make(gamma, discountMode);
   const bool hasGuide = (guideNn != nullptr && guideNn->isLoaded());
   const double guideMargin = std::max(0.0, cfg.rolloutMargin);
@@ -1855,11 +1809,7 @@ inline void sampleDistillDatasetNnb20(const IndexedNnbTablebase &tb, const NnbDa
           const uint32_t pid = tb.findBoardId(parentKey);
           if (pid != INVALID_BOARD_ID) {
             dec.boardInTb = true;
-            if (tb.isScalar()) {
-              dec.vStar[0] = tb.scalarValueById(pid);
-            } else {
-              tb.copyPieceValuesById(pid, dec.vStar.data());
-            }
+            tb.copyPieceValuesById(pid, dec.vStar.data());
           }
         }
 
@@ -1939,8 +1889,7 @@ inline void sampleDistillDatasetNnb20(const IndexedNnbTablebase &tb, const NnbDa
             if (hasGuide) {
               double contRaw = 0.0;
               double contNonNeg = 0.0;
-              guideNn->evalContinuationPair(afterRows, guideNn->rngMode, curPiece,
-                                            /*projectScalar=*/false, contRaw, contNonNeg, gravity);
+              guideNn->evalContinuationPair(afterRows, curPiece, contRaw, contNonNeg, gravity);
               qAllOut = rew + dFac * contRaw;
               qGrounded = rew + dFac * std::max(0.0, contNonNeg - guideMargin);
             }
@@ -1997,8 +1946,7 @@ inline void sampleDistillDatasetNnb20(const IndexedNnbTablebase &tb, const NnbDa
           totalLines += static_cast<int>(bestAllOutLc);
           board = Board20::fromRows(bestAllOutRows);
         }
-        curPiece =
-            scalarIid ? rng.sampleOpeningPiece(rngMode) : rng.sampleNextPiece(rngMode, curPiece);
+        curPiece = rng.sampleNextPiece(rngMode, curPiece);
       }
     }
     threadGames[static_cast<size_t>(tid)] = localGames;
@@ -2165,7 +2113,7 @@ inline double computeNnbBatchSliceLossAndGrad(const NnbDasNet &net,
       continue;
     }
 
-    // 1. Parent Huber value loss (1 output for Scalar, 7 outputs for Piece).
+    // 1. Parent Huber value loss (7 outputs for V(b, prev)).
     if (d.boardInTb && cfg.valWeight > 0.0) {
       extractNnbFeatures20(d.rows.data(), featVer, parentX);
       net.computeHidden(parentX, sc.parentA1.data(), sc.parentA2.data());
@@ -2209,9 +2157,8 @@ inline double computeNnbBatchSliceLossAndGrad(const NnbDasNet &net,
     if (sc.candX.size() < needCandX) {
       sc.candX.resize(needCandX);
     }
-    // For Scalar (outD == 1), child continuation is slot 0; for Piece (outD == 7, V(b, prev)),
-    // placing d.curPiece lands on a child board whose previous piece IS d.curPiece.
-    const int targetSlot = (outD == 1) ? 0 : static_cast<int>(d.curPiece);
+    // Placing d.curPiece lands on a child board whose previous piece IS d.curPiece.
+    const int targetSlot = static_cast<int>(d.curPiece);
     assert(targetSlot >= 0 && targetSlot < outD);
     const float *__restrict__ w3Slot =
         w3 + static_cast<size_t>(targetSlot) * static_cast<size_t>(h2);
@@ -2412,7 +2359,7 @@ inline NnbEvalMetrics20 evaluateNnbDasNet(const NnbDasNet &net,
             bestTrueQ = mv.qStar;
           }
           extractNnbFeatures20(mv.afterRows.data(), featVer, x);
-          const int targetSlot = (outD == 1) ? 0 : static_cast<int>(d.curPiece);
+          const int targetSlot = static_cast<int>(d.curPiece);
           assert(targetSlot >= 0 && targetSlot < outD);
           const double uPred = static_cast<double>(net.forwardFeaturesSlot(x, targetSlot));
           const double pq = REWARD_NORM_TETRIS[mv.linesCleared] + disc.f[mv.linesCleared] * uPred;

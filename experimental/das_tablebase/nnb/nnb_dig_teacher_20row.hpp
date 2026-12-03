@@ -42,6 +42,8 @@ inline const char *digRankSourceName(DigRankSource src) noexcept {
   return (src == DigRankSource::Rollout) ? "rollout" : "bellman";
 }
 
+inline constexpr uint32_t DIG_TEACHER_NNB_PIECE_MODE = static_cast<uint32_t>(NUM_PIECES);
+
 struct DigTeacherHeader {
   char magic[8];
   uint32_t version;
@@ -50,7 +52,7 @@ struct DigTeacherHeader {
   uint32_t level;
   uint32_t rngMode;      // das::RngMode
   uint32_t discountMode; // das::DiscountMode
-  uint32_t nnbMode;      // das::nnb::NnbMode
+  uint32_t nnbMode;      // Always 7 (Piece V(b, prev))
   uint32_t reserved0;
   double gamma;
   uint64_t harvestSeed;
@@ -92,7 +94,7 @@ struct DigTeacherDataset {
 
 inline DigTeacherHeader makeDigTeacherHeader(uint32_t numDecisions, uint32_t totalMoves, int level,
                                              RngMode rngMode, DiscountMode discountMode,
-                                             NnbMode nnbMode, double gamma, uint64_t harvestSeed,
+                                             double gamma, uint64_t harvestSeed,
                                              uint32_t rolloutHorizon,
                                              uint32_t rolloutCount) noexcept {
   DigTeacherHeader hdr{};
@@ -103,7 +105,7 @@ inline DigTeacherHeader makeDigTeacherHeader(uint32_t numDecisions, uint32_t tot
   hdr.level = static_cast<uint32_t>(level);
   hdr.rngMode = static_cast<uint32_t>(rngMode);
   hdr.discountMode = static_cast<uint32_t>(discountMode);
-  hdr.nnbMode = static_cast<uint32_t>(nnbMode);
+  hdr.nnbMode = DIG_TEACHER_NNB_PIECE_MODE;
   hdr.reserved0 = 0U;
   hdr.gamma = gamma;
   hdr.harvestSeed = harvestSeed;
@@ -144,9 +146,8 @@ inline bool validateDigTeacherHeader(const DigTeacherHeader &hdr, uint64_t fileB
       && hdr.discountMode != static_cast<uint32_t>(DiscountMode::PerLine)) {
     return fail("Invalid SRDIGT01 discountMode " + std::to_string(hdr.discountMode));
   }
-  if (hdr.nnbMode != static_cast<uint32_t>(NnbMode::Scalar)
-      && hdr.nnbMode != static_cast<uint32_t>(NnbMode::Piece)) {
-    return fail("Invalid SRDIGT01 nnbMode " + std::to_string(hdr.nnbMode));
+  if (hdr.nnbMode != DIG_TEACHER_NNB_PIECE_MODE) {
+    return fail("Unsupported SRDIGT01 nnbMode " + std::to_string(hdr.nnbMode) + " (expected 7)");
   }
   if (hdr.reserved0 != 0U) {
     return fail("Non-zero SRDIGT01 reserved0");
@@ -498,7 +499,6 @@ inline DigTieredValReport evaluateDigTeacherSplit(const NnbDasNet &net,
   }
   const int threads = std::max(1, std::min(numThreads, static_cast<int>(valData.size())));
   const StepDiscountTable20 disc = StepDiscountTable20::make(gamma, discountMode);
-  const int outD = net.outDim;
 
   struct Acc {
     double absErr[4] = {};
@@ -535,7 +535,7 @@ inline DigTieredValReport evaluateDigTeacherSplit(const NnbDasNet &net,
       const auto &d = valData[i];
       const uint8_t tier = valTiers[i];
       const int tIdx = (tier >= 1U && tier <= 3U) ? static_cast<int>(tier) : 0;
-      const int slot = (outD == 1) ? 0 : static_cast<int>(d.curPiece);
+      const int slot = static_cast<int>(d.curPiece);
 
       double bestTrueQ = -std::numeric_limits<double>::infinity();
       double bestPredQ = -std::numeric_limits<double>::infinity();

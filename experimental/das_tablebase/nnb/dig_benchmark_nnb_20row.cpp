@@ -471,13 +471,11 @@ int runEval(const das::nnb::DigSuiteHeader &hdr, const std::vector<das::nnb::Dig
     printf(", %s", tag.c_str());
   }
   printf("):\n");
-  printf("  Scorer TB: mode=%s, boards=%zu, gamma=%.4f, disc=%s\n",
-         das::nnb::nnbModeName(tb.mode()), tb.size(), tb.gamma(),
+  printf("  Scorer TB: boards=%zu, gamma=%.4f, disc=%s\n", tb.size(), tb.gamma(),
          das::discountModeName(tb.discountMode()));
   if (nn != nullptr) {
-    printf("  Agent NN:  mode=%s, fv=%u, arch=%dx%dx%dx%d, rng=%s\n",
-           das::nnb::nnbModeName(nn->mode()), nn->featureVersion, nn->inDim, nn->h1, nn->h2,
-           nn->outDim, das::rngModeName(nn->rngMode));
+    printf("  Agent NN:  fv=%u, arch=%dx%dx%dx%d, rng=%s\n", nn->featureVersion, nn->inDim, nn->h1,
+           nn->h2, nn->outDim, das::rngModeName(nn->rngMode));
   }
   printf("  RecoveryVal: %.4f +/- %.4f (cluster-SE over %zu boards)\n", meanVal, valSe, nStates);
   printf("  Recovered(V>=%.2f): %.2f%% +/- %.2f%% | TopOut: %.2f%% | Timeout: %.2f%% | AnyTB: "
@@ -833,13 +831,6 @@ int main(int argc, char **argv) {
     if (nn.rngMode != tb.rngMode()) {
       fprintf(stderr, "Error: --nn rngMode (%s) does not match --tb rngMode (%s)\n",
               das::rngModeName(nn.rngMode), das::rngModeName(tb.rngMode()));
-      return 1;
-    }
-    // Under hybrid mode (--tb drives move selection), NN and TB indexing modes must match.
-    // Under --nn-only, any NN mode (scalar or piece) may be scored against the authoritative --tb.
-    if (!nnOnly && nn.mode() != tb.mode()) {
-      fprintf(stderr, "Error: --nn mode (%s) does not match --tb mode (%s)\n",
-              das::nnb::nnbModeName(nn.mode()), das::nnb::nnbModeName(tb.mode()));
       return 1;
     }
   }

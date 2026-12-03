@@ -1,8 +1,7 @@
 // solve_nnb_20row.cpp — Stationary 20-row No-Next-Box (no mid-air adjustments) MPI solver CLI
-// (SRTBN002). Supports both Scalar V(b) (20 B/board) and Piece V(b, prev) (44 B/board), Hard and
-// Frozen-NN Soft-Boundary MPI with --boundary-scale, warm-start --init / --init-scale, exact
-// scalar projection (--project-scalar-from), legacy V(b, cur) SRTBN001 -> V(b, prev) SRTBN002
-// conversion (--convert-vcur-to-vprev), unmasked maxVBoard inspection, and Soft-MC checks.
+// (SRTBN002, V(b, prev) with 7 values/board, 44 B/board). Supports Hard and Frozen-NN
+// Soft-Boundary MPI with --boundary-scale, warm-start --init / --init-scale, unmasked maxVBoard
+// inspection, and Soft-MC verification.
 
 #include "nnb_cli_utils.hpp"
 #include "nnb_io_20row.hpp"
@@ -23,13 +22,9 @@ namespace {
 
 void printUsage(FILE *stream, const char *prog) {
   fprintf(stream,
-          "Usage:\n"
-          "  Solve:   %s --in=STATES_OR_NNB_TB --out=OUT_NNB_TB --mode=scalar|piece "
-          "--rng=nes|uniform [options]\n"
-          "  Project: %s --project-scalar-from=PIECE_SRTBN002_TB --out=OUT_SCALAR_TB\n"
-          "  Convert: %s --convert-vcur-to-vprev=LEGACY_SRTBN001_PIECE_TB --out=OUT_SRTBN002_TB\n"
+          "Usage: %s --in=STATES_OR_NNB_TB --out=OUT_NNB_TB --rng=nes|uniform [options]\n"
           "Options:\n"
-          "  --init=PATH                 Warm-start SRTBN002 matching --mode\n"
+          "  --init=PATH                 Warm-start SRTBN002\n"
           "  --init-scale=F              Warm-start value multiplier > 0 (default 1.0)\n"
           "  --level=19|18               Stationary level (default 19)\n"
           "  --gamma=F                   Discount factor in (0, 1] (default 0.995)\n"
@@ -45,7 +40,7 @@ void printUsage(FILE *stream, const char *prog) {
           "  --mc-games=N                Soft-MC verification games (default 10000, 0=skip)\n"
           "  --mc-seed=U64               Soft-MC verification seed (default 90000000)\n"
           "  --threads=N                 Worker threads (default auto)\n",
-          prog, prog, prog);
+          prog);
 }
 
 } // namespace
@@ -55,16 +50,12 @@ int main(int argc, char **argv) {
 
   std::string inPath;
   std::string outPath;
-  std::string projectFromPath;
-  std::string convertFromV1Path;
   std::string initPath;
   std::string boundaryNnPath;
-  bool hasMode = false;
   bool hasRng = false;
   bool hasInitScale = false;
   bool hasBoundaryMargin = false;
   bool hasBoundaryScale = false;
-  bool hasSolveOnlyFlag = false;
   double boundaryMargin = 0.6;
   double boundaryScale = 1.0;
   int mcGames = 10000;
@@ -86,39 +77,12 @@ int main(int argc, char **argv) {
       if (!markUniqueFlag(seenFlags, "--in") || !parseNonEmptyPath(val, "--in", inPath)) {
         return 1;
       }
-      hasSolveOnlyFlag = true;
       continue;
     }
     if (tryPrefix(arg, "--out=", val)) {
       if (!markUniqueFlag(seenFlags, "--out") || !parseNonEmptyPath(val, "--out", outPath)) {
         return 1;
       }
-      continue;
-    }
-    if (tryPrefix(arg, "--project-scalar-from=", val)) {
-      if (!markUniqueFlag(seenFlags, "--project-scalar-from")
-          || !parseNonEmptyPath(val, "--project-scalar-from", projectFromPath)) {
-        return 1;
-      }
-      continue;
-    }
-    if (tryPrefix(arg, "--convert-vcur-to-vprev=", val)) {
-      if (!markUniqueFlag(seenFlags, "--convert-vcur-to-vprev")
-          || !parseNonEmptyPath(val, "--convert-vcur-to-vprev", convertFromV1Path)) {
-        return 1;
-      }
-      continue;
-    }
-    if (tryPrefix(arg, "--mode=", val)) {
-      if (!markUniqueFlag(seenFlags, "--mode")) {
-        return 1;
-      }
-      if (!das::nnb::parseNnbMode(val, cfg.mode)) {
-        fprintf(stderr, "Error: invalid --mode (expected scalar or piece)\n");
-        return 1;
-      }
-      hasMode = true;
-      hasSolveOnlyFlag = true;
       continue;
     }
     if (tryPrefix(arg, "--rng=", val)) {
@@ -130,14 +94,12 @@ int main(int argc, char **argv) {
         return 1;
       }
       hasRng = true;
-      hasSolveOnlyFlag = true;
       continue;
     }
     if (tryPrefix(arg, "--init=", val)) {
       if (!markUniqueFlag(seenFlags, "--init") || !parseNonEmptyPath(val, "--init", initPath)) {
         return 1;
       }
-      hasSolveOnlyFlag = true;
       continue;
     }
     if (tryPrefix(arg, "--init-scale=", val)) {
@@ -149,7 +111,6 @@ int main(int argc, char **argv) {
         return 1;
       }
       hasInitScale = true;
-      hasSolveOnlyFlag = true;
       continue;
     }
     if (tryPrefix(arg, "--level=", val)) {
@@ -160,7 +121,6 @@ int main(int argc, char **argv) {
         fprintf(stderr, "Error: invalid --level (expected 18 or 19)\n");
         return 1;
       }
-      hasSolveOnlyFlag = true;
       continue;
     }
     if (tryPrefix(arg, "--gamma=", val)) {
@@ -173,7 +133,6 @@ int main(int argc, char **argv) {
         fprintf(stderr, "Error: invalid --gamma (expected in (0, 1])\n");
         return 1;
       }
-      hasSolveOnlyFlag = true;
       continue;
     }
     if (tryPrefix(arg, "--discount-mode=", val)) {
@@ -184,7 +143,6 @@ int main(int argc, char **argv) {
         fprintf(stderr, "Error: invalid --discount-mode (expected piece or line)\n");
         return 1;
       }
-      hasSolveOnlyFlag = true;
       continue;
     }
     if (tryPrefix(arg, "--boundary-nn=", val)) {
@@ -192,7 +150,6 @@ int main(int argc, char **argv) {
           || !parseNonEmptyPath(val, "--boundary-nn", boundaryNnPath)) {
         return 1;
       }
-      hasSolveOnlyFlag = true;
       continue;
     }
     if (tryPrefix(arg, "--boundary-margin=", val)) {
@@ -204,7 +161,6 @@ int main(int argc, char **argv) {
         return 1;
       }
       hasBoundaryMargin = true;
-      hasSolveOnlyFlag = true;
       continue;
     }
     if (tryPrefix(arg, "--boundary-scale=", val)) {
@@ -216,7 +172,6 @@ int main(int argc, char **argv) {
         return 1;
       }
       hasBoundaryScale = true;
-      hasSolveOnlyFlag = true;
       continue;
     }
     if (tryPrefix(arg, "--tol=", val)) {
@@ -227,7 +182,6 @@ int main(int argc, char **argv) {
         fprintf(stderr, "Error: invalid --tol\n");
         return 1;
       }
-      hasSolveOnlyFlag = true;
       continue;
     }
     if (tryPrefix(arg, "--inner-sweeps=", val)) {
@@ -238,7 +192,6 @@ int main(int argc, char **argv) {
         fprintf(stderr, "Error: invalid --inner-sweeps\n");
         return 1;
       }
-      hasSolveOnlyFlag = true;
       continue;
     }
     if (tryPrefix(arg, "--max-outer=", val)) {
@@ -249,7 +202,6 @@ int main(int argc, char **argv) {
         fprintf(stderr, "Error: invalid --max-outer\n");
         return 1;
       }
-      hasSolveOnlyFlag = true;
       continue;
     }
     if (tryPrefix(arg, "--max-v-guard=", val)) {
@@ -261,7 +213,6 @@ int main(int argc, char **argv) {
         fprintf(stderr, "Error: invalid --max-v-guard\n");
         return 1;
       }
-      hasSolveOnlyFlag = true;
       continue;
     }
     if (tryPrefix(arg, "--policy-cache=", val)) {
@@ -272,7 +223,6 @@ int main(int argc, char **argv) {
         fprintf(stderr, "Error: invalid --policy-cache (expected auto, ram, or disk)\n");
         return 1;
       }
-      hasSolveOnlyFlag = true;
       continue;
     }
     if (tryPrefix(arg, "--mc-games=", val)) {
@@ -283,7 +233,6 @@ int main(int argc, char **argv) {
         fprintf(stderr, "Error: invalid --mc-games\n");
         return 1;
       }
-      hasSolveOnlyFlag = true;
       continue;
     }
     if (tryPrefix(arg, "--mc-seed=", val)) {
@@ -294,7 +243,6 @@ int main(int argc, char **argv) {
         fprintf(stderr, "Error: invalid --mc-seed\n");
         return 1;
       }
-      hasSolveOnlyFlag = true;
       continue;
     }
     if (tryPrefix(arg, "--threads=", val)) {
@@ -305,69 +253,14 @@ int main(int argc, char **argv) {
         fprintf(stderr, "Error: invalid --threads\n");
         return 1;
       }
-      hasSolveOnlyFlag = true;
       continue;
     }
     fprintf(stderr, "Error: unknown arg '%.*s'\n", static_cast<int>(arg.size()), arg.data());
     return 1;
   }
 
-  if (outPath.empty()) {
-    fprintf(stderr, "Error: --out is required\n");
-    return 1;
-  }
-
-  // Projection and conversion modes are strictly mutually exclusive with each other and solve
-  // flags.
-  if (!projectFromPath.empty() && !convertFromV1Path.empty()) {
-    fprintf(stderr, "Error: --project-scalar-from and --convert-vcur-to-vprev are mutually "
-                    "exclusive\n");
-    return 1;
-  }
-  if (!projectFromPath.empty()) {
-    if (hasSolveOnlyFlag) {
-      fprintf(stderr, "Error: --project-scalar-from cannot be combined with solve flags\n");
-      return 1;
-    }
-    std::string err;
-    if (!das::nnb::projectNnbPieceToScalarFile(projectFromPath, outPath, &err)) {
-      fprintf(stderr, "Error: %s\n", err.c_str());
-      return 1;
-    }
-    das::nnb::MappedNnbTablebase checkTb;
-    if (!checkTb.open(outPath, &err)) {
-      fprintf(stderr, "Error verifying projected output %s: %s\n", outPath.c_str(), err.c_str());
-      return 1;
-    }
-    printf("Projected %llu boards -> %s (mode=scalar rng=%s E[V(0)]=%.6f)\n",
-           static_cast<unsigned long long>(checkTb.size()), outPath.c_str(),
-           das::rngModeName(checkTb.rngMode()), checkTb.emptyBoardValue());
-    return 0;
-  }
-  if (!convertFromV1Path.empty()) {
-    if (hasSolveOnlyFlag) {
-      fprintf(stderr, "Error: --convert-vcur-to-vprev cannot be combined with solve flags\n");
-      return 1;
-    }
-    std::string err;
-    if (!das::nnb::convertNnbVcurV1ToVprevV2File(convertFromV1Path, outPath, &err)) {
-      fprintf(stderr, "Error: %s\n", err.c_str());
-      return 1;
-    }
-    das::nnb::MappedNnbTablebase checkTb;
-    if (!checkTb.open(outPath, &err)) {
-      fprintf(stderr, "Error verifying converted output %s: %s\n", outPath.c_str(), err.c_str());
-      return 1;
-    }
-    printf("Converted %llu boards (V_cur SRTBN001 -> V_prev SRTBN002) -> %s (mode=piece rng=%s "
-           "E[V(0)]=%.6f)\n",
-           static_cast<unsigned long long>(checkTb.size()), outPath.c_str(),
-           das::rngModeName(checkTb.rngMode()), checkTb.emptyBoardValue());
-    return 0;
-  }
-
-  if (inPath.empty() || !hasMode || !hasRng) {
-    fprintf(stderr, "Error: --in, --out, --mode, and --rng are required for solve mode\n");
+  if (inPath.empty() || outPath.empty() || !hasRng) {
+    fprintf(stderr, "Error: --in, --out, and --rng are required\n");
     return 1;
   }
   if (hasInitScale && initPath.empty()) {
@@ -394,11 +287,6 @@ int main(int argc, char **argv) {
   if (useSoft) {
     if (!boundaryNet.load(boundaryNnPath, &err)) {
       fprintf(stderr, "Error loading --boundary-nn: %s\n", err.c_str());
-      return 1;
-    }
-    if (boundaryNet.mode() != cfg.mode) {
-      fprintf(stderr, "Error: --boundary-nn mode (%s) does not match solver --mode (%s)\n",
-              das::nnb::nnbModeName(boundaryNet.mode()), das::nnb::nnbModeName(cfg.mode));
       return 1;
     }
     if (boundaryNet.rngMode != cfg.base.rngMode) {
@@ -428,11 +316,6 @@ int main(int argc, char **argv) {
         fprintf(stderr, "Error loading --init: %s\n", err.c_str());
         return 1;
       }
-      if (initTb.mode() != cfg.mode) {
-        fprintf(stderr, "Error: --init mode (%s) does not match solver --mode (%s)\n",
-                das::nnb::nnbModeName(initTb.mode()), das::nnb::nnbModeName(cfg.mode));
-        return 1;
-      }
       if (initTb.level() != cfg.base.level) {
         fprintf(stderr, "Error: --init level (%d) does not match solver --level (%d)\n",
                 initTb.level(), cfg.base.level);
@@ -446,10 +329,9 @@ int main(int argc, char **argv) {
       initTb.adviseSequential();
     }
 
-    printf("Solving NNB SRTBN002: boards=%zu mode=%s level=%d rng=%s gamma=%.5f [%s] "
+    printf("Solving NNB SRTBN002: boards=%zu level=%d rng=%s gamma=%.5f [%s] "
            "boundary=%s(m=%.3f, scale=%.4f) init=%s(scale=%.4f) threads=%d\n",
-           keys.size(), das::nnb::nnbModeName(cfg.mode), cfg.base.level,
-           das::rngModeName(cfg.base.rngMode), cfg.base.gamma,
+           keys.size(), cfg.base.level, das::rngModeName(cfg.base.rngMode), cfg.base.gamma,
            das::discountModeName(cfg.base.discountMode), useSoft ? "soft-nn" : "hard-0",
            useSoft ? boundaryMargin : 0.0, useSoft ? boundaryScale : 1.0,
            initPath.empty() ? "cold" : "warm", cfg.initScale, cfg.base.numThreads);
@@ -468,14 +350,14 @@ int main(int argc, char **argv) {
       return 1;
     }
 
-    const auto maxSummary = das::nnb::summarizeMaxValueBoardNnb20(
-        keys, res.values, cfg.mode, cfg.base.gamma, cfg.base.discountMode);
+    const auto maxSummary = das::nnb::summarizeMaxValueBoardNnb20(keys, res.values, cfg.base.gamma,
+                                                                  cfg.base.discountMode);
     exceedsTheoreticalMax = maxSummary.exceedsTheoreticalMax;
     solvedEmptyVal = res.emptyBoardValue;
 
-    const auto hdr = das::nnb::makeNnbHeader(
-        static_cast<uint64_t>(keys.size()), cfg.mode, cfg.base.rngMode, cfg.base.level,
-        cfg.base.gamma, cfg.base.discountMode, res.emptyBoardValue, res.bellmanResidual);
+    const auto hdr = das::nnb::makeNnbHeader(static_cast<uint64_t>(keys.size()), cfg.base.rngMode,
+                                             cfg.base.level, cfg.base.gamma, cfg.base.discountMode,
+                                             res.emptyBoardValue, res.bellmanResidual);
     if (!das::nnb::writeNnbTablebase(outPath, hdr, keys, res.values, &err)) {
       fprintf(stderr, "Error saving --out: %s\n", err.c_str());
       return 1;
@@ -487,15 +369,12 @@ int main(int argc, char **argv) {
            res.converged ? "yes" : "NO", res.warmStartMatched, res.bellmanResidual,
            res.emptyBoardValue, res.maxValue, maxSummary.theoreticalMax);
     if (maxSummary.found) {
-      printf("maxVBoard: idx=%zu %s=%s H=%d holes=%d surf=[%d,%d,%d,%d,%d,%d,%d,%d,%d,%d] %s\n",
-             maxSummary.boardIndex, (maxSummary.pieceIndex >= 0) ? "prev" : "mode",
-             (maxSummary.pieceIndex >= 0)
-                 ? std::string(1, das::PIECE_CHARS[maxSummary.pieceIndex]).c_str()
-                 : "scalar",
-             maxSummary.maxHeight, maxSummary.numHoles, maxSummary.surface[0],
-             maxSummary.surface[1], maxSummary.surface[2], maxSummary.surface[3],
-             maxSummary.surface[4], maxSummary.surface[5], maxSummary.surface[6],
-             maxSummary.surface[7], maxSummary.surface[8], maxSummary.surface[9],
+      printf("maxVBoard: idx=%zu prev=%c H=%d holes=%d surf=[%d,%d,%d,%d,%d,%d,%d,%d,%d,%d] %s\n",
+             maxSummary.boardIndex, das::PIECE_CHARS[maxSummary.pieceIndex], maxSummary.maxHeight,
+             maxSummary.numHoles, maxSummary.surface[0], maxSummary.surface[1],
+             maxSummary.surface[2], maxSummary.surface[3], maxSummary.surface[4],
+             maxSummary.surface[5], maxSummary.surface[6], maxSummary.surface[7],
+             maxSummary.surface[8], maxSummary.surface[9],
              maxSummary.exceedsTheoreticalMax ? "EXCEEDS_THEORETICAL_MAX!" : "ok");
     }
     fflush(stdout);

@@ -3,8 +3,7 @@
 // Supports:
 //   - eval1ply  : production StackRabbit 1-ply eval.cpp (10 Hz pure DAS)
 //   - tbnn-nnb  : Hybrid SRTBN002 + SRNNN002 (or Standalone SRNNN002 / TB-only), with optional
-//                 --allout-ply2-top-k 2-ply expectimax, --allout-ply3-beam selective 3-ply rescue,
-//                 and --project-scalar-nn.
+//                 --allout-ply2-top-k 2-ply expectimax and --allout-ply3-beam selective 3-ply.
 // Reports exact stationary NES scores, goal/survival, TRT, TB hit %, allOut %, wall ms/move,
 // and empirical discounted PerLine (gamma=0.975 and 0.985) returns for PerPiece -> PerLine scaling.
 
@@ -37,7 +36,6 @@ void printUsage(FILE *stream, const char *prog) {
           "Usage: %s --agent=eval1ply|tbnn-nnb --rng=nes|uniform [options]\n"
           "  --tb=PATH                  SRTBN002 tablebase (tbnn-nnb)\n"
           "  --nn=PATH                  SRNNN002 NNUE (tbnn-nnb)\n"
-          "  --project-scalar-nn        Evaluate a 7-out NNUE with stationary pi weights\n"
           "  --out-margin=F             Mixed IN/OUT safety margin (default 0.15)\n"
           "  --allout-ply2-top-k=K|all  2-ply expectimax on allOut turns (0=off [default], "
           "K=top-K, all=all legal moves)\n"
@@ -110,7 +108,6 @@ int main(int argc, char **argv) {
   bool hasRng = false;
   std::string tbPath;
   std::string nnPath;
-  bool projectScalarNn = false;
   double outMargin = 0.15;
   bool hasOutMargin = false;
   int allOutPly2TopK = 0;
@@ -138,13 +135,6 @@ int main(int argc, char **argv) {
     if (arg == "-h" || arg == "--help") {
       printUsage(stdout, argv[0]);
       return 0;
-    }
-    if (arg == "--project-scalar-nn") {
-      if (!markUniqueFlag(seenFlags, "--project-scalar-nn")) {
-        return 1;
-      }
-      projectScalarNn = true;
-      continue;
     }
     std::string_view val;
     if (tryPrefix(arg, "--agent=", val)) {
@@ -328,15 +318,13 @@ int main(int argc, char **argv) {
   if (agent == NnbBenchAgent::Eval1Ply) {
     if (!tbPath.empty()
         || !nnPath.empty()
-        || projectScalarNn
         || hasOutMargin
         || hasAllOutPly2
         || hasAllOutPly3
         || hasGamma
         || hasDiscMode) {
-      fprintf(stderr,
-              "Error: --tb/--nn/--project-scalar-nn/--out-margin/--allout-ply2-top-k/"
-              "--allout-ply3-beam/--gamma/--discount-mode cannot be used with --agent=eval1ply\n");
+      fprintf(stderr, "Error: --tb/--nn/--out-margin/--allout-ply2-top-k/--allout-ply3-beam/"
+                      "--gamma/--discount-mode cannot be used with --agent=eval1ply\n");
       return 1;
     }
   } else {
@@ -393,29 +381,11 @@ int main(int argc, char **argv) {
       fprintf(stderr, "Error loading --nn: %s\n", err.c_str());
       return 1;
     }
-    if (projectScalarNn && !nn.isPiece()) {
-      fprintf(stderr, "Error: --project-scalar-nn requires a 7-output (piece) SRNNN002 NNUE\n");
+    if (tb.isLoaded() && nn.rngMode != tb.rngMode()) {
+      fprintf(stderr, "Error: --nn rng (%s) != --tb rng (%s)\n", das::rngModeName(nn.rngMode),
+              das::rngModeName(tb.rngMode()));
       return 1;
     }
-    if (tb.isLoaded()) {
-      if (projectScalarNn && !tb.isScalar()) {
-        fprintf(stderr, "Error: --project-scalar-nn with --tb requires a Scalar SRTBN002 TB\n");
-        return 1;
-      }
-      if (!projectScalarNn && nn.mode() != tb.mode()) {
-        fprintf(stderr, "Error: --nn mode (%s) != --tb mode (%s)\n",
-                das::nnb::nnbModeName(nn.mode()), das::nnb::nnbModeName(tb.mode()));
-        return 1;
-      }
-      if (nn.rngMode != tb.rngMode()) {
-        fprintf(stderr, "Error: --nn rng (%s) != --tb rng (%s)\n", das::rngModeName(nn.rngMode),
-                das::rngModeName(tb.rngMode()));
-        return 1;
-      }
-    }
-  } else if (projectScalarNn) {
-    fprintf(stderr, "Error: --project-scalar-nn requires --nn\n");
-    return 1;
   }
 
   if (maxLines < 0) {
@@ -461,7 +431,6 @@ int main(int argc, char **argv) {
     das::PlacementList pl;
     std::vector<LockPlacement> evalMoves;
     das::nnb::HybridNnbOptions20 opts{};
-    opts.projectScalarNn = projectScalarNn;
     opts.gateNonKeyToZero = false;
     opts.allOutPly2TopK = allOutPly2TopK;
     opts.allOutPly3BeamK1 = allOutPly3BeamK1;
@@ -606,25 +575,22 @@ int main(int argc, char **argv) {
            das::nnb::aggroLevelName(aggro), level, das::rngModeName(envRng), maxLines, numGames,
            static_cast<unsigned long long>(seed));
   } else if (tb.isLoaded()) {
-    printf("NNB Bench (tbnn-nnb, L%d, envRng=%s, maxLines=%d, games=%d, seed=%llu, m=%.3f%s%s):\n",
+    printf("NNB Bench (tbnn-nnb, L%d, envRng=%s, maxLines=%d, games=%d, seed=%llu, m=%.3f%s):\n",
            level, das::rngModeName(envRng), maxLines, numGames,
-           static_cast<unsigned long long>(seed), outMargin,
-           projectScalarNn ? ", projScalarNN" : "", searchTag.c_str());
+           static_cast<unsigned long long>(seed), outMargin, searchTag.c_str());
   } else {
     printf("NNB Bench (tbnn-nnb standaloneNN, L%d, envRng=%s, maxLines=%d, games=%d, "
-           "seed=%llu%s%s):\n",
+           "seed=%llu%s):\n",
            level, das::rngModeName(envRng), maxLines, numGames,
-           static_cast<unsigned long long>(seed), projectScalarNn ? ", projScalarNN" : "",
-           searchTag.c_str());
+           static_cast<unsigned long long>(seed), searchTag.c_str());
   }
   if (tb.isLoaded()) {
-    printf("  TB: mode=%s rng=%s boards=%zu gamma=%.4f [%s] E[V(0)]=%.4f\n",
-           das::nnb::nnbModeName(tb.mode()), das::rngModeName(tb.rngMode()), tb.size(), tb.gamma(),
-           das::discountModeName(tb.discountMode()), tb.emptyBoardValue());
+    printf("  TB: rng=%s boards=%zu gamma=%.4f [%s] E[V(0)]=%.4f\n", das::rngModeName(tb.rngMode()),
+           tb.size(), tb.gamma(), das::discountModeName(tb.discountMode()), tb.emptyBoardValue());
   }
   if (nn.isLoaded()) {
-    printf("  NN: mode=%s rng=%s (fv=%u, %dx%dx%dx%d)\n", das::nnb::nnbModeName(nn.mode()),
-           das::rngModeName(nn.rngMode), nn.featureVersion, nn.inDim, nn.h1, nn.h2, nn.outDim);
+    printf("  NN: rng=%s (fv=%u, %dx%dx%dx%d)\n", das::rngModeName(nn.rngMode), nn.featureVersion,
+           nn.inDim, nn.h1, nn.h2, nn.outDim);
   }
   printf("  Score: %.1f +/- %.1f (med=%lld p90=%lld max=%lld, normT=%.3f)\n", scoreStats.mean,
          scoreStats.se, static_cast<long long>(median), static_cast<long long>(p90),

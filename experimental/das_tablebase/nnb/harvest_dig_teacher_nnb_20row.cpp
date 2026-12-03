@@ -164,7 +164,7 @@ runOneEvalRolloutTbNn(const GameState &gsStart, double rew1, double dFac1, const
         }
       }
       if (atHorizon) {
-        const double raw = nn.evalContinuationNonNeg(rows16, nn.rngMode, p, false, gravity);
+        const double raw = nn.evalContinuationNonNeg(rows16, p, gravity);
         return earned + dCur * std::max(0.0, raw - outMargin);
       }
     }
@@ -211,7 +211,6 @@ DAS_NN_NOINLINE void labelDigDecision(
   ctx.hasNn = true;
   ctx.needKey = true;
   ctx.finiteMargin = true;
-  ctx.isPieceModel = tb.isPiece();
 
   tmpBuf.resize(static_cast<size_t>(pl.count));
   bool anyMoveHitTb = false;
@@ -519,10 +518,9 @@ int main(int argc, char **argv) {
     fprintf(stderr, "Error loading --nn: %s\n", err.c_str());
     return 1;
   }
-  if (nn.mode() != tb.mode() || nn.rngMode != tb.rngMode()) {
-    fprintf(stderr, "Error: --nn mode/rng (%s/%s) does not match --tb (%s/%s)\n",
-            das::nnb::nnbModeName(nn.mode()), das::rngModeName(nn.rngMode),
-            das::nnb::nnbModeName(tb.mode()), das::rngModeName(tb.rngMode()));
+  if (nn.rngMode != tb.rngMode()) {
+    fprintf(stderr, "Error: --nn rng (%s) does not match --tb rng (%s)\n",
+            das::rngModeName(nn.rngMode), das::rngModeName(tb.rngMode()));
     return 1;
   }
   if (!hasMaxLines) {
@@ -733,10 +731,9 @@ int main(int argc, char **argv) {
   }
 
   const uint32_t effRolloutLen = static_cast<uint32_t>(cfg.rolloutN > 0 ? cfg.rolloutLen : 0);
-  ds.header = das::nnb::makeDigTeacherHeader(static_cast<uint32_t>(ds.decisions.size()),
-                                             static_cast<uint32_t>(ds.moves.size()), level, rngMode,
-                                             discMode, tb.mode(), gamma, cfg.seed, effRolloutLen,
-                                             static_cast<uint32_t>(cfg.rolloutN));
+  ds.header = das::nnb::makeDigTeacherHeader(
+      static_cast<uint32_t>(ds.decisions.size()), static_cast<uint32_t>(ds.moves.size()), level,
+      rngMode, discMode, gamma, cfg.seed, effRolloutLen, static_cast<uint32_t>(cfg.rolloutN));
 
   if (!das::nnb::writeDigTeacherDataset(cfg.outPath, ds, &err)) {
     fprintf(stderr, "Error saving SRDIGT01: %s\n", err.c_str());
