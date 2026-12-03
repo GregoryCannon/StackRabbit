@@ -852,6 +852,7 @@ void testFiniteDifferenceGradients() {
         das::nnb::NnbLabeledMoveCand20 cand{};
         std::memcpy(cand.afterRows.data(), afterRows, sizeof(afterRows));
         cand.linesCleared = lc;
+        cand.outIdx = static_cast<uint8_t>(dec.curPiece);
         cand.superviseChildVal = (dec.moves.size() != 2); // Mix supervised & unsupervised moves
         cand.childValTarget = 0.8 + 0.15 * static_cast<double>(dec.moves.size());
         cand.qStar = das::REWARD_NORM_TETRIS[lc] + disc.f[lc] * cand.childValTarget;
@@ -2577,6 +2578,7 @@ void testFeatureVersion3DigFeaturesAndGrads(const std::filesystem::path &tmpDir)
       std::memcpy(mv.afterRows.data(), probe, sizeof(probe));
       mv.afterRows[14] = (m == 0) ? makeRow("###.......") : makeRow("...###....");
       mv.linesCleared = 0;
+      mv.outIdx = static_cast<uint8_t>(dec.curPiece);
       mv.superviseChildVal = true;
       mv.childValTarget = 0.8 + 0.3 * static_cast<double>(m);
       mv.qStar = mv.childValTarget;

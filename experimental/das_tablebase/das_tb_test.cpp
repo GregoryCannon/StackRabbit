@@ -7889,3 +7889,718 @@ TEST_CASE("Inspector SRTBS001 + SRNNF001 routes, fhMinLine gating, NES-point uni
 
   fs::remove_all(tmpDir);
 }
+
+TEST_CASE("Unified NNUE v3 gravity caps, header level tag, mode isolation, fast paths, & weighted "
+          "v3 gradients") {
+  namespace fs = std::filesystem;
+  const fs::path tmpDir = fs::temp_directory_path() / "das_tb_test_unified_nnue";
+  std::error_code ec;
+  fs::remove_all(tmpDir, ec);
+  fs::create_directories(tmpDir, ec);
+  struct Cleanup {
+    fs::path dir;
+    ~Cleanup() {
+      std::error_code e;
+      fs::remove_all(dir, e);
+    }
+  } cleanup{tmpDir};
+
+  auto nearF = [](float a, float b, float tol = 1e-6f) { return std::abs(a - b) <= tol; };
+  auto makeRow = [](const char *s) -> uint16_t {
+    uint16_t m = 0U;
+    for (int c = 0; c < das::BOARD_WIDTH; ++c) {
+      if (s[c] == '#') {
+        m |= static_cast<uint16_t>(1U << (9 - c));
+      }
+    }
+    return m;
+  };
+  auto evalScalarRef = [](const das::TinyDasNet &net, const float *x) -> std::vector<double> {
+    std::vector<double> a1(static_cast<size_t>(net.h1), 0.0);
+    for (int j = 0; j < net.h1; ++j) {
+      double s = static_cast<double>(net.params[net.offB1() + static_cast<size_t>(j)]);
+      for (int i = 0; i < net.inDim; ++i) {
+        s += static_cast<double>(x[i])
+             * static_cast<double>(net.params[net.offW1()
+                                              + static_cast<size_t>(i) * static_cast<size_t>(net.h1)
+                                              + static_cast<size_t>(j)]);
+      }
+      a1[static_cast<size_t>(j)] = std::max(0.0, s);
+    }
+    std::vector<double> a2(static_cast<size_t>(net.h2), 0.0);
+    for (int k = 0; k < net.h2; ++k) {
+      double s = static_cast<double>(net.params[net.offB2() + static_cast<size_t>(k)]);
+      for (int j = 0; j < net.h1; ++j) {
+        s += a1[static_cast<size_t>(j)]
+             * static_cast<double>(net.params[net.offW2()
+                                              + static_cast<size_t>(j) * static_cast<size_t>(net.h2)
+                                              + static_cast<size_t>(k)]);
+      }
+      a2[static_cast<size_t>(k)] = std::max(0.0, s);
+    }
+    std::vector<double> out(static_cast<size_t>(net.outDim), 0.0);
+    for (int o = 0; o < net.outDim; ++o) {
+      double s = static_cast<double>(net.params[net.offB3() + static_cast<size_t>(o)]);
+      for (int k = 0; k < net.h2; ++k) {
+        s += a2[static_cast<size_t>(k)]
+             * static_cast<double>(net.params[net.offW3()
+                                              + static_cast<size_t>(o) * static_cast<size_t>(net.h2)
+                                              + static_cast<size_t>(k)]);
+      }
+      out[static_cast<size_t>(o)] = s;
+    }
+    return out;
+  };
+
+  // 1. Exact L18 (g=3), L19 (g=2), and L29 (g=1) v3 10Hz ("X.....") reachability caps vs
+  //    src/backend/piece_ranges.cpp::getPieceRangeContext, plus empty & stacked board feature
+  //    checks.
+  {
+    const auto bc = das::BackendContexts::make10Hz();
+    for (int c = 0; c < das::BOARD_WIDTH; ++c) {
+      CHECK(das::detail::V3_L18_LEFT5_CAP[c] == bc.lookup[3].maxAccessibleLeft5Surface[c]);
+      CHECK(das::detail::V3_L18_LEFTL_CAP[c] == bc.lookup[3].maxAccessibleLeftLPieceSurface[c]);
+      CHECK(das::detail::V3_L18_RIGHT4_CAP[c] == bc.lookup[3].maxAccessibleRightSurface[c]);
+
+      CHECK(das::detail::V3_L19_LEFT5_CAP[c] == bc.lookup[2].maxAccessibleLeft5Surface[c]);
+      CHECK(das::detail::V3_L19_LEFTL_CAP[c] == bc.lookup[2].maxAccessibleLeftLPieceSurface[c]);
+      CHECK(das::detail::V3_L19_RIGHT4_CAP[c] == bc.lookup[2].maxAccessibleRightSurface[c]);
+
+      CHECK(das::detail::V3_L29_LEFT5_CAP[c] == bc.lookup[1].maxAccessibleLeft5Surface[c]);
+      CHECK(das::detail::V3_L29_LEFTL_CAP[c] == bc.lookup[1].maxAccessibleLeftLPieceSurface[c]);
+      CHECK(das::detail::V3_L29_RIGHT4_CAP[c] == bc.lookup[1].maxAccessibleRightSurface[c]);
+    }
+    // Confirm signed negative L29 caps on far-left columns.
+    CHECK(das::detail::V3_L29_LEFT5_CAP[0] == -6);
+    CHECK(das::detail::V3_L29_LEFT5_CAP[1] == -6);
+    CHECK(das::detail::V3_L29_LEFT5_CAP[2] == -5);
+    CHECK(das::detail::V3_L29_LEFTL_CAP[0] == -1);
+
+    uint16_t emptyRows[das::BOARD_ROWS] = {};
+    float x18[das::NN_INPUT_DIM_V3], x19[das::NN_INPUT_DIM_V3], x29[das::NN_INPUT_DIM_V3];
+    das::extractNnFeatures20(emptyRows, das::NN_FEATURE_VERSION_V3, x18, das::GRAVITY_L18);
+    das::extractNnFeatures20(emptyRows, das::NN_FEATURE_VERSION_V3, x19, das::GRAVITY_L19);
+    das::extractNnFeatures20(emptyRows, das::NN_FEATURE_VERSION_V3, x29, das::GRAVITY_L29);
+    for (int f = das::NN_V3_LEFT5_EXCESS_OFF; f <= das::NN_V3_RIGHT4_BLOCKED_OFF; ++f) {
+      CHECK(nearF(x18[f], 0.0f));
+      CHECK(nearF(x19[f], 0.0f));
+    }
+    // On an empty board at L29 (g=1, 10Hz), negative left caps legitimately yield non-zero excess.
+    CHECK(nearF(x29[das::NN_V3_LEFT5_EXCESS_OFF], 6.0f / 10.0f));
+    CHECK(nearF(x29[das::NN_V3_LEFT5_BLOCKED_OFF], 1.0f));
+    CHECK(nearF(x29[das::NN_V3_LEFTL_EXCESS_OFF], 1.0f / 10.0f));
+    CHECK(nearF(x29[das::NN_V3_LEFTL_BLOCKED_OFF], 1.0f));
+    CHECK(nearF(x29[das::NN_V3_RIGHT4_EXCESS_OFF], 0.0f));
+    CHECK(nearF(x29[das::NN_V3_RIGHT4_BLOCKED_OFF], 0.0f));
+
+    // Board with col 0 height 8 and col 9 height 10: unblocked on L18, blocked on L19 and L29.
+    uint16_t sideRows[das::BOARD_ROWS] = {};
+    for (int r = 12; r < das::BOARD_ROWS; ++r) {
+      sideRows[r] |= das::colBitMask(0);
+    }
+    for (int r = 10; r < das::BOARD_ROWS; ++r) {
+      sideRows[r] |= das::colBitMask(9);
+    }
+    das::extractNnFeatures20(sideRows, das::NN_FEATURE_VERSION_V3, x18, das::GRAVITY_L18);
+    das::extractNnFeatures20(sideRows, das::NN_FEATURE_VERSION_V3, x19, das::GRAVITY_L19);
+    das::extractNnFeatures20(sideRows, das::NN_FEATURE_VERSION_V3, x29, das::GRAVITY_L29);
+    CHECK(nearF(x18[das::NN_V3_LEFT5_EXCESS_OFF], 0.0f));
+    CHECK(nearF(x18[das::NN_V3_RIGHT4_EXCESS_OFF], 0.0f));
+    CHECK(nearF(x19[das::NN_V3_LEFT5_EXCESS_OFF], 2.0f / 10.0f));
+    CHECK(nearF(x19[das::NN_V3_LEFT5_BLOCKED_OFF], 1.0f));
+    CHECK(nearF(x19[das::NN_V3_RIGHT4_EXCESS_OFF], 1.0f / 10.0f));
+    CHECK(nearF(x19[das::NN_V3_RIGHT4_BLOCKED_OFF], 1.0f));
+    CHECK(nearF(x29[das::NN_V3_LEFT5_EXCESS_OFF], 1.0f));  // min(8 - (-6), 10) / 10 = 1.0
+    CHECK(nearF(x29[das::NN_V3_RIGHT4_EXCESS_OFF], 1.0f)); // min(10 - 0, 10) / 10 = 1.0
+  }
+
+  // 2. TinyNnHeader level tag, reserved != 0 / invalid level / rngMode rejection, & nnLevelMatches.
+  {
+    das::TinyDasNet net;
+    net.initRandom(16, 8, das::RngMode::Nes, 3101ULL, 14, /*horizonNormalized=*/false,
+                   das::NN_FEATURE_VERSION_V3, das::PlayMode::NextBox, 18U);
+    CHECK(net.isLoaded());
+    CHECK(net.trainedLevel == 18U);
+    CHECK(net.v3Gravity() == das::GRAVITY_L18);
+    CHECK(das::nnLevelMatches(net, 18));
+    CHECK(!das::nnLevelMatches(net, 19));
+    CHECK(!das::nnLevelMatches(net, 29));
+    CHECK(!das::nnLevelMatches(net, 20));
+
+    // Legacy untagged v3 (trainedLevel == 0) matches L19 only, rejecting L18 and L29.
+    das::TinyDasNet legacyV3;
+    legacyV3.initRandom(16, 8, das::RngMode::Nes, 3102ULL, 7, false, das::NN_FEATURE_VERSION_V3,
+                        das::PlayMode::NoNextBox, 0U);
+    CHECK(legacyV3.v3Gravity() == das::GRAVITY_L19);
+    CHECK(das::nnLevelMatches(legacyV3, 19));
+    CHECK(!das::nnLevelMatches(legacyV3, 18));
+    CHECK(!das::nnLevelMatches(legacyV3, 29));
+
+    // Legacy untagged v2 matches all valid speed levels; tagged v2 matches only its level.
+    das::TinyDasNet legacyV2;
+    legacyV2.initRandom(16, 8, das::RngMode::Nes, 3103ULL, 14, false, das::NN_FEATURE_VERSION_V2,
+                        das::PlayMode::NextBox, 0U);
+    CHECK(das::nnLevelMatches(legacyV2, 18));
+    CHECK(das::nnLevelMatches(legacyV2, 19));
+    CHECK(das::nnLevelMatches(legacyV2, 29));
+    das::TinyDasNet unloaded;
+    CHECK(!das::nnLevelMatches(unloaded, 19));
+
+    const std::string pValid = (tmpDir / "l18_v3.nn.bin").string();
+    std::string err;
+    REQUIRE(net.save(pValid, &err));
+    das::TinyDasNet reloaded;
+    REQUIRE(reloaded.load(pValid, &err));
+    CHECK(reloaded.playMode == das::PlayMode::NextBox);
+    CHECK(reloaded.featureVersion == das::NN_FEATURE_VERSION_V3);
+    CHECK(reloaded.trainedLevel == 18U);
+    CHECK(reloaded.inDim == das::NN_INPUT_DIM_V3);
+    CHECK(reloaded.params == net.params);
+
+    std::ifstream src(pValid, std::ios::binary);
+    const std::vector<char> origBytes((std::istreambuf_iterator<char>(src)),
+                                      std::istreambuf_iterator<char>());
+    auto writeTampered = [&](const char *fname, uint8_t rngB, uint8_t lvlB, uint16_t resB) {
+      std::vector<char> bytes = origBytes;
+      bytes[offsetof(das::TinyNnHeader, rngMode)] = static_cast<char>(rngB);
+      bytes[offsetof(das::TinyNnHeader, level)] = static_cast<char>(lvlB);
+      std::memcpy(bytes.data() + offsetof(das::TinyNnHeader, reserved), &resB, sizeof(resB));
+      const std::string p = (tmpDir / fname).string();
+      std::ofstream dst(p, std::ios::binary | std::ios::trunc);
+      dst.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+      return p;
+    };
+    const std::string pBadRes = writeTampered("bad_reserved.nn.bin", 1U, 18U, 1U);
+    const std::string pBadLvl = writeTampered("bad_level.nn.bin", 1U, 20U, 0U);
+    const std::string pBadRng = writeTampered("bad_rng.nn.bin", 2U, 18U, 0U);
+
+    const float savedP0 = reloaded.params[0];
+    CHECK(!reloaded.load(pBadRes, &err));
+    CHECK(!reloaded.loadAnyMode(pBadRes, &err));
+    CHECK(!reloaded.load(pBadLvl, &err));
+    CHECK(!reloaded.loadAnyMode(pBadLvl, &err));
+    CHECK(!reloaded.load(pBadRng, &err));
+    CHECK(reloaded.isLoaded());
+    CHECK(reloaded.params[0] == savedP0);
+  }
+
+  uint16_t probe[das::BOARD_ROWS] = {};
+  probe[15] = makeRow("#######...");
+  probe[16] = makeRow("##.####...");
+  probe[17] = makeRow("#.#####...");
+  probe[18] = makeRow("##.####...");
+  probe[19] = makeRow("#.#######.");
+
+  // 3. computeHiddenFixed<128/192/256, 64> (and large-hidden fallback) read all 335 inputs.
+  {
+    auto checkFastPath = [&](int h1, int h2, int outDim, das::PlayMode mode, uint8_t lvl,
+                             uint64_t seed) {
+      das::TinyDasNet net;
+      net.initRandom(h1, h2, das::RngMode::Nes, seed, outDim, false, das::NN_FEATURE_VERSION_V3,
+                     mode, lvl);
+      float x[das::NN_INPUT_DIM_V3];
+      net.extractInputFeatures(probe, x);
+      float fastOut[das::NN_MAX_OUT_DIM] = {};
+      net.evalAllOutputs(probe, fastOut);
+
+      // Independent double-precision reference over all 335 inputs.
+      const std::vector<double> refOut = evalScalarRef(net, x);
+      double maxDiff = 0.0;
+      for (int o = 0; o < outDim; ++o) {
+        maxDiff = std::max(
+            maxDiff, std::abs(refOut[static_cast<size_t>(o)] - static_cast<double>(fastOut[o])));
+      }
+      CHECK(maxDiff < 1e-4);
+
+      // Zeroing W1[272..334] must measurably change fast-path outputs (not truncated at 272).
+      das::TinyDasNet zeroTail = net;
+      const size_t tailOff = static_cast<size_t>(das::NN_INPUT_DIM_V2) * static_cast<size_t>(h1);
+      std::fill(zeroTail.params.begin() + static_cast<std::ptrdiff_t>(tailOff),
+                zeroTail.params.begin() + static_cast<std::ptrdiff_t>(zeroTail.offB1()), 0.0f);
+      float truncOut[das::NN_MAX_OUT_DIM] = {};
+      zeroTail.evalAllOutputs(probe, truncOut);
+      double delta = 0.0;
+      for (int o = 0; o < outDim; ++o) {
+        delta = std::max(delta, std::abs(static_cast<double>(fastOut[o] - truncOut[o])));
+      }
+      CHECK(delta > 1e-4);
+    };
+    checkFastPath(128, 64, 14, das::PlayMode::NextBox, 18U, 3201ULL);
+    checkFastPath(192, 64, 14, das::PlayMode::NextBox, 19U, 3202ULL);
+    checkFastPath(256, 64, 14, das::PlayMode::NextBox, 29U, 3203ULL);
+    checkFastPath(192, 64, 7, das::PlayMode::NoNextBox, 19U, 3204ULL);
+    checkFastPath(320, 128, 14, das::PlayMode::NextBox, 19U, 3205ULL);
+  }
+
+  // 4. v3 finite-difference gradient check with sampleWeight (NB outDim=14 & NNB outDim=7),
+  //    plus validateDecisionOutIdx20 & trainTinyDasNet entry guards.
+  {
+    auto checkWeightedV3Grad = [&](das::PlayMode mode, int outDim, uint8_t lvl, uint64_t seed) {
+      das::TinyDasNet net;
+      net.initRandom(16, 8, das::RngMode::Nes, seed, outDim, false, das::NN_FEATURE_VERSION_V3,
+                     mode, lvl);
+
+      std::vector<das::LabeledDecision20> ds(2);
+      for (int di = 0; di < 2; ++di) {
+        auto &d = ds[static_cast<size_t>(di)];
+        std::memcpy(d.rows.data(), probe, sizeof(probe));
+        if (di == 1) {
+          d.rows[14] = makeRow("#####.....");
+        }
+        d.curPiece = (di == 0) ? 4 : 2;
+        d.nextPiece = (mode == das::PlayMode::NextBox) ? ((di == 0) ? 1 : 5) : -1;
+        d.boardInTb = true;
+        d.hasRankingSignal = true;
+        d.vStarDim = static_cast<uint8_t>(outDim);
+        d.sampleWeight = (di == 0) ? 0.5f : 2.75f;
+        for (int o = 0; o < outDim; ++o) {
+          d.vStar[static_cast<size_t>(o)] = 1.1f + 0.07f * static_cast<float>(o + di);
+        }
+        for (int m = 0; m < 3; ++m) {
+          das::LabeledMoveCand20 mv{};
+          std::memcpy(mv.afterRows.data(), d.rows.data(), sizeof(probe));
+          mv.afterRows[13] = (m == 0) ? makeRow("###.......")
+                                      : ((m == 1) ? makeRow("...###....") : makeRow("......###."));
+          mv.linesCleared = static_cast<uint8_t>(m == 2 ? 1 : 0);
+          mv.outIdx = (mode == das::PlayMode::NoNextBox)
+                          ? static_cast<uint8_t>(d.curPiece)
+                          : static_cast<uint8_t>(das::rtValueIndex(d.nextPiece, m % 2, 2));
+          mv.superviseChildVal = (m != 1);
+          mv.childValTarget = 0.7 + 0.25 * static_cast<double>(m);
+          mv.qStar = das::REWARD_NORM_TETRIS[mv.linesCleared]
+                     + das::stepDiscount20(0.96, das::DiscountMode::PerLine, mv.linesCleared)
+                           * mv.childValTarget;
+          d.moves.push_back(mv);
+        }
+      }
+
+      std::string err;
+      CHECK(das::validateDecisionOutIdx20(ds, outDim, &err, 0, mode));
+
+      das::NnTrainConfig20 cfg{};
+      cfg.h1 = 16;
+      cfg.h2 = 8;
+      cfg.outDim = outDim;
+      cfg.playMode = mode;
+      cfg.featureVersion = das::NN_FEATURE_VERSION_V3;
+      cfg.level = lvl;
+      cfg.gamma = 0.96;
+      cfg.discountMode = das::DiscountMode::PerLine;
+      cfg.valWeight = 1.2;
+      cfg.childValWeight = 1.0;
+      cfg.rankWeight = 3.0;
+      cfg.overestWeight = 1.5;
+
+      const int idxs[2] = {0, 1};
+      std::vector<double> grad(net.params.size(), 0.0);
+      das::detail::WorkerTrainScratch sc;
+      const double baseLoss =
+          das::detail::computeBatchSliceLossAndGrad(net, ds, idxs, 2, cfg, grad, sc);
+      CHECK(std::isfinite(baseLoss));
+      CHECK(baseLoss > 0.0);
+
+      // Exact algebraic sampleWeight linearity + zero-weight skip.
+      auto unitDs = ds;
+      unitDs[0].sampleWeight = 1.0f;
+      unitDs[1].sampleWeight = 1.0f;
+      const int idx0 = 0, idx1 = 1;
+      std::vector<double> g0(net.params.size(), 0.0), g1(net.params.size(), 0.0);
+      const double l0 =
+          das::detail::computeBatchSliceLossAndGrad(net, unitDs, &idx0, 1, cfg, g0, sc);
+      const double l1 =
+          das::detail::computeBatchSliceLossAndGrad(net, unitDs, &idx1, 1, cfg, g1, sc);
+      CHECK(std::abs(baseLoss - (0.5 * l0 + 2.75 * l1)) < 1e-11);
+      for (size_t pi = 0; pi < net.params.size(); ++pi) {
+        CHECK(std::abs(grad[pi] - (0.5 * g0[pi] + 2.75 * g1[pi])) < 1e-11);
+      }
+      auto zeroDs = ds;
+      zeroDs[1].sampleWeight = 0.0f;
+      std::vector<double> gZero(net.params.size(), 0.0);
+      const double lZero =
+          das::detail::computeBatchSliceLossAndGrad(net, zeroDs, idxs, 2, cfg, gZero, sc);
+      CHECK(std::abs(lZero - 0.5 * l0) < 1e-11);
+
+      // Finite-difference check on active v3 W1[272..334] weights and across W2/W3/b3.
+      constexpr float eps = 1e-3f;
+      std::vector<double> gTmp(net.params.size(), 0.0);
+      auto checkFdWeight = [&](size_t pi) -> bool {
+        const float orig = net.params[pi];
+        net.params[pi] = orig + eps;
+        const double lp =
+            das::detail::computeBatchSliceLossAndGrad(net, ds, idxs, 2, cfg, gTmp, sc);
+        net.params[pi] = orig - eps;
+        const double lm =
+            das::detail::computeBatchSliceLossAndGrad(net, ds, idxs, 2, cfg, gTmp, sc);
+        net.params[pi] = orig;
+        const double fwd = (lp - baseLoss) / static_cast<double>(eps);
+        const double bwd = (baseLoss - lm) / static_cast<double>(eps);
+        const double num = (lp - lm) / (2.0 * static_cast<double>(eps));
+        const double scale = std::max({1.0, std::abs(grad[pi]), std::abs(num)});
+        const double tol = 3e-3 * scale;
+        if (std::abs(fwd - bwd) <= 2.0 * tol) {
+          CHECK(std::abs(grad[pi] - num) <= tol);
+          return true;
+        }
+        return false;
+      };
+
+      const size_t w1V3Begin =
+          static_cast<size_t>(das::NN_INPUT_DIM_V2) * static_cast<size_t>(net.h1);
+      int smoothV3 = 0;
+      for (size_t pi = w1V3Begin; pi < net.offB1(); ++pi) {
+        if (std::abs(grad[pi]) > 1e-5 && checkFdWeight(pi)) {
+          ++smoothV3;
+        }
+      }
+      CHECK(smoothV3 >= 30);
+
+      int smoothTail = 0;
+      for (size_t pi = net.offW2(); pi < net.params.size(); pi += 7) {
+        if (checkFdWeight(pi)) {
+          ++smoothTail;
+        }
+      }
+      CHECK(smoothTail >= 20);
+    };
+
+    checkWeightedV3Grad(das::PlayMode::NextBox, 14, 18U, 3301ULL);
+    checkWeightedV3Grad(das::PlayMode::NoNextBox, 7, 19U, 3302ULL);
+
+    // validateDecisionOutIdx20 rejects NN_OUT_IDX_NEXT_PIECE for NoNextBox and bad sampleWeights.
+    std::vector<das::LabeledDecision20> nnbBad(1);
+    nnbBad[0].curPiece = 3;
+    nnbBad[0].nextPiece = 2; // Even with valid nextPiece, NNB must reject sentinel!
+    das::LabeledMoveCand20 mvSent{};
+    mvSent.outIdx = das::NN_OUT_IDX_NEXT_PIECE;
+    nnbBad[0].moves.push_back(mvSent);
+    std::string err;
+    CHECK(das::validateDecisionOutIdx20(nnbBad, 7, &err, 0, das::PlayMode::NextBox));
+    CHECK(!das::validateDecisionOutIdx20(nnbBad, 7, &err, 0, das::PlayMode::NoNextBox));
+
+    nnbBad[0].moves[0].outIdx = 3U;
+    CHECK(das::validateDecisionOutIdx20(nnbBad, 7, &err, 0, das::PlayMode::NoNextBox));
+    nnbBad[0].sampleWeight = -0.1f;
+    CHECK(!das::validateDecisionOutIdx20(nnbBad, 7, &err, 0, das::PlayMode::NoNextBox));
+    nnbBad[0].sampleWeight = std::numeric_limits<float>::quiet_NaN();
+    CHECK(!das::validateDecisionOutIdx20(nnbBad, 7, &err, 0, das::PlayMode::NoNextBox));
+
+    // trainTinyDasNet strict entry guards.
+    std::vector<das::LabeledDecision20> emptyDs;
+    auto expectThrow = [&](const das::NnTrainConfig20 &c, const das::TinyDasNet *ws) {
+      bool threw = false;
+      try {
+        (void)das::trainTinyDasNet(emptyDs, emptyDs, das::RngMode::Nes, c, ws);
+      } catch (const std::invalid_argument &) {
+        threw = true;
+      }
+      CHECK(threw);
+    };
+    {
+      das::NnTrainConfig20 c{};
+      c.h1 = 16;
+      c.h2 = 8;
+      c.featureVersion = das::NN_FEATURE_VERSION_V3;
+      c.level = 0U; // Missing speed level for v3
+      expectThrow(c, nullptr);
+
+      c.level = 19U;
+      c.playMode = das::PlayMode::NoNextBox;
+      c.outDim = 14; // NNB requires outDim == 7
+      expectThrow(c, nullptr);
+
+      das::TinyDasNet nbV3L18;
+      nbV3L18.initRandom(16, 8, das::RngMode::Nes, 3310ULL, 14, false, das::NN_FEATURE_VERSION_V3,
+                         das::PlayMode::NextBox, 18U);
+      das::NnTrainConfig20 cCross{};
+      cCross.h1 = 16;
+      cCross.h2 = 8;
+      cCross.playMode = das::PlayMode::NextBox;
+      cCross.featureVersion = das::NN_FEATURE_VERSION_V3;
+      cCross.outDim = 14;
+      cCross.level = 19U; // Cross-level mismatch against trainedLevel == 18
+      expectThrow(cCross, &nbV3L18);
+
+      das::TinyDasNet legacyV3;
+      legacyV3.initRandom(16, 8, das::RngMode::Nes, 3311ULL, 14, false, das::NN_FEATURE_VERSION_V3,
+                          das::PlayMode::NextBox, 0U);
+      cCross.level = 18U; // Legacy untagged v3 cannot warm-start L18
+      expectThrow(cCross, &legacyV3);
+      cCross.level = 19U; // Legacy untagged v3 CAN warm-start L19 and stamps trainedLevel=19
+      const auto stamped =
+          das::trainTinyDasNet(emptyDs, emptyDs, das::RngMode::Nes, cCross, &legacyV3);
+      CHECK(stamped.trainedLevel == 19U);
+    }
+  }
+
+  // 5. expandV2ToV3(targetLevel) -> expandedToBuckets() -> scaledOutputCopy() preservation &
+  // guards.
+  {
+    das::TinyDasNet v2;
+    v2.initRandom(16, 8, das::RngMode::Nes, 3401ULL, 7, false, das::NN_FEATURE_VERSION_V2,
+                  das::PlayMode::NextBox, 0U);
+    float outV2[das::NUM_PIECES] = {};
+    v2.evalAll(probe, outV2);
+
+    const das::TinyDasNet v3 = v2.expandV2ToV3(18U);
+    REQUIRE(v3.isLoaded());
+    CHECK(v3.featureVersion == das::NN_FEATURE_VERSION_V3);
+    CHECK(v3.inDim == das::NN_INPUT_DIM_V3);
+    CHECK(v3.trainedLevel == 18U);
+    CHECK(v3.v3Gravity() == das::GRAVITY_L18);
+    CHECK(v3.playMode == das::PlayMode::NextBox);
+    CHECK(!v3.expandV2ToV3(18U).isLoaded()); // Cannot re-expand v3
+
+    // Cross-level relabeling on an already level-tagged v2 net is rejected.
+    das::TinyDasNet v2L18 = v2;
+    v2L18.trainedLevel = 18U;
+    CHECK(!v2L18.expandV2ToV3(19U).isLoaded());
+
+    float outV3[das::NUM_PIECES] = {};
+    v3.evalAll(probe, outV3);
+    for (int p = 0; p < das::NUM_PIECES; ++p) {
+      CHECK(outV3[p] == outV2[p]);
+    }
+
+    const das::TinyDasNet v3K2 = v3.expandedToBuckets(2);
+    REQUIRE(v3K2.isLoaded());
+    CHECK(v3K2.outDim == 14);
+    CHECK(v3K2.featureVersion == das::NN_FEATURE_VERSION_V3);
+    CHECK(v3K2.trainedLevel == 18U);
+    CHECK(v3K2.playMode == das::PlayMode::NextBox);
+    float outK2[das::NN_MAX_OUT_DIM] = {};
+    v3K2.evalAllRt(probe, outK2);
+    for (int p = 0; p < das::NUM_PIECES; ++p) {
+      CHECK(outK2[das::rtValueIndex(p, 0, 2)] == outV2[p]);
+      CHECK(outK2[das::rtValueIndex(p, 1, 2)] == outV2[p]);
+    }
+
+    // 1-arg scaledOutputCopy preserves isHorizonNormalized; 2-arg sets it explicitly.
+    const das::TinyDasNet scKeep = v3K2.scaledOutputCopy(0.5f);
+    REQUIRE(scKeep.isLoaded());
+    CHECK(!scKeep.isHorizonNormalized);
+    CHECK(scKeep.featureVersion == das::NN_FEATURE_VERSION_V3);
+    CHECK(scKeep.trainedLevel == 18U);
+    const das::TinyDasNet scFh = v3K2.scaledOutputCopy(0.25f, /*horizonNormalized=*/true);
+    REQUIRE(scFh.isLoaded());
+    CHECK(scFh.isHorizonNormalized);
+    CHECK(scFh.featureVersion == das::NN_FEATURE_VERSION_V3);
+    CHECK(scFh.trainedLevel == 18U);
+    float outScKeep[das::NN_MAX_OUT_DIM] = {}, outScFh[das::NN_MAX_OUT_DIM] = {};
+    scKeep.evalAllRt(probe, outScKeep);
+    scFh.evalAllRt(probe, outScFh);
+    for (int o = 0; o < 14; ++o) {
+      CHECK(std::abs(outScKeep[o] - 0.5f * outK2[o]) < 1e-5f);
+      CHECK(std::abs(outScFh[o] - 0.25f * outK2[o]) < 1e-5f);
+    }
+
+    // Overflow guard on scaledOutputCopy.
+    das::TinyDasNet huge = v3K2;
+    huge.params[huge.offB3()] = 1e30f;
+    CHECK(!huge.scaledOutputCopy(1e20f).isLoaded());
+    CHECK(!huge.scaledOutputCopy(1e20f, true).isLoaded());
+
+    // NNB nets cannot be expanded to multi-bucket DAS outputs.
+    das::TinyDasNet nnb7;
+    nnb7.initRandom(16, 8, das::RngMode::Nes, 3402ULL, 7, false, das::NN_FEATURE_VERSION_V2,
+                    das::PlayMode::NoNextBox, 19U);
+    CHECK(!nnb7.expandedToBuckets(2).isLoaded());
+  }
+
+  // 6. selectBestOnVal = false retains final epoch weights, & stale d.bestQStar is ignored.
+  {
+    das::TinyDasNet initNet;
+    initNet.initRandom(16, 8, das::RngMode::Nes, 3501ULL, 7, false, das::NN_FEATURE_VERSION_V3,
+                       das::PlayMode::NoNextBox, 19U);
+    float initPred[das::NUM_PIECES] = {};
+    initNet.evalNnbAll(probe, initPred);
+
+    // Train targets pull outputs toward +10.0; val targets sit near initPred so val worsens every
+    // epoch after epoch 1.
+    das::LabeledDecision20 trDec{};
+    std::memcpy(trDec.rows.data(), probe, sizeof(probe));
+    trDec.curPiece = 0;
+    trDec.nextPiece = -1;
+    trDec.boardInTb = true;
+    trDec.hasRankingSignal = false;
+    trDec.vStarDim = 7;
+    for (int p = 0; p < 7; ++p) {
+      trDec.vStar[static_cast<size_t>(p)] = 10.0f;
+    }
+
+    das::LabeledDecision20 vaDec = trDec;
+    for (int p = 0; p < 7; ++p) {
+      vaDec.vStar[static_cast<size_t>(p)] = initPred[p];
+    }
+
+    const std::vector<das::LabeledDecision20> trDs(8, trDec);
+    const std::vector<das::LabeledDecision20> vaDs(4, vaDec);
+
+    das::NnTrainConfig20 cfg{};
+    cfg.h1 = 16;
+    cfg.h2 = 8;
+    cfg.epochs = 12;
+    cfg.batchSize = 4;
+    cfg.lr = 2e-2;
+    cfg.minLr = 1e-2;
+    cfg.valWeight = 1.0;
+    cfg.childValWeight = 0.0;
+    cfg.rankWeight = 0.0;
+    cfg.playMode = das::PlayMode::NoNextBox;
+    cfg.featureVersion = das::NN_FEATURE_VERSION_V3;
+    cfg.level = 19U;
+    cfg.outDim = 7;
+    cfg.verbose = false;
+
+    cfg.selectBestOnVal = true;
+    const das::TinyDasNet bestValNet =
+        das::trainTinyDasNet(trDs, vaDs, das::RngMode::Nes, cfg, &initNet);
+    cfg.selectBestOnVal = false;
+    const das::TinyDasNet finalEpNet =
+        das::trainTinyDasNet(trDs, vaDs, das::RngMode::Nes, cfg, &initNet);
+
+    const auto mBestOnTr = das::evaluateNnOnDecisions20(bestValNet, trDs, 0.96);
+    const auto mFinalOnTr = das::evaluateNnOnDecisions20(finalEpNet, trDs, 0.96);
+    CHECK(mFinalOnTr.valMae + 0.5 < mBestOnTr.valMae);
+    CHECK(std::isfinite(mFinalOnTr.valRmse));
+    CHECK(mFinalOnTr.valRmse >= mFinalOnTr.valMae - 1e-9);
+
+    // Stale d.bestQStar = 9999.0 must NOT poison regret in evaluateNnOnDecisions20 / Split.
+    das::LabeledDecision20 rankDec{};
+    std::memcpy(rankDec.rows.data(), probe, sizeof(probe));
+    rankDec.curPiece = 0;
+    rankDec.nextPiece = -1;
+    rankDec.boardInTb = false;
+    rankDec.hasRankingSignal = true;
+    rankDec.bestQStar = 9999.0; // Deliberately stale!
+    for (int m = 0; m < 2; ++m) {
+      das::LabeledMoveCand20 mv{};
+      std::memcpy(mv.afterRows.data(), probe, sizeof(probe));
+      mv.afterRows[14] = (m == 0) ? makeRow("###.......") : makeRow("......###.");
+      mv.outIdx = 0;
+      mv.qStar = 1.0 + 0.5 * static_cast<double>(m);
+      rankDec.moves.push_back(mv);
+    }
+    const std::vector<das::LabeledDecision20> rankDs = {rankDec};
+    const auto rm = das::evaluateNnOnDecisions20(finalEpNet, rankDs, 0.96);
+    const auto rsm = das::evaluateNnSplitOnDecisions20(finalEpNet, rankDs, 0.96, 100, 1);
+    CHECK(rm.meanRegret >= 0.0);
+    CHECK(rm.meanRegret <= 0.5 + 1e-9);
+    CHECK(rsm.overall.meanRegret >= 0.0);
+    CHECK(rsm.overall.meanRegret <= 0.5 + 1e-9);
+  }
+
+  // 7. Strict SRNNV001/SRNNF001/SRNNN002/SRNNNF01 cross-load rejection & nnSupportsDasBuckets.
+  {
+    struct Spec {
+      const char *fname;
+      const char *magic;
+      das::PlayMode mode;
+      bool isFh;
+      int outDim;
+    };
+    const std::array<Spec, 4> specs = {{
+        {"nb_stat.nn.bin", "SRNNV001", das::PlayMode::NextBox, false, 14},
+        {"nb_fh.nn.bin", "SRNNF001", das::PlayMode::NextBox, true, 14},
+        {"nnb_stat.nn.bin", "SRNNN002", das::PlayMode::NoNextBox, false, 7},
+        {"nnb_fh.nn.bin", "SRNNNF01", das::PlayMode::NoNextBox, true, 7},
+    }};
+    std::string err;
+    for (size_t i = 0; i < specs.size(); ++i) {
+      const auto &sp = specs[i];
+      das::TinyDasNet net;
+      net.initRandom(16, 8, das::RngMode::Nes, 3600ULL + i, sp.outDim, sp.isFh,
+                     das::NN_FEATURE_VERSION_V3, sp.mode, 19U);
+      const std::string p = (tmpDir / sp.fname).string();
+      REQUIRE(net.save(p, &err));
+
+      // Verify exact 8-byte magic on disk.
+      char diskMagic[8] = {};
+      {
+        std::ifstream f(p, std::ios::binary);
+        f.read(diskMagic, 8);
+      }
+      CHECK(std::memcmp(diskMagic, sp.magic, 8) == 0);
+
+      das::TinyDasNet lDefault, lNb, lNnb, lAny;
+      const bool expectNb = (sp.mode == das::PlayMode::NextBox);
+      CHECK(lDefault.load(p, &err) == expectNb);
+      CHECK(lNb.loadForMode(p, das::PlayMode::NextBox, &err) == expectNb);
+      CHECK(lNnb.loadForMode(p, das::PlayMode::NoNextBox, &err) == !expectNb);
+      REQUIRE(lAny.loadAnyMode(p, &err));
+      CHECK(lAny.playMode == sp.mode);
+      CHECK(lAny.isHorizonNormalized == sp.isFh);
+      CHECK(lAny.trainedLevel == 19U);
+      CHECK(lAny.params == net.params);
+
+      // Mode-isolation guards on nnSupportsDasBuckets and mode-specific evals.
+      if (sp.mode == das::PlayMode::NoNextBox) {
+        CHECK(!das::nnSupportsDasBuckets(net, 1));
+        CHECK(!das::nnSupportsDasBuckets(net, 2));
+        float rtOut[das::MAX_RT_VALUES_PER_BOARD];
+        std::fill(std::begin(rtOut), std::end(rtOut), 7.0f);
+        das::evalNnRtRow(net, probe, 2, rtOut);
+        for (int o = 0; o < 14; ++o) {
+          CHECK(rtOut[o] == 0.0f);
+        }
+        CHECK(net.evalPiece(probe, 0) == 0.0f);
+        CHECK(net.evalNextPieceExpected(probe, das::RngMode::Nes, 0) == 0.0);
+      } else {
+        CHECK(das::nnSupportsDasBuckets(net, 2));
+        double raw = 9.0, nonNeg = 9.0;
+        net.evalContinuationPair(probe, 0, raw, nonNeg, das::GRAVITY_L19);
+        CHECK(raw == 0.0);
+        CHECK(nonNeg == 0.0);
+      }
+    }
+  }
+
+  // 8. On-disk NNB SRNNN002 v3 checkpoint compatibility & inference parity (when fixture exists).
+  {
+    const std::string ckptPath =
+        "experimental/das_tablebase/data/l19_nnb/dig5b2_r4_v3_192_warm.nn.bin";
+    if (fs::exists(ckptPath)) {
+      std::string err;
+      das::TinyDasNet nbReject;
+      CHECK(!nbReject.load(ckptPath, &err)); // Strict NB load() must reject SRNNN002!
+
+      das::TinyDasNet ckpt;
+      REQUIRE(ckpt.loadForMode(ckptPath, das::PlayMode::NoNextBox, &err));
+      CHECK(ckpt.playMode == das::PlayMode::NoNextBox);
+      CHECK(!ckpt.isHorizonNormalized);
+      CHECK(ckpt.featureVersion == das::NN_FEATURE_VERSION_V3);
+      CHECK(ckpt.inDim == das::NN_INPUT_DIM_V3);
+      CHECK(ckpt.h1 == 192);
+      CHECK(ckpt.h2 == 64);
+      CHECK(ckpt.outDim == das::NUM_PIECES);
+      CHECK(ckpt.trainedLevel == 0U);
+      CHECK(ckpt.v3Gravity() == das::GRAVITY_L19);
+      CHECK(das::nnLevelMatches(ckpt, 19));
+      CHECK(!das::nnLevelMatches(ckpt, 18));
+      CHECK(!das::nnSupportsDasBuckets(ckpt, 2));
+
+      das::TinyDasNet ckptAny;
+      REQUIRE(ckptAny.loadAnyMode(ckptPath, &err));
+      CHECK(ckptAny.playMode == das::PlayMode::NoNextBox);
+      CHECK(ckptAny.params == ckpt.params);
+
+      // Verify fast-path inference vs independent double scalar reference on empty & holed boards.
+      uint16_t emptyRows[das::BOARD_ROWS] = {};
+      CHECK(ckpt.evalExpectedRaw(emptyRows, ckpt.rngMode) > 1.0);
+      for (const uint16_t *boardRows : {emptyRows, probe}) {
+        float x[das::NN_INPUT_DIM_V3];
+        ckpt.extractInputFeatures(boardRows, x);
+        float out[das::NUM_PIECES] = {};
+        ckpt.evalNnbAll(boardRows, out);
+
+        const std::vector<double> refOut = evalScalarRef(ckpt, x);
+        for (int o = 0; o < das::NUM_PIECES; ++o) {
+          CHECK(std::isfinite(out[o]));
+          CHECK(std::abs(refOut[static_cast<size_t>(o)] - static_cast<double>(out[o])) < 1e-4);
+          // evalContinuationRaw must match evalNnbAll bit-identically on surviving boards.
+          CHECK(ckpt.evalContinuationRaw(boardRows, o, das::GRAVITY_L19)
+                == static_cast<double>(out[o]));
+        }
+      }
+    }
+  }
+}

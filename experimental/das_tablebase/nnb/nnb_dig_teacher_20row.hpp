@@ -410,8 +410,10 @@ inline void splitDigTeacherToLabeled(const DigTeacherDataset &ds, DigRankSource 
   for (const auto &d : ds.decisions) {
     NnbLabeledDecision20 dec{};
     std::memcpy(dec.rows.data(), d.rows, sizeof(d.rows));
-    dec.curPiece = static_cast<uint8_t>(d.curPiece);
+    dec.curPiece = static_cast<int>(d.curPiece);
+    dec.nextPiece = -1;
     dec.boardInTb = false;
+    dec.vStarDim = NUM_PIECES;
     dec.sampleWeight = 1.0f;
 
     const bool useRolloutQ = (rankSource == DigRankSource::Rollout && d.hasRolloutQ != 0U);
@@ -425,6 +427,7 @@ inline void splitDigTeacherToLabeled(const DigTeacherDataset &ds, DigRankSource 
       NnbLabeledMoveCand20 cand{};
       std::memcpy(cand.afterRows.data(), mr.afterRows, sizeof(mr.afterRows));
       cand.linesCleared = mr.linesCleared;
+      cand.outIdx = static_cast<uint8_t>(d.curPiece);
       cand.superviseChildVal = ((mr.flags & DIG_MOVE_FLAG_SUPERVISED) != 0U);
       cand.isTerminal = ((mr.flags & DIG_MOVE_FLAG_TERMINAL) != 0U);
       cand.childValTarget = static_cast<double>(mr.contBellman);
@@ -441,6 +444,7 @@ inline void splitDigTeacherToLabeled(const DigTeacherDataset &ds, DigRankSource 
       }
       dec.moves.push_back(cand);
     }
+    dec.bestQStar = dec.moves.empty() ? 0.0 : maxQ;
     dec.hasRankingSignal = (dec.moves.size() >= 2U) && (maxQ > minQ + 1e-9);
     if (!dec.hasRankingSignal && supCnt == 0U) {
       continue;
@@ -543,7 +547,7 @@ inline DigTieredValReport evaluateDigTeacherSplit(const NnbDasNet &net,
 
       for (size_t m = 0; m < d.moves.size(); ++m) {
         const auto &mv = d.moves[m];
-        extractNnbFeatures20(mv.afterRows.data(), net.featureVersion, x);
+        net.extractInputFeatures(mv.afterRows.data(), x);
         const double uPred = static_cast<double>(net.forwardFeaturesSlot(x, slot));
         if (!std::isfinite(uPred)) {
           loc.sawNonFinite = true;

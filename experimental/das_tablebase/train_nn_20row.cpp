@@ -813,7 +813,8 @@ int main(int argc, char **argv) {
   fflush(stdout);
 
   const size_t nParams =
-      das::TinyDasNet::totalParams(das::NN_INPUT_DIM, trainCfg.h1, trainCfg.h2, trainCfg.outDim);
+      das::TinyDasNet::totalParams(das::nnInputDimForFeatureVersion(trainCfg.featureVersion),
+                                   trainCfg.h1, trainCfg.h2, trainCfg.outDim);
   printf("Training TinyDasNet (%dx%d -> %d, %s, %zu params, %.1f KB, epochs=%d, bs=%d, lr=%.1e, "
          "T=%.3f, delta=%.3f, overW=%.2f, vw=%.1f, cvw=%.1f, rw=%.1f)...\n",
          trainCfg.h1, trainCfg.h2, trainCfg.outDim,

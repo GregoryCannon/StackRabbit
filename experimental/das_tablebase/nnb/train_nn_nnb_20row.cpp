@@ -532,6 +532,7 @@ int main(int argc, char **argv) {
   const int outDim = static_cast<int>(tb.valuesPerBoard());
   trainCfg.gamma = tb.gamma();
   trainCfg.discountMode = tb.discountMode();
+  trainCfg.level = static_cast<uint8_t>(tb.level());
   sampleCfg.maxLinesPerGame = (tb.level() == 18) ? 130 : 100;
 
   das::nnb::NnbDasNet guideNet;
@@ -572,7 +573,7 @@ int main(int argc, char **argv) {
       featureVersion = net.featureVersion;
     } else if (net.featureVersion == das::nnb::NNB_FEATURE_VERSION_V2
                && featureVersion == das::nnb::NNB_FEATURE_VERSION_V3) {
-      net = net.expandV2ToV3();
+      net = net.expandV2ToV3(static_cast<uint8_t>(tb.level()));
       if (!net.isLoaded()) {
         fprintf(stderr, "Error: failed expanding --init-nn from v2 to v3\n");
         return 1;

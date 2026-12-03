@@ -23,10 +23,11 @@
 
 namespace das {
 
-// True when `net` can supply values for `numBuckets` DAS buckets.
+// True when `net` is a loaded Next-Box net that can supply values for `numBuckets` DAS buckets.
 inline bool nnSupportsDasBuckets(const TinyDasNet &net, int numBuckets) noexcept {
   return isValidDasBucketCount(numBuckets)
          && net.isLoaded()
+         && net.playMode == PlayMode::NextBox
          && (net.outDim == NUM_PIECES || net.outDim == NUM_PIECES * numBuckets);
 }
 
