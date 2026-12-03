@@ -260,15 +260,42 @@ void handleConnection(SocketFd fd, das::InspectorContext &ctx, const std::string
 void printUsage(FILE *stream, const char *prog) {
   fprintf(stream,
           "Usage:\n"
-          "  Single regime: %s [--tb=PATH] [--nn=PATH] [--level=19|18] [--port=3030]\n"
+          "  Single regime: %s [--tb=PATH] [--nn=PATH] [--tb-fh=PATH] [--nn-fh=PATH]\n"
+          "                 [--fh-min-line=N] [--out-margin-fh=F|inf] [--level=19|18] "
+          "[--port=3030]\n"
           "  Dual regime:   %s [--tb-l18=PATH] [--nn-l18=PATH] [--tb-l19=PATH] [--nn-l19=PATH]\n"
+          "                 [--tb-fh-l18=PATH] [--nn-fh-l18=PATH] [--tb-fh-l19=PATH] "
+          "[--nn-fh-l19=PATH]\n"
+          "                 [--fh-min-line=N] [--out-margin-fh=F|inf]\n"
           "                 [--trans-blend-start=0..128] [--trans-blend-mode=full|fast2] "
           "[--port=3030]\n"
           "                 (dual regime requires at least one L18 model and one L19 model;\n"
+          "                  --tb* accepts SRTBV003/SRTBV004/SRTBS001; --tb-fh* overlays SRTBS001\n"
+          "                  finite-horizon slices with optional SRNNF001/SRNNV001 --nn-fh*;\n"
+          "                  --fh-min-line=N restricts FH activation to lines >= N;\n"
+          "                  --out-margin-fh=F|inf sets SRNNF001 out-of-TB margin [default 0.04];\n"
           "                  --trans-blend-start=N blends L18->L19 on lines N+1..129, 0 disables;\n"
           "                  --trans-blend-mode=full|fast2 defaults to full; fast2 evaluates the\n"
           "                  L19-L18 delta at <=2-ply to keep deep ply-3+ search 1x)\n",
           prog, prog);
+}
+
+bool parseStrictNonNegDoubleOrInf(std::string_view s, double &out) {
+  if (s.empty() || std::isspace(static_cast<unsigned char>(s[0]))) {
+    return false;
+  }
+  if (s == "inf") {
+    out = std::numeric_limits<double>::infinity();
+    return true;
+  }
+  const std::string copy(s);
+  char *endPtr = nullptr;
+  const double v = std::strtod(copy.c_str(), &endPtr);
+  if (endPtr != copy.c_str() + copy.size() || !std::isfinite(v) || v < 0.0) {
+    return false;
+  }
+  out = v;
+  return true;
 }
 
 } // namespace
@@ -286,6 +313,8 @@ int main(int argc, char **argv) {
   bool hasDualFlag = false;
   bool hasTransBlendFlag = false;
   bool hasTransBlendModeFlag = false;
+  bool hasFhMinLineFlag = false;
+  bool hasOutMarginFhFlag = false;
   das::InspectorContext ctx;
 
   for (int i = 1; i < argc; ++i) {
@@ -319,10 +348,18 @@ int main(int argc, char **argv) {
     bool badEmpty = false;
     if (tryPathFlag("--tb=", "--tb", ctx.configuredTbPath, hasSingleFlag, badEmpty)
         || tryPathFlag("--nn=", "--nn", ctx.configuredNnPath, hasSingleFlag, badEmpty)
+        || tryPathFlag("--tb-fh=", "--tb-fh", ctx.configuredFhTbPath, hasSingleFlag, badEmpty)
+        || tryPathFlag("--nn-fh=", "--nn-fh", ctx.configuredFhNnPath, hasSingleFlag, badEmpty)
         || tryPathFlag("--tb-l18=", "--tb-l18", ctx.configuredTbPath, hasDualFlag, badEmpty)
         || tryPathFlag("--nn-l18=", "--nn-l18", ctx.configuredNnPath, hasDualFlag, badEmpty)
+        || tryPathFlag("--tb-fh-l18=", "--tb-fh-l18", ctx.configuredFhTbPath, hasDualFlag, badEmpty)
+        || tryPathFlag("--nn-fh-l18=", "--nn-fh-l18", ctx.configuredFhNnPath, hasDualFlag, badEmpty)
         || tryPathFlag("--tb-l19=", "--tb-l19", ctx.configuredTbL19Path, hasDualFlag, badEmpty)
-        || tryPathFlag("--nn-l19=", "--nn-l19", ctx.configuredNnL19Path, hasDualFlag, badEmpty)) {
+        || tryPathFlag("--nn-l19=", "--nn-l19", ctx.configuredNnL19Path, hasDualFlag, badEmpty)
+        || tryPathFlag("--tb-fh-l19=", "--tb-fh-l19", ctx.configuredFhTbL19Path, hasDualFlag,
+                       badEmpty)
+        || tryPathFlag("--nn-fh-l19=", "--nn-fh-l19", ctx.configuredFhNnL19Path, hasDualFlag,
+                       badEmpty)) {
       if (badEmpty) {
         return 1;
       }
@@ -362,6 +399,26 @@ int main(int argc, char **argv) {
       hasTransBlendModeFlag = true;
       continue;
     }
+    if (tryPrefix("--fh-min-line=", val)) {
+      if (!parseStrictInt(val, ctx.fhMinLine)
+          || ctx.fhMinLine < 0
+          || ctx.fhMinLine > das::FH_MAX_SUPPORTED_LINES) {
+        fprintf(stderr, "das_inspector: invalid --fh-min-line (expected 0..%d)\n",
+                das::FH_MAX_SUPPORTED_LINES);
+        return 1;
+      }
+      hasFhMinLineFlag = true;
+      continue;
+    }
+    if (tryPrefix("--out-margin-fh=", val)) {
+      if (!parseStrictNonNegDoubleOrInf(val, ctx.defaultMarginFh)) {
+        fprintf(stderr, "das_inspector: invalid --out-margin-fh (expected non-negative float or "
+                        "inf)\n");
+        return 1;
+      }
+      hasOutMarginFhFlag = true;
+      continue;
+    }
     fprintf(stderr, "das_inspector: unknown option '%.*s'\n", static_cast<int>(arg.size()),
             arg.data());
     printUsage(stderr, argv[0]);
@@ -369,8 +426,8 @@ int main(int argc, char **argv) {
   }
 
   if (hasSingleFlag && hasDualFlag) {
-    fprintf(stderr,
-            "das_inspector: cannot mix --tb/--nn with --tb-l18/--nn-l18/--tb-l19/--nn-l19\n");
+    fprintf(stderr, "das_inspector: cannot mix single-regime (--tb*/--nn*) with dual-regime "
+                    "(--tb*-l18/--nn*-l18/--tb*-l19/--nn*-l19) flags\n");
     return 1;
   }
   if (hasTransBlendFlag && ctx.transBlendStart > 0 && !hasDualFlag) {
@@ -387,12 +444,18 @@ int main(int argc, char **argv) {
       fprintf(stderr, "das_inspector: cannot combine --level with dual-regime flags\n");
       return 1;
     }
-    if (ctx.configuredTbPath.empty() && ctx.configuredNnPath.empty()) {
-      fprintf(stderr, "das_inspector: dual regime requires --tb-l18 and/or --nn-l18\n");
+    if (ctx.configuredTbPath.empty()
+        && ctx.configuredFhTbPath.empty()
+        && ctx.configuredNnPath.empty()) {
+      fprintf(stderr,
+              "das_inspector: dual regime requires --tb-l18, --tb-fh-l18, and/or --nn-l18\n");
       return 1;
     }
-    if (ctx.configuredTbL19Path.empty() && ctx.configuredNnL19Path.empty()) {
-      fprintf(stderr, "das_inspector: dual regime requires --tb-l19 and/or --nn-l19\n");
+    if (ctx.configuredTbL19Path.empty()
+        && ctx.configuredFhTbL19Path.empty()
+        && ctx.configuredNnL19Path.empty()) {
+      fprintf(stderr,
+              "das_inspector: dual regime requires --tb-l19, --tb-fh-l19, and/or --nn-l19\n");
       return 1;
     }
     ctx.dualRegime = true;
@@ -406,30 +469,49 @@ int main(int argc, char **argv) {
       return 1;
     }
   }
+  if (hasFhMinLineFlag && ctx.fhMinLine > 0 && !ctx.anyFhLoaded()) {
+    fprintf(stderr, "das_inspector: --fh-min-line requires a loaded SRTBS001 tablebase\n");
+    return 1;
+  }
+  if (hasOutMarginFhFlag && !ctx.anyFhLoaded()) {
+    fprintf(stderr, "das_inspector: --out-margin-fh requires a loaded SRTBS001 tablebase\n");
+    return 1;
+  }
   if (!ctx.dualRegime && ctx.isTbLoaded() && levelExplicit) {
     const int loadedLevel = ctx.primaryRegime().tbLevel();
     if (loadedLevel != ctx.level) {
-      fprintf(stderr, "das_inspector: --level=%d does not match --tb level (%d)\n", ctx.level,
-              loadedLevel);
+      fprintf(stderr, "das_inspector: --level=%d does not match loaded tablebase level (%d)\n",
+              ctx.level, loadedLevel);
       return 1;
     }
   }
 
   auto logRegime = [&](const char *tag, const das::InspectorRegimeView &r,
-                       const std::string &tbPath, const std::string &nnPath) {
+                       const std::string &tbPath, const std::string &nnPath,
+                       const std::string &fhTbPath, const std::string &fhNnPath) {
     if (r.hasRtTb()) {
       printf("das_inspector [%s]: loaded SRTBV004 (%llu boards, L%d, K=%d, rt=%df, rng=%s, "
              "gamma=%.4f [%s], E[V(0,full)]=%.5f, res=%.2e) from %s\n",
-             tag, static_cast<unsigned long long>(r.boardCount()), r.tbLevel(), r.numDasBuckets(),
+             tag, static_cast<unsigned long long>(r.rtTb->size()), r.tbLevel(), r.numDasBuckets(),
              ctx.rtMoveCfg.reactionTime, das::rngModeName(r.rngMode()), r.gamma(),
              das::discountModeName(r.discountMode()), r.emptyBoardValue(), r.bellmanResidual(),
              tbPath.c_str());
     } else if (r.hasV3Tb()) {
       printf("das_inspector [%s]: loaded SRTBV003 (%llu boards, L%d, rng=%s, gamma=%.4f [%s], "
              "E[V(0)]=%.5f, res=%.2e) from %s\n",
-             tag, static_cast<unsigned long long>(r.boardCount()), r.tbLevel(),
+             tag, static_cast<unsigned long long>(r.tb->size()), r.tbLevel(),
              das::rngModeName(r.rngMode()), r.gamma(), das::discountModeName(r.discountMode()),
              r.emptyBoardValue(), r.bellmanResidual(), tbPath.c_str());
+    }
+    if (r.hasFhTb()) {
+      const std::string &fhSrc = fhTbPath.empty() ? tbPath : fhTbPath;
+      printf("das_inspector [%s FH]: loaded SRTBS001 (%llu boards, L%d, K=%d, rt=%df, rng=%s, "
+             "lines=%d..%d [active>=%d] -> term=%d, slices=%u, mFh=%.4f) from %s\n",
+             tag, static_cast<unsigned long long>(r.fhTb->size()), r.fhTb->levelBand(),
+             r.fhTb->numDasBuckets(), ctx.rtMoveCfg.reactionTime,
+             das::rngModeName(r.fhTb->rngMode()), r.fhTb->minLines(), r.fhTb->maxLines(),
+             ctx.effectiveFhMinLine(r), r.fhTb->terminalLines(), r.fhTb->numSlices(),
+             ctx.defaultMarginFh, fhSrc.c_str());
     }
     if (r.hasNn()) {
       printf("das_inspector [%s]: loaded TinyDasNet (%dx%d -> %d, %zu params, %.1f KB, rng=%s) "
@@ -438,10 +520,21 @@ int main(int argc, char **argv) {
              static_cast<double>(r.nn->params.size() * sizeof(float)) / 1024.0,
              das::rngModeName(r.nn->rngMode), nnPath.c_str());
     }
+    if (r.hasFhNn()) {
+      const std::string &fhNnSrc = fhNnPath.empty() ? nnPath : fhNnPath;
+      printf("das_inspector [%s FH]: loaded %s (%dx%d -> %d, %zu params, %.1f KB, rng=%s) "
+             "from %s\n",
+             tag, r.nnFh->isHorizonNormalized ? "SRNNF001" : "SRNNV001", r.nnFh->h1, r.nnFh->h2,
+             r.nnFh->outDim, r.nnFh->params.size(),
+             static_cast<double>(r.nnFh->params.size() * sizeof(float)) / 1024.0,
+             das::rngModeName(r.nnFh->rngMode), fhNnSrc.c_str());
+    }
   };
   if (ctx.dualRegime) {
-    logRegime("L18", ctx.primaryRegime(), ctx.configuredTbPath, ctx.configuredNnPath);
-    logRegime("L19+", ctx.l19Regime(), ctx.configuredTbL19Path, ctx.configuredNnL19Path);
+    logRegime("L18", ctx.primaryRegime(), ctx.configuredTbPath, ctx.configuredNnPath,
+              ctx.configuredFhTbPath, ctx.configuredFhNnPath);
+    logRegime("L19+", ctx.l19Regime(), ctx.configuredTbL19Path, ctx.configuredNnL19Path,
+              ctx.configuredFhTbL19Path, ctx.configuredFhNnL19Path);
     if (ctx.transBlendStart > 0) {
       printf("das_inspector [Blend]: linear L18->L19 blend active on lines %d..129 "
              "(--trans-blend-start=%d --trans-blend-mode=%s)\n",
@@ -449,7 +542,8 @@ int main(int argc, char **argv) {
              das::transBlendModeName(ctx.transBlendMode));
     }
   } else {
-    logRegime("Single", ctx.primaryRegime(), ctx.configuredTbPath, ctx.configuredNnPath);
+    logRegime("Single", ctx.primaryRegime(), ctx.configuredTbPath, ctx.configuredNnPath,
+              ctx.configuredFhTbPath, ctx.configuredFhNnPath);
   }
 
   const SocketFd listenFd = ::socket(AF_INET, SOCK_STREAM, 0);

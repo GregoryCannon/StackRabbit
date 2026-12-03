@@ -5,6 +5,7 @@
 //   - tbnn             : fast 0-frame Hybrid TB + NNUE (or standalone NNUE)
 //   - tbnn-precompute  : exact 18-frame RT + fullMoveSearch + DAS penalties + Hybrid TB + NNUE
 
+#include "das_engine_20row.hpp"
 #include "eval_adapter.hpp"
 #include "nnue_20row.hpp"
 #include "tablebase_io_20row.hpp"
@@ -347,12 +348,40 @@ void advanceGameUntil(GameSimSlot &gs, int stopAtGameLines, const BenchConfig &c
 
   const das::NnSearchConfig20 outCfg{cfg.outPly, cfg.outTopK, cfg.outPly3Mode, cfg.outPly3MinHeight,
                                      cfg.outPly3MinHoles};
-  const bool canTransBlend = (cfg.mode == BenchMode::Full18)
-                             && (cfg.transBlendStart > 0)
-                             && (models.l18 != nullptr)
-                             && (models.l19Plus != nullptr)
-                             && models.l18->useRtPath()
-                             && models.l19Plus->useRtPath();
+  auto toUnifiedRegime = [](const RegimeModel *m) {
+    das::IndexedUnifiedModels::Regime r{};
+    if (m != nullptr) {
+      r.v3Tb = m->tbPtr();
+      r.rtTb = m->rtTbPtr();
+      r.fhTb = m->fhTbPtr();
+      r.nn = m->nnPtr();
+      r.nnFh = m->nnFh.isLoaded() ? &m->nnFh : nullptr;
+      r.gamma = m->gamma;
+      r.discountMode = m->discountMode;
+      r.statEmptyVal = m->statEmptyVal;
+    }
+    return r;
+  };
+  das::IndexedUnifiedModels engineModels{};
+  engineModels.dualRegime = (models.l18 != models.l19Plus);
+  engineModels.primary = toUnifiedRegime(models.l18);
+  engineModels.l19Plus = toUnifiedRegime(models.l19Plus);
+  for (int g = 1; g <= 3; ++g) {
+    engineModels.rtTablesByGrav[static_cast<size_t>(g)] =
+        rtTablesByGrav[static_cast<size_t>(g)].get();
+  }
+  das::UnifiedEngineConfig engineCfg{};
+  engineCfg.outMargin = cfg.outMargin;
+  engineCfg.outMarginFh =
+      cfg.hasOutMarginFh ? cfg.outMarginFh : (cfg.hasOutMargin ? cfg.outMargin : 0.04);
+  engineCfg.outCfg = outCfg;
+  engineCfg.rngMode = cfg.rngMode;
+  engineCfg.aggro = cfg.aggro;
+  engineCfg.enableHorizonRouting = isNonStationary;
+  engineCfg.stationaryAfterState = stationary;
+  engineCfg.transBlendStart = (cfg.mode == BenchMode::Full18) ? cfg.transBlendStart : 0;
+  engineCfg.transBlendMode = cfg.transBlendMode;
+  engineCfg.fhMinLine = cfg.hasFhMinLine ? cfg.fhMinLine : 0;
 
   auto &rng = gs.rng;
   auto &st = gs.st;
@@ -451,77 +480,14 @@ void advanceGameUntil(GameSimSlot &gs, int stopAtGameLines, const BenchConfig &c
         b20Authoritative = false;
       }
       out.sumMaxHeight += static_cast<uint64_t>(boardMaxHeight(das::gameStateToBoard20(st)));
-      das::TbNnPrecomputeOptions opts;
-      opts.dasCharge = dasCharge;
-      opts.reactionTime = (cfg.agent == AgentKind::TbNn || out.pieces == 0) ? 0 : cfg.reactionTime;
-      opts.gamma = activeModel->gamma;
-      opts.discountMode = activeModel->discountMode;
-      opts.outMargin = cfg.outMargin;
-      opts.outCfg = outCfg;
-      opts.rngMode = cfg.rngMode;
-      opts.aggro = cfg.aggro;
-      opts.stationaryLevel = stationary;
-
-      const int curGrav = das::getGravity20(st.level);
-      const das::DasRtMoveTables *curRtTables =
-          (useRtTbPath && curGrav >= 1 && curGrav <= 3)
-              ? rtTablesByGrav[static_cast<size_t>(curGrav)].get()
-              : nullptr;
-      if (useRtTbPath) {
-        assert(curRtTables != nullptr);
-        if (curRtTables == nullptr)
-          break;
-      }
+      engineCfg.dasCharge = dasCharge;
+      engineCfg.reactionTime =
+          (cfg.agent == AgentKind::TbNn || out.pieces == 0) ? 0 : cfg.reactionTime;
       const int gameLines = startLines + out.lines;
-      const bool useFhTbPath = isNonStationary
-                               && useRtTbPath
-                               && (activeModel != nullptr)
-                               && activeModel->hasFhTb()
-                               && activeModel->fhTb.hasLineCount(gameLines)
-                               && (!cfg.hasFhMinLine || gameLines >= cfg.fhMinLine);
-      const bool useTransBlend = !useFhTbPath
-                                 && canTransBlend
-                                 && useRtTbPath
-                                 && (curLevel <= 18)
-                                 && (out.lines > cfg.transBlendStart)
-                                 && (out.lines < FULL18_TRANSITION_LINES);
-      das::TbNnPrecomputeResult pr{};
-      if (useFhTbPath) {
-        das::TbNnPrecomputeOptions fhOpts = opts;
-        const das::TinyDasNet *fhNn = activeModel->fhNnPtr();
-        if (fhNn != nullptr && fhNn->isHorizonNormalized) {
-          fhOpts.outMargin =
-              cfg.hasOutMarginFh ? cfg.outMarginFh : (cfg.hasOutMargin ? cfg.outMargin : 0.04);
-        }
-        const das::IndexedFhDasTablebase *termFhPtr =
-            (curLevel <= 18 && models.l19Plus != nullptr) ? models.l19Plus->fhTbPtr() : nullptr;
-        pr = das::chooseTbNnFhRtMove(st, curP, nextP, activeModel->fhTbPtr(), fhNn,
-                                     activeModel->statEmptyVal, *curRtTables, *rtWs, fhOpts, bc,
-                                     termFhPtr);
-      } else if (useTransBlend) {
-        const das::DasRtMoveTables *l19RtTables =
-            rtTablesByGrav[static_cast<size_t>(das::GRAVITY_L19)].get();
-        assert(l19RtTables != nullptr);
-        if (l19RtTables == nullptr)
-          break;
-        const double blendAlpha =
-            static_cast<double>(out.lines - cfg.transBlendStart)
-            / static_cast<double>(FULL18_TRANSITION_LINES - cfg.transBlendStart);
-        const das::RtEvalRegime<das::IndexedDasRtTablebase> regL18{
-            models.l18->rtTbPtr(), models.l18->nnPtr(), curRtTables, models.l18->gamma,
-            models.l18->discountMode};
-        const das::RtEvalRegime<das::IndexedDasRtTablebase> regL19{
-            models.l19Plus->rtTbPtr(), models.l19Plus->nnPtr(), l19RtTables, models.l19Plus->gamma,
-            models.l19Plus->discountMode};
-        pr = das::chooseTbNnRtBlendedMove(st, curP, nextP, regL18, regL19, blendAlpha, *curRtTables,
-                                          *rtWs, opts, bc, cfg.transBlendMode);
-      } else if (useRtTbPath) {
-        pr = das::chooseTbNnRtMove(st, curP, nextP, activeModel->rtTbPtr(), activeModel->nnPtr(),
-                                   *curRtTables, *rtWs, opts, bc);
-      } else {
-        pr = das::chooseTbNnPrecomputeMove(st, curP, nextP, activeModel->tbPtr(),
-                                           activeModel->nnPtr(), opts, bc);
-      }
+      const das::UnifiedMoveResult um =
+          das::chooseUnifiedDasMove(st, curP, nextP, engineModels, engineCfg, rtWs, bc);
+      assert(um.error == nullptr);
+      const das::TbNnPrecomputeResult &pr = um.move;
       if (!pr.hasMove) {
         out.toppedOut = true;
         break;

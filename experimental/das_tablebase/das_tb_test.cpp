@@ -7505,3 +7505,387 @@ TEST_CASE("FH on-policy state generation and stationary prefix warm-up distillat
     CHECK(badVa.decisions.empty());
   }
 }
+
+TEST_CASE("Inspector SRTBS001 + SRNNF001 routes, fhMinLine gating, NES-point units, and hostile "
+          "validation") {
+  namespace fs = std::filesystem;
+  const fs::path tmpDir = fs::temp_directory_path() / "das_tb_inspector_fh_test";
+  fs::remove_all(tmpDir);
+  fs::create_directories(tmpDir);
+
+  das::MoveSearchConfig mc18{};
+  mc18.gravity = das::GRAVITY_L18;
+  mc18.reactionTime = 18;
+  mc18.enableQuicktaps = false;
+  das::MoveSearchConfig mc19 = mc18;
+  mc19.gravity = das::GRAVITY_L19;
+
+  const int vpb = das::NUM_PIECES * 2;
+  std::vector<das::BoardKey> keys = {das::EMPTY_BOARD_KEY};
+  const std::string l18Path = (tmpDir / "l18.tb.bin").string();
+  const std::string l19Path = (tmpDir / "l19.tb.bin").string();
+  const std::string fh19Path = (tmpDir / "fh19.tbs.bin").string();
+  const std::string statNnPath = (tmpDir / "stat.nn.bin").string();
+  const std::string fhNnPath = (tmpDir / "fh.nn.bin").string();
+
+  // Write minimal L18 and L19 SRTBV004 files.
+  auto writeV4 = [&](const std::string &path, int level, const das::MoveSearchConfig &mc,
+                     double emptyVal) {
+    das::TablebaseHeaderV4 hdr{};
+    hdr.level = static_cast<uint32_t>(level);
+    hdr.rngMode = static_cast<uint32_t>(das::RngMode::Nes);
+    hdr.rewardMode = das::REWARD_MODE_NORM_TETRIS;
+    hdr.flags = das::TB_FLAG_DISCOUNT_PER_LINE;
+    hdr.gamma = 0.975;
+    hdr.emptyBoardValue = emptyVal;
+    hdr.bellmanResidual = 1e-5;
+    hdr.numDasBuckets = 2;
+    das::fillHeaderV4MoveFields(hdr, mc);
+    std::vector<double> vals(keys.size() * vpb, emptyVal);
+    REQUIRE(das::writeTablebaseV4(path, keys, vals, hdr));
+  };
+  writeV4(l18Path, 18, mc18, 8.2);
+  writeV4(l19Path, 19, mc19, 6.6);
+
+  // Write minimal L19 SRTBS001 covering slices 220..229 -> terminal 230.
+  {
+    das::TablebaseHeaderFh hdr{};
+    hdr.rngMode = static_cast<uint32_t>(das::RngMode::Nes);
+    hdr.levelBand = 19;
+    hdr.terminalLines = 230;
+    hdr.numDasBuckets = 2;
+    das::fillHeaderFhMoveFields(hdr, mc19);
+    das::FhTablebaseWriter w;
+    std::string err;
+    REQUIRE(w.open(fh19Path, keys, hdr, 10, &err));
+    for (int l = 229; l >= 220; --l) {
+      const double basePts = 32000.0 + (229 - l) * 6500.0;
+      std::vector<double> s(keys.size() * vpb, basePts);
+      REQUIRE(w.writeSlice(static_cast<uint32_t>(l), s, basePts, nullptr, &err));
+    }
+    REQUIRE(w.finalize(&err));
+  }
+
+  // Write stationary SRNNV001 and finite-horizon SRNNF001 14-output nets.
+  {
+    das::TinyDasNet statNet, fhNet;
+    statNet.initRandom(16, 8, das::RngMode::Nes, 11U, 14, false);
+    fhNet.initRandom(16, 8, das::RngMode::Nes, 22U, 14, true);
+    std::string err;
+    REQUIRE(statNet.save(statNnPath, &err));
+    REQUIRE(fhNet.save(fhNnPath, &err));
+  }
+
+  // 1. Dual-regime (L18 + L19 + L19 FH overlay with fhMinLine=225, transBlendStart=124).
+  {
+    das::InspectorContext ictx;
+    ictx.dualRegime = true;
+    ictx.level = 18;
+    ictx.configuredTbPath = l18Path;
+    ictx.configuredNnPath = statNnPath;
+    ictx.configuredTbL19Path = l19Path;
+    ictx.configuredNnL19Path = statNnPath;
+    ictx.configuredFhTbL19Path = fh19Path;
+    ictx.configuredFhNnL19Path = fhNnPath;
+    ictx.fhMinLine = 225;
+    ictx.defaultMarginFh = 0.015;
+    ictx.transBlendStart = 124;
+    ictx.transBlendMode = das::TransBlendMode::Fast2;
+    std::string err;
+    REQUIRE(ictx.reloadConfigured(&err));
+
+    const auto rPing = das::inspector::handleApiRequest("/ping", "", ictx);
+    REQUIRE(rPing.status == 200);
+    CHECK(rPing.body.find("\"hasFh\":true") != std::string::npos);
+    CHECK(rPing.body.find("\"fhMinLine\":225") != std::string::npos);
+    CHECK(rPing.body.find("\"fhLoaded\":true") != std::string::npos);
+    CHECK(rPing.body.find("\"fhMinLines\":225") != std::string::npos);
+    CHECK(rPing.body.find("\"fhRawMinLines\":220") != std::string::npos);
+    CHECK(rPing.body.find("\"fhMaxLines\":229") != std::string::npos);
+    CHECK(rPing.body.find("\"fhTerminalLines\":230") != std::string::npos);
+    CHECK(rPing.body.find("\"fhSlices\":10") != std::string::npos);
+    CHECK(rPing.body.find("\"fhNnLoaded\":true") != std::string::npos);
+    CHECK(rPing.body.find("\"fhNnHorizon\":true") != std::string::npos);
+
+    // Below fhMinLine (lines=224): stays stationary L19+ (norm_tetris).
+    const auto rInfo224 = das::inspector::handleApiRequest(
+        "/state-info",
+        "board=empty&next=I&level=19&lines=224&das=16&rt=18&ply=2&margin=0.10&summary=1", ictx);
+    REQUIRE(rInfo224.status == 200);
+    CHECK(rInfo224.body.find("\"isFh\":false") != std::string::npos);
+    CHECK(rInfo224.body.find("\"valueUnits\":\"norm_tetris\"") != std::string::npos);
+    CHECK(rInfo224.body.find("\"activeRegime\":\"L19+\"") != std::string::npos);
+
+    const auto rMv224 = das::inspector::handleApiRequest(
+        "/moves", "board=empty&piece=O&next=I&level=19&lines=224&das=16&rt=18&ply=2&margin=0.10",
+        ictx);
+    REQUIRE(rMv224.status == 200);
+    CHECK(rMv224.body.find("\"isFh\":false") != std::string::npos);
+    CHECK(rMv224.body.find("\"valueUnits\":\"norm_tetris\"") != std::string::npos);
+
+    // Inside active FH window (lines=226 >= 225): switches to L19 FH (nes_points).
+    const auto rInfo226 = das::inspector::handleApiRequest(
+        "/state-info",
+        "board=empty&next=I&level=19&lines=226&das=16&rt=18&ply=2&margin=0.10&marginFh=0.02&"
+        "summary=1",
+        ictx);
+    REQUIRE(rInfo226.status == 200);
+    CHECK(rInfo226.body.find("\"isFh\":true") != std::string::npos);
+    CHECK(rInfo226.body.find("\"valueUnits\":\"nes_points\"") != std::string::npos);
+    CHECK(rInfo226.body.find("\"activeRegime\":\"L19 FH\"") != std::string::npos);
+    CHECK(rInfo226.body.find("\"fhTerminalLines\":230") != std::string::npos);
+    CHECK(rInfo226.body.find("\"inTablebase\":true") != std::string::npos);
+    // basePts at L=226 is 32000 + 3*6500 = 51500.
+    CHECK(rInfo226.body.find("\"expectedTb\":51500") != std::string::npos);
+
+    const auto rMv226 = das::inspector::handleApiRequest(
+        "/moves",
+        "board=empty&piece=O&next=I&level=19&lines=226&das=16&rt=18&ply=2&margin=0.10&"
+        "marginFh=0.02",
+        ictx);
+    REQUIRE(rMv226.status == 200);
+    CHECK(rMv226.body.find("\"isFh\":true") != std::string::npos);
+    CHECK(rMv226.body.find("\"valueUnits\":\"nes_points\"") != std::string::npos);
+    CHECK(rMv226.body.find("\"activeRegime\":\"L19 FH\"") != std::string::npos);
+    CHECK(rMv226.body.find("\"boardInTb\":true") != std::string::npos);
+    CHECK(rMv226.body.find("\"isHybridBest\":true") != std::string::npos);
+
+    // Fast autoplay mode in FH window + invalid marginFh rejection.
+    const auto rMv226Fast = das::inspector::handleApiRequest(
+        "/moves", "board=empty&piece=O&next=I&level=19&lines=226&das=16&rt=18&ply=2&fast=1", ictx);
+    REQUIRE(rMv226Fast.status == 200);
+    CHECK(rMv226Fast.body.find("\"isFh\":true") != std::string::npos);
+
+    const auto rBadMarginFh = das::inspector::handleApiRequest(
+        "/moves", "board=empty&piece=O&next=I&level=19&lines=226&marginFh=-0.1", ictx);
+    CHECK(rBadMarginFh.status == 400);
+
+    // Step-disagreement in active FH slice works cleanly.
+    const auto rStep = das::inspector::handleApiRequest(
+        "/step-disagreement",
+        "board=empty&piece=O&next=I&level=19&lines=226&mode=tb-vs-nn&maxSteps=3&ply=2", ictx);
+    REQUIRE(rStep.status == 200);
+
+    // Step-disagreement inside the L18->L19 transition blend window works cleanly with both NNs.
+    const auto rStepBlend = das::inspector::handleApiRequest(
+        "/step-disagreement",
+        "board=empty&piece=O&next=I&level=18&lines=127&mode=tb-vs-nn&maxSteps=3&ply=2", ictx);
+    REQUIRE(rStepBlend.status == 200);
+
+    // Asymmetric dual-regime (L18 has NN, L19 has no NN) rejects tb-vs-nn inside blend window.
+    das::InspectorContext asymBlend;
+    asymBlend.dualRegime = true;
+    asymBlend.level = 18;
+    asymBlend.configuredTbPath = l18Path;
+    asymBlend.configuredNnPath = statNnPath;
+    asymBlend.configuredTbL19Path = l19Path;
+    asymBlend.transBlendStart = 124;
+    REQUIRE(asymBlend.reloadConfigured(&err));
+    const auto rAsymBlend = das::inspector::handleApiRequest(
+        "/step-disagreement",
+        "board=empty&piece=O&next=I&level=18&lines=127&mode=tb-vs-nn&maxSteps=3&ply=2", asymBlend);
+    CHECK(rAsymBlend.status == 400);
+  }
+
+  // 2. Standalone single-regime FH-only loading (SRTBS001 via --tb + SRNNF001 via --nn) + inf
+  // defaultMarginFh serialization + /ping FH field parity + /reload rollback.
+  {
+    das::InspectorContext fhOnly;
+    fhOnly.configuredTbPath = fh19Path;
+    fhOnly.configuredNnPath = fhNnPath;
+    fhOnly.defaultMarginFh = std::numeric_limits<double>::infinity();
+    std::string err;
+    REQUIRE(fhOnly.reloadConfigured(&err));
+    const auto rPing = das::inspector::handleApiRequest("/ping", "", fhOnly);
+    REQUIRE(rPing.status == 200);
+    CHECK(rPing.body.find("\"hasFh\":true") != std::string::npos);
+    CHECK(rPing.body.find("\"fhLoaded\":true") != std::string::npos);
+    CHECK(rPing.body.find("\"fhBoardCount\":1") != std::string::npos);
+    CHECK(rPing.body.find("\"fhRawMinLines\":220") != std::string::npos);
+    CHECK(rPing.body.find("\"fhNnLoaded\":true") != std::string::npos);
+    CHECK(rPing.body.find("\"fhNnHorizon\":true") != std::string::npos);
+    CHECK(rPing.body.find("\"defaultMarginFh\":\"inf\"") != std::string::npos);
+    CHECK(rPing.body.find("\"configuredNnPath\":\"" + fhNnPath + "\"") != std::string::npos);
+    CHECK(rPing.body.find("\"level\":19") != std::string::npos);
+    const auto rMv = das::inspector::handleApiRequest(
+        "/moves", "board=empty&piece=O&next=I&level=19&lines=228&das=16&rt=18&ply=2", fhOnly);
+    REQUIRE(rMv.status == 200);
+    CHECK(rMv.body.find("\"isFh\":true") != std::string::npos);
+    CHECK(rMv.body.find("\"valueUnits\":\"nes_points\"") != std::string::npos);
+
+    // Exact terminal line clear (lines=229, single clear -> 230 >= terminalLines): exact 0
+    // continuation, afterInTb:true, tbQ == hybridQ == nnQ1 == nnQ2 == 40*30 = 1200.
+    std::string board1Clear(200, '0');
+    for (int c = 0; c < 8; ++c) {
+      board1Clear[19 * 10 + c] = '1'; // bottom row missing cols 8..9; O piece clears 1 line
+    }
+    const auto rTerm = das::inspector::handleApiRequest(
+        "/moves", "board=" + board1Clear + "&piece=O&next=I&level=19&lines=229&das=16&rt=0&ply=2",
+        fhOnly);
+    REQUIRE(rTerm.status == 200);
+    CHECK(rTerm.body.find("\"isFh\":true") != std::string::npos);
+    CHECK(rTerm.body.find("\"tbQ\":1200") != std::string::npos);
+
+    // Transactional /reload failure preserves live FH state cleanly.
+    fhOnly.fhMinLine = 250; // outside [220..229]
+    const auto rBadReload = das::inspector::handleApiRequest("/reload", "", fhOnly);
+    CHECK(rBadReload.status == 500);
+    CHECK(fhOnly.fhTb.isLoaded());
+    fhOnly.fhMinLine = 0;
+    const auto rGoodReload = das::inspector::handleApiRequest("/reload", "", fhOnly);
+    CHECK(rGoodReload.status == 200);
+  }
+
+  // 2b. Stationary SRNNV001 fallback on SRTBS001 (--tb-fh without --nn-fh) + unified router check.
+  {
+    das::InspectorContext statFallback;
+    statFallback.configuredTbPath = l19Path;
+    statFallback.configuredNnPath = statNnPath;
+    statFallback.configuredFhTbPath = fh19Path;
+    statFallback.fhMinLine = 225;
+    std::string err;
+    REQUIRE(statFallback.reloadConfigured(&err));
+    const auto rPing = das::inspector::handleApiRequest("/ping", "", statFallback);
+    REQUIRE(rPing.status == 200);
+    CHECK(rPing.body.find("\"fhNnLoaded\":false") != std::string::npos);
+    CHECK(rPing.body.find("\"fhNnHorizon\":false") != std::string::npos);
+
+    // Direct unified router check across all routes (L19 stationary below fhMinLine vs FH above).
+    const auto uModels = statFallback.unifiedModels();
+    const auto uCfg =
+        statFallback.makeUnifiedConfig(16, 18, 0.12, 0.015, 3, das::RngMode::Nes, false, true);
+    const auto r224 = das::resolveUnifiedRoute(19, 224, uModels, uCfg);
+    CHECK(r224.kind == das::UnifiedRouteKind::StationaryRt);
+    CHECK(r224.dasBuckets == 2);
+    CHECK(std::abs(r224.effectiveMargin - 0.12) <= 1e-12);
+    const auto r226 = das::resolveUnifiedRoute(19, 226, uModels, uCfg);
+    CHECK(r226.kind == das::UnifiedRouteKind::FiniteHorizonRt);
+    CHECK(r226.dasBuckets == 2);
+    // Stationary SRNNV001 fallback keeps stationary margin (0.12), not outMarginFh (0.015).
+    CHECK(std::abs(r226.effectiveMargin - 0.12) <= 1e-12);
+
+    const GameState gs226 =
+        das::board20ToGameState(das::Board20::empty(), 19, 226, statFallback.bc, AGGRO);
+    das::RtDecisionWorkspace wsU;
+    const auto uRes = das::chooseUnifiedDasMove(gs226, 1, 0, uModels, uCfg, &wsU, statFallback.bc);
+    CHECK(uRes.routeKind == das::UnifiedRouteKind::FiniteHorizonRt);
+    CHECK(uRes.dasBuckets == 2);
+    CHECK(uRes.error == nullptr);
+    CHECK(uRes.move.hasMove);
+
+    // Missing workspace on an RT route surfaces an explicit misconfiguration error rather than
+    // silently masquerading as a top-out.
+    const auto uNoWs =
+        das::chooseUnifiedDasMove(gs226, 1, 0, uModels, uCfg, nullptr, statFallback.bc);
+    CHECK(uNoWs.error != nullptr);
+    CHECK(!uNoWs.move.hasMove);
+  }
+
+  // 3. Hostile reload validation checks.
+  {
+    std::string err;
+    // SRNNF001 on stationary-only regime rejected.
+    das::InspectorContext c1;
+    c1.configuredTbPath = l19Path;
+    c1.configuredNnPath = fhNnPath;
+    CHECK(!c1.reloadConfigured(&err));
+    CHECK(err.find("SRNNF001") != std::string::npos);
+
+    // Non-SRTBS001 file passed to --tb-fh rejected.
+    das::InspectorContext c2;
+    c2.configuredFhTbPath = l19Path;
+    CHECK(!c2.reloadConfigured(&err));
+    CHECK(err.find("SRTBS001") != std::string::npos);
+
+    // --nn-fh without --tb-fh rejected.
+    das::InspectorContext c3;
+    c3.configuredTbPath = l19Path;
+    c3.configuredFhNnPath = fhNnPath;
+    CHECK(!c3.reloadConfigured(&err));
+    CHECK(err.find("--nn-fh") != std::string::npos);
+
+    // fhMinLine > 0 without any FH TB rejected.
+    das::InspectorContext c4;
+    c4.configuredTbPath = l19Path;
+    c4.fhMinLine = 210;
+    CHECK(!c4.reloadConfigured(&err));
+    CHECK(err.find("fhMinLine") != std::string::npos);
+
+    // L19 SRTBS001 passed to L18 dual-regime slot (with and without L18 V4) rejected.
+    das::InspectorContext c5;
+    c5.dualRegime = true;
+    c5.configuredTbPath = l18Path;
+    c5.configuredFhTbPath = fh19Path;
+    c5.configuredTbL19Path = l19Path;
+    CHECK(!c5.reloadConfigured(&err));
+    CHECK(err.find("levelBand") != std::string::npos);
+
+    das::InspectorContext c5b;
+    c5b.dualRegime = true;
+    c5b.configuredFhTbPath = fh19Path;
+    c5b.configuredTbL19Path = l19Path;
+    CHECK(!c5b.reloadConfigured(&err));
+    CHECK(err.find("Level 18") != std::string::npos);
+
+    // Negative defaultMarginFh rejected.
+    das::InspectorContext c6;
+    c6.configuredTbPath = fh19Path;
+    c6.defaultMarginFh = -0.05;
+    CHECK(!c6.reloadConfigured(&err));
+    CHECK(err.find("defaultMarginFh") != std::string::npos);
+
+    // fhMinLine outside loaded SRTBS001 slice range [220..229] rejected.
+    das::InspectorContext c7;
+    c7.configuredTbPath = fh19Path;
+    c7.fhMinLine = 235;
+    CHECK(!c7.reloadConfigured(&err));
+    CHECK(err.find("outside") != std::string::npos);
+
+    // transBlendStart > 0 with FH-only L19 (missing stationary V_RT on L19) rejected.
+    das::InspectorContext c8;
+    c8.dualRegime = true;
+    c8.configuredTbPath = l18Path;
+    c8.configuredFhTbL19Path = fh19Path;
+    c8.transBlendStart = 124;
+    CHECK(!c8.reloadConfigured(&err));
+    CHECK(err.find("stationary V_RT") != std::string::npos);
+
+    // Dual-regime L18 FH (K=3) + L19 FH (K=2) bucket mismatch rejected even with transBlendStart=0.
+    const std::string fh18K3Path = (tmpDir / "fh18_k3.tbs.bin").string();
+    {
+      das::TablebaseHeaderFh h18{};
+      h18.rngMode = static_cast<uint32_t>(das::RngMode::Nes);
+      h18.levelBand = 18;
+      h18.terminalLines = 130;
+      h18.numDasBuckets = 3;
+      das::fillHeaderFhMoveFields(h18, mc18);
+      das::FhTablebaseWriter w;
+      REQUIRE(w.open(fh18K3Path, keys, h18, 1, &err));
+      std::vector<double> s(keys.size() * das::NUM_PIECES * 3, 50000.0);
+      REQUIRE(w.writeSlice(129, s, 50000.0, nullptr, &err));
+      REQUIRE(w.finalize(&err));
+    }
+    das::InspectorContext c9;
+    c9.dualRegime = true;
+    c9.configuredFhTbPath = fh18K3Path;
+    c9.configuredFhTbL19Path = fh19Path;
+    CHECK(!c9.reloadConfigured(&err));
+    CHECK(err.find("bucket counts K") != std::string::npos);
+
+    // FH (K=2) + FH NN (K=2) + mismatched stationary NN (K=3) without V4 must be rejected.
+    const std::string statK3NnPath = (tmpDir / "stat_k3.nn.bin").string();
+    {
+      das::TinyDasNet netK3;
+      netK3.initRandom(8, 4, das::RngMode::Nes, 99, 21, false);
+      REQUIRE(netK3.save(statK3NnPath, &err));
+    }
+    das::InspectorContext c10;
+    c10.configuredFhTbPath = fh19Path;
+    c10.configuredFhNnPath = fhNnPath;
+    c10.configuredNnPath = statK3NnPath;
+    CHECK(!c10.reloadConfigured(&err));
+    CHECK(err.find("incompatible with SRTBS001 K") != std::string::npos);
+  }
+
+  fs::remove_all(tmpDir);
+}

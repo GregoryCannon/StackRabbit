@@ -499,15 +499,32 @@ function updateHud() {
   document.getElementById('hudTrt').textContent =
     gameLines > 0 ? `${(400 * gameTetrises / gameLines).toFixed(1)}%` : '—';
   const regEl = document.getElementById('sideRegime');
+  const activeFhInfo = (serverInfo.dualRegime && gameLevel >= 19)
+    ? (serverInfo.l19 && serverInfo.l19.fhLoaded ? serverInfo.l19 : null)
+    : (serverInfo.dualRegime
+      ? (serverInfo.l18 && serverInfo.l18.fhLoaded ? serverInfo.l18 : null)
+      : (serverInfo.fhLoaded ? serverInfo : null));
+  const hasServerRoute = Boolean(lastMoveMeta && lastMoveMeta.activeRegime !== undefined);
+  const isFhNow = hasServerRoute
+    ? Boolean(lastMoveMeta.isFh)
+    : Boolean(activeFhInfo && gameLines >= activeFhInfo.fhMinLines && gameLines <= activeFhInfo.fhMaxLines);
   const blendStart = Number(serverInfo.transBlendStart) || 0;
-  const isBlending = serverInfo.dualRegime && serverInfo.isRt && blendStart > 0
-    && gameLevel <= 18 && gameLines > blendStart && gameLines < 130;
-  if (isBlending) {
-    const pct = Math.round(100 * (gameLines - blendStart) / (130 - blendStart));
-    regEl.textContent = `L18→L19 (${pct}%)`;
+  const blendAlphaNow = hasServerRoute
+    ? (Number(lastMoveMeta.transBlendAlpha) || 0)
+    : ((!isFhNow && serverInfo.dualRegime && serverInfo.isRt && blendStart > 0
+        && gameLevel <= 18 && gameLines > blendStart && gameLines < 130)
+      ? (gameLines - blendStart) / (130 - blendStart)
+      : 0);
+  if (isFhNow) {
+    const rangeTag = activeFhInfo ? ` (${activeFhInfo.fhMinLines}..${activeFhInfo.fhMaxLines})` : '';
+    const fhLbl = hasServerRoute ? lastMoveMeta.activeRegime : `${gameLevel >= 19 ? 'L19' : 'L18'} FH`;
+    regEl.textContent = `${fhLbl}${rangeTag}`;
+    regEl.style.color = '#d29922';
+  } else if (blendAlphaNow > 0) {
+    regEl.textContent = `L18→L19 (${Math.round(blendAlphaNow * 100)}%)`;
     regEl.style.color = '#f0883e';
   } else {
-    regEl.textContent = gameLevel >= 19 ? 'L19+' : 'L18';
+    regEl.textContent = hasServerRoute ? lastMoveMeta.activeRegime : (gameLevel >= 19 ? 'L19+' : 'L18');
     regEl.style.color = gameLevel >= 19 ? '#bc8cff' : '#39c5cf';
   }
   const dasEl = document.getElementById('sideDas');
@@ -982,6 +999,17 @@ function fmt(v, digits = 3) {
   return (v === null || v === undefined || Number.isNaN(v)) ? '—' : Number(v).toFixed(digits);
 }
 
+function fmtVal(v, isFh, digits = 3) {
+  if (v === null || v === undefined || Number.isNaN(v)) return '—';
+  return isFh ? (Math.round(v) || 0).toLocaleString() : fmt(v, digits);
+}
+
+function initialGameLines(info) {
+  return (!info.dualRegime && info.fhLoaded && info.emptyBoardValue === null)
+    ? (Number(info.fhMinLines) || 0)
+    : 0;
+}
+
 async function fetchPing(applyDefaults = false) {
   try {
     const res = await fetch('/ping');
@@ -995,15 +1023,20 @@ async function fetchPing(applyDefaults = false) {
     const pMeta = document.getElementById('pillMeta');
 
     if (d.dualRegime && d.l18 && d.l19) {
-      pTb.textContent = `L18: ${(d.l18.boardCount/1e6).toFixed(1)}M | E[V]=${fmt(d.l18.emptyBoardValue, 3)}`;
+      const fh18Txt = d.l18.fhLoaded ? ` + FH ${d.l18.fhMinLines}..${d.l18.fhMaxLines}` : '';
+      const fh19Txt = d.l19.fhLoaded ? ` + FH ${d.l19.fhMinLines}..${d.l19.fhMaxLines}` : '';
+      const ev18Txt = d.l18.emptyBoardValue !== null ? ` | E[V]=${fmt(d.l18.emptyBoardValue, 3)}` : '';
+      const ev19Txt = d.l19.emptyBoardValue !== null ? ` | E[V]=${fmt(d.l19.emptyBoardValue, 3)}` : '';
+      pTb.textContent = `L18: ${(d.l18.boardCount/1e6).toFixed(1)}M${ev18Txt}${fh18Txt}`;
       pTb.className = 'pill l18';
       pTb19.style.display = '';
-      pTb19.textContent = `L19+: ${(d.l19.boardCount/1e6).toFixed(1)}M | E[V]=${fmt(d.l19.emptyBoardValue, 3)}`;
+      pTb19.textContent = `L19+: ${(d.l19.boardCount/1e6).toFixed(1)}M${ev19Txt}${fh19Txt}`;
       pTb19.className = 'pill l19';
     } else {
       pTb19.style.display = 'none';
+      const fhTxt = d.fhLoaded ? ` | FH ${d.fhMinLines}..${d.fhMaxLines}` : '';
       pTb.textContent = d.tbLoaded
-        ? `TB: ${(d.boardCount/1e6).toFixed(2)}M | E[V(0)]=${fmt(d.emptyBoardValue, 4)}`
+        ? `TB: ${(d.boardCount/1e6).toFixed(2)}M${d.emptyBoardValue !== null ? ' | E[V(0)]=' + fmt(d.emptyBoardValue, 4) : ''}${fhTxt}`
         : 'TB: none';
       pTb.className = 'pill' + (d.tbLoaded ? ' on' : '');
     }
@@ -1012,8 +1045,11 @@ async function fetchPing(applyDefaults = false) {
       : 'NN: none';
     pNn.className = 'pill' + (d.nnLoaded ? ' on' : '');
     const modeLbl = d.isRt ? `V_RT K=${d.dasBuckets} (${d.defaultRt}f)` : '0f';
-    const blendLbl = (d.dualRegime && d.transBlendStart > 0) ? ` | blend ${d.transBlendStart}→130` : '';
-    pMeta.textContent = `${d.dualRegime ? 'Full 18→29' : ('L' + d.level)} | ${modeLbl}${blendLbl} | γ=${d.gamma} [${d.discountMode}]`;
+    const blendModeTag = (d.transBlendMode && d.transBlendMode !== 'full') ? `[${d.transBlendMode}]` : '';
+    const blendLbl = (d.dualRegime && d.transBlendStart > 0) ? ` | blend ${d.transBlendStart}→130${blendModeTag}` : '';
+    const anyFhHorizonNn = Boolean(d.fhNnHorizon || (d.l18 && d.l18.fhNnHorizon) || (d.l19 && d.l19.fhNnHorizon));
+    const fhMarginLbl = anyFhHorizonNn ? ` | mFh=${d.defaultMarginFh}` : '';
+    pMeta.textContent = `${d.dualRegime ? 'Full 18→29' : ('L' + d.level)} | ${modeLbl}${blendLbl}${fhMarginLbl} | γ=${d.gamma} [${d.discountMode}]`;
 
     document.getElementById('lblRt').style.display = d.isRt ? '' : 'none';
     document.getElementById('lblDas').style.display = d.isRt ? '' : 'none';
@@ -1036,6 +1072,7 @@ async function fetchPing(applyDefaults = false) {
 
     if (applyDefaults) {
       gameLevel = d.level || 18;
+      gameLines = initialGameLines(d);
       gameDas = d.isRt ? 0 : 16;
       document.getElementById('inpMargin').value = String(d.defaultMargin ?? 0.15);
       document.getElementById('selPly').value = String(d.defaultPly ?? (d.isRt ? 3 : 2));
@@ -1087,32 +1124,34 @@ async function refreshAll(fastMode = false) {
     if (mvData.error) throw new Error(mvData.error);
 
     if (info) {
+      const infoFh = !!info.isFh;
       const dasTxt = info.isRt ? ` | DAS=${info.das}(b${info.dasBucket})` : '';
       document.getElementById('boardStats').textContent =
         `MaxH=${info.maxHeight} | Holes=${info.holes} | K16=${info.fitsKey ? 'yes' : 'no'} | In TB=${info.inTablebase ? 'YES' : 'OUT'}${dasTxt}`;
-      const blendNote = (info.transBlendAlpha > 0)
-        ? ` [L18→L19 (${Math.round(info.transBlendAlpha * 100)}%)]`
-        : '';
+      const regNote = infoFh
+        ? ` [${info.activeRegime} · NES pts]`
+        : ((info.transBlendAlpha > 0) ? ` [L18→L19 (${Math.round(info.transBlendAlpha * 100)}%)]` : '');
       document.getElementById('nbValuesSummary').textContent =
-        (info.isRt ? `Next-Box Values V_RT(b, c, b${info.dasBucket})` : 'Next-Box Values V(b, c)') + blendNote;
+        (info.isRt ? `Next-Box Values V_RT(b, c, b${info.dasBucket})` : 'Next-Box Values V(b, c)') + regNote;
       document.getElementById('expectedSummary').textContent =
-        `E[V_tb]=${fmt(info.expectedTb, 4)} | E[V_nn]=${fmt(info.expectedNn, 4)} | Err=${fmt(info.expectedErr, 4)}`;
+        `E[V_tb]=${fmtVal(info.expectedTb, infoFh, 4)} | E[V_nn]=${fmtVal(info.expectedNn, infoFh, 4)} | Err=${fmtVal(info.expectedErr, infoFh, 4)}`;
 
       const vtBody = document.getElementById('valTableBody');
       vtBody.innerHTML = '';
+      const okThresh = infoFh ? 2500 : 0.15;
       for (let c = 0; c < 7; c++) {
         const tbV = info.tbValues ? info.tbValues[c] : null;
         const nnV = info.nnValues ? info.nnValues[c] : null;
         const err = (tbV !== null && nnV !== null) ? (nnV - tbV) : null;
         const ps = info.pieceSummary ? info.pieceSummary[c] : null;
-        const errCls = err === null ? '' : (Math.abs(err) < 0.15 ? 'err-ok' : (err > 0 ? 'err-pos' : 'err-neg'));
+        const errCls = err === null ? '' : (Math.abs(err) < okThresh ? 'err-ok' : (err > 0 ? 'err-pos' : 'err-neg'));
         const badges = [];
         if (ps && ps.diffEval) badges.push('<span class="badge b-eval">≠EVAL</span>');
         if (ps && ps.diffNn) badges.push('<span class="badge b-nn">≠NN</span>');
         const tr = document.createElement('tr');
         tr.style.cursor = 'pointer';
         if (c === curPiece) tr.style.background = '#1e2736';
-        tr.innerHTML = `<td><b>${PIECES[c]}</b></td><td>${fmt(tbV, 3)}</td><td>${fmt(nnV, 3)}</td><td class="${errCls}">${err === null ? '—' : (err >= 0 ? '+' : '') + fmt(err, 3)}</td><td>${badges.join('')}</td>`;
+        tr.innerHTML = `<td><b>${PIECES[c]}</b></td><td>${fmtVal(tbV, infoFh, 3)}</td><td>${fmtVal(nnV, infoFh, 3)}</td><td class="${errCls}">${err === null ? '—' : (err >= 0 ? '+' : '') + fmtVal(err, infoFh, 3)}</td><td>${badges.join('')}</td>`;
         tr.onclick = () => {
           stopAutoplay(false);
           curPiece = c;
@@ -1131,6 +1170,7 @@ async function refreshAll(fastMode = false) {
     lastMoveMeta = mvData;
     lastMoves = mvData.moves || [];
     movesReady = true;
+    updateHud();
     lastMoves.sort((a, b) => {
       if (a.isHybridBest !== b.isHybridBest && mvData.isRt && mvData.rt > 0) {
         return a.isHybridBest ? -1 : 1;
@@ -1149,6 +1189,7 @@ async function refreshAll(fastMode = false) {
     drawBoard();
 
     if (!fastMode) {
+      const mvFh = !!mvData.isFh;
       const mtBody = document.getElementById('movesTableBody');
       mtBody.innerHTML = '';
       lastMoves.forEach((m) => {
@@ -1169,10 +1210,10 @@ async function refreshAll(fastMode = false) {
           `<td>r${m.rot} (${m.x},${m.y})${tuck}${bHtml}</td>` +
           `<td>${m.linesCleared}</td>` +
           dasCell +
-          `<td>${fmt(m.tbQ, 3)}</td>` +
-          `<td><b>${fmt(m.hybridQ, 3)}</b></td>` +
-          `<td>${fmt(m.nnQ2, 3)}</td>` +
-          `<td>${fmt(m.nnQ1, 3)}</td>` +
+          `<td>${fmtVal(m.tbQ, mvFh, 3)}</td>` +
+          `<td><b>${fmtVal(m.hybridQ, mvFh, 3)}</b></td>` +
+          `<td>${fmtVal(m.nnQ2, mvFh, 3)}</td>` +
+          `<td>${fmtVal(m.nnQ1, mvFh, 3)}</td>` +
           `<td>${fmt(m.evalQ, 1)}</td>` +
           `<td>${m.afterMaxHeight}/${m.afterHoles}</td>`;
         tr.onmouseenter = () => { previewMove = m; drawBoard(); updateHoverInfo(); };
@@ -1274,7 +1315,7 @@ function startNewGame() {
   stopAutoplay(false);
   board.fill(0);
   gameLevel = serverInfo.dualRegime ? 18 : (serverInfo.level || 19);
-  gameLines = 0;
+  gameLines = initialGameLines(serverInfo);
   gameScore = 0;
   gameTetrises = 0;
   gamePieces = 0;
@@ -1440,7 +1481,7 @@ document.getElementById('btnStepDisagree').onclick = async () => {
     const res = await fetch(
       `/step-disagreement?board=${boardToStr(board)}&piece=${curPiece}&next=${nextPiece}` +
       `&mode=${mode}&seed=${disagreeSeed}&margin=${encodeURIComponent(margin)}&ply=${ply}` +
-      `&level=${qLvl}&das=${gameDas}&rt=${rt}`
+      `&level=${qLvl}&lines=${queryLinesForApi()}&das=${gameDas}&rt=${rt}`
     );
     if (mySeq !== reqSeq) return;
     const d = await res.json();
