@@ -1,8 +1,9 @@
 #ifndef DAS_TABLEBASE_NNB_SEARCH_20ROW_HPP
 #define DAS_TABLEBASE_NNB_SEARCH_20ROW_HPP
 
-// No-Next-Box (no mid-air adjustments) 10 Hz soft-boundary evaluator and staged 1/2/3-ply
-// hybrid move search, templated over NnbTbType (IndexedNnbTablebase or MappedNnbTablebase).
+// No-Next-Box (no mid-air adjustments) 10 Hz soft-boundary evaluator, staged 1/2/3-ply hybrid
+// move search (templated over IndexedNnbTablebase or MappedNnbTablebase), and deterministic
+// on-policy distillation sampler (sampleDistillDatasetNnb20).
 // Preserves bounded < 4 KB stack frames with zero heap allocations via DAS_NN_NOINLINE outlining.
 
 #include "core_20row.hpp"
@@ -10,6 +11,7 @@
 #include "tablebase_io_20row.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cassert>
 #include <cmath>
 #include <cstddef>
@@ -956,6 +958,326 @@ inline const ScoredNnbMove20 &pickRunnerUpNnbMove20(std::vector<ScoredNnbMove20>
   const int pick =
       (kLim > 1) ? (1 + static_cast<int>(rng.nextU64() % static_cast<uint64_t>(kLim - 1))) : 0;
   return scored[static_cast<size_t>(pick)];
+}
+
+// ---------------- On-Policy NNB Distillation Sampler ----------------
+
+struct NnbDistillSampleConfig20 {
+  int numGames = 4000;
+  int maxDecisions = 300000;
+  int maxPiecesPerGame = 500;
+  int maxLinesPerGame = 100;
+  double recoverFrac = 0.25;
+  double recoverEps = 0.08;
+  double dangerFrac = 0.15;
+  double dangerEps = 0.35;
+  double rolloutMargin = 0.6;
+  uint64_t baseSeed = 20000000ULL;
+  int numThreads = 1;
+};
+
+struct NnbDistillSampleStats20 {
+  size_t decisions = 0;
+  size_t parentInTb = 0;
+  size_t withRanking = 0;
+  size_t supervisedChildren = 0;
+  size_t terminalChildren = 0;
+  size_t highHeightDecisions = 0; // maxH >= 12
+  int gamesSimulated = 0;
+};
+
+// Samples on-policy NNB distillation trajectories (greedy + recovery + danger-zone).
+// Uses bijective (g * 37) % 100 game assignment and fixed-size game batches merged in exact game
+// order so output decisions and stats are bit-identical across thread counts (1T == MT).
+inline void sampleDistillDatasetNnb20(const IndexedNnbTablebase &tb, const TinyDasNet *guideNn,
+                                      const NnbDistillSampleConfig20 &cfg,
+                                      std::vector<LabeledDecision20> &outData,
+                                      NnbDistillSampleStats20 &statsOut) {
+  outData.clear();
+  statsOut = {};
+  if (!tb.isLoaded() || cfg.numGames <= 0 || cfg.maxDecisions <= 0) {
+    return;
+  }
+  const bool hasGuide = (guideNn != nullptr && guideNn->isLoaded());
+  if (guideNn != nullptr
+      && (guideNn->isHorizonNormalized
+          || guideNn->playMode != PlayMode::NoNextBox
+          || (hasGuide && !nnLevelMatches(*guideNn, tb.level())))) {
+    return;
+  }
+  const int gravity = getGravity20(tb.level());
+  const double gamma = tb.gamma();
+  const DiscountMode discountMode = tb.discountMode();
+  const RngMode rngMode = tb.rngMode();
+  const StepDiscountTable20 disc = StepDiscountTable20::make(gamma, discountMode);
+  const double guideMargin = std::max(0.0, cfg.rolloutMargin);
+  const int threads = std::max(1, std::min(cfg.numThreads, cfg.numGames));
+
+  const int dangerBuckets =
+      std::clamp(static_cast<int>(std::llround(cfg.dangerFrac * 100.0)), 0, 100);
+  const int recoverBuckets =
+      std::clamp(static_cast<int>(std::llround(cfg.recoverFrac * 100.0)), 0, 100 - dangerBuckets);
+
+  const int chunkGames = std::max(64, threads * 4);
+  constexpr double tieEps = 1e-12;
+  std::vector<std::vector<LabeledDecision20>> perGame(static_cast<size_t>(chunkGames));
+  outData.reserve(static_cast<size_t>(cfg.maxDecisions));
+
+  detail::PersistentWorkerPool pool(threads);
+  for (int baseG = 0; baseG < cfg.numGames && static_cast<int>(outData.size()) < cfg.maxDecisions;
+       baseG += chunkGames) {
+    const int batchCount = std::min(chunkGames, cfg.numGames - baseG);
+    const int activeThreads = std::min(threads, batchCount);
+    for (int i = 0; i < batchCount; ++i) {
+      perGame[static_cast<size_t>(i)].clear();
+    }
+
+    std::atomic<int> nextBi{0};
+    pool.run([&](int tid) {
+      if (tid >= activeThreads) {
+        return;
+      }
+      std::vector<ScoredNnbMove20> scored;
+      scored.reserve(MAX_PLACEMENTS);
+      std::vector<LabeledMoveCand20> candsBuf;
+      candsBuf.reserve(MAX_PLACEMENTS);
+      PlacementList pl;
+      uint16_t afterRows[BOARD_ROWS];
+      uint16_t bestGroundedRows[BOARD_ROWS];
+      uint16_t bestAllOutRows[BOARD_ROWS];
+
+      for (;;) {
+        const int bi = nextBi.fetch_add(1, std::memory_order_relaxed);
+        if (bi >= batchCount) {
+          break;
+        }
+        const int g = baseG + bi;
+        auto &gameData = perGame[static_cast<size_t>(bi)];
+        const int bucket = static_cast<int>((static_cast<uint64_t>(g) * 37ULL) % 100ULL);
+        const bool isDanger = (bucket < dangerBuckets);
+        const bool isRecover = (!isDanger && bucket < dangerBuckets + recoverBuckets);
+        const double eps = isDanger ? cfg.dangerEps : (isRecover ? cfg.recoverEps : 0.0);
+
+        Rng rng(cfg.baseSeed + static_cast<uint64_t>(g) * 1009ULL);
+        Board20 board = Board20::empty();
+        int curPiece = rng.sampleOpeningPiece(rngMode);
+        int totalLines = 0;
+
+        for (int step = 0;
+             step < cfg.maxPiecesPerGame && static_cast<int>(gameData.size()) < cfg.maxDecisions;
+             ++step) {
+          if (cfg.maxLinesPerGame > 0 && totalLines >= cfg.maxLinesPerGame) {
+            break;
+          }
+          const TuckSetupInfo tucks = computeTuckSetupInfo(board);
+          findPlacements10Hz(board, tucks, curPiece, gravity, pl);
+          if (pl.count == 0) {
+            break;
+          }
+
+          const bool doExplore = (eps > 0.0 && rng.nextUniform01() < eps);
+          const bool needScored = doExplore && !isDanger;
+          if (needScored) {
+            scored.clear();
+          }
+
+          LabeledDecision20 dec{};
+          std::memcpy(dec.rows.data(), board.rows(), sizeof(uint16_t) * BOARD_ROWS);
+          dec.curPiece = curPiece;
+          dec.nextPiece = -1;
+          dec.vStarDim = NUM_PIECES;
+          dec.sampleWeight = 1.0f;
+
+          BoardKey parentKey{};
+          if (encodeBoardKey(board.rows(), parentKey, board.topNonEmptyRow)) {
+            const uint32_t pid = tb.findBoardId(parentKey);
+            if (pid != INVALID_BOARD_ID) {
+              dec.boardInTb = true;
+              tb.copyPieceValuesById(pid, dec.vStar.data());
+            }
+          }
+
+          candsBuf.clear();
+          bool anyChildSup = false;
+          double minQ = std::numeric_limits<double>::infinity();
+          double maxQ = -std::numeric_limits<double>::infinity();
+
+          bool anyInTb = false;
+          double bestGrounded = -std::numeric_limits<double>::infinity();
+          double bestAllOut = -std::numeric_limits<double>::infinity();
+          bool bestGroundedInTb = false;
+          uint8_t bestGroundedLc = 0;
+          uint8_t bestAllOutLc = 0;
+
+          for (int m = 0; m < pl.count; ++m) {
+            const CompactPlacement &p = pl.data[m];
+            const uint8_t lc = applyPlacement20(board, curPiece, p.rot, p.x, p.y, afterRows);
+            const double rew = REWARD_NORM_TETRIS[lc];
+            const double dFac = disc.f[lc];
+            const int sr = (lc == 0) ? std::max(0, std::min(static_cast<int>(board.topNonEmptyRow),
+                                                            static_cast<int>(p.y)))
+                                     : 0;
+
+            BoardKey afterKey{};
+            const bool fitsKey = encodeBoardKey(afterRows, afterKey, sr);
+            const uint32_t cid = fitsKey ? tb.findBoardId(afterKey) : INVALID_BOARD_ID;
+
+            bool hitTb = false;
+            double qGrounded = rew;
+            double qAllOut = rew;
+
+            if (cid != INVALID_BOARD_ID) {
+              hitTb = true;
+              anyInTb = true;
+              const double cont = tb.continuationById(cid, curPiece);
+              const double q = rew + dFac * cont;
+              qGrounded = q;
+              qAllOut = q;
+
+              LabeledMoveCand20 cand{};
+              std::memcpy(cand.afterRows.data(), afterRows, sizeof(afterRows));
+              cand.linesCleared = lc;
+              cand.outIdx = static_cast<uint8_t>(curPiece);
+              cand.superviseChildVal = true;
+              cand.isTerminal = false;
+              cand.childValTarget = cont;
+              cand.qStar = q;
+              candsBuf.push_back(cand);
+              anyChildSup = true;
+              if (q < minQ) {
+                minQ = q;
+              }
+              if (q > maxQ) {
+                maxQ = q;
+              }
+            } else if (!fitsKey || !anyPieceHasLegalMove10Hz(afterRows, gravity)) {
+              // Exact terminal / unrepresentable child: supervise 0.0 continuation & exact reward.
+              LabeledMoveCand20 cand{};
+              std::memcpy(cand.afterRows.data(), afterRows, sizeof(afterRows));
+              cand.linesCleared = lc;
+              cand.outIdx = static_cast<uint8_t>(curPiece);
+              cand.superviseChildVal = true;
+              cand.isTerminal = true;
+              cand.childValTarget = 0.0;
+              cand.qStar = rew;
+              candsBuf.push_back(cand);
+              anyChildSup = true;
+              if (rew < minQ) {
+                minQ = rew;
+              }
+              if (rew > maxQ) {
+                maxQ = rew;
+              }
+            } else {
+              // Playable fitsKey == true out-of-TB board has unknown positive continuation value:
+              // omit from dec.moves (never supervise 0.0 or fabricated margin-penalized guide
+              // targets), and use guideNn solely for rollout action selection.
+              if (hasGuide) {
+                double contRaw = 0.0;
+                double contNonNeg = 0.0;
+                guideNn->evalContinuationPair(afterRows, curPiece, contRaw, contNonNeg, gravity);
+                qAllOut = rew + dFac * contRaw;
+                qGrounded = rew + dFac * std::max(0.0, contNonNeg - guideMargin);
+              }
+            }
+
+            if (needScored) {
+              scored.push_back({p, lc, hitTb, fitsKey, afterKey, qGrounded, qAllOut});
+            }
+
+            if (m == 0 || qGrounded > bestGrounded + tieEps) {
+              bestGrounded = qGrounded;
+              bestGroundedInTb = hitTb;
+              bestGroundedLc = lc;
+              std::memcpy(bestGroundedRows, afterRows, sizeof(afterRows));
+            } else if (std::abs(qGrounded - bestGrounded) <= tieEps && hitTb && !bestGroundedInTb) {
+              bestGrounded = qGrounded;
+              bestGroundedInTb = true;
+              bestGroundedLc = lc;
+              std::memcpy(bestGroundedRows, afterRows, sizeof(afterRows));
+            }
+
+            if (m == 0 || qAllOut > bestAllOut) {
+              bestAllOut = qAllOut;
+              bestAllOutLc = lc;
+              std::memcpy(bestAllOutRows, afterRows, sizeof(afterRows));
+            }
+          }
+
+          dec.bestQStar = candsBuf.empty() ? 0.0 : maxQ;
+          dec.hasRankingSignal = (candsBuf.size() >= 2U) && (maxQ > minQ + 1e-9);
+          if (dec.boardInTb || anyChildSup || dec.hasRankingSignal) {
+            dec.moves.assign(candsBuf.begin(), candsBuf.end());
+            gameData.push_back(std::move(dec));
+          }
+
+          // Advance rollout trajectory without repeating move generation, hashing, or NNUE calls.
+          if (doExplore) {
+            if (isDanger) {
+              const int ridx = static_cast<int>(rng.nextU64() % static_cast<uint64_t>(pl.count));
+              const CompactPlacement &p = pl.data[ridx];
+              const uint8_t lc = applyPlacement20(board, curPiece, p.rot, p.x, p.y, afterRows);
+              totalLines += static_cast<int>(lc);
+              board = Board20::fromRows(afterRows);
+            } else {
+              const ScoredNnbMove20 &chosen =
+                  pickRunnerUpNnbMove20(scored, /*useAllOut=*/!anyInTb, rng);
+              const uint8_t lc = applyPlacement20(board, curPiece, chosen.move.rot, chosen.move.x,
+                                                  chosen.move.y, afterRows);
+              totalLines += static_cast<int>(lc);
+              board = Board20::fromRows(afterRows);
+            }
+          } else if (anyInTb) {
+            totalLines += static_cast<int>(bestGroundedLc);
+            board = Board20::fromRows(bestGroundedRows);
+          } else {
+            totalLines += static_cast<int>(bestAllOutLc);
+            board = Board20::fromRows(bestAllOutRows);
+          }
+          curPiece = rng.sampleNextPiece(rngMode, curPiece);
+        }
+      }
+    });
+
+    for (int i = 0; i < batchCount && static_cast<int>(outData.size()) < cfg.maxDecisions; ++i) {
+      ++statsOut.gamesSimulated;
+      for (auto &d : perGame[static_cast<size_t>(i)]) {
+        if (static_cast<int>(outData.size()) >= cfg.maxDecisions) {
+          break;
+        }
+        outData.push_back(std::move(d));
+      }
+    }
+  }
+
+  // Compute summary stats strictly over the final truncated dataset.
+  statsOut.decisions = outData.size();
+  for (const auto &d : outData) {
+    if (d.boardInTb) {
+      ++statsOut.parentInTb;
+    }
+    if (d.hasRankingSignal) {
+      ++statsOut.withRanking;
+    }
+    int topNonEmpty = BOARD_ROWS;
+    for (int r = 0; r < BOARD_ROWS; ++r) {
+      if ((d.rows[static_cast<size_t>(r)] & FULL_ROW_MASK) != 0U) {
+        topNonEmpty = r;
+        break;
+      }
+    }
+    if (BOARD_ROWS - topNonEmpty >= 12) {
+      ++statsOut.highHeightDecisions;
+    }
+    for (const auto &mv : d.moves) {
+      if (mv.superviseChildVal) {
+        ++statsOut.supervisedChildren;
+        if (mv.isTerminal) {
+          ++statsOut.terminalChildren;
+        }
+      }
+    }
+  }
 }
 
 } // namespace das

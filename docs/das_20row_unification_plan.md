@@ -216,7 +216,7 @@ Makes `PlayMode` (`NextBox` vs. `NoNextBox`) a first-class input parameter to th
 ### Phase U-5: Unified Dig Crisis Suite (`SRDIG002`), Unified Dig Teacher (`SRDIGT02`), & Unified `train_nn_20row`
 Ports NNB's biggest breakthrough — messy-board digout evaluation & iterative pure-Bellman distillation — to **stationary Next-Box (`SRTBV004`, L18 & L19)** while unifying all 3 CLIs.
 
-- [ ] **U-5.1 — Unified `dig_suite_20row.hpp` (`SRDIG002` + `SRDIG001` read compat) & `dig_benchmark_20row.cpp`:**
+- [x] **U-5.1 — Unified `dig_suite_20row.hpp` (`SRDIG002` + `SRDIG001` read compat) & `dig_benchmark_20row.cpp`:**
   - Implement `SRDIG002` with exact header regime metadata (`playMode`, `level`, `reactionTimeFrames`, `numDasBuckets`, `MoveSearchConfig` rules, `rngMode`, `discountMode`, `gamma`, `harvestSeed`) and 52-byte `DigState20` (`prevPiece = -1` for NB; `nextPiece = -1, dasCharge = 16` for NNB; `lines = 0`). Auto-load legacy `SRDIG001`.
   - Explicitly reject `SRTBS001` (stationary regimes only in U-5).
   - `--mode=harvest` & `--mode=eval`:
@@ -225,7 +225,7 @@ Ports NNB's biggest breakthrough — messy-board digout evaluation & iterative p
       - Implement a hybrid ply-3 RT TB-re-entry checker (bounded beam using `DasRtMoveTables` + `rtTb` at ply-3 leaves, analogous to NNB's `evalPostLockExpectimax2PlyBeam`) so **Tier 1** (`allOut` with ply-2 TB2 re-entry), **Tier 2** (double-miss with ply-3 TB3 re-entry), and **Tier 3** (triple-miss) are defined cleanly on actual `(curPiece, nextPiece, dasCharge)`.
       - Define NB RT playability via `DasRtMoveTables` (`nCells >= 2` at `dasCharge` and at least one ply-1 move leaves `nextPiece` spawn-legal at its ending DAS).
       - `--mode=eval` fixes step-0 `(curPiece, nextPiece, dasCharge)` from `DigState20` at `reactionTime = hdr.reactionTimeFrames` (e.g., `18`, NOT `zeroRt = true`, since `DigState20` captures mid-game crises), samples paired future piece streams starting from `rng.sampleNextPiece(rngMode, nextPiece)`, and grades recovery strictly via authoritative `V_RT(b', next, bucket) >= recoveryThreshold` with cluster-robust SE (zero self-grading!).
-- [ ] **U-5.2 — Unified `dig_teacher_20row.hpp` (`SRDIGT02` + `SRDIGT01` read compat) & `harvest_dig_teacher_20row.cpp`:**
+- [x] **U-5.2 — Unified `dig_teacher_20row.hpp` (`SRDIGT02` + `SRDIGT01` read compat) & `harvest_dig_teacher_20row.cpp`:**
   - Implement `SRDIGT02` (88 B header, 64 B `DigTeacherDecisionRec`, 56 B `DigTeacherMoveRec` bit-identical to `SRDIGT01`, rejecting `hdr.nnbMode != 7U` on legacy `SRDIGT01`, validating `endingDasBucket == 0` for NNB and `< numDasBuckets` for NB RT).
   - Explicitly reject `SRTBS001` (stationary regimes only in U-5).
   - Update `evaluateDigTeacherSplit` to compute `detail::effectiveOutIdx20(net, d, mv)` **per move** (different NB ply-1 cells have different `endingDasBucket`) and extract features with `net.v3Gravity()`.
@@ -239,14 +239,14 @@ Ports NNB's biggest breakthrough — messy-board digout evaluation & iterative p
         - **Decision-wide uniform `outMargin`:** if any ply-1 cell hits a TB leaf (ply-2 on T1, ply-3 on T2/T3), apply `outMargin` across all OUT leaves of all sibling ply-1 cells in that decision; if zero TB leaves are hit anywhere in the decision, evaluate all siblings unmargined (`max(0, V_nn)`).
       - Stores `endingDasBucket` directly so `train_nn_20row` sets `mv.outIdx = nextPiece * K + endingDasBucket`.
       - Game-disjoint train/val split (`sourceGame % valMod == 0`) + per-tier `DigVal` metrics (`MAE`, `bias`, `top1`, `regret`).
-- [ ] **U-5.3 — Unified `train_nn_20row.cpp` (absorbing `train_nn_nnb_20row.cpp`):**
+- [x] **U-5.3 — Unified `train_nn_20row.cpp` (absorbing `train_nn_nnb_20row.cpp`):**
   - Auto-detects `SRTBV003`, `SRTBV004`, `SRTBS001`, and `SRTBN002` from `--tb` magic (emitting matching `SRNNV001`, `SRNNF001`, or `SRNNN002` with `hdr.level = tbLevel` using `fhTb.levelBand()` for `SRTBS001`).
   - Default `--feature-version=3` (`335` inputs, auto-expanding v2 `--init-nn` via `expandV2ToV3(tbLevel)` with a clear log line; `--feature-version=2` available explicitly; reject `v3 → v2`; warm-start transformation order: `expandV2ToV3(tbLevel)` → `expandedToBuckets` → `scaledOutputCopy`, composing `initScale / scaleDenom` when `--init-scale` is passed with FH warm-start).
   - Supports `--h1=192 --h2=64`, `--dig-teacher=PATH` (`SRDIGT02` or `SRDIGT01`), `--dig-frac=F` in `(0.0, 0.95]` (automatically setting `selectBestOnVal = false` so digout epochs are never discarded by clean-val early stopping!), `--dig-rank-source=bellman|rollout`, `--dig-val-mod=M`, `--init-scale=F`, tiered `DigVal` reporting, and `printOodProbes` for **both NB and NNB**.
   - Strict validation: enforce `loadForMode` + `nnLevelMatches` on `--prefix-nn` (against `prefixTb.level()`), `--guide-nn`, and `--init-nn`; require `--dig-teacher` header (`playMode`, `level`, `rt`, `K`, `MoveSearchConfig`, `rngMode`, `discountMode`, `gamma`) to match `--tb` and reject `--dig-teacher` whenever `!isRtTb && !isNnbTb` (rejecting both `SRTBS001` and `SRTBV003`).
-- [ ] **U-5.4 — Phase U-5 Verification & 3-Reviewer Sign-Off:**
+- [x] **U-5.4 — Phase U-5 Verification & 3-Reviewer Sign-Off:**
   - Unit tests in `das_tb_test.cpp`: `SRDIG002` & `SRDIGT02` exact `sizeof` + round-trip + hostile-file rejection (`MoveSearchConfig` / `rt` / `dpadGapFrames` mismatch, `SRDIGT01` `nnbMode != 7` rejection) + `SRDIG001`/`SRDIGT01` backward-compat loading, `1T == 4T` harvest determinism for both NB RT and NNB, NB RT `contBellman` parity against exact `RtDecisionWorkspace` RT Bellman backup, `sampleWeight` gradient parity on NB `V_RT` (`outDim = 14`) and NNB (`outDim = 7`), and end-to-end smoke run of `harvest_dig_teacher_20row` + `train_nn_20row` (`v3`) on tiny synthetic NB L18, NB L19, and NNB TBs.
-  - Run `das_tb_test`, `nnb_tb_test`, `cpp_test_unit`, `precompute_static_lint`, parallel 3-reviewer sign-off, commit `T-U5: ...`.
+  - Run `das_tb_test`, `nnb_tb_test`, `cpp_test_unit`, `precompute_static_lint`, parallel 3-reviewer sign-off (Logic PASS 0H/0M/2L, Perf 0H/2M/2L, Readability 0H/3M/6L; all MEDIUM & key LOW fixed & re-verified), commit `T-U5: ...`.
 
 ---
 
