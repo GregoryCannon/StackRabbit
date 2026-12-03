@@ -57,7 +57,7 @@ Pure multi-threaded CPU workload (`-O3 -march=native` on AMD EPYC measured `~1.1
    ```
    - `setup-host` updates a managed `Host hetzner-tb` block in `~/.ssh/config` (with `ControlMaster` multiplexing + keepalives, replacing any legacy `stackrabbit-nnb` block) and clears any stale `known_hosts` entry or control socket for reused cloud IPs.
    - *(Forgot Cloud config?)* Run `./experimental/das_tablebase/remote_tb.sh init-vm <VM_IP> ~/.ssh/id_ed25519_hetzner` first instead of deleting the VM — it installs the identical toolchain, `dev` user, firewall, and sentinel over `root` SSH, then proceed straight to `bootstrap`.
-   - `bootstrap` runs `wait-ready` → `sync` → `build` (parallel `clang++ -O3 -march=native` + unit tests) → optional `push-seed` → `verify-parity`. Pass `--scope=nb` (or `--no-seed` / `--no-parity`) when starting a pure Next-Box sprint.
+   - `bootstrap` runs `wait-ready` → `sync` → `build` (parallel `clang++ -O3 -march=native` of all 10 unified binaries — 9 tools + `das_tb_test` — and runs `das_tb_test`) → optional `push-seed` → `verify-parity`. Pass `--no-seed` (skips both `push-seed` and `verify-parity`) or `--no-parity` when starting a pure Next-Box sprint.
 3. Interactive shell anytime:
    ```bash
    ssh hetzner-tb
@@ -76,10 +76,10 @@ Environment overrides (optional; legacy `NNB_REMOTE_*` variables also honored as
 | `setup-host <ip> [key]` | Point `~/.ssh/config` `hetzner-tb` at a fresh VM IP; replace any legacy `stackrabbit-nnb` block; clear stale `known_hosts` / socket |
 | `init-vm <ip> [key]` | Fallback: bootstrap a plain Ubuntu VM over `root` SSH if `hetzner_cloud_init.yaml` was omitted at creation (installs toolchain, `dev` user, `ufw`, sentinel) |
 | `wait-ready [timeout]` | Wait for SSH + `~/.tb_cloud_init_done` (or legacy `~/.nnb_cloud_init_done`) sentinel; print CPU, SIMD flags, compiler, RAM, NVMe |
-| `bootstrap [--no-parity] [--no-seed] [--scope=all\|nb\|nnb]` | One-shot fresh VM setup: `wait-ready` → `sync` → `build` [→ `push-seed` → `verify-parity`] |
+| `bootstrap [--no-parity] [--no-seed]` | One-shot fresh VM setup: `wait-ready` → `sync` → `build` [→ `push-seed` → `verify-parity`] (`--no-seed` skips both `push-seed` and `verify-parity`) |
 | `sync` | One-way `rsync --delete` (Mac → VM), excluding & preserving remote `build/` and `*/data/` |
-| `build [--scope=all\|nb\|nnb] [--no-test] [--compiler=clang++\|g++]` | Parallel `-O3 -march=native -Wall -Wextra -Werror` build of selected tablebase binaries + unit tests |
-| `verify-parity` | Deterministic `200g` parity check (`seed=30000000`) checking Mac↔Linux parity & `ms/mv` |
+| `build [--no-test] [--compiler=clang++\|g++]` | Parallel `-O3 -march=native -Wall -Wextra -Werror` build of all 10 unified binaries (9 tools + `das_tb_test`) and run `das_tb_test` |
+| `verify-parity` | Deterministic `200g` NNB parity check (`benchmark_20row --play-mode=nnb`, `seed=30000000`) checking Mac↔Linux parity & `ms/mv` |
 | `push-seed` | Push minimal NNB seed bundle under `experimental/das_tablebase/data/l19_nnb/` |
 | `push <relpath...>` / `pull <relpath...>` | Resumable `rsync --partial --progress` of paths relative to `experimental/das_tablebase/data/` (e.g. `l19/foo.tb.bin`, `l19_nnb/bar.nn.bin`) |
 | `pull-nns [subdir]` | Pull all `*.nn.bin` under `data/` (or `data/<subdir>/`) from VM → Mac |

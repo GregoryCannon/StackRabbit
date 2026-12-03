@@ -2,6 +2,7 @@
 #include "../../src/tests/vendor/doctest.h"
 
 #include "board_key.hpp"
+#include "cli_utils_20row.hpp"
 #include "core_20row.hpp"
 #include "das_rt_move_gen.hpp"
 #include "das_rt_move_gen_ref.hpp"
@@ -11011,5 +11012,2199 @@ TEST_CASE("Weighted v3 gradient parity (0.5 / 3.25 / 0.0) and sampleDistillDatas
 
     checkDet(nullptr);
     checkDet(&guideV3);
+  }
+}
+
+namespace {
+
+das::TinyDasNet makeConstNnbTestNet(das::RngMode rngMode, float biasVal, uint64_t seed) {
+  das::TinyDasNet net;
+  net.initRandom(16, 8, rngMode, seed, das::NUM_PIECES, /*horizonNormalized=*/false,
+                 das::NN_FEATURE_VERSION_V2, das::PlayMode::NoNextBox, 19U);
+  std::fill(net.params.begin(), net.params.end(), 0.0f);
+  for (int p = 0; p < das::NUM_PIECES; ++p) {
+    net.params[net.offB3() + static_cast<size_t>(p)] = biasVal;
+  }
+  return net;
+}
+
+int findNnbPlacementIdx(const das::PlacementList &list, int x, int rot = -1) {
+  for (int i = 0; i < list.count; ++i) {
+    if (list.data[i].x == x && (rot < 0 || list.data[i].rot == rot)) {
+      return i;
+    }
+  }
+  return -1;
+}
+
+void writeAndLoadNnbTestTb(const std::filesystem::path &tmpDir, const std::string &name,
+                           das::RngMode rngMode, double gamma, das::DiscountMode dMode,
+                           const std::vector<das::BoardKey> &keys, const std::vector<double> &vals,
+                           das::IndexedNnbTablebase &tbOut) {
+  constexpr size_t stride = das::NUM_PIECES;
+  REQUIRE(vals.size() == keys.size() * stride);
+  std::vector<size_t> perm(keys.size());
+  for (size_t i = 0; i < keys.size(); ++i) {
+    perm[i] = i;
+  }
+  std::sort(perm.begin(), perm.end(), [&](size_t a, size_t b) { return keys[a] < keys[b]; });
+  std::vector<das::BoardKey> sortedKeys(keys.size());
+  std::vector<double> sortedVals(vals.size());
+  for (size_t i = 0; i < perm.size(); ++i) {
+    sortedKeys[i] = keys[perm[i]];
+    for (size_t s = 0; s < stride; ++s) {
+      sortedVals[i * stride + s] = vals[perm[i] * stride + s];
+    }
+  }
+  const std::string path = (tmpDir / name).string();
+  const auto hdr = das::makeNnbHeader(sortedKeys.size(), rngMode, 19, gamma, dMode, 1.0, 0.0);
+  REQUIRE(das::writeNnbTablebase(path, hdr, sortedKeys, sortedVals));
+  REQUIRE(tbOut.load(path));
+}
+
+void writeAndLoadConstNnbTestTb(const std::filesystem::path &tmpDir, const std::string &name,
+                                das::RngMode rngMode, double gamma, das::DiscountMode dMode,
+                                const std::vector<das::BoardKey> &keys,
+                                const std::vector<double> &perBoardVals,
+                                das::IndexedNnbTablebase &tbOut) {
+  REQUIRE(perBoardVals.size() == keys.size());
+  std::vector<double> expanded(keys.size() * das::NUM_PIECES);
+  for (size_t i = 0; i < keys.size(); ++i) {
+    for (int p = 0; p < das::NUM_PIECES; ++p) {
+      expanded[i * das::NUM_PIECES + static_cast<size_t>(p)] = perBoardVals[i];
+    }
+  }
+  writeAndLoadNnbTestTb(tmpDir, name, rngMode, gamma, dMode, keys, expanded, tbOut);
+}
+
+std::vector<das::BoardKey> buildSmallNnbCycleTestKeys() {
+  std::vector<das::BoardKey> keys;
+  for (uint32_t mask = 0; mask < 31U; ++mask) {
+    uint16_t rowBits = 0U;
+    for (int pair = 0; pair < 5; ++pair) {
+      if ((mask & (1U << pair)) != 0U) {
+        rowBits |= static_cast<uint16_t>(0x3U << (pair * 2));
+      }
+    }
+    uint16_t rows[das::BOARD_ROWS] = {};
+    rows[das::BOARD_ROWS - 1] = rowBits;
+    rows[das::BOARD_ROWS - 2] = rowBits;
+    das::BoardKey k{};
+    REQUIRE(das::encodeBoardKey(rows, k));
+    keys.push_back(k);
+  }
+  for (int h = 1; h <= 5; ++h) {
+    uint16_t rows[das::BOARD_ROWS] = {};
+    for (int r = das::BOARD_ROWS - h; r < das::BOARD_ROWS; ++r) {
+      rows[r] = 0x3FEU;
+    }
+    das::BoardKey k{};
+    REQUIRE(das::encodeBoardKey(rows, k));
+    keys.push_back(k);
+  }
+  const das::Board20 empty = das::Board20::empty();
+  das::PlacementList pl;
+  uint16_t afterRows[das::BOARD_ROWS];
+  for (int c = 0; c < das::NUM_PIECES; ++c) {
+    das::findPlacements10Hz(empty, c, das::GRAVITY_L19, pl);
+    const int lim = std::min(4, pl.count);
+    for (int m = 0; m < lim; ++m) {
+      const auto &p = pl.data[m];
+      das::applyPlacement20(empty, c, p.rot, p.x, p.y, afterRows);
+      das::BoardKey k{};
+      if (das::encodeBoardKey(afterRows, k)) {
+        keys.push_back(k);
+      }
+    }
+  }
+  std::sort(keys.begin(), keys.end());
+  keys.erase(std::unique(keys.begin(), keys.end()), keys.end());
+  return keys;
+}
+
+template <typename BoundaryFn>
+std::vector<double>
+bruteForceNnbOracle20(const std::vector<das::BoardKey> &keys, das::RngMode rngMode, int level,
+                      double gamma, das::DiscountMode discMode, const BoundaryFn &boundaryFn) {
+  const size_t n = keys.size();
+  const int gravity = das::getGravity20(level);
+  const das::StepDiscountTable20 disc = das::StepDiscountTable20::make(gamma, discMode);
+  const auto transProb = das::detail::buildTransitionProbMatrix(rngMode);
+
+  das::FlatBoardIndex index;
+  REQUIRE(index.build(keys));
+
+  std::vector<double> vCur(n * das::NUM_PIECES, 0.0);
+  std::vector<double> vNext(n * das::NUM_PIECES, 0.0);
+  das::PlacementList pl;
+  uint16_t afterRows[das::BOARD_ROWS];
+
+  for (int iter = 0; iter < 5000; ++iter) {
+    double maxDiff = 0.0;
+    for (size_t i = 0; i < n; ++i) {
+      const das::Board20 board = das::Board20::fromKey(keys[i]);
+      double qPiece[das::NUM_PIECES] = {};
+      for (int c = 0; c < das::NUM_PIECES; ++c) {
+        das::findPlacements10Hz(board, c, gravity, pl);
+        double bestQ = 0.0;
+        bool haveBest = false;
+        for (int m = 0; m < pl.count; ++m) {
+          const auto &p = pl.data[m];
+          const uint8_t lc = das::applyPlacement20(board, c, p.rot, p.x, p.y, afterRows);
+          const double rew = das::REWARD_NORM_TETRIS[lc];
+          const double dFac = disc.f[lc];
+          das::BoardKey ak{};
+          const bool fits = das::encodeBoardKey(afterRows, ak);
+          const uint32_t cid = fits ? index.find(ak) : das::INVALID_BOARD_ID;
+          double q = rew;
+          if (cid != das::INVALID_BOARD_ID) {
+            const double cont =
+                vCur[static_cast<size_t>(cid) * das::NUM_PIECES + static_cast<size_t>(c)];
+            q = rew + dFac * cont;
+          } else if constexpr (BoundaryFn::enabled) {
+            double qRaw = rew;
+            if (fits) {
+              double vals[das::NUM_PIECES] = {};
+              boundaryFn.evalScaledNonNeg(afterRows, vals);
+              const double mgn = std::max(0.0, boundaryFn.margin());
+              const double cont = std::max(0.0, vals[c] - mgn);
+              qRaw = rew + dFac * cont;
+            }
+            q = das::unpackTerminalPayoff(das::packTerminalPayoff(qRaw));
+          }
+          if (!haveBest || q > bestQ) {
+            haveBest = true;
+            bestQ = q;
+          }
+        }
+        qPiece[c] = haveBest ? bestQ : 0.0;
+      }
+      for (int p = 0; p < das::NUM_PIECES; ++p) {
+        double vp = 0.0;
+        for (int c = 0; c < das::NUM_PIECES; ++c) {
+          vp += transProb[static_cast<size_t>(p)][static_cast<size_t>(c)] * qPiece[c];
+        }
+        const size_t idx = i * das::NUM_PIECES + static_cast<size_t>(p);
+        vNext[idx] = vp;
+        maxDiff = std::max(maxDiff, std::abs(vp - vCur[idx]));
+      }
+    }
+    vCur.swap(vNext);
+    if (maxDiff < 1e-13) {
+      break;
+    }
+  }
+  return vCur;
+}
+
+struct CountingNnbBoundaryEval20 {
+  static constexpr bool enabled = true;
+  mutable std::atomic<int> totalCalls{0};
+  mutable std::atomic<int> nonFitsKeyCalls{0};
+  double scale = 1.0;
+  double mgn = 0.1;
+
+  double margin() const noexcept { return mgn; }
+
+  void evalScaledNonNeg(const uint16_t afterRows[das::BOARD_ROWS],
+                        double outVals[das::NUM_PIECES]) const noexcept {
+    totalCalls.fetch_add(1, std::memory_order_relaxed);
+    das::BoardKey k{};
+    if (!das::encodeBoardKey(afterRows, k)) {
+      nonFitsKeyCalls.fetch_add(1, std::memory_order_relaxed);
+    }
+    for (int i = 0; i < das::NUM_PIECES; ++i) {
+      outVals[i] = scale * (0.4 + 0.05 * static_cast<double>(i));
+    }
+  }
+};
+
+struct ScopedNnbTestTempDir {
+  std::filesystem::path path;
+
+  explicit ScopedNnbTestTempDir(const char *prefix)
+      : path(std::filesystem::temp_directory_path()
+             / (std::string(prefix)
+                + "_"
+                + std::to_string(static_cast<unsigned long>(::getpid())))) {
+    std::error_code ec;
+    std::filesystem::remove_all(path, ec);
+    std::filesystem::create_directories(path, ec);
+    REQUIRE(!ec);
+  }
+  ScopedNnbTestTempDir(const ScopedNnbTestTempDir &) = delete;
+  ScopedNnbTestTempDir &operator=(const ScopedNnbTestTempDir &) = delete;
+  ~ScopedNnbTestTempDir() {
+    std::error_code ec;
+    std::filesystem::remove_all(path, ec);
+  }
+};
+
+} // namespace
+
+TEST_CASE("NNB Binary I/O & hostile guards: 44B/board layout, expectedValueById, NaN/neg, & "
+          "SRNNN001/outDim=1") {
+  namespace fs = std::filesystem;
+  const ScopedNnbTestTempDir tmp("sr_das_tb_test_nnb_io_hostile");
+  const fs::path &tmpDir = tmp.path;
+
+  const auto keys = buildSmallNnbCycleTestKeys();
+  std::string err;
+
+  // 1. Unloaded emptyBoardValue() returns MISSING_BOARD_VALUE.
+  {
+    das::MappedNnbTablebase unloadedM;
+    das::IndexedNnbTablebase unloadedI;
+    CHECK(unloadedM.emptyBoardValue() == das::MISSING_BOARD_VALUE);
+    CHECK(unloadedI.emptyBoardValue() == das::MISSING_BOARD_VALUE);
+  }
+
+  // 2. SRTBN002 exact file size (80 + 44*N bytes), lookupPiece, findBoardId, & expectedValueById.
+  std::vector<double> pieceVals(keys.size() * das::NUM_PIECES);
+  for (size_t i = 0; i < pieceVals.size(); ++i) {
+    pieceVals[i] = 0.1 * static_cast<double>((i % 17) + 1);
+  }
+  const std::string piecePath = (tmpDir / "piece.nnb.tb.bin").string();
+  const auto pHdr = das::makeNnbHeader(keys.size(), das::RngMode::Nes, 19, 0.995,
+                                       das::DiscountMode::PerPiece, 1.0, 1e-8);
+  REQUIRE(das::writeNnbTablebase(piecePath, pHdr, keys, pieceVals, &err));
+  CHECK(fs::file_size(piecePath) == 80ULL + keys.size() * 44ULL);
+
+  das::MappedNnbTablebase mappedP;
+  REQUIRE(mappedP.open(piecePath, &err));
+  das::IndexedNnbTablebase idxP;
+  REQUIRE(idxP.load(piecePath, &err));
+  for (size_t i = 0; i < keys.size(); ++i) {
+    float row[das::NUM_PIECES] = {};
+    REQUIRE(idxP.lookupPiece(keys[i], row));
+    double expectedEv = 0.0;
+    for (int c = 0; c < das::NUM_PIECES; ++c) {
+      const double want = pieceVals[i * das::NUM_PIECES + static_cast<size_t>(c)];
+      CHECK(std::abs(static_cast<double>(row[c]) - want) < 1e-6);
+      double vCont = -1.0;
+      REQUIRE(idxP.lookupContinuation(keys[i], c, vCont));
+      CHECK(std::abs(vCont - want) < 1e-6);
+      double vMappedCont = -1.0;
+      REQUIRE(mappedP.lookupContinuation(keys[i], c, vMappedCont));
+      CHECK(std::abs(vMappedCont - want) < 1e-6);
+      expectedEv += das::openingPieceProb(das::RngMode::Nes, c) * want;
+    }
+    const uint32_t id = idxP.findBoardId(keys[i]);
+    CHECK(id == static_cast<uint32_t>(i));
+    CHECK(std::abs(idxP.expectedValueById(id) - expectedEv) < 1e-5);
+  }
+
+  // Reverse-direction cross-contamination guard: NB SRTBV003 / SRTBV004 loaders reject SRTBN002.
+  {
+    das::MappedDasTablebase nbV3Reject;
+    das::MappedDasRtTablebase nbV4Reject;
+    CHECK(!nbV3Reject.open(piecePath, &err));
+    CHECK(!nbV4Reject.open(piecePath, &err));
+  }
+
+  // 3. Corrupt SRTBN002 rejections: valuesPerBoard=1 (20B/board), valuesPerBoard=3, bad flags,
+  //    truncated file, NaN payload, and negative payload.
+  auto readAllBytes = [](const std::string &path) {
+    std::ifstream in(path, std::ios::binary);
+    return std::vector<char>((std::istreambuf_iterator<char>(in)),
+                             std::istreambuf_iterator<char>());
+  };
+  auto writeAllBytes = [](const std::string &path, const std::vector<char> &bytes) {
+    std::ofstream out(path, std::ios::binary | std::ios::trunc);
+    out.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+  };
+  const std::vector<char> goodPieceBytes = readAllBytes(piecePath);
+  const std::string badPath = (tmpDir / "bad.nnb.tb.bin").string();
+  das::MappedNnbTablebase nnbReject;
+
+  // 3a: unsupported valuesPerBoard == 1 (20 B/board file).
+  {
+    auto badHdr = pHdr;
+    badHdr.valuesPerBoard = 1U;
+    std::vector<char> b(sizeof(badHdr) + keys.size() * (sizeof(das::BoardKey) + sizeof(float)), 0);
+    std::memcpy(b.data(), &badHdr, sizeof(badHdr));
+    for (size_t i = 0; i < keys.size(); ++i) {
+      std::memcpy(b.data() + sizeof(badHdr) + i * 20U, &keys[i], sizeof(das::BoardKey));
+    }
+    writeAllBytes(badPath, b);
+    CHECK(!nnbReject.open(badPath, &err));
+    das::IndexedNnbTablebase badIdx;
+    CHECK(!badIdx.load(badPath, &err));
+  }
+  // 3b: invalid valuesPerBoard == 3.
+  {
+    auto b = goodPieceBytes;
+    das::NnbTablebaseHeader badHdr{};
+    std::memcpy(&badHdr, b.data(), sizeof(badHdr));
+    badHdr.valuesPerBoard = 3U;
+    std::memcpy(b.data(), &badHdr, sizeof(badHdr));
+    writeAllBytes(badPath, b);
+    CHECK(!nnbReject.open(badPath, &err));
+  }
+  // 3c: bad flag bits.
+  {
+    auto b = goodPieceBytes;
+    das::NnbTablebaseHeader badHdr{};
+    std::memcpy(&badHdr, b.data(), sizeof(badHdr));
+    badHdr.flags |= 2U;
+    std::memcpy(b.data(), &badHdr, sizeof(badHdr));
+    writeAllBytes(badPath, b);
+    CHECK(!nnbReject.open(badPath, &err));
+  }
+  // 3d: truncated file.
+  {
+    auto b = goodPieceBytes;
+    b.resize(b.size() - 4);
+    writeAllBytes(badPath, b);
+    CHECK(!nnbReject.open(badPath, &err));
+  }
+  // 3e: NaN payload value rejected on index load.
+  {
+    auto b = goodPieceBytes;
+    const float nanVal = std::numeric_limits<float>::quiet_NaN();
+    std::memcpy(b.data() + sizeof(das::NnbTablebaseHeader) + sizeof(das::BoardKey), &nanVal,
+                sizeof(float));
+    writeAllBytes(badPath, b);
+    das::IndexedNnbTablebase badIdx;
+    CHECK(!badIdx.load(badPath, &err));
+  }
+  // 3f: negative payload value rejected on index load.
+  {
+    auto b = goodPieceBytes;
+    const float negVal = -0.5f;
+    std::memcpy(b.data() + sizeof(das::NnbTablebaseHeader) + sizeof(das::BoardKey), &negVal,
+                sizeof(float));
+    writeAllBytes(badPath, b);
+    das::IndexedNnbTablebase badIdx;
+    CHECK(!badIdx.load(badPath, &err));
+  }
+
+  // 4. Hostile NNB NNUE rejections (SRNNN001, unsupported scalar outDim=1 SRNNN002, and
+  //    featureVersion/inDim mismatches) with transactional preservation of live net.
+  {
+    das::TinyDasNet nnbNet;
+    nnbNet.initRandom(16, 8, das::RngMode::Nes, 67890ULL, das::NUM_PIECES, false,
+                      das::NN_FEATURE_VERSION_V3, das::PlayMode::NoNextBox, 19U);
+    const std::string nnbPath = (tmpDir / "nnb_v3.nn.bin").string();
+    REQUIRE(nnbNet.save(nnbPath, &err));
+    const std::vector<char> origNnBytes = readAllBytes(nnbPath);
+    const float savedParam0 = nnbNet.params[0];
+
+    const std::string legacyNnPath = (tmpDir / "legacy_srnnn001.nn.bin").string();
+    {
+      auto b = origNnBytes;
+      std::memcpy(b.data(), "SRNNN001", 8);
+      writeAllBytes(legacyNnPath, b);
+    }
+    const std::string scalarNnPath = (tmpDir / "scalar_outdim1.nn.bin").string();
+    {
+      das::TinyNnHeader sHdr{};
+      std::memcpy(sHdr.magic, das::NN_NNB_FILE_MAGIC, 8);
+      sHdr.featureVersion = das::NN_FEATURE_VERSION_V2;
+      sHdr.inDim = das::NN_INPUT_DIM_V2;
+      sHdr.h1 = 16U;
+      sHdr.h2 = 8U;
+      sHdr.outDim = 1U;
+      sHdr.rngMode = static_cast<uint8_t>(das::RngMode::Uniform);
+      const size_t nP = das::TinyDasNet::totalParams(das::NN_INPUT_DIM_V2, 16, 8, 1);
+      std::vector<float> zeroP(nP, 0.0f);
+      std::ofstream outScalar(scalarNnPath, std::ios::binary | std::ios::trunc);
+      outScalar.write(reinterpret_cast<const char *>(&sHdr), sizeof(sHdr));
+      outScalar.write(reinterpret_cast<const char *>(zeroP.data()),
+                      static_cast<std::streamsize>(nP * sizeof(float)));
+    }
+
+    CHECK(!nnbNet.loadForMode(legacyNnPath, das::PlayMode::NoNextBox, &err));
+    CHECK(!nnbNet.loadForMode(scalarNnPath, das::PlayMode::NoNextBox, &err));
+    CHECK(!nnbNet.loadAnyMode(legacyNnPath, &err));
+    CHECK(!nnbNet.loadAnyMode(scalarNnPath, &err));
+
+    auto checkRejectFvDim = [&](const char *fname, uint32_t fv, uint32_t dim) {
+      auto b = origNnBytes;
+      std::memcpy(b.data() + offsetof(das::TinyNnHeader, featureVersion), &fv, sizeof(fv));
+      std::memcpy(b.data() + offsetof(das::TinyNnHeader, inDim), &dim, sizeof(dim));
+      const std::string p = (tmpDir / fname).string();
+      writeAllBytes(p, b);
+      CHECK(!nnbNet.loadForMode(p, das::PlayMode::NoNextBox, &err));
+    };
+    checkRejectFvDim("bad_fv2_335.nn.bin", 2U, 335U);
+    checkRejectFvDim("bad_fv3_272.nn.bin", 3U, 272U);
+    checkRejectFvDim("bad_fv4_335.nn.bin", 4U, 335U);
+
+    CHECK(nnbNet.isLoaded());
+    CHECK(nnbNet.outDim == das::NUM_PIECES);
+    CHECK(nnbNet.params[0] == savedParam0);
+  }
+}
+
+TEST_CASE("NNB Solver edge cases: Uniform PerPiece oracle, V_prev bijection, zero-var MC, "
+          "!fitsKey gate, tie parity & guards") {
+  const ScopedNnbTestTempDir tmp("sr_das_tb_test_nnb_solver_edges");
+  const std::filesystem::path &tmpDir = tmp.path;
+
+  const auto keys = buildSmallNnbCycleTestKeys();
+
+  // 1. Hard Uniform PerPiece: 1T == 4T, Ram == Disk, exact brute-force oracle parity.
+  das::SolveResult20 hardSolved;
+  {
+    das::SolveConfig20 cfg{};
+    cfg.rngMode = das::RngMode::Uniform;
+    cfg.level = 19;
+    cfg.gamma = 0.95;
+    cfg.discountMode = das::DiscountMode::PerPiece;
+    cfg.tolerance = 1e-12;
+    cfg.innerEvalSweeps = 100;
+    cfg.minParallelBoards = 1;
+    cfg.numThreads = 1;
+    cfg.policyCacheMode = das::PolicyCacheMode::Ram;
+    cfg.verbose = false;
+
+    const auto r1 = das::solve20NnbMPI(keys, cfg);
+    REQUIRE(r1.ok);
+    CHECK(r1.converged);
+    CHECK(r1.emptyBoardValue > 0.0);
+
+    cfg.numThreads = 4;
+    const auto r4 = das::solve20NnbMPI(keys, cfg);
+    REQUIRE(r4.ok);
+    CHECK(r4.values == r1.values);
+
+    cfg.policyCacheMode = das::PolicyCacheMode::Disk;
+    const auto rDisk = das::solve20NnbMPI(keys, cfg);
+    REQUIRE(rDisk.ok);
+    CHECK(rDisk.usedDiskPolicyCache);
+    CHECK(rDisk.values == r1.values);
+
+    const auto ref = bruteForceNnbOracle20(keys, cfg.rngMode, cfg.level, cfg.gamma,
+                                           cfg.discountMode, das::NoOpNnbBoundaryEval20{});
+    REQUIRE(ref.size() == r1.values.size());
+    for (size_t i = 0; i < ref.size(); ++i) {
+      CHECK(std::abs(r1.values[i] - ref[i]) < 1e-9);
+    }
+    hardSolved = r1;
+  }
+
+  // 2. Exact algebraic bijection V_prev(b, p) == sum_c P(c|p) * V_cur(b, c) against independent
+  //    V_cur brute-force VI oracle.
+  {
+    das::SolveConfig20 cfg{};
+    cfg.rngMode = das::RngMode::Nes;
+    cfg.level = 19;
+    cfg.gamma = 0.96;
+    cfg.discountMode = das::DiscountMode::PerPiece;
+    cfg.tolerance = 1e-12;
+    cfg.innerEvalSweeps = 100;
+    cfg.minParallelBoards = 1;
+    cfg.numThreads = 2;
+    cfg.verbose = false;
+    const auto rPrev = das::solve20NnbMPI(keys, cfg);
+    REQUIRE(rPrev.ok);
+    CHECK(rPrev.converged);
+
+    const size_t n = keys.size();
+    const auto transProb = das::detail::buildTransitionProbMatrix(das::RngMode::Nes);
+    const auto disc = das::StepDiscountTable20::make(0.96, das::DiscountMode::PerPiece);
+    das::FlatBoardIndex idx;
+    REQUIRE(idx.build(keys));
+    std::vector<double> vCur(n * das::NUM_PIECES, 0.0), vNext(n * das::NUM_PIECES, 0.0);
+    das::PlacementList pl;
+    uint16_t afterRows[das::BOARD_ROWS];
+    for (int iter = 0; iter < 5000; ++iter) {
+      double md = 0.0;
+      for (size_t i = 0; i < n; ++i) {
+        const das::Board20 b = das::Board20::fromKey(keys[i]);
+        for (int c = 0; c < das::NUM_PIECES; ++c) {
+          das::findPlacements10Hz(b, c, das::GRAVITY_L19, pl);
+          double bestQ = 0.0;
+          bool have = false;
+          for (int m = 0; m < pl.count; ++m) {
+            const auto &p = pl.data[m];
+            const uint8_t lc = das::applyPlacement20(b, c, p.rot, p.x, p.y, afterRows);
+            das::BoardKey ak{};
+            const uint32_t cid =
+                das::encodeBoardKey(afterRows, ak) ? idx.find(ak) : das::INVALID_BOARD_ID;
+            double cont = 0.0;
+            if (cid != das::INVALID_BOARD_ID) {
+              for (int n2 = 0; n2 < das::NUM_PIECES; ++n2) {
+                cont +=
+                    transProb[static_cast<size_t>(c)][static_cast<size_t>(n2)]
+                    * vCur[static_cast<size_t>(cid) * das::NUM_PIECES + static_cast<size_t>(n2)];
+              }
+            }
+            const double q = das::REWARD_NORM_TETRIS[lc] + disc.f[lc] * cont;
+            if (!have || q > bestQ) {
+              have = true;
+              bestQ = q;
+            }
+          }
+          const size_t slot = i * das::NUM_PIECES + static_cast<size_t>(c);
+          vNext[slot] = have ? bestQ : 0.0;
+          md = std::max(md, std::abs(vNext[slot] - vCur[slot]));
+        }
+      }
+      vCur.swap(vNext);
+      if (md < 1e-13) {
+        break;
+      }
+    }
+    for (size_t i = 0; i < n; ++i) {
+      for (int p = 0; p < das::NUM_PIECES; ++p) {
+        double expectedPrev = 0.0;
+        for (int c = 0; c < das::NUM_PIECES; ++c) {
+          expectedPrev += transProb[static_cast<size_t>(p)][static_cast<size_t>(c)]
+                          * vCur[i * das::NUM_PIECES + static_cast<size_t>(c)];
+        }
+        CHECK(std::abs(rPrev.values[i * das::NUM_PIECES + static_cast<size_t>(p)] - expectedPrev)
+              < 1e-9);
+      }
+    }
+  }
+
+  // 3. Hard-boundary Soft-MC + zero-variance MC mismatch (must produce z == +inf).
+  {
+    const std::string hardPath = (tmpDir / "hard_uniform_perpiece.nnb.tb.bin").string();
+    const auto hardHdr = das::makeNnbHeader(keys.size(), das::RngMode::Uniform, 19, 0.95,
+                                            das::DiscountMode::PerPiece, hardSolved.emptyBoardValue,
+                                            hardSolved.bellmanResidual);
+    REQUIRE(das::writeNnbTablebase(hardPath, hardHdr, keys, hardSolved.values));
+    das::IndexedNnbTablebase hardTb;
+    REQUIRE(hardTb.load(hardPath));
+    const auto mc = das::evaluateSoftBoundaryMcNnb20(hardTb, 4000, 777ULL, 4);
+    CHECK(mc.meanReturn > 0.0);
+    CHECK(std::isfinite(mc.zScore));
+    CHECK(mc.zScore <= 3.0);
+
+    const std::vector<das::BoardKey> onlyEmpty = {das::EMPTY_BOARD_KEY};
+    const std::vector<double> bogusVals(das::NUM_PIECES, 5.0);
+    const std::string bogusPath = (tmpDir / "bogus_zero_var.nnb.tb.bin").string();
+    const auto bogusHdr = das::makeNnbHeader(1, das::RngMode::Uniform, 19, 0.95,
+                                             das::DiscountMode::PerPiece, 5.0, 0.0);
+    REQUIRE(das::writeNnbTablebase(bogusPath, bogusHdr, onlyEmpty, bogusVals));
+    das::IndexedNnbTablebase bogusTb;
+    REQUIRE(bogusTb.load(bogusPath));
+    const auto bogusMc = das::evaluateSoftBoundaryMcNnb20(bogusTb, 100, 123ULL, 2);
+    CHECK(bogusMc.meanReturn == 0.0);
+    CHECK(bogusMc.stdError == 0.0);
+    CHECK(std::isinf(bogusMc.zScore));
+  }
+
+  // 4. !fitsKey (>= 10 holes) Soft-Boundary zero-call gate.
+  {
+    uint16_t rows9[das::BOARD_ROWS] = {};
+    rows9[17] = 0x3FEU;
+    rows9[18] = 0x000U;
+    rows9[19] = 0x3FEU;
+    das::BoardKey k9{};
+    REQUIRE(das::encodeBoardKey(rows9, k9));
+    CHECK(das::boardKeyNumHoles(k9) == 9);
+    std::vector<das::BoardKey> holeKeys = {das::EMPTY_BOARD_KEY, k9};
+    std::sort(holeKeys.begin(), holeKeys.end());
+
+    CountingNnbBoundaryEval20 counter;
+    das::SolveConfig20 cfg{};
+    cfg.rngMode = das::RngMode::Nes;
+    cfg.gamma = 0.95;
+    cfg.discountMode = das::DiscountMode::PerLine;
+    cfg.tolerance = 1e-10;
+    cfg.minParallelBoards = 1;
+    cfg.numThreads = 2;
+    cfg.verbose = false;
+
+    const auto r = das::solve20NnbMPI(holeKeys, cfg, counter);
+    REQUIRE(r.ok);
+    CHECK(counter.totalCalls.load() > 0);
+    CHECK(counter.nonFitsKeyCalls.load() == 0);
+  }
+
+  // 5. Soft-boundary solver-vs-oracle tie parity, !topClear spawn-death zeroing, & config guard
+  //    checks.
+  {
+    const das::TinyDasNet constNet = makeConstNnbTestNet(das::RngMode::Uniform, 1.0f, 321ULL);
+    das::NnbSoftBoundaryEval20 tieSoft{&constNet, 0.0, 1.0, das::GRAVITY_L19};
+
+    das::SolveConfig20 cfg{};
+    cfg.rngMode = das::RngMode::Uniform;
+    cfg.gamma = 0.5;
+    cfg.discountMode = das::DiscountMode::PerPiece;
+    cfg.tolerance = 1e-12;
+    cfg.minParallelBoards = 1;
+    cfg.numThreads = 2;
+    cfg.verbose = false;
+    const auto rTie = das::solve20NnbMPI(keys, cfg, tieSoft);
+    REQUIRE(rTie.ok);
+    CHECK(rTie.converged);
+    const auto refTie =
+        bruteForceNnbOracle20(keys, cfg.rngMode, cfg.level, cfg.gamma, cfg.discountMode, tieSoft);
+    for (size_t i = 0; i < refTie.size(); ++i) {
+      CHECK(std::abs(rTie.values[i] - refTie[i]) < 1e-9);
+    }
+
+    uint16_t deadRows[das::BOARD_ROWS] = {};
+    for (int r = 0; r < das::BOARD_ROWS; ++r) {
+      deadRows[r] = 0x3FEU;
+    }
+    double outVals[das::NUM_PIECES] = {};
+    const das::TinyDasNet constNet7 = makeConstNnbTestNet(das::RngMode::Nes, 2.0f, 654ULL);
+    das::NnbSoftBoundaryEval20 tieSoft7{&constNet7, 0.0, 1.0, das::GRAVITY_L19};
+    tieSoft7.evalScaledNonNeg(deadRows, outVals);
+    for (int p = 0; p < das::NUM_PIECES; ++p) {
+      CHECK(outVals[p] == 0.0);
+    }
+
+    das::SolveConfig20 badCfg = cfg;
+    badCfg.maxOuterIterations = 0;
+    CHECK(!das::solve20NnbMPI(keys, badCfg).ok);
+    badCfg = cfg;
+    badCfg.innerEvalSweeps = -1;
+    CHECK(!das::solve20NnbMPI(keys, badCfg).ok);
+    badCfg = cfg;
+    badCfg.maxValueDivergenceGuard = std::numeric_limits<double>::quiet_NaN();
+    CHECK(!das::solve20NnbMPI(keys, badCfg).ok);
+  }
+}
+
+TEST_CASE("NNB NNUE 6-block finite-difference gradients (Uniform & NES, lc in {0,1,4}, asymmetric "
+          "Huber)") {
+  auto runGradCheck = [](das::RngMode rngMode) {
+    constexpr int outDim = das::NUM_PIECES;
+    das::TinyDasNet net;
+    net.initRandom(8, 6, rngMode, 424242ULL + static_cast<uint64_t>(rngMode), outDim, false,
+                   das::NN_FEATURE_VERSION_V2, das::PlayMode::NoNextBox, 19U);
+
+    std::vector<das::LabeledDecision20> data;
+    bool sawClear1 = false;
+    bool sawClear4 = false;
+    for (int dIdx = 0; dIdx < 2; ++dIdx) {
+      das::LabeledDecision20 dec{};
+      if (dIdx == 0) {
+        dec.rows[das::BOARD_ROWS - 1] = 0x3FEU;
+        dec.curPiece = 4; // T clears Single (lc == 1)
+      } else {
+        for (int r = 16; r < das::BOARD_ROWS; ++r) {
+          dec.rows[static_cast<size_t>(r)] = 0x3FEU;
+        }
+        dec.curPiece = 0; // I clears Tetris (lc == 4)
+      }
+      dec.nextPiece = -1;
+      dec.boardInTb = true;
+      dec.vStarDim = static_cast<uint8_t>(outDim);
+      for (int p = 0; p < outDim; ++p) {
+        dec.vStar[static_cast<size_t>(p)] = 1.5f + 0.2f * static_cast<float>(p + dIdx);
+      }
+
+      const das::Board20 b = das::Board20::fromRows(dec.rows.data());
+      das::PlacementList pl;
+      das::findPlacements10Hz(b, dec.curPiece, das::GRAVITY_L19, pl);
+      REQUIRE(pl.count >= 4);
+      uint16_t afterRows[das::BOARD_ROWS];
+      const das::StepDiscountTable20 disc =
+          das::StepDiscountTable20::make(0.975, das::DiscountMode::PerLine);
+      int nonClearAdded = 0;
+      for (int m = 0; m < pl.count; ++m) {
+        const auto &p = pl.data[m];
+        const uint8_t lc = das::applyPlacement20(b, dec.curPiece, p.rot, p.x, p.y, afterRows);
+        if (lc == 0 && nonClearAdded >= 4) {
+          continue;
+        }
+        if (lc == 0) {
+          ++nonClearAdded;
+        } else if (lc == 1) {
+          sawClear1 = true;
+        } else if (lc == 4) {
+          sawClear4 = true;
+        }
+        das::LabeledMoveCand20 cand{};
+        std::memcpy(cand.afterRows.data(), afterRows, sizeof(afterRows));
+        cand.linesCleared = lc;
+        cand.outIdx = static_cast<uint8_t>(dec.curPiece);
+        cand.superviseChildVal = (dec.moves.size() != 2);
+        cand.childValTarget = 0.8 + 0.15 * static_cast<double>(dec.moves.size());
+        cand.qStar = das::REWARD_NORM_TETRIS[lc] + disc.f[lc] * cand.childValTarget;
+        dec.moves.push_back(cand);
+      }
+      dec.hasRankingSignal = true;
+      data.push_back(std::move(dec));
+    }
+    REQUIRE(sawClear1);
+    REQUIRE(sawClear4);
+
+    das::NnTrainConfig20 cfg{};
+    cfg.h1 = 8;
+    cfg.h2 = 6;
+    cfg.outDim = outDim;
+    cfg.playMode = das::PlayMode::NoNextBox;
+    cfg.featureVersion = das::NN_FEATURE_VERSION_V2;
+    cfg.level = 19U;
+    cfg.gamma = 0.975;
+    cfg.discountMode = das::DiscountMode::PerLine;
+    cfg.huberDelta = 0.5;
+    cfg.overestWeight = 2.5;
+    cfg.temperature = 0.35;
+    cfg.valWeight = 1.0;
+    cfg.childValWeight = 1.0;
+    cfg.rankWeight = 4.0;
+
+    const int indices[2] = {0, 1};
+    std::vector<double> analyticGrad(net.params.size(), 0.0);
+    das::detail::WorkerTrainScratch sc;
+    const double baseLoss =
+        das::detail::computeBatchSliceLossAndGrad(net, data, indices, 2, cfg, analyticGrad, sc);
+    REQUIRE(std::isfinite(baseLoss));
+    CHECK(baseLoss > 0.0);
+
+    const std::array<std::pair<size_t, size_t>, 6> blocks = {{
+        {net.offW1(), net.offB1()},
+        {net.offB1(), net.offW2()},
+        {net.offW2(), net.offB2()},
+        {net.offB2(), net.offW3()},
+        {net.offW3(), net.offB3()},
+        {net.offB3(), net.params.size()},
+    }};
+
+    const float eps = 2e-4f;
+    std::vector<double> scratchGrad(net.params.size(), 0.0);
+    double maxGradSeen = 0.0;
+    for (size_t bIdx = 0; bIdx < blocks.size(); ++bIdx) {
+      const size_t lo = blocks[bIdx].first;
+      const size_t hi = blocks[bIdx].second;
+      const size_t stride = std::max<size_t>(1, (hi - lo) / 16);
+      int tested = 0;
+      int smooth = 0;
+      for (size_t p = lo; p < hi; p += stride) {
+        const float orig = net.params[p];
+        net.params[p] = orig + eps;
+        const double lPlus =
+            das::detail::computeBatchSliceLossAndGrad(net, data, indices, 2, cfg, scratchGrad, sc);
+        net.params[p] = orig - eps;
+        const double lMinus =
+            das::detail::computeBatchSliceLossAndGrad(net, data, indices, 2, cfg, scratchGrad, sc);
+        net.params[p] = orig;
+
+        const double numGrad = (lPlus - lMinus) / (2.0 * static_cast<double>(eps));
+        const double fwdGrad = (lPlus - baseLoss) / static_cast<double>(eps);
+        const double bwdGrad = (baseLoss - lMinus) / static_cast<double>(eps);
+        const double anaGrad = analyticGrad[p];
+        maxGradSeen = std::max(maxGradSeen, std::abs(anaGrad));
+        const double tol = 3e-3 * (1.0 + std::max(std::abs(anaGrad), std::abs(numGrad)));
+        ++tested;
+        const bool isSmooth = std::abs(fwdGrad - bwdGrad) <= 2.0 * tol;
+        if (isSmooth) {
+          ++smooth;
+          CHECK(std::abs(anaGrad - numGrad) <= tol);
+        } else {
+          CHECK(std::min(std::abs(anaGrad - fwdGrad), std::abs(anaGrad - bwdGrad)) <= tol);
+        }
+      }
+      CHECK(tested > 0);
+      CHECK(smooth * 10 >= tested * 8);
+    }
+    CHECK(maxGradSeen > 1e-3);
+  };
+
+  runGradCheck(das::RngMode::Uniform);
+  runGradCheck(das::RngMode::Nes);
+}
+
+TEST_CASE("NNB Hybrid selector invariants & eval1ply parity") {
+  const ScopedNnbTestTempDir tmp("sr_das_tb_test_nnb_hybrid_eval1ply");
+  const std::filesystem::path &tmpDir = tmp.path;
+
+  // 1. All-OUT unclamped negative ranking + V(b, prev) distinguishes curPiece.
+  das::TinyDasNet net7;
+  net7.initRandom(16, 8, das::RngMode::Nes, 555ULL, das::NUM_PIECES, false,
+                  das::NN_FEATURE_VERSION_V2, das::PlayMode::NoNextBox, 19U);
+  for (int p = 0; p < das::NUM_PIECES; ++p) {
+    net7.params[net7.offB3() + static_cast<size_t>(p)] = -5.0f + 0.1f * static_cast<float>(p);
+  }
+  const uint16_t emptyRows[das::BOARD_ROWS] = {};
+  const double raw0 = net7.evalContinuationRaw(emptyRows, 0, das::GRAVITY_L19);
+  const double raw5 = net7.evalContinuationRaw(emptyRows, 5, das::GRAVITY_L19);
+  CHECK(std::abs(raw0 - raw5) > 1e-4);
+
+  das::PlacementList pl;
+  const auto allOutCh =
+      das::chooseHybridNnbMove20(das::Board20::empty(), 0, das::GRAVITY_L19, 0.975,
+                                 das::DiscountMode::PerLine, nullptr, &net7, 0.5, pl);
+  CHECK(allOutCh.hasMove);
+  CHECK(allOutCh.allOut);
+  CHECK(allOutCh.chosenScore < -1.0);
+
+  // 2. Verify gateNonKeyToZero zeroes continuation on >= 10-hole children.
+  uint16_t rows9[das::BOARD_ROWS] = {};
+  rows9[17] = 0x3FEU;
+  rows9[18] = 0x000U;
+  rows9[19] = 0x3FEU;
+  const das::TinyDasNet posNet = makeConstNnbTestNet(das::RngMode::Uniform, 3.0f, 888ULL);
+  std::vector<das::ScoredNnbMove20> scoredGated, scoredUngated;
+  das::HybridNnbOptions20 optsGated{};
+  optsGated.gateNonKeyToZero = true;
+  das::HybridNnbOptions20 optsUngated{};
+  optsUngated.gateNonKeyToZero = false;
+  das::chooseHybridNnbMove20(das::Board20::fromRows(rows9), 1, das::GRAVITY_L19, 0.975,
+                             das::DiscountMode::PerLine, nullptr, &posNet, 0.1, pl, optsGated,
+                             &scoredGated);
+  das::chooseHybridNnbMove20(das::Board20::fromRows(rows9), 1, das::GRAVITY_L19, 0.975,
+                             das::DiscountMode::PerLine, nullptr, &posNet, 0.1, pl, optsUngated,
+                             &scoredUngated);
+  bool sawNonFitsMove = false;
+  for (size_t i = 0; i < scoredGated.size(); ++i) {
+    if (!scoredGated[i].fitsKey) {
+      sawNonFitsMove = true;
+      CHECK(scoredGated[i].qAllOut == das::REWARD_NORM_TETRIS[scoredGated[i].linesCleared]);
+      CHECK(scoredUngated[i].qAllOut > scoredGated[i].qAllOut + 2.0);
+    }
+  }
+  CHECK(sawNonFitsMove);
+
+  // 3. In-TB tie-break beats out-of-TB on bit-exact tie; strictly better out-of-TB wins.
+  const das::Board20 empty = das::Board20::empty();
+  das::findPlacements10Hz(empty, 1, das::GRAVITY_L19, pl);
+  const auto lastMove = pl.data[pl.count - 1];
+  uint16_t targetRows[das::BOARD_ROWS];
+  das::applyPlacement20(empty, 1, lastMove.rot, lastMove.x, lastMove.y, targetRows);
+  das::BoardKey targetKey{};
+  REQUIRE(das::encodeBoardKey(targetRows, targetKey));
+  std::vector<das::BoardKey> tieKeys = {das::EMPTY_BOARD_KEY, targetKey};
+  std::sort(tieKeys.begin(), tieKeys.end());
+  das::IndexedNnbTablebase tieTb;
+  writeAndLoadConstNnbTestTb(tmpDir, "tie.nnb.tb.bin", das::RngMode::Uniform, 0.975,
+                             das::DiscountMode::PerLine, tieKeys, {2.5, 2.5}, tieTb);
+  const auto tieCh = das::chooseHybridNnbMove20(
+      empty, 1, das::GRAVITY_L19, 0.975, das::DiscountMode::PerLine, &tieTb, &posNet, 0.5, pl);
+  CHECK(tieCh.hasMove);
+  CHECK(tieCh.anyInTb);
+  CHECK(tieCh.chosenInTb);
+  CHECK(tieCh.move.x == lastMove.x);
+  CHECK(tieCh.move.y == lastMove.y);
+  CHECK(tieCh.move.rot == lastMove.rot);
+
+  const auto outWinsCh = das::chooseHybridNnbMove20(
+      empty, 1, das::GRAVITY_L19, 0.975, das::DiscountMode::PerLine, &tieTb, &posNet, 0.25, pl);
+  CHECK(outWinsCh.hasMove);
+  CHECK(outWinsCh.anyInTb);
+  CHECK(!outWinsCh.chosenInTb);
+
+  // 4. Spawn-death check in evalContinuationPair zeroes outNonNeg on blocked spawn zone.
+  uint16_t deadRows[das::BOARD_ROWS] = {};
+  for (int r = 0; r < das::BOARD_ROWS; ++r) {
+    deadRows[r] = 0x3FEU;
+  }
+  double deadRaw = 1.0, deadNonNeg = 1.0;
+  posNet.evalContinuationPair(deadRows, 0, deadRaw, deadNonNeg, das::GRAVITY_L19);
+  CHECK(deadNonNeg == 0.0);
+  CHECK(deadRaw <= 0.0);
+
+  // 5. eval1ply clears a textbook 4-row Tetris on a clean right-well stack.
+  const das::BackendContexts bc = das::BackendContexts::make10Hz();
+  uint16_t tetRows[das::BOARD_ROWS] = {};
+  for (int r = 16; r < das::BOARD_ROWS; ++r) {
+    tetRows[r] = 0x3FEU;
+  }
+  const GameState st = das::board20ToGameState(das::Board20::fromRows(tetRows), 19, 130, bc, AGGRO);
+  std::vector<LockPlacement> evalMoves;
+  const auto eRes = das::chooseEval1PlyMove10Hz(st, 0 /* I piece */, bc, AGGRO, true, evalMoves);
+  CHECK(eRes.hasMove);
+  CHECK(eRes.linesCleared == 4);
+}
+
+TEST_CASE("NNB 2-ply allOut expectimax: TB re-entry, TB-only, top-K, spawn-death, NES weights, & "
+          "PerLine") {
+  const ScopedNnbTestTempDir tmp("sr_das_tb_test_nnb_ply2");
+  const std::filesystem::path &tmpDir = tmp.path;
+
+  const das::Board20 empty = das::Board20::empty();
+  das::PlacementList pl;
+
+  const das::TinyDasNet flatNn = makeConstNnbTestNet(das::RngMode::Uniform, 1.0f, 901ULL);
+  const das::TinyDasNet posNn = makeConstNnbTestNet(das::RngMode::Uniform, 3.0f, 902ULL);
+  das::HybridNnbOptions20 optsAll{};
+  optsAll.allOutPly2TopK = das::ALL_OUT_PLY2_ALL_MOVES;
+
+  // 1. Never triggers when anyInTb == true.
+  {
+    das::findPlacements10Hz(empty, 1 /* O */, das::GRAVITY_L19, pl);
+    uint16_t b1Rows[das::BOARD_ROWS];
+    das::applyPlacement20(empty, 1, pl.data[0].rot, pl.data[0].x, pl.data[0].y, b1Rows);
+    das::BoardKey k1{};
+    REQUIRE(das::encodeBoardKey(b1Rows, k1));
+    das::IndexedNnbTablebase inTb;
+    writeAndLoadConstNnbTestTb(tmpDir, "ply2_in_tb.nnb.tb.bin", das::RngMode::Uniform, 0.995,
+                               das::DiscountMode::PerPiece, {k1}, {2.0}, inTb);
+    const auto ch =
+        das::chooseHybridNnbMove20(empty, 1, das::GRAVITY_L19, 0.995, das::DiscountMode::PerPiece,
+                                   &inTb, &flatNn, 0.15, pl, optsAll);
+    CHECK(ch.hasMove);
+    CHECK(ch.anyInTb);
+    CHECK(!ch.allOut);
+    CHECK(!ch.usedPly2);
+    CHECK(!ch.ply2HasTbBranch);
+  }
+
+  // 2. Ply-2 TB re-entry (OUT -> TB2), top-K pruning, TB-only (nn == nullptr), and mixed OUT > TB.
+  {
+    das::findPlacements10Hz(empty, 1 /* O */, das::GRAVITY_L19, pl);
+    REQUIRE(pl.count >= 2);
+    const auto targetP1 = pl.data[pl.count - 1];
+    uint16_t b1Rows[das::BOARD_ROWS];
+    das::applyPlacement20(empty, 1, targetP1.rot, targetP1.x, targetP1.y, b1Rows);
+    const das::Board20 b1 = das::Board20::fromRows(b1Rows);
+    das::PlacementList pl2;
+    das::findPlacements10Hz(b1, 1 /* O */, das::GRAVITY_L19, pl2);
+    const int jStack = findNnbPlacementIdx(pl2, targetP1.x);
+    REQUIRE(jStack >= 0);
+    uint16_t b2Rows[das::BOARD_ROWS];
+    das::applyPlacement20(b1, 1, pl2.data[jStack].rot, pl2.data[jStack].x, pl2.data[jStack].y,
+                          b2Rows);
+    das::BoardKey b2Key{};
+    REQUIRE(das::encodeBoardKey(b2Rows, b2Key));
+
+    das::IndexedNnbTablebase ply2Tb;
+    writeAndLoadConstNnbTestTb(tmpDir, "ply2_reentry.nnb.tb.bin", das::RngMode::Uniform, 0.995,
+                               das::DiscountMode::PerPiece, {b2Key}, {10.0}, ply2Tb);
+
+    const auto ch1Ply = das::chooseHybridNnbMove20(
+        empty, 1, das::GRAVITY_L19, 0.995, das::DiscountMode::PerPiece, &ply2Tb, &flatNn, 0.15, pl);
+    CHECK(ch1Ply.hasMove);
+    CHECK(ch1Ply.allOut);
+    CHECK(!ch1Ply.usedPly2);
+    CHECK(ch1Ply.move.x != targetP1.x);
+
+    const auto ch2Ply =
+        das::chooseHybridNnbMove20(empty, 1, das::GRAVITY_L19, 0.995, das::DiscountMode::PerPiece,
+                                   &ply2Tb, &flatNn, 0.15, pl, optsAll);
+    CHECK(ch2Ply.hasMove);
+    CHECK(ch2Ply.allOut);
+    CHECK(ch2Ply.usedPly2);
+    CHECK(ch2Ply.ply2HasTbBranch);
+    CHECK(ch2Ply.move.x == targetP1.x);
+    CHECK(ch2Ply.move.y == targetP1.y);
+    const double expectedScore =
+        0.995 * ((1.0 / 7.0) * (0.995 * 10.0) + (6.0 / 7.0) * (0.995 * 0.85));
+    CHECK(std::abs(ch2Ply.chosenScore - expectedScore) < 1e-5);
+
+    const auto chTbOnly =
+        das::chooseHybridNnbMove20(empty, 1, das::GRAVITY_L19, 0.995, das::DiscountMode::PerPiece,
+                                   &ply2Tb, nullptr, 0.15, pl, optsAll);
+    CHECK(chTbOnly.hasMove);
+    CHECK(chTbOnly.allOut);
+    CHECK(chTbOnly.usedPly2);
+    CHECK(chTbOnly.ply2HasTbBranch);
+    CHECK(chTbOnly.move.x == targetP1.x);
+    const double expTbOnly = 0.995 * (1.0 / 7.0) * (0.995 * 10.0);
+    CHECK(std::abs(chTbOnly.chosenScore - expTbOnly) < 1e-5);
+
+    das::HybridNnbOptions20 optsTop1{};
+    optsTop1.allOutPly2TopK = 1;
+    const auto chTop1 =
+        das::chooseHybridNnbMove20(empty, 1, das::GRAVITY_L19, 0.995, das::DiscountMode::PerPiece,
+                                   &ply2Tb, &flatNn, 0.15, pl, optsTop1);
+    CHECK(chTop1.hasMove);
+    CHECK(chTop1.allOut);
+    CHECK(chTop1.usedPly2);
+    CHECK(!chTop1.ply2HasTbBranch);
+    CHECK(chTop1.move.x == pl.data[0].x);
+
+    das::IndexedNnbTablebase weakTb;
+    writeAndLoadConstNnbTestTb(tmpDir, "ply2_weak.nnb.tb.bin", das::RngMode::Uniform, 0.995,
+                               das::DiscountMode::PerPiece, {b2Key}, {0.1}, weakTb);
+    const auto chWeak =
+        das::chooseHybridNnbMove20(empty, 1, das::GRAVITY_L19, 0.995, das::DiscountMode::PerPiece,
+                                   &weakTb, &posNn, 0.15, pl, optsAll);
+    CHECK(chWeak.hasMove);
+    CHECK(chWeak.allOut);
+    CHECK(chWeak.usedPly2);
+    CHECK(!chWeak.ply2HasTbBranch);
+  }
+
+  // 3. Exact ply-2 spawn-death avoidance with both positive NNUE and all-negative raw NNUE.
+  {
+    uint16_t pillarRows[das::BOARD_ROWS] = {};
+    for (int r = 4; r < das::BOARD_ROWS; ++r) {
+      pillarRows[r] = 0x030U;
+    }
+    const das::Board20 pillar = das::Board20::fromRows(pillarRows);
+    das::findPlacements10Hz(pillar, 0 /* I */, das::GRAVITY_L19, pl);
+    bool sawFatal = false;
+    bool sawSafe = false;
+    das::PlacementList plCheck;
+    uint16_t tmpRows[das::BOARD_ROWS];
+    for (int i = 0; i < pl.count; ++i) {
+      das::applyPlacement20(pillar, 0, pl.data[i].rot, pl.data[i].x, pl.data[i].y, tmpRows);
+      const das::Board20 bAfter = das::Board20::fromRows(tmpRows);
+      int legalPieces = 0;
+      for (int n = 0; n < das::NUM_PIECES; ++n) {
+        das::findPlacements10Hz(bAfter, n, das::GRAVITY_L19, plCheck);
+        if (plCheck.count > 0) {
+          ++legalPieces;
+        }
+      }
+      if (legalPieces == 0) {
+        sawFatal = true;
+      } else if (legalPieces == das::NUM_PIECES) {
+        sawSafe = true;
+      }
+    }
+    REQUIRE(sawFatal);
+    REQUIRE(sawSafe);
+
+    const auto chSafePos =
+        das::chooseHybridNnbMove20(pillar, 0 /* I */, das::GRAVITY_L19, 0.995,
+                                   das::DiscountMode::PerPiece, nullptr, &posNn, 0.15, pl, optsAll);
+    CHECK(chSafePos.hasMove);
+    CHECK(chSafePos.allOut);
+    CHECK(chSafePos.usedPly2);
+    for (int n = 0; n < das::NUM_PIECES; ++n) {
+      das::findPlacements10Hz(chSafePos.afterBoard, n, das::GRAVITY_L19, plCheck);
+      CHECK(plCheck.count > 0);
+    }
+
+    const das::TinyDasNet negNn = makeConstNnbTestNet(das::RngMode::Uniform, -2.0f, 903ULL);
+    const auto chSafeNeg =
+        das::chooseHybridNnbMove20(pillar, 0 /* I */, das::GRAVITY_L19, 0.995,
+                                   das::DiscountMode::PerPiece, nullptr, &negNn, 0.15, pl, optsAll);
+    CHECK(chSafeNeg.hasMove);
+    CHECK(chSafeNeg.allOut);
+    CHECK(chSafeNeg.usedPly2);
+    for (int n = 0; n < das::NUM_PIECES; ++n) {
+      das::findPlacements10Hz(chSafeNeg.afterBoard, n, das::GRAVITY_L19, plCheck);
+      CHECK(plCheck.count > 0);
+    }
+  }
+
+  // 4. Exact NES anti-repeat weighting (10/64 vs 4/64) and PerLine clear discounting.
+  {
+    const das::TinyDasNet zeroNn7 = makeConstNnbTestNet(das::RngMode::Nes, 0.0f, 904ULL);
+    das::findPlacements10Hz(empty, 1 /* O */, das::GRAVITY_L19, pl);
+    const int idxLeft = findNnbPlacementIdx(pl, -1);
+    const int idxRight = findNnbPlacementIdx(pl, 7);
+    REQUIRE(idxLeft >= 0);
+    REQUIRE(idxRight >= 0);
+
+    uint16_t bLeftRows[das::BOARD_ROWS], bRightRows[das::BOARD_ROWS];
+    das::applyPlacement20(empty, 1, pl.data[idxLeft].rot, pl.data[idxLeft].x, pl.data[idxLeft].y,
+                          bLeftRows);
+    das::applyPlacement20(empty, 1, pl.data[idxRight].rot, pl.data[idxRight].x, pl.data[idxRight].y,
+                          bRightRows);
+    const das::Board20 bLeft = das::Board20::fromRows(bLeftRows);
+    const das::Board20 bRight = das::Board20::fromRows(bRightRows);
+
+    das::PlacementList plL, plR;
+    das::findPlacements10Hz(bLeft, 1 /* O */, das::GRAVITY_L19, plL);
+    const int jL = findNnbPlacementIdx(plL, -1);
+    REQUIRE(jL >= 0);
+    uint16_t b2LeftRows[das::BOARD_ROWS];
+    das::applyPlacement20(bLeft, 1, plL.data[jL].rot, plL.data[jL].x, plL.data[jL].y, b2LeftRows);
+
+    das::findPlacements10Hz(bRight, 0 /* I */, das::GRAVITY_L19, plR);
+    const int jR = findNnbPlacementIdx(plR, 7, 1 /* vertical */);
+    REQUIRE(jR >= 0);
+    uint16_t b2RightRows[das::BOARD_ROWS];
+    das::applyPlacement20(bRight, 0, plR.data[jR].rot, plR.data[jR].x, plR.data[jR].y, b2RightRows);
+
+    das::BoardKey kL{}, kR{};
+    REQUIRE(das::encodeBoardKey(b2LeftRows, kL));
+    REQUIRE(das::encodeBoardKey(b2RightRows, kR));
+    CHECK(kL != kR);
+    std::vector<double> nesVals(2 * das::NUM_PIECES, 1.0);
+    for (int b = 0; b < 2; ++b) {
+      nesVals[static_cast<size_t>(b * das::NUM_PIECES + 0)] = 10.0;
+      nesVals[static_cast<size_t>(b * das::NUM_PIECES + 1)] = 10.0;
+    }
+    das::IndexedNnbTablebase nesTb;
+    writeAndLoadNnbTestTb(tmpDir, "ply2_nes_weight.nnb.tb.bin", das::RngMode::Nes, 0.995,
+                          das::DiscountMode::PerPiece, {kL, kR}, nesVals, nesTb);
+
+    const auto chNes = das::chooseHybridNnbMove20(empty, 1 /* O */, das::GRAVITY_L19, 0.995,
+                                                  das::DiscountMode::PerPiece, &nesTb, &zeroNn7,
+                                                  0.15, pl, optsAll);
+    CHECK(chNes.hasMove);
+    CHECK(chNes.allOut);
+    CHECK(chNes.usedPly2);
+    CHECK(chNes.ply2HasTbBranch);
+    CHECK(chNes.move.x == 7);
+    const double pOToI = das::pieceTransitionProb(das::RngMode::Nes, 1, 0);
+    const double expNes = 0.995 * pOToI * (0.995 * 10.0);
+    CHECK(std::abs(chNes.chosenScore - expNes) < 1e-5);
+
+    uint16_t tetRows[das::BOARD_ROWS] = {};
+    for (int r = 16; r < das::BOARD_ROWS; ++r) {
+      tetRows[r] = 0x3FEU;
+    }
+    const auto chTet = das::chooseHybridNnbMove20(
+        das::Board20::fromRows(tetRows), 0 /* I */, das::GRAVITY_L19, 0.975,
+        das::DiscountMode::PerLine, nullptr, &flatNn, 0.15, pl, optsAll);
+    CHECK(chTet.hasMove);
+    CHECK(chTet.allOut);
+    CHECK(chTet.usedPly2);
+    CHECK(chTet.linesCleared == 4);
+    const auto discPl = das::StepDiscountTable20::make(0.975, das::DiscountMode::PerLine);
+    const double expTet = 1.0 + discPl.f[4] * (discPl.f[0] * 1.0);
+    CHECK(std::abs(chTet.chosenScore - expTet) < 1e-9);
+  }
+}
+
+TEST_CASE(
+    "NNB 3-ply allOut beam expectimax: CLI parsers, strict top-K, TB3 re-entry, NES Markov, & "
+    "ply-3 death") {
+  const ScopedNnbTestTempDir tmp("sr_das_tb_test_nnb_ply3");
+  const std::filesystem::path &tmpDir = tmp.path;
+
+  const das::Board20 empty = das::Board20::empty();
+  das::PlacementList pl;
+
+  // 0a. Shared CLI parser & formatter checks.
+  {
+    int topK = -1;
+    CHECK(das::cli::parseAllOutPly2TopK("0", das::ALL_OUT_PLY2_ALL_MOVES, topK));
+    CHECK(topK == 0);
+    CHECK(das::cli::parseAllOutPly2TopK("6", das::ALL_OUT_PLY2_ALL_MOVES, topK));
+    CHECK(topK == 6);
+    CHECK(das::cli::parseAllOutPly2TopK("all", das::ALL_OUT_PLY2_ALL_MOVES, topK));
+    CHECK(topK == das::ALL_OUT_PLY2_ALL_MOVES);
+    CHECK(!das::cli::parseAllOutPly2TopK("-0", das::ALL_OUT_PLY2_ALL_MOVES, topK));
+    CHECK(!das::cli::parseAllOutPly2TopK("-1", das::ALL_OUT_PLY2_ALL_MOVES, topK));
+    CHECK(!das::cli::parseAllOutPly2TopK("ALL", das::ALL_OUT_PLY2_ALL_MOVES, topK));
+    CHECK(!das::cli::parseAllOutPly2TopK("", das::ALL_OUT_PLY2_ALL_MOVES, topK));
+
+    CHECK(das::cli::formatAllOutPly2Tag(0, das::ALL_OUT_PLY2_ALL_MOVES).empty());
+    CHECK(das::cli::formatAllOutPly2Tag(6, das::ALL_OUT_PLY2_ALL_MOVES) == "allOutPly2=top6");
+    CHECK(das::cli::formatAllOutPly2Tag(das::ALL_OUT_PLY2_ALL_MOVES, das::ALL_OUT_PLY2_ALL_MOVES)
+          == "allOutPly2=all");
+
+    int k1 = -1, k2 = -1;
+    CHECK(das::cli::parsePly3Beam("0x0", das::MAX_PLY3_BEAM_K1, das::MAX_PLY3_BEAM_K2, k1, k2));
+    CHECK(k1 == 0);
+    CHECK(k2 == 0);
+    CHECK(das::cli::parsePly3Beam("4x6", das::MAX_PLY3_BEAM_K1, das::MAX_PLY3_BEAM_K2, k1, k2));
+    CHECK(k1 == 4);
+    CHECK(k2 == 6);
+    CHECK(das::cli::parsePly3Beam("32x32", das::MAX_PLY3_BEAM_K1, das::MAX_PLY3_BEAM_K2, k1, k2));
+    CHECK(k1 == 32);
+    CHECK(k2 == 32);
+    CHECK(!das::cli::parsePly3Beam("-0x0", das::MAX_PLY3_BEAM_K1, das::MAX_PLY3_BEAM_K2, k1, k2));
+    CHECK(!das::cli::parsePly3Beam("0x-0", das::MAX_PLY3_BEAM_K1, das::MAX_PLY3_BEAM_K2, k1, k2));
+    CHECK(!das::cli::parsePly3Beam("4x0", das::MAX_PLY3_BEAM_K1, das::MAX_PLY3_BEAM_K2, k1, k2));
+    CHECK(!das::cli::parsePly3Beam("0x4", das::MAX_PLY3_BEAM_K1, das::MAX_PLY3_BEAM_K2, k1, k2));
+    CHECK(!das::cli::parsePly3Beam("33x4", das::MAX_PLY3_BEAM_K1, das::MAX_PLY3_BEAM_K2, k1, k2));
+    CHECK(!das::cli::parsePly3Beam("4x33", das::MAX_PLY3_BEAM_K1, das::MAX_PLY3_BEAM_K2, k1, k2));
+    CHECK(!das::cli::parsePly3Beam("4x4x4", das::MAX_PLY3_BEAM_K1, das::MAX_PLY3_BEAM_K2, k1, k2));
+    CHECK(!das::cli::parsePly3Beam("x4", das::MAX_PLY3_BEAM_K1, das::MAX_PLY3_BEAM_K2, k1, k2));
+  }
+
+  // 0b. Transitive strict weak ordering in insertTopK20.
+  {
+    const double eps = das::detail::HYBRID_TIE_EPS;
+    das::detail::PlyNonNegCand20 buf[2];
+    int count = 0;
+    const das::detail::PlyNonNegCand20 cA{1.0, 1.0, 10, 0};
+    const das::detail::PlyNonNegCand20 cB{1.0 + 0.6 * eps, 1.0 + 0.6 * eps, 20, 1};
+    const das::detail::PlyNonNegCand20 cC{1.0 + 1.2 * eps, 1.0 + 1.2 * eps, 30, 2};
+    das::detail::insertTopK20(buf, count, 2, cA, das::detail::strictBetterPlyNonNeg20);
+    das::detail::insertTopK20(buf, count, 2, cB, das::detail::strictBetterPlyNonNeg20);
+    das::detail::insertTopK20(buf, count, 2, cC, das::detail::strictBetterPlyNonNeg20);
+    CHECK(count == 2);
+    CHECK(buf[0].idx == 30);
+    CHECK(buf[1].idx == 20);
+
+    das::detail::PlyNonNegCand20 bufTie[2];
+    int tieCount = 0;
+    das::detail::insertTopK20(bufTie, tieCount, 2, das::detail::PlyNonNegCand20{1.0, 1.0, 50, 5},
+                              das::detail::strictBetterPlyNonNeg20);
+    das::detail::insertTopK20(bufTie, tieCount, 2, das::detail::PlyNonNegCand20{1.0, 1.0, 20, 2},
+                              das::detail::strictBetterPlyNonNeg20);
+    CHECK(tieCount == 2);
+    CHECK(bufTie[0].idx == 20);
+    CHECK(bufTie[1].idx == 50);
+  }
+
+  const das::TinyDasNet flatNn = makeConstNnbTestNet(das::RngMode::Uniform, 1.0f, 911ULL);
+  const das::TinyDasNet negNn = makeConstNnbTestNet(das::RngMode::Uniform, -2.0f, 912ULL);
+
+  das::findPlacements10Hz(empty, 1 /* O */, das::GRAVITY_L19, pl);
+  const int idxO6 = findNnbPlacementIdx(pl, 6);
+  REQUIRE(idxO6 > 0);
+  uint16_t b1Rows[das::BOARD_ROWS], b2Rows[das::BOARD_ROWS], b3Rows[das::BOARD_ROWS];
+  das::applyPlacement20(empty, 1, pl.data[idxO6].rot, pl.data[idxO6].x, pl.data[idxO6].y, b1Rows);
+  const das::Board20 b1 = das::Board20::fromRows(b1Rows);
+  das::PlacementList plS, plZ;
+  das::findPlacements10Hz(b1, 5 /* S */, das::GRAVITY_L19, plS);
+  const int idxS = findNnbPlacementIdx(plS, -1, 0);
+  REQUIRE(idxS > 0);
+  das::applyPlacement20(b1, 5, plS.data[idxS].rot, plS.data[idxS].x, plS.data[idxS].y, b2Rows);
+  const das::Board20 b2 = das::Board20::fromRows(b2Rows);
+  das::findPlacements10Hz(b2, 6 /* Z */, das::GRAVITY_L19, plZ);
+  const int idxZ = findNnbPlacementIdx(plZ, 2, 0);
+  REQUIRE(idxZ > 0);
+  das::applyPlacement20(b2, 6, plZ.data[idxZ].rot, plZ.data[idxZ].x, plZ.data[idxZ].y, b3Rows);
+  das::BoardKey b3Key{};
+  REQUIRE(das::encodeBoardKey(b3Rows, b3Key));
+
+  das::IndexedNnbTablebase ply3Tb;
+  writeAndLoadConstNnbTestTb(tmpDir, "ply3_reentry.nnb.tb.bin", das::RngMode::Uniform, 0.995,
+                             das::DiscountMode::PerPiece, {b3Key}, {20.0}, ply3Tb);
+
+  // 1. Trigger guards: never triggers when allOutPly2TopK == 0, anyInTb == true, or ply2 hit TB.
+  {
+    das::HybridNnbOptions20 optsNoPly2{};
+    optsNoPly2.allOutPly2TopK = 0;
+    optsNoPly2.allOutPly3BeamK1 = 9;
+    optsNoPly2.allOutPly3BeamK2 = 20;
+    const auto ch0 =
+        das::chooseHybridNnbMove20(empty, 1, das::GRAVITY_L19, 0.995, das::DiscountMode::PerPiece,
+                                   &ply3Tb, &flatNn, 0.15, pl, optsNoPly2);
+    CHECK(ch0.hasMove);
+    CHECK(ch0.allOut);
+    CHECK(!ch0.usedPly2);
+    CHECK(!ch0.usedPly3);
+    CHECK(!ch0.ply3HasTbBranch);
+
+    das::BoardKey k1{};
+    REQUIRE(das::encodeBoardKey(b1Rows, k1));
+    das::IndexedNnbTablebase inTb;
+    writeAndLoadConstNnbTestTb(tmpDir, "ply3_in_tb.nnb.tb.bin", das::RngMode::Uniform, 0.995,
+                               das::DiscountMode::PerPiece, {k1}, {5.0}, inTb);
+    das::HybridNnbOptions20 optsPly3{};
+    optsPly3.allOutPly2TopK = das::ALL_OUT_PLY2_ALL_MOVES;
+    optsPly3.allOutPly3BeamK1 = 9;
+    optsPly3.allOutPly3BeamK2 = 20;
+    const auto chIn =
+        das::chooseHybridNnbMove20(empty, 1, das::GRAVITY_L19, 0.995, das::DiscountMode::PerPiece,
+                                   &inTb, &flatNn, 0.15, pl, optsPly3);
+    CHECK(chIn.hasMove);
+    CHECK(chIn.anyInTb);
+    CHECK(!chIn.usedPly2);
+    CHECK(!chIn.usedPly3);
+
+    das::BoardKey k2{};
+    REQUIRE(das::encodeBoardKey(b2Rows, k2));
+    das::IndexedNnbTablebase ply2HitTb;
+    writeAndLoadConstNnbTestTb(tmpDir, "ply3_ply2_hit.nnb.tb.bin", das::RngMode::Uniform, 0.995,
+                               das::DiscountMode::PerPiece, {k2}, {10.0}, ply2HitTb);
+    const auto chP2 =
+        das::chooseHybridNnbMove20(empty, 1, das::GRAVITY_L19, 0.995, das::DiscountMode::PerPiece,
+                                   &ply2HitTb, &flatNn, 0.15, pl, optsPly3);
+    CHECK(chP2.hasMove);
+    CHECK(chP2.allOut);
+    CHECK(chP2.usedPly2);
+    CHECK(chP2.ply2HasTbBranch);
+    CHECK(!chP2.usedPly3);
+    CHECK(!chP2.ply3HasTbBranch);
+  }
+
+  // 2. Ply-3 TB re-entry discovery + exact 3-ply expectimax value + K1/K2 beam truncation.
+  {
+    das::HybridNnbOptions20 optsPly2Only{};
+    optsPly2Only.allOutPly2TopK = das::ALL_OUT_PLY2_ALL_MOVES;
+    const auto ch2 =
+        das::chooseHybridNnbMove20(empty, 1, das::GRAVITY_L19, 0.995, das::DiscountMode::PerPiece,
+                                   &ply3Tb, &flatNn, 0.15, pl, optsPly2Only);
+    CHECK(ch2.hasMove);
+    CHECK(ch2.allOut);
+    CHECK(ch2.usedPly2);
+    CHECK(!ch2.ply2HasTbBranch);
+    CHECK(!ch2.usedPly3);
+    CHECK(ch2.move.x != 6);
+
+    das::HybridNnbOptions20 optsPly3{};
+    optsPly3.allOutPly2TopK = das::ALL_OUT_PLY2_ALL_MOVES;
+    optsPly3.allOutPly3BeamK1 = 9;
+    optsPly3.allOutPly3BeamK2 = 32;
+    const auto ch3 =
+        das::chooseHybridNnbMove20(empty, 1, das::GRAVITY_L19, 0.995, das::DiscountMode::PerPiece,
+                                   &ply3Tb, &flatNn, 0.15, pl, optsPly3);
+    CHECK(ch3.hasMove);
+    CHECK(ch3.allOut);
+    CHECK(ch3.usedPly2);
+    CHECK(!ch3.ply2HasTbBranch);
+    CHECK(ch3.usedPly3);
+    CHECK(ch3.ply3HasTbBranch);
+    CHECK(ch3.move.x == 6);
+    const double g = 0.995;
+    const double gOut = g * 0.85;
+    const double branchHit = g * ((1.0 / 7.0) * (g * 20.0) + (6.0 / 7.0) * gOut);
+    const double branchMiss = g * gOut;
+    const double expVal = g * ((2.0 / 7.0) * branchHit + (5.0 / 7.0) * branchMiss);
+    CHECK(std::abs(ch3.chosenScore - expVal) < 1e-5);
+
+    das::HybridNnbOptions20 optsK1 = optsPly3;
+    optsK1.allOutPly3BeamK1 = 1;
+    const auto chK1 =
+        das::chooseHybridNnbMove20(empty, 1, das::GRAVITY_L19, 0.995, das::DiscountMode::PerPiece,
+                                   &ply3Tb, &flatNn, 0.15, pl, optsK1);
+    CHECK(chK1.hasMove);
+    CHECK(chK1.usedPly3);
+    CHECK(!chK1.ply3HasTbBranch);
+    CHECK(chK1.move.x == pl.data[0].x);
+
+    das::HybridNnbOptions20 optsK2 = optsPly3;
+    optsK2.allOutPly3BeamK2 = 1;
+    const auto chK2 =
+        das::chooseHybridNnbMove20(empty, 1, das::GRAVITY_L19, 0.995, das::DiscountMode::PerPiece,
+                                   &ply3Tb, &flatNn, 0.15, pl, optsK2);
+    CHECK(chK2.hasMove);
+    CHECK(chK2.usedPly3);
+    CHECK(!chK2.ply3HasTbBranch);
+  }
+
+  // 3. Exact 3-ply NES Markov weighting P(n | cur) * P(n2 | n) and prev=n2 TB slot lookup.
+  {
+    const das::TinyDasNet zeroNn7 = makeConstNnbTestNet(das::RngMode::Nes, 0.0f, 913ULL);
+    das::findPlacements10Hz(empty, 1 /* O */, das::GRAVITY_L19, pl);
+    const int idxLeft = findNnbPlacementIdx(pl, -1);
+    REQUIRE(idxLeft >= 0);
+    uint16_t a1[das::BOARD_ROWS], a2[das::BOARD_ROWS], a3[das::BOARD_ROWS];
+    das::applyPlacement20(empty, 1, pl.data[idxLeft].rot, pl.data[idxLeft].x, pl.data[idxLeft].y,
+                          a1);
+    das::PlacementList plA2, plA3;
+    das::findPlacements10Hz(das::Board20::fromRows(a1), 1 /* O */, das::GRAVITY_L19, plA2);
+    const int idxA2 = findNnbPlacementIdx(plA2, 1);
+    REQUIRE(idxA2 >= 0);
+    das::applyPlacement20(das::Board20::fromRows(a1), 1, plA2.data[idxA2].rot, plA2.data[idxA2].x,
+                          plA2.data[idxA2].y, a2);
+    das::findPlacements10Hz(das::Board20::fromRows(a2), 1 /* O */, das::GRAVITY_L19, plA3);
+    const int idxA3 = findNnbPlacementIdx(plA3, 0);
+    REQUIRE(idxA3 >= 0);
+    das::applyPlacement20(das::Board20::fromRows(a2), 1, plA3.data[idxA3].rot, plA3.data[idxA3].x,
+                          plA3.data[idxA3].y, a3);
+    das::BoardKey kA{};
+    REQUIRE(das::encodeBoardKey(a3, kA));
+
+    das::PlacementList plT, plZ2;
+    das::findPlacements10Hz(b1, 4 /* T */, das::GRAVITY_L19, plT);
+    const int idxT = findNnbPlacementIdx(plT, -1, 2);
+    REQUIRE(idxT > 0);
+    uint16_t b2TRows[das::BOARD_ROWS], b3TZRows[das::BOARD_ROWS];
+    das::applyPlacement20(b1, 4, plT.data[idxT].rot, plT.data[idxT].x, plT.data[idxT].y, b2TRows);
+    const das::Board20 b2T = das::Board20::fromRows(b2TRows);
+    das::findPlacements10Hz(b2T, 6 /* Z */, das::GRAVITY_L19, plZ2);
+    const int idxZ2 = findNnbPlacementIdx(plZ2, 2, 0);
+    REQUIRE(idxZ2 > 0);
+    das::applyPlacement20(b2T, 6, plZ2.data[idxZ2].rot, plZ2.data[idxZ2].x, plZ2.data[idxZ2].y,
+                          b3TZRows);
+    das::BoardKey kB{};
+    REQUIRE(das::encodeBoardKey(b3TZRows, kB));
+    CHECK(kA != kB);
+
+    std::vector<double> nesVals(2 * das::NUM_PIECES, 0.0);
+    nesVals[1 /* O */] = 20.0;
+    nesVals[das::NUM_PIECES + 6 /* Z */] = 20.0;
+    nesVals[das::NUM_PIECES + 4 /* T */] = 5.0;
+    nesVals[das::NUM_PIECES + 1 /* O */] = 1.0;
+
+    das::IndexedNnbTablebase nesTb;
+    writeAndLoadNnbTestTb(tmpDir, "ply3_nes_markov.nnb.tb.bin", das::RngMode::Nes, 0.995,
+                          das::DiscountMode::PerPiece, {kA, kB}, nesVals, nesTb);
+
+    das::HybridNnbOptions20 optsNes{};
+    optsNes.allOutPly2TopK = das::ALL_OUT_PLY2_ALL_MOVES;
+    optsNes.allOutPly3BeamK1 = 9;
+    optsNes.allOutPly3BeamK2 = 32;
+    const auto chNes = das::chooseHybridNnbMove20(empty, 1 /* O */, das::GRAVITY_L19, 0.995,
+                                                  das::DiscountMode::PerPiece, &nesTb, &zeroNn7,
+                                                  0.15, pl, optsNes);
+    CHECK(chNes.hasMove);
+    CHECK(chNes.allOut);
+    CHECK(chNes.usedPly2);
+    CHECK(!chNes.ply2HasTbBranch);
+    CHECK(chNes.usedPly3);
+    CHECK(chNes.ply3HasTbBranch);
+    CHECK(chNes.move.x == 6);
+    const double g = 0.995;
+    const double pOT = das::pieceTransitionProb(das::RngMode::Nes, 1, 4);
+    const double pTZ = das::pieceTransitionProb(das::RngMode::Nes, 4, 6);
+    const double pOZ = das::pieceTransitionProb(das::RngMode::Nes, 1, 6);
+    const double pZT = das::pieceTransitionProb(das::RngMode::Nes, 6, 4);
+    CHECK(pTZ != pOZ);
+    const double expNes = g * g * g * (pOT * pTZ * 20.0 + pOZ * pZT * 5.0);
+    CHECK(std::abs(chNes.chosenScore - expNes) < 1e-5);
+  }
+
+  // 4. Non-vacuous 3-ply forced spawn-death avoidance under all-negative NNUE (-2.0 everywhere).
+  {
+    uint16_t shaftRows[das::BOARD_ROWS] = {};
+    for (int r = 0; r < das::BOARD_ROWS; ++r) {
+      if (r < 4) {
+        shaftRows[r] = 0x187U;
+      } else if (r < 8) {
+        shaftRows[r] = 0x1EFU;
+      } else {
+        shaftRows[r] = 0x3FFU;
+      }
+    }
+    const das::Board20 shaft = das::Board20::fromRows(shaftRows);
+    das::findPlacements10Hz(shaft, 0 /* I */, das::GRAVITY_L19, pl);
+    REQUIRE(pl.count >= 2);
+    REQUIRE(pl.data[0].rot == 0);
+
+    das::HybridNnbOptions20 opts2Only{};
+    opts2Only.allOutPly2TopK = das::ALL_OUT_PLY2_ALL_MOVES;
+    const auto ch2Only = das::chooseHybridNnbMove20(shaft, 0 /* I */, das::GRAVITY_L19, 0.995,
+                                                    das::DiscountMode::PerPiece, nullptr, &negNn,
+                                                    0.15, pl, opts2Only);
+    CHECK(ch2Only.hasMove);
+    CHECK(ch2Only.allOut);
+    CHECK(ch2Only.usedPly2);
+    CHECK(!ch2Only.usedPly3);
+    CHECK(ch2Only.linesCleared == 0);
+    CHECK(ch2Only.move.rot == 0);
+    CHECK(ch2Only.chosenScore == 0.0);
+
+    das::HybridNnbOptions20 optsDeath{};
+    optsDeath.allOutPly2TopK = das::ALL_OUT_PLY2_ALL_MOVES;
+    optsDeath.allOutPly3BeamK1 = 16;
+    optsDeath.allOutPly3BeamK2 = 32;
+    const auto chSafe = das::chooseHybridNnbMove20(shaft, 0 /* I */, das::GRAVITY_L19, 0.995,
+                                                   das::DiscountMode::PerPiece, nullptr, &negNn,
+                                                   0.15, pl, optsDeath);
+    CHECK(chSafe.hasMove);
+    CHECK(chSafe.allOut);
+    CHECK(chSafe.usedPly2);
+    CHECK(chSafe.usedPly3);
+    CHECK(chSafe.linesCleared == 0);
+    CHECK(chSafe.move.rot == 1);
+    CHECK(chSafe.chosenScore == 0.0);
+  }
+}
+
+TEST_CASE("NNB Distillation end-to-end: Uniform & NES sampling, training, evaluation, guided "
+          "invariants, & NaN guards") {
+  const ScopedNnbTestTempDir tmp("sr_das_tb_test_nnb_distill_e2e");
+  const std::filesystem::path &tmpDir = tmp.path;
+
+  const auto keys = buildSmallNnbCycleTestKeys();
+
+  for (auto rngMode : {das::RngMode::Uniform, das::RngMode::Nes}) {
+    das::SolveConfig20 scfg{};
+    scfg.rngMode = rngMode;
+    scfg.level = 19;
+    scfg.gamma = 0.96;
+    scfg.discountMode = das::DiscountMode::PerLine;
+    scfg.tolerance = 1e-10;
+    scfg.minParallelBoards = 1;
+    scfg.numThreads = 2;
+    scfg.verbose = false;
+
+    const auto solved = das::solve20NnbMPI(keys, scfg);
+    REQUIRE(solved.ok);
+    CHECK(solved.converged);
+
+    const std::string tbPath =
+        (tmpDir / (rngMode == das::RngMode::Uniform ? "distill_u.tb" : "distill_n.tb")).string();
+    const auto hdr = das::makeNnbHeader(keys.size(), rngMode, 19, 0.96, das::DiscountMode::PerLine,
+                                        solved.emptyBoardValue, solved.bellmanResidual);
+    REQUIRE(das::writeNnbTablebase(tbPath, hdr, keys, solved.values));
+
+    das::IndexedNnbTablebase tb;
+    REQUIRE(tb.load(tbPath));
+
+    das::NnbDistillSampleConfig20 sampleCfg{};
+    sampleCfg.numGames = 200;
+    sampleCfg.maxDecisions = 127;
+    sampleCfg.maxPiecesPerGame = 50;
+    sampleCfg.numThreads = 4;
+    sampleCfg.baseSeed = 50000ULL + static_cast<uint64_t>(rngMode);
+
+    std::vector<das::LabeledDecision20> trainData;
+    das::NnbDistillSampleStats20 st{};
+    das::sampleDistillDatasetNnb20(tb, nullptr, sampleCfg, trainData, st);
+
+    REQUIRE(trainData.size() == 127U);
+    CHECK(st.decisions == trainData.size());
+    CHECK(st.withRanking > 0);
+
+    size_t chkParent = 0, chkRank = 0, chkSup = 0, chkTerm = 0;
+    for (const auto &d : trainData) {
+      if (d.boardInTb) {
+        ++chkParent;
+      }
+      if (d.hasRankingSignal) {
+        ++chkRank;
+      }
+      for (const auto &mv : d.moves) {
+        CHECK(mv.superviseChildVal);
+        ++chkSup;
+        das::BoardKey k{};
+        const bool fits = das::encodeBoardKey(mv.afterRows.data(), k);
+        const bool inTb = fits && (tb.findBoardId(k) != das::INVALID_BOARD_ID);
+        if (mv.isTerminal) {
+          ++chkTerm;
+          CHECK(!inTb);
+          CHECK((!fits || !das::anyPieceHasLegalMove10Hz(mv.afterRows.data(), das::GRAVITY_L19)));
+          CHECK(mv.childValTarget == 0.0);
+        } else {
+          CHECK(inTb);
+        }
+      }
+    }
+    CHECK(st.parentInTb == chkParent);
+    CHECK(st.withRanking == chkRank);
+    CHECK(st.supervisedChildren == chkSup);
+    CHECK(st.terminalChildren == chkTerm);
+
+    constexpr int outDim = das::NUM_PIECES;
+    das::TinyDasNet initNet;
+    initNet.initRandom(16, 8, rngMode, 7777ULL + static_cast<uint64_t>(rngMode), outDim, false,
+                       das::NN_FEATURE_VERSION_V3, das::PlayMode::NoNextBox, 19U);
+    const auto before =
+        das::evaluateNnOnDecisions20(initNet, trainData, 0.96, nullptr, das::DiscountMode::PerLine);
+    CHECK(std::isfinite(before.valMae));
+    CHECK(std::isfinite(before.valRmse));
+
+    das::NnTrainConfig20 tcfg{};
+    tcfg.h1 = 16;
+    tcfg.h2 = 8;
+    tcfg.outDim = outDim;
+    tcfg.playMode = das::PlayMode::NoNextBox;
+    tcfg.featureVersion = das::NN_FEATURE_VERSION_V3;
+    tcfg.level = 19U;
+    tcfg.gamma = 0.96;
+    tcfg.discountMode = das::DiscountMode::PerLine;
+    tcfg.epochs = 12;
+    tcfg.batchSize = 16;
+    tcfg.lr = 1e-2;
+    tcfg.minLr = 1e-3;
+    tcfg.verbose = false;
+    tcfg.numThreads = 2;
+    tcfg.seed = 8888ULL + static_cast<uint64_t>(rngMode);
+
+    das::TinyDasNet net = das::trainTinyDasNet(trainData, trainData, rngMode, tcfg, &initNet);
+    const auto after =
+        das::evaluateNnOnDecisions20(net, trainData, 0.96, nullptr, das::DiscountMode::PerLine);
+    const auto cal = das::evaluateNnCalibration20(net, trainData, 2);
+    CHECK(std::isfinite(after.valMae));
+    CHECK(std::isfinite(after.valRmse));
+    CHECK(after.valMae < before.valMae);
+    CHECK(after.valRmse < before.valRmse);
+    CHECK(cal.all.outputs > 0);
+
+    std::vector<das::LabeledDecision20> guidedData;
+    das::NnbDistillSampleStats20 gst{};
+    das::sampleDistillDatasetNnb20(tb, &net, sampleCfg, guidedData, gst);
+    CHECK(!guidedData.empty());
+    CHECK(gst.decisions == guidedData.size());
+    for (const auto &d : guidedData) {
+      for (const auto &mv : d.moves) {
+        CHECK(mv.superviseChildVal);
+        das::BoardKey k{};
+        const bool fits = das::encodeBoardKey(mv.afterRows.data(), k);
+        const bool inTb = fits && (tb.findBoardId(k) != das::INVALID_BOARD_ID);
+        if (!inTb) {
+          CHECK(mv.isTerminal);
+          CHECK((!fits || !das::anyPieceHasLegalMove10Hz(mv.afterRows.data(), das::GRAVITY_L19)));
+        }
+      }
+    }
+
+    net.params[net.offB3()] = 1e30f;
+    CHECK(!net.scaledOutputCopy(1e20f).isLoaded());
+    net.params[net.offB3()] = std::numeric_limits<float>::quiet_NaN();
+    const auto nanMetrics =
+        das::evaluateNnOnDecisions20(net, trainData, 0.96, nullptr, das::DiscountMode::PerLine);
+    CHECK(std::isnan(nanMetrics.valMae));
+    CHECK(std::isnan(nanMetrics.valRmse));
+  }
+}
+
+TEST_CASE("NNB Dig suite playability, SRDIG002/SRDIGT02 hostile guards, rollout rank-source, & v3 "
+          "feature geometry") {
+  const ScopedNnbTestTempDir tmp("sr_das_tb_test_nnb_dig_and_v3_geom");
+  const std::filesystem::path &tmpDir = tmp.path;
+
+  // 1. isPlayableDigStateNnb20 (clean, >=10-hole !fitsKey, cases a/b/c) & SRDIG002 hostile guards.
+  {
+    das::DigState20 s0{};
+    s0.rows[18] = 0x3F0U;
+    s0.rows[19] = 0x3E0U;
+    s0.curPiece = 4;
+    s0.prevPiece = 1;
+    s0.nextPiece = -1;
+    s0.dasCharge = static_cast<int8_t>(das::DAS_MAX_CHARGE);
+    s0.maxHeight = das::boardMaxHeight20(s0.rows);
+    s0.numHoles = das::countBoardHoles20(s0.rows);
+    s0.sourceGame = 7U;
+    CHECK(s0.maxHeight == 2);
+    CHECK(s0.numHoles == 1);
+    CHECK(das::isPlayableDigStateNnb20(das::Board20::fromRows(s0.rows), s0.curPiece,
+                                       das::GRAVITY_L19));
+
+    das::DigState20 s1{};
+    for (int r = 8; r < das::BOARD_ROWS; ++r) {
+      s1.rows[r] = (r == 8) ? 0x3FEU : 0x2AAU;
+    }
+    s1.curPiece = 0;
+    s1.prevPiece = -1;
+    s1.nextPiece = -1;
+    s1.dasCharge = static_cast<int8_t>(das::DAS_MAX_CHARGE);
+    s1.maxHeight = das::boardMaxHeight20(s1.rows);
+    s1.numHoles = das::countBoardHoles20(s1.rows);
+    s1.sourceGame = 42U;
+    CHECK(s1.maxHeight == 12);
+    CHECK(s1.numHoles >= 10);
+    das::BoardKey k1{};
+    CHECK(!das::encodeBoardKey(s1.rows, k1));
+    CHECK(das::isPlayableDigStateNnb20(das::Board20::fromRows(s1.rows), s1.curPiece,
+                                       das::GRAVITY_L19));
+
+    // Case (a): 0 legal moves (solid board).
+    uint16_t deadRows[das::BOARD_ROWS];
+    std::fill(deadRows, deadRows + das::BOARD_ROWS, das::FULL_ROW_MASK);
+    CHECK(!das::isPlayableDigStateNnb20(das::Board20::fromRows(deadRows), 0, das::GRAVITY_L19));
+
+    // Case (b): Exactly 1 legal move (O-piece trapped in 2-wide center shaft cols 4..5).
+    uint16_t oneMoveRows[das::BOARD_ROWS];
+    std::fill(oneMoveRows, oneMoveRows + das::BOARD_ROWS, static_cast<uint16_t>(0x3CFU));
+    const das::Board20 oneMoveBoard = das::Board20::fromRows(oneMoveRows);
+    das::PlacementList plCheck;
+    das::findPlacements10Hz(oneMoveBoard, 1 /* O */, das::GRAVITY_L19, plCheck);
+    CHECK(plCheck.count == 1);
+    CHECK(!das::isPlayableDigStateNnb20(oneMoveBoard, 1 /* O */, das::GRAVITY_L19));
+
+    // Case (c): >=2 legal ply-1 moves, but every landing blocks spawn so all 7 next pieces die.
+    uint16_t ply2DeadRows[das::BOARD_ROWS];
+    ply2DeadRows[0] = 0x000U;
+    for (int r = 1; r < das::BOARD_ROWS; ++r) {
+      ply2DeadRows[r] = 0x3FEU;
+    }
+    const das::Board20 ply2DeadBoard = das::Board20::fromRows(ply2DeadRows);
+    das::findPlacements10Hz(ply2DeadBoard, 0 /* I */, das::GRAVITY_L19, plCheck);
+    CHECK(plCheck.count >= 2);
+    CHECK(!das::isPlayableDigStateNnb20(ply2DeadBoard, 0 /* I */, das::GRAVITY_L19));
+
+    const auto hdr = das::makeDigSuiteHeaderNnb(2U, 19, das::RngMode::Nes,
+                                                das::DiscountMode::PerLine, 0.95, 40000000ULL);
+    const std::string path = (tmpDir / "test_nnb_dig.dig.bin").string();
+    std::string err;
+    REQUIRE(das::writeDigSuite(path, hdr, {s0, s1}, &err));
+    das::DigSuiteHeaderV2 loadedHdr{};
+    std::vector<das::DigState20> loaded;
+    REQUIRE(das::loadDigSuite(path, loadedHdr, loaded, &err));
+    CHECK(loadedHdr.count == 2U);
+    REQUIRE(loaded.size() == 2U);
+    CHECK(std::memcmp(&loaded[0], &s0, sizeof(s0)) == 0);
+    CHECK(std::memcmp(&loaded[1], &s1, sizeof(s1)) == 0);
+
+    const std::string badPath = (tmpDir / "bad_nnb_dig.dig.bin").string();
+    {
+      das::DigState20 badBits = s0;
+      badBits.rows[19] = 0x400U;
+      CHECK(!das::writeDigSuite(badPath, hdr, {badBits, s1}, &err));
+      das::DigState20 fullRow = s0;
+      fullRow.rows[19] = das::FULL_ROW_MASK;
+      CHECK(!das::writeDigSuite(badPath, hdr, {fullRow, s1}, &err));
+      das::DigState20 badPiece = s0;
+      badPiece.curPiece = 7;
+      CHECK(!das::writeDigSuite(badPath, hdr, {badPiece, s1}, &err));
+      das::DigSuiteHeaderV2 badMagic = hdr;
+      badMagic.magic[7] = '9';
+      CHECK(!das::writeDigSuite(badPath, badMagic, {s0, s1}, &err));
+      das::DigSuiteHeaderV2 badRtField = hdr;
+      badRtField.reactionTimeFrames = 1U;
+      CHECK(!das::writeDigSuite(badPath, badRtField, {s0, s1}, &err));
+    }
+
+    auto writeRaw = [&](const das::DigSuiteHeaderV2 &h, const std::vector<das::DigState20> &v,
+                        size_t extraBytes = 0) {
+      std::ofstream out(badPath, std::ios::binary | std::ios::trunc);
+      out.write(reinterpret_cast<const char *>(&h), sizeof(h));
+      if (!v.empty()) {
+        out.write(reinterpret_cast<const char *>(v.data()),
+                  static_cast<std::streamsize>(v.size() * sizeof(das::DigState20)));
+      }
+      for (size_t i = 0; i < extraBytes; ++i) {
+        out.put('\0');
+      }
+    };
+    auto checkHostilePreserves = [&]() {
+      CHECK(!das::loadDigSuite(badPath, loadedHdr, loaded, &err));
+      CHECK(loadedHdr.count == 2U);
+      REQUIRE(loaded.size() == 2U);
+      CHECK(std::memcmp(&loaded[0], &s0, sizeof(s0)) == 0);
+    };
+    {
+      auto h = hdr;
+      h.magic[0] = 'X';
+      writeRaw(h, {s0, s1});
+      checkHostilePreserves();
+    }
+    {
+      auto h = hdr;
+      h.version = 99U;
+      writeRaw(h, {s0, s1});
+      checkHostilePreserves();
+    }
+    {
+      auto h = hdr;
+      h.count = 0U;
+      writeRaw(h, {});
+      checkHostilePreserves();
+    }
+    {
+      auto h = hdr;
+      h.numDasBuckets = 2U;
+      writeRaw(h, {s0, s1});
+      checkHostilePreserves();
+    }
+    {
+      auto h = hdr;
+      h.gamma = std::numeric_limits<double>::quiet_NaN();
+      writeRaw(h, {s0, s1});
+      checkHostilePreserves();
+    }
+    {
+      writeRaw(hdr, {s0, s1}, 1);
+      checkHostilePreserves();
+    }
+    {
+      auto badBits = s0;
+      badBits.rows[19] = 0x400U;
+      writeRaw(hdr, {badBits, s1});
+      checkHostilePreserves();
+    }
+    {
+      auto fullRow = s0;
+      fullRow.rows[19] = das::FULL_ROW_MASK;
+      writeRaw(hdr, {fullRow, s1});
+      checkHostilePreserves();
+    }
+    {
+      auto badPrev = s0;
+      badPrev.prevPiece = 7;
+      writeRaw(hdr, {badPrev, s1});
+      checkHostilePreserves();
+    }
+  }
+
+  // 2. SRDIGT02 NNB hostile guards, Bellman vs Rollout rank-source, defensive tier=0 DigVal,
+  //    and evalPostLockExpectimax2PlyBeam direct TB short-circuit.
+  {
+    das::DigTeacherDataset ds{};
+    das::DigTeacherDecisionRec d0{};
+    d0.rows[18] = 0x3F0U;
+    d0.rows[19] = 0x3E0U;
+    d0.moveOffset = 0U;
+    d0.moveCount = 2U;
+    d0.curPiece = 4;
+    d0.nextPiece = -1;
+    d0.dasCharge = static_cast<int8_t>(das::DAS_MAX_CHARGE);
+    d0.crisisTier = 1U;
+    d0.hasRolloutQ = 0U;
+    d0.sourceGame = 0U;
+    d0.vParentBellman = 2.1f;
+
+    das::DigTeacherDecisionRec d1{};
+    for (int r = 8; r < das::BOARD_ROWS; ++r) {
+      d1.rows[r] = (r == 8) ? 0x3FEU : 0x2AAU;
+    }
+    d1.moveOffset = 2U;
+    d1.moveCount = 2U;
+    d1.curPiece = 0;
+    d1.nextPiece = -1;
+    d1.dasCharge = static_cast<int8_t>(das::DAS_MAX_CHARGE);
+    d1.crisisTier = 3U;
+    d1.hasRolloutQ = 1U;
+    d1.sourceGame = 1U;
+    d1.vParentBellman = 1.4f;
+
+    das::DigTeacherMoveRec m0{};
+    m0.afterRows[19] = 0x3E0U;
+    m0.linesCleared = 1U;
+    m0.flags = das::DIG_MOVE_FLAG_IN_TB | das::DIG_MOVE_FLAG_SUPERVISED;
+    m0.contBellman = 2.10f;
+    m0.qBellman = 2.0283333f;
+
+    das::DigTeacherMoveRec m1{};
+    m1.afterRows[18] = 0x3F0U;
+    m1.afterRows[19] = 0x3E0U;
+    m1.flags = das::DIG_MOVE_FLAG_SUPERVISED;
+    m1.contBellman = 1.50f;
+    m1.qBellman = 1.50f;
+
+    das::DigTeacherMoveRec m2{};
+    std::memcpy(m2.afterRows, d1.rows, sizeof(d1.rows));
+    m2.flags = das::DIG_MOVE_FLAG_SUPERVISED;
+    m2.contBellman = 1.40f;
+    m2.qBellman = 1.40f;
+    m2.qRollout = 0.80f;
+
+    das::DigTeacherMoveRec m3{};
+    m3.afterRows[17] = 0x3FEU;
+    m3.afterRows[18] = 0x2AAU;
+    m3.afterRows[19] = 0x2AAU;
+    m3.linesCleared = 1U;
+    m3.flags = das::DIG_MOVE_FLAG_SUPERVISED;
+    m3.contBellman = 1.10f;
+    m3.qBellman = 1.0783333f;
+    m3.qRollout = 1.65f;
+
+    ds.decisions = {d0, d1};
+    ds.moves = {m0, m1, m2, m3};
+    ds.header = das::makeDigTeacherHeaderNnb(
+        2U, 4U, 19, das::RngMode::Nes, das::DiscountMode::PerLine, 0.95, 60000000ULL, 10U, 64U);
+    const std::string path = (tmpDir / "test_nnb_teacher.bin").string();
+    std::string err;
+    REQUIRE(das::writeDigTeacherDataset(path, ds, &err));
+    das::DigTeacherDataset loaded{};
+    REQUIRE(das::loadDigTeacherDataset(path, loaded, &err));
+    CHECK(std::memcmp(&loaded.decisions[1], &d1, sizeof(d1)) == 0);
+    CHECK(std::memcmp(&loaded.moves[2], &m2, sizeof(m2)) == 0);
+
+    const std::string badPath = (tmpDir / "bad_nnb_teacher.bin").string();
+    {
+      auto badNeg = ds;
+      badNeg.moves[0].contBellman = -0.1f;
+      CHECK(!das::writeDigTeacherDataset(badPath, badNeg, &err));
+      auto badFull = ds;
+      badFull.moves[1].afterRows[19] = das::FULL_ROW_MASK;
+      CHECK(!das::writeDigTeacherDataset(badPath, badFull, &err));
+      auto badOff = ds;
+      badOff.decisions[1].moveOffset = 3U;
+      CHECK(!das::writeDigTeacherDataset(badPath, badOff, &err));
+    }
+    auto writeRawT = [&](const das::DigTeacherDataset &x, size_t extra = 0) {
+      std::ofstream out(badPath, std::ios::binary | std::ios::trunc);
+      out.write(reinterpret_cast<const char *>(&x.header), sizeof(x.header));
+      out.write(
+          reinterpret_cast<const char *>(x.decisions.data()),
+          static_cast<std::streamsize>(x.decisions.size() * sizeof(das::DigTeacherDecisionRec)));
+      out.write(reinterpret_cast<const char *>(x.moves.data()),
+                static_cast<std::streamsize>(x.moves.size() * sizeof(das::DigTeacherMoveRec)));
+      for (size_t i = 0; i < extra; ++i) {
+        out.put('\0');
+      }
+    };
+    auto checkHostilePreservesT = [&]() {
+      CHECK(!das::loadDigTeacherDataset(badPath, loaded, &err));
+      CHECK(loaded.header.numDecisions == 2U);
+      CHECK(loaded.decisions.size() == 2U);
+      CHECK(loaded.moves.size() == 4U);
+    };
+    {
+      auto x = ds;
+      x.header.magic[7] = '9';
+      writeRawT(x);
+      checkHostilePreservesT();
+    }
+    {
+      auto x = ds;
+      x.header.reserved0 = 1U;
+      writeRawT(x);
+      checkHostilePreservesT();
+    }
+    {
+      auto x = ds;
+      x.moves[2].qRollout = std::numeric_limits<float>::quiet_NaN();
+      writeRawT(x);
+      checkHostilePreservesT();
+    }
+    {
+      writeRawT(ds, 1);
+      checkHostilePreservesT();
+    }
+
+    std::vector<das::LabeledDecision20> trBell, vaBell, trRoll, vaRoll;
+    std::vector<uint8_t> vaTiers;
+    das::DigTeacherSplitStats stBell{}, stRoll{};
+    das::splitDigTeacherToLabeled(loaded, das::DigRankSource::Bellman, 2U, trBell, vaBell, &vaTiers,
+                                  &stBell);
+    das::splitDigTeacherToLabeled(loaded, das::DigRankSource::Rollout, 2U, trRoll, vaRoll, nullptr,
+                                  &stRoll);
+    REQUIRE(trBell.size() == 1U);
+    REQUIRE(vaBell.size() == 1U);
+    REQUIRE(vaTiers.size() == 1U);
+    CHECK(vaTiers[0] == 1U);
+    CHECK(stBell.rolloutRankedCount == 0U);
+    CHECK(stRoll.rolloutRankedCount == 1U);
+    CHECK(std::abs(trBell[0].moves[0].qStar - 1.40) < 1e-5);
+    CHECK(std::abs(trRoll[0].moves[0].qStar - 0.80) < 1e-5);
+    CHECK(std::abs(trRoll[0].moves[1].qStar - 1.65) < 1e-5);
+    CHECK(std::abs(trRoll[0].moves[0].childValTarget - 1.40) < 1e-5);
+    CHECK(std::abs(trRoll[0].moves[1].childValTarget - 1.10) < 1e-5);
+
+    std::vector<das::LabeledDecision20> trAll, vaNone;
+    das::splitDigTeacherToLabeled(loaded, das::DigRankSource::Bellman, 0U, trAll, vaNone);
+    CHECK(trAll.size() == 2U);
+    CHECK(vaNone.empty());
+
+    das::TinyDasNet net;
+    net.initRandom(8, 6, das::RngMode::Nes, 7777ULL, das::NUM_PIECES, false,
+                   das::NN_FEATURE_VERSION_V3, das::PlayMode::NoNextBox, 19U);
+    const auto rep =
+        das::evaluateDigTeacherSplit(net, vaBell, vaTiers, 0.95, das::DiscountMode::PerLine, 2);
+    CHECK(rep.all.decisions == 1U);
+    CHECK(rep.all.children == 2U);
+    CHECK(std::isfinite(rep.all.childMae));
+    CHECK(rep.tier[1].decisions == 1U);
+    const std::vector<uint8_t> zeroTier = {0U};
+    const auto repZero =
+        das::evaluateDigTeacherSplit(net, vaBell, zeroTier, 0.95, das::DiscountMode::PerLine, 1);
+    CHECK(repZero.all.decisions == 1U);
+    CHECK(repZero.all.children == 2U);
+
+    // Direct TB short-circuit & anyBestTb propagation in evalPostLockExpectimax2PlyBeam.
+    const das::Board20 empty = das::Board20::empty();
+    das::PlacementList plO;
+    das::findPlacements10Hz(empty, 1 /* O */, das::GRAVITY_L19, plO);
+    uint16_t rO[das::BOARD_ROWS];
+    das::applyPlacement20(empty, 1, plO.data[0].rot, plO.data[0].x, plO.data[0].y, rO);
+    das::BoardKey kO{};
+    REQUIRE(das::encodeBoardKey(rO, kO));
+    std::vector<double> valsO(das::NUM_PIECES, 0.0);
+    valsO[1 /* O */] = 10.0;
+    das::IndexedNnbTablebase tbO;
+    writeAndLoadNnbTestTb(tmpDir, "beam2ply_tb_shortcircuit.nnb.tb.bin", das::RngMode::Nes, 0.95,
+                          das::DiscountMode::PerLine, {kO}, valsO, tbO);
+    const das::TinyDasNet zeroNn = makeConstNnbTestNet(das::RngMode::Nes, 0.0f, 925ULL);
+    das::HybridNnbOptions20 hOpts{};
+    das::detail::HybridSearchCtx20<das::IndexedNnbTablebase> ctx{};
+    ctx.disc = das::StepDiscountTable20::make(0.95, das::DiscountMode::PerLine);
+    ctx.tb = &tbO;
+    ctx.nn = &zeroNn;
+    ctx.opts = &hOpts;
+    ctx.clampedMargin = 0.05;
+    ctx.gravity = das::GRAVITY_L19;
+    ctx.modelRng = das::RngMode::Nes;
+    ctx.hasTb = true;
+    ctx.hasNn = true;
+    ctx.needKey = true;
+    ctx.finiteMargin = true;
+    const auto ex = das::detail::evalPostLockExpectimax2PlyBeam(empty, 4 /* T */, ctx, 2);
+    const double pTO = das::pieceTransitionProb(das::RngMode::Nes, 4, 1);
+    const double expectedQ = pTO * ctx.disc.f[0] * 10.0;
+    CHECK(ex.anyBestTb);
+    CHECK(std::abs(ex.expGrounded - expectedQ) < 1e-5);
+    CHECK(std::abs(ex.expNonNeg - expectedQ) < 1e-5);
+  }
+
+  // 3. Exact featureVersion=3 digout/surface/Swiss-cheese/envelope feature geometry checks.
+  {
+    auto nearF = [](float a, float b) { return std::abs(a - b) < 1e-5f; };
+    auto bit = [](int c) -> uint16_t { return static_cast<uint16_t>(1U << (9 - c)); };
+    auto makeRow = [](const char (&s)[11]) -> uint16_t {
+      uint16_t m = 0U;
+      for (int c = 0; c < 10; ++c) {
+        if (s[c] == '#') {
+          m |= static_cast<uint16_t>(1U << (9 - c));
+        }
+      }
+      return m;
+    };
+
+    // 3a: Clean empty board v2==v3 prefix & all appended slots 0 except FLAT_SPOTS_OFF==1.
+    {
+      uint16_t empty[das::BOARD_ROWS] = {};
+      float x2[das::NN_INPUT_DIM_V2];
+      float x3[das::NN_INPUT_DIM_V3];
+      das::extractNnFeatures20(empty, das::NN_FEATURE_VERSION_V2, x2, das::GRAVITY_L19);
+      das::extractNnFeatures20(empty, das::NN_FEATURE_VERSION_V3, x3, das::GRAVITY_L19);
+      CHECK(std::memcmp(x2, x3, sizeof(x2)) == 0);
+      for (int i = das::NN_INPUT_DIM_V2; i < das::NN_INPUT_DIM_V3; ++i) {
+        const float expected = (i == das::NN_V3_FLAT_SPOTS_OFF) ? 1.0f : 0.0f;
+        CHECK(nearF(x3[i], expected));
+      }
+    }
+
+    // 3b: Full upward burial scan skipping intermediate empty hole row in same column.
+    {
+      uint16_t rows[das::BOARD_ROWS] = {};
+      rows[14] = makeRow(".###......");
+      rows[15] = makeRow(".###......");
+      rows[16] = makeRow(".#.#......");
+      rows[17] = makeRow(".###......");
+      rows[18] = makeRow(".#.#......");
+      rows[19] = makeRow("########.#");
+      float x3[das::NN_INPUT_DIM_V3];
+      das::extractNnFeatures20(rows, das::NN_FEATURE_VERSION_V3, x3, das::GRAVITY_L19);
+      CHECK(nearF(x3[das::NN_V3_HOLE_WEIGHT_OFF], 3.0f / 20.0f));
+      CHECK(nearF(x3[das::NN_V3_COL_BURIAL_OFF + 2], 3.0f / 20.0f));
+      CHECK(nearF(x3[das::NN_V3_HW_ROW_MASK_OFF + 14], 1.0f));
+      CHECK(nearF(x3[das::NN_V3_HW_ROW_MASK_OFF + 15], 1.0f));
+      CHECK(nearF(x3[das::NN_V3_HW_ROW_MASK_OFF + 16], 0.0f));
+      CHECK(nearF(x3[das::NN_V3_HW_ROW_MASK_OFF + 17], 1.0f));
+      CHECK(nearF(x3[das::NN_V3_HW_ROW_MASK_OFF + 18], 0.0f));
+      CHECK(nearF(x3[das::NN_V3_TRUE_HOLES_OFF], 2.0f / 10.0f));
+      CHECK(nearF(x3[das::NN_V3_OPEN_OVERHANG_OFF], 0.0f));
+    }
+
+    // 3c: Sky-open overhang vs sealed cave + col 0 / col 9 no-wraparound guards.
+    {
+      uint16_t openRows[das::BOARD_ROWS] = {};
+      openRows[18] = makeRow("...#......");
+      openRows[19] = makeRow("###.......");
+      float xOpen[das::NN_INPUT_DIM_V3];
+      das::extractNnFeatures20(openRows, das::NN_FEATURE_VERSION_V3, xOpen, das::GRAVITY_L19);
+      CHECK(nearF(xOpen[das::NN_V3_OPEN_OVERHANG_OFF], 1.0f / 10.0f));
+      CHECK(nearF(xOpen[das::NN_V3_TRUE_HOLES_OFF], 0.0f));
+      CHECK(nearF(xOpen[das::NN_V3_HOLE_WEIGHT_OFF], 0.0f));
+
+      uint16_t caveRows[das::BOARD_ROWS] = {};
+      caveRows[17] = makeRow("...#####..");
+      caveRows[18] = makeRow("...#...#..");
+      caveRows[19] = makeRow("#########.");
+      float xCave[das::NN_INPUT_DIM_V3];
+      das::extractNnFeatures20(caveRows, das::NN_FEATURE_VERSION_V3, xCave, das::GRAVITY_L19);
+      CHECK(nearF(xCave[das::NN_V3_OPEN_OVERHANG_OFF], 0.0f));
+      CHECK(nearF(xCave[das::NN_V3_TRUE_HOLES_OFF], 3.0f / 10.0f));
+      CHECK(nearF(xCave[das::NN_V3_HOLE_WEIGHT_OFF], 1.0f / 20.0f));
+
+      uint16_t wrapOpen[das::BOARD_ROWS] = {};
+      wrapOpen[17] = makeRow("#########.");
+      wrapOpen[18] = makeRow(".########.");
+      wrapOpen[19] = makeRow("#########.");
+      float xWrapOpen[das::NN_INPUT_DIM_V3];
+      das::extractNnFeatures20(wrapOpen, das::NN_FEATURE_VERSION_V3, xWrapOpen, das::GRAVITY_L19);
+      CHECK(nearF(xWrapOpen[das::NN_V3_OPEN_OVERHANG_OFF], 0.0f));
+      CHECK(nearF(xWrapOpen[das::NN_V3_TRUE_HOLES_OFF], 1.0f / 10.0f));
+
+      uint16_t wrapDiag[das::BOARD_ROWS] = {};
+      wrapDiag[17] = makeRow("########.#");
+      wrapDiag[18] = makeRow(".#########");
+      wrapDiag[19] = makeRow("#########.");
+      float xWrapDiag[das::NN_INPUT_DIM_V3];
+      das::extractNnFeatures20(wrapDiag, das::NN_FEATURE_VERSION_V3, xWrapDiag, das::GRAVITY_L19);
+      CHECK(nearF(xWrapDiag[das::NN_V3_OPEN_OVERHANG_OFF], 0.0f));
+      CHECK(nearF(xWrapDiag[das::NN_V3_TRUE_HOLES_OFF], 2.0f / 10.0f));
+      CHECK(nearF(xWrapDiag[das::NN_V3_DIAG_ADJ1_OFF], 0.0f));
+      CHECK(nearF(xWrapDiag[das::NN_V3_DIAG_ADJ2_OFF], 0.0f));
+    }
+
+    // 3d: Swiss cheese, vertical shaft, single-row multi-hole, alternating shelves, & diag1 mutex.
+    {
+      uint16_t singleRow[das::BOARD_ROWS] = {};
+      singleRow[18] = makeRow("#########.");
+      singleRow[19] = makeRow("##....###.");
+      float xS[das::NN_INPUT_DIM_V3];
+      das::extractNnFeatures20(singleRow, das::NN_FEATURE_VERSION_V3, xS, das::GRAVITY_L19);
+      CHECK(nearF(xS[das::NN_V3_HOLE_CAP_ROWS_OFF], 1.0f / 10.0f));
+      CHECK(nearF(xS[das::NN_V3_HOLE_CAP_COUNT_OFF], 4.0f / 10.0f));
+      CHECK(nearF(xS[das::NN_V3_DIAG_ADJ1_OFF], 0.0f));
+      CHECK(nearF(xS[das::NN_V3_DIAG_ADJ2_OFF], 0.0f));
+
+      uint16_t shaft[das::BOARD_ROWS] = {};
+      shaft[15] = makeRow("#########.");
+      for (int r = 16; r <= 19; ++r) {
+        shaft[r] = makeRow("##.######.");
+      }
+      float xV[das::NN_INPUT_DIM_V3];
+      das::extractNnFeatures20(shaft, das::NN_FEATURE_VERSION_V3, xV, das::GRAVITY_L19);
+      CHECK(nearF(xV[das::NN_V3_HOLE_CAP_ROWS_OFF], 1.0f / 10.0f));
+      CHECK(nearF(xV[das::NN_V3_HOLE_CAP_COUNT_OFF], 1.0f / 10.0f));
+      CHECK(nearF(xV[das::NN_V3_DIAG_ADJ1_OFF], 0.0f));
+      CHECK(nearF(xV[das::NN_V3_DIAG_ADJ2_OFF], 0.0f));
+
+      uint16_t tight[das::BOARD_ROWS] = {};
+      tight[15] = makeRow("#######...");
+      tight[16] = makeRow("##.####...");
+      tight[17] = makeRow("#.#####...");
+      tight[18] = makeRow("##.####...");
+      tight[19] = makeRow("#.#######.");
+      float xT[das::NN_INPUT_DIM_V3];
+      das::extractNnFeatures20(tight, das::NN_FEATURE_VERSION_V3, xT, das::GRAVITY_L19);
+      CHECK(nearF(xT[das::NN_V3_HOLE_CAP_ROWS_OFF], 4.0f / 10.0f));
+      CHECK(nearF(xT[das::NN_V3_HOLE_CAP_COUNT_OFF], 4.0f / 10.0f));
+      CHECK(nearF(xT[das::NN_V3_DIAG_ADJ1_OFF], 3.0f / 10.0f));
+      CHECK(nearF(xT[das::NN_V3_DIAG_ADJ2_OFF], 0.0f));
+
+      uint16_t twoApart[das::BOARD_ROWS] = {};
+      twoApart[15] = makeRow("#######...");
+      twoApart[16] = makeRow("###.###...");
+      twoApart[17] = makeRow("#.#####...");
+      twoApart[18] = makeRow("###.###...");
+      twoApart[19] = makeRow("#.#######.");
+      float x2A[das::NN_INPUT_DIM_V3];
+      das::extractNnFeatures20(twoApart, das::NN_FEATURE_VERSION_V3, x2A, das::GRAVITY_L19);
+      CHECK(nearF(x2A[das::NN_V3_HOLE_CAP_ROWS_OFF], 4.0f / 10.0f));
+      CHECK(nearF(x2A[das::NN_V3_HOLE_CAP_COUNT_OFF], 4.0f / 10.0f));
+      CHECK(nearF(x2A[das::NN_V3_DIAG_ADJ1_OFF], 0.0f));
+      CHECK(nearF(x2A[das::NN_V3_DIAG_ADJ2_OFF], 3.0f / 10.0f));
+
+      uint16_t farApart[das::BOARD_ROWS] = {};
+      farApart[15] = makeRow("#######...");
+      farApart[16] = makeRow("#####.#...");
+      farApart[17] = makeRow("#.#####...");
+      farApart[18] = makeRow("#####.#...");
+      farApart[19] = makeRow("#.#######.");
+      float xFar[das::NN_INPUT_DIM_V3];
+      das::extractNnFeatures20(farApart, das::NN_FEATURE_VERSION_V3, xFar, das::GRAVITY_L19);
+      CHECK(nearF(xFar[das::NN_V3_HOLE_CAP_ROWS_OFF], 4.0f / 10.0f));
+      CHECK(nearF(xFar[das::NN_V3_HOLE_CAP_COUNT_OFF], 4.0f / 10.0f));
+      CHECK(nearF(xFar[das::NN_V3_DIAG_ADJ1_OFF], 0.0f));
+      CHECK(nearF(xFar[das::NN_V3_DIAG_ADJ2_OFF], 0.0f));
+
+      uint16_t mutexRows[das::BOARD_ROWS] = {};
+      mutexRows[17] = makeRow("#########.");
+      mutexRows[18] = makeRow("##..#####.");
+      mutexRows[19] = makeRow("#.#######.");
+      float xM[das::NN_INPUT_DIM_V3];
+      das::extractNnFeatures20(mutexRows, das::NN_FEATURE_VERSION_V3, xM, das::GRAVITY_L19);
+      CHECK(nearF(xM[das::NN_V3_DIAG_ADJ1_OFF], 1.0f / 10.0f));
+      CHECK(nearF(xM[das::NN_V3_DIAG_ADJ2_OFF], 0.0f));
+    }
+
+    // 3e: Surface colDiff (clamped [-6, 6]), colWellDepth, & all-height flatSpotCount.
+    {
+      const int hs[10] = {5, 5, 1, 5, 4, 4, 4, 4, 12, 0};
+      uint16_t rows[das::BOARD_ROWS] = {};
+      for (int c = 0; c < 10; ++c) {
+        for (int r = das::BOARD_ROWS - hs[c]; r < das::BOARD_ROWS; ++r) {
+          rows[r] |= bit(c);
+        }
+      }
+      float x3[das::NN_INPUT_DIM_V3];
+      das::extractNnFeatures20(rows, das::NN_FEATURE_VERSION_V3, x3, das::GRAVITY_L19);
+      CHECK(nearF(x3[das::NN_V3_COL_DIFF_OFF + 0], 0.0f));
+      CHECK(nearF(x3[das::NN_V3_COL_DIFF_OFF + 1], -4.0f / 6.0f));
+      CHECK(nearF(x3[das::NN_V3_COL_DIFF_OFF + 2], 4.0f / 6.0f));
+      CHECK(nearF(x3[das::NN_V3_COL_DIFF_OFF + 7], 1.0f));
+      CHECK(nearF(x3[das::NN_V3_COL_DIFF_OFF + 8], -1.0f));
+      CHECK(nearF(x3[das::NN_V3_COL_WELL_OFF + 2], 4.0f / 10.0f));
+      CHECK(nearF(x3[das::NN_V3_COL_WELL_OFF + 9], 1.0f));
+      CHECK(nearF(x3[das::NN_V3_FLAT_SPOTS_OFF], 4.0f / 9.0f));
+
+      uint16_t saw[das::BOARD_ROWS] = {};
+      uint16_t highFlat[das::BOARD_ROWS] = {};
+      for (int r = 8; r < 20; ++r) {
+        saw[r] = makeRow("#########.");
+        highFlat[r] = makeRow("#########.");
+      }
+      saw[7] = makeRow(".#.#.#.#..");
+      highFlat[7] = makeRow(".##..##...");
+      float xSaw[das::NN_INPUT_DIM_V3];
+      float xHighFlat[das::NN_INPUT_DIM_V3];
+      das::extractNnFeatures20(saw, das::NN_FEATURE_VERSION_V3, xSaw, das::GRAVITY_L19);
+      das::extractNnFeatures20(highFlat, das::NN_FEATURE_VERSION_V3, xHighFlat, das::GRAVITY_L19);
+      CHECK(nearF(xSaw[das::NN_V3_FLAT_SPOTS_OFF], 0.0f));
+      CHECK(nearF(xHighFlat[das::NN_V3_FLAT_SPOTS_OFF], 4.0f / 9.0f));
+    }
+
+    // 3f: Exact L19 10Hz left5 / leftL / right4 envelopes.
+    {
+      uint16_t rL[das::BOARD_ROWS] = {};
+      for (int r = 13; r < 20; ++r) {
+        rL[r] = bit(0);
+      }
+      float xL[das::NN_INPUT_DIM_V3];
+      das::extractNnFeatures20(rL, das::NN_FEATURE_VERSION_V3, xL, das::GRAVITY_L19);
+      CHECK(nearF(xL[das::NN_V3_LEFT5_EXCESS_OFF], 1.0f / 10.0f));
+      CHECK(nearF(xL[das::NN_V3_LEFT5_BLOCKED_OFF], 1.0f));
+      CHECK(nearF(xL[das::NN_V3_LEFTL_EXCESS_OFF], 0.0f));
+      CHECK(nearF(xL[das::NN_V3_LEFTL_BLOCKED_OFF], 0.0f));
+      CHECK(nearF(xL[das::NN_V3_RIGHT4_BLOCKED_OFF], 0.0f));
+
+      uint16_t rB[das::BOARD_ROWS] = {};
+      for (int r = 7; r < 20; ++r) {
+        rB[r] |= bit(3);
+      }
+      for (int r = 3; r < 20; ++r) {
+        rB[r] |= bit(6);
+      }
+      float xB[das::NN_INPUT_DIM_V3];
+      das::extractNnFeatures20(rB, das::NN_FEATURE_VERSION_V3, xB, das::GRAVITY_L19);
+      CHECK(nearF(xB[das::NN_V3_LEFT5_EXCESS_OFF], 3.0f / 10.0f));
+      CHECK(nearF(xB[das::NN_V3_LEFT5_BLOCKED_OFF], 1.0f));
+      CHECK(nearF(xB[das::NN_V3_LEFTL_EXCESS_OFF], 3.0f / 10.0f));
+      CHECK(nearF(xB[das::NN_V3_LEFTL_BLOCKED_OFF], 1.0f));
+      CHECK(nearF(xB[das::NN_V3_RIGHT4_EXCESS_OFF], 2.0f / 10.0f));
+      CHECK(nearF(xB[das::NN_V3_RIGHT4_BLOCKED_OFF], 1.0f));
+    }
   }
 }

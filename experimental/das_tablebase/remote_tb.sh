@@ -38,13 +38,13 @@ Fresh VM setup:
   setup-host <ip> [ssh_key]    Write/update ~/.ssh/config block for hetzner-tb & clear stale known_hosts
   init-vm <ip> [ssh_key]       Fallback: bootstrap a plain Ubuntu VM over root SSH if cloud-init was omitted
   wait-ready [timeout_sec]     Wait for SSH + cloud-init sentinel, then print remote CPU/RAM/disk
-  bootstrap [--no-parity] [--no-seed] [--scope=all|nb|nnb]
+  bootstrap [--no-parity] [--no-seed]
                                One-shot fresh VM setup: wait-ready -> sync -> build [-> push-seed -> verify-parity]
 
 Code & build (strict one-way Mac -> VM):
   sync                         Rsync repo code to VM (preserves remote data/ and build/)
-  build [--scope=all|nb|nnb] [--no-test] [--compiler=clang++|g++]
-                               Parallel -O3 -march=native build of tablebase binaries + unit tests
+  build [--no-test] [--compiler=clang++|g++]
+                               Parallel -O3 -march=native build of all 10 unified binaries (incl. das_tb_test) and run unit tests
   verify-parity                Run 200-game deterministic parity & speed benchmark on VM
 
 Data transfer (paths relative to experimental/das_tablebase/data/):
@@ -392,58 +392,43 @@ cmd_sync() {
 cmd_build() {
   local run_tests=1
   local compiler="clang++"
-  local scope="all"
   while [ $# -gt 0 ]; do
     case "$1" in
       --no-test) run_tests=0 ;;
       --compiler=clang++|--compiler=g++) compiler="${1#--compiler=}" ;;
-      --scope=all|--scope=nb|--scope=nnb) scope="${1#--scope=}" ;;
-      *) die "unknown build option '$1' (expected --scope=all|nb|nnb, --no-test, or --compiler=clang++|g++)" ;;
+      *) die "unknown build option '$1' (expected --no-test or --compiler=clang++|g++)" ;;
     esac
     shift
   done
 
-  printf '[remote-tb] Building scope=%s binaries on %s (%s -O3 -march=native)...\n' \
-    "$scope" "$REMOTE_HOST" "$compiler"
-  ssh_run "bash -s -- '$REMOTE_DIR' '$compiler' '$run_tests' '$scope'" <<'REMOTE_EOF'
+  printf '[remote-tb] Building unified 20-row binaries on %s (%s -O3 -march=native)...\n' \
+    "$REMOTE_HOST" "$compiler"
+  ssh_run "bash -s -- '$REMOTE_DIR' '$compiler' '$run_tests'" <<'REMOTE_EOF'
 set -euo pipefail
 remote_dir="$1"
 compiler="$2"
 run_tests="$3"
-scope="$4"
 cd "$HOME/$remote_dir"
 mkdir -p build
 
-specs=()
-if [ "$scope" = "all" ] || [ "$scope" = "nb" ]; then
-  specs+=(
-    "experimental/das_tablebase/generate_20row.cpp:build/generate_20row"
-    "experimental/das_tablebase/solve_20row.cpp:build/solve_20row"
-    "experimental/das_tablebase/solve_rt_20row.cpp:build/solve_rt_20row"
-    "experimental/das_tablebase/solve_fh_20row.cpp:build/solve_fh_20row"
-    "experimental/das_tablebase/train_nn_20row.cpp:build/train_nn_20row"
-    "experimental/das_tablebase/benchmark_20row.cpp:build/benchmark_20row"
-    "experimental/das_tablebase/inspector_server.cpp:build/das_inspector"
-    "experimental/das_tablebase/das_tb_test.cpp:build/das_tb_test"
-  )
-fi
-if [ "$scope" = "all" ] || [ "$scope" = "nnb" ]; then
-  specs+=(
-    "experimental/das_tablebase/nnb/generate_nnb_20row.cpp:build/generate_nnb_20row"
-    "experimental/das_tablebase/nnb/solve_nnb_20row.cpp:build/solve_nnb_20row"
-    "experimental/das_tablebase/nnb/train_nn_nnb_20row.cpp:build/train_nn_nnb_20row"
-    "experimental/das_tablebase/nnb/benchmark_nnb_20row.cpp:build/benchmark_nnb_20row"
-    "experimental/das_tablebase/nnb/dig_benchmark_nnb_20row.cpp:build/dig_benchmark_nnb_20row"
-    "experimental/das_tablebase/nnb/harvest_dig_teacher_nnb_20row.cpp:build/harvest_dig_teacher_nnb_20row"
-    "experimental/das_tablebase/nnb/nnb_tb_test.cpp:build/nnb_tb_test"
-  )
-fi
+specs=(
+  "experimental/das_tablebase/das_tb_test.cpp:build/das_tb_test"
+  "experimental/das_tablebase/benchmark_20row.cpp:build/benchmark_20row"
+  "experimental/das_tablebase/inspector_server.cpp:build/das_inspector"
+  "experimental/das_tablebase/generate_20row.cpp:build/generate_20row"
+  "experimental/das_tablebase/train_nn_20row.cpp:build/train_nn_20row"
+  "experimental/das_tablebase/solve_fh_20row.cpp:build/solve_fh_20row"
+  "experimental/das_tablebase/solve_rt_20row.cpp:build/solve_rt_20row"
+  "experimental/das_tablebase/solve_20row.cpp:build/solve_20row"
+  "experimental/das_tablebase/harvest_dig_teacher_20row.cpp:build/harvest_dig_teacher_20row"
+  "experimental/das_tablebase/dig_benchmark_20row.cpp:build/dig_benchmark_20row"
+)
 
 max_jobs="$(nproc)"
 if [ "$max_jobs" -lt 1 ]; then
   max_jobs=1
 fi
-echo "[remote-tb] Compiling ${#specs[@]} binaries (scope=$scope, -j$max_jobs)..."
+echo "[remote-tb] Compiling ${#specs[@]} unified binaries (-j$max_jobs)..."
 printf '%s\0' "${specs[@]}" | xargs -0 -n1 -P "$max_jobs" bash -c '
   set -euo pipefail
   compiler="$1"
@@ -455,15 +440,10 @@ printf '%s\0' "${specs[@]}" | xargs -0 -n1 -P "$max_jobs" bash -c '
     exit 1
   fi
 ' _ "$compiler"
-echo "[remote-tb] All ${#specs[@]} binaries (scope=$scope) built cleanly."
+echo "[remote-tb] All ${#specs[@]} unified binaries built cleanly."
 
 if [ "$run_tests" -eq 1 ]; then
-  if [ "$scope" = "all" ] || [ "$scope" = "nb" ]; then
-    ./build/das_tb_test
-  fi
-  if [ "$scope" = "all" ] || [ "$scope" = "nnb" ]; then
-    ./build/nnb_tb_test
-  fi
+  ./build/das_tb_test
 fi
 REMOTE_EOF
 }
@@ -747,8 +727,10 @@ cmd_kill() {
 
 cmd_verify_parity() {
   printf '[remote-tb] Running 200-game deterministic parity & speed check on %s...\n' "$REMOTE_HOST"
-  ssh_run "cd \"\$HOME/$REMOTE_DIR\" && ./build/benchmark_nnb_20row \
-    --agent=tbnn-nnb \
+  ssh_run "cd \"\$HOME/$REMOTE_DIR\" && ./build/benchmark_20row \
+    --play-mode=nnb \
+    --mode=l19 \
+    --agent=tbnn \
     --rng=nes \
     --tb=$DATA_ROOT_REL/l19_nnb/bp5m_pl95_r2.nnb.tb.bin \
     --nn=$DATA_ROOT_REL/l19_nnb/bp5m_pl95_r1.nn.bin \
@@ -762,12 +744,10 @@ cmd_verify_parity() {
 cmd_bootstrap() {
   local run_parity=1
   local push_seed=1
-  local scope="all"
   while [ $# -gt 0 ]; do
     case "$1" in
       --no-parity) run_parity=0 ;;
       --no-seed) push_seed=0 ;;
-      --scope=all|--scope=nb|--scope=nnb) scope="${1#--scope=}" ;;
       *) die "unknown bootstrap option '$1'" ;;
     esac
     shift
@@ -775,8 +755,8 @@ cmd_bootstrap() {
 
   cmd_wait_ready
   cmd_sync
-  cmd_build "--scope=$scope"
-  if [ "$push_seed" -eq 1 ] && [ "$scope" != "nb" ]; then
+  cmd_build
+  if [ "$push_seed" -eq 1 ]; then
     cmd_push_seed
     if [ "$run_parity" -eq 1 ]; then
       cmd_verify_parity

@@ -253,19 +253,19 @@ Ports NNB's biggest breakthrough — messy-board digout evaluation & iterative p
 ### Phase U-6: Unified Tests, Cleanup of `experimental/das_tablebase/nnb/`, & Parity Gate
 Final cleanup so zero duplicate code remains in the repository.
 
-- [ ] **U-6.1 — Consolidate Tests into `das_tb_test.cpp`:**
+- [x] **U-6.1 — Consolidate Tests into `das_tb_test.cpp`:**
   - Port all retained NNB test suites from `nnb/nnb_tb_test.cpp` into `das_tb_test.cpp` (deduplicating any tests already covered in Phases U-1..U-5).
-- [ ] **U-6.2 — Remove Retired `experimental/das_tablebase/nnb/` Directory:**
+- [x] **U-6.2 — Remove Retired `experimental/das_tablebase/nnb/` Directory:**
   - Delete the remaining 14 superseded files under `experimental/das_tablebase/nnb/` (leaving `experimental/das_tablebase/data/l19_nnb/` gitignored checkpoints completely untouched!).
   - Update `remote_tb.sh` and `docs/remote_vm_compute.md` to reference only the unified binaries and paths.
-- [ ] **U-6.3 — Final Parity Verification (Validation `seed = 30,000,000` ONLY — Keep `seed = 700,000` Untouched!):**
+- [x] **U-6.3 — Final Parity Verification (Validation `seed = 30,000,000` ONLY — Keep `seed = 700,000` Untouched!):**
   - Run clean `-Wall -Wextra -Werror` build + `-DNDEBUG -fsyntax-only` check across all 10 unified binaries (`generate_20row`, `solve_20row`, `solve_rt_20row`, `solve_fh_20row`, `train_nn_20row`, `benchmark_20row`, `dig_benchmark_20row`, `harvest_dig_teacher_20row`, `das_inspector`, `das_tb_test`).
-  - Run `./build/das_tb_test`, `npm run cpp_test_unit`, `npm run precompute_static_lint`.
+  - Run `./build/das_tb_test` (`47/47` suites, `11,590,252` assertions), `npm run cpp_test_unit` (`80/80`), `npm run precompute_static_lint` (`0` violations).
   - Verify exact score parity on `200g` `seed = 30,000,000` for:
     1. **NB 3-TB Champion** (`l18_rt2_15m` + `rt2_15m` + `fh_l19_eg_15m_r3`, `transBlend=124`, `fhMin=210`).
-    2. **NNB 15M Champion** (`bp15m_pl95_r2` + `dig5b2_r4_v3_192_warm`, `2-ply all` and `3-ply 4×4`).
+    2. **NNB 15M Champion** (`bp15m_pl95_r2` + `dig5b2_r4_v3_192_warm`, `2-ply all` and `3-ply 4×4` — 100% bit-for-bit parity vs legacy `benchmark_nnb_20row`).
   - Live `das_inspector` smoke test in both NB and NNB modes.
-  - Final parallel **3-reviewer sign-off (Logic, Perf & Scale, Readability)** on the cleanup diff, commit `T-U6: ...`.
+  - Final parallel **3-reviewer sign-off (Logic 0H/1M/3L, Perf & Scale PASS 0H/0M/4L, Readability PASS 0H/0M/4L; MEDIUM & key LOW fixed & re-verified)**, commit `T-U6: ...`.
 
 ---
 
