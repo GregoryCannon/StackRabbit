@@ -100,6 +100,8 @@ struct BenchConfig {
   bool discountModeSet = false;
   bool hasTransBlendStart = false;
   int transBlendStart = 0; // 0 = off; 1..128 = linearly blend L18->L19 on lines (start+1..129)
+  bool hasTransBlendMode = false;
+  das::TransBlendMode transBlendMode = das::TransBlendMode::Full;
   bool hasFhMinLine = false;
   int fhMinLine = 0; // Optional floor restricting FH TB activation to gameLines >= fhMinLine
 };
@@ -512,7 +514,7 @@ void advanceGameUntil(GameSimSlot &gs, int stopAtGameLines, const BenchConfig &c
             models.l19Plus->rtTbPtr(), models.l19Plus->nnPtr(), l19RtTables, models.l19Plus->gamma,
             models.l19Plus->discountMode};
         pr = das::chooseTbNnRtBlendedMove(st, curP, nextP, regL18, regL19, blendAlpha, *curRtTables,
-                                          *rtWs, opts, bc);
+                                          *rtWs, opts, bc, cfg.transBlendMode);
       } else if (useRtTbPath) {
         pr = das::chooseTbNnRtMove(st, curP, nextP, activeModel->rtTbPtr(), activeModel->nnPtr(),
                                    *curRtTables, *rtWs, opts, bc);
@@ -931,7 +933,9 @@ int main(int argc, char **argv) {
           "  --out-ply3-mode=always|allout|risk --out-ply3-min-h=0..21 "
           "--out-ply3-min-holes=0..200\n"
           "  --trans-blend-start=0..128 (0 disables; dual full18 V_RT linearly blends L18->L19 "
-          "on lines start+1..129)\n"
+          "on lines start+1..129; recommended 124)\n"
+          "  --trans-blend-mode=full|fast2 (default full; fast2 evaluates L19-L18 delta at <=2-ply "
+          "to keep deep ply-3+ search 1x)\n"
           "  --fh-min-line=N (restrict FH TB activation to gameLines >= N; requires stationary "
           "fallback below N)\n",
           argv[0]);
@@ -1221,6 +1225,15 @@ int main(int argc, char **argv) {
       cfg.hasTbNnFlag = true;
       continue;
     }
+    if (tryPrefix("--trans-blend-mode=", val)) {
+      if (!das::parseTransBlendMode(val, cfg.transBlendMode)) {
+        fprintf(stderr, "Error: invalid --trans-blend-mode (expected full|fast2)\n");
+        return 1;
+      }
+      cfg.hasTransBlendMode = true;
+      cfg.hasTbNnFlag = true;
+      continue;
+    }
     if (tryPrefix("--fh-min-line=", val)) {
       if (!parseStrictInt(val, cfg.fhMinLine)
           || cfg.fhMinLine < 0
@@ -1248,7 +1261,7 @@ int main(int argc, char **argv) {
   }
   if (!isTbNnAgent && cfg.hasTbNnFlag) {
     fprintf(stderr, "Error: --tb*/--nn*/--gamma/--discount-mode/--out-margin/--out-ply/--out-topk/"
-                    "--out-ply3-*/--trans-blend-start/--fh-min-line require tbnn or "
+                    "--out-ply3-*/--trans-blend-*/--fh-min-line require tbnn or "
                     "tbnn-precompute\n");
     return 1;
   }
@@ -1298,6 +1311,10 @@ int main(int argc, char **argv) {
   if (cfg.hasTransBlendStart && (!hasDualModel || cfg.mode != BenchMode::Full18)) {
     fprintf(stderr, "Error: --trans-blend-start requires --mode=full18 with dual L18 + L19 "
                     "models\n");
+    return 1;
+  }
+  if (cfg.hasTransBlendMode && cfg.transBlendStart <= 0) {
+    fprintf(stderr, "Error: --trans-blend-mode requires --trans-blend-start > 0\n");
     return 1;
   }
   if (cfg.hasOutPly3Mode) {
@@ -1879,7 +1896,8 @@ int main(int argc, char **argv) {
     }
     if (hasDualModel) {
       if (cfg.transBlendStart > 0) {
-        printf(" transBlend=%d->130", cfg.transBlendStart);
+        printf(" transBlend=%d->130[%s]", cfg.transBlendStart,
+               das::transBlendModeName(cfg.transBlendMode));
       }
       const std::string l18Lbl = modelL18.tbLabel();
       const std::string l19Lbl = modelL19.tbLabel();

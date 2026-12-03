@@ -17,6 +17,7 @@
 #include <cstring>
 #include <limits>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <vector>
 
@@ -622,6 +623,43 @@ chooseTbNnPrecomputeMove(const GameState &state, int curPieceIdx, int nextPieceI
   return res;
 }
 
+// Transition-blending compute mode for chooseTbNnRtBlendedMove:
+//   - Full:  evaluates both regimes at full `opts.outCfg.ply` (including ply-3+ on both).
+//   - Fast2: evaluates primary regime A at full `opts.outCfg.ply`, and computes the regime B - A
+//            transition differential at `min(opts.outCfg.ply, 2)` (TB + 2-ply OUT->TB2/NN,
+//            never running ply-3+ on regime B). Reduces worst-case all-out latency to a flat
+//            overhead independent of regime A's deep search depth.
+enum class TransBlendMode : uint8_t {
+  Full = 0,
+  Fast2 = 1,
+};
+
+inline bool isValidTransBlendMode(TransBlendMode mode) noexcept {
+  return mode == TransBlendMode::Full || mode == TransBlendMode::Fast2;
+}
+
+inline const char *transBlendModeName(TransBlendMode mode) noexcept {
+  switch (mode) {
+  case TransBlendMode::Full:
+    return "full";
+  case TransBlendMode::Fast2:
+    return "fast2";
+  }
+  return "unknown";
+}
+
+inline bool parseTransBlendMode(std::string_view s, TransBlendMode &out) noexcept {
+  if (s == "full") {
+    out = TransBlendMode::Full;
+    return true;
+  }
+  if (s == "fast2") {
+    out = TransBlendMode::Fast2;
+    return true;
+  }
+  return false;
+}
+
 // Non-owning bundle of tablebase, NNUE, out-of-TB continuation move tables, and discount schedule
 // for one V_RT speed regime. Passed into chooseTbNnRtBlendedMove; its gamma and discountMode
 // supersede TbNnPrecomputeOptions::gamma and TbNnPrecomputeOptions::discountMode.
@@ -684,6 +722,7 @@ struct RtEvalScratch {
   float tbRows[DAS_MAX_LOCK_MOVES][MAX_RT_VALUES_PER_BOARD];
   Ply2HybridEval20 ply2[DAS_MAX_LOCK_MOVES][NUM_PIECES][MAX_DAS_BUCKETS];
   double qAlt[DAS_MAX_LOCK_MOVES * MAX_RT_VALUES_PER_BOARD];
+  double qAFast[DAS_MAX_LOCK_MOVES * MAX_RT_VALUES_PER_BOARD];
 };
 
 inline void buildRtCellGeom(const Board20 &board20, int curPieceIdx, int K, bool zeroRt,
@@ -1072,23 +1111,24 @@ chooseTbNnRtMove(const GameState &state, int curPieceIdx, int nextPieceIdx, cons
 // Transition-window blended V_RT move selector:
 //   - Generates ply-1 legal placements and reaction-time phantoms once under `moveTables`
 //     (e.g. Level 18 gravity=3).
-//   - Scores each reachable lock cell independently under `regimeA` and `regimeB` (using each
-//     regime's own `contTables`, `gamma`, and `discountMode`, which supersede `opts.gamma` and
-//     `opts.discountMode`), linearly blends `Q = (1 - alphaB) * Q_A + alphaB * Q_B` across all
-//     `NUM_PIECES * K` slots, and collapses the RT decision on the blended Q matrix.
-//   - Validates `alphaB` is finite in `[0.0, 1.0]`, non-null `contTables` on active regimes, and
-//     compatible explicit DAS bucket counts `K` (broadcastable 7-output nets inherit the paired
-//     regime's `K`).
+//   - In `TransBlendMode::Full`, scores each reachable lock cell independently under `regimeA`
+//     and `regimeB` at full `opts.outCfg.ply` and blends `Q = (1 - alphaB) * Q_A + alphaB * Q_B`.
+//   - In `TransBlendMode::Fast2`, scores `regimeA` at full `opts.outCfg.ply`, scores `regimeB` at
+//     `min(opts.outCfg.ply, 2)` (never running ply-3+ on `regimeB`), and when `regimeA` invoked
+//     ply-3+, forms `Q = Q_A^deep + alphaB * (Q_B^fast2 - Q_A^fast2)` so common 2-ply vs. deep-ply
+//     bias cancels while keeping deep search strictly 1x.
+//   - Validates `alphaB` is finite in `[0.0, 1.0]`, `blendMode` is valid, non-null `contTables` on
+//     active regimes, and compatible explicit DAS bucket counts `K` (broadcastable 7-output nets
+//     inherit the paired regime's `K`).
 //   - Telemetry contract for `0 < alphaB < 1`: `chosenInTb = inTbA && inTbB`,
 //     `usedAllOutFallback = !groundedA && !groundedB`, `usedPly3 = ply3A || ply3B`. At exact
 //     endpoints (`alphaB == 0.0` or `1.0`), only the active regime runs and reports its own stats.
 template <typename RtTbType>
-inline TbNnPrecomputeResult
-chooseTbNnRtBlendedMove(const GameState &state, int curPieceIdx, int nextPieceIdx,
-                        const RtEvalRegime<RtTbType> &regimeA,
-                        const RtEvalRegime<RtTbType> &regimeB, double alphaB,
-                        const DasRtMoveTables &moveTables, RtDecisionWorkspace &ws,
-                        const TbNnPrecomputeOptions &opts, const BackendContexts &bc) {
+inline TbNnPrecomputeResult chooseTbNnRtBlendedMove(
+    const GameState &state, int curPieceIdx, int nextPieceIdx,
+    const RtEvalRegime<RtTbType> &regimeA, const RtEvalRegime<RtTbType> &regimeB, double alphaB,
+    const DasRtMoveTables &moveTables, RtDecisionWorkspace &ws, const TbNnPrecomputeOptions &opts,
+    const BackendContexts &bc, TransBlendMode blendMode = TransBlendMode::Full) {
   TbNnPrecomputeResult res{};
   if (curPieceIdx < 0
       || curPieceIdx >= NUM_PIECES
@@ -1099,7 +1139,8 @@ chooseTbNnRtBlendedMove(const GameState &state, int curPieceIdx, int nextPieceId
       || (regimeB.nn != nullptr && regimeB.nn->isHorizonNormalized)
       || !std::isfinite(alphaB)
       || alphaB < 0.0
-      || alphaB > 1.0) {
+      || alphaB > 1.0
+      || !isValidTransBlendMode(blendMode)) {
     return res;
   }
 
@@ -1153,16 +1194,85 @@ chooseTbNnRtBlendedMove(const GameState &state, int curPieceIdx, int nextPieceId
   detail::RtRegimeScoreMeta metaA;
   detail::scoreRtCellsForRegime(board20, scratch.cells, nCells, K, nLo, nHi, regimeA, opts, scratch,
                                 ws.q(0), metaA);
-  detail::RtRegimeScoreMeta metaB;
-  detail::scoreRtCellsForRegime(board20, scratch.cells, nCells, K, nLo, nHi, regimeB, opts, scratch,
-                                scratch.qAlt, metaB);
+  TbNnPrecomputeOptions optsFast = opts;
+  if (blendMode == TransBlendMode::Fast2 && optsFast.outCfg.ply > 2) {
+    optsFast.outCfg.ply = 2;
+  }
 
   const int vpb = NUM_PIECES * K;
+  bool allInTbA = true;
   for (int i = 0; i < nCells; ++i) {
-    double *qc = ws.q(i);
-    const double *qb = scratch.qAlt + static_cast<size_t>(i) * MAX_RT_VALUES_PER_BOARD;
-    for (int o = 0; o < vpb; ++o) {
-      qc[o] = wA * qc[o] + wB * qb[o];
+    if (!metaA.inTb[i]) {
+      allInTbA = false;
+      break;
+    }
+  }
+  const bool hasTbA = (regimeA.rtTb != nullptr && regimeA.rtTb->isLoaded());
+  const bool needResidualA =
+      (blendMode == TransBlendMode::Fast2)
+      && (metaA.anyPly3Used
+          || (!allInTbA && metaA.usePly2HybridPath != optsFast.outCfg.usesPly2HybridPath(hasTbA)));
+
+  // On the TB+NNUE hybrid path (`metaA.usePly2HybridPath == true`), Call 1 already populated
+  // `scratch.tbRows` and `scratch.ply2` for `regimeA`. Materialize `scratch.qAFast` directly
+  // before Call 2 (`regimeB`) overwrites those scratch buffers (zero extra TB/move-gen/NNUE work).
+  bool haveQAFast = false;
+  if (needResidualA && metaA.usePly2HybridPath) {
+    const StepDiscountTable20 discA =
+        StepDiscountTable20::make(regimeA.gamma, regimeA.discountMode);
+    for (int i = 0; i < nCells; ++i) {
+      const detail::RtCellGeom &u = scratch.cells[i];
+      const double rew = REWARD_NORM_TETRIS[u.lc];
+      const double dFac = discA.f[u.lc];
+      double *qa = scratch.qAFast + static_cast<size_t>(i) * MAX_RT_VALUES_PER_BOARD;
+      if (metaA.inTb[i]) {
+        for (int o = 0; o < vpb; ++o) {
+          qa[o] = rew + dFac * static_cast<double>(scratch.tbRows[i][o]);
+        }
+        continue;
+      }
+      for (int o = 0; o < vpb; ++o) {
+        qa[o] = rew;
+      }
+      for (int n = nLo; n <= nHi; ++n) {
+        const bool groundedPiece = metaA.anyTbGroundedForPiece[n];
+        for (int kb = 0; kb < K; ++kb) {
+          if (((u.bucketMask >> kb) & 1U) == 0U)
+            continue;
+          const auto &p2 = scratch.ply2[i][n][kb];
+          qa[rtValueIndex(n, kb, K)] =
+              rew + dFac * (groundedPiece ? p2.bestIfTbGrounded : p2.bestIfAllOut);
+        }
+      }
+    }
+    haveQAFast = true;
+  }
+
+  detail::RtRegimeScoreMeta metaB;
+  detail::scoreRtCellsForRegime(board20, scratch.cells, nCells, K, nLo, nHi, regimeB, optsFast,
+                                scratch, scratch.qAlt, metaB);
+
+  if (needResidualA) {
+    if (!haveQAFast) {
+      detail::RtRegimeScoreMeta metaAFast;
+      detail::scoreRtCellsForRegime(board20, scratch.cells, nCells, K, nLo, nHi, regimeA, optsFast,
+                                    scratch, scratch.qAFast, metaAFast);
+    }
+    for (int i = 0; i < nCells; ++i) {
+      double *qc = ws.q(i);
+      const double *qb = scratch.qAlt + static_cast<size_t>(i) * MAX_RT_VALUES_PER_BOARD;
+      const double *qa = scratch.qAFast + static_cast<size_t>(i) * MAX_RT_VALUES_PER_BOARD;
+      for (int o = 0; o < vpb; ++o) {
+        qc[o] = qc[o] + wB * (qb[o] - qa[o]);
+      }
+    }
+  } else {
+    for (int i = 0; i < nCells; ++i) {
+      double *qc = ws.q(i);
+      const double *qb = scratch.qAlt + static_cast<size_t>(i) * MAX_RT_VALUES_PER_BOARD;
+      for (int o = 0; o < vpb; ++o) {
+        qc[o] = wA * qc[o] + wB * qb[o];
+      }
     }
   }
   const bool allOutBoth =

@@ -121,6 +121,7 @@ struct InspectorContext {
   // on lines transBlendStart+1..129 when transBlendStart > 0).
   bool dualRegime = false;
   int transBlendStart = 0; // 0 = disabled; 1..128 = linearly blend L18->L19 on lines start+1..129
+  TransBlendMode transBlendMode = TransBlendMode::Full;
   MappedDasTablebase tbL19;
   MappedDasRtTablebase rtTbL19;
   TinyDasNet nnL19;
@@ -287,6 +288,11 @@ struct InspectorContext {
     if (transBlendStart < 0 || transBlendStart > L18_TRANSITION_LINES - 2) {
       if (errOut)
         *errOut = "Invalid transBlendStart (expected 0..128; 0 disables)";
+      return false;
+    }
+    if (!isValidTransBlendMode(transBlendMode)) {
+      if (errOut)
+        *errOut = "Invalid transBlendMode (expected full|fast2)";
       return false;
     }
     if (transBlendStart > 0 && !dualRegime) {
@@ -902,6 +908,7 @@ inline HttpRouteResult handlePing(const std::map<std::string, std::string> &para
   json += ",\"dualRegime\":";
   json += (ctx.dualRegime ? "true" : "false");
   json += ",\"transBlendStart\":" + std::to_string(ctx.transBlendStart);
+  json += ",\"transBlendMode\":\"" + std::string(transBlendModeName(ctx.transBlendMode)) + "\"";
   json += ",\"isRt\":";
   json += (ctx.anyRtLoaded() ? "true" : "false");
   json += ",\"dasBuckets\":" + std::to_string(prim.numDasBuckets());
@@ -1328,9 +1335,10 @@ inline HttpRouteResult handleStateInfo(const std::map<std::string, std::string> 
           json.push_back(',');
         TbNnPrecomputeResult hyb{};
         if (useBlend && tables != nullptr && l19Tables != nullptr) {
-          hyb = chooseTbNnRtBlendedMove(gs, c, nextPiece, makeRtEvalRegime(reg, tables, true),
-                                        makeRtEvalRegime(reg19, l19Tables, true), blendAlpha,
-                                        *tables, ws, hybAllHaveTb ? opts : nnOpts, ctx.bc);
+          hyb =
+              chooseTbNnRtBlendedMove(gs, c, nextPiece, makeRtEvalRegime(reg, tables, true),
+                                      makeRtEvalRegime(reg19, l19Tables, true), blendAlpha, *tables,
+                                      ws, hybAllHaveTb ? opts : nnOpts, ctx.bc, ctx.transBlendMode);
         } else if (tables != nullptr) {
           hyb = chooseTbNnRtMove(gs, c, nextPiece, reg.hasRtTb() ? reg.rtTb : nullptr,
                                  reg.hasNn() ? reg.nn : nullptr, *tables, ws,
@@ -1340,7 +1348,7 @@ inline HttpRouteResult handleStateInfo(const std::map<std::string, std::string> 
         if (useBlend && tables != nullptr && l19Tables != nullptr && reg.hasNn() && reg19.hasNn()) {
           nnOnly = chooseTbNnRtBlendedMove(gs, c, nextPiece, makeRtEvalRegime(reg, tables, false),
                                            makeRtEvalRegime(reg19, l19Tables, false), blendAlpha,
-                                           *tables, ws, nnOpts, ctx.bc);
+                                           *tables, ws, nnOpts, ctx.bc, ctx.transBlendMode);
         } else if (!useBlend && tables != nullptr && reg.hasNn()) {
           nnOnly =
               chooseTbNnRtMove(gs, c, nextPiece, static_cast<const MappedDasRtTablebase *>(nullptr),
@@ -1443,9 +1451,10 @@ inline HttpRouteResult handleMovesRt(const Board20 &board, const uint16_t rows[B
   RtDecisionWorkspace &ws = ctx.workspace();
   TbNnPrecomputeResult hybBest{};
   if (useBlend) {
-    hybBest = chooseTbNnRtBlendedMove(
-        parentGs, curPiece, nextPiece, makeRtEvalRegime(reg, tables, true),
-        makeRtEvalRegime(reg19, l19Tables, true), blendAlpha, *tables, ws, opts, ctx.bc);
+    hybBest =
+        chooseTbNnRtBlendedMove(parentGs, curPiece, nextPiece, makeRtEvalRegime(reg, tables, true),
+                                makeRtEvalRegime(reg19, l19Tables, true), blendAlpha, *tables, ws,
+                                opts, ctx.bc, ctx.transBlendMode);
   } else {
     hybBest = chooseTbNnRtMove(parentGs, curPiece, nextPiece, reg.hasRtTb() ? reg.rtTb : nullptr,
                                reg.hasNn() ? reg.nn : nullptr, *tables, ws, opts, ctx.bc);

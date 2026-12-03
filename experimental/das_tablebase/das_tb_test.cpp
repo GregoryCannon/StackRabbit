@@ -3990,6 +3990,23 @@ TEST_CASE("Inspector HTTP routes: SRTBV004 V_RT & dual-regime L18/L19 routing an
     const auto rPingB = das::inspector::handleApiRequest("/ping", "", ictx);
     REQUIRE(rPingB.status == 200);
     CHECK(rPingB.body.find("\"transBlendStart\":120") != std::string::npos);
+    CHECK(rPingB.body.find("\"transBlendMode\":\"full\"") != std::string::npos);
+    ictx.transBlendMode = das::TransBlendMode::Fast2;
+    REQUIRE(ictx.reloadConfigured(&err));
+    const auto rPingF2 = das::inspector::handleApiRequest("/ping", "", ictx);
+    REQUIRE(rPingF2.status == 200);
+    CHECK(rPingF2.body.find("\"transBlendMode\":\"fast2\"") != std::string::npos);
+    const auto rMvF2 = das::inspector::handleApiRequest(
+        "/moves", "board=empty&piece=I&next=T&level=18&lines=125&das=16&rt=18&ply=3&margin=0.15",
+        ictx);
+    REQUIRE(rMvF2.status == 200);
+    CHECK(rMvF2.body.find("\"activeRegime\":\"L18->L19\"") != std::string::npos);
+    CHECK(rMvF2.body.find("\"isHybridBest\":true") != std::string::npos);
+    ictx.transBlendMode = static_cast<das::TransBlendMode>(99);
+    CHECK(!ictx.reloadConfigured(&err));
+    CHECK(err.find("transBlendMode") != std::string::npos);
+    ictx.transBlendMode = das::TransBlendMode::Full;
+    REQUIRE(ictx.reloadConfigured(&err));
 
     // At lines=120 and level=18&lines=130: inactive (alpha=0, L18).
     for (const char *qInactive : {
@@ -4641,6 +4658,225 @@ TEST_CASE(
     CHECK(!rContA.usedAllOutFallback);
     CHECK(rContB.usedAllOutFallback);
     tbPly2.close();
+  }
+
+  // Subcase 4: TransBlendMode::Fast2 parsing, invalid-enum guard, exact residual math on ply-3
+  // all-out boards (both NN-only and TB+NNUE materialized-ply2 hybrid), suppression of spurious
+  // regime-B-only ply-3 when regime A is TB-grounded, and OutPly3Trigger::Always symmetry.
+  {
+    das::TransBlendMode parsedMode = das::TransBlendMode::Full;
+    CHECK(das::parseTransBlendMode("full", parsedMode));
+    CHECK(parsedMode == das::TransBlendMode::Full);
+    CHECK(std::string(das::transBlendModeName(parsedMode)) == "full");
+    CHECK(das::parseTransBlendMode("fast2", parsedMode));
+    CHECK(parsedMode == das::TransBlendMode::Fast2);
+    CHECK(std::string(das::transBlendModeName(parsedMode)) == "fast2");
+    CHECK(!das::parseTransBlendMode("fast1", parsedMode));
+    CHECK(!das::parseTransBlendMode("", parsedMode));
+
+    // Build two distinct 14-output stationary TinyDasNets with deterministic non-zero weights so
+    // ply-2 and ply-3 differ visibly.
+    auto makeConstSlopeNet = [](float bias0, float bias1, float w0) {
+      das::TinyDasNet net;
+      net.initRandom(16, 8, das::RngMode::Nes, 42U, 14, false);
+      std::fill(net.params.begin(), net.params.end(), 0.0f);
+      // Set w1[0, 0..inDim-1] = w0, b1[0] = 0.5, w2[0,0] = 1.0, w3[o,0] = 0.25/0.35, b3[o] =
+      // bias0/bias1.
+      for (int f = 0; f < net.inDim; ++f) {
+        net.params[static_cast<size_t>(f)] = w0;
+      }
+      const size_t b1Off = static_cast<size_t>(net.h1) * net.inDim;
+      const size_t w2Off = b1Off + net.h1;
+      const size_t b2Off = w2Off + static_cast<size_t>(net.h2) * net.h1;
+      const size_t w3Off = b2Off + net.h2;
+      const size_t b3Off = w3Off + static_cast<size_t>(net.outDim) * net.h2;
+      net.params[b1Off] = 0.5f;
+      net.params[w2Off] = 1.0f;
+      for (int o = 0; o < net.outDim; ++o) {
+        net.params[w3Off + static_cast<size_t>(o) * net.h2] = (o % 2 == 0) ? 0.25f : 0.35f;
+        net.params[b3Off + static_cast<size_t>(o)] = (o % 2 == 0) ? bias0 : bias1;
+      }
+      return net;
+    };
+    const das::TinyDasNet nnA = makeConstSlopeNet(4.0f, 4.4f, 0.02f);
+    const das::TinyDasNet nnB = makeConstSlopeNet(2.5f, 2.8f, -0.01f);
+
+    const GameState st18 = das::board20ToGameState(emptyB, 18, 125, bc, AGGRO);
+    const int vpb = das::NUM_PIECES * 2;
+
+    // Self-contained small V4 TBs for Subcase 4:
+    //  - tbGrounded contains the left/right O-placement children (hits at ply 1 on emptyB).
+    //  - tbDisjoint contains only a tall unreachable board (hasTb == true, 0 hits at ply 1/2 ->
+    //    exercises the production `usePly2HybridPath && anyPly3Used` zero-cost qAFast path).
+    std::vector<das::BoardKey> keys4 = {keyLeft, keyRight};
+    std::sort(keys4.begin(), keys4.end());
+    std::vector<double> valsGrounded(2 * vpb, 7.5);
+    const std::string pathGrounded = (tmpDir / "l18_f2_grounded.tb.bin").string();
+    writeSmallV4(pathGrounded, 18, cfg18, keys4, valsGrounded, 2);
+
+    das::Board20 tallB = das::Board20::empty();
+    for (int r = 5; r < das::BOARD_ROWS; ++r) {
+      tallB.rows()[r] = 0x3FEU; // cols 0..8 filled from height 15 (unreachable in <=2 plies)
+    }
+    tallB.topNonEmptyRow = 5;
+    das::BoardKey keyTall{};
+    REQUIRE(das::encodeBoardKey(tallB.rows(), keyTall, 0));
+    const std::string pathDisjoint = (tmpDir / "l18_f2_disjoint.tb.bin").string();
+    writeSmallV4(pathDisjoint, 18, cfg18, {keyTall}, std::vector<double>(vpb, 6.0), 2);
+
+    das::MappedDasRtTablebase tbGrounded, tbDisjoint;
+    std::string err4;
+    REQUIRE(tbGrounded.open(pathGrounded, &err4));
+    REQUIRE(tbDisjoint.open(pathDisjoint, &err4));
+    const das::RtEvalRegime<das::MappedDasRtTablebase> regA{&tbGrounded, &nnA, &tables18, 0.975,
+                                                            das::DiscountMode::PerLine};
+    const das::RtEvalRegime<das::MappedDasRtTablebase> regHybAllOut{
+        &tbDisjoint, &nnA, &tables18, 0.975, das::DiscountMode::PerLine};
+    const das::RtEvalRegime<das::MappedDasRtTablebase> regNnA{nullptr, &nnA, &tables18, 0.975,
+                                                              das::DiscountMode::PerLine};
+    const das::RtEvalRegime<das::MappedDasRtTablebase> regNnB{nullptr, &nnB, &tables19, 0.975,
+                                                              das::DiscountMode::PerLine};
+    das::TbNnPrecomputeOptions optsP3{};
+    optsP3.reactionTime = 18;
+    optsP3.dasCharge = DAS_CHARGE_MAX;
+    optsP3.outMargin = 0.10;
+    optsP3.outCfg.ply = 3;
+    optsP3.outCfg.topK = 4;
+    optsP3.outCfg.ply3Trigger = das::OutPly3Trigger::AllOut;
+    optsP3.rngMode = das::RngMode::Nes;
+    optsP3.gamma = 0.975;
+    optsP3.discountMode = das::DiscountMode::PerLine;
+
+    // Invalid blendMode enum rejected cleanly.
+    const auto badModeRes =
+        das::chooseTbNnRtBlendedMove(st18, pieceO, pieceI, regNnA, regNnB, 0.5, tables18, ws,
+                                     optsP3, bc, static_cast<das::TransBlendMode>(99));
+    CHECK(!badModeRes.hasMove);
+
+    // 4a. On all-out NN-only ply=3, Fast2 matches exact residual Q_A^ply3 + alpha*(Q_B^ply2 -
+    // Q_A^ply2), and Q_A^ply3 genuinely differs from Q_A^ply2.
+    const double alpha = 0.4;
+    das::TbNnPrecomputeOptions optsP2Only = optsP3;
+    optsP2Only.outCfg.ply = 2;
+
+    das::RtDecisionWorkspace wsA3, wsA2, wsB2, wsFast2;
+    const auto rA3 =
+        das::chooseTbNnRtBlendedMove(st18, pieceO, pieceI, regNnA, regNnB, 0.0, tables18, wsA3,
+                                     optsP3, bc, das::TransBlendMode::Full);
+    const auto rA2 =
+        das::chooseTbNnRtBlendedMove(st18, pieceO, pieceI, regNnA, regNnB, 0.0, tables18, wsA2,
+                                     optsP2Only, bc, das::TransBlendMode::Full);
+    const auto rB2 =
+        das::chooseTbNnRtBlendedMove(st18, pieceO, pieceI, regNnA, regNnB, 1.0, tables18, wsB2,
+                                     optsP2Only, bc, das::TransBlendMode::Full);
+    const auto rF2 =
+        das::chooseTbNnRtBlendedMove(st18, pieceO, pieceI, regNnA, regNnB, alpha, tables18, wsFast2,
+                                     optsP3, bc, das::TransBlendMode::Fast2);
+    REQUIRE(rA3.hasMove);
+    REQUIRE(rA2.hasMove);
+    REQUIRE(rB2.hasMove);
+    REQUIRE(rF2.hasMove);
+    CHECK(rA3.usedPly3);
+    CHECK(!rA2.usedPly3);
+    CHECK(!rB2.usedPly3);
+    CHECK(rF2.usedPly3);
+    REQUIRE(wsFast2.numCells() == wsA3.numCells());
+    double maxDiffA3vsA2 = 0.0;
+    for (int i = 0; i < wsFast2.numCells(); ++i) {
+      for (int o = 0; o < vpb; ++o) {
+        maxDiffA3vsA2 = std::max(maxDiffA3vsA2, std::abs(wsA3.q(i)[o] - wsA2.q(i)[o]));
+        const double expected = wsA3.q(i)[o] + alpha * (wsB2.q(i)[o] - wsA2.q(i)[o]);
+        CHECK(std::abs(wsFast2.q(i)[o] - expected) <= 1e-11);
+      }
+    }
+    CHECK(maxDiffA3vsA2 > 1e-4);
+
+    // 4b. Production TB+NNUE hybrid path (`usePly2HybridPath && anyPly3Used`): Fast2 materializes
+    // Q_A^fast2 directly from Call 1's ply-2 scratch and matches exact residual Q_A^ply3 +
+    // alpha*(Q_B^ply2 - Q_A^ply2) bit-identically.
+    das::RtDecisionWorkspace wsHybA3, wsHybA2, wsHybF2;
+    const auto rHybA3 =
+        das::chooseTbNnRtBlendedMove(st18, pieceO, pieceI, regHybAllOut, regNnB, 0.0, tables18,
+                                     wsHybA3, optsP3, bc, das::TransBlendMode::Full);
+    const auto rHybA2 =
+        das::chooseTbNnRtBlendedMove(st18, pieceO, pieceI, regHybAllOut, regNnB, 0.0, tables18,
+                                     wsHybA2, optsP2Only, bc, das::TransBlendMode::Full);
+    const auto rHybF2 =
+        das::chooseTbNnRtBlendedMove(st18, pieceO, pieceI, regHybAllOut, regNnB, alpha, tables18,
+                                     wsHybF2, optsP3, bc, das::TransBlendMode::Fast2);
+    REQUIRE(rHybA3.hasMove);
+    REQUIRE(rHybA2.hasMove);
+    REQUIRE(rHybF2.hasMove);
+    CHECK(rHybA3.usedPly3);
+    CHECK(!rHybA2.usedPly3);
+    CHECK(rHybF2.usedPly3);
+    REQUIRE(wsHybF2.numCells() == wsHybA3.numCells());
+    double maxHybDiff = 0.0;
+    for (int i = 0; i < wsHybF2.numCells(); ++i) {
+      for (int o = 0; o < vpb; ++o) {
+        maxHybDiff = std::max(maxHybDiff, std::abs(wsHybA3.q(i)[o] - wsHybA2.q(i)[o]));
+        const double expected = wsHybA3.q(i)[o] + alpha * (wsB2.q(i)[o] - wsHybA2.q(i)[o]);
+        CHECK(std::abs(wsHybF2.q(i)[o] - expected) <= 1e-11);
+      }
+    }
+    CHECK(maxHybDiff > 1e-4);
+
+    // 4c. When regime A is TB-grounded (regA) and regime B is all-out NN-only (regNnB) at
+    // ply=3[allout]: Full triggers regime-B ply-3 (`usedPly3 == true`), while Fast2 keeps regime B
+    // at ply-2 (`usedPly3 == false`) and matches (1 - alpha) * Q_A + alpha * Q_B^ply2 exactly.
+    das::RtDecisionWorkspace wsGFull, wsGFast2, wsGA;
+    const auto rGA = das::chooseTbNnRtBlendedMove(st18, pieceO, pieceI, regA, regNnB, 0.0, tables18,
+                                                  wsGA, optsP3, bc, das::TransBlendMode::Full);
+    const auto rGFull =
+        das::chooseTbNnRtBlendedMove(st18, pieceO, pieceI, regA, regNnB, alpha, tables18, wsGFull,
+                                     optsP3, bc, das::TransBlendMode::Full);
+    const auto rGFast2 =
+        das::chooseTbNnRtBlendedMove(st18, pieceO, pieceI, regA, regNnB, alpha, tables18, wsGFast2,
+                                     optsP3, bc, das::TransBlendMode::Fast2);
+    REQUIRE(rGA.hasMove);
+    REQUIRE(rGFull.hasMove);
+    REQUIRE(rGFast2.hasMove);
+    CHECK(!rGA.usedPly3);
+    CHECK(rGFull.usedPly3);
+    CHECK(!rGFast2.usedPly3);
+    REQUIRE(wsGFast2.numCells() == wsGA.numCells());
+    for (int i = 0; i < wsGFast2.numCells(); ++i) {
+      for (int o = 0; o < vpb; ++o) {
+        const double expected = (1.0 - alpha) * wsGA.q(i)[o] + alpha * wsB2.q(i)[o];
+        CHECK(std::abs(wsGFast2.q(i)[o] - expected) <= 1e-11);
+      }
+    }
+
+    // 4d. OutPly3Trigger::Always + TB-only regime A with out-of-TB cells: `metaA.anyPly3Used` is
+    // false while `usePly2HybridPath` differs between ply=3 (Always -> false) and clamped ply=2
+    // (true). Fast2 still runs the symmetric residual Q_A^Always + alpha*(Q_B^ply2 - Q_A^ply2).
+    const das::RtEvalRegime<das::MappedDasRtTablebase> regTbOnlyA{
+        &tbGrounded, nullptr, &tables18, 0.975, das::DiscountMode::PerLine};
+    das::TbNnPrecomputeOptions optsAlways = optsP3;
+    optsAlways.outCfg.ply3Trigger = das::OutPly3Trigger::Always;
+    das::RtDecisionWorkspace wsAlwA3, wsAlwA2, wsAlwF2;
+    const auto rAlwA3 =
+        das::chooseTbNnRtBlendedMove(st18, pieceO, pieceI, regTbOnlyA, regNnB, 0.0, tables18,
+                                     wsAlwA3, optsAlways, bc, das::TransBlendMode::Full);
+    const auto rAlwA2 =
+        das::chooseTbNnRtBlendedMove(st18, pieceO, pieceI, regTbOnlyA, regNnB, 0.0, tables18,
+                                     wsAlwA2, optsP2Only, bc, das::TransBlendMode::Full);
+    const auto rAlwF2 =
+        das::chooseTbNnRtBlendedMove(st18, pieceO, pieceI, regTbOnlyA, regNnB, alpha, tables18,
+                                     wsAlwF2, optsAlways, bc, das::TransBlendMode::Fast2);
+    REQUIRE(rAlwA3.hasMove);
+    REQUIRE(rAlwA2.hasMove);
+    REQUIRE(rAlwF2.hasMove);
+    CHECK(!rAlwA3.usedPly3);
+    CHECK(!rAlwF2.usedPly3);
+    for (int i = 0; i < wsAlwF2.numCells(); ++i) {
+      for (int o = 0; o < vpb; ++o) {
+        const double expected = wsAlwA3.q(i)[o] + alpha * (wsB2.q(i)[o] - wsAlwA2.q(i)[o]);
+        CHECK(std::abs(wsAlwF2.q(i)[o] - expected) <= 1e-11);
+      }
+    }
+    tbDisjoint.close();
+    tbGrounded.close();
   }
 
   fs::remove_all(tmpDir);
