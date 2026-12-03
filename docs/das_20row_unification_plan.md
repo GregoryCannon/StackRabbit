@@ -155,21 +155,21 @@ The highest-leverage shared core change: makes `TinyDasNet` the single NNUE engi
 ### Phase U-2: Unified Tablebase I/O (`SRTBN002`), `nnb_search_20row.hpp`, & Unified State Generation (`generate_20row`)
 Promotes `SRTBN002` and NNB search cleanly before unifying state generation (zero circular includes!).
 
-- [ ] **U-2.1 — Promote `SRTBN002` (Piece-only `V(b, prev)`) into `tablebase_io_20row.hpp`:**
+- [x] **U-2.1 — Promote `SRTBN002` (Piece-only `V(b, prev)`) into `tablebase_io_20row.hpp`:**
   - Move `NnbTablebaseHeader`, `PackedNnbPieceRecord`, `writeNnbTablebase`, `MappedNnbTablebase`, `IndexedNnbTablebase` into `tablebase_io_20row.hpp` (strictly requiring `magic == "SRTBN002"` and `valuesPerBoard == NUM_PIECES`, rejecting `SRTBN001`/`SRTBV003`/`SRTBV004`/`SRTBS001` and `valuesPerBoard != 7`).
   - Add a uniform `bool lookupContinuation(BoardKey key, int prevPiece, double &outVal) const noexcept` method to **both** `IndexedNnbTablebase` and `MappedNnbTablebase` so templated NNB search works identically for in-RAM benchmarks and `mmap` `das_inspector`!
   - Add `SRTBN002` support to `loadInputBoardKeysAnyFormat` (rejecting `SRTBN001` / `valuesPerBoard != 7`) and upgrade NB `writeTablebaseV3`/`writeTablebaseV4` to use a shared atomic `.tmp.<pid>` + `rename` helper.
   - Replace `nnb/nnb_io_20row.hpp` with a thin `using`-forwarder shim until Phase U-6.
-- [ ] **U-2.1b — Extract templated `experimental/das_tablebase/nnb_search_20row.hpp`:**
+- [x] **U-2.1b — Extract templated `experimental/das_tablebase/nnb_search_20row.hpp`:**
   - Move NNB's staged 1/2/3-ply `HybridSearchCtx20<NnbTbType>`, `chooseHybridNnbMove20<NnbTbType>`, `evalPostLockExpectimax1Ply<NnbTbType>`, `evalPostLockExpectimax2PlyBeam<NnbTbType>`, and `NnbSoftBoundaryEval20` out of `nnb/nnb_nnue_20row.hpp` into top-level `experimental/das_tablebase/nnb_search_20row.hpp`, templated on `typename NnbTbType` (supporting both `IndexedNnbTablebase` and `MappedNnbTablebase` while preserving the `< 4 KB` stack / zero-heap / `DAS_NN_NOINLINE` contract; `nnb/nnb_nnue_20row.hpp` re-exports via `using`).
-- [ ] **U-2.2 — Templatize `state_gen_20row.hpp` & unify `generate_20row.cpp`:**
+- [x] **U-2.2 — Templatize `state_gen_20row.hpp` & unify `generate_20row.cpp`:**
   - Replace hardcoded NB TB `static_assert`s in `mergeFilterAndCap20` and `expandCoreSiblings20` with a tiny trait/adapter so `IndexedNnbTablebase` uses the exact same 5-tier eviction (`TIER_EMPTY..TIER_PRIOR_FILLER`), `nn-error` priority, and sibling expansion code with zero duplication.
   - Fold `generate_nnb_20row.cpp` into `generate_20row.cpp`:
     - Auto-detect `SRTBN002` on `--tb`, or explicit `--play-mode=nnb` / `--seed-eval-nnb`.
     - Support `--allout-ply2-top-k=K|all` cleanly in `generate_20row.cpp`.
     - Migrate `generate_20row.cpp` CLI parsing to `cli_utils_20row.hpp` (duplicate-flag rejection) and enforce `nnLevelMatches`.
-- [ ] **U-2.3 — Phase U-2 Verification & 3-Reviewer Sign-Off:**
-  - Verify `1T == 4T` determinism for both NB and NNB modes in `generate_20row`, verify hostile-flag rejection (`--play-mode=nnb` with `SRTBV004`, `--seed-eval` with `--play-mode=nnb`, `--allout-ply2-top-k` validation), run `das_tb_test`, `nnb_tb_test`, `cpp_test_unit`, `precompute_static_lint`, parallel 3-reviewer sign-off, commit `T-U2: ...`.
+- [x] **U-2.3 — Phase U-2 Verification & 3-Reviewer Sign-Off:**
+  - Verify `1T == 4T` determinism for both NB and NNB modes in `generate_20row`, verify hostile-flag rejection (`--play-mode=nnb` with `SRTBV004`, `--seed-eval` with `--play-mode=nnb`, `--allout-ply2-top-k` validation), run `das_tb_test`, `nnb_tb_test`, `cpp_test_unit`, `precompute_static_lint`, parallel 3-reviewer sign-off (Logic PASS 0H/0M/3L, Perf 0H/1M/3L, Readability 0H/3M/3L; all MEDIUM & key LOW fixed & re-verified), commit `T-U2: ...`.
 
 ---
 

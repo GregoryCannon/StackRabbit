@@ -1,20 +1,28 @@
-// generate_20row.cpp — State-set generator (SRSTV002) for 20-row NES Tetris.
+// generate_20row.cpp — Unified state-set generator (SRSTV002) for 20-row NES Tetris
+// (Next-Box and No-Next-Box).
 // Supports:
-//   - Round 0 seeding via production eval.cpp 2-ply (--seed-eval)
-//   - Stationary 0-frame TB+NNUE (SRTBV003) and live-RT V_RT+NNUE (SRTBV004 / multi-bucket NN)
-//   - Finite-horizon multi-slice V_RT (--tb-fh SRTBS001 + optional stationary --prefix-tb warm-up)
-//     50/50 exploration + core sibling expansion + nn-error eviction
+//   - Round 0 seeding via production eval.cpp 2-ply (--seed-eval, NB) or 1-ply
+//     (--seed-eval-nnb, NNB)
+//   - Next-Box stationary 0-frame TB+NNUE (SRTBV003) and live-RT V_RT+NNUE (SRTBV004 /
+//     multi-bucket NN)
+//   - Next-Box finite-horizon multi-slice V_RT (--tb-fh SRTBS001 + optional stationary
+//     --prefix-tb warm-up)
+//   - No-Next-Box stationary 10 Hz V(b, prev) TB+NNUE (SRTBN002 + SRNNN002, optional
+//     --allout-ply2-top-k=K|all 2-ply allOut expectimax)
+//   - Shared 50/50 exploration + core sibling expansion + 5-tier nn-error eviction
 //
-// Example (Round 0):
+// Example (NB Round 0):
 //   ./build/generate_20row --seed-eval --level=19 --games=60000 --min-visits=2 \
 //       --max-boards=5000000 --epsilon=0.10 --out=experimental/das_tablebase/data/l19/r0.states.bin
 //
-// Example (Round 2+):
-//   ./build/generate_20row --level=19 --tb=.../r1.tb.bin --nn=.../r1_128x64.nn.bin \
-//       --priority-mode=nn-error --protected-core=500000 --max-boards=5000000 \
-//       --games=60000 --epsilon=0.14 --out=.../r2.states.bin
+// Example (NNB Round 2+):
+//   ./build/generate_20row --tb=.../r1.nnb.tb.bin --nn=.../r1.nn.bin --allout-ply2-top-k=all \
+//       --priority-mode=nn-error --protected-core=100000 --max-boards=5000000 \
+//       --games=60000 --epsilon=0.12 --out=.../r2.states.bin
 
+#include "cli_utils_20row.hpp"
 #include "eval_adapter.hpp"
+#include "nnb_search_20row.hpp"
 #include "nnue_20row.hpp"
 #include "state_gen_20row.hpp"
 #include "tablebase_fh_20row.hpp"
@@ -22,50 +30,24 @@
 
 #include <algorithm>
 #include <atomic>
-#include <charconv>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
-#include <cstdlib>
+#include <cstring>
 #include <string>
 #include <string_view>
 #include <thread>
+#include <unordered_set>
 #include <vector>
 
 namespace {
 
-template <typename IntT> bool parseStrictInt(std::string_view s, IntT &out) {
-  if (s.empty())
-    return false;
-  if constexpr (std::is_unsigned_v<IntT>) {
-    if (s[0] == '-')
-      return false;
-  }
-  IntT val = 0;
-  const char *begin = s.data();
-  const char *end = begin + s.size();
-  const auto res = std::from_chars(begin, end, val);
-  if (res.ec != std::errc() || res.ptr != end)
-    return false;
-  out = val;
-  return true;
-}
-
-bool parseStrictDouble(std::string_view s, double &out) {
-  if (s.empty())
-    return false;
-  std::string tmp(s);
-  char *endPtr = nullptr;
-  const double v = std::strtod(tmp.c_str(), &endPtr);
-  if (endPtr != tmp.c_str() + tmp.size() || !std::isfinite(v))
-    return false;
-  out = v;
-  return true;
-}
-
 struct GenCliConfig {
   bool seedEval = false;
+  bool seedEvalNnb = false;
+  bool hasPlayMode = false;
+  das::PlayMode playMode = das::PlayMode::NextBox;
   std::string tbPath;
   std::string tbFhPath;
   std::string nnPath;
@@ -83,13 +65,17 @@ void printUsage(FILE *stream, const char *prog) {
   fprintf(
       stream,
       "Usage: %s --out=PATH [options]\n"
-      "  --seed-eval               Seed states via 2-ply eval.cpp (Round 0 only)\n"
-      "  --tb=PATH                 SRTBV003 or SRTBV004 tablebase for rollouts & nn-error scoring\n"
+      "  --play-mode=nb|nnb        Explicit play mode (auto-detected from --tb/--nn/--seed-eval*;\n"
+      "                            conflicts with model magics or mode-specific flags error out)\n"
+      "  --seed-eval               Seed Next-Box states via 2-ply eval.cpp (Round 0 only)\n"
+      "  --seed-eval-nnb           Seed No-Next-Box states via 1-ply eval.cpp (Round 0 only)\n"
+      "  --tb=PATH                 SRTBV003, SRTBV004, or SRTBN002 tablebase for rollouts &\n"
+      "                            nn-error scoring\n"
       "  --tb-fh=PATH              SRTBS001 finite-horizon tablebase for lockstep-band FH "
       "rollouts\n"
       "  --fh-min-line=N           (--tb-fh only) Start line of FH recording window (default "
       "minLines)\n"
-      "  --nn=PATH                 SRNNV001 NNUE (or SRNNF001/SRNNV001 when --tb-fh is set)\n"
+      "  --nn=PATH                 SRNNV001 (NB), SRNNF001/SRNNV001 (--tb-fh), or SRNNN002 (NNB)\n"
       "  --stat-tb=PATH            (--tb-fh only) Optional SRTBV004 for exact statEmptyVal\n"
       "                            (auto-inherited from --prefix-tb when omitted)\n"
       "  --prefix-tb=PATH          (--tb-fh only) Optional stationary SRTBV004 warm-up prefix so\n"
@@ -100,15 +86,16 @@ void printUsage(FILE *stream, const char *prog) {
       "0.10)\n"
       "  --prefix-empty-frac=F     (--prefix-tb only) Empty-start fraction in [0, 1) (default "
       "0.05)\n"
-      "  --merge=PATH              Prior SRSTV002/SRTBV003/SRTBV004 board set to merge\n"
+      "  --merge=PATH              Prior SRSTV002/SRTBV003/SRTBV004/SRTBN002 board set to merge\n"
       "  --merge-mode=pin|compete  How --merge prior boards behave under --max-boards:\n"
       "                            pin (default, for growing prior < max-boards): keep all prior\n"
       "                            boards immune to eviction; compete (for same-cap rounds):\n"
       "                            let visited/sibling boards evict stale/lower-priority prior\n"
       "                            boards while backfilling to --max-boards so size never shrinks\n"
-      "  --level=19|18             Stationary level (default 19)\n"
-      "  --rng=nes|uniform         RNG mode (default nes)\n"
-      "  --gamma=F                 Discount factor (default 0.995)\n"
+      "  --level=19|18             Stationary level (default 19, or inherited from "
+      "--tb/--tb-fh/--nn)\n"
+      "  --rng=nes|uniform         RNG mode (default nes, or inherited from --tb/--tb-fh/--nn)\n"
+      "  --gamma=F                 Discount factor (default 0.995, or inherited from --tb)\n"
       "  --games=N                 Rollout games (or max games ceiling when --target-boards>0, "
       "default 30000)\n"
       "  --max-lines=N             Line cap per rollout game (default 100 for L19, 130 for L18, "
@@ -118,6 +105,9 @@ void printUsage(FILE *stream, const char *prog) {
       "  --top-k=N                 Exploration runner-up beam (default 6)\n"
       "  --out-margin=F            Partial-OUT margin during rollouts (default 0.6 stationary / "
       "0.04 SRNNF001)\n"
+      "  --allout-ply2-top-k=K|all (NNB only) 2-ply expectimax on greedy allOut moves during "
+      "rollouts\n"
+      "                            (0=off [default], K=top-K, all=all legal moves)\n"
       "  --min-visits=N            Minimum visit filter (default 2)\n"
       "  --target-boards=N         Stop rollouts early once qualified boards (--merge prior U "
       "{empty} +\n"
@@ -136,13 +126,14 @@ void printUsage(FILE *stream, const char *prog) {
       "  --nn-error-weight=F       Weight on |E[V_tb] - E[V_nn]| (default 2.0)\n"
       "  --err-cap=F               Cap on |E[V_tb] - E[V_nn]| (default 3.0)\n"
       "  --frontier-boost=F        Priority multiplier boost for out-of-TB frontier (default 2.0)\n"
-      "  --aggro=safe|aggro|hyper  eval.cpp aggression when --seed-eval (default aggro)\n"
+      "  --aggro=safe|aggro|hyper  eval.cpp aggression when --seed-eval / --seed-eval-nnb "
+      "(default aggro)\n"
       "  --seed=U64                Base RNG seed (default 10000000)\n"
       "  --threads=N               Worker threads (default auto)\n",
       prog);
 }
 
-// Round 0 state seeding via read-only 2-ply eval.cpp with epsilon runner-up exploration.
+// Round 0 Next-Box state seeding via read-only 2-ply eval.cpp with epsilon runner-up exploration.
 std::vector<das::BoardKey> runSeedEvalGeneration(const GenCliConfig &cli,
                                                  const std::vector<das::BoardKey> &priorBoards,
                                                  das::StateGenStats20 &statsOut) {
@@ -258,10 +249,130 @@ std::vector<das::BoardKey> runSeedEvalGeneration(const GenCliConfig &cli,
                                          nullptr, progress, inKeyMoves.load(), t0, statsOut);
 }
 
+// Round 0 No-Next-Box state seeding via 1-ply eval.cpp with epsilon runner-up exploration.
+std::vector<das::BoardKey> runSeedEvalNnbGeneration(const GenCliConfig &cli,
+                                                    const std::vector<das::BoardKey> &priorBoards,
+                                                    das::StateGenStats20 &statsOut) {
+  const auto t0 = std::chrono::steady_clock::now();
+  statsOut = {};
+
+  const das::BackendContexts bc = das::BackendContexts::make10Hz();
+  const int threads = std::max(1, cli.gen.numThreads);
+  const int startLines = (cli.gen.level == 19) ? 130 : 0;
+
+  das::ShardedVisitCounter20 counter;
+  das::detail::LiveStateGenProgress20 progress(priorBoards, cli.gen, t0);
+  std::atomic<int> nextGame{0};
+  std::atomic<uint64_t> inKeyMoves{0};
+
+  das::detail::runWorkerPool(threads, static_cast<size_t>(cli.gen.numGames), 16, [&](int tid) {
+    das::detail::VisitBatchRecorder20 recorder(counter, progress, tid);
+    std::vector<LockPlacement> movesBuf;
+    std::vector<std::pair<float, LockPlacement>> scoredMoves;
+
+    while (!recorder.shouldStop()) {
+      const int g = nextGame.fetch_add(1, std::memory_order_relaxed);
+      if (g >= cli.gen.numGames) {
+        break;
+      }
+      das::Rng rng(cli.gen.baseSeed + static_cast<uint64_t>(g) * 1009ULL);
+      GameState st =
+          das::board20ToGameState(das::Board20::empty(), cli.gen.level, startLines, bc, cli.aggro);
+      int curPiece = rng.sampleOpeningPiece(cli.gen.rngMode);
+      int linesClearedTotal = 0;
+
+      for (int step = 0; step < cli.gen.maxPiecesPerGame; ++step) {
+        if (cli.gen.maxLinesPerGame > 0 && linesClearedTotal >= cli.gen.maxLinesPerGame) {
+          break;
+        }
+        const bool explore = (cli.gen.epsilon > 0.0 && rng.nextUniform01() < cli.gen.epsilon);
+        const auto res =
+            das::chooseEval1PlyMove10Hz(st, curPiece, bc, cli.aggro, /*stationaryLevel=*/true,
+                                        movesBuf, explore ? &scoredMoves : nullptr);
+        if (!res.hasMove) {
+          break;
+        }
+        if (explore && scoredMoves.size() > 1) {
+          std::stable_sort(scoredMoves.begin(), scoredMoves.end(),
+                           [](const auto &a, const auto &b) { return a.first > b.first; });
+          const int kLim =
+              std::min<int>(std::max(2, cli.gen.exploreTopK), static_cast<int>(scoredMoves.size()));
+          const int pick = 1 + static_cast<int>(rng.nextU64() % static_cast<uint64_t>(kLim - 1));
+          const EvalContext ctx = getEvalContext(st, bc.lookup, false, cli.aggro);
+          GameState after =
+              advanceGameState(st, scoredMoves[static_cast<size_t>(pick)].second, &ctx);
+          after.level = st.level;
+          linesClearedTotal += (after.lines - st.lines);
+          st = das::board20ToGameState(das::gameStateToBoard20(after), st.level, st.lines, bc,
+                                       cli.aggro);
+        } else {
+          linesClearedTotal += res.linesCleared;
+          st = res.afterState;
+        }
+
+        const das::Board20 b20 = das::gameStateToBoard20(st);
+        das::BoardKey k{};
+        const bool hasKey = das::encodeBoardKey(b20.rows(), k, b20.topNonEmptyRow);
+        recorder.recordStep(hasKey, k);
+        curPiece = rng.sampleNextPiece(cli.gen.rngMode, curPiece);
+      }
+      recorder.finishGame();
+    }
+    recorder.flush();
+    inKeyMoves.fetch_add(recorder.inKeyMoves(), std::memory_order_relaxed);
+  });
+
+  std::vector<std::pair<das::BoardKey, uint32_t>> rawEntries = counter.drainAndRelease();
+  std::vector<das::BoardKey> emptySiblings;
+  return das::detail::finalizeStateGen20(rawEntries, priorBoards, emptySiblings, cli.gen,
+                                         static_cast<const das::IndexedNnbTablebase *>(nullptr),
+                                         nullptr, progress, inKeyMoves.load(), t0, statsOut);
+}
+
+bool detectTbPlayMode(const std::string &magic, das::PlayMode &out) noexcept {
+  if (magic.size() != 8) {
+    return false;
+  }
+  if (std::memcmp(magic.data(), das::NNB_TB_MAGIC, sizeof(das::NNB_TB_MAGIC)) == 0) {
+    out = das::PlayMode::NoNextBox;
+    return true;
+  }
+  if (std::memcmp(magic.data(), das::TABLEBASE_V3_MAGIC, sizeof(das::TABLEBASE_V3_MAGIC)) == 0
+      || std::memcmp(magic.data(), das::TABLEBASE_V4_MAGIC, sizeof(das::TABLEBASE_V4_MAGIC)) == 0) {
+    out = das::PlayMode::NextBox;
+    return true;
+  }
+  return false;
+}
+
+bool detectNnPlayMode(const std::string &magic, das::PlayMode &out) noexcept {
+  if (magic.size() != 8) {
+    return false;
+  }
+  if (std::memcmp(magic.data(), das::NN_NNB_FILE_MAGIC, sizeof(das::NN_NNB_FILE_MAGIC)) == 0
+      || std::memcmp(magic.data(), das::NN_NNB_FH_FILE_MAGIC, sizeof(das::NN_NNB_FH_FILE_MAGIC))
+             == 0) {
+    out = das::PlayMode::NoNextBox;
+    return true;
+  }
+  if (std::memcmp(magic.data(), das::NN_FILE_MAGIC, sizeof(das::NN_FILE_MAGIC)) == 0
+      || std::memcmp(magic.data(), das::NN_FH_FILE_MAGIC, sizeof(das::NN_FH_FILE_MAGIC)) == 0) {
+    out = das::PlayMode::NextBox;
+    return true;
+  }
+  return false;
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
+  using namespace das::cli;
+
   GenCliConfig cli;
+  bool hasLevel = false;
+  bool hasRng = false;
+  bool hasAggro = false;
+  bool hasAllOutPly2 = false;
   bool maxLinesSet = false;
   bool gammaSet = false;
   bool gamesSet = false;
@@ -271,6 +382,7 @@ int main(int argc, char **argv) {
   bool hasPrefixOptFlag = false;
   bool hasPrefixMargin = false;
   cli.gen.numThreads = 0;
+  std::unordered_set<std::string> seenFlags;
 
   for (int i = 1; i < argc; ++i) {
     const std::string_view arg(argv[i]);
@@ -278,48 +390,61 @@ int main(int argc, char **argv) {
       printUsage(stdout, argv[0]);
       return 0;
     }
-    auto tryPrefix = [&](std::string_view p, std::string_view &v) -> bool {
-      if (arg.size() >= p.size() && arg.substr(0, p.size()) == p) {
-        v = arg.substr(p.size());
-        return true;
-      }
-      return false;
-    };
 
     std::string_view val;
     if (arg == "--seed-eval") {
+      if (!markUniqueFlag(seenFlags, "--seed-eval")) {
+        return 1;
+      }
       cli.seedEval = true;
       continue;
     }
-    if (arg == "--aggro=safe") {
-      cli.aggro = SAFE;
-      continue;
-    }
-    if (arg == "--aggro=aggro") {
-      cli.aggro = AGGRO;
-      continue;
-    }
-    if (arg == "--aggro=hyper") {
-      cli.aggro = HYPER;
-      continue;
-    }
-    if (tryPrefix("--tb=", val)) {
-      if (val.empty()) {
-        fprintf(stderr, "Error: empty --tb path\n");
+    if (arg == "--seed-eval-nnb") {
+      if (!markUniqueFlag(seenFlags, "--seed-eval-nnb")) {
         return 1;
       }
-      cli.tbPath = std::string(val);
+      cli.seedEvalNnb = true;
       continue;
     }
-    if (tryPrefix("--tb-fh=", val)) {
-      if (val.empty()) {
-        fprintf(stderr, "Error: empty --tb-fh path\n");
+    if (tryPrefix(arg, "--play-mode=", val)) {
+      if (!markUniqueFlag(seenFlags, "--play-mode")) {
         return 1;
       }
-      cli.tbFhPath = std::string(val);
+      if (!parsePlayMode(val, cli.playMode)) {
+        fprintf(stderr, "Error: invalid --play-mode (expected nb or nnb)\n");
+        return 1;
+      }
+      cli.hasPlayMode = true;
       continue;
     }
-    if (tryPrefix("--fh-min-line=", val)) {
+    if (tryPrefix(arg, "--aggro=", val)) {
+      if (!markUniqueFlag(seenFlags, "--aggro")) {
+        return 1;
+      }
+      if (!das::parseAggroLevel(val, cli.aggro)) {
+        fprintf(stderr, "Error: invalid --aggro (expected safe, aggro, or hyper)\n");
+        return 1;
+      }
+      hasAggro = true;
+      continue;
+    }
+    if (tryPrefix(arg, "--tb=", val)) {
+      if (!markUniqueFlag(seenFlags, "--tb") || !parseNonEmptyPath(val, "--tb", cli.tbPath)) {
+        return 1;
+      }
+      continue;
+    }
+    if (tryPrefix(arg, "--tb-fh=", val)) {
+      if (!markUniqueFlag(seenFlags, "--tb-fh")
+          || !parseNonEmptyPath(val, "--tb-fh", cli.tbFhPath)) {
+        return 1;
+      }
+      continue;
+    }
+    if (tryPrefix(arg, "--fh-min-line=", val)) {
+      if (!markUniqueFlag(seenFlags, "--fh-min-line")) {
+        return 1;
+      }
       if (!parseStrictInt(val, cli.gen.fhMinLine)
           || cli.gen.fhMinLine < 0
           || cli.gen.fhMinLine > das::FH_MAX_SUPPORTED_LINES) {
@@ -330,35 +455,35 @@ int main(int argc, char **argv) {
       hasFhOnlyFlag = true;
       continue;
     }
-    if (tryPrefix("--stat-tb=", val)) {
-      if (val.empty()) {
-        fprintf(stderr, "Error: empty --stat-tb path\n");
+    if (tryPrefix(arg, "--stat-tb=", val)) {
+      if (!markUniqueFlag(seenFlags, "--stat-tb")
+          || !parseNonEmptyPath(val, "--stat-tb", cli.statTbPath)) {
         return 1;
       }
-      cli.statTbPath = std::string(val);
       hasFhOnlyFlag = true;
       continue;
     }
-    if (tryPrefix("--prefix-tb=", val)) {
-      if (val.empty()) {
-        fprintf(stderr, "Error: empty --prefix-tb path\n");
+    if (tryPrefix(arg, "--prefix-tb=", val)) {
+      if (!markUniqueFlag(seenFlags, "--prefix-tb")
+          || !parseNonEmptyPath(val, "--prefix-tb", cli.prefixTbPath)) {
         return 1;
       }
-      cli.prefixTbPath = std::string(val);
       hasFhOnlyFlag = true;
       continue;
     }
-    if (tryPrefix("--prefix-nn=", val)) {
-      if (val.empty()) {
-        fprintf(stderr, "Error: empty --prefix-nn path\n");
+    if (tryPrefix(arg, "--prefix-nn=", val)) {
+      if (!markUniqueFlag(seenFlags, "--prefix-nn")
+          || !parseNonEmptyPath(val, "--prefix-nn", cli.prefixNnPath)) {
         return 1;
       }
-      cli.prefixNnPath = std::string(val);
       hasFhOnlyFlag = true;
       hasPrefixOptFlag = true;
       continue;
     }
-    if (tryPrefix("--prefix-lines=", val)) {
+    if (tryPrefix(arg, "--prefix-lines=", val)) {
+      if (!markUniqueFlag(seenFlags, "--prefix-lines")) {
+        return 1;
+      }
       if (!parseStrictInt(val, cli.gen.prefix.prefixLines) || cli.gen.prefix.prefixLines < 1) {
         fprintf(stderr, "Error: invalid --prefix-lines (expected integer >= 1)\n");
         return 1;
@@ -367,7 +492,10 @@ int main(int argc, char **argv) {
       hasPrefixOptFlag = true;
       continue;
     }
-    if (tryPrefix("--prefix-margin=", val)) {
+    if (tryPrefix(arg, "--prefix-margin=", val)) {
+      if (!markUniqueFlag(seenFlags, "--prefix-margin")) {
+        return 1;
+      }
       if (!parseStrictDouble(val, cli.gen.prefix.outMargin) || cli.gen.prefix.outMargin < 0.0) {
         fprintf(stderr, "Error: invalid --prefix-margin (expected finite value >= 0.0)\n");
         return 1;
@@ -377,7 +505,10 @@ int main(int argc, char **argv) {
       hasPrefixMargin = true;
       continue;
     }
-    if (tryPrefix("--prefix-empty-frac=", val)) {
+    if (tryPrefix(arg, "--prefix-empty-frac=", val)) {
+      if (!markUniqueFlag(seenFlags, "--prefix-empty-frac")) {
+        return 1;
+      }
       if (!parseStrictDouble(val, cli.gen.prefix.emptyStartFrac)
           || cli.gen.prefix.emptyStartFrac < 0.0
           || cli.gen.prefix.emptyStartFrac >= 1.0) {
@@ -388,23 +519,23 @@ int main(int argc, char **argv) {
       hasPrefixOptFlag = true;
       continue;
     }
-    if (tryPrefix("--nn=", val)) {
-      if (val.empty()) {
-        fprintf(stderr, "Error: empty --nn path\n");
+    if (tryPrefix(arg, "--nn=", val)) {
+      if (!markUniqueFlag(seenFlags, "--nn") || !parseNonEmptyPath(val, "--nn", cli.nnPath)) {
         return 1;
       }
-      cli.nnPath = std::string(val);
       continue;
     }
-    if (tryPrefix("--merge=", val)) {
-      if (val.empty()) {
-        fprintf(stderr, "Error: empty --merge path\n");
+    if (tryPrefix(arg, "--merge=", val)) {
+      if (!markUniqueFlag(seenFlags, "--merge")
+          || !parseNonEmptyPath(val, "--merge", cli.mergePath)) {
         return 1;
       }
-      cli.mergePath = std::string(val);
       continue;
     }
-    if (tryPrefix("--merge-mode=", val)) {
+    if (tryPrefix(arg, "--merge-mode=", val)) {
+      if (!markUniqueFlag(seenFlags, "--merge-mode")) {
+        return 1;
+      }
       if (!das::parseMergeMode(val, cli.gen.mergeMode)) {
         fprintf(stderr, "Error: invalid --merge-mode (expected pin or compete)\n");
         return 1;
@@ -412,36 +543,48 @@ int main(int argc, char **argv) {
       mergeModeSet = true;
       continue;
     }
-    if (tryPrefix("--out=", val)) {
-      if (val.empty()) {
-        fprintf(stderr, "Error: empty --out path\n");
+    if (tryPrefix(arg, "--out=", val)) {
+      if (!markUniqueFlag(seenFlags, "--out") || !parseNonEmptyPath(val, "--out", cli.outPath)) {
         return 1;
       }
-      cli.outPath = std::string(val);
       continue;
     }
-    if (tryPrefix("--rng=", val)) {
+    if (tryPrefix(arg, "--rng=", val)) {
+      if (!markUniqueFlag(seenFlags, "--rng")) {
+        return 1;
+      }
       if (!das::parseRngMode(val, cli.gen.rngMode)) {
-        fprintf(stderr, "Error: invalid --rng\n");
+        fprintf(stderr, "Error: invalid --rng (expected nes or uniform)\n");
         return 1;
       }
+      hasRng = true;
       continue;
     }
-    if (tryPrefix("--priority-mode=", val)) {
+    if (tryPrefix(arg, "--priority-mode=", val)) {
+      if (!markUniqueFlag(seenFlags, "--priority-mode")) {
+        return 1;
+      }
       if (!das::parseBoardPriorityMode(val, cli.gen.priorityMode)) {
         fprintf(stderr, "Error: invalid --priority-mode (expected visits or nn-error)\n");
         return 1;
       }
       continue;
     }
-    if (tryPrefix("--level=", val)) {
+    if (tryPrefix(arg, "--level=", val)) {
+      if (!markUniqueFlag(seenFlags, "--level")) {
+        return 1;
+      }
       if (!parseStrictInt(val, cli.gen.level) || (cli.gen.level != 18 && cli.gen.level != 19)) {
         fprintf(stderr, "Error: invalid --level (expected 18 or 19)\n");
         return 1;
       }
+      hasLevel = true;
       continue;
     }
-    if (tryPrefix("--gamma=", val)) {
+    if (tryPrefix(arg, "--gamma=", val)) {
+      if (!markUniqueFlag(seenFlags, "--gamma")) {
+        return 1;
+      }
       if (!parseStrictDouble(val, cli.gen.gamma) || cli.gen.gamma <= 0.0 || cli.gen.gamma > 1.0) {
         fprintf(stderr, "Error: invalid --gamma (expected in (0, 1])\n");
         return 1;
@@ -449,7 +592,10 @@ int main(int argc, char **argv) {
       gammaSet = true;
       continue;
     }
-    if (tryPrefix("--games=", val)) {
+    if (tryPrefix(arg, "--games=", val)) {
+      if (!markUniqueFlag(seenFlags, "--games")) {
+        return 1;
+      }
       if (!parseStrictInt(val, cli.gen.numGames) || cli.gen.numGames <= 0) {
         fprintf(stderr, "Error: invalid --games\n");
         return 1;
@@ -457,7 +603,10 @@ int main(int argc, char **argv) {
       gamesSet = true;
       continue;
     }
-    if (tryPrefix("--max-lines=", val)) {
+    if (tryPrefix(arg, "--max-lines=", val)) {
+      if (!markUniqueFlag(seenFlags, "--max-lines")) {
+        return 1;
+      }
       if (!parseStrictInt(val, cli.gen.maxLinesPerGame) || cli.gen.maxLinesPerGame < 0) {
         fprintf(stderr, "Error: invalid --max-lines\n");
         return 1;
@@ -465,14 +614,20 @@ int main(int argc, char **argv) {
       maxLinesSet = true;
       continue;
     }
-    if (tryPrefix("--max-pieces=", val)) {
+    if (tryPrefix(arg, "--max-pieces=", val)) {
+      if (!markUniqueFlag(seenFlags, "--max-pieces")) {
+        return 1;
+      }
       if (!parseStrictInt(val, cli.gen.maxPiecesPerGame) || cli.gen.maxPiecesPerGame <= 0) {
         fprintf(stderr, "Error: invalid --max-pieces\n");
         return 1;
       }
       continue;
     }
-    if (tryPrefix("--epsilon=", val)) {
+    if (tryPrefix(arg, "--epsilon=", val)) {
+      if (!markUniqueFlag(seenFlags, "--epsilon")) {
+        return 1;
+      }
       if (!parseStrictDouble(val, cli.gen.epsilon)
           || cli.gen.epsilon < 0.0
           || cli.gen.epsilon > 1.0) {
@@ -481,14 +636,20 @@ int main(int argc, char **argv) {
       }
       continue;
     }
-    if (tryPrefix("--top-k=", val)) {
+    if (tryPrefix(arg, "--top-k=", val)) {
+      if (!markUniqueFlag(seenFlags, "--top-k")) {
+        return 1;
+      }
       if (!parseStrictInt(val, cli.gen.exploreTopK) || cli.gen.exploreTopK < 1) {
         fprintf(stderr, "Error: invalid --top-k\n");
         return 1;
       }
       continue;
     }
-    if (tryPrefix("--out-margin=", val)) {
+    if (tryPrefix(arg, "--out-margin=", val)) {
+      if (!markUniqueFlag(seenFlags, "--out-margin")) {
+        return 1;
+      }
       if (!parseStrictDouble(val, cli.gen.outMargin) || cli.gen.outMargin < 0.0) {
         fprintf(stderr, "Error: invalid --out-margin\n");
         return 1;
@@ -496,77 +657,122 @@ int main(int argc, char **argv) {
       outMarginSet = true;
       continue;
     }
-    if (tryPrefix("--min-visits=", val)) {
+    if (tryPrefix(arg, "--allout-ply2-top-k=", val)) {
+      if (!markUniqueFlag(seenFlags, "--allout-ply2-top-k")) {
+        return 1;
+      }
+      if (!parseAllOutPly2TopK(val, das::ALL_OUT_PLY2_ALL_MOVES, cli.gen.allOutPly2TopK)) {
+        fprintf(stderr,
+                "Error: invalid --allout-ply2-top-k (expected non-negative integer or 'all')\n");
+        return 1;
+      }
+      hasAllOutPly2 = true;
+      continue;
+    }
+    if (tryPrefix(arg, "--min-visits=", val)) {
+      if (!markUniqueFlag(seenFlags, "--min-visits")) {
+        return 1;
+      }
       if (!parseStrictInt(val, cli.gen.minVisits)) {
         fprintf(stderr, "Error: invalid --min-visits\n");
         return 1;
       }
       continue;
     }
-    if (tryPrefix("--target-boards=", val)) {
+    if (tryPrefix(arg, "--target-boards=", val)) {
+      if (!markUniqueFlag(seenFlags, "--target-boards")) {
+        return 1;
+      }
       if (!parseStrictInt(val, cli.gen.targetBoards)) {
         fprintf(stderr, "Error: invalid --target-boards\n");
         return 1;
       }
       continue;
     }
-    if (tryPrefix("--min-boards=", val)) {
+    if (tryPrefix(arg, "--min-boards=", val)) {
+      if (!markUniqueFlag(seenFlags, "--min-boards")) {
+        return 1;
+      }
       if (!parseStrictInt(val, cli.minBoards)) {
         fprintf(stderr, "Error: invalid --min-boards\n");
         return 1;
       }
       continue;
     }
-    if (tryPrefix("--max-boards=", val)) {
+    if (tryPrefix(arg, "--max-boards=", val)) {
+      if (!markUniqueFlag(seenFlags, "--max-boards")) {
+        return 1;
+      }
       if (!parseStrictInt(val, cli.gen.maxBoards)) {
         fprintf(stderr, "Error: invalid --max-boards\n");
         return 1;
       }
       continue;
     }
-    if (tryPrefix("--sibling-min-visits=", val)) {
+    if (tryPrefix(arg, "--sibling-min-visits=", val)) {
+      if (!markUniqueFlag(seenFlags, "--sibling-min-visits")) {
+        return 1;
+      }
       if (!parseStrictInt(val, cli.gen.siblingMinVisits)) {
         fprintf(stderr, "Error: invalid --sibling-min-visits\n");
         return 1;
       }
       continue;
     }
-    if (tryPrefix("--protected-core=", val)) {
+    if (tryPrefix(arg, "--protected-core=", val)) {
+      if (!markUniqueFlag(seenFlags, "--protected-core")) {
+        return 1;
+      }
       if (!parseStrictInt(val, cli.gen.protectedCore)) {
         fprintf(stderr, "Error: invalid --protected-core\n");
         return 1;
       }
       continue;
     }
-    if (tryPrefix("--nn-error-weight=", val)) {
+    if (tryPrefix(arg, "--nn-error-weight=", val)) {
+      if (!markUniqueFlag(seenFlags, "--nn-error-weight")) {
+        return 1;
+      }
       if (!parseStrictDouble(val, cli.gen.nnErrorWeight) || cli.gen.nnErrorWeight < 0.0) {
         fprintf(stderr, "Error: invalid --nn-error-weight\n");
         return 1;
       }
       continue;
     }
-    if (tryPrefix("--err-cap=", val)) {
+    if (tryPrefix(arg, "--err-cap=", val)) {
+      if (!markUniqueFlag(seenFlags, "--err-cap")) {
+        return 1;
+      }
       if (!parseStrictDouble(val, cli.gen.priorityErrCap) || cli.gen.priorityErrCap < 0.0) {
         fprintf(stderr, "Error: invalid --err-cap\n");
         return 1;
       }
       continue;
     }
-    if (tryPrefix("--frontier-boost=", val)) {
+    if (tryPrefix(arg, "--frontier-boost=", val)) {
+      if (!markUniqueFlag(seenFlags, "--frontier-boost")) {
+        return 1;
+      }
       if (!parseStrictDouble(val, cli.gen.frontierBoost) || cli.gen.frontierBoost < 0.0) {
         fprintf(stderr, "Error: invalid --frontier-boost\n");
         return 1;
       }
       continue;
     }
-    if (tryPrefix("--seed=", val)) {
+    if (tryPrefix(arg, "--seed=", val)) {
+      if (!markUniqueFlag(seenFlags, "--seed")) {
+        return 1;
+      }
       if (!parseStrictInt(val, cli.gen.baseSeed)) {
         fprintf(stderr, "Error: invalid --seed\n");
         return 1;
       }
       continue;
     }
-    if (tryPrefix("--threads=", val)) {
+    if (tryPrefix(arg, "--threads=", val)) {
+      if (!markUniqueFlag(seenFlags, "--threads")) {
+        return 1;
+      }
       if (!parseStrictInt(val, cli.gen.numThreads) || cli.gen.numThreads < 0) {
         fprintf(stderr, "Error: invalid --threads\n");
         return 1;
@@ -582,16 +788,51 @@ int main(int argc, char **argv) {
     return 1;
   }
   const bool hasFh = !cli.tbFhPath.empty();
-  if (cli.seedEval && (!cli.tbPath.empty() || !cli.nnPath.empty() || hasFh)) {
-    fprintf(stderr, "Error: --seed-eval is mutually exclusive with --tb, --tb-fh, and --nn\n");
+  const bool anySeedEval = cli.seedEval || cli.seedEvalNnb;
+  if (cli.seedEval && cli.seedEvalNnb) {
+    fprintf(stderr, "Error: --seed-eval and --seed-eval-nnb are mutually exclusive\n");
+    return 1;
+  }
+  if (anySeedEval && (!cli.tbPath.empty() || !cli.nnPath.empty() || hasFh)) {
+    fprintf(stderr,
+            "Error: --seed-eval/--seed-eval-nnb are mutually exclusive with --tb, --tb-fh, and "
+            "--nn\n");
+    return 1;
+  }
+  if (hasAggro && !anySeedEval) {
+    fprintf(stderr, "Error: --aggro can only be used with --seed-eval or --seed-eval-nnb\n");
+    return 1;
+  }
+  if (anySeedEval && hasAllOutPly2) {
+    fprintf(stderr, "Error: --allout-ply2-top-k cannot be used with --seed-eval/--seed-eval-nnb\n");
+    return 1;
+  }
+  if (cli.seedEval && cli.hasPlayMode && cli.playMode != das::PlayMode::NextBox) {
+    fprintf(stderr,
+            "Error: --seed-eval is Next-Box only (use --seed-eval-nnb for --play-mode=nnb)\n");
+    return 1;
+  }
+  if (cli.seedEvalNnb && cli.hasPlayMode && cli.playMode != das::PlayMode::NoNextBox) {
+    fprintf(stderr,
+            "Error: --seed-eval-nnb is No-Next-Box only (use --seed-eval for --play-mode=nb)\n");
     return 1;
   }
   if (hasFh && !cli.tbPath.empty()) {
     fprintf(stderr, "Error: --tb-fh is mutually exclusive with --tb\n");
     return 1;
   }
-  if (!cli.seedEval && cli.tbPath.empty() && cli.nnPath.empty() && !hasFh) {
-    fprintf(stderr, "Error: specify --seed-eval, --tb-fh, OR at least one of --tb / --nn\n");
+  if (hasFh && cli.hasPlayMode && cli.playMode == das::PlayMode::NoNextBox) {
+    fprintf(stderr, "Error: --tb-fh (SRTBS001) is not supported with --play-mode=nnb\n");
+    return 1;
+  }
+  if (hasFh && hasAllOutPly2) {
+    fprintf(stderr, "Error: --allout-ply2-top-k is not valid with --tb-fh\n");
+    return 1;
+  }
+  if (!anySeedEval && cli.tbPath.empty() && cli.nnPath.empty() && !hasFh) {
+    fprintf(stderr,
+            "Error: specify --seed-eval, --seed-eval-nnb, --tb-fh, OR at least one of --tb / "
+            "--nn\n");
     return 1;
   }
   if (hasFhOnlyFlag && !hasFh) {
@@ -656,6 +897,80 @@ int main(int argc, char **argv) {
     return 1;
   }
 
+  // Resolve effective play mode and reject any cross-mode model or flag conflicts up front.
+  std::string tbMagic;
+  std::string nnMagic;
+  das::PlayMode effectivePlayMode = das::PlayMode::NextBox;
+  if (cli.seedEval) {
+    effectivePlayMode = das::PlayMode::NextBox;
+  } else if (cli.seedEvalNnb) {
+    effectivePlayMode = das::PlayMode::NoNextBox;
+  } else if (hasFh) {
+    effectivePlayMode = das::PlayMode::NextBox;
+  } else {
+    bool haveTbMode = false;
+    das::PlayMode tbMode = das::PlayMode::NextBox;
+    if (!cli.tbPath.empty()) {
+      tbMagic = das::peekFileMagic(cli.tbPath);
+      if (tbMagic.size() != 8) {
+        fprintf(stderr, "Error: failed to open or read 8-byte magic from --tb file: %s\n",
+                cli.tbPath.c_str());
+        return 1;
+      }
+      if (tbMagic == std::string(das::TABLEBASE_FH_MAGIC, 8)) {
+        fprintf(stderr, "Error: --tb points to an SRTBS001 file (use --tb-fh=PATH instead)\n");
+        return 1;
+      }
+      haveTbMode = detectTbPlayMode(tbMagic, tbMode);
+      if (!haveTbMode) {
+        fprintf(stderr,
+                "Error: unrecognized --tb magic (expected SRTBV003, SRTBV004, or SRTBN002): %s\n",
+                cli.tbPath.c_str());
+        return 1;
+      }
+    }
+    bool haveNnMode = false;
+    das::PlayMode nnMode = das::PlayMode::NextBox;
+    if (!cli.nnPath.empty()) {
+      nnMagic = das::peekFileMagic(cli.nnPath);
+      if (nnMagic.size() != 8) {
+        fprintf(stderr, "Error: failed to open or read 8-byte magic from --nn file: %s\n",
+                cli.nnPath.c_str());
+        return 1;
+      }
+      haveNnMode = detectNnPlayMode(nnMagic, nnMode);
+    }
+    if (haveTbMode && haveNnMode && tbMode != nnMode) {
+      fprintf(stderr, "Error: --tb play mode (%s) conflicts with --nn play mode (%s)\n",
+              das::playModeName(tbMode), das::playModeName(nnMode));
+      return 1;
+    }
+    if (cli.hasPlayMode && haveTbMode && cli.playMode != tbMode) {
+      fprintf(stderr, "Error: --play-mode=%s conflicts with --tb play mode (%s)\n",
+              das::playModeName(cli.playMode), das::playModeName(tbMode));
+      return 1;
+    }
+    if (cli.hasPlayMode && haveNnMode && cli.playMode != nnMode) {
+      fprintf(stderr, "Error: --play-mode=%s conflicts with --nn play mode (%s)\n",
+              das::playModeName(cli.playMode), das::playModeName(nnMode));
+      return 1;
+    }
+    if (cli.hasPlayMode) {
+      effectivePlayMode = cli.playMode;
+    } else if (haveTbMode) {
+      effectivePlayMode = tbMode;
+    } else if (haveNnMode) {
+      effectivePlayMode = nnMode;
+    } else {
+      effectivePlayMode = das::PlayMode::NextBox;
+    }
+    if (effectivePlayMode == das::PlayMode::NextBox && hasAllOutPly2) {
+      fprintf(stderr, "Error: --allout-ply2-top-k is only valid in No-Next-Box (--play-mode=nnb / "
+                      "SRTBN002) mode\n");
+      return 1;
+    }
+  }
+
   if (!maxLinesSet) {
     cli.gen.maxLinesPerGame = (cli.gen.level == 19) ? 100 : 130;
   }
@@ -698,12 +1013,21 @@ int main(int argc, char **argv) {
   std::vector<das::BoardKey> boards;
 
   if (cli.seedEval) {
-    printf("Generating Round 0 states via eval.cpp (L%d, games=%d, targetBoards=%zu, eps=%.2f, "
-           "maxBoards=%zu, threads=%d)...\n",
-           cli.gen.level, cli.gen.numGames, cli.gen.targetBoards, cli.gen.epsilon,
-           cli.gen.maxBoards, cli.gen.numThreads);
+    printf("Generating Round 0 NB states via 2-ply eval.cpp (L%d, rng=%s, aggro=%s, games=%d, "
+           "targetBoards=%zu, eps=%.2f, maxBoards=%zu, threads=%d)...\n",
+           cli.gen.level, das::rngModeName(cli.gen.rngMode), das::aggroLevelName(cli.aggro),
+           cli.gen.numGames, cli.gen.targetBoards, cli.gen.epsilon, cli.gen.maxBoards,
+           cli.gen.numThreads);
     fflush(stdout);
     boards = runSeedEvalGeneration(cli, priorBoards, stats);
+  } else if (cli.seedEvalNnb) {
+    printf("Generating Round 0 NNB states via 1-ply eval.cpp (L%d, rng=%s, aggro=%s, games=%d, "
+           "targetBoards=%zu, eps=%.2f, maxBoards=%zu, threads=%d)...\n",
+           cli.gen.level, das::rngModeName(cli.gen.rngMode), das::aggroLevelName(cli.aggro),
+           cli.gen.numGames, cli.gen.targetBoards, cli.gen.epsilon, cli.gen.maxBoards,
+           cli.gen.numThreads);
+    fflush(stdout);
+    boards = runSeedEvalNnbGeneration(cli, priorBoards, stats);
   } else if (hasFh) {
     std::string err;
     das::MappedFhDasTablebase stagedFhTb;
@@ -718,12 +1042,19 @@ int main(int argc, char **argv) {
               stagedFhTb.levelBand());
       return 1;
     }
-    if (stagedFhTb.levelBand() != cli.gen.level || stagedFhTb.rngMode() != cli.gen.rngMode) {
-      fprintf(stderr, "Error: --tb-fh level/rng (%d/%s) does not match CLI (%d/%s)\n",
-              stagedFhTb.levelBand(), das::rngModeName(stagedFhTb.rngMode()), cli.gen.level,
-              das::rngModeName(cli.gen.rngMode));
+    if (hasLevel && stagedFhTb.levelBand() != cli.gen.level) {
+      fprintf(stderr, "Error: --tb-fh level (%d) does not match --level (%d)\n",
+              stagedFhTb.levelBand(), cli.gen.level);
       return 1;
     }
+    if (hasRng && stagedFhTb.rngMode() != cli.gen.rngMode) {
+      fprintf(stderr, "Error: --tb-fh rng (%s) does not match --rng (%s)\n",
+              das::rngModeName(stagedFhTb.rngMode()), das::rngModeName(cli.gen.rngMode));
+      return 1;
+    }
+    cli.gen.level = stagedFhTb.levelBand();
+    cli.gen.rngMode = stagedFhTb.rngMode();
+
     const int fhMinLine = (cli.gen.fhMinLine >= 0) ? cli.gen.fhMinLine : stagedFhTb.minLines();
     if (fhMinLine < stagedFhTb.minLines() || fhMinLine > stagedFhTb.maxLines()) {
       fprintf(stderr, "Error: --fh-min-line=%d outside --tb-fh slice range [%d..%d]\n", fhMinLine,
@@ -768,8 +1099,15 @@ int main(int argc, char **argv) {
         return 1;
       }
       if (!cli.prefixNnPath.empty()) {
-        if (!prefixNn.load(cli.prefixNnPath, &err)) {
+        if (!prefixNn.loadForMode(cli.prefixNnPath, das::PlayMode::NextBox, &err)) {
           fprintf(stderr, "Error loading --prefix-nn: %s\n", err.c_str());
+          return 1;
+        }
+        if (!das::nnLevelMatches(prefixNn, stagedPrefixTb.level())) {
+          fprintf(stderr,
+                  "Error: --prefix-nn (fv=%u, level=%u) is incompatible with --prefix-tb L%d\n",
+                  prefixNn.featureVersion, static_cast<unsigned>(prefixNn.trainedLevel),
+                  stagedPrefixTb.level());
           return 1;
         }
       }
@@ -783,20 +1121,25 @@ int main(int argc, char **argv) {
         cli.gen.guideStatEmptyVal = stagedPrefixTb.emptyBoardValue();
       }
       if (prefixNn.isLoaded()) {
-        printf("Loaded prefix NNUE %s (%dx%d, out=%d, SRNNV001, prefixMargin=%.3f)\n",
+        printf("Loaded prefix NNUE %s (%dx%d, out=%d, fv=%u, SRNNV001, prefixMargin=%.3f)\n",
                cli.prefixNnPath.c_str(), prefixNn.h1, prefixNn.h2, prefixNn.outDim,
-               cli.gen.prefix.outMargin);
+               prefixNn.featureVersion, cli.gen.prefix.outMargin);
       }
     }
 
     das::TinyDasNet nn;
     if (!cli.nnPath.empty()) {
-      if (!nn.load(cli.nnPath, &err)) {
+      if (!nn.loadForMode(cli.nnPath, das::PlayMode::NextBox, &err)) {
         fprintf(stderr, "Error loading --nn: %s\n", err.c_str());
         return 1;
       }
+      if (!das::nnLevelMatches(nn, stagedFhTb.levelBand())) {
+        fprintf(stderr, "Error: --nn (fv=%u, level=%u) is incompatible with --tb-fh L%d\n",
+                nn.featureVersion, static_cast<unsigned>(nn.trainedLevel), stagedFhTb.levelBand());
+        return 1;
+      }
       if (nn.rngMode != cli.gen.rngMode) {
-        fprintf(stderr, "Error: --nn rng (%s) does not match CLI (%s)\n",
+        fprintf(stderr, "Error: --nn rng (%s) does not match --tb-fh rng (%s)\n",
                 das::rngModeName(nn.rngMode), das::rngModeName(cli.gen.rngMode));
         return 1;
       }
@@ -808,8 +1151,9 @@ int main(int argc, char **argv) {
       if (nn.isHorizonNormalized && !outMarginSet) {
         cli.gen.outMargin = 0.04;
       }
-      printf("Loaded NNUE %s (%dx%d, out=%d, %s, outMargin=%.3f)\n", cli.nnPath.c_str(), nn.h1,
-             nn.h2, nn.outDim, nn.isHorizonNormalized ? "SRNNF001" : "SRNNV001", cli.gen.outMargin);
+      printf("Loaded NNUE %s (%dx%d, out=%d, fv=%u, %s, outMargin=%.3f)\n", cli.nnPath.c_str(),
+             nn.h1, nn.h2, nn.outDim, nn.featureVersion,
+             nn.isHorizonNormalized ? "SRNNF001" : "SRNNV001", cli.gen.outMargin);
     }
 
     if (stagedPrefixTb.isLoaded()) {
@@ -847,13 +1191,88 @@ int main(int argc, char **argv) {
                                          prefixNn.isLoaded() ? &prefixNn : nullptr, priorBoards,
                                          stats, [&]() { prefixTb.clear(); });
     prefixTb.clear();
-  } else {
-    const std::string tbMagic =
-        !cli.tbPath.empty() ? das::peekFileMagic(cli.tbPath) : std::string();
-    if (tbMagic == std::string(das::TABLEBASE_FH_MAGIC, 8)) {
-      fprintf(stderr, "Error: --tb points to an SRTBS001 file (use --tb-fh=PATH instead)\n");
-      return 1;
+  } else if (effectivePlayMode == das::PlayMode::NoNextBox) {
+    std::string err;
+    das::IndexedNnbTablebase nnbTb;
+    if (!cli.tbPath.empty()) {
+      if (!nnbTb.load(cli.tbPath, &err)) {
+        fprintf(stderr, "Error loading SRTBN002 --tb: %s\n", err.c_str());
+        return 1;
+      }
+      if (hasLevel && nnbTb.level() != cli.gen.level) {
+        fprintf(stderr, "Error: --tb level (%d) does not match --level (%d)\n", nnbTb.level(),
+                cli.gen.level);
+        return 1;
+      }
+      if (hasRng && nnbTb.rngMode() != cli.gen.rngMode) {
+        fprintf(stderr, "Error: --tb rng (%s) does not match --rng (%s)\n",
+                das::rngModeName(nnbTb.rngMode()), das::rngModeName(cli.gen.rngMode));
+        return 1;
+      }
+      if (gammaSet && std::abs(nnbTb.gamma() - cli.gen.gamma) > 1e-9) {
+        fprintf(stderr, "Error: --gamma (%.5f) does not match --tb gamma (%.5f)\n", cli.gen.gamma,
+                nnbTb.gamma());
+        return 1;
+      }
+      cli.gen.level = nnbTb.level();
+      cli.gen.rngMode = nnbTb.rngMode();
+      cli.gen.gamma = nnbTb.gamma();
+      if (!maxLinesSet) {
+        cli.gen.maxLinesPerGame = (cli.gen.level == 19) ? 100 : 130;
+      }
+      printf("Indexed NNB TB %s (%zu boards, L%d, rng=%s, E[V(0)]=%.4f)\n", cli.tbPath.c_str(),
+             nnbTb.size(), nnbTb.level(), das::rngModeName(nnbTb.rngMode()),
+             nnbTb.emptyBoardValue());
     }
+
+    das::TinyDasNet nn;
+    if (!cli.nnPath.empty()) {
+      if (!nn.loadForMode(cli.nnPath, das::PlayMode::NoNextBox, &err)) {
+        fprintf(stderr, "Error loading --nn: %s\n", err.c_str());
+        return 1;
+      }
+      if (nn.isHorizonNormalized) {
+        fprintf(stderr,
+                "Error: --nn is an SRNNNF01 finite-horizon net (requires stationary SRNNN002)\n");
+        return 1;
+      }
+      if (!nnbTb.isLoaded()) {
+        if (!hasRng) {
+          cli.gen.rngMode = nn.rngMode;
+        }
+        if (!hasLevel && (nn.trainedLevel == 18U || nn.trainedLevel == 19U)) {
+          cli.gen.level = static_cast<int>(nn.trainedLevel);
+          if (!maxLinesSet) {
+            cli.gen.maxLinesPerGame = (cli.gen.level == 19) ? 100 : 130;
+          }
+        }
+      }
+      if (nn.rngMode != cli.gen.rngMode) {
+        fprintf(stderr, "Error: --nn rng (%s) does not match %s (%s)\n",
+                das::rngModeName(nn.rngMode), nnbTb.isLoaded() ? "--tb rng" : "CLI --rng",
+                das::rngModeName(cli.gen.rngMode));
+        return 1;
+      }
+      if (!das::nnLevelMatches(nn, cli.gen.level)) {
+        fprintf(stderr, "Error: --nn (fv=%u, level=%u) is incompatible with L%d\n",
+                nn.featureVersion, static_cast<unsigned>(nn.trainedLevel), cli.gen.level);
+        return 1;
+      }
+      printf("Loaded NNB NNUE %s (%dx%d, out=%d, fv=%u, rng=%s)\n", cli.nnPath.c_str(), nn.h1,
+             nn.h2, nn.outDim, nn.featureVersion, das::rngModeName(nn.rngMode));
+    }
+
+    const std::string ply2Desc =
+        formatAllOutPly2Tag(cli.gen.allOutPly2TopK, das::ALL_OUT_PLY2_ALL_MOVES);
+    printf("Generating NNB states via TB+NN (L%d, rng=%s, games=%d, targetBoards=%zu, eps=%.2f, "
+           "mode=%s, core=%zu, maxBoards=%zu%s%s, threads=%d)...\n",
+           cli.gen.level, das::rngModeName(cli.gen.rngMode), cli.gen.numGames, cli.gen.targetBoards,
+           cli.gen.epsilon, das::boardPriorityModeName(cli.gen.priorityMode), cli.gen.protectedCore,
+           cli.gen.maxBoards, ply2Desc.empty() ? "" : ", ", ply2Desc.c_str(), cli.gen.numThreads);
+    fflush(stdout);
+    boards = das::generateStateSetNnb20(cli.gen, nnbTb.isLoaded() ? &nnbTb : nullptr,
+                                        nn.isLoaded() ? &nn : nullptr, priorBoards, stats);
+  } else {
     const bool isRtTb = !cli.tbPath.empty() && (tbMagic == std::string(das::TABLEBASE_V4_MAGIC, 8));
     das::IndexedDasTablebase fastTb;
     das::IndexedDasRtTablebase rtTb;
@@ -863,9 +1282,14 @@ int main(int argc, char **argv) {
         fprintf(stderr, "Error loading SRTBV004 --tb: %s\n", err.c_str());
         return 1;
       }
-      if (rtTb.level() != cli.gen.level || rtTb.rngMode() != cli.gen.rngMode) {
-        fprintf(stderr, "Error: --tb level/rng (%d/%s) does not match CLI (%d/%s)\n", rtTb.level(),
-                das::rngModeName(rtTb.rngMode()), cli.gen.level, das::rngModeName(cli.gen.rngMode));
+      if (hasLevel && rtTb.level() != cli.gen.level) {
+        fprintf(stderr, "Error: --tb level (%d) does not match --level (%d)\n", rtTb.level(),
+                cli.gen.level);
+        return 1;
+      }
+      if (hasRng && rtTb.rngMode() != cli.gen.rngMode) {
+        fprintf(stderr, "Error: --tb rng (%s) does not match --rng (%s)\n",
+                das::rngModeName(rtTb.rngMode()), das::rngModeName(cli.gen.rngMode));
         return 1;
       }
       if (gammaSet && std::abs(rtTb.gamma() - cli.gen.gamma) > 1e-9) {
@@ -873,20 +1297,29 @@ int main(int argc, char **argv) {
                 rtTb.gamma());
         return 1;
       }
+      cli.gen.level = rtTb.level();
+      cli.gen.rngMode = rtTb.rngMode();
       cli.gen.gamma = rtTb.gamma();
-      printf("Indexed V_RT TB %s (%llu boards, K=%d, rt=%uf, E[V(0,full)]=%.4f)\n",
-             cli.tbPath.c_str(), static_cast<unsigned long long>(rtTb.size()), rtTb.numDasBuckets(),
-             rtTb.header().reactionTimeFrames, rtTb.emptyBoardValue());
+      if (!maxLinesSet) {
+        cli.gen.maxLinesPerGame = (cli.gen.level == 19) ? 100 : 130;
+      }
+      printf("Indexed V_RT TB %s (%llu boards, L%d, K=%d, rt=%uf, E[V(0,full)]=%.4f)\n",
+             cli.tbPath.c_str(), static_cast<unsigned long long>(rtTb.size()), rtTb.level(),
+             rtTb.numDasBuckets(), rtTb.header().reactionTimeFrames, rtTb.emptyBoardValue());
     } else if (!cli.tbPath.empty()) {
       std::string err;
       if (!fastTb.open(cli.tbPath, &err)) {
         fprintf(stderr, "Error loading --tb: %s\n", err.c_str());
         return 1;
       }
-      if (fastTb.level() != cli.gen.level || fastTb.rngMode() != cli.gen.rngMode) {
-        fprintf(stderr, "Error: --tb level/rng (%d/%s) does not match CLI (%d/%s)\n",
-                fastTb.level(), das::rngModeName(fastTb.rngMode()), cli.gen.level,
-                das::rngModeName(cli.gen.rngMode));
+      if (hasLevel && fastTb.level() != cli.gen.level) {
+        fprintf(stderr, "Error: --tb level (%d) does not match --level (%d)\n", fastTb.level(),
+                cli.gen.level);
+        return 1;
+      }
+      if (hasRng && fastTb.rngMode() != cli.gen.rngMode) {
+        fprintf(stderr, "Error: --tb rng (%s) does not match --rng (%s)\n",
+                das::rngModeName(fastTb.rngMode()), das::rngModeName(cli.gen.rngMode));
         return 1;
       }
       if (gammaSet && std::abs(fastTb.gamma() - cli.gen.gamma) > 1e-9) {
@@ -894,14 +1327,21 @@ int main(int argc, char **argv) {
                 fastTb.gamma());
         return 1;
       }
+      cli.gen.level = fastTb.level();
+      cli.gen.rngMode = fastTb.rngMode();
       cli.gen.gamma = fastTb.gamma();
-      printf("Indexed TB %s (%llu boards, E[V(0)]=%.4f)\n", cli.tbPath.c_str(),
-             static_cast<unsigned long long>(fastTb.size()), fastTb.emptyBoardValue());
+      if (!maxLinesSet) {
+        cli.gen.maxLinesPerGame = (cli.gen.level == 19) ? 100 : 130;
+      }
+      printf("Indexed TB %s (%llu boards, L%d, E[V(0)]=%.4f)\n", cli.tbPath.c_str(),
+             static_cast<unsigned long long>(fastTb.size()), fastTb.level(),
+             fastTb.emptyBoardValue());
     }
+
     das::TinyDasNet nn;
     if (!cli.nnPath.empty()) {
       std::string err;
-      if (!nn.load(cli.nnPath, &err)) {
+      if (!nn.loadForMode(cli.nnPath, das::PlayMode::NextBox, &err)) {
         fprintf(stderr, "Error loading --nn: %s\n", err.c_str());
         return 1;
       }
@@ -910,9 +1350,27 @@ int main(int argc, char **argv) {
                 "Error: --nn is an SRNNF001 finite-horizon net (requires stationary SRNNV001)\n");
         return 1;
       }
+      if (!isRtTb && !fastTb.isLoaded()) {
+        if (!hasRng) {
+          cli.gen.rngMode = nn.rngMode;
+        }
+        if (!hasLevel && (nn.trainedLevel == 18U || nn.trainedLevel == 19U)) {
+          cli.gen.level = static_cast<int>(nn.trainedLevel);
+          if (!maxLinesSet) {
+            cli.gen.maxLinesPerGame = (cli.gen.level == 19) ? 100 : 130;
+          }
+        }
+      }
       if (nn.rngMode != cli.gen.rngMode) {
-        fprintf(stderr, "Error: --nn rng (%s) does not match CLI (%s)\n",
-                das::rngModeName(nn.rngMode), das::rngModeName(cli.gen.rngMode));
+        fprintf(stderr, "Error: --nn rng (%s) does not match %s (%s)\n",
+                das::rngModeName(nn.rngMode),
+                (isRtTb || fastTb.isLoaded()) ? "--tb rng" : "CLI --rng",
+                das::rngModeName(cli.gen.rngMode));
+        return 1;
+      }
+      if (!das::nnLevelMatches(nn, cli.gen.level)) {
+        fprintf(stderr, "Error: --nn (fv=%u, level=%u) is incompatible with L%d\n",
+                nn.featureVersion, static_cast<unsigned>(nn.trainedLevel), cli.gen.level);
         return 1;
       }
       if (isRtTb && !das::nnSupportsDasBuckets(nn, rtTb.numDasBuckets())) {
@@ -925,8 +1383,8 @@ int main(int argc, char **argv) {
                 nn.outDim, das::NUM_PIECES);
         return 1;
       }
-      printf("Loaded NNUE %s (%dx%d, out=%d, rng=%s)\n", cli.nnPath.c_str(), nn.h1, nn.h2,
-             nn.outDim, das::rngModeName(nn.rngMode));
+      printf("Loaded NNUE %s (%dx%d, out=%d, fv=%u, rng=%s)\n", cli.nnPath.c_str(), nn.h1, nn.h2,
+             nn.outDim, nn.featureVersion, das::rngModeName(nn.rngMode));
     }
 
     const bool useRtGen = isRtTb || (nn.isLoaded() && nn.outDim > das::NUM_PIECES);
@@ -967,13 +1425,24 @@ int main(int argc, char **argv) {
                                                        : "max-games";
   const double inKeyPct =
       stats.totalMoves ? (100.0 * static_cast<double>(stats.inKeyMoves) / stats.totalMoves) : 0.0;
-  printf("%s generate_20row -> %s\n"
+  std::string ply2Tag;
+  const std::string ply2Part =
+      formatAllOutPly2Tag(cli.gen.allOutPly2TopK, das::ALL_OUT_PLY2_ALL_MOVES);
+  if (!ply2Part.empty()) {
+    char buf[96];
+    const double ply2Pct = (stats.totalMoves > 0)
+                               ? (100.0 * static_cast<double>(stats.ply2Moves) / stats.totalMoves)
+                               : 0.0;
+    std::snprintf(buf, sizeof(buf), " | %s(%.2f%%)", ply2Part.c_str(), ply2Pct);
+    ply2Tag = buf;
+  }
+  printf("%s generate_20row (%s) -> %s\n"
          "  Games: %d/%d (%s) | Moves: %llu (in-K16: %.2f%%) | rawUnique: %zu | siblings: %zu "
-         "(sibFill: %zu) | output: %zu (%.1f MB)",
-         belowMin ? "PARTIAL" : "DONE", cli.outPath.c_str(), stats.gamesPlayed, cli.gen.numGames,
-         stopReason, static_cast<unsigned long long>(stats.totalMoves), inKeyPct,
-         stats.rawUniqueBoards, stats.siblingBoardsAdded, stats.siblingFillersKept,
-         stats.outputBoards,
+         "(sibFill: %zu)%s | output: %zu (%.1f MB)",
+         belowMin ? "PARTIAL" : "DONE", das::playModeName(effectivePlayMode), cli.outPath.c_str(),
+         stats.gamesPlayed, cli.gen.numGames, stopReason,
+         static_cast<unsigned long long>(stats.totalMoves), inKeyPct, stats.rawUniqueBoards,
+         stats.siblingBoardsAdded, stats.siblingFillersKept, ply2Tag.c_str(), stats.outputBoards,
          static_cast<double>(stats.outputBoards * sizeof(das::BoardKey)) / (1024.0 * 1024.0));
   if (!cli.mergePath.empty()) {
     printf(" | priorKept: %zu new: %zu", stats.priorRetained, stats.newBoardsAdmitted);

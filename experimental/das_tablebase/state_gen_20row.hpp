@@ -2,6 +2,7 @@
 #define DAS_TABLEBASE_STATE_GEN_20ROW_HPP
 
 #include "core_20row.hpp"
+#include "nnb_search_20row.hpp"
 #include "nnue_20row.hpp"
 #include "rt_nn_boundary_20row.hpp"
 #include "tablebase_fh_20row.hpp"
@@ -221,6 +222,9 @@ struct StateGenConfig20 {
   double epsilon = 0.12;  // 50/50 exploration split rate
   int exploreTopK = 6;    // Runner-up / frontier probe beam
   double outMargin = 0.6; // Partial-OUT safety margin during TB+NN rollouts
+  // No-Next-Box Stage-1 2-ply expectimax on greedy allOut moves (0=off, K=top-K,
+  // ALL_OUT_PLY2_ALL_MOVES=all legal moves). Ignored in Next-Box modes.
+  int allOutPly2TopK = 0;
   uint32_t minVisits = 2; // Prune rare tail states below this count
   // Stop rollouts early once qualified boards (prior U {empty} + unique non-prior boards with
   // visits >= minVisits) reach N; numGames acts as the hard ceiling (0 = fixed-game deterministic
@@ -289,6 +293,7 @@ struct StateGenStats20 {
   bool targetBoardsReached = false;
   uint64_t totalMoves = 0;
   uint64_t inKeyMoves = 0;
+  uint64_t ply2Moves = 0;
   size_t rawUniqueBoards = 0;
   size_t siblingBoardsAdded = 0;
   size_t outputBoards = 0;
@@ -555,25 +560,69 @@ inline std::vector<BoardKey> mergeSortedKeyVectors(std::vector<std::vector<Board
   return perThread.empty() ? std::vector<BoardKey>{} : std::move(perThread[0]);
 }
 
+template <typename TbType> struct StateGenTbTraits {
+  static constexpr bool isSupported = false;
+  static constexpr bool isRt = false;
+  static constexpr bool isFh = false;
+  static constexpr bool isNnb = false;
+};
+
+template <> struct StateGenTbTraits<IndexedDasTablebase> {
+  static constexpr bool isSupported = true;
+  static constexpr bool isRt = false;
+  static constexpr bool isFh = false;
+  static constexpr bool isNnb = false;
+};
+
+template <> struct StateGenTbTraits<IndexedDasRtTablebase> {
+  static constexpr bool isSupported = true;
+  static constexpr bool isRt = true;
+  static constexpr bool isFh = false;
+  static constexpr bool isNnb = false;
+};
+
+template <> struct StateGenTbTraits<IndexedFhDasTablebase> {
+  static constexpr bool isSupported = true;
+  static constexpr bool isRt = false;
+  static constexpr bool isFh = true;
+  static constexpr bool isNnb = false;
+};
+
+template <> struct StateGenTbTraits<IndexedNnbTablebase> {
+  static constexpr bool isSupported = true;
+  static constexpr bool isRt = false;
+  static constexpr bool isFh = false;
+  static constexpr bool isNnb = true;
+};
+
 // Collects unique greedy TB + NN sibling children on core boards (visits >= siblingMinVisits)
 // with geometric per-worker dedup watermarks and pairwise set_union to prevent RAM spikes & O(N^2).
+// Supports IndexedDasTablebase (SRTBV003) and IndexedNnbTablebase (SRTBN002).
+template <typename TbType = IndexedDasTablebase>
 inline std::vector<BoardKey>
 expandCoreSiblings20(const std::vector<std::pair<BoardKey, uint32_t>> &rawEntries,
-                     const StateGenConfig20 &cfg, const IndexedDasTablebase *fastTb,
-                     const TinyDasNet *nn) {
+                     const StateGenConfig20 &cfg, const TbType *fastTb, const TinyDasNet *nn) {
+  static_assert(std::is_same_v<TbType, IndexedDasTablebase>
+                    || std::is_same_v<TbType, IndexedNnbTablebase>,
+                "expandCoreSiblings20 supports IndexedDasTablebase or IndexedNnbTablebase");
   if (cfg.siblingMinVisits == 0) {
     return {};
   }
+  constexpr bool IS_NNB_TB = StateGenTbTraits<TbType>::isNnb;
   const bool tbActive = (fastTb != nullptr && fastTb->isLoaded());
-  const bool nnActive = (nn != nullptr && nn->isLoaded());
+  const bool nnActive = (nn != nullptr
+                         && nn->isLoaded()
+                         && !nn->isHorizonNormalized
+                         && nn->playMode == (IS_NNB_TB ? PlayMode::NoNextBox : PlayMode::NextBox));
   if (!tbActive && !nnActive) {
     return {};
   }
 
-  std::vector<size_t> coreIdx;
+  assert(rawEntries.size() <= std::numeric_limits<uint32_t>::max());
+  std::vector<uint32_t> coreIdx;
   for (size_t i = 0; i < rawEntries.size(); ++i) {
     if (rawEntries[i].second >= cfg.siblingMinVisits) {
-      coreIdx.push_back(i);
+      coreIdx.push_back(static_cast<uint32_t>(i));
     }
   }
   if (coreIdx.empty()) {
@@ -582,19 +631,28 @@ expandCoreSiblings20(const std::vector<std::pair<BoardKey, uint32_t>> &rawEntrie
 
   const int threads = std::max(1, cfg.numThreads);
   const int gravity = getGravity20(cfg.level);
-  const StepDiscountTable20 disc = StepDiscountTable20::make(
-      cfg.gamma, tbActive ? fastTb->discountMode() : DiscountMode::PerPiece);
+  const double gamma = tbActive ? fastTb->gamma() : cfg.gamma;
+  const DiscountMode discMode = tbActive ? fastTb->discountMode() : DiscountMode::PerPiece;
+  const StepDiscountTable20 disc = StepDiscountTable20::make(gamma, discMode);
   constexpr size_t LOCAL_DEDUP_STEP = 1000000;
+  constexpr size_t MAX_DEDUP_STEP = 2000000;
 
   std::vector<std::vector<BoardKey>> perThread(static_cast<size_t>(threads));
   std::atomic<size_t> nextPos{0};
 
   runWorkerPool(threads, coreIdx.size(), 256, [&](int tid) {
-    auto &out = perThread[static_cast<size_t>(tid)];
+    // Stack-local accumulation eliminates cache-line false sharing across worker threads.
+    std::vector<BoardKey> local;
     size_t nextDedupAt = LOCAL_DEDUP_STEP;
     PlacementList pl;
     uint16_t afterRows[BOARD_ROWS];
     float childRow[NUM_PIECES];
+    std::vector<ScoredNnbMove20> scoredNnb;
+    if constexpr (IS_NNB_TB) {
+      if (nnActive) {
+        scoredNnb.reserve(MAX_PLACEMENTS);
+      }
+    }
 
     while (true) {
       const size_t start = nextPos.fetch_add(256, std::memory_order_relaxed);
@@ -607,82 +665,118 @@ expandCoreSiblings20(const std::vector<std::pair<BoardKey, uint32_t>> &rawEntrie
         const Board20 board = Board20::fromKey(parentKey);
         const TuckSetupInfo tucks = computeTuckSetupInfo(board);
 
-        for (int c = 0; c < NUM_PIECES; ++c) {
-          findPlacements10Hz(board, tucks, c, gravity, pl);
-          if (pl.count == 0)
-            continue;
-
-          bool anyInTb = false;
-          double bestTbQ[NUM_PIECES] = {};
-          BoardKey bestTbKey[NUM_PIECES];
-          for (int n = 0; n < NUM_PIECES; ++n)
-            bestTbKey[n] = EMPTY_KEY;
-
-          bool haveNnBest = false;
-          double bestNnQ = -std::numeric_limits<double>::infinity();
-          BoardKey bestNnKey = EMPTY_KEY;
-
-          for (int m = 0; m < pl.count; ++m) {
-            const CompactPlacement &p = pl.data[m];
-            const uint8_t lc = applyPlacement20(board, c, p.rot, p.x, p.y, afterRows);
-            const int startRow = (lc == 0)
-                                     ? std::max(0, std::min(static_cast<int>(board.topNonEmptyRow),
-                                                            static_cast<int>(p.y)))
-                                     : 0;
-            BoardKey childKey;
-            if (!encodeBoardKey(afterRows, childKey, startRow)) {
+        if constexpr (IS_NNB_TB) {
+          (void)disc;
+          (void)afterRows;
+          (void)childRow;
+          const HybridNnbOptions20 opts{/*gateNonKeyToZero=*/true, &tucks};
+          for (int c = 0; c < NUM_PIECES; ++c) {
+            const auto ch = chooseHybridNnbMove20(
+                board, c, gravity, gamma, discMode, tbActive ? fastTb : nullptr,
+                nnActive ? nn : nullptr, cfg.outMargin, pl, opts, nnActive ? &scoredNnb : nullptr);
+            if (!ch.hasMove) {
               continue;
             }
-            const double rew = REWARD_NORM_TETRIS[lc];
-            const double dFac = disc.f[lc];
-            if (tbActive && fastTb->lookup(childKey, childRow)) {
-              anyInTb = true;
-              for (int n = 0; n < NUM_PIECES; ++n) {
-                const double q = rew + dFac * static_cast<double>(childRow[n]);
-                if (bestTbKey[n] == EMPTY_KEY || q > bestTbQ[n]) {
-                  bestTbQ[n] = q;
-                  bestTbKey[n] = childKey;
+            if (ch.fitsKey) {
+              local.push_back(ch.afterKey);
+            }
+            if (nnActive && !scoredNnb.empty()) {
+              double bestOutQ = -std::numeric_limits<double>::infinity();
+              BoardKey bestOutKey = EMPTY_KEY;
+              for (const auto &mv : scoredNnb) {
+                if (!mv.inTb && mv.fitsKey && mv.qAllOut > bestOutQ) {
+                  bestOutQ = mv.qAllOut;
+                  bestOutKey = mv.afterKey;
+                }
+              }
+              if (bestOutKey != EMPTY_KEY && (!ch.fitsKey || bestOutKey != ch.afterKey)) {
+                local.push_back(bestOutKey);
+              }
+            }
+          }
+        } else {
+          for (int c = 0; c < NUM_PIECES; ++c) {
+            findPlacements10Hz(board, tucks, c, gravity, pl);
+            if (pl.count == 0)
+              continue;
+
+            bool anyInTb = false;
+            double bestTbQ[NUM_PIECES] = {};
+            BoardKey bestTbKey[NUM_PIECES];
+            for (int n = 0; n < NUM_PIECES; ++n)
+              bestTbKey[n] = EMPTY_KEY;
+
+            bool haveNnBest = false;
+            double bestNnQ = -std::numeric_limits<double>::infinity();
+            BoardKey bestNnKey = EMPTY_KEY;
+
+            for (int m = 0; m < pl.count; ++m) {
+              const CompactPlacement &p = pl.data[m];
+              const uint8_t lc = applyPlacement20(board, c, p.rot, p.x, p.y, afterRows);
+              const int startRow =
+                  (lc == 0) ? std::max(0, std::min(static_cast<int>(board.topNonEmptyRow),
+                                                   static_cast<int>(p.y)))
+                            : 0;
+              BoardKey childKey;
+              if (!encodeBoardKey(afterRows, childKey, startRow)) {
+                continue;
+              }
+              const double rew = REWARD_NORM_TETRIS[lc];
+              const double dFac = disc.f[lc];
+              if (tbActive && fastTb->lookup(childKey, childRow)) {
+                anyInTb = true;
+                for (int n = 0; n < NUM_PIECES; ++n) {
+                  const double q = rew + dFac * static_cast<double>(childRow[n]);
+                  if (bestTbKey[n] == EMPTY_KEY || q > bestTbQ[n]) {
+                    bestTbQ[n] = q;
+                    bestTbKey[n] = childKey;
+                  }
+                }
+              }
+              if (nnActive) {
+                const double qNn =
+                    rew + dFac * nn->evalNextPieceExpected(afterRows, cfg.rngMode, c);
+                if (!haveNnBest || qNn > bestNnQ) {
+                  haveNnBest = true;
+                  bestNnQ = qNn;
+                  bestNnKey = childKey;
                 }
               }
             }
-            if (nnActive) {
-              const double qNn = rew + dFac * nn->evalNextPieceExpected(afterRows, cfg.rngMode, c);
-              if (!haveNnBest || qNn > bestNnQ) {
-                haveNnBest = true;
-                bestNnQ = qNn;
-                bestNnKey = childKey;
-              }
-            }
-          }
 
-          BoardKey emitted[NUM_PIECES + 1];
-          int emitCnt = 0;
-          if (haveNnBest && bestNnKey != EMPTY_KEY) {
-            emitted[emitCnt++] = bestNnKey;
-            out.push_back(bestNnKey);
-          }
-          if (anyInTb) {
-            for (int n = 0; n < NUM_PIECES; ++n) {
-              const BoardKey k = bestTbKey[n];
-              if (k != EMPTY_KEY && std::find(emitted, emitted + emitCnt, k) == emitted + emitCnt) {
-                emitted[emitCnt++] = k;
-                out.push_back(k);
+            BoardKey emitted[NUM_PIECES + 1];
+            int emitCnt = 0;
+            if (haveNnBest && bestNnKey != EMPTY_KEY) {
+              emitted[emitCnt++] = bestNnKey;
+              local.push_back(bestNnKey);
+            }
+            if (anyInTb) {
+              for (int n = 0; n < NUM_PIECES; ++n) {
+                const BoardKey k = bestTbKey[n];
+                if (k != EMPTY_KEY
+                    && std::find(emitted, emitted + emitCnt, k) == emitted + emitCnt) {
+                  emitted[emitCnt++] = k;
+                  local.push_back(k);
+                }
               }
             }
           }
         }
 
-        if (out.size() >= nextDedupAt) {
-          std::sort(out.begin(), out.end());
-          out.erase(std::unique(out.begin(), out.end()), out.end());
-          nextDedupAt = std::max(out.size() * 2, out.size() + LOCAL_DEDUP_STEP);
+        if (local.size() >= nextDedupAt) {
+          std::sort(local.begin(), local.end());
+          local.erase(std::unique(local.begin(), local.end()), local.end());
+          nextDedupAt =
+              local.size() + std::min(std::max(LOCAL_DEDUP_STEP, local.size()), MAX_DEDUP_STEP);
         }
       }
     }
-    std::sort(out.begin(), out.end());
-    out.erase(std::unique(out.begin(), out.end()), out.end());
+    std::sort(local.begin(), local.end());
+    local.erase(std::unique(local.begin(), local.end()), local.end());
+    perThread[static_cast<size_t>(tid)] = std::move(local);
   });
 
+  std::vector<uint32_t>().swap(coreIdx);
   return mergeSortedKeyVectors(perThread);
 }
 
@@ -734,8 +828,8 @@ inline size_t countSortedIntersection20(const std::vector<BoardKey> &a,
 
 // Deterministic 3-way merge (rawEntries + priorBoards + coreSiblings), prioritized eviction under
 // maxBoards, and strict ascending sort. Thread-count invariant (1T == MT).
-// Supports IndexedDasTablebase (SRTBV003), IndexedDasRtTablebase (SRTBV004), and
-// IndexedFhDasTablebase (SRTBS001).
+// Supports IndexedDasTablebase (SRTBV003), IndexedDasRtTablebase (SRTBV004),
+// IndexedFhDasTablebase (SRTBS001), and IndexedNnbTablebase (SRTBN002).
 template <typename TbType = IndexedDasTablebase>
 inline std::vector<BoardKey>
 mergeFilterAndCap20(std::vector<std::pair<BoardKey, uint32_t>> &rawEntries,
@@ -743,11 +837,9 @@ mergeFilterAndCap20(std::vector<std::pair<BoardKey, uint32_t>> &rawEntries,
                     const StateGenConfig20 &cfg, const TbType *fastTb, const TinyDasNet *nn,
                     int fhScoreLine = -1, double fhStatScale = 0.0,
                     size_t *siblingFillersKeptOut = nullptr) {
-  static_assert(std::is_same_v<TbType, IndexedDasTablebase>
-                    || std::is_same_v<TbType, IndexedDasRtTablebase>
-                    || std::is_same_v<TbType, IndexedFhDasTablebase>,
-                "mergeFilterAndCap20 supports IndexedDasTablebase, IndexedDasRtTablebase, or "
-                "IndexedFhDasTablebase");
+  static_assert(StateGenTbTraits<TbType>::isSupported,
+                "mergeFilterAndCap20 supports IndexedDasTablebase, IndexedDasRtTablebase, "
+                "IndexedFhDasTablebase, or IndexedNnbTablebase");
   if (siblingFillersKeptOut != nullptr) {
     *siblingFillersKeptOut = 0;
   }
@@ -959,8 +1051,10 @@ mergeFilterAndCap20(std::vector<std::pair<BoardKey, uint32_t>> &rawEntries,
   // For SRTBV004, nn-error averages |E_c[V_tb(b, c, k)] - E_c[V_nn(b, c, k)]| across DAS buckets k.
   // For SRTBS001, nn-error evaluates slice `fhScoreLine`, compares normalized V_tb / E[V(0, L)] vs.
   // V_nn, and scales into Tetris-equivalents so --nn-error-weight / --err-cap stay scale-matched.
-  constexpr bool IS_RT_TB = std::is_same_v<TbType, IndexedDasRtTablebase>;
-  constexpr bool IS_FH_TB = std::is_same_v<TbType, IndexedFhDasTablebase>;
+  // For SRTBN002, nn-error compares |E[V_tb(b, prev)] - E[V_nn(b, prev)]| under fastTb->rngMode().
+  constexpr bool IS_RT_TB = StateGenTbTraits<TbType>::isRt;
+  constexpr bool IS_FH_TB = StateGenTbTraits<TbType>::isFh;
+  constexpr bool IS_NNB_TB = StateGenTbTraits<TbType>::isNnb;
   const bool tbActive = (fastTb != nullptr && fastTb->isLoaded());
   const bool scoreScored = (nonScoredCount < cfg.maxBoards && nonSiblingCount > cfg.maxBoards);
   const bool scoreSibling = (nonSiblingCount < cfg.maxBoards && nonFillerCount > cfg.maxBoards);
@@ -1020,8 +1114,10 @@ mergeFilterAndCap20(std::vector<std::pair<BoardKey, uint32_t>> &rawEntries,
         return false;
       }
       return !tbActive || (fhEmptyRef > 0.0);
+    } else if constexpr (IS_NNB_TB) {
+      return nn->playMode == PlayMode::NoNextBox && !nn->isHorizonNormalized;
     } else {
-      return true;
+      return nn->playMode == PlayMode::NextBox && !nn->isHorizonNormalized;
     }
   }();
   if (useNnErr && (scoreScored || scoreSibling || scoreFiller)) {
@@ -1049,6 +1145,10 @@ mergeFilterAndCap20(std::vector<std::pair<BoardKey, uint32_t>> &rawEntries,
             if (tbActive && i + 8 < e && items[i + 8].tier == targetTier) {
               fastTb->flatIndex().prefetch(items[i + 8].key);
             }
+          } else if constexpr (IS_NNB_TB) {
+            if (tbActive && i + 8 < e && items[i + 8].tier == targetTier) {
+              fastTb->prefetchKey(items[i + 8].key);
+            }
           }
           if (items[i].tier != targetTier) {
             continue;
@@ -1058,12 +1158,16 @@ mergeFilterAndCap20(std::vector<std::pair<BoardKey, uint32_t>> &rawEntries,
           const double vCount = (scoreSibling && items[i].visits == 0U)
                                     ? 0.5
                                     : static_cast<double>(std::max<uint32_t>(1U, items[i].visits));
+          uint32_t nnbId = INVALID_BOARD_ID;
           const bool hitTb = [&]() {
             if (!tbActive) {
               return false;
             }
             if constexpr (IS_FH_TB) {
               return fastTb->lookupSlice(fhScoreLine, items[i].key, tbRow);
+            } else if constexpr (IS_NNB_TB) {
+              nnbId = fastTb->findBoardId(items[i].key);
+              return nnbId != INVALID_BOARD_ID;
             } else {
               return fastTb->lookup(items[i].key, tbRow);
             }
@@ -1096,7 +1200,17 @@ mergeFilterAndCap20(std::vector<std::pair<BoardKey, uint32_t>> &rawEntries,
                 }
               }
               err = std::min(cfg.priorityErrCap, sumErr / static_cast<double>(rtK));
+            } else if constexpr (IS_NNB_TB) {
+              (void)tbRow;
+              (void)nnRow;
+              const double tbExp = fastTb->expectedValueById(nnbId);
+              decodeBoardKey(items[i].key, rows);
+              const double nnExp = nn->evalExpected(rows, fastTb->rngMode());
+              err = (std::isfinite(tbExp) && std::isfinite(nnExp))
+                        ? std::min(cfg.priorityErrCap, std::abs(tbExp - nnExp))
+                        : 0.0;
             } else {
+              (void)nnRow;
               const double tbExp = expectedValueFromRow(tbRow, cfg.rngMode);
               decodeBoardKey(items[i].key, rows);
               const double nnExp = nn->evalExpected(rows, cfg.rngMode);
@@ -1148,7 +1262,8 @@ mergeFilterAndCap20(std::vector<std::pair<BoardKey, uint32_t>> &rawEntries,
   return out;
 }
 
-// Shared merge/cap/stats finalization across 0-frame, live-RT, FH, and eval.cpp state generators.
+// Shared merge/cap/stats finalization across NB (0-frame, live-RT, FH), NNB (SRTBN002), and
+// eval.cpp state generators.
 template <typename TbType = IndexedDasTablebase>
 inline std::vector<BoardKey>
 finalizeStateGen20(std::vector<std::pair<BoardKey, uint32_t>> &rawEntries,
@@ -1361,6 +1476,142 @@ inline std::vector<BoardKey> generateStateSetTbNn20(const StateGenConfig20 &cfg,
   std::vector<BoardKey> coreSiblings = detail::expandCoreSiblings20(rawEntries, cfg, fastTb, nn);
   return detail::finalizeStateGen20(rawEntries, priorBoards, coreSiblings, cfg, fastTb, nn,
                                     progress, inKeyMoves.load(), t0, statsOut);
+}
+
+// On-policy No-Next-Box (SRTBN002 + SRNNN002) state generator: runs 50/50 exploration rollouts
+// (half runner-ups, half out-of-TB NN frontier probes) with optional Stage-1 2-ply allOut
+// expectimax (`cfg.allOutPly2TopK`), expands core NNB siblings, and merges/evicts down to
+// `cfg.maxBoards` via the shared 5-tier pipeline (deterministic 1T == MT when targetBoards == 0).
+// Precondition: priorBoards is strictly sorted and unique.
+inline std::vector<BoardKey> generateStateSetNnb20(const StateGenConfig20 &cfg,
+                                                   const IndexedNnbTablebase *fastTb,
+                                                   const TinyDasNet *nn,
+                                                   const std::vector<BoardKey> &priorBoards,
+                                                   StateGenStats20 &statsOut) {
+  const auto t0 = std::chrono::steady_clock::now();
+  statsOut = {};
+
+  const bool hasTb = (fastTb != nullptr && fastTb->isLoaded());
+  const bool hasNn = (nn != nullptr
+                      && nn->isLoaded()
+                      && nn->playMode == PlayMode::NoNextBox
+                      && !nn->isHorizonNormalized);
+  const int gravity = getGravity20(cfg.level);
+  const double gamma = hasTb ? fastTb->gamma() : cfg.gamma;
+  const DiscountMode discMode = hasTb ? fastTb->discountMode() : DiscountMode::PerPiece;
+  const int threads = std::max(1, cfg.numThreads);
+
+  ShardedVisitCounter20 counter;
+  detail::LiveStateGenProgress20 progress(priorBoards, cfg, t0);
+  std::atomic<int> nextGame{0};
+  std::atomic<uint64_t> inKeyMoves{0};
+  std::atomic<uint64_t> totalPly2Moves{0};
+
+  detail::runWorkerPool(threads, static_cast<size_t>(cfg.numGames), 16, [&](int tid) {
+    detail::VisitBatchRecorder20 recorder(counter, progress, tid);
+    PlacementList pl;
+    std::vector<ScoredNnbMove20> scored;
+    uint16_t outIdxs[MAX_PLACEMENTS];
+    uint16_t afterRows[BOARD_ROWS];
+    HybridNnbOptions20 optsGreedy{};
+    optsGreedy.gateNonKeyToZero = true;
+    optsGreedy.allOutPly2TopK = cfg.allOutPly2TopK;
+    HybridNnbOptions20 optsExplore{};
+    optsExplore.gateNonKeyToZero = true;
+    uint64_t localPly2 = 0;
+
+    while (!recorder.shouldStop()) {
+      const int g = nextGame.fetch_add(1, std::memory_order_relaxed);
+      if (g >= cfg.numGames) {
+        break;
+      }
+      Rng rng(cfg.baseSeed + static_cast<uint64_t>(g) * 1009ULL);
+      Board20 board = Board20::empty();
+      int curPiece = rng.sampleOpeningPiece(cfg.rngMode);
+      int linesClearedTotal = 0;
+
+      for (int step = 0; step < cfg.maxPiecesPerGame; ++step) {
+        if (cfg.maxLinesPerGame > 0 && linesClearedTotal >= cfg.maxLinesPerGame) {
+          break;
+        }
+        const bool explore = (cfg.epsilon > 0.0 && rng.nextUniform01() < cfg.epsilon);
+        const auto ch =
+            chooseHybridNnbMove20(board, curPiece, gravity, gamma, discMode,
+                                  hasTb ? fastTb : nullptr, hasNn ? nn : nullptr, cfg.outMargin, pl,
+                                  explore ? optsExplore : optsGreedy, explore ? &scored : nullptr);
+        if (!ch.hasMove) {
+          break;
+        }
+        if (ch.usedPly2) {
+          ++localPly2;
+        }
+
+        bool hasKey = false;
+        BoardKey k{};
+        if (explore && scored.size() > 1) {
+          // 50/50 split: half runner-up exploration, half out-of-TB NN frontier probe.
+          const bool frontierProbe = hasNn && ((rng.nextU64() & 1ULL) != 0ULL);
+          bool picked = false;
+          if (frontierProbe) {
+            size_t outCount = 0;
+            for (size_t idx = 0; idx < scored.size(); ++idx) {
+              if (!scored[idx].inTb && scored[idx].fitsKey) {
+                outIdxs[outCount++] = static_cast<uint16_t>(idx);
+              }
+            }
+            if (outCount > 0) {
+              std::sort(outIdxs, outIdxs + outCount, [&](uint16_t a, uint16_t b) noexcept {
+                const double sa = scored[a].qAllOut;
+                const double sb = scored[b].qAllOut;
+                return (sa != sb) ? (sa > sb) : (a < b);
+              });
+              const size_t kLim =
+                  std::min<size_t>(static_cast<size_t>(std::max(1, cfg.exploreTopK)), outCount);
+              const size_t pickIdx = outIdxs[static_cast<size_t>(rng.nextU64() % kLim)];
+              const auto &mv = scored[pickIdx];
+              const uint8_t lc =
+                  applyPlacement20(board, curPiece, mv.move.rot, mv.move.x, mv.move.y, afterRows);
+              linesClearedTotal += static_cast<int>(lc);
+              board = Board20::fromRows(afterRows);
+              hasKey = mv.fitsKey;
+              k = mv.afterKey;
+              picked = true;
+            }
+          }
+          if (!picked) {
+            const auto &mv =
+                pickRunnerUpNnbMove20(scored, ch.allOut, rng, std::max(2, cfg.exploreTopK));
+            const uint8_t lc =
+                applyPlacement20(board, curPiece, mv.move.rot, mv.move.x, mv.move.y, afterRows);
+            linesClearedTotal += static_cast<int>(lc);
+            board = Board20::fromRows(afterRows);
+            hasKey = mv.fitsKey;
+            k = mv.afterKey;
+          }
+        } else {
+          linesClearedTotal += static_cast<int>(ch.linesCleared);
+          board = ch.afterBoard;
+          hasKey = ch.fitsKey;
+          k = ch.afterKey;
+        }
+
+        recorder.recordStep(hasKey, k);
+        curPiece = rng.sampleNextPiece(cfg.rngMode, curPiece);
+      }
+      recorder.finishGame();
+    }
+    recorder.flush();
+    inKeyMoves.fetch_add(recorder.inKeyMoves(), std::memory_order_relaxed);
+    totalPly2Moves.fetch_add(localPly2, std::memory_order_relaxed);
+  });
+
+  std::vector<std::pair<BoardKey, uint32_t>> rawEntries = counter.drainAndRelease();
+  std::vector<BoardKey> coreSiblings = detail::expandCoreSiblings20(rawEntries, cfg, fastTb, nn);
+  std::vector<BoardKey> out =
+      detail::finalizeStateGen20(rawEntries, priorBoards, coreSiblings, cfg, fastTb, nn, progress,
+                                 inKeyMoves.load(), t0, statsOut);
+  statsOut.ply2Moves = totalPly2Moves.load();
+  return out;
 }
 
 namespace detail {
