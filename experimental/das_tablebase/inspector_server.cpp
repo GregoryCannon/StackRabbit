@@ -27,10 +27,10 @@
 #include <unistd.h>
 #endif
 
+#include "cli_utils_20row.hpp"
 #include "inspector_routes.hpp"
 
 #include <cerrno>
-#include <charconv>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -39,6 +39,7 @@
 #include <string>
 #include <string_view>
 #include <thread>
+#include <unordered_set>
 
 namespace {
 
@@ -180,17 +181,6 @@ bool readTextFile(const std::string &path, std::string &out) {
   return true;
 }
 
-template <typename IntT> bool parseStrictInt(std::string_view s, IntT &out) {
-  if (s.empty())
-    return false;
-  IntT val = 0;
-  const auto res = std::from_chars(s.data(), s.data() + s.size(), val);
-  if (res.ec != std::errc() || res.ptr != s.data() + s.size())
-    return false;
-  out = val;
-  return true;
-}
-
 void handleConnection(SocketFd fd, das::InspectorContext &ctx, const std::string &htmlPath) {
   setRecvTimeout(fd, RECV_TIMEOUT_SECONDS);
   std::string raw;
@@ -258,49 +248,31 @@ void handleConnection(SocketFd fd, das::InspectorContext &ctx, const std::string
 }
 
 void printUsage(FILE *stream, const char *prog) {
-  fprintf(stream,
-          "Usage:\n"
-          "  Single regime: %s [--tb=PATH] [--nn=PATH] [--tb-fh=PATH] [--nn-fh=PATH]\n"
-          "                 [--fh-min-line=N] [--out-margin-fh=F|inf] [--level=19|18] "
-          "[--port=3030]\n"
-          "  Dual regime:   %s [--tb-l18=PATH] [--nn-l18=PATH] [--tb-l19=PATH] [--nn-l19=PATH]\n"
-          "                 [--tb-fh-l18=PATH] [--nn-fh-l18=PATH] [--tb-fh-l19=PATH] "
-          "[--nn-fh-l19=PATH]\n"
-          "                 [--fh-min-line=N] [--out-margin-fh=F|inf]\n"
-          "                 [--trans-blend-start=0..128] [--trans-blend-mode=full|fast2] "
-          "[--port=3030]\n"
-          "                 (dual regime requires at least one L18 model and one L19 model;\n"
-          "                  --tb* accepts SRTBV003/SRTBV004/SRTBS001; --tb-fh* overlays SRTBS001\n"
-          "                  finite-horizon slices with optional SRNNF001/SRNNV001 --nn-fh*;\n"
-          "                  --fh-min-line=N restricts FH activation to lines >= N;\n"
-          "                  --out-margin-fh=F|inf sets SRNNF001 out-of-TB margin [default 0.04];\n"
-          "                  --trans-blend-start=N blends L18->L19 on lines N+1..129, 0 disables;\n"
-          "                  --trans-blend-mode=full|fast2 defaults to full; fast2 evaluates the\n"
-          "                  L19-L18 delta at <=2-ply to keep deep ply-3+ search 1x)\n",
-          prog, prog);
-}
-
-bool parseStrictNonNegDoubleOrInf(std::string_view s, double &out) {
-  if (s.empty() || std::isspace(static_cast<unsigned char>(s[0]))) {
-    return false;
-  }
-  if (s == "inf") {
-    out = std::numeric_limits<double>::infinity();
-    return true;
-  }
-  const std::string copy(s);
-  char *endPtr = nullptr;
-  const double v = std::strtod(copy.c_str(), &endPtr);
-  if (endPtr != copy.c_str() + copy.size() || !std::isfinite(v) || v < 0.0) {
-    return false;
-  }
-  out = v;
-  return true;
+  fprintf(
+      stream,
+      "Usage:\n"
+      "  Single regime: %s [--tb=PATH] [--nn=PATH] [--tb-fh=PATH] [--nn-fh=PATH]\n"
+      "                 [--tb-nnb=PATH] [--nn-nnb=PATH] [--play-mode=nb|nnb]\n"
+      "                 [--allout-ply2-top-k=K|all] [--allout-ply3-beam=K1xK2]\n"
+      "                 [--fh-min-line=N] [--out-margin-fh=F|inf] [--level=19|18] [--port=3030]\n"
+      "  Dual regime:   %s [--tb-l18=PATH] [--nn-l18=PATH] [--tb-l19=PATH] [--nn-l19=PATH]\n"
+      "                 [--tb-fh-l18=PATH] [--nn-fh-l18=PATH] [--tb-fh-l19=PATH] "
+      "[--nn-fh-l19=PATH]\n"
+      "                 [--tb-nnb=PATH] [--nn-nnb=PATH] [--play-mode=nb|nnb]\n"
+      "                 [--allout-ply2-top-k=K|all] [--allout-ply3-beam=K1xK2]\n"
+      "                 [--fh-min-line=N] [--out-margin-fh=F|inf]\n"
+      "                 [--trans-blend-start=0..128] [--trans-blend-mode=full|fast2] "
+      "[--port=3030]\n"
+      "                 (--tb/--nn auto-detect SRTBN002/SRNNN002 for NNB standalone mode;\n"
+      "                  pass --tb-nnb/--nn-nnb alongside NB flags to serve both modes live)\n",
+      prog, prog);
 }
 
 } // namespace
 
 int main(int argc, char **argv) {
+  using namespace das::cli;
+
   SocketGuard guard;
   if (!guard.ok) {
     fprintf(stderr, "das_inspector: failed to initialize sockets\n");
@@ -311,10 +283,17 @@ int main(int argc, char **argv) {
   bool levelExplicit = false;
   bool hasSingleFlag = false;
   bool hasDualFlag = false;
+  bool hasExplicitNnbFlag = false;
+  bool hasPlayModeFlag = false;
+  bool hasAllOutPly2Flag = false;
+  bool hasAllOutPly3Flag = false;
   bool hasTransBlendFlag = false;
   bool hasTransBlendModeFlag = false;
   bool hasFhMinLineFlag = false;
   bool hasOutMarginFhFlag = false;
+  std::string rawSingleTbPath;
+  std::string rawSingleNnPath;
+  std::unordered_set<std::string> seenFlags;
   das::InspectorContext ctx;
 
   for (int i = 1; i < argc; ++i) {
@@ -323,64 +302,107 @@ int main(int argc, char **argv) {
       printUsage(stdout, argv[0]);
       return 0;
     }
-    auto tryPrefix = [&](std::string_view p, std::string_view &v) -> bool {
-      if (arg.size() >= p.size() && arg.substr(0, p.size()) == p) {
-        v = arg.substr(p.size());
-        return true;
-      }
-      return false;
-    };
     std::string_view val;
     auto tryPathFlag = [&](std::string_view prefix, const char *flagName, std::string &dest,
-                           bool &groupFlag, bool &badEmpty) -> bool {
-      if (!tryPrefix(prefix, val)) {
+                           bool &groupFlag, bool &badErr) -> bool {
+      if (!tryPrefix(arg, prefix, val)) {
         return false;
       }
-      if (val.empty()) {
-        fprintf(stderr, "das_inspector: empty %s path\n", flagName);
-        badEmpty = true;
+      if (!markUniqueFlag(seenFlags, flagName) || !parseNonEmptyPath(val, flagName, dest)) {
+        badErr = true;
         return true;
       }
-      dest = std::string(val);
       groupFlag = true;
       return true;
     };
-    bool badEmpty = false;
-    if (tryPathFlag("--tb=", "--tb", ctx.configuredTbPath, hasSingleFlag, badEmpty)
-        || tryPathFlag("--nn=", "--nn", ctx.configuredNnPath, hasSingleFlag, badEmpty)
-        || tryPathFlag("--tb-fh=", "--tb-fh", ctx.configuredFhTbPath, hasSingleFlag, badEmpty)
-        || tryPathFlag("--nn-fh=", "--nn-fh", ctx.configuredFhNnPath, hasSingleFlag, badEmpty)
-        || tryPathFlag("--tb-l18=", "--tb-l18", ctx.configuredTbPath, hasDualFlag, badEmpty)
-        || tryPathFlag("--nn-l18=", "--nn-l18", ctx.configuredNnPath, hasDualFlag, badEmpty)
-        || tryPathFlag("--tb-fh-l18=", "--tb-fh-l18", ctx.configuredFhTbPath, hasDualFlag, badEmpty)
-        || tryPathFlag("--nn-fh-l18=", "--nn-fh-l18", ctx.configuredFhNnPath, hasDualFlag, badEmpty)
-        || tryPathFlag("--tb-l19=", "--tb-l19", ctx.configuredTbL19Path, hasDualFlag, badEmpty)
-        || tryPathFlag("--nn-l19=", "--nn-l19", ctx.configuredNnL19Path, hasDualFlag, badEmpty)
+    bool badErr = false;
+    if (tryPathFlag("--tb=", "--tb", rawSingleTbPath, hasSingleFlag, badErr)
+        || tryPathFlag("--nn=", "--nn", rawSingleNnPath, hasSingleFlag, badErr)
+        || tryPathFlag("--tb-fh=", "--tb-fh", ctx.configuredFhTbPath, hasSingleFlag, badErr)
+        || tryPathFlag("--nn-fh=", "--nn-fh", ctx.configuredFhNnPath, hasSingleFlag, badErr)
+        || tryPathFlag("--tb-l18=", "--tb-l18", ctx.configuredTbPath, hasDualFlag, badErr)
+        || tryPathFlag("--nn-l18=", "--nn-l18", ctx.configuredNnPath, hasDualFlag, badErr)
+        || tryPathFlag("--tb-fh-l18=", "--tb-fh-l18", ctx.configuredFhTbPath, hasDualFlag, badErr)
+        || tryPathFlag("--nn-fh-l18=", "--nn-fh-l18", ctx.configuredFhNnPath, hasDualFlag, badErr)
+        || tryPathFlag("--tb-l19=", "--tb-l19", ctx.configuredTbL19Path, hasDualFlag, badErr)
+        || tryPathFlag("--nn-l19=", "--nn-l19", ctx.configuredNnL19Path, hasDualFlag, badErr)
         || tryPathFlag("--tb-fh-l19=", "--tb-fh-l19", ctx.configuredFhTbL19Path, hasDualFlag,
-                       badEmpty)
+                       badErr)
         || tryPathFlag("--nn-fh-l19=", "--nn-fh-l19", ctx.configuredFhNnL19Path, hasDualFlag,
-                       badEmpty)) {
-      if (badEmpty) {
+                       badErr)
+        || tryPathFlag("--tb-nnb=", "--tb-nnb", ctx.configuredNnbTbPath, hasExplicitNnbFlag, badErr)
+        || tryPathFlag("--nn-nnb=", "--nn-nnb", ctx.configuredNnbNnPath, hasExplicitNnbFlag,
+                       badErr)) {
+      if (badErr) {
         return 1;
       }
       continue;
     }
-    if (tryPrefix("--level=", val)) {
+    if (tryPrefix(arg, "--play-mode=", val)) {
+      if (!markUniqueFlag(seenFlags, "--play-mode")) {
+        return 1;
+      }
+      if (!parsePlayMode(val, ctx.defaultPlayMode)) {
+        fprintf(stderr, "das_inspector: invalid --play-mode (expected nb or nnb)\n");
+        return 1;
+      }
+      hasPlayModeFlag = true;
+      continue;
+    }
+    if (tryPrefix(arg, "--allout-ply2-top-k=", val)) {
+      if (!markUniqueFlag(seenFlags, "--allout-ply2-top-k")) {
+        return 1;
+      }
+      if (!parseAllOutPly2TopK(val, das::ALL_OUT_PLY2_ALL_MOVES, ctx.nnbAllOutPly2TopK)) {
+        fprintf(
+            stderr,
+            "das_inspector: invalid --allout-ply2-top-k (expected non-negative int or 'all')\n");
+        return 1;
+      }
+      hasAllOutPly2Flag = true;
+      continue;
+    }
+    if (tryPrefix(arg, "--allout-ply3-beam=", val)) {
+      if (!markUniqueFlag(seenFlags, "--allout-ply3-beam")) {
+        return 1;
+      }
+      if (!parsePly3Beam(val, das::MAX_PLY3_BEAM_K1, das::MAX_PLY3_BEAM_K2, ctx.nnbAllOutPly3BeamK1,
+                         ctx.nnbAllOutPly3BeamK2)) {
+        fprintf(stderr,
+                "das_inspector: invalid --allout-ply3-beam (expected 0x0 or K1xK2 with "
+                "1<=K1<=%d, 1<=K2<=%d)\n",
+                das::MAX_PLY3_BEAM_K1, das::MAX_PLY3_BEAM_K2);
+        return 1;
+      }
+      hasAllOutPly3Flag = true;
+      continue;
+    }
+    if (tryPrefix(arg, "--level=", val)) {
+      if (!markUniqueFlag(seenFlags, "--level")) {
+        return 1;
+      }
       if (!parseStrictInt(val, ctx.level) || (ctx.level != 18 && ctx.level != 19)) {
         fprintf(stderr, "das_inspector: invalid --level (expected 18 or 19)\n");
         return 1;
       }
+      ctx.nnbLevel = ctx.level;
       levelExplicit = true;
       continue;
     }
-    if (tryPrefix("--port=", val)) {
+    if (tryPrefix(arg, "--port=", val)) {
+      if (!markUniqueFlag(seenFlags, "--port")) {
+        return 1;
+      }
       if (!parseStrictInt(val, port) || port < 1 || port > 65535) {
         fprintf(stderr, "das_inspector: invalid --port (expected 1..65535)\n");
         return 1;
       }
       continue;
     }
-    if (tryPrefix("--trans-blend-start=", val)) {
+    if (tryPrefix(arg, "--trans-blend-start=", val)) {
+      if (!markUniqueFlag(seenFlags, "--trans-blend-start")) {
+        return 1;
+      }
       if (!parseStrictInt(val, ctx.transBlendStart)
           || ctx.transBlendStart < 0
           || ctx.transBlendStart >= 129) {
@@ -391,7 +413,10 @@ int main(int argc, char **argv) {
       hasTransBlendFlag = true;
       continue;
     }
-    if (tryPrefix("--trans-blend-mode=", val)) {
+    if (tryPrefix(arg, "--trans-blend-mode=", val)) {
+      if (!markUniqueFlag(seenFlags, "--trans-blend-mode")) {
+        return 1;
+      }
       if (!das::parseTransBlendMode(val, ctx.transBlendMode)) {
         fprintf(stderr, "das_inspector: invalid --trans-blend-mode (expected full|fast2)\n");
         return 1;
@@ -399,7 +424,10 @@ int main(int argc, char **argv) {
       hasTransBlendModeFlag = true;
       continue;
     }
-    if (tryPrefix("--fh-min-line=", val)) {
+    if (tryPrefix(arg, "--fh-min-line=", val)) {
+      if (!markUniqueFlag(seenFlags, "--fh-min-line")) {
+        return 1;
+      }
       if (!parseStrictInt(val, ctx.fhMinLine)
           || ctx.fhMinLine < 0
           || ctx.fhMinLine > das::FH_MAX_SUPPORTED_LINES) {
@@ -410,7 +438,10 @@ int main(int argc, char **argv) {
       hasFhMinLineFlag = true;
       continue;
     }
-    if (tryPrefix("--out-margin-fh=", val)) {
+    if (tryPrefix(arg, "--out-margin-fh=", val)) {
+      if (!markUniqueFlag(seenFlags, "--out-margin-fh")) {
+        return 1;
+      }
       if (!parseStrictNonNegDoubleOrInf(val, ctx.defaultMarginFh)) {
         fprintf(stderr, "das_inspector: invalid --out-margin-fh (expected non-negative float or "
                         "inf)\n");
@@ -428,6 +459,69 @@ int main(int argc, char **argv) {
   if (hasSingleFlag && hasDualFlag) {
     fprintf(stderr, "das_inspector: cannot mix single-regime (--tb*/--nn*) with dual-regime "
                     "(--tb*-l18/--nn*-l18/--tb*-l19/--nn*-l19) flags\n");
+    return 1;
+  }
+
+  // Auto-detect SRTBN002 / SRNNN002 on single-regime --tb / --nn flags.
+  bool singleTbIsNnb = false;
+  bool singleNnIsNnb = false;
+  if (!rawSingleTbPath.empty()) {
+    const std::string magic = das::peekFileMagic(rawSingleTbPath);
+    if (magic.empty()) {
+      fprintf(stderr, "das_inspector: failed to open or read header of --tb: %s\n",
+              rawSingleTbPath.c_str());
+      return 1;
+    }
+    if (magic == std::string(das::NNB_TB_MAGIC, 8)) {
+      if (!ctx.configuredNnbTbPath.empty()) {
+        fprintf(stderr, "das_inspector: --tb is SRTBN002 and cannot be combined with --tb-nnb\n");
+        return 1;
+      }
+      ctx.configuredNnbTbPath = rawSingleTbPath;
+      singleTbIsNnb = true;
+    } else {
+      ctx.configuredTbPath = rawSingleTbPath;
+    }
+  }
+  if (!rawSingleNnPath.empty()) {
+    const std::string magic = das::peekFileMagic(rawSingleNnPath);
+    if (magic.empty()) {
+      fprintf(stderr, "das_inspector: failed to open or read header of --nn: %s\n",
+              rawSingleNnPath.c_str());
+      return 1;
+    }
+    if (magic == std::string(das::NN_NNB_FILE_MAGIC, 8)
+        || magic == std::string(das::NN_NNB_FH_FILE_MAGIC, 8)) {
+      if (!ctx.configuredNnbNnPath.empty()) {
+        fprintf(stderr, "das_inspector: --nn is NNB NNUE and cannot be combined with --nn-nnb\n");
+        return 1;
+      }
+      ctx.configuredNnbNnPath = rawSingleNnPath;
+      singleNnIsNnb = true;
+    } else {
+      ctx.configuredNnPath = rawSingleNnPath;
+    }
+  }
+  if (!rawSingleTbPath.empty() && !rawSingleNnPath.empty() && singleTbIsNnb != singleNnIsNnb) {
+    fprintf(stderr, "das_inspector: --tb and --nn have conflicting play modes (use --tb-nnb/"
+                    "--nn-nnb alongside NB flags to load both simultaneously)\n");
+    return 1;
+  }
+  if ((singleTbIsNnb || singleNnIsNnb)
+      && (!ctx.configuredFhTbPath.empty() || !ctx.configuredFhNnPath.empty())) {
+    fprintf(stderr, "das_inspector: cannot combine NNB --tb/--nn with --tb-fh/--nn-fh\n");
+    return 1;
+  }
+
+  if (ctx.nnbAllOutPly3BeamK1 > 0 && ctx.nnbAllOutPly2TopK < ctx.nnbAllOutPly3BeamK1) {
+    fprintf(stderr,
+            "das_inspector: --allout-ply3-beam K1 (%d) requires --allout-ply2-top-k >= K1 (%d)\n",
+            ctx.nnbAllOutPly3BeamK1, ctx.nnbAllOutPly2TopK);
+    return 1;
+  }
+  if ((hasAllOutPly2Flag || hasAllOutPly3Flag) && !ctx.isNnbConfigured()) {
+    fprintf(stderr, "das_inspector: --allout-ply2-top-k/--allout-ply3-beam require an NNB model "
+                    "(--tb-nnb/--nn-nnb or SRTBN002/SRNNN002)\n");
     return 1;
   }
   if (hasTransBlendFlag && ctx.transBlendStart > 0 && !hasDualFlag) {
@@ -461,9 +555,26 @@ int main(int argc, char **argv) {
     ctx.dualRegime = true;
     ctx.level = 18;
   }
+  if (hasPlayModeFlag) {
+    if (ctx.defaultPlayMode == das::PlayMode::NextBox
+        && (singleTbIsNnb || singleNnIsNnb || (!ctx.isNbConfigured() && ctx.isNnbConfigured()))) {
+      fprintf(stderr, "das_inspector: --play-mode=nb conflicts with NNB-only model flags\n");
+      return 1;
+    }
+    if (ctx.defaultPlayMode == das::PlayMode::NoNextBox
+        && !ctx.isNnbConfigured()
+        && ctx.isNbConfigured()) {
+      fprintf(stderr, "das_inspector: --play-mode=nnb conflicts with NB-only model flags\n");
+      return 1;
+    }
+  } else {
+    ctx.defaultPlayMode = (!ctx.isNbConfigured() && ctx.isNnbConfigured())
+                              ? das::PlayMode::NoNextBox
+                              : das::PlayMode::NextBox;
+  }
 
   std::string err;
-  if (hasSingleFlag || hasDualFlag) {
+  if (ctx.isNbConfigured() || ctx.isNnbConfigured()) {
     if (!ctx.reloadConfigured(&err)) {
       fprintf(stderr, "das_inspector: %s\n", err.c_str());
       return 1;
@@ -484,6 +595,11 @@ int main(int argc, char **argv) {
               ctx.level, loadedLevel);
       return 1;
     }
+  }
+  if (ctx.isNnbTbLoaded() && levelExplicit && ctx.nnbTb.level() != ctx.nnbLevel) {
+    fprintf(stderr, "das_inspector: --level=%d does not match loaded NNB tablebase level (%d)\n",
+            ctx.nnbLevel, ctx.nnbTb.level());
+    return 1;
   }
 
   auto logRegime = [&](const char *tag, const das::InspectorRegimeView &r,
@@ -544,6 +660,34 @@ int main(int argc, char **argv) {
   } else {
     logRegime("Single", ctx.primaryRegime(), ctx.configuredTbPath, ctx.configuredNnPath,
               ctx.configuredFhTbPath, ctx.configuredFhNnPath);
+  }
+  if (ctx.isNnbTbLoaded()) {
+    printf("das_inspector [NNB]: loaded SRTBN002 (%llu boards, L%d, rng=%s, gamma=%.4f [%s], "
+           "E[V(0)]=%.5f, res=%.2e) from %s\n",
+           static_cast<unsigned long long>(ctx.nnbTb.size()), ctx.nnbTb.level(),
+           das::rngModeName(ctx.nnbTb.rngMode()), ctx.nnbTb.gamma(),
+           das::discountModeName(ctx.nnbTb.discountMode()), ctx.nnbTb.emptyBoardValue(),
+           ctx.nnbTb.bellmanResidual(), ctx.configuredNnbTbPath.c_str());
+  }
+  if (ctx.isNnbNnLoaded()) {
+    printf("das_inspector [NNB]: loaded SRNNN002 (fv=%u, %dx%dx%d -> %d, %zu params, %.1f KB, "
+           "rng=%s) from %s\n",
+           ctx.nnbNn.featureVersion, ctx.nnbNn.inDim, ctx.nnbNn.h1, ctx.nnbNn.h2, ctx.nnbNn.outDim,
+           ctx.nnbNn.params.size(),
+           static_cast<double>(ctx.nnbNn.params.size() * sizeof(float)) / 1024.0,
+           das::rngModeName(ctx.nnbNn.rngMode), ctx.configuredNnbNnPath.c_str());
+  }
+  if (ctx.isNnbLoaded() && (ctx.nnbAllOutPly2TopK > 0 || ctx.nnbAllOutPly3BeamK1 > 0)) {
+    const std::string p2Tag =
+        das::cli::formatAllOutPly2Tag(ctx.nnbAllOutPly2TopK, das::ALL_OUT_PLY2_ALL_MOVES);
+    printf("das_inspector [NNB]: search defaults (%s%s%s)\n",
+           p2Tag.empty() ? "allOutPly2=off" : p2Tag.c_str(),
+           ctx.nnbAllOutPly3BeamK1 > 0 ? ", allOutPly3=" : "",
+           ctx.nnbAllOutPly3BeamK1 > 0 ? (std::to_string(ctx.nnbAllOutPly3BeamK1)
+                                          + "x"
+                                          + std::to_string(ctx.nnbAllOutPly3BeamK2))
+                                             .c_str()
+                                       : "");
   }
 
   const SocketFd listenFd = ::socket(AF_INET, SOCK_STREAM, 0);

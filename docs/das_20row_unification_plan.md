@@ -191,7 +191,7 @@ Merges `nnb_solver_20row.hpp` + `solve_nnb_20row.cpp` into `solver_20row.hpp` + 
 ### Phase U-4: Unified Engine Router (`das_engine_20row.hpp`), Unified `benchmark_20row`, & Unified `das_inspector`
 Makes `PlayMode` (`NextBox` vs. `NoNextBox`) a first-class input parameter to the single backend entrypoint.
 
-- [ ] **U-4.1 — Make `das_engine_20row.hpp` Orthogonal Across `PlayMode` × Per-Move `UnifiedRouteKind`:**
+- [x] **U-4.1 — Make `das_engine_20row.hpp` Orthogonal Across `PlayMode` × Per-Move `UnifiedRouteKind`:**
   - Parameterize `UnifiedEngineModels<V3TbType, RtTbType, FhTbType, NnbTbType>` with two symmetric per-mode bundles:
     - `nb`: `dualRegime`, `primary` (L18) & `l19Plus` (L19+), each holding `{ v3Tb, rtTb, fhTb, nn, nnFh, gamma, discountMode, statEmptyVal }`.
     - `nnb`: `dualRegime`, `primary` (L18) & `l19Plus` (L19+), each holding `{ nnbTb, nn, nnFh, gamma, discountMode, statEmptyVal }` (dedicated `UnifiedNnbRegimeModels<NnbTbType>` so NB `SRTBS001` pointers can never be confused with future `SRTBSN01` NNB FH!).
@@ -199,17 +199,17 @@ Makes `PlayMode` (`NextBox` vs. `NoNextBox`) a first-class input parameter to th
   - Extend `UnifiedEngineConfig` with `PlayMode playMode = PlayMode::NextBox;`, `int nnbAllOutPly2TopK = 0;`, `int nnbAllOutPly3BeamK1 = 0;`, `int nnbAllOutPly3BeamK2 = 0;`.
   - Extend `TbNnPrecomputeResult` / `UnifiedMoveResult` with `bool anyPly1InTb = false;` (`meta.anyInTbOverall` — needed by Phase U-5 NB Tier-1 crisis detection!), `bool usedPly2 = false;`, `bool ply2HasTbBranch = false;`, `bool ply3HasTbBranch = false;`, `double chosenScore = 0.0;`, `Board20 afterBoard = Board20::empty();`.
   - In `chooseUnifiedDasMove`: allow `nextPieceIdx == -1` for `NoNextBox` and reject `nextPieceIdx < 0` for `NextBox`; add a zero-overhead `Board20` overload (`chooseUnifiedDasMoveBoard20`) that skips `GameState` construction so NNB benchmarks keep pure-`Board20` speed while still routing through `das_engine_20row.hpp`.
-- [ ] **U-4.2 — Unify `benchmark_20row.cpp` (absorbing `benchmark_nnb_20row.cpp`):**
+- [x] **U-4.2 — Unify `benchmark_20row.cpp` (absorbing `benchmark_nnb_20row.cpp`):**
   - Canonical CLI contract:
     - `--play-mode=nb|nnb` (auto-detected when `--tb` is `SRTBN002` or `--nn` is `SRNNN002`; explicit conflict error if flags disagree).
     - `--agent=tbnn` works for **both** NB and NNB (plus `--agent=eval1ply` for NNB and `--agent=eval2ply|precompute|tbnn-precompute` for NB; reject NB-only agents under `--play-mode=nnb` and `eval1ply` under `--play-mode=nb`).
     - When `--play-mode=nnb` and `--mode` is omitted, default to stationary `--mode=l19` (preserving NNB workflow ergonomics while keeping NB defaults untouched); support `--allout-ply2-top-k=K|all`, `--allout-ply3-beam=K1xK2`, and `empPerLine975`/`empPerLine985` reporting.
   - Route NNB benchmark games through `das::chooseUnifiedDasMoveBoard20(...)`.
-- [ ] **U-4.3 — Unify `das_inspector` (`inspector_routes.hpp`, `inspector_server.cpp`, `inspector.html`):**
+- [x] **U-4.3 — Unify `das_inspector` (`inspector_routes.hpp`, `inspector_server.cpp`, `inspector.html`):**
   - Support `--tb-nnb` / `--nn-nnb` (and auto-detect `SRTBN002`/`SRNNN002` on `--tb`/`--nn`), `--allout-ply2-top-k`, `--allout-ply3-beam`, and per-request `playMode=nb|nnb` query param so one running inspector server can inspect NB, NNB, or toggle between both live.
   - In `playMode=nnb`: display `Post-Lock Values V(b, prev)`, hide/dim the next-piece preview box, show 1-ply / 2-ply `allOut` / 3-ply beam move breakdown & `eval1ply` comparison, and support `/step-disagreement` in NNB mode.
-- [ ] **U-4.4 — Phase U-4 Verification & 3-Reviewer Sign-Off:**
-  - Unit tests: `chooseUnifiedDasMove` rejecting `nextPiece < 0` in NB mode and accepting `nextPiece == -1` in NNB mode, `usesRtMoveTables()` checks, `inspector_routes.hpp` NNB `/ping`, `/state-info`, `/moves`, `/step-disagreement`, and dual NB+NNB transactional `/reload` rollback when either mode's path is invalid; live smoke test of `das_inspector` on both champions (`bp15m_pl95_r2 + dig5b2_r4_v3_192_warm` and the 3-TB NB champion); `das_tb_test`, `nnb_tb_test`, `cpp_test_unit`, `precompute_static_lint`, parallel 3-reviewer sign-off, commit `T-U4: ...`.
+- [x] **U-4.4 — Phase U-4 Verification & 3-Reviewer Sign-Off:**
+  - Unit tests: `chooseUnifiedDasMove` rejecting `nextPiece < 0` in NB mode and accepting `nextPiece == -1` in NNB mode, `usesRtMoveTables()` checks, `inspector_routes.hpp` NNB `/ping`, `/state-info`, `/moves`, `/step-disagreement`, and dual NB+NNB transactional `/reload` rollback when either mode's path is invalid; live smoke test of `das_inspector` on both champions (`bp15m_pl95_r2 + dig5b2_r4_v3_192_warm` and the 3-TB NB champion); `das_tb_test`, `nnb_tb_test`, `cpp_test_unit`, `precompute_static_lint`, parallel 3-reviewer sign-off (Perf 1H/0M/3L, Logic 0H/4M/3L, Readability 0H/3M/4L; HIGH & all MEDIUM & key LOW fixed & re-verified), commit `T-U4: ...`.
 
 ---
 

@@ -1,10 +1,13 @@
 // Fixed-seed multi-threaded benchmark CLI for 20-row NES Tetris (10 Hz DAS).
-// Supports Stationary L19, Stationary L18, Non-Stationary L19->28, and Full NTSC 18 -> 29 games:
-//   - eval2ply         : fast 0-frame 2-ply eval.cpp (10 Hz, no playouts)
-//   - precompute       : production StackRabbit precompute (fullMoveSearch + RT + DAS + playouts)
-//   - tbnn             : fast 0-frame Hybrid TB + NNUE (or standalone NNUE)
-//   - tbnn-precompute  : exact 18-frame RT + fullMoveSearch + DAS penalties + Hybrid TB + NNUE
+// Supports Next-Box (Stationary L19, Stationary L18, Non-Stationary L19->28, Full NTSC 18 -> 29)
+// and No-Next-Box (Stationary L19 / L18, pure 10 Hz DAS):
+//   - eval1ply         : fast 1-ply eval.cpp (NNB)
+//   - eval2ply         : fast 0-frame 2-ply eval.cpp (NB, 10 Hz, no playouts)
+//   - precompute       : production StackRabbit precompute (NB, fullMoveSearch + RT + DAS)
+//   - tbnn             : Hybrid TB + NNUE (or standalone NNUE) for both NB (0f/RT/FH) and NNB
+//   - tbnn-precompute  : exact RT + fullMoveSearch + DAS penalties + Hybrid TB + NNUE (NB)
 
+#include "cli_utils_20row.hpp"
 #include "das_engine_20row.hpp"
 #include "eval_adapter.hpp"
 #include "nnue_20row.hpp"
@@ -14,7 +17,6 @@
 #include <algorithm>
 #include <atomic>
 #include <cassert>
-#include <charconv>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -26,6 +28,7 @@
 #include <string>
 #include <string_view>
 #include <thread>
+#include <unordered_set>
 #include <vector>
 
 namespace {
@@ -44,6 +47,7 @@ enum class BenchMode {
 };
 
 enum class AgentKind {
+  Eval1Ply,
   Eval2Ply,
   Precompute,
   TbNn,
@@ -51,8 +55,12 @@ enum class AgentKind {
 };
 
 struct BenchConfig {
+  das::PlayMode playMode = das::PlayMode::NextBox;
+  bool hasPlayMode = false;
   BenchMode mode = BenchMode::Full18;
+  bool hasMode = false;
   AgentKind agent = AgentKind::Eval2Ply;
+  bool hasAgent = false;
   int games = 500;
   uint64_t seed = 30000000ULL;
   int threads = 0; // 0 = auto
@@ -67,6 +75,7 @@ struct BenchConfig {
   bool hasPrecomputeOnlyFlag = false;
   bool hasPlayoutFlag = false;
   AggressionLevel aggro = AGGRO;
+  bool hasAggro = false;
   das::RngMode rngMode = das::RngMode::Nes;
 
   // TB + NNUE options (single regime, or dual --tb-l18/--nn-l18 + --tb-l19/--nn-l19 for full18)
@@ -89,6 +98,7 @@ struct BenchConfig {
   double outMarginFh = 0.04;
   bool hasOutMarginFh = false;
   int outPly = 2;
+  bool hasOutPly = false;
   int outTopK = das::NN_DEFAULT_3PLY_TOPK;
   das::OutPly3Trigger outPly3Mode = das::OutPly3Trigger::Always;
   int outPly3MinHeight = das::NN_DEFAULT_3PLY_MIN_HEIGHT;
@@ -105,6 +115,13 @@ struct BenchConfig {
   das::TransBlendMode transBlendMode = das::TransBlendMode::Full;
   bool hasFhMinLine = false;
   int fhMinLine = 0; // Optional floor restricting FH TB activation to gameLines >= fhMinLine
+
+  // NNB staged allOut search options
+  int allOutPly2TopK = 0;
+  bool hasAllOutPly2 = false;
+  int allOutPly3BeamK1 = 0;
+  int allOutPly3BeamK2 = 0;
+  bool hasAllOutPly3 = false;
 };
 
 // Loaded tablebases (stationary tb/rtTb and/or finite-horizon fhTb) and NNUEs (stationary nn and
@@ -232,6 +249,8 @@ const char *modeName(BenchMode m) {
 
 const char *agentName(AgentKind a) {
   switch (a) {
+  case AgentKind::Eval1Ply:
+    return "eval1ply";
   case AgentKind::Eval2Ply:
     return "eval2ply";
   case AgentKind::Precompute:
@@ -242,47 +261,6 @@ const char *agentName(AgentKind a) {
     return "tbnn-precompute";
   }
   return "unknown";
-}
-
-const char *aggroName(AggressionLevel a) {
-  switch (a) {
-  case SAFE:
-    return "safe";
-  case AGGRO:
-    return "aggro";
-  case HYPER:
-    return "hyper";
-  }
-  return "unknown";
-}
-
-template <typename IntT> bool parseStrictInt(std::string_view s, IntT &out) {
-  if (s.empty())
-    return false;
-  if constexpr (std::is_unsigned_v<IntT>) {
-    if (s[0] == '-')
-      return false;
-  }
-  IntT val = 0;
-  const char *begin = s.data();
-  const char *end = begin + s.size();
-  const auto res = std::from_chars(begin, end, val);
-  if (res.ec != std::errc() || res.ptr != end)
-    return false;
-  out = val;
-  return true;
-}
-
-bool parseStrictDouble(std::string_view s, double &out) {
-  if (s.empty())
-    return false;
-  std::string tmp(s);
-  char *endPtr = nullptr;
-  const double v = std::strtod(tmp.c_str(), &endPtr);
-  if (endPtr != tmp.c_str() + tmp.size() || !std::isfinite(v))
-    return false;
-  out = v;
-  return true;
 }
 
 int resolvedLineGoal(const BenchConfig &cfg) {
@@ -349,7 +327,7 @@ void advanceGameUntil(GameSimSlot &gs, int stopAtGameLines, const BenchConfig &c
   const das::NnSearchConfig20 outCfg{cfg.outPly, cfg.outTopK, cfg.outPly3Mode, cfg.outPly3MinHeight,
                                      cfg.outPly3MinHoles};
   auto toUnifiedRegime = [](const RegimeModel *m) {
-    das::IndexedUnifiedModels::Regime r{};
+    das::IndexedUnifiedModels::NbRegime r{};
     if (m != nullptr) {
       r.v3Tb = m->tbPtr();
       r.rtTb = m->rtTbPtr();
@@ -363,14 +341,15 @@ void advanceGameUntil(GameSimSlot &gs, int stopAtGameLines, const BenchConfig &c
     return r;
   };
   das::IndexedUnifiedModels engineModels{};
-  engineModels.dualRegime = (models.l18 != models.l19Plus);
-  engineModels.primary = toUnifiedRegime(models.l18);
-  engineModels.l19Plus = toUnifiedRegime(models.l19Plus);
+  engineModels.nb.dualRegime = (models.l18 != models.l19Plus);
+  engineModels.nb.primary = toUnifiedRegime(models.l18);
+  engineModels.nb.l19Plus = toUnifiedRegime(models.l19Plus);
   for (int g = 1; g <= 3; ++g) {
     engineModels.rtTablesByGrav[static_cast<size_t>(g)] =
         rtTablesByGrav[static_cast<size_t>(g)].get();
   }
   das::UnifiedEngineConfig engineCfg{};
+  engineCfg.playMode = das::PlayMode::NextBox;
   engineCfg.outMargin = cfg.outMargin;
   engineCfg.outMarginFh =
       cfg.hasOutMarginFh ? cfg.outMarginFh : (cfg.hasOutMargin ? cfg.outMargin : 0.04);
@@ -759,13 +738,27 @@ bool stageRegimeModel(const RegimeCliSpec &spec, const BenchConfig &cfg, RegimeM
   if (!spec.nnPath.empty()) {
     std::string err;
     das::TinyDasNet loadedNn;
-    if (!loadedNn.load(spec.nnPath, &err)) {
+    if (!loadedNn.loadForMode(spec.nnPath, das::PlayMode::NextBox, &err)) {
       fprintf(stderr, "Error loading %s: %s\n", spec.nnFlag, err.c_str());
       return false;
     }
     if (loadedNn.rngMode != cfg.rngMode) {
       fprintf(stderr, "Error: %s rng (%s) does not match --rng=%s\n", spec.nnFlag,
               das::rngModeName(loadedNn.rngMode), das::rngModeName(cfg.rngMode));
+      return false;
+    }
+    const int targetLevel =
+        spec.expectedLevel.has_value()
+            ? *spec.expectedLevel
+            : (staged.mappedRtTb.isLoaded()
+                   ? staged.mappedRtTb.level()
+                   : (staged.mappedTb.isLoaded()
+                          ? staged.mappedTb.level()
+                          : (staged.mappedFhTb.isLoaded() ? staged.mappedFhTb.levelBand() : 0)));
+    if (targetLevel != 0 && !das::nnLevelMatches(loadedNn, targetLevel)) {
+      fprintf(stderr, "Error: %s (fv=%u, level=%u) is incompatible with target level %d\n",
+              spec.nnFlag, loadedNn.featureVersion, static_cast<unsigned>(loadedNn.trainedLevel),
+              targetLevel);
       return false;
     }
     if (loadedNn.isHorizonNormalized) {
@@ -819,13 +812,21 @@ bool stageRegimeModel(const RegimeCliSpec &spec, const BenchConfig &cfg, RegimeM
       return false;
     }
     std::string err;
-    if (!out.nnFh.load(spec.fhNnPath, &err)) {
+    if (!out.nnFh.loadForMode(spec.fhNnPath, das::PlayMode::NextBox, &err)) {
       fprintf(stderr, "Error loading %s: %s\n", spec.fhNnFlag, err.c_str());
       return false;
     }
     if (out.nnFh.rngMode != cfg.rngMode) {
       fprintf(stderr, "Error: %s rng (%s) does not match --rng=%s\n", spec.fhNnFlag,
               das::rngModeName(out.nnFh.rngMode), das::rngModeName(cfg.rngMode));
+      return false;
+    }
+    const int fhTargetLevel =
+        spec.expectedLevel.has_value() ? *spec.expectedLevel : staged.mappedFhTb.levelBand();
+    if (fhTargetLevel != 0 && !das::nnLevelMatches(out.nnFh, fhTargetLevel)) {
+      fprintf(stderr, "Error: %s (fv=%u, level=%u) is incompatible with target level %d\n",
+              spec.fhNnFlag, out.nnFh.featureVersion, static_cast<unsigned>(out.nnFh.trainedLevel),
+              fhTargetLevel);
       return false;
     }
     if (!das::nnSupportsDasBuckets(out.nnFh, staged.mappedFhTb.numDasBuckets())) {
@@ -878,98 +879,490 @@ bool finishIndexRegimeModel(const char *tbFlag, const char *fhFlag, StagedRegime
   return true;
 }
 
+struct NnbGameOutcome {
+  int64_t score = 0;
+  int lines = 0;
+  int tetrisLines = 0;
+  int pieces = 0;
+  bool reachedGoal = false;
+  uint64_t sumMaxH = 0;
+  uint64_t tbHits = 0;
+  uint64_t allOutMoves = 0;
+  uint64_t ply2Moves = 0;
+  uint64_t ply2TbReentries = 0;
+  uint64_t ply3Moves = 0;
+  uint64_t ply3TbReentries = 0;
+  double empPerLine975 = 0.0;
+  double empPerLine985 = 0.0;
+};
+
+struct MeanAndSe {
+  double mean = 0.0;
+  double se = 0.0;
+};
+
+template <typename Getter>
+MeanAndSe computeNnbMeanAndSe(const std::vector<NnbGameOutcome> &outcomes, Getter &&get) noexcept {
+  if (outcomes.empty()) {
+    return {};
+  }
+  const double dn = static_cast<double>(outcomes.size());
+  double sum = 0.0;
+  for (const auto &o : outcomes) {
+    sum += get(o);
+  }
+  const double mean = sum / dn;
+  if (outcomes.size() <= 1) {
+    return {mean, 0.0};
+  }
+  double sumSqDiff = 0.0;
+  for (const auto &o : outcomes) {
+    const double d = get(o) - mean;
+    sumSqDiff += d * d;
+  }
+  return {mean, std::sqrt((sumSqDiff / (dn - 1.0)) / dn)};
+}
+
+int runNnbBenchmark(const BenchConfig &cfg) {
+  int level = (cfg.mode == BenchMode::L18) ? 18 : 19;
+  double gamma = cfg.gammaSet ? cfg.gamma : 0.975;
+  das::DiscountMode discMode = cfg.discountModeSet ? cfg.discountMode : das::DiscountMode::PerLine;
+  const double outMargin = cfg.hasOutMargin ? cfg.outMargin : 0.15;
+
+  std::string err;
+  das::MappedNnbTablebase mappedTb;
+  das::IndexedNnbTablebase tb;
+  das::TinyDasNet nn;
+
+  if (!cfg.tbPath.empty()) {
+    if (!mappedTb.open(cfg.tbPath, &err, /*verifyRecords=*/false)) {
+      fprintf(stderr, "Error loading --tb: %s\n", err.c_str());
+      return 1;
+    }
+    if (mappedTb.rngMode() != cfg.rngMode) {
+      fprintf(stderr, "Error: --tb rng (%s) does not match --rng=%s\n",
+              das::rngModeName(mappedTb.rngMode()), das::rngModeName(cfg.rngMode));
+      return 1;
+    }
+    if (cfg.hasMode && level != mappedTb.level()) {
+      fprintf(stderr, "Error: --mode=%s (L%d) does not match --tb level (%d)\n", modeName(cfg.mode),
+              level, mappedTb.level());
+      return 1;
+    }
+    if (cfg.gammaSet && std::abs(gamma - mappedTb.gamma()) > 1e-9) {
+      fprintf(stderr, "Error: --gamma (%.6f) does not match --tb gamma (%.6f)\n", gamma,
+              mappedTb.gamma());
+      return 1;
+    }
+    if (cfg.discountModeSet && discMode != mappedTb.discountMode()) {
+      fprintf(stderr, "Error: --discount-mode (%s) does not match --tb discount-mode (%s)\n",
+              das::discountModeName(discMode), das::discountModeName(mappedTb.discountMode()));
+      return 1;
+    }
+    gamma = mappedTb.gamma();
+    discMode = mappedTb.discountMode();
+    level = mappedTb.level();
+  }
+  if (!cfg.nnPath.empty()) {
+    if (!nn.loadForMode(cfg.nnPath, das::PlayMode::NoNextBox, &err)) {
+      fprintf(stderr, "Error loading --nn: %s\n", err.c_str());
+      return 1;
+    }
+    if (nn.isHorizonNormalized) {
+      fprintf(stderr, "Error: --nn is a finite-horizon NNB net (SRNNNF01), not valid on "
+                      "stationary NNB slot\n");
+      return 1;
+    }
+    if (nn.rngMode != cfg.rngMode) {
+      fprintf(stderr, "Error: --nn rng (%s) does not match --rng=%s\n",
+              das::rngModeName(nn.rngMode), das::rngModeName(cfg.rngMode));
+      return 1;
+    }
+    if (!das::nnLevelMatches(nn, level)) {
+      fprintf(stderr, "Error: --nn (fv=%u, level=%u) is incompatible with target level %d\n",
+              nn.featureVersion, static_cast<unsigned>(nn.trainedLevel), level);
+      return 1;
+    }
+  }
+  if (mappedTb.isLoaded()) {
+    mappedTb.adviseSequential();
+    const bool ok = tb.buildFromMapped(mappedTb, &err);
+    mappedTb.adviseDontNeed();
+    mappedTb.close();
+    if (!ok) {
+      fprintf(stderr, "Error indexing --tb: %s\n", err.c_str());
+      return 1;
+    }
+  }
+
+  int maxLines = (level == 18) ? 130 : 100;
+  if (cfg.uncappedLines) {
+    maxLines = 0;
+  } else if (cfg.maxLines.has_value()) {
+    maxLines = *cfg.maxLines;
+  }
+  const int goalLines = (level == 18) ? 130 : 100;
+  const int64_t levelMult = static_cast<int64_t>(level + 1);
+  static constexpr int64_t LINE_CLEAR_BASE[5] = {0, 40, 100, 300, 1200};
+  const das::StepDiscountTable20 disc975 =
+      das::StepDiscountTable20::make(0.975, das::DiscountMode::PerLine);
+  const das::StepDiscountTable20 disc985 =
+      das::StepDiscountTable20::make(0.985, das::DiscountMode::PerLine);
+
+  const das::BackendContexts bc = (cfg.agent == AgentKind::Eval1Ply)
+                                      ? das::BackendContexts::make10Hz()
+                                      : das::BackendContexts{};
+  const int evalStartLines = (level == 19) ? 130 : 0;
+
+  das::IndexedUnifiedModels engineModels{};
+  engineModels.nnb.dualRegime = false;
+  engineModels.nnb.primary.nnbTb = tb.isLoaded() ? &tb : nullptr;
+  engineModels.nnb.primary.nn = nn.isLoaded() ? &nn : nullptr;
+  engineModels.nnb.primary.gamma = gamma;
+  engineModels.nnb.primary.discountMode = discMode;
+  engineModels.nnb.primary.statEmptyVal = tb.isLoaded() ? tb.emptyBoardValue() : 0.0;
+
+  das::UnifiedEngineConfig engineCfg{};
+  engineCfg.playMode = das::PlayMode::NoNextBox;
+  engineCfg.outMargin = outMargin;
+  engineCfg.rngMode = cfg.rngMode;
+  engineCfg.aggro = cfg.aggro;
+  engineCfg.nnbAllOutPly2TopK = cfg.allOutPly2TopK;
+  engineCfg.nnbAllOutPly3BeamK1 = cfg.allOutPly3BeamK1;
+  engineCfg.nnbAllOutPly3BeamK2 = cfg.allOutPly3BeamK2;
+
+  const int hw = std::max(1, static_cast<int>(std::thread::hardware_concurrency()));
+  const int threads = std::max(1, std::min(cfg.threads > 0 ? cfg.threads : hw, cfg.games));
+  std::vector<NnbGameOutcome> outcomes(static_cast<size_t>(cfg.games));
+  const auto t0 = std::chrono::steady_clock::now();
+
+  auto recordStep = [&](NnbGameOutcome &out, int lc, const das::Board20 &b, double &pow975,
+                        double &pow985) noexcept {
+    out.score += LINE_CLEAR_BASE[lc] * levelMult;
+    out.empPerLine975 += pow975 * das::REWARD_NORM_TETRIS[lc];
+    out.empPerLine985 += pow985 * das::REWARD_NORM_TETRIS[lc];
+    pow975 *= disc975.f[lc];
+    pow985 *= disc985.f[lc];
+    out.lines += lc;
+    if (lc == 4) {
+      out.tetrisLines += 4;
+    }
+    ++out.pieces;
+    out.sumMaxH += static_cast<uint64_t>(boardMaxHeight(b));
+  };
+
+  std::atomic<int> nextGame{0};
+  das::detail::PersistentWorkerPool pool(threads);
+  pool.run([&](int /*tid*/) {
+    das::PlacementList pl;
+    std::vector<LockPlacement> evalMoves;
+
+    while (true) {
+      const int g = nextGame.fetch_add(1, std::memory_order_relaxed);
+      if (g >= cfg.games) {
+        break;
+      }
+      das::Rng rng(cfg.seed + static_cast<uint64_t>(g) * 1009ULL);
+      int curPiece = rng.sampleOpeningPiece(cfg.rngMode);
+      NnbGameOutcome out{};
+      double pow975 = 1.0;
+      double pow985 = 1.0;
+
+      if (cfg.agent == AgentKind::Eval1Ply) {
+        GameState st =
+            das::board20ToGameState(das::Board20::empty(), level, evalStartLines, bc, cfg.aggro);
+        for (int step = 0; step < cfg.maxPieces; ++step) {
+          if (maxLines > 0 && out.lines >= maxLines) {
+            break;
+          }
+          const auto res =
+              das::chooseEval1PlyMove10Hz(st, curPiece, bc, cfg.aggro, true, evalMoves);
+          if (!res.hasMove) {
+            break;
+          }
+          st = res.afterState;
+          const das::Board20 b20 = das::gameStateToBoard20(st);
+          recordStep(out, res.linesCleared, b20, pow975, pow985);
+          curPiece = rng.sampleNextPiece(cfg.rngMode, curPiece);
+        }
+      } else {
+        das::Board20 board = das::Board20::empty();
+        for (int step = 0; step < cfg.maxPieces; ++step) {
+          if (maxLines > 0 && out.lines >= maxLines) {
+            break;
+          }
+          const das::UnifiedMoveResult um = das::chooseUnifiedDasMoveBoard20(
+              board, level, 0, curPiece, engineModels, engineCfg, pl);
+          assert(um.error == nullptr);
+          const das::TbNnPrecomputeResult &mv = um.move;
+          if (!mv.hasMove) {
+            break;
+          }
+          if (mv.chosenInTb) {
+            ++out.tbHits;
+          }
+          if (mv.usedAllOutFallback) {
+            ++out.allOutMoves;
+          }
+          if (mv.usedPly2) {
+            ++out.ply2Moves;
+            if (mv.ply2HasTbBranch) {
+              ++out.ply2TbReentries;
+            }
+          }
+          if (mv.usedPly3) {
+            ++out.ply3Moves;
+            if (mv.ply3HasTbBranch) {
+              ++out.ply3TbReentries;
+            }
+          }
+          board = mv.afterBoard;
+          recordStep(out, mv.linesCleared, board, pow975, pow985);
+          curPiece = rng.sampleNextPiece(cfg.rngMode, curPiece);
+        }
+      }
+      out.reachedGoal = (out.lines >= goalLines);
+      outcomes[static_cast<size_t>(g)] = out;
+    }
+  });
+
+  const double elapsed =
+      std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+
+  std::vector<int64_t> scores(static_cast<size_t>(cfg.games));
+  uint64_t totalLines = 0, totalTetrisLines = 0, totalPieces = 0;
+  uint64_t totalMaxH = 0, totalTbHits = 0, totalAllOut = 0, totalPly2 = 0, totalPly2TbReentry = 0;
+  uint64_t totalPly3 = 0, totalPly3TbReentry = 0;
+  int goalCount = 0;
+
+  for (int g = 0; g < cfg.games; ++g) {
+    const auto &o = outcomes[static_cast<size_t>(g)];
+    scores[static_cast<size_t>(g)] = o.score;
+    totalLines += static_cast<uint64_t>(o.lines);
+    totalTetrisLines += static_cast<uint64_t>(o.tetrisLines);
+    totalPieces += static_cast<uint64_t>(o.pieces);
+    totalMaxH += o.sumMaxH;
+    totalTbHits += o.tbHits;
+    totalAllOut += o.allOutMoves;
+    totalPly2 += o.ply2Moves;
+    totalPly2TbReentry += o.ply2TbReentries;
+    totalPly3 += o.ply3Moves;
+    totalPly3TbReentry += o.ply3TbReentries;
+    if (o.reachedGoal) {
+      ++goalCount;
+    }
+  }
+  std::sort(scores.begin(), scores.end());
+  const double dn = static_cast<double>(cfg.games);
+  const auto scoreStats = computeNnbMeanAndSe(
+      outcomes, [](const NnbGameOutcome &o) { return static_cast<double>(o.score); });
+  const auto emp975Stats =
+      computeNnbMeanAndSe(outcomes, [](const NnbGameOutcome &o) { return o.empPerLine975; });
+  const auto emp985Stats =
+      computeNnbMeanAndSe(outcomes, [](const NnbGameOutcome &o) { return o.empPerLine985; });
+
+  const int64_t median = scores[static_cast<size_t>(cfg.games / 2)];
+  const int64_t p90 = scores[static_cast<size_t>(std::min<int64_t>(
+      static_cast<int64_t>(cfg.games) - 1, (static_cast<int64_t>(cfg.games) * 9) / 10))];
+  const int64_t maxScore = scores.back();
+  const double normT = scoreStats.mean / static_cast<double>(1200 * levelMult);
+  const double trtPct =
+      (totalLines > 0) ? (100.0 * static_cast<double>(totalTetrisLines) / totalLines) : 0.0;
+  const double hitPct =
+      (totalPieces > 0) ? (100.0 * static_cast<double>(totalTbHits) / totalPieces) : 0.0;
+  const double allOutPct =
+      (totalPieces > 0) ? (100.0 * static_cast<double>(totalAllOut) / totalPieces) : 0.0;
+  const double ply2ReentryPct =
+      (totalPly2 > 0) ? (100.0 * static_cast<double>(totalPly2TbReentry) / totalPly2) : 0.0;
+  const double ply3Pct =
+      (totalPieces > 0) ? (100.0 * static_cast<double>(totalPly3) / totalPieces) : 0.0;
+  const double ply3ReentryPct =
+      (totalPly3 > 0) ? (100.0 * static_cast<double>(totalPly3TbReentry) / totalPly3) : 0.0;
+  const double avgMaxH = (totalPieces > 0) ? (static_cast<double>(totalMaxH) / totalPieces) : 0.0;
+  const double msPerMove =
+      (totalPieces > 0) ? (1000.0 * elapsed / static_cast<double>(totalPieces)) : 0.0;
+
+  std::string searchTag;
+  const std::string ply2Part =
+      das::cli::formatAllOutPly2Tag(cfg.allOutPly2TopK, das::ALL_OUT_PLY2_ALL_MOVES);
+  if (!ply2Part.empty()) {
+    searchTag = ", " + ply2Part;
+  }
+  if (cfg.allOutPly3BeamK1 > 0) {
+    searchTag += ", allOutPly3="
+                 + std::to_string(cfg.allOutPly3BeamK1)
+                 + "x"
+                 + std::to_string(cfg.allOutPly3BeamK2);
+  }
+
+  if (cfg.agent == AgentKind::Eval1Ply) {
+    printf("NNB Bench (eval1ply, aggro=%s, L%d, envRng=%s, maxLines=%d, games=%d, seed=%llu):\n",
+           das::aggroLevelName(cfg.aggro), level, das::rngModeName(cfg.rngMode), maxLines,
+           cfg.games, static_cast<unsigned long long>(cfg.seed));
+  } else if (tb.isLoaded()) {
+    printf("NNB Bench (tbnn, L%d, envRng=%s, maxLines=%d, games=%d, seed=%llu, m=%.3f%s):\n", level,
+           das::rngModeName(cfg.rngMode), maxLines, cfg.games,
+           static_cast<unsigned long long>(cfg.seed), outMargin, searchTag.c_str());
+  } else {
+    printf("NNB Bench (tbnn standaloneNN, L%d, envRng=%s, maxLines=%d, games=%d, seed=%llu%s):\n",
+           level, das::rngModeName(cfg.rngMode), maxLines, cfg.games,
+           static_cast<unsigned long long>(cfg.seed), searchTag.c_str());
+  }
+  if (tb.isLoaded()) {
+    printf("  TB: rng=%s boards=%zu gamma=%.4f [%s] E[V(0)]=%.4f\n", das::rngModeName(tb.rngMode()),
+           tb.size(), tb.gamma(), das::discountModeName(tb.discountMode()), tb.emptyBoardValue());
+  }
+  if (nn.isLoaded()) {
+    printf("  NN: rng=%s (fv=%u, %dx%dx%dx%d)\n", das::rngModeName(nn.rngMode), nn.featureVersion,
+           nn.inDim, nn.h1, nn.h2, nn.outDim);
+  }
+  printf("  Score: %.1f +/- %.1f (med=%lld p90=%lld max=%lld, normT=%.3f)\n", scoreStats.mean,
+         scoreStats.se, static_cast<long long>(median), static_cast<long long>(p90),
+         static_cast<long long>(maxScore), normT);
+  printf("  Goal(%dl): %.2f%% | Lines: %.2f | Pieces: %.1f | TRT: %.2f%% | avgMaxH: %.2f\n",
+         goalLines, 100.0 * goalCount / dn, static_cast<double>(totalLines) / dn,
+         static_cast<double>(totalPieces) / dn, trtPct, avgMaxH);
+  if (cfg.agent == AgentKind::TbNn && tb.isLoaded()) {
+    if (cfg.allOutPly3BeamK1 > 0) {
+      printf("  TB Hit: %.2f%% | allOut: %.2f%% (ply2AnyTB2=%.2f%%) | ply3: %.2f%% "
+             "(ply3AnyTB3=%.2f%%) | Wall: %.2fs (%.4f ms/mv)\n",
+             hitPct, allOutPct, ply2ReentryPct, ply3Pct, ply3ReentryPct, elapsed, msPerMove);
+    } else if (cfg.allOutPly2TopK > 0) {
+      printf("  TB Hit: %.2f%% | allOut: %.2f%% (ply2AnyTB2=%.2f%%) | Wall: %.2fs (%.4f ms/mv)\n",
+             hitPct, allOutPct, ply2ReentryPct, elapsed, msPerMove);
+    } else {
+      printf("  TB Hit: %.2f%% | allOut: %.2f%% | Wall: %.2fs (%.4f ms/mv)\n", hitPct, allOutPct,
+             elapsed, msPerMove);
+    }
+  } else if (cfg.agent == AgentKind::TbNn && cfg.allOutPly3BeamK1 > 0) {
+    printf("  ply3: %.2f%% | Wall: %.2fs (%.4f ms/mv)\n", ply3Pct, elapsed, msPerMove);
+  } else {
+    printf("  Wall: %.2fs (%.4f ms/mv)\n", elapsed, msPerMove);
+  }
+  if (maxLines > 0) {
+    printf("  empPerLine975 [capped@%dl]: %.4f +/- %.4f | empPerLine985 [capped@%dl]: %.4f +/- "
+           "%.4f\n",
+           maxLines, emp975Stats.mean, emp975Stats.se, maxLines, emp985Stats.mean, emp985Stats.se);
+  } else {
+    printf("  empPerLine975 [uncapped]: %.4f +/- %.4f | empPerLine985 [uncapped]: %.4f +/- %.4f\n",
+           emp975Stats.mean, emp975Stats.se, emp985Stats.mean, emp985Stats.se);
+  }
+  return 0;
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
+  using namespace das::cli;
+
   BenchConfig cfg;
+  std::unordered_set<std::string> seenFlags;
   for (int i = 1; i < argc; ++i) {
     const std::string_view arg(argv[i]);
     if (arg == "-h" || arg == "--help") {
       printf(
-          "Usage: %s --mode=l19|l18|l19-28|full18 --agent=eval2ply|precompute|tbnn|tbnn-precompute "
-          "[options]\n"
-          "  --games=N --seed=U64 --threads=N --rng=nes|uniform --max-lines=N|uncapped\n"
-          "  --rt=0..60 --das=0|1 --playouts=N --playout-len=N --breadth=-2..1156\n"
+          "Usage: %s [--play-mode=nb|nnb] --mode=l19|l18|l19-28|full18 "
+          "--agent=eval1ply|eval2ply|precompute|tbnn|tbnn-precompute [options]\n"
+          "  --play-mode=nb|nnb         Play mode (auto-detected from SRTBN002/SRNNN002 or "
+          "--agent=eval1ply; NNB defaults --mode=l19)\n"
+          "  --games=N --seed=U64 --threads=N --rng=nes|uniform --max-lines=N|0|uncapped "
+          "--max-pieces=N\n"
+          "  --aggro=safe|aggro|hyper   eval.cpp aggression (eval1ply/eval2ply/precompute)\n"
+          "  --rt=0..60 --das=0|1 --playouts=N --playout-len=N --breadth=-2..1156 (NB)\n"
           "  --tb=PATH --nn=PATH [--tb-fh=PATH] [--nn-fh=PATH] (single regime; --tb accepts "
-          "SRTBV003/V4 or SRTBS001 in non-stationary modes; --nn-fh accepts SRNNF001/SRNNV001)\n"
+          "SRTBV003/V4/SRTBS001 [NB] or SRTBN002 [NNB]; --nn accepts SRNNV001/F001 or SRNNN002)\n"
           "  --tb-l18=PATH --nn-l18=PATH --tb-l19=PATH --nn-l19=PATH [--tb-fh-l18=PATH] "
-          "[--nn-fh-l18=PATH] [--tb-fh-l19=PATH] [--nn-fh-l19=PATH] (dual full18)\n"
+          "[--nn-fh-l18=PATH] [--tb-fh-l19=PATH] [--nn-fh-l19=PATH] (NB dual full18)\n"
           "  --gamma=F --discount-mode=piece|line --out-margin=F|inf [--out-margin-fh=F|inf "
-          "(SRNNF001 margin, default 0.04)] --out-ply=1|2|3 --out-topk=N\n"
-          "  --out-ply3-mode=always|allout|risk --out-ply3-min-h=0..21 "
-          "--out-ply3-min-holes=0..200\n"
-          "  --trans-blend-start=0..128 (0 disables; dual full18 V_RT linearly blends L18->L19 "
-          "on lines start+1..129; recommended 124)\n"
-          "  --trans-blend-mode=full|fast2 (default full; fast2 evaluates L19-L18 delta at <=2-ply "
-          "to keep deep ply-3+ search 1x)\n"
-          "  --fh-min-line=N (restrict FH TB activation to gameLines >= N; requires stationary "
-          "fallback below N)\n",
-          argv[0]);
+          "(SRNNF001 margin, default 0.04)]\n"
+          "  --out-ply=1|2|3 --out-topk=N --out-ply3-mode=always|allout|risk "
+          "--out-ply3-min-h=0..21 --out-ply3-min-holes=0..200 (NB)\n"
+          "  --trans-blend-start=0..128 --trans-blend-mode=full|fast2 --fh-min-line=N (NB)\n"
+          "  --allout-ply2-top-k=K|all  2-ply expectimax on NNB allOut turns (0=off)\n"
+          "  --allout-ply3-beam=K1xK2   Selective 3-ply beam on NNB allOut double-misses "
+          "(0x0=off; 1<=K1<=%d, 1<=K2<=%d)\n",
+          argv[0], das::MAX_PLY3_BEAM_K1, das::MAX_PLY3_BEAM_K2);
       return 0;
     }
-    auto tryPrefix = [&](std::string_view prefix, std::string_view &val) -> bool {
-      if (arg.size() >= prefix.size() && arg.substr(0, prefix.size()) == prefix) {
-        val = arg.substr(prefix.size());
-        return true;
-      }
-      return false;
-    };
 
     std::string_view val;
-    if (arg == "--mode=l19") {
-      cfg.mode = BenchMode::L19;
+    if (tryPrefix(arg, "--play-mode=", val)) {
+      if (!markUniqueFlag(seenFlags, "--play-mode")) {
+        return 1;
+      }
+      if (!parsePlayMode(val, cfg.playMode)) {
+        fprintf(stderr, "Error: invalid --play-mode '%.*s' (expected nb or nnb)\n",
+                static_cast<int>(val.size()), val.data());
+        return 1;
+      }
+      cfg.hasPlayMode = true;
       continue;
     }
-    if (arg == "--mode=l18") {
-      cfg.mode = BenchMode::L18;
+    if (tryPrefix(arg, "--mode=", val)) {
+      if (!markUniqueFlag(seenFlags, "--mode")) {
+        return 1;
+      }
+      if (val == "l19") {
+        cfg.mode = BenchMode::L19;
+      } else if (val == "l18") {
+        cfg.mode = BenchMode::L18;
+      } else if (val == "l19-28") {
+        cfg.mode = BenchMode::L19To28;
+      } else if (val == "full18") {
+        cfg.mode = BenchMode::Full18;
+      } else {
+        fprintf(stderr, "Error: invalid --mode '%.*s' (expected l19, l18, l19-28, or full18)\n",
+                static_cast<int>(val.size()), val.data());
+        return 1;
+      }
+      cfg.hasMode = true;
       continue;
     }
-    if (arg == "--mode=l19-28") {
-      cfg.mode = BenchMode::L19To28;
+    if (tryPrefix(arg, "--agent=", val)) {
+      if (!markUniqueFlag(seenFlags, "--agent")) {
+        return 1;
+      }
+      if (val == "eval1ply") {
+        cfg.agent = AgentKind::Eval1Ply;
+      } else if (val == "eval2ply") {
+        cfg.agent = AgentKind::Eval2Ply;
+      } else if (val == "precompute") {
+        cfg.agent = AgentKind::Precompute;
+      } else if (val == "tbnn") {
+        cfg.agent = AgentKind::TbNn;
+      } else if (val == "tbnn-precompute") {
+        cfg.agent = AgentKind::TbNnPrecompute;
+      } else {
+        fprintf(stderr,
+                "Error: invalid --agent '%.*s' (expected eval1ply, eval2ply, precompute, tbnn, "
+                "or tbnn-precompute)\n",
+                static_cast<int>(val.size()), val.data());
+        return 1;
+      }
+      cfg.hasAgent = true;
       continue;
     }
-    if (arg == "--mode=full18") {
-      cfg.mode = BenchMode::Full18;
-      continue;
-    }
-    if (arg == "--agent=eval2ply") {
-      cfg.agent = AgentKind::Eval2Ply;
-      continue;
-    }
-    if (arg == "--agent=precompute") {
-      cfg.agent = AgentKind::Precompute;
-      continue;
-    }
-    if (arg == "--agent=tbnn") {
-      cfg.agent = AgentKind::TbNn;
-      continue;
-    }
-    if (arg == "--agent=tbnn-precompute") {
-      cfg.agent = AgentKind::TbNnPrecompute;
-      continue;
-    }
-    if (arg == "--aggro=safe") {
-      cfg.aggro = SAFE;
-      continue;
-    }
-    if (arg == "--aggro=aggro") {
-      cfg.aggro = AGGRO;
-      continue;
-    }
-    if (arg == "--aggro=hyper") {
-      cfg.aggro = HYPER;
+    if (tryPrefix(arg, "--aggro=", val)) {
+      if (!markUniqueFlag(seenFlags, "--aggro")) {
+        return 1;
+      }
+      if (!das::parseAggroLevel(val, cfg.aggro)) {
+        fprintf(stderr, "Error: invalid --aggro '%.*s' (expected safe, aggro, or hyper)\n",
+                static_cast<int>(val.size()), val.data());
+        return 1;
+      }
+      cfg.hasAggro = true;
       continue;
     }
     auto tryPathFlag = [&](std::string_view prefix, const char *flagName, std::string &dst,
                            bool &hadError) -> bool {
-      if (!tryPrefix(prefix, val))
+      if (!tryPrefix(arg, prefix, val)) {
         return false;
-      if (val.empty()) {
-        fprintf(stderr, "Error: empty %s path\n", flagName);
+      }
+      if (!markUniqueFlag(seenFlags, flagName) || !parseNonEmptyPath(val, flagName, dst)) {
         hadError = true;
         return true;
       }
-      dst = std::string(val);
       cfg.hasTbNnFlag = true;
       return true;
     };
@@ -986,11 +1379,15 @@ int main(int argc, char **argv) {
         || tryPathFlag("--nn-fh-l18=", "--nn-fh-l18", cfg.nnFhL18Path, pathFlagErr)
         || tryPathFlag("--tb-fh-l19=", "--tb-fh-l19", cfg.tbFhL19Path, pathFlagErr)
         || tryPathFlag("--nn-fh-l19=", "--nn-fh-l19", cfg.nnFhL19Path, pathFlagErr)) {
-      if (pathFlagErr)
+      if (pathFlagErr) {
         return 1;
+      }
       continue;
     }
-    if (tryPrefix("--rng=", val)) {
+    if (tryPrefix(arg, "--rng=", val)) {
+      if (!markUniqueFlag(seenFlags, "--rng")) {
+        return 1;
+      }
       if (!das::parseRngMode(val, cfg.rngMode)) {
         fprintf(stderr, "Error: invalid --rng value '%.*s' (expected nes or uniform)\n",
                 static_cast<int>(val.size()), val.data());
@@ -998,50 +1395,73 @@ int main(int argc, char **argv) {
       }
       continue;
     }
-    if (tryPrefix("--games=", val)) {
+    if (tryPrefix(arg, "--games=", val)) {
+      if (!markUniqueFlag(seenFlags, "--games")) {
+        return 1;
+      }
       if (!parseStrictInt(val, cfg.games) || cfg.games <= 0) {
         fprintf(stderr, "Error: invalid --games (expected integer > 0)\n");
         return 1;
       }
       continue;
     }
-    if (tryPrefix("--seed=", val)) {
+    if (tryPrefix(arg, "--seed=", val)) {
+      if (!markUniqueFlag(seenFlags, "--seed")) {
+        return 1;
+      }
       if (!parseStrictInt(val, cfg.seed)) {
         fprintf(stderr, "Error: invalid --seed (expected unsigned 64-bit integer)\n");
         return 1;
       }
       continue;
     }
-    if (tryPrefix("--threads=", val)) {
+    if (tryPrefix(arg, "--threads=", val)) {
+      if (!markUniqueFlag(seenFlags, "--threads")) {
+        return 1;
+      }
       if (!parseStrictInt(val, cfg.threads) || cfg.threads < 0) {
         fprintf(stderr, "Error: invalid --threads (expected integer >= 0)\n");
         return 1;
       }
       continue;
     }
-    if (tryPrefix("--max-lines=", val)) {
+    if (tryPrefix(arg, "--max-lines=", val)) {
+      if (!markUniqueFlag(seenFlags, "--max-lines")) {
+        return 1;
+      }
       if (val == "uncapped") {
         cfg.uncappedLines = true;
         cfg.maxLines.reset();
       } else {
         int ml = 0;
-        if (!parseStrictInt(val, ml) || ml <= 0) {
-          fprintf(stderr, "Error: invalid --max-lines (expected integer > 0 or 'uncapped')\n");
+        if (!parseStrictInt(val, ml) || ml < 0) {
+          fprintf(stderr, "Error: invalid --max-lines (expected integer >= 0 or 'uncapped')\n");
           return 1;
         }
-        cfg.uncappedLines = false;
-        cfg.maxLines = ml;
+        if (ml == 0) {
+          cfg.uncappedLines = true;
+          cfg.maxLines.reset();
+        } else {
+          cfg.uncappedLines = false;
+          cfg.maxLines = ml;
+        }
       }
       continue;
     }
-    if (tryPrefix("--max-pieces=", val)) {
+    if (tryPrefix(arg, "--max-pieces=", val)) {
+      if (!markUniqueFlag(seenFlags, "--max-pieces")) {
+        return 1;
+      }
       if (!parseStrictInt(val, cfg.maxPieces) || cfg.maxPieces <= 0) {
         fprintf(stderr, "Error: invalid --max-pieces (expected integer > 0)\n");
         return 1;
       }
       continue;
     }
-    if (tryPrefix("--rt=", val)) {
+    if (tryPrefix(arg, "--rt=", val)) {
+      if (!markUniqueFlag(seenFlags, "--rt")) {
+        return 1;
+      }
       if (!parseStrictInt(val, cfg.reactionTime) || cfg.reactionTime < 0 || cfg.reactionTime > 60) {
         fprintf(stderr, "Error: invalid --rt (expected integer in 0..60)\n");
         return 1;
@@ -1049,7 +1469,10 @@ int main(int argc, char **argv) {
       cfg.hasPrecomputeOnlyFlag = true;
       continue;
     }
-    if (tryPrefix("--das=", val)) {
+    if (tryPrefix(arg, "--das=", val)) {
+      if (!markUniqueFlag(seenFlags, "--das")) {
+        return 1;
+      }
       if (!parseStrictInt(val, cfg.useDas) || (cfg.useDas != 0 && cfg.useDas != 1)) {
         fprintf(stderr, "Error: invalid --das (expected 0 or 1)\n");
         return 1;
@@ -1057,7 +1480,10 @@ int main(int argc, char **argv) {
       cfg.hasPrecomputeOnlyFlag = true;
       continue;
     }
-    if (tryPrefix("--playouts=", val)) {
+    if (tryPrefix(arg, "--playouts=", val)) {
+      if (!markUniqueFlag(seenFlags, "--playouts")) {
+        return 1;
+      }
       if (!parseStrictInt(val, cfg.playoutCount) || cfg.playoutCount < 0) {
         fprintf(stderr, "Error: invalid --playouts (expected integer >= 0)\n");
         return 1;
@@ -1066,7 +1492,10 @@ int main(int argc, char **argv) {
       cfg.hasPlayoutFlag = true;
       continue;
     }
-    if (tryPrefix("--playout-len=", val)) {
+    if (tryPrefix(arg, "--playout-len=", val)) {
+      if (!markUniqueFlag(seenFlags, "--playout-len")) {
+        return 1;
+      }
       if (!parseStrictInt(val, cfg.playoutLength)
           || cfg.playoutLength < 0
           || cfg.playoutLength > 20) {
@@ -1077,7 +1506,10 @@ int main(int argc, char **argv) {
       cfg.hasPlayoutFlag = true;
       continue;
     }
-    if (tryPrefix("--breadth=", val)) {
+    if (tryPrefix(arg, "--breadth=", val)) {
+      if (!markUniqueFlag(seenFlags, "--breadth")) {
+        return 1;
+      }
       if (!parseStrictInt(val, cfg.pruningBreadth)
           || cfg.pruningBreadth < -2
           || cfg.pruningBreadth > 1156) {
@@ -1088,7 +1520,10 @@ int main(int argc, char **argv) {
       cfg.hasPlayoutFlag = true;
       continue;
     }
-    if (tryPrefix("--gamma=", val)) {
+    if (tryPrefix(arg, "--gamma=", val)) {
+      if (!markUniqueFlag(seenFlags, "--gamma")) {
+        return 1;
+      }
       if (!parseStrictDouble(val, cfg.gamma) || cfg.gamma <= 0.0 || cfg.gamma > 1.0) {
         fprintf(stderr, "Error: invalid --gamma (expected in (0, 1])\n");
         return 1;
@@ -1097,7 +1532,10 @@ int main(int argc, char **argv) {
       cfg.gammaSet = true;
       continue;
     }
-    if (tryPrefix("--discount-mode=", val)) {
+    if (tryPrefix(arg, "--discount-mode=", val)) {
+      if (!markUniqueFlag(seenFlags, "--discount-mode")) {
+        return 1;
+      }
       if (!das::parseDiscountMode(val, cfg.discountMode)) {
         fprintf(stderr, "Error: invalid --discount-mode (expected piece or line)\n");
         return 1;
@@ -1106,10 +1544,11 @@ int main(int argc, char **argv) {
       cfg.discountModeSet = true;
       continue;
     }
-    if (tryPrefix("--out-margin=", val)) {
-      if (val == "inf") {
-        cfg.outMargin = std::numeric_limits<double>::infinity();
-      } else if (!parseStrictDouble(val, cfg.outMargin) || cfg.outMargin < 0.0) {
+    if (tryPrefix(arg, "--out-margin=", val)) {
+      if (!markUniqueFlag(seenFlags, "--out-margin")) {
+        return 1;
+      }
+      if (!parseStrictNonNegDoubleOrInf(val, cfg.outMargin)) {
         fprintf(stderr, "Error: invalid --out-margin (expected >= 0 or 'inf')\n");
         return 1;
       }
@@ -1117,10 +1556,11 @@ int main(int argc, char **argv) {
       cfg.hasTbNnFlag = true;
       continue;
     }
-    if (tryPrefix("--out-margin-fh=", val)) {
-      if (val == "inf") {
-        cfg.outMarginFh = std::numeric_limits<double>::infinity();
-      } else if (!parseStrictDouble(val, cfg.outMarginFh) || cfg.outMarginFh < 0.0) {
+    if (tryPrefix(arg, "--out-margin-fh=", val)) {
+      if (!markUniqueFlag(seenFlags, "--out-margin-fh")) {
+        return 1;
+      }
+      if (!parseStrictNonNegDoubleOrInf(val, cfg.outMarginFh)) {
         fprintf(stderr, "Error: invalid --out-margin-fh (expected >= 0 or 'inf')\n");
         return 1;
       }
@@ -1128,15 +1568,22 @@ int main(int argc, char **argv) {
       cfg.hasTbNnFlag = true;
       continue;
     }
-    if (tryPrefix("--out-ply=", val)) {
+    if (tryPrefix(arg, "--out-ply=", val)) {
+      if (!markUniqueFlag(seenFlags, "--out-ply")) {
+        return 1;
+      }
       if (!parseStrictInt(val, cfg.outPly) || cfg.outPly < 1 || cfg.outPly > 3) {
         fprintf(stderr, "Error: invalid --out-ply (expected 1, 2, or 3)\n");
         return 1;
       }
+      cfg.hasOutPly = true;
       cfg.hasTbNnFlag = true;
       continue;
     }
-    if (tryPrefix("--out-topk=", val)) {
+    if (tryPrefix(arg, "--out-topk=", val)) {
+      if (!markUniqueFlag(seenFlags, "--out-topk")) {
+        return 1;
+      }
       if (!parseStrictInt(val, cfg.outTopK) || cfg.outTopK < 1) {
         fprintf(stderr, "Error: invalid --out-topk (expected >= 1)\n");
         return 1;
@@ -1145,7 +1592,10 @@ int main(int argc, char **argv) {
       cfg.hasTbNnFlag = true;
       continue;
     }
-    if (tryPrefix("--out-ply3-mode=", val)) {
+    if (tryPrefix(arg, "--out-ply3-mode=", val)) {
+      if (!markUniqueFlag(seenFlags, "--out-ply3-mode")) {
+        return 1;
+      }
       if (!das::parseOutPly3Trigger(val, cfg.outPly3Mode)) {
         fprintf(stderr, "Error: invalid --out-ply3-mode (expected always, allout, or risk)\n");
         return 1;
@@ -1154,7 +1604,10 @@ int main(int argc, char **argv) {
       cfg.hasTbNnFlag = true;
       continue;
     }
-    if (tryPrefix("--out-ply3-min-h=", val)) {
+    if (tryPrefix(arg, "--out-ply3-min-h=", val)) {
+      if (!markUniqueFlag(seenFlags, "--out-ply3-min-h")) {
+        return 1;
+      }
       if (!parseStrictInt(val, cfg.outPly3MinHeight)
           || cfg.outPly3MinHeight < 0
           || cfg.outPly3MinHeight > das::BOARD_ROWS + 1) {
@@ -1166,7 +1619,10 @@ int main(int argc, char **argv) {
       cfg.hasTbNnFlag = true;
       continue;
     }
-    if (tryPrefix("--out-ply3-min-holes=", val)) {
+    if (tryPrefix(arg, "--out-ply3-min-holes=", val)) {
+      if (!markUniqueFlag(seenFlags, "--out-ply3-min-holes")) {
+        return 1;
+      }
       constexpr int MAX_HOLE_THRESHOLD = das::BOARD_ROWS * das::BOARD_WIDTH;
       if (!parseStrictInt(val, cfg.outPly3MinHoles)
           || cfg.outPly3MinHoles < 0
@@ -1179,7 +1635,10 @@ int main(int argc, char **argv) {
       cfg.hasTbNnFlag = true;
       continue;
     }
-    if (tryPrefix("--trans-blend-start=", val)) {
+    if (tryPrefix(arg, "--trans-blend-start=", val)) {
+      if (!markUniqueFlag(seenFlags, "--trans-blend-start")) {
+        return 1;
+      }
       if (!parseStrictInt(val, cfg.transBlendStart)
           || cfg.transBlendStart < 0
           || cfg.transBlendStart >= FULL18_TRANSITION_LINES - 1) {
@@ -1191,7 +1650,10 @@ int main(int argc, char **argv) {
       cfg.hasTbNnFlag = true;
       continue;
     }
-    if (tryPrefix("--trans-blend-mode=", val)) {
+    if (tryPrefix(arg, "--trans-blend-mode=", val)) {
+      if (!markUniqueFlag(seenFlags, "--trans-blend-mode")) {
+        return 1;
+      }
       if (!das::parseTransBlendMode(val, cfg.transBlendMode)) {
         fprintf(stderr, "Error: invalid --trans-blend-mode (expected full|fast2)\n");
         return 1;
@@ -1200,7 +1662,10 @@ int main(int argc, char **argv) {
       cfg.hasTbNnFlag = true;
       continue;
     }
-    if (tryPrefix("--fh-min-line=", val)) {
+    if (tryPrefix(arg, "--fh-min-line=", val)) {
+      if (!markUniqueFlag(seenFlags, "--fh-min-line")) {
+        return 1;
+      }
       if (!parseStrictInt(val, cfg.fhMinLine)
           || cfg.fhMinLine < 0
           || cfg.fhMinLine > das::FH_MAX_SUPPORTED_LINES) {
@@ -1212,7 +1677,195 @@ int main(int argc, char **argv) {
       cfg.hasTbNnFlag = true;
       continue;
     }
+    if (tryPrefix(arg, "--allout-ply2-top-k=", val)) {
+      if (!markUniqueFlag(seenFlags, "--allout-ply2-top-k")) {
+        return 1;
+      }
+      if (!parseAllOutPly2TopK(val, das::ALL_OUT_PLY2_ALL_MOVES, cfg.allOutPly2TopK)) {
+        fprintf(stderr,
+                "Error: invalid --allout-ply2-top-k (expected non-negative integer or 'all')\n");
+        return 1;
+      }
+      cfg.hasAllOutPly2 = true;
+      cfg.hasTbNnFlag = true;
+      continue;
+    }
+    if (tryPrefix(arg, "--allout-ply3-beam=", val)) {
+      if (!markUniqueFlag(seenFlags, "--allout-ply3-beam")) {
+        return 1;
+      }
+      if (!parsePly3Beam(val, das::MAX_PLY3_BEAM_K1, das::MAX_PLY3_BEAM_K2, cfg.allOutPly3BeamK1,
+                         cfg.allOutPly3BeamK2)) {
+        fprintf(stderr,
+                "Error: invalid --allout-ply3-beam (expected 0x0 or K1xK2 with 1<=K1<=%d, "
+                "1<=K2<=%d)\n",
+                das::MAX_PLY3_BEAM_K1, das::MAX_PLY3_BEAM_K2);
+        return 1;
+      }
+      cfg.hasAllOutPly3 = true;
+      cfg.hasTbNnFlag = true;
+      continue;
+    }
     fprintf(stderr, "Error: unknown arg '%.*s'\n", static_cast<int>(arg.size()), arg.data());
+    return 1;
+  }
+
+  // Resolve PlayMode (NextBox vs NoNextBox) with fail-fast magic inspection and conflict detection.
+  std::optional<das::PlayMode> detectedMode;
+  auto mergeDetectedMode = [&](das::PlayMode m, const char *src) -> bool {
+    if (cfg.hasPlayMode && cfg.playMode != m) {
+      fprintf(stderr,
+              "Error: %s implies --play-mode=%s, conflicting with explicit --play-mode=%s\n", src,
+              das::playModeName(m), das::playModeName(cfg.playMode));
+      return false;
+    }
+    if (detectedMode.has_value() && *detectedMode != m) {
+      fprintf(stderr, "Error: %s implies --play-mode=%s, conflicting with another flag (%s)\n", src,
+              das::playModeName(m), das::playModeName(*detectedMode));
+      return false;
+    }
+    detectedMode = m;
+    return true;
+  };
+
+  if (cfg.hasAgent) {
+    if (cfg.agent == AgentKind::Eval1Ply) {
+      if (!mergeDetectedMode(das::PlayMode::NoNextBox, "--agent=eval1ply")) {
+        return 1;
+      }
+    } else if (cfg.agent == AgentKind::Eval2Ply
+               || cfg.agent == AgentKind::Precompute
+               || cfg.agent == AgentKind::TbNnPrecompute) {
+      if (!mergeDetectedMode(das::PlayMode::NextBox, "--agent")) {
+        return 1;
+      }
+    }
+  }
+  if (!cfg.tbPath.empty()) {
+    const std::string magic = das::peekFileMagic(cfg.tbPath);
+    if (magic.empty()) {
+      fprintf(stderr, "Error: failed to open or read header of --tb: %s\n", cfg.tbPath.c_str());
+      return 1;
+    }
+    if (magic == std::string(das::NNB_TB_MAGIC, 8)) {
+      if (!mergeDetectedMode(das::PlayMode::NoNextBox, "--tb (SRTBN002)")) {
+        return 1;
+      }
+    } else if (magic == std::string(das::TABLEBASE_V3_MAGIC, 8)
+               || magic == std::string(das::TABLEBASE_V4_MAGIC, 8)
+               || magic == std::string(das::TABLEBASE_FH_MAGIC, 8)) {
+      if (!mergeDetectedMode(das::PlayMode::NextBox, "--tb (Next-Box TB)")) {
+        return 1;
+      }
+    } else {
+      fprintf(stderr, "Error: unsupported --tb format '%s' (%s)\n", magic.c_str(),
+              cfg.tbPath.c_str());
+      return 1;
+    }
+  }
+  if (!cfg.nnPath.empty()) {
+    const std::string magic = das::peekFileMagic(cfg.nnPath);
+    if (magic.empty()) {
+      fprintf(stderr, "Error: failed to open or read header of --nn: %s\n", cfg.nnPath.c_str());
+      return 1;
+    }
+    if (magic == std::string(das::NN_NNB_FILE_MAGIC, 8)
+        || magic == std::string(das::NN_NNB_FH_FILE_MAGIC, 8)) {
+      if (!mergeDetectedMode(das::PlayMode::NoNextBox, "--nn (NNB NNUE)")) {
+        return 1;
+      }
+    } else if (magic == std::string(das::NN_FILE_MAGIC, 8)
+               || magic == std::string(das::NN_FH_FILE_MAGIC, 8)) {
+      if (!mergeDetectedMode(das::PlayMode::NextBox, "--nn (Next-Box NNUE)")) {
+        return 1;
+      }
+    } else {
+      fprintf(stderr, "Error: unsupported --nn format '%s' (%s)\n", magic.c_str(),
+              cfg.nnPath.c_str());
+      return 1;
+    }
+  }
+  if (!cfg.hasPlayMode && detectedMode.has_value()) {
+    cfg.playMode = *detectedMode;
+  }
+
+  const bool hasSingleModel =
+      !cfg.tbPath.empty() || !cfg.nnPath.empty() || !cfg.tbFhPath.empty() || !cfg.nnFhPath.empty();
+  const bool hasDualModel = !cfg.tbL18Path.empty()
+                            || !cfg.nnL18Path.empty()
+                            || !cfg.tbL19Path.empty()
+                            || !cfg.nnL19Path.empty()
+                            || !cfg.tbFhL18Path.empty()
+                            || !cfg.nnFhL18Path.empty()
+                            || !cfg.tbFhL19Path.empty()
+                            || !cfg.nnFhL19Path.empty();
+
+  if (cfg.playMode == das::PlayMode::NoNextBox) {
+    if (!cfg.hasAgent) {
+      cfg.agent =
+          (!cfg.tbPath.empty() || !cfg.nnPath.empty()) ? AgentKind::TbNn : AgentKind::Eval1Ply;
+    }
+    if (!cfg.hasMode) {
+      cfg.mode = BenchMode::L19;
+    }
+    if (cfg.mode != BenchMode::L19 && cfg.mode != BenchMode::L18) {
+      fprintf(stderr,
+              "Error: --play-mode=nnb supports stationary --mode=l19 or --mode=l18 only "
+              "(got --mode=%s)\n",
+              modeName(cfg.mode));
+      return 1;
+    }
+    if (cfg.hasPrecomputeOnlyFlag
+        || hasDualModel
+        || !cfg.tbFhPath.empty()
+        || !cfg.nnFhPath.empty()
+        || cfg.hasOutMarginFh
+        || cfg.hasOutPly
+        || cfg.hasOutTopK
+        || cfg.hasOutPly3Mode
+        || cfg.hasOutPly3RiskThresh
+        || cfg.hasTransBlendStart
+        || cfg.hasTransBlendMode
+        || cfg.hasFhMinLine) {
+      fprintf(stderr, "Error: Next-Box-only flags (--rt/--das/--playouts/--tb-l18/--tb-l19/--tb-fh/"
+                      "--nn-fh/--out-margin-fh/--out-ply/--out-topk/--out-ply3-*/--trans-blend-*/"
+                      "--fh-min-line) are not supported with --play-mode=nnb\n");
+      return 1;
+    }
+    if (cfg.agent == AgentKind::Eval1Ply) {
+      if (cfg.hasTbNnFlag) {
+        fprintf(stderr,
+                "Error: --tb/--nn/--out-margin/--allout-ply2-top-k/--allout-ply3-beam/--gamma/"
+                "--discount-mode cannot be used with --agent=eval1ply\n");
+        return 1;
+      }
+    } else {
+      if (cfg.hasAggro) {
+        fprintf(stderr, "Error: --aggro can only be used with --agent=eval1ply in NNB mode\n");
+        return 1;
+      }
+      if (cfg.allOutPly3BeamK1 > 0 && cfg.allOutPly2TopK == 0) {
+        fprintf(stderr, "Error: --allout-ply3-beam requires --allout-ply2-top-k > 0\n");
+        return 1;
+      }
+      if (cfg.allOutPly3BeamK1 > 0 && cfg.allOutPly3BeamK1 > cfg.allOutPly2TopK) {
+        fprintf(stderr, "Error: --allout-ply3-beam K1 (%d) exceeds --allout-ply2-top-k (%d)\n",
+                cfg.allOutPly3BeamK1, cfg.allOutPly2TopK);
+        return 1;
+      }
+      if (cfg.tbPath.empty() && cfg.nnPath.empty()) {
+        fprintf(stderr, "Error: --play-mode=nnb --agent=tbnn requires at least one of --tb or "
+                        "--nn\n");
+        return 1;
+      }
+    }
+    return runNnbBenchmark(cfg);
+  }
+
+  // Next-Box validation (reject NNB-only flags).
+  if (cfg.hasAllOutPly2 || cfg.hasAllOutPly3) {
+    fprintf(stderr, "Error: --allout-ply2-top-k/--allout-ply3-beam are only supported with "
+                    "--play-mode=nnb\n");
     return 1;
   }
 
@@ -1246,16 +1899,6 @@ int main(int argc, char **argv) {
         "Error: --out-ply3-min-h/--out-ply3-min-holes require --out-ply=3 --out-ply3-mode=risk\n");
     return 1;
   }
-  const bool hasSingleModel =
-      !cfg.tbPath.empty() || !cfg.nnPath.empty() || !cfg.tbFhPath.empty() || !cfg.nnFhPath.empty();
-  const bool hasDualModel = !cfg.tbL18Path.empty()
-                            || !cfg.nnL18Path.empty()
-                            || !cfg.tbL19Path.empty()
-                            || !cfg.nnL19Path.empty()
-                            || !cfg.tbFhL18Path.empty()
-                            || !cfg.nnFhL18Path.empty()
-                            || !cfg.tbFhL19Path.empty()
-                            || !cfg.nnFhL19Path.empty();
   if (hasSingleModel && hasDualModel) {
     fprintf(stderr, "Error: --tb/--nn/--tb-fh/--nn-fh are mutually exclusive with --tb-l18/"
                     "--nn-l18/--tb-l19/--nn-l19/--tb-fh-l18/--nn-fh-l18/--tb-fh-l19/--nn-fh-l19\n");
@@ -1824,13 +2467,13 @@ int main(int argc, char **argv) {
     printf("BENCH mode=%s agent=%s games=%d seed=%llu rng=%s aggro=%s goal=%d threads=%d\n",
            modeName(cfg.mode), agentName(cfg.agent), cfg.games,
            static_cast<unsigned long long>(cfg.seed), das::rngModeName(cfg.rngMode),
-           aggroName(cfg.aggro), lineGoal, numThreads);
+           das::aggroLevelName(cfg.aggro), lineGoal, numThreads);
   } else if (cfg.agent == AgentKind::Precompute) {
     printf("BENCH mode=%s agent=%s games=%d seed=%llu rng=%s aggro=%s goal=%d rt=%d das=%d "
            "playouts=%dx%d b=%d threads=%d\n",
            modeName(cfg.mode), agentName(cfg.agent), cfg.games,
            static_cast<unsigned long long>(cfg.seed), das::rngModeName(cfg.rngMode),
-           aggroName(cfg.aggro), lineGoal, cfg.reactionTime, cfg.useDas, cfg.playoutCount,
+           das::aggroLevelName(cfg.aggro), lineGoal, cfg.reactionTime, cfg.useDas, cfg.playoutCount,
            cfg.playoutLength, cfg.pruningBreadth, numThreads);
   } else {
     printf("BENCH mode=%s agent=%s games=%d seed=%llu rng=%s goal=%d", modeName(cfg.mode),

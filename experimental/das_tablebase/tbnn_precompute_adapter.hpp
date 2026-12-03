@@ -46,13 +46,20 @@ struct TbNnPrecomputeResult {
   int rot = 0;
   int x = 0;
   int y = 0;
+  char tuckInput = '.';
   int dasChargeAfter = DAS_CHARGE_MAX;
   int linesCleared = 0;
+  bool anyPly1InTb = false;
   bool chosenInTb = false;
   bool usedAllOutFallback = false;
+  bool usedPly2 = false;
+  bool ply2HasTbBranch = false;
   // True if 3-ply NN search ran for any evaluated next-piece branch (all 7 when rt > 0, or
   // nextPieceIdx alone when rt == 0); usedAllOutFallback is scoped strictly to nextPieceIdx.
   bool usedPly3 = false;
+  bool ply3HasTbBranch = false;
+  double chosenScore = 0.0;
+  Board20 afterBoard = Board20::empty();
   GameState afterState = {};
 };
 
@@ -600,7 +607,12 @@ chooseTbNnPrecomputeMove(const GameState &state, int curPieceIdx, int nextPieceI
   const auto cit = cellToIdx.find(chosenPacked);
   if (cit != cellToIdx.end()) {
     res.chosenInTb = cells[cit->second].inTb;
+    const auto vit = pState.lockValues[nextPieceIdx].find(cells[cit->second].keyStr);
+    if (vit != pState.lockValues[nextPieceIdx].end()) {
+      res.chosenScore = vit->second / TBNN_PRECOMPUTE_SCALE;
+    }
   }
+  res.anyPly1InTb = anyInTbOverall;
   res.usedAllOutFallback =
       !(usePly2HybridPath ? anyTbGroundedForPiece[nextPieceIdx] : anyInTbOverall);
   res.usedPly3 = anyPly3Used;
@@ -611,6 +623,7 @@ chooseTbNnPrecomputeMove(const GameState &state, int curPieceIdx, int nextPieceI
   const int cleared = after.lines - state.lines;
   const int nextLines = opts.stationaryLevel ? state.lines : after.lines;
   const int nextLevel = opts.stationaryLevel ? state.level : after.level;
+  const Board20 afterB20 = gameStateToBoard20(after);
 
   res.hasMove = true;
   res.rot = chosenRot;
@@ -618,8 +631,8 @@ chooseTbNnPrecomputeMove(const GameState &state, int curPieceIdx, int nextPieceI
   res.y = chosenY;
   res.dasChargeAfter = chosenDas;
   res.linesCleared = cleared;
-  res.afterState =
-      board20ToGameState(gameStateToBoard20(after), nextLevel, nextLines, bc, opts.aggro);
+  res.afterBoard = afterB20;
+  res.afterState = board20ToGameState(afterB20, nextLevel, nextLines, bc, opts.aggro);
   return res;
 }
 
@@ -981,12 +994,14 @@ inline TbNnPrecomputeResult
 finalizeRtMoveChoice(const GameState &state, int curPieceIdx, int nextPieceIdx, int K, bool zeroRt,
                      const RtDecisionWorkspace &ws, const RtCellGeom cells[DAS_MAX_LOCK_MOVES],
                      const bool *inTbA, const bool *inTbB, bool usedAllOutFallback, bool usedPly3,
-                     const TbNnPrecomputeOptions &opts, const BackendContexts &bc) {
+                     const TbNnPrecomputeOptions &opts, const BackendContexts &bc,
+                     bool anyPly1InTb = false) {
   TbNnPrecomputeResult res{};
   const int nCells = ws.numCells();
   const double tieEps = 1e-12;
   int chosenCell = -1;
   int chosenDas = DAS_CHARGE_MAX;
+  double chosenScore = 0.0;
 
   if (zeroRt) {
     double bestQ = -std::numeric_limits<double>::infinity();
@@ -1009,6 +1024,7 @@ finalizeRtMoveChoice(const GameState &state, int curPieceIdx, int nextPieceIdx, 
         bestInTbScore = tieScore;
       }
     }
+    chosenScore = bestQ;
   } else {
     const auto transProb = buildTransitionProbMatrix(opts.rngMode);
     const RtDecisionWorkspace::Choice ch =
@@ -1018,15 +1034,21 @@ finalizeRtMoveChoice(const GameState &state, int curPieceIdx, int nextPieceIdx, 
     }
     chosenCell = ch.cellForNext[nextPieceIdx];
     chosenDas = ch.dasAfterForNext[nextPieceIdx];
+    if (chosenCell >= 0) {
+      chosenScore =
+          ws.q(chosenCell)[rtValueIndex(nextPieceIdx, dasChargeToBucket(chosenDas, K), K)];
+    }
   }
   if (chosenCell < 0) {
     return res;
   }
 
   const RtDecisionWorkspace::Cell &cl = ws.cell(chosenCell);
+  res.anyPly1InTb = anyPly1InTb;
   res.chosenInTb = inTbA[chosenCell] && (inTbB == nullptr || inTbB[chosenCell]);
   res.usedAllOutFallback = usedAllOutFallback;
   res.usedPly3 = usedPly3;
+  res.chosenScore = chosenScore;
 
   const EvalContext ctx = getEvalContext(state, bc.lookup, false, opts.aggro);
   LockPlacement lp = {static_cast<int>(cl.x), static_cast<int>(cl.y),  static_cast<int>(cl.rot), -1,
@@ -1035,6 +1057,7 @@ finalizeRtMoveChoice(const GameState &state, int curPieceIdx, int nextPieceIdx, 
   const int cleared = after.lines - state.lines;
   const int nextLines = opts.stationaryLevel ? state.lines : after.lines;
   const int nextLevel = opts.stationaryLevel ? state.level : after.level;
+  const Board20 afterB20 = gameStateToBoard20(after);
 
   res.hasMove = true;
   res.rot = static_cast<int>(cl.rot);
@@ -1042,8 +1065,8 @@ finalizeRtMoveChoice(const GameState &state, int curPieceIdx, int nextPieceIdx, 
   res.y = static_cast<int>(cl.y);
   res.dasChargeAfter = chosenDas;
   res.linesCleared = cleared;
-  res.afterState =
-      board20ToGameState(gameStateToBoard20(after), nextLevel, nextLines, bc, opts.aggro);
+  res.afterBoard = afterB20;
+  res.afterState = board20ToGameState(afterB20, nextLevel, nextLines, bc, opts.aggro);
   return res;
 }
 
@@ -1060,7 +1083,7 @@ inline TbNnPrecomputeResult scoreAndFinalizeSingleRtRegime(
                         meta);
   return finalizeRtMoveChoice(state, curPieceIdx, nextPieceIdx, K, zeroRt, ws, scratch.cells,
                               meta.inTb, nullptr, !meta.isGroundedForPiece(nextPieceIdx),
-                              meta.anyPly3Used, opts, bc);
+                              meta.anyPly3Used, opts, bc, meta.anyInTbOverall);
 }
 
 } // namespace detail
@@ -1279,7 +1302,8 @@ inline TbNnPrecomputeResult chooseTbNnRtBlendedMove(
       !metaA.isGroundedForPiece(nextPieceIdx) && !metaB.isGroundedForPiece(nextPieceIdx);
   return detail::finalizeRtMoveChoice(state, curPieceIdx, nextPieceIdx, K, zeroRt, ws,
                                       scratch.cells, metaA.inTb, metaB.inTb, allOutBoth,
-                                      (metaA.anyPly3Used || metaB.anyPly3Used), opts, bc);
+                                      (metaA.anyPly3Used || metaB.anyPly3Used), opts, bc,
+                                      (metaA.anyInTbOverall || metaB.anyInTbOverall));
 }
 
 namespace detail {
@@ -2004,7 +2028,7 @@ chooseTbNnFhRtMove(const GameState &state, int curPieceIdx, int nextPieceIdx, co
 
   return detail::finalizeRtMoveChoice(
       state, curPieceIdx, nextPieceIdx, K, zeroRt, ws, scratch.cells, meta.inTb, nullptr,
-      !meta.isGroundedForPiece(nextPieceIdx), meta.anyPly3Used, opts, bc);
+      !meta.isGroundedForPiece(nextPieceIdx), meta.anyPly3Used, opts, bc, meta.anyInTbOverall);
 }
 
 } // namespace das

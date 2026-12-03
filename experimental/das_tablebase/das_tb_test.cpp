@@ -7760,7 +7760,7 @@ TEST_CASE("Inspector SRTBS001 + SRNNF001 routes, fhMinLine gating, NES-point uni
     CHECK(r224.dasBuckets == 2);
     CHECK(std::abs(r224.effectiveMargin - 0.12) <= 1e-12);
     const auto r226 = das::resolveUnifiedRoute(19, 226, uModels, uCfg);
-    CHECK(r226.kind == das::UnifiedRouteKind::FiniteHorizonRt);
+    CHECK(r226.kind == das::UnifiedRouteKind::FiniteHorizon);
     CHECK(r226.dasBuckets == 2);
     // Stationary SRNNV001 fallback keeps stationary margin (0.12), not outMarginFh (0.015).
     CHECK(std::abs(r226.effectiveMargin - 0.12) <= 1e-12);
@@ -7769,7 +7769,7 @@ TEST_CASE("Inspector SRTBS001 + SRNNF001 routes, fhMinLine gating, NES-point uni
         das::board20ToGameState(das::Board20::empty(), 19, 226, statFallback.bc, AGGRO);
     das::RtDecisionWorkspace wsU;
     const auto uRes = das::chooseUnifiedDasMove(gs226, 1, 0, uModels, uCfg, &wsU, statFallback.bc);
-    CHECK(uRes.routeKind == das::UnifiedRouteKind::FiniteHorizonRt);
+    CHECK(uRes.routeKind == das::UnifiedRouteKind::FiniteHorizon);
     CHECK(uRes.dasBuckets == 2);
     CHECK(uRes.error == nullptr);
     CHECK(uRes.move.hasMove);
@@ -9571,6 +9571,558 @@ TEST_CASE("RT and FH Solvers: v3 boundary NNUE support, level/mode guards, and v
     const auto badModeRes =
         das::solveFh20(keys, fhCfg, (tmpDir / "fh_bad_mode.tbs.bin").string(), &nnbNet);
     CHECK(!badModeRes.ok);
+  }
+
+  fs::remove_all(tmpDir);
+}
+
+TEST_CASE("Unified engine router: PlayMode orthogonality, Board20 NNB parity, usesRtMoveTables, "
+          "and anyPly1InTb") {
+  namespace fs = std::filesystem;
+  const fs::path tmpDir = fs::temp_directory_path() / "sr_das_tb_test_unified_router";
+  fs::remove_all(tmpDir);
+  fs::create_directories(tmpDir);
+
+  // Build small synthetic L19 NB RT TB, L18 NB RT TB, L19 FH TB, and L19 NNB TB + NNUEs.
+  das::MoveSearchConfig mc19{};
+  mc19.gravity = das::GRAVITY_L19;
+  mc19.reactionTime = 18;
+  mc19.enableQuicktaps = false;
+  das::MoveSearchConfig mc18 = mc19;
+  mc18.gravity = das::GRAVITY_L18;
+  const das::DasRtMoveTables tables19(mc19);
+  const das::DasRtMoveTables tables18(mc18);
+
+  std::vector<das::BoardKey> keys;
+  keys.push_back(das::EMPTY_BOARD_KEY);
+  {
+    das::PlacementList pl;
+    for (int p = 0; p < das::NUM_PIECES; ++p) {
+      das::findPlacements10Hz(das::Board20::empty(), p, das::GRAVITY_L19, pl);
+      const int lim = std::min(6, pl.count);
+      for (int i = 0; i < lim; ++i) {
+        uint16_t ar[das::BOARD_ROWS];
+        das::applyPlacement20(das::Board20::empty(), p, pl.data[i].rot, pl.data[i].x, pl.data[i].y,
+                              ar);
+        das::BoardKey k{};
+        if (das::encodeBoardKey(ar, k, 0)) {
+          keys.push_back(k);
+        }
+      }
+    }
+    std::sort(keys.begin(), keys.end());
+    keys.erase(std::unique(keys.begin(), keys.end()), keys.end());
+  }
+
+  const std::string v3Path = (tmpDir / "nb_v3.tb.bin").string();
+  const std::string rt18Path = (tmpDir / "nb_l18_rt.tb.bin").string();
+  const std::string rt19Path = (tmpDir / "nb_l19_rt.tb.bin").string();
+  const std::string fh19Path = (tmpDir / "nb_l19_fh.tbs.bin").string();
+  const std::string nnbPath = (tmpDir / "nnb_l19.tb.bin").string();
+
+  std::vector<double> v3Vals(keys.size() * das::NUM_PIECES, 1.5);
+  das::TablebaseHeaderV3 v3Hdr{};
+  v3Hdr.rngMode = static_cast<uint32_t>(das::RngMode::Nes);
+  v3Hdr.rewardMode = das::REWARD_MODE_NORM_TETRIS;
+  v3Hdr.level = 19U;
+  v3Hdr.flags = das::TB_FLAG_DISCOUNT_PER_LINE;
+  v3Hdr.gamma = 0.995;
+  v3Hdr.emptyBoardValue = 1.5;
+  v3Hdr.bellmanResidual = 0.0;
+  REQUIRE(das::writeTablebaseV3(v3Path, keys, v3Vals, v3Hdr));
+
+  auto writeSmallRt = [&](const std::string &path, int lvl, const das::MoveSearchConfig &mc,
+                          double fillVal) {
+    std::vector<double> vals(keys.size() * das::NUM_PIECES * 2, fillVal);
+    das::TablebaseHeaderV4 hdr{};
+    hdr.rngMode = static_cast<uint32_t>(das::RngMode::Nes);
+    hdr.rewardMode = das::REWARD_MODE_NORM_TETRIS;
+    hdr.level = static_cast<uint32_t>(lvl);
+    hdr.flags = das::TB_FLAG_DISCOUNT_PER_LINE;
+    hdr.numDasBuckets = 2U;
+    das::fillHeaderV4MoveFields(hdr, mc);
+    hdr.gamma = 0.975;
+    hdr.emptyBoardValue = fillVal;
+    hdr.bellmanResidual = 0.0;
+    REQUIRE(das::writeTablebaseV4(path, keys, vals, hdr));
+  };
+  writeSmallRt(rt18Path, 18, mc18, 2.0);
+  writeSmallRt(rt19Path, 19, mc19, 1.8);
+
+  {
+    das::SolveFhConfig20 fhCfg{};
+    fhCfg.levelBand = 19;
+    fhCfg.minLines = 228;
+    fhCfg.maxLines = 229;
+    fhCfg.terminalLines = 230;
+    fhCfg.numDasBuckets = 2;
+    fhCfg.rngMode = das::RngMode::Nes;
+    fhCfg.move = mc19;
+    fhCfg.numThreads = 2;
+    fhCfg.verbose = false;
+    const auto fhRes = das::solveFh20(keys, fhCfg, fh19Path);
+    REQUIRE(fhRes.ok);
+  }
+
+  {
+    das::SolveConfig20 nnbCfg{};
+    nnbCfg.level = 19;
+    nnbCfg.gamma = 0.975;
+    nnbCfg.discountMode = das::DiscountMode::PerLine;
+    nnbCfg.rngMode = das::RngMode::Nes;
+    nnbCfg.numThreads = 2;
+    nnbCfg.maxOuterIterations = 25;
+    nnbCfg.verbose = false;
+    const auto nnbRes = das::solve20NnbMPI(keys, nnbCfg);
+    REQUIRE(nnbRes.ok);
+    const das::NnbTablebaseHeader hdr = das::makeNnbHeader(
+        static_cast<uint64_t>(keys.size()), nnbCfg.rngMode, nnbCfg.level, nnbCfg.gamma,
+        nnbCfg.discountMode, nnbRes.emptyBoardValue, nnbRes.bellmanResidual);
+    REQUIRE(das::writeNnbTablebase(nnbPath, hdr, keys, nnbRes.values));
+  }
+
+  das::IndexedDasTablebase v3Tb;
+  das::IndexedDasRtTablebase rt18Tb, rt19Tb;
+  das::IndexedFhDasTablebase fh19Tb;
+  das::IndexedNnbTablebase nnbTb;
+  REQUIRE(v3Tb.open(v3Path));
+  REQUIRE(rt18Tb.open(rt18Path));
+  REQUIRE(rt19Tb.open(rt19Path));
+  REQUIRE(fh19Tb.open(fh19Path));
+  REQUIRE(nnbTb.open(nnbPath));
+
+  das::TinyDasNet nbNn;
+  nbNn.initRandom(16, 8, das::RngMode::Nes, 4101ULL, 14, /*horizonNormalized=*/false,
+                  das::NN_FEATURE_VERSION_V2, das::PlayMode::NextBox, 19U);
+  das::TinyDasNet nnbNn;
+  nnbNn.initRandom(16, 8, das::RngMode::Nes, 4102ULL, das::NUM_PIECES, /*horizonNormalized=*/false,
+                   das::NN_FEATURE_VERSION_V3, das::PlayMode::NoNextBox, 19U);
+  for (int o = 0; o < nnbNn.outDim; ++o) {
+    nnbNn.params[nnbNn.offB3() + static_cast<size_t>(o)] += 1.2f;
+  }
+
+  // 1. usesRtMoveTables() across every route kind and both play modes.
+  {
+    das::IndexedUnifiedModels m{};
+    m.nb.dualRegime = true;
+    m.nb.primary.rtTb = &rt18Tb;
+    m.nb.primary.nn = &nbNn;
+    m.nb.primary.gamma = 0.975;
+    m.nb.primary.discountMode = das::DiscountMode::PerLine;
+    m.nb.l19Plus.rtTb = &rt19Tb;
+    m.nb.l19Plus.fhTb = &fh19Tb;
+    m.nb.l19Plus.nn = &nbNn;
+    m.nb.l19Plus.gamma = 0.975;
+    m.nb.l19Plus.discountMode = das::DiscountMode::PerLine;
+    m.nnb.primary.nnbTb = &nnbTb;
+    m.nnb.primary.nn = &nnbNn;
+    m.nnb.primary.gamma = 0.975;
+    m.nnb.primary.discountMode = das::DiscountMode::PerLine;
+    m.rtTablesByGrav[das::GRAVITY_L18] = &tables18;
+    m.rtTablesByGrav[das::GRAVITY_L19] = &tables19;
+
+    das::UnifiedEngineConfig cfg{};
+    cfg.playMode = das::PlayMode::NextBox;
+    cfg.transBlendStart = 124;
+
+    const auto rRt = das::resolveUnifiedRoute(19, 150, m, cfg);
+    CHECK(rRt.playMode == das::PlayMode::NextBox);
+    CHECK(rRt.kind == das::UnifiedRouteKind::StationaryRt);
+    CHECK(rRt.usesRtMoveTables());
+    CHECK(rRt.nbActive == &m.nb.l19Plus);
+    CHECK(rRt.nnbActive == nullptr);
+
+    const auto rBlend = das::resolveUnifiedRoute(18, 127, m, cfg);
+    CHECK(rBlend.kind == das::UnifiedRouteKind::TransBlend);
+    CHECK(rBlend.usesRtMoveTables());
+    CHECK(rBlend.nbActive == &m.nb.primary);
+    CHECK(rBlend.nbBlendTarget == &m.nb.l19Plus);
+
+    const auto rFh = das::resolveUnifiedRoute(19, 228, m, cfg);
+    CHECK(rFh.kind == das::UnifiedRouteKind::FiniteHorizon);
+    CHECK(rFh.usesRtMoveTables());
+
+    // Stationary0f NB route never uses RT move tables.
+    das::IndexedUnifiedModels m0f{};
+    m0f.nb.primary.v3Tb = &v3Tb;
+    m0f.rtTablesByGrav[das::GRAVITY_L19] = &tables19;
+    const auto r0f = das::resolveUnifiedRoute(19, 150, m0f, cfg);
+    CHECK(r0f.kind == das::UnifiedRouteKind::Stationary0f);
+    CHECK(!r0f.usesRtMoveTables());
+
+    // NNB never uses RT move tables even when rtTablesByGrav is populated.
+    cfg.playMode = das::PlayMode::NoNextBox;
+    const auto rNnb = das::resolveUnifiedRoute(19, 228, m, cfg);
+    CHECK(rNnb.playMode == das::PlayMode::NoNextBox);
+    CHECK(rNnb.kind == das::UnifiedRouteKind::Stationary0f);
+    CHECK(!rNnb.usesRtMoveTables());
+    CHECK(rNnb.nbActive == nullptr);
+    CHECK(rNnb.nnbActive == &m.nnb.primary);
+  }
+
+  // 2. nextPieceIdx validation & anyPly1InTb propagation on NB RT and NNB.
+  const das::BackendContexts bc = das::BackendContexts::make10Hz();
+  das::IndexedUnifiedModels models{};
+  models.nb.primary.rtTb = &rt19Tb;
+  models.nb.primary.nn = &nbNn;
+  models.nb.primary.gamma = 0.975;
+  models.nb.primary.discountMode = das::DiscountMode::PerLine;
+  models.nnb.primary.nnbTb = &nnbTb;
+  models.nnb.primary.nn = &nnbNn;
+  models.nnb.primary.gamma = 0.975;
+  models.nnb.primary.discountMode = das::DiscountMode::PerLine;
+  models.rtTablesByGrav[das::GRAVITY_L19] = &tables19;
+
+  uint16_t messyRows[das::BOARD_ROWS] = {};
+  messyRows[19] = 0b0101010100U;
+  messyRows[18] = 0b1010101010U;
+  messyRows[17] = 0b0101010100U;
+  messyRows[16] = 0b1111111100U;
+  const das::Board20 messyBoard = das::Board20::fromRows(messyRows);
+  const GameState gsEmpty = das::board20ToGameState(das::Board20::empty(), 19, 130, bc, AGGRO);
+  const GameState gsMessy = das::board20ToGameState(messyBoard, 19, 130, bc, AGGRO);
+
+  {
+    das::UnifiedEngineConfig nbCfg{};
+    nbCfg.playMode = das::PlayMode::NextBox;
+    nbCfg.reactionTime = 18;
+    nbCfg.dasCharge = 16;
+    das::RtDecisionWorkspace ws;
+
+    const auto badNext = das::chooseUnifiedDasMove(gsEmpty, 0, -1, models, nbCfg, &ws, bc);
+    CHECK(badNext.error != nullptr);
+    CHECK(!badNext.move.hasMove);
+
+    const auto nbIn = das::chooseUnifiedDasMove(gsEmpty, 0, 1, models, nbCfg, &ws, bc);
+    REQUIRE(nbIn.error == nullptr);
+    REQUIRE(nbIn.move.hasMove);
+    CHECK(nbIn.move.anyPly1InTb);
+
+    const auto nbOut = das::chooseUnifiedDasMove(gsMessy, 4, 2, models, nbCfg, &ws, bc);
+    REQUIRE(nbOut.error == nullptr);
+    REQUIRE(nbOut.move.hasMove);
+    CHECK(!nbOut.move.anyPly1InTb);
+
+    das::PlacementList pl;
+    const auto badB20 =
+        das::chooseUnifiedDasMoveBoard20(das::Board20::empty(), 19, 0, 0, models, nbCfg, pl);
+    CHECK(badB20.error != nullptr);
+  }
+
+  // 3. NNB: accepts nextPieceIdx == -1, rejects < -1, propagates anyPly1InTb, and matches
+  //    chooseHybridNnbMove20 bit-for-bit across 1-ply, 2-ply allOut, and 3-ply beam.
+  {
+    das::UnifiedEngineConfig nnbCfg{};
+    nnbCfg.playMode = das::PlayMode::NoNextBox;
+    nnbCfg.outMargin = 0.15;
+
+    const auto nnbGs = das::chooseUnifiedDasMove(gsEmpty, 0, -1, models, nnbCfg, nullptr, bc);
+    REQUIRE(nnbGs.error == nullptr);
+    REQUIRE(nnbGs.move.hasMove);
+    CHECK(nnbGs.playMode == das::PlayMode::NoNextBox);
+    CHECK(nnbGs.move.anyPly1InTb);
+
+    const auto nnbBadNext = das::chooseUnifiedDasMove(gsEmpty, 0, -2, models, nnbCfg, nullptr, bc);
+    CHECK(nnbBadNext.error != nullptr);
+
+    auto checkParity = [&](const das::Board20 &b, int piece, int p2K, int p3K1, int p3K2) {
+      das::UnifiedEngineConfig c = nnbCfg;
+      c.nnbAllOutPly2TopK = p2K;
+      c.nnbAllOutPly3BeamK1 = p3K1;
+      c.nnbAllOutPly3BeamK2 = p3K2;
+
+      das::PlacementList pl1, pl2;
+      const auto um = das::chooseUnifiedDasMoveBoard20(b, 19, 0, piece, models, c, pl1);
+      REQUIRE(um.error == nullptr);
+
+      das::HybridNnbOptions20 hOpts{};
+      hOpts.allOutPly2TopK = p2K;
+      hOpts.allOutPly3BeamK1 = p3K1;
+      hOpts.allOutPly3BeamK2 = p3K2;
+      const auto ref =
+          das::chooseHybridNnbMove20(b, piece, das::GRAVITY_L19, 0.975, das::DiscountMode::PerLine,
+                                     &nnbTb, &nnbNn, c.outMargin, pl2, hOpts);
+
+      CHECK(um.move.hasMove == ref.hasMove);
+      CHECK(um.move.rot == static_cast<int>(ref.move.rot));
+      CHECK(um.move.x == static_cast<int>(ref.move.x));
+      CHECK(um.move.y == static_cast<int>(ref.move.y));
+      CHECK(um.move.tuckInput == ref.move.tuckInput);
+      CHECK(um.move.linesCleared == static_cast<int>(ref.linesCleared));
+      CHECK(um.move.anyPly1InTb == ref.anyInTb);
+      CHECK(um.move.chosenInTb == ref.chosenInTb);
+      CHECK(um.move.usedAllOutFallback == ref.allOut);
+      CHECK(um.move.usedPly2 == ref.usedPly2);
+      CHECK(um.move.ply2HasTbBranch == ref.ply2HasTbBranch);
+      CHECK(um.move.usedPly3 == ref.usedPly3);
+      CHECK(um.move.ply3HasTbBranch == ref.ply3HasTbBranch);
+      CHECK(um.move.chosenScore == ref.chosenScore);
+      CHECK(std::memcmp(um.move.afterBoard.rows(), ref.afterBoard.rows(),
+                        sizeof(uint16_t) * das::BOARD_ROWS)
+            == 0);
+    };
+
+    checkParity(das::Board20::empty(), 0, 0, 0, 0);
+    checkParity(messyBoard, 4, 0, 0, 0);
+    checkParity(messyBoard, 4, das::ALL_OUT_PLY2_ALL_MOVES, 0, 0);
+    checkParity(messyBoard, 4, das::ALL_OUT_PLY2_ALL_MOVES, 4, 4);
+
+    das::UnifiedEngineConfig c3 = nnbCfg;
+    c3.nnbAllOutPly2TopK = das::ALL_OUT_PLY2_ALL_MOVES;
+    c3.nnbAllOutPly3BeamK1 = 4;
+    c3.nnbAllOutPly3BeamK2 = 4;
+    das::PlacementList pl3;
+    const auto um3 = das::chooseUnifiedDasMoveBoard20(messyBoard, 19, 0, 4, models, c3, pl3);
+    REQUIRE(um3.error == nullptr);
+    REQUIRE(um3.move.hasMove);
+    CHECK(!um3.move.anyPly1InTb);
+    CHECK(um3.move.usedAllOutFallback);
+    CHECK(um3.move.usedPly2);
+    CHECK(um3.move.usedPly3);
+  }
+
+  fs::remove_all(tmpDir);
+}
+
+TEST_CASE("Unified inspector routes: NNB endpoints and dual NB+NNB transactional reload rollback") {
+  namespace fs = std::filesystem;
+  const fs::path tmpDir = fs::temp_directory_path() / "sr_das_tb_test_unified_inspector";
+  fs::remove_all(tmpDir);
+  fs::create_directories(tmpDir);
+
+  das::MoveSearchConfig mc19{};
+  mc19.gravity = das::GRAVITY_L19;
+  mc19.reactionTime = 18;
+  mc19.enableQuicktaps = false;
+
+  std::vector<das::BoardKey> keys;
+  keys.push_back(das::EMPTY_BOARD_KEY);
+  {
+    das::PlacementList pl;
+    for (int p = 0; p < das::NUM_PIECES; ++p) {
+      das::findPlacements10Hz(das::Board20::empty(), p, das::GRAVITY_L19, pl);
+      const int lim = std::min(5, pl.count);
+      for (int i = 0; i < lim; ++i) {
+        uint16_t ar[das::BOARD_ROWS];
+        das::applyPlacement20(das::Board20::empty(), p, pl.data[i].rot, pl.data[i].x, pl.data[i].y,
+                              ar);
+        das::BoardKey k{};
+        if (das::encodeBoardKey(ar, k, 0)) {
+          keys.push_back(k);
+        }
+      }
+    }
+    std::sort(keys.begin(), keys.end());
+    keys.erase(std::unique(keys.begin(), keys.end()), keys.end());
+  }
+
+  const std::string nbTbPath = (tmpDir / "nb_rt.tb.bin").string();
+  const std::string nbNnPath = (tmpDir / "nb_rt.nn.bin").string();
+  const std::string nnbTbPath = (tmpDir / "nnb.tb.bin").string();
+  const std::string nnbNnPath = (tmpDir / "nnb.nn.bin").string();
+
+  {
+    std::vector<double> vals(keys.size() * das::NUM_PIECES * 2, 2.25);
+    das::TablebaseHeaderV4 hdr{};
+    hdr.rngMode = static_cast<uint32_t>(das::RngMode::Nes);
+    hdr.rewardMode = das::REWARD_MODE_NORM_TETRIS;
+    hdr.level = 19U;
+    hdr.flags = das::TB_FLAG_DISCOUNT_PER_LINE;
+    hdr.numDasBuckets = 2U;
+    das::fillHeaderV4MoveFields(hdr, mc19);
+    hdr.gamma = 0.975;
+    hdr.emptyBoardValue = 2.25;
+    hdr.bellmanResidual = 0.0;
+    REQUIRE(das::writeTablebaseV4(nbTbPath, keys, vals, hdr));
+  }
+  {
+    das::TinyDasNet net;
+    net.initRandom(16, 8, das::RngMode::Nes, 5201ULL, 14, /*horizonNormalized=*/false,
+                   das::NN_FEATURE_VERSION_V2, das::PlayMode::NextBox, 19U);
+    REQUIRE(net.save(nbNnPath));
+  }
+  {
+    std::vector<double> vals(keys.size() * das::NUM_PIECES, 1.75);
+    const das::NnbTablebaseHeader hdr =
+        das::makeNnbHeader(static_cast<uint64_t>(keys.size()), das::RngMode::Nes, 19, 0.975,
+                           das::DiscountMode::PerLine, 1.75, 1e-6);
+    REQUIRE(das::writeNnbTablebase(nnbTbPath, hdr, keys, vals));
+  }
+  {
+    das::TinyDasNet net;
+    net.initRandom(16, 8, das::RngMode::Nes, 5202ULL, das::NUM_PIECES, /*horizonNormalized=*/false,
+                   das::NN_FEATURE_VERSION_V3, das::PlayMode::NoNextBox, 19U);
+    REQUIRE(net.save(nnbNnPath));
+  }
+
+  das::InspectorContext ictx;
+  ictx.configuredTbPath = nbTbPath;
+  ictx.configuredNnPath = nbNnPath;
+  ictx.configuredNnbTbPath = nnbTbPath;
+  ictx.configuredNnbNnPath = nnbNnPath;
+  ictx.nnbAllOutPly2TopK = das::ALL_OUT_PLY2_ALL_MOVES;
+  ictx.nnbAllOutPly3BeamK1 = 2;
+  ictx.nnbAllOutPly3BeamK2 = 2;
+  std::string err;
+  REQUIRE(ictx.reloadConfigured(&err));
+  CHECK(ictx.isNbLoaded());
+  CHECK(ictx.isNnbLoaded());
+  CHECK(ictx.isNnbTbLoaded());
+  CHECK(ictx.isNnbNnLoaded());
+
+  // 1. /ping reports both NB and NNB sections.
+  {
+    const auto r = das::inspector::handleApiRequest("/ping", "", ictx);
+    REQUIRE(r.status == 200);
+    CHECK(r.body.find("\"nbLoaded\":true") != std::string::npos);
+    CHECK(r.body.find("\"nnbLoaded\":true") != std::string::npos);
+    CHECK(r.body.find("\"nnb\":{\"tbLoaded\":true,\"nnLoaded\":true") != std::string::npos);
+    CHECK(r.body.find("\"allOutPly3BeamK1\":2") != std::string::npos);
+  }
+
+  // 2. /state-info in playMode=nnb (no `next` required) and playMode=nb on the same server.
+  {
+    const auto rNnb = das::inspector::handleApiRequest(
+        "/state-info", "playMode=nnb&board=empty&level=19&summary=1", ictx);
+    REQUIRE(rNnb.status == 200);
+    CHECK(rNnb.body.find("\"playMode\":\"nnb\"") != std::string::npos);
+    CHECK(rNnb.body.find("\"valueSemantics\":\"post_lock_v_prev\"") != std::string::npos);
+    CHECK(rNnb.body.find("\"inTablebase\":true") != std::string::npos);
+    CHECK(rNnb.body.find("\"tbValues\":[") != std::string::npos);
+    CHECK(rNnb.body.find("\"nnValues\":[") != std::string::npos);
+    CHECK(rNnb.body.find("\"pieceSummary\":[") != std::string::npos);
+
+    const auto rNb = das::inspector::handleApiRequest(
+        "/state-info", "playMode=nb&board=empty&next=T&level=19&summary=1", ictx);
+    REQUIRE(rNb.status == 200);
+    CHECK(rNb.body.find("\"playMode\":\"nb\"") != std::string::npos);
+    CHECK(rNb.body.find("\"valueSemantics\":\"pre_move_v_cur\"") != std::string::npos);
+  }
+
+  // 3. /moves in playMode=nnb (both in-TB and allOut 2-ply/3-ply beam) + query validation.
+  {
+    const auto rIn = das::inspector::handleApiRequest(
+        "/moves", "playMode=nnb&board=empty&piece=I&level=19", ictx);
+    REQUIRE(rIn.status == 200);
+    CHECK(rIn.body.find("\"playMode\":\"nnb\"") != std::string::npos);
+    CHECK(rIn.body.find("\"anyInTb\":true") != std::string::npos);
+    CHECK(rIn.body.find("\"allOut\":false") != std::string::npos);
+    CHECK(rIn.body.find("\"evalQ\":") != std::string::npos);
+    CHECK(rIn.body.find("\"nnQ2\":null") != std::string::npos);
+
+    uint16_t messyRows[das::BOARD_ROWS] = {};
+    messyRows[19] = 0b0101010100U;
+    messyRows[18] = 0b1010101010U;
+    messyRows[17] = 0b0101010100U;
+    messyRows[16] = 0b1111111100U;
+    const std::string messyStr = das::inspector::formatBoard200(messyRows);
+    const auto rOut = das::inspector::handleApiRequest(
+        "/moves",
+        "playMode=nnb&board="
+            + messyStr
+            + "&piece=T&level=19&allOutPly2TopK=all&allOutPly3Beam=2x2",
+        ictx);
+    REQUIRE(rOut.status == 200);
+    CHECK(rOut.body.find("\"allOut\":true") != std::string::npos);
+    CHECK(rOut.body.find("\"usedPly2\":true") != std::string::npos);
+    CHECK(rOut.body.find("\"usedPly3\":true") != std::string::npos);
+
+    const auto rBadNb = das::inspector::handleApiRequest(
+        "/moves", "playMode=nb&board=empty&piece=I&next=T&allOutPly2TopK=all", ictx);
+    CHECK(rBadNb.status == 400);
+    const auto rBadBeam = das::inspector::handleApiRequest(
+        "/moves", "playMode=nnb&board=empty&piece=I&allOutPly2TopK=0&allOutPly3Beam=2x2", ictx);
+    CHECK(rBadBeam.status == 400);
+
+    // Reject NB-only query parameters (marginFh, ply, das, rt) under playMode=nnb.
+    for (const char *nbOnly : {"marginFh=0.04", "ply=2", "das=16", "rt=18"}) {
+      const auto rState = das::inspector::handleApiRequest(
+          "/state-info", std::string("playMode=nnb&board=empty&") + nbOnly, ictx);
+      CHECK(rState.status == 400);
+      const auto rMoves = das::inspector::handleApiRequest(
+          "/moves", std::string("playMode=nnb&board=empty&piece=I&") + nbOnly, ictx);
+      CHECK(rMoves.status == 400);
+      const auto rStep = das::inspector::handleApiRequest(
+          "/step-disagreement", std::string("playMode=nnb&board=empty&piece=I&") + nbOnly, ictx);
+      CHECK(rStep.status == 400);
+    }
+  }
+
+  // 4. /step-disagreement in playMode=nnb (no `next` required), including standalone NN-only NNB.
+  {
+    const auto rStepEval = das::inspector::handleApiRequest(
+        "/step-disagreement",
+        "playMode=nnb&board=empty&piece=I&mode=tb-vs-eval&seed=12345&maxSteps=12", ictx);
+    REQUIRE(rStepEval.status == 200);
+    CHECK(rStepEval.body.find("\"playMode\":\"nnb\"") != std::string::npos);
+    CHECK(rStepEval.body.find("\"next\":-1") != std::string::npos);
+
+    const auto rStepNn = das::inspector::handleApiRequest(
+        "/step-disagreement",
+        "playMode=nnb&board=empty&piece=I&mode=tb-vs-nn&seed=12345&maxSteps=12", ictx);
+    REQUIRE(rStepNn.status == 200);
+    CHECK(rStepNn.body.find("\"playMode\":\"nnb\"") != std::string::npos);
+
+    // Standalone NN-only NNB inspector handles /state-info and /step-disagreement cleanly.
+    das::InspectorContext nnOnlyCtx;
+    nnOnlyCtx.configuredNnbNnPath = nnbNnPath;
+    nnOnlyCtx.defaultPlayMode = das::PlayMode::NoNextBox;
+    nnOnlyCtx.nnbAllOutPly2TopK = das::ALL_OUT_PLY2_ALL_MOVES;
+    nnOnlyCtx.nnbAllOutPly3BeamK1 = 2;
+    nnOnlyCtx.nnbAllOutPly3BeamK2 = 2;
+    std::string nnErr;
+    REQUIRE(nnOnlyCtx.reloadConfigured(&nnErr));
+    const auto rNnState = das::inspector::handleApiRequest(
+        "/state-info", "playMode=nnb&board=empty&level=19&summary=1", nnOnlyCtx);
+    REQUIRE(rNnState.status == 200);
+    CHECK(rNnState.body.find("\"pieceSummary\":[") != std::string::npos);
+    const auto rNnStep = das::inspector::handleApiRequest(
+        "/step-disagreement",
+        "playMode=nnb&board=empty&piece=I&mode=nn-vs-eval&seed=12345&maxSteps=8", nnOnlyCtx);
+    REQUIRE(rNnStep.status == 200);
+    CHECK(rNnStep.body.find("\"playMode\":\"nnb\"") != std::string::npos);
+  }
+
+  // 5. Transactional /reload rollback when either NNB or NB path is invalid: both live NB and NNB
+  //    handles must survive completely intact!
+  {
+    const std::string savedNnbTb = ictx.configuredNnbTbPath;
+    ictx.configuredNnbTbPath = (tmpDir / "does_not_exist.nnb.tb.bin").string();
+    const auto rFailNnb = das::inspector::handleApiRequest("/reload", "", ictx);
+    CHECK(rFailNnb.status == 500);
+    CHECK(ictx.isNbLoaded());
+    CHECK(ictx.isNnbTbLoaded());
+    CHECK(ictx.isNnbNnLoaded());
+    const auto checkNbAlive =
+        das::inspector::handleApiRequest("/state-info", "playMode=nb&board=empty&level=19", ictx);
+    REQUIRE(checkNbAlive.status == 200);
+    CHECK(checkNbAlive.body.find("\"inTablebase\":true") != std::string::npos);
+    const auto checkNnbAlive =
+        das::inspector::handleApiRequest("/state-info", "playMode=nnb&board=empty&level=19", ictx);
+    REQUIRE(checkNnbAlive.status == 200);
+    CHECK(checkNnbAlive.body.find("\"inTablebase\":true") != std::string::npos);
+    ictx.configuredNnbTbPath = savedNnbTb;
+
+    const std::string savedNbTb = ictx.configuredTbPath;
+    ictx.configuredTbPath = (tmpDir / "does_not_exist.nb.tb.bin").string();
+    const auto rFailNb = das::inspector::handleApiRequest("/reload", "", ictx);
+    CHECK(rFailNb.status == 500);
+    CHECK(ictx.isNbLoaded());
+    CHECK(ictx.isNnbTbLoaded());
+    CHECK(ictx.isNnbNnLoaded());
+    const auto checkNnbAlive2 =
+        das::inspector::handleApiRequest("/state-info", "playMode=nnb&board=empty&level=19", ictx);
+    REQUIRE(checkNnbAlive2.status == 200);
+    CHECK(checkNnbAlive2.body.find("\"inTablebase\":true") != std::string::npos);
+    ictx.configuredTbPath = savedNbTb;
+
+    const std::string savedNnbNn = ictx.configuredNnbNnPath;
+    ictx.configuredNnbNnPath = nbNnPath;
+    const auto rCross = das::inspector::handleApiRequest("/reload", "", ictx);
+    CHECK(rCross.status == 500);
+    CHECK(ictx.isNnbNnLoaded());
+    CHECK(ictx.nnbNn.playMode == das::PlayMode::NoNextBox);
+    ictx.configuredNnbNnPath = savedNnbNn;
   }
 
   fs::remove_all(tmpDir);
