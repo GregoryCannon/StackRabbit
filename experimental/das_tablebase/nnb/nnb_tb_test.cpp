@@ -568,8 +568,8 @@ void testBellmanOracleParityAndSoftMc(const std::filesystem::path &tmpDir) {
     CHECK(bogusMc.meanReturn == 0.0 && bogusMc.stdError == 0.0 && std::isinf(bogusMc.zScore));
   }
 
-  // Case C: Soft Piece NES PerLine with boundaryScale = 1.35 + 1T == 4T + warm-start (initScale) +
-  //         Soft-MC verification.
+  // Case C: Soft Piece NES PerLine with boundaryScale = 0.85 (<= 1.0 invariant) + 1T == 4T +
+  //         warm-start (initScale) + Soft-MC verification + boundaryScale > 1.0 rejection.
   {
     das::nnb::NnbDasNet net;
     net.initRandom(32, 16, 7, das::RngMode::Nes, 999ULL);
@@ -577,7 +577,7 @@ void testBellmanOracleParityAndSoftMc(const std::filesystem::path &tmpDir) {
       net.params[net.offB3() + static_cast<size_t>(p)] = 1.2f + 0.05f * static_cast<float>(p);
     }
     das::nnb::NnbSoftBoundaryEval20 soft10{&net, 0.2, 1.0, das::GRAVITY_L19};
-    das::nnb::NnbSoftBoundaryEval20 soft135{&net, 0.2, 1.35, das::GRAVITY_L19};
+    das::nnb::NnbSoftBoundaryEval20 soft085{&net, 0.2, 0.85, das::GRAVITY_L19};
 
     das::nnb::NnbSolveConfig20 cfg;
     cfg.base.rngMode = das::RngMode::Nes;
@@ -590,38 +590,51 @@ void testBellmanOracleParityAndSoftMc(const std::filesystem::path &tmpDir) {
     cfg.base.numThreads = 1;
 
     const auto r10 = das::nnb::solve20NnbMPI(keys, cfg, soft10);
-    const auto r135_1t = das::nnb::solve20NnbMPI(keys, cfg, soft135);
+    const auto r085_1t = das::nnb::solve20NnbMPI(keys, cfg, soft085);
     cfg.base.numThreads = 4;
-    const auto r135 = das::nnb::solve20NnbMPI(keys, cfg, soft135);
-    CHECK(r10.ok && r10.converged && r135_1t.ok && r135.ok && r135.converged);
-    CHECK(r135.values == r135_1t.values); // Bit-for-bit 1T == 4T Soft Piece
-    CHECK(r135.emptyBoardValue > r10.emptyBoardValue + 0.1);
+    const auto r085 = das::nnb::solve20NnbMPI(keys, cfg, soft085);
+    CHECK(r10.ok && r10.converged && r085_1t.ok && r085.ok && r085.converged);
+    CHECK(r085.values == r085_1t.values); // Bit-for-bit 1T == 4T Soft Piece
+    CHECK(r085.emptyBoardValue < r10.emptyBoardValue - 0.05);
 
-    const auto ref135 = bruteForceNnbOracle(keys, cfg.base.rngMode, cfg.base.level, cfg.base.gamma,
-                                            cfg.base.discountMode, soft135);
-    for (size_t i = 0; i < ref135.size(); ++i) {
-      CHECK(std::abs(r135.values[i] - ref135[i]) < 1e-9);
+    const auto ref085 = bruteForceNnbOracle(keys, cfg.base.rngMode, cfg.base.level, cfg.base.gamma,
+                                            cfg.base.discountMode, soft085);
+    for (size_t i = 0; i < ref085.size(); ++i) {
+      CHECK(std::abs(r085.values[i] - ref085[i]) < 1e-9);
     }
 
-    const std::string pPath = (tmpDir / "piece_soft135.nnb.tb.bin").string();
+    const std::string pPath = (tmpDir / "piece_soft085.nnb.tb.bin").string();
     const auto hdr =
         das::nnb::makeNnbHeader(keys.size(), cfg.base.rngMode, cfg.base.level, cfg.base.gamma,
-                                cfg.base.discountMode, r135.emptyBoardValue, r135.bellmanResidual);
-    CHECK(das::nnb::writeNnbTablebase(pPath, hdr, keys, r135.values));
+                                cfg.base.discountMode, r085.emptyBoardValue, r085.bellmanResidual);
+    CHECK(das::nnb::writeNnbTablebase(pPath, hdr, keys, r085.values));
 
     das::nnb::MappedNnbTablebase warmTb;
     CHECK(warmTb.open(pPath));
     cfg.initScale = 1.25;
-    const auto rWarm = das::nnb::solve20NnbMPI(keys, cfg, soft135, &warmTb);
+    const auto rWarm = das::nnb::solve20NnbMPI(keys, cfg, soft085, &warmTb);
     CHECK(rWarm.ok && rWarm.warmStartMatched == keys.size());
-    for (size_t i = 0; i < r135.values.size(); ++i) {
-      CHECK(std::abs(rWarm.values[i] - r135.values[i]) < 1e-6);
+    for (size_t i = 0; i < r085.values.size(); ++i) {
+      CHECK(std::abs(rWarm.values[i] - r085.values[i]) < 1e-6);
     }
 
     das::nnb::IndexedNnbTablebase fastTb;
     CHECK(fastTb.load(pPath));
-    const auto mc = das::nnb::evaluateSoftBoundaryMcNnb20(fastTb, 5000, 123456ULL, 4, soft135);
+    const auto mc = das::nnb::evaluateSoftBoundaryMcNnb20(fastTb, 5000, 123456ULL, 4, soft085);
     CHECK(mc.meanReturn > 0.5 && std::isfinite(mc.zScore) && mc.zScore <= 3.0);
+
+    // Non-amplifying soft-boundary guard: boundaryScale > 1.0 must be rejected by both
+    // solve20NnbMPI and NnbSoftBoundaryEval20::evalScaledNonNeg.
+    das::nnb::NnbSoftBoundaryEval20 soft105{&net, 0.2, 1.05, das::GRAVITY_L19};
+    cfg.initScale = 1.0;
+    const auto rBadScale = das::nnb::solve20NnbMPI(keys, cfg, soft105);
+    CHECK(!rBadScale.ok);
+    uint16_t emptyRows[das::BOARD_ROWS] = {};
+    double badOut[das::NUM_PIECES] = {1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0};
+    soft105.evalScaledNonNeg(emptyRows, badOut);
+    for (int p = 0; p < das::NUM_PIECES; ++p) {
+      CHECK(badOut[p] == 0.0);
+    }
   }
 
   // Case D: !fitsKey (>= 10 holes) Soft-Boundary zero-call gate.

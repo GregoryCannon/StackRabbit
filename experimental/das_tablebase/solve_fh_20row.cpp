@@ -3,60 +3,21 @@
 // V_RT(b, c, d, L) across L = maxLines down to minLines, runs per-slice unmasked maxVBoard
 // checks, and verifies the written SRTBS001 via Finite-Horizon RT Soft-MC.
 
+#include "cli_utils_20row.hpp"
 #include "solver_fh_20row.hpp"
 
 #include <algorithm>
-#include <charconv>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
-#include <cstdlib>
 #include <cstring>
 #include <string>
 #include <string_view>
 #include <thread>
+#include <unordered_set>
 #include <vector>
 
 namespace {
-
-template <typename IntT> bool parseStrictInt(std::string_view s, IntT &out) {
-  if (s.empty())
-    return false;
-  if constexpr (std::is_unsigned_v<IntT>) {
-    if (s[0] == '-')
-      return false;
-  }
-  IntT val = 0;
-  const auto res = std::from_chars(s.data(), s.data() + s.size(), val);
-  if (res.ec != std::errc() || res.ptr != s.data() + s.size())
-    return false;
-  out = val;
-  return true;
-}
-
-bool parseStrictDouble(std::string_view s, double &out) {
-  if (s.empty())
-    return false;
-  std::string tmp(s);
-  char *endPtr = nullptr;
-  const double v = std::strtod(tmp.c_str(), &endPtr);
-  if (endPtr != tmp.c_str() + tmp.size() || !std::isfinite(v))
-    return false;
-  out = v;
-  return true;
-}
-
-bool parseBool01(std::string_view s, bool &out) {
-  if (s == "0") {
-    out = false;
-    return true;
-  }
-  if (s == "1") {
-    out = true;
-    return true;
-  }
-  return false;
-}
 
 void printUsage(FILE *stream, const char *prog) {
   fprintf(
@@ -71,7 +32,7 @@ void printUsage(FILE *stream, const char *prog) {
       "  --rt=0..60               Reaction time in frames (default 18)\n"
       "  --quicktaps=0|1          Enable X.X quicktaps in move search (default 0)\n"
       "  --rng=nes|uniform        RNG mode (default nes)\n"
-      "  --boundary-nn=PATH       Optional stationary SRNNV001 soft-boundary NNUE\n"
+      "  --boundary-nn=PATH       Optional stationary SRNNV001 (v2/v3) soft-boundary NNUE\n"
       "  --boundary-margin=F      Stationary NNUE margin (default 0.15; needs --boundary-nn)\n"
       "  --out-tb2=0|1            Enable ply-2 OUT->TB2 re-entry inside solver (default 0;\n"
       "                           mutually exclusive with --terminal-tb)\n"
@@ -89,6 +50,8 @@ void printUsage(FILE *stream, const char *prog) {
 } // namespace
 
 int main(int argc, char **argv) {
+  using namespace das::cli;
+
   std::string inPath, outPath, boundaryNnPath, statTbPath, terminalTbPath;
   bool hasBoundaryMargin = false;
   bool hasStatEmpty = false;
@@ -107,6 +70,7 @@ int main(int argc, char **argv) {
   cfg.move.enableQuicktaps = false;
   cfg.boundaryMargin = 0.15;
   cfg.verbose = true;
+  std::unordered_set<std::string> seenFlags;
 
   for (int i = 1; i < argc; ++i) {
     const std::string_view arg(argv[i]);
@@ -114,68 +78,128 @@ int main(int argc, char **argv) {
       printUsage(stdout, argv[0]);
       return 0;
     }
-    auto tryPrefix = [&](std::string_view p, std::string_view &v) -> bool {
-      if (arg.size() >= p.size() && arg.substr(0, p.size()) == p) {
-        v = arg.substr(p.size());
-        return true;
-      }
-      return false;
-    };
     std::string_view val;
+    if (tryPrefix(arg, "--in=", val)) {
+      if (!markUniqueFlag(seenFlags, "--in") || !parseNonEmptyPath(val, "--in", inPath)) {
+        return 1;
+      }
+      continue;
+    }
+    if (tryPrefix(arg, "--out=", val)) {
+      if (!markUniqueFlag(seenFlags, "--out") || !parseNonEmptyPath(val, "--out", outPath)) {
+        return 1;
+      }
+      continue;
+    }
+    if (tryPrefix(arg, "--boundary-nn=", val)) {
+      if (!markUniqueFlag(seenFlags, "--boundary-nn")
+          || !parseNonEmptyPath(val, "--boundary-nn", boundaryNnPath)) {
+        return 1;
+      }
+      continue;
+    }
+    if (tryPrefix(arg, "--stat-tb=", val)) {
+      if (!markUniqueFlag(seenFlags, "--stat-tb")
+          || !parseNonEmptyPath(val, "--stat-tb", statTbPath)) {
+        return 1;
+      }
+      continue;
+    }
+    if (tryPrefix(arg, "--terminal-tb=", val)) {
+      if (!markUniqueFlag(seenFlags, "--terminal-tb")
+          || !parseNonEmptyPath(val, "--terminal-tb", terminalTbPath)) {
+        return 1;
+      }
+      continue;
+    }
+    if (tryPrefix(arg, "--graph-cache=", val)) {
+      if (!markUniqueFlag(seenFlags, "--graph-cache")
+          || !parseNonEmptyPath(val, "--graph-cache", cfg.graphCachePath)) {
+        return 1;
+      }
+      continue;
+    }
     bool ok = true;
-    if (tryPrefix("--in=", val)) {
-      inPath = std::string(val);
-      ok = !val.empty();
-    } else if (tryPrefix("--out=", val)) {
-      outPath = std::string(val);
-      ok = !val.empty();
-    } else if (tryPrefix("--boundary-nn=", val)) {
-      boundaryNnPath = std::string(val);
-      ok = !val.empty();
-    } else if (tryPrefix("--stat-tb=", val)) {
-      statTbPath = std::string(val);
-      ok = !val.empty();
-    } else if (tryPrefix("--terminal-tb=", val)) {
-      terminalTbPath = std::string(val);
-      ok = !val.empty();
-    } else if (tryPrefix("--graph-cache=", val)) {
-      cfg.graphCachePath = std::string(val);
-      ok = !val.empty();
-    } else if (tryPrefix("--level=", val)) {
+    if (tryPrefix(arg, "--level=", val)) {
+      if (!markUniqueFlag(seenFlags, "--level")) {
+        return 1;
+      }
       ok = parseStrictInt(val, cfg.levelBand) && (cfg.levelBand == 18 || cfg.levelBand == 19);
-    } else if (tryPrefix("--min-lines=", val)) {
+    } else if (tryPrefix(arg, "--min-lines=", val)) {
+      if (!markUniqueFlag(seenFlags, "--min-lines")) {
+        return 1;
+      }
       ok = parseStrictInt(val, cfg.minLines) && cfg.minLines >= 0;
-    } else if (tryPrefix("--max-lines=", val)) {
+    } else if (tryPrefix(arg, "--max-lines=", val)) {
+      if (!markUniqueFlag(seenFlags, "--max-lines")) {
+        return 1;
+      }
       ok = parseStrictInt(val, cfg.maxLines) && cfg.maxLines >= 0;
-    } else if (tryPrefix("--terminal-lines=", val)) {
+    } else if (tryPrefix(arg, "--terminal-lines=", val)) {
+      if (!markUniqueFlag(seenFlags, "--terminal-lines")) {
+        return 1;
+      }
       ok = parseStrictInt(val, cfg.terminalLines)
            && cfg.terminalLines > 0
            && cfg.terminalLines <= das::FH_MAX_SUPPORTED_LINES;
-    } else if (tryPrefix("--das-buckets=", val)) {
+    } else if (tryPrefix(arg, "--das-buckets=", val)) {
+      if (!markUniqueFlag(seenFlags, "--das-buckets")) {
+        return 1;
+      }
       ok = parseStrictInt(val, cfg.numDasBuckets) && das::isValidDasBucketCount(cfg.numDasBuckets);
-    } else if (tryPrefix("--rt=", val)) {
+    } else if (tryPrefix(arg, "--rt=", val)) {
+      if (!markUniqueFlag(seenFlags, "--rt")) {
+        return 1;
+      }
       ok = parseStrictInt(val, cfg.move.reactionTime)
            && cfg.move.reactionTime >= 0
            && cfg.move.reactionTime <= 60;
-    } else if (tryPrefix("--quicktaps=", val)) {
-      ok = parseBool01(val, cfg.move.enableQuicktaps);
-    } else if (tryPrefix("--rng=", val)) {
+    } else if (tryPrefix(arg, "--quicktaps=", val)) {
+      if (!markUniqueFlag(seenFlags, "--quicktaps")) {
+        return 1;
+      }
+      ok = parseStrictBool01(val, cfg.move.enableQuicktaps);
+    } else if (tryPrefix(arg, "--rng=", val)) {
+      if (!markUniqueFlag(seenFlags, "--rng")) {
+        return 1;
+      }
       ok = das::parseRngMode(val, cfg.rngMode);
-    } else if (tryPrefix("--boundary-margin=", val)) {
+    } else if (tryPrefix(arg, "--boundary-margin=", val)) {
+      if (!markUniqueFlag(seenFlags, "--boundary-margin")) {
+        return 1;
+      }
       ok = parseStrictDouble(val, cfg.boundaryMargin) && cfg.boundaryMargin >= 0.0;
       hasBoundaryMargin = true;
-    } else if (tryPrefix("--out-tb2=", val)) {
-      ok = parseBool01(val, cfg.enableOutTb2);
-    } else if (tryPrefix("--stat-empty=", val)) {
+    } else if (tryPrefix(arg, "--out-tb2=", val)) {
+      if (!markUniqueFlag(seenFlags, "--out-tb2")) {
+        return 1;
+      }
+      ok = parseStrictBool01(val, cfg.enableOutTb2);
+    } else if (tryPrefix(arg, "--stat-empty=", val)) {
+      if (!markUniqueFlag(seenFlags, "--stat-empty")) {
+        return 1;
+      }
       ok = parseStrictDouble(val, cfg.statEmptyVal) && cfg.statEmptyVal > 0.0;
       hasStatEmpty = true;
-    } else if (tryPrefix("--limit=", val)) {
+    } else if (tryPrefix(arg, "--limit=", val)) {
+      if (!markUniqueFlag(seenFlags, "--limit")) {
+        return 1;
+      }
       ok = parseStrictInt(val, limit) && limit > 0;
-    } else if (tryPrefix("--mc-games=", val)) {
+    } else if (tryPrefix(arg, "--mc-games=", val)) {
+      if (!markUniqueFlag(seenFlags, "--mc-games")) {
+        return 1;
+      }
       ok = parseStrictInt(val, mcGames) && mcGames >= 0;
-    } else if (tryPrefix("--mc-seed=", val)) {
+    } else if (tryPrefix(arg, "--mc-seed=", val)) {
+      if (!markUniqueFlag(seenFlags, "--mc-seed")) {
+        return 1;
+      }
       ok = parseStrictInt(val, mcSeed);
-    } else if (tryPrefix("--threads=", val)) {
+    } else if (tryPrefix(arg, "--threads=", val)) {
+      if (!markUniqueFlag(seenFlags, "--threads")) {
+        return 1;
+      }
       ok = parseStrictInt(val, cfg.numThreads) && cfg.numThreads >= 0;
     } else {
       fprintf(stderr, "Error: unknown arg '%.*s'\n", static_cast<int>(arg.size()), arg.data());
@@ -284,13 +308,19 @@ int main(int argc, char **argv) {
 
   das::TinyDasNet boundaryNn;
   if (!boundaryNnPath.empty()) {
-    if (!boundaryNn.load(boundaryNnPath, &err)) {
+    if (!boundaryNn.loadForMode(boundaryNnPath, das::PlayMode::NextBox, &err)) {
       fprintf(stderr, "Error loading --boundary-nn: %s\n", err.c_str());
       return 1;
     }
     if (boundaryNn.isHorizonNormalized) {
       fprintf(stderr, "Error: --boundary-nn is an SRNNF001 finite-horizon net (requires stationary "
                       "SRNNV001)\n");
+      return 1;
+    }
+    if (!das::nnLevelMatches(boundaryNn, cfg.levelBand)) {
+      fprintf(
+          stderr, "Error: --boundary-nn (v%u, level=%u) is incompatible with solver --level=%d\n",
+          boundaryNn.featureVersion, static_cast<unsigned>(boundaryNn.trainedLevel), cfg.levelBand);
       return 1;
     }
     if (boundaryNn.rngMode != cfg.rngMode) {
@@ -303,9 +333,9 @@ int main(int argc, char **argv) {
               boundaryNn.outDim, cfg.numDasBuckets);
       return 1;
     }
-    printf("Soft-Boundary NNUE: %s (%dx%d, outDim=%d, margin=%.3f, statEmpty=%.6f)\n",
-           boundaryNnPath.c_str(), boundaryNn.h1, boundaryNn.h2, boundaryNn.outDim,
-           cfg.boundaryMargin, cfg.statEmptyVal);
+    printf("Soft-Boundary NNUE: %s (v%u, %dx%d, outDim=%d, margin=%.3f, statEmpty=%.6f)\n",
+           boundaryNnPath.c_str(), boundaryNn.featureVersion, boundaryNn.h1, boundaryNn.h2,
+           boundaryNn.outDim, cfg.boundaryMargin, cfg.statEmptyVal);
   }
 
   das::MappedFhDasTablebase terminalTb;

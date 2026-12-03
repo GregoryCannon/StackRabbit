@@ -988,7 +988,10 @@ inline SolveRtResult20 solve20RtMPI(const std::vector<BoardKey> &sortedKeys,
   }
 
   const size_t policyBytes = n * wordsPerBoard * sizeof(uint32_t);
-  const size_t autoDiskBytes = bc.autoDiskThresholdBoards * ACTIONS_PER_BOARD * sizeof(uint32_t);
+  const size_t diskThresholdBoards = (bc.autoDiskThresholdBoards > 0)
+                                         ? bc.autoDiskThresholdBoards
+                                         : NB_DEFAULT_AUTO_DISK_THRESHOLD_BOARDS;
+  const size_t autoDiskBytes = diskThresholdBoards * ACTIONS_PER_BOARD * sizeof(uint32_t);
   const bool useDisk =
       (bc.policyCacheMode == PolicyCacheMode::Disk)
       || (bc.policyCacheMode == PolicyCacheMode::Auto && policyBytes > autoDiskBytes);

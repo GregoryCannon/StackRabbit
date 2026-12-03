@@ -1,84 +1,96 @@
-// solve_20row.cpp — Stationary 20-row Next-Box MPI solver CLI (SRTBV003).
-// Supports Hard-Boundary and Frozen-NN Soft-Boundary MPI with warm-start (--init),
-// auto/ram/disk policy caching, and automatic Soft-Boundary Monte Carlo verification.
+// solve_20row.cpp — Unified Stationary 20-row 10 Hz MPI solver CLI (Next-Box SRTBV003 and
+// No-Next-Box SRTBN002).
+// Supports Hard-Boundary and Frozen-NN Soft-Boundary MPI (v2/v3), warm-start (--init /
+// --init-scale), --boundary-scale in (0, 1.0] (NNB), auto/ram/disk policy caching, unmasked
+// maxVBoard inspection, and automatic Soft-Boundary Monte Carlo verification.
 
+#include "cli_utils_20row.hpp"
+#include "nnb_search_20row.hpp"
 #include "nnue_20row.hpp"
 #include "solver_20row.hpp"
 #include "tablebase_io_20row.hpp"
 
-#include <charconv>
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
-#include <cstdlib>
+#include <cstring>
 #include <string>
 #include <string_view>
 #include <thread>
+#include <unordered_set>
 #include <vector>
 
 namespace {
 
-template <typename IntT> bool parseStrictInt(std::string_view s, IntT &out) {
-  if (s.empty())
-    return false;
-  if constexpr (std::is_unsigned_v<IntT>) {
-    if (s[0] == '-')
-      return false;
-  }
-  IntT val = 0;
-  const char *begin = s.data();
-  const char *end = begin + s.size();
-  const auto res = std::from_chars(begin, end, val);
-  if (res.ec != std::errc() || res.ptr != end)
-    return false;
-  out = val;
-  return true;
-}
-
-bool parseStrictDouble(std::string_view s, double &out) {
-  if (s.empty())
-    return false;
-  std::string tmp(s);
-  char *endPtr = nullptr;
-  const double v = std::strtod(tmp.c_str(), &endPtr);
-  if (endPtr != tmp.c_str() + tmp.size() || !std::isfinite(v))
-    return false;
-  out = v;
-  return true;
-}
-
 void printUsage(FILE *stream, const char *prog) {
-  fprintf(stream,
-          "Usage: %s --in=STATES_OR_TB --out=OUT_TB [options]\n"
-          "  --init=PATH              Warm-start SRTBV003 tablebase\n"
-          "  --level=19|18            Stationary level (default 19)\n"
-          "  --rng=nes|uniform        RNG mode (default nes)\n"
-          "  --gamma=F                Discount factor in (0, 1] (default 0.995)\n"
-          "  --discount-mode=piece|line  Per-piece or per-line discount (default piece)\n"
-          "  --boundary-nn=PATH       Frozen SRNNV001 NNUE for Soft-Boundary MPI\n"
-          "  --boundary-margin=F      Conservative soft-boundary subtraction (default 0.6)\n"
-          "  --boundary-ply=1|2       Soft-boundary eval depth (default 1)\n"
-          "  --tol=F                  Outer convergence tolerance (default 1e-5)\n"
-          "  --inner-sweeps=N         Max policy-eval sweeps per outer iter (default 200)\n"
-          "  --max-outer=N            Max outer MPI iterations (default 80)\n"
-          "  --max-v-guard=F          Divergence abort ceiling (default 500.0)\n"
-          "  --policy-cache=auto|ram|disk  Policy cache mode (default auto; disk above 6M)\n"
-          "  --mc-games=N             Soft-MC verification games (default 10000, 0=skip)\n"
-          "  --mc-seed=U64            Soft-MC verification seed (default 90000000)\n"
-          "  --threads=N              Worker threads (default auto)\n",
-          prog);
+  fprintf(
+      stream,
+      "Usage: %s --in=STATES_OR_TB --out=OUT_TB [options]\n"
+      "  --play-mode=nb|nnb            Play mode (auto-detected from --in/--init/--boundary-nn;\n"
+      "                                defaults to nb when all inputs are mode-neutral SRSTV002)\n"
+      "  --init=PATH                   Warm-start SRTBV003 (nb) or SRTBN002 (nnb)\n"
+      "  --init-scale=F                Warm-start value multiplier > 0 (default 1.0; needs "
+      "--init)\n"
+      "  --level=19|18                 Stationary level (default 19)\n"
+      "  --rng=nes|uniform             RNG mode (default nes)\n"
+      "  --gamma=F                     Discount factor in (0, 1] (default 0.995)\n"
+      "  --discount-mode=piece|line    Per-piece or per-line discount (default piece)\n"
+      "  --boundary-nn=PATH            Frozen SRNNV001 (nb) or SRNNN002 (nnb) soft-boundary NNUE\n"
+      "  --boundary-margin=F           Conservative soft-boundary subtraction (default 0.6;\n"
+      "                                needs --boundary-nn)\n"
+      "  --boundary-scale=F            (nnb only) Boundary NNUE multiplier in (0, 1.0] (default\n"
+      "                                1.0; needs --boundary-nn)\n"
+      "  --boundary-ply=1|2            (nb only) Soft-boundary eval depth (default 1;\n"
+      "                                needs --boundary-nn)\n"
+      "  --tol=F                       Outer convergence tolerance (default 1e-5)\n"
+      "  --inner-sweeps=N              Max policy-eval sweeps per outer iter (default 200)\n"
+      "  --max-outer=N                 Max outer MPI iterations (default 80)\n"
+      "  --max-v-guard=F               Divergence abort ceiling (default 500.0)\n"
+      "  --policy-cache=auto|ram|disk  Policy cache mode (default auto)\n"
+      "  --mc-games=N                  Soft-MC verification games (default 10000, 0=skip)\n"
+      "  --mc-seed=U64                 Soft-MC verification seed (default 90000000)\n"
+      "  --threads=N                   Worker threads (default auto)\n",
+      prog);
+}
+
+bool magicMatches(const std::string &magic, const char (&expected)[8]) noexcept {
+  return magic.size() == sizeof(expected) && std::memcmp(magic.data(), expected, 8) == 0;
+}
+
+bool checkOrAdoptMode(bool &hasResolvedMode, das::PlayMode &resolvedMode, const char *&modeSource,
+                      das::PlayMode candidateMode, const char *candidateSource) {
+  if (!hasResolvedMode) {
+    hasResolvedMode = true;
+    resolvedMode = candidateMode;
+    modeSource = candidateSource;
+    return true;
+  }
+  if (resolvedMode != candidateMode) {
+    fprintf(stderr, "Error: play-mode conflict between %s (%s) and %s (%s)\n", modeSource,
+            das::playModeName(resolvedMode), candidateSource, das::playModeName(candidateMode));
+    return false;
+  }
+  return true;
 }
 
 } // namespace
 
 int main(int argc, char **argv) {
+  using namespace das::cli;
+
   std::string inPath;
   std::string outPath;
   std::string initPath;
   std::string boundaryNnPath;
+  bool hasPlayMode = false;
+  das::PlayMode playMode = das::PlayMode::NextBox;
   double boundaryMargin = 0.6;
+  double boundaryScale = 1.0;
   int boundaryPly = 1;
+  bool hasInitScale = false;
   bool hasBoundaryMargin = false;
+  bool hasBoundaryScale = false;
   bool hasBoundaryPly = false;
   int mcGames = 10000;
   uint64_t mcSeed = 90000000ULL;
@@ -86,6 +98,7 @@ int main(int argc, char **argv) {
   das::SolveConfig20 cfg;
   cfg.verbose = true;
   cfg.numThreads = 0;
+  std::unordered_set<std::string> seenFlags;
 
   for (int i = 1; i < argc; ++i) {
     const std::string_view arg(argv[i]);
@@ -93,91 +106,131 @@ int main(int argc, char **argv) {
       printUsage(stdout, argv[0]);
       return 0;
     }
-    auto tryPrefix = [&](std::string_view p, std::string_view &v) -> bool {
-      if (arg.size() >= p.size() && arg.substr(0, p.size()) == p) {
-        v = arg.substr(p.size());
-        return true;
-      }
-      return false;
-    };
 
     std::string_view val;
-    if (tryPrefix("--in=", val)) {
-      if (val.empty()) {
-        fprintf(stderr, "Error: empty --in path\n");
+    if (tryPrefix(arg, "--play-mode=", val)) {
+      if (!markUniqueFlag(seenFlags, "--play-mode")) {
         return 1;
       }
-      inPath = std::string(val);
-      continue;
-    }
-    if (tryPrefix("--out=", val)) {
-      if (val.empty()) {
-        fprintf(stderr, "Error: empty --out path\n");
+      if (!parsePlayMode(val, playMode)) {
+        fprintf(stderr, "Error: invalid --play-mode (expected nb or nnb)\n");
         return 1;
       }
-      outPath = std::string(val);
+      hasPlayMode = true;
       continue;
     }
-    if (tryPrefix("--init=", val)) {
-      if (val.empty()) {
-        fprintf(stderr, "Error: empty --init path\n");
+    if (tryPrefix(arg, "--in=", val)) {
+      if (!markUniqueFlag(seenFlags, "--in") || !parseNonEmptyPath(val, "--in", inPath)) {
         return 1;
       }
-      initPath = std::string(val);
       continue;
     }
-    if (tryPrefix("--boundary-nn=", val)) {
-      if (val.empty()) {
-        fprintf(stderr, "Error: empty --boundary-nn path\n");
+    if (tryPrefix(arg, "--out=", val)) {
+      if (!markUniqueFlag(seenFlags, "--out") || !parseNonEmptyPath(val, "--out", outPath)) {
         return 1;
       }
-      boundaryNnPath = std::string(val);
       continue;
     }
-    if (tryPrefix("--rng=", val)) {
+    if (tryPrefix(arg, "--init=", val)) {
+      if (!markUniqueFlag(seenFlags, "--init") || !parseNonEmptyPath(val, "--init", initPath)) {
+        return 1;
+      }
+      continue;
+    }
+    if (tryPrefix(arg, "--init-scale=", val)) {
+      if (!markUniqueFlag(seenFlags, "--init-scale")) {
+        return 1;
+      }
+      if (!parseStrictDouble(val, cfg.initScale) || cfg.initScale <= 0.0) {
+        fprintf(stderr, "Error: invalid --init-scale (expected > 0)\n");
+        return 1;
+      }
+      hasInitScale = true;
+      continue;
+    }
+    if (tryPrefix(arg, "--boundary-nn=", val)) {
+      if (!markUniqueFlag(seenFlags, "--boundary-nn")
+          || !parseNonEmptyPath(val, "--boundary-nn", boundaryNnPath)) {
+        return 1;
+      }
+      continue;
+    }
+    if (tryPrefix(arg, "--rng=", val)) {
+      if (!markUniqueFlag(seenFlags, "--rng")) {
+        return 1;
+      }
       if (!das::parseRngMode(val, cfg.rngMode)) {
-        fprintf(stderr, "Error: invalid --rng\n");
+        fprintf(stderr, "Error: invalid --rng (expected nes or uniform)\n");
         return 1;
       }
       continue;
     }
-    if (tryPrefix("--policy-cache=", val)) {
+    if (tryPrefix(arg, "--policy-cache=", val)) {
+      if (!markUniqueFlag(seenFlags, "--policy-cache")) {
+        return 1;
+      }
       if (!das::parsePolicyCacheMode(val, cfg.policyCacheMode)) {
         fprintf(stderr, "Error: invalid --policy-cache (expected auto, ram, or disk)\n");
         return 1;
       }
       continue;
     }
-    if (tryPrefix("--level=", val)) {
+    if (tryPrefix(arg, "--level=", val)) {
+      if (!markUniqueFlag(seenFlags, "--level")) {
+        return 1;
+      }
       if (!parseStrictInt(val, cfg.level) || (cfg.level != 18 && cfg.level != 19)) {
         fprintf(stderr, "Error: invalid --level (expected 18 or 19)\n");
         return 1;
       }
       continue;
     }
-    if (tryPrefix("--gamma=", val)) {
+    if (tryPrefix(arg, "--gamma=", val)) {
+      if (!markUniqueFlag(seenFlags, "--gamma")) {
+        return 1;
+      }
       if (!parseStrictDouble(val, cfg.gamma) || cfg.gamma <= 0.0 || cfg.gamma > 1.0) {
-        fprintf(stderr, "Error: invalid --gamma\n");
+        fprintf(stderr, "Error: invalid --gamma (expected in (0, 1])\n");
         return 1;
       }
       continue;
     }
-    if (tryPrefix("--discount-mode=", val)) {
+    if (tryPrefix(arg, "--discount-mode=", val)) {
+      if (!markUniqueFlag(seenFlags, "--discount-mode")) {
+        return 1;
+      }
       if (!das::parseDiscountMode(val, cfg.discountMode)) {
         fprintf(stderr, "Error: invalid --discount-mode (expected piece or line)\n");
         return 1;
       }
       continue;
     }
-    if (tryPrefix("--boundary-margin=", val)) {
+    if (tryPrefix(arg, "--boundary-margin=", val)) {
+      if (!markUniqueFlag(seenFlags, "--boundary-margin")) {
+        return 1;
+      }
       if (!parseStrictDouble(val, boundaryMargin) || boundaryMargin < 0.0) {
-        fprintf(stderr, "Error: invalid --boundary-margin\n");
+        fprintf(stderr, "Error: invalid --boundary-margin (expected >= 0)\n");
         return 1;
       }
       hasBoundaryMargin = true;
       continue;
     }
-    if (tryPrefix("--boundary-ply=", val)) {
+    if (tryPrefix(arg, "--boundary-scale=", val)) {
+      if (!markUniqueFlag(seenFlags, "--boundary-scale")) {
+        return 1;
+      }
+      if (!parseStrictDouble(val, boundaryScale) || boundaryScale <= 0.0 || boundaryScale > 1.0) {
+        fprintf(stderr, "Error: invalid --boundary-scale (expected in (0, 1.0])\n");
+        return 1;
+      }
+      hasBoundaryScale = true;
+      continue;
+    }
+    if (tryPrefix(arg, "--boundary-ply=", val)) {
+      if (!markUniqueFlag(seenFlags, "--boundary-ply")) {
+        return 1;
+      }
       if (!parseStrictInt(val, boundaryPly) || (boundaryPly != 1 && boundaryPly != 2)) {
         fprintf(stderr, "Error: invalid --boundary-ply (expected 1 or 2)\n");
         return 1;
@@ -185,52 +238,73 @@ int main(int argc, char **argv) {
       hasBoundaryPly = true;
       continue;
     }
-    if (tryPrefix("--tol=", val)) {
+    if (tryPrefix(arg, "--tol=", val)) {
+      if (!markUniqueFlag(seenFlags, "--tol")) {
+        return 1;
+      }
       if (!parseStrictDouble(val, cfg.tolerance) || cfg.tolerance <= 0.0) {
-        fprintf(stderr, "Error: invalid --tol\n");
+        fprintf(stderr, "Error: invalid --tol (expected > 0)\n");
         return 1;
       }
       continue;
     }
-    if (tryPrefix("--inner-sweeps=", val)) {
+    if (tryPrefix(arg, "--inner-sweeps=", val)) {
+      if (!markUniqueFlag(seenFlags, "--inner-sweeps")) {
+        return 1;
+      }
       if (!parseStrictInt(val, cfg.innerEvalSweeps) || cfg.innerEvalSweeps < 0) {
-        fprintf(stderr, "Error: invalid --inner-sweeps\n");
+        fprintf(stderr, "Error: invalid --inner-sweeps (expected >= 0)\n");
         return 1;
       }
       continue;
     }
-    if (tryPrefix("--max-outer=", val)) {
+    if (tryPrefix(arg, "--max-outer=", val)) {
+      if (!markUniqueFlag(seenFlags, "--max-outer")) {
+        return 1;
+      }
       if (!parseStrictInt(val, cfg.maxOuterIterations) || cfg.maxOuterIterations <= 0) {
-        fprintf(stderr, "Error: invalid --max-outer\n");
+        fprintf(stderr, "Error: invalid --max-outer (expected > 0)\n");
         return 1;
       }
       continue;
     }
-    if (tryPrefix("--max-v-guard=", val)) {
+    if (tryPrefix(arg, "--max-v-guard=", val)) {
+      if (!markUniqueFlag(seenFlags, "--max-v-guard")) {
+        return 1;
+      }
       if (!parseStrictDouble(val, cfg.maxValueDivergenceGuard)
           || cfg.maxValueDivergenceGuard <= 0.0) {
-        fprintf(stderr, "Error: invalid --max-v-guard\n");
+        fprintf(stderr, "Error: invalid --max-v-guard (expected > 0)\n");
         return 1;
       }
       continue;
     }
-    if (tryPrefix("--mc-games=", val)) {
+    if (tryPrefix(arg, "--mc-games=", val)) {
+      if (!markUniqueFlag(seenFlags, "--mc-games")) {
+        return 1;
+      }
       if (!parseStrictInt(val, mcGames) || mcGames < 0) {
-        fprintf(stderr, "Error: invalid --mc-games\n");
+        fprintf(stderr, "Error: invalid --mc-games (expected >= 0)\n");
         return 1;
       }
       continue;
     }
-    if (tryPrefix("--mc-seed=", val)) {
+    if (tryPrefix(arg, "--mc-seed=", val)) {
+      if (!markUniqueFlag(seenFlags, "--mc-seed")) {
+        return 1;
+      }
       if (!parseStrictInt(val, mcSeed)) {
         fprintf(stderr, "Error: invalid --mc-seed\n");
         return 1;
       }
       continue;
     }
-    if (tryPrefix("--threads=", val)) {
+    if (tryPrefix(arg, "--threads=", val)) {
+      if (!markUniqueFlag(seenFlags, "--threads")) {
+        return 1;
+      }
       if (!parseStrictInt(val, cfg.numThreads) || cfg.numThreads < 0) {
-        fprintf(stderr, "Error: invalid --threads\n");
+        fprintf(stderr, "Error: invalid --threads (expected >= 0)\n");
         return 1;
       }
       continue;
@@ -243,8 +317,13 @@ int main(int argc, char **argv) {
     fprintf(stderr, "Error: --in and --out are required\n");
     return 1;
   }
-  if ((hasBoundaryMargin || hasBoundaryPly) && boundaryNnPath.empty()) {
-    fprintf(stderr, "Error: --boundary-margin/--boundary-ply require --boundary-nn\n");
+  if (hasInitScale && initPath.empty()) {
+    fprintf(stderr, "Error: --init-scale requires --init\n");
+    return 1;
+  }
+  if ((hasBoundaryMargin || hasBoundaryScale || hasBoundaryPly) && boundaryNnPath.empty()) {
+    fprintf(stderr,
+            "Error: --boundary-margin/--boundary-scale/--boundary-ply require --boundary-nn\n");
     return 1;
   }
   if (das::detail::isSameFilePath(inPath, outPath)
@@ -253,13 +332,287 @@ int main(int argc, char **argv) {
     fprintf(stderr, "Error: --out must not alias --in, --init, or --boundary-nn\n");
     return 1;
   }
+
+  // Fail-fast 8-byte magic inspection & orthogonal play-mode resolution across all inputs.
+  bool hasResolvedMode = hasPlayMode;
+  das::PlayMode resolvedMode = playMode;
+  const char *modeSource = hasPlayMode ? "--play-mode" : nullptr;
+
+  {
+    const std::string inMagic = das::peekFileMagic(inPath);
+    if (inMagic.size() != 8) {
+      fprintf(stderr, "Error: failed to read 8-byte magic from --in: %s\n", inPath.c_str());
+      return 1;
+    }
+    if (magicMatches(inMagic, das::NNB_TB_MAGIC)) {
+      if (!checkOrAdoptMode(hasResolvedMode, resolvedMode, modeSource, das::PlayMode::NoNextBox,
+                            "--in (SRTBN002)")) {
+        return 1;
+      }
+    } else if (magicMatches(inMagic, das::TABLEBASE_V3_MAGIC)
+               || magicMatches(inMagic, das::TABLEBASE_V4_MAGIC)) {
+      if (!checkOrAdoptMode(hasResolvedMode, resolvedMode, modeSource, das::PlayMode::NextBox,
+                            "--in (SRTBV003/SRTBV004)")) {
+        return 1;
+      }
+    } else if (!magicMatches(inMagic, das::STATES_V2_MAGIC)) {
+      fprintf(stderr,
+              "Error: unrecognized --in file magic (expected SRSTV002, SRTBV003, SRTBV004, or "
+              "SRTBN002): %s\n",
+              inPath.c_str());
+      return 1;
+    }
+  }
+
+  if (!initPath.empty()) {
+    const std::string initMagic = das::peekFileMagic(initPath);
+    if (initMagic.size() != 8) {
+      fprintf(stderr, "Error: failed to read 8-byte magic from --init: %s\n", initPath.c_str());
+      return 1;
+    }
+    if (magicMatches(initMagic, das::NNB_TB_MAGIC)) {
+      if (!checkOrAdoptMode(hasResolvedMode, resolvedMode, modeSource, das::PlayMode::NoNextBox,
+                            "--init (SRTBN002)")) {
+        return 1;
+      }
+    } else if (magicMatches(initMagic, das::TABLEBASE_V3_MAGIC)) {
+      if (!checkOrAdoptMode(hasResolvedMode, resolvedMode, modeSource, das::PlayMode::NextBox,
+                            "--init (SRTBV003)")) {
+        return 1;
+      }
+    } else {
+      fprintf(stderr,
+              "Error: unsupported --init magic (expected SRTBV003 [nb] or SRTBN002 [nnb]): "
+              "%s\n",
+              initPath.c_str());
+      return 1;
+    }
+  }
+
+  if (!boundaryNnPath.empty()) {
+    const std::string nnMagic = das::peekFileMagic(boundaryNnPath);
+    if (nnMagic.size() != 8) {
+      fprintf(stderr, "Error: failed to read 8-byte magic from --boundary-nn: %s\n",
+              boundaryNnPath.c_str());
+      return 1;
+    }
+    if (magicMatches(nnMagic, das::NN_NNB_FILE_MAGIC)) {
+      if (!checkOrAdoptMode(hasResolvedMode, resolvedMode, modeSource, das::PlayMode::NoNextBox,
+                            "--boundary-nn (SRNNN002)")) {
+        return 1;
+      }
+    } else if (magicMatches(nnMagic, das::NN_FILE_MAGIC)) {
+      if (!checkOrAdoptMode(hasResolvedMode, resolvedMode, modeSource, das::PlayMode::NextBox,
+                            "--boundary-nn (SRNNV001)")) {
+        return 1;
+      }
+    } else if (magicMatches(nnMagic, das::NN_FH_FILE_MAGIC)
+               || magicMatches(nnMagic, das::NN_NNB_FH_FILE_MAGIC)) {
+      fprintf(stderr,
+              "Error: --boundary-nn is a finite-horizon net (requires stationary SRNNV001 [nb] or "
+              "SRNNN002 [nnb]): %s\n",
+              boundaryNnPath.c_str());
+      return 1;
+    } else {
+      fprintf(stderr,
+              "Error: unrecognized --boundary-nn magic (expected SRNNV001 [nb] or SRNNN002 [nnb]): "
+              "%s\n",
+              boundaryNnPath.c_str());
+      return 1;
+    }
+  }
+
+  playMode = hasResolvedMode ? resolvedMode : das::PlayMode::NextBox;
+  if (playMode == das::PlayMode::NoNextBox && hasBoundaryPly) {
+    fprintf(stderr, "Error: --boundary-ply is only supported in Next-Box mode (--play-mode=nb)\n");
+    return 1;
+  }
+  if (playMode == das::PlayMode::NextBox && hasBoundaryScale) {
+    fprintf(stderr,
+            "Error: --boundary-scale is only supported in No-Next-Box mode (--play-mode=nnb)\n");
+    return 1;
+  }
+
   if (cfg.numThreads == 0) {
     cfg.numThreads = std::max(1, static_cast<int>(std::thread::hardware_concurrency()));
   }
 
-  std::vector<das::BoardKey> keys;
   std::string err;
-  if (!das::loadInputBoardKeys(inPath, keys, &err)) {
+  das::TinyDasNet boundaryNn;
+  const bool useSoft = !boundaryNnPath.empty();
+  if (useSoft) {
+    if (!boundaryNn.loadForMode(boundaryNnPath, playMode, &err)) {
+      fprintf(stderr, "Error loading --boundary-nn: %s\n", err.c_str());
+      return 1;
+    }
+    if (boundaryNn.isHorizonNormalized) {
+      fprintf(stderr,
+              "Error: --boundary-nn is a finite-horizon net (requires stationary SRNNV001 [nb] or "
+              "SRNNN002 [nnb])\n");
+      return 1;
+    }
+    if (boundaryNn.rngMode != cfg.rngMode) {
+      fprintf(stderr, "Error: --boundary-nn rng (%s) does not match solver --rng (%s)\n",
+              das::rngModeName(boundaryNn.rngMode), das::rngModeName(cfg.rngMode));
+      return 1;
+    }
+    if (!das::nnLevelMatches(boundaryNn, cfg.level)) {
+      fprintf(stderr,
+              "Error: --boundary-nn (v%u, level=%u) is incompatible with solver --level=%d\n",
+              boundaryNn.featureVersion, static_cast<unsigned>(boundaryNn.trainedLevel), cfg.level);
+      return 1;
+    }
+  }
+
+  if (playMode == das::PlayMode::NoNextBox) {
+    das::NnbSoftBoundaryEval20 softEval{};
+    softEval.net = useSoft ? &boundaryNn : nullptr;
+    softEval.boundaryMargin = boundaryMargin;
+    softEval.boundaryScale = boundaryScale;
+    softEval.gravity = das::getGravity20(cfg.level);
+
+    bool exceedsTheoreticalMax = false;
+    double solvedEmptyVal = das::MISSING_BOARD_VALUE;
+    {
+      std::vector<das::BoardKey> keys;
+      if (!das::loadInputBoardKeysAnyFormat(inPath, keys, &err)) {
+        fprintf(stderr, "Error loading --in: %s\n", err.c_str());
+        return 1;
+      }
+
+      das::MappedNnbTablebase initTb;
+      if (!initPath.empty()) {
+        if (!initTb.open(initPath, &err)) {
+          fprintf(stderr, "Error loading --init: %s\n", err.c_str());
+          return 1;
+        }
+        if (initTb.level() != cfg.level) {
+          fprintf(stderr, "Error: --init level (%d) does not match solver --level (%d)\n",
+                  initTb.level(), cfg.level);
+          return 1;
+        }
+        if (initTb.rngMode() != cfg.rngMode) {
+          fprintf(stderr, "Error: --init rng (%s) does not match solver --rng (%s)\n",
+                  das::rngModeName(initTb.rngMode()), das::rngModeName(cfg.rngMode));
+          return 1;
+        }
+        initTb.adviseSequential();
+      }
+
+      if (useSoft) {
+        printf("Soft-Boundary NNUE: %s (v%u, %dx%d, margin=%.3f, scale=%.4f)\n",
+               boundaryNnPath.c_str(), boundaryNn.featureVersion, boundaryNn.h1, boundaryNn.h2,
+               boundaryMargin, boundaryScale);
+      }
+      printf("Solving NNB SRTBN002: boards=%zu level=%d rng=%s gamma=%.5f [%s] "
+             "boundary=%s(m=%.3f, scale=%.4f) init=%s(scale=%.4f) cache=%s threads=%d\n",
+             keys.size(), cfg.level, das::rngModeName(cfg.rngMode), cfg.gamma,
+             das::discountModeName(cfg.discountMode), useSoft ? "soft-nn" : "hard-0",
+             useSoft ? boundaryMargin : 0.0, useSoft ? boundaryScale : 1.0,
+             initPath.empty() ? "cold" : "warm", cfg.initScale,
+             das::policyCacheModeName(cfg.policyCacheMode), cfg.numThreads);
+      fflush(stdout);
+
+      const das::SolveResult20 res =
+          useSoft ? das::solve20NnbMPI(keys, cfg, softEval, initTb.isLoaded() ? &initTb : nullptr)
+                  : das::solve20NnbMPI(keys, cfg, das::NoOpNnbBoundaryEval20{},
+                                       initTb.isLoaded() ? &initTb : nullptr);
+      if (initTb.isLoaded()) {
+        initTb.adviseDontNeed();
+      }
+      if (!res.ok) {
+        fprintf(stderr, "Solve failed: %s\n", res.error.c_str());
+        return 1;
+      }
+
+      const auto maxSummary =
+          das::summarizeMaxValueBoardNnb20(keys, res.values, cfg.gamma, cfg.discountMode);
+      exceedsTheoreticalMax = maxSummary.exceedsTheoreticalMax;
+      solvedEmptyVal = res.emptyBoardValue;
+
+      const auto hdr =
+          das::makeNnbHeader(static_cast<uint64_t>(keys.size()), cfg.rngMode, cfg.level, cfg.gamma,
+                             cfg.discountMode, res.emptyBoardValue, res.bellmanResidual);
+      if (!das::writeNnbTablebase(outPath, hdr, keys, res.values, &err)) {
+        fprintf(stderr, "Error saving --out: %s\n", err.c_str());
+        return 1;
+      }
+
+      printf("DONE solve_20row (nnb) -> %s\n"
+             "  Converged: %s | outer=%d inner=%d | warmMatched=%zu | cache=%s\n"
+             "  E[V(0)]: %.6f | maxV: %.6f (theoreticalMax=%.4f) | residual: %.3e | %.2fs\n",
+             outPath.c_str(), res.converged ? "YES" : "NO", res.outerIterations,
+             res.totalInnerSweeps, res.warmStartMatched, res.usedDiskPolicyCache ? "disk" : "ram",
+             res.emptyBoardValue, res.maxValue, maxSummary.theoreticalMax, res.bellmanResidual,
+             res.elapsedSeconds);
+      if (maxSummary.found) {
+        printf("  maxVBoard: idx=%zu prev=%c H=%d holes=%d surf=[%d,%d,%d,%d,%d,%d,%d,%d,%d,%d] "
+               "%s\n",
+               maxSummary.boardIndex, das::PIECE_CHARS[maxSummary.pieceIndex], maxSummary.maxHeight,
+               maxSummary.numHoles, maxSummary.surface[0], maxSummary.surface[1],
+               maxSummary.surface[2], maxSummary.surface[3], maxSummary.surface[4],
+               maxSummary.surface[5], maxSummary.surface[6], maxSummary.surface[7],
+               maxSummary.surface[8], maxSummary.surface[9],
+               maxSummary.exceedsTheoreticalMax ? "EXCEEDS_THEORETICAL_MAX!" : "ok");
+        if (maxSummary.exceedsTheoreticalMax) {
+          fprintf(stderr,
+                  "WARNING: maxV (%.4f) exceeds theoretical upper bound (%.4f) on H=%d holes=%d "
+                  "— probable OOD NNUE boundary hallucination!\n",
+                  maxSummary.maxValue, maxSummary.theoreticalMax, maxSummary.maxHeight,
+                  maxSummary.numHoles);
+        } else if (maxSummary.hasHoles) {
+          fprintf(stderr,
+                  "WARNING: maxV (%.4f) sits on a %d-hole board (H=%d) instead of a clean 0-hole "
+                  "stack — inspect for OOD boundary overestimation!\n",
+                  maxSummary.maxValue, maxSummary.numHoles, maxSummary.maxHeight);
+        }
+      }
+      fflush(stdout);
+    }
+
+    bool mcFailed = false;
+    if (mcGames > 0) {
+      das::IndexedNnbTablebase writtenTb;
+      if (!writtenTb.load(outPath, &err)) {
+        fprintf(stderr, "Error loading saved %s for Soft-MC: %s\n", outPath.c_str(), err.c_str());
+        return 1;
+      }
+      const das::SoftMcResult20 mc =
+          useSoft ? das::evaluateSoftBoundaryMcNnb20(writtenTb, mcGames, mcSeed, cfg.numThreads,
+                                                     softEval)
+                  : das::evaluateSoftBoundaryMcNnb20(writtenTb, mcGames, mcSeed, cfg.numThreads,
+                                                     das::NoOpNnbBoundaryEval20{});
+      if (solvedEmptyVal < 0.0) {
+        printf("  Soft-MC (%dg, seed=%llu): mean=%.6f +/- %.6f (empty board missing from TB) "
+               "steps=%.2f outTerm=%.2f%%\n",
+               mc.numGames, static_cast<unsigned long long>(mcSeed), mc.meanReturn, mc.stdError,
+               mc.meanSteps, mc.exitRate);
+      } else {
+        const bool pass = std::isfinite(mc.zScore) && (mc.zScore <= 3.5);
+        mcFailed = !pass;
+        printf("  Soft-MC (%dg, seed=%llu): mean=%.6f +/- %.6f vs E[V(0)]=%.6f (z=%.2f %s) "
+               "steps=%.2f outTerm=%.2f%%\n",
+               mc.numGames, static_cast<unsigned long long>(mcSeed), mc.meanReturn, mc.stdError,
+               solvedEmptyVal, mc.zScore, pass ? "PASS" : "FAIL", mc.meanSteps, mc.exitRate);
+      }
+      fflush(stdout);
+    }
+
+    if (exceedsTheoreticalMax) {
+      fprintf(stderr, "ERROR: Saved tablebase exceeded theoreticalMax! Inspect maxVBoard above.\n");
+      return 3;
+    }
+    if (mcFailed) {
+      fprintf(stderr, "ERROR: Soft-MC verification failed (z > 3.5); saved TB retained at %s.\n",
+              outPath.c_str());
+      return 2;
+    }
+    return 0;
+  }
+
+  // Next-Box stationary 0-frame 10 Hz MPI mode (SRTBV003).
+  std::vector<das::BoardKey> keys;
+  if (!das::loadInputBoardKeysAnyFormat(inPath, keys, &err)) {
     fprintf(stderr, "Error loading --in: %s\n", err.c_str());
     return 1;
   }
@@ -277,9 +630,10 @@ int main(int argc, char **argv) {
               das::rngModeName(cfg.rngMode));
       return 1;
     }
-    printf("Warm-start TB: %s (%llu boards, %s, gamma=%.5f, E[V(0)]=%.5f)\n", initPath.c_str(),
-           static_cast<unsigned long long>(initTb.size()),
-           das::discountModeName(initTb.discountMode()), initTb.gamma(), initTb.emptyBoardValue());
+    printf("Warm-start TB: %s (%llu boards, %s, gamma=%.5f, E[V(0)]=%.5f, scale=%.4f)\n",
+           initPath.c_str(), static_cast<unsigned long long>(initTb.size()),
+           das::discountModeName(initTb.discountMode()), initTb.gamma(), initTb.emptyBoardValue(),
+           cfg.initScale);
     if (initTb.discountMode() != cfg.discountMode) {
       fprintf(stderr, "Note: warm-start TB discount mode (%s) differs from CLI (%s)\n",
               das::discountModeName(initTb.discountMode()),
@@ -287,34 +641,20 @@ int main(int argc, char **argv) {
     }
   }
 
-  das::TinyDasNet boundaryNn;
-  if (!boundaryNnPath.empty()) {
-    if (!boundaryNn.load(boundaryNnPath, &err)) {
-      fprintf(stderr, "Error loading --boundary-nn: %s\n", err.c_str());
-      return 1;
-    }
-    if (boundaryNn.isHorizonNormalized) {
-      fprintf(stderr, "Error: --boundary-nn is an SRNNF001 finite-horizon net (requires stationary "
-                      "SRNNV001)\n");
-      return 1;
-    }
-    if (boundaryNn.rngMode != cfg.rngMode) {
-      fprintf(stderr, "Error: --boundary-nn rng (%s) does not match CLI (%s)\n",
-              das::rngModeName(boundaryNn.rngMode), das::rngModeName(cfg.rngMode));
-      return 1;
-    }
-    printf("Soft-Boundary NNUE: %s (%dx%d, margin=%.3f, ply=%d)\n", boundaryNnPath.c_str(),
-           boundaryNn.h1, boundaryNn.h2, boundaryMargin, boundaryPly);
+  if (useSoft) {
+    printf("Soft-Boundary NNUE: %s (v%u, %dx%d, margin=%.3f, ply=%d)\n", boundaryNnPath.c_str(),
+           boundaryNn.featureVersion, boundaryNn.h1, boundaryNn.h2, boundaryMargin, boundaryPly);
   }
 
-  printf("Solving L%d (%s, gamma=%.5f [%s], tol=%.1e, cache=%s, threads=%d)...\n", cfg.level,
-         das::rngModeName(cfg.rngMode), cfg.gamma, das::discountModeName(cfg.discountMode),
-         cfg.tolerance, das::policyCacheModeName(cfg.policyCacheMode), cfg.numThreads);
+  printf("Solving NB SRTBV003 L%d (%s, gamma=%.5f [%s], tol=%.1e, cache=%s, threads=%d)...\n",
+         cfg.level, das::rngModeName(cfg.rngMode), cfg.gamma,
+         das::discountModeName(cfg.discountMode), cfg.tolerance,
+         das::policyCacheModeName(cfg.policyCacheMode), cfg.numThreads);
   fflush(stdout);
 
   das::SolveResult20 res;
   das::NnSoftBoundaryEval20 softBound{};
-  if (boundaryNn.isLoaded()) {
+  if (useSoft) {
     softBound.net = &boundaryNn;
     softBound.margin = boundaryMargin;
     softBound.gravity = das::getGravity20(cfg.level);
@@ -354,12 +694,13 @@ int main(int argc, char **argv) {
 
   const das::MaxValueBoardSummary20 maxVSummary =
       das::summarizeMaxValueBoard20(keys, res.values, 1, cfg.gamma, cfg.discountMode);
+  const double solvedEmptyVal = res.emptyBoardValue;
 
   // Free large solver buffers before optional Soft-MC verification so RAM never overlaps.
   std::vector<double>().swap(res.values);
   std::vector<das::BoardKey>().swap(keys);
 
-  printf("DONE solve_20row -> %s\n"
+  printf("DONE solve_20row (nb) -> %s\n"
          "  Converged: %s | outer=%d inner=%d | warmMatched=%zu | cache=%s\n"
          "  E[V(0)]: %.6f | maxV: %.4f | residual: %.3e | %.2fs\n",
          outPath.c_str(), res.converged ? "YES" : "NO", res.outerIterations, res.totalInnerSweeps,
@@ -368,6 +709,7 @@ int main(int argc, char **argv) {
   das::printMaxValueBoardSummary20(maxVSummary, 1);
   fflush(stdout);
 
+  bool mcFailed = false;
   if (mcGames > 0) {
     // Use MappedDasTablebase directly: zero anonymous RAM and zero index rebuild wait at 20M-50M.
     das::MappedDasTablebase writtenTb;
@@ -377,16 +719,15 @@ int main(int argc, char **argv) {
     }
     writtenTb.adviseRandom();
     const das::SoftMcResult20 mc =
-        boundaryNn.isLoaded()
+        useSoft
             ? das::evaluateSoftBoundaryMC20(writtenTb, mcGames, mcSeed, cfg.numThreads, softBound)
             : das::evaluateSoftBoundaryMC20(writtenTb, mcGames, mcSeed, cfg.numThreads);
     printf("  Soft-MC (%d games): mean=%.5f +/- %.5f | E[V(0)]=%.5f | z=%.2f | steps=%.1f | "
            "exit=%.1f%%\n",
            mc.numGames, mc.meanReturn, mc.stdError, writtenTb.emptyBoardValue(), mc.zScore,
            mc.meanSteps, mc.exitRate);
-    if (mc.zScore > 3.5) {
-      fprintf(stderr, "ERROR: Soft-MC verification exceeded 3.5 sigma (z=%.2f)!\n", mc.zScore);
-      return 2;
+    if (solvedEmptyVal >= 0.0 && (!std::isfinite(mc.zScore) || mc.zScore > 3.5)) {
+      mcFailed = true;
     }
   }
   if (maxVSummary.exceedsTheoreticalMax) {
@@ -395,6 +736,11 @@ int main(int argc, char **argv) {
             "upper bound (%.4f)\n",
             outPath.c_str(), maxVSummary.maxValue, maxVSummary.theoreticalMax);
     return 3;
+  }
+  if (mcFailed) {
+    fprintf(stderr, "ERROR: Soft-MC verification exceeded 3.5 sigma; saved TB retained at %s.\n",
+            outPath.c_str());
+    return 2;
   }
   return 0;
 }

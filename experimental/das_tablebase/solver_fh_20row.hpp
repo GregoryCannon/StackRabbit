@@ -154,6 +154,12 @@ inline uint64_t hashBoundaryNnAndMargin64(const TinyDasNet *net, double margin) 
   mixU64(static_cast<uint64_t>(net->h2));
   mixU64(static_cast<uint64_t>(net->outDim));
   mixU64(static_cast<uint64_t>(net->rngMode));
+  // Preserve bit-identical hashes for existing v2 .graph.bin caches while separating v3 gravity
+  // regimes (L18 vs L19 vs L29) that have distinct reachability caps for identical weights.
+  if (net->featureVersion != NN_FEATURE_VERSION_V2) {
+    mixU64(static_cast<uint64_t>(net->featureVersion));
+    mixU64(static_cast<uint64_t>(net->v3Gravity()));
+  }
   uint64_t mBits = 0;
   std::memcpy(&mBits, &margin, sizeof(mBits));
   mixU64(mBits);
@@ -296,12 +302,16 @@ inline const char *validateSolveFhConfig(const SolveFhConfig20 &cfg,
   if (!std::isfinite(cfg.outBoundaryScale) || cfg.outBoundaryScale <= 0.0f)
     return "Invalid outBoundaryScale (must be finite > 0)";
   if (boundaryNn != nullptr && boundaryNn->isLoaded()) {
+    if (boundaryNn->playMode != PlayMode::NextBox)
+      return "Boundary NNUE must be a Next-Box SRNNV001 net (NNB nets are unsupported)";
     if (boundaryNn->isHorizonNormalized)
       return "Boundary NNUE must be a stationary SRNNV001 net (SRNNF001 is unsupported)";
     if (boundaryNn->rngMode != cfg.rngMode)
       return "Boundary NNUE rngMode does not match solver rngMode";
     if (!nnSupportsDasBuckets(*boundaryNn, cfg.numDasBuckets))
       return "Boundary NNUE outDim is incompatible with numDasBuckets";
+    if (!nnLevelMatches(*boundaryNn, cfg.levelBand))
+      return "Boundary NNUE speed level does not match solver levelBand";
     if (!std::isfinite(cfg.statEmptyVal) || cfg.statEmptyVal <= 0.0)
       return "Positive statEmptyVal is required when boundary NNUE is enabled";
   }

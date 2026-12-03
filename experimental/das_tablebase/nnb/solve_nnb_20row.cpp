@@ -21,26 +21,27 @@
 namespace {
 
 void printUsage(FILE *stream, const char *prog) {
-  fprintf(stream,
-          "Usage: %s --in=STATES_OR_NNB_TB --out=OUT_NNB_TB --rng=nes|uniform [options]\n"
-          "Options:\n"
-          "  --init=PATH                 Warm-start SRTBN002\n"
-          "  --init-scale=F              Warm-start value multiplier > 0 (default 1.0)\n"
-          "  --level=19|18               Stationary level (default 19)\n"
-          "  --gamma=F                   Discount factor in (0, 1] (default 0.995)\n"
-          "  --discount-mode=piece|line  Per-piece or per-line discount (default piece)\n"
-          "  --boundary-nn=PATH          Frozen SRNNN002 NNUE for Soft-Boundary MPI\n"
-          "  --boundary-margin=F         Conservative soft-boundary subtraction (default 0.6)\n"
-          "  --boundary-scale=F          Boundary NNUE output multiplier > 0 (default 1.0)\n"
-          "  --tol=F                     Outer convergence tolerance (default 1e-5)\n"
-          "  --inner-sweeps=N            Max policy-eval sweeps per outer iter (default 200)\n"
-          "  --max-outer=N               Max outer MPI iterations (default 80)\n"
-          "  --max-v-guard=F             Divergence abort ceiling (default 500.0)\n"
-          "  --policy-cache=auto|ram|disk Policy cache mode (default auto)\n"
-          "  --mc-games=N                Soft-MC verification games (default 10000, 0=skip)\n"
-          "  --mc-seed=U64               Soft-MC verification seed (default 90000000)\n"
-          "  --threads=N                 Worker threads (default auto)\n",
-          prog);
+  fprintf(
+      stream,
+      "Usage: %s --in=STATES_OR_NNB_TB --out=OUT_NNB_TB --rng=nes|uniform [options]\n"
+      "Options:\n"
+      "  --init=PATH                 Warm-start SRTBN002\n"
+      "  --init-scale=F              Warm-start value multiplier > 0 (default 1.0)\n"
+      "  --level=19|18               Stationary level (default 19)\n"
+      "  --gamma=F                   Discount factor in (0, 1] (default 0.995)\n"
+      "  --discount-mode=piece|line  Per-piece or per-line discount (default piece)\n"
+      "  --boundary-nn=PATH          Frozen SRNNN002 NNUE for Soft-Boundary MPI\n"
+      "  --boundary-margin=F         Conservative soft-boundary subtraction (default 0.6)\n"
+      "  --boundary-scale=F          Boundary NNUE output multiplier in (0, 1.0] (default 1.0)\n"
+      "  --tol=F                     Outer convergence tolerance (default 1e-5)\n"
+      "  --inner-sweeps=N            Max policy-eval sweeps per outer iter (default 200)\n"
+      "  --max-outer=N               Max outer MPI iterations (default 80)\n"
+      "  --max-v-guard=F             Divergence abort ceiling (default 500.0)\n"
+      "  --policy-cache=auto|ram|disk Policy cache mode (default auto)\n"
+      "  --mc-games=N                Soft-MC verification games (default 10000, 0=skip)\n"
+      "  --mc-seed=U64               Soft-MC verification seed (default 90000000)\n"
+      "  --threads=N                 Worker threads (default auto)\n",
+      prog);
 }
 
 } // namespace
@@ -167,8 +168,8 @@ int main(int argc, char **argv) {
       if (!markUniqueFlag(seenFlags, "--boundary-scale")) {
         return 1;
       }
-      if (!parseStrictDouble(val, boundaryScale) || boundaryScale <= 0.0) {
-        fprintf(stderr, "Error: invalid --boundary-scale (expected > 0)\n");
+      if (!parseStrictDouble(val, boundaryScale) || boundaryScale <= 0.0 || boundaryScale > 1.0) {
+        fprintf(stderr, "Error: invalid --boundary-scale (expected in (0, 1.0])\n");
         return 1;
       }
       hasBoundaryScale = true;
@@ -289,9 +290,21 @@ int main(int argc, char **argv) {
       fprintf(stderr, "Error loading --boundary-nn: %s\n", err.c_str());
       return 1;
     }
+    if (boundaryNet.isHorizonNormalized) {
+      fprintf(stderr, "Error: --boundary-nn is a finite-horizon net (requires stationary "
+                      "SRNNN002)\n");
+      return 1;
+    }
     if (boundaryNet.rngMode != cfg.base.rngMode) {
       fprintf(stderr, "Error: --boundary-nn rng (%s) does not match solver --rng (%s)\n",
               das::rngModeName(boundaryNet.rngMode), das::rngModeName(cfg.base.rngMode));
+      return 1;
+    }
+    if (!das::nnLevelMatches(boundaryNet, cfg.base.level)) {
+      fprintf(stderr,
+              "Error: --boundary-nn (v%u, level=%u) is incompatible with solver --level=%d\n",
+              boundaryNet.featureVersion, static_cast<unsigned>(boundaryNet.trainedLevel),
+              cfg.base.level);
       return 1;
     }
   }

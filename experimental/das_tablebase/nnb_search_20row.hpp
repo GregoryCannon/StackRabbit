@@ -30,6 +30,7 @@ struct NnbSoftBoundaryEval20 {
   int gravity = GRAVITY_L19;
 
   double margin() const noexcept { return boundaryMargin; }
+  double scale() const noexcept { return boundaryScale; }
 
   void evalScaledNonNeg(const uint16_t afterRows[BOARD_ROWS],
                         double outVals[NUM_PIECES]) const noexcept {
@@ -41,7 +42,8 @@ struct NnbSoftBoundaryEval20 {
         || net->playMode != PlayMode::NoNextBox
         || net->isHorizonNormalized
         || !std::isfinite(boundaryScale)
-        || boundaryScale <= 0.0) {
+        || boundaryScale <= 0.0
+        || boundaryScale > 1.0) {
       return;
     }
     const bool topClear = ((afterRows[0] | afterRows[1] | afterRows[2]) & FULL_ROW_MASK) == 0U;

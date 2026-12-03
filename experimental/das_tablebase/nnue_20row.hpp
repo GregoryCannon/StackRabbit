@@ -2201,6 +2201,7 @@ struct NnSoftBoundaryEval20 {
     if (net == nullptr
         || !net->isLoaded()
         || net->playMode != PlayMode::NextBox
+        || net->isHorizonNormalized
         || !std::isfinite(margin)) {
       for (int n = 0; n < NUM_PIECES; ++n)
         outCont[n] = 0.0;

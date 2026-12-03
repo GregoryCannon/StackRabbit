@@ -61,7 +61,10 @@ struct NnSoftBoundaryEvalRt20 {
   void evalRowRt(const uint16_t afterRows[BOARD_ROWS], int numBuckets,
                  double outCont[MAX_RT_VALUES_PER_BOARD]) const noexcept {
     const int vpb = NUM_PIECES * numBuckets;
-    if (net == nullptr || !nnSupportsDasBuckets(*net, numBuckets) || !std::isfinite(margin)) {
+    if (net == nullptr
+        || !nnSupportsDasBuckets(*net, numBuckets)
+        || net->isHorizonNormalized
+        || !std::isfinite(margin)) {
       for (int o = 0; o < vpb; ++o)
         outCont[o] = 0.0;
       return;

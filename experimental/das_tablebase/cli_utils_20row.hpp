@@ -40,6 +40,18 @@ template <typename IntT> inline bool parseStrictInt(std::string_view s, IntT &ou
   return true;
 }
 
+inline bool parseStrictBool01(std::string_view s, bool &out) noexcept {
+  if (s == "0") {
+    out = false;
+    return true;
+  }
+  if (s == "1") {
+    out = true;
+    return true;
+  }
+  return false;
+}
+
 inline bool parseStrictDouble(std::string_view s, double &out) {
   if (s.empty() || std::isspace(static_cast<unsigned char>(s[0]))) {
     return false;

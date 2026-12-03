@@ -16,8 +16,10 @@
 #include <cstring>
 #include <filesystem>
 #include <limits>
+#include <memory>
 #include <string>
 #include <string_view>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -47,6 +49,9 @@ inline constexpr double TERMINAL_PAYOFF_SCALE = 1048576.0; // 2^20
 inline constexpr double TERMINAL_MAX_PAYOFF = 2047.0;
 inline constexpr size_t STATES_PER_BOARD = static_cast<size_t>(NUM_PIECES);
 inline constexpr size_t ACTIONS_PER_BOARD = STATES_PER_BOARD * STATES_PER_BOARD; // 49
+inline constexpr size_t NNB_ACTIONS_PER_BOARD = static_cast<size_t>(NUM_PIECES); // 7
+inline constexpr size_t NB_DEFAULT_AUTO_DISK_THRESHOLD_BOARDS = 6000000;
+inline constexpr size_t NNB_DEFAULT_AUTO_DISK_THRESHOLD_BOARDS = 30000000;
 
 static_assert((ACTION_CHILD_MASK & ACTION_TERMINAL_FLAG) == 0U, "Mask overlap");
 static_assert((ACTION_CHILD_MASK >> ACTION_REWARD_SHIFT) == 0U, "Reward shift overlap");
@@ -92,6 +97,14 @@ struct NoOpBoundaryEval20 {
   static constexpr bool enabled = false;
   void evalRow(const uint16_t /*afterRows*/[BOARD_ROWS],
                double /*outCont*/[NUM_PIECES]) const noexcept {}
+};
+
+// Default hard-boundary evaluator for No-Next-Box stationary solves (zero continuation outside TB).
+struct NoOpNnbBoundaryEval20 {
+  static constexpr bool enabled = false;
+  void evalScaledNonNeg(const uint16_t /*afterRows*/[BOARD_ROWS],
+                        double /*outVals*/[NUM_PIECES]) const noexcept {}
+  double margin() const noexcept { return 0.0; }
 };
 
 enum class PolicyCacheMode {
@@ -189,8 +202,9 @@ private:
   std::vector<Entry> slots_;
 };
 
-// Sequential chunked storage for N * wordsPerBoard packed uint32_t words (49 words/board for
-// V(b, c) MPI policy & bestOutStore; 7 * K * 7 words/board for V_RT(b, c, d) MPI policy).
+// Sequential chunked storage for N * wordsPerBoard packed uint32_t words (49 words = 196 B/board
+// for NB V(b, c) MPI policy & bestOutStore; 7 words = 28 B/board for NNB V(b, prev) policy &
+// bestOutStore; 7 * K * 7 words/board for V_RT(b, c, d) MPI policy).
 // Supports RAM or auto-unlinked 64-bit SSD temp files.
 class PolicyActionStore20 {
 public:
@@ -607,11 +621,55 @@ computeBellmanBackup20(const Board20 &board, const TuckSetupInfo &tucks, int cur
   return expectedV;
 }
 
+inline constexpr size_t IMPROVEMENT_DYNAMIC_BOARD_CHUNK = 1024;
+
+// Executes per-thread `threadBody(int tid, auto &&nextRange)` over [chunkBegin, chunkEnd) using
+// dynamic 1024-board atomic chunks when multithreaded, eliminating height-correlated NNUE load
+// skew on BoardKey-sorted chunks while preserving bit-for-bit 1T == MT equivalence.
+template <typename ThreadBody>
+inline void runDynamicBoardChunks(PersistentWorkerPool &pool, size_t chunkBegin, size_t chunkEnd,
+                                  size_t minParallelBoards, ThreadBody &&threadBody) {
+  if (chunkEnd <= chunkBegin) {
+    return;
+  }
+  const size_t chunkCount = chunkEnd - chunkBegin;
+  if (pool.numThreads() <= 1 || chunkCount < minParallelBoards) {
+    bool done = false;
+    threadBody(0, [&](size_t &b0, size_t &b1) noexcept -> bool {
+      if (done) {
+        return false;
+      }
+      done = true;
+      b0 = chunkBegin;
+      b1 = chunkEnd;
+      return true;
+    });
+    return;
+  }
+  std::atomic<size_t> nextBoard{chunkBegin};
+  pool.run([&](int tid) {
+    threadBody(tid, [&](size_t &b0, size_t &b1) noexcept -> bool {
+      const size_t start =
+          nextBoard.fetch_add(IMPROVEMENT_DYNAMIC_BOARD_CHUNK, std::memory_order_relaxed);
+      if (start >= chunkEnd) {
+        return false;
+      }
+      b0 = start;
+      b1 = std::min(chunkEnd, start + IMPROVEMENT_DYNAMIC_BOARD_CHUNK);
+      return true;
+    });
+  });
+}
+
 inline bool initializeValuesFromWarmStart(const std::vector<BoardKey> &sortedKeys,
-                                          const MappedDasTablebase &initTb,
+                                          const MappedDasTablebase &initTb, double initScale,
                                           std::vector<double> &vCur, size_t &outMatched,
                                           std::string &errOut) {
   outMatched = 0;
+  if (!std::isfinite(initScale) || initScale <= 0.0) {
+    errOut = "Invalid initScale (must be finite and > 0)";
+    return false;
+  }
   const uint64_t initCount = initTb.size();
   if (initCount == 0 || sortedKeys.empty()) {
     return true;
@@ -647,7 +705,12 @@ inline bool initializeValuesFromWarmStart(const std::vector<BoardKey> &sortedKey
           errOut = "Warm-start tablebase contains non-finite or negative value";
           return false;
         }
-        dst[c] = static_cast<double>(row[c]);
+        const double scaled = static_cast<double>(row[c]) * initScale;
+        if (!std::isfinite(scaled) || scaled < 0.0) {
+          errOut = "Warm-start value overflowed after initScale";
+          return false;
+        }
+        dst[c] = scaled;
       }
       ++outMatched;
       if (!advanceInit(j))
@@ -696,54 +759,57 @@ inline bool runPolicyImprovementSweep20(
     std::fill(threadMaxDiff.begin(), threadMaxDiff.end(), 0.0);
     std::fill(threadMaxVal.begin(), threadMaxVal.end(), 0.0);
 
-    pool.runSubrange(
-        chunkBegin, chunkEnd, minParallelBoards, [&](int tid, size_t subBegin, size_t subEnd) {
-          PlacementList pl;
-          SoftBoundaryCache20 *cache =
-              (threadCaches != nullptr) ? &(*threadCaches)[static_cast<size_t>(tid)] : nullptr;
-          double localMaxDiff = 0.0;
-          double localMaxVal = 0.0;
-          bool localOverflow = false;
+    runDynamicBoardChunks(pool, chunkBegin, chunkEnd, minParallelBoards, [&](int tid, auto &&next) {
+      PlacementList pl;
+      SoftBoundaryCache20 *cache =
+          (threadCaches != nullptr) ? &(*threadCaches)[static_cast<size_t>(tid)] : nullptr;
+      double localMaxDiff = 0.0;
+      double localMaxVal = 0.0;
+      bool localOverflow = false;
+      size_t subBegin = 0;
+      size_t subEnd = 0;
 
-          for (size_t i = subBegin; i < subEnd; ++i) {
-            const Board20 board = Board20::fromKey(sortedKeys[i]);
-            const TuckSetupInfo tucks = computeTuckSetupInfo(board);
-            const size_t localIdx = i - chunkBegin;
-            uint32_t *boardActions = &chunkActions[localIdx * ACTIONS_PER_BOARD];
-            uint32_t *boardBestOutWrite = (chunkBestOutWrite != nullptr)
-                                              ? &chunkBestOutWrite[localIdx * ACTIONS_PER_BOARD]
-                                              : nullptr;
-            const uint32_t *boardBestOutRead = (chunkBestOutRead != nullptr)
-                                                   ? &chunkBestOutRead[localIdx * ACTIONS_PER_BOARD]
-                                                   : nullptr;
-            const double *oldRow = &vCur[i * STATES_PER_BOARD];
-            double *newRow = &vNext[i * STATES_PER_BOARD];
+      while (next(subBegin, subEnd)) {
+        for (size_t i = subBegin; i < subEnd; ++i) {
+          const Board20 board = Board20::fromKey(sortedKeys[i]);
+          const TuckSetupInfo tucks = computeTuckSetupInfo(board);
+          const size_t localIdx = i - chunkBegin;
+          uint32_t *boardActions = &chunkActions[localIdx * ACTIONS_PER_BOARD];
+          uint32_t *boardBestOutWrite = (chunkBestOutWrite != nullptr)
+                                            ? &chunkBestOutWrite[localIdx * ACTIONS_PER_BOARD]
+                                            : nullptr;
+          const uint32_t *boardBestOutRead = (chunkBestOutRead != nullptr)
+                                                 ? &chunkBestOutRead[localIdx * ACTIONS_PER_BOARD]
+                                                 : nullptr;
+          const double *oldRow = &vCur[i * STATES_PER_BOARD];
+          double *newRow = &vNext[i * STATES_PER_BOARD];
 
-            for (int c = 0; c < NUM_PIECES; ++c) {
-              const size_t cOff = static_cast<size_t>(c) * STATES_PER_BOARD;
-              const double updatedV = computeBellmanBackup20</*RecordActions=*/true>(
-                  board, tucks, c, gravity, index, vCur, transProb, disc, boundaryFn, cache,
-                  (boardBestOutRead != nullptr) ? &boardBestOutRead[cOff] : nullptr, pl,
-                  &boardActions[cOff],
-                  (boardBestOutWrite != nullptr) ? &boardBestOutWrite[cOff] : nullptr,
-                  &localOverflow);
-              newRow[c] = updatedV;
-              if (!std::isfinite(updatedV)) {
-                sawNonFinite.store(true, std::memory_order_relaxed);
-              } else {
-                if (updatedV > localMaxVal)
-                  localMaxVal = updatedV;
-                const double diff = std::abs(updatedV - oldRow[c]);
-                if (diff > localMaxDiff)
-                  localMaxDiff = diff;
-              }
+          for (int c = 0; c < NUM_PIECES; ++c) {
+            const size_t cOff = static_cast<size_t>(c) * STATES_PER_BOARD;
+            const double updatedV = computeBellmanBackup20</*RecordActions=*/true>(
+                board, tucks, c, gravity, index, vCur, transProb, disc, boundaryFn, cache,
+                (boardBestOutRead != nullptr) ? &boardBestOutRead[cOff] : nullptr, pl,
+                &boardActions[cOff],
+                (boardBestOutWrite != nullptr) ? &boardBestOutWrite[cOff] : nullptr,
+                &localOverflow);
+            newRow[c] = updatedV;
+            if (!std::isfinite(updatedV)) {
+              sawNonFinite.store(true, std::memory_order_relaxed);
+            } else {
+              if (updatedV > localMaxVal)
+                localMaxVal = updatedV;
+              const double diff = std::abs(updatedV - oldRow[c]);
+              if (diff > localMaxDiff)
+                localMaxDiff = diff;
             }
           }
-          if (localOverflow)
-            sawOverflow.store(true, std::memory_order_relaxed);
-          threadMaxDiff[static_cast<size_t>(tid)] = localMaxDiff;
-          threadMaxVal[static_cast<size_t>(tid)] = localMaxVal;
-        });
+        }
+      }
+      if (localOverflow)
+        sawOverflow.store(true, std::memory_order_relaxed);
+      threadMaxDiff[static_cast<size_t>(tid)] = localMaxDiff;
+      threadMaxVal[static_cast<size_t>(tid)] = localMaxVal;
+    });
 
     if (sawNonFinite.load(std::memory_order_relaxed)) {
       errOut = "Non-finite value encountered during policy-improvement sweep";
@@ -934,7 +1000,8 @@ struct SolveConfig20 {
   double gamma = 0.995;
   DiscountMode discountMode = DiscountMode::PerPiece;
   PolicyCacheMode policyCacheMode = PolicyCacheMode::Auto;
-  size_t autoDiskThresholdBoards = 6000000; // >6M boards (~1.18 GB policy) streams via SSD
+  size_t autoDiskThresholdBoards = 0; // 0 = mode default (6M NB 0f/RT, 30M NNB)
+  double initScale = 1.0; // Optional warm-start value multiplier > 0 (e.g. PerPiece -> PerLine)
   double tolerance = 1e-5;
   double innerStopRatio = 0.05;
   int maxOuterIterations = 80;
@@ -1090,6 +1157,14 @@ inline SolveResult20 solve20MPI(const std::vector<BoardKey> &sortedKeys, const S
     res.error = "Invalid maxValueDivergenceGuard";
     return res;
   }
+  if (!std::isfinite(cfg.innerStopRatio) || cfg.innerStopRatio < 0.0) {
+    res.error = "Invalid innerStopRatio (must be finite and >= 0)";
+    return res;
+  }
+  if (!std::isfinite(cfg.initScale) || cfg.initScale <= 0.0) {
+    res.error = "Invalid initScale (must be finite and > 0)";
+    return res;
+  }
   if (cfg.level != 18 && cfg.level != 19 && cfg.level != 29) {
     res.error = "Unsupported level (expected 18, 19, or 29)";
     return res;
@@ -1122,8 +1197,8 @@ inline SolveResult20 solve20MPI(const std::vector<BoardKey> &sortedKeys, const S
   std::vector<double> vNext((n + 1) * STATES_PER_BOARD, 0.0);
   if (initTb != nullptr && initTb->isLoaded()) {
     initTb->adviseSequential();
-    if (!detail::initializeValuesFromWarmStart(sortedKeys, *initTb, vCur, res.warmStartMatched,
-                                               res.error)) {
+    if (!detail::initializeValuesFromWarmStart(sortedKeys, *initTb, cfg.initScale, vCur,
+                                               res.warmStartMatched, res.error)) {
       initTb->adviseDontNeed();
       return res;
     }
@@ -1131,9 +1206,12 @@ inline SolveResult20 solve20MPI(const std::vector<BoardKey> &sortedKeys, const S
   }
 
   const size_t storeCount = BoundaryFn::enabled ? 2 : 1;
-  const bool useDisk = (cfg.policyCacheMode == PolicyCacheMode::Disk)
-                       || (cfg.policyCacheMode == PolicyCacheMode::Auto
-                           && n > cfg.autoDiskThresholdBoards / storeCount);
+  const size_t diskThreshold = (cfg.autoDiskThresholdBoards > 0)
+                                   ? cfg.autoDiskThresholdBoards
+                                   : NB_DEFAULT_AUTO_DISK_THRESHOLD_BOARDS;
+  const bool useDisk =
+      (cfg.policyCacheMode == PolicyCacheMode::Disk)
+      || (cfg.policyCacheMode == PolicyCacheMode::Auto && n > diskThreshold / storeCount);
   res.usedDiskPolicyCache = useDisk;
 
   detail::PolicyActionStore20 policyStore;
@@ -1424,6 +1502,1042 @@ evaluateSoftBoundaryMC20(const TbType &tb, int numGames, uint64_t seed, int numT
   return out;
 }
 
+// ---------------- Stationary No-Next-Box (NNB) 10 Hz MPI Solver (SRTBN002) ----------------
+// Solves V(b, prev) = sum_c P(c|prev) * max_{a in Moves(b, c)} [r(a) + delta(lc) * V(b', c)].
+
+namespace detail {
+
+#if defined(_MSC_VER)
+#define DAS_SOLVER_NOINLINE __declspec(noinline)
+#else
+#define DAS_SOLVER_NOINLINE __attribute__((noinline))
+#endif
+
+template <typename T, typename = void> struct HasBoundaryScaleMethod : std::false_type {};
+template <typename T>
+struct HasBoundaryScaleMethod<T, std::void_t<decltype(std::declval<const T &>().scale())>>
+    : std::true_type {};
+
+template <typename BoundaryFn>
+inline bool extractBoundaryScale(const BoundaryFn &boundaryFn, double &outScale) noexcept {
+  if constexpr (HasBoundaryScaleMethod<BoundaryFn>::value) {
+    outScale = static_cast<double>(boundaryFn.scale());
+    return true;
+  } else {
+    (void)boundaryFn;
+    outScale = 1.0;
+    return false;
+  }
+}
+
+// Per-worker direct-mapped cache of scaled non-negative out-of-TB boundary predictions keyed by
+// BoardKey. Stores exact doubles so cache hits match misses bit-for-bit (preserving 1T == MT and
+// Soft-MC parity). Freed immediately after outer iteration 1.
+class SoftBoundaryCacheNnb20 {
+public:
+  static constexpr size_t NUM_SLOTS = 262144;
+  static constexpr size_t MASK = NUM_SLOTS - 1;
+  static_assert((NUM_SLOTS & (NUM_SLOTS - 1)) == 0, "NUM_SLOTS must be power of two");
+
+  struct Entry {
+    BoardKey key = EMPTY_KEY;
+    double vals[NUM_PIECES] = {};
+  };
+
+  SoftBoundaryCacheNnb20() : slots_(NUM_SLOTS) {}
+
+  bool lookupSlot(BoardKey key, int slot, double &outVal) const noexcept {
+    assert(slot >= 0 && slot < NUM_PIECES);
+    const Entry &e = slots_[static_cast<size_t>(hashBoardKeySlot(key)) & MASK];
+    if (e.key != key) {
+      return false;
+    }
+    outVal = e.vals[slot];
+    return true;
+  }
+
+  void store(BoardKey key, const double vals[NUM_PIECES]) noexcept {
+    Entry &e = slots_[static_cast<size_t>(hashBoardKeySlot(key)) & MASK];
+    e.key = key;
+    for (int i = 0; i < NUM_PIECES; ++i) {
+      e.vals[i] = vals[i];
+    }
+  }
+
+private:
+  std::vector<Entry> slots_;
+};
+
+// Out-of-line cache-miss NNUE path keeps the hot in-TB / cache-hit loop stack frame < 2 KB on
+// ARM64 (avoiding ___chkstk_darwin probes).
+template <typename BoundaryFn>
+DAS_SOLVER_NOINLINE inline void
+evalOutBoundaryMissNnb(const uint16_t afterRows[BOARD_ROWS], BoardKey afterKey,
+                       const BoundaryFn &boundaryFn, SoftBoundaryCacheNnb20 *cache,
+                       double outVals[NUM_PIECES]) noexcept {
+  boundaryFn.evalScaledNonNeg(afterRows, outVals);
+  for (int i = 0; i < NUM_PIECES; ++i) {
+    if (!std::isfinite(outVals[i]) || outVals[i] < 0.0) {
+      outVals[i] = 0.0;
+    }
+  }
+  if (cache != nullptr) {
+    cache->store(afterKey, outVals);
+  }
+}
+
+template <typename BoundaryFn>
+inline double evalOutContinuationNnb(const uint16_t afterRows[BOARD_ROWS], BoardKey afterKey,
+                                     int prevPiece, const BoundaryFn &boundaryFn,
+                                     SoftBoundaryCacheNnb20 *cache) noexcept {
+  double v = 0.0;
+  const bool hit = (cache != nullptr) && cache->lookupSlot(afterKey, prevPiece, v);
+  if (!hit) {
+    double vals[NUM_PIECES] = {};
+    evalOutBoundaryMissNnb(afterRows, afterKey, boundaryFn, cache, vals);
+    v = vals[static_cast<size_t>(prevPiece)];
+  }
+  const double m = std::max(0.0, boundaryFn.margin());
+  return (v > m) ? (v - m) : 0.0;
+}
+
+// Evaluates the exact NNB Bellman Q-backup for a single (board, curPiece):
+//   Q(b, c) = max_{a in Moves(b, c)} [ r(a) + delta(lc_a) * V(b'_a, prev = c) ]
+// Tracks in-TB and out-of-TB optima separately so iter-1 and iter-2+ tie-breaking match
+// bit-for-bit (bestOut wins exact ties against bestIn, matching iter-2+ bestOutStore seeding).
+template <bool RecordActions, typename BoundaryFn>
+inline double
+computeNnbPieceBackup20(const Board20 &board, const TuckSetupInfo &tucks, int curPiece, int gravity,
+                        const FlatBoardIndex &index, const std::vector<double> &vCur,
+                        const StepDiscountTable20 &disc, const BoundaryFn &boundaryFn,
+                        SoftBoundaryCacheNnb20 *cache, const uint32_t *bestOutRead,
+                        PlacementList &pl, uint32_t *outAction = nullptr,
+                        uint32_t *bestOutWrite = nullptr, bool *sawOverflow = nullptr) noexcept {
+  findPlacements10Hz(board, tucks, curPiece, gravity, pl);
+
+  double bestInQ = 0.0;
+  bool haveBestIn = false;
+  uint32_t bestInAct = packPolicyAction(INVALID_BOARD_ID, 0);
+
+  double bestOutQ = 0.0;
+  bool haveBestOut = false;
+  uint32_t bestOutAct = packPolicyAction(INVALID_BOARD_ID, 0);
+
+  const bool useCachedOut = BoundaryFn::enabled && (bestOutRead != nullptr);
+  if constexpr (BoundaryFn::enabled) {
+    if (useCachedOut && isTerminalPayoff(*bestOutRead)) {
+      haveBestOut = true;
+      bestOutQ = unpackTerminalPayoff(*bestOutRead);
+      bestOutAct = *bestOutRead;
+    }
+  }
+
+  uint16_t afterRows[BOARD_ROWS];
+
+  for (int m = 0; m < pl.count; ++m) {
+    const CompactPlacement &p = pl.data[m];
+    const uint8_t lc = applyPlacement20(board, curPiece, p.rot, p.x, p.y, afterRows);
+    const double rew = REWARD_NORM_TETRIS[lc];
+    const double dFac = disc.f[lc];
+    const int sr =
+        (lc == 0)
+            ? std::max(0, std::min(static_cast<int>(board.topNonEmptyRow), static_cast<int>(p.y)))
+            : 0;
+
+    BoardKey afterKey{};
+    const bool fitsKey = encodeBoardKey(afterRows, afterKey, sr);
+    const uint32_t cid = fitsKey ? index.find(afterKey) : INVALID_BOARD_ID;
+
+    if (cid != INVALID_BOARD_ID) {
+      const double cont =
+          vCur[static_cast<size_t>(cid) * NUM_PIECES + static_cast<size_t>(curPiece)];
+      const double q = rew + dFac * cont;
+      if (!haveBestIn || q > bestInQ) {
+        haveBestIn = true;
+        bestInQ = q;
+        bestInAct = packPolicyAction(cid, lc);
+      }
+    } else if (!useCachedOut) {
+      if constexpr (BoundaryFn::enabled) {
+        // Gate Soft-Boundary NN continuation strictly on fitsKey == true (>= 10 holes -> 0.0).
+        double qRaw = rew;
+        if (fitsKey) {
+          const double cont =
+              evalOutContinuationNnb(afterRows, afterKey, curPiece, boundaryFn, cache);
+          qRaw = rew + dFac * cont;
+        }
+        if (qRaw > TERMINAL_MAX_PAYOFF && sawOverflow != nullptr) {
+          *sawOverflow = true;
+        }
+        const uint32_t termWord = packTerminalPayoff(qRaw);
+        const double qQuant = unpackTerminalPayoff(termWord);
+        if (!haveBestOut || qQuant > bestOutQ) {
+          haveBestOut = true;
+          bestOutQ = qQuant;
+          bestOutAct = termWord;
+        }
+      } else {
+        if (!haveBestOut || rew > bestOutQ) {
+          haveBestOut = true;
+          bestOutQ = rew;
+          bestOutAct = packPolicyAction(INVALID_BOARD_ID, lc);
+        }
+      }
+    }
+  }
+
+  if constexpr (BoundaryFn::enabled) {
+    if (bestOutWrite != nullptr) {
+      *bestOutWrite = haveBestOut ? bestOutAct : packPolicyAction(INVALID_BOARD_ID, 0);
+    }
+  }
+
+  double bestQ = 0.0;
+  uint32_t bestAct = packPolicyAction(INVALID_BOARD_ID, 0);
+  if (haveBestOut) {
+    bestQ = bestOutQ;
+    bestAct = bestOutAct;
+    if (haveBestIn && bestInQ > bestQ) {
+      bestQ = bestInQ;
+      bestAct = bestInAct;
+    }
+  } else if (haveBestIn) {
+    bestQ = bestInQ;
+    bestAct = bestInAct;
+  }
+
+  if constexpr (RecordActions) {
+    if (outAction != nullptr) {
+      *outAction = bestAct;
+    }
+  }
+  return bestQ;
+}
+
+inline bool initializeNnbValuesFromWarmStart(const std::vector<BoardKey> &sortedKeys,
+                                             const MappedNnbTablebase &initTb, double initScale,
+                                             std::vector<double> &vCur, size_t &outMatched,
+                                             std::string &errOut) {
+  outMatched = 0;
+  if (!std::isfinite(initScale) || initScale <= 0.0) {
+    errOut = "Invalid initScale (must be finite and > 0)";
+    return false;
+  }
+  const uint64_t initCount = initTb.size();
+  if (initCount == 0 || sortedKeys.empty()) {
+    return true;
+  }
+  uint64_t j = 0;
+  BoardKey prevKey{};
+  bool havePrev = false;
+  float row[NUM_PIECES];
+
+  auto advanceInit = [&](uint64_t &idx) -> bool {
+    const BoardKey k = initTb.keyAt(idx);
+    if (havePrev && k <= prevKey) {
+      errOut = "Warm-start SRTBN002 keys are not strictly sorted ascending";
+      return false;
+    }
+    prevKey = k;
+    havePrev = true;
+    ++idx;
+    return true;
+  };
+
+  for (size_t i = 0; i < sortedKeys.size() && j < initCount; ++i) {
+    const BoardKey target = sortedKeys[i];
+    while (j < initCount && initTb.keyAt(j) < target) {
+      if (!advanceInit(j)) {
+        return false;
+      }
+    }
+    if (j < initCount && initTb.keyAt(j) == target) {
+      initTb.copyPieceValuesAt(j, row);
+      double *dst = &vCur[i * NUM_PIECES];
+      for (int p = 0; p < NUM_PIECES; ++p) {
+        if (!std::isfinite(row[p]) || row[p] < 0.0f) {
+          errOut = "Warm-start SRTBN002 contains non-finite or negative piece value";
+          return false;
+        }
+        const double scaled = static_cast<double>(row[p]) * initScale;
+        if (!std::isfinite(scaled) || scaled < 0.0) {
+          errOut = "Warm-start piece value overflowed after initScale";
+          return false;
+        }
+        dst[p] = scaled;
+      }
+      ++outMatched;
+      if (!advanceInit(j)) {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
+template <typename BoundaryFn>
+inline bool runNnbPolicyImprovementSweep20(
+    const std::vector<BoardKey> &sortedKeys, int gravity, const FlatBoardIndex &index,
+    const TransitionProbMatrix &transProb, const StepDiscountTable20 &disc,
+    const BoundaryFn &boundaryFn, std::vector<SoftBoundaryCacheNnb20> *threadCaches,
+    PolicyActionStore20 *bestOutStore, bool writeBestOut, PersistentWorkerPool &pool,
+    size_t minParallelBoards, const std::vector<double> &vCur, std::vector<double> &vNext,
+    PolicyActionStore20 &policyStore, double &outMaxDiff, double &outMaxVal, std::string &errOut) {
+  const size_t n = sortedKeys.size();
+  const int threads = pool.numThreads();
+  const size_t chunkStride =
+      policyStore.isDisk() ? PolicyActionStore20::CHUNK_BOARDS : std::max<size_t>(1, n);
+  double sweepMaxDiff = 0.0;
+  double sweepMaxVal = 0.0;
+  std::vector<double> threadMaxDiff(static_cast<size_t>(threads), 0.0);
+  std::vector<double> threadMaxVal(static_cast<size_t>(threads), 0.0);
+  std::atomic<bool> sawNonFinite{false};
+  std::atomic<bool> sawOverflow{false};
+
+  for (size_t chunkBegin = 0; chunkBegin < n; chunkBegin += chunkStride) {
+    const size_t chunkEnd = std::min(n, chunkBegin + chunkStride);
+    const size_t chunkCount = chunkEnd - chunkBegin;
+    uint32_t *chunkActions = policyStore.beginWriteChunk(chunkBegin, chunkCount);
+    uint32_t *chunkBestOutWrite = nullptr;
+    const uint32_t *chunkBestOutRead = nullptr;
+    if constexpr (BoundaryFn::enabled) {
+      if (bestOutStore != nullptr) {
+        if (writeBestOut) {
+          chunkBestOutWrite = bestOutStore->beginWriteChunk(chunkBegin, chunkCount);
+        } else {
+          chunkBestOutRead = bestOutStore->readChunk(chunkBegin, chunkCount, &errOut);
+          if (chunkBestOutRead == nullptr) {
+            return false;
+          }
+        }
+      }
+    }
+    std::fill(threadMaxDiff.begin(), threadMaxDiff.end(), 0.0);
+    std::fill(threadMaxVal.begin(), threadMaxVal.end(), 0.0);
+
+    runDynamicBoardChunks(pool, chunkBegin, chunkEnd, minParallelBoards, [&](int tid, auto &&next) {
+      PlacementList pl;
+      SoftBoundaryCacheNnb20 *cache =
+          (threadCaches != nullptr) ? &(*threadCaches)[static_cast<size_t>(tid)] : nullptr;
+      double localMaxDiff = 0.0;
+      double localMaxVal = 0.0;
+      bool localOverflow = false;
+      size_t subBegin = 0;
+      size_t subEnd = 0;
+
+      while (next(subBegin, subEnd)) {
+        for (size_t i = subBegin; i < subEnd; ++i) {
+          const Board20 board = Board20::fromKey(sortedKeys[i]);
+          const TuckSetupInfo tucks = computeTuckSetupInfo(board);
+          const size_t localIdx = i - chunkBegin;
+          uint32_t *boardActions = &chunkActions[localIdx * NNB_ACTIONS_PER_BOARD];
+          uint32_t *boardBestOutWrite = (chunkBestOutWrite != nullptr)
+                                            ? &chunkBestOutWrite[localIdx * NNB_ACTIONS_PER_BOARD]
+                                            : nullptr;
+          const uint32_t *boardBestOutRead =
+              (chunkBestOutRead != nullptr) ? &chunkBestOutRead[localIdx * NNB_ACTIONS_PER_BOARD]
+                                            : nullptr;
+
+          double qPiece[NUM_PIECES];
+          for (int c = 0; c < NUM_PIECES; ++c) {
+            qPiece[c] = computeNnbPieceBackup20<true>(
+                board, tucks, c, gravity, index, vCur, disc, boundaryFn, cache,
+                (boardBestOutRead != nullptr) ? &boardBestOutRead[c] : nullptr, pl,
+                &boardActions[c], (boardBestOutWrite != nullptr) ? &boardBestOutWrite[c] : nullptr,
+                &localOverflow);
+          }
+          const double *oldRow = &vCur[i * NUM_PIECES];
+          double *newRow = &vNext[i * NUM_PIECES];
+          for (int p = 0; p < NUM_PIECES; ++p) {
+            const auto &probs = transProb[static_cast<size_t>(p)];
+            double vp = 0.0;
+            for (int c = 0; c < NUM_PIECES; ++c) {
+              vp += probs[static_cast<size_t>(c)] * qPiece[c];
+            }
+            newRow[p] = vp;
+            if (!std::isfinite(vp)) {
+              sawNonFinite.store(true, std::memory_order_relaxed);
+            } else {
+              if (vp > localMaxVal) {
+                localMaxVal = vp;
+              }
+              const double diff = std::abs(vp - oldRow[p]);
+              if (diff > localMaxDiff) {
+                localMaxDiff = diff;
+              }
+            }
+          }
+        }
+      }
+      if (localOverflow) {
+        sawOverflow.store(true, std::memory_order_relaxed);
+      }
+      threadMaxDiff[static_cast<size_t>(tid)] = localMaxDiff;
+      threadMaxVal[static_cast<size_t>(tid)] = localMaxVal;
+    });
+
+    if (sawNonFinite.load(std::memory_order_relaxed)) {
+      errOut = "Non-finite value encountered during NNB policy-improvement sweep";
+      return false;
+    }
+    if (sawOverflow.load(std::memory_order_relaxed)) {
+      errOut = "Soft-boundary terminal payoff exceeded TERMINAL_MAX_PAYOFF ("
+               + std::to_string(TERMINAL_MAX_PAYOFF)
+               + ")";
+      return false;
+    }
+    sweepMaxDiff =
+        std::max(sweepMaxDiff, *std::max_element(threadMaxDiff.begin(), threadMaxDiff.end()));
+    sweepMaxVal =
+        std::max(sweepMaxVal, *std::max_element(threadMaxVal.begin(), threadMaxVal.end()));
+
+    if (!policyStore.finishWriteChunk(chunkBegin, chunkCount, &errOut)) {
+      return false;
+    }
+    if constexpr (BoundaryFn::enabled) {
+      if (bestOutStore != nullptr && writeBestOut) {
+        if (!bestOutStore->finishWriteChunk(chunkBegin, chunkCount, &errOut)) {
+          return false;
+        }
+      }
+    }
+  }
+  outMaxDiff = sweepMaxDiff;
+  outMaxVal = sweepMaxVal;
+  return true;
+}
+
+inline bool runNnbPolicyEvalSweep20(size_t numBoards, const TransitionProbMatrix &transProb,
+                                    const StepDiscountTable20 &disc, PersistentWorkerPool &pool,
+                                    size_t minParallelBoards, const std::vector<double> &vCur,
+                                    std::vector<double> &vNext, PolicyActionStore20 &policyStore,
+                                    double &outMaxDiff, double &outMaxVal, std::string &errOut) {
+  const int threads = pool.numThreads();
+  const size_t chunkStride =
+      policyStore.isDisk() ? PolicyActionStore20::CHUNK_BOARDS : std::max<size_t>(1, numBoards);
+  double sweepMaxDiff = 0.0;
+  double sweepMaxVal = 0.0;
+  std::vector<double> threadMaxDiff(static_cast<size_t>(threads), 0.0);
+  std::vector<double> threadMaxVal(static_cast<size_t>(threads), 0.0);
+  std::atomic<bool> sawNonFinite{false};
+
+  for (size_t chunkBegin = 0; chunkBegin < numBoards; chunkBegin += chunkStride) {
+    const size_t chunkEnd = std::min(numBoards, chunkBegin + chunkStride);
+    const size_t chunkCount = chunkEnd - chunkBegin;
+    const uint32_t *chunkActions = policyStore.readChunk(chunkBegin, chunkCount, &errOut);
+    if (chunkActions == nullptr) {
+      return false;
+    }
+    std::fill(threadMaxDiff.begin(), threadMaxDiff.end(), 0.0);
+    std::fill(threadMaxVal.begin(), threadMaxVal.end(), 0.0);
+
+    pool.runSubrange(
+        chunkBegin, chunkEnd, minParallelBoards, [&](int tid, size_t subBegin, size_t subEnd) {
+          double localMaxDiff = 0.0;
+          double localMaxVal = 0.0;
+          bool localNonFinite = false;
+          const StepDiscountTable20 localDisc = disc;
+          const double *__restrict__ vCurPtr = vCur.data();
+          double *__restrict__ vNextPtr = vNext.data();
+          const uint32_t *__restrict__ chunkActPtr = chunkActions;
+          const size_t localChunkBegin = chunkBegin;
+
+          constexpr size_t PREFETCH_AHEAD = 8;
+          const size_t zeroRowBase = numBoards * NUM_PIECES;
+          for (size_t i = subBegin; i < subEnd; ++i) {
+            if (i + PREFETCH_AHEAD < subEnd) {
+              const uint32_t *pfActs =
+                  &chunkActPtr[(i + PREFETCH_AHEAD - localChunkBegin) * NNB_ACTIONS_PER_BOARD];
+              for (int c = 0; c < NUM_PIECES; ++c) {
+                const uint32_t pfPacked = pfActs[c];
+                if (!isTerminalPayoff(pfPacked)) {
+                  const uint32_t pfRaw = pfPacked & ACTION_CHILD_MASK;
+                  const size_t pfIdx =
+                      (pfRaw == ACTION_OUT_CHILD)
+                          ? zeroRowBase
+                          : (static_cast<size_t>(pfRaw) * NUM_PIECES + static_cast<size_t>(c));
+                  __builtin_prefetch(&vCurPtr[pfIdx], 0, 1);
+                }
+              }
+            }
+            const uint32_t *boardActions =
+                &chunkActPtr[(i - localChunkBegin) * NNB_ACTIONS_PER_BOARD];
+            double qPiece[NUM_PIECES];
+            for (int c = 0; c < NUM_PIECES; ++c) {
+              const uint32_t packed = boardActions[c];
+              if (isTerminalPayoff(packed)) {
+                qPiece[c] = unpackTerminalPayoff(packed);
+              } else {
+                const uint8_t lc = unpackPolicyLines(packed);
+                const uint32_t rawChild = packed & ACTION_CHILD_MASK;
+                const size_t childIdx =
+                    (rawChild == ACTION_OUT_CHILD)
+                        ? zeroRowBase
+                        : (static_cast<size_t>(rawChild) * NUM_PIECES + static_cast<size_t>(c));
+                qPiece[c] = REWARD_NORM_TETRIS[lc] + localDisc.f[lc] * vCurPtr[childIdx];
+              }
+            }
+            const double *oldRow = &vCurPtr[i * NUM_PIECES];
+            double *__restrict__ newRow = &vNextPtr[i * NUM_PIECES];
+            for (int p = 0; p < NUM_PIECES; ++p) {
+              const auto &probs = transProb[static_cast<size_t>(p)];
+              double vp = 0.0;
+              for (int c = 0; c < NUM_PIECES; ++c) {
+                vp += probs[static_cast<size_t>(c)] * qPiece[c];
+              }
+              newRow[p] = vp;
+              if (!std::isfinite(vp)) {
+                localNonFinite = true;
+              } else {
+                if (vp > localMaxVal) {
+                  localMaxVal = vp;
+                }
+                const double diff = std::abs(vp - oldRow[p]);
+                if (diff > localMaxDiff) {
+                  localMaxDiff = diff;
+                }
+              }
+            }
+          }
+          if (localNonFinite) {
+            sawNonFinite.store(true, std::memory_order_relaxed);
+          }
+          threadMaxDiff[static_cast<size_t>(tid)] = localMaxDiff;
+          threadMaxVal[static_cast<size_t>(tid)] = localMaxVal;
+        });
+
+    if (sawNonFinite.load(std::memory_order_relaxed)) {
+      errOut = "Non-finite value encountered during NNB policy-evaluation sweep";
+      return false;
+    }
+    sweepMaxDiff =
+        std::max(sweepMaxDiff, *std::max_element(threadMaxDiff.begin(), threadMaxDiff.end()));
+    sweepMaxVal =
+        std::max(sweepMaxVal, *std::max_element(threadMaxVal.begin(), threadMaxVal.end()));
+  }
+  outMaxDiff = sweepMaxDiff;
+  outMaxVal = sweepMaxVal;
+  return true;
+}
+
+template <typename BoundaryFn>
+inline bool
+computeExactNnbBellmanResidual20(const std::vector<BoardKey> &sortedKeys, int gravity,
+                                 const FlatBoardIndex &index, const TransitionProbMatrix &transProb,
+                                 const StepDiscountTable20 &disc, const BoundaryFn &boundaryFn,
+                                 PolicyActionStore20 *bestOutStore, PersistentWorkerPool &pool,
+                                 size_t minParallelBoards, const std::vector<double> &vCur,
+                                 double &outResidual, std::string &errOut) {
+  const size_t n = sortedKeys.size();
+  const int threads = pool.numThreads();
+  const bool useBestOut = BoundaryFn::enabled && (bestOutStore != nullptr);
+  const size_t chunkStride = (useBestOut && bestOutStore->isDisk())
+                                 ? PolicyActionStore20::CHUNK_BOARDS
+                                 : std::max<size_t>(1, n);
+  double maxResidual = 0.0;
+  std::vector<double> threadMaxDiff(static_cast<size_t>(threads), 0.0);
+
+  for (size_t chunkBegin = 0; chunkBegin < n; chunkBegin += chunkStride) {
+    const size_t chunkEnd = std::min(n, chunkBegin + chunkStride);
+    const size_t chunkCount = chunkEnd - chunkBegin;
+    const uint32_t *chunkBestOutRead = nullptr;
+    if constexpr (BoundaryFn::enabled) {
+      if (useBestOut) {
+        chunkBestOutRead = bestOutStore->readChunk(chunkBegin, chunkCount, &errOut);
+        if (chunkBestOutRead == nullptr) {
+          return false;
+        }
+      }
+    }
+    std::fill(threadMaxDiff.begin(), threadMaxDiff.end(), 0.0);
+
+    pool.runSubrange(chunkBegin, chunkEnd, minParallelBoards,
+                     [&](int tid, size_t subBegin, size_t subEnd) {
+                       PlacementList pl;
+                       double localMax = 0.0;
+                       for (size_t i = subBegin; i < subEnd; ++i) {
+                         const Board20 board = Board20::fromKey(sortedKeys[i]);
+                         const TuckSetupInfo tucks = computeTuckSetupInfo(board);
+                         const uint32_t *boardBestOutRead =
+                             (chunkBestOutRead != nullptr)
+                                 ? &chunkBestOutRead[(i - chunkBegin) * NNB_ACTIONS_PER_BOARD]
+                                 : nullptr;
+                         double qPiece[NUM_PIECES];
+                         for (int c = 0; c < NUM_PIECES; ++c) {
+                           qPiece[c] = computeNnbPieceBackup20<false>(
+                               board, tucks, c, gravity, index, vCur, disc, boundaryFn,
+                               static_cast<SoftBoundaryCacheNnb20 *>(nullptr),
+                               (boardBestOutRead != nullptr) ? &boardBestOutRead[c] : nullptr, pl);
+                         }
+                         const double *curRow = &vCur[i * NUM_PIECES];
+                         for (int p = 0; p < NUM_PIECES; ++p) {
+                           const auto &probs = transProb[static_cast<size_t>(p)];
+                           double vp = 0.0;
+                           for (int c = 0; c < NUM_PIECES; ++c) {
+                             vp += probs[static_cast<size_t>(c)] * qPiece[c];
+                           }
+                           const double diff = std::abs(vp - curRow[p]);
+                           if (diff > localMax) {
+                             localMax = diff;
+                           }
+                         }
+                       }
+                       threadMaxDiff[static_cast<size_t>(tid)] = localMax;
+                     });
+
+    maxResidual =
+        std::max(maxResidual, *std::max_element(threadMaxDiff.begin(), threadMaxDiff.end()));
+  }
+  outResidual = maxResidual;
+  return true;
+}
+
+template <typename BoundaryFn>
+inline void solve20NnbMPIImpl(const std::vector<BoardKey> &sortedKeys, const SolveConfig20 &baseCfg,
+                              const BoundaryFn &boundaryFn, const MappedNnbTablebase *initTb,
+                              SolveResult20 &res) {
+  const auto tStart = std::chrono::steady_clock::now();
+  const size_t n = sortedKeys.size();
+  const int gravity = getGravity20(baseCfg.level);
+  const int threads = std::max(1, baseCfg.numThreads);
+  constexpr size_t vpb = static_cast<size_t>(NUM_PIECES);
+
+  FlatBoardIndex index;
+  if (!index.build(sortedKeys, &res.error)) {
+    return;
+  }
+
+  // NNB policy words are 7 uint32_t/board (28 B/board); dividing by (2 * storeCount) caps auto
+  // RAM policy storage at ~420 MB (15M boards hard, 7.5M soft) before streaming to SSD.
+  constexpr size_t storeCount = BoundaryFn::enabled ? 2 : 1;
+  const size_t diskThreshold = (baseCfg.autoDiskThresholdBoards > 0)
+                                   ? baseCfg.autoDiskThresholdBoards
+                                   : NNB_DEFAULT_AUTO_DISK_THRESHOLD_BOARDS;
+  const size_t effectiveDiskThreshold = diskThreshold / (2 * storeCount);
+  const bool useDiskPolicy =
+      (baseCfg.policyCacheMode == PolicyCacheMode::Disk)
+      || (baseCfg.policyCacheMode == PolicyCacheMode::Auto && n > effectiveDiskThreshold);
+  res.usedDiskPolicyCache = useDiskPolicy;
+
+  PolicyActionStore20 policyStore;
+  if (!policyStore.init(n, useDiskPolicy, &res.error, NNB_ACTIONS_PER_BOARD)) {
+    return;
+  }
+
+  std::unique_ptr<PolicyActionStore20> bestOutStore;
+  if constexpr (BoundaryFn::enabled) {
+    bestOutStore = std::make_unique<PolicyActionStore20>();
+    if (!bestOutStore->init(n, useDiskPolicy, &res.error, NNB_ACTIONS_PER_BOARD)) {
+      return;
+    }
+  }
+
+  if (n > (std::numeric_limits<size_t>::max() / vpb) - 1) {
+    res.error = "Value buffer allocation overflow";
+    return;
+  }
+  // Extra zero sentinel row at index n avoids conditional branches in inner eval sweeps.
+  std::vector<double> vCur((n + 1) * vpb, 0.0);
+  std::vector<double> vNext((n + 1) * vpb, 0.0);
+
+  if (initTb != nullptr && initTb->isLoaded()) {
+    initTb->adviseSequential();
+    const bool warmOk = initializeNnbValuesFromWarmStart(sortedKeys, *initTb, baseCfg.initScale,
+                                                         vCur, res.warmStartMatched, res.error);
+    // Drop warm-start mmap pages immediately before MPI sweeps begin.
+    initTb->adviseDontNeed();
+    if (!warmOk) {
+      return;
+    }
+  }
+
+  const auto transProb = buildTransitionProbMatrix(baseCfg.rngMode);
+  std::array<double, NUM_PIECES> openingProb{};
+  for (int c = 0; c < NUM_PIECES; ++c) {
+    openingProb[static_cast<size_t>(c)] = openingPieceProb(baseCfg.rngMode, c);
+  }
+  const StepDiscountTable20 disc = StepDiscountTable20::make(baseCfg.gamma, baseCfg.discountMode);
+  PersistentWorkerPool pool(threads);
+
+  std::unique_ptr<std::vector<SoftBoundaryCacheNnb20>> threadCaches;
+  if constexpr (BoundaryFn::enabled) {
+    threadCaches =
+        std::make_unique<std::vector<SoftBoundaryCacheNnb20>>(static_cast<size_t>(threads));
+  }
+
+  const uint32_t emptyId = index.find(EMPTY_BOARD_KEY);
+  auto currentEmptyEv = [&]() -> double {
+    if (emptyId == INVALID_BOARD_ID) {
+      return MISSING_BOARD_VALUE;
+    }
+    double ev = 0.0;
+    const double *row = &vCur[static_cast<size_t>(emptyId) * NUM_PIECES];
+    for (int c = 0; c < NUM_PIECES; ++c) {
+      ev += openingProb[static_cast<size_t>(c)] * row[c];
+    }
+    return ev;
+  };
+
+  for (int outer = 1; outer <= baseCfg.maxOuterIterations; ++outer) {
+    const auto tIter = std::chrono::steady_clock::now();
+    const bool writeBestOut = (outer == 1);
+    double outerDiff = 0.0;
+    double outerMaxV = 0.0;
+
+    if (!runNnbPolicyImprovementSweep20(
+            sortedKeys, gravity, index, transProb, disc, boundaryFn,
+            writeBestOut ? threadCaches.get() : nullptr, bestOutStore.get(), writeBestOut, pool,
+            baseCfg.minParallelBoards, vCur, vNext, policyStore, outerDiff, outerMaxV, res.error)) {
+      return;
+    }
+    if (writeBestOut && threadCaches != nullptr) {
+      threadCaches.reset(); // Release ~19 MB/worker cache immediately after iter 1.
+    }
+
+    vCur.swap(vNext);
+    res.outerIterations = outer;
+    res.finalOuterDiff = outerDiff;
+    res.maxValue = outerMaxV;
+
+    if (outerMaxV > baseCfg.maxValueDivergenceGuard) {
+      res.error = "Divergence guard tripped: maxV="
+                  + std::to_string(outerMaxV)
+                  + " exceeded ceiling "
+                  + std::to_string(baseCfg.maxValueDivergenceGuard);
+      return;
+    }
+
+    int innerRan = 0;
+    double lastInnerDiff = 0.0;
+    if (outerDiff > baseCfg.tolerance && baseCfg.innerEvalSweeps > 0) {
+      const double innerStop =
+          std::max(baseCfg.tolerance * baseCfg.innerStopRatio, outerDiff * baseCfg.innerStopRatio);
+      for (int inner = 1; inner <= baseCfg.innerEvalSweeps; ++inner) {
+        double innerDiff = 0.0;
+        double innerMaxV = 0.0;
+        if (!runNnbPolicyEvalSweep20(n, transProb, disc, pool, baseCfg.minParallelBoards, vCur,
+                                     vNext, policyStore, innerDiff, innerMaxV, res.error)) {
+          return;
+        }
+        vCur.swap(vNext);
+        ++innerRan;
+        ++res.totalInnerSweeps;
+        lastInnerDiff = innerDiff;
+        res.maxValue = innerMaxV;
+        if (innerMaxV > baseCfg.maxValueDivergenceGuard) {
+          res.error = "Divergence guard tripped in inner sweep: maxV=" + std::to_string(innerMaxV);
+          return;
+        }
+        if (innerDiff <= innerStop) {
+          break;
+        }
+      }
+    }
+
+    if (baseCfg.verbose) {
+      const double iterSec =
+          std::chrono::duration<double>(std::chrono::steady_clock::now() - tIter).count();
+      fprintf(stderr,
+              "[nnb-mpi] outer=%2d inner=%3d outerDiff=%.3e innerDiff=%.3e maxV=%.4f E[V(0)]=%.6f "
+              "(%.2fs)\n",
+              outer, innerRan, outerDiff, lastInnerDiff, res.maxValue, currentEmptyEv(), iterSec);
+      fflush(stderr);
+    }
+
+    if (outerDiff <= baseCfg.tolerance) {
+      res.converged = true;
+      break;
+    }
+  }
+
+  // Release vNext and policyStore before exact residual check to lower peak RAM at 20M-50M scale.
+  std::vector<double>().swap(vNext);
+  policyStore.close();
+
+  if (!computeExactNnbBellmanResidual20(sortedKeys, gravity, index, transProb, disc, boundaryFn,
+                                        bestOutStore.get(), pool, baseCfg.minParallelBoards, vCur,
+                                        res.bellmanResidual, res.error)) {
+    return;
+  }
+
+  res.emptyBoardValue = currentEmptyEv();
+  vCur.resize(n * vpb); // Drop trailing zero sentinel row.
+  res.values = std::move(vCur);
+  res.elapsedSeconds =
+      std::chrono::duration<double>(std::chrono::steady_clock::now() - tStart).count();
+  res.ok = true;
+}
+
+} // namespace detail
+
+// Solves stationary 20-row No-Next-Box MDP V(b, prev) using Modified Policy Iteration.
+// On success, res.values stores flat numBoards * NUM_PIECES doubles for V(b, prev).
+// Enforces boundaryScale in (0, 1.0] (never amplifying out-of-TB boundary predictions > 1.0).
+template <typename BoundaryFn = NoOpNnbBoundaryEval20>
+inline SolveResult20 solve20NnbMPI(const std::vector<BoardKey> &sortedKeys,
+                                   const SolveConfig20 &cfg,
+                                   const BoundaryFn &boundaryFn = NoOpNnbBoundaryEval20{},
+                                   const MappedNnbTablebase *initTb = nullptr) {
+  SolveResult20 res{};
+  if (!std::isfinite(cfg.gamma) || cfg.gamma <= 0.0 || cfg.gamma > 1.0) {
+    res.error = "Invalid gamma (must be in (0, 1])";
+    return res;
+  }
+  if (!std::isfinite(cfg.tolerance) || cfg.tolerance <= 0.0) {
+    res.error = "Invalid tolerance (must be > 0)";
+    return res;
+  }
+  if (cfg.level != 18 && cfg.level != 19 && cfg.level != 29) {
+    res.error = "Unsupported level (expected 18, 19, or 29)";
+    return res;
+  }
+  if (cfg.maxOuterIterations <= 0) {
+    res.error = "Invalid maxOuterIterations (must be >= 1)";
+    return res;
+  }
+  if (cfg.innerEvalSweeps < 0) {
+    res.error = "Invalid innerEvalSweeps (must be >= 0)";
+    return res;
+  }
+  if (!std::isfinite(cfg.maxValueDivergenceGuard) || cfg.maxValueDivergenceGuard <= 0.0) {
+    res.error = "Invalid maxValueDivergenceGuard (must be finite and > 0)";
+    return res;
+  }
+  if (!std::isfinite(cfg.innerStopRatio) || cfg.innerStopRatio < 0.0) {
+    res.error = "Invalid innerStopRatio (must be finite and >= 0)";
+    return res;
+  }
+  if (!std::isfinite(cfg.initScale) || cfg.initScale <= 0.0) {
+    res.error = "Invalid initScale (must be finite and > 0)";
+    return res;
+  }
+  if constexpr (BoundaryFn::enabled) {
+    const double mgn = static_cast<double>(boundaryFn.margin());
+    if (!std::isfinite(mgn) || mgn < 0.0) {
+      res.error = "Invalid boundaryMargin (must be finite and >= 0)";
+      return res;
+    }
+    double sc = 1.0;
+    if (detail::extractBoundaryScale(boundaryFn, sc)
+        && (!std::isfinite(sc) || sc <= 0.0 || sc > 1.0)) {
+      res.error = "Invalid boundaryScale (must be finite and in (0, 1.0])";
+      return res;
+    }
+  }
+  if (sortedKeys.size() >= static_cast<size_t>(ACTION_OUT_CHILD)) {
+    res.error = "Board count exceeds 28-bit policy childId capacity";
+    return res;
+  }
+  if (!detail::validateSortedKeys(sortedKeys, &res.error)) {
+    return res;
+  }
+  if (sortedKeys.empty()) {
+    res.ok = true;
+    res.converged = true;
+    return res;
+  }
+  detail::solve20NnbMPIImpl(sortedKeys, cfg, boundaryFn, initTb, res);
+  return res;
+}
+
+inline MaxValueBoardSummary20 summarizeMaxValueBoardNnb20(const std::vector<BoardKey> &keys,
+                                                          const std::vector<double> &values,
+                                                          double gamma,
+                                                          DiscountMode discountMode) noexcept {
+  MaxValueBoardSummary20 out{};
+  out.theoreticalMax = theoreticalMaxStationaryValue20(gamma, discountMode);
+  constexpr size_t vpb = static_cast<size_t>(NUM_PIECES);
+  if (keys.empty() || values.size() != keys.size() * vpb) {
+    return out;
+  }
+  size_t bestIdx = 0;
+  double bestVal = -std::numeric_limits<double>::infinity();
+  for (size_t i = 0; i < values.size(); ++i) {
+    if (std::isfinite(values[i]) && values[i] > bestVal) {
+      bestVal = values[i];
+      bestIdx = i;
+    }
+  }
+  if (!std::isfinite(bestVal)) {
+    return out;
+  }
+  out.found = true;
+  out.maxValue = bestVal;
+  out.boardIndex = bestIdx / vpb;
+  out.pieceIndex = static_cast<int>(bestIdx % vpb);
+  out.dasBucket = 0;
+  const BoardKey k = keys[out.boardIndex];
+  out.maxHeight = boardKeyMaxHeight(k);
+  out.numHoles = boardKeyNumHoles(k);
+  out.hasHoles = (out.numHoles > 0);
+  const Board20 b = Board20::fromKey(k);
+  for (int col = 0; col < BOARD_WIDTH; ++col) {
+    out.surface[static_cast<size_t>(col)] = static_cast<int>(b.surface[col]);
+  }
+  out.exceedsTheoreticalMax =
+      std::isfinite(out.theoreticalMax) && (out.maxValue > out.theoreticalMax + 1e-6);
+  return out;
+}
+
+// Exact Soft-Boundary Monte Carlo verifier matching solve20NnbMPI's Bellman equation, terminal
+// quantization, and !fitsKey -> 0.0 gate. Supports IndexedNnbTablebase and MappedNnbTablebase.
+// SoftMcResult20::exitRate is stored in [0, 100] percent.
+template <typename NnbTbType, typename BoundaryFn = NoOpNnbBoundaryEval20>
+inline SoftMcResult20
+evaluateSoftBoundaryMcNnb20(const NnbTbType &tb, int numGames, uint64_t seed, int numThreads,
+                            const BoundaryFn &boundaryFn = NoOpNnbBoundaryEval20{},
+                            int maxStepsPerGame = 25000) {
+  static_assert(std::is_same_v<NnbTbType, IndexedNnbTablebase>
+                    || std::is_same_v<NnbTbType, MappedNnbTablebase>,
+                "evaluateSoftBoundaryMcNnb20 requires IndexedNnbTablebase or MappedNnbTablebase");
+  SoftMcResult20 stats{};
+  if (!tb.isLoaded() || numGames <= 0) {
+    return stats;
+  }
+  const RngMode rngMode = tb.rngMode();
+  const int gravity = getGravity20(tb.level());
+  const StepDiscountTable20 disc = StepDiscountTable20::make(tb.gamma(), tb.discountMode());
+  const int threads = std::max(1, std::min(numThreads, numGames));
+
+  struct ThreadAcc {
+    uint64_t steps = 0;
+    uint64_t outTerms = 0;
+  };
+  std::vector<double> returns(static_cast<size_t>(numGames), 0.0);
+  std::vector<ThreadAcc> accs(static_cast<size_t>(threads));
+  detail::PersistentWorkerPool pool(threads);
+
+  pool.run([&](int tid) {
+    const int gBegin = static_cast<int>((static_cast<int64_t>(numGames) * tid) / threads);
+    const int gEnd = static_cast<int>((static_cast<int64_t>(numGames) * (tid + 1)) / threads);
+    PlacementList pl;
+    uint16_t afterRows[BOARD_ROWS];
+    uint16_t bestInRows[BOARD_ROWS];
+    ThreadAcc local{};
+
+    for (int g = gBegin; g < gEnd; ++g) {
+      Rng rng(seed + static_cast<uint64_t>(g) * 1009ULL);
+      Board20 board = Board20::empty();
+      int curPiece = rng.sampleOpeningPiece(rngMode);
+      double totalReturn = 0.0;
+      double discPow = 1.0;
+
+      for (int step = 0; step < maxStepsPerGame; ++step) {
+        const TuckSetupInfo tucks = computeTuckSetupInfo(board);
+        findPlacements10Hz(board, tucks, curPiece, gravity, pl);
+        if (pl.count == 0) {
+          break;
+        }
+
+        double bestInQ = 0.0;
+        bool haveBestIn = false;
+        uint8_t bestInLc = 0;
+
+        double bestOutQ = 0.0;
+        bool haveBestOut = false;
+
+        for (int m = 0; m < pl.count; ++m) {
+          const CompactPlacement &p = pl.data[m];
+          const uint8_t lc = applyPlacement20(board, curPiece, p.rot, p.x, p.y, afterRows);
+          const double rew = REWARD_NORM_TETRIS[lc];
+          const double dFac = disc.f[lc];
+          const int sr = (lc == 0) ? std::max(0, std::min(static_cast<int>(board.topNonEmptyRow),
+                                                          static_cast<int>(p.y)))
+                                   : 0;
+          BoardKey afterKey{};
+          const bool fitsKey = encodeBoardKey(afterRows, afterKey, sr);
+          double tbCont = 0.0;
+          const bool inTb = fitsKey && tb.lookupContinuation(afterKey, curPiece, tbCont);
+          if (inTb) {
+            const double q = rew + dFac * tbCont;
+            if (!haveBestIn || q > bestInQ) {
+              haveBestIn = true;
+              bestInQ = q;
+              bestInLc = lc;
+              std::memcpy(bestInRows, afterRows, sizeof(bestInRows));
+            }
+          } else {
+            double qOut = rew;
+            if constexpr (BoundaryFn::enabled) {
+              double qRaw = rew;
+              if (fitsKey) {
+                const double cont = detail::evalOutContinuationNnb(
+                    afterRows, afterKey, curPiece, boundaryFn,
+                    static_cast<detail::SoftBoundaryCacheNnb20 *>(nullptr));
+                qRaw = rew + dFac * cont;
+              }
+              qOut = unpackTerminalPayoff(packTerminalPayoff(qRaw));
+            }
+            if (!haveBestOut || qOut > bestOutQ) {
+              haveBestOut = true;
+              bestOutQ = qOut;
+            }
+          }
+        }
+
+        // Exact solver tie parity: bestOut wins exact ties against bestIn.
+        const bool chooseIn = haveBestIn && (!haveBestOut || bestInQ > bestOutQ);
+        ++local.steps;
+        if (!chooseIn) {
+          if (haveBestOut) {
+            totalReturn += discPow * bestOutQ;
+          }
+          ++local.outTerms;
+          break;
+        }
+        totalReturn += discPow * REWARD_NORM_TETRIS[bestInLc];
+        discPow *= disc.f[bestInLc];
+        board = Board20::fromRows(bestInRows);
+        curPiece = rng.sampleNextPiece(rngMode, curPiece);
+        if (discPow < 1e-12) {
+          break;
+        }
+      }
+
+      returns[static_cast<size_t>(g)] = totalReturn;
+    }
+    accs[static_cast<size_t>(tid)] = local;
+  });
+
+  double sum = 0.0;
+  for (double r : returns) {
+    sum += r;
+  }
+  const double dn = static_cast<double>(numGames);
+  const double mean = sum / dn;
+  double sumSqDiff = 0.0;
+  for (double r : returns) {
+    const double d = r - mean;
+    sumSqDiff += d * d;
+  }
+  uint64_t totalSteps = 0;
+  uint64_t totalOut = 0;
+  for (const auto &a : accs) {
+    totalSteps += a.steps;
+    totalOut += a.outTerms;
+  }
+  const double var = (numGames > 1) ? (sumSqDiff / (dn - 1.0)) : 0.0;
+  stats.numGames = numGames;
+  stats.meanReturn = mean;
+  stats.stdError = std::sqrt(var / dn);
+  stats.meanSteps = static_cast<double>(totalSteps) / dn;
+  stats.exitRate = 100.0 * static_cast<double>(totalOut) / dn;
+
+  const double expected = tb.emptyBoardValue();
+  if (!std::isfinite(expected) || expected < 0.0) {
+    stats.zScore = std::numeric_limits<double>::quiet_NaN();
+  } else if (stats.stdError > 1e-12) {
+    stats.zScore = std::abs(stats.meanReturn - expected) / stats.stdError;
+  } else if (std::abs(stats.meanReturn - expected) > 1e-6) {
+    stats.zScore = std::numeric_limits<double>::infinity();
+  } else {
+    stats.zScore = 0.0;
+  }
+  return stats;
+}
+
 } // namespace das
+
+#undef DAS_SOLVER_NOINLINE
 
 #endif // DAS_TABLEBASE_SOLVER_20ROW_HPP

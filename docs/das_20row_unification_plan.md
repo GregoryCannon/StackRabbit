@@ -176,15 +176,15 @@ Promotes `SRTBN002` and NNB search cleanly before unifying state generation (zer
 ### Phase U-3: Unified Stationary 10 Hz Solver (`solver_20row.hpp` + `solve_20row.cpp`)
 Merges `nnb_solver_20row.hpp` + `solve_nnb_20row.cpp` into `solver_20row.hpp` + `solve_20row.cpp`.
 
-- [ ] **U-3.1 — Merge `solve20NnbMPI` (`V(b, prev)` only) into `solver_20row.hpp`:**
+- [x] **U-3.1 — Merge `solve20NnbMPI` (`V(b, prev)` only) into `solver_20row.hpp`:**
   - Share `SolveConfig20`, `SolveResult20`, `SoftMcResult20`, `MaxValueBoardSummary20`, `PolicyActionStore20`, `PersistentWorkerPool`, and dynamic 1024-board atomic chunking across both NB 0-frame and NNB solvers.
   - Keep `--init-scale` and `--boundary-scale` in `SolveConfig20`, enforcing Section 0 `boundaryScale <= 1.0` guard (update `nnb_tb_test.cpp` Case C from `boundaryScale = 1.35` to `0.85` and add an explicit `boundaryScale > 1.0` rejection test per `AGENTS.md`).
   - Replace `nnb/nnb_solver_20row.hpp` with a thin `using`-forwarder shim until Phase U-6.
-- [ ] **U-3.2 — Unify `solve_20row.cpp` (`--play-mode=nb|nnb`) & polish `solve_rt_20row` / `solve_fh_20row`:**
+- [x] **U-3.2 — Unify `solve_20row.cpp` (`--play-mode=nb|nnb`) & polish `solve_rt_20row` / `solve_fh_20row`:**
   - Support `--play-mode=nnb` in `solve_20row.cpp` (auto-detected if `--in` / `--init` is `SRTBN002` or `--boundary-nn` is `SRNNN002`; reject cross-mode conflicts and reject `--boundary-ply=2` in NNB mode) using `cli_utils_20row.hpp`.
   - Upgrade `solve_rt_20row.cpp` and `solve_fh_20row.cpp` to `cli_utils_20row.hpp`, `nnLevelMatches(nn, level)`, `playMode == PlayMode::NextBox`, and `v3` boundary NN support. In `solver_fh_20row.hpp::hashBoundaryNnAndMargin64`, mix `featureVersion` and `v3Gravity()` **only when `net->featureVersion != NN_FEATURE_VERSION_V2`** (preserving 100% hash compatibility with existing v2 `.graph.bin` caches while preventing v3 L18/L19 cache collisions!).
-- [ ] **U-3.3 — Phase U-3 Verification & 3-Reviewer Sign-Off:**
-  - Pin exact NNB MPI oracle parity & Soft-MC parity in `das_tb_test.cpp`, verify `solve_20row --play-mode=nnb` matches prior `solve_nnb_20row` bit-for-bit on a synthetic test TB, add `solve_rt_20row` / `solve_fh_20row` smoke tests with a `v3` boundary NNUE, run all tests & lint, parallel 3-reviewer sign-off, commit `T-U3: ...`.
+- [x] **U-3.3 — Phase U-3 Verification & 3-Reviewer Sign-Off:**
+  - Pin exact NNB MPI oracle parity & Soft-MC parity in `das_tb_test.cpp`, verify `solve_20row --play-mode=nnb` matches prior `solve_nnb_20row` bit-for-bit on a synthetic test TB, add `solve_rt_20row` / `solve_fh_20row` smoke tests with a `v3` boundary NNUE, run all tests & lint, parallel 3-reviewer sign-off (Logic 0H/1M/3L, Perf 0H/1M/2L, Readability 0H/3M/4L; all MEDIUM & key LOW fixed & re-verified), commit `T-U3: ...`.
 
 ---
 
