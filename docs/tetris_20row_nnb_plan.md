@@ -695,10 +695,40 @@ All forensic probes ran via temporary scratch harnesses (zero repo edits) on `bp
 
 ### Phase NNB-6 — Honest `v3`-Boundary Horizon (`L19 γ = 0.960/0.955`) & Streamlined Level 18 NNB Gameplan
 
-1. **[ ] Level 19 NNB `γ = 0.960` (and `0.955` if needed) `v3`-Boundary Bracket (`~1.7h` local or `~40m` CCX43 per `γ`):**
-   - **Pass-1 `solve_20row` (`15M`, `~38m` local / `~14m` CCX43):** Warm-start from `bp15m_pl95_v3r1.nnb.tb.bin` at `--gamma=0.960 --discount-mode=line`, using `bp15m_pl95_v3r1_192_d10.nn.bin` at `--boundary-scale=1.0 --boundary-margin=0.12` (never `α > 1.0` per Section 0!).
-   - **1-Round Warm-Scaled `v3` Dig Transfer (`~18m` local / `~7m` CCX43):** Harvest `16k` pure-Bellman decisions (`harvest_dig_teacher_20row`, `seed = 64,000,000`) against the new `γ = 0.960` TB (needed because `E[V(0)]` jumps `+20%` `2.80 -> ~3.40`, putting old R4 labels on the wrong scale), then warm-start `train_nn_20row` from `bp15m_pl95_v3r1_192_d10.nn.bin` with `--init-scale=<E[V_96]/E[V_95]>` (`20` ep `d35` + `20` ep `d15` polish, `vw=3, cvw=3, rw=1.5, delta=0.20`). No 4-round redo needed!
-   - **Pass-2 `solve_20row` (`15M`, `~38m` local / `~14m` CCX43):** Re-solve `γ = 0.960` with the scale-matched `γ = 0.960` `v3` boundary (`m = 3× valMAE`), run `20`-ep matched Arm C NNUE (`d10`, `~3m`), and validate on `2,000g` `seed = 30M` (bracketing `0.955` if `0.960` lands slightly cautious).
+1. **[x] Level 19 NNB `γ = 0.960` & `γ = 0.955` `v3`-Boundary Bracket (Validation Only — `seed = 700,000` Untouched):**
+   - **`γ = 0.960` (`bp15m_pl96_v3r2.nnb.tb.bin` + `bp15m_pl96_v3r2_192_d10.nn.bin`):**
+     - Pass-1 `solve_20row` (`1,845s`, `m = 0.12`, `α = 1.0`, boundary `pl95_v3r1_192_d10`): `E[V(0)] = 3.1675`, `maxV = 3.5923 < 6.6378` (`H=9 0h`), Soft-MC `z = 0.68 PASS`, `steps = 81.17`.
+     - 1-round warm-scaled `v3` dig transfer (`18.3m`): `60s` scale-boot (`--init-scale=1.12935`) → `16k` pure-Bellman harvest (`dig_teacher_l19_pl96_r1.bin`, `seed = 64M`, `620s`) → `20` ep `d30` + `20` ep `d15` polish (`bp15m_pl96_v3r1_192_polish.nn.bin`, `valMAE = 0.0418`, monotonic OOD `0.024 > -0.016 > -0.029`, Dig `nn-only = 60.65%`).
+     - Pass-2 `solve_20row` (`1,951s`, `m = 0.13`, `α = 1.0`): `E[V(0)] = 3.2630`, `maxV = 3.6705` (`H=7 0h`), Soft-MC `z = 0.69 PASS`, `steps = 77.53`.
+     - Arm C matched NNUE (`199s`, `d10`): `valMAE = 0.0389` (`Clean = 0.0303`, `top1 = 90.20%`, monotonic OOD `0.021 > -0.005 > -0.014`), Dig `nn-only = 60.45%` / `2-ply = 71.35%` (`27.40%` TO).
+   - **`γ = 0.955` (`bp15m_pl955_v3r2.nnb.tb.bin` + `bp15m_pl955_v3r2_192_d10.nn.bin` — NEW ALL-TIME CHAMPION!):**
+     - Pass-1 `solve_20row` (`1,810s`, downward-bridged from `pl96_v3r2` with `--init-scale=0.927 --boundary-scale=0.927 --boundary-margin=0.12`): `E[V(0)] = 3.0584`, `maxV = 3.4377 < 5.9449` (`H=7 0h`), Soft-MC `z = 0.72 PASS`, `steps = 71.40`.
+     - 1-round warm-scaled `v3` dig transfer (`18.6m`): `61s` scale-boot (`--init-nn=pl96_v3r2_192_d10 --init-scale=0.9373`, lower-scale `--guide-nn=pl95_v3r1_192_d10`) → `16k` pure-Bellman harvest (`dig_teacher_l19_pl955_r1.bin`, `seed = 65M`, `637s`) → `20` ep `d30` + `20` ep `d15` polish (`bp15m_pl955_v3r1_192_polish.nn.bin`, `valMAE = 0.0347`, `top1 = 90.52%`, `DigVal = 79.95%`, all OOD probes near/below `0`, Dig `nn-only = 62.10%` / `35.55%` TO!).
+     - Pass-2 `solve_20row` (`1,832s`, `m = 0.11`, `α = 1.0`): **`E[V(0)] = 3.1076`**, `maxV = 3.4776` (`H=6 0h`), Soft-MC **`z = 0.11 PASS`**, `steps = 69.89`.
+     - Arm C matched NNUE (`198s`, `d10`): **all-time record `valMAE = 0.0337` (`Clean = 0.0274`, `RMSE = 0.0500`, `top1 = 90.95%`, `regret = 0.0037`)**, Dig `nn-only = 61.60%` / `2-ply = 70.20%` (`28.10%` TO).
+
+| Model (`2,000g` L19 `100l`, `seed = 30M`, `m = 0.05`) | `E[V(0)]` | `valMAE` / `top1` | Standalone | `1-ply` | `2-ply all` | `3-ply 4×4` (`med / p90`) | `3-ply` `Goal` | `3-ply` `TRT` | `3-ply` `TB Hit` | `empPL985` |
+|---|---:|---:|---:|---:|---:|---|---:|---:|---:|---:|
+| *Prior* `pl95_r2` (`v2` TB) + `192_warm` | `2.7403` | `0.0461 / 88.45%` | `318,525` | `339,526` | `361,531` | `364,488` (`— / —`) | `85.80%` | `57.61%` | `89.99%` | `8.0493` |
+| *Prior* `pl95_r2` (`v2` TB) + `192_polish` | `2.7403` | `0.0382 / 89.75%` | `329,310` | `344,592` | `359,890` | `362,989` (`384.8k / 442.0k`) | `85.95%` | `57.50%` | `90.25%` | `8.0245` |
+| `γ = 0.950` (`pl95_v3r1` Arm C, 1-pass) | `2.8047` | `0.0357 / 90.13%` | `328,216` | `345,285` | `358,069` | `360,987` (`385.6k / 442.8k`) | `83.55%` | `58.24%` | `90.38%` | `8.0121` |
+| **`γ = 0.955` (`pl955_v3r2` Arm C, 2-pass)** | **`3.1076`** | **`0.0337 / 90.95%`** | **`337,397`** | **`352,615`** | **`364,666`** | **`368,258` (`395.2k / 444.4k`)** | **`86.80%`** | **`58.45%`** | **`90.73%`** | **`8.1335`** |
+| `γ = 0.960` (`pl96_v3r2` Arm C, 2-pass) | `3.2630` | `0.0389 / 90.20%` | `327,827` | `343,042` | `354,091` | `357,224` (`380.4k / 439.2k`) | `86.40%` | `56.25%` | `91.18%` | `7.9037` |
+
+   - **Extra `pl955_v3r2` Wrap-Up Checks (`seed = 30M`):**
+     - Runtime margin `m = 0.08` (`2-ply all`): `364,442 ± 2,182` (`med = 394.0k`, `84.75%` Goal, `58.50%` TRT, `91.06%` hit, `0.164 ms/mv`) — flat plateau vs. `m = 0.05` (`364,666`, `0.195 ms/mv`). Keep `m = 0.05` default (`m = 0.08` for `16%` lower latency).
+     - Uncapped `1-ply` (`2,000g`, `m = 0.05`, `0.0095 ms/mv`): **`1,350,239 ± 22,902`** (`med = 1.06M`, `p90 = 3.05M`, `348.4` lines, `57.56%` TRT, `empPL985 = 9.4270`)!
+     - Uncapped `2-ply all` (`200g`, `m = 0.05`, `0.209 ms/mv`): **`1,735,562 ± 79,878`** (`med = 1.68M`, `p90 = 3.15M`, `446.9` lines, `57.67%` TRT, `empPL985 = 9.7401`)!
+   - **[x] Final Untouched Held-Out Gate (`seed = 700,000`, `bp15m_pl955_v3r2.nnb.tb.bin + bp15m_pl955_v3r2_192_d10.nn.bin`, `m = 0.05`, `8T` Mac) — PASSED WITH ZERO OVERFITTING (beat validation on 4 of 6 tiers!):**
+
+| Held-Out Config (`seed = 700,000`, L19 NES, `m = 0.05`) | Games | Score (Mean ± SE) | Med / p90 / Max | `Goal(100l)` | Lines | TRT | TB Hit | `allOut` (`ply2TB2`) | `ply3` (`ply3TB3`) | `empPL975` / `985` | `ms/mv` (`8T`) |
+|---|---:|---:|---|---:|---:|---:|---:|---|---|---|---:|
+| **Standalone 302 KB NNUE (`γ=0.955` line)** | `2,000` | **`334,847 ± 2,509`** | `373.6k / 437.2k / 521.6k` | **`75.40%`** | `88.21` | `56.07%` | — | — | — | `5.517 / 7.537` | `0.0086` |
+| **Hybrid `1-ply`** | `2,000` | **`353,716 ± 2,410`** | `382.8k / 444.4k / 519.6k` | **`79.80%`** | `90.59` | `58.15%` | `90.34%` | `8.74%` | — | `5.765 / 7.905` | `0.0072` |
+| **Hybrid `2-ply all`** | `2,000` | **`367,065 ± 2,086`** | `386.4k / 444.4k / 519.6k` | **`86.10%`** | `93.91` | `58.22%` | `90.82%` | `8.25% (55.8%)` | — | `5.900 / 8.130` | `0.1455` |
+| **Hybrid `3-ply 4×4`** | `2,000` | **`367,699 ± 2,087`** | **`391.6k / 444.4k / 519.6k`** | **`86.15%`** | **`93.97`** | **`58.30%`** | **`90.88%`** | `8.20% (56.3%)` | `3.58% (45.8%)` | **`5.909 / 8.144`** | `0.5066` |
+| **Uncapped `1-ply`** | `2,000` | **`1,370,243 ± 22,939`** | **`1.11M / 3.06M / 3.52M`** | `79.80%` | **`353.38`** | `57.62%` | `89.39%` | `9.66%` | — | `6.126 / 9.471` | `0.0086` |
+| **Uncapped `2-ply all`** | `200` | **`1,782,236 ± 75,612`** | **`1.75M / 3.16M / 3.32M`** | **`90.50%`** | **`458.18`** | **`57.85%`** | `90.11%` | `8.94% (54.9%)` | — | **`6.421 / 10.170`** | `0.1791` |
 
 2. **[ ] Streamlined Level 18 NNB (`0 → 130` lines, `gravity = 3`, `10 Hz`) — Skip `v2`, Build `v3` Boundary at `5M`:**
    - **Step 6.1 — `5M` Warmup (`PerPiece -> PerLine`):** Run `5M` `PerPiece γ = 0.995` (`r0` Hard MPI → `r1..r2` Soft MPI, straight to **`v3` `192×64`** with L18 gravity caps — skip `v2`!) until equilibrium scale, then downward-bridge (`α <= 1.0`) into `PerLine γ = 0.975` (high survival on L18 makes `0.975` the right starting point).
