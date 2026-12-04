@@ -715,10 +715,10 @@ cmd_kill() {
   validate_job_name "$job"
   local session="tb-$job"
   if ssh_run "tmux has-session -t '=$session' 2>/dev/null"; then
-    ssh_run "tmux send-keys -t '=$session' C-c && sleep 1 && tmux kill-session -t '=$session' 2>/dev/null || true"
+    ssh_run "tmux send-keys -t '=$session:' C-c 2>/dev/null || true; sleep 1; tmux kill-session -t '=$session' 2>/dev/null || true"
     printf '[remote-tb] Killed tmux session "%s"\n' "$session"
   elif ssh_run "tmux has-session -t '=nnb-$job' 2>/dev/null"; then
-    ssh_run "tmux send-keys -t '=nnb-$job' C-c && sleep 1 && tmux kill-session -t '=nnb-$job' 2>/dev/null || true"
+    ssh_run "tmux send-keys -t '=nnb-$job:' C-c 2>/dev/null || true; sleep 1; tmux kill-session -t '=nnb-$job' 2>/dev/null || true"
     printf '[remote-tb] Killed legacy tmux session "nnb-%s"\n' "$job"
   else
     printf '[remote-tb] Session "%s" is not running.\n' "$session"
