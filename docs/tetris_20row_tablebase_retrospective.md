@@ -1150,6 +1150,30 @@ We followed the exact winning recipe from our No-Next-Box campaign: width `192 �
 2. **`75%` fewer Level 18 deaths on `3-ply` (`99.3%` transition rate):** Cutting `0 → 130` deaths from `56` to just `14` out of `2,000` games (`+8,684` points in Level 18 alone, plus `+0.4%` TRT and higher tablebase hit rate) projects to roughly **`+16k – +20k`** on full `18 → 29` games (`~1.160M – 1.164M` mean, `~1.191M – 1.192M` median) purely from extra games surviving into Level 19+ — before even retraining the Level 18 tablebase or running the same `v3` digout pass on Level 19.
 3. **Clean convergence in 3 rounds with conservative calibration:** `2-ply` Dig Suite recovery climbed cleanly and plateaued right at Round 3 (`68.35% → 90.95% → 93.35% → 93.60%`), while out-of-distribution probes stayed strictly monotonic (`empty = 8.217`, `H12 = 6.538 > H14 = 2.515 > H16 = 0.559`) with conservative negative bias (`−0.025`, `34.8%` overestimation).
 
+#### Solving Clean-Board `MAE` & Scaling to `256×64` (`0.0833 → 0.0571`, `94.20%` Dig Suite)
+
+Before using our new `v3` network as the frozen soft boundary for a 15-million-board Level 18 tablebase re-solve (`solve_rt_20row`), one gap stood out: Round 3's clean-board `valMAE` was `0.0833` (vs. `0.0551` for the original clean-only `v2` network), which would have forced a wide solver safety margin (`>= 3 × valMAE = 0.25`). Diagnosing the Round 3 logs isolated three root causes:
+1. **Per-decision gradient variance (`33.5×` weight spike):** Mixing `14.6k` digout decisions at `digFrac = 0.45` against `600k` clean decisions gave each digout decision `33.5×` the gradient weight of a clean board (`w = 18.9` vs. `0.56`), injecting batch noise and a `−0.025` negative bias from the teacher's `outMargin = 0.10`.
+2. **Value-loss dilution on 14 outputs:** With `val-weight = 1.0`, `child-val-weight = 1.0`, `huber-delta = 0.50`, and `rank-weight = 4.0`, small value errors (`|e| ≈ 0.07`) produced quadratic Huber gradients ~5× weaker than the shift-invariant move-ranking loss.
+3. **Capacity sharing across two manifolds:** Encoding both clean Tetris stacking and deep 3–6-hole digouts across 335 inputs and 14 outputs benefited strongly from widening `h1` from `192 → 256` (whereas cold `256×64` had previously underfit on smaller `300k` clean-only `v2` datasets).
+
+Running a fast zero-harvest sweep (`1.0M` clean decisions + existing `dig_teacher_l18_r3.bin`, value-focused weights `--val-weight=3.0 --child-val-weight=3.0 --rank-weight=1.5 --huber-delta=0.25`) across `192×64` (`digFrac = 0.25 / 0.15 / 0.05`) and a 3-stage `256×64` cold-to-warm curriculum (`d25` cold `40` ep → `d05` warm `25` ep → `d10` warm `35` ep) solved both clean calibration and digout recovery in **one single `404 KB` unified network** (eliminating any need to maintain separate solver and runtime NNUEs):
+
+| Model (`l18_rt2_15m`, `335` `v3` inputs → `14`) | All `valMAE` | Clean `MAE` (`0h, H<=8`) | Messy in-TB `MAE` | `RMSE` / `regret` | `p95` / `p99` | Dig `nn-only` | Dig `2-ply` (`RecoveryVal` / Top-Out) |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| *Old `v2` (`128×64`, clean only)* | `0.0551` | — | — | `— / 0.0108` | — | `33.20%` | `68.35%` (`4.772` / `26.45%`) |
+| `192×64` `vw=1, d45` (`600k`) | `0.0833` | `0.0733` | `0.0991` | `0.1255 / 0.0201` | `+0.144 / +0.436` | `85.75%` | `93.60%` (`6.515` / `5.95%`) |
+| `192×64` `vw=3, d25` (`1M`, warm `35` ep) | `0.0673` | `0.0565` | `0.0837` | `0.1127 / 0.0172` | `+0.158 / +0.435` | `86.05%` | `93.90%` (`6.541` / `5.85%`) |
+| `192×64` `vw=3, d05` (`1M`, warm `35` ep) | `0.0608` | `0.0504` | `0.0764` | `0.1047 / 0.0151` | `+0.143 / +0.414` | `83.75%` | `94.00%` (`6.516` / `5.65%`) |
+| `256×64` Stage 1 `d25` (cold `40` ep) | `0.0643` | `0.0539` | `0.0804` | `0.1091 / 0.0167` | `+0.138 / +0.406` | **`86.15%`** | `94.25%` (`6.553` / `5.35%`) |
+| `256×64` Stage 2 `d05` (warm `25` ep) | `0.0578` | `0.0491` | `0.0714` | `0.1004 / 0.0143` | `+0.129 / +0.371` | `84.25%` | `93.80%` (`6.529` / `5.55%`) |
+| **`256×64` Stage 3 `d10` (`l18_dig_r3_v3_256_s3_d10`)** | **`0.0571`** | **`0.0482`** | **`0.0707`** | **`0.0983 / 0.0132`** | **`+0.124 / +0.369`** | `84.55%` | **`94.20%`** (**`6.556`** / **`5.30%`**) |
+
+**Three enduring NNUE & solver takeaways:**
+1. **Two-phase `digFrac` curriculum (`0.25–0.45` → `0.05–0.10`) + value-focused weights:** Train the iterative Bellman bootstrapping rounds at `digFrac = 0.25–0.45` with `--val-weight=3.0 --child-val-weight=3.0 --rank-weight=1.5 --huber-delta=0.25` to wire digout features into the hidden layer, then finish with a low-learning-rate warm polish on `1.0M` clean boards at `digFrac = 0.05–0.10`. Dropping `digFrac` shrinks the per-decision weight ratio from `33.5×` to `3.6×–6.9×`, wiping out clean bias (`−0.025 → −0.004`) and cutting `Clean MAE` to `0.0482` while *improving* `2-ply` Dig Suite (`93.60% → 94.20%`) thanks to sharper frontier calibration.
+2. **Concrete NNUE stopping criteria:** Stop training on a frozen teacher dataset when **(a)** cosine-tail `valMAE` flattens (`−0.0003` over Stage 3's final 5 epochs, `regret` flat at `0.0132`), **(b)** held-out `DigVal top1` begins gently overfitting (`71.56% → 70.37% → 69.33%` after 100 cumulative epochs on `14.6k` digout decisions), and **(c)** downstream Dig Suite `2-ply` plateaus (`94.25%` vs. `94.20%`).
+3. **`solve_rt_20row` boundary cache bottleneck on `v3` `256×64`:** Moving from `v2 128×64` to `v3 256×64` (`~2.5×` heavier per boundary evaluation) revealed that `solve_rt_20row`'s small `4,096`-slot per-thread boundary cache thrashes across 15 million boards and re-evaluates frozen out-of-TB `V_nn` values on every outer iteration (`~33m` outer-1 / `~21m` outer-2+ on 16-vCPU CCX43 vs. `6–50s` for RAM inner sweeps). Expanding that cache (or caching out-of-TB values across outer passes) is a clean ~`2×–3×` speedup before any multi-round `v3` `V_RT` solves.
+
 ---
 
 ## 12. Restructured Four-Horizon Roadmap (To Be Appended)
