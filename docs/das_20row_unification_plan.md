@@ -291,5 +291,5 @@ Once Phase U-6 passes, execute **Next-Box `v3` + Iterative Bellman Digout Distil
      - Quick `500g` Level 18 `0 → 130` (`seed = 30,000,000`, `3-ply[allout, k=6]`, `m = 0.10`): **`643,496 ± 1,729`** (**`+4,627`** vs `OLD_TB + v3 256×64` `2,000g`, **`+12,695`** vs original `500g` `l18_rt2_15m`), **`med = 643,340`** (`+3.4k`), **`p90 = 691,980`** (`+11.4k`), **`TRT = 83.3%`** (`+0.8%`), `goal = 99.2%` (`496/500`), `hit = 96.75%`. *(Full `2,000g` paired local confirmation queued before locking as default.)*
 2. **Next:**
    - [ ] Run full `2,000g` local paired confirmation of `l18_rt2_15m_v3.tb.bin` + `l18_rt2_15m_v3_256_d10.nn.bin` (`2-ply` and `3-ply[allout, k=6]`) on `seed = 30,000,000`.
-   - [ ] Harvest `dig_suite_l19_500.dig.bin` and run the 3-round `v3` `256×64` Iterative Bellman Digout + clean-MAE polish campaign on **L19 Stationary (`rt2_15m`, `level = 19`, `rt = 18`)**.
+   - [ ] Execute **Step 5.3d** in [docs/tetris_20row_tablebase_plan.md](tetris_20row_tablebase_plan.md) — Lean Level 19 Stationary (`rt2_15m`, `level = 19`, `rt = 18`) 3-round `v3` `256×64` Iterative Bellman Digout + 15M `V_RT` re-solve (`CCX43 ~5h 05m – 6h 00m` / `CCX53 ~2h 50m – 3h 25m`).
    - [ ] Run the **Phase 5.4 Full `18 → 29` Exit Gate** (`seed = 30,000,000`), followed by **Phase 6 Untouched Held-Out (`seed = 700,000`)**.
