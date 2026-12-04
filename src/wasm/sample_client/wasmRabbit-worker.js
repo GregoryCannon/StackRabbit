@@ -20,9 +20,11 @@ const SR_PIECES_INDEXES = {
 const DELIM = "|";
 
 function getStackRabbitArgString(args) {
-  // Make playouts exhaustive for small lengths
+  // Make playouts exhaustive for small lengths (fixed-breadth legacy mode only)
+  const pruningBreadth =
+    args.pruningBreadth === undefined ? 12 : args.pruningBreadth;
   const playoutCount =
-    args.playoutLength <= 3
+    pruningBreadth >= 0 && args.playoutLength <= 3
       ? Math.pow(7, args.playoutLength)
       : args.playoutCount;
   const currentPieceIndex = SR_PIECES_INDEXES[args.currentPiece];
@@ -50,10 +52,13 @@ function getStackRabbitArgString(args) {
     args.playoutLength,
     // Every field below is mandatory in the C++ pipe format; explicit values are
     // required rather than silent defaults (an omitted field is an error now).
-    args.pruningBreadth === undefined ? 12 : args.pruningBreadth,
+    pruningBreadth,
     args.aggressionLevel === undefined ? "safe" : args.aggressionLevel,
     args.dasCharge === undefined ? -1 : args.dasCharge, // -1 = tap mode
   ];
+  if (args.reactionTime !== undefined) {
+    fieldsToJoin.push(args.reactionTime);
+  }
 
   return fieldsToJoin.join(DELIM) + DELIM; // The C++ parsing requires an extra delimiter at the end.
 }
@@ -78,6 +83,10 @@ const API = {
   },
   rateMove: (args) => {
     const rawRes = Module.rateMove(getStackRabbitArgString(args));
+    return JSON.parse(rawRes);
+  },
+  precomputeJson: (args) => {
+    const rawRes = Module.precomputeJson(getStackRabbitArgString(args));
     return JSON.parse(rawRes);
   },
 };

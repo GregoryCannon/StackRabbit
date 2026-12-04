@@ -1,6 +1,7 @@
 #include "precompute.hpp"
 
 #include "eval.hpp"
+#include "formatting.hpp"
 #include "full_move_search.hpp"
 #include "high_level_search.hpp"
 #include "move_result.hpp"
@@ -11,6 +12,7 @@
 #include <cstdlib>
 #include <exception>
 #include <limits>
+#include <sstream>
 #include <stdexcept>
 #include <stdio.h>
 #include <string.h>
@@ -18,6 +20,7 @@
 #include <thread>
 #endif
 #include <unordered_map>
+#include <unordered_set>
 
 using namespace std;
 
@@ -465,15 +468,14 @@ PrecomputeState preparePrecomputeState(GameState gameState, const Piece *curPiec
   fullMoveSearch(gameState, curPiece, inputFrameTimeline, dasCharge,
                  /* trackInputSequences= */ true, initialResults, FullMoveSearchContext(),
                  reactionTime, &captures);
-  if (initialResults.empty()) {
-    // No legal placement: the state keeps no phantoms and the lock lookups do
-    // not run at all; the collapse responds "none".
-    return PrecomputeState();
-  }
-
   PrecomputeState state;
   state.reactionTime = reactionTime;
   state.useDAS = dasCharge != -1;
+  if (initialResults.empty()) {
+    // No legal placement: the state keeps no phantoms and the lock lookups do
+    // not run at all; the collapse responds "none".
+    return state;
+  }
 
   // Step 2: the phantom placements.
   if (reactionTime == 0) {
@@ -639,6 +641,11 @@ PrecomputeState preparePrecomputeState(GameState gameState, const Piece *curPiec
       }
     }
 
+#ifdef __EMSCRIPTEN__
+    if (lookupBudget.mode == BUDGET_TIME_MS && lookupBudget.calibratedMovesPerMs <= 0.0) {
+      lookupBudget.calibratedMovesPerMs = DEFAULT_WASM_CALIBRATED_MOVES_PER_MS;
+    }
+#endif
     roundAndCopyMap(getLockValueLookupNoNextBoxWithFirstMoves(
                         firstMoves, pruningBreadth, playoutCount, playoutLength, evalContext,
                         pieceRangeContextLookup, lookupBudgetPtr),
@@ -649,24 +656,61 @@ PrecomputeState preparePrecomputeState(GameState gameState, const Piece *curPiec
     return state;
   }
 
-  // Standard precompute: seven independent 2-ply lookups (one thread per next piece), each
-  // writing only its own slot, so no shared mutable state is touched. The playouts inside one
-  // lookup stay serial, so the slowest single lookup floors the pipeline's wall time.
+  // Standard precompute: seven independent 2-ply lookups (one thread per next piece on native,
+  // sequential under single-threaded Emscripten), each writing only its own slot, so no shared
+  // mutable state is touched. Under Emscripten in timed mode, split the remaining wall-clock
+  // deadline evenly across the remaining sequential pieces and propagate measured throughput.
+#ifdef __EMSCRIPTEN__
+  double runningCalibratedRate = lookupBudget.calibratedMovesPerMs > 0.0
+                                     ? lookupBudget.calibratedMovesPerMs
+                                     : DEFAULT_WASM_CALIBRATED_MOVES_PER_MS;
+  bool hasObservedRate = false;
+#endif
   runForSevenPieces([&](int i) {
     const Piece *nextPiece = &PIECE_LIST[i];
+    const SearchBudget *pieceBudgetPtr = lookupBudgetPtr;
+#ifdef __EMSCRIPTEN__
+    SearchBudget pieceBudget{};
+    double pieceObservedRate = 0.0;
+    if (lookupBudget.mode == BUDGET_TIME_MS) {
+      const auto now = std::chrono::steady_clock::now();
+      const double remainingMs = std::max(
+          0.0, std::chrono::duration<double, std::milli>(lookupBudget.deadline - now).count());
+      const int piecesLeft = 7 - i;
+      const int sliceMs =
+          remainingMs > 0.0 ? std::max(1, static_cast<int>(remainingMs / piecesLeft)) : 0;
+      const auto pieceDeadline =
+          remainingMs > 0.0 ? now + std::chrono::milliseconds(sliceMs) : lookupBudget.deadline;
+      pieceBudget = SearchBudget::fromDeadline(sliceMs, pieceDeadline, runningCalibratedRate);
+      pieceBudget.cancelFlag = lookupBudget.cancelFlag;
+      pieceBudget.observedMovesPerMsOut = &pieceObservedRate;
+      pieceBudgetPtr = &pieceBudget;
+    }
+#endif
     if (state.useDAS) {
       const DasLockValueMaps maps = getLockValueLookupDasMapsWithFirstMoves(
           firstMoves, nextPiece, pruningBreadth, playoutCount, playoutLength, inputFrameTimeline,
-          evalContext, pieceRangeContextLookup, lookupBudgetPtr);
+          evalContext, pieceRangeContextLookup, pieceBudgetPtr);
       roundAndCopyMap(maps.partialPenalty, state.partialPenalties[i]);
       roundAndCopyMap(maps.minPenalty, state.minPenalties[i]);
       roundAndCopyMap(maps.lockValue, state.lockValues[i]);
     } else {
       roundAndCopyMap(getLockValueLookupMappedWithFirstMoves(
                           firstMoves, nextPiece, pruningBreadth, playoutCount, playoutLength,
-                          evalContext, pieceRangeContextLookup, lookupBudgetPtr),
+                          evalContext, pieceRangeContextLookup, pieceBudgetPtr),
                       state.lockValues[i]);
     }
+#ifdef __EMSCRIPTEN__
+    if (pieceObservedRate > 0.0) {
+      runningCalibratedRate = hasObservedRate
+                                  ? (0.5 * runningCalibratedRate + 0.5 * pieceObservedRate)
+                                  : pieceObservedRate;
+      hasObservedRate = true;
+      if (lookupBudget.observedMovesPerMsOut != nullptr) {
+        *lookupBudget.observedMovesPerMsOut = runningCalibratedRate;
+      }
+    }
+#endif
   });
 
   return state;
@@ -841,6 +885,7 @@ std::vector<PrecomputePhantomBreakdown> analyzePrecomputeCollapse(const Precompu
           pb.totalValue = value;
           pb.dasChargeAfter = phantom.initial.dasChargeAfter;
           pb.linesCleared = phantom.initial.numLinesCleared;
+          pb.inputSequence.clear();
         }
       }
     } else {
@@ -894,6 +939,7 @@ std::vector<PrecomputePhantomBreakdown> analyzePrecomputeCollapse(const Precompu
           pb.totalValue = maxValue;
           pb.dasChargeAfter = bestAdjustment->dasChargeAfter;
           pb.linesCleared = bestAdjustment->numLinesCleared;
+          pb.inputSequence = bestAdjustment->inputSequence;
         }
       }
     }
@@ -927,6 +973,236 @@ std::vector<PrecomputePhantomBreakdown> analyzePrecomputeCollapse(const Precompu
                      return a.phantomIndex < b.phantomIndex;
                    });
   return breakdowns;
+}
+
+std::string formatPrecomputeJson(const PrecomputeState &state, const Piece *piece) {
+  auto formatJsonDouble = [](double val) -> std::string {
+    if (!std::isfinite(val)) {
+      return "null";
+    }
+    char buf[32];
+    snprintf(buf, sizeof(buf), "%.2f", val);
+    if (strcmp(buf, "-0.00") == 0) {
+      return "0.00";
+    }
+    return std::string(buf);
+  };
+
+  std::ostringstream out;
+  if (state.phantoms.empty()) {
+    out
+        << "{\"noLegalMoves\":true"
+        << ",\"reactionTime\":"
+        << state.reactionTime
+        << ",\"useDas\":"
+        << (state.useDAS ? "true" : "false")
+        << ",\"usedNoNextBoxPath\":false"
+        << ",\"totalPhantoms\":0"
+        << ",\"bestNoAdj\":null"
+        << ",\"phantoms\":[]}";
+    return out.str();
+  }
+
+  const std::vector<PrecomputePhantomBreakdown> rawBreakdowns =
+      analyzePrecomputeCollapse(state, piece);
+
+  // Select the best no-adjustment baseline BEFORE mid-air hover deduplication so that
+  // two initial placements sharing a mid-air state cannot hide the true max noAdjWeightedAvg.
+  // Ties prefer the earlier entry in rawBreakdowns (higher post-adjustment weightedAvg, then
+  // fewest inputs).
+  const PrecomputePhantomBreakdown *bestNoAdj = nullptr;
+  for (const PrecomputePhantomBreakdown &bd : rawBreakdowns) {
+    if (!bd.hasInitialPlacement
+        || !bd.hasNoAdjAvg
+        || !std::isfinite(bd.noAdjWeightedAvg)
+        || !std::isfinite(bd.weightedAvg)) {
+      continue;
+    }
+    if (bestNoAdj == nullptr || bd.noAdjWeightedAvg > bestNoAdj->noAdjWeightedAvg) {
+      bestNoAdj = &bd;
+    }
+  }
+
+  // Drop non-finite (NaN/Inf) phantoms and deduplicate phantoms sharing the exact same
+  // mid-air hover placement (rot, x, y), keeping the first seen in descending weightedAvg
+  // order (winner first).
+  std::vector<const PrecomputePhantomBreakdown *> kept;
+  kept.reserve(rawBreakdowns.size());
+  std::unordered_set<std::string> seenHoverKeys;
+  seenHoverKeys.reserve(rawBreakdowns.size());
+  for (const PrecomputePhantomBreakdown &bd : rawBreakdowns) {
+    if (!std::isfinite(bd.weightedAvg)) {
+      continue;
+    }
+    const PrecomputePhantom &phantom = state.phantoms[bd.phantomIndex];
+    if (phantom.hasAdjustmentState && state.reactionTime > 0) {
+      const int midRot = phantom.adjustmentCtx.existingRotation;
+      const int midX = INITIAL_X + phantom.adjustmentCtx.existingXOffset;
+      const int midY = piece->initialY + phantom.adjustmentCtx.existingYOffset;
+      if (!seenHoverKeys.insert(encodeLockCell(midRot, midX, midY)).second) {
+        continue;
+      }
+    }
+    kept.push_back(&bd);
+  }
+
+  static const char *PIECE_NAMES[7] = {"I", "O", "L", "J", "T", "S", "Z"};
+  auto writePhantomJson = [&](const PrecomputePhantomBreakdown &bd) {
+    const PrecomputePhantom &phantom = state.phantoms[bd.phantomIndex];
+    const bool hasMidair = phantom.hasAdjustmentState && state.reactionTime > 0;
+
+    out
+        << "{\"phantomIndex\":"
+        << bd.phantomIndex
+        << ",\"isWinner\":"
+        << (bd.isWinner ? "true" : "false")
+        << ",\"weightedAvg\":"
+        << formatJsonDouble(bd.weightedAvg)
+        << ",\"noAdjWeightedAvg\":"
+        << ((bd.hasNoAdjAvg && std::isfinite(bd.noAdjWeightedAvg))
+                ? formatJsonDouble(bd.noAdjWeightedAvg)
+                : "null");
+
+    out << ",\"midair\":";
+    if (hasMidair) {
+      const int midRot = phantom.adjustmentCtx.existingRotation;
+      const int midX = INITIAL_X + phantom.adjustmentCtx.existingXOffset;
+      const int midY = piece->initialY + phantom.adjustmentCtx.existingYOffset;
+      out
+          << "{\"rot\":"
+          << midRot
+          << ",\"x\":"
+          << midX
+          << ",\"y\":"
+          << midY
+          << ",\"dasCharge\":"
+          << phantom.adjustmentDasCharge
+          << ",\"frameIndex\":"
+          << phantom.adjustmentCtx.framesAlreadyElapsed
+          << ",\"inputSequence\":\""
+          << escapeJsonString(phantom.adjustmentCtx.preAdjInputSequence)
+          << "\"}";
+    } else {
+      out << "null";
+    }
+
+    out << ",\"default\":";
+    if (bd.hasInitialPlacement) {
+      out
+          << "{\"key\":\""
+          << escapeJsonString(bd.defaultKey)
+          << "\""
+          << ",\"rot\":"
+          << bd.rot
+          << ",\"x\":"
+          << bd.x
+          << ",\"y\":"
+          << bd.y
+          << ",\"dasChargeAfter\":"
+          << bd.dasChargeAfter
+          << ",\"linesCleared\":"
+          << bd.linesCleared
+          << ",\"inputSequence\":\""
+          << escapeJsonString(phantom.initial.inputSequence)
+          << "\"}";
+    } else {
+      out << "null";
+    }
+
+    out << ",\"byPiece\":{";
+    for (int p = 0; p < 7; p++) {
+      if (p > 0) {
+        out << ",";
+      }
+      out << "\"" << PIECE_NAMES[p] << "\":";
+      const PrecomputePieceBreakdown &pb = bd.byPiece[p];
+      if (!pb.valid
+          || !std::isfinite(pb.totalValue)
+          || !std::isfinite(pb.rawLockValue)
+          || !std::isfinite(pb.dasPenalty)
+          || !std::isfinite(pb.inputCost)) {
+        out << "null";
+      } else {
+        out
+            << "{\"key\":\""
+            << escapeJsonString(pb.key)
+            << "\""
+            << ",\"rot\":"
+            << pb.rot
+            << ",\"x\":"
+            << pb.x
+            << ",\"y\":"
+            << pb.y
+            << ",\"isContinue\":"
+            << (pb.isContinue ? "true" : "false")
+            << ",\"totalValue\":"
+            << formatJsonDouble(pb.totalValue)
+            << ",\"rawLockValue\":"
+            << formatJsonDouble(pb.rawLockValue)
+            << ",\"dasPenalty\":"
+            << formatJsonDouble(pb.dasPenalty)
+            << ",\"inputCost\":"
+            << formatJsonDouble(pb.inputCost)
+            << ",\"dasChargeAfter\":"
+            << pb.dasChargeAfter
+            << ",\"dasBucket\":\""
+            << pb.dasBucket
+            << "\""
+            << ",\"linesCleared\":"
+            << pb.linesCleared
+            << ",\"inputSequence\":\""
+            << escapeJsonString(pb.inputSequence)
+            << "\"}";
+      }
+    }
+    out << "}}";
+  };
+
+  out
+      << "{\"noLegalMoves\":false"
+      << ",\"reactionTime\":"
+      << state.reactionTime
+      << ",\"useDas\":"
+      << (state.useDAS ? "true" : "false")
+      << ",\"usedNoNextBoxPath\":"
+      << (state.usedNoNextBoxPath ? "true" : "false")
+      << ",\"totalPhantoms\":"
+      << kept.size()
+      << ",\"bestNoAdj\":";
+  if (bestNoAdj != nullptr) {
+    writePhantomJson(*bestNoAdj);
+  } else {
+    out << "null";
+  }
+  out << ",\"phantoms\":[";
+
+  for (size_t i = 0; i < kept.size(); i++) {
+    if (i > 0) {
+      out << ",";
+    }
+    writePhantomJson(*kept[i]);
+  }
+
+  out << "]}";
+  return out.str();
+}
+
+std::string runPrecomputeJson(GameState gameState, const Piece *curPiece,
+                              char const *inputFrameTimeline, int dasCharge, int reactionTime,
+                              int pruningBreadth, int playoutCount, int playoutLength,
+                              const EvalContext *evalContext,
+                              const PieceRangeContext pieceRangeContextLookup[3],
+                              const SearchBudget *budget) {
+  const PrecomputeState state = preparePrecomputeState(
+      gameState, curPiece, inputFrameTimeline, dasCharge, reactionTime, pruningBreadth,
+      playoutCount, playoutLength, evalContext, pieceRangeContextLookup, budget);
+  if (budget != nullptr && budget->isCancelled()) {
+    PrecomputeState cancelled;
+    cancelled.reactionTime = reactionTime;
+    cancelled.useDAS = dasCharge != -1;
+    return formatPrecomputeJson(cancelled, curPiece);
+  }
+  return formatPrecomputeJson(state, curPiece);
 }
 
 std::string runPrecompute(GameState gameState, const Piece *curPiece,

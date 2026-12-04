@@ -109,6 +109,8 @@ struct PrecomputePieceBreakdown {
   double totalValue = 0.0;
   int dasChargeAfter = -1;
   int linesCleared = 0;
+  std::string inputSequence; // post-reaction adjustment sequence (full sequence when RT == 0,
+                             // empty when the piece locked before reactionTime)
 };
 
 /** Full collapse diagnostic breakdown for one phantom. */
@@ -149,6 +151,24 @@ std::vector<PrecomputePhantomBreakdown> analyzePrecomputeCollapse(const Precompu
 std::string formatSinglePlacement(const FullMovePossibility &possibility,
                                   const unsigned int board[20], const Piece *piece, int level,
                                   int lines, bool pushDown = false);
+
+/**
+ * Serializes a prepared PrecomputeState into structured JSON with mid-air hover
+ * coordinates, NaN filtering, hover-placement deduplication (keeping highest
+ * weightedAvg), and per-next-piece adjustment breakdowns including input strings.
+ */
+std::string formatPrecomputeJson(const PrecomputeState &state, const Piece *piece);
+
+/**
+ * The full pipeline for one JSON precompute request: prepare the state from the
+ * game state, then collapse and serialize it to JSON.
+ */
+std::string runPrecomputeJson(GameState gameState, const Piece *curPiece,
+                              char const *inputFrameTimeline, int dasCharge, int reactionTime,
+                              int pruningBreadth, int playoutCount, int playoutLength,
+                              const EvalContext *evalContext,
+                              const PieceRangeContext pieceRangeContextLookup[3],
+                              const SearchBudget *budget = nullptr);
 
 /**
  * The full pipeline for one request: prepare the state from the game state,
