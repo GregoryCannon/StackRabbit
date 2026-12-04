@@ -43,6 +43,9 @@
 // Conservative fallback speed (playout moves / ms) used for -2 timed mode when no startup
 // calibration is provided by the host (e.g., direct CLI/addon calls or unit tests).
 #define DEFAULT_CALIBRATED_MOVES_PER_MS 180.0
+// Conservative initial fallback speed (playout moves / ms) for single-threaded Emscripten WASM
+// timed mode before the first piece measures the browser's actual playout throughput.
+#define DEFAULT_WASM_CALIBRATED_MOVES_PER_MS 100.0
 // Safety reserve (ms) subtracted from precompute deadlines for the final collapse/formatting +
 // HTTP margin after the concurrent lock value lookups join.
 #define PRECOMPUTE_COLLAPSE_RESERVE_MS 2

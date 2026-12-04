@@ -40,16 +40,19 @@ enum RequestType {
   PRECOMPUTE, // Chooses the current piece's placement by how well each reachable mid-air adjustment
               // leads into every possible next piece. Input: the standard 11-field pipe string plus
               // a reactionTime field (field 11); nextPiece is unused (-1).
-  PRECOMPUTE_BACKUP // The backup response for the live game server: the same pipe format and move
-                    // search as PRECOMPUTE, answered with the best-eval placement instead of the
-                    // full pipeline. Served when the full precompute has not finished by poll
-                    // time.
+  PRECOMPUTE_BACKUP, // The backup response for the live game server: the same pipe format and move
+                     // search as PRECOMPUTE, answered with the best-eval placement instead of the
+                     // full pipeline. Served when the full precompute has not finished by poll
+                     // time.
+  PRECOMPUTE_JSON // Same pipeline and 12-field pipe format as PRECOMPUTE, returning structured JSON
+                  // with mid-air hover coordinates, hover-deduplicated ranked phantoms, and
+                  // per-next-piece adjustment breakdowns (including input sequences and scores).
 };
 
 // Whether a request type speaks the precompute pipe format: the standard 10
 // fields plus reactionTime as field 11 (nextPiece is required but unused).
 inline bool isPrecomputePipeRequest(RequestType req) {
-  return req == PRECOMPUTE || req == PRECOMPUTE_BACKUP;
+  return req == PRECOMPUTE || req == PRECOMPUTE_BACKUP || req == PRECOMPUTE_JSON;
 }
 
 // Whether a request type needs per-move eval explanations.
@@ -256,6 +259,7 @@ struct SearchBudget {
   std::chrono::steady_clock::time_point deadline;
   double calibratedMovesPerMs;                   // 0 = fall back to built-in conservative default
   const std::atomic<bool> *cancelFlag = nullptr; // Optional cancellation token (live_game_server)
+  double *observedMovesPerMsOut = nullptr;       // Optional output for measured playout throughput
 
   bool isCancelled() const {
     return cancelFlag != nullptr && cancelFlag->load(std::memory_order_relaxed);
@@ -303,7 +307,8 @@ struct EngineTimingContext {
   double calibratedMovesPerMs7T = 0.0; // Baseline rate across 7 concurrent precompute threads
   double calibratedMovesPerMs1T = 0.0; // Baseline rate for single-threaded lookups
   const std::atomic<bool> *cancelFlag =
-      nullptr; // Set when backup is served to abort in-flight work
+      nullptr;                             // Set when backup is served to abort in-flight work
+  double *observedMovesPerMsOut = nullptr; // Optional output for measured playout throughput
 };
 
 #endif

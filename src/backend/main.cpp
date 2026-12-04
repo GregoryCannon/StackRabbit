@@ -373,7 +373,7 @@ std::string mainProcess(char const *inputStr, RequestType requestType,
     const auto anchor = (timing != nullptr && timing->hasRequestReceived)
                             ? timing->requestReceived
                             : std::chrono::steady_clock::now();
-    const double calibratedRate = requestType == PRECOMPUTE
+    const double calibratedRate = (requestType == PRECOMPUTE || requestType == PRECOMPUTE_JSON)
                                       ? (timing != nullptr ? timing->calibratedMovesPerMs7T : 0.0)
                                       : (timing != nullptr ? timing->calibratedMovesPerMs1T : 0.0);
     timedBudget = SearchBudget::fromDeadline(
@@ -385,6 +385,7 @@ std::string mainProcess(char const *inputStr, RequestType requestType,
   }
   if (budgetPtr != nullptr && timing != nullptr) {
     timedBudget.cancelFlag = timing->cancelFlag;
+    timedBudget.observedMovesPerMsOut = timing->observedMovesPerMsOut;
   }
 
   switch (requestType) {
@@ -532,13 +533,19 @@ std::string mainProcess(char const *inputStr, RequestType requestType,
   }
 
   case PRECOMPUTE:
-  case PRECOMPUTE_BACKUP: {
+  case PRECOMPUTE_BACKUP:
+  case PRECOMPUTE_JSON: {
     // The real timeline goes to the move searches; the piece-range / eval /
     // playout contexts above keep the derived tapper approximation.
     if (requestType == PRECOMPUTE) {
       return runPrecompute(startingGameState, curPiece, inputFrameTimeline.c_str(), dasCharge,
                            reactionTime, pruningBreadth, playoutCount, playoutLength, &context,
                            pieceRangeContextLookup, budgetPtr);
+    }
+    if (requestType == PRECOMPUTE_JSON) {
+      return runPrecomputeJson(startingGameState, curPiece, inputFrameTimeline.c_str(), dasCharge,
+                               reactionTime, pruningBreadth, playoutCount, playoutLength, &context,
+                               pieceRangeContextLookup, budgetPtr);
     }
     return runPrecomputeBackup(startingGameState, curPiece, inputFrameTimeline.c_str(), dasCharge,
                                reactionTime, pruningBreadth, playoutCount, playoutLength, &context,

@@ -927,6 +927,9 @@ unordered_map<string, float> getLockValueLookupTournamentFromPossibilities(
       }
     }
   }
+  if (isTimed && totalPlayoutMovesRun > 0 && budget.observedMovesPerMsOut != nullptr) {
+    *budget.observedMovesPerMsOut = getObservedMovesPerMs();
+  }
   if (outTrace != nullptr) {
     outTrace->useTieredR1 = useTieredR1;
     outTrace->candidateCount = candidateCount;

@@ -33,10 +33,29 @@ std::string wasmRateMove(std::string inputStr) {
   return mainProcess(cInputStr, RATE_MOVE);
 }
 
+static double wasmCalibratedMovesPerMs = 0.0;
+
+std::string wasmPrecomputeJson(std::string inputStr) {
+  const char *cInputStr = inputStr.c_str();
+  double observedMovesPerMs = 0.0;
+  EngineTimingContext timing{};
+  timing.calibratedMovesPerMs7T = wasmCalibratedMovesPerMs;
+  timing.calibratedMovesPerMs1T = wasmCalibratedMovesPerMs;
+  timing.observedMovesPerMsOut = &observedMovesPerMs;
+  std::string result = mainProcess(cInputStr, PRECOMPUTE_JSON, &timing);
+  if (observedMovesPerMs > 0.0) {
+    wasmCalibratedMovesPerMs = wasmCalibratedMovesPerMs > 0.0
+                                   ? (0.5 * wasmCalibratedMovesPerMs + 0.5 * observedMovesPerMs)
+                                   : observedMovesPerMs;
+  }
+  return result;
+}
+
 EMSCRIPTEN_BINDINGS(my_module) {
   emscripten::function("getLockValueLookup", &wasmGetLockValueLookup);
   emscripten::function("getMove", &wasmGetMove);
   emscripten::function("getTopMoves", &wasmGetTopMoves);
   emscripten::function("getTopMovesHybrid", &wasmGetTopMovesHybrid);
   emscripten::function("rateMove", &wasmRateMove);
+  emscripten::function("precomputeJson", &wasmPrecomputeJson);
 }

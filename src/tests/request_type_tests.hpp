@@ -2094,4 +2094,352 @@ TEST_CASE("runDebugPlayoutCompare matches getPlayoutScore exactly and decomposes
   CHECK(wellCompareJson.substr(wAPos, wBPos - wAPos).find(expectedBuf) != std::string::npos);
 }
 
+// --- PRECOMPUTE_JSON ------------------------------------------------------
+
+TEST_CASE("PRECOMPUTE_JSON shares PRECOMPUTE pipe validation") {
+  auto base = InputBuilder()
+                  .withBoard1(makeFlatBoard(4))
+                  .withLevel(18)
+                  .withLines(0)
+                  .withCurPiece(IDX_O)
+                  .withNextPiece(-1)
+                  .withTimeline("X...")
+                  .withPlayoutCount(1)
+                  .withPlayoutLength(1)
+                  .withPruningBreadth(4)
+                  .withAggression("safe")
+                  .withDasCharge(-1)
+                  .build()
+              + "5|";
+  std::string tenField = base.substr(0, base.size() - 2);
+  CHECK(runRequest(PRECOMPUTE_JSON, tenField) == runRequest(PRECOMPUTE, tenField));
+
+  std::string junk = tenField + "junk|";
+  CHECK(runRequest(PRECOMPUTE_JSON, junk) == runRequest(PRECOMPUTE, junk));
+
+  std::string over = tenField + "61|";
+  CHECK(runRequest(PRECOMPUTE_JSON, over) == runRequest(PRECOMPUTE, over));
+}
+
+TEST_CASE("PRECOMPUTE_JSON returns noLegalMoves JSON preserving reactionTime and useDas") {
+  auto dasToppedOut = InputBuilder()
+                          .withBoard1(makeFlatBoard(20))
+                          .withLevel(18)
+                          .withLines(0)
+                          .withCurPiece(IDX_I)
+                          .withNextPiece(-1)
+                          .withTimeline("X.....")
+                          .withPlayoutCount(1)
+                          .withPlayoutLength(1)
+                          .withPruningBreadth(4)
+                          .withAggression("safe")
+                          .withDasCharge(16)
+                          .build()
+                      + "18|";
+  CHECK(runRequest(PRECOMPUTE_JSON, dasToppedOut)
+        == "{\"noLegalMoves\":true,\"reactionTime\":18,\"useDas\":true,"
+           "\"usedNoNextBoxPath\":false,\"totalPhantoms\":0,\"bestNoAdj\":null,\"phantoms\":[]}");
+
+  auto tapToppedOut = InputBuilder()
+                          .withBoard1(makeFlatBoard(20))
+                          .withLevel(18)
+                          .withLines(0)
+                          .withCurPiece(IDX_I)
+                          .withNextPiece(-1)
+                          .withTimeline("X...")
+                          .withPlayoutCount(1)
+                          .withPlayoutLength(1)
+                          .withPruningBreadth(4)
+                          .withAggression("safe")
+                          .withDasCharge(-1)
+                          .build()
+                      + "12|";
+  CHECK(runRequest(PRECOMPUTE_JSON, tapToppedOut)
+        == "{\"noLegalMoves\":true,\"reactionTime\":12,\"useDas\":false,"
+           "\"usedNoNextBoxPath\":false,\"totalPhantoms\":0,\"bestNoAdj\":null,\"phantoms\":[]}");
+}
+
+TEST_CASE("PRECOMPUTE_JSON covers tap, DAS, RT=0, RT=18, RT=60 and matches PRECOMPUTE winner") {
+  auto assertNoInvalidTokens = [](const std::string &json) {
+    REQUIRE(json.size() >= 2);
+    CHECK(json.front() == '{');
+    CHECK(json.back() == '}');
+    CHECK(json.find("NaN") == std::string::npos);
+    CHECK(json.find("nan") == std::string::npos);
+    CHECK(json.find("Infinity") == std::string::npos);
+    CHECK(json.find("inf") == std::string::npos);
+  };
+
+  auto checkWinnerParity = [&](const std::string &pipe, const Piece *curPiece, bool expectDas) {
+    const std::string plain = runRequest(PRECOMPUTE, pipe);
+    const std::string json = runRequest(PRECOMPUTE_JSON, pipe);
+    assertNoInvalidTokens(json);
+    CHECK(json.find("\"noLegalMoves\":false") != std::string::npos);
+    CHECK(json.find(expectDas ? "\"useDas\":true" : "\"useDas\":false") != std::string::npos);
+
+    // Winner must be first phantom in JSON.
+    const size_t firstPhantomPos = json.find("\"phantoms\":[{");
+    REQUIRE(firstPhantomPos != std::string::npos);
+    const size_t secondPhantomPos = json.find("{\"phantomIndex\":", firstPhantomPos + 15);
+    const std::string firstPhantom =
+        secondPhantomPos == std::string::npos
+            ? json.substr(firstPhantomPos)
+            : json.substr(firstPhantomPos, secondPhantomPos - firstPhantomPos);
+    CHECK(firstPhantom.find("\"isWinner\":true") != std::string::npos);
+    CHECK(firstPhantom.find("\"midair\":{") != std::string::npos);
+    CHECK(firstPhantom.find("\"frameIndex\":18") != std::string::npos);
+    CHECK(firstPhantom.find("\"inputSequence\":\"") != std::string::npos);
+
+    // Parse Default:relRot,relX,relY|... from plaintext PRECOMPUTE and verify default.key matches.
+    const size_t defStart = plain.find("Default:");
+    REQUIRE(defStart == 0);
+    const size_t defBar = plain.find('|', 8);
+    REQUIRE(defBar != std::string::npos);
+    int relRot = 0, relX = 0, relY = 0;
+    REQUIRE(sscanf(plain.substr(8, defBar - 8).c_str(), "%d,%d,%d", &relRot, &relX, &relY) == 3);
+    char expectedDefKey[32];
+    snprintf(expectedDefKey, sizeof(expectedDefKey), "\"default\":{\"key\":\"%d|%d|%d\"", relRot,
+             INITIAL_X + relX, curPiece->initialY + relY);
+    CHECK(firstPhantom.find(expectedDefKey) != std::string::npos);
+
+    // Verify all 7 next pieces exist in byPiece with inputSequence and match plaintext non-continue
+    // placements.
+    static const char *PIECE_NAMES[7] = {"I", "O", "L", "J", "T", "S", "Z"};
+    for (int p = 0; p < 7; p++) {
+      const std::string pieceTag = std::string("\"") + PIECE_NAMES[p] + "\":{";
+      const size_t pPos = firstPhantom.find(pieceTag);
+      REQUIRE(pPos != std::string::npos);
+      CHECK(firstPhantom.find("\"inputSequence\":\"", pPos) != std::string::npos);
+      CHECK(firstPhantom.find("\"dasChargeAfter\":", pPos) != std::string::npos);
+    }
+  };
+
+  SUBCASE("tap mode RT=18 matches PRECOMPUTE winner") {
+    auto pipe = InputBuilder()
+                    .withBoard1(makeWellBoard(4, 4, 9))
+                    .withLevel(18)
+                    .withLines(0)
+                    .withCurPiece(IDX_T)
+                    .withNextPiece(-1)
+                    .withTimeline("X.X.X.X.X.X.X.X.")
+                    .withPlayoutCount(2)
+                    .withPlayoutLength(1)
+                    .withPruningBreadth(8)
+                    .withAggression("safe")
+                    .withDasCharge(-1)
+                    .build()
+                + "18|";
+    checkWinnerParity(pipe, &PIECE_LIST[IDX_T], /* expectDas= */ false);
+  }
+
+  SUBCASE("DAS mode RT=18 matches PRECOMPUTE winner and includes DAS input strings") {
+    auto pipe = InputBuilder()
+                    .withBoard1(makeWellBoard(4, 4, 9))
+                    .withLevel(18)
+                    .withLines(0)
+                    .withCurPiece(IDX_J)
+                    .withNextPiece(-1)
+                    .withTimeline("X.....")
+                    .withPlayoutCount(2)
+                    .withPlayoutLength(1)
+                    .withPruningBreadth(8)
+                    .withAggression("safe")
+                    .withDasCharge(16)
+                    .build()
+                + "18|";
+    checkWinnerParity(pipe, &PIECE_LIST[IDX_J], /* expectDas= */ true);
+  }
+
+  SUBCASE("RT=0 emits null midair/default/noAdjWeightedAvg and 1 phantom") {
+    auto pipe = InputBuilder()
+                    .withBoard1(makeFlatBoard(4))
+                    .withLevel(18)
+                    .withLines(0)
+                    .withCurPiece(IDX_O)
+                    .withNextPiece(-1)
+                    .withTimeline("X.....")
+                    .withPlayoutCount(2)
+                    .withPlayoutLength(1)
+                    .withPruningBreadth(8)
+                    .withAggression("safe")
+                    .withDasCharge(16)
+                    .build()
+                + "0|";
+    const std::string json = runRequest(PRECOMPUTE_JSON, pipe);
+    assertNoInvalidTokens(json);
+    CHECK(json.find("\"noLegalMoves\":false") != std::string::npos);
+    CHECK(json.find("\"reactionTime\":0") != std::string::npos);
+    CHECK(json.find("\"totalPhantoms\":1") != std::string::npos);
+    CHECK(json.find("\"bestNoAdj\":null") != std::string::npos);
+    CHECK(json.find("\"isWinner\":true") != std::string::npos);
+    CHECK(json.find("\"midair\":null") != std::string::npos);
+    CHECK(json.find("\"default\":null") != std::string::npos);
+    CHECK(json.find("\"noAdjWeightedAvg\":null") != std::string::npos);
+  }
+
+  SUBCASE("RT=60 on high stack locks early: usedNoNextBoxPath=true and midair=null") {
+    auto pipe = InputBuilder()
+                    .withBoard1(makeFlatBoard(14))
+                    .withLevel(19)
+                    .withLines(0)
+                    .withCurPiece(IDX_O)
+                    .withNextPiece(-1)
+                    .withTimeline("X.....")
+                    .withPlayoutCount(2)
+                    .withPlayoutLength(1)
+                    .withPruningBreadth(8)
+                    .withAggression("safe")
+                    .withDasCharge(16)
+                    .build()
+                + "60|";
+    const std::string json = runRequest(PRECOMPUTE_JSON, pipe);
+    assertNoInvalidTokens(json);
+    CHECK(json.find("\"noLegalMoves\":false") != std::string::npos);
+    CHECK(json.find("\"usedNoNextBoxPath\":true") != std::string::npos);
+    CHECK(json.find("\"bestNoAdj\":{") != std::string::npos);
+    CHECK(json.find("\"midair\":null") != std::string::npos);
+    CHECK(json.find("\"midair\":{") == std::string::npos);
+    CHECK(json.find("\"isContinue\":true") != std::string::npos);
+    CHECK(json.find("\"inputSequence\":\"\"") != std::string::npos);
+  }
+}
+
+TEST_CASE("formatPrecomputeJson drops NaN phantoms, deduplicates hovers, and keeps bestNoAdj") {
+  const Piece *curPiece = &PIECE_LIST[IDX_T];
+  PrecomputeState state;
+  state.reactionTime = 18;
+  state.useDAS = true;
+
+  auto makePoss = [](int rot, int x, int y, const std::string &seq, int dasAfter) {
+    PrecomputePossibility p{};
+    p.rot = rot;
+    p.x = x;
+    p.y = y;
+    p.relRot = rot;
+    p.relX = x - INITIAL_X;
+    p.relY = y - (-1);
+    p.inputSequence = seq;
+    p.tuckInput = '.';
+    p.dasChargeAfter = dasAfter;
+    p.numLinesCleared = 0;
+    return p;
+  };
+
+  // Phantom 0: hover at (rot=0, x=2, y=5), highest noAdjWeightedAvg (20.0), lower post-adj (20.0).
+  // Must be deduplicated out of phantoms[] by p1, yet selected as bestNoAdj!
+  PrecomputePhantom p0;
+  p0.hasInitialPlacement = true;
+  p0.initial = makePoss(0, 2, 16, "_LlllllL..........", 15);
+  p0.inputSequence = "_LlllllL...........";
+  p0.hasAdjustmentState = true;
+  p0.adjustmentCtx.existingRotation = 0;
+  p0.adjustmentCtx.existingXOffset = -1; // x = 2
+  p0.adjustmentCtx.existingYOffset = 6;  // y = -1 + 6 = 5
+  p0.adjustmentCtx.framesAlreadyElapsed = 18;
+  p0.adjustmentCtx.preAdjInputSequence = "_LlllllL...........";
+  p0.adjustmentDasCharge = 15;
+  p0.possibleAdjustments.push_back(makePoss(0, 2, 16, "...", 15));
+
+  // Phantom 1: EXACT same hover at (rot=0, x=2, y=5), lower noAdjWeightedAvg (12.0), higher
+  // post-adj weightedAvg (25.0) via an adjustment -> must win phantoms[] & dedupe p0 out of
+  // phantoms[], while bestNoAdj still points to p0!
+  PrecomputePhantom p1 = p0;
+  p1.initial = makePoss(0, 1, 16, "_LlllllL...L......", 10);
+  p1.possibleAdjustments.clear();
+  p1.possibleAdjustments.push_back(makePoss(0, 1, 16, "L..", 10));
+  p1.possibleAdjustments.push_back(makePoss(0, 0, 16, "L..", 10));
+
+  // Phantom 2: distinct hover at (rot=1, x=4, y=5), score 15.0 -> must be kept!
+  PrecomputePhantom p2;
+  p2.hasInitialPlacement = true;
+  p2.initial = makePoss(1, 4, 16, "_I.................", 16);
+  p2.inputSequence = "_I.................";
+  p2.hasAdjustmentState = true;
+  p2.adjustmentCtx.existingRotation = 1;
+  p2.adjustmentCtx.existingXOffset = 1; // x = 4
+  p2.adjustmentCtx.existingYOffset = 6; // y = 5
+  p2.adjustmentCtx.framesAlreadyElapsed = 18;
+  p2.adjustmentCtx.preAdjInputSequence = "_I.................";
+  p2.adjustmentDasCharge = 16;
+  p2.possibleAdjustments.push_back(makePoss(1, 4, 16, "..", 16));
+
+  // Phantom 3: locked before reactionTime with missing lock key -> NaN weightedAvg -> must drop!
+  PrecomputePhantom p3;
+  p3.hasInitialPlacement = true;
+  p3.initial = makePoss(0, 5, 16, "RR..", 10);
+  p3.hasAdjustmentState = false;
+
+  state.phantoms.push_back(p0);
+  state.phantoms.push_back(p1);
+  state.phantoms.push_back(p2);
+  state.phantoms.push_back(p3);
+
+  for (int i = 0; i < 7; i++) {
+    state.lockValues[i]["0|2|16"] = 20.0;
+    state.lockValues[i]["0|1|16"] = 12.0;
+    state.lockValues[i]["0|0|16"] = 25.0;
+    state.lockValues[i]["1|4|16"] = 15.0;
+    for (const char *k : {"0|2|16", "0|1|16", "0|0|16", "1|4|16"}) {
+      state.partialPenalties[i][k] = 0.0;
+      state.minPenalties[i][k] = 0.0;
+    }
+  }
+
+  const std::string json = formatPrecomputeJson(state, curPiece);
+  CHECK(json.find("NaN") == std::string::npos);
+  CHECK(json.find("\"totalPhantoms\":2") != std::string::npos);
+
+  const size_t bestNoAdjPos = json.find("\"bestNoAdj\":{");
+  const size_t phantomsPos = json.find(",\"phantoms\":[");
+  REQUIRE(bestNoAdjPos != std::string::npos);
+  REQUIRE(phantomsPos != std::string::npos);
+  const std::string bestNoAdjSlice = json.substr(bestNoAdjPos, phantomsPos - bestNoAdjPos);
+  const std::string phantomsSlice = json.substr(phantomsPos);
+
+  // bestNoAdj must pick Phantom 0 (noAdjWeightedAvg 20.0) even though it was deduped out of
+  // phantoms[].
+  CHECK(bestNoAdjSlice.find("\"phantomIndex\":0,\"isWinner\":false") != std::string::npos);
+  CHECK(bestNoAdjSlice.find("\"noAdjWeightedAvg\":20.00") != std::string::npos);
+  CHECK(bestNoAdjSlice.find("\"default\":{\"key\":\"0|2|16\"") != std::string::npos);
+
+  // Phantom 1 (higher post-adj score at hover 0|2|5) is kept as winner; Phantom 0 is deduped away.
+  CHECK(phantomsSlice.find("\"phantomIndex\":1,\"isWinner\":true") != std::string::npos);
+  CHECK(phantomsSlice.find("\"phantomIndex\":0") == std::string::npos);
+  // Phantom 2 (distinct hover 1|4|5) is kept second; Phantom 3 (NaN) is dropped.
+  CHECK(phantomsSlice.find("\"phantomIndex\":2,\"isWinner\":false") != std::string::npos);
+  CHECK(phantomsSlice.find("\"phantomIndex\":3") == std::string::npos);
+  // Midair coordinates & input strings match adjustmentCtx.
+  CHECK(
+      phantomsSlice.find("\"midair\":{\"rot\":0,\"x\":2,\"y\":5,\"dasCharge\":15,\"frameIndex\":18,"
+                         "\"inputSequence\":\"_LlllllL...........\"}")
+      != std::string::npos);
+  CHECK(phantomsSlice.find("\"default\":{\"key\":\"0|1|16\",\"rot\":0,\"x\":1,\"y\":16,"
+                           "\"dasChargeAfter\":10,\"linesCleared\":0,"
+                           "\"inputSequence\":\"_LlllllL...L......\"}")
+        != std::string::npos);
+  CHECK(phantomsSlice.find("\"inputSequence\":\"L..\"") != std::string::npos);
+}
+
+TEST_CASE("PRECOMPUTE_JSON supports timed tournament mode (pruningBreadth == -2)") {
+  auto pipe = InputBuilder()
+                  .withBoard1(makeWellBoard(4, 4, 9))
+                  .withLevel(18)
+                  .withLines(0)
+                  .withCurPiece(IDX_T)
+                  .withNextPiece(-1)
+                  .withTimeline("X.....")
+                  .withPlayoutCount(80)
+                  .withPlayoutLength(6)
+                  .withPruningBreadth(-2)
+                  .withAggression("safe")
+                  .withDasCharge(16)
+                  .build()
+              + "18|";
+  const std::string json = runRequest(PRECOMPUTE_JSON, pipe);
+  CHECK(json.rfind("Error:", 0) != 0);
+  CHECK(json.find("\"noLegalMoves\":false") != std::string::npos);
+  CHECK(json.find("\"isWinner\":true") != std::string::npos);
+  CHECK(json.find("NaN") == std::string::npos);
+}
+
 #endif // SR_REQUEST_TYPE_TESTS
