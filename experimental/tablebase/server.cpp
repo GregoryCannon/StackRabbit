@@ -266,7 +266,8 @@ void handleConnection(SocketFd fd, tb::ServerContext &ctx, const std::string &ht
 }
 
 void printUsage(FILE *stream, const char *prog) {
-  std::fprintf(stream, "Usage: %s [port] [path/to/file.tb.bin] [--nn=path/to/model.nn.bin]\n", prog);
+  std::fprintf(stream, "Usage: %s [port] [path/to/file.tb.bin] [--nn=path/to/model.nn.bin]\n",
+               prog);
 }
 
 } // namespace

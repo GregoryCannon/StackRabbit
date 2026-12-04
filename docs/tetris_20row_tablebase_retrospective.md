@@ -1113,6 +1113,45 @@ Replaying 2,000 normal blended moves and 120 all-out/ply-3 blended moves on **1 
 
 ---
 
+### Step 5.3c: Bringing `featureVersion = 3` & Iterative Bellman Digout Distillation to Level 18 (`97.2% → 99.3%` Goal, `-75%` Deaths)
+
+#### Glossary for Step 5.3c
+- **Dig Crisis Suite (`dig_suite_l18_500.dig.bin`):** A frozen benchmark of 500 independent Level 18 live 18-frame messy-board crises ("triple-misses," where no 1-ply, 2-ply, or bounded 3-ply sequence re-enters the 15-million-board tablebase). Every candidate neural network is scored over `500 × 4 = 2,000` paired episodes using the authoritative 15-million-board tablebase (`V_TB >= 6.0`, roughly 73% of empty-board value `8.26`) so no model can grade its own homework.
+- **Iterative Bellman Bootstrapping:** Repeatedly using the previous round's neural network at the leaves of exact multi-ply reaction-time Bellman searches (`harvest_dig_teacher_20row`) to generate cleaner messy-board training targets on fresh random seeds (`60M`, `61M`, `62M`) — propagating exact tablebase values outward into messy territory without any hand-crafted `eval.cpp` heuristics.
+- **`featureVersion = 3` (`335` inputs):** Appends 63 purely objective board-geometry and physics features (hole burial depth, hole-weight rows, alternating "Swiss cheese" hole shelves, signed column height differences, per-column well depth, all-height flat spots, and exact 10 Hz trajectory reachability excess) onto the 272 base features so a shallow ReLU network does not have to spend hidden units reconstructing basic geometry from raw board cells.
+- **Warm-Start Inertia:** When expanding a pre-trained 272-feature network to 335 features with zero-initialized weights on the new inputs, existing hidden units stay wired to raw pixels and under-use the new features. Training Round 1 **cold** from scratch at width `192 × 64` breaks this inertia, after which warm-starting Rounds 2–3 tightens clean-stack calibration.
+
+#### Why We Did This Next
+After unifying the Next-Box and No-Next-Box codebases (`T-U0` through `T-U6`), we had a clean opportunity to port the single biggest breakthrough from our No-Next-Box work — solving messy-board data starvation via `featureVersion = 3` (`335 × 192 × 64`) and pure-Bellman digout distillation — back into our live 18-frame Next-Box engine. Just like in No-Next-Box, our original Level 18 clean-stack NNUE (`l18_rt2_15m_128x64.nn.bin`) dropped every playable out-of-tablebase child from supervision, leaving it largely blind when forced to dig out of holes (`33.2%` standalone recovery on the new Level 18 Dig Crisis Suite).
+
+#### 3-Round Digout Progression on `l18_rt2_15m` (`500 × 4 = 2,000` Paired Crisis Episodes, `V_TB >= 6.0`)
+
+We followed the exact winning recipe from our No-Next-Box campaign: width `192 × 64` (14 outputs for Level 18's 2 DAS buckets), Round 1 trained cold for 35 epochs (`12k` pure-Bellman teacher decisions, `digFrac = 0.50`), followed by warm-started Rounds 2 (`12k` decisions, `digFrac = 0.50`) and 3 (`16k` decisions, comparing `digFrac = 0.45` vs. `0.35`, 20 epochs, `lr = 8e-4 → 4e-5`). To keep local iteration fast, we screened Rounds 1–3 on the 1.3-minute Dig Crisis Suite (`nn-only` + `2-ply`) plus calibration/out-of-distribution health gates, deferring the full `2,000`-game Level 18 validation benchmark until Round 3 finished.
+
+| Model (`l18_rt2_15m.tb.bin`, `rt = 18`) | Clean `valMAE` / `top1` | Dig Teacher Val `MAE` / `top1` | Dig `nn-only` (`0.6s`) | Dig `2-ply` (`~85s`) | Dig `3-ply[allout, k=6]` |
+|---|---:|---:|---:|---:|---:|
+| Baseline `v2` (`272 × 128 × 64`) | `0.0551` / `81.63%` | — | `33.20%` (`2.459`, `64.9%` top-out) | `68.35%` (`4.772`, `26.5%` top-out) | `85.90%` (`5.934`, `10.6%` top-out) |
+| Round 1 `v3` cold `35` ep (`digFrac = 0.50`) | `0.0916` / `74.68%` | `0.3688` / `66.07%` | `75.30%` (`5.129`, `17.9%` top-out) | `90.95%` (`6.278`, `7.45%` top-out) | — |
+| Round 2 `v3` warm `20` ep (`digFrac = 0.50`) | `0.0899` / `75.55%` | `0.2640` / `71.72%` | `83.00%` (`5.643`, `12.85%` top-out) | `93.35%` (`6.470`, `5.85%` top-out) | — |
+| **Round 3 `v3` warm `d45` (`l18_dig_r3_v3_192_warm`)** | `0.0833` / `76.42%` | `0.2380` / `71.85%` | **`85.75%`** (**`5.853`**, **`11.05%` top-out**) | **`93.60%`** (**`6.515`**, **`5.95%` top-out**) | — |
+| Round 3 `v3` warm `d35` (`l18_dig_r3_v3_192_d35`) | **`0.0796`** / **`76.99%`** | `0.2380` / **`72.52%`** | `84.70%` (`5.790`, `11.75%` top-out) | `93.35%` (`6.502`, `6.15%` top-out) | — |
+
+#### Full Level 18 `0 → 130` Validation (`2,000` Paired Games, `seed = 30,000,000`, `rt = 18`, `m = 0.10`)
+
+| Configuration (`l18_rt2_15m.tb.bin`) | Mean Score ± SE (`0 → 130`) | Delta vs. Baseline | `goal(130l)` | Deaths / 2,000 | Median / p90 | TRT | TB Hit | `allOut` / `ply3` | Wall Speed (`10T`) |
+|---|---:|---:|---:|---:|---|---:|---:|---:|---:|
+| Baseline `v2` `2-ply` | `613,478 ± 2,451` | — | `92.5%` | `150` | `638.0k / 678.7k` | `82.0%` | `96.02%` | `1.75% / —` | `1.485 ms/mv` |
+| **`R3 v3 192×64` `2-ply`** | **`635,689 ± 1,223`** | **`+22,211`** | **`99.0%`** | **`20` (`−86.7%`)** | `639.5k / 681.0k` | `82.4%` | `96.56%` | `1.04% / —` | `2.223 ms/mv` |
+| Baseline `v2` `3-ply[allout, k=6]` | `628,351 ± 1,686` | — | `97.2%` | `56` | `638.8k / 678.7k` | `82.1%` | `96.51%` | `1.23% / 1.70%` | `2.350 ms/mv` |
+| **`R3 v3 192×64` `3-ply[allout, k=6]`** | **`637,035 ± 1,187`** | **`+8,684`** | **`99.3%`** | **`14` (`−75.0%`)** | **`639.9k / 681.0k`** | **`82.5%`** | **`96.65%`** | **`0.95% / 1.47%`** | `3.345 ms/mv` |
+
+**Key Takeaways:**
+1. **Every search tier jumped a full rung on Level 18 too:** Standalone `1-ply` `nn-only` (`0.56s`, zero tablebase) leapt from `33.20% → 85.75%` crisis recovery — essentially matching our baseline 15-million-board `3-ply[allout, k=6]` engine (`85.90%`, `26.7 min`). On full Level 18 games, pure **`2-ply`** (`635,689`, **`99.0%` goal**, `20` deaths) easily beat baseline **`3-ply[allout, k=6]`** (`628,351`, `97.2%` goal, `56` deaths) by `+7,338` points while running faster.
+2. **`75%` fewer Level 18 deaths on `3-ply` (`99.3%` transition rate):** Cutting `0 → 130` deaths from `56` to just `14` out of `2,000` games (`+8,684` points in Level 18 alone, plus `+0.4%` TRT and higher tablebase hit rate) projects to roughly **`+16k – +20k`** on full `18 → 29` games (`~1.160M – 1.164M` mean, `~1.191M – 1.192M` median) purely from extra games surviving into Level 19+ — before even retraining the Level 18 tablebase or running the same `v3` digout pass on Level 19.
+3. **Clean convergence in 3 rounds with conservative calibration:** `2-ply` Dig Suite recovery climbed cleanly and plateaued right at Round 3 (`68.35% → 90.95% → 93.35% → 93.60%`), while out-of-distribution probes stayed strictly monotonic (`empty = 8.217`, `H12 = 6.538 > H14 = 2.515 > H16 = 0.559`) with conservative negative bias (`−0.025`, `34.8%` overestimation).
+
+---
+
 ## 12. Restructured Four-Horizon Roadmap (To Be Appended)
 
 - **Horizon 1 — Complete (Phase 2B, Pure Stationary L19 Next-Box Stacking, rt = 0, no DAS)**: Crushed every target with **20M boards (PerLine γ = 0.975) + selective runtime 3-ply**: **450,345 ± 2,676** (97.4% goal, 70.2% TRT, 94.6% hit, 0.470 ms/move, ply = 3[risk]), **449,257** at 0.204 ms/move (ply = 3[allout]), and **395,360 ± 6,769** (90.0% goal, 63.3% TRT, 6.14 ms/move) on live 18-frame DAS before V_RT.

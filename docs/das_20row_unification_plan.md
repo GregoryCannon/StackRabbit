@@ -271,9 +271,17 @@ Final cleanup so zero duplicate code remains in the repository.
 
 ## 3. Immediate Post-Merge Milestone (Unlocked Right After Phase U-6)
 
-Once Phase U-6 passes, we can immediately execute **Next-Box `v3` + Iterative Bellman Digout Distillation** (using either local Mac or Hetzner CCX via `remote_tb.sh`):
-1. Harvest **NB Dig Crisis Suites** (`dig_suite_l18_500.dig.bin` and `dig_suite_l19_500.dig.bin`, `seed = 40,000,000`, `rt = 18`) to establish baseline NB crisis recovery on `l18_rt2_15m` and `rt2_15m`.
-2. Run **Iterative Bellman Digout Bootstrapping (Rounds 1 → 3/4)** with `featureVersion = 3` (`335` inputs, `--h1=192 --h2=64` + `--h1=128 --h2=64` comparison) on:
-   - **L19 Stationary (`rt2_15m`, `level = 19`)**
-   - **L18 Stationary (`l18_rt2_15m`, `level = 18`)**
-3. Measure on the NB Dig Crisis Suites and then run the **Phase 5.4 Full `18 → 29` Exit Gate** (`seed = 30,000,000`), followed by **Phase 6 Untouched Held-Out (`seed = 700,000`)**.
+Once Phase U-6 passes, execute **Next-Box `v3` + Iterative Bellman Digout Distillation** (using either local Mac or Hetzner CCX via `remote_tb.sh`):
+1. **Level 18 Stationary (`l18_rt2_15m`, `level = 18`, `rt = 18`) — COMPLETE (local Mac `10T`, `data/l18/l18_dig_v3_log.txt`):**
+   - [x] Harvested `data/l18/dig_suite_l18_500.dig.bin` (`500` independent NB RT triple-miss states, `seed = 40,000,000`, `2,420` games, `20.7%` yield, `avgMaxH = 10.05`, `avgHoles = 3.83`, `96.8%` `fitsK16`).
+   - [x] Ran 3-round pure `eval.cpp`-free Iterative Bellman Bootstrapping (`335 × 192 × 64 → 14`, `featureVersion = 3`, `m = 0.10`, `--tier2-ply3-k2=3`, disjoint seeds `60M / 61M / 62M`):
+     - **R1 (`12k` dec, cold `35` ep, `digFrac = 0.50`):** `nn-only` `33.20% → 75.30%`, `2-ply` `68.35% → 90.95%` (`TopOut 26.45% → 7.45%`).
+     - **R2 (`12k` dec, warm `20` ep, `lr = 8e-4 → 4e-5`, `digFrac = 0.50`):** `nn-only` `83.00%`, `2-ply` `93.35%` (`TopOut 5.85%`).
+     - **R3 (`16k` dec, warm `20` ep, `lr = 8e-4 → 4e-5`, `digFrac = 0.45`, `l18_dig_r3_v3_192_warm.nn.bin`):** `nn-only` **`85.75%`** (`5.853`, `11.05%` TO — matching baseline `15M`-TB `3-ply` `85.90%`!), `2-ply` **`93.60%`** (`6.515`, `5.95%` TO), clean `valMAE = 0.0833`, strictly monotonic OOD (`empty = 8.217`, `H12 = 6.538 > H14 = 2.515 > H16 = 0.559`). *(Also saved `l18_dig_r3_v3_192_d35.nn.bin`, `valMAE = 0.0796`, `2-ply` `93.35%`.)*
+   - [x] **Paired `2,000g` Level 18 `0 → 130` Validation (`seed = 30,000,000`, `rt = 18`, `m = 0.10`):**
+     - `2-ply`: `613,478 ± 2,451` (`92.5%` goal, `150` deaths, `82.0%` TRT) → **`635,689 ± 1,223`** (**`+22,211`**, **`99.0%` goal**, `20` deaths [`-86.7%`], `82.4%` TRT, `96.56%` hit) — beating baseline `3-ply[allout, k=6]`!
+     - `3-ply[allout, k=6]`: `628,351 ± 1,686` (`97.2%` goal, `56` deaths, `82.1%` TRT) → **`637,035 ± 1,187`** (**`+8,684`**, **`99.3%` goal**, `14` deaths [`-75.0%`], `82.5%` TRT, `96.65%` hit, `allOut = 0.95%`).
+2. **Next:**
+   - [ ] Retrain the **Level 18 15M `V_RT` tablebase (`solve_rt_20row`)** using the new `v3` digout NNUE boundary to test whether improved messy-board boundary valuation lifts the tablebase itself.
+   - [ ] Harvest `dig_suite_l19_500.dig.bin` and run the same 3-round `v3` `192×64` Iterative Bellman Digout campaign on **L19 Stationary (`rt2_15m`, `level = 19`, `rt = 18`)**.
+   - [ ] Run the **Phase 5.4 Full `18 → 29` Exit Gate** (`seed = 30,000,000`), followed by **Phase 6 Untouched Held-Out (`seed = 700,000`)**.
