@@ -2391,7 +2391,7 @@ struct DistillSampleConfig20 {
   double recoverFrac = 0.25; // Mild epsilon-recovery rollouts (top-K perturbations)
   double recoverEpsilon = 0.08;
   double dangerFrac =
-      0.12; // High-stack/top-out exploration rollouts (uniform random perturbations)
+      0.15; // High-stack/top-out exploration rollouts (uniform random perturbations)
   double dangerEpsilon = 0.35;
   int exploreTopK = 4;
   double rolloutMargin = 0.6; // Margin used when guiding out-of-TB rollout steps with prior NN

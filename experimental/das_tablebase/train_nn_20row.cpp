@@ -65,8 +65,7 @@ void printUsage(FILE *stream, const char *prog) {
       "  --val-decisions=N        Max clean validation decisions (default 15000)\n"
       "  --recover-frac=F         Fraction of epsilon-recovery rollout games (default 0.25)\n"
       "  --recover-eps=F          Epsilon during recovery games (default 0.08)\n"
-      "  --danger-frac=F          Fraction of danger-zone rollout games (default 0.12 NB,\n"
-      "                           0.15 NNB)\n"
+      "  --danger-frac=F          Fraction of danger-zone rollout games (default 0.15)\n"
       "  --danger-eps=F           Epsilon during danger-zone games (default 0.35)\n"
       "  --rollout-margin=F       Partial-OUT margin when --guide-nn is set (default 0.6\n"
       "                           stationary, 0.09 for SRNNF001 guide)\n"
@@ -133,7 +132,6 @@ int main(int argc, char **argv) {
   bool hasDigValMod = false;
 
   int valDecisions = 15000;
-  bool hasDangerFrac = false;
   bool hasRolloutMargin = false;
   bool hasHuberDelta = false;
   bool hasTemp = false;
@@ -298,7 +296,6 @@ int main(int argc, char **argv) {
         fprintf(stderr, "Error: invalid --danger-frac\n");
         return 1;
       }
-      hasDangerFrac = true;
       continue;
     }
     if (tryPrefix(arg, "--danger-eps=", val)) {
@@ -667,9 +664,6 @@ int main(int argc, char **argv) {
     fprintf(stderr,
             "Error: --dig-teacher is supported only for stationary SRTBV004 or SRTBN002 --tb\n");
     return 1;
-  }
-  if (isNnbTb && !hasDangerFrac) {
-    sampleCfg.dangerFrac = 0.15;
   }
   if (sampleCfg.recoverFrac + sampleCfg.dangerFrac > 1.0 + 1e-9) {
     fprintf(stderr, "Error: --recover-frac + --danger-frac (%.3f) must be <= 1.0\n",
