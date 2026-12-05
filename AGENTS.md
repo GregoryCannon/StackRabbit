@@ -58,6 +58,9 @@ rebuilding on disk does not update it. Rebuild and restart `live_game_server`
   the diff. Launch them *in parallel* while smoke tests or long training/solve jobs run
   so review adds zero wall-clock delay, fix HIGH/MEDIUM findings before launching the
   next iteration, and record review sign-off explicitly in the plan doc checklist.
+  Whenever a review (code or plan) leads to a substantial redesign, audit the revised
+  design with a **fresh** independent reviewer subagent rather than asking the reviewer
+  that proposed the redesign to sign off on its own work.
 - **Mandatory Section 0 pre-flight check before any tablebase run (interactive or autonomous).**
   Before proposing or launching any `generate_20row`, `solve_20row`, `solve_rt_20row`,
   `solve_fh_20row`, `train_nn_20row`, or `benchmark_20row` command, re-read Section 0
