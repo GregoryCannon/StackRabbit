@@ -57,6 +57,7 @@ Check **every** item below before proposing or launching any `generate_20row`, `
 ### Standard Training Strategy (Unified `NB` & `NNB`)
 
 All future stationary tablebase and neural network training runs (both `NB` and `NNB`, any level, any `γ`) **MUST** follow the single authoritative playbook in **[docs/universal_tb_training_strategy.md](universal_tb_training_strategy.md)**:
+- **Boring discipline (no clever shortcuts):** Do not try to be fancy, do not try to outsmart the process, and do not skip or rearrange steps to shave wall-clock time. Run the exact standard pipeline end-to-end every time.
 - **Strict `(mode, level, γ)` isolation:** never cross-wire TBs, NNUEs, or digout teachers across different `(mode, level, γ)` (only unlabeled `.states.bin` may be reused across `γ`).
 - **One architecture & loss everywhere:** `v3 256×64` with `--val-weight=3.0 --child-val-weight=3.0 --rank-weight=1.5 --huber-delta=0.25 --max-decisions=1000000` (unified `--danger-frac=0.15` default).
 - **One two-phase loop:** Phase 1 monotonic same-regime `TB` convergence from hard `V_out = 0` (`|E_k − E_{k-1}| <= 0.15`) → Phase 2 full end-to-end 3-round pure-Bellman digout curriculum (`high --dig-frac 0.30/0.25 → low 0.05/0.10` polish) + final re-solve & matched `d10` polish.

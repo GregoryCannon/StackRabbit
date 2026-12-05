@@ -25,6 +25,8 @@ It replaces earlier ad-hoc per-step bridges and shortcut recipes after the lesso
 
 ## 2. Three Non-Negotiable Principles
 
+> **Operating Mantra:** Don't try to be fancy, don't try to outsmart the process, and don't try to skip steps. Every time we improvised a clever shortcut or cross-regime bridge to shave minutes off a cloud run, we lost hours instead. Run the exact pipeline below end-to-end, cleanly and boringly, every time.
+
 1. **Strict Regime Isolation (`(mode, level, γ)`):**
    - Never pass a `TB`, `NN`, or digout teacher trained for a *different* `(mode, level, γ)` into any solver or trainer.
    - **Retired permanently:** `0-frame → RT` boundary handoffs, cross-`γ` boundaries (e.g., `γ = 0.985 → 0.980`), `--init-scale`, cross-`γ` `--guide-nn`, and resuming a training curriculum midway from another regime's checkpoints.
