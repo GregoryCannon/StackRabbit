@@ -102,6 +102,16 @@ Starting from the converged `TB` and its clean baseline `NN_0` (same exact `(mod
 
 ---
 
-## 5. Note on Finite-Horizon Endgame Solves (`solve_fh_20row`)
+## 5. Sweeping & Bracketing `γ`
+
+Never guess a single `γ` and jump straight into an expensive `15M` run — whether on a brand-new regime or when re-bracketing after a major boundary upgrade (e.g., guessing `0.980` when the true peak could be `0.978` or `0.982`).
+
+- **Always bracket `γ` at `5M` first using the exact same Universal Strategy** (`~3×` faster per solve than `15M`, reusing the same `5M` `.states.bin` across candidates, with zero `0-frame` or `v2` proxies).
+- **Test a 3-point bracket** spanning the plausible range (e.g., `0.975 / 0.980 / 0.985`) on paired `1,000g–2,000g` validation (`seed = 30,000,000`). If the peak lands on an endpoint, extend one step; if two adjacent points are far apart in Tetris rate/survival, bisect between them (e.g., `0.978` or `0.982`) while still at `5M`.
+- **Promote only the proven winner to `15M`:** Because `15M` has slightly higher TB hit rate than `5M` (`~95–97%` vs. `~92–94%`), `15M` experiences slightly less boundary margin drag and plays marginally more aggressively — break close ties at `5M` slightly toward the higher (safer) `γ` when scaling to `15M`.
+
+---
+
+## 6. Note on Finite-Horizon Endgame Solves (`solve_fh_20row`)
 
 Finite-horizon killscreen/endgame tablebases (`SRTBS001`, e.g., `L = 229 → 210` with exact terminal `0.0` at `L = 230`) use single-pass backward induction rather than a stationary fixed-point loop, so Phase 1 does not apply. They still follow Principle 1 (strict regime isolation), Principle 2 (value-focused `v3 256×64` `NN` distillation), and all Universal Health Gates above.
