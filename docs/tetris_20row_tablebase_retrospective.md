@@ -7,6 +7,7 @@ This retrospective documents how we transferred our Hybrid Tablebase + Neural Ne
 Everything so far lives in pure C++17 under `experimental/das_tablebase/`, leaving StackRabbit's production `src/` engine and our earlier `experimental/tablebase/` code completely untouched. Every training, validation, and held-out benchmark uses disjoint random seeds (seed = 10,000,000+ for training/state generation, seed = 30,000,000 for validation tuning and mid-project comparisons, and seed = 700,000 reserved strictly for untouched final held-out scores).
 
 Companion documents:
+- [docs/universal_tb_training_strategy.md](universal_tb_training_strategy.md) — unified `NB` & `NNB` tablebase and neural network training strategy (strict regime isolation, `v3 256×64` standard recipe, monotonic convergence + full 3-round pure-Bellman digout curriculum).
 - [docs/tetris_20row_tablebase_plan.md](tetris_20row_tablebase_plan.md) — engineering plan, locked design decisions, and phase checklists.
 - [docs/tetris_20row_tablebase_handoff.md](tetris_20row_tablebase_handoff.md) — transfer specification from the 4×10 tablebase project.
 - [docs/small_tablebase_improvement_retrospective.md](small_tablebase_improvement_retrospective.md) — empirical 4×10 small-tablebase breakthroughs (Soft-Boundary Modified Policy Iteration, error-weighted state selection, and why we dropped self-play reinforcement learning).

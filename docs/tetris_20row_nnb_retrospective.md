@@ -2,7 +2,7 @@
 
 **Audience:** Humans reading about what we built, what worked, what failed, and why each design decision mattered.  
 **Scope:** Isolated Level 19 No-Next-Box engine (`experimental/das_tablebase/nnb/`, pure Delayed Auto Shift at 10 Hz, zero mid-air adjustments).  
-**Companion technical log:** [docs/tetris_20row_nnb_plan.md](tetris_20row_nnb_plan.md) (complete experiment ledger and exact command parameters) and [docs/remote_vm_compute.md](remote_vm_compute.md) (ephemeral cloud workflow).
+**Companion technical log:** [docs/tetris_20row_nnb_plan.md](tetris_20row_nnb_plan.md) (complete experiment ledger and exact command parameters), [docs/universal_tb_training_strategy.md](universal_tb_training_strategy.md) (unified Next-Box & No-Next-Box training strategy), and [docs/remote_vm_compute.md](remote_vm_compute.md) (ephemeral cloud workflow).
 
 ---
 

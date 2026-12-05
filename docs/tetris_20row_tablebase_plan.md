@@ -54,21 +54,13 @@ Check **every** item below before proposing or launching any `generate_20row`, `
 | **Fair Pass-1 & matched-guide gate** | Never judge a new objective's Pass-1 tablebase on a prior policy's state set + prior policy's NNUE as its final ceiling — on-policy state generation + matched NNUE distillation are mandatory before drawing negative conclusions, and never feed a pre-bug-fix NNUE as `--nn` into a post-fix state-gen round (distill a matched net first). If a Pass-1 probe is paused for practical ROI reasons, document the confounders explicitly as Future Work rather than declaring the method invalid. | Prematurely discarding valid techniques (e.g., `5M A + B + C` tested on stationary states + Arm D NNUE) due to Pass-1 off-policy confounders, or poisoning clean state gen with a pre-fix guide NNUE. *(Retro Sec. 11, 13)* |
 | **Unconditional paired metrics** | Judge arms on unconditional paired full-game mean score + low-variance mechanism metrics (`reach220`, `surv220→230`, `hit220-229`, `TRT`), never conditional milestone averages (`scoreAt220`) alone; remember paired SE on late-line divergences (`~800–1,200` pts) is much tighter than unpaired full-game SE (`±7,800`). | Conditional `scoreAt220` at `fhMin = 210` showed a deceptive `+1,260` bump driven by survivorship bias (4 fewer survivors) and line-crossing snapshot phase (`219 → 223` vs. `219 → 220`). *(Retro Sec. 11, 13)* |
 
-### Standard Training Playbook (Unified NB & NNB)
+### Standard Training Strategy (Unified `NB` & `NNB`)
 
-Keep training & distillation uniform across Next-Box (`NB`) and No-Next-Box (`NNB`) rather than improvising one-off bridges or shortcut loss configs:
-
-1. **One Standard NNUE Recipe (`train_nn_20row`, identical for NB & NNB):**
-   - **Always use value-focused Huber + mild ranking:** `--val-weight=3.0 --child-val-weight=3.0 --rank-weight=1.5 --huber-delta=0.25 --max-decisions=1000000 --val-decisions=15000 --danger-frac=0.20 --danger-eps=0.40`. Do not fall back to legacy value-diluted (`vw=1, rw=4, delta=0.50`) 30-epoch runs.
-   - **Production / Digout NNUE (`v3` `256×64`, default for all real NB & NNB models):** harvest `12k–16k` pure-Bellman digout teacher (`harvest_dig_teacher_20row`, disjoint seeds, `--tier2-ply3-k2=3`) → train `--feature-version=3 --h1=256 --h2=64` (cold `40 ep` R1 to break `v2 → v3` inertia; warm `20–25 ep` `d20..d30` on R2+) → run mandatory low-LR (`3e-4 → 1.5e-5`) low-`digFrac` (`0.05–0.10`) calibration polish before using as `--boundary-nn`.
-   - **Temporary Bootstrap NNUE (`128×64`, only before digout exists on a new `γ`/level):** `50 ep` symmetric with the same `vw=3, cvw=3, rw=1.5, delta=0.25` + `1.0M` decisions (omit `--guide-nn` unless strictly scale-matched); if `Messy p95/p99` still exceeds the solver margin, run a `15 ep` warm asymmetric LCB polish (`--overest-weight=4.0`, `lr = 5e-4 → 2e-5`) before solving.
-2. **Three Canonical Tablebase Solve Patterns (NB & NNB):**
-   - **Pattern A — Same-`γ` Boundary Upgrade (`v2 → v3` on existing TB):** `--init=<old TB>`, `--boundary-nn=<polished v3 NNUE>`, `--boundary-margin=ceil(3 × valMAE)` (single pass), followed by a `20 ep` `d10` matched NNUE polish.
-   - **Pattern B — Re-Bracketing `γ` on an Existing Regime:** solve target `γ` directly with a boundary obeying `E_bound - m <= E_target` (never an unscaled higher-`γ` boundary). For **NB**, solve fast 0-frame target `γ` (`solve_20row`) first → distill a tail-checked Standard NNUE → run `solve_rt_20row` (`--init=<0f TB>`, ensuring `E_bound - m <= E_target` across the 0f → RT gap). For **NNB**, run directly in 1-bucket `solve_20row`.
-   - **Pattern C — Brand-New Level/Mode From Scratch:** `2–3` fast `PerPiece γ = 0.995` rounds (`5M`, drop `eval.cpp` after R0/R1, dynamic `m >= 3× valMAE`, min `0.60`) → downward-scaled `PerLine` target `γ` (`1–2` rounds) → (if NB) port to `solve_rt_20row` via Pattern B → scale to `15M` pure `visits >= 2` → upgrade to `v3` via Pattern A.
-3. **One Universal Boundary & Solve Gate (NB & NNB):**
-   - **Pre-solve (`--boundary-nn`):** (1) `E_bound - m <= E_target`, (2) `m >= 3 × valMAE` and covers `Messy p95` with no extreme `Messy p99` tail spikes, (3) strictly monotonic OOD (`clean_H12 > clean_H14 >= clean_H16`).
-   - **Post-solve (`solve_*`):** (1) `maxVBoard` has `holes == 0` and `maxV < theoreticalMax` (plus `maxV <= 0f_maxV` on RT solves), (2) Soft-MC `z <= 3.5`, (3) Soft-MC `steps` has not collapsed vs. expected/prior in-TB length.
+All future stationary tablebase and neural network training runs (both `NB` and `NNB`, any level, any `γ`) **MUST** follow the single authoritative playbook in **[docs/universal_tb_training_strategy.md](universal_tb_training_strategy.md)**:
+- **Strict `(mode, level, γ)` isolation:** never cross-wire TBs, NNUEs, or digout teachers across different `(mode, level, γ)` (only unlabeled `.states.bin` may be reused across `γ`).
+- **One architecture & loss everywhere:** `v3 256×64` with `--val-weight=3.0 --child-val-weight=3.0 --rank-weight=1.5 --huber-delta=0.25 --max-decisions=1000000` (unified `--danger-frac=0.15` default).
+- **One two-phase loop:** Phase 1 monotonic same-regime `TB` convergence from hard `V_out = 0` (`|E_k − E_{k-1}| <= 0.15`) → Phase 2 full end-to-end 3-round pure-Bellman digout curriculum (`high --dig-frac 0.30/0.25 → low 0.05/0.10` polish) + final re-solve & matched `d10` polish.
+- **Universal health gates:** check `E_bound − m <= E_target`, `m >= max(3× valMAE, Messy_p95)`, monotonic OOD, `0h maxVBoard`, and Soft-MC `z <= 3.5` + healthy `steps` on every run.
 
 ---
 

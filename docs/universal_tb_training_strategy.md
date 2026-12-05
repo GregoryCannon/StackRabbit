@@ -1,0 +1,105 @@
+# Universal Tablebase & Neural Network Training Strategy (`NB` & `NNB`)
+
+This document defines the **single standard training strategy** for all stationary 20-row Nintendo Entertainment System Tetris tablebase (`TB`) and neural network (`NN`) projects — covering both **Next-Box (`NB`)** and **No-Next-Box (`NNB`)**, all levels (Level 18, Level 19, and future levels), and all discount factors (`γ`).
+
+It replaces earlier ad-hoc per-step bridges and shortcut recipes after the lessons documented in [postmortem_step_5_3e_g980.md](postmortem_step_5_3e_g980.md). For the underlying solver and data-hygiene invariants, read alongside **Section 0** of [tetris_20row_tablebase_plan.md](tetris_20row_tablebase_plan.md).
+
+---
+
+## 1. Glossary
+
+| Term | Plain-English Definition |
+|---|---|
+| **Tablebase (`TB`)** | Lookup table storing exact solved continuation values (`V`) for millions of common 20-row board states (typically `15M` pure `visits >= 2` states). |
+| **Neural Network (`NN`)** | Compact `v3` (`335` input features) `256×64` network distilled from a `TB` to score boards *outside* the `TB`. |
+| **Next-Box (`NB`) & No-Next-Box (`NNB`)** | Our two game modes: `NB` sees the next piece preview and solves live 18-frame reaction time (`RT`) via `solve_rt_20row`; `NNB` plays without next-piece preview via `solve_20row --play-mode=nnb`. |
+| **Reaction Time (`RT`)** | 18-frame human reaction delay simulated in live `NB` play (`solve_rt_20row`). |
+| **Discount Factor (`γ`)** | Per-line discount factor governing aggression vs. survival (higher `γ` raises equilibrium value `E[V(0)]` and favors survival). |
+| **Boundary `NN` & Safety Margin (`m`)** | Out-of-TB exits inside a solver are scored as `max(0, V_NN − m)`. The margin `m` guards against positive `NN` estimation errors causing spires or premature exits. |
+| **Mean Absolute Error (`MAE`) & Tail `p95` / `p99`** | `MAE` is average `NN` error on held-out boards; `Messy p95` and `Messy p99` are the 95th and 99th percentile *signed* positive errors (`pred − target`) on messy (`holes > 0` or `H > 8`) boards. |
+| **Digout Fraction (`--dig-frac`)** | Gradient weight given to pure-Bellman digout crisis teacher decisions relative to clean on-policy decisions during `NN` training. |
+| **Out-of-Distribution (`OOD`) Probes** | Sanity checks measuring `V_NN` on synthetic tall/dead stacks (`H = 12, 14, 16`) to confirm values decrease monotonically toward zero. |
+| **Soft Monte Carlo (`Soft-MC`) `z` & `steps`** | Post-solve 4,000-game check verifying solver self-consistency (`z <= 3.5`) and healthy in-TB run length (`steps` has not collapsed). |
+
+---
+
+## 2. Three Non-Negotiable Principles
+
+1. **Strict Regime Isolation (`(mode, level, γ)`):**
+   - Never pass a `TB`, `NN`, or digout teacher trained for a *different* `(mode, level, γ)` into any solver or trainer.
+   - **Retired permanently:** `0-frame → RT` boundary handoffs, cross-`γ` boundaries (e.g., `γ = 0.985 → 0.980`), `--init-scale`, cross-`γ` `--guide-nn`, and resuming a training curriculum midway from another regime's checkpoints.
+   - **Only allowed cross-`γ` reuse:** an unlabeled board state set (`.states.bin`) from the same `(mode, level)`, because board keys carry no `V` and no `γ`.
+2. **One Network Architecture & Loss Everywhere:**
+   - Always train **`v3 256×64`** (`--feature-version=3 --h1=256 --h2=64`) using value-focused Huber + mild ranking:
+     ```text
+     --val-weight=3.0 --child-val-weight=3.0 --rank-weight=1.5 --huber-delta=0.25
+     --max-decisions=1000000 --val-decisions=15000
+     ```
+   - Leave `--danger-frac` at the unified built-in default (`0.15` for both `NB` and `NNB`) unless an `OOD` probe fails monotonicity (in which case raise `--danger-eps=0.50`).
+   - **Retired permanently:** `v2`, `128×64` solver shortcuts, and legacy `vw=1, rw=4, delta=0.50` 30-epoch runs.
+3. **Always Run the Full End-to-End Curriculum:**
+   - Every production `TB + NN` runs the complete **Phase 2** 3-round digout + calibration polish curriculum from start to finish on its own converged `TB`. Never patch together half-finished checkpoints or borrow intermediate teachers from another run.
+
+---
+
+## 3. The Universal Two-Phase Pipeline
+
+Every stationary training task — whether `NB` or `NNB`, changing `γ`, upgrading a boundary, or starting a brand-new level — uses this exact two-phase pipeline:
+
+### Phase 1 — Monotonic Same-Regime `TB` Convergence
+*(Skip straight to **Phase 2** if you already have a converged `TB` and clean `NN` at this exact `(mode, level, γ)` — e.g., Steps `5.3c` and `5.3d`.)*
+
+- **State Set Setup:**
+  - If a `15M` pure `visits >= 2` `.states.bin` already exists for this `(mode, level)`, reuse it directly.
+  - For a brand-new level/mode with no `.states.bin`, start at `5M` pure `visits >= 2` states via `generate_20row`, refresh with `--merge-mode=compete` between rounds, and scale to `15M` via `--merge-mode=pin` (`< 94M` raw uniques/pass) once converged.
+- **Round 1 — Clean Hard-Boundary Seed (`V_out = 0`):**
+  1. Solve directly in the target regime (`solve_rt_20row` for `NB`, `solve_20row --play-mode=nnb` for `NNB`) with **no `--boundary-nn`** (`V_out = 0`).
+     - Zero `NN` evaluations (fast), zero spire risk, zero boundary cash-out risk.
+  2. Distill clean `NN_1` (`v3 256×64`, cold `50 ep`, `lr = 2e-3 → 5e-5`, standard loss, no digout teacher yet, no `--guide-nn`).
+- **Round `k >= 2` — Monotone Climb From Below:**
+  1. Solve `TB_k` in the exact same regime using `--init = TB_{k-1}` and `--boundary-nn = NN_{k-1}` with safety margin:
+     ```text
+     m = max(ceil(3.0 * valMAE, 0.01), ceil(Messy_p95, 0.01))
+     ```
+  2. Distill clean `NN_k` (`v3 256×64`, `50 ep` cold or `30 ep` warm from `NN_{k-1}`, standard loss, `--guide-nn = NN_{k-1}`).
+- **Phase 1 Stopping Rule:** Stop Phase 1 once `|E_k − E_{k-1}| <= 0.15`.
+  - Because `0 < E_1 < E_2 < ... → E*` climbs monotonically from below, `E_bound − m <= E_target` holds **automatically by construction** on every round, eliminating premature boundary exits and `0-frame → RT` reachability cliffs.
+
+### Phase 2 — Full 3-Round Pure-Bellman Digout Curriculum + Final Re-Solve
+Starting from the converged `TB` and its clean baseline `NN_0` (same exact `(mode, level, γ)`), run all 8 steps end-to-end (never resuming midway from another regime). All training steps below use `--feature-version=3 --h1=256 --h2=64 --max-decisions=1000000 --val-decisions=15000 --val-weight=3.0 --child-val-weight=3.0 --rank-weight=1.5 --huber-delta=0.25 --dig-rank-source=bellman --dig-val-mod=12`:
+
+| Step | Tool & Inputs | Exact Schedule / Settings | Purpose |
+|---|---|---|---|
+| **1. R1 Harvest (`T1`)** | `harvest_dig_teacher_20row` (`TB + NN_0`) | `12k` decisions, `seed = 60M`, `--tier2-ply3-k2=3`, `--out-margin=0.10` | Collects out-of-TB crisis boards and labels exact 2–3 ply pure-Bellman digout values & moves. |
+| **2. R1 Train (`NN_1`)** | **Cold** `train_nn_20row` (`--guide-nn=NN_0`, no `--init-nn`) | `40 ep`, `lr = 2e-3 → 1e-4`, `T1`, **`--dig-frac=0.30`** | Cold start wires hidden units cleanly into `v3` hole/surface features; high `--dig-frac` builds strong digout skill. |
+| **3. R2 Harvest (`T2`)** | `harvest_dig_teacher_20row` (`TB + NN_1`) | `12k` decisions, **disjoint `seed = 61M`** | Stronger `NN_1` leaves yield much more accurate crisis teacher targets. |
+| **4. R2 Train (`NN_2`)** | **Warm** `train_nn_20row` (`--init-nn=NN_1`, `--guide-nn=NN_1`) | `25 ep`, `lr = 8e-4 → 4e-5`, `T2`, **`--dig-frac=0.30`** | Deepens digout recovery on sharper R2 labels. |
+| **5. R3 Harvest (`T3`)** | `harvest_dig_teacher_20row` (`TB + NN_2`) | **`16k`** decisions, **disjoint `seed = 62M`** | Largest, highest-accuracy final digout teacher dataset. |
+| **6. R3 Train (`NN_3`)** | **Warm** `train_nn_20row` (`--init-nn=NN_2`, `--guide-nn=NN_2`) | `25 ep`, `lr = 6e-4 → 3e-5`, `T3`, **`--dig-frac=0.25`** | Peaks raw digout skill (`nn-only` and `2-ply` crisis recovery). |
+| **7. Calibration Polish (`NN_pol`)** | **Warm** `train_nn_20row` (`--init-nn=NN_3`, `--guide-nn=NN_3`) | `30–35 ep`, low `lr = 3.5e-4 → 1.5e-5`, `T3`, **`--dig-frac=0.05` (or `0.10`)** | Preserves digout skill while tightening clean/overall `valMAE` and `Messy p95` so one `NN` excels at both runtime play and solver boundary duties. |
+| **8. Final Re-Solve & Matched Polish** | `solve_*` (`--init=TB`, `--boundary-nn=NN_pol`) → `train_nn_20row` (`NN_final`) | Solver `m = max(ceil(3*valMAE), ceil(Messy_p95))`; then `20 ep`, `lr = 3e-4 → 1.5e-5`, **`--dig-frac=0.10`** (`T3` if `|ΔE| <= 0.10`, else fresh `16k` harvest `seed = 63M` on `TB_final`) | Propagates the upgraded `v3` boundary back into the `TB` and aligns the final `NN` to `TB_final`. |
+
+- After each training step (`2`, `4`, `6`, `7`, `8`), run `dig_benchmark_20row` on that regime's held-out 500-state Dig Suite (`seed = 50M`) and check `OOD` monotonicity.
+- **State-Set Refresh Check:** After Step 8, evaluate paired full-game benchmarks (`seed = 30,000,000`). If in-TB hit rate drops below `94.5%`, refresh `.states.bin` via `generate_20row --merge-mode=compete` and re-run Step 8 once.
+
+---
+
+## 4. Universal Health Gates (Mandatory on Every Run)
+
+1. **Pre-Solve Gate (before any `solve_*` uses `--boundary-nn`):**
+   - Exact same `(mode, level, γ)` as the solver.
+   - `E_bound − m <= E_target` (never pay more to exit the `TB` than to stay inside it).
+   - `m >= max(3 × valMAE, Messy_p95)` and no extreme `Messy p99` tail spike.
+   - Strictly monotonic `OOD` probes (`clean_H12 > clean_H14 >= clean_H16`, near or below `0`).
+2. **Post-Solve Gate (after every `solve_*`):**
+   - `maxVBoard` has `holes == 0` and `maxV < theoreticalMax` (no spires).
+   - `Soft-MC` `z <= 3.5`.
+   - `Soft-MC` `steps` has not collapsed compared to prior/expected in-TB length.
+3. **Pre-Launch Autonomous / Cloud Gate ([AGENTS.md](../AGENTS.md)):**
+   - Before launching any multi-step cloud or autonomous run, run **3 parallel independent read-only review subagents** covering (1) Logic & compliance with this strategy + Section 0, (2) Time & compute efficiency, and (3) Script & command-line correctness.
+
+---
+
+## 5. Note on Finite-Horizon Endgame Solves (`solve_fh_20row`)
+
+Finite-horizon killscreen/endgame tablebases (`SRTBS001`, e.g., `L = 229 → 210` with exact terminal `0.0` at `L = 230`) use single-pass backward induction rather than a stationary fixed-point loop, so Phase 1 does not apply. They still follow Principle 1 (strict regime isolation), Principle 2 (value-focused `v3 256×64` `NN` distillation), and all Universal Health Gates above.
