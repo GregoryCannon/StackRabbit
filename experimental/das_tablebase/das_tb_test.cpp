@@ -6,8 +6,8 @@
 #include "core_20row.hpp"
 #include "das_rt_move_gen.hpp"
 #include "das_rt_move_gen_ref.hpp"
-#include "dig_suite_20row.hpp"
-#include "dig_teacher_20row.hpp"
+#include "dig_benchmark_dataset_20row.hpp"
+#include "out_of_tb_teacher_20row.hpp"
 #include "eval_adapter.hpp"
 #include "inspector_routes.hpp"
 #include "nnb_search_20row.hpp"
@@ -10148,15 +10148,15 @@ TEST_CASE("SRDIG002 & SRDIGT02 layouts, round-trip, legacy SRDIG001/SRDIGT01 com
   } cleanup{tmpDir};
 
   // Exact zero-padding binary layout contracts.
-  CHECK(sizeof(das::DigSuiteHeaderV1) == 48U);
+  CHECK(sizeof(das::DigDatasetHeaderV1) == 48U);
   CHECK(sizeof(das::DigState20V1) == 48U);
-  CHECK(sizeof(das::DigSuiteHeaderV2) == 72U);
+  CHECK(sizeof(das::DigDatasetHeaderV2) == 72U);
   CHECK(sizeof(das::DigState20) == 52U);
-  CHECK(sizeof(das::DigTeacherHeaderV1) == 64U);
-  CHECK(sizeof(das::DigTeacherDecisionRecV1) == 60U);
-  CHECK(sizeof(das::DigTeacherHeaderV2) == 88U);
-  CHECK(sizeof(das::DigTeacherDecisionRec) == 64U);
-  CHECK(sizeof(das::DigTeacherMoveRec) == 56U);
+  CHECK(sizeof(das::OutOfTbTeacherHeaderV1) == 64U);
+  CHECK(sizeof(das::OutOfTbTeacherDecisionRecV1) == 60U);
+  CHECK(sizeof(das::OutOfTbTeacherHeaderV2) == 88U);
+  CHECK(sizeof(das::OutOfTbTeacherDecisionRec) == 64U);
+  CHECK(sizeof(das::OutOfTbTeacherMoveRec) == 56U);
 
   das::MoveSearchConfig mcfg{};
   mcfg.gravity = das::GRAVITY_L19;
@@ -10199,15 +10199,15 @@ TEST_CASE("SRDIG002 & SRDIGT02 layouts, round-trip, legacy SRDIG001/SRDIGT01 com
     sNb.maxHeight = 12U;
     sNb.numHoles = das::countBoardHoles20(messyRows);
     sNb.sourceGame = 77U;
-    const auto hdrNb = das::makeDigSuiteHeaderRt(1U, tbV4, 40000000ULL);
+    const auto hdrNb = das::makeDigDatasetHeaderRt(1U, tbV4, 40000000ULL);
     const std::string pNb = (tmpDir / "suite_nb.dig.bin").string();
-    REQUIRE(das::writeDigSuite(pNb, hdrNb, {sNb}, &err));
+    REQUIRE(das::writeDigDataset(pNb, hdrNb, {sNb}, &err));
 
-    das::DigSuiteHeaderV2 loadHdr{};
+    das::DigDatasetHeaderV2 loadHdr{};
     std::vector<das::DigState20> loadStates;
-    REQUIRE(das::loadDigSuite(pNb, loadHdr, loadStates, &err));
+    REQUIRE(das::loadDigDataset(pNb, loadHdr, loadStates, &err));
     CHECK(static_cast<das::PlayMode>(loadHdr.playMode) == das::PlayMode::NextBox);
-    CHECK(das::digSuiteHeaderMatchesRtTb(loadHdr, tbV4, &err));
+    CHECK(das::digDatasetHeaderMatchesRtTb(loadHdr, tbV4, &err));
     REQUIRE(loadStates.size() == 1U);
     CHECK(loadStates[0].nextPiece == 4);
     CHECK(loadStates[0].dasCharge == 12);
@@ -10215,21 +10215,21 @@ TEST_CASE("SRDIG002 & SRDIGT02 layouts, round-trip, legacy SRDIG001/SRDIGT01 com
     // Hostile MoveSearchConfig / rt / dpadGapFrames / numDasBuckets mismatches.
     das::TablebaseHeaderV4 badRt = tbV4;
     badRt.reactionTimeFrames = 15U;
-    CHECK(!das::digSuiteHeaderMatchesRtTb(loadHdr, badRt, &err));
+    CHECK(!das::digDatasetHeaderMatchesRtTb(loadHdr, badRt, &err));
     das::TablebaseHeaderV4 badGap = tbV4;
     badGap.dpadGapFrames = 3U;
-    CHECK(!das::digSuiteHeaderMatchesRtTb(loadHdr, badGap, &err));
+    CHECK(!das::digDatasetHeaderMatchesRtTb(loadHdr, badGap, &err));
     das::TablebaseHeaderV4 badFlags = tbV4;
     badFlags.moveFlags ^= das::TB_V4_MOVE_QUICKTAPS;
-    CHECK(!das::digSuiteHeaderMatchesRtTb(loadHdr, badFlags, &err));
+    CHECK(!das::digDatasetHeaderMatchesRtTb(loadHdr, badFlags, &err));
     das::TablebaseHeaderV4 badK = tbV4;
     badK.numDasBuckets = 3U;
-    CHECK(!das::digSuiteHeaderMatchesRtTb(loadHdr, badK, &err));
+    CHECK(!das::digDatasetHeaderMatchesRtTb(loadHdr, badK, &err));
 
     // Legacy SRDIG001 backward-compat loading.
-    das::DigSuiteHeaderV1 v1Hdr{};
-    std::memcpy(v1Hdr.magic, das::DIG_SUITE_V1_MAGIC, 8);
-    v1Hdr.version = das::DIG_SUITE_V1_VERSION;
+    das::DigDatasetHeaderV1 v1Hdr{};
+    std::memcpy(v1Hdr.magic, das::DIG_DATASET_V1_MAGIC, 8);
+    v1Hdr.version = das::DIG_DATASET_V1_VERSION;
     v1Hdr.count = 1U;
     v1Hdr.level = 19U;
     v1Hdr.rngMode = static_cast<uint32_t>(das::RngMode::Nes);
@@ -10252,23 +10252,23 @@ TEST_CASE("SRDIG002 & SRDIGT02 layouts, round-trip, legacy SRDIG001/SRDIGT01 com
       out.write(reinterpret_cast<const char *>(&v1Hdr), sizeof(v1Hdr));
       out.write(reinterpret_cast<const char *>(&v1St), sizeof(v1St));
     }
-    das::DigSuiteHeaderV2 upHdr{};
+    das::DigDatasetHeaderV2 upHdr{};
     std::vector<das::DigState20> upStates;
-    REQUIRE(das::loadDigSuite(pV1, upHdr, upStates, &err));
+    REQUIRE(das::loadDigDataset(pV1, upHdr, upStates, &err));
     CHECK(static_cast<das::PlayMode>(upHdr.playMode) == das::PlayMode::NoNextBox);
     REQUIRE(upStates.size() == 1U);
     CHECK(upStates[0].curPiece == 2);
     CHECK(upStates[0].prevPiece == 5);
     CHECK(upStates[0].nextPiece == -1);
     CHECK(upStates[0].dasCharge == static_cast<int8_t>(das::DAS_MAX_CHARGE));
-    CHECK(!das::digSuiteHeaderMatchesRtTb(upHdr, tbV4, &err));
+    CHECK(!das::digDatasetHeaderMatchesRtTb(upHdr, tbV4, &err));
   }
 
   // 2. SRDIGT02 NB RT & NNB round-trip, regime checks, and legacy SRDIGT01 compat + nnbMode!=7.
   {
-    das::DigTeacherDataset dsRt{};
-    dsRt.header = das::makeDigTeacherHeaderRt(1U, 1U, tbV4, 60000000ULL);
-    das::DigTeacherDecisionRec dRt{};
+    das::OutOfTbTeacherDataset dsRt{};
+    dsRt.header = das::makeOutOfTbTeacherHeaderRt(1U, 1U, tbV4, 60000000ULL);
+    das::OutOfTbTeacherDecisionRec dRt{};
     std::memcpy(dRt.rows, messyRows, sizeof(dRt.rows));
     dRt.moveOffset = 0U;
     dRt.moveCount = 1U;
@@ -10278,10 +10278,10 @@ TEST_CASE("SRDIG002 & SRDIGT02 layouts, round-trip, legacy SRDIG001/SRDIGT01 com
     dRt.crisisTier = 2U;
     dRt.sourceGame = 42U;
     dRt.vParentBellman = 3.25f;
-    das::DigTeacherMoveRec mRt{};
+    das::OutOfTbTeacherMoveRec mRt{};
     std::memcpy(mRt.afterRows, messyRows, sizeof(mRt.afterRows));
     mRt.linesCleared = 0U;
-    mRt.flags = das::DIG_MOVE_FLAG_SUPERVISED;
+    mRt.flags = das::OUT_OF_TB_MOVE_FLAG_SUPERVISED;
     mRt.endingDasBucket = 1U;
     mRt.contBellman = 3.25f;
     mRt.qBellman = 3.25f;
@@ -10289,36 +10289,36 @@ TEST_CASE("SRDIG002 & SRDIGT02 layouts, round-trip, legacy SRDIG001/SRDIGT01 com
     dsRt.moves.push_back(mRt);
 
     const std::string pRt = (tmpDir / "teacher_rt.digt.bin").string();
-    REQUIRE(das::writeDigTeacherDataset(pRt, dsRt, &err));
-    das::DigTeacherDataset loadedRt{};
-    REQUIRE(das::loadDigTeacherDataset(pRt, loadedRt, &err));
-    CHECK(das::digTeacherHeaderMatchesRtTb(loadedRt.header, tbV4, &err));
-    CHECK(!das::digTeacherHeaderMatchesNnbTb(loadedRt.header, tbNnb, &err));
+    REQUIRE(das::writeOutOfTbTeacherDataset(pRt, dsRt, &err));
+    das::OutOfTbTeacherDataset loadedRt{};
+    REQUIRE(das::loadOutOfTbTeacherDataset(pRt, loadedRt, &err));
+    CHECK(das::outOfTbTeacherHeaderMatchesRtTb(loadedRt.header, tbV4, &err));
+    CHECK(!das::outOfTbTeacherHeaderMatchesNnbTb(loadedRt.header, tbNnb, &err));
 
     das::TablebaseHeaderV4 badRt = tbV4;
     badRt.reactionTimeFrames = 14U;
-    CHECK(!das::digTeacherHeaderMatchesRtTb(loadedRt.header, badRt, &err));
+    CHECK(!das::outOfTbTeacherHeaderMatchesRtTb(loadedRt.header, badRt, &err));
     das::TablebaseHeaderV4 badGap = tbV4;
     badGap.dpadGapFrames = 4U;
-    CHECK(!das::digTeacherHeaderMatchesRtTb(loadedRt.header, badGap, &err));
+    CHECK(!das::outOfTbTeacherHeaderMatchesRtTb(loadedRt.header, badGap, &err));
 
     // Legacy SRDIGT01 backward-compat loading + nnbMode != 7 transactional rejection.
-    das::DigTeacherHeaderV1 v1Hdr{};
-    std::memcpy(v1Hdr.magic, das::DIG_TEACHER_V1_MAGIC, 8);
-    v1Hdr.version = das::DIG_TEACHER_V1_VERSION;
+    das::OutOfTbTeacherHeaderV1 v1Hdr{};
+    std::memcpy(v1Hdr.magic, das::OUT_OF_TB_TEACHER_V1_MAGIC, 8);
+    v1Hdr.version = das::OUT_OF_TB_TEACHER_V1_VERSION;
     v1Hdr.numDecisions = 1U;
     v1Hdr.totalMoves = 1U;
     v1Hdr.level = 19U;
     v1Hdr.rngMode = static_cast<uint32_t>(das::RngMode::Nes);
     v1Hdr.discountMode = static_cast<uint32_t>(das::DiscountMode::PerLine);
-    v1Hdr.nnbMode = das::DIG_TEACHER_NNB_PIECE_MODE;
+    v1Hdr.nnbMode = das::OUT_OF_TB_TEACHER_NNB_PIECE_MODE;
     v1Hdr.reserved0 = 0U;
     v1Hdr.gamma = 0.975;
     v1Hdr.harvestSeed = 60000000ULL;
     v1Hdr.rolloutHorizon = 0U;
     v1Hdr.rolloutCount = 0U;
 
-    das::DigTeacherDecisionRecV1 v1Dec{};
+    das::OutOfTbTeacherDecisionRecV1 v1Dec{};
     std::memcpy(v1Dec.rows, messyRows, sizeof(v1Dec.rows));
     v1Dec.moveOffset = 0U;
     v1Dec.moveCount = 1U;
@@ -10328,10 +10328,10 @@ TEST_CASE("SRDIG002 & SRDIGT02 layouts, round-trip, legacy SRDIG001/SRDIGT01 com
     v1Dec.sourceGame = 7U;
     v1Dec.vParentBellman = 2.5f;
 
-    das::DigTeacherMoveRec v1Mv{};
+    das::OutOfTbTeacherMoveRec v1Mv{};
     std::memcpy(v1Mv.afterRows, messyRows, sizeof(v1Mv.afterRows));
     v1Mv.linesCleared = 0U;
-    v1Mv.flags = das::DIG_MOVE_FLAG_SUPERVISED;
+    v1Mv.flags = das::OUT_OF_TB_MOVE_FLAG_SUPERVISED;
     v1Mv.endingDasBucket = 0U;
     v1Mv.contBellman = 2.5f;
     v1Mv.qBellman = 2.5f;
@@ -10343,11 +10343,11 @@ TEST_CASE("SRDIG002 & SRDIGT02 layouts, round-trip, legacy SRDIG001/SRDIGT01 com
       out.write(reinterpret_cast<const char *>(&v1Dec), sizeof(v1Dec));
       out.write(reinterpret_cast<const char *>(&v1Mv), sizeof(v1Mv));
     }
-    das::DigTeacherDataset upDs{};
-    REQUIRE(das::loadDigTeacherDataset(v1GoodPath, upDs, &err));
+    das::OutOfTbTeacherDataset upDs{};
+    REQUIRE(das::loadOutOfTbTeacherDataset(v1GoodPath, upDs, &err));
     CHECK(static_cast<das::PlayMode>(upDs.header.playMode) == das::PlayMode::NoNextBox);
-    CHECK(das::digTeacherHeaderMatchesNnbTb(upDs.header, tbNnb, &err));
-    CHECK(!das::digTeacherHeaderMatchesRtTb(upDs.header, tbV4, &err));
+    CHECK(das::outOfTbTeacherHeaderMatchesNnbTb(upDs.header, tbNnb, &err));
+    CHECK(!das::outOfTbTeacherHeaderMatchesRtTb(upDs.header, tbV4, &err));
     REQUIRE(upDs.decisions.size() == 1U);
     CHECK(upDs.decisions[0].nextPiece == -1);
     CHECK(upDs.decisions[0].dasCharge == 16);
@@ -10362,13 +10362,13 @@ TEST_CASE("SRDIG002 & SRDIGT02 layouts, round-trip, legacy SRDIG001/SRDIGT01 com
       out.write(reinterpret_cast<const char *>(&v1Dec), sizeof(v1Dec));
       out.write(reinterpret_cast<const char *>(&v1Mv), sizeof(v1Mv));
     }
-    CHECK(!das::loadDigTeacherDataset(v1BadPath, upDs, &err));
+    CHECK(!das::loadOutOfTbTeacherDataset(v1BadPath, upDs, &err));
     CHECK(upDs.decisions.size() == 1U); // transactional
   }
 }
 
 TEST_CASE("NB RT Bellman teacher labeling parity (1-step, 2-step beam, uniform outMargin) and "
-          "per-move DigVal") {
+          "per-move OutOfTbVal") {
   namespace fs = std::filesystem;
   const fs::path tmpDir =
       fs::temp_directory_path()
@@ -10487,8 +10487,8 @@ TEST_CASE("NB RT Bellman teacher labeling parity (1-step, 2-step beam, uniform o
 
   // 1. Decision-wide uniform outMargin: all-OUT decision is unaffected by outMargin (0.50 == 0.0).
   das::RtBellmanLabelScratch sc;
-  das::DigTeacherDecisionRec recAllOutM0{}, recAllOutM5{};
-  std::vector<das::DigTeacherMoveRec> mvAllOutM0, mvAllOutM5;
+  das::OutOfTbTeacherDecisionRec recAllOutM0{}, recAllOutM5{};
+  std::vector<das::OutOfTbTeacherMoveRec> mvAllOutM0, mvAllOutM5;
   REQUIRE(das::labelDecisionRtBellman20(startBoard, curPiece, nextPiece, dasCharge, 1U, 10U,
                                         tbAllOut, nn, tables, 0.0, 0, sc, recAllOutM0, mvAllOutM0));
   REQUIRE(das::labelDecisionRtBellman20(startBoard, curPiece, nextPiece, dasCharge, 1U, 10U,
@@ -10503,8 +10503,8 @@ TEST_CASE("NB RT Bellman teacher labeling parity (1-step, 2-step beam, uniform o
 
   // 2. Mixed TB hit on ONE ply-2 leaf of sibling 0 forces uniform outMargin=0.50 on ALL siblings,
   //    AND matches an independent exact RtDecisionWorkspace 1-step RT Bellman calculation.
-  das::DigTeacherDecisionRec recMixed{};
-  std::vector<das::DigTeacherMoveRec> mvMixed;
+  das::OutOfTbTeacherDecisionRec recMixed{};
+  std::vector<das::OutOfTbTeacherMoveRec> mvMixed;
   REQUIRE(das::labelDecisionRtBellman20(startBoard, curPiece, nextPiece, dasCharge, 1U, 10U,
                                         tbMixedPly2, nn, tables, 0.50, 0, sc, recMixed, mvMixed));
   REQUIRE(mvMixed.size() == mvAllOutM0.size());
@@ -10545,8 +10545,8 @@ TEST_CASE("NB RT Bellman teacher labeling parity (1-step, 2-step beam, uniform o
   CHECK(checkedNonHitSibling);
 
   // 3. Tier 2/3 depth-consistent 2-step RT beam Bellman with k2 = 2 and -1e30 masking.
-  das::DigTeacherDecisionRec rec2Step{};
-  std::vector<das::DigTeacherMoveRec> mv2Step;
+  das::OutOfTbTeacherDecisionRec rec2Step{};
+  std::vector<das::OutOfTbTeacherMoveRec> mv2Step;
   REQUIRE(das::labelDecisionRtBellman20(startBoard, curPiece, nextPiece, dasCharge, 2U, 10U,
                                         tbMixedPly2, nn, tables, 0.10, 2, sc, rec2Step, mv2Step));
   REQUIRE(mv2Step.size() == mvMixed.size());
@@ -10589,7 +10589,7 @@ TEST_CASE("NB RT Bellman teacher labeling parity (1-step, 2-step beam, uniform o
         }
       } else {
         for (int o = 0; o < vpb; ++o) {
-          wsProbe2.q(j)[o] = das::DIG_RT_BEAM_MASK_SENTINEL;
+          wsProbe2.q(j)[o] = das::OUT_OF_TB_RT_BEAM_MASK_SENTINEL;
         }
         const double sc2 = rew2
                            + dFac2
@@ -10644,11 +10644,11 @@ TEST_CASE("NB RT Bellman teacher labeling parity (1-step, 2-step beam, uniform o
     CHECK(mv2Step[1].qBellman == doctest::Approx(static_cast<float>(expQ2)).epsilon(1e-5));
   }
 
-  // 4. splitDigTeacherToLabeled + evaluateDigTeacherSplit per-move effectiveOutIdx20 check.
+  // 4. splitOutOfTbTeacherToLabeled + evaluateOutOfTbTeacherSplit per-move effectiveOutIdx20 check.
   {
-    das::DigTeacherDataset ds{};
-    ds.header = das::makeDigTeacherHeaderRt(1U, 2U, tbMixedPly2.header(), 60000000ULL);
-    das::DigTeacherDecisionRec d{};
+    das::OutOfTbTeacherDataset ds{};
+    ds.header = das::makeOutOfTbTeacherHeaderRt(1U, 2U, tbMixedPly2.header(), 60000000ULL);
+    das::OutOfTbTeacherDecisionRec d{};
     std::memcpy(d.rows, startRows, sizeof(d.rows));
     d.moveOffset = 0U;
     d.moveCount = 2U;
@@ -10660,18 +10660,18 @@ TEST_CASE("NB RT Bellman teacher labeling parity (1-step, 2-step beam, uniform o
     d.vParentBellman = 3.0f;
     ds.decisions.push_back(d);
 
-    das::DigTeacherMoveRec m0{};
+    das::OutOfTbTeacherMoveRec m0{};
     std::memcpy(m0.afterRows, startRows, sizeof(m0.afterRows));
     m0.linesCleared = 0U;
-    m0.flags = das::DIG_MOVE_FLAG_SUPERVISED;
+    m0.flags = das::OUT_OF_TB_MOVE_FLAG_SUPERVISED;
     m0.endingDasBucket = 0U; // outIdx = 2 * 2 + 0 = 4
     m0.contBellman = 1.5f;
     m0.qBellman = 1.5f;
 
-    das::DigTeacherMoveRec m1{};
+    das::OutOfTbTeacherMoveRec m1{};
     std::memcpy(m1.afterRows, startRows, sizeof(m1.afterRows));
     m1.linesCleared = 0U;
-    m1.flags = das::DIG_MOVE_FLAG_SUPERVISED;
+    m1.flags = das::OUT_OF_TB_MOVE_FLAG_SUPERVISED;
     m1.endingDasBucket = 1U; // outIdx = 2 * 2 + 1 = 5
     m1.contBellman = 3.0f;
     m1.qBellman = 3.0f;
@@ -10681,8 +10681,8 @@ TEST_CASE("NB RT Bellman teacher labeling parity (1-step, 2-step beam, uniform o
 
     std::vector<das::LabeledDecision20> trainSplit, valSplit;
     std::vector<uint8_t> valTiers;
-    das::splitDigTeacherToLabeled(ds, das::DigRankSource::Bellman, 10U, trainSplit, valSplit,
-                                  &valTiers);
+    das::splitOutOfTbTeacherToLabeled(ds, das::OutOfTbRankSource::Bellman, 10U, trainSplit,
+                                      valSplit, &valTiers);
     CHECK(trainSplit.empty());
     REQUIRE(valSplit.size() == 1U);
     CHECK(valSplit[0].vStarDim == static_cast<uint8_t>(vpb));
@@ -10691,7 +10691,7 @@ TEST_CASE("NB RT Bellman teacher labeling parity (1-step, 2-step beam, uniform o
     CHECK(valSplit[0].moves[0].outIdx == static_cast<uint8_t>(das::rtValueIndex(2, 0, K)));
     CHECK(valSplit[0].moves[1].outIdx == static_cast<uint8_t>(das::rtValueIndex(2, 1, K)));
 
-    const auto rep = das::evaluateDigTeacherSplit(nn, valSplit, valTiers, gamma, discMode, 1);
+    const auto rep = das::evaluateOutOfTbTeacherSplit(nn, valSplit, valTiers, gamma, discMode, 1);
     float x[das::NN_MAX_INPUT_DIM];
     nn.extractInputFeatures(startRows, x);
     const double p0 = static_cast<double>(nn.forwardFeaturesOutput(x, das::rtValueIndex(2, 0, K)));
@@ -12670,14 +12670,14 @@ TEST_CASE("NNB Dig suite playability, SRDIG002/SRDIGT02 hostile guards, rollout 
     CHECK(plCheck.count >= 2);
     CHECK(!das::isPlayableDigStateNnb20(ply2DeadBoard, 0 /* I */, das::GRAVITY_L19));
 
-    const auto hdr = das::makeDigSuiteHeaderNnb(2U, 19, das::RngMode::Nes,
-                                                das::DiscountMode::PerLine, 0.95, 40000000ULL);
+    const auto hdr = das::makeDigDatasetHeaderNnb(2U, 19, das::RngMode::Nes,
+                                                  das::DiscountMode::PerLine, 0.95, 40000000ULL);
     const std::string path = (tmpDir / "test_nnb_dig.dig.bin").string();
     std::string err;
-    REQUIRE(das::writeDigSuite(path, hdr, {s0, s1}, &err));
-    das::DigSuiteHeaderV2 loadedHdr{};
+    REQUIRE(das::writeDigDataset(path, hdr, {s0, s1}, &err));
+    das::DigDatasetHeaderV2 loadedHdr{};
     std::vector<das::DigState20> loaded;
-    REQUIRE(das::loadDigSuite(path, loadedHdr, loaded, &err));
+    REQUIRE(das::loadDigDataset(path, loadedHdr, loaded, &err));
     CHECK(loadedHdr.count == 2U);
     REQUIRE(loaded.size() == 2U);
     CHECK(std::memcmp(&loaded[0], &s0, sizeof(s0)) == 0);
@@ -12687,22 +12687,22 @@ TEST_CASE("NNB Dig suite playability, SRDIG002/SRDIGT02 hostile guards, rollout 
     {
       das::DigState20 badBits = s0;
       badBits.rows[19] = 0x400U;
-      CHECK(!das::writeDigSuite(badPath, hdr, {badBits, s1}, &err));
+      CHECK(!das::writeDigDataset(badPath, hdr, {badBits, s1}, &err));
       das::DigState20 fullRow = s0;
       fullRow.rows[19] = das::FULL_ROW_MASK;
-      CHECK(!das::writeDigSuite(badPath, hdr, {fullRow, s1}, &err));
+      CHECK(!das::writeDigDataset(badPath, hdr, {fullRow, s1}, &err));
       das::DigState20 badPiece = s0;
       badPiece.curPiece = 7;
-      CHECK(!das::writeDigSuite(badPath, hdr, {badPiece, s1}, &err));
-      das::DigSuiteHeaderV2 badMagic = hdr;
+      CHECK(!das::writeDigDataset(badPath, hdr, {badPiece, s1}, &err));
+      das::DigDatasetHeaderV2 badMagic = hdr;
       badMagic.magic[7] = '9';
-      CHECK(!das::writeDigSuite(badPath, badMagic, {s0, s1}, &err));
-      das::DigSuiteHeaderV2 badRtField = hdr;
+      CHECK(!das::writeDigDataset(badPath, badMagic, {s0, s1}, &err));
+      das::DigDatasetHeaderV2 badRtField = hdr;
       badRtField.reactionTimeFrames = 1U;
-      CHECK(!das::writeDigSuite(badPath, badRtField, {s0, s1}, &err));
+      CHECK(!das::writeDigDataset(badPath, badRtField, {s0, s1}, &err));
     }
 
-    auto writeRaw = [&](const das::DigSuiteHeaderV2 &h, const std::vector<das::DigState20> &v,
+    auto writeRaw = [&](const das::DigDatasetHeaderV2 &h, const std::vector<das::DigState20> &v,
                         size_t extraBytes = 0) {
       std::ofstream out(badPath, std::ios::binary | std::ios::trunc);
       out.write(reinterpret_cast<const char *>(&h), sizeof(h));
@@ -12715,7 +12715,7 @@ TEST_CASE("NNB Dig suite playability, SRDIG002/SRDIGT02 hostile guards, rollout 
       }
     };
     auto checkHostilePreserves = [&]() {
-      CHECK(!das::loadDigSuite(badPath, loadedHdr, loaded, &err));
+      CHECK(!das::loadDigDataset(badPath, loadedHdr, loaded, &err));
       CHECK(loadedHdr.count == 2U);
       REQUIRE(loaded.size() == 2U);
       CHECK(std::memcmp(&loaded[0], &s0, sizeof(s0)) == 0);
@@ -12774,11 +12774,11 @@ TEST_CASE("NNB Dig suite playability, SRDIG002/SRDIGT02 hostile guards, rollout 
     }
   }
 
-  // 2. SRDIGT02 NNB hostile guards, Bellman vs Rollout rank-source, defensive tier=0 DigVal,
+  // 2. SRDIGT02 NNB hostile guards, Bellman vs Rollout rank-source, defensive tier=0 OutOfTbVal,
   //    and evalPostLockExpectimax2PlyBeam direct TB short-circuit.
   {
-    das::DigTeacherDataset ds{};
-    das::DigTeacherDecisionRec d0{};
+    das::OutOfTbTeacherDataset ds{};
+    das::OutOfTbTeacherDecisionRec d0{};
     d0.rows[18] = 0x3F0U;
     d0.rows[19] = 0x3E0U;
     d0.moveOffset = 0U;
@@ -12791,7 +12791,7 @@ TEST_CASE("NNB Dig suite playability, SRDIG002/SRDIGT02 hostile guards, rollout 
     d0.sourceGame = 0U;
     d0.vParentBellman = 2.1f;
 
-    das::DigTeacherDecisionRec d1{};
+    das::OutOfTbTeacherDecisionRec d1{};
     for (int r = 8; r < das::BOARD_ROWS; ++r) {
       d1.rows[r] = (r == 8) ? 0x3FEU : 0x2AAU;
     }
@@ -12805,46 +12805,46 @@ TEST_CASE("NNB Dig suite playability, SRDIG002/SRDIGT02 hostile guards, rollout 
     d1.sourceGame = 1U;
     d1.vParentBellman = 1.4f;
 
-    das::DigTeacherMoveRec m0{};
+    das::OutOfTbTeacherMoveRec m0{};
     m0.afterRows[19] = 0x3E0U;
     m0.linesCleared = 1U;
-    m0.flags = das::DIG_MOVE_FLAG_IN_TB | das::DIG_MOVE_FLAG_SUPERVISED;
+    m0.flags = das::OUT_OF_TB_MOVE_FLAG_IN_TB | das::OUT_OF_TB_MOVE_FLAG_SUPERVISED;
     m0.contBellman = 2.10f;
     m0.qBellman = 2.0283333f;
 
-    das::DigTeacherMoveRec m1{};
+    das::OutOfTbTeacherMoveRec m1{};
     m1.afterRows[18] = 0x3F0U;
     m1.afterRows[19] = 0x3E0U;
-    m1.flags = das::DIG_MOVE_FLAG_SUPERVISED;
+    m1.flags = das::OUT_OF_TB_MOVE_FLAG_SUPERVISED;
     m1.contBellman = 1.50f;
     m1.qBellman = 1.50f;
 
-    das::DigTeacherMoveRec m2{};
+    das::OutOfTbTeacherMoveRec m2{};
     std::memcpy(m2.afterRows, d1.rows, sizeof(d1.rows));
-    m2.flags = das::DIG_MOVE_FLAG_SUPERVISED;
+    m2.flags = das::OUT_OF_TB_MOVE_FLAG_SUPERVISED;
     m2.contBellman = 1.40f;
     m2.qBellman = 1.40f;
     m2.qRollout = 0.80f;
 
-    das::DigTeacherMoveRec m3{};
+    das::OutOfTbTeacherMoveRec m3{};
     m3.afterRows[17] = 0x3FEU;
     m3.afterRows[18] = 0x2AAU;
     m3.afterRows[19] = 0x2AAU;
     m3.linesCleared = 1U;
-    m3.flags = das::DIG_MOVE_FLAG_SUPERVISED;
+    m3.flags = das::OUT_OF_TB_MOVE_FLAG_SUPERVISED;
     m3.contBellman = 1.10f;
     m3.qBellman = 1.0783333f;
     m3.qRollout = 1.65f;
 
     ds.decisions = {d0, d1};
     ds.moves = {m0, m1, m2, m3};
-    ds.header = das::makeDigTeacherHeaderNnb(
+    ds.header = das::makeOutOfTbTeacherHeaderNnb(
         2U, 4U, 19, das::RngMode::Nes, das::DiscountMode::PerLine, 0.95, 60000000ULL, 10U, 64U);
     const std::string path = (tmpDir / "test_nnb_teacher.bin").string();
     std::string err;
-    REQUIRE(das::writeDigTeacherDataset(path, ds, &err));
-    das::DigTeacherDataset loaded{};
-    REQUIRE(das::loadDigTeacherDataset(path, loaded, &err));
+    REQUIRE(das::writeOutOfTbTeacherDataset(path, ds, &err));
+    das::OutOfTbTeacherDataset loaded{};
+    REQUIRE(das::loadOutOfTbTeacherDataset(path, loaded, &err));
     CHECK(std::memcmp(&loaded.decisions[1], &d1, sizeof(d1)) == 0);
     CHECK(std::memcmp(&loaded.moves[2], &m2, sizeof(m2)) == 0);
 
@@ -12852,28 +12852,28 @@ TEST_CASE("NNB Dig suite playability, SRDIG002/SRDIGT02 hostile guards, rollout 
     {
       auto badNeg = ds;
       badNeg.moves[0].contBellman = -0.1f;
-      CHECK(!das::writeDigTeacherDataset(badPath, badNeg, &err));
+      CHECK(!das::writeOutOfTbTeacherDataset(badPath, badNeg, &err));
       auto badFull = ds;
       badFull.moves[1].afterRows[19] = das::FULL_ROW_MASK;
-      CHECK(!das::writeDigTeacherDataset(badPath, badFull, &err));
+      CHECK(!das::writeOutOfTbTeacherDataset(badPath, badFull, &err));
       auto badOff = ds;
       badOff.decisions[1].moveOffset = 3U;
-      CHECK(!das::writeDigTeacherDataset(badPath, badOff, &err));
+      CHECK(!das::writeOutOfTbTeacherDataset(badPath, badOff, &err));
     }
-    auto writeRawT = [&](const das::DigTeacherDataset &x, size_t extra = 0) {
+    auto writeRawT = [&](const das::OutOfTbTeacherDataset &x, size_t extra = 0) {
       std::ofstream out(badPath, std::ios::binary | std::ios::trunc);
       out.write(reinterpret_cast<const char *>(&x.header), sizeof(x.header));
-      out.write(
-          reinterpret_cast<const char *>(x.decisions.data()),
-          static_cast<std::streamsize>(x.decisions.size() * sizeof(das::DigTeacherDecisionRec)));
+      out.write(reinterpret_cast<const char *>(x.decisions.data()),
+                static_cast<std::streamsize>(x.decisions.size()
+                                             * sizeof(das::OutOfTbTeacherDecisionRec)));
       out.write(reinterpret_cast<const char *>(x.moves.data()),
-                static_cast<std::streamsize>(x.moves.size() * sizeof(das::DigTeacherMoveRec)));
+                static_cast<std::streamsize>(x.moves.size() * sizeof(das::OutOfTbTeacherMoveRec)));
       for (size_t i = 0; i < extra; ++i) {
         out.put('\0');
       }
     };
     auto checkHostilePreservesT = [&]() {
-      CHECK(!das::loadDigTeacherDataset(badPath, loaded, &err));
+      CHECK(!das::loadOutOfTbTeacherDataset(badPath, loaded, &err));
       CHECK(loaded.header.numDecisions == 2U);
       CHECK(loaded.decisions.size() == 2U);
       CHECK(loaded.moves.size() == 4U);
@@ -12903,11 +12903,11 @@ TEST_CASE("NNB Dig suite playability, SRDIG002/SRDIGT02 hostile guards, rollout 
 
     std::vector<das::LabeledDecision20> trBell, vaBell, trRoll, vaRoll;
     std::vector<uint8_t> vaTiers;
-    das::DigTeacherSplitStats stBell{}, stRoll{};
-    das::splitDigTeacherToLabeled(loaded, das::DigRankSource::Bellman, 2U, trBell, vaBell, &vaTiers,
-                                  &stBell);
-    das::splitDigTeacherToLabeled(loaded, das::DigRankSource::Rollout, 2U, trRoll, vaRoll, nullptr,
-                                  &stRoll);
+    das::OutOfTbTeacherSplitStats stBell{}, stRoll{};
+    das::splitOutOfTbTeacherToLabeled(loaded, das::OutOfTbRankSource::Bellman, 2U, trBell, vaBell,
+                                      &vaTiers, &stBell);
+    das::splitOutOfTbTeacherToLabeled(loaded, das::OutOfTbRankSource::Rollout, 2U, trRoll, vaRoll,
+                                      nullptr, &stRoll);
     REQUIRE(trBell.size() == 1U);
     REQUIRE(vaBell.size() == 1U);
     REQUIRE(vaTiers.size() == 1U);
@@ -12921,7 +12921,7 @@ TEST_CASE("NNB Dig suite playability, SRDIG002/SRDIGT02 hostile guards, rollout 
     CHECK(std::abs(trRoll[0].moves[1].childValTarget - 1.10) < 1e-5);
 
     std::vector<das::LabeledDecision20> trAll, vaNone;
-    das::splitDigTeacherToLabeled(loaded, das::DigRankSource::Bellman, 0U, trAll, vaNone);
+    das::splitOutOfTbTeacherToLabeled(loaded, das::OutOfTbRankSource::Bellman, 0U, trAll, vaNone);
     CHECK(trAll.size() == 2U);
     CHECK(vaNone.empty());
 
@@ -12929,14 +12929,14 @@ TEST_CASE("NNB Dig suite playability, SRDIG002/SRDIGT02 hostile guards, rollout 
     net.initRandom(8, 6, das::RngMode::Nes, 7777ULL, das::NUM_PIECES, false,
                    das::NN_FEATURE_VERSION_V3, das::PlayMode::NoNextBox, 19U);
     const auto rep =
-        das::evaluateDigTeacherSplit(net, vaBell, vaTiers, 0.95, das::DiscountMode::PerLine, 2);
+        das::evaluateOutOfTbTeacherSplit(net, vaBell, vaTiers, 0.95, das::DiscountMode::PerLine, 2);
     CHECK(rep.all.decisions == 1U);
     CHECK(rep.all.children == 2U);
     CHECK(std::isfinite(rep.all.childMae));
     CHECK(rep.tier[1].decisions == 1U);
     const std::vector<uint8_t> zeroTier = {0U};
-    const auto repZero =
-        das::evaluateDigTeacherSplit(net, vaBell, zeroTier, 0.95, das::DiscountMode::PerLine, 1);
+    const auto repZero = das::evaluateOutOfTbTeacherSplit(net, vaBell, zeroTier, 0.95,
+                                                          das::DiscountMode::PerLine, 1);
     CHECK(repZero.all.decisions == 1U);
     CHECK(repZero.all.children == 2U);
 

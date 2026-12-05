@@ -6,10 +6,11 @@
 //   - SRTBN002 (No-Next-Box stationary, 7 outputs)        -> SRNNN002
 // Trains TinyDasNet with 4-part multi-task Adam loss (parent Huber + child Huber + terminal 0.0 +
 // Boltzmann ranking CE), defaulting to featureVersion=3 (335 inputs, level-tagged gravity caps),
-// with optional frozen SRDIGT02/SRDIGT01 digout teacher mixing for stationary SRTBV004 / SRTBN002.
+// with optional frozen SRDIGT02/SRDIGT01 out-of-TB teacher mixing for stationary SRTBV004 /
+// SRTBN002.
 
 #include "cli_utils_20row.hpp"
-#include "dig_teacher_20row.hpp"
+#include "out_of_tb_teacher_20row.hpp"
 #include "nnb_search_20row.hpp"
 #include "nnue_20row.hpp"
 #include "rt_nn_boundary_20row.hpp"
@@ -82,14 +83,14 @@ void printUsage(FILE *stream, const char *prog) {
       "  --val-weight=F           Parent Huber weight (default 1.0 stationary, 44.0 FH)\n"
       "  --child-val-weight=F     Candidate-child Huber weight (default 1.0 stat, 44.0 FH)\n"
       "  --rank-weight=F          Boltzmann move-ranking CE weight (default 4.0)\n"
-      "  --dig-teacher=PATH       (SRTBV004/SRTBN002 only) Frozen SRDIGT02/SRDIGT01 digout\n"
+      "  --out-of-tb-teacher=PATH (SRTBV004/SRTBN002 only) Frozen SRDIGT02/SRDIGT01 out-of-TB\n"
       "                           teacher dataset (automatically sets selectBestOnVal=false)\n"
-      "  --dig-frac=F             Gradient weight fraction for digout data in (0, 0.95]\n"
-      "                           (default 0.50; requires --dig-teacher)\n"
-      "  --dig-rank-source=SRC    Ranking target source: bellman|rollout (default bellman;\n"
-      "                           requires --dig-teacher)\n"
-      "  --dig-val-mod=N          Game-ID modulus for disjoint digout val split (default 12;\n"
-      "                           0=all train, >=2=split; requires --dig-teacher)\n"
+      "  --out-of-tb-frac=F       Gradient weight fraction for out-of-TB data in (0, 0.95]\n"
+      "                           (default 0.50; requires --out-of-tb-teacher)\n"
+      "  --out-of-tb-rank-source=SRC Ranking target source: bellman|rollout (default bellman;\n"
+      "                           requires --out-of-tb-teacher)\n"
+      "  --out-of-tb-val-mod=N    Game-ID modulus for disjoint out-of-TB val split (default 12;\n"
+      "                           0=all train, >=2=split; requires --out-of-tb-teacher)\n"
       "  --endgame-start=N        (SRTBS001 only) Line count kept at 100%% rate (default 215)\n"
       "  --midgame-stride=N       (SRTBS001 only) Keep 1 of N non-danger midgame steps\n"
       "                           (default 4)\n"
@@ -118,18 +119,18 @@ int main(int argc, char **argv) {
   std::string statTbPath;
   std::string prefixTbPath;
   std::string prefixNnPath;
-  std::string digTeacherPath;
+  std::string outOfTbTeacherPath;
   std::string outPath;
 
   uint32_t featureVersion = das::NN_FEATURE_VERSION_V3;
   double initScale = 1.0;
   bool hasInitScale = false;
-  double digFrac = 0.50;
-  bool hasDigFrac = false;
-  das::DigRankSource digRankSource = das::DigRankSource::Bellman;
-  bool hasDigRankSource = false;
-  int digValMod = 12;
-  bool hasDigValMod = false;
+  double outOfTbFrac = 0.50;
+  bool hasOutOfTbFrac = false;
+  das::OutOfTbRankSource outOfTbRankSource = das::OutOfTbRankSource::Bellman;
+  bool hasOutOfTbRankSource = false;
+  int outOfTbValMod = 12;
+  bool hasOutOfTbValMod = false;
 
   int valDecisions = 15000;
   bool hasRolloutMargin = false;
@@ -435,48 +436,48 @@ int main(int argc, char **argv) {
       }
       continue;
     }
-    if (tryPrefix(arg, "--dig-teacher=", val)) {
-      if (!markUniqueFlag(seenFlags, "--dig-teacher")
-          || !parseNonEmptyPath(val, "--dig-teacher", digTeacherPath)) {
+    if (tryPrefix(arg, "--out-of-tb-teacher=", val)) {
+      if (!markUniqueFlag(seenFlags, "--out-of-tb-teacher")
+          || !parseNonEmptyPath(val, "--out-of-tb-teacher", outOfTbTeacherPath)) {
         return 1;
       }
       continue;
     }
-    if (tryPrefix(arg, "--dig-frac=", val)) {
-      if (!markUniqueFlag(seenFlags, "--dig-frac")) {
+    if (tryPrefix(arg, "--out-of-tb-frac=", val)) {
+      if (!markUniqueFlag(seenFlags, "--out-of-tb-frac")) {
         return 1;
       }
-      if (!parseStrictDouble(val, digFrac) || digFrac <= 0.0 || digFrac > 0.95) {
-        fprintf(stderr, "Error: invalid --dig-frac (expected in (0.0, 0.95])\n");
+      if (!parseStrictDouble(val, outOfTbFrac) || outOfTbFrac <= 0.0 || outOfTbFrac > 0.95) {
+        fprintf(stderr, "Error: invalid --out-of-tb-frac (expected in (0.0, 0.95])\n");
         return 1;
       }
-      hasDigFrac = true;
+      hasOutOfTbFrac = true;
       continue;
     }
-    if (tryPrefix(arg, "--dig-rank-source=", val)) {
-      if (!markUniqueFlag(seenFlags, "--dig-rank-source")) {
+    if (tryPrefix(arg, "--out-of-tb-rank-source=", val)) {
+      if (!markUniqueFlag(seenFlags, "--out-of-tb-rank-source")) {
         return 1;
       }
       if (val == "bellman") {
-        digRankSource = das::DigRankSource::Bellman;
+        outOfTbRankSource = das::OutOfTbRankSource::Bellman;
       } else if (val == "rollout") {
-        digRankSource = das::DigRankSource::Rollout;
+        outOfTbRankSource = das::OutOfTbRankSource::Rollout;
       } else {
-        fprintf(stderr, "Error: invalid --dig-rank-source (expected bellman or rollout)\n");
+        fprintf(stderr, "Error: invalid --out-of-tb-rank-source (expected bellman or rollout)\n");
         return 1;
       }
-      hasDigRankSource = true;
+      hasOutOfTbRankSource = true;
       continue;
     }
-    if (tryPrefix(arg, "--dig-val-mod=", val)) {
-      if (!markUniqueFlag(seenFlags, "--dig-val-mod")) {
+    if (tryPrefix(arg, "--out-of-tb-val-mod=", val)) {
+      if (!markUniqueFlag(seenFlags, "--out-of-tb-val-mod")) {
         return 1;
       }
-      if (!parseStrictInt(val, digValMod) || digValMod < 0 || digValMod == 1) {
-        fprintf(stderr, "Error: invalid --dig-val-mod (expected 0 or integer >= 2)\n");
+      if (!parseStrictInt(val, outOfTbValMod) || outOfTbValMod < 0 || outOfTbValMod == 1) {
+        fprintf(stderr, "Error: invalid --out-of-tb-val-mod (expected 0 or integer >= 2)\n");
         return 1;
       }
-      hasDigValMod = true;
+      hasOutOfTbValMod = true;
       continue;
     }
     if (tryPrefix(arg, "--endgame-start=", val)) {
@@ -601,9 +602,9 @@ int main(int argc, char **argv) {
     fprintf(stderr, "Error: --init-scale requires --init-nn\n");
     return 1;
   }
-  if ((hasDigFrac || hasDigRankSource || hasDigValMod) && digTeacherPath.empty()) {
-    fprintf(stderr,
-            "Error: --dig-frac, --dig-rank-source, and --dig-val-mod require --dig-teacher\n");
+  if ((hasOutOfTbFrac || hasOutOfTbRankSource || hasOutOfTbValMod) && outOfTbTeacherPath.empty()) {
+    fprintf(stderr, "Error: --out-of-tb-frac, --out-of-tb-rank-source, and --out-of-tb-val-mod "
+                    "require --out-of-tb-teacher\n");
     return 1;
   }
   if (hasRolloutMargin && guideNnPath.empty()) {
@@ -629,9 +630,9 @@ int main(int argc, char **argv) {
       || das::detail::isSameFilePath(statTbPath, outPath)
       || das::detail::isSameFilePath(prefixTbPath, outPath)
       || das::detail::isSameFilePath(prefixNnPath, outPath)
-      || das::detail::isSameFilePath(digTeacherPath, outPath)) {
+      || das::detail::isSameFilePath(outOfTbTeacherPath, outPath)) {
     fprintf(stderr, "Error: --out must not alias --tb, --guide-nn, --init-nn, --stat-tb, "
-                    "--prefix-tb, --prefix-nn, or --dig-teacher\n");
+                    "--prefix-tb, --prefix-nn, or --out-of-tb-teacher\n");
     return 1;
   }
   if (trainCfg.numThreads == 0) {
@@ -660,9 +661,10 @@ int main(int argc, char **argv) {
                     "SRTBS001 --tb\n");
     return 1;
   }
-  if (!digTeacherPath.empty() && !isRtTb && !isNnbTb) {
-    fprintf(stderr,
-            "Error: --dig-teacher is supported only for stationary SRTBV004 or SRTBN002 --tb\n");
+  if (!outOfTbTeacherPath.empty() && !isRtTb && !isNnbTb) {
+    fprintf(
+        stderr,
+        "Error: --out-of-tb-teacher is supported only for stationary SRTBV004 or SRTBN002 --tb\n");
     return 1;
   }
   if (sampleCfg.recoverFrac + sampleCfg.dangerFrac > 1.0 + 1e-9) {
@@ -778,9 +780,9 @@ int main(int argc, char **argv) {
   trainCfg.playMode = tbPlayMode;
   trainCfg.featureVersion = featureVersion;
   trainCfg.level = static_cast<uint8_t>(tbLevel);
-  // Keep final-epoch weights whenever digout teacher data is mixed so digout progress is never
+  // Keep final-epoch weights whenever out-of-TB teacher data is mixed so teacher progress is never
   // discarded by clean-validation early stopping.
-  trainCfg.selectBestOnVal = digTeacherPath.empty();
+  trainCfg.selectBestOnVal = outOfTbTeacherPath.empty();
 
   double statEmptyVal = 0.0;
   if (!statTbPath.empty()) {
@@ -996,34 +998,36 @@ int main(int argc, char **argv) {
     }
   }
 
-  // Load and validate --dig-teacher upfront before clean TB sampling so invalid files or regime
-  // mismatches fail fast.
-  std::vector<das::LabeledDecision20> digTrainData;
-  std::vector<das::LabeledDecision20> digValData;
-  std::vector<uint8_t> digValTiers;
-  das::DigTeacherSplitStats digStats{};
-  if (!digTeacherPath.empty()) {
-    das::DigTeacherDataset digDs;
-    if (!das::loadDigTeacherDataset(digTeacherPath, digDs, &err)) {
-      fprintf(stderr, "Error loading --dig-teacher: %s\n", err.c_str());
+  // Load and validate --out-of-tb-teacher upfront before clean TB sampling so invalid files or
+  // regime mismatches fail fast.
+  std::vector<das::LabeledDecision20> outOfTbTrainData;
+  std::vector<das::LabeledDecision20> outOfTbValData;
+  std::vector<uint8_t> outOfTbValTiers;
+  das::OutOfTbTeacherSplitStats outOfTbStats{};
+  if (!outOfTbTeacherPath.empty()) {
+    das::OutOfTbTeacherDataset outOfTbDs;
+    if (!das::loadOutOfTbTeacherDataset(outOfTbTeacherPath, outOfTbDs, &err)) {
+      fprintf(stderr, "Error loading --out-of-tb-teacher: %s\n", err.c_str());
       return 1;
     }
-    const bool hdrOk = isRtTb
-                           ? das::digTeacherHeaderMatchesRtTb(digDs.header, rtTb.header(), &err)
-                           : das::digTeacherHeaderMatchesNnbTb(digDs.header, nnbTb.header(), &err);
+    const bool hdrOk =
+        isRtTb ? das::outOfTbTeacherHeaderMatchesRtTb(outOfTbDs.header, rtTb.header(), &err)
+               : das::outOfTbTeacherHeaderMatchesNnbTb(outOfTbDs.header, nnbTb.header(), &err);
     if (!hdrOk) {
       fprintf(stderr, "Error: %s\n", err.c_str());
       return 1;
     }
-    if (digRankSource == das::DigRankSource::Rollout && digDs.header.rolloutCount == 0U) {
-      fprintf(stderr,
-              "Error: --dig-rank-source=rollout requested but --dig-teacher has rolloutCount=0\n");
+    if (outOfTbRankSource == das::OutOfTbRankSource::Rollout
+        && outOfTbDs.header.rolloutCount == 0U) {
+      fprintf(stderr, "Error: --out-of-tb-rank-source=rollout requested but --out-of-tb-teacher "
+                      "has rolloutCount=0\n");
       return 1;
     }
-    das::splitDigTeacherToLabeled(digDs, digRankSource, static_cast<uint32_t>(digValMod),
-                                  digTrainData, digValData, &digValTiers, &digStats);
-    if (digTrainData.empty()) {
-      fprintf(stderr, "Error: --dig-teacher produced 0 training decisions\n");
+    das::splitOutOfTbTeacherToLabeled(outOfTbDs, outOfTbRankSource,
+                                      static_cast<uint32_t>(outOfTbValMod), outOfTbTrainData,
+                                      outOfTbValData, &outOfTbValTiers, &outOfTbStats);
+    if (outOfTbTrainData.empty()) {
+      fprintf(stderr, "Error: --out-of-tb-teacher produced 0 training decisions\n");
       return 1;
     }
   }
@@ -1147,29 +1151,29 @@ int main(int argc, char **argv) {
 
   const size_t cleanTrainCount = trainDs.decisions.size();
   double cleanWeight = 1.0;
-  double digWeight = 1.0;
-  if (!digTrainData.empty()) {
+  double outOfTbWeight = 1.0;
+  if (!outOfTbTrainData.empty()) {
     const size_t nClean = cleanTrainCount;
-    const size_t nDig = digTrainData.size();
-    const size_t nTot = nClean + nDig;
+    const size_t nOutOfTb = outOfTbTrainData.size();
+    const size_t nTot = nClean + nOutOfTb;
     if (nClean > 0) {
-      cleanWeight = ((1.0 - digFrac) * static_cast<double>(nTot)) / static_cast<double>(nClean);
-      digWeight = (digFrac * static_cast<double>(nTot)) / static_cast<double>(nDig);
+      cleanWeight = ((1.0 - outOfTbFrac) * static_cast<double>(nTot)) / static_cast<double>(nClean);
+      outOfTbWeight = (outOfTbFrac * static_cast<double>(nTot)) / static_cast<double>(nOutOfTb);
       for (auto &d : trainDs.decisions) {
         d.sampleWeight = static_cast<float>(cleanWeight);
       }
     } else {
-      digWeight = 1.0;
+      outOfTbWeight = 1.0;
     }
-    for (auto &d : digTrainData) {
-      d.sampleWeight = static_cast<float>(digWeight);
+    for (auto &d : outOfTbTrainData) {
+      d.sampleWeight = static_cast<float>(outOfTbWeight);
     }
     trainDs.decisions.reserve(nTot);
-    for (auto &d : digTrainData) {
+    for (auto &d : outOfTbTrainData) {
       trainDs.decisions.push_back(std::move(d));
     }
-    digTrainData.clear();
-    digTrainData.shrink_to_fit();
+    outOfTbTrainData.clear();
+    outOfTbTrainData.shrink_to_fit();
   }
 
   const double sampSec =
@@ -1191,12 +1195,14 @@ int main(int argc, char **argv) {
            static_cast<unsigned long long>(trainDs.skippedIncomplete), valDs.decisions.size(),
            sampSec);
   }
-  if (!digTeacherPath.empty()) {
-    printf("  digTeacher (%s, digFrac=%.2f, w=%.3f, selectBestOnVal=false): train=%zu val=%zu "
-           "(T1=%zu T2=%zu T3=%zu, rolloutRanked=%zu, supChild=%zu)\n",
-           das::digRankSourceName(digRankSource), digFrac, digWeight, digStats.trainCount,
-           digStats.valCount, digStats.tierCounts[1], digStats.tierCounts[2],
-           digStats.tierCounts[3], digStats.rolloutRankedCount, digStats.totalSupervisedChildren);
+  if (!outOfTbTeacherPath.empty()) {
+    printf(
+        "  outOfTbTeacher (%s, outOfTbFrac=%.2f, w=%.3f, selectBestOnVal=false): train=%zu val=%zu "
+        "(T1=%zu T2=%zu T3=%zu, rolloutRanked=%zu, supChild=%zu)\n",
+        das::outOfTbRankSourceName(outOfTbRankSource), outOfTbFrac, outOfTbWeight,
+        outOfTbStats.trainCount, outOfTbStats.valCount, outOfTbStats.tierCounts[1],
+        outOfTbStats.tierCounts[2], outOfTbStats.tierCounts[3], outOfTbStats.rolloutRankedCount,
+        outOfTbStats.totalSupervisedChildren);
   }
   if (isFhTb && !trainDs.decisions.empty()) {
     size_t trEndgame = 0, vaEndgame = 0;
@@ -1342,16 +1348,17 @@ int main(int argc, char **argv) {
     das::printOodProbes(trained);
   }
 
-  if (!digValData.empty()) {
-    const auto drep = das::evaluateDigTeacherSplit(trained, digValData, digValTiers, trainCfg.gamma,
-                                                   trainCfg.discountMode, trainCfg.numThreads);
-    printf("DigVal ALL (%zu dec, %zu ch): childMAE=%.4f RMSE=%.4f bias=%+.4f top1=%.2f%% "
+  if (!outOfTbValData.empty()) {
+    const auto drep =
+        das::evaluateOutOfTbTeacherSplit(trained, outOfTbValData, outOfTbValTiers, trainCfg.gamma,
+                                         trainCfg.discountMode, trainCfg.numThreads);
+    printf("OutOfTbVal ALL (%zu dec, %zu ch): childMAE=%.4f RMSE=%.4f bias=%+.4f top1=%.2f%% "
            "regret=%.4f\n",
            drep.all.decisions, drep.all.children, drep.all.childMae, drep.all.childRmse,
            drep.all.childBias, drep.all.top1Pct, drep.all.meanRegret);
     for (int t = 1; t <= 3; ++t) {
       if (drep.tier[t].children > 0 || drep.tier[t].decisions > 0) {
-        printf("  DigVal T%d (%zu dec, %zu ch): childMAE=%.4f bias=%+.4f top1=%.2f%% "
+        printf("  OutOfTbVal T%d (%zu dec, %zu ch): childMAE=%.4f bias=%+.4f top1=%.2f%% "
                "regret=%.4f\n",
                t, drep.tier[t].decisions, drep.tier[t].children, drep.tier[t].childMae,
                drep.tier[t].childBias, drep.tier[t].top1Pct, drep.tier[t].meanRegret);

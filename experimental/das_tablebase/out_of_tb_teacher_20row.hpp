@@ -1,13 +1,13 @@
-#ifndef DAS_TABLEBASE_DIG_TEACHER_20ROW_HPP
-#define DAS_TABLEBASE_DIG_TEACHER_20ROW_HPP
+#ifndef DAS_TABLEBASE_OUT_OF_TB_TEACHER_20ROW_HPP
+#define DAS_TABLEBASE_OUT_OF_TB_TEACHER_20ROW_HPP
 
 // Unified binary format (SRDIGT02, with transparent read compatibility for legacy SRDIGT01),
 // exact reaction-time phantom-collapsed Bellman teacher labeling, LabeledDecision20 conversion,
-// and tiered validation evaluation for 20-row digout distillation across stationary Next-Box RT
+// and tiered validation evaluation for 20-row out-of-TB distillation across stationary Next-Box RT
 // (SRTBV004) and No-Next-Box (SRTBN002) regimes.
 // Stores raw 20x10 row bitmasks so arbitrary >=10-hole (!fitsKey) boards are preserved cleanly.
 
-#include "dig_suite_20row.hpp"
+#include "dig_benchmark_dataset_20row.hpp"
 #include "nnue_20row.hpp"
 #include "rt_nn_boundary_20row.hpp"
 #include "solver_rt_20row.hpp"
@@ -29,33 +29,33 @@
 
 namespace das {
 
-inline constexpr char DIG_TEACHER_V1_MAGIC[8] = {'S', 'R', 'D', 'I', 'G', 'T', '0', '1'};
-inline constexpr char DIG_TEACHER_V2_MAGIC[8] = {'S', 'R', 'D', 'I', 'G', 'T', '0', '2'};
-inline constexpr uint32_t DIG_TEACHER_V1_VERSION = 1U;
-inline constexpr uint32_t DIG_TEACHER_V2_VERSION = 2U;
-inline constexpr uint64_t DIG_TEACHER_MAX_DECISIONS = 2000000ULL;
-inline constexpr uint64_t DIG_TEACHER_MAX_MOVES = 64000000ULL;
-inline constexpr uint32_t DIG_TEACHER_NNB_PIECE_MODE = static_cast<uint32_t>(NUM_PIECES);
+inline constexpr char OUT_OF_TB_TEACHER_V1_MAGIC[8] = {'S', 'R', 'D', 'I', 'G', 'T', '0', '1'};
+inline constexpr char OUT_OF_TB_TEACHER_V2_MAGIC[8] = {'S', 'R', 'D', 'I', 'G', 'T', '0', '2'};
+inline constexpr uint32_t OUT_OF_TB_TEACHER_V1_VERSION = 1U;
+inline constexpr uint32_t OUT_OF_TB_TEACHER_V2_VERSION = 2U;
+inline constexpr uint64_t OUT_OF_TB_TEACHER_MAX_DECISIONS = 2000000ULL;
+inline constexpr uint64_t OUT_OF_TB_TEACHER_MAX_MOVES = 64000000ULL;
+inline constexpr uint32_t OUT_OF_TB_TEACHER_NNB_PIECE_MODE = static_cast<uint32_t>(NUM_PIECES);
 
 // Finite negative sentinel used to mask unexpanded out-of-TB ply-2 cells inside 2-step RT beam
 // Bellman collapse (never 0.0 or -inf so only in-TB cells and expanded beam cells compete).
-inline constexpr double DIG_RT_BEAM_MASK_SENTINEL = -1e30;
+inline constexpr double OUT_OF_TB_RT_BEAM_MASK_SENTINEL = -1e30;
 
-inline constexpr uint8_t DIG_MOVE_FLAG_IN_TB = 1U << 0U;
-inline constexpr uint8_t DIG_MOVE_FLAG_TERMINAL = 1U << 1U;
-inline constexpr uint8_t DIG_MOVE_FLAG_SUPERVISED = 1U << 2U;
+inline constexpr uint8_t OUT_OF_TB_MOVE_FLAG_IN_TB = 1U << 0U;
+inline constexpr uint8_t OUT_OF_TB_MOVE_FLAG_TERMINAL = 1U << 1U;
+inline constexpr uint8_t OUT_OF_TB_MOVE_FLAG_SUPERVISED = 1U << 2U;
 
-enum class DigRankSource : uint8_t {
+enum class OutOfTbRankSource : uint8_t {
   Bellman = 0,
   Rollout = 1,
 };
 
-inline const char *digRankSourceName(DigRankSource src) noexcept {
-  return (src == DigRankSource::Rollout) ? "rollout" : "bellman";
+inline const char *outOfTbRankSourceName(OutOfTbRankSource src) noexcept {
+  return (src == OutOfTbRankSource::Rollout) ? "rollout" : "bellman";
 }
 
 // Legacy NNB-only header (SRDIGT01, 64 bytes) retained for read compatibility.
-struct DigTeacherHeaderV1 {
+struct OutOfTbTeacherHeaderV1 {
   char magic[8];
   uint32_t version;
   uint32_t numDecisions;
@@ -70,10 +70,10 @@ struct DigTeacherHeaderV1 {
   uint32_t rolloutHorizon;
   uint32_t rolloutCount;
 };
-static_assert(sizeof(DigTeacherHeaderV1) == 64, "DigTeacherHeaderV1 must be 64 bytes");
+static_assert(sizeof(OutOfTbTeacherHeaderV1) == 64, "OutOfTbTeacherHeaderV1 must be 64 bytes");
 
 // Legacy NNB-only decision record (SRDIGT01, 60 bytes) retained for read compatibility.
-struct DigTeacherDecisionRecV1 {
+struct OutOfTbTeacherDecisionRecV1 {
   uint16_t rows[BOARD_ROWS];
   uint32_t moveOffset;
   uint16_t moveCount;
@@ -85,10 +85,11 @@ struct DigTeacherDecisionRecV1 {
   uint32_t sourceGame;
   float vParentBellman;
 };
-static_assert(sizeof(DigTeacherDecisionRecV1) == 60, "DigTeacherDecisionRecV1 must be 60 bytes");
+static_assert(sizeof(OutOfTbTeacherDecisionRecV1) == 60,
+              "OutOfTbTeacherDecisionRecV1 must be 60 bytes");
 
-// Unified stationary Dig Teacher header (SRDIGT02, exact 88 bytes, zero padding).
-struct DigTeacherHeaderV2 {
+// Unified stationary Out-of-TB Teacher header (SRDIGT02, exact 88 bytes, zero padding).
+struct OutOfTbTeacherHeaderV2 {
   char magic[8];                // [0..7] "SRDIGT02"
   uint32_t version;             // [8..11] 2
   uint32_t numDecisions;        // [12..15]
@@ -109,20 +110,20 @@ struct DigTeacherHeaderV2 {
   uint32_t rolloutHorizon;      // [80..83]
   uint32_t rolloutCount;        // [84..87]
 };
-static_assert(sizeof(DigTeacherHeaderV2) == 88, "DigTeacherHeaderV2 must be 88 bytes");
-static_assert(offsetof(DigTeacherHeaderV2, gamma) == 64,
-              "DigTeacherHeaderV2::gamma offset mismatch");
-static_assert(offsetof(DigTeacherHeaderV2, harvestSeed) == 72,
-              "DigTeacherHeaderV2::harvestSeed offset mismatch");
-static_assert(offsetof(DigTeacherHeaderV2, rolloutHorizon) == 80,
-              "DigTeacherHeaderV2::rolloutHorizon offset mismatch");
+static_assert(sizeof(OutOfTbTeacherHeaderV2) == 88, "OutOfTbTeacherHeaderV2 must be 88 bytes");
+static_assert(offsetof(OutOfTbTeacherHeaderV2, gamma) == 64,
+              "OutOfTbTeacherHeaderV2::gamma offset mismatch");
+static_assert(offsetof(OutOfTbTeacherHeaderV2, harvestSeed) == 72,
+              "OutOfTbTeacherHeaderV2::harvestSeed offset mismatch");
+static_assert(offsetof(OutOfTbTeacherHeaderV2, rolloutHorizon) == 80,
+              "OutOfTbTeacherHeaderV2::rolloutHorizon offset mismatch");
 
-using DigTeacherHeader = DigTeacherHeaderV2;
+using OutOfTbTeacherHeader = OutOfTbTeacherHeaderV2;
 
-// Unified stationary Dig Teacher decision record (SRDIGT02, exact 64 bytes = 1 cache line).
-struct DigTeacherDecisionRec {
+// Unified stationary Out-of-TB Teacher decision record (SRDIGT02, exact 64 bytes = 1 cache line).
+struct OutOfTbTeacherDecisionRec {
   uint16_t rows[BOARD_ROWS]; // [0..39] Raw 10-bit parent board rows
-  uint32_t moveOffset;       // [40..43] Start index into DigTeacherMoveRec array
+  uint32_t moveOffset;       // [40..43] Start index into OutOfTbTeacherMoveRec array
   uint16_t moveCount;        // [44..45] 1..MAX_PLACEMENTS / DAS_MAX_LOCK_MOVES
   int8_t curPiece;           // [46] 0..6
   int8_t nextPiece;          // [47] -1 for NNB; 0..6 for NB
@@ -135,38 +136,41 @@ struct DigTeacherDecisionRec {
   uint32_t sourceGame;       // [56..59] Originating game index (for disjoint train/val split)
   float vParentBellman;      // [60..63] Best Bellman Q at root (diagnostic)
 };
-static_assert(sizeof(DigTeacherDecisionRec) == 64, "DigTeacherDecisionRec must be 64 bytes");
-static_assert(offsetof(DigTeacherDecisionRec, moveOffset) == 40,
-              "DigTeacherDecisionRec::moveOffset offset mismatch");
-static_assert(offsetof(DigTeacherDecisionRec, lines) == 52,
-              "DigTeacherDecisionRec::lines offset mismatch");
-static_assert(offsetof(DigTeacherDecisionRec, sourceGame) == 56,
-              "DigTeacherDecisionRec::sourceGame offset mismatch");
+static_assert(sizeof(OutOfTbTeacherDecisionRec) == 64,
+              "OutOfTbTeacherDecisionRec must be 64 bytes");
+static_assert(offsetof(OutOfTbTeacherDecisionRec, moveOffset) == 40,
+              "OutOfTbTeacherDecisionRec::moveOffset offset mismatch");
+static_assert(offsetof(OutOfTbTeacherDecisionRec, lines) == 52,
+              "OutOfTbTeacherDecisionRec::lines offset mismatch");
+static_assert(offsetof(OutOfTbTeacherDecisionRec, sourceGame) == 56,
+              "OutOfTbTeacherDecisionRec::sourceGame offset mismatch");
 
-// Unified Dig Teacher move record (SRDIGT02, exact 56 bytes, bit-identical layout to SRDIGT01).
-struct DigTeacherMoveRec {
+// Unified Out-of-TB Teacher move record (SRDIGT02, exact 56 bytes, bit-identical layout to
+// SRDIGT01).
+struct OutOfTbTeacherMoveRec {
   uint16_t afterRows[BOARD_ROWS]; // [0..39] Raw 10-bit post-lock board rows
   uint8_t linesCleared;           // [40] 0..4
-  uint8_t flags;                  // [41] DIG_MOVE_FLAG_*
+  uint8_t flags;                  // [41] OUT_OF_TB_MOVE_FLAG_*
   uint8_t endingDasBucket;        // [42] 0 for NNB; 0..K-1 for NB V_RT
   uint8_t reserved0;              // [43] 0
   float contBellman;              // [44..47] Bellman continuation target
   float qBellman;                 // [48..51] rew + dFac * contBellman
   float qRollout;                 // [52..55] TB-grounded paired rollout Q (NNB T3 optional)
 };
-static_assert(sizeof(DigTeacherMoveRec) == 56, "DigTeacherMoveRec must be 56 bytes");
-static_assert(offsetof(DigTeacherMoveRec, endingDasBucket) == 42,
-              "DigTeacherMoveRec::endingDasBucket offset mismatch");
-static_assert(offsetof(DigTeacherMoveRec, contBellman) == 44,
-              "DigTeacherMoveRec::contBellman offset mismatch");
+static_assert(sizeof(OutOfTbTeacherMoveRec) == 56, "OutOfTbTeacherMoveRec must be 56 bytes");
+static_assert(offsetof(OutOfTbTeacherMoveRec, endingDasBucket) == 42,
+              "OutOfTbTeacherMoveRec::endingDasBucket offset mismatch");
+static_assert(offsetof(OutOfTbTeacherMoveRec, contBellman) == 44,
+              "OutOfTbTeacherMoveRec::contBellman offset mismatch");
 
-struct DigTeacherDataset {
-  DigTeacherHeaderV2 header{};
-  std::vector<DigTeacherDecisionRec> decisions;
-  std::vector<DigTeacherMoveRec> moves;
+struct OutOfTbTeacherDataset {
+  OutOfTbTeacherHeaderV2 header{};
+  std::vector<OutOfTbTeacherDecisionRec> decisions;
+  std::vector<OutOfTbTeacherMoveRec> moves;
 };
 
-inline MoveSearchConfig moveConfigFromDigTeacherHeader(const DigTeacherHeaderV2 &hdr) noexcept {
+inline MoveSearchConfig
+moveConfigFromOutOfTbTeacherHeader(const OutOfTbTeacherHeaderV2 &hdr) noexcept {
   MoveSearchConfig cfg{};
   cfg.gravity = getGravity20(static_cast<int>(hdr.level));
   cfg.reactionTime = static_cast<int>(hdr.reactionTimeFrames);
@@ -177,14 +181,13 @@ inline MoveSearchConfig moveConfigFromDigTeacherHeader(const DigTeacherHeaderV2 
   return cfg;
 }
 
-inline DigTeacherHeaderV2 makeDigTeacherHeaderNnb(uint32_t numDecisions, uint32_t totalMoves,
-                                                  int level, RngMode rngMode,
-                                                  DiscountMode discountMode, double gamma,
-                                                  uint64_t harvestSeed, uint32_t rolloutHorizon,
-                                                  uint32_t rolloutCount) noexcept {
-  DigTeacherHeaderV2 hdr{};
-  std::memcpy(hdr.magic, DIG_TEACHER_V2_MAGIC, sizeof(DIG_TEACHER_V2_MAGIC));
-  hdr.version = DIG_TEACHER_V2_VERSION;
+inline OutOfTbTeacherHeaderV2
+makeOutOfTbTeacherHeaderNnb(uint32_t numDecisions, uint32_t totalMoves, int level, RngMode rngMode,
+                            DiscountMode discountMode, double gamma, uint64_t harvestSeed,
+                            uint32_t rolloutHorizon, uint32_t rolloutCount) noexcept {
+  OutOfTbTeacherHeaderV2 hdr{};
+  std::memcpy(hdr.magic, OUT_OF_TB_TEACHER_V2_MAGIC, sizeof(OUT_OF_TB_TEACHER_V2_MAGIC));
+  hdr.version = OUT_OF_TB_TEACHER_V2_VERSION;
   hdr.numDecisions = numDecisions;
   hdr.totalMoves = totalMoves;
   hdr.playMode = static_cast<uint32_t>(PlayMode::NoNextBox);
@@ -198,12 +201,12 @@ inline DigTeacherHeaderV2 makeDigTeacherHeaderNnb(uint32_t numDecisions, uint32_
   return hdr;
 }
 
-inline DigTeacherHeaderV2 makeDigTeacherHeaderRt(uint32_t numDecisions, uint32_t totalMoves,
-                                                 const TablebaseHeaderV4 &tbHdr,
-                                                 uint64_t harvestSeed) noexcept {
-  DigTeacherHeaderV2 hdr{};
-  std::memcpy(hdr.magic, DIG_TEACHER_V2_MAGIC, sizeof(DIG_TEACHER_V2_MAGIC));
-  hdr.version = DIG_TEACHER_V2_VERSION;
+inline OutOfTbTeacherHeaderV2 makeOutOfTbTeacherHeaderRt(uint32_t numDecisions, uint32_t totalMoves,
+                                                         const TablebaseHeaderV4 &tbHdr,
+                                                         uint64_t harvestSeed) noexcept {
+  OutOfTbTeacherHeaderV2 hdr{};
+  std::memcpy(hdr.magic, OUT_OF_TB_TEACHER_V2_MAGIC, sizeof(OUT_OF_TB_TEACHER_V2_MAGIC));
+  hdr.version = OUT_OF_TB_TEACHER_V2_VERSION;
   hdr.numDecisions = numDecisions;
   hdr.totalMoves = totalMoves;
   hdr.playMode = static_cast<uint32_t>(PlayMode::NextBox);
@@ -226,25 +229,25 @@ inline DigTeacherHeaderV2 makeDigTeacherHeaderRt(uint32_t numDecisions, uint32_t
   return hdr;
 }
 
-inline bool validateDigTeacherHeaderV2(const DigTeacherHeaderV2 &hdr, uint64_t fileBytes,
-                                       std::string *errOut = nullptr) {
+inline bool validateOutOfTbTeacherHeaderV2(const OutOfTbTeacherHeaderV2 &hdr, uint64_t fileBytes,
+                                           std::string *errOut = nullptr) {
   auto fail = [&](const std::string &msg) {
     if (errOut != nullptr) {
       *errOut = msg;
     }
     return false;
   };
-  if (std::memcmp(hdr.magic, DIG_TEACHER_V2_MAGIC, sizeof(DIG_TEACHER_V2_MAGIC)) != 0) {
+  if (std::memcmp(hdr.magic, OUT_OF_TB_TEACHER_V2_MAGIC, sizeof(OUT_OF_TB_TEACHER_V2_MAGIC)) != 0) {
     return fail("Invalid SRDIGT02 magic");
   }
-  if (hdr.version != DIG_TEACHER_V2_VERSION) {
+  if (hdr.version != OUT_OF_TB_TEACHER_V2_VERSION) {
     return fail("Unsupported SRDIGT02 version " + std::to_string(hdr.version));
   }
   if (hdr.numDecisions == 0U
-      || static_cast<uint64_t>(hdr.numDecisions) > DIG_TEACHER_MAX_DECISIONS) {
+      || static_cast<uint64_t>(hdr.numDecisions) > OUT_OF_TB_TEACHER_MAX_DECISIONS) {
     return fail("Invalid SRDIGT02 numDecisions " + std::to_string(hdr.numDecisions));
   }
-  if (hdr.totalMoves == 0U || static_cast<uint64_t>(hdr.totalMoves) > DIG_TEACHER_MAX_MOVES) {
+  if (hdr.totalMoves == 0U || static_cast<uint64_t>(hdr.totalMoves) > OUT_OF_TB_TEACHER_MAX_MOVES) {
     return fail("Invalid SRDIGT02 totalMoves " + std::to_string(hdr.totalMoves));
   }
   if (hdr.playMode != static_cast<uint32_t>(PlayMode::NextBox)
@@ -265,7 +268,7 @@ inline bool validateDigTeacherHeaderV2(const DigTeacherHeaderV2 &hdr, uint64_t f
   if (hdr.reserved0 != 0U) {
     return fail("Non-zero SRDIGT02 reserved0");
   }
-  if (!validateDigSuiteMoveFields(static_cast<PlayMode>(hdr.playMode), hdr.reactionTimeFrames,
+  if (!validateRtMoveHeaderFields(static_cast<PlayMode>(hdr.playMode), hdr.reactionTimeFrames,
                                   hdr.numDasBuckets, hdr.moveFlags, hdr.dpadGapFrames,
                                   hdr.rotGapFrames, hdr.quicktapDelayFrames, "SRDIGT02", errOut)) {
     return false;
@@ -274,9 +277,9 @@ inline bool validateDigTeacherHeaderV2(const DigTeacherHeaderV2 &hdr, uint64_t f
     return fail("Invalid SRDIGT02 gamma");
   }
   const uint64_t expectedBytes =
-      sizeof(DigTeacherHeaderV2)
-      + static_cast<uint64_t>(hdr.numDecisions) * sizeof(DigTeacherDecisionRec)
-      + static_cast<uint64_t>(hdr.totalMoves) * sizeof(DigTeacherMoveRec);
+      sizeof(OutOfTbTeacherHeaderV2)
+      + static_cast<uint64_t>(hdr.numDecisions) * sizeof(OutOfTbTeacherDecisionRec)
+      + static_cast<uint64_t>(hdr.totalMoves) * sizeof(OutOfTbTeacherMoveRec);
   if (fileBytes != expectedBytes) {
     return fail("SRDIGT02 file size mismatch (got "
                 + std::to_string(fileBytes)
@@ -287,25 +290,25 @@ inline bool validateDigTeacherHeaderV2(const DigTeacherHeaderV2 &hdr, uint64_t f
   return true;
 }
 
-inline bool validateDigTeacherHeaderV1(const DigTeacherHeaderV1 &hdr, uint64_t fileBytes,
-                                       std::string *errOut = nullptr) {
+inline bool validateOutOfTbTeacherHeaderV1(const OutOfTbTeacherHeaderV1 &hdr, uint64_t fileBytes,
+                                           std::string *errOut = nullptr) {
   auto fail = [&](const std::string &msg) {
     if (errOut != nullptr) {
       *errOut = msg;
     }
     return false;
   };
-  if (std::memcmp(hdr.magic, DIG_TEACHER_V1_MAGIC, sizeof(DIG_TEACHER_V1_MAGIC)) != 0) {
+  if (std::memcmp(hdr.magic, OUT_OF_TB_TEACHER_V1_MAGIC, sizeof(OUT_OF_TB_TEACHER_V1_MAGIC)) != 0) {
     return fail("Invalid SRDIGT01 magic");
   }
-  if (hdr.version != DIG_TEACHER_V1_VERSION) {
+  if (hdr.version != OUT_OF_TB_TEACHER_V1_VERSION) {
     return fail("Unsupported SRDIGT01 version " + std::to_string(hdr.version));
   }
   if (hdr.numDecisions == 0U
-      || static_cast<uint64_t>(hdr.numDecisions) > DIG_TEACHER_MAX_DECISIONS) {
+      || static_cast<uint64_t>(hdr.numDecisions) > OUT_OF_TB_TEACHER_MAX_DECISIONS) {
     return fail("Invalid SRDIGT01 numDecisions " + std::to_string(hdr.numDecisions));
   }
-  if (hdr.totalMoves == 0U || static_cast<uint64_t>(hdr.totalMoves) > DIG_TEACHER_MAX_MOVES) {
+  if (hdr.totalMoves == 0U || static_cast<uint64_t>(hdr.totalMoves) > OUT_OF_TB_TEACHER_MAX_MOVES) {
     return fail("Invalid SRDIGT01 totalMoves " + std::to_string(hdr.totalMoves));
   }
   if (hdr.level != 18U && hdr.level != 19U && hdr.level != 29U) {
@@ -319,7 +322,7 @@ inline bool validateDigTeacherHeaderV1(const DigTeacherHeaderV1 &hdr, uint64_t f
       && hdr.discountMode != static_cast<uint32_t>(DiscountMode::PerLine)) {
     return fail("Invalid SRDIGT01 discountMode " + std::to_string(hdr.discountMode));
   }
-  if (hdr.nnbMode != DIG_TEACHER_NNB_PIECE_MODE) {
+  if (hdr.nnbMode != OUT_OF_TB_TEACHER_NNB_PIECE_MODE) {
     return fail("Unsupported SRDIGT01 nnbMode " + std::to_string(hdr.nnbMode) + " (expected 7)");
   }
   if (hdr.reserved0 != 0U) {
@@ -329,9 +332,9 @@ inline bool validateDigTeacherHeaderV1(const DigTeacherHeaderV1 &hdr, uint64_t f
     return fail("Invalid SRDIGT01 gamma");
   }
   const uint64_t expectedBytes =
-      sizeof(DigTeacherHeaderV1)
-      + static_cast<uint64_t>(hdr.numDecisions) * sizeof(DigTeacherDecisionRecV1)
-      + static_cast<uint64_t>(hdr.totalMoves) * sizeof(DigTeacherMoveRec);
+      sizeof(OutOfTbTeacherHeaderV1)
+      + static_cast<uint64_t>(hdr.numDecisions) * sizeof(OutOfTbTeacherDecisionRecV1)
+      + static_cast<uint64_t>(hdr.totalMoves) * sizeof(OutOfTbTeacherMoveRec);
   if (fileBytes != expectedBytes) {
     return fail("SRDIGT01 file size mismatch (got "
                 + std::to_string(fileBytes)
@@ -342,8 +345,8 @@ inline bool validateDigTeacherHeaderV1(const DigTeacherHeaderV1 &hdr, uint64_t f
   return true;
 }
 
-inline bool validateDigTeacherRows(const uint16_t rows[BOARD_ROWS], const char *kind, size_t idx,
-                                   std::string *errOut = nullptr) {
+inline bool validateOutOfTbTeacherRows(const uint16_t rows[BOARD_ROWS], const char *kind,
+                                       size_t idx, std::string *errOut = nullptr) {
   for (int r = 0; r < BOARD_ROWS; ++r) {
     if ((rows[r] & ~FULL_ROW_MASK) != 0U) {
       if (errOut != nullptr) {
@@ -371,10 +374,10 @@ inline bool validateDigTeacherRows(const uint16_t rows[BOARD_ROWS], const char *
   return true;
 }
 
-inline bool validateDigTeacherPayload(const DigTeacherHeaderV2 &hdr,
-                                      const std::vector<DigTeacherDecisionRec> &decisions,
-                                      const std::vector<DigTeacherMoveRec> &moves,
-                                      std::string *errOut = nullptr) {
+inline bool validateOutOfTbTeacherPayload(const OutOfTbTeacherHeaderV2 &hdr,
+                                          const std::vector<OutOfTbTeacherDecisionRec> &decisions,
+                                          const std::vector<OutOfTbTeacherMoveRec> &moves,
+                                          std::string *errOut = nullptr) {
   auto fail = [&](const std::string &msg) {
     if (errOut != nullptr) {
       *errOut = msg;
@@ -392,7 +395,7 @@ inline bool validateDigTeacherPayload(const DigTeacherHeaderV2 &hdr,
   uint64_t totalCounted = 0ULL;
   for (size_t i = 0; i < decisions.size(); ++i) {
     const auto &d = decisions[i];
-    if (!validateDigTeacherRows(d.rows, "decision", i, errOut)) {
+    if (!validateOutOfTbTeacherRows(d.rows, "decision", i, errOut)) {
       return false;
     }
     if (d.curPiece < 0 || d.curPiece >= NUM_PIECES) {
@@ -446,10 +449,10 @@ inline bool validateDigTeacherPayload(const DigTeacherHeaderV2 &hdr,
     return fail("SRDIGT02 sum of moveCounts does not match totalMoves");
   }
   constexpr uint8_t validFlagMask =
-      DIG_MOVE_FLAG_IN_TB | DIG_MOVE_FLAG_TERMINAL | DIG_MOVE_FLAG_SUPERVISED;
+      OUT_OF_TB_MOVE_FLAG_IN_TB | OUT_OF_TB_MOVE_FLAG_TERMINAL | OUT_OF_TB_MOVE_FLAG_SUPERVISED;
   for (size_t i = 0; i < moves.size(); ++i) {
     const auto &m = moves[i];
-    if (!validateDigTeacherRows(m.afterRows, "move", i, errOut)) {
+    if (!validateOutOfTbTeacherRows(m.afterRows, "move", i, errOut)) {
       return false;
     }
     if (m.linesCleared > 4U
@@ -478,9 +481,9 @@ inline bool validateDigTeacherPayload(const DigTeacherHeaderV2 &hdr,
 }
 
 // Strict compatibility checks for training against a stationary SRTBV004 or SRTBN002 tablebase.
-inline bool digTeacherHeaderMatchesRtTb(const DigTeacherHeaderV2 &hdr,
-                                        const TablebaseHeaderV4 &tbHdr,
-                                        std::string *errOut = nullptr) {
+inline bool outOfTbTeacherHeaderMatchesRtTb(const OutOfTbTeacherHeaderV2 &hdr,
+                                            const TablebaseHeaderV4 &tbHdr,
+                                            std::string *errOut = nullptr) {
   auto fail = [&](const std::string &msg) {
     if (errOut != nullptr) {
       *errOut = msg;
@@ -488,43 +491,44 @@ inline bool digTeacherHeaderMatchesRtTb(const DigTeacherHeaderV2 &hdr,
     return false;
   };
   if (static_cast<PlayMode>(hdr.playMode) != PlayMode::NextBox) {
-    return fail("--dig-teacher playMode is NoNextBox, but --tb is NextBox SRTBV004");
+    return fail("--out-of-tb-teacher playMode is NoNextBox, but --tb is NextBox SRTBV004");
   }
   if (hdr.level != tbHdr.level) {
-    return fail("--dig-teacher level ("
+    return fail("--out-of-tb-teacher level ("
                 + std::to_string(hdr.level)
                 + ") does not match --tb level ("
                 + std::to_string(tbHdr.level)
                 + ")");
   }
   if (hdr.rngMode != tbHdr.rngMode) {
-    return fail("--dig-teacher rngMode does not match --tb rngMode");
+    return fail("--out-of-tb-teacher rngMode does not match --tb rngMode");
   }
   const uint32_t tbDiscMode = static_cast<uint32_t>(
       ((tbHdr.flags & TB_FLAG_DISCOUNT_PER_LINE) != 0U) ? DiscountMode::PerLine
                                                         : DiscountMode::PerPiece);
   if (hdr.discountMode != tbDiscMode) {
-    return fail("--dig-teacher discountMode does not match --tb discountMode");
+    return fail("--out-of-tb-teacher discountMode does not match --tb discountMode");
   }
   if (std::abs(hdr.gamma - tbHdr.gamma) > 1e-12) {
-    return fail("--dig-teacher gamma does not match --tb gamma");
+    return fail("--out-of-tb-teacher gamma does not match --tb gamma");
   }
   if (hdr.numDasBuckets != tbHdr.numDasBuckets) {
-    return fail("--dig-teacher numDasBuckets ("
+    return fail("--out-of-tb-teacher numDasBuckets ("
                 + std::to_string(hdr.numDasBuckets)
                 + ") does not match --tb numDasBuckets ("
                 + std::to_string(tbHdr.numDasBuckets)
                 + ")");
   }
-  if (moveConfigFromDigTeacherHeader(hdr) != moveConfigFromHeaderV4(tbHdr)) {
-    return fail("--dig-teacher move-search config (rt/flags/gaps) does not match --tb SRTBV004");
+  if (moveConfigFromOutOfTbTeacherHeader(hdr) != moveConfigFromHeaderV4(tbHdr)) {
+    return fail(
+        "--out-of-tb-teacher move-search config (rt/flags/gaps) does not match --tb SRTBV004");
   }
   return true;
 }
 
-inline bool digTeacherHeaderMatchesNnbTb(const DigTeacherHeaderV2 &hdr,
-                                         const NnbTablebaseHeader &tbHdr,
-                                         std::string *errOut = nullptr) {
+inline bool outOfTbTeacherHeaderMatchesNnbTb(const OutOfTbTeacherHeaderV2 &hdr,
+                                             const NnbTablebaseHeader &tbHdr,
+                                             std::string *errOut = nullptr) {
   auto fail = [&](const std::string &msg) {
     if (errOut != nullptr) {
       *errOut = msg;
@@ -532,40 +536,40 @@ inline bool digTeacherHeaderMatchesNnbTb(const DigTeacherHeaderV2 &hdr,
     return false;
   };
   if (static_cast<PlayMode>(hdr.playMode) != PlayMode::NoNextBox) {
-    return fail("--dig-teacher playMode is NextBox, but --tb is NoNextBox SRTBN002");
+    return fail("--out-of-tb-teacher playMode is NextBox, but --tb is NoNextBox SRTBN002");
   }
   if (hdr.level != tbHdr.level) {
-    return fail("--dig-teacher level ("
+    return fail("--out-of-tb-teacher level ("
                 + std::to_string(hdr.level)
                 + ") does not match --tb level ("
                 + std::to_string(tbHdr.level)
                 + ")");
   }
   if (hdr.rngMode != tbHdr.rngMode) {
-    return fail("--dig-teacher rngMode does not match --tb rngMode");
+    return fail("--out-of-tb-teacher rngMode does not match --tb rngMode");
   }
   const uint32_t tbDiscMode = static_cast<uint32_t>(
       ((tbHdr.flags & TB_FLAG_DISCOUNT_PER_LINE) != 0U) ? DiscountMode::PerLine
                                                         : DiscountMode::PerPiece);
   if (hdr.discountMode != tbDiscMode) {
-    return fail("--dig-teacher discountMode does not match --tb discountMode");
+    return fail("--out-of-tb-teacher discountMode does not match --tb discountMode");
   }
   if (std::abs(hdr.gamma - tbHdr.gamma) > 1e-12) {
-    return fail("--dig-teacher gamma does not match --tb gamma");
+    return fail("--out-of-tb-teacher gamma does not match --tb gamma");
   }
   return true;
 }
 
-inline bool writeDigTeacherDataset(const std::string &path, const DigTeacherDataset &ds,
-                                   std::string *errOut = nullptr) {
+inline bool writeOutOfTbTeacherDataset(const std::string &path, const OutOfTbTeacherDataset &ds,
+                                       std::string *errOut = nullptr) {
   const uint64_t expectedBytes =
-      sizeof(DigTeacherHeaderV2)
-      + static_cast<uint64_t>(ds.header.numDecisions) * sizeof(DigTeacherDecisionRec)
-      + static_cast<uint64_t>(ds.header.totalMoves) * sizeof(DigTeacherMoveRec);
-  if (!validateDigTeacherHeaderV2(ds.header, expectedBytes, errOut)) {
+      sizeof(OutOfTbTeacherHeaderV2)
+      + static_cast<uint64_t>(ds.header.numDecisions) * sizeof(OutOfTbTeacherDecisionRec)
+      + static_cast<uint64_t>(ds.header.totalMoves) * sizeof(OutOfTbTeacherMoveRec);
+  if (!validateOutOfTbTeacherHeaderV2(ds.header, expectedBytes, errOut)) {
     return false;
   }
-  if (!validateDigTeacherPayload(ds.header, ds.decisions, ds.moves, errOut)) {
+  if (!validateOutOfTbTeacherPayload(ds.header, ds.decisions, ds.moves, errOut)) {
     return false;
   }
   return detail::writeFileAtomically(
@@ -574,9 +578,9 @@ inline bool writeDigTeacherDataset(const std::string &path, const DigTeacherData
         out.write(reinterpret_cast<const char *>(&ds.header), sizeof(ds.header));
         out.write(
             reinterpret_cast<const char *>(ds.decisions.data()),
-            static_cast<std::streamsize>(ds.decisions.size() * sizeof(DigTeacherDecisionRec)));
+            static_cast<std::streamsize>(ds.decisions.size() * sizeof(OutOfTbTeacherDecisionRec)));
         out.write(reinterpret_cast<const char *>(ds.moves.data()),
-                  static_cast<std::streamsize>(ds.moves.size() * sizeof(DigTeacherMoveRec)));
+                  static_cast<std::streamsize>(ds.moves.size() * sizeof(OutOfTbTeacherMoveRec)));
         if (!out.good()) {
           if (err != nullptr) {
             *err = "Write error while saving SRDIGT02: " + tmpPath;
@@ -589,9 +593,9 @@ inline bool writeDigTeacherDataset(const std::string &path, const DigTeacherData
 }
 
 // Loads SRDIGT02 or legacy SRDIGT01 (strictly rejecting nnbMode != 7U) into unified
-// DigTeacherDataset. Transactional: leaves dsOut untouched on any validation or I/O error.
-inline bool loadDigTeacherDataset(const std::string &path, DigTeacherDataset &dsOut,
-                                  std::string *errOut = nullptr) {
+// OutOfTbTeacherDataset. Transactional: leaves dsOut untouched on any validation or I/O error.
+inline bool loadOutOfTbTeacherDataset(const std::string &path, OutOfTbTeacherDataset &dsOut,
+                                      std::string *errOut = nullptr) {
   auto fail = [&](const std::string &msg) {
     if (errOut != nullptr) {
       *errOut = msg;
@@ -614,60 +618,60 @@ inline bool loadDigTeacherDataset(const std::string &path, DigTeacherDataset &ds
   }
   in.seekg(0, std::ios::beg);
 
-  if (std::memcmp(magic, DIG_TEACHER_V2_MAGIC, sizeof(DIG_TEACHER_V2_MAGIC)) == 0) {
-    if (fileBytes < sizeof(DigTeacherHeaderV2)) {
+  if (std::memcmp(magic, OUT_OF_TB_TEACHER_V2_MAGIC, sizeof(OUT_OF_TB_TEACHER_V2_MAGIC)) == 0) {
+    if (fileBytes < sizeof(OutOfTbTeacherHeaderV2)) {
       return fail("Truncated SRDIGT02 header: " + path);
     }
-    DigTeacherDataset tmp{};
+    OutOfTbTeacherDataset tmp{};
     in.read(reinterpret_cast<char *>(&tmp.header), sizeof(tmp.header));
     if (!in.good()) {
       return fail("Failed reading SRDIGT02 header: " + path);
     }
     std::string hdrErr;
-    if (!validateDigTeacherHeaderV2(tmp.header, fileBytes, &hdrErr)) {
+    if (!validateOutOfTbTeacherHeaderV2(tmp.header, fileBytes, &hdrErr)) {
       return fail(hdrErr + " (" + path + ")");
     }
     tmp.decisions.resize(static_cast<size_t>(tmp.header.numDecisions));
     tmp.moves.resize(static_cast<size_t>(tmp.header.totalMoves));
     in.read(reinterpret_cast<char *>(tmp.decisions.data()),
-            static_cast<std::streamsize>(tmp.decisions.size() * sizeof(DigTeacherDecisionRec)));
+            static_cast<std::streamsize>(tmp.decisions.size() * sizeof(OutOfTbTeacherDecisionRec)));
     in.read(reinterpret_cast<char *>(tmp.moves.data()),
-            static_cast<std::streamsize>(tmp.moves.size() * sizeof(DigTeacherMoveRec)));
+            static_cast<std::streamsize>(tmp.moves.size() * sizeof(OutOfTbTeacherMoveRec)));
     if (!in.good()) {
       return fail("Failed reading SRDIGT02 payload: " + path);
     }
     std::string payErr;
-    if (!validateDigTeacherPayload(tmp.header, tmp.decisions, tmp.moves, &payErr)) {
+    if (!validateOutOfTbTeacherPayload(tmp.header, tmp.decisions, tmp.moves, &payErr)) {
       return fail(payErr + " (" + path + ")");
     }
     dsOut = std::move(tmp);
     return true;
   }
 
-  if (std::memcmp(magic, DIG_TEACHER_V1_MAGIC, sizeof(DIG_TEACHER_V1_MAGIC)) == 0) {
-    if (fileBytes < sizeof(DigTeacherHeaderV1)) {
+  if (std::memcmp(magic, OUT_OF_TB_TEACHER_V1_MAGIC, sizeof(OUT_OF_TB_TEACHER_V1_MAGIC)) == 0) {
+    if (fileBytes < sizeof(OutOfTbTeacherHeaderV1)) {
       return fail("Truncated SRDIGT01 header: " + path);
     }
-    DigTeacherHeaderV1 v1Hdr{};
+    OutOfTbTeacherHeaderV1 v1Hdr{};
     in.read(reinterpret_cast<char *>(&v1Hdr), sizeof(v1Hdr));
     if (!in.good()) {
       return fail("Failed reading SRDIGT01 header: " + path);
     }
     std::string hdrErr;
-    if (!validateDigTeacherHeaderV1(v1Hdr, fileBytes, &hdrErr)) {
+    if (!validateOutOfTbTeacherHeaderV1(v1Hdr, fileBytes, &hdrErr)) {
       return fail(hdrErr + " (" + path + ")");
     }
-    std::vector<DigTeacherDecisionRecV1> v1Decs(static_cast<size_t>(v1Hdr.numDecisions));
-    DigTeacherDataset tmp{};
-    tmp.header = makeDigTeacherHeaderNnb(
+    std::vector<OutOfTbTeacherDecisionRecV1> v1Decs(static_cast<size_t>(v1Hdr.numDecisions));
+    OutOfTbTeacherDataset tmp{};
+    tmp.header = makeOutOfTbTeacherHeaderNnb(
         v1Hdr.numDecisions, v1Hdr.totalMoves, static_cast<int>(v1Hdr.level),
         static_cast<RngMode>(v1Hdr.rngMode), static_cast<DiscountMode>(v1Hdr.discountMode),
         v1Hdr.gamma, v1Hdr.harvestSeed, v1Hdr.rolloutHorizon, v1Hdr.rolloutCount);
     tmp.moves.resize(static_cast<size_t>(v1Hdr.totalMoves));
     in.read(reinterpret_cast<char *>(v1Decs.data()),
-            static_cast<std::streamsize>(v1Decs.size() * sizeof(DigTeacherDecisionRecV1)));
+            static_cast<std::streamsize>(v1Decs.size() * sizeof(OutOfTbTeacherDecisionRecV1)));
     in.read(reinterpret_cast<char *>(tmp.moves.data()),
-            static_cast<std::streamsize>(tmp.moves.size() * sizeof(DigTeacherMoveRec)));
+            static_cast<std::streamsize>(tmp.moves.size() * sizeof(OutOfTbTeacherMoveRec)));
     if (!in.good()) {
       return fail("Failed reading SRDIGT01 payload: " + path);
     }
@@ -681,7 +685,7 @@ inline bool loadDigTeacherDataset(const std::string &path, DigTeacherDataset &ds
                     + path
                     + ")");
       }
-      DigTeacherDecisionRec dst{};
+      OutOfTbTeacherDecisionRec dst{};
       std::memcpy(dst.rows, src.rows, sizeof(dst.rows));
       dst.moveOffset = src.moveOffset;
       dst.moveCount = src.moveCount;
@@ -698,7 +702,7 @@ inline bool loadDigTeacherDataset(const std::string &path, DigTeacherDataset &ds
       tmp.decisions[i] = dst;
     }
     std::string payErr;
-    if (!validateDigTeacherPayload(tmp.header, tmp.decisions, tmp.moves, &payErr)) {
+    if (!validateOutOfTbTeacherPayload(tmp.header, tmp.decisions, tmp.moves, &payErr)) {
       return fail(payErr + " (" + path + ")");
     }
     dsOut = std::move(tmp);
@@ -824,7 +828,7 @@ inline bool evalRtBellmanLeaf20(const uint16_t afterRows[BOARD_ROWS], int startR
 // Labels every unique ply-1 lock cell of an NB RT crisis decision `(board, curPiece, nextPiece,
 // dasCharge)` using the exact `RtDecisionWorkspace` phantom-collapsed RT Bellman operator grounded
 // in authoritative `rtTb` + frozen teacher `nn`:
-//   - Emits exactly 1 DigTeacherMoveRec per unique ply-1 cell with endingDasBucket =
+//   - Emits exactly 1 OutOfTbTeacherMoveRec per unique ply-1 cell with endingDasBucket =
 //     bestBucketForCell[i].
 //   - Tier 1 (or tier2Ply3K2 == 0): exact 1-step RT Bellman from `(b', nextPiece,
 //     dasBucketRepresentativeCharge(endingDasBucket, K))`.
@@ -832,17 +836,19 @@ inline bool evalRtBellmanLeaf20(const uint16_t afterRows[BOARD_ROWS], int startR
 //     in-TB ply-2 cells plus the top-`k2` out-of-TB ply-2 cells globally (guaranteeing >= 1
 //     unmasked cell when nCells2 >= 1), expands ALL reachable ending buckets in `bucketMask2[j]`
 //     per kept cell via a single multi-DAS `ws3.search` per `p3 in 0..6`, and masks all unexpanded
-//     out-of-TB ply-2 cells with finite negative sentinel `DIG_RT_BEAM_MASK_SENTINEL` (-1e30).
+//     out-of-TB ply-2 cells with finite negative sentinel `OUT_OF_TB_RT_BEAM_MASK_SENTINEL`
+//     (-1e30).
 //   - Applies `outMargin` uniformly across the entire decision: if ANY ply-1 cell hits a TB leaf
 //     (ply-1 direct, ply-2 on T1, or ply-2/ply-3 on T2/T3), all OUT leaves of all sibling ply-1
 //     cells are margined; otherwise all siblings are evaluated unmargined (`max(0, V_nn)`).
 template <typename RtTbType>
-inline bool
-labelDecisionRtBellman20(const Board20 &board, int curPiece, int nextPiece, int dasCharge,
-                         uint8_t crisisTier, uint32_t sourceGame, const RtTbType &rtTb,
-                         const TinyDasNet &nn, const DasRtMoveTables &tables, double outMargin,
-                         int tier2Ply3K2, RtBellmanLabelScratch &sc, DigTeacherDecisionRec &recOut,
-                         std::vector<DigTeacherMoveRec> &movesOut) {
+inline bool labelDecisionRtBellman20(const Board20 &board, int curPiece, int nextPiece,
+                                     int dasCharge, uint8_t crisisTier, uint32_t sourceGame,
+                                     const RtTbType &rtTb, const TinyDasNet &nn,
+                                     const DasRtMoveTables &tables, double outMargin,
+                                     int tier2Ply3K2, RtBellmanLabelScratch &sc,
+                                     OutOfTbTeacherDecisionRec &recOut,
+                                     std::vector<OutOfTbTeacherMoveRec> &movesOut) {
   recOut = {};
   movesOut.clear();
   if (!rtTb.isLoaded()
@@ -892,7 +898,7 @@ labelDecisionRtBellman20(const Board20 &board, int curPiece, int nextPiece, int 
   recOut.lines = 0U;
   recOut.reserved1 = 0U;
   recOut.sourceGame = sourceGame;
-  movesOut.assign(static_cast<size_t>(nCells1), DigTeacherMoveRec{});
+  movesOut.assign(static_cast<size_t>(nCells1), OutOfTbTeacherMoveRec{});
 
   bool anyDecisionHitTb = false;
   uint16_t after1[BOARD_ROWS];
@@ -934,7 +940,7 @@ labelDecisionRtBellman20(const Board20 &board, int curPiece, int nextPiece, int 
     const int sr1 = (lc1 == 0) ? std::max(0, std::min(static_cast<int>(board.topNonEmptyRow),
                                                       static_cast<int>(ws1.cell(i).y)))
                                : 0;
-    DigTeacherMoveRec &mr = movesOut[static_cast<size_t>(i)];
+    OutOfTbTeacherMoveRec &mr = movesOut[static_cast<size_t>(i)];
     std::memcpy(mr.afterRows, after1, sizeof(mr.afterRows));
     mr.linesCleared = lc1;
     mr.endingDasBucket = static_cast<uint8_t>(endingBucket1);
@@ -944,7 +950,7 @@ labelDecisionRtBellman20(const Board20 &board, int curPiece, int nextPiece, int 
     if (encodeBoardKey(after1, ak1, sr1) && rtTb.lookup(ak1, tbRow1)) {
       const double cont =
           std::max(0.0, static_cast<double>(tbRow1[rtValueIndex(nextPiece, endingBucket1, K)]));
-      mr.flags = DIG_MOVE_FLAG_IN_TB | DIG_MOVE_FLAG_SUPERVISED;
+      mr.flags = OUT_OF_TB_MOVE_FLAG_IN_TB | OUT_OF_TB_MOVE_FLAG_SUPERVISED;
       sc.tmp1[static_cast<size_t>(i)] = {cont, cont, true};
       anyDecisionHitTb = true;
       continue;
@@ -955,7 +961,7 @@ labelDecisionRtBellman20(const Board20 &board, int curPiece, int nextPiece, int 
     ws2.search(tables, b1, nextPiece, &repDas2, 1, /*forceZeroRt=*/false);
     const int nCells2 = ws2.numCells();
     if (nCells2 <= 0) {
-      mr.flags = DIG_MOVE_FLAG_TERMINAL | DIG_MOVE_FLAG_SUPERVISED;
+      mr.flags = OUT_OF_TB_MOVE_FLAG_TERMINAL | OUT_OF_TB_MOVE_FLAG_SUPERVISED;
       sc.tmp1[static_cast<size_t>(i)] = {0.0, 0.0, true};
       continue;
     }
@@ -964,7 +970,7 @@ labelDecisionRtBellman20(const Board20 &board, int curPiece, int nextPiece, int 
       return false;
     }
 
-    mr.flags = DIG_MOVE_FLAG_SUPERVISED;
+    mr.flags = OUT_OF_TB_MOVE_FLAG_SUPERVISED;
 
     if (!use2Step) {
       // Exact 1-step phantom-collapsed RT Bellman over ply-2 cells.
@@ -1019,8 +1025,8 @@ labelDecisionRtBellman20(const Board20 &board, int curPiece, int nextPiece, int 
         }
       } else {
         for (int o = 0; o < vpb; ++o) {
-          qG[o] = DIG_RT_BEAM_MASK_SENTINEL;
-          qU[o] = DIG_RT_BEAM_MASK_SENTINEL;
+          qG[o] = OUT_OF_TB_RT_BEAM_MASK_SENTINEL;
+          qU[o] = OUT_OF_TB_RT_BEAM_MASK_SENTINEL;
         }
         const int bestKb2 = static_cast<int>(sc.bestBucket2[static_cast<size_t>(j)]);
         const double sc2 =
@@ -1116,7 +1122,7 @@ labelDecisionRtBellman20(const Board20 &board, int curPiece, int nextPiece, int 
   // Apply decision-wide uniform outMargin across all sibling ply-1 moves.
   float bestBellmanQ = 0.0f;
   for (int i = 0; i < nCells1; ++i) {
-    DigTeacherMoveRec &mr = movesOut[static_cast<size_t>(i)];
+    OutOfTbTeacherMoveRec &mr = movesOut[static_cast<size_t>(i)];
     const double rew1 = REWARD_NORM_TETRIS[mr.linesCleared];
     const double dFac1 = disc.f[mr.linesCleared];
     const auto &tm = sc.tmp1[static_cast<size_t>(i)];
@@ -1133,9 +1139,9 @@ labelDecisionRtBellman20(const Board20 &board, int curPiece, int nextPiece, int 
   return true;
 }
 
-// ---------------- Conversion to LabeledDecision20 & Tiered DigVal Evaluation ----------------
+// ---------------- Conversion to LabeledDecision20 & Tiered OutOfTbVal Evaluation ----------------
 
-struct DigTeacherSplitStats {
+struct OutOfTbTeacherSplitStats {
   size_t trainCount = 0;
   size_t valCount = 0;
   size_t tierCounts[4] = {}; // 1..3
@@ -1148,17 +1154,18 @@ struct DigTeacherSplitStats {
 // Sets mv.outIdx = (NoNextBox ? curPiece : rtValueIndex(nextPiece, endingDasBucket, K)),
 // dec.sampleWeight = 1.0f, dec.boardInTb = false, dec.bestQStar = maxQ, and
 // dec.vStarDim = (NoNextBox ? NUM_PIECES : NUM_PIECES * K).
-inline void splitDigTeacherToLabeled(const DigTeacherDataset &ds, DigRankSource rankSource,
-                                     uint32_t valMod, std::vector<LabeledDecision20> &trainOut,
-                                     std::vector<LabeledDecision20> &valOut,
-                                     std::vector<uint8_t> *valTiersOut = nullptr,
-                                     DigTeacherSplitStats *statsOut = nullptr) {
+inline void splitOutOfTbTeacherToLabeled(const OutOfTbTeacherDataset &ds,
+                                         OutOfTbRankSource rankSource, uint32_t valMod,
+                                         std::vector<LabeledDecision20> &trainOut,
+                                         std::vector<LabeledDecision20> &valOut,
+                                         std::vector<uint8_t> *valTiersOut = nullptr,
+                                         OutOfTbTeacherSplitStats *statsOut = nullptr) {
   trainOut.clear();
   valOut.clear();
   if (valTiersOut != nullptr) {
     valTiersOut->clear();
   }
-  DigTeacherSplitStats st{};
+  OutOfTbTeacherSplitStats st{};
   const PlayMode mode = static_cast<PlayMode>(ds.header.playMode);
   const int K = static_cast<int>(ds.header.numDasBuckets);
   const uint8_t vStarDim =
@@ -1184,7 +1191,7 @@ inline void splitDigTeacherToLabeled(const DigTeacherDataset &ds, DigRankSource 
     dec.vStarDim = vStarDim;
     dec.sampleWeight = 1.0f;
 
-    const bool useRolloutQ = (rankSource == DigRankSource::Rollout && d.hasRolloutQ != 0U);
+    const bool useRolloutQ = (rankSource == OutOfTbRankSource::Rollout && d.hasRolloutQ != 0U);
     dec.moves.reserve(static_cast<size_t>(d.moveCount));
     double minQ = std::numeric_limits<double>::infinity();
     double maxQ = -std::numeric_limits<double>::infinity();
@@ -1199,8 +1206,8 @@ inline void splitDigTeacherToLabeled(const DigTeacherDataset &ds, DigRankSource 
           (mode == PlayMode::NoNextBox) ? static_cast<int>(d.curPiece)
                                         : rtValueIndex(static_cast<int>(d.nextPiece),
                                                        static_cast<int>(mr.endingDasBucket), K));
-      cand.superviseChildVal = ((mr.flags & DIG_MOVE_FLAG_SUPERVISED) != 0U);
-      cand.isTerminal = ((mr.flags & DIG_MOVE_FLAG_TERMINAL) != 0U);
+      cand.superviseChildVal = ((mr.flags & OUT_OF_TB_MOVE_FLAG_SUPERVISED) != 0U);
+      cand.isTerminal = ((mr.flags & OUT_OF_TB_MOVE_FLAG_TERMINAL) != 0U);
       cand.childValTarget = static_cast<double>(mr.contBellman);
       cand.qStar =
           useRolloutQ ? static_cast<double>(mr.qRollout) : static_cast<double>(mr.qBellman);
@@ -1246,7 +1253,7 @@ inline void splitDigTeacherToLabeled(const DigTeacherDataset &ds, DigRankSource 
   }
 }
 
-struct DigValMetrics {
+struct OutOfTbValMetrics {
   double childMae = 0.0;
   double childRmse = 0.0;
   double childBias = 0.0;
@@ -1256,21 +1263,20 @@ struct DigValMetrics {
   size_t children = 0;
 };
 
-struct DigTieredValReport {
-  DigValMetrics all{};
-  DigValMetrics tier[4]{}; // 1..3
+struct OutOfTbTieredValReport {
+  OutOfTbValMetrics all{};
+  OutOfTbValMetrics tier[4]{}; // 1..3
 };
 
 // Evaluates child continuation accuracy (against contBellman) and move-ranking accuracy (against
-// qStar) on a held-out Digout validation split, broken down overall and by crisisTier 1..3.
+// qStar) on a held-out out-of-TB validation split, broken down overall and by crisisTier 1..3.
 // Computes detail::effectiveOutIdx20(net, d, mv) per move (supporting distinct per-move
 // endingDasBucket slots in NB RT) and extracts features with net.v3Gravity().
-inline DigTieredValReport evaluateDigTeacherSplit(const TinyDasNet &net,
-                                                  const std::vector<LabeledDecision20> &valData,
-                                                  const std::vector<uint8_t> &valTiers,
-                                                  double gamma, DiscountMode discountMode,
-                                                  int numThreads = 1) {
-  DigTieredValReport rep{};
+inline OutOfTbTieredValReport
+evaluateOutOfTbTeacherSplit(const TinyDasNet &net, const std::vector<LabeledDecision20> &valData,
+                            const std::vector<uint8_t> &valTiers, double gamma,
+                            DiscountMode discountMode, int numThreads = 1) {
+  OutOfTbTieredValReport rep{};
   if (!net.isLoaded() || valData.empty() || valData.size() != valTiers.size()) {
     return rep;
   }
@@ -1374,8 +1380,8 @@ inline DigTieredValReport evaluateDigTeacherSplit(const TinyDasNet &net,
       tot.top1Cnt[b] += a.top1Cnt[b];
     }
   }
-  auto finalize = [&](int b) -> DigValMetrics {
-    DigValMetrics m{};
+  auto finalize = [&](int b) -> OutOfTbValMetrics {
+    OutOfTbValMetrics m{};
     m.decisions = tot.rankCnt[b];
     m.children = tot.childCnt[b];
     if (tot.sawNonFinite) {
@@ -1409,4 +1415,4 @@ inline DigTieredValReport evaluateDigTeacherSplit(const TinyDasNet &net,
 
 } // namespace das
 
-#endif // DAS_TABLEBASE_DIG_TEACHER_20ROW_HPP
+#endif // DAS_TABLEBASE_OUT_OF_TB_TEACHER_20ROW_HPP

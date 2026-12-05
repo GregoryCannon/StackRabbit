@@ -1,10 +1,10 @@
-#ifndef DAS_TABLEBASE_DIG_SUITE_20ROW_HPP
-#define DAS_TABLEBASE_DIG_SUITE_20ROW_HPP
+#ifndef DAS_TABLEBASE_DIG_BENCHMARK_DATASET_20ROW_HPP
+#define DAS_TABLEBASE_DIG_BENCHMARK_DATASET_20ROW_HPP
 
 // Unified binary format (SRDIG002, with transparent read compatibility for legacy SRDIG001) and
-// shared crisis helpers for isolated 20-row "dig" crisis benchmark suites covering both stationary
-// Next-Box reaction-time (SRTBV004) and No-Next-Box (SRTBN002) regimes.
-// Stores raw 20x10 row bitmasks so arbitrary >=10-hole (!fitsKey) boards are preserved cleanly.
+// shared crisis helpers for isolated 20-row "dig" crisis benchmark datasets covering both
+// stationary Next-Box reaction-time (SRTBV004) and No-Next-Box (SRTBN002) regimes. Stores raw 20x10
+// row bitmasks so arbitrary >=10-hole (!fitsKey) boards are preserved cleanly.
 
 #include "core_20row.hpp"
 #include "das_rt_move_gen.hpp"
@@ -24,15 +24,15 @@
 
 namespace das {
 
-inline constexpr char DIG_SUITE_V1_MAGIC[8] = {'S', 'R', 'D', 'I', 'G', '0', '0', '1'};
-inline constexpr char DIG_SUITE_V2_MAGIC[8] = {'S', 'R', 'D', 'I', 'G', '0', '0', '2'};
-inline constexpr uint32_t DIG_SUITE_V1_VERSION = 1U;
-inline constexpr uint32_t DIG_SUITE_V2_VERSION = 2U;
-inline constexpr uint64_t DIG_SUITE_MAX_STATES = 1000000ULL;
-inline constexpr int DIG_MAX_RT_PLY3_BEAM = 32;
+inline constexpr char DIG_DATASET_V1_MAGIC[8] = {'S', 'R', 'D', 'I', 'G', '0', '0', '1'};
+inline constexpr char DIG_DATASET_V2_MAGIC[8] = {'S', 'R', 'D', 'I', 'G', '0', '0', '2'};
+inline constexpr uint32_t DIG_DATASET_V1_VERSION = 1U;
+inline constexpr uint32_t DIG_DATASET_V2_VERSION = 2U;
+inline constexpr uint64_t DIG_DATASET_MAX_STATES = 1000000ULL;
+inline constexpr int MAX_RT_PLY3_BEAM = 32;
 
 // Legacy NNB-only header (SRDIG001, 48 bytes) retained for read compatibility.
-struct DigSuiteHeaderV1 {
+struct DigDatasetHeaderV1 {
   char magic[8];
   uint32_t version;
   uint32_t count;
@@ -43,7 +43,7 @@ struct DigSuiteHeaderV1 {
   double gamma;
   uint64_t harvestSeed;
 };
-static_assert(sizeof(DigSuiteHeaderV1) == 48, "DigSuiteHeaderV1 must be 48 bytes");
+static_assert(sizeof(DigDatasetHeaderV1) == 48, "DigDatasetHeaderV1 must be 48 bytes");
 
 // Legacy NNB-only record (SRDIG001, 48 bytes) retained for read compatibility.
 struct DigState20V1 {
@@ -56,13 +56,13 @@ struct DigState20V1 {
 };
 static_assert(sizeof(DigState20V1) == 48, "DigState20V1 must be 48 bytes");
 
-// Unified stationary Dig Crisis Suite header (SRDIG002, exact 72 bytes, zero padding).
+// Unified stationary Dig Crisis Dataset header (SRDIG002, exact 72 bytes, zero padding).
 // NB RT move-search fields are zeroed for PlayMode::NoNextBox and validated against SRTBV004 for
 // PlayMode::NextBox.
-struct DigSuiteHeaderV2 {
+struct DigDatasetHeaderV2 {
   char magic[8];                // "SRDIG002"
   uint32_t version;             // 2
-  uint32_t count;               // 1..DIG_SUITE_MAX_STATES
+  uint32_t count;               // 1..DIG_DATASET_MAX_STATES
   uint32_t playMode;            // PlayMode (0 = NextBox, 1 = NoNextBox)
   uint32_t level;               // 18, 19, or 29
   uint32_t rngMode;             // RngMode (0 = Uniform, 1 = Nes)
@@ -76,14 +76,15 @@ struct DigSuiteHeaderV2 {
   double gamma;                 // Discount factor in (0, 1]
   uint64_t harvestSeed;
 };
-static_assert(sizeof(DigSuiteHeaderV2) == 72, "DigSuiteHeaderV2 must be 72 bytes");
-static_assert(offsetof(DigSuiteHeaderV2, gamma) == 56, "DigSuiteHeaderV2::gamma offset mismatch");
-static_assert(offsetof(DigSuiteHeaderV2, harvestSeed) == 64,
-              "DigSuiteHeaderV2::harvestSeed offset mismatch");
+static_assert(sizeof(DigDatasetHeaderV2) == 72, "DigDatasetHeaderV2 must be 72 bytes");
+static_assert(offsetof(DigDatasetHeaderV2, gamma) == 56,
+              "DigDatasetHeaderV2::gamma offset mismatch");
+static_assert(offsetof(DigDatasetHeaderV2, harvestSeed) == 64,
+              "DigDatasetHeaderV2::harvestSeed offset mismatch");
 
-using DigSuiteHeader = DigSuiteHeaderV2;
+using DigDatasetHeader = DigDatasetHeaderV2;
 
-// Unified stationary Dig Crisis Suite record (SRDIG002, exact 52 bytes, zero padding).
+// Unified stationary Dig Crisis Dataset record (SRDIG002, exact 52 bytes, zero padding).
 struct DigState20 {
   uint16_t rows[BOARD_ROWS]; // Raw 10-bit row bitmasks (supports >=10 holes)
   int8_t curPiece;           // 0..6
@@ -108,7 +109,7 @@ inline void unpackMoveSearchFlags(uint32_t moveFlags, MoveSearchConfig &cfg) noe
   cfg.enableTucks = (moveFlags & TB_V4_MOVE_TUCKS) != 0U;
 }
 
-inline MoveSearchConfig moveConfigFromDigSuiteHeader(const DigSuiteHeaderV2 &hdr) noexcept {
+inline MoveSearchConfig moveConfigFromDigDatasetHeader(const DigDatasetHeaderV2 &hdr) noexcept {
   MoveSearchConfig cfg{};
   cfg.gravity = getGravity20(static_cast<int>(hdr.level));
   cfg.reactionTime = static_cast<int>(hdr.reactionTimeFrames);
@@ -119,12 +120,12 @@ inline MoveSearchConfig moveConfigFromDigSuiteHeader(const DigSuiteHeaderV2 &hdr
   return cfg;
 }
 
-inline DigSuiteHeaderV2 makeDigSuiteHeaderNnb(uint32_t count, int level, RngMode rngMode,
-                                              DiscountMode discountMode, double gamma,
-                                              uint64_t harvestSeed) noexcept {
-  DigSuiteHeaderV2 hdr{};
-  std::memcpy(hdr.magic, DIG_SUITE_V2_MAGIC, sizeof(DIG_SUITE_V2_MAGIC));
-  hdr.version = DIG_SUITE_V2_VERSION;
+inline DigDatasetHeaderV2 makeDigDatasetHeaderNnb(uint32_t count, int level, RngMode rngMode,
+                                                  DiscountMode discountMode, double gamma,
+                                                  uint64_t harvestSeed) noexcept {
+  DigDatasetHeaderV2 hdr{};
+  std::memcpy(hdr.magic, DIG_DATASET_V2_MAGIC, sizeof(DIG_DATASET_V2_MAGIC));
+  hdr.version = DIG_DATASET_V2_VERSION;
   hdr.count = count;
   hdr.playMode = static_cast<uint32_t>(PlayMode::NoNextBox);
   hdr.level = static_cast<uint32_t>(level);
@@ -135,11 +136,11 @@ inline DigSuiteHeaderV2 makeDigSuiteHeaderNnb(uint32_t count, int level, RngMode
   return hdr;
 }
 
-inline DigSuiteHeaderV2 makeDigSuiteHeaderRt(uint32_t count, const TablebaseHeaderV4 &tbHdr,
-                                             uint64_t harvestSeed) noexcept {
-  DigSuiteHeaderV2 hdr{};
-  std::memcpy(hdr.magic, DIG_SUITE_V2_MAGIC, sizeof(DIG_SUITE_V2_MAGIC));
-  hdr.version = DIG_SUITE_V2_VERSION;
+inline DigDatasetHeaderV2 makeDigDatasetHeaderRt(uint32_t count, const TablebaseHeaderV4 &tbHdr,
+                                                 uint64_t harvestSeed) noexcept {
+  DigDatasetHeaderV2 hdr{};
+  std::memcpy(hdr.magic, DIG_DATASET_V2_MAGIC, sizeof(DIG_DATASET_V2_MAGIC));
+  hdr.version = DIG_DATASET_V2_VERSION;
   hdr.count = count;
   hdr.playMode = static_cast<uint32_t>(PlayMode::NextBox);
   hdr.level = tbHdr.level;
@@ -158,7 +159,7 @@ inline DigSuiteHeaderV2 makeDigSuiteHeaderRt(uint32_t count, const TablebaseHead
   return hdr;
 }
 
-inline bool validateDigSuiteMoveFields(PlayMode playMode, uint32_t reactionTimeFrames,
+inline bool validateRtMoveHeaderFields(PlayMode playMode, uint32_t reactionTimeFrames,
                                        uint32_t numDasBuckets, uint32_t moveFlags,
                                        uint32_t dpadGapFrames, uint32_t rotGapFrames,
                                        uint32_t quicktapDelayFrames, const char *label,
@@ -198,25 +199,25 @@ inline bool validateDigSuiteMoveFields(PlayMode playMode, uint32_t reactionTimeF
   return true;
 }
 
-inline bool validateDigSuiteHeaderV2(const DigSuiteHeaderV2 &hdr, uint64_t fileBytes,
-                                     std::string *errOut = nullptr) {
+inline bool validateDigDatasetHeaderV2(const DigDatasetHeaderV2 &hdr, uint64_t fileBytes,
+                                       std::string *errOut = nullptr) {
   auto fail = [&](const std::string &msg) {
     if (errOut != nullptr) {
       *errOut = msg;
     }
     return false;
   };
-  if (std::memcmp(hdr.magic, DIG_SUITE_V2_MAGIC, sizeof(DIG_SUITE_V2_MAGIC)) != 0) {
+  if (std::memcmp(hdr.magic, DIG_DATASET_V2_MAGIC, sizeof(DIG_DATASET_V2_MAGIC)) != 0) {
     return fail("Invalid SRDIG002 magic");
   }
-  if (hdr.version != DIG_SUITE_V2_VERSION) {
+  if (hdr.version != DIG_DATASET_V2_VERSION) {
     return fail("Unsupported SRDIG002 version " + std::to_string(hdr.version));
   }
-  if (hdr.count == 0U || static_cast<uint64_t>(hdr.count) > DIG_SUITE_MAX_STATES) {
+  if (hdr.count == 0U || static_cast<uint64_t>(hdr.count) > DIG_DATASET_MAX_STATES) {
     return fail("Invalid SRDIG002 state count "
                 + std::to_string(hdr.count)
                 + " (expected 1.."
-                + std::to_string(DIG_SUITE_MAX_STATES)
+                + std::to_string(DIG_DATASET_MAX_STATES)
                 + ")");
   }
   if (hdr.playMode != static_cast<uint32_t>(PlayMode::NextBox)
@@ -235,7 +236,7 @@ inline bool validateDigSuiteHeaderV2(const DigSuiteHeaderV2 &hdr, uint64_t fileB
       && hdr.discountMode != static_cast<uint32_t>(DiscountMode::PerLine)) {
     return fail("Invalid SRDIG002 discountMode " + std::to_string(hdr.discountMode));
   }
-  if (!validateDigSuiteMoveFields(static_cast<PlayMode>(hdr.playMode), hdr.reactionTimeFrames,
+  if (!validateRtMoveHeaderFields(static_cast<PlayMode>(hdr.playMode), hdr.reactionTimeFrames,
                                   hdr.numDasBuckets, hdr.moveFlags, hdr.dpadGapFrames,
                                   hdr.rotGapFrames, hdr.quicktapDelayFrames, "SRDIG002", errOut)) {
     return false;
@@ -244,7 +245,7 @@ inline bool validateDigSuiteHeaderV2(const DigSuiteHeaderV2 &hdr, uint64_t fileB
     return fail("Invalid SRDIG002 gamma (expected finite in (0, 1])");
   }
   const uint64_t expectedBytes =
-      sizeof(DigSuiteHeaderV2) + static_cast<uint64_t>(hdr.count) * sizeof(DigState20);
+      sizeof(DigDatasetHeaderV2) + static_cast<uint64_t>(hdr.count) * sizeof(DigState20);
   if (fileBytes != expectedBytes) {
     return fail("SRDIG002 file size mismatch (got "
                 + std::to_string(fileBytes)
@@ -255,21 +256,21 @@ inline bool validateDigSuiteHeaderV2(const DigSuiteHeaderV2 &hdr, uint64_t fileB
   return true;
 }
 
-inline bool validateDigSuiteHeaderV1(const DigSuiteHeaderV1 &hdr, uint64_t fileBytes,
-                                     std::string *errOut = nullptr) {
+inline bool validateDigDatasetHeaderV1(const DigDatasetHeaderV1 &hdr, uint64_t fileBytes,
+                                       std::string *errOut = nullptr) {
   auto fail = [&](const std::string &msg) {
     if (errOut != nullptr) {
       *errOut = msg;
     }
     return false;
   };
-  if (std::memcmp(hdr.magic, DIG_SUITE_V1_MAGIC, sizeof(DIG_SUITE_V1_MAGIC)) != 0) {
+  if (std::memcmp(hdr.magic, DIG_DATASET_V1_MAGIC, sizeof(DIG_DATASET_V1_MAGIC)) != 0) {
     return fail("Invalid SRDIG001 magic");
   }
-  if (hdr.version != DIG_SUITE_V1_VERSION) {
+  if (hdr.version != DIG_DATASET_V1_VERSION) {
     return fail("Unsupported SRDIG001 version " + std::to_string(hdr.version));
   }
-  if (hdr.count == 0U || static_cast<uint64_t>(hdr.count) > DIG_SUITE_MAX_STATES) {
+  if (hdr.count == 0U || static_cast<uint64_t>(hdr.count) > DIG_DATASET_MAX_STATES) {
     return fail("Invalid SRDIG001 state count " + std::to_string(hdr.count));
   }
   if (hdr.level != 18U && hdr.level != 19U && hdr.level != 29U) {
@@ -290,7 +291,7 @@ inline bool validateDigSuiteHeaderV1(const DigSuiteHeaderV1 &hdr, uint64_t fileB
     return fail("Invalid SRDIG001 gamma (expected finite in (0, 1])");
   }
   const uint64_t expectedBytes =
-      sizeof(DigSuiteHeaderV1) + static_cast<uint64_t>(hdr.count) * sizeof(DigState20V1);
+      sizeof(DigDatasetHeaderV1) + static_cast<uint64_t>(hdr.count) * sizeof(DigState20V1);
   if (fileBytes != expectedBytes) {
     return fail("SRDIG001 file size mismatch (got "
                 + std::to_string(fileBytes)
@@ -362,8 +363,9 @@ inline bool validateDigState20(const DigState20 &s, PlayMode playMode, size_t id
 
 // Validates that an SRDIG002 header matches an authoritative SRTBV004 tablebase's physical
 // evaluation regime (playMode, level, rngMode, K, reactionTimeFrames, and MoveSearchConfig).
-inline bool digSuiteHeaderMatchesRtTb(const DigSuiteHeaderV2 &hdr, const TablebaseHeaderV4 &tbHdr,
-                                      std::string *errOut = nullptr) {
+inline bool digDatasetHeaderMatchesRtTb(const DigDatasetHeaderV2 &hdr,
+                                        const TablebaseHeaderV4 &tbHdr,
+                                        std::string *errOut = nullptr) {
   auto fail = [&](const std::string &msg) {
     if (errOut != nullptr) {
       *errOut = msg;
@@ -371,36 +373,36 @@ inline bool digSuiteHeaderMatchesRtTb(const DigSuiteHeaderV2 &hdr, const Tableba
     return false;
   };
   if (static_cast<PlayMode>(hdr.playMode) != PlayMode::NextBox) {
-    return fail("Dig suite playMode is NoNextBox, but --tb is NextBox SRTBV004");
+    return fail("Dig dataset playMode is NoNextBox, but --tb is NextBox SRTBV004");
   }
   if (hdr.level != tbHdr.level) {
-    return fail("Dig suite level ("
+    return fail("Dig dataset level ("
                 + std::to_string(hdr.level)
                 + ") does not match --tb level ("
                 + std::to_string(tbHdr.level)
                 + ")");
   }
   if (hdr.rngMode != tbHdr.rngMode) {
-    return fail("Dig suite rngMode does not match --tb rngMode");
+    return fail("Dig dataset rngMode does not match --tb rngMode");
   }
   if (hdr.numDasBuckets != tbHdr.numDasBuckets) {
-    return fail("Dig suite numDasBuckets ("
+    return fail("Dig dataset numDasBuckets ("
                 + std::to_string(hdr.numDasBuckets)
                 + ") does not match --tb numDasBuckets ("
                 + std::to_string(tbHdr.numDasBuckets)
                 + ")");
   }
-  if (moveConfigFromDigSuiteHeader(hdr) != moveConfigFromHeaderV4(tbHdr)) {
-    return fail("Dig suite move-search config (rt/flags/gaps) does not match --tb SRTBV004");
+  if (moveConfigFromDigDatasetHeader(hdr) != moveConfigFromHeaderV4(tbHdr)) {
+    return fail("Dig dataset move-search config (rt/flags/gaps) does not match --tb SRTBV004");
   }
   return true;
 }
 
-inline bool writeDigSuite(const std::string &path, const DigSuiteHeaderV2 &hdr,
-                          const std::vector<DigState20> &states, std::string *errOut = nullptr) {
+inline bool writeDigDataset(const std::string &path, const DigDatasetHeaderV2 &hdr,
+                            const std::vector<DigState20> &states, std::string *errOut = nullptr) {
   if (states.size() != static_cast<size_t>(hdr.count)) {
     if (errOut != nullptr) {
-      *errOut = "DigSuiteHeaderV2 count ("
+      *errOut = "DigDatasetHeaderV2 count ("
                 + std::to_string(hdr.count)
                 + ") does not match states.size() ("
                 + std::to_string(states.size())
@@ -409,8 +411,8 @@ inline bool writeDigSuite(const std::string &path, const DigSuiteHeaderV2 &hdr,
     return false;
   }
   const uint64_t expectedBytes =
-      sizeof(DigSuiteHeaderV2) + static_cast<uint64_t>(hdr.count) * sizeof(DigState20);
-  if (!validateDigSuiteHeaderV2(hdr, expectedBytes, errOut)) {
+      sizeof(DigDatasetHeaderV2) + static_cast<uint64_t>(hdr.count) * sizeof(DigState20);
+  if (!validateDigDatasetHeaderV2(hdr, expectedBytes, errOut)) {
     return false;
   }
   const PlayMode mode = static_cast<PlayMode>(hdr.playMode);
@@ -438,10 +440,10 @@ inline bool writeDigSuite(const std::string &path, const DigSuiteHeaderV2 &hdr,
       "SRDIG002", errOut);
 }
 
-// Loads SRDIG002 or legacy SRDIG001 into unified (DigSuiteHeaderV2, DigState20) structures.
+// Loads SRDIG002 or legacy SRDIG001 into unified (DigDatasetHeaderV2, DigState20) structures.
 // Transactional: leaves hdrOut and statesOut untouched on any validation or I/O error.
-inline bool loadDigSuite(const std::string &path, DigSuiteHeaderV2 &hdrOut,
-                         std::vector<DigState20> &statesOut, std::string *errOut = nullptr) {
+inline bool loadDigDataset(const std::string &path, DigDatasetHeaderV2 &hdrOut,
+                           std::vector<DigState20> &statesOut, std::string *errOut = nullptr) {
   auto fail = [&](const std::string &msg) {
     if (errOut != nullptr) {
       *errOut = msg;
@@ -464,17 +466,17 @@ inline bool loadDigSuite(const std::string &path, DigSuiteHeaderV2 &hdrOut,
   }
   in.seekg(0, std::ios::beg);
 
-  if (std::memcmp(magic, DIG_SUITE_V2_MAGIC, sizeof(DIG_SUITE_V2_MAGIC)) == 0) {
-    if (fileBytes < sizeof(DigSuiteHeaderV2)) {
+  if (std::memcmp(magic, DIG_DATASET_V2_MAGIC, sizeof(DIG_DATASET_V2_MAGIC)) == 0) {
+    if (fileBytes < sizeof(DigDatasetHeaderV2)) {
       return fail("Truncated SRDIG002 header: " + path);
     }
-    DigSuiteHeaderV2 hdr{};
+    DigDatasetHeaderV2 hdr{};
     in.read(reinterpret_cast<char *>(&hdr), sizeof(hdr));
     if (!in.good()) {
       return fail("Failed reading SRDIG002 header: " + path);
     }
     std::string hdrErr;
-    if (!validateDigSuiteHeaderV2(hdr, fileBytes, &hdrErr)) {
+    if (!validateDigDatasetHeaderV2(hdr, fileBytes, &hdrErr)) {
       return fail(hdrErr + " (" + path + ")");
     }
     std::vector<DigState20> states(static_cast<size_t>(hdr.count));
@@ -495,17 +497,17 @@ inline bool loadDigSuite(const std::string &path, DigSuiteHeaderV2 &hdrOut,
     return true;
   }
 
-  if (std::memcmp(magic, DIG_SUITE_V1_MAGIC, sizeof(DIG_SUITE_V1_MAGIC)) == 0) {
-    if (fileBytes < sizeof(DigSuiteHeaderV1)) {
+  if (std::memcmp(magic, DIG_DATASET_V1_MAGIC, sizeof(DIG_DATASET_V1_MAGIC)) == 0) {
+    if (fileBytes < sizeof(DigDatasetHeaderV1)) {
       return fail("Truncated SRDIG001 header: " + path);
     }
-    DigSuiteHeaderV1 v1Hdr{};
+    DigDatasetHeaderV1 v1Hdr{};
     in.read(reinterpret_cast<char *>(&v1Hdr), sizeof(v1Hdr));
     if (!in.good()) {
       return fail("Failed reading SRDIG001 header: " + path);
     }
     std::string hdrErr;
-    if (!validateDigSuiteHeaderV1(v1Hdr, fileBytes, &hdrErr)) {
+    if (!validateDigDatasetHeaderV1(v1Hdr, fileBytes, &hdrErr)) {
       return fail(hdrErr + " (" + path + ")");
     }
     std::vector<DigState20V1> v1States(static_cast<size_t>(v1Hdr.count));
@@ -514,7 +516,7 @@ inline bool loadDigSuite(const std::string &path, DigSuiteHeaderV2 &hdrOut,
     if (!in.good()) {
       return fail("Failed reading SRDIG001 states payload: " + path);
     }
-    DigSuiteHeaderV2 hdr = makeDigSuiteHeaderNnb(
+    DigDatasetHeaderV2 hdr = makeDigDatasetHeaderNnb(
         v1Hdr.count, static_cast<int>(v1Hdr.level), static_cast<RngMode>(v1Hdr.rngMode),
         static_cast<DiscountMode>(v1Hdr.discountMode), v1Hdr.gamma, v1Hdr.harvestSeed);
     std::vector<DigState20> states(v1States.size());
@@ -693,7 +695,7 @@ inline bool hasPly3TbReentryRt20(const Board20 &board, int curPiece, int nextPie
     cands1[i] = {sc1, i, static_cast<uint8_t>(kb1)};
   }
 
-  const int keep1 = std::min(nCells1, std::min(k1, DIG_MAX_RT_PLY3_BEAM));
+  const int keep1 = std::min(nCells1, std::min(k1, MAX_RT_PLY3_BEAM));
   auto cmpCand = [](const BeamCand &a, const BeamCand &b) noexcept {
     return (a.score != b.score) ? (a.score > b.score) : (a.idx < b.idx);
   };
@@ -731,7 +733,7 @@ inline bool hasPly3TbReentryRt20(const Board20 &board, int curPiece, int nextPie
       cands2[j] = {sc2, j, static_cast<uint8_t>(kb2)};
     }
 
-    const int keep2 = std::min(pl2.count, std::min(k2, DIG_MAX_RT_PLY3_BEAM));
+    const int keep2 = std::min(pl2.count, std::min(k2, MAX_RT_PLY3_BEAM));
     if (keep2 < pl2.count) {
       std::partial_sort(cands2, cands2 + keep2, cands2 + pl2.count, cmpCand);
     } else {
@@ -768,4 +770,4 @@ inline bool hasPly3TbReentryRt20(const Board20 &board, int curPiece, int nextPie
 
 } // namespace das
 
-#endif // DAS_TABLEBASE_DIG_SUITE_20ROW_HPP
+#endif // DAS_TABLEBASE_DIG_BENCHMARK_DATASET_20ROW_HPP

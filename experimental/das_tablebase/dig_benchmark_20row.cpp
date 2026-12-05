@@ -1,4 +1,4 @@
-// Unified Isolated "Dig" Crisis Benchmark Suite for 20-row NES Tetris (stationary NB RT SRTBV004
+// Unified Isolated "Dig" Crisis Benchmark for 20-row NES Tetris (stationary NB RT SRTBV004
 // and stationary NNB SRTBN002).
 //
 // Two modes:
@@ -12,7 +12,7 @@
 //                   cluster-robust standard errors across independent dig boards.
 
 #include "cli_utils_20row.hpp"
-#include "dig_suite_20row.hpp"
+#include "dig_benchmark_dataset_20row.hpp"
 #include "nnb_search_20row.hpp"
 #include "tablebase_fh_20row.hpp"
 #include "tbnn_precompute_adapter.hpp"
@@ -78,7 +78,7 @@ struct EvalCommonConfig {
 };
 
 constexpr uint64_t EVAL_SEED_DOMAIN_XOR = 0x9E3779B97F4A7C15ULL;
-// Thread-count-independent harvest batch size guarantees 1T == MT bit-identical suites.
+// Thread-count-independent harvest batch size guarantees 1T == MT bit-identical datasets.
 constexpr int HARVEST_BATCH_GAMES = 256;
 
 inline uint64_t mixSeed64(uint64_t x) noexcept {
@@ -136,7 +136,7 @@ void printUsage(FILE *stream, const char *prog) {
       "  --recovery-threshold=F     Minimum authoritative V_TB for healthy recovery (default 2.0)\n"
       "  --seed=U64                 Eval base RNG seed (default 50000000)\n",
       prog, prog, das::MAX_PLY3_BEAM_K1, das::MAX_PLY3_BEAM_K2, das::NN_DEFAULT_3PLY_TOPK,
-      das::DIG_MAX_RT_PLY3_BEAM, static_cast<unsigned long long>(das::DIG_SUITE_MAX_STATES));
+      das::MAX_RT_PLY3_BEAM, static_cast<unsigned long long>(das::DIG_DATASET_MAX_STATES));
 }
 
 void printHarvestSummary(const char *modeLabel, const std::vector<das::DigState20> &harvested,
@@ -390,11 +390,11 @@ int runHarvestNnb(const das::IndexedNnbTablebase &tb, const das::TinyDasNet &nn,
     return 1;
   }
 
-  const das::DigSuiteHeaderV2 hdr = das::makeDigSuiteHeaderNnb(
+  const das::DigDatasetHeaderV2 hdr = das::makeDigDatasetHeaderNnb(
       static_cast<uint32_t>(harvested.size()), level, rngMode, discMode, gamma, cfg.seed);
   std::string err;
-  if (!das::writeDigSuite(cfg.outPath, hdr, harvested, &err)) {
-    fprintf(stderr, "Error saving dig suite: %s\n", err.c_str());
+  if (!das::writeDigDataset(cfg.outPath, hdr, harvested, &err)) {
+    fprintf(stderr, "Error saving dig dataset: %s\n", err.c_str());
     return 1;
   }
 
@@ -535,11 +535,11 @@ int runHarvestRt(const das::IndexedDasRtTablebase &tb, const das::TinyDasNet &nn
     return 1;
   }
 
-  const das::DigSuiteHeaderV2 hdr =
-      das::makeDigSuiteHeaderRt(static_cast<uint32_t>(harvested.size()), tb.header(), cfg.seed);
+  const das::DigDatasetHeaderV2 hdr =
+      das::makeDigDatasetHeaderRt(static_cast<uint32_t>(harvested.size()), tb.header(), cfg.seed);
   std::string err;
-  if (!das::writeDigSuite(cfg.outPath, hdr, harvested, &err)) {
-    fprintf(stderr, "Error saving dig suite: %s\n", err.c_str());
+  if (!das::writeDigDataset(cfg.outPath, hdr, harvested, &err)) {
+    fprintf(stderr, "Error saving dig dataset: %s\n", err.c_str());
     return 1;
   }
 
@@ -553,7 +553,7 @@ int runHarvestRt(const das::IndexedDasRtTablebase &tb, const das::TinyDasNet &nn
   return 0;
 }
 
-int runEvalNnb(const das::DigSuiteHeaderV2 &hdr, const std::vector<das::DigState20> &states,
+int runEvalNnb(const das::DigDatasetHeaderV2 &hdr, const std::vector<das::DigState20> &states,
                const das::IndexedNnbTablebase &tb, const das::TinyDasNet *nn,
                const das::HybridNnbOptions20 &opts, const EvalCommonConfig &cfg) {
   const auto t0 = std::chrono::steady_clock::now();
@@ -681,7 +681,7 @@ int runEvalNnb(const das::DigSuiteHeaderV2 &hdr, const std::vector<das::DigState
   return 0;
 }
 
-int runEvalRt(const das::DigSuiteHeaderV2 &hdr, const std::vector<das::DigState20> &states,
+int runEvalRt(const das::DigDatasetHeaderV2 &hdr, const std::vector<das::DigState20> &states,
               const das::IndexedDasRtTablebase &tb, const das::TinyDasNet *nn,
               const das::NnSearchConfig20 &outCfg, const EvalCommonConfig &cfg) {
   const auto t0 = std::chrono::steady_clock::now();
@@ -1033,9 +1033,9 @@ int main(int argc, char **argv) {
       }
       if (!parseStrictInt(val, numPositions)
           || numPositions <= 0
-          || static_cast<uint64_t>(numPositions) > das::DIG_SUITE_MAX_STATES) {
+          || static_cast<uint64_t>(numPositions) > das::DIG_DATASET_MAX_STATES) {
         fprintf(stderr, "Error: invalid --num-positions (expected 1..%llu)\n",
-                static_cast<unsigned long long>(das::DIG_SUITE_MAX_STATES));
+                static_cast<unsigned long long>(das::DIG_DATASET_MAX_STATES));
         return 1;
       }
       hasNumPositions = true;
@@ -1304,9 +1304,9 @@ int main(int argc, char **argv) {
       return runHarvestNnb(tb, nn, nnbOpts, hcfg);
     }
 
-    das::DigSuiteHeaderV2 hdr{};
+    das::DigDatasetHeaderV2 hdr{};
     std::vector<das::DigState20> states;
-    if (!das::loadDigSuite(digPath, hdr, states, &err)) {
+    if (!das::loadDigDataset(digPath, hdr, states, &err)) {
       fprintf(stderr, "Error loading --dig: %s\n", err.c_str());
       return 1;
     }
@@ -1421,13 +1421,13 @@ int main(int argc, char **argv) {
     return runHarvestRt(tb, nn, outCfg, ply3K1, ply3K2, hcfg);
   }
 
-  das::DigSuiteHeaderV2 hdr{};
+  das::DigDatasetHeaderV2 hdr{};
   std::vector<das::DigState20> states;
-  if (!das::loadDigSuite(digPath, hdr, states, &err)) {
+  if (!das::loadDigDataset(digPath, hdr, states, &err)) {
     fprintf(stderr, "Error loading --dig: %s\n", err.c_str());
     return 1;
   }
-  if (!das::digSuiteHeaderMatchesRtTb(hdr, tb.header(), &err)) {
+  if (!das::digDatasetHeaderMatchesRtTb(hdr, tb.header(), &err)) {
     fprintf(stderr, "Error: %s\n", err.c_str());
     return 1;
   }

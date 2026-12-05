@@ -17,7 +17,7 @@ It replaces earlier ad-hoc per-step bridges and shortcut recipes after the lesso
 | **Discount Factor (`γ`)** | Per-line discount factor governing aggression vs. survival (higher `γ` raises equilibrium value `E[V(0)]` and favors survival). |
 | **Boundary `NN` & Safety Margin (`m`)** | Out-of-TB exits inside a solver are scored as `max(0, V_NN − m)`. The margin `m` guards against positive `NN` estimation errors causing spires or premature exits. |
 | **Mean Absolute Error (`MAE`) & Tail `p95` / `p99`** | `MAE` is average `NN` error on held-out boards; `Messy p95` and `Messy p99` are the 95th and 99th percentile *signed* positive errors (`pred − target`) on messy (`holes > 0` or `H > 8`) boards. |
-| **Digout Fraction (`--dig-frac`)** | Gradient weight given to pure-Bellman digout crisis teacher decisions relative to clean on-policy decisions during `NN` training. |
+| **Out-of-TB Teacher Fraction (`--out-of-tb-frac`)** | Gradient weight given to pure-Bellman out-of-TB teacher decisions relative to clean on-policy decisions during `NN` training. |
 | **Out-of-Distribution (`OOD`) Probes** | Sanity checks measuring `V_NN` on synthetic tall/dead stacks (`H = 12, 14, 16`) to confirm values decrease monotonically toward zero. |
 | **Soft Monte Carlo (`Soft-MC`) `z` & `steps`** | Post-solve 4,000-game check verifying solver self-consistency (`z <= 3.5`) and healthy in-TB run length (`steps` has not collapsed). |
 
@@ -67,19 +67,19 @@ Every stationary training task — whether `NB` or `NNB`, changing `γ`, upgradi
 - **Phase 1 Stopping Rule:** Stop Phase 1 once `|E_k − E_{k-1}| <= 0.15`.
   - Because `0 < E_1 < E_2 < ... → E*` climbs monotonically from below, `E_bound − m <= E_target` holds **automatically by construction** on every round, eliminating premature boundary exits and `0-frame → RT` reachability cliffs.
 
-### Phase 2 — Full 3-Round Pure-Bellman Digout Curriculum + Final Re-Solve
-Starting from the converged `TB` and its clean baseline `NN_0` (same exact `(mode, level, γ)`), run all 8 steps end-to-end (never resuming midway from another regime). All training steps below use `--feature-version=3 --h1=256 --h2=64 --max-decisions=1000000 --val-decisions=15000 --val-weight=3.0 --child-val-weight=3.0 --rank-weight=1.5 --huber-delta=0.25 --dig-rank-source=bellman --dig-val-mod=12`:
+### Phase 2 — Full 3-Round Pure-Bellman Out-of-TB Teacher Curriculum + Final Re-Solve
+Starting from the converged `TB` and its clean baseline `NN_0` (same exact `(mode, level, γ)`), run all 8 steps end-to-end (never resuming midway from another regime). All training steps below use `--feature-version=3 --h1=256 --h2=64 --max-decisions=1000000 --val-decisions=15000 --val-weight=3.0 --child-val-weight=3.0 --rank-weight=1.5 --huber-delta=0.25 --out-of-tb-rank-source=bellman --out-of-tb-val-mod=12`:
 
 | Step | Tool & Inputs | Exact Schedule / Settings | Purpose |
 |---|---|---|---|
-| **1. R1 Harvest (`T1`)** | `harvest_dig_teacher_20row` (`TB + NN_0`) | `12k` decisions, `seed = 60M`, `--tier2-ply3-k2=3`, `--out-margin=0.10` | Collects out-of-TB crisis boards and labels exact 2–3 ply pure-Bellman digout values & moves. |
-| **2. R1 Train (`NN_1`)** | **Cold** `train_nn_20row` (`--guide-nn=NN_0`, no `--init-nn`) | `40 ep`, `lr = 2e-3 → 1e-4`, `T1`, **`--dig-frac=0.30`** | Cold start wires hidden units cleanly into `v3` hole/surface features; high `--dig-frac` builds strong digout skill. |
-| **3. R2 Harvest (`T2`)** | `harvest_dig_teacher_20row` (`TB + NN_1`) | `12k` decisions, **disjoint `seed = 61M`** | Stronger `NN_1` leaves yield much more accurate crisis teacher targets. |
-| **4. R2 Train (`NN_2`)** | **Warm** `train_nn_20row` (`--init-nn=NN_1`, `--guide-nn=NN_1`) | `25 ep`, `lr = 8e-4 → 4e-5`, `T2`, **`--dig-frac=0.30`** | Deepens digout recovery on sharper R2 labels. |
-| **5. R3 Harvest (`T3`)** | `harvest_dig_teacher_20row` (`TB + NN_2`) | **`16k`** decisions, **disjoint `seed = 62M`** | Largest, highest-accuracy final digout teacher dataset. |
-| **6. R3 Train (`NN_3`)** | **Warm** `train_nn_20row` (`--init-nn=NN_2`, `--guide-nn=NN_2`) | `25 ep`, `lr = 6e-4 → 3e-5`, `T3`, **`--dig-frac=0.25`** | Peaks raw digout skill (`nn-only` and `2-ply` crisis recovery). |
-| **7. Calibration Polish (`NN_pol`)** | **Warm** `train_nn_20row` (`--init-nn=NN_3`, `--guide-nn=NN_3`) | `30–35 ep`, low `lr = 3.5e-4 → 1.5e-5`, `T3`, **`--dig-frac=0.05` (or `0.10`)** | Preserves digout skill while tightening clean/overall `valMAE` and `Messy p95` so one `NN` excels at both runtime play and solver boundary duties. |
-| **8. Final Re-Solve & Matched Polish** | `solve_*` (`--init=TB`, `--boundary-nn=NN_pol`) → `train_nn_20row` (`NN_final`) | Solver `m = max(ceil(3*valMAE), ceil(Messy_p95))`; then `20 ep`, `lr = 3e-4 → 1.5e-5`, **`--dig-frac=0.10`** (`T3` if `|ΔE| <= 0.10`, else fresh `16k` harvest `seed = 63M` on `TB_final`) | Propagates the upgraded `v3` boundary back into the `TB` and aligns the final `NN` to `TB_final`. |
+| **1. R1 Harvest (`T1`)** | `harvest_out_of_tb_teacher_20row` (`TB + NN_0`) | `12k` decisions, `seed = 60M`, `--tier2-ply3-k2=3`, `--out-margin=0.10` | Collects out-of-TB boards and labels exact 2–3 ply pure-Bellman values & moves. |
+| **2. R1 Train (`NN_1`)** | **Cold** `train_nn_20row` (`--guide-nn=NN_0`, no `--init-nn`) | `40 ep`, `lr = 2e-3 → 1e-4`, `T1`, **`--out-of-tb-frac=0.30`** | Cold start wires hidden units cleanly into `v3` surface/hole/reach features; high `--out-of-tb-frac` builds strong out-of-TB skill. |
+| **3. R2 Harvest (`T2`)** | `harvest_out_of_tb_teacher_20row` (`TB + NN_1`) | `12k` decisions, **disjoint `seed = 61M`** | Stronger `NN_1` leaves yield much more accurate out-of-TB teacher targets. |
+| **4. R2 Train (`NN_2`)** | **Warm** `train_nn_20row` (`--init-nn=NN_1`, `--guide-nn=NN_1`) | `25 ep`, `lr = 8e-4 → 4e-5`, `T2`, **`--out-of-tb-frac=0.30`** | Deepens out-of-TB recovery/play on sharper R2 labels. |
+| **5. R3 Harvest (`T3`)** | `harvest_out_of_tb_teacher_20row` (`TB + NN_2`) | **`16k`** decisions, **disjoint `seed = 62M`** | Largest, highest-accuracy final out-of-TB teacher dataset. |
+| **6. R3 Train (`NN_3`)** | **Warm** `train_nn_20row` (`--init-nn=NN_2`, `--guide-nn=NN_2`) | `25 ep`, `lr = 6e-4 → 3e-5`, `T3`, **`--out-of-tb-frac=0.25`** | Peaks raw out-of-TB skill (`nn-only` and `2-ply` recovery). |
+| **7. Calibration Polish (`NN_pol`)** | **Warm** `train_nn_20row` (`--init-nn=NN_3`, `--guide-nn=NN_3`) | `30–35 ep`, low `lr = 3.5e-4 → 1.5e-5`, `T3`, **`--out-of-tb-frac=0.05` (or `0.10`)** | Preserves out-of-TB skill while tightening clean/overall `valMAE` and `Messy p95` so one `NN` excels at both runtime play and solver boundary duties. |
+| **8. Final Re-Solve & Matched Polish** | `solve_*` (`--init=TB`, `--boundary-nn=NN_pol`) → `train_nn_20row` (`NN_final`) | Solver `m = max(ceil(3*valMAE), ceil(Messy_p95))`; then `20 ep`, `lr = 3e-4 → 1.5e-5`, **`--out-of-tb-frac=0.10`** (`T3` if `|ΔE| <= 0.10`, else fresh `16k` harvest `seed = 63M` on `TB_final`) | Propagates the upgraded `v3` boundary back into the `TB` and aligns the final `NN` to `TB_final`. |
 
 - After each training step (`2`, `4`, `6`, `7`, `8`), run `dig_benchmark_20row` on that regime's held-out 500-state Dig Suite (`seed = 50M`) and check `OOD` monotonicity.
 - **State-Set Refresh Check:** After Step 8, evaluate paired full-game benchmarks (`seed = 30,000,000`). If in-TB hit rate drops below `94.5%`, refresh `.states.bin` via `generate_20row --merge-mode=compete` and re-run Step 8 once.

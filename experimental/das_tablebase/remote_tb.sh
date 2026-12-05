@@ -420,7 +420,7 @@ specs=(
   "experimental/das_tablebase/solve_fh_20row.cpp:build/solve_fh_20row"
   "experimental/das_tablebase/solve_rt_20row.cpp:build/solve_rt_20row"
   "experimental/das_tablebase/solve_20row.cpp:build/solve_20row"
-  "experimental/das_tablebase/harvest_dig_teacher_20row.cpp:build/harvest_dig_teacher_20row"
+  "experimental/das_tablebase/harvest_out_of_tb_teacher_20row.cpp:build/harvest_out_of_tb_teacher_20row"
   "experimental/das_tablebase/dig_benchmark_20row.cpp:build/dig_benchmark_20row"
 )
 

@@ -1,4 +1,4 @@
-// Deterministic parallel 3-phase harvester for frozen SRDIGT02 digout teacher datasets across
+// Deterministic parallel 3-phase harvester for frozen SRDIGT02 out-of-TB teacher datasets across
 // stationary Next-Box RT (SRTBV004) and No-Next-Box (SRTBN002) regimes.
 //
 // Captures real messy/allOut decisions across Tier 1 (allOut/ply2TB2), Tier 2 (DoubleMiss/ply3TB3),
@@ -10,7 +10,7 @@
 //
 // Teacher targets per decision:
 //   - NB RT (SRTBV004, pure Bellman, eval.cpp-free):
-//       1 DigTeacherMoveRec per unique ply-1 cell (endingDasBucket = bestBucketForCell[i]),
+//       1 OutOfTbTeacherMoveRec per unique ply-1 cell (endingDasBucket = bestBucketForCell[i]),
 //       labeled by the exact RtDecisionWorkspace phantom-collapsed RT Bellman operator grounded
 //       in authoritative rtTb + frozen teacher NNUE:
 //         * T1 (or --tier2-ply3-k2=0): exact 1-step RT Bellman.
@@ -22,8 +22,8 @@
 //       * T3: optional TB-grounded Eval-AGGRO paired rollout Q-values (--rollout-n).
 
 #include "cli_utils_20row.hpp"
-#include "dig_suite_20row.hpp"
-#include "dig_teacher_20row.hpp"
+#include "dig_benchmark_dataset_20row.hpp"
+#include "out_of_tb_teacher_20row.hpp"
 #include "eval_adapter.hpp"
 #include "nnb_search_20row.hpp"
 #include "tablebase_fh_20row.hpp"
@@ -119,7 +119,8 @@ void printUsage(FILE *stream, const char *prog) {
       "  --rollout-len=L          NNB-only rollout horizon in pieces (default 10; rejected in NB)\n"
       "  --seed=U64               Disjoint harvest base seed (default 60000000)\n"
       "  --threads=N              Worker threads (default auto)\n",
-      prog, static_cast<unsigned long long>(das::DIG_TEACHER_MAX_DECISIONS), das::MAX_PLY3_BEAM_K2);
+      prog, static_cast<unsigned long long>(das::OUT_OF_TB_TEACHER_MAX_DECISIONS),
+      das::MAX_PLY3_BEAM_K2);
 }
 
 struct PendingCapture {
@@ -132,15 +133,15 @@ struct PendingCapture {
 };
 
 struct LabeledCapture {
-  das::DigTeacherDecisionRec rec{};
-  std::vector<das::DigTeacherMoveRec> moves;
+  das::OutOfTbTeacherDecisionRec rec{};
+  std::vector<das::OutOfTbTeacherMoveRec> moves;
 };
 
 // ---------------- NNB Teacher Labeling Helpers (Exact Parity with SRTBN002) ----------------
 
 DAS_NN_NOINLINE double
 runOneEvalRolloutNnb(const GameState &gsStart, double rew1, double dFac1, const int8_t *seq,
-                     int horizon, int level, int evalStartLines, const EvalContext &ctxDig,
+                     int horizon, int level, int evalStartLines, const EvalContext &ctxOutOfTb,
                      const EvalContext &ctxStd, const das::IndexedNnbTablebase &tb,
                      const das::TinyDasNet &nn, const das::StepDiscountTable20 &disc,
                      double outMargin, std::vector<LockPlacement> &movesBuf) {
@@ -152,7 +153,7 @@ runOneEvalRolloutNnb(const GameState &gsStart, double rew1, double dFac1, const 
 
   for (int t = 0; t < horizon; ++t) {
     const int p = static_cast<int>(seq[t]);
-    const EvalContext &ctx = (st.numTrueHoles >= 1) ? ctxDig : ctxStd;
+    const EvalContext &ctx = (st.numTrueHoles >= 1) ? ctxOutOfTb : ctxStd;
     movesBuf.clear();
     fastMoveSearch(st, &PIECE_LIST[p], ctx.pieceRangeContext.inputFrameTimeline, movesBuf);
     if (movesBuf.empty()) {
@@ -208,10 +209,10 @@ struct MoveBellmanTmpNnb {
   bool fixed = false;
 };
 
-DAS_NN_NOINLINE void labelDigDecisionNnb(
+DAS_NN_NOINLINE void labelOutOfTbDecisionNnb(
     const PendingCapture &cap, int level, int gravity, const das::StepDiscountTable20 &disc,
     const das::IndexedNnbTablebase &tb, const das::TinyDasNet &nn, const das::BackendContexts &bc,
-    const EvalContext &ctxDig, const EvalContext &ctxStd, const HarvestTeacherConfig &cfg,
+    const EvalContext &ctxOutOfTb, const EvalContext &ctxStd, const HarvestTeacherConfig &cfg,
     das::PlacementList &pl, std::vector<LockPlacement> &evalMoves, std::vector<int8_t> &seqBuf,
     std::vector<MoveBellmanTmpNnb> &tmpBuf, LabeledCapture &out) {
   const das::Board20 &board = cap.board;
@@ -261,7 +262,7 @@ DAS_NN_NOINLINE void labelDigDecisionNnb(
     const bool fitsKey = das::encodeBoardKey(afterRows, ak, sr);
     const uint32_t cid = fitsKey ? tb.findBoardId(ak) : das::INVALID_BOARD_ID;
 
-    das::DigTeacherMoveRec &mr = out.moves[static_cast<size_t>(m)];
+    das::OutOfTbTeacherMoveRec &mr = out.moves[static_cast<size_t>(m)];
     mr = {};
     std::memcpy(mr.afterRows, afterRows, sizeof(mr.afterRows));
     mr.linesCleared = lc;
@@ -269,18 +270,18 @@ DAS_NN_NOINLINE void labelDigDecisionNnb(
 
     if (cid != das::INVALID_BOARD_ID) {
       const double cont = std::max(0.0, static_cast<double>(tb.continuationById(cid, curPiece)));
-      mr.flags = das::DIG_MOVE_FLAG_IN_TB | das::DIG_MOVE_FLAG_SUPERVISED;
+      mr.flags = das::OUT_OF_TB_MOVE_FLAG_IN_TB | das::OUT_OF_TB_MOVE_FLAG_SUPERVISED;
       tmpBuf[static_cast<size_t>(m)] = {cont, cont, true};
       anyMoveHitTb = true;
     } else if (!das::anyPieceHasLegalMove10Hz(afterRows, gravity)) {
-      mr.flags = das::DIG_MOVE_FLAG_TERMINAL | das::DIG_MOVE_FLAG_SUPERVISED;
+      mr.flags = das::OUT_OF_TB_MOVE_FLAG_TERMINAL | das::OUT_OF_TB_MOVE_FLAG_SUPERVISED;
       tmpBuf[static_cast<size_t>(m)] = {0.0, 0.0, true};
     } else {
       const das::Board20 b1 = das::Board20::fromRows(afterRows);
       const auto ex = useTier2Ply3 ? das::detail::evalPostLockExpectimax2PlyBeam(b1, curPiece, ctx,
                                                                                  cfg.tier2Ply3K2)
                                    : das::detail::evalPostLockExpectimax1Ply(b1, curPiece, ctx);
-      mr.flags = das::DIG_MOVE_FLAG_SUPERVISED;
+      mr.flags = das::OUT_OF_TB_MOVE_FLAG_SUPERVISED;
       tmpBuf[static_cast<size_t>(m)] = {std::max(0.0, ex.expGrounded), std::max(0.0, ex.expNonNeg),
                                         false};
       if (ex.anyBestTb) {
@@ -291,7 +292,7 @@ DAS_NN_NOINLINE void labelDigDecisionNnb(
 
   float bestBellmanQ = 0.0f;
   for (int m = 0; m < pl.count; ++m) {
-    das::DigTeacherMoveRec &mr = out.moves[static_cast<size_t>(m)];
+    das::OutOfTbTeacherMoveRec &mr = out.moves[static_cast<size_t>(m)];
     const double rew = das::REWARD_NORM_TETRIS[mr.linesCleared];
     const double dFac = disc.f[mr.linesCleared];
     const MoveBellmanTmpNnb &tm = tmpBuf[static_cast<size_t>(m)];
@@ -319,8 +320,8 @@ DAS_NN_NOINLINE void labelDigDecisionNnb(
     }
     const int evalStartLines = stationaryEvalStartLines(level);
     for (int m = 0; m < pl.count; ++m) {
-      das::DigTeacherMoveRec &mr = out.moves[static_cast<size_t>(m)];
-      if ((mr.flags & (das::DIG_MOVE_FLAG_IN_TB | das::DIG_MOVE_FLAG_TERMINAL)) != 0U) {
+      das::OutOfTbTeacherMoveRec &mr = out.moves[static_cast<size_t>(m)];
+      if ((mr.flags & (das::OUT_OF_TB_MOVE_FLAG_IN_TB | das::OUT_OF_TB_MOVE_FLAG_TERMINAL)) != 0U) {
         mr.qRollout = mr.qBellman;
         continue;
       }
@@ -334,7 +335,7 @@ DAS_NN_NOINLINE void labelDigDecisionNnb(
             &seqBuf[static_cast<size_t>(r) * static_cast<size_t>(cfg.rolloutLen)];
         sumQ +=
             runOneEvalRolloutNnb(gs1, rew1, dFac1, seqPtr, cfg.rolloutLen, level, evalStartLines,
-                                 ctxDig, ctxStd, tb, nn, disc, cfg.outMargin, evalMoves);
+                                 ctxOutOfTb, ctxStd, tb, nn, disc, cfg.outMargin, evalMoves);
       }
       mr.qRollout = static_cast<float>(std::max(0.0, sumQ / static_cast<double>(cfg.rolloutN)));
     }
@@ -357,10 +358,10 @@ int runHarvestNnb(const das::IndexedNnbTablebase &tb, const das::TinyDasNet &nn,
   gsStd.level = level;
   gsStd.lines = evalStartLines;
   gsStd.numTrueHoles = 0;
-  GameState gsDig = gsStd;
-  gsDig.numTrueHoles = 1;
+  GameState gsOutOfTb = gsStd;
+  gsOutOfTb.numTrueHoles = 1;
   const EvalContext ctxStd = getEvalContext(gsStd, bc.lookup, false, AGGRO);
-  const EvalContext ctxDig = getEvalContext(gsDig, bc.lookup, false, AGGRO);
+  const EvalContext ctxOutOfTb = getEvalContext(gsOutOfTb, bc.lookup, false, AGGRO);
 
   const int q1 = static_cast<int>(std::llround(cfg.numDecisions * TIER1_QUOTA_FRAC));
   const int q2 = static_cast<int>(std::llround(cfg.numDecisions * TIER2_QUOTA_FRAC));
@@ -368,7 +369,7 @@ int runHarvestNnb(const das::IndexedNnbTablebase &tb, const das::TinyDasNet &nn,
   const int tierQuota[4] = {0, q1, q2, q3};
   int tierGot[4] = {0, 0, 0, 0};
 
-  das::DigTeacherDataset ds{};
+  das::OutOfTbTeacherDataset ds{};
   ds.decisions.reserve(static_cast<size_t>(cfg.numDecisions));
   ds.moves.reserve(static_cast<size_t>(cfg.numDecisions) * 26U);
 
@@ -515,14 +516,15 @@ int runHarvestNnb(const das::IndexedNnbTablebase &tb, const das::TinyDasNet &nn,
           if (ci >= nAccepted) {
             break;
           }
-          labelDigDecisionNnb(acceptedBatch[ci], level, gravity, disc, tb, nn, bc, ctxDig, ctxStd,
-                              cfg, pl, evalMoves, seqBuf, tmpBuf, labeledBatch[ci]);
+          labelOutOfTbDecisionNnb(acceptedBatch[ci], level, gravity, disc, tb, nn, bc, ctxOutOfTb,
+                                  ctxStd, cfg, pl, evalMoves, seqBuf, tmpBuf, labeledBatch[ci]);
         }
       });
 
       for (size_t ci = 0; ci < nAccepted; ++ci) {
         auto &lc = labeledBatch[ci];
-        if (static_cast<uint64_t>(ds.moves.size()) + lc.moves.size() > das::DIG_TEACHER_MAX_MOVES) {
+        if (static_cast<uint64_t>(ds.moves.size()) + lc.moves.size()
+            > das::OUT_OF_TB_TEACHER_MAX_MOVES) {
           hitMoveCap = true;
           break;
         }
@@ -540,35 +542,35 @@ int runHarvestNnb(const das::IndexedNnbTablebase &tb, const das::TinyDasNet &nn,
         || hitMoveCap) {
       const double el =
           std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-      fprintf(stderr,
-              "[dig-teacher-nnb] games=%lld dec=%zu/%d (T1=%d/%d T2=%d/%d T3=%d/%d) moves=%zu "
-              "(%.1fs)\n",
-              static_cast<long long>(gamesRun), ds.decisions.size(), cfg.numDecisions, tierGot[1],
-              tierQuota[1], tierGot[2], tierQuota[2], tierGot[3], tierQuota[3], ds.moves.size(),
-              el);
+      fprintf(
+          stderr,
+          "[out-of-tb-teacher-nnb] games=%lld dec=%zu/%d (T1=%d/%d T2=%d/%d T3=%d/%d) moves=%zu "
+          "(%.1fs)\n",
+          static_cast<long long>(gamesRun), ds.decisions.size(), cfg.numDecisions, tierGot[1],
+          tierQuota[1], tierGot[2], tierQuota[2], tierGot[3], tierQuota[3], ds.moves.size(), el);
       fflush(stderr);
     }
   }
 
   if (ds.decisions.empty()) {
-    fprintf(stderr, "Error: harvested 0 NNB digout teacher decisions across %lld games\n",
+    fprintf(stderr, "Error: harvested 0 NNB out-of-TB teacher decisions across %lld games\n",
             static_cast<long long>(gamesRun));
     return 1;
   }
 
   const uint32_t effRolloutLen = static_cast<uint32_t>(cfg.rolloutN > 0 ? cfg.rolloutLen : 0);
-  ds.header = das::makeDigTeacherHeaderNnb(
+  ds.header = das::makeOutOfTbTeacherHeaderNnb(
       static_cast<uint32_t>(ds.decisions.size()), static_cast<uint32_t>(ds.moves.size()), level,
       rngMode, discMode, gamma, cfg.seed, effRolloutLen, static_cast<uint32_t>(cfg.rolloutN));
 
   std::string err;
-  if (!das::writeDigTeacherDataset(cfg.outPath, ds, &err)) {
+  if (!das::writeOutOfTbTeacherDataset(cfg.outPath, ds, &err)) {
     fprintf(stderr, "Error saving SRDIGT02: %s\n", err.c_str());
     return 1;
   }
 
   const double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-  printf("Harvested %zu NNB digout teacher decisions (%zu moves) -> %s in %.2fs (%lld games, "
+  printf("Harvested %zu NNB out-of-TB teacher decisions (%zu moves) -> %s in %.2fs (%lld games, "
          "seed=%llu):\n",
          ds.decisions.size(), ds.moves.size(), cfg.outPath.c_str(), sec,
          static_cast<long long>(gamesRun), static_cast<unsigned long long>(cfg.seed));
@@ -576,8 +578,9 @@ int runHarvestNnb(const das::IndexedNnbTablebase &tb, const das::TinyDasNet &nn,
          "(rolloutN=%d L=%u)\n",
          tierGot[1], tierGot[2], cfg.tier2Ply3K2, tierGot[3], cfg.rolloutN, effRolloutLen);
   if (hitMoveCap) {
-    fprintf(stderr, "Warning: hit DIG_TEACHER_MAX_MOVES (%llu) with %zu/%d decisions (saved)\n",
-            static_cast<unsigned long long>(das::DIG_TEACHER_MAX_MOVES), ds.decisions.size(),
+    fprintf(stderr,
+            "Warning: hit OUT_OF_TB_TEACHER_MAX_MOVES (%llu) with %zu/%d decisions (saved)\n",
+            static_cast<unsigned long long>(das::OUT_OF_TB_TEACHER_MAX_MOVES), ds.decisions.size(),
             cfg.numDecisions);
     return 2;
   }
@@ -610,7 +613,7 @@ int runHarvestRt(const das::IndexedDasRtTablebase &tb, const das::TinyDasNet &nn
   const int tierQuota[4] = {0, q1, q2, q3};
   int tierGot[4] = {0, 0, 0, 0};
 
-  das::DigTeacherDataset ds{};
+  das::OutOfTbTeacherDataset ds{};
   ds.decisions.reserve(static_cast<size_t>(cfg.numDecisions));
   ds.moves.reserve(static_cast<size_t>(cfg.numDecisions) * 32U);
 
@@ -795,7 +798,8 @@ int runHarvestRt(const das::IndexedDasRtTablebase &tb, const das::TinyDasNet &nn
         if (lc.moves.empty()) {
           continue;
         }
-        if (static_cast<uint64_t>(ds.moves.size()) + lc.moves.size() > das::DIG_TEACHER_MAX_MOVES) {
+        if (static_cast<uint64_t>(ds.moves.size()) + lc.moves.size()
+            > das::OUT_OF_TB_TEACHER_MAX_MOVES) {
           hitMoveCap = true;
           break;
         }
@@ -814,7 +818,7 @@ int runHarvestRt(const das::IndexedDasRtTablebase &tb, const das::TinyDasNet &nn
       const double el =
           std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
       fprintf(stderr,
-              "[dig-teacher-rt] games=%lld dec=%zu/%d (T1=%d/%d T2=%d/%d T3=%d/%d) moves=%zu "
+              "[out-of-tb-teacher-rt] games=%lld dec=%zu/%d (T1=%d/%d T2=%d/%d T3=%d/%d) moves=%zu "
               "(%.1fs)\n",
               static_cast<long long>(gamesRun), ds.decisions.size(), cfg.numDecisions, tierGot[1],
               tierQuota[1], tierGot[2], tierQuota[2], tierGot[3], tierQuota[3], ds.moves.size(),
@@ -824,23 +828,23 @@ int runHarvestRt(const das::IndexedDasRtTablebase &tb, const das::TinyDasNet &nn
   }
 
   if (ds.decisions.empty()) {
-    fprintf(stderr, "Error: harvested 0 NB RT digout teacher decisions across %lld games\n",
+    fprintf(stderr, "Error: harvested 0 NB RT out-of-TB teacher decisions across %lld games\n",
             static_cast<long long>(gamesRun));
     return 1;
   }
 
-  ds.header =
-      das::makeDigTeacherHeaderRt(static_cast<uint32_t>(ds.decisions.size()),
-                                  static_cast<uint32_t>(ds.moves.size()), tb.header(), cfg.seed);
+  ds.header = das::makeOutOfTbTeacherHeaderRt(static_cast<uint32_t>(ds.decisions.size()),
+                                              static_cast<uint32_t>(ds.moves.size()), tb.header(),
+                                              cfg.seed);
 
   std::string err;
-  if (!das::writeDigTeacherDataset(cfg.outPath, ds, &err)) {
+  if (!das::writeOutOfTbTeacherDataset(cfg.outPath, ds, &err)) {
     fprintf(stderr, "Error saving SRDIGT02: %s\n", err.c_str());
     return 1;
   }
 
   const double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-  printf("Harvested %zu NB RT digout teacher decisions (%zu moves) -> %s in %.2fs (%lld games, "
+  printf("Harvested %zu NB RT out-of-TB teacher decisions (%zu moves) -> %s in %.2fs (%lld games, "
          "seed=%llu, rt=%d, K=%d):\n",
          ds.decisions.size(), ds.moves.size(), cfg.outPath.c_str(), sec,
          static_cast<long long>(gamesRun), static_cast<unsigned long long>(cfg.seed), rtFrames,
@@ -848,8 +852,9 @@ int runHarvestRt(const das::IndexedDasRtTablebase &tb, const das::TinyDasNet &nn
   printf("  tiers: T1(allOut/TB2)=%d | T2(DM/TB3)=%d | T3(TripleMiss)=%d (2stepK2=%d)\n",
          tierGot[1], tierGot[2], tierGot[3], cfg.tier2Ply3K2);
   if (hitMoveCap) {
-    fprintf(stderr, "Warning: hit DIG_TEACHER_MAX_MOVES (%llu) with %zu/%d decisions (saved)\n",
-            static_cast<unsigned long long>(das::DIG_TEACHER_MAX_MOVES), ds.decisions.size(),
+    fprintf(stderr,
+            "Warning: hit OUT_OF_TB_TEACHER_MAX_MOVES (%llu) with %zu/%d decisions (saved)\n",
+            static_cast<unsigned long long>(das::OUT_OF_TB_TEACHER_MAX_MOVES), ds.decisions.size(),
             cfg.numDecisions);
     return 2;
   }
@@ -906,9 +911,9 @@ int main(int argc, char **argv) {
       }
       if (!parseStrictInt(val, cfg.numDecisions)
           || cfg.numDecisions <= 0
-          || static_cast<uint64_t>(cfg.numDecisions) > das::DIG_TEACHER_MAX_DECISIONS) {
+          || static_cast<uint64_t>(cfg.numDecisions) > das::OUT_OF_TB_TEACHER_MAX_DECISIONS) {
         fprintf(stderr, "Error: invalid --num-decisions (expected 1..%llu)\n",
-                static_cast<unsigned long long>(das::DIG_TEACHER_MAX_DECISIONS));
+                static_cast<unsigned long long>(das::OUT_OF_TB_TEACHER_MAX_DECISIONS));
         return 1;
       }
       continue;
@@ -1081,12 +1086,12 @@ int main(int argc, char **argv) {
   }
   if (std::memcmp(tbMagic.data(), das::TABLEBASE_FH_MAGIC, 8) == 0) {
     fprintf(stderr, "Error: finite-horizon SRTBS001 tablebase is not supported by "
-                    "harvest_dig_teacher_20row (stationary SRTBV004 and SRTBN002 only)\n");
+                    "harvest_out_of_tb_teacher_20row (stationary SRTBV004 and SRTBN002 only)\n");
     return 1;
   }
   if (std::memcmp(tbMagic.data(), das::TABLEBASE_V3_MAGIC, 8) == 0) {
     fprintf(stderr,
-            "Error: 0-frame SRTBV003 tablebase is not supported by harvest_dig_teacher_20row "
+            "Error: 0-frame SRTBV003 tablebase is not supported by harvest_out_of_tb_teacher_20row "
             "(stationary SRTBV004 and SRTBN002 only)\n");
     return 1;
   }
@@ -1138,7 +1143,7 @@ int main(int argc, char **argv) {
   // Next-Box stationary RT mode (SRTBV004): pure eval.cpp-free Bellman only.
   if (cfg.rolloutN > 0 || hasRolloutLen) {
     fprintf(stderr, "Error: --rollout-n > 0 and --rollout-len are not supported in NB RT mode "
-                    "(NB RT dig teacher uses pure Bellman without eval.cpp rollouts)\n");
+                    "(NB RT out-of-TB teacher uses pure Bellman without eval.cpp rollouts)\n");
     return 1;
   }
 
