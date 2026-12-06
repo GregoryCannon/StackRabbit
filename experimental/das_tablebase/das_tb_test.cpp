@@ -14265,16 +14265,17 @@ TEST_CASE("SRDIGT03 finite-horizon Out-of-TB Bellman teacher: IO, labeling, term
     REQUIRE(tbAllOut.open(allOutPath, &err));
     REQUIRE(tbMixed.open(mixedPath, &err));
 
-    // All-OUT invariance: outMargin = 0.0, 0.25, and +inf produce identical targets on every move.
+    // All-OUT invariance: with allOutMargin=0.0, outMargin = 0.0, 0.25, and +inf produce identical
+    // targets on every move.
     das::OutOfTbTeacherDecisionRec r0{}, r25{}, rInf{};
     std::vector<das::OutOfTbTeacherMoveRec> m0, m25, mInf;
     REQUIRE(das::labelDecisionFhRtBellman20(startBoard, curP, nextP, dasCh, curL, 1U, 10U, tbAllOut,
-                                            fhNet, tables, 0.0, 0, sc, r0, m0));
+                                            fhNet, tables, 0.0, 0.0, 0, sc, r0, m0));
     REQUIRE(das::labelDecisionFhRtBellman20(startBoard, curP, nextP, dasCh, curL, 1U, 10U, tbAllOut,
-                                            fhNet, tables, 0.25, 0, sc, r25, m25));
+                                            fhNet, tables, 0.25, 0.0, 0, sc, r25, m25));
     REQUIRE(das::labelDecisionFhRtBellman20(startBoard, curP, nextP, dasCh, curL, 1U, 10U, tbAllOut,
                                             fhNet, tables, std::numeric_limits<double>::infinity(),
-                                            0, sc, rInf, mInf));
+                                            0.0, 0, sc, rInf, mInf));
     REQUIRE(m0.size() == m25.size());
     REQUIRE(m0.size() == mInf.size());
     for (size_t i = 0; i < m0.size(); ++i) {
@@ -14283,15 +14284,116 @@ TEST_CASE("SRDIGT03 finite-horizon Out-of-TB Bellman teacher: IO, labeling, term
       CHECK(m0[i].qBellman == doctest::Approx(m25[i].qBellman).epsilon(1e-6));
     }
 
+    // Explicit allOutMarginNorm on 1-step all-OUT decisions + FhBellmanScaler::toPtsAllOut:
+    //   - Strictly reduces positive all-OUT targets vs allOutMargin=0.0 and matches an independent
+    //     evalFhRtBellmanLeaf20 reference.
+    //   - Single-pass fast path (outMargin == allOutMargin == 0.25) matches distinct-pass paths
+    //     (outMargin = +inf, 0.0, and 0.50 with allOutMargin = 0.25) bit-for-bit on cont & Q.
+    //   - High allOutMargin=0.60 exercises the aFrac=0.5 cap floor (single-pass == distinct-pass).
+    //   - On mixed IN/OUT decisions, allOutMargin (0.0, 0.25, 0.40) does NOT alter targets.
+    {
+      das::detail::FhBellmanScaler<das::IndexedFhDasTablebase> aoSc;
+      aoSc.init(tbAllOut, /*outMarginNorm=*/0.25, curL, /*allOutMarginNorm=*/0.25);
+      CHECK(aoSc.toPtsAllOut(curL, 0.25) == 0.0);
+      CHECK(aoSc.toPtsAllOut(curL, 0.80)
+            == doctest::Approx(aoSc.toPtsGrounded(curL, 0.80)).epsilon(1e-12));
+      CHECK(aoSc.toPtsUnmargined(curL, 0.80) > aoSc.toPtsAllOut(curL, 0.80) + 100.0);
+      das::detail::FhBellmanScaler<das::IndexedFhDasTablebase> hiAoSc;
+      hiAoSc.init(tbAllOut, /*outMarginNorm=*/0.60, curL, /*allOutMarginNorm=*/0.60);
+      CHECK(hiAoSc.toPtsAllOut(curL, 10.0)
+            == doctest::Approx(0.5 * hiAoSc.theoMax_[0]).epsilon(1e-9));
+
+      das::OutOfTbTeacherDecisionRec rAoEq{}, rAoInf{}, rAoZero{}, rAoHiOut{};
+      std::vector<das::OutOfTbTeacherMoveRec> mAoEq, mAoInf, mAoZero, mAoHiOut;
+      REQUIRE(das::labelDecisionFhRtBellman20(startBoard, curP, nextP, dasCh, curL, 1U, 10U,
+                                              tbAllOut, fhNet, tables, 0.25, 0.25, 0, sc, rAoEq,
+                                              mAoEq));
+      REQUIRE(das::labelDecisionFhRtBellman20(
+          startBoard, curP, nextP, dasCh, curL, 1U, 10U, tbAllOut, fhNet, tables,
+          std::numeric_limits<double>::infinity(), 0.25, 0, sc, rAoInf, mAoInf));
+      REQUIRE(das::labelDecisionFhRtBellman20(startBoard, curP, nextP, dasCh, curL, 1U, 10U,
+                                              tbAllOut, fhNet, tables, 0.0, 0.25, 0, sc, rAoZero,
+                                              mAoZero));
+      REQUIRE(das::labelDecisionFhRtBellman20(startBoard, curP, nextP, dasCh, curL, 1U, 10U,
+                                              tbAllOut, fhNet, tables, 0.50, 0.25, 0, sc, rAoHiOut,
+                                              mAoHiOut));
+      REQUIRE(mAoEq.size() == m0.size());
+      REQUIRE(mAoInf.size() == m0.size());
+      REQUIRE(mAoZero.size() == m0.size());
+      REQUIRE(mAoHiOut.size() == m0.size());
+      CHECK(rAoEq.vParentBellman == rAoInf.vParentBellman);
+      CHECK(rAoEq.vParentBellman == rAoZero.vParentBellman);
+      CHECK(rAoEq.vParentBellman == rAoHiOut.vParentBellman);
+      const auto refTrans = das::detail::buildTransitionProbMatrix(das::RngMode::Nes);
+      bool sawReducedAllOut = false;
+      for (size_t i = 0; i < m0.size(); ++i) {
+        CHECK(mAoEq[i].contBellman == mAoInf[i].contBellman);
+        CHECK(mAoEq[i].contBellman == mAoZero[i].contBellman);
+        CHECK(mAoEq[i].contBellman == mAoHiOut[i].contBellman);
+        CHECK(mAoEq[i].qBellman == mAoInf[i].qBellman);
+        CHECK(mAoEq[i].qBellman == mAoZero[i].qBellman);
+        CHECK(mAoEq[i].qBellman == mAoHiOut[i].qBellman);
+        CHECK(mAoEq[i].contBellman <= m0[i].contBellman);
+        if (m0[i].contBellman > 1000.0f) {
+          CHECK(mAoEq[i].contBellman < m0[i].contBellman - 100.0f);
+          sawReducedAllOut = true;
+        }
+        // Independent manual 1-step FH RT reference for allOutMargin=0.25 on move 0.
+        if (i == 0) {
+          uint16_t a1[das::BOARD_ROWS];
+          const uint8_t lc1 = wsP1.computeAfterRows(startBoard, curP, 0, a1);
+          const int nl1 = curL + static_cast<int>(lc1);
+          const das::Board20 b1 = das::Board20::fromRows(a1);
+          const int rep2 = das::dasBucketRepresentativeCharge(bestBkt1[0], 2);
+          wsP2.search(tables, b1, nextP, &rep2, 1, false);
+          for (int j = 0; j < wsP2.numCells(); ++j) {
+            uint16_t a2[das::BOARD_ROWS];
+            const uint8_t lc2 = wsP2.computeAfterRows(b1, nextP, j, a2);
+            const int sr2 = (lc2 == 0) ? std::max(0, std::min(static_cast<int>(b1.topNonEmptyRow),
+                                                              static_cast<int>(wsP2.cell(j).y)))
+                                       : 0;
+            double dummyG[das::MAX_RT_VALUES_PER_BOARD];
+            das::detail::evalFhRtBellmanLeaf20(a2, sr2, lc2, nl1, 2, aoSc, fhNet, dummyG,
+                                               wsP2.q(j));
+          }
+          const auto chAo = wsP2.chooseAction(0, 2, refTrans[static_cast<size_t>(nextP)]);
+          const double expAo = chAo.any ? std::max(0.0, chAo.value) : 0.0;
+          CHECK(mAoEq[0].contBellman == doctest::Approx(static_cast<float>(expAo)).epsilon(1e-4));
+        }
+      }
+      CHECK(sawReducedAllOut);
+
+      // Verify exact mixed IN/OUT invariance to allOutMarginNorm across 0.0, 0.25, and 0.40.
+      das::OutOfTbTeacherDecisionRec rMixA{}, rMixB{}, rMixC{};
+      std::vector<das::OutOfTbTeacherMoveRec> mMixA, mMixB, mMixC;
+      REQUIRE(das::labelDecisionFhRtBellman20(startBoard, curP, nextP, dasCh, curL, 1U, 10U,
+                                              tbMixed, fhNet, tables, 0.25, 0.0, 0, sc, rMixA,
+                                              mMixA));
+      REQUIRE(das::labelDecisionFhRtBellman20(startBoard, curP, nextP, dasCh, curL, 1U, 10U,
+                                              tbMixed, fhNet, tables, 0.25, 0.25, 0, sc, rMixB,
+                                              mMixB));
+      REQUIRE(das::labelDecisionFhRtBellman20(startBoard, curP, nextP, dasCh, curL, 1U, 10U,
+                                              tbMixed, fhNet, tables, 0.25, 0.40, 0, sc, rMixC,
+                                              mMixC));
+      REQUIRE(mMixA.size() == mMixB.size());
+      REQUIRE(mMixA.size() == mMixC.size());
+      for (size_t i = 0; i < mMixA.size(); ++i) {
+        CHECK(mMixA[i].contBellman == mMixB[i].contBellman);
+        CHECK(mMixA[i].contBellman == mMixC[i].contBellman);
+        CHECK(mMixA[i].qBellman == mMixB[i].qBellman);
+        CHECK(mMixA[i].qBellman == mMixC[i].qBellman);
+      }
+    }
+
     // Mixed IN/OUT: ply-2 TB hit on sibling 0 applies uniform outMargin=0.25 across ALL siblings
     // and matches an independent exact RtDecisionWorkspace 1-step FH RT Bellman reference.
     das::OutOfTbTeacherDecisionRec rMix{}, rMixInf{};
     std::vector<das::OutOfTbTeacherMoveRec> mMix, mMixInf;
     REQUIRE(das::labelDecisionFhRtBellman20(startBoard, curP, nextP, dasCh, curL, 1U, 10U, tbMixed,
-                                            fhNet, tables, 0.25, 0, sc, rMix, mMix));
+                                            fhNet, tables, 0.25, 0.0, 0, sc, rMix, mMix));
     REQUIRE(das::labelDecisionFhRtBellman20(startBoard, curP, nextP, dasCh, curL, 1U, 10U, tbMixed,
                                             fhNet, tables, std::numeric_limits<double>::infinity(),
-                                            0, sc, rMixInf, mMixInf));
+                                            0.0, 0, sc, rMixInf, mMixInf));
     const auto transProb = das::detail::buildTransitionProbMatrix(das::RngMode::Nes);
     das::detail::FhBellmanScaler<das::IndexedFhDasTablebase> refScaler;
     refScaler.init(tbMixed, 0.25, curL);
@@ -14464,14 +14566,103 @@ TEST_CASE("SRDIGT03 finite-horizon Out-of-TB Bellman teacher: IO, labeling, term
       das::OutOfTbTeacherDecisionRec r2AllOut{}, r2LateMix{};
       std::vector<das::OutOfTbTeacherMoveRec> m2AllOut, m2LateMix;
       REQUIRE(das::labelDecisionFhRtBellman20(startBoard, curP, nextP, dasCh, curL, 2U, 11U,
-                                              tbAllOut, fhNet, tables, 0.25, 64, sc, r2AllOut,
+                                              tbAllOut, fhNet, tables, 0.25, 0.0, 64, sc, r2AllOut,
                                               m2AllOut));
       REQUIRE(das::labelDecisionFhRtBellman20(startBoard, curP, nextP, dasCh, curL, 2U, 11U,
-                                              tbLatePly3, fhNet, tables, 0.25, 64, sc, r2LateMix,
-                                              m2LateMix));
+                                              tbLatePly3, fhNet, tables, 0.25, 0.0, 64, sc,
+                                              r2LateMix, m2LateMix));
       REQUIRE(m2AllOut.size() == m2LateMix.size());
       // Even sibling 0 (evaluated BEFORE lateSib flipped anyDecisionHitTb) must be margined down!
       CHECK(m2LateMix[0].contBellman < m2AllOut[0].contBellman - 100.0f);
+
+      // 2-step (use2Step == true) allOutMarginNorm coverage:
+      //   1. T3 all-OUT (k2=3): single-pass (0.25, 0.25) matches distinct-pass (+inf, 0.25),
+      //      (0.0, 0.25), and (0.50, 0.25) bit-for-bit, strictly below (0.25, 0.0); plus (0.60,
+      //      0.60) == (+inf, 0.60) exercising the aFrac=0.5 cap floor.
+      //   2. T2 late-sibling flip (k2=3 & k2=64): bit-exact mixed IN/OUT invariance across
+      //      allOutMargin in {0.0, 0.10, 0.25, 0.40} (pins q2U/q3U cleanup & unmargined beam).
+      das::OutOfTbTeacherDecisionRec r3Base{}, r3Eq{}, r3Inf{}, r3Zero{}, r3Hi{}, r3C60Eq{},
+          r3C60Inf{};
+      std::vector<das::OutOfTbTeacherMoveRec> m3Base, m3Eq, m3Inf, m3Zero, m3Hi, m3C60Eq, m3C60Inf;
+      REQUIRE(das::labelDecisionFhRtBellman20(startBoard, curP, nextP, dasCh, curL, 3U, 12U,
+                                              tbAllOut, fhNet, tables, 0.25, 0.0, 3, sc, r3Base,
+                                              m3Base));
+      REQUIRE(das::labelDecisionFhRtBellman20(startBoard, curP, nextP, dasCh, curL, 3U, 12U,
+                                              tbAllOut, fhNet, tables, 0.25, 0.25, 3, sc, r3Eq,
+                                              m3Eq));
+      REQUIRE(das::labelDecisionFhRtBellman20(
+          startBoard, curP, nextP, dasCh, curL, 3U, 12U, tbAllOut, fhNet, tables,
+          std::numeric_limits<double>::infinity(), 0.25, 3, sc, r3Inf, m3Inf));
+      REQUIRE(das::labelDecisionFhRtBellman20(startBoard, curP, nextP, dasCh, curL, 3U, 12U,
+                                              tbAllOut, fhNet, tables, 0.0, 0.25, 3, sc, r3Zero,
+                                              m3Zero));
+      REQUIRE(das::labelDecisionFhRtBellman20(startBoard, curP, nextP, dasCh, curL, 3U, 12U,
+                                              tbAllOut, fhNet, tables, 0.50, 0.25, 3, sc, r3Hi,
+                                              m3Hi));
+      REQUIRE(das::labelDecisionFhRtBellman20(startBoard, curP, nextP, dasCh, curL, 3U, 12U,
+                                              tbAllOut, fhNet, tables, 0.60, 0.60, 3, sc, r3C60Eq,
+                                              m3C60Eq));
+      REQUIRE(das::labelDecisionFhRtBellman20(
+          startBoard, curP, nextP, dasCh, curL, 3U, 12U, tbAllOut, fhNet, tables,
+          std::numeric_limits<double>::infinity(), 0.60, 3, sc, r3C60Inf, m3C60Inf));
+      REQUIRE(m3Eq.size() == m3Base.size());
+      CHECK(r3Eq.vParentBellman == r3Inf.vParentBellman);
+      CHECK(r3Eq.vParentBellman == r3Zero.vParentBellman);
+      CHECK(r3Eq.vParentBellman == r3Hi.vParentBellman);
+      CHECK(r3C60Eq.vParentBellman == r3C60Inf.vParentBellman);
+      bool sawReduced2Step = false;
+      for (size_t i = 0; i < m3Base.size(); ++i) {
+        CHECK(m3Eq[i].contBellman == m3Inf[i].contBellman);
+        CHECK(m3Eq[i].contBellman == m3Zero[i].contBellman);
+        CHECK(m3Eq[i].contBellman == m3Hi[i].contBellman);
+        CHECK(m3Eq[i].qBellman == m3Inf[i].qBellman);
+        CHECK(m3Eq[i].qBellman == m3Zero[i].qBellman);
+        CHECK(m3Eq[i].qBellman == m3Hi[i].qBellman);
+        CHECK(m3C60Eq[i].contBellman == m3C60Inf[i].contBellman);
+        CHECK(m3C60Eq[i].qBellman == m3C60Inf[i].qBellman);
+        if (m3Base[i].contBellman > 1000.0f) {
+          CHECK(m3Eq[i].contBellman < m3Base[i].contBellman - 100.0f);
+          sawReduced2Step = true;
+        }
+      }
+      CHECK(sawReduced2Step);
+
+      // Test BOTH finite-beam ply-3 hit (tbPly3Idx at k2=3, pinning screenOutPly2 unmargined
+      // invariance) and late-sibling mid-decision flip (tbLatePly3 at k2=64, pinning q2U/q3U
+      // cleanup across early siblings).
+      const std::pair<const das::IndexedFhDasTablebase *, int> mixed2StepCases[2] = {
+          {&tbPly3Idx, 3},
+          {&tbLatePly3, 64},
+      };
+      for (const auto &tc : mixed2StepCases) {
+        const auto &mixTb = *tc.first;
+        const int k2Beam = tc.second;
+        das::OutOfTbTeacherDecisionRec rL0{}, rL10{}, rL25{}, rL40{};
+        std::vector<das::OutOfTbTeacherMoveRec> mL0, mL10, mL25, mL40;
+        REQUIRE(das::labelDecisionFhRtBellman20(startBoard, curP, nextP, dasCh, curL, 2U, 11U,
+                                                mixTb, fhNet, tables, 0.25, 0.0, k2Beam, sc, rL0,
+                                                mL0));
+        REQUIRE(das::labelDecisionFhRtBellman20(startBoard, curP, nextP, dasCh, curL, 2U, 11U,
+                                                mixTb, fhNet, tables, 0.25, 0.10, k2Beam, sc, rL10,
+                                                mL10));
+        REQUIRE(das::labelDecisionFhRtBellman20(startBoard, curP, nextP, dasCh, curL, 2U, 11U,
+                                                mixTb, fhNet, tables, 0.25, 0.25, k2Beam, sc, rL25,
+                                                mL25));
+        REQUIRE(das::labelDecisionFhRtBellman20(startBoard, curP, nextP, dasCh, curL, 2U, 11U,
+                                                mixTb, fhNet, tables, 0.25, 0.40, k2Beam, sc, rL40,
+                                                mL40));
+        REQUIRE(mL0.size() == mL10.size());
+        REQUIRE(mL0.size() == mL25.size());
+        REQUIRE(mL0.size() == mL40.size());
+        for (size_t i = 0; i < mL0.size(); ++i) {
+          CHECK(mL0[i].contBellman == mL10[i].contBellman);
+          CHECK(mL0[i].contBellman == mL25[i].contBellman);
+          CHECK(mL0[i].contBellman == mL40[i].contBellman);
+          CHECK(mL0[i].qBellman == mL10[i].qBellman);
+          CHECK(mL0[i].qBellman == mL25[i].qBellman);
+          CHECK(mL0[i].qBellman == mL40[i].qBellman);
+        }
+      }
     }
   }
 
@@ -14490,8 +14681,8 @@ TEST_CASE("SRDIGT03 finite-horizon Out-of-TB Bellman teacher: IO, labeling, term
     das::OutOfTbTeacherDecisionRec recWell{};
     std::vector<das::OutOfTbTeacherMoveRec> movesWell;
     REQUIRE(das::labelDecisionFhRtBellman20(bWell, 0 /*I*/, 4 /*T*/, 16, 227, /*tier=*/1U,
-                                            /*sourceGame=*/0U, fhTb, fhNet, tables, 0.05, 3, sc,
-                                            recWell, movesWell));
+                                            /*sourceGame=*/0U, fhTb, fhNet, tables, 0.05, 0.0, 3,
+                                            sc, recWell, movesWell));
     CHECK(recWell.lines == 227U);
     CHECK(recWell.crisisTier == 1U);
     REQUIRE(!movesWell.empty());
@@ -14521,11 +14712,11 @@ TEST_CASE("SRDIGT03 finite-horizon Out-of-TB Bellman teacher: IO, labeling, term
       das::OutOfTbTeacherDecisionRec rP2{}, rP3{};
       std::vector<das::OutOfTbTeacherMoveRec> mP2, mP3;
       REQUIRE(das::labelDecisionFhRtBellman20(bWell2, 1 /*O*/, 0 /*I*/, 16, 228, 1U, 90U, fhTb,
-                                              fhNet, tables, 0.05, 0, sc, rP2, mP2));
+                                              fhNet, tables, 0.05, 0.0, 0, sc, rP2, mP2));
       CHECK(rP2.vParentBellman > 0.0f);
       CHECK(rP2.vParentBellman <= static_cast<float>(das::fhTheoreticalMaxScore(228, 230, 0.0)));
       REQUIRE(das::labelDecisionFhRtBellman20(bWell2, 1 /*O*/, 0 /*I*/, 16, 225, 2U, 91U, fhTb,
-                                              fhNet, tables, 0.05, 3, sc, rP3, mP3));
+                                              fhNet, tables, 0.05, 0.0, 3, sc, rP3, mP3));
       CHECK(rP3.vParentBellman > 0.0f);
       CHECK(rP3.vParentBellman <= static_cast<float>(das::fhTheoreticalMaxScore(225, 230, 0.0)));
     }
@@ -14542,7 +14733,7 @@ TEST_CASE("SRDIGT03 finite-horizon Out-of-TB Bellman teacher: IO, labeling, term
       das::OutOfTbTeacherDecisionRec recTop{};
       std::vector<das::OutOfTbTeacherMoveRec> mvsTop;
       REQUIRE(das::labelDecisionFhRtBellman20(bTop, 1 /*O*/, 4 /*T*/, 16, 224, 1U, 92U, fhTb, fhNet,
-                                              tables, 0.05, 0, sc, recTop, mvsTop));
+                                              tables, 0.05, 0.0, 0, sc, recTop, mvsTop));
       bool foundGenuineTopOut = false;
       for (const auto &mv : mvsTop) {
         if ((mv.flags & das::OUT_OF_TB_MOVE_FLAG_TERMINAL) != 0U
@@ -14584,13 +14775,13 @@ TEST_CASE("SRDIGT03 finite-horizon Out-of-TB Bellman teacher: IO, labeling, term
     das::OutOfTbTeacherDecisionRec recT1{}, recT2{}, recT2ZeroMargin{};
     std::vector<das::OutOfTbTeacherMoveRec> mvT1, mvT2, mvT2Zero;
     REQUIRE(das::labelDecisionFhRtBellman20(bMessy, 5 /*S*/, 6 /*Z*/, 16, 224, /*tier=*/1U,
-                                            /*sourceGame=*/1U, fhTb, fhNet, tables, 0.05, 3, sc,
-                                            recT1, mvT1));
+                                            /*sourceGame=*/1U, fhTb, fhNet, tables, 0.05, 0.0, 3,
+                                            sc, recT1, mvT1));
     REQUIRE(das::labelDecisionFhRtBellman20(bMessy, 5 /*S*/, 6 /*Z*/, 16, 224, /*tier=*/2U,
-                                            /*sourceGame=*/2U, fhTb, fhNet, tables, 0.05, 3, sc,
-                                            recT2, mvT2));
+                                            /*sourceGame=*/2U, fhTb, fhNet, tables, 0.05, 0.0, 3,
+                                            sc, recT2, mvT2));
     REQUIRE(das::labelDecisionFhRtBellman20(bMessy, 5 /*S*/, 6 /*Z*/, 16, 224, /*tier=*/2U,
-                                            /*sourceGame=*/3U, fhTb, fhNet, tables, 0.0, 3, sc,
+                                            /*sourceGame=*/3U, fhTb, fhNet, tables, 0.0, 0.0, 3, sc,
                                             recT2ZeroMargin, mvT2Zero));
     CHECK(recT1.lines == 224U);
     CHECK(recT2.lines == 224U);
@@ -14598,20 +14789,31 @@ TEST_CASE("SRDIGT03 finite-horizon Out-of-TB Bellman teacher: IO, labeling, term
     CHECK(recT1.vParentBellman > 0.0f);
     CHECK(recT2.vParentBellman > 0.0f);
 
-    // Negative guards on labelDecisionFhRtBellman20 (statNet, OOB line, bad tier, bad outMargin).
+    // Negative guards on labelDecisionFhRtBellman20 (statNet, OOB line, bad tier, bad outMargin,
+    // bad allOutMargin).
     das::OutOfTbTeacherDecisionRec badRec{};
     std::vector<das::OutOfTbTeacherMoveRec> badMvs;
     CHECK(!das::labelDecisionFhRtBellman20(bMessy, 5, 6, 16, 224, 1U, 0U, fhTb, statNet, tables,
-                                           0.05, 3, sc, badRec, badMvs));
+                                           0.05, 0.0, 3, sc, badRec, badMvs));
     CHECK(!das::labelDecisionFhRtBellman20(bMessy, 5, 6, 16, 220, 1U, 0U, fhTb, fhNet, tables, 0.05,
-                                           3, sc, badRec, badMvs));
+                                           0.0, 3, sc, badRec, badMvs));
     CHECK(!das::labelDecisionFhRtBellman20(bMessy, 5, 6, 16, 224, 4U, 0U, fhTb, fhNet, tables, 0.05,
-                                           3, sc, badRec, badMvs));
+                                           0.0, 3, sc, badRec, badMvs));
     CHECK(!das::labelDecisionFhRtBellman20(bMessy, 5, 6, 16, 224, 1U, 0U, fhTb, fhNet, tables,
-                                           -0.01, 3, sc, badRec, badMvs));
+                                           -0.01, 0.0, 3, sc, badRec, badMvs));
     CHECK(!das::labelDecisionFhRtBellman20(bMessy, 5, 6, 16, 224, 1U, 0U, fhTb, fhNet, tables, 1.01,
-                                           3, sc, badRec, badMvs));
+                                           0.0, 3, sc, badRec, badMvs));
     CHECK(!das::labelDecisionFhRtBellman20(bMessy, 5, 6, 16, 224, 1U, 0U, fhTb, fhNet, tables,
+                                           std::numeric_limits<double>::quiet_NaN(), 0.0, 3, sc,
+                                           badRec, badMvs));
+    CHECK(!das::labelDecisionFhRtBellman20(bMessy, 5, 6, 16, 224, 1U, 0U, fhTb, fhNet, tables, 0.05,
+                                           -0.01, 3, sc, badRec, badMvs));
+    CHECK(!das::labelDecisionFhRtBellman20(bMessy, 5, 6, 16, 224, 1U, 0U, fhTb, fhNet, tables, 0.05,
+                                           1.0, 3, sc, badRec, badMvs));
+    CHECK(!das::labelDecisionFhRtBellman20(bMessy, 5, 6, 16, 224, 1U, 0U, fhTb, fhNet, tables, 0.05,
+                                           std::numeric_limits<double>::infinity(), 3, sc, badRec,
+                                           badMvs));
+    CHECK(!das::labelDecisionFhRtBellman20(bMessy, 5, 6, 16, 224, 1U, 0U, fhTb, fhNet, tables, 0.05,
                                            std::numeric_limits<double>::quiet_NaN(), 3, sc, badRec,
                                            badMvs));
 
@@ -14857,7 +15059,7 @@ TEST_CASE("SRDIGT03 finite-horizon Out-of-TB Bellman teacher: IO, labeling, term
     das::OutOfTbTeacherDecisionRec recK3{};
     std::vector<das::OutOfTbTeacherMoveRec> mvsK3;
     REQUIRE(das::labelDecisionFhRtBellman20(das::Board20::fromRows(k3Rows), 4, 2, 16, 224, 1U, 0U,
-                                            tbK3, fhNetK3, tables, 0.05, 0, sc, recK3, mvsK3));
+                                            tbK3, fhNetK3, tables, 0.05, 0.0, 0, sc, recK3, mvsK3));
     REQUIRE(!mvsK3.empty());
     das::OutOfTbTeacherDataset dsK3{};
     recK3.moveOffset = 0U;

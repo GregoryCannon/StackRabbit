@@ -1057,7 +1057,7 @@ inline bool loadOutOfTbTeacherDataset(const std::string &path, OutOfTbTeacherDat
 struct alignas(128) RtBellmanLabelScratch {
   struct MoveTmp {
     double contGrounded = 0.0;
-    double contUnmargined = 0.0;
+    double contAllOut = 0.0;
     bool fixed = false;
   };
   struct ScreenCand {
@@ -1197,34 +1197,42 @@ inline bool evalRtBellmanLeaf20(const uint16_t afterRows[BOARD_ROWS], int startR
 
 // Self-contained finite-horizon NNUE scaler mirroring FhRuntimeNnScaler for SRNNF001 nets
 // without pulling in src/ engine headers. Precomputes E[V(0, L)], theoretical max (via a single
-// backward DP), grounded cap, and horizon features for offsets d in [0..15] from baseLines
-// (covers up to 3-ply = +12 lines). Matches FhRuntimeNnScaler including finiteMargin (+inf
-// outMargin -> 0.0 grounded continuation when any sibling hits TB).
+// backward DP), grounded/all-OUT caps, and horizon features for offsets d in [0..15] from
+// baseLines (covers up to 3-ply = +12 lines). Matches FhRuntimeNnScaler including finiteMargin
+// (+inf outMargin -> 0.0 grounded continuation when any sibling hits TB), while supporting a
+// separate finite `allOutMarginNorm` on all-OUT (zero-TB-hit) leaves via `toPtsAllOut()` and
+// preserving unmargined beam screening via `toPtsUnmargined()`.
 template <typename FhTbType> struct FhBellmanScaler {
   static constexpr int MAX_HORIZON_OFFSETS = 16;
 
   const FhTbType *fhTb = nullptr;
   double clampedMargin = 0.0;
+  double allOutMargin = 0.0;
   bool finiteMargin = true;
   int baseLines = 0;
   int terminalLines = FH_DEFAULT_TERMINAL_LINES;
   double scalePts_[MAX_HORIZON_OFFSETS] = {};
   double theoMax_[MAX_HORIZON_OFFSETS] = {};
   double groundedCap_[MAX_HORIZON_OFFSETS] = {};
+  double allOutCap_[MAX_HORIZON_OFFSETS] = {};
   float horizon_[MAX_HORIZON_OFFSETS][3] = {};
 
-  void init(const FhTbType &tb, double outMargin, int curLines) noexcept {
+  void init(const FhTbType &tb, double outMarginNorm, int curLines,
+            double allOutMarginNorm = 0.0) noexcept {
     fhTb = &tb;
-    finiteMargin = std::isfinite(outMargin);
-    clampedMargin = finiteMargin ? std::max(0.0, outMargin) : 0.0;
+    finiteMargin = std::isfinite(outMarginNorm);
+    clampedMargin = finiteMargin ? std::max(0.0, outMarginNorm) : 0.0;
+    allOutMargin = std::isfinite(allOutMarginNorm) ? std::max(0.0, allOutMarginNorm) : 0.0;
     baseLines = curLines;
     terminalLines = tb.terminalLines();
     const double mFrac = std::clamp(1.0 - clampedMargin, 0.5, 1.0);
+    const double aFrac = std::clamp(1.0 - allOutMargin, 0.5, 1.0);
 
     for (int d = 0; d < MAX_HORIZON_OFFSETS; ++d) {
       scalePts_[d] = 0.0;
       theoMax_[d] = 0.0;
       groundedCap_[d] = 0.0;
+      allOutCap_[d] = 0.0;
       horizon_[d][0] = 0.0f;
       horizon_[d][1] = 0.0f;
       horizon_[d][2] = 0.0f;
@@ -1276,6 +1284,7 @@ template <typename FhTbType> struct FhBellmanScaler {
       }
       scalePts_[d] = emptyL;
       groundedCap_[d] = tMax * mFrac;
+      allOutCap_[d] = tMax * aFrac;
     }
   }
 
@@ -1289,7 +1298,7 @@ template <typename FhTbType> struct FhBellmanScaler {
     return (d >= 0 && lines < terminalLines) ? horizon_[d] : nullptr;
   }
 
-  double toPtsAllOut(int lines, double evNn) const noexcept {
+  double toPtsUnmargined(int lines, double evNn) const noexcept {
     if (lines >= terminalLines || !(evNn > 0.0) || !std::isfinite(evNn)) {
       return 0.0;
     }
@@ -1298,6 +1307,21 @@ template <typename FhTbType> struct FhBellmanScaler {
       return 0.0;
     }
     return std::min(theoMax_[d], evNn * scalePts_[d]);
+  }
+
+  double toPtsAllOut(int lines, double evNn) const noexcept {
+    if (lines >= terminalLines || !std::isfinite(evNn)) {
+      return 0.0;
+    }
+    const double u = evNn - allOutMargin;
+    if (!(u > 0.0)) {
+      return 0.0;
+    }
+    const int d = offsetIdx(lines);
+    if (d < 0 || !(scalePts_[d] > 0.0)) {
+      return 0.0;
+    }
+    return std::min(allOutCap_[d], u * scalePts_[d]);
   }
 
   double toPtsGrounded(int lines, double evNn) const noexcept {
@@ -1331,7 +1355,9 @@ template <typename FhTbType> struct FhBellmanScaler {
 // Evaluates a single finite-horizon RT leaf board at `nl = fromLines + lc` in raw NES points:
 //   - nl >= terminalLines -> exact 0.0 continuation (returns true, grounded).
 //   - in-TB hit -> exact fhTb.lookupSlice(nl, ...) (returns true, grounded).
-//   - out-of-TB -> SRNNF001 prediction scaled by E(nl) with spawn gating (returns false).
+//   - out-of-TB -> SRNNF001 prediction scaled by E(nl) with spawn gating (returns false):
+//     `qGOut` applies `outMargin` (grounded channel), and optional `qUOut` applies `allOutMargin`
+//     (all-OUT channel used only when no sibling hits TB).
 template <typename FhTbType>
 inline bool evalFhRtBellmanLeaf20(const uint16_t afterRows[BOARD_ROWS], int startRow, uint8_t lc,
                                   int fromLines, int K, const FhBellmanScaler<FhTbType> &scaler,
@@ -1378,9 +1404,10 @@ inline bool evalFhRtBellmanLeaf20(const uint16_t afterRows[BOARD_ROWS], int star
 
   float nnRow[MAX_RT_VALUES_PER_BOARD];
   evalNnRtRow(nn, afterRows, K, nnRow, scaler.horizon_[d]);
-  const double theoMax = scaler.theoMax_[d];
   const double groundedCap = scaler.groundedCap_[d];
+  const double allOutCap = scaler.allOutCap_[d];
   const double margin = scaler.clampedMargin;
+  const double allOutMargin = scaler.allOutMargin;
   const bool finiteMargin = scaler.finiteMargin;
 
   for (int p = 0; p < NUM_PIECES; ++p) {
@@ -1404,8 +1431,13 @@ inline bool evalFhRtBellmanLeaf20(const uint16_t afterRows[BOARD_ROWS], int star
       }
       qGOut[o] = rew + gPts;
       if (qUOut != nullptr) {
-        const double uPts =
-            (std::isfinite(raw) && raw > 0.0) ? std::min(theoMax, raw * scalePts) : 0.0;
+        double uPts = 0.0;
+        if (std::isfinite(raw)) {
+          const double u = raw - allOutMargin;
+          if (u > 0.0) {
+            uPts = std::min(allOutCap, u * scalePts);
+          }
+        }
         qUOut[o] = rew + uPts;
       }
     }
@@ -1678,7 +1710,8 @@ inline bool labelDecisionRtBellmanImpl20(
     sc.tmp1[static_cast<size_t>(i)] = {contG, contU, false};
   }
 
-  // Apply decision-wide uniform outMargin across all sibling ply-1 moves.
+  // Apply decision-wide uniform margin channel across all sibling ply-1 moves (grounded channel
+  // when any sibling hits TB, else all-OUT channel).
   float bestBellmanQ = 0.0f;
   for (int i = 0; i < nCells1; ++i) {
     OutOfTbTeacherMoveRec &mr = movesOut[static_cast<size_t>(i)];
@@ -1686,7 +1719,7 @@ inline bool labelDecisionRtBellmanImpl20(
     const double dFac1 = policy.discount(mr.linesCleared);
     const auto &tm = sc.tmp1[static_cast<size_t>(i)];
     const double cont =
-        tm.fixed ? tm.contGrounded : (anyDecisionHitTb ? tm.contGrounded : tm.contUnmargined);
+        tm.fixed ? tm.contGrounded : (anyDecisionHitTb ? tm.contGrounded : tm.contAllOut);
     mr.contBellman = static_cast<float>(std::max(0.0, cont));
     mr.qBellman = static_cast<float>(std::max(0.0, rew1 + dFac1 * cont));
     mr.qRollout = 0.0f;
@@ -1830,7 +1863,7 @@ template <typename FhTbType> struct FhRtBellmanPolicy {
     const int nl2 = nl1 + static_cast<int>(lc2);
     const double ev = evalNnNextPieceExpectedRt(nn, after2, rngMode, nextPiece, bestKb2, K,
                                                 scaler.horizonAt(nl2));
-    return rew2 + scaler.toPtsAllOut(nl2, ev);
+    return rew2 + scaler.toPtsUnmargined(nl2, ev);
   }
 
   bool evalLeaf(const uint16_t afterRows[BOARD_ROWS], int sr, uint8_t lc, int fromLines,
@@ -1899,7 +1932,7 @@ inline bool hasPly3TbReentryFhRt20(const Board20 &board, int curPiece, int nextP
     double sc1 = fhRewardAtLines18Start(curLines, lc1);
     if (hasNn) {
       const float v1 = evalNnPieceBucket(*nn, after1, nextPiece, kb1, K, scaler.horizonAt(nl1));
-      sc1 += scaler.toPtsAllOut(nl1, static_cast<double>(v1));
+      sc1 += scaler.toPtsUnmargined(nl1, static_cast<double>(v1));
     }
     cands1[i] = {sc1, i, static_cast<uint8_t>(kb1), lc1};
   }
@@ -1943,7 +1976,7 @@ inline bool hasPly3TbReentryFhRt20(const Board20 &board, int curPiece, int nextP
       if (hasNn) {
         const double ev = evalNnNextPieceExpectedRt(*nn, after2, rngMode, nextPiece, kb2, K,
                                                     scaler.horizonAt(nl2));
-        sc2 += scaler.toPtsAllOut(nl2, ev);
+        sc2 += scaler.toPtsUnmargined(nl2, ev);
       }
       cands2[j] = {sc2, j, static_cast<uint8_t>(kb2), lc2};
     }
@@ -2056,13 +2089,17 @@ inline bool labelDecisionRtBellman20(const Board20 &board, int curPiece, int nex
 //   - `outMarginNorm` is a normalized fraction of E[V(0, full, L)] in `[0.0, 1.0]` (or `+inf` for
 //     strict zero-OUT grounding when any sibling hits TB), applied uniformly across all sibling
 //     ply-1 moves via FhBellmanScaler. Rejects NaN, negative, or finite values > 1.0.
+//   - `allOutMarginNorm` is a finite normalized pessimism margin in `[0.0, 1.0)` applied to
+//     all-OUT (zero TB-hit) decisions so undiscounted (gamma = 1.0) multi-ply max backups do
+//     not compound positive NNUE noise across curriculum rounds (pass 0.0 for unmargined all-OUT).
 template <typename FhTbType>
 inline bool labelDecisionFhRtBellman20(const Board20 &board, int curPiece, int nextPiece,
                                        int dasCharge, int curLines, uint8_t crisisTier,
                                        uint32_t sourceGame, const FhTbType &fhTb,
                                        const TinyDasNet &nn, const DasRtMoveTables &tables,
-                                       double outMarginNorm, int tier2Ply3K2,
-                                       RtBellmanLabelScratch &sc, OutOfTbTeacherDecisionRec &recOut,
+                                       double outMarginNorm, double allOutMarginNorm,
+                                       int tier2Ply3K2, RtBellmanLabelScratch &sc,
+                                       OutOfTbTeacherDecisionRec &recOut,
                                        std::vector<OutOfTbTeacherMoveRec> &movesOut) {
   recOut = {};
   movesOut.clear();
@@ -2081,7 +2118,10 @@ inline bool labelDecisionFhRtBellman20(const Board20 &board, int curPiece, int n
       || crisisTier > 3U
       || std::isnan(outMarginNorm)
       || outMarginNorm < 0.0
-      || (std::isfinite(outMarginNorm) && outMarginNorm > 1.0)) {
+      || (std::isfinite(outMarginNorm) && outMarginNorm > 1.0)
+      || !std::isfinite(allOutMarginNorm)
+      || allOutMarginNorm < 0.0
+      || allOutMarginNorm >= 1.0) {
     return false;
   }
   const int K = fhTb.numDasBuckets();
@@ -2096,8 +2136,9 @@ inline bool labelDecisionFhRtBellman20(const Board20 &board, int curPiece, int n
   }
   const auto transProb = detail::buildTransitionProbMatrix(rngMode);
   detail::FhBellmanScaler<FhTbType> scaler;
-  scaler.init(fhTb, outMarginNorm, curLines);
-  const bool distinctMarginPass = (!scaler.finiteMargin || scaler.clampedMargin > 0.0);
+  scaler.init(fhTb, outMarginNorm, curLines, allOutMarginNorm);
+  const bool distinctMarginPass =
+      (!scaler.finiteMargin || scaler.clampedMargin != scaler.allOutMargin);
   const detail::FhRtBellmanPolicy<FhTbType> policy{
       fhTb, nn, scaler, rngMode, K, fhTb.terminalLines(),
   };

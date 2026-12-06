@@ -114,6 +114,7 @@ inline int stationaryEvalStartLines(int level) noexcept {
 struct HarvestTeacherConfig {
   std::string outPath;
   double outMargin = 0.05;
+  double allOutMargin = 0.0;
   int numDecisions = 40000;
   int maxGames = 100000;
   int maxLines = 100;
@@ -147,6 +148,11 @@ void printUsage(FILE *stream, const char *prog) {
       "  --explore-eps=F          Epsilon on exploration games (default 0.15)\n"
       "  --out-margin=F           Mixed IN/OUT safety margin (stationary: Tetris-eq; SRTBS001:\n"
       "                           normalized [0..1] fraction of E(L); default 0.05)\n"
+      "  --allout-margin=F        (SRTBS001 only) Finite normalized pessimism margin in [0..1)\n"
+      "                           (fraction of E(L)) applied to all-OUT (zero-TB-hit, typically "
+      "T3)\n"
+      "                           Bellman leaves to prevent gamma=1.0 multi-ply max drift (def "
+      "0.0)\n"
       "  --tier2-ply3-k2=K        Depth-consistent 2-step beam width (NB/FH: T2 & T3; NNB: T2;\n"
       "                           default 3, 0=1-step)\n"
       "  --allout-ply3-beam=K1xK2 Tier 2/3 ply-3 re-entry beam (default 4x4, 1<=K1,K2<=%d)\n"
@@ -1284,8 +1290,8 @@ int runHarvestFhRt(const das::IndexedFhDasTablebase &fhTb, const das::TinyDasNet
             das::labelDecisionFhRtBellman20(
                 pc.board, static_cast<int>(pc.curPiece), static_cast<int>(pc.nextPiece),
                 static_cast<int>(pc.dasCharge), static_cast<int>(pc.lines), pc.crisisTier,
-                pc.sourceGame, fhTb, nn, tables, cfg.outMargin, cfg.tier2Ply3K2, sc, lc.rec,
-                lc.moves);
+                pc.sourceGame, fhTb, nn, tables, cfg.outMargin, cfg.allOutMargin, cfg.tier2Ply3K2,
+                sc, lc.rec, lc.moves);
           }
         });
       } else {
@@ -1355,8 +1361,8 @@ int runHarvestFhRt(const das::IndexedFhDasTablebase &fhTb, const das::TinyDasNet
               das::labelDecisionFhRtBellman20(
                   pc.board, static_cast<int>(pc.curPiece), static_cast<int>(pc.nextPiece),
                   static_cast<int>(pc.dasCharge), static_cast<int>(pc.lines), pc.crisisTier,
-                  pc.sourceGame, fhTb, nn, tables, cfg.outMargin, cfg.tier2Ply3K2, sc, lc.rec,
-                  lc.moves);
+                  pc.sourceGame, fhTb, nn, tables, cfg.outMargin, cfg.allOutMargin, cfg.tier2Ply3K2,
+                  sc, lc.rec, lc.moves);
             }
           });
           pos = grpEnd;
@@ -1408,8 +1414,9 @@ int runHarvestFhRt(const das::IndexedFhDasTablebase &fhTb, const das::TinyDasNet
          ds.decisions.size(), ds.moves.size(), cfg.outPath.c_str(), sec,
          static_cast<long long>(gamesRun), static_cast<unsigned long long>(cfg.seed), level,
          minLines, maxLines, terminalLines, rtFrames, K);
-  printf("  tiers: T1(allOut/TB2)=%d | T2(DM/TB3)=%d | T3(TripleMiss)=%d (2stepK2=%d)\n",
-         tierGot[1], tierGot[2], tierGot[3], cfg.tier2Ply3K2);
+  printf("  tiers: T1(allOut/TB2)=%d | T2(DM/TB3)=%d | T3(TripleMiss)=%d "
+         "(2stepK2=%d, outMargin=%.4f, allOutMargin=%.4f)\n",
+         tierGot[1], tierGot[2], tierGot[3], cfg.tier2Ply3K2, cfg.outMargin, cfg.allOutMargin);
   return finalizeHarvestExitCode(ds, cfg, hitMoveCap);
 }
 
@@ -1424,6 +1431,7 @@ int main(int argc, char **argv) {
   std::string prefixNnPath;
   HarvestTeacherConfig cfg{};
   bool hasMaxLines = false;
+  bool hasAllOutMargin = false;
   bool hasRolloutN = false;
   bool hasRolloutLen = false;
   bool hasPrefixOptFlag = false;
@@ -1540,6 +1548,19 @@ int main(int argc, char **argv) {
         fprintf(stderr, "Error: invalid --out-margin (expected finite number >= 0)\n");
         return 1;
       }
+      continue;
+    }
+    if (tryPrefix(arg, "--allout-margin=", val)) {
+      if (!markUniqueFlag(seenFlags, "--allout-margin")) {
+        return 1;
+      }
+      if (!parseStrictDouble(val, cfg.allOutMargin)
+          || cfg.allOutMargin < 0.0
+          || cfg.allOutMargin >= 1.0) {
+        fprintf(stderr, "Error: invalid --allout-margin (expected finite number in [0.0, 1.0))\n");
+        return 1;
+      }
+      hasAllOutMargin = true;
       continue;
     }
     if (tryPrefix(arg, "--tier2-ply3-k2=", val)) {
@@ -1715,6 +1736,10 @@ int main(int argc, char **argv) {
   }
   if (!isFhTb && (!prefixTbPath.empty() || hasPrefixOptFlag)) {
     fprintf(stderr, "Error: --prefix-* flags require a finite-horizon SRTBS001 --tb\n");
+    return 1;
+  }
+  if (!isFhTb && hasAllOutMargin) {
+    fprintf(stderr, "Error: --allout-margin requires a finite-horizon SRTBS001 --tb\n");
     return 1;
   }
 
