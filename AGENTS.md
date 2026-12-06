@@ -72,9 +72,10 @@ rebuilding on disk does not update it. Rebuild and restart `live_game_server`
   context belongs in the docs (`TESTING.md`, `docs/*.md`). Unintuitive temporary
   behavior caused by an in-progress refactor may carry a `TODO` naming the
   follow-up.
-- **Commit messages describe qualitative changes only.** Never put benchmark
-  scores, speedups, or metric improvement numbers in commit messages — record
-  quantitative results in retrospective/plan docs (`docs/*.md`) instead.
+- **Commit messages describe qualitative changes only and carry `<Project>-<Phase>:` tags when scoped to a project phase.**
+  - Never put benchmark scores, speedups, or metric improvement numbers in commit messages — record quantitative results in retrospective/plan docs (`docs/*.md`) instead.
+  - Prefix project-specific commits with their project and phase/step tag (e.g., `T-5.3f: ...` for Next-Box 20-row tablebase work, `NNB-6: ...` for No-Next-Box work).
+  - Commits about process, `AGENTS.md` or rule docs, or general changes that apply cross-project do **not** need a project/phase tag.
 
 ## Writing Docs
 
