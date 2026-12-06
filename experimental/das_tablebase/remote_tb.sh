@@ -44,7 +44,7 @@ Fresh VM setup:
 Code & build (strict one-way Mac -> VM):
   sync                         Rsync repo code to VM (preserves remote data/ and build/)
   build [--no-test] [--compiler=clang++|g++]
-                               Parallel -O3 -march=native build of all 10 unified binaries (incl. das_tb_test) and run unit tests
+                               Parallel -O3 -march=native build of all unified binaries (incl. das_tb_test) and run unit tests
   verify-parity                Run 200-game deterministic parity & speed benchmark on VM
 
 Data transfer (paths relative to experimental/das_tablebase/data/):
@@ -422,6 +422,7 @@ specs=(
   "experimental/das_tablebase/solve_20row.cpp:build/solve_20row"
   "experimental/das_tablebase/harvest_out_of_tb_teacher_20row.cpp:build/harvest_out_of_tb_teacher_20row"
   "experimental/das_tablebase/dig_benchmark_20row.cpp:build/dig_benchmark_20row"
+  "experimental/das_tablebase/fh_shootout_20row.cpp:build/fh_shootout_20row"
 )
 
 max_jobs="$(nproc)"
