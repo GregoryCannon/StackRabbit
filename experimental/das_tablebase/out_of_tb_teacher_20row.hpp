@@ -1,16 +1,17 @@
 #ifndef DAS_TABLEBASE_OUT_OF_TB_TEACHER_20ROW_HPP
 #define DAS_TABLEBASE_OUT_OF_TB_TEACHER_20ROW_HPP
 
-// Unified binary format (SRDIGT02, with transparent read compatibility for legacy SRDIGT01),
-// exact reaction-time phantom-collapsed Bellman teacher labeling, LabeledDecision20 conversion,
-// and tiered validation evaluation for 20-row out-of-TB distillation across stationary Next-Box RT
-// (SRTBV004) and No-Next-Box (SRTBN002) regimes.
+// Unified binary format (SRDIGT03 for finite-horizon SRTBS001, SRDIGT02 for stationary SRTBV004 /
+// SRTBN002, with transparent read compatibility for legacy SRDIGT01), exact reaction-time
+// phantom-collapsed Bellman teacher labeling, LabeledDecision20 conversion, and tiered validation
+// evaluation for 20-row out-of-TB distillation.
 // Stores raw 20x10 row bitmasks so arbitrary >=10-hole (!fitsKey) boards are preserved cleanly.
 
 #include "dig_benchmark_dataset_20row.hpp"
 #include "nnue_20row.hpp"
 #include "rt_nn_boundary_20row.hpp"
 #include "solver_rt_20row.hpp"
+#include "tablebase_fh_20row.hpp"
 #include "tablebase_io_20row.hpp"
 
 #include <algorithm>
@@ -31,8 +32,10 @@ namespace das {
 
 inline constexpr char OUT_OF_TB_TEACHER_V1_MAGIC[8] = {'S', 'R', 'D', 'I', 'G', 'T', '0', '1'};
 inline constexpr char OUT_OF_TB_TEACHER_V2_MAGIC[8] = {'S', 'R', 'D', 'I', 'G', 'T', '0', '2'};
+inline constexpr char OUT_OF_TB_TEACHER_V3_MAGIC[8] = {'S', 'R', 'D', 'I', 'G', 'T', '0', '3'};
 inline constexpr uint32_t OUT_OF_TB_TEACHER_V1_VERSION = 1U;
 inline constexpr uint32_t OUT_OF_TB_TEACHER_V2_VERSION = 2U;
+inline constexpr uint32_t OUT_OF_TB_TEACHER_V3_VERSION = 3U;
 inline constexpr uint64_t OUT_OF_TB_TEACHER_MAX_DECISIONS = 2000000ULL;
 inline constexpr uint64_t OUT_OF_TB_TEACHER_MAX_MOVES = 64000000ULL;
 inline constexpr uint32_t OUT_OF_TB_TEACHER_NNB_PIECE_MODE = static_cast<uint32_t>(NUM_PIECES);
@@ -120,7 +123,31 @@ static_assert(offsetof(OutOfTbTeacherHeaderV2, rolloutHorizon) == 80,
 
 using OutOfTbTeacherHeader = OutOfTbTeacherHeaderV2;
 
-// Unified stationary Out-of-TB Teacher decision record (SRDIGT02, exact 64 bytes = 1 cache line).
+// Finite-horizon Out-of-TB Teacher header (SRDIGT03, exact 104 bytes, zero padding).
+// Extends SRDIGT02 with [minLines, maxLines, terminalLines] for SRTBS001 datasets whose
+// contBellman / qBellman values are stored in undiscounted raw NES points.
+struct OutOfTbTeacherHeaderV3 {
+  OutOfTbTeacherHeaderV2 base; // [0..87] magic="SRDIGT03", version=3, gamma=1.0
+  uint32_t minLines;           // [88..91] Lowest line slice covered
+  uint32_t maxLines;           // [92..95] Highest line slice covered (< terminalLines)
+  uint32_t terminalLines;      // [96..99] Horizon cutoff (e.g. 230)
+  uint32_t reserved1;          // [100..103] 0
+};
+static_assert(sizeof(OutOfTbTeacherHeaderV3) == 104, "OutOfTbTeacherHeaderV3 must be 104 bytes");
+static_assert(offsetof(OutOfTbTeacherHeaderV3, minLines) == 88,
+              "OutOfTbTeacherHeaderV3::minLines offset mismatch");
+static_assert(offsetof(OutOfTbTeacherHeaderV3, terminalLines) == 96,
+              "OutOfTbTeacherHeaderV3::terminalLines offset mismatch");
+
+struct OutOfTbTeacherFhMeta {
+  uint32_t minLines = 0U;
+  uint32_t maxLines = 0U;
+  uint32_t terminalLines = 0U;
+
+  bool isFiniteHorizon() const noexcept { return terminalLines > 0U; }
+};
+
+// Unified Out-of-TB Teacher decision record (SRDIGT03/02, exact 64 bytes = 1 cache line).
 struct OutOfTbTeacherDecisionRec {
   uint16_t rows[BOARD_ROWS]; // [0..39] Raw 10-bit parent board rows
   uint32_t moveOffset;       // [40..43] Start index into OutOfTbTeacherMoveRec array
@@ -131,10 +158,10 @@ struct OutOfTbTeacherDecisionRec {
   uint8_t crisisTier;        // [49] 1=allOut(TB2), 2=DoubleMiss(TB3), 3=TripleMiss
   uint8_t hasRolloutQ;       // [50] 0 or 1
   uint8_t reserved0;         // [51] 0
-  uint16_t lines;            // [52..53] 0 for stationary; reserved for future FH
-  uint16_t reserved1;        // [54..55] 0
-  uint32_t sourceGame;       // [56..59] Originating game index (for disjoint train/val split)
-  float vParentBellman;      // [60..63] Best Bellman Q at root (diagnostic)
+  uint16_t lines;       // [52..53] 0 for stationary SRDIGT02; [minLines..maxLines] for FH SRDIGT03
+  uint16_t reserved1;   // [54..55] 0
+  uint32_t sourceGame;  // [56..59] Originating game index (for disjoint train/val split)
+  float vParentBellman; // [60..63] Best Bellman Q at root (diagnostic)
 };
 static_assert(sizeof(OutOfTbTeacherDecisionRec) == 64,
               "OutOfTbTeacherDecisionRec must be 64 bytes");
@@ -145,16 +172,15 @@ static_assert(offsetof(OutOfTbTeacherDecisionRec, lines) == 52,
 static_assert(offsetof(OutOfTbTeacherDecisionRec, sourceGame) == 56,
               "OutOfTbTeacherDecisionRec::sourceGame offset mismatch");
 
-// Unified Out-of-TB Teacher move record (SRDIGT02, exact 56 bytes, bit-identical layout to
-// SRDIGT01).
+// Unified Out-of-TB Teacher move record (SRDIGT03/02/01, exact 56 bytes).
 struct OutOfTbTeacherMoveRec {
   uint16_t afterRows[BOARD_ROWS]; // [0..39] Raw 10-bit post-lock board rows
   uint8_t linesCleared;           // [40] 0..4
   uint8_t flags;                  // [41] OUT_OF_TB_MOVE_FLAG_*
   uint8_t endingDasBucket;        // [42] 0 for NNB; 0..K-1 for NB V_RT
   uint8_t reserved0;              // [43] 0
-  float contBellman;              // [44..47] Bellman continuation target
-  float qBellman;                 // [48..51] rew + dFac * contBellman
+  float contBellman;              // [44..47] Bellman continuation target (raw NES pts for SRDIGT03)
+  float qBellman;                 // [48..51] Stationary rew + dFac*cont; FH raw NES rew + cont
   float qRollout;                 // [52..55] TB-grounded paired rollout Q (NNB T3 optional)
 };
 static_assert(sizeof(OutOfTbTeacherMoveRec) == 56, "OutOfTbTeacherMoveRec must be 56 bytes");
@@ -165,8 +191,11 @@ static_assert(offsetof(OutOfTbTeacherMoveRec, contBellman) == 44,
 
 struct OutOfTbTeacherDataset {
   OutOfTbTeacherHeaderV2 header{};
+  OutOfTbTeacherFhMeta fhMeta{};
   std::vector<OutOfTbTeacherDecisionRec> decisions;
   std::vector<OutOfTbTeacherMoveRec> moves;
+
+  bool isFiniteHorizon() const noexcept { return fhMeta.isFiniteHorizon(); }
 };
 
 inline MoveSearchConfig
@@ -229,6 +258,142 @@ inline OutOfTbTeacherHeaderV2 makeOutOfTbTeacherHeaderRt(uint32_t numDecisions, 
   return hdr;
 }
 
+inline OutOfTbTeacherHeaderV3 makeOutOfTbTeacherHeaderFh(uint32_t numDecisions, uint32_t totalMoves,
+                                                         const TablebaseHeaderFh &tbHdr,
+                                                         uint64_t harvestSeed) noexcept {
+  OutOfTbTeacherHeaderV3 hdr{};
+  std::memcpy(hdr.base.magic, OUT_OF_TB_TEACHER_V3_MAGIC, sizeof(OUT_OF_TB_TEACHER_V3_MAGIC));
+  hdr.base.version = OUT_OF_TB_TEACHER_V3_VERSION;
+  hdr.base.numDecisions = numDecisions;
+  hdr.base.totalMoves = totalMoves;
+  hdr.base.playMode = static_cast<uint32_t>(PlayMode::NextBox);
+  hdr.base.level = tbHdr.levelBand;
+  hdr.base.rngMode = tbHdr.rngMode;
+  hdr.base.discountMode = static_cast<uint32_t>(DiscountMode::PerLine);
+  hdr.base.reactionTimeFrames = tbHdr.reactionTimeFrames;
+  hdr.base.numDasBuckets = tbHdr.numDasBuckets;
+  hdr.base.moveFlags = tbHdr.moveFlags;
+  hdr.base.dpadGapFrames = tbHdr.dpadGapFrames;
+  hdr.base.rotGapFrames = tbHdr.rotGapFrames;
+  hdr.base.quicktapDelayFrames = tbHdr.quicktapDelayFrames;
+  hdr.base.reserved0 = 0U;
+  hdr.base.gamma = 1.0;
+  hdr.base.harvestSeed = harvestSeed;
+  hdr.base.rolloutHorizon = 0U;
+  hdr.base.rolloutCount = 0U;
+  hdr.minLines = tbHdr.minLines;
+  hdr.maxLines = tbHdr.maxLines;
+  hdr.terminalLines = tbHdr.terminalLines;
+  hdr.reserved1 = 0U;
+  return hdr;
+}
+
+inline void setOutOfTbTeacherHeaderFh(OutOfTbTeacherDataset &ds, const TablebaseHeaderFh &tbHdr,
+                                      uint64_t harvestSeed) noexcept {
+  const OutOfTbTeacherHeaderV3 hdr3 =
+      makeOutOfTbTeacherHeaderFh(static_cast<uint32_t>(ds.decisions.size()),
+                                 static_cast<uint32_t>(ds.moves.size()), tbHdr, harvestSeed);
+  ds.header = hdr3.base;
+  ds.fhMeta = OutOfTbTeacherFhMeta{hdr3.minLines, hdr3.maxLines, hdr3.terminalLines};
+}
+
+namespace detail {
+
+inline bool validateOutOfTbTeacherHeaderCommon(const OutOfTbTeacherHeaderV2 &hdr,
+                                               const char expectedMagic[8],
+                                               uint32_t expectedVersion, const char *tag,
+                                               std::string *errOut = nullptr) {
+  auto fail = [&](const std::string &msg) {
+    if (errOut != nullptr) {
+      *errOut = msg;
+    }
+    return false;
+  };
+  if (std::memcmp(hdr.magic, expectedMagic, 8) != 0) {
+    return fail(std::string("Invalid ") + tag + " magic");
+  }
+  if (hdr.version != expectedVersion) {
+    return fail(std::string("Unsupported ") + tag + " version " + std::to_string(hdr.version));
+  }
+  if (hdr.numDecisions == 0U
+      || static_cast<uint64_t>(hdr.numDecisions) > OUT_OF_TB_TEACHER_MAX_DECISIONS) {
+    return fail(
+        std::string("Invalid ") + tag + " numDecisions " + std::to_string(hdr.numDecisions));
+  }
+  if (hdr.totalMoves == 0U || static_cast<uint64_t>(hdr.totalMoves) > OUT_OF_TB_TEACHER_MAX_MOVES) {
+    return fail(std::string("Invalid ") + tag + " totalMoves " + std::to_string(hdr.totalMoves));
+  }
+  if (hdr.rngMode != static_cast<uint32_t>(RngMode::Uniform)
+      && hdr.rngMode != static_cast<uint32_t>(RngMode::Nes)) {
+    return fail(std::string("Invalid ") + tag + " rngMode " + std::to_string(hdr.rngMode));
+  }
+  if (hdr.reserved0 != 0U) {
+    return fail(std::string("Non-zero ") + tag + " reserved0");
+  }
+  return true;
+}
+
+} // namespace detail
+
+inline bool validateOutOfTbTeacherHeaderV3(const OutOfTbTeacherHeaderV3 &hdr, uint64_t fileBytes,
+                                           std::string *errOut = nullptr) {
+  auto fail = [&](const std::string &msg) {
+    if (errOut != nullptr) {
+      *errOut = msg;
+    }
+    return false;
+  };
+  const auto &b = hdr.base;
+  if (!detail::validateOutOfTbTeacherHeaderCommon(
+          b, OUT_OF_TB_TEACHER_V3_MAGIC, OUT_OF_TB_TEACHER_V3_VERSION, "SRDIGT03", errOut)) {
+    return false;
+  }
+  if (b.playMode != static_cast<uint32_t>(PlayMode::NextBox)) {
+    return fail("Invalid SRDIGT03 playMode (expected NextBox)");
+  }
+  if (b.level != 18U && b.level != 19U) {
+    return fail("Invalid SRDIGT03 level " + std::to_string(b.level) + " (expected 18 or 19)");
+  }
+  if (b.discountMode != static_cast<uint32_t>(DiscountMode::PerLine) || b.gamma != 1.0) {
+    return fail("Invalid SRDIGT03 discountMode/gamma (expected undiscounted PerLine, gamma=1.0)");
+  }
+  if (hdr.reserved1 != 0U) {
+    return fail("Non-zero SRDIGT03 reserved1");
+  }
+  if (b.rolloutHorizon != 0U || b.rolloutCount != 0U) {
+    return fail("Non-zero SRDIGT03 rollout fields (FH teacher uses pure Bellman only)");
+  }
+  if (!validateRtMoveHeaderFields(PlayMode::NextBox, b.reactionTimeFrames, b.numDasBuckets,
+                                  b.moveFlags, b.dpadGapFrames, b.rotGapFrames,
+                                  b.quicktapDelayFrames, "SRDIGT03", errOut)) {
+    return false;
+  }
+  if (hdr.terminalLines == 0U
+      || hdr.terminalLines > static_cast<uint32_t>(FH_MAX_SUPPORTED_LINES)
+      || hdr.minLines > hdr.maxLines
+      || hdr.maxLines >= hdr.terminalLines) {
+    return fail("Invalid SRDIGT03 line bounds ["
+                + std::to_string(hdr.minLines)
+                + ".."
+                + std::to_string(hdr.maxLines)
+                + ", term="
+                + std::to_string(hdr.terminalLines)
+                + "]");
+  }
+  const uint64_t expectedBytes =
+      sizeof(OutOfTbTeacherHeaderV3)
+      + static_cast<uint64_t>(b.numDecisions) * sizeof(OutOfTbTeacherDecisionRec)
+      + static_cast<uint64_t>(b.totalMoves) * sizeof(OutOfTbTeacherMoveRec);
+  if (fileBytes != expectedBytes) {
+    return fail("SRDIGT03 file size mismatch (got "
+                + std::to_string(fileBytes)
+                + ", expected "
+                + std::to_string(expectedBytes)
+                + ")");
+  }
+  return true;
+}
+
 inline bool validateOutOfTbTeacherHeaderV2(const OutOfTbTeacherHeaderV2 &hdr, uint64_t fileBytes,
                                            std::string *errOut = nullptr) {
   auto fail = [&](const std::string &msg) {
@@ -237,18 +402,9 @@ inline bool validateOutOfTbTeacherHeaderV2(const OutOfTbTeacherHeaderV2 &hdr, ui
     }
     return false;
   };
-  if (std::memcmp(hdr.magic, OUT_OF_TB_TEACHER_V2_MAGIC, sizeof(OUT_OF_TB_TEACHER_V2_MAGIC)) != 0) {
-    return fail("Invalid SRDIGT02 magic");
-  }
-  if (hdr.version != OUT_OF_TB_TEACHER_V2_VERSION) {
-    return fail("Unsupported SRDIGT02 version " + std::to_string(hdr.version));
-  }
-  if (hdr.numDecisions == 0U
-      || static_cast<uint64_t>(hdr.numDecisions) > OUT_OF_TB_TEACHER_MAX_DECISIONS) {
-    return fail("Invalid SRDIGT02 numDecisions " + std::to_string(hdr.numDecisions));
-  }
-  if (hdr.totalMoves == 0U || static_cast<uint64_t>(hdr.totalMoves) > OUT_OF_TB_TEACHER_MAX_MOVES) {
-    return fail("Invalid SRDIGT02 totalMoves " + std::to_string(hdr.totalMoves));
+  if (!detail::validateOutOfTbTeacherHeaderCommon(
+          hdr, OUT_OF_TB_TEACHER_V2_MAGIC, OUT_OF_TB_TEACHER_V2_VERSION, "SRDIGT02", errOut)) {
+    return false;
   }
   if (hdr.playMode != static_cast<uint32_t>(PlayMode::NextBox)
       && hdr.playMode != static_cast<uint32_t>(PlayMode::NoNextBox)) {
@@ -257,16 +413,9 @@ inline bool validateOutOfTbTeacherHeaderV2(const OutOfTbTeacherHeaderV2 &hdr, ui
   if (hdr.level != 18U && hdr.level != 19U && hdr.level != 29U) {
     return fail("Invalid SRDIGT02 level " + std::to_string(hdr.level));
   }
-  if (hdr.rngMode != static_cast<uint32_t>(RngMode::Uniform)
-      && hdr.rngMode != static_cast<uint32_t>(RngMode::Nes)) {
-    return fail("Invalid SRDIGT02 rngMode " + std::to_string(hdr.rngMode));
-  }
   if (hdr.discountMode != static_cast<uint32_t>(DiscountMode::PerPiece)
       && hdr.discountMode != static_cast<uint32_t>(DiscountMode::PerLine)) {
     return fail("Invalid SRDIGT02 discountMode " + std::to_string(hdr.discountMode));
-  }
-  if (hdr.reserved0 != 0U) {
-    return fail("Non-zero SRDIGT02 reserved0");
   }
   if (!validateRtMoveHeaderFields(static_cast<PlayMode>(hdr.playMode), hdr.reactionTimeFrames,
                                   hdr.numDasBuckets, hdr.moveFlags, hdr.dpadGapFrames,
@@ -377,7 +526,10 @@ inline bool validateOutOfTbTeacherRows(const uint16_t rows[BOARD_ROWS], const ch
 inline bool validateOutOfTbTeacherPayload(const OutOfTbTeacherHeaderV2 &hdr,
                                           const std::vector<OutOfTbTeacherDecisionRec> &decisions,
                                           const std::vector<OutOfTbTeacherMoveRec> &moves,
-                                          std::string *errOut = nullptr) {
+                                          std::string *errOut = nullptr,
+                                          const OutOfTbTeacherFhMeta *fhMeta = nullptr) {
+  const bool isFh = (fhMeta != nullptr && fhMeta->isFiniteHorizon());
+  const char *tag = isFh ? "SRDIGT03" : "SRDIGT02";
   auto fail = [&](const std::string &msg) {
     if (errOut != nullptr) {
       *errOut = msg;
@@ -385,10 +537,10 @@ inline bool validateOutOfTbTeacherPayload(const OutOfTbTeacherHeaderV2 &hdr,
     return false;
   };
   if (decisions.size() != static_cast<size_t>(hdr.numDecisions)) {
-    return fail("SRDIGT02 decisions.size() does not match header numDecisions");
+    return fail(std::string(tag) + " decisions.size() does not match header numDecisions");
   }
   if (moves.size() != static_cast<size_t>(hdr.totalMoves)) {
-    return fail("SRDIGT02 moves.size() does not match header totalMoves");
+    return fail(std::string(tag) + " moves.size() does not match header totalMoves");
   }
   const PlayMode mode = static_cast<PlayMode>(hdr.playMode);
   const int maxMovesPerDec = (mode == PlayMode::NoNextBox) ? MAX_PLACEMENTS : DAS_MAX_LOCK_MOVES;
@@ -399,7 +551,7 @@ inline bool validateOutOfTbTeacherPayload(const OutOfTbTeacherHeaderV2 &hdr,
       return false;
     }
     if (d.curPiece < 0 || d.curPiece >= NUM_PIECES) {
-      return fail("Invalid curPiece in SRDIGT02 decision " + std::to_string(i));
+      return fail(std::string("Invalid curPiece in ") + tag + " decision " + std::to_string(i));
     }
     if (mode == PlayMode::NoNextBox) {
       if (d.nextPiece != -1) {
@@ -414,39 +566,66 @@ inline bool validateOutOfTbTeacherPayload(const OutOfTbTeacherHeaderV2 &hdr,
       }
     } else {
       if (d.nextPiece < 0 || d.nextPiece >= NUM_PIECES) {
-        return fail("Invalid nextPiece in NextBox SRDIGT02 decision " + std::to_string(i));
+        return fail(
+            std::string("Invalid nextPiece in NextBox ") + tag + " decision " + std::to_string(i));
       }
       if (d.dasCharge < 0 || d.dasCharge > static_cast<int8_t>(DAS_MAX_CHARGE)) {
-        return fail("Invalid dasCharge in NextBox SRDIGT02 decision " + std::to_string(i));
+        return fail(
+            std::string("Invalid dasCharge in NextBox ") + tag + " decision " + std::to_string(i));
       }
     }
     if (d.crisisTier < 1U || d.crisisTier > 3U) {
-      return fail("Invalid crisisTier in SRDIGT02 decision " + std::to_string(i));
+      return fail(std::string("Invalid crisisTier in ") + tag + " decision " + std::to_string(i));
     }
-    if (d.hasRolloutQ > 1U || d.reserved0 != 0U || d.lines != 0U || d.reserved1 != 0U) {
-      return fail("Invalid flags/lines/reserved fields in SRDIGT02 decision " + std::to_string(i));
+    if (d.hasRolloutQ > 1U || d.reserved0 != 0U || d.reserved1 != 0U) {
+      return fail(std::string("Invalid flags/reserved fields in ")
+                  + tag
+                  + " decision "
+                  + std::to_string(i));
+    }
+    if (isFh) {
+      if (static_cast<uint32_t>(d.lines) < fhMeta->minLines
+          || static_cast<uint32_t>(d.lines) > fhMeta->maxLines) {
+        return fail("Out-of-range lines ("
+                    + std::to_string(d.lines)
+                    + ") in SRDIGT03 decision "
+                    + std::to_string(i)
+                    + " (expected ["
+                    + std::to_string(fhMeta->minLines)
+                    + ".."
+                    + std::to_string(fhMeta->maxLines)
+                    + "])");
+      }
+    } else if (d.lines != 0U) {
+      return fail("Invalid non-zero lines in stationary SRDIGT02 decision " + std::to_string(i));
     }
     if (d.moveCount == 0U || static_cast<int>(d.moveCount) > maxMovesPerDec) {
-      return fail("Invalid moveCount in SRDIGT02 decision " + std::to_string(i));
+      return fail(std::string("Invalid moveCount in ") + tag + " decision " + std::to_string(i));
     }
     if (static_cast<uint64_t>(d.moveOffset) != totalCounted) {
-      return fail("Non-contiguous moveOffset in SRDIGT02 decision " + std::to_string(i));
+      return fail(
+          std::string("Non-contiguous moveOffset in ") + tag + " decision " + std::to_string(i));
     }
     if (hdr.rolloutCount == 0U && d.hasRolloutQ != 0U) {
-      return fail("SRDIGT02 decision "
+      return fail(std::string(tag)
+                  + " decision "
                   + std::to_string(i)
                   + " sets hasRolloutQ=1 when header rolloutCount=0");
     }
     if (!std::isfinite(d.vParentBellman) || d.vParentBellman < 0.0f) {
-      return fail("Invalid vParentBellman in SRDIGT02 decision " + std::to_string(i));
+      return fail(
+          std::string("Invalid vParentBellman in ") + tag + " decision " + std::to_string(i));
     }
     totalCounted += static_cast<uint64_t>(d.moveCount);
     if (totalCounted > static_cast<uint64_t>(moves.size())) {
-      return fail("Out-of-bounds moveOffset/moveCount in SRDIGT02 decision " + std::to_string(i));
+      return fail(std::string("Out-of-bounds moveOffset/moveCount in ")
+                  + tag
+                  + " decision "
+                  + std::to_string(i));
     }
   }
   if (totalCounted != static_cast<uint64_t>(moves.size())) {
-    return fail("SRDIGT02 sum of moveCounts does not match totalMoves");
+    return fail(std::string(tag) + " sum of moveCounts does not match totalMoves");
   }
   constexpr uint8_t validFlagMask =
       OUT_OF_TB_MOVE_FLAG_IN_TB | OUT_OF_TB_MOVE_FLAG_TERMINAL | OUT_OF_TB_MOVE_FLAG_SUPERVISED;
@@ -458,14 +637,20 @@ inline bool validateOutOfTbTeacherPayload(const OutOfTbTeacherHeaderV2 &hdr,
     if (m.linesCleared > 4U
         || (m.flags & static_cast<uint8_t>(~validFlagMask)) != 0U
         || m.reserved0 != 0U) {
-      return fail("Invalid linesCleared/flags/reserved in SRDIGT02 move " + std::to_string(i));
+      return fail(std::string("Invalid linesCleared/flags/reserved in ")
+                  + tag
+                  + " move "
+                  + std::to_string(i));
     }
     if (mode == PlayMode::NoNextBox) {
       if (m.endingDasBucket != 0U) {
         return fail("Non-zero endingDasBucket in NoNextBox SRDIGT02 move " + std::to_string(i));
       }
     } else if (static_cast<uint32_t>(m.endingDasBucket) >= hdr.numDasBuckets) {
-      return fail("Out-of-range endingDasBucket in NextBox SRDIGT02 move " + std::to_string(i));
+      return fail(std::string("Out-of-range endingDasBucket in NextBox ")
+                  + tag
+                  + " move "
+                  + std::to_string(i));
     }
     if (!std::isfinite(m.contBellman)
         || m.contBellman < 0.0f
@@ -473,14 +658,17 @@ inline bool validateOutOfTbTeacherPayload(const OutOfTbTeacherHeaderV2 &hdr,
         || m.qBellman < 0.0f
         || !std::isfinite(m.qRollout)
         || m.qRollout < 0.0f) {
-      return fail("Invalid non-finite or negative Bellman/rollout target in SRDIGT02 move "
+      return fail(std::string("Invalid non-finite or negative Bellman/rollout target in ")
+                  + tag
+                  + " move "
                   + std::to_string(i));
     }
   }
   return true;
 }
 
-// Strict compatibility checks for training against a stationary SRTBV004 or SRTBN002 tablebase.
+// Strict compatibility checks for training against stationary SRTBV004 / SRTBN002 or finite-horizon
+// SRTBS001 tablebases.
 inline bool outOfTbTeacherHeaderMatchesRtTb(const OutOfTbTeacherHeaderV2 &hdr,
                                             const TablebaseHeaderV4 &tbHdr,
                                             std::string *errOut = nullptr) {
@@ -490,6 +678,14 @@ inline bool outOfTbTeacherHeaderMatchesRtTb(const OutOfTbTeacherHeaderV2 &hdr,
     }
     return false;
   };
+  if (std::memcmp(hdr.magic, OUT_OF_TB_TEACHER_V3_MAGIC, sizeof(OUT_OF_TB_TEACHER_V3_MAGIC)) == 0) {
+    return fail("--out-of-tb-teacher is finite-horizon SRDIGT03, but --tb is stationary SRTBV004");
+  }
+  if (std::memcmp(hdr.magic, OUT_OF_TB_TEACHER_V2_MAGIC, sizeof(OUT_OF_TB_TEACHER_V2_MAGIC)) != 0
+      || hdr.version != OUT_OF_TB_TEACHER_V2_VERSION) {
+    return fail("--out-of-tb-teacher has invalid/unsupported header magic or version for "
+                "stationary SRTBV004 (expected SRDIGT02)");
+  }
   if (static_cast<PlayMode>(hdr.playMode) != PlayMode::NextBox) {
     return fail("--out-of-tb-teacher playMode is NoNextBox, but --tb is NextBox SRTBV004");
   }
@@ -535,6 +731,14 @@ inline bool outOfTbTeacherHeaderMatchesNnbTb(const OutOfTbTeacherHeaderV2 &hdr,
     }
     return false;
   };
+  if (std::memcmp(hdr.magic, OUT_OF_TB_TEACHER_V3_MAGIC, sizeof(OUT_OF_TB_TEACHER_V3_MAGIC)) == 0) {
+    return fail("--out-of-tb-teacher is finite-horizon SRDIGT03, but --tb is stationary SRTBN002");
+  }
+  if (std::memcmp(hdr.magic, OUT_OF_TB_TEACHER_V2_MAGIC, sizeof(OUT_OF_TB_TEACHER_V2_MAGIC)) != 0
+      || hdr.version != OUT_OF_TB_TEACHER_V2_VERSION) {
+    return fail("--out-of-tb-teacher has invalid/unsupported header magic or version for "
+                "stationary SRTBN002 (expected SRDIGT02)");
+  }
   if (static_cast<PlayMode>(hdr.playMode) != PlayMode::NoNextBox) {
     return fail("--out-of-tb-teacher playMode is NextBox, but --tb is NoNextBox SRTBN002");
   }
@@ -560,22 +764,131 @@ inline bool outOfTbTeacherHeaderMatchesNnbTb(const OutOfTbTeacherHeaderV2 &hdr,
   return true;
 }
 
+inline bool outOfTbTeacherHeaderMatchesFhTb(const OutOfTbTeacherDataset &ds,
+                                            const TablebaseHeaderFh &tbHdr,
+                                            std::string *errOut = nullptr) {
+  auto fail = [&](const std::string &msg) {
+    if (errOut != nullptr) {
+      *errOut = msg;
+    }
+    return false;
+  };
+  const auto &hdr = ds.header;
+  if (std::memcmp(hdr.magic, OUT_OF_TB_TEACHER_V2_MAGIC, sizeof(OUT_OF_TB_TEACHER_V2_MAGIC)) == 0
+      || std::memcmp(hdr.magic, OUT_OF_TB_TEACHER_V1_MAGIC, sizeof(OUT_OF_TB_TEACHER_V1_MAGIC))
+             == 0) {
+    return fail("--out-of-tb-teacher is stationary SRDIGT02/01, but --tb is finite-horizon "
+                "SRTBS001 (expected SRDIGT03)");
+  }
+  if (!ds.isFiniteHorizon()
+      || std::memcmp(hdr.magic, OUT_OF_TB_TEACHER_V3_MAGIC, sizeof(OUT_OF_TB_TEACHER_V3_MAGIC)) != 0
+      || hdr.version != OUT_OF_TB_TEACHER_V3_VERSION) {
+    return fail("--out-of-tb-teacher has invalid/unsupported header or FH metadata for "
+                "finite-horizon SRTBS001 (expected SRDIGT03)");
+  }
+  if (static_cast<PlayMode>(hdr.playMode) != PlayMode::NextBox) {
+    return fail("--out-of-tb-teacher playMode must be NextBox for SRTBS001");
+  }
+  if (hdr.discountMode != static_cast<uint32_t>(DiscountMode::PerLine) || hdr.gamma != 1.0) {
+    return fail("--out-of-tb-teacher discountMode/gamma must be undiscounted PerLine (gamma=1.0) "
+                "for SRTBS001");
+  }
+  if (hdr.level != tbHdr.levelBand) {
+    return fail("--out-of-tb-teacher level ("
+                + std::to_string(hdr.level)
+                + ") does not match --tb levelBand ("
+                + std::to_string(tbHdr.levelBand)
+                + ")");
+  }
+  if (hdr.rngMode != tbHdr.rngMode) {
+    return fail("--out-of-tb-teacher rngMode does not match --tb rngMode");
+  }
+  if (hdr.numDasBuckets != tbHdr.numDasBuckets) {
+    return fail("--out-of-tb-teacher numDasBuckets ("
+                + std::to_string(hdr.numDasBuckets)
+                + ") does not match --tb numDasBuckets ("
+                + std::to_string(tbHdr.numDasBuckets)
+                + ")");
+  }
+  if (moveConfigFromOutOfTbTeacherHeader(hdr) != moveConfigFromHeaderFh(tbHdr)) {
+    return fail(
+        "--out-of-tb-teacher move-search config (rt/flags/gaps) does not match --tb SRTBS001");
+  }
+  if (ds.fhMeta.minLines > ds.fhMeta.maxLines || ds.fhMeta.maxLines >= ds.fhMeta.terminalLines) {
+    return fail("--out-of-tb-teacher has invalid FH line bounds ["
+                + std::to_string(ds.fhMeta.minLines)
+                + ".."
+                + std::to_string(ds.fhMeta.maxLines)
+                + ", term="
+                + std::to_string(ds.fhMeta.terminalLines)
+                + "]");
+  }
+  if (ds.fhMeta.terminalLines != tbHdr.terminalLines) {
+    return fail("--out-of-tb-teacher terminalLines ("
+                + std::to_string(ds.fhMeta.terminalLines)
+                + ") does not match --tb terminalLines ("
+                + std::to_string(tbHdr.terminalLines)
+                + ")");
+  }
+  if (ds.fhMeta.minLines < tbHdr.minLines || ds.fhMeta.maxLines > tbHdr.maxLines) {
+    return fail("--out-of-tb-teacher line range ["
+                + std::to_string(ds.fhMeta.minLines)
+                + ".."
+                + std::to_string(ds.fhMeta.maxLines)
+                + "] is not covered by --tb ["
+                + std::to_string(tbHdr.minLines)
+                + ".."
+                + std::to_string(tbHdr.maxLines)
+                + "]");
+  }
+  return true;
+}
+
 inline bool writeOutOfTbTeacherDataset(const std::string &path, const OutOfTbTeacherDataset &ds,
                                        std::string *errOut = nullptr) {
-  const uint64_t expectedBytes =
-      sizeof(OutOfTbTeacherHeaderV2)
-      + static_cast<uint64_t>(ds.header.numDecisions) * sizeof(OutOfTbTeacherDecisionRec)
-      + static_cast<uint64_t>(ds.header.totalMoves) * sizeof(OutOfTbTeacherMoveRec);
-  if (!validateOutOfTbTeacherHeaderV2(ds.header, expectedBytes, errOut)) {
-    return false;
+  const bool isFh = ds.isFiniteHorizon();
+  const char *tag = isFh ? "SRDIGT03" : "SRDIGT02";
+  OutOfTbTeacherHeaderV3 hdr3{};
+  const char *hdrPtr = nullptr;
+  std::streamsize hdrSize = 0;
+
+  if (isFh) {
+    hdr3.base = ds.header;
+    hdr3.minLines = ds.fhMeta.minLines;
+    hdr3.maxLines = ds.fhMeta.maxLines;
+    hdr3.terminalLines = ds.fhMeta.terminalLines;
+    hdr3.reserved1 = 0U;
+    const uint64_t expectedBytes =
+        sizeof(OutOfTbTeacherHeaderV3)
+        + static_cast<uint64_t>(hdr3.base.numDecisions) * sizeof(OutOfTbTeacherDecisionRec)
+        + static_cast<uint64_t>(hdr3.base.totalMoves) * sizeof(OutOfTbTeacherMoveRec);
+    if (!validateOutOfTbTeacherHeaderV3(hdr3, expectedBytes, errOut)) {
+      return false;
+    }
+    if (!validateOutOfTbTeacherPayload(ds.header, ds.decisions, ds.moves, errOut, &ds.fhMeta)) {
+      return false;
+    }
+    hdrPtr = reinterpret_cast<const char *>(&hdr3);
+    hdrSize = static_cast<std::streamsize>(sizeof(hdr3));
+  } else {
+    const uint64_t expectedBytes =
+        sizeof(OutOfTbTeacherHeaderV2)
+        + static_cast<uint64_t>(ds.header.numDecisions) * sizeof(OutOfTbTeacherDecisionRec)
+        + static_cast<uint64_t>(ds.header.totalMoves) * sizeof(OutOfTbTeacherMoveRec);
+    if (!validateOutOfTbTeacherHeaderV2(ds.header, expectedBytes, errOut)) {
+      return false;
+    }
+    if (!validateOutOfTbTeacherPayload(ds.header, ds.decisions, ds.moves, errOut)) {
+      return false;
+    }
+    hdrPtr = reinterpret_cast<const char *>(&ds.header);
+    hdrSize = static_cast<std::streamsize>(sizeof(ds.header));
   }
-  if (!validateOutOfTbTeacherPayload(ds.header, ds.decisions, ds.moves, errOut)) {
-    return false;
-  }
+
   return detail::writeFileAtomically(
       path,
       [&](std::ofstream &out, const std::string &tmpPath, std::string *err) {
-        out.write(reinterpret_cast<const char *>(&ds.header), sizeof(ds.header));
+        out.write(hdrPtr, hdrSize);
         out.write(
             reinterpret_cast<const char *>(ds.decisions.data()),
             static_cast<std::streamsize>(ds.decisions.size() * sizeof(OutOfTbTeacherDecisionRec)));
@@ -583,17 +896,18 @@ inline bool writeOutOfTbTeacherDataset(const std::string &path, const OutOfTbTea
                   static_cast<std::streamsize>(ds.moves.size() * sizeof(OutOfTbTeacherMoveRec)));
         if (!out.good()) {
           if (err != nullptr) {
-            *err = "Write error while saving SRDIGT02: " + tmpPath;
+            *err = std::string("Write error while saving ") + tag + ": " + tmpPath;
           }
           return false;
         }
         return true;
       },
-      "SRDIGT02", errOut);
+      tag, errOut);
 }
 
-// Loads SRDIGT02 or legacy SRDIGT01 (strictly rejecting nnbMode != 7U) into unified
-// OutOfTbTeacherDataset. Transactional: leaves dsOut untouched on any validation or I/O error.
+// Loads SRDIGT03 (finite-horizon), SRDIGT02 (stationary), or legacy SRDIGT01 (strictly rejecting
+// nnbMode != 7U) into unified OutOfTbTeacherDataset. Transactional: leaves dsOut untouched on any
+// validation or I/O error.
 inline bool loadOutOfTbTeacherDataset(const std::string &path, OutOfTbTeacherDataset &dsOut,
                                       std::string *errOut = nullptr) {
   auto fail = [&](const std::string &msg) {
@@ -618,6 +932,44 @@ inline bool loadOutOfTbTeacherDataset(const std::string &path, OutOfTbTeacherDat
   }
   in.seekg(0, std::ios::beg);
 
+  auto readAndCommitPayload = [&](OutOfTbTeacherDataset &tmp, const char *tag,
+                                  const OutOfTbTeacherFhMeta *fhMetaPtr) -> bool {
+    tmp.decisions.resize(static_cast<size_t>(tmp.header.numDecisions));
+    tmp.moves.resize(static_cast<size_t>(tmp.header.totalMoves));
+    in.read(reinterpret_cast<char *>(tmp.decisions.data()),
+            static_cast<std::streamsize>(tmp.decisions.size() * sizeof(OutOfTbTeacherDecisionRec)));
+    in.read(reinterpret_cast<char *>(tmp.moves.data()),
+            static_cast<std::streamsize>(tmp.moves.size() * sizeof(OutOfTbTeacherMoveRec)));
+    if (!in.good()) {
+      return fail(std::string("Failed reading ") + tag + " payload: " + path);
+    }
+    std::string payErr;
+    if (!validateOutOfTbTeacherPayload(tmp.header, tmp.decisions, tmp.moves, &payErr, fhMetaPtr)) {
+      return fail(payErr + " (" + path + ")");
+    }
+    dsOut = std::move(tmp);
+    return true;
+  };
+
+  if (std::memcmp(magic, OUT_OF_TB_TEACHER_V3_MAGIC, sizeof(OUT_OF_TB_TEACHER_V3_MAGIC)) == 0) {
+    if (fileBytes < sizeof(OutOfTbTeacherHeaderV3)) {
+      return fail("Truncated SRDIGT03 header: " + path);
+    }
+    OutOfTbTeacherHeaderV3 hdr3{};
+    in.read(reinterpret_cast<char *>(&hdr3), sizeof(hdr3));
+    if (!in.good()) {
+      return fail("Failed reading SRDIGT03 header: " + path);
+    }
+    std::string hdrErr;
+    if (!validateOutOfTbTeacherHeaderV3(hdr3, fileBytes, &hdrErr)) {
+      return fail(hdrErr + " (" + path + ")");
+    }
+    OutOfTbTeacherDataset tmp{};
+    tmp.header = hdr3.base;
+    tmp.fhMeta = OutOfTbTeacherFhMeta{hdr3.minLines, hdr3.maxLines, hdr3.terminalLines};
+    return readAndCommitPayload(tmp, "SRDIGT03", &tmp.fhMeta);
+  }
+
   if (std::memcmp(magic, OUT_OF_TB_TEACHER_V2_MAGIC, sizeof(OUT_OF_TB_TEACHER_V2_MAGIC)) == 0) {
     if (fileBytes < sizeof(OutOfTbTeacherHeaderV2)) {
       return fail("Truncated SRDIGT02 header: " + path);
@@ -631,21 +983,7 @@ inline bool loadOutOfTbTeacherDataset(const std::string &path, OutOfTbTeacherDat
     if (!validateOutOfTbTeacherHeaderV2(tmp.header, fileBytes, &hdrErr)) {
       return fail(hdrErr + " (" + path + ")");
     }
-    tmp.decisions.resize(static_cast<size_t>(tmp.header.numDecisions));
-    tmp.moves.resize(static_cast<size_t>(tmp.header.totalMoves));
-    in.read(reinterpret_cast<char *>(tmp.decisions.data()),
-            static_cast<std::streamsize>(tmp.decisions.size() * sizeof(OutOfTbTeacherDecisionRec)));
-    in.read(reinterpret_cast<char *>(tmp.moves.data()),
-            static_cast<std::streamsize>(tmp.moves.size() * sizeof(OutOfTbTeacherMoveRec)));
-    if (!in.good()) {
-      return fail("Failed reading SRDIGT02 payload: " + path);
-    }
-    std::string payErr;
-    if (!validateOutOfTbTeacherPayload(tmp.header, tmp.decisions, tmp.moves, &payErr)) {
-      return fail(payErr + " (" + path + ")");
-    }
-    dsOut = std::move(tmp);
-    return true;
+    return readAndCommitPayload(tmp, "SRDIGT02", nullptr);
   }
 
   if (std::memcmp(magic, OUT_OF_TB_TEACHER_V1_MAGIC, sizeof(OUT_OF_TB_TEACHER_V1_MAGIC)) == 0) {
@@ -709,13 +1047,14 @@ inline bool loadOutOfTbTeacherDataset(const std::string &path, OutOfTbTeacherDat
     return true;
   }
 
-  return fail("Invalid SRDIGT magic (expected SRDIGT02 or SRDIGT01): " + path);
+  return fail("Invalid SRDIGT magic (expected SRDIGT03, SRDIGT02, or SRDIGT01): " + path);
 }
 
 // ---------------- Exact Reaction-Time Phantom-Collapsed Bellman Teacher Labeling ----------------
 
-// Per-worker reusable heap scratch for labelDecisionRtBellman20 (zero per-decision allocations).
-struct RtBellmanLabelScratch {
+// Per-worker reusable heap scratch for labelDecisionRtBellman20 and labelDecisionFhRtBellman20
+// (zero per-decision allocations; cache-line padded to eliminate cross-thread false sharing).
+struct alignas(128) RtBellmanLabelScratch {
   struct MoveTmp {
     double contGrounded = 0.0;
     double contUnmargined = 0.0;
@@ -736,12 +1075,8 @@ struct RtBellmanLabelScratch {
   std::vector<uint8_t> lc2 = std::vector<uint8_t>(DAS_MAX_LOCK_MOVES, 0U);
   std::vector<uint8_t> bucketMask2 = std::vector<uint8_t>(DAS_MAX_LOCK_MOVES, 0U);
   std::vector<uint8_t> bestBucket2 = std::vector<uint8_t>(DAS_MAX_LOCK_MOVES, 0U);
-  std::vector<double> q2G =
-      std::vector<double>(static_cast<size_t>(DAS_MAX_LOCK_MOVES) * MAX_RT_VALUES_PER_BOARD, 0.0);
   std::vector<double> q2U =
       std::vector<double>(static_cast<size_t>(DAS_MAX_LOCK_MOVES) * MAX_RT_VALUES_PER_BOARD, 0.0);
-  std::vector<double> q3G = std::vector<double>(
-      static_cast<size_t>(RtDecisionWorkspace::MAX_CELLS) * MAX_RT_VALUES_PER_BOARD, 0.0);
   std::vector<double> q3U = std::vector<double>(
       static_cast<size_t>(RtDecisionWorkspace::MAX_CELLS) * MAX_RT_VALUES_PER_BOARD, 0.0);
   std::vector<ScreenCand> outCells2;
@@ -750,6 +1085,28 @@ struct RtBellmanLabelScratch {
 };
 
 namespace detail {
+
+// Computes a 7-bit mask where bit `p` is 1 iff piece `p` can spawn at
+// `(SPAWN_COL, PIECES_20[p].initialY, rot=0)` on `afterRows` without constructing Board20.
+inline uint8_t computeSpawnableMask20(const uint16_t afterRows[BOARD_ROWS]) noexcept {
+  const uint64_t r0 = static_cast<uint64_t>(afterRows[0] & FULL_ROW_MASK);
+  const uint64_t r1 = static_cast<uint64_t>(afterRows[1] & FULL_ROW_MASK);
+  const uint64_t r2 = static_cast<uint64_t>(afterRows[2] & FULL_ROW_MASK);
+  if ((r0 | r1 | r2) == 0ULL) {
+    return static_cast<uint8_t>((1U << NUM_PIECES) - 1U);
+  }
+  const uint64_t winNeg2 = (r0 << 32U) | (r1 << 48U);
+  const uint64_t winNeg1 = (r0 << 16U) | (r1 << 32U) | (r2 << 48U);
+  uint8_t mask = 0U;
+  for (int p = 0; p < NUM_PIECES; ++p) {
+    const uint64_t win = (PIECES_20[p].initialY == -2) ? winNeg2 : winNeg1;
+    const uint64_t pm = PIECE_MASK_64.mask[p][0][SPAWN_COL + PIECE_MASK_X_OFFSET];
+    if ((win & pm) == 0ULL) {
+      mask = static_cast<uint8_t>(mask | (1U << p));
+    }
+  }
+  return mask;
+}
 
 inline void computeBucketMasksForCells(const RtDecisionWorkspace &ws, int numBuckets,
                                        uint8_t *maskOut, uint8_t *bestBucketOut) noexcept {
@@ -779,8 +1136,8 @@ inline void computeBucketMasksForCells(const RtDecisionWorkspace &ws, int numBuc
 }
 
 // Evaluates a single RT leaf board against authoritative `rtTb` first, falling back to frozen
-// teacher `nn` (computing both margined `qG` and unmargined `qU` continuations with exact spawn
-// gating per piece). Returns true iff the leaf landed in `rtTb`.
+// teacher `nn` (computing margined `qGOut` and optional unmargined `qUOut` continuations with exact
+// spawn gating per piece). Returns true iff the leaf landed in `rtTb`.
 template <typename RtTbType>
 inline bool evalRtBellmanLeaf20(const uint16_t afterRows[BOARD_ROWS], int startRow, uint8_t lc,
                                 int K, const StepDiscountTable20 &disc, const RtTbType &rtTb,
@@ -795,52 +1152,857 @@ inline bool evalRtBellmanLeaf20(const uint16_t afterRows[BOARD_ROWS], int startR
     for (int o = 0; o < vpb; ++o) {
       const double q = rew + dFac * std::max(0.0, static_cast<double>(tbRow[o]));
       qGOut[o] = q;
-      qUOut[o] = q;
+      if (qUOut != nullptr) {
+        qUOut[o] = q;
+      }
     }
     return true;
   }
 
+  const uint8_t spawnMask = computeSpawnableMask20(afterRows);
+  if (spawnMask == 0U) {
+    for (int o = 0; o < vpb; ++o) {
+      qGOut[o] = rew;
+      if (qUOut != nullptr) {
+        qUOut[o] = rew;
+      }
+    }
+    return false;
+  }
+
   float nnRow[MAX_RT_VALUES_PER_BOARD];
   evalNnRtRow(nn, afterRows, K, nnRow);
-  const bool topClear = ((afterRows[0] | afterRows[1] | afterRows[2]) & FULL_ROW_MASK) == 0U;
-  const Board20 bAfter = topClear ? Board20::empty() : Board20::fromRows(afterRows);
   for (int p = 0; p < NUM_PIECES; ++p) {
-    const bool canSpawn = topClear || !collides20(bAfter, p, SPAWN_COL, PIECES_20[p].initialY, 0);
+    const bool canSpawn = ((spawnMask >> p) & 1U) != 0U;
     for (int kb = 0; kb < K; ++kb) {
       const int o = rtValueIndex(p, kb, K);
       if (!canSpawn) {
         qGOut[o] = rew;
-        qUOut[o] = rew;
+        if (qUOut != nullptr) {
+          qUOut[o] = rew;
+        }
         continue;
       }
       const double raw = static_cast<double>(nnRow[o]);
-      const double uUnm = (std::isfinite(raw) && raw > 0.0) ? raw : 0.0;
       const double uGnd = (std::isfinite(raw) && raw > clampedMargin) ? (raw - clampedMargin) : 0.0;
-      qUOut[o] = rew + dFac * uUnm;
       qGOut[o] = rew + dFac * uGnd;
+      if (qUOut != nullptr) {
+        const double uUnm = (std::isfinite(raw) && raw > 0.0) ? raw : 0.0;
+        qUOut[o] = rew + dFac * uUnm;
+      }
     }
   }
   return false;
 }
 
+// Self-contained finite-horizon NNUE scaler mirroring FhRuntimeNnScaler for SRNNF001 nets
+// without pulling in src/ engine headers. Precomputes E[V(0, L)], theoretical max (via a single
+// backward DP), grounded cap, and horizon features for offsets d in [0..15] from baseLines
+// (covers up to 3-ply = +12 lines). Matches FhRuntimeNnScaler including finiteMargin (+inf
+// outMargin -> 0.0 grounded continuation when any sibling hits TB).
+template <typename FhTbType> struct FhBellmanScaler {
+  static constexpr int MAX_HORIZON_OFFSETS = 16;
+
+  const FhTbType *fhTb = nullptr;
+  double clampedMargin = 0.0;
+  bool finiteMargin = true;
+  int baseLines = 0;
+  int terminalLines = FH_DEFAULT_TERMINAL_LINES;
+  double scalePts_[MAX_HORIZON_OFFSETS] = {};
+  double theoMax_[MAX_HORIZON_OFFSETS] = {};
+  double groundedCap_[MAX_HORIZON_OFFSETS] = {};
+  float horizon_[MAX_HORIZON_OFFSETS][3] = {};
+
+  void init(const FhTbType &tb, double outMargin, int curLines) noexcept {
+    fhTb = &tb;
+    finiteMargin = std::isfinite(outMargin);
+    clampedMargin = finiteMargin ? std::max(0.0, outMargin) : 0.0;
+    baseLines = curLines;
+    terminalLines = tb.terminalLines();
+    const double mFrac = std::clamp(1.0 - clampedMargin, 0.5, 1.0);
+
+    for (int d = 0; d < MAX_HORIZON_OFFSETS; ++d) {
+      scalePts_[d] = 0.0;
+      theoMax_[d] = 0.0;
+      groundedCap_[d] = 0.0;
+      horizon_[d][0] = 0.0f;
+      horizon_[d][1] = 0.0f;
+      horizon_[d][2] = 0.0f;
+    }
+
+    // Single backward DP over [max(0, curLines) .. terminalLines - 1] matches
+    // fhTheoreticalMaxScore(curLines + d, terminalLines, 0.0) identically for all d in [0..15].
+    const int dpMinLine = std::max(0, curLines);
+    if (terminalLines > dpMinLine) {
+      if (terminalLines - dpMinLine <= FH_MAX_SUPPORTED_LINES) {
+        double dp[4] = {0.0, 0.0, 0.0, 0.0};
+        for (int l = terminalLines - 1; l >= dpMinLine; --l) {
+          double best = 0.0;
+          for (int lc = 1; lc <= 4; ++lc) {
+            const double cand = fhRewardAtLines18Start(l, lc) + dp[lc - 1];
+            if (cand > best) {
+              best = cand;
+            }
+          }
+          const int d = l - curLines;
+          if (d >= 0 && d < MAX_HORIZON_OFFSETS) {
+            theoMax_[d] = best;
+          }
+          dp[3] = dp[2];
+          dp[2] = dp[1];
+          dp[1] = dp[0];
+          dp[0] = best;
+        }
+      } else {
+        for (int d = 0; d < MAX_HORIZON_OFFSETS; ++d) {
+          const int l = curLines + d;
+          if (l >= 0 && l < terminalLines) {
+            theoMax_[d] = fhTheoreticalMaxScore(l, terminalLines, 0.0);
+          }
+        }
+      }
+    }
+
+    for (int d = 0; d < MAX_HORIZON_OFFSETS; ++d) {
+      const int l = curLines + d;
+      if (l < 0 || l >= terminalLines) {
+        continue;
+      }
+      fillFhHorizonFeatures(l, terminalLines, horizon_[d]);
+      const double tMax = theoMax_[d];
+      double emptyL = tb.hasLineCount(l) ? tb.emptyBoardValueAt(l) : MISSING_BOARD_VALUE;
+      if (!(emptyL > 0.0) || !std::isfinite(emptyL)) {
+        emptyL = FH_FALLBACK_SCORING_EFFICIENCY * tMax;
+      }
+      scalePts_[d] = emptyL;
+      groundedCap_[d] = tMax * mFrac;
+    }
+  }
+
+  int offsetIdx(int lines) const noexcept {
+    const int d = lines - baseLines;
+    return (d >= 0 && d < MAX_HORIZON_OFFSETS) ? d : -1;
+  }
+
+  const float *horizonAt(int lines) const noexcept {
+    const int d = offsetIdx(lines);
+    return (d >= 0 && lines < terminalLines) ? horizon_[d] : nullptr;
+  }
+
+  double toPtsAllOut(int lines, double evNn) const noexcept {
+    if (lines >= terminalLines || !(evNn > 0.0) || !std::isfinite(evNn)) {
+      return 0.0;
+    }
+    const int d = offsetIdx(lines);
+    if (d < 0 || !(scalePts_[d] > 0.0)) {
+      return 0.0;
+    }
+    return std::min(theoMax_[d], evNn * scalePts_[d]);
+  }
+
+  double toPtsGrounded(int lines, double evNn) const noexcept {
+    if (!finiteMargin || lines >= terminalLines || !std::isfinite(evNn)) {
+      return 0.0;
+    }
+    const double u = evNn - clampedMargin;
+    if (!(u > 0.0)) {
+      return 0.0;
+    }
+    const int d = offsetIdx(lines);
+    if (d < 0 || !(scalePts_[d] > 0.0)) {
+      return 0.0;
+    }
+    return std::min(groundedCap_[d], u * scalePts_[d]);
+  }
+
+  // Exact lookup in fhTb; sets `exactTermOut = true` and returns true when lines >= terminalLines
+  // (exact 0.0 continuation past the horizon cutoff).
+  bool lookupExact(int lines, bool fitsKey, BoardKey key, float *outRow,
+                   bool &exactTermOut) const noexcept {
+    exactTermOut = false;
+    if (lines >= terminalLines) {
+      exactTermOut = true;
+      return true;
+    }
+    return fhTb != nullptr && fitsKey && fhTb->lookupSlice(lines, key, outRow);
+  }
+};
+
+// Evaluates a single finite-horizon RT leaf board at `nl = fromLines + lc` in raw NES points:
+//   - nl >= terminalLines -> exact 0.0 continuation (returns true, grounded).
+//   - in-TB hit -> exact fhTb.lookupSlice(nl, ...) (returns true, grounded).
+//   - out-of-TB -> SRNNF001 prediction scaled by E(nl) with spawn gating (returns false).
+template <typename FhTbType>
+inline bool evalFhRtBellmanLeaf20(const uint16_t afterRows[BOARD_ROWS], int startRow, uint8_t lc,
+                                  int fromLines, int K, const FhBellmanScaler<FhTbType> &scaler,
+                                  const TinyDasNet &nn, double *qGOut, double *qUOut) noexcept {
+  const int vpb = NUM_PIECES * K;
+  const double rew = fhRewardAtLines18Start(fromLines, lc);
+  const int nl = fromLines + static_cast<int>(lc);
+  BoardKey ak{};
+  const bool fits = (nl < scaler.terminalLines) && encodeBoardKey(afterRows, ak, startRow);
+  float tbRow[MAX_RT_VALUES_PER_BOARD];
+  bool exactTerm = false;
+  if (scaler.lookupExact(nl, fits, ak, tbRow, exactTerm)) {
+    if (exactTerm) {
+      for (int o = 0; o < vpb; ++o) {
+        qGOut[o] = rew;
+        if (qUOut != nullptr) {
+          qUOut[o] = rew;
+        }
+      }
+    } else {
+      for (int o = 0; o < vpb; ++o) {
+        const double q = rew + std::max(0.0, static_cast<double>(tbRow[o]));
+        qGOut[o] = q;
+        if (qUOut != nullptr) {
+          qUOut[o] = q;
+        }
+      }
+    }
+    return true;
+  }
+
+  const uint8_t spawnMask = computeSpawnableMask20(afterRows);
+  const int d = scaler.offsetIdx(nl);
+  const double scalePts = (d >= 0) ? scaler.scalePts_[d] : 0.0;
+  if (spawnMask == 0U || !(scalePts > 0.0)) {
+    for (int o = 0; o < vpb; ++o) {
+      qGOut[o] = rew;
+      if (qUOut != nullptr) {
+        qUOut[o] = rew;
+      }
+    }
+    return false;
+  }
+
+  float nnRow[MAX_RT_VALUES_PER_BOARD];
+  evalNnRtRow(nn, afterRows, K, nnRow, scaler.horizon_[d]);
+  const double theoMax = scaler.theoMax_[d];
+  const double groundedCap = scaler.groundedCap_[d];
+  const double margin = scaler.clampedMargin;
+  const bool finiteMargin = scaler.finiteMargin;
+
+  for (int p = 0; p < NUM_PIECES; ++p) {
+    const bool canSpawn = ((spawnMask >> p) & 1U) != 0U;
+    for (int kb = 0; kb < K; ++kb) {
+      const int o = rtValueIndex(p, kb, K);
+      if (!canSpawn) {
+        qGOut[o] = rew;
+        if (qUOut != nullptr) {
+          qUOut[o] = rew;
+        }
+        continue;
+      }
+      const double raw = static_cast<double>(nnRow[o]);
+      double gPts = 0.0;
+      if (finiteMargin && std::isfinite(raw)) {
+        const double u = raw - margin;
+        if (u > 0.0) {
+          gPts = std::min(groundedCap, u * scalePts);
+        }
+      }
+      qGOut[o] = rew + gPts;
+      if (qUOut != nullptr) {
+        const double uPts =
+            (std::isfinite(raw) && raw > 0.0) ? std::min(theoMax, raw * scalePts) : 0.0;
+        qUOut[o] = rew + uPts;
+      }
+    }
+  }
+  return false;
+}
+
+// Unified exact phantom-collapsed RT Bellman teacher implementation shared by stationary
+// `labelDecisionRtBellman20` and finite-horizon `labelDecisionFhRtBellman20`.
+template <typename Policy>
+inline bool labelDecisionRtBellmanImpl20(
+    const Board20 &board, int curPiece, int nextPiece, int dasCharge, int curLines,
+    uint8_t crisisTier, uint32_t sourceGame, int K,
+    const std::array<std::array<double, NUM_PIECES>, NUM_PIECES> &transProb,
+    const DasRtMoveTables &tables, bool distinctMarginPass, int tier2Ply3K2, const Policy &policy,
+    RtBellmanLabelScratch &sc, OutOfTbTeacherDecisionRec &recOut,
+    std::vector<OutOfTbTeacherMoveRec> &movesOut) {
+  const int vpb = NUM_PIECES * K;
+  const bool use2Step = (crisisTier >= 2U && tier2Ply3K2 > 0);
+
+  RtDecisionWorkspace &ws1 = *sc.ws1;
+  RtDecisionWorkspace &ws2 = *sc.ws2;
+  RtDecisionWorkspace &ws3 = *sc.ws3;
+
+  ws1.search(tables, board, curPiece, &dasCharge, 1, /*forceZeroRt=*/false);
+  const int nCells1 = ws1.numCells();
+  if (nCells1 <= 0 || nCells1 > DAS_MAX_LOCK_MOVES) {
+    return false;
+  }
+
+  computeBestBucketForCells(ws1, K, sc.bestBucket1.data());
+
+  std::memcpy(recOut.rows, board.rows(), sizeof(recOut.rows));
+  recOut.moveOffset = 0U;
+  recOut.moveCount = static_cast<uint16_t>(nCells1);
+  recOut.curPiece = static_cast<int8_t>(curPiece);
+  recOut.nextPiece = static_cast<int8_t>(nextPiece);
+  recOut.dasCharge = static_cast<int8_t>(dasCharge);
+  recOut.crisisTier = crisisTier;
+  recOut.hasRolloutQ = 0U;
+  recOut.reserved0 = 0U;
+  recOut.lines = static_cast<uint16_t>(curLines);
+  recOut.reserved1 = 0U;
+  recOut.sourceGame = sourceGame;
+  movesOut.assign(static_cast<size_t>(nCells1), OutOfTbTeacherMoveRec{});
+
+  bool anyDecisionHitTb = false;
+  uint16_t after1[BOARD_ROWS];
+  uint16_t after3[BOARD_ROWS];
+
+  auto collapseWs2Direct = [&]() noexcept -> double {
+    const RtDecisionWorkspace::Choice ch =
+        ws2.chooseAction(0, K, transProb[static_cast<size_t>(nextPiece)]);
+    if (!ch.any) {
+      return 0.0;
+    }
+    assert(ch.value > -1e20);
+    return std::max(0.0, ch.value);
+  };
+
+  auto collapseWs2FromBuf = [&](int nCells2, const std::vector<double> &qBuf) noexcept -> double {
+    for (int j = 0; j < nCells2; ++j) {
+      std::memcpy(ws2.q(j), &qBuf[static_cast<size_t>(j) * MAX_RT_VALUES_PER_BOARD],
+                  static_cast<size_t>(vpb) * sizeof(double));
+    }
+    return collapseWs2Direct();
+  };
+
+  auto collapseWs3Direct = [&](int p3, const int *startBuckets, int numStarts3, double rew2,
+                               double dFac2, double *q2Dst) noexcept {
+    for (int s = 0; s < numStarts3; ++s) {
+      const RtDecisionWorkspace::Choice ch3 =
+          ws3.chooseAction(s, K, transProb[static_cast<size_t>(p3)]);
+      const double v3 = ch3.any ? std::max(0.0, ch3.value) : 0.0;
+      q2Dst[rtValueIndex(p3, startBuckets[s], K)] = rew2 + dFac2 * v3;
+    }
+  };
+
+  auto collapseWs3FromBuf = [&](int nCells3, const std::vector<double> &qBuf, int p3,
+                                const int *startBuckets, int numStarts3, double rew2, double dFac2,
+                                double *q2Dst) noexcept {
+    for (int m = 0; m < nCells3; ++m) {
+      std::memcpy(ws3.q(m), &qBuf[static_cast<size_t>(m) * MAX_RT_VALUES_PER_BOARD],
+                  static_cast<size_t>(vpb) * sizeof(double));
+    }
+    collapseWs3Direct(p3, startBuckets, numStarts3, rew2, dFac2, q2Dst);
+  };
+
+  for (int i = 0; i < nCells1; ++i) {
+    const uint8_t lc1 = ws1.computeAfterRows(board, curPiece, i, after1);
+    const int endingBucket1 = sc.bestBucket1[static_cast<size_t>(i)];
+    const int nl1 = policy.nextLines(curLines, lc1);
+    const int sr1 = (lc1 == 0) ? std::max(0, std::min(static_cast<int>(board.topNonEmptyRow),
+                                                      static_cast<int>(ws1.cell(i).y)))
+                               : 0;
+    OutOfTbTeacherMoveRec &mr = movesOut[static_cast<size_t>(i)];
+    std::memcpy(mr.afterRows, after1, sizeof(mr.afterRows));
+    mr.linesCleared = lc1;
+    mr.endingDasBucket = static_cast<uint8_t>(endingBucket1);
+    mr.reserved0 = 0U;
+
+    double fixedCont = 0.0;
+    uint8_t fixedFlags = 0U;
+    if (policy.lookupPly1(after1, sr1, nl1, nextPiece, endingBucket1, fixedCont, fixedFlags)) {
+      mr.flags = fixedFlags;
+      sc.tmp1[static_cast<size_t>(i)] = {fixedCont, fixedCont, true};
+      anyDecisionHitTb = true;
+      continue;
+    }
+
+    const Board20 b1 = Board20::fromRows(after1);
+    const int repDas2 = dasBucketRepresentativeCharge(endingBucket1, K);
+    ws2.search(tables, b1, nextPiece, &repDas2, 1, /*forceZeroRt=*/false);
+    const int nCells2 = ws2.numCells();
+    if (nCells2 <= 0) {
+      mr.flags = OUT_OF_TB_MOVE_FLAG_TERMINAL | OUT_OF_TB_MOVE_FLAG_SUPERVISED;
+      sc.tmp1[static_cast<size_t>(i)] = {0.0, 0.0, true};
+      continue;
+    }
+    assert(nCells2 <= DAS_MAX_LOCK_MOVES);
+    if (nCells2 > DAS_MAX_LOCK_MOVES) {
+      recOut = {};
+      movesOut.clear();
+      return false;
+    }
+
+    mr.flags = OUT_OF_TB_MOVE_FLAG_SUPERVISED;
+
+    if (!use2Step) {
+      // Exact 1-step phantom-collapsed RT Bellman over ply-2 cells.
+      for (int j = 0; j < nCells2; ++j) {
+        auto &after2 = sc.afterRows2[static_cast<size_t>(j)];
+        const uint8_t lc2 = ws2.computeAfterRows(b1, nextPiece, j, after2.data());
+        const int sr2 = (lc2 == 0) ? std::max(0, std::min(static_cast<int>(b1.topNonEmptyRow),
+                                                          static_cast<int>(ws2.cell(j).y)))
+                                   : 0;
+        double *qU = (distinctMarginPass && !anyDecisionHitTb)
+                         ? &sc.q2U[static_cast<size_t>(j) * MAX_RT_VALUES_PER_BOARD]
+                         : nullptr;
+        if (policy.evalLeaf(after2.data(), sr2, lc2, nl1, ws2.q(j), qU)) {
+          anyDecisionHitTb = true;
+        }
+      }
+      const double contG = collapseWs2Direct();
+      const double contU =
+          (distinctMarginPass && !anyDecisionHitTb) ? collapseWs2FromBuf(nCells2, sc.q2U) : contG;
+      sc.tmp1[static_cast<size_t>(i)] = {contG, contU, false};
+      continue;
+    }
+
+    // Depth-consistent 2-step RT beam Bellman:
+    //   1. Keep all exact ply-2 cells (in-TB or past terminalLines).
+    //   2. Rank all out-of-TB ply-2 cells globally and mask unexpanded cells with -1e30.
+    //   3. Expand top-k2 out-of-TB ply-2 cells across ALL reachable ending buckets kb2 in
+    //      bucketMask2[j] using one multi-DAS ws3.search per p3 in 0..6.
+    computeBucketMasksForCells(ws2, K, sc.bucketMask2.data(), sc.bestBucket2.data());
+    sc.outCells2.clear();
+
+    for (int j = 0; j < nCells2; ++j) {
+      auto &after2 = sc.afterRows2[static_cast<size_t>(j)];
+      const uint8_t lc2 = ws2.computeAfterRows(b1, nextPiece, j, after2.data());
+      sc.lc2[static_cast<size_t>(j)] = lc2;
+      const int sr2 = (lc2 == 0) ? std::max(0, std::min(static_cast<int>(b1.topNonEmptyRow),
+                                                        static_cast<int>(ws2.cell(j).y)))
+                                 : 0;
+      double *qG = ws2.q(j);
+      double *qU = (distinctMarginPass && !anyDecisionHitTb)
+                       ? &sc.q2U[static_cast<size_t>(j) * MAX_RT_VALUES_PER_BOARD]
+                       : nullptr;
+
+      if (policy.lookupPly2Exact(after2.data(), sr2, lc2, nl1, qG, qU)) {
+        anyDecisionHitTb = true;
+      } else {
+        for (int o = 0; o < vpb; ++o) {
+          qG[o] = OUT_OF_TB_RT_BEAM_MASK_SENTINEL;
+        }
+        if (qU != nullptr) {
+          for (int o = 0; o < vpb; ++o) {
+            qU[o] = OUT_OF_TB_RT_BEAM_MASK_SENTINEL;
+          }
+        }
+        const int bestKb2 = static_cast<int>(sc.bestBucket2[static_cast<size_t>(j)]);
+        const double sc2 = policy.screenOutPly2(after2.data(), lc2, nl1, nextPiece, bestKb2);
+        sc.outCells2.push_back({sc2, j});
+      }
+    }
+
+    if (!sc.outCells2.empty()) {
+      const int keep2 =
+          std::min<int>(static_cast<int>(sc.outCells2.size()), std::max(1, tier2Ply3K2));
+      auto cmpScreen = [](const RtBellmanLabelScratch::ScreenCand &a,
+                          const RtBellmanLabelScratch::ScreenCand &b) noexcept {
+        return (a.score != b.score) ? (a.score > b.score) : (a.idx < b.idx);
+      };
+      if (keep2 < static_cast<int>(sc.outCells2.size())) {
+        std::partial_sort(sc.outCells2.begin(), sc.outCells2.begin() + keep2, sc.outCells2.end(),
+                          cmpScreen);
+      } else {
+        std::sort(sc.outCells2.begin(), sc.outCells2.end(), cmpScreen);
+      }
+
+      for (int cj = 0; cj < keep2; ++cj) {
+        const int j = sc.outCells2[static_cast<size_t>(cj)].idx;
+        const uint8_t lc2 = sc.lc2[static_cast<size_t>(j)];
+        const double rew2 = policy.reward(nl1, lc2);
+        const double dFac2 = policy.discount(lc2);
+        const int nl2 = policy.nextLines(nl1, lc2);
+        const uint8_t mask2 = sc.bucketMask2[static_cast<size_t>(j)];
+        double *q2G = ws2.q(j);
+        double *q2U = (distinctMarginPass && !anyDecisionHitTb)
+                          ? &sc.q2U[static_cast<size_t>(j) * MAX_RT_VALUES_PER_BOARD]
+                          : nullptr;
+        for (int o = 0; o < vpb; ++o) {
+          q2G[o] = rew2;
+        }
+        if (q2U != nullptr) {
+          for (int o = 0; o < vpb; ++o) {
+            q2U[o] = rew2;
+          }
+        }
+
+        int startBuckets[MAX_DAS_BUCKETS];
+        int startDas3[MAX_DAS_BUCKETS];
+        int numStarts3 = 0;
+        for (int kb2 = 0; kb2 < K; ++kb2) {
+          if (((mask2 >> kb2) & 1U) != 0U) {
+            startBuckets[numStarts3] = kb2;
+            startDas3[numStarts3] = dasBucketRepresentativeCharge(kb2, K);
+            ++numStarts3;
+          }
+        }
+        if (numStarts3 == 0 || dFac2 == 0.0 || policy.isPastTerminal(nl2)) {
+          continue;
+        }
+
+        const Board20 b2 = Board20::fromRows(sc.afterRows2[static_cast<size_t>(j)].data());
+        for (int p3 = 0; p3 < NUM_PIECES; ++p3) {
+          if (transProb[static_cast<size_t>(nextPiece)][static_cast<size_t>(p3)] <= 0.0) {
+            continue;
+          }
+          ws3.search(tables, b2, p3, startDas3, numStarts3, /*forceZeroRt=*/false);
+          const int nCells3 = ws3.numCells();
+          if (nCells3 <= 0) {
+            continue;
+          }
+          for (int m = 0; m < nCells3; ++m) {
+            const uint8_t lc3 = ws3.computeAfterRows(b2, p3, m, after3);
+            const int sr3 = (lc3 == 0) ? std::max(0, std::min(static_cast<int>(b2.topNonEmptyRow),
+                                                              static_cast<int>(ws3.cell(m).y)))
+                                       : 0;
+            double *q3U = (distinctMarginPass && !anyDecisionHitTb)
+                              ? &sc.q3U[static_cast<size_t>(m) * MAX_RT_VALUES_PER_BOARD]
+                              : nullptr;
+            if (policy.evalLeaf(after3, sr3, lc3, nl2, ws3.q(m), q3U)) {
+              anyDecisionHitTb = true;
+            }
+          }
+
+          collapseWs3Direct(p3, startBuckets, numStarts3, rew2, dFac2, q2G);
+          if (distinctMarginPass && !anyDecisionHitTb) {
+            collapseWs3FromBuf(nCells3, sc.q3U, p3, startBuckets, numStarts3, rew2, dFac2, q2U);
+          }
+        }
+      }
+    }
+
+    const double contG = collapseWs2Direct();
+    const double contU =
+        (distinctMarginPass && !anyDecisionHitTb) ? collapseWs2FromBuf(nCells2, sc.q2U) : contG;
+    sc.tmp1[static_cast<size_t>(i)] = {contG, contU, false};
+  }
+
+  // Apply decision-wide uniform outMargin across all sibling ply-1 moves.
+  float bestBellmanQ = 0.0f;
+  for (int i = 0; i < nCells1; ++i) {
+    OutOfTbTeacherMoveRec &mr = movesOut[static_cast<size_t>(i)];
+    const double rew1 = policy.reward(curLines, mr.linesCleared);
+    const double dFac1 = policy.discount(mr.linesCleared);
+    const auto &tm = sc.tmp1[static_cast<size_t>(i)];
+    const double cont =
+        tm.fixed ? tm.contGrounded : (anyDecisionHitTb ? tm.contGrounded : tm.contUnmargined);
+    mr.contBellman = static_cast<float>(std::max(0.0, cont));
+    mr.qBellman = static_cast<float>(std::max(0.0, rew1 + dFac1 * cont));
+    mr.qRollout = 0.0f;
+    if (i == 0 || mr.qBellman > bestBellmanQ) {
+      bestBellmanQ = mr.qBellman;
+    }
+  }
+  recOut.vParentBellman = bestBellmanQ;
+  return true;
+}
+
+template <typename RtTbType> struct StationaryRtBellmanPolicy {
+  const RtTbType &rtTb;
+  const TinyDasNet &nn;
+  StepDiscountTable20 disc;
+  RngMode rngMode;
+  int K;
+  double clampedMargin;
+
+  double reward(int /*fromLines*/, uint8_t lc) const noexcept { return REWARD_NORM_TETRIS[lc]; }
+  double discount(uint8_t lc) const noexcept { return disc.f[lc]; }
+  int nextLines(int /*fromLines*/, uint8_t /*lc*/) const noexcept { return 0; }
+  bool isPastTerminal(int /*lines*/) const noexcept { return false; }
+
+  bool lookupPly1(const uint16_t after1[BOARD_ROWS], int sr1, int /*nl1*/, int nextPiece,
+                  int endingBucket1, double &contOut, uint8_t &flagsOut) const noexcept {
+    BoardKey ak1{};
+    float tbRow1[MAX_RT_VALUES_PER_BOARD];
+    if (encodeBoardKey(after1, ak1, sr1) && rtTb.lookup(ak1, tbRow1)) {
+      contOut =
+          std::max(0.0, static_cast<double>(tbRow1[rtValueIndex(nextPiece, endingBucket1, K)]));
+      flagsOut = OUT_OF_TB_MOVE_FLAG_IN_TB | OUT_OF_TB_MOVE_FLAG_SUPERVISED;
+      return true;
+    }
+    return false;
+  }
+
+  bool lookupPly2Exact(const uint16_t after2[BOARD_ROWS], int sr2, uint8_t lc2, int /*nl1*/,
+                       double *qGOut, double *qUOut) const noexcept {
+    const double rew2 = REWARD_NORM_TETRIS[lc2];
+    const double dFac2 = disc.f[lc2];
+    BoardKey ak2{};
+    float tbRow2[MAX_RT_VALUES_PER_BOARD];
+    if (encodeBoardKey(after2, ak2, sr2) && rtTb.lookup(ak2, tbRow2)) {
+      const int vpb = NUM_PIECES * K;
+      for (int o = 0; o < vpb; ++o) {
+        const double q = rew2 + dFac2 * std::max(0.0, static_cast<double>(tbRow2[o]));
+        qGOut[o] = q;
+        if (qUOut != nullptr) {
+          qUOut[o] = q;
+        }
+      }
+      return true;
+    }
+    return false;
+  }
+
+  double screenOutPly2(const uint16_t after2[BOARD_ROWS], uint8_t lc2, int /*nl1*/, int nextPiece,
+                       int bestKb2) const noexcept {
+    return REWARD_NORM_TETRIS[lc2]
+           + disc.f[lc2] * evalNnNextPieceExpectedRt(nn, after2, rngMode, nextPiece, bestKb2, K);
+  }
+
+  bool evalLeaf(const uint16_t afterRows[BOARD_ROWS], int sr, uint8_t lc, int /*fromLines*/,
+                double *qGOut, double *qUOut) const noexcept {
+    return evalRtBellmanLeaf20(afterRows, sr, lc, K, disc, rtTb, nn, clampedMargin, qGOut, qUOut);
+  }
+};
+
+template <typename FhTbType> struct FhRtBellmanPolicy {
+  const FhTbType &fhTb;
+  const TinyDasNet &nn;
+  const FhBellmanScaler<FhTbType> &scaler;
+  RngMode rngMode;
+  int K;
+  int terminalLines;
+
+  double reward(int fromLines, uint8_t lc) const noexcept {
+    return fhRewardAtLines18Start(fromLines, lc);
+  }
+  double discount(uint8_t /*lc*/) const noexcept { return 1.0; }
+  int nextLines(int fromLines, uint8_t lc) const noexcept {
+    return fromLines + static_cast<int>(lc);
+  }
+  bool isPastTerminal(int lines) const noexcept { return lines >= terminalLines; }
+
+  bool lookupPly1(const uint16_t after1[BOARD_ROWS], int sr1, int nl1, int nextPiece,
+                  int endingBucket1, double &contOut, uint8_t &flagsOut) const noexcept {
+    if (nl1 >= terminalLines) {
+      // Exact horizon cutoff: continuation is 0.0 by definition; omit SUPERVISED so SRNNF001 is
+      // never supervised past terminalLines.
+      contOut = 0.0;
+      flagsOut = OUT_OF_TB_MOVE_FLAG_IN_TB | OUT_OF_TB_MOVE_FLAG_TERMINAL;
+      return true;
+    }
+    BoardKey ak1{};
+    float tbRow1[MAX_RT_VALUES_PER_BOARD];
+    if (encodeBoardKey(after1, ak1, sr1) && fhTb.lookupSlice(nl1, ak1, tbRow1)) {
+      contOut =
+          std::max(0.0, static_cast<double>(tbRow1[rtValueIndex(nextPiece, endingBucket1, K)]));
+      flagsOut = OUT_OF_TB_MOVE_FLAG_IN_TB | OUT_OF_TB_MOVE_FLAG_SUPERVISED;
+      return true;
+    }
+    return false;
+  }
+
+  bool lookupPly2Exact(const uint16_t after2[BOARD_ROWS], int sr2, uint8_t lc2, int nl1,
+                       double *qGOut, double *qUOut) const noexcept {
+    const double rew2 = fhRewardAtLines18Start(nl1, lc2);
+    const int nl2 = nl1 + static_cast<int>(lc2);
+    BoardKey ak2{};
+    const bool fits2 = (nl2 < terminalLines) && encodeBoardKey(after2, ak2, sr2);
+    float tbRow2[MAX_RT_VALUES_PER_BOARD];
+    bool exactTerm2 = false;
+    if (scaler.lookupExact(nl2, fits2, ak2, tbRow2, exactTerm2)) {
+      const int vpb = NUM_PIECES * K;
+      if (exactTerm2) {
+        for (int o = 0; o < vpb; ++o) {
+          qGOut[o] = rew2;
+          if (qUOut != nullptr) {
+            qUOut[o] = rew2;
+          }
+        }
+      } else {
+        for (int o = 0; o < vpb; ++o) {
+          const double q = rew2 + std::max(0.0, static_cast<double>(tbRow2[o]));
+          qGOut[o] = q;
+          if (qUOut != nullptr) {
+            qUOut[o] = q;
+          }
+        }
+      }
+      return true;
+    }
+    return false;
+  }
+
+  double screenOutPly2(const uint16_t after2[BOARD_ROWS], uint8_t lc2, int nl1, int nextPiece,
+                       int bestKb2) const noexcept {
+    const double rew2 = fhRewardAtLines18Start(nl1, lc2);
+    const int nl2 = nl1 + static_cast<int>(lc2);
+    const double ev = evalNnNextPieceExpectedRt(nn, after2, rngMode, nextPiece, bestKb2, K,
+                                                scaler.horizonAt(nl2));
+    return rew2 + scaler.toPtsAllOut(nl2, ev);
+  }
+
+  bool evalLeaf(const uint16_t afterRows[BOARD_ROWS], int sr, uint8_t lc, int fromLines,
+                double *qGOut, double *qUOut) const noexcept {
+    return evalFhRtBellmanLeaf20(afterRows, sr, lc, fromLines, K, scaler, nn, qGOut, qUOut);
+  }
+};
+
 } // namespace detail
 
-// Labels every unique ply-1 lock cell of an NB RT crisis decision `(board, curPiece, nextPiece,
-// dasCharge)` using the exact `RtDecisionWorkspace` phantom-collapsed RT Bellman operator grounded
-// in authoritative `rtTb` + frozen teacher `nn`:
-//   - Emits exactly 1 OutOfTbTeacherMoveRec per unique ply-1 cell with endingDasBucket =
+// Bounded beam ply-3 FH RT TB-re-entry checker at `(board, curPiece, nextPiece, dasCharge,
+// curLines)`. Screens top-`k1` ply-1 cells and top-`k2` ply-2 moves in raw NES points using
+// SRNNF001 + FhBellmanScaler, then checks whether ANY reachable ply-3 placement either reaches
+// `terminalLines` (exact 0.0 continuation) or lands inside `fhTb`'s board key set. For
+// IndexedFhDasTablebase, checks flatIndex() directly without touching out-of-band slice pages.
+template <typename FhTbType>
+inline bool hasPly3TbReentryFhRt20(const Board20 &board, int curPiece, int nextPiece, int dasCharge,
+                                   int curLines, const FhTbType &fhTb, const TinyDasNet *nn,
+                                   const DasRtMoveTables &tables, RngMode rngMode, int k1, int k2,
+                                   RtDecisionWorkspace &ws1) noexcept {
+  if (!fhTb.isLoaded()
+      || !fhTb.hasLineCount(curLines)
+      || curPiece < 0
+      || curPiece >= NUM_PIECES
+      || nextPiece < 0
+      || nextPiece >= NUM_PIECES
+      || dasCharge < 0
+      || dasCharge > DAS_MAX_CHARGE
+      || k1 <= 0
+      || k2 <= 0) {
+    return false;
+  }
+  const int K = fhTb.numDasBuckets();
+  if (!isValidDasBucketCount(K)) {
+    return false;
+  }
+  const bool hasNn =
+      (nn != nullptr && nn->isLoaded() && nn->isHorizonNormalized && nnSupportsDasBuckets(*nn, K));
+  detail::FhBellmanScaler<FhTbType> scaler;
+  scaler.init(fhTb, /*outMargin=*/0.0, curLines);
+
+  ws1.search(tables, board, curPiece, &dasCharge, 1, /*forceZeroRt=*/false);
+  const int nCells1 = ws1.numCells();
+  if (nCells1 <= 0 || nCells1 > DAS_MAX_LOCK_MOVES) {
+    return false;
+  }
+
+  int bestBucket1[DAS_MAX_LOCK_MOVES];
+  detail::computeBestBucketForCells(ws1, K, bestBucket1);
+
+  struct BeamCand {
+    double score;
+    int idx;
+    uint8_t bucket;
+    uint8_t lc;
+  };
+  BeamCand cands1[DAS_MAX_LOCK_MOVES];
+  uint16_t after1[BOARD_ROWS];
+  for (int i = 0; i < nCells1; ++i) {
+    const uint8_t lc1 = ws1.computeAfterRows(board, curPiece, i, after1);
+    const int kb1 = bestBucket1[i];
+    const int nl1 = curLines + static_cast<int>(lc1);
+    if (nl1 >= scaler.terminalLines) {
+      return true;
+    }
+    double sc1 = fhRewardAtLines18Start(curLines, lc1);
+    if (hasNn) {
+      const float v1 = evalNnPieceBucket(*nn, after1, nextPiece, kb1, K, scaler.horizonAt(nl1));
+      sc1 += scaler.toPtsAllOut(nl1, static_cast<double>(v1));
+    }
+    cands1[i] = {sc1, i, static_cast<uint8_t>(kb1), lc1};
+  }
+
+  const int keep1 = std::min(nCells1, std::min(k1, MAX_RT_PLY3_BEAM));
+  auto cmpCand = [](const BeamCand &a, const BeamCand &b) noexcept {
+    return (a.score != b.score) ? (a.score > b.score) : (a.idx < b.idx);
+  };
+  if (keep1 < nCells1) {
+    std::partial_sort(cands1, cands1 + keep1, cands1 + nCells1, cmpCand);
+  } else {
+    std::sort(cands1, cands1 + nCells1, cmpCand);
+  }
+
+  DasMoveList pl2;
+  DasMoveList pl3;
+  BeamCand cands2[DAS_MAX_LOCK_MOVES];
+  uint16_t after2[BOARD_ROWS];
+  uint16_t after3[BOARD_ROWS];
+
+  for (int ci1 = 0; ci1 < keep1; ++ci1) {
+    const int idx1 = cands1[ci1].idx;
+    const int nl1 = curLines + static_cast<int>(cands1[ci1].lc);
+    ws1.computeAfterRows(board, curPiece, idx1, after1);
+    const Board20 b1 = Board20::fromRows(after1);
+    const int repDas2 = dasBucketRepresentativeCharge(static_cast<int>(cands1[ci1].bucket), K);
+    tables.searchMoves(b1, nextPiece, DasStartState::spawn(nextPiece, repDas2), pl2);
+    if (pl2.count <= 0) {
+      continue;
+    }
+
+    for (int j = 0; j < pl2.count; ++j) {
+      const DasLockMove &m2 = pl2.data[j];
+      const uint8_t lc2 = applyPlacement20(b1, nextPiece, m2.rot, m2.x, m2.y, after2);
+      const int kb2 = dasChargeToBucket(m2.dasChargeAfter, K);
+      const int nl2 = nl1 + static_cast<int>(lc2);
+      if (nl2 >= scaler.terminalLines) {
+        return true;
+      }
+      double sc2 = fhRewardAtLines18Start(nl1, lc2);
+      if (hasNn) {
+        const double ev = evalNnNextPieceExpectedRt(*nn, after2, rngMode, nextPiece, kb2, K,
+                                                    scaler.horizonAt(nl2));
+        sc2 += scaler.toPtsAllOut(nl2, ev);
+      }
+      cands2[j] = {sc2, j, static_cast<uint8_t>(kb2), lc2};
+    }
+
+    const int keep2 = std::min(pl2.count, std::min(k2, MAX_RT_PLY3_BEAM));
+    if (keep2 < pl2.count) {
+      std::partial_sort(cands2, cands2 + keep2, cands2 + pl2.count, cmpCand);
+    } else {
+      std::sort(cands2, cands2 + pl2.count, cmpCand);
+    }
+
+    for (int ci2 = 0; ci2 < keep2; ++ci2) {
+      const int nl2 = nl1 + static_cast<int>(cands2[ci2].lc);
+      const DasLockMove &m2 = pl2.data[cands2[ci2].idx];
+      applyPlacement20(b1, nextPiece, m2.rot, m2.x, m2.y, after2);
+      const Board20 b2 = Board20::fromRows(after2);
+      const int repDas3 = dasBucketRepresentativeCharge(static_cast<int>(cands2[ci2].bucket), K);
+
+      for (int p3 = 0; p3 < NUM_PIECES; ++p3) {
+        if (pieceTransitionProb(rngMode, nextPiece, p3) <= 0.0) {
+          continue;
+        }
+        tables.searchMoves(b2, p3, DasStartState::spawn(p3, repDas3), pl3);
+        for (int m = 0; m < pl3.count; ++m) {
+          const DasLockMove &m3 = pl3.data[m];
+          const uint8_t lc3 = applyPlacement20(b2, p3, m3.rot, m3.x, m3.y, after3);
+          const int nl3 = nl2 + static_cast<int>(lc3);
+          if (nl3 >= scaler.terminalLines) {
+            return true;
+          }
+          const int sr3 = (lc3 == 0) ? std::max(0, std::min(static_cast<int>(b2.topNonEmptyRow),
+                                                            static_cast<int>(m3.y)))
+                                     : 0;
+          BoardKey ak3{};
+          if (!encodeBoardKey(after3, ak3, sr3)) {
+            continue;
+          }
+          if (fhTb.hasLineCount(nl3) && fhTb.contains(ak3)) {
+            return true;
+          }
+        }
+      }
+    }
+  }
+  return false;
+}
+
+// Labels every unique ply-1 lock cell of a stationary NB RT crisis decision `(board, curPiece,
+// nextPiece, dasCharge)` using the exact `RtDecisionWorkspace` phantom-collapsed RT Bellman
+// operator grounded in authoritative `rtTb` + frozen teacher `nn`:
+//   - Emits 1 OutOfTbTeacherMoveRec per unique ply-1 cell with endingDasBucket =
 //     bestBucketForCell[i].
 //   - Tier 1 (or tier2Ply3K2 == 0): exact 1-step RT Bellman from `(b', nextPiece,
 //     dasBucketRepresentativeCharge(endingDasBucket, K))`.
-//   - Tier 2 & Tier 3 (tier2Ply3K2 >= 1): depth-consistent 2-step RT beam Bellman — keeps all
-//     in-TB ply-2 cells plus the top-`k2` out-of-TB ply-2 cells globally (guaranteeing >= 1
-//     unmasked cell when nCells2 >= 1), expands ALL reachable ending buckets in `bucketMask2[j]`
-//     per kept cell via a single multi-DAS `ws3.search` per `p3 in 0..6`, and masks all unexpanded
-//     out-of-TB ply-2 cells with finite negative sentinel `OUT_OF_TB_RT_BEAM_MASK_SENTINEL`
-//     (-1e30).
-//   - Applies `outMargin` uniformly across the entire decision: if ANY ply-1 cell hits a TB leaf
-//     (ply-1 direct, ply-2 on T1, or ply-2/ply-3 on T2/T3), all OUT leaves of all sibling ply-1
-//     cells are margined; otherwise all siblings are evaluated unmargined (`max(0, V_nn)`).
+//   - Tier 2 & Tier 3 (tier2Ply3K2 >= 1): depth-consistent 2-step RT beam Bellman with -1e30
+//     masking on unexpanded out-of-TB ply-2 cells.
+//   - Applies `outMargin` (in stationary normalized-Tetris units) uniformly across the decision:
+//     if ANY ply-1 cell hits a TB leaf, all OUT leaves of all sibling ply-1 cells are margined;
+//     otherwise all siblings are evaluated unmargined (`max(0, V_nn)`).
 template <typename RtTbType>
 inline bool labelDecisionRtBellman20(const Board20 &board, int curPiece, int nextPiece,
                                      int dasCharge, uint8_t crisisTier, uint32_t sourceGame,
@@ -863,280 +2025,85 @@ inline bool labelDecisionRtBellman20(const Board20 &board, int curPiece, int nex
     return false;
   }
   const int K = rtTb.numDasBuckets();
-  if (!isValidDasBucketCount(K) || !nnSupportsDasBuckets(nn, K) || nn.isHorizonNormalized) {
+  const RngMode rngMode = rtTb.rngMode();
+  if (!isValidDasBucketCount(K)
+      || !nn.isLoaded()
+      || nn.isHorizonNormalized
+      || !nnSupportsDasBuckets(nn, K)
+      || nn.rngMode != rngMode
+      || !nnLevelMatches(nn, rtTb.level())) {
     return false;
   }
-  const int vpb = NUM_PIECES * K;
-  const RngMode rngMode = rtTb.rngMode();
   const StepDiscountTable20 disc = StepDiscountTable20::make(rtTb.gamma(), rtTb.discountMode());
   const auto transProb = detail::buildTransitionProbMatrix(rngMode);
   const double clampedMargin = std::isfinite(outMargin) ? std::max(0.0, outMargin) : 0.0;
   const bool distinctMarginPass = (clampedMargin > 0.0);
-  const bool use2Step = (crisisTier >= 2U && tier2Ply3K2 > 0);
+  const detail::StationaryRtBellmanPolicy<RtTbType> policy{
+      rtTb, nn, disc, rngMode, K, clampedMargin,
+  };
+  return detail::labelDecisionRtBellmanImpl20(
+      board, curPiece, nextPiece, dasCharge, /*curLines=*/0, crisisTier, sourceGame, K, transProb,
+      tables, distinctMarginPass, tier2Ply3K2, policy, sc, recOut, movesOut);
+}
 
-  RtDecisionWorkspace &ws1 = *sc.ws1;
-  RtDecisionWorkspace &ws2 = *sc.ws2;
-  RtDecisionWorkspace &ws3 = *sc.ws3;
-
-  ws1.search(tables, board, curPiece, &dasCharge, 1, /*forceZeroRt=*/false);
-  const int nCells1 = ws1.numCells();
-  if (nCells1 <= 0 || nCells1 > DAS_MAX_LOCK_MOVES) {
+// Finite-horizon counterpart of labelDecisionRtBellman20 for SRTBS001 + SRNNF001:
+//   - Labels every unique ply-1 lock cell of `(board, curPiece, nextPiece, dasCharge, curLines)`
+//     in undiscounted raw NES points using the exact RtDecisionWorkspace phantom-collapsed RT
+//     Bellman operator grounded in authoritative `fhTb` + frozen horizon-normalized `nn`.
+//   - Any transition with `L + lc >= terminalLines` pays exact continuation 0.0 (no NN query) and
+//     counts as grounded (`anyDecisionHitTb = true`); ply-1 exact-terminal clears omit
+//     OUT_OF_TB_MOVE_FLAG_SUPERVISED so SRNNF001 is never supervised past the horizon cutoff.
+//   - `outMarginNorm` is a normalized fraction of E[V(0, full, L)] in `[0.0, 1.0]` (or `+inf` for
+//     strict zero-OUT grounding when any sibling hits TB), applied uniformly across all sibling
+//     ply-1 moves via FhBellmanScaler. Rejects NaN, negative, or finite values > 1.0.
+template <typename FhTbType>
+inline bool labelDecisionFhRtBellman20(const Board20 &board, int curPiece, int nextPiece,
+                                       int dasCharge, int curLines, uint8_t crisisTier,
+                                       uint32_t sourceGame, const FhTbType &fhTb,
+                                       const TinyDasNet &nn, const DasRtMoveTables &tables,
+                                       double outMarginNorm, int tier2Ply3K2,
+                                       RtBellmanLabelScratch &sc, OutOfTbTeacherDecisionRec &recOut,
+                                       std::vector<OutOfTbTeacherMoveRec> &movesOut) {
+  recOut = {};
+  movesOut.clear();
+  if (!fhTb.isLoaded()
+      || !fhTb.hasLineCount(curLines)
+      || curLines < fhTb.minLines()
+      || curLines > fhTb.maxLines()
+      || curLines >= fhTb.terminalLines()
+      || curPiece < 0
+      || curPiece >= NUM_PIECES
+      || nextPiece < 0
+      || nextPiece >= NUM_PIECES
+      || dasCharge < 0
+      || dasCharge > DAS_MAX_CHARGE
+      || crisisTier < 1U
+      || crisisTier > 3U
+      || std::isnan(outMarginNorm)
+      || outMarginNorm < 0.0
+      || (std::isfinite(outMarginNorm) && outMarginNorm > 1.0)) {
     return false;
   }
-
-  detail::computeBestBucketForCells(ws1, K, sc.bestBucket1.data());
-
-  std::memcpy(recOut.rows, board.rows(), sizeof(recOut.rows));
-  recOut.moveOffset = 0U;
-  recOut.moveCount = static_cast<uint16_t>(nCells1);
-  recOut.curPiece = static_cast<int8_t>(curPiece);
-  recOut.nextPiece = static_cast<int8_t>(nextPiece);
-  recOut.dasCharge = static_cast<int8_t>(dasCharge);
-  recOut.crisisTier = crisisTier;
-  recOut.hasRolloutQ = 0U;
-  recOut.reserved0 = 0U;
-  recOut.lines = 0U;
-  recOut.reserved1 = 0U;
-  recOut.sourceGame = sourceGame;
-  movesOut.assign(static_cast<size_t>(nCells1), OutOfTbTeacherMoveRec{});
-
-  bool anyDecisionHitTb = false;
-  uint16_t after1[BOARD_ROWS];
-  uint16_t after3[BOARD_ROWS];
-  float tbRow1[MAX_RT_VALUES_PER_BOARD];
-
-  auto collapseWs2 = [&](int nCells2, const std::vector<double> &qBuf) noexcept -> double {
-    for (int j = 0; j < nCells2; ++j) {
-      std::memcpy(ws2.q(j), &qBuf[static_cast<size_t>(j) * MAX_RT_VALUES_PER_BOARD],
-                  static_cast<size_t>(vpb) * sizeof(double));
-    }
-    const RtDecisionWorkspace::Choice ch =
-        ws2.chooseAction(0, K, transProb[static_cast<size_t>(nextPiece)]);
-    if (!ch.any) {
-      return 0.0;
-    }
-    assert(ch.value > -1e20);
-    return std::max(0.0, ch.value);
-  };
-
-  auto collapseWs3 = [&](int nCells3, const std::vector<double> &qBuf, int p3,
-                         const int *startBuckets, int numStarts3, double rew2, double dFac2,
-                         double *q2Dst) noexcept {
-    for (int m = 0; m < nCells3; ++m) {
-      std::memcpy(ws3.q(m), &qBuf[static_cast<size_t>(m) * MAX_RT_VALUES_PER_BOARD],
-                  static_cast<size_t>(vpb) * sizeof(double));
-    }
-    for (int s = 0; s < numStarts3; ++s) {
-      const RtDecisionWorkspace::Choice ch3 =
-          ws3.chooseAction(s, K, transProb[static_cast<size_t>(p3)]);
-      const double v3 = ch3.any ? std::max(0.0, ch3.value) : 0.0;
-      q2Dst[rtValueIndex(p3, startBuckets[s], K)] = rew2 + dFac2 * v3;
-    }
-  };
-
-  for (int i = 0; i < nCells1; ++i) {
-    const uint8_t lc1 = ws1.computeAfterRows(board, curPiece, i, after1);
-    const int endingBucket1 = sc.bestBucket1[static_cast<size_t>(i)];
-    const int sr1 = (lc1 == 0) ? std::max(0, std::min(static_cast<int>(board.topNonEmptyRow),
-                                                      static_cast<int>(ws1.cell(i).y)))
-                               : 0;
-    OutOfTbTeacherMoveRec &mr = movesOut[static_cast<size_t>(i)];
-    std::memcpy(mr.afterRows, after1, sizeof(mr.afterRows));
-    mr.linesCleared = lc1;
-    mr.endingDasBucket = static_cast<uint8_t>(endingBucket1);
-    mr.reserved0 = 0U;
-
-    BoardKey ak1{};
-    if (encodeBoardKey(after1, ak1, sr1) && rtTb.lookup(ak1, tbRow1)) {
-      const double cont =
-          std::max(0.0, static_cast<double>(tbRow1[rtValueIndex(nextPiece, endingBucket1, K)]));
-      mr.flags = OUT_OF_TB_MOVE_FLAG_IN_TB | OUT_OF_TB_MOVE_FLAG_SUPERVISED;
-      sc.tmp1[static_cast<size_t>(i)] = {cont, cont, true};
-      anyDecisionHitTb = true;
-      continue;
-    }
-
-    const Board20 b1 = Board20::fromRows(after1);
-    const int repDas2 = dasBucketRepresentativeCharge(endingBucket1, K);
-    ws2.search(tables, b1, nextPiece, &repDas2, 1, /*forceZeroRt=*/false);
-    const int nCells2 = ws2.numCells();
-    if (nCells2 <= 0) {
-      mr.flags = OUT_OF_TB_MOVE_FLAG_TERMINAL | OUT_OF_TB_MOVE_FLAG_SUPERVISED;
-      sc.tmp1[static_cast<size_t>(i)] = {0.0, 0.0, true};
-      continue;
-    }
-    assert(nCells2 <= DAS_MAX_LOCK_MOVES);
-    if (nCells2 > DAS_MAX_LOCK_MOVES) {
-      return false;
-    }
-
-    mr.flags = OUT_OF_TB_MOVE_FLAG_SUPERVISED;
-
-    if (!use2Step) {
-      // Exact 1-step phantom-collapsed RT Bellman over ply-2 cells.
-      for (int j = 0; j < nCells2; ++j) {
-        auto &after2 = sc.afterRows2[static_cast<size_t>(j)];
-        const uint8_t lc2 = ws2.computeAfterRows(b1, nextPiece, j, after2.data());
-        const int sr2 = (lc2 == 0) ? std::max(0, std::min(static_cast<int>(b1.topNonEmptyRow),
-                                                          static_cast<int>(ws2.cell(j).y)))
-                                   : 0;
-        double *qG = &sc.q2G[static_cast<size_t>(j) * MAX_RT_VALUES_PER_BOARD];
-        double *qU = &sc.q2U[static_cast<size_t>(j) * MAX_RT_VALUES_PER_BOARD];
-        if (detail::evalRtBellmanLeaf20(after2.data(), sr2, lc2, K, disc, rtTb, nn, clampedMargin,
-                                        qG, qU)) {
-          anyDecisionHitTb = true;
-        }
-      }
-      const double contG = collapseWs2(nCells2, sc.q2G);
-      const double contU =
-          (distinctMarginPass && !anyDecisionHitTb) ? collapseWs2(nCells2, sc.q2U) : contG;
-      sc.tmp1[static_cast<size_t>(i)] = {contG, contU, false};
-      continue;
-    }
-
-    // Depth-consistent 2-step RT beam Bellman:
-    //   1. Keep all in-TB ply-2 cells at exact V_RT.
-    //   2. Rank all out-of-TB ply-2 cells globally and mask unexpanded cells with -1e30.
-    //   3. Expand top-k2 out-of-TB ply-2 cells across ALL reachable ending buckets kb2 in
-    //      bucketMask2[j] using one multi-DAS ws3.search per p3 in 0..6.
-    detail::computeBucketMasksForCells(ws2, K, sc.bucketMask2.data(), sc.bestBucket2.data());
-    sc.outCells2.clear();
-
-    for (int j = 0; j < nCells2; ++j) {
-      auto &after2 = sc.afterRows2[static_cast<size_t>(j)];
-      const uint8_t lc2 = ws2.computeAfterRows(b1, nextPiece, j, after2.data());
-      sc.lc2[static_cast<size_t>(j)] = lc2;
-      const double rew2 = REWARD_NORM_TETRIS[lc2];
-      const double dFac2 = disc.f[lc2];
-      const int sr2 = (lc2 == 0) ? std::max(0, std::min(static_cast<int>(b1.topNonEmptyRow),
-                                                        static_cast<int>(ws2.cell(j).y)))
-                                 : 0;
-      double *qG = &sc.q2G[static_cast<size_t>(j) * MAX_RT_VALUES_PER_BOARD];
-      double *qU = &sc.q2U[static_cast<size_t>(j) * MAX_RT_VALUES_PER_BOARD];
-
-      BoardKey ak2{};
-      float tbRow2[MAX_RT_VALUES_PER_BOARD];
-      if (encodeBoardKey(after2.data(), ak2, sr2) && rtTb.lookup(ak2, tbRow2)) {
-        anyDecisionHitTb = true;
-        for (int o = 0; o < vpb; ++o) {
-          const double q = rew2 + dFac2 * std::max(0.0, static_cast<double>(tbRow2[o]));
-          qG[o] = q;
-          qU[o] = q;
-        }
-      } else {
-        for (int o = 0; o < vpb; ++o) {
-          qG[o] = OUT_OF_TB_RT_BEAM_MASK_SENTINEL;
-          qU[o] = OUT_OF_TB_RT_BEAM_MASK_SENTINEL;
-        }
-        const int bestKb2 = static_cast<int>(sc.bestBucket2[static_cast<size_t>(j)]);
-        const double sc2 =
-            rew2
-            + dFac2 * evalNnNextPieceExpectedRt(nn, after2.data(), rngMode, nextPiece, bestKb2, K);
-        sc.outCells2.push_back({sc2, j});
-      }
-    }
-
-    if (!sc.outCells2.empty()) {
-      const int keep2 =
-          std::min<int>(static_cast<int>(sc.outCells2.size()), std::max(1, tier2Ply3K2));
-      auto cmpScreen = [](const RtBellmanLabelScratch::ScreenCand &a,
-                          const RtBellmanLabelScratch::ScreenCand &b) noexcept {
-        return (a.score != b.score) ? (a.score > b.score) : (a.idx < b.idx);
-      };
-      if (keep2 < static_cast<int>(sc.outCells2.size())) {
-        std::partial_sort(sc.outCells2.begin(), sc.outCells2.begin() + keep2, sc.outCells2.end(),
-                          cmpScreen);
-      } else {
-        std::sort(sc.outCells2.begin(), sc.outCells2.end(), cmpScreen);
-      }
-
-      for (int cj = 0; cj < keep2; ++cj) {
-        const int j = sc.outCells2[static_cast<size_t>(cj)].idx;
-        const uint8_t lc2 = sc.lc2[static_cast<size_t>(j)];
-        const double rew2 = REWARD_NORM_TETRIS[lc2];
-        const double dFac2 = disc.f[lc2];
-        const uint8_t mask2 = sc.bucketMask2[static_cast<size_t>(j)];
-        double *q2G = &sc.q2G[static_cast<size_t>(j) * MAX_RT_VALUES_PER_BOARD];
-        double *q2U = &sc.q2U[static_cast<size_t>(j) * MAX_RT_VALUES_PER_BOARD];
-        for (int o = 0; o < vpb; ++o) {
-          q2G[o] = rew2;
-          q2U[o] = rew2;
-        }
-
-        int startBuckets[MAX_DAS_BUCKETS];
-        int startDas3[MAX_DAS_BUCKETS];
-        int numStarts3 = 0;
-        for (int kb2 = 0; kb2 < K; ++kb2) {
-          if (((mask2 >> kb2) & 1U) != 0U) {
-            startBuckets[numStarts3] = kb2;
-            startDas3[numStarts3] = dasBucketRepresentativeCharge(kb2, K);
-            ++numStarts3;
-          }
-        }
-        if (numStarts3 == 0 || dFac2 == 0.0) {
-          continue;
-        }
-
-        const Board20 b2 = Board20::fromRows(sc.afterRows2[static_cast<size_t>(j)].data());
-        for (int p3 = 0; p3 < NUM_PIECES; ++p3) {
-          if (transProb[static_cast<size_t>(nextPiece)][static_cast<size_t>(p3)] <= 0.0) {
-            continue;
-          }
-          ws3.search(tables, b2, p3, startDas3, numStarts3, /*forceZeroRt=*/false);
-          const int nCells3 = ws3.numCells();
-          if (nCells3 <= 0) {
-            continue;
-          }
-          for (int m = 0; m < nCells3; ++m) {
-            const uint8_t lc3 = ws3.computeAfterRows(b2, p3, m, after3);
-            const int sr3 = (lc3 == 0) ? std::max(0, std::min(static_cast<int>(b2.topNonEmptyRow),
-                                                              static_cast<int>(ws3.cell(m).y)))
-                                       : 0;
-            double *q3G = &sc.q3G[static_cast<size_t>(m) * MAX_RT_VALUES_PER_BOARD];
-            double *q3U = &sc.q3U[static_cast<size_t>(m) * MAX_RT_VALUES_PER_BOARD];
-            if (detail::evalRtBellmanLeaf20(after3, sr3, lc3, K, disc, rtTb, nn, clampedMargin, q3G,
-                                            q3U)) {
-              anyDecisionHitTb = true;
-            }
-          }
-
-          collapseWs3(nCells3, sc.q3G, p3, startBuckets, numStarts3, rew2, dFac2, q2G);
-          if (distinctMarginPass && !anyDecisionHitTb) {
-            collapseWs3(nCells3, sc.q3U, p3, startBuckets, numStarts3, rew2, dFac2, q2U);
-          } else {
-            for (int s = 0; s < numStarts3; ++s) {
-              const int o = rtValueIndex(p3, startBuckets[s], K);
-              q2U[o] = q2G[o];
-            }
-          }
-        }
-      }
-    }
-
-    const double contG = collapseWs2(nCells2, sc.q2G);
-    const double contU =
-        (distinctMarginPass && !anyDecisionHitTb) ? collapseWs2(nCells2, sc.q2U) : contG;
-    sc.tmp1[static_cast<size_t>(i)] = {contG, contU, false};
+  const int K = fhTb.numDasBuckets();
+  const RngMode rngMode = fhTb.rngMode();
+  if (!isValidDasBucketCount(K)
+      || !nn.isLoaded()
+      || !nn.isHorizonNormalized
+      || !nnSupportsDasBuckets(nn, K)
+      || nn.rngMode != rngMode
+      || !nnLevelMatches(nn, fhTb.levelBand())) {
+    return false;
   }
-
-  // Apply decision-wide uniform outMargin across all sibling ply-1 moves.
-  float bestBellmanQ = 0.0f;
-  for (int i = 0; i < nCells1; ++i) {
-    OutOfTbTeacherMoveRec &mr = movesOut[static_cast<size_t>(i)];
-    const double rew1 = REWARD_NORM_TETRIS[mr.linesCleared];
-    const double dFac1 = disc.f[mr.linesCleared];
-    const auto &tm = sc.tmp1[static_cast<size_t>(i)];
-    const double cont =
-        tm.fixed ? tm.contGrounded : (anyDecisionHitTb ? tm.contGrounded : tm.contUnmargined);
-    mr.contBellman = static_cast<float>(std::max(0.0, cont));
-    mr.qBellman = static_cast<float>(std::max(0.0, rew1 + dFac1 * cont));
-    mr.qRollout = 0.0f;
-    if (i == 0 || mr.qBellman > bestBellmanQ) {
-      bestBellmanQ = mr.qBellman;
-    }
-  }
-  recOut.vParentBellman = bestBellmanQ;
-  return true;
+  const auto transProb = detail::buildTransitionProbMatrix(rngMode);
+  detail::FhBellmanScaler<FhTbType> scaler;
+  scaler.init(fhTb, outMarginNorm, curLines);
+  const bool distinctMarginPass = (!scaler.finiteMargin || scaler.clampedMargin > 0.0);
+  const detail::FhRtBellmanPolicy<FhTbType> policy{
+      fhTb, nn, scaler, rngMode, K, fhTb.terminalLines(),
+  };
+  return detail::labelDecisionRtBellmanImpl20(
+      board, curPiece, nextPiece, dasCharge, curLines, crisisTier, sourceGame, K, transProb, tables,
+      distinctMarginPass, tier2Ply3K2, policy, sc, recOut, movesOut);
 }
 
 // ---------------- Conversion to LabeledDecision20 & Tiered OutOfTbVal Evaluation ----------------
@@ -1149,11 +2116,12 @@ struct OutOfTbTeacherSplitStats {
   size_t totalSupervisedChildren = 0;
 };
 
-// Converts a frozen SRDIGT02 (or upgraded SRDIGT01) dataset into game-disjoint train and
-// validation LabeledDecision20 splits for either PlayMode::NextBox (V_RT) or PlayMode::NoNextBox.
-// Sets mv.outIdx = (NoNextBox ? curPiece : rtValueIndex(nextPiece, endingDasBucket, K)),
-// dec.sampleWeight = 1.0f, dec.boardInTb = false, dec.bestQStar = maxQ, and
-// dec.vStarDim = (NoNextBox ? NUM_PIECES : NUM_PIECES * K).
+// Converts a frozen stationary SRDIGT02 (or upgraded SRDIGT01) dataset into game-disjoint train
+// and validation LabeledDecision20 splits for PlayMode::NextBox (V_RT) or PlayMode::NoNextBox.
+// Stationary-only: returns empty outputs on finite-horizon SRDIGT03 datasets (use
+// splitOutOfTbTeacherToLabeledFh for SRDIGT03). Sets mv.outIdx = (NoNextBox ? curPiece :
+// rtValueIndex(nextPiece, endingDasBucket, K)), dec.sampleWeight = 1.0f, dec.boardInTb = false,
+// dec.bestQStar = maxQ, and dec.vStarDim = (NoNextBox ? NUM_PIECES : NUM_PIECES * K).
 inline void splitOutOfTbTeacherToLabeled(const OutOfTbTeacherDataset &ds,
                                          OutOfTbRankSource rankSource, uint32_t valMod,
                                          std::vector<LabeledDecision20> &trainOut,
@@ -1166,6 +2134,12 @@ inline void splitOutOfTbTeacherToLabeled(const OutOfTbTeacherDataset &ds,
     valTiersOut->clear();
   }
   OutOfTbTeacherSplitStats st{};
+  if (ds.isFiniteHorizon()) {
+    if (statsOut != nullptr) {
+      *statsOut = st;
+    }
+    return;
+  }
   const PlayMode mode = static_cast<PlayMode>(ds.header.playMode);
   const int K = static_cast<int>(ds.header.numDasBuckets);
   const uint8_t vStarDim =
@@ -1253,6 +2227,166 @@ inline void splitOutOfTbTeacherToLabeled(const OutOfTbTeacherDataset &ds,
   }
 }
 
+// Converts a frozen finite-horizon SRDIGT03 dataset (stored in raw NES points) into
+// horizon-normalized LabeledDecision20 splits using E[V(0, full, L)] from `fhTb` (header+dir
+// metadata only; zero slice payload reads). Returns false with diagnostic `errOut` on any
+// metadata mismatch or missing positive empty-board normalization value.
+template <typename FhTbType>
+inline bool splitOutOfTbTeacherToLabeledFh(const OutOfTbTeacherDataset &ds, const FhTbType &fhTb,
+                                           uint32_t valMod,
+                                           std::vector<LabeledDecision20> &trainOut,
+                                           std::vector<LabeledDecision20> &valOut,
+                                           std::vector<uint8_t> *valTiersOut = nullptr,
+                                           OutOfTbTeacherSplitStats *statsOut = nullptr,
+                                           std::string *errOut = nullptr) {
+  trainOut.clear();
+  valOut.clear();
+  if (valTiersOut != nullptr) {
+    valTiersOut->clear();
+  }
+  if (statsOut != nullptr) {
+    *statsOut = {};
+  }
+  if (!fhTb.isLoaded()) {
+    if (errOut != nullptr) {
+      *errOut = "FH tablebase is not loaded";
+    }
+    return false;
+  }
+  if (!outOfTbTeacherHeaderMatchesFhTb(ds, fhTb.header(), errOut)) {
+    return false;
+  }
+  const int termLines = static_cast<int>(ds.fhMeta.terminalLines);
+  const int dsMin = static_cast<int>(ds.fhMeta.minLines);
+  const int dsMax = static_cast<int>(ds.fhMeta.maxLines);
+  // Precompute E[V(0, full, L)] for every L in [dsMin .. min(termLines - 1, dsMax + 4)] so both
+  // decision slices and all non-terminal child slices L + lc < termLines normalize cleanly.
+  const int needMax = std::min(termLines - 1, dsMax + 4);
+  std::vector<double> emptyByLine(static_cast<size_t>(termLines), 0.0);
+  for (int l = dsMin; l <= needMax; ++l) {
+    const double ev = fhTb.hasLineCount(l) ? fhTb.emptyBoardValueAt(l) : MISSING_BOARD_VALUE;
+    if (!(ev > 0.0) || !std::isfinite(ev)) {
+      if (errOut != nullptr) {
+        *errOut = "FH tablebase lacks positive emptyBoardValue at L="
+                  + std::to_string(l)
+                  + " needed to normalize SRDIGT03";
+      }
+      return false;
+    }
+    emptyByLine[static_cast<size_t>(l)] = ev;
+  }
+
+  OutOfTbTeacherSplitStats st{};
+  const int K = static_cast<int>(ds.header.numDasBuckets);
+  const uint8_t vStarDim = static_cast<uint8_t>(NUM_PIECES * K);
+
+  trainOut.reserve(ds.decisions.size());
+  if (valMod > 0U) {
+    valOut.reserve(ds.decisions.size() / static_cast<size_t>(valMod) + 16U);
+    if (valTiersOut != nullptr) {
+      valTiersOut->reserve(valOut.capacity());
+    }
+  }
+
+  for (const auto &d : ds.decisions) {
+    const int curLines = static_cast<int>(d.lines);
+    if (curLines < dsMin || curLines > dsMax) {
+      if (errOut != nullptr) {
+        *errOut = "SRDIGT03 decision lineCount out of header bounds";
+      }
+      trainOut.clear();
+      valOut.clear();
+      if (valTiersOut != nullptr) {
+        valTiersOut->clear();
+      }
+      return false;
+    }
+    const double emptyCur = emptyByLine[static_cast<size_t>(curLines)];
+    const double invEmptyCur = 1.0 / emptyCur;
+
+    LabeledDecision20 dec{};
+    std::memcpy(dec.rows.data(), d.rows, sizeof(d.rows));
+    dec.curPiece = static_cast<int>(d.curPiece);
+    dec.nextPiece = static_cast<int>(d.nextPiece);
+    dec.lineCount = curLines;
+    dec.terminalLines = termLines;
+    dec.boardInTb = false;
+    dec.hasHorizon = true;
+    fillFhHorizonFeatures(curLines, termLines, dec.horizon.data());
+    for (int lc = 0; lc <= 4; ++lc) {
+      dec.stepRew[static_cast<size_t>(lc)] = fhRewardAtLines18Start(curLines, lc) * invEmptyCur;
+      const int nl = curLines + lc;
+      dec.stepContScale[static_cast<size_t>(lc)] =
+          (nl < termLines) ? (emptyByLine[static_cast<size_t>(nl)] * invEmptyCur) : 0.0;
+    }
+    dec.vStarDim = vStarDim;
+    dec.sampleWeight = 1.0f;
+
+    dec.moves.reserve(static_cast<size_t>(d.moveCount));
+    double minQ = std::numeric_limits<double>::infinity();
+    double maxQ = -std::numeric_limits<double>::infinity();
+    size_t supCnt = 0;
+    bool anyNonZeroContScale = false;
+
+    for (uint32_t k = 0; k < static_cast<uint32_t>(d.moveCount); ++k) {
+      const auto &mr = ds.moves[static_cast<size_t>(d.moveOffset + k)];
+      const int nl = curLines + static_cast<int>(mr.linesCleared);
+      const bool pastTerm = (nl >= termLines);
+
+      LabeledMoveCand20 cand{};
+      std::memcpy(cand.afterRows.data(), mr.afterRows, sizeof(mr.afterRows));
+      cand.linesCleared = mr.linesCleared;
+      cand.outIdx = static_cast<uint8_t>(
+          rtValueIndex(static_cast<int>(d.nextPiece), static_cast<int>(mr.endingDasBucket), K));
+      cand.isTerminal = ((mr.flags & OUT_OF_TB_MOVE_FLAG_TERMINAL) != 0U) || pastTerm;
+      cand.superviseChildVal = !pastTerm && ((mr.flags & OUT_OF_TB_MOVE_FLAG_SUPERVISED) != 0U);
+      cand.childValTarget =
+          pastTerm ? 0.0
+                   : (static_cast<double>(mr.contBellman) / emptyByLine[static_cast<size_t>(nl)]);
+      cand.qStar = static_cast<double>(mr.qBellman) * invEmptyCur;
+      if (cand.superviseChildVal) {
+        ++supCnt;
+      }
+      if (dec.stepContScale[cand.linesCleared] != 0.0) {
+        anyNonZeroContScale = true;
+      }
+      if (cand.qStar < minQ) {
+        minQ = cand.qStar;
+      }
+      if (cand.qStar > maxQ) {
+        maxQ = cand.qStar;
+      }
+      dec.moves.push_back(cand);
+    }
+    dec.bestQStar = dec.moves.empty() ? 0.0 : maxQ;
+    dec.hasRankingSignal = (dec.moves.size() >= 2U) && (maxQ > minQ + 1e-9) && anyNonZeroContScale;
+    if (!dec.hasRankingSignal && supCnt == 0U) {
+      continue;
+    }
+
+    if (d.crisisTier >= 1U && d.crisisTier <= 3U) {
+      ++st.tierCounts[d.crisisTier];
+    }
+    st.totalSupervisedChildren += supCnt;
+
+    const bool isVal = (valMod > 0U) && ((d.sourceGame % valMod) == 0U);
+    if (isVal) {
+      valOut.push_back(std::move(dec));
+      if (valTiersOut != nullptr) {
+        valTiersOut->push_back(d.crisisTier);
+      }
+      ++st.valCount;
+    } else {
+      trainOut.push_back(std::move(dec));
+      ++st.trainCount;
+    }
+  }
+  if (statsOut != nullptr) {
+    *statsOut = st;
+  }
+  return true;
+}
+
 struct OutOfTbValMetrics {
   double childMae = 0.0;
   double childRmse = 0.0;
@@ -1270,8 +2404,10 @@ struct OutOfTbTieredValReport {
 
 // Evaluates child continuation accuracy (against contBellman) and move-ranking accuracy (against
 // qStar) on a held-out out-of-TB validation split, broken down overall and by crisisTier 1..3.
-// Computes detail::effectiveOutIdx20(net, d, mv) per move (supporting distinct per-move
-// endingDasBucket slots in NB RT) and extracts features with net.v3Gravity().
+// Supports both stationary decisions (d.hasHorizon == false, using gamma/discountMode) and
+// finite-horizon decisions (d.hasHorizon == true, using d.stepRew / d.stepContScale and per-child
+// horizon features). Computes detail::effectiveOutIdx20(net, d, mv) per move and returns NaN
+// metrics if d.hasHorizon != net.isHorizonNormalized or any non-finite value is encountered.
 inline OutOfTbTieredValReport
 evaluateOutOfTbTeacherSplit(const TinyDasNet &net, const std::vector<LabeledDecision20> &valData,
                             const std::vector<uint8_t> &valTiers, double gamma,
@@ -1316,8 +2452,23 @@ evaluateOutOfTbTeacherSplit(const TinyDasNet &net, const std::vector<LabeledDeci
     };
     for (size_t i = begin; i < end; ++i) {
       const auto &d = valData[i];
+      if (d.hasHorizon != net.isHorizonNormalized) {
+        loc.sawNonFinite = true;
+        continue;
+      }
+      if (d.hasHorizon && (d.lineCount < 0 || d.terminalLines <= d.lineCount)) {
+        loc.sawNonFinite = true;
+        continue;
+      }
       const uint8_t tier = valTiers[i];
       const int tIdx = (tier >= 1U && tier <= 3U) ? static_cast<int>(tier) : 0;
+
+      float childHByLc[5][3];
+      if (d.hasHorizon) {
+        for (int lc = 0; lc <= 4; ++lc) {
+          fillFhHorizonFeatures(d.lineCount + lc, d.terminalLines, childHByLc[lc]);
+        }
+      }
 
       double bestTrueQ = -std::numeric_limits<double>::infinity();
       double bestPredQ = -std::numeric_limits<double>::infinity();
@@ -1330,10 +2481,19 @@ evaluateOutOfTbTeacherSplit(const TinyDasNet &net, const std::vector<LabeledDeci
           loc.sawNonFinite = true;
           continue;
         }
-        net.extractInputFeatures(mv.afterRows.data(), x);
-        const double uPred = static_cast<double>(net.forwardFeaturesOutput(x, outIdx));
-        if (!std::isfinite(uPred)) {
-          loc.sawNonFinite = true;
+        const double rewTerm =
+            d.hasHorizon ? d.stepRew[mv.linesCleared] : REWARD_NORM_TETRIS[mv.linesCleared];
+        const double contScale =
+            d.hasHorizon ? d.stepContScale[mv.linesCleared] : disc.f[mv.linesCleared];
+        const bool needForward = mv.superviseChildVal || (d.hasRankingSignal && contScale != 0.0);
+        double uPred = 0.0;
+        if (needForward) {
+          net.extractInputFeatures(mv.afterRows.data(), x,
+                                   d.hasHorizon ? childHByLc[mv.linesCleared] : nullptr);
+          uPred = static_cast<double>(net.forwardFeaturesOutput(x, outIdx));
+          if (!std::isfinite(uPred)) {
+            loc.sawNonFinite = true;
+          }
         }
         if (mv.superviseChildVal) {
           const double err = uPred - mv.childValTarget;
@@ -1346,7 +2506,7 @@ evaluateOutOfTbTeacherSplit(const TinyDasNet &net, const std::vector<LabeledDeci
           if (mv.qStar > bestTrueQ) {
             bestTrueQ = mv.qStar;
           }
-          const double pq = REWARD_NORM_TETRIS[mv.linesCleared] + disc.f[mv.linesCleared] * uPred;
+          const double pq = rewTerm + ((contScale != 0.0) ? (contScale * uPred) : 0.0);
           if (!std::isfinite(pq)) {
             loc.sawNonFinite = true;
           }

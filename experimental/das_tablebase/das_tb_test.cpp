@@ -14063,3 +14063,868 @@ TEST_CASE("SRNNF001 solver, bidirectional cache-magic, and Soft-MC negative vali
     CHECK(cr.error.find("boardId") != std::string::npos);
   }
 }
+
+TEST_CASE("SRDIGT03 finite-horizon Out-of-TB Bellman teacher: IO, labeling, terminal cutoff, "
+          "normalization, and OutOfTbVal") {
+  const std::filesystem::path tmpDir =
+      std::filesystem::temp_directory_path() / "sr_das_tb_srdigt03_test";
+  std::error_code rmEc;
+  std::filesystem::remove_all(tmpDir, rmEc);
+  std::filesystem::create_directories(tmpDir);
+  struct DirGuard {
+    std::filesystem::path p;
+    ~DirGuard() {
+      std::error_code ec;
+      std::filesystem::remove_all(p, ec);
+    }
+  } dirGuard{tmpDir};
+
+  // 0. Pin fast 3-row computeSpawnableMask20 against collides20(Board20::fromRows(...)) across
+  //    empty, partial top obstructions, and fully blocked spawn zones.
+  {
+    const std::array<std::array<uint16_t, 3>, 6> topPatterns = {{
+        {0U, 0U, 0U},
+        {0x038U, 0U, 0U},
+        {0U, 0x070U, 0U},
+        {0x0F0U, 0x0F0U, 0U},
+        {0x3FFU & ~1U, 0x3FFU & ~1U, 0x3FFU & ~1U},
+        {0x018U, 0x060U, 0x180U},
+    }};
+    for (const auto &tp : topPatterns) {
+      uint16_t rows[das::BOARD_ROWS] = {};
+      rows[0] = tp[0];
+      rows[1] = tp[1];
+      rows[2] = tp[2];
+      rows[19] = 0x155U;
+      const das::Board20 b = das::Board20::fromRows(rows);
+      const uint8_t mask = das::detail::computeSpawnableMask20(rows);
+      for (int p = 0; p < das::NUM_PIECES; ++p) {
+        const bool expected = !das::collides20(b, p, das::SPAWN_COL, das::PIECES_20[p].initialY, 0);
+        CHECK((((mask >> p) & 1U) != 0U) == expected);
+      }
+    }
+  }
+
+  das::MoveSearchConfig mc{};
+  mc.gravity = das::GRAVITY_L19;
+  mc.reactionTime = 18;
+  mc.enableQuicktaps = false;
+  const das::DasRtMoveTables tables(mc);
+  const std::vector<das::BoardKey> keys = makeFhSoftBoundaryFixtureKeys(tables);
+  REQUIRE(keys.size() >= 60U);
+
+  // Build a real 6-slice SRTBS001 (L=224..229, terminal=230, K=2) for teacher grounding.
+  const std::string fhPath = (tmpDir / "mini_fh.tbs.bin").string();
+  das::SolveFhConfig20 scfg{};
+  scfg.levelBand = 19;
+  scfg.minLines = 224;
+  scfg.maxLines = 229;
+  scfg.terminalLines = 230;
+  scfg.numDasBuckets = 2;
+  scfg.rngMode = das::RngMode::Nes;
+  scfg.move = mc;
+  scfg.numThreads = 2;
+  scfg.verbose = false;
+  const das::SolveFhResult20 sres = das::solveFh20(keys, scfg, fhPath);
+  REQUIRE(sres.ok);
+
+  das::IndexedFhDasTablebase fhTb;
+  std::string err;
+  REQUIRE(fhTb.open(fhPath, &err));
+  das::MappedFhDasTablebase fhMapped;
+  REQUIRE(fhMapped.open(fhPath, &err));
+  for (int l = 224; l <= 229; ++l) {
+    REQUIRE(fhTb.emptyBoardValueAt(l) > 0.0);
+  }
+
+  const das::TinyDasNet fhNet =
+      makeDetFhTestNet(das::NN_FEATURE_VERSION_V3, 32, 16, 14, 9101ULL, 0.70f);
+  das::TinyDasNet statNet = fhNet;
+  statNet.isHorizonNormalized = false;
+
+  // Helper to build a tiny custom 6-slice SRTBS001 with explicit board keys (for exact all-OUT,
+  // mixed-TB uniform outMargin, and strict ply-3-only re-entry verification).
+  auto makeTinyFhTb = [&](const std::string &name, const std::vector<das::BoardKey> &rawKeys,
+                          double baseVal, int numBuckets) {
+    std::vector<das::BoardKey> sorted = rawKeys;
+    std::sort(sorted.begin(), sorted.end());
+    sorted.erase(std::unique(sorted.begin(), sorted.end()), sorted.end());
+    const std::string path = (tmpDir / name).string();
+    das::TablebaseHeaderFh hdr{};
+    std::memcpy(hdr.magic, das::TABLEBASE_FH_MAGIC, 8);
+    hdr.levelBand = 19U;
+    hdr.rngMode = static_cast<uint32_t>(das::RngMode::Nes);
+    hdr.numDasBuckets = static_cast<uint32_t>(numBuckets);
+    hdr.minLines = 224U;
+    hdr.maxLines = 229U;
+    hdr.terminalLines = 230U;
+    hdr.numSlices = 6U;
+    hdr.numBoards = static_cast<uint64_t>(sorted.size());
+    das::fillHeaderFhMoveFields(hdr, mc);
+
+    das::FhTablebaseWriter writer;
+    std::string wErr;
+    REQUIRE(writer.open(path, sorted, hdr, 6U, &wErr));
+    const int vpb = das::NUM_PIECES * numBuckets;
+    std::vector<float> vals(sorted.size() * static_cast<size_t>(vpb), 0.0f);
+    for (int l = 229; l >= 224; --l) {
+      const double sliceVal = baseVal * static_cast<double>(230 - l);
+      for (size_t i = 0; i < sorted.size(); ++i) {
+        for (int o = 0; o < vpb; ++o) {
+          vals[i * static_cast<size_t>(vpb) + static_cast<size_t>(o)] =
+              static_cast<float>(sliceVal + 20.0 * static_cast<double>(o));
+        }
+      }
+      REQUIRE(writer.writeSlice(static_cast<uint32_t>(l), vals, sliceVal, nullptr, &wErr));
+    }
+    REQUIRE(writer.finalize(&wErr));
+    return path;
+  };
+
+  // 1. Pin FhBellmanScaler parity against FhRuntimeNnScaler across finite margins and +inf.
+  {
+    const double margins[4] = {0.0, 0.05, 0.25, std::numeric_limits<double>::infinity()};
+    for (double m : margins) {
+      das::detail::FhBellmanScaler<das::IndexedFhDasTablebase> bs;
+      bs.init(fhTb, m, 224);
+      das::detail::FhRuntimeNnScaler<das::IndexedFhDasTablebase> rs;
+      rs.init(&fhTb, nullptr, &fhNet, 2, das::RngMode::Nes, 0.0, m, 224);
+      for (int l = 224; l <= 233; ++l) {
+        const float *hb = bs.horizonAt(l);
+        const float *hr = rs.horizonAt(l);
+        if (l < 230) {
+          REQUIRE(hb != nullptr);
+          REQUIRE(hr != nullptr);
+          CHECK(hb[0] == doctest::Approx(hr[0]).epsilon(1e-7));
+          CHECK(hb[1] == doctest::Approx(hr[1]).epsilon(1e-7));
+          CHECK(hb[2] == doctest::Approx(hr[2]).epsilon(1e-7));
+        } else {
+          CHECK(hb == nullptr);
+        }
+        for (double ev : {-0.2, 0.0, 0.15, 0.80, 1.50}) {
+          CHECK(bs.toPtsAllOut(l, ev) == doctest::Approx(rs.toPtsAllOut(l, ev)).epsilon(1e-9));
+          CHECK(bs.toPtsGrounded(l, ev) == doctest::Approx(rs.toPtsGrounded(l, ev)).epsilon(1e-9));
+        }
+        float rowB[das::MAX_RT_VALUES_PER_BOARD] = {};
+        float rowR[das::MAX_RT_VALUES_PER_BOARD] = {};
+        bool termB = false;
+        bool termR = false;
+        CHECK(bs.lookupExact(l, true, das::EMPTY_BOARD_KEY, rowB, termB)
+              == rs.lookupExact(l, true, das::EMPTY_BOARD_KEY, rowR, termR));
+        CHECK(termB == termR);
+      }
+      if (!std::isfinite(m)) {
+        CHECK(bs.toPtsGrounded(224, 0.80) == 0.0);
+        CHECK(bs.toPtsAllOut(224, 0.80) > 0.0);
+      }
+    }
+  }
+
+  // 2. Uniform outMargin proof (all-OUT invariance + mixed IN/OUT sibling reduction vs independent
+  //    exact 1-step FH RT Bellman reference) and strict ply-3-only hasPly3TbReentryFhRt20 check.
+  das::RtBellmanLabelScratch sc;
+  {
+    uint16_t startRows[das::BOARD_ROWS] = {};
+    startRows[18] = 0x007U;
+    startRows[19] = 0x00FU;
+    const das::Board20 startBoard = das::Board20::fromRows(startRows);
+    const int curP = 4;  // T
+    const int nextP = 3; // J
+    const int dasCh = 15;
+    const int curL = 224;
+
+    uint16_t distantRows[das::BOARD_ROWS] = {};
+    for (int r = 10; r < das::BOARD_ROWS; ++r) {
+      distantRows[r] = 0x3F0U;
+    }
+    das::BoardKey distantKey{};
+    REQUIRE(das::encodeBoardKey(distantRows, distantKey));
+
+    // Discover an actual ply-2 child of ply-1 cell 0 (for mixed IN/OUT test) and an actual ply-3
+    // child (for strict ply-3-only re-entry test).
+    das::RtDecisionWorkspace wsP1, wsP2;
+    wsP1.search(tables, startBoard, curP, &dasCh, 1, false);
+    REQUIRE(wsP1.numCells() >= 4);
+    int bestBkt1[das::DAS_MAX_LOCK_MOVES];
+    das::detail::computeBestBucketForCells(wsP1, 2, bestBkt1);
+    uint16_t a1_0[das::BOARD_ROWS];
+    wsP1.computeAfterRows(startBoard, curP, 0, a1_0);
+    const das::Board20 b1_0 = das::Board20::fromRows(a1_0);
+    const int rep2_0 = das::dasBucketRepresentativeCharge(bestBkt1[0], 2);
+    wsP2.search(tables, b1_0, nextP, &rep2_0, 1, false);
+    REQUIRE(wsP2.numCells() >= 3);
+    uint16_t a2_0[das::BOARD_ROWS];
+    wsP2.computeAfterRows(b1_0, nextP, 0, a2_0);
+    das::BoardKey ply2HitKey{};
+    REQUIRE(das::encodeBoardKey(a2_0, ply2HitKey));
+
+    const std::string allOutPath = makeTinyFhTb("tiny_allout.tbs.bin", {distantKey}, 10000.0, 2);
+    const std::string mixedPath =
+        makeTinyFhTb("tiny_mixed.tbs.bin", {distantKey, ply2HitKey}, 10000.0, 2);
+    das::IndexedFhDasTablebase tbAllOut, tbMixed;
+    REQUIRE(tbAllOut.open(allOutPath, &err));
+    REQUIRE(tbMixed.open(mixedPath, &err));
+
+    // All-OUT invariance: outMargin = 0.0, 0.25, and +inf produce identical targets on every move.
+    das::OutOfTbTeacherDecisionRec r0{}, r25{}, rInf{};
+    std::vector<das::OutOfTbTeacherMoveRec> m0, m25, mInf;
+    REQUIRE(das::labelDecisionFhRtBellman20(startBoard, curP, nextP, dasCh, curL, 1U, 10U, tbAllOut,
+                                            fhNet, tables, 0.0, 0, sc, r0, m0));
+    REQUIRE(das::labelDecisionFhRtBellman20(startBoard, curP, nextP, dasCh, curL, 1U, 10U, tbAllOut,
+                                            fhNet, tables, 0.25, 0, sc, r25, m25));
+    REQUIRE(das::labelDecisionFhRtBellman20(startBoard, curP, nextP, dasCh, curL, 1U, 10U, tbAllOut,
+                                            fhNet, tables, std::numeric_limits<double>::infinity(),
+                                            0, sc, rInf, mInf));
+    REQUIRE(m0.size() == m25.size());
+    REQUIRE(m0.size() == mInf.size());
+    for (size_t i = 0; i < m0.size(); ++i) {
+      CHECK(m0[i].contBellman == doctest::Approx(m25[i].contBellman).epsilon(1e-6));
+      CHECK(m0[i].contBellman == doctest::Approx(mInf[i].contBellman).epsilon(1e-6));
+      CHECK(m0[i].qBellman == doctest::Approx(m25[i].qBellman).epsilon(1e-6));
+    }
+
+    // Mixed IN/OUT: ply-2 TB hit on sibling 0 applies uniform outMargin=0.25 across ALL siblings
+    // and matches an independent exact RtDecisionWorkspace 1-step FH RT Bellman reference.
+    das::OutOfTbTeacherDecisionRec rMix{}, rMixInf{};
+    std::vector<das::OutOfTbTeacherMoveRec> mMix, mMixInf;
+    REQUIRE(das::labelDecisionFhRtBellman20(startBoard, curP, nextP, dasCh, curL, 1U, 10U, tbMixed,
+                                            fhNet, tables, 0.25, 0, sc, rMix, mMix));
+    REQUIRE(das::labelDecisionFhRtBellman20(startBoard, curP, nextP, dasCh, curL, 1U, 10U, tbMixed,
+                                            fhNet, tables, std::numeric_limits<double>::infinity(),
+                                            0, sc, rMixInf, mMixInf));
+    const auto transProb = das::detail::buildTransitionProbMatrix(das::RngMode::Nes);
+    das::detail::FhBellmanScaler<das::IndexedFhDasTablebase> refScaler;
+    refScaler.init(tbMixed, 0.25, curL);
+    bool checkedReducedSibling = false;
+    for (size_t i = 1; i < mMix.size(); ++i) {
+      uint16_t a1[das::BOARD_ROWS];
+      const uint8_t lc1 = wsP1.computeAfterRows(startBoard, curP, static_cast<int>(i), a1);
+      const int nl1 = curL + static_cast<int>(lc1);
+      const das::Board20 b1 = das::Board20::fromRows(a1);
+      const int rep2 = das::dasBucketRepresentativeCharge(bestBkt1[i], 2);
+      wsP2.search(tables, b1, nextP, &rep2, 1, false);
+      bool sibHit = false;
+      for (int j = 0; j < wsP2.numCells(); ++j) {
+        uint16_t a2[das::BOARD_ROWS];
+        const uint8_t lc2 = wsP2.computeAfterRows(b1, nextP, j, a2);
+        const int sr2 = (lc2 == 0) ? std::max(0, std::min(static_cast<int>(b1.topNonEmptyRow),
+                                                          static_cast<int>(wsP2.cell(j).y)))
+                                   : 0;
+        if (das::detail::evalFhRtBellmanLeaf20(a2, sr2, lc2, nl1, 2, refScaler, fhNet, wsP2.q(j),
+                                               nullptr)) {
+          sibHit = true;
+        }
+      }
+      const auto chRef = wsP2.chooseAction(0, 2, transProb[static_cast<size_t>(nextP)]);
+      const double expCont = chRef.any ? std::max(0.0, chRef.value) : 0.0;
+      const double expQ = das::fhRewardAtLines18Start(curL, lc1) + expCont;
+      CHECK(mMix[i].contBellman == doctest::Approx(static_cast<float>(expCont)).epsilon(1e-4));
+      CHECK(mMix[i].qBellman == doctest::Approx(static_cast<float>(expQ)).epsilon(1e-4));
+      if (!sibHit && m0[i].contBellman > 1000.0f) {
+        CHECK(mMix[i].contBellman < m0[i].contBellman - 100.0f);
+        CHECK(mMixInf[i].contBellman <= mMix[i].contBellman);
+        checkedReducedSibling = true;
+      }
+    }
+    CHECK(checkedReducedSibling);
+
+    // Strict ply-3-only hasPly3TbReentryFhRt20 test: pick an actual ply-3 child of the top-ranked
+    // ply-1/ply-2 beam candidate that is NOT reachable at ply-1 or ply-2, put only {distantKey,
+    // ply3Key} in a tiny FH TB, and verify true on both Indexed & Mapped (and false on all-OUT).
+    CHECK(!das::hasPly3TbReentryFhRt20(startBoard, curP, nextP, dasCh, curL, tbAllOut, &fhNet,
+                                       tables, das::RngMode::Nes, 4, 4, *sc.ws1));
+    // Collect ply-1 and ply-2 keys to ensure ply3Key is strictly ply-3-only.
+    std::vector<das::BoardKey> ply12Keys;
+    for (int i = 0; i < wsP1.numCells(); ++i) {
+      uint16_t a1[das::BOARD_ROWS];
+      wsP1.computeAfterRows(startBoard, curP, i, a1);
+      das::BoardKey k1{};
+      if (das::encodeBoardKey(a1, k1)) {
+        ply12Keys.push_back(k1);
+      }
+    }
+    // Probe top ply-1 cell (as ranked by hasPly3TbReentryFhRt20) -> top ply-2 move -> ply-3 move.
+    das::detail::FhBellmanScaler<das::IndexedFhDasTablebase> probeSc;
+    probeSc.init(tbAllOut, 0.0, curL);
+    int top1 = 0;
+    double top1Score = -1.0;
+    for (int i = 0; i < wsP1.numCells(); ++i) {
+      uint16_t a1[das::BOARD_ROWS];
+      const uint8_t lc1 = wsP1.computeAfterRows(startBoard, curP, i, a1);
+      const int nl1 = curL + static_cast<int>(lc1);
+      const double sc1 = das::fhRewardAtLines18Start(curL, lc1)
+                         + probeSc.toPtsAllOut(
+                             nl1, static_cast<double>(das::evalNnPieceBucket(
+                                      fhNet, a1, nextP, bestBkt1[i], 2, probeSc.horizonAt(nl1))));
+      if (sc1 > top1Score) {
+        top1Score = sc1;
+        top1 = i;
+      }
+    }
+    uint16_t topA1[das::BOARD_ROWS];
+    const uint8_t topLc1 = wsP1.computeAfterRows(startBoard, curP, top1, topA1);
+    const das::Board20 topB1 = das::Board20::fromRows(topA1);
+    const int topRep2 = das::dasBucketRepresentativeCharge(bestBkt1[top1], 2);
+    das::DasMoveList pl2, pl3;
+    tables.searchMoves(topB1, nextP, das::DasStartState::spawn(nextP, topRep2), pl2);
+    REQUIRE(pl2.count > 0);
+    int top2 = 0;
+    int top2Bkt = 0;
+    double top2Score = -1.0;
+    uint16_t a2Tmp[das::BOARD_ROWS];
+    for (int j = 0; j < pl2.count; ++j) {
+      const auto &m2 = pl2.data[j];
+      const uint8_t lc2 = das::applyPlacement20(topB1, nextP, m2.rot, m2.x, m2.y, a2Tmp);
+      das::BoardKey k2{};
+      if (das::encodeBoardKey(a2Tmp, k2)) {
+        ply12Keys.push_back(k2);
+      }
+      const int kb2 = das::dasChargeToBucket(m2.dasChargeAfter, 2);
+      const int nl2 = curL + static_cast<int>(topLc1) + static_cast<int>(lc2);
+      const double sc2 = das::fhRewardAtLines18Start(curL + static_cast<int>(topLc1), lc2)
+                         + probeSc.toPtsAllOut(nl2, das::evalNnNextPieceExpectedRt(
+                                                        fhNet, a2Tmp, das::RngMode::Nes, nextP, kb2,
+                                                        2, probeSc.horizonAt(nl2)));
+      if (sc2 > top2Score) {
+        top2Score = sc2;
+        top2 = j;
+        top2Bkt = kb2;
+      }
+    }
+    const auto &m2Best = pl2.data[top2];
+    das::applyPlacement20(topB1, nextP, m2Best.rot, m2Best.x, m2Best.y, a2Tmp);
+    const das::Board20 topB2 = das::Board20::fromRows(a2Tmp);
+    const int rep3 = das::dasBucketRepresentativeCharge(top2Bkt, 2);
+    tables.searchMoves(topB2, 0 /*I*/, das::DasStartState::spawn(0, rep3), pl3);
+    REQUIRE(pl3.count > 0);
+    das::BoardKey ply3OnlyKey = das::EMPTY_KEY;
+    uint16_t a3Tmp[das::BOARD_ROWS];
+    for (int m = 0; m < pl3.count; ++m) {
+      const auto &m3 = pl3.data[m];
+      das::applyPlacement20(topB2, 0, m3.rot, m3.x, m3.y, a3Tmp);
+      das::BoardKey k3{};
+      if (das::encodeBoardKey(a3Tmp, k3)
+          && std::find(ply12Keys.begin(), ply12Keys.end(), k3) == ply12Keys.end()) {
+        ply3OnlyKey = k3;
+        break;
+      }
+    }
+    REQUIRE(ply3OnlyKey != das::EMPTY_KEY);
+    const std::string ply3Path =
+        makeTinyFhTb("tiny_ply3.tbs.bin", {distantKey, ply3OnlyKey}, 12000.0, 2);
+    das::IndexedFhDasTablebase tbPly3Idx;
+    das::MappedFhDasTablebase tbPly3Map;
+    REQUIRE(tbPly3Idx.open(ply3Path, &err));
+    REQUIRE(tbPly3Map.open(ply3Path, &err));
+    CHECK(das::hasPly3TbReentryFhRt20(startBoard, curP, nextP, dasCh, curL, tbPly3Idx, &fhNet,
+                                      tables, das::RngMode::Nes, 4, 4, *sc.ws1));
+    CHECK(das::hasPly3TbReentryFhRt20(startBoard, curP, nextP, dasCh, curL, tbPly3Map, &fhNet,
+                                      tables, das::RngMode::Nes, 4, 4, *sc.ws1));
+
+    // Tier-2 2-step beam mixed-TB mid-decision flip: construct a ply-3-only key strictly under a
+    // later sibling (i > 0) so early siblings evaluate with anyDecisionHitTb == false before the
+    // ply-3 hit flips it to true, verifying uniform outMargin=0.25 across ALL siblings (including
+    // earlier i == 0) vs the all-OUT baseline.
+    {
+      const int lateSib = (top1 > 0) ? top1 : 1;
+      uint16_t lateA1[das::BOARD_ROWS];
+      wsP1.computeAfterRows(startBoard, curP, lateSib, lateA1);
+      const das::Board20 lateB1 = das::Board20::fromRows(lateA1);
+      const int lateRep2 = das::dasBucketRepresentativeCharge(bestBkt1[lateSib], 2);
+      das::RtDecisionWorkspace wsLate2;
+      wsLate2.search(tables, lateB1, nextP, &lateRep2, 1, false);
+      REQUIRE(wsLate2.numCells() > 0);
+      uint16_t lateA2[das::BOARD_ROWS];
+      wsLate2.computeAfterRows(lateB1, nextP, 0, lateA2);
+      const das::Board20 lateB2 = das::Board20::fromRows(lateA2);
+      int lateBestBkt2[das::DAS_MAX_LOCK_MOVES];
+      das::detail::computeBestBucketForCells(wsLate2, 2, lateBestBkt2);
+      const int lateRep3 = das::dasBucketRepresentativeCharge(lateBestBkt2[0], 2);
+      das::DasMoveList latePl3;
+      tables.searchMoves(lateB2, 0 /*I*/, das::DasStartState::spawn(0, lateRep3), latePl3);
+      REQUIRE(latePl3.count > 0);
+      das::BoardKey latePly3Key = das::EMPTY_KEY;
+      uint16_t lateA3[das::BOARD_ROWS];
+      for (int m = 0; m < latePl3.count; ++m) {
+        const auto &m3 = latePl3.data[m];
+        das::applyPlacement20(lateB2, 0, m3.rot, m3.x, m3.y, lateA3);
+        das::BoardKey k3{};
+        if (das::encodeBoardKey(lateA3, k3)
+            && std::find(ply12Keys.begin(), ply12Keys.end(), k3) == ply12Keys.end()) {
+          latePly3Key = k3;
+          break;
+        }
+      }
+      REQUIRE(latePly3Key != das::EMPTY_KEY);
+      const std::string latePath =
+          makeTinyFhTb("tiny_late_ply3.tbs.bin", {distantKey, latePly3Key}, 10000.0, 2);
+      das::IndexedFhDasTablebase tbLatePly3;
+      REQUIRE(tbLatePly3.open(latePath, &err));
+
+      das::OutOfTbTeacherDecisionRec r2AllOut{}, r2LateMix{};
+      std::vector<das::OutOfTbTeacherMoveRec> m2AllOut, m2LateMix;
+      REQUIRE(das::labelDecisionFhRtBellman20(startBoard, curP, nextP, dasCh, curL, 2U, 11U,
+                                              tbAllOut, fhNet, tables, 0.25, 64, sc, r2AllOut,
+                                              m2AllOut));
+      REQUIRE(das::labelDecisionFhRtBellman20(startBoard, curP, nextP, dasCh, curL, 2U, 11U,
+                                              tbLatePly3, fhNet, tables, 0.25, 64, sc, r2LateMix,
+                                              m2LateMix));
+      REQUIRE(m2AllOut.size() == m2LateMix.size());
+      // Even sibling 0 (evaluated BEFORE lateSib flipped anyDecisionHitTb) must be margined down!
+      CHECK(m2LateMix[0].contBellman < m2AllOut[0].contBellman - 100.0f);
+    }
+  }
+
+  // 3. labelDecisionFhRtBellman20 exact terminal cutoffs (ply-1, ply-2, ply-3), genuine ply-1
+  //    top-out (L + lc < terminalLines), negative guards, and 4-decision dataset assembly.
+  das::OutOfTbTeacherDataset ds{};
+  {
+    // Board A: 4-row-ready Tetris well at L=227 with curPiece=I (0) -> 4-line clear hits L=231
+    // (>= 230) so contBellman == 0.0, qBellman == fhRewardAtLines18Start(227, 4), and
+    // SUPERVISED is clear while IN_TB | TERMINAL are set.
+    uint16_t wellRows[das::BOARD_ROWS] = {};
+    for (int r = 16; r < 20; ++r) {
+      wellRows[r] = static_cast<uint16_t>(das::FULL_ROW_MASK & ~1U);
+    }
+    const das::Board20 bWell = das::Board20::fromRows(wellRows);
+    das::OutOfTbTeacherDecisionRec recWell{};
+    std::vector<das::OutOfTbTeacherMoveRec> movesWell;
+    REQUIRE(das::labelDecisionFhRtBellman20(bWell, 0 /*I*/, 4 /*T*/, 16, 227, /*tier=*/1U,
+                                            /*sourceGame=*/0U, fhTb, fhNet, tables, 0.05, 3, sc,
+                                            recWell, movesWell));
+    CHECK(recWell.lines == 227U);
+    CHECK(recWell.crisisTier == 1U);
+    REQUIRE(!movesWell.empty());
+    bool foundTetrisCutoff = false;
+    for (const auto &mv : movesWell) {
+      if (mv.linesCleared == 4U) {
+        foundTetrisCutoff = true;
+        CHECK(mv.contBellman == 0.0f);
+        CHECK(std::abs(mv.qBellman - static_cast<float>(das::fhRewardAtLines18Start(227, 4)))
+              < 1e-2f);
+        CHECK((mv.flags & das::OUT_OF_TB_MOVE_FLAG_TERMINAL) != 0U);
+        CHECK((mv.flags & das::OUT_OF_TB_MOVE_FLAG_IN_TB) != 0U);
+        CHECK((mv.flags & das::OUT_OF_TB_MOVE_FLAG_SUPERVISED) == 0U);
+      }
+    }
+    CHECK(foundTetrisCutoff);
+
+    // Ply-2 and ply-3 terminal cutoffs:
+    //   - At L=228 with 2-row well (curPiece=O, nextPiece=I): ply-1 doesn't reach 230, ply-2 I
+    //     clears 2+ lines hitting L>=230 -> exact continuation 0.0 past horizon.
+    //   - At L=225 in Tier 2 (2-step beam), 3-ply clears can cross 230 with finite non-negative Q.
+    {
+      uint16_t well2Rows[das::BOARD_ROWS] = {};
+      well2Rows[18] = static_cast<uint16_t>(das::FULL_ROW_MASK & ~1U);
+      well2Rows[19] = static_cast<uint16_t>(das::FULL_ROW_MASK & ~1U);
+      const das::Board20 bWell2 = das::Board20::fromRows(well2Rows);
+      das::OutOfTbTeacherDecisionRec rP2{}, rP3{};
+      std::vector<das::OutOfTbTeacherMoveRec> mP2, mP3;
+      REQUIRE(das::labelDecisionFhRtBellman20(bWell2, 1 /*O*/, 0 /*I*/, 16, 228, 1U, 90U, fhTb,
+                                              fhNet, tables, 0.05, 0, sc, rP2, mP2));
+      CHECK(rP2.vParentBellman > 0.0f);
+      CHECK(rP2.vParentBellman <= static_cast<float>(das::fhTheoreticalMaxScore(228, 230, 0.0)));
+      REQUIRE(das::labelDecisionFhRtBellman20(bWell2, 1 /*O*/, 0 /*I*/, 16, 225, 2U, 91U, fhTb,
+                                              fhNet, tables, 0.05, 3, sc, rP3, mP3));
+      CHECK(rP3.vParentBellman > 0.0f);
+      CHECK(rP3.vParentBellman <= static_cast<float>(das::fhTheoreticalMaxScore(225, 230, 0.0)));
+    }
+
+    // Genuine ply-1 top-out (L + lc < terminalLines): stack rows 2..19 leaving cols 4..5 open in
+    // rows 0..1; dropping O (piece 1) at the spawn column fills rows 0..1 and blocks nextPiece
+    // spawn (nCells2 == 0) at L=224 -> TERMINAL | SUPERVISED (NOT IN_TB), contBellman == 0.0.
+    {
+      uint16_t topOutRows[das::BOARD_ROWS] = {};
+      for (int r = 2; r < das::BOARD_ROWS; ++r) {
+        topOutRows[r] = static_cast<uint16_t>(das::FULL_ROW_MASK & ~1U);
+      }
+      const das::Board20 bTop = das::Board20::fromRows(topOutRows);
+      das::OutOfTbTeacherDecisionRec recTop{};
+      std::vector<das::OutOfTbTeacherMoveRec> mvsTop;
+      REQUIRE(das::labelDecisionFhRtBellman20(bTop, 1 /*O*/, 4 /*T*/, 16, 224, 1U, 92U, fhTb, fhNet,
+                                              tables, 0.05, 0, sc, recTop, mvsTop));
+      bool foundGenuineTopOut = false;
+      for (const auto &mv : mvsTop) {
+        if ((mv.flags & das::OUT_OF_TB_MOVE_FLAG_TERMINAL) != 0U
+            && (mv.flags & das::OUT_OF_TB_MOVE_FLAG_SUPERVISED) != 0U
+            && (mv.flags & das::OUT_OF_TB_MOVE_FLAG_IN_TB) == 0U) {
+          foundGenuineTopOut = true;
+          CHECK(mv.contBellman == 0.0f);
+          CHECK(mv.linesCleared == 0U);
+        }
+      }
+      CHECK(foundGenuineTopOut);
+      // Verify splitter keeps superviseChildVal=true & childValTarget=0.0 on genuine top-out!
+      das::OutOfTbTeacherDataset topDs{};
+      recTop.moveOffset = 0U;
+      topDs.decisions.push_back(recTop);
+      topDs.moves = mvsTop;
+      das::setOutOfTbTeacherHeaderFh(topDs, fhTb.header(), 12345ULL);
+      std::vector<das::LabeledDecision20> trTop, vaTop;
+      REQUIRE(das::splitOutOfTbTeacherToLabeledFh(topDs, fhTb, /*valMod=*/0U, trTop, vaTop, nullptr,
+                                                  nullptr, &err));
+      REQUIRE(trTop.size() == 1U);
+      CHECK(vaTop.empty());
+      bool checkedSupTopOut = false;
+      for (const auto &mv : trTop[0].moves) {
+        if (mv.isTerminal && mv.superviseChildVal) {
+          CHECK(mv.childValTarget == 0.0);
+          checkedSupTopOut = true;
+        }
+      }
+      CHECK(checkedSupTopOut);
+    }
+
+    // Board B: Messy 2-hole board at L=224 (far from terminal) labeled across T1 & T2.
+    uint16_t messyRows[das::BOARD_ROWS] = {};
+    messyRows[19] = 0b1101101110U;
+    messyRows[18] = 0b1111111100U;
+    messyRows[17] = 0b0111101100U;
+    const das::Board20 bMessy = das::Board20::fromRows(messyRows);
+    das::OutOfTbTeacherDecisionRec recT1{}, recT2{}, recT2ZeroMargin{};
+    std::vector<das::OutOfTbTeacherMoveRec> mvT1, mvT2, mvT2Zero;
+    REQUIRE(das::labelDecisionFhRtBellman20(bMessy, 5 /*S*/, 6 /*Z*/, 16, 224, /*tier=*/1U,
+                                            /*sourceGame=*/1U, fhTb, fhNet, tables, 0.05, 3, sc,
+                                            recT1, mvT1));
+    REQUIRE(das::labelDecisionFhRtBellman20(bMessy, 5 /*S*/, 6 /*Z*/, 16, 224, /*tier=*/2U,
+                                            /*sourceGame=*/2U, fhTb, fhNet, tables, 0.05, 3, sc,
+                                            recT2, mvT2));
+    REQUIRE(das::labelDecisionFhRtBellman20(bMessy, 5 /*S*/, 6 /*Z*/, 16, 224, /*tier=*/2U,
+                                            /*sourceGame=*/3U, fhTb, fhNet, tables, 0.0, 3, sc,
+                                            recT2ZeroMargin, mvT2Zero));
+    CHECK(recT1.lines == 224U);
+    CHECK(recT2.lines == 224U);
+    CHECK(mvT1.size() == mvT2.size());
+    CHECK(recT1.vParentBellman > 0.0f);
+    CHECK(recT2.vParentBellman > 0.0f);
+
+    // Negative guards on labelDecisionFhRtBellman20 (statNet, OOB line, bad tier, bad outMargin).
+    das::OutOfTbTeacherDecisionRec badRec{};
+    std::vector<das::OutOfTbTeacherMoveRec> badMvs;
+    CHECK(!das::labelDecisionFhRtBellman20(bMessy, 5, 6, 16, 224, 1U, 0U, fhTb, statNet, tables,
+                                           0.05, 3, sc, badRec, badMvs));
+    CHECK(!das::labelDecisionFhRtBellman20(bMessy, 5, 6, 16, 220, 1U, 0U, fhTb, fhNet, tables, 0.05,
+                                           3, sc, badRec, badMvs));
+    CHECK(!das::labelDecisionFhRtBellman20(bMessy, 5, 6, 16, 224, 4U, 0U, fhTb, fhNet, tables, 0.05,
+                                           3, sc, badRec, badMvs));
+    CHECK(!das::labelDecisionFhRtBellman20(bMessy, 5, 6, 16, 224, 1U, 0U, fhTb, fhNet, tables,
+                                           -0.01, 3, sc, badRec, badMvs));
+    CHECK(!das::labelDecisionFhRtBellman20(bMessy, 5, 6, 16, 224, 1U, 0U, fhTb, fhNet, tables, 1.01,
+                                           3, sc, badRec, badMvs));
+    CHECK(!das::labelDecisionFhRtBellman20(bMessy, 5, 6, 16, 224, 1U, 0U, fhTb, fhNet, tables,
+                                           std::numeric_limits<double>::quiet_NaN(), 3, sc, badRec,
+                                           badMvs));
+
+    // hasPly3TbReentryFhRt20: true when terminal clear is reachable at L=229, false on deep
+    // unreachable 10-hole board at L=224.
+    CHECK(das::hasPly3TbReentryFhRt20(bWell, 0, 4, 16, 229, fhTb, &fhNet, tables, das::RngMode::Nes,
+                                      4, 4, *sc.ws1));
+    uint16_t deepHoleRows[das::BOARD_ROWS] = {};
+    for (int r = 10; r < 20; ++r) {
+      deepHoleRows[r] = static_cast<uint16_t>((r % 2 == 0) ? 0b1010101010U : 0b0101010101U);
+    }
+    CHECK(!das::hasPly3TbReentryFhRt20(das::Board20::fromRows(deepHoleRows), 5, 6, 0, 224, fhTb,
+                                       &fhNet, tables, das::RngMode::Nes, 4, 4, *sc.ws1));
+
+    // Assemble a 4-decision SRDIGT03 dataset across multiple sourceGames & tiers.
+    auto appendDec = [&](das::OutOfTbTeacherDecisionRec &r,
+                         const std::vector<das::OutOfTbTeacherMoveRec> &ms) {
+      r.moveOffset = static_cast<uint32_t>(ds.moves.size());
+      ds.decisions.push_back(r);
+      ds.moves.insert(ds.moves.end(), ms.begin(), ms.end());
+    };
+    appendDec(recWell, movesWell);
+    appendDec(recT1, mvT1);
+    appendDec(recT2, mvT2);
+    recT2ZeroMargin.crisisTier = 3U;
+    appendDec(recT2ZeroMargin, mvT2Zero);
+  }
+
+  // 4. SRDIGT03 write + reload round-trip, corrupt on-disk header rejections, and cross-regime
+  //    header matching checks.
+  das::setOutOfTbTeacherHeaderFh(ds, fhTb.header(), 65000001ULL);
+
+  const std::string sr3Path = (tmpDir / "fh_teacher.srdigt03.bin").string();
+  REQUIRE(das::writeOutOfTbTeacherDataset(sr3Path, ds, &err));
+
+  das::OutOfTbTeacherDataset loaded{};
+  REQUIRE(das::loadOutOfTbTeacherDataset(sr3Path, loaded, &err));
+  REQUIRE(loaded.isFiniteHorizon());
+  CHECK(loaded.fhMeta.minLines == 224U);
+  CHECK(loaded.fhMeta.maxLines == 229U);
+  CHECK(loaded.fhMeta.terminalLines == 230U);
+  CHECK(loaded.decisions.size() == ds.decisions.size());
+  CHECK(loaded.moves.size() == ds.moves.size());
+  CHECK(std::memcmp(loaded.decisions.data(), ds.decisions.data(),
+                    ds.decisions.size() * sizeof(das::OutOfTbTeacherDecisionRec))
+        == 0);
+  CHECK(std::memcmp(loaded.moves.data(), ds.moves.data(),
+                    ds.moves.size() * sizeof(das::OutOfTbTeacherMoveRec))
+        == 0);
+
+  // Corrupt on-disk SRDIGT03 files: loadOutOfTbTeacherDataset must reject each and preserve dsOut
+  // transactionally.
+  {
+    std::ifstream rawIn(sr3Path, std::ios::binary);
+    std::vector<char> origBytes((std::istreambuf_iterator<char>(rawIn)),
+                                std::istreambuf_iterator<char>());
+    REQUIRE(origBytes.size() >= sizeof(das::OutOfTbTeacherHeaderV3));
+
+    auto expectCorruptRejected = [&](const std::string &tag,
+                                     const std::function<void(std::vector<char> &)> &mutate) {
+      std::vector<char> buf = origBytes;
+      mutate(buf);
+      const std::string badPath = (tmpDir / ("corrupt_" + tag + ".bin")).string();
+      {
+        std::ofstream out(badPath, std::ios::binary);
+        out.write(buf.data(), static_cast<std::streamsize>(buf.size()));
+        REQUIRE(out.good());
+      }
+      das::OutOfTbTeacherDataset probe = loaded;
+      std::string loadErr;
+      CHECK_MESSAGE(!das::loadOutOfTbTeacherDataset(badPath, probe, &loadErr),
+                    "Expected corrupt SRDIGT03 rejection for: " << tag);
+      CHECK(probe.decisions.size() == loaded.decisions.size());
+      CHECK(probe.fhMeta.terminalLines == loaded.fhMeta.terminalLines);
+    };
+
+    auto mutateHdr = [&](auto fn) {
+      return [fn](std::vector<char> &buf) {
+        das::OutOfTbTeacherHeaderV3 h{};
+        std::memcpy(&h, buf.data(), sizeof(h));
+        fn(h);
+        std::memcpy(buf.data(), &h, sizeof(h));
+      };
+    };
+
+    expectCorruptRejected("reserved1",
+                          mutateHdr([](das::OutOfTbTeacherHeaderV3 &h) { h.reserved1 = 1U; }));
+    expectCorruptRejected("reserved0",
+                          mutateHdr([](das::OutOfTbTeacherHeaderV3 &h) { h.base.reserved0 = 1U; }));
+    expectCorruptRejected("gamma",
+                          mutateHdr([](das::OutOfTbTeacherHeaderV3 &h) { h.base.gamma = 0.975; }));
+    expectCorruptRejected("discountMode", mutateHdr([](das::OutOfTbTeacherHeaderV3 &h) {
+                            h.base.discountMode =
+                                static_cast<uint32_t>(das::DiscountMode::PerPiece);
+                          }));
+    expectCorruptRejected("playMode", mutateHdr([](das::OutOfTbTeacherHeaderV3 &h) {
+                            h.base.playMode = static_cast<uint32_t>(das::PlayMode::NoNextBox);
+                          }));
+    expectCorruptRejected("level29",
+                          mutateHdr([](das::OutOfTbTeacherHeaderV3 &h) { h.base.level = 29U; }));
+    expectCorruptRejected("invertedBounds", mutateHdr([](das::OutOfTbTeacherHeaderV3 &h) {
+                            h.minLines = 229U;
+                            h.maxLines = 224U;
+                          }));
+    expectCorruptRejected("maxGeTerm", mutateHdr([](das::OutOfTbTeacherHeaderV3 &h) {
+                            h.maxLines = h.terminalLines;
+                          }));
+    expectCorruptRejected("termZero",
+                          mutateHdr([](das::OutOfTbTeacherHeaderV3 &h) { h.terminalLines = 0U; }));
+    expectCorruptRejected("rolloutHorizon", mutateHdr([](das::OutOfTbTeacherHeaderV3 &h) {
+                            h.base.rolloutHorizon = 10U;
+                          }));
+    expectCorruptRejected("truncatedHdr", [](std::vector<char> &buf) { buf.resize(96U); });
+    expectCorruptRejected("linesBelowMin", [](std::vector<char> &buf) {
+      das::OutOfTbTeacherDecisionRec d0{};
+      std::memcpy(&d0, buf.data() + sizeof(das::OutOfTbTeacherHeaderV3), sizeof(d0));
+      d0.lines = 223U;
+      std::memcpy(buf.data() + sizeof(das::OutOfTbTeacherHeaderV3), &d0, sizeof(d0));
+    });
+  }
+
+  // Header matching & cross-regime rejections (including distinguishing SRDIGT03 vs corrupt magic).
+  CHECK(das::outOfTbTeacherHeaderMatchesFhTb(loaded, fhTb.header(), &err));
+  das::TablebaseHeaderV4 dummyRtHdr{};
+  dummyRtHdr.level = 19U;
+  dummyRtHdr.rngMode = static_cast<uint32_t>(das::RngMode::Nes);
+  dummyRtHdr.numDasBuckets = 2U;
+  CHECK(!das::outOfTbTeacherHeaderMatchesRtTb(loaded.header, dummyRtHdr, &err));
+  CHECK(err.find("SRDIGT03") != std::string::npos);
+  das::OutOfTbTeacherHeaderV2 zeroHdr{};
+  CHECK(!das::outOfTbTeacherHeaderMatchesRtTb(zeroHdr, dummyRtHdr, &err));
+  CHECK(err.find("SRDIGT03") == std::string::npos);
+
+  das::NnbTablebaseHeader dummyNnbHdr{};
+  dummyNnbHdr.level = 19U;
+  CHECK(!das::outOfTbTeacherHeaderMatchesNnbTb(loaded.header, dummyNnbHdr, &err));
+  CHECK(err.find("SRDIGT03") != std::string::npos);
+  CHECK(!das::outOfTbTeacherHeaderMatchesNnbTb(zeroHdr, dummyNnbHdr, &err));
+  CHECK(err.find("SRDIGT03") == std::string::npos);
+
+  // Stationary dataset and inverted-bounds in-memory dataset rejected by MatchesFhTb.
+  das::OutOfTbTeacherDataset statDs = loaded;
+  statDs.fhMeta = {};
+  std::memcpy(statDs.header.magic, das::OUT_OF_TB_TEACHER_V2_MAGIC, 8);
+  statDs.header.version = das::OUT_OF_TB_TEACHER_V2_VERSION;
+  CHECK(!das::outOfTbTeacherHeaderMatchesFhTb(statDs, fhTb.header(), &err));
+  CHECK(err.find("SRDIGT03") != std::string::npos);
+  das::OutOfTbTeacherDataset invBoundsDs = loaded;
+  invBoundsDs.fhMeta.minLines = 228U;
+  invBoundsDs.fhMeta.maxLines = 225U;
+  CHECK(!das::outOfTbTeacherHeaderMatchesFhTb(invBoundsDs, fhTb.header(), &err));
+
+  // Mismatched terminalLines / uncovered minLines rejected by outOfTbTeacherHeaderMatchesFhTb.
+  das::TablebaseHeaderFh badFhHdr = fhTb.header();
+  badFhHdr.terminalLines = 229U;
+  CHECK(!das::outOfTbTeacherHeaderMatchesFhTb(loaded, badFhHdr, &err));
+  badFhHdr = fhTb.header();
+  badFhHdr.minLines = 225U;
+  CHECK(!das::outOfTbTeacherHeaderMatchesFhTb(loaded, badFhHdr, &err));
+
+  // Out-of-range d.lines and non-zero rolloutCount rejected by writeOutOfTbTeacherDataset.
+  das::OutOfTbTeacherDataset badLines = ds;
+  badLines.decisions[0].lines = 230U;
+  CHECK(!das::writeOutOfTbTeacherDataset((tmpDir / "bad_lines.bin").string(), badLines, &err));
+  CHECK(err.find("Out-of-range lines") != std::string::npos);
+  das::OutOfTbTeacherDataset badRollout = ds;
+  badRollout.header.rolloutCount = 8U;
+  CHECK(!das::writeOutOfTbTeacherDataset((tmpDir / "bad_rollout.bin").string(), badRollout, &err));
+
+  // Stationary splitter refuses SRDIGT03 cleanly (empty outputs).
+  {
+    std::vector<das::LabeledDecision20> stTr, stVa;
+    das::splitOutOfTbTeacherToLabeled(loaded, das::OutOfTbRankSource::Bellman, 2U, stTr, stVa);
+    CHECK(stTr.empty());
+    CHECK(stVa.empty());
+  }
+
+  // 5. splitOutOfTbTeacherToLabeledFh (Indexed & Mapped, exact normalized targets, negative
+  //    checks) + evaluateOutOfTbTeacherSplit (1T==4T, NaN on stationary net) + mixed training.
+  {
+    das::IndexedFhDasTablebase unloadedTb;
+    std::vector<das::LabeledDecision20> badTr, badVa;
+    CHECK(!das::splitOutOfTbTeacherToLabeledFh(loaded, unloadedTb, 2U, badTr, badVa, nullptr,
+                                               nullptr, &err));
+    CHECK(!das::splitOutOfTbTeacherToLabeledFh(statDs, fhMapped, 2U, badTr, badVa, nullptr, nullptr,
+                                               &err));
+  }
+
+  std::vector<das::LabeledDecision20> trFh, vaFh, trMap, vaMap;
+  std::vector<uint8_t> vaTiers;
+  das::OutOfTbTeacherSplitStats stFh{};
+  REQUIRE(das::splitOutOfTbTeacherToLabeledFh(loaded, fhTb, /*valMod=*/2U, trFh, vaFh, &vaTiers,
+                                              &stFh, &err));
+  REQUIRE(das::splitOutOfTbTeacherToLabeledFh(loaded, fhMapped, /*valMod=*/2U, trMap, vaMap,
+                                              nullptr, nullptr, &err));
+  REQUIRE(trFh.size() == 2U); // sourceGame 1, 3
+  REQUIRE(vaFh.size() == 2U); // sourceGame 0, 2
+  CHECK(trMap.size() == trFh.size());
+  CHECK(vaMap.size() == vaFh.size());
+  CHECK(stFh.tierCounts[1] == 2U);
+  CHECK(stFh.tierCounts[2] == 1U);
+  CHECK(stFh.tierCounts[3] == 1U);
+
+  // Verify exact normalization on both terminal-crossing (vaFh[0] at L=227) and non-terminal
+  // (trFh[0] at L=224) moves.
+  const auto &dWell = vaFh[0];
+  CHECK(dWell.hasHorizon);
+  CHECK(dWell.lineCount == 227);
+  CHECK(dWell.terminalLines == 230);
+  CHECK(!dWell.boardInTb);
+  const double e227 = fhTb.emptyBoardValueAt(227);
+  const double e229 = fhTb.emptyBoardValueAt(229);
+  CHECK(std::abs(dWell.stepRew[4] - das::fhRewardAtLines18Start(227, 4) / e227) < 1e-12);
+  CHECK(std::abs(dWell.stepContScale[2] - (e229 / e227)) < 1e-12);
+  CHECK(dWell.stepContScale[3] == 0.0); // 227 + 3 >= 230
+  CHECK(dWell.stepContScale[4] == 0.0); // 227 + 4 >= 230
+  const auto &rawWellDec = loaded.decisions[0];
+  for (size_t k = 0; k < dWell.moves.size(); ++k) {
+    const auto &mv = dWell.moves[k];
+    const auto &rm = loaded.moves[static_cast<size_t>(rawWellDec.moveOffset) + k];
+    CHECK(mv.qStar == doctest::Approx(static_cast<double>(rm.qBellman) / e227).epsilon(1e-9));
+    if (mv.linesCleared >= 3U) {
+      CHECK(!mv.superviseChildVal);
+      CHECK(mv.isTerminal);
+      CHECK(mv.childValTarget == 0.0);
+    } else {
+      const double eChild = fhTb.emptyBoardValueAt(227 + static_cast<int>(mv.linesCleared));
+      CHECK(mv.childValTarget
+            == doctest::Approx(static_cast<double>(rm.contBellman) / eChild).epsilon(1e-9));
+    }
+  }
+
+  // K = 3 (21-output) FH round-trip + split + OutOfTbVal verification.
+  {
+    const std::string k3Path = makeTinyFhTb("tiny_k3.tbs.bin", {das::EMPTY_BOARD_KEY}, 14000.0, 3);
+    das::IndexedFhDasTablebase tbK3;
+    REQUIRE(tbK3.open(k3Path, &err));
+    const das::TinyDasNet fhNetK3 =
+        makeDetFhTestNet(das::NN_FEATURE_VERSION_V3, 24, 12, 21, 9303ULL, 0.65f);
+    uint16_t k3Rows[das::BOARD_ROWS] = {};
+    k3Rows[19] = 0x0FFU;
+    k3Rows[18] = 0x07FU;
+    das::OutOfTbTeacherDecisionRec recK3{};
+    std::vector<das::OutOfTbTeacherMoveRec> mvsK3;
+    REQUIRE(das::labelDecisionFhRtBellman20(das::Board20::fromRows(k3Rows), 4, 2, 16, 224, 1U, 0U,
+                                            tbK3, fhNetK3, tables, 0.05, 0, sc, recK3, mvsK3));
+    REQUIRE(!mvsK3.empty());
+    das::OutOfTbTeacherDataset dsK3{};
+    recK3.moveOffset = 0U;
+    dsK3.decisions.push_back(recK3);
+    dsK3.moves = mvsK3;
+    das::setOutOfTbTeacherHeaderFh(dsK3, tbK3.header(), 65000099ULL);
+    const std::string k3Out = (tmpDir / "k3_teacher.srdigt03.bin").string();
+    REQUIRE(das::writeOutOfTbTeacherDataset(k3Out, dsK3, &err));
+    das::OutOfTbTeacherDataset loadedK3{};
+    REQUIRE(das::loadOutOfTbTeacherDataset(k3Out, loadedK3, &err));
+    CHECK(loadedK3.header.numDasBuckets == 3U);
+    std::vector<das::LabeledDecision20> trK3, vaK3;
+    std::vector<uint8_t> vaTiersK3;
+    REQUIRE(das::splitOutOfTbTeacherToLabeledFh(loadedK3, tbK3, 1U, trK3, vaK3, &vaTiersK3, nullptr,
+                                                &err));
+    REQUIRE(vaK3.size() == 1U);
+    CHECK(vaK3[0].vStarDim == 21U);
+    const auto repK3 = das::evaluateOutOfTbTeacherSplit(fhNetK3, vaK3, vaTiersK3, 1.0,
+                                                        das::DiscountMode::PerLine, 1);
+    CHECK(std::isfinite(repK3.all.childMae));
+    CHECK(repK3.all.children > 0U);
+  }
+
+  // evaluateOutOfTbTeacherSplit: 1T == 4T finite on SRNNF001, NaN on mismatched SRNNV001.
+  const auto rep1 =
+      das::evaluateOutOfTbTeacherSplit(fhNet, vaFh, vaTiers, 1.0, das::DiscountMode::PerLine, 1);
+  const auto rep4 =
+      das::evaluateOutOfTbTeacherSplit(fhNet, vaFh, vaTiers, 1.0, das::DiscountMode::PerLine, 4);
+  CHECK(std::isfinite(rep1.all.childMae));
+  CHECK(rep1.all.children > 0U);
+  CHECK(std::abs(rep1.all.childMae - rep4.all.childMae) < 1e-12);
+  CHECK(std::abs(rep1.all.top1Pct - rep4.all.top1Pct) < 1e-12);
+  const auto repBad =
+      das::evaluateOutOfTbTeacherSplit(statNet, vaFh, vaTiers, 1.0, das::DiscountMode::PerLine, 1);
+  CHECK(std::isnan(repBad.all.childMae));
+
+  // Training SRNNF001 on SRDIGT03 decisions is deterministic 1T == 4T and reduces OutOfTbVal MAE.
+  das::NnTrainConfig20 tcfg{};
+  tcfg.featureVersion = das::NN_FEATURE_VERSION_V3;
+  tcfg.level = 19U;
+  tcfg.h1 = 32;
+  tcfg.h2 = 16;
+  tcfg.outDim = 14;
+  tcfg.isHorizonNormalized = true;
+  tcfg.epochs = 12;
+  tcfg.batchSize = 4;
+  tcfg.lr = 3e-3;
+  tcfg.huberDelta = 0.08;
+  tcfg.temperature = 0.05;
+  tcfg.valWeight = 44.0;
+  tcfg.childValWeight = 44.0;
+  tcfg.rankWeight = 4.0;
+  tcfg.selectBestOnVal = false;
+  tcfg.seed = 4242ULL;
+  tcfg.verbose = false;
+
+  std::vector<das::LabeledDecision20> allTrain = trFh;
+  allTrain.insert(allTrain.end(), vaFh.begin(), vaFh.end());
+  const auto repBefore = das::evaluateOutOfTbTeacherSplit(fhNet, allTrain, {1U, 3U, 1U, 2U}, 1.0,
+                                                          das::DiscountMode::PerLine, 1);
+  tcfg.numThreads = 1;
+  const das::TinyDasNet tr1 = das::trainTinyDasNet(allTrain, {}, das::RngMode::Nes, tcfg, &fhNet);
+  tcfg.numThreads = 4;
+  const das::TinyDasNet tr4 = das::trainTinyDasNet(allTrain, {}, das::RngMode::Nes, tcfg, &fhNet);
+  CHECK(tr1.params == tr4.params);
+  const auto repAfter = das::evaluateOutOfTbTeacherSplit(tr1, allTrain, {1U, 3U, 1U, 2U}, 1.0,
+                                                         das::DiscountMode::PerLine, 1);
+  CHECK(std::isfinite(repAfter.all.childMae));
+  CHECK(repAfter.all.childMae < repBefore.all.childMae);
+}

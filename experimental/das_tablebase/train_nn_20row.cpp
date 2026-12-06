@@ -6,8 +6,8 @@
 //   - SRTBN002 (No-Next-Box stationary, 7 outputs)        -> SRNNN002
 // Trains TinyDasNet with 4-part multi-task Adam loss (parent Huber + child Huber + terminal 0.0 +
 // Boltzmann ranking CE), defaulting to featureVersion=3 (335 inputs, level-tagged gravity caps),
-// with optional frozen SRDIGT02/SRDIGT01 out-of-TB teacher mixing for stationary SRTBV004 /
-// SRTBN002.
+// with optional frozen SRDIGT03 / SRDIGT02 / SRDIGT01 out-of-TB teacher mixing for SRTBS001,
+// SRTBV004, and SRTBN002.
 
 #include "cli_utils_20row.hpp"
 #include "out_of_tb_teacher_20row.hpp"
@@ -83,7 +83,7 @@ void printUsage(FILE *stream, const char *prog) {
       "  --val-weight=F           Parent Huber weight (default 1.0 stationary, 44.0 FH)\n"
       "  --child-val-weight=F     Candidate-child Huber weight (default 1.0 stat, 44.0 FH)\n"
       "  --rank-weight=F          Boltzmann move-ranking CE weight (default 4.0)\n"
-      "  --out-of-tb-teacher=PATH (SRTBV004/SRTBN002 only) Frozen SRDIGT02/SRDIGT01 out-of-TB\n"
+      "  --out-of-tb-teacher=PATH (SRTBS001/SRTBV004/SRTBN002) Frozen SRDIGT03/02/01 out-of-TB\n"
       "                           teacher dataset (automatically sets selectBestOnVal=false)\n"
       "  --out-of-tb-frac=F       Gradient weight fraction for out-of-TB data in (0, 0.95]\n"
       "                           (default 0.50; requires --out-of-tb-teacher)\n"
@@ -661,10 +661,9 @@ int main(int argc, char **argv) {
                     "SRTBS001 --tb\n");
     return 1;
   }
-  if (!outOfTbTeacherPath.empty() && !isRtTb && !isNnbTb) {
-    fprintf(
-        stderr,
-        "Error: --out-of-tb-teacher is supported only for stationary SRTBV004 or SRTBN002 --tb\n");
+  if (!outOfTbTeacherPath.empty() && !isRtTb && !isNnbTb && !isFhTb) {
+    fprintf(stderr, "Error: --out-of-tb-teacher is supported for SRTBV004, SRTBN002, and "
+                    "SRTBS001 --tb only\n");
     return 1;
   }
   if (sampleCfg.recoverFrac + sampleCfg.dangerFrac > 1.0 + 1e-9) {
@@ -722,6 +721,8 @@ int main(int argc, char **argv) {
     tbLevel = stagedFhTb.levelBand();
     rngMode = stagedFhTb.rngMode();
     tbDasBuckets = stagedFhTb.numDasBuckets();
+    trainCfg.gamma = 1.0;
+    trainCfg.discountMode = das::DiscountMode::PerLine;
     trainCfg.outDim = das::NUM_PIECES * tbDasBuckets;
   } else if (isRtTb) {
     if (!rtTb.open(tbPath, &err)) {
@@ -1010,22 +1011,31 @@ int main(int argc, char **argv) {
       fprintf(stderr, "Error loading --out-of-tb-teacher: %s\n", err.c_str());
       return 1;
     }
-    const bool hdrOk =
-        isRtTb ? das::outOfTbTeacherHeaderMatchesRtTb(outOfTbDs.header, rtTb.header(), &err)
-               : das::outOfTbTeacherHeaderMatchesNnbTb(outOfTbDs.header, nnbTb.header(), &err);
-    if (!hdrOk) {
-      fprintf(stderr, "Error: %s\n", err.c_str());
-      return 1;
-    }
     if (outOfTbRankSource == das::OutOfTbRankSource::Rollout
         && outOfTbDs.header.rolloutCount == 0U) {
       fprintf(stderr, "Error: --out-of-tb-rank-source=rollout requested but --out-of-tb-teacher "
                       "has rolloutCount=0\n");
       return 1;
     }
-    das::splitOutOfTbTeacherToLabeled(outOfTbDs, outOfTbRankSource,
-                                      static_cast<uint32_t>(outOfTbValMod), outOfTbTrainData,
-                                      outOfTbValData, &outOfTbValTiers, &outOfTbStats);
+    if (isFhTb) {
+      if (!das::splitOutOfTbTeacherToLabeledFh(
+              outOfTbDs, stagedFhTb, static_cast<uint32_t>(outOfTbValMod), outOfTbTrainData,
+              outOfTbValData, &outOfTbValTiers, &outOfTbStats, &err)) {
+        fprintf(stderr, "Error: %s\n", err.c_str());
+        return 1;
+      }
+    } else {
+      const bool hdrOk =
+          isRtTb ? das::outOfTbTeacherHeaderMatchesRtTb(outOfTbDs.header, rtTb.header(), &err)
+                 : das::outOfTbTeacherHeaderMatchesNnbTb(outOfTbDs.header, nnbTb.header(), &err);
+      if (!hdrOk) {
+        fprintf(stderr, "Error: %s\n", err.c_str());
+        return 1;
+      }
+      das::splitOutOfTbTeacherToLabeled(outOfTbDs, outOfTbRankSource,
+                                        static_cast<uint32_t>(outOfTbValMod), outOfTbTrainData,
+                                        outOfTbValData, &outOfTbValTiers, &outOfTbStats);
+    }
     if (outOfTbTrainData.empty()) {
       fprintf(stderr, "Error: --out-of-tb-teacher produced 0 training decisions\n");
       return 1;
