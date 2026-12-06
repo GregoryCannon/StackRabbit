@@ -20,6 +20,8 @@ It replaces earlier ad-hoc per-step bridges and shortcut recipes after the lesso
 | **Out-of-TB Teacher Fraction (`--out-of-tb-frac`)** | Gradient weight given to pure-Bellman out-of-TB teacher decisions relative to clean on-policy decisions during `NN` training. |
 | **Out-of-Distribution (`OOD`) Probes** | Sanity checks measuring `V_NN` on synthetic tall/dead stacks (`H = 12, 14, 16`) to confirm values decrease monotonically toward zero. |
 | **Soft Monte Carlo (`Soft-MC`) `z` & `steps`** | Post-solve 4,000-game check verifying solver self-consistency (`z <= 3.5`) and healthy in-TB run length (`steps` has not collapsed). |
+| **Universal Base Convergence (U1)** | First stage of the universal pipeline: monotonic same-regime `TB ↔ NN` convergence starting from hard `V_out = 0` and climbing from below. Spell out in prose; use `U1` only where conciseness is needed (dense tables, step tags). |
+| **Universal Out-of-TB Curriculum (U2)** | Second stage of the universal pipeline: full 8-step, 3-round pure-Bellman out-of-TB teacher curriculum, calibration polish, and final `TB` re-solve + matched polish. Spell out in prose; use `U2` only where conciseness is needed (dense tables, step tags like `U2 Step 2`). |
 
 ---
 
@@ -37,19 +39,23 @@ It replaces earlier ad-hoc per-step bridges and shortcut recipes after the lesso
      --val-weight=3.0 --child-val-weight=3.0 --rank-weight=1.5 --huber-delta=0.25
      --max-decisions=1000000 --val-decisions=15000
      ```
-   - Leave `--danger-frac` at the unified built-in default (`0.15` for both `NB` and `NNB`) unless an `OOD` probe fails monotonicity (in which case raise `--danger-eps=0.50`).
+   - Leave `--danger-frac` at the unified built-in default (0.15 for both NB and NNB) unless an OOD probe fails monotonicity (in which case raise `--danger-eps=0.50`).
+   - **Cold-start by default; warm-start (`--init-nn`) only when quality requires it:**
+     - **Train cold (no `--init-nn`)** for every standalone symmetric distillation — including **all** Universal Base Convergence rounds (`R1`, `R2`, `R3`, ...), the first round of any new teacher curriculum (U2 Step 2), any feature or architecture change, and any transition across a state-set refresh or hard-to-soft boundary change. Size cold runs for full convergence (for `h1 >= 256`, at least 1.0M decisions and 40–50 epochs).
+     - **Warm-start (`--init-nn`) only when the new loss needs prior learned features to converge cleanly or retain a skill:** (1) asymmetric / tilted losses (`--overest-weight > 1`, e.g., LCB solver boundaries) from a converged symmetric checkpoint on the same TB so hidden layers learn unbiased board representations before tilting tails downward; and (2) multi-stage curriculum continuation & low-weight calibration polish (U2 Steps 4, 6, 7, 8a, 8d) from the preceding stage's checkpoint when lowering learning rate or auxiliary teacher weight (`--out-of-tb-frac` 0.30 → 0.05/0.10) so clean-value re-calibration preserves previously learned out-of-TB skills.
+     - **Never inherit or guide from an OOD-failing net:** never pass a net that failed its OOD gate as `--init-nn` or `--guide-nn`. If a prior symmetric net failed OOD (e.g., noisy `V_out = 0` Round 1), guide the next round's rollouts with that round's clean-OOD solver boundary net (or omit `--guide-nn`).
    - **Retired permanently:** `v2`, `128×64` solver shortcuts, and legacy `vw=1, rw=4, delta=0.50` 30-epoch runs.
 3. **Always Run the Full End-to-End Curriculum:**
-   - Every production `TB + NN` runs the complete **Phase 2** 3-round digout + calibration polish curriculum from start to finish on its own converged `TB`. Never patch together half-finished checkpoints or borrow intermediate teachers from another run.
+   - Every production `TB + NN` runs the complete **Universal Out-of-TB Curriculum** (3-round digout + calibration polish) from start to finish on its own converged `TB`. Never patch together half-finished checkpoints or borrow intermediate teachers from another run.
 
 ---
 
-## 3. The Universal Two-Phase Pipeline
+## 3. The Universal Pipeline
 
-Every stationary training task — whether `NB` or `NNB`, changing `γ`, upgrading a boundary, or starting a brand-new level — uses this exact two-phase pipeline:
+Every stationary training task — whether `NB` or `NNB`, changing `γ`, upgrading a boundary, or starting a brand-new level — uses this exact pipeline (**Universal Base Convergence (U1)** → **Universal Out-of-TB Curriculum (U2)**):
 
-### Phase 1 — Monotonic Same-Regime `TB` Convergence
-*(Skip straight to **Phase 2** if you already have a converged `TB` and clean `NN` at this exact `(mode, level, γ)` — e.g., Steps `5.3c` and `5.3d`.)*
+### Universal Base Convergence (U1) — Monotonic Same-Regime `TB` Convergence
+*(Skip straight to **Universal Out-of-TB Curriculum** if you already have a converged `TB` and clean `NN` at this exact `(mode, level, γ)` — e.g., Steps `5.3c` and `5.3d`.)*
 
 - **State Set Setup:**
   - If a `15M` pure `visits >= 2` `.states.bin` already exists for this `(mode, level)`, reuse it directly.
@@ -63,11 +69,11 @@ Every stationary training task — whether `NB` or `NNB`, changing `γ`, upgradi
      ```text
      m = max(ceil(3.0 * valMAE, 0.01), ceil(Messy_p95, 0.01))
      ```
-  2. Distill clean `NN_k` (`v3 256×64`, `50 ep` cold or `30 ep` warm from `NN_{k-1}`, standard loss, `--guide-nn = NN_{k-1}`).
-- **Phase 1 Stopping Rule:** Stop Phase 1 once `|E_k − E_{k-1}| <= 0.15`.
+  2. Distill clean `NN_k` (`v3` 256×64, **cold** 50 ep, `lr = 2e-3 → 5e-5`, standard loss, `--guide-nn` = prior round's clean-OOD net — or omit `--guide-nn` if none passed OOD).
+- **Universal Base Convergence Stopping Rule:** Stop Universal Base Convergence once `|E_k − E_{k-1}| <= 0.15`.
   - Because `0 < E_1 < E_2 < ... → E*` climbs monotonically from below, `E_bound − m <= E_target` holds **automatically by construction** on every round, eliminating premature boundary exits and `0-frame → RT` reachability cliffs.
 
-### Phase 2 — Full 3-Round Pure-Bellman Out-of-TB Teacher Curriculum + Final Re-Solve
+### Universal Out-of-TB Curriculum (U2) — Full 3-Round Pure-Bellman Teacher + Final Re-Solve
 Starting from the converged `TB` and its clean baseline `NN_0` (same exact `(mode, level, γ)`), run all 8 steps end-to-end (never resuming midway from another regime). All training steps below use `--feature-version=3 --h1=256 --h2=64 --max-decisions=1000000 --val-decisions=15000 --val-weight=3.0 --child-val-weight=3.0 --rank-weight=1.5 --huber-delta=0.25 --out-of-tb-rank-source=bellman --out-of-tb-val-mod=12`:
 
 | Step | Tool & Inputs | Exact Schedule / Settings | Purpose |
@@ -114,12 +120,12 @@ Never guess a single `γ` and jump straight into an expensive `15M` run — whet
 
 ## 6. Finite-Horizon Endgame Solves (`solve_fh_20row`)
 
-Finite-horizon killscreen/endgame tablebases (`SRTBS001`, e.g., `L = 229 → 200` with exact terminal `0.0` at `L = 230`) follow the same three principles and the same two-phase pipeline, with two endgame-specific adjustments below.
+Finite-horizon killscreen/endgame tablebases (`SRTBS001`, e.g., `L = 229 → 200` with exact terminal `0.0` at `L = 230`) follow the same three principles and the same **Universal Base Convergence → Universal Out-of-TB Curriculum** pipeline, with two endgame-specific adjustments below.
 
-### 6.1 Phase 1 still applies (using fixed prior-round `E_{k-1}(L)` scaling)
-Each slice is solved in a single backward pass **given** a boundary `NN`, but the `TB` values depend on that boundary and the boundary is distilled from the `TB`. That is the same `TB ↔ NN` loop Phase 1 converges, so run it as in Section 3:
+### 6.1 Universal Base Convergence still applies (using fixed prior-round `E_{k-1}(L)` scaling)
+Each slice is solved in a single backward pass **given** a boundary `NN`, but the `TB` values depend on that boundary and the boundary is distilled from the `TB`. That is the same `TB ↔ NN` loop Universal Base Convergence solves, so run it as in Section 3:
 - **Round 1:** solve with no `--boundary-nn` (`V_out = 0`), then distill a clean endgame-format (`SRNNF001`) `v3 256×64` `NN_1`.
-- **Round `k >= 2`:** warm-fine-tune an asymmetric boundary from `NN_{k-1}`, re-solve using `NN_{k-1}` scaled by the **prior round's fixed `E_{k-1}(L')`** (`B_k(b', L') = max(0, f_{NN_{k-1}}(b', L') − m) · E_{k-1}(L')`, via `--boundary-scale-tb=<TB_{k-1}>` — never a stationary `SRNNV001` net, and never Round `k`'s dynamic `E_k(L')`, because `V_out = 0` depresses `E_1(L)` more at lower `L` and inflates normalized ratios on stacked boards). Scaling by fixed `E_{k-1}(L')` cancels the prior normalization identically (`B_k ≈ V_{k-1} <= V_k`), preserves monotone climbing from below, and solves each slice in 1 pass. Re-distill symmetric `NN_k` and stop when `|E_k(0, L_min) − E_{k-1}(0, L_min)| / E_k(0, L_min) <= 1%`.
+- **Round `k >= 2`:** warm-fine-tune an asymmetric boundary from `NN_{k-1}`, re-solve using `NN_{k-1}` scaled by the **prior round's fixed `E_{k-1}(L')`** (`B_k(b', L') = max(0, f_{NN_{k-1}}(b', L') − m) · E_{k-1}(L')`, via `--boundary-scale-tb=<TB_{k-1}>` — never a stationary `SRNNV001` net, and never Round `k`'s dynamic `E_k(L')`, because `V_out = 0` depresses `E_1(L)` more at lower `L` and inflates normalized ratios on stacked boards). Scaling by fixed `E_{k-1}(L')` cancels the prior normalization identically (`B_k ≈ V_{k-1} <= V_k`), preserves monotone climbing from below, and solves each slice in 1 pass. Re-distill symmetric `NN_k` **cold** (50 ep, guided by a clean-OOD prior net such as `NN_{k-1}_lcb` or clean `NN_{k-1}`) and stop when `|E_k(0, L_min) − E_{k-1}(0, L_min)| / E_k(0, L_min) <= 1%`.
 
 ### 6.2 Endgame margin rule (replaces `m >= max(3 × valMAE, Messy_p95)`)
 Endgame `NN` targets are normalized by the expected remaining score `E[V(0, L)]`, so both the `NN` error and any margin, measured in points, grow in proportion to the points still to come. The decisions they distort (roughly the cost of burning a single, `~5–7.5k` points across Levels 19–28) do not grow. When the out-of-TB pessimism exceeds about `40%` of that burn cost, the solver starts burning lines to avoid leaving the `TB` (the *Proportional Boundary-Margin Trap*: a baked-in `2.86%` solver margin — alongside off-policy stationary states and the pre-fix `lc == 0` overshoot bug on that 100-slice tablebase — cost `−3.9k` points once the window started at `L <= 210`).
