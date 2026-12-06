@@ -91,7 +91,7 @@ Starting from the converged `TB` and its clean baseline `NN_0` (same exact `(mod
 1. **Pre-Solve Gate (before any `solve_*` uses `--boundary-nn`):**
    - Exact same `(mode, level, γ)` as the solver.
    - `E_bound − m <= E_target` (never pay more to exit the `TB` than to stay inside it).
-   - `m >= max(3 × valMAE, Messy_p95)` and no extreme `Messy p99` tail spike.
+   - `m >= max(3 × valMAE, Messy_p95)` and no extreme `Messy p99` tail spike (stationary solves; endgame solves use the proportional-pessimism cap in Section 6.2 instead).
    - Strictly monotonic `OOD` probes (`clean_H12 > clean_H14 >= clean_H16`, near or below `0`).
 2. **Post-Solve Gate (after every `solve_*`):**
    - `maxVBoard` has `holes == 0` and `maxV < theoreticalMax` (no spires).
@@ -112,6 +112,21 @@ Never guess a single `γ` and jump straight into an expensive `15M` run — whet
 
 ---
 
-## 6. Note on Finite-Horizon Endgame Solves (`solve_fh_20row`)
+## 6. Finite-Horizon Endgame Solves (`solve_fh_20row`)
 
-Finite-horizon killscreen/endgame tablebases (`SRTBS001`, e.g., `L = 229 → 210` with exact terminal `0.0` at `L = 230`) use single-pass backward induction rather than a stationary fixed-point loop, so Phase 1 does not apply. They still follow Principle 1 (strict regime isolation), Principle 2 (value-focused `v3 256×64` `NN` distillation), and all Universal Health Gates above.
+Finite-horizon killscreen/endgame tablebases (`SRTBS001`, e.g., `L = 229 → 200` with exact terminal `0.0` at `L = 230`) follow the same three principles and the same two-phase pipeline, with two endgame-specific adjustments below.
+
+### 6.1 Phase 1 still applies (using fixed prior-round `E_{k-1}(L)` scaling)
+Each slice is solved in a single backward pass **given** a boundary `NN`, but the `TB` values depend on that boundary and the boundary is distilled from the `TB`. That is the same `TB ↔ NN` loop Phase 1 converges, so run it as in Section 3:
+- **Round 1:** solve with no `--boundary-nn` (`V_out = 0`), then distill a clean endgame-format (`SRNNF001`) `v3 256×64` `NN_1`.
+- **Round `k >= 2`:** warm-fine-tune an asymmetric boundary from `NN_{k-1}`, re-solve using `NN_{k-1}` scaled by the **prior round's fixed `E_{k-1}(L')`** (`B_k(b', L') = max(0, f_{NN_{k-1}}(b', L') − m) · E_{k-1}(L')`, via `--boundary-scale-tb=<TB_{k-1}>` — never a stationary `SRNNV001` net, and never Round `k`'s dynamic `E_k(L')`, because `V_out = 0` depresses `E_1(L)` more at lower `L` and inflates normalized ratios on stacked boards). Scaling by fixed `E_{k-1}(L')` cancels the prior normalization identically (`B_k ≈ V_{k-1} <= V_k`), preserves monotone climbing from below, and solves each slice in 1 pass. Re-distill symmetric `NN_k` and stop when `|E_k(0, L_min) − E_{k-1}(0, L_min)| / E_k(0, L_min) <= 1%`.
+
+### 6.2 Endgame margin rule (replaces `m >= max(3 × valMAE, Messy_p95)`)
+Endgame `NN` targets are normalized by the expected remaining score `E[V(0, L)]`, so both the `NN` error and any margin, measured in points, grow in proportion to the points still to come. The decisions they distort (roughly the cost of burning a single, `~5–7.5k` points across Levels 19–28) do not grow. When the out-of-TB pessimism exceeds about `40%` of that burn cost, the solver starts burning lines to avoid leaving the `TB` (the *Proportional Boundary-Margin Trap*: a baked-in `2.86%` solver margin — alongside off-policy stationary states and the pre-fix `lc == 0` overshoot bug on that 100-slice tablebase — cost `−3.9k` points once the window started at `L <= 210`).
+- **Use an asymmetric (pessimistic) boundary inside the solver instead of a large flat margin.** Pre-train the endgame `NN` symmetric, then warm-fine-tune with `--overest-weight=4..6` (selecting `W` so clean-board bias stays controlled), and solve with solver margin `m_solver ≈ 0`.
+- **Separate solver and runtime pessimism budgets (do not sum them):**
+  - **Solver pessimism:** keep `|clean_LCB_bias| + m_solver <= ~1.5%` of `E[V(0, L)]` for a window starting at `L = 200–210`. The stationary `3 × valMAE` rule would give `3.75–4.5%` here, which exceeds the setting that triggered the trap.
+  - **Runtime margin:** tune `--out-margin-fh` separately on the **symmetric** runtime `NN` (`bias ≈ 0%`), typically `0.010–0.015` (`1.0–1.5%`).
+- **Window start:** with today's error levels, keep the endgame window starting no earlier than about `L = 200`, and choose the runtime switch line (`--fh-min-line`) by paired shootout. Starting earlier (`L <= 190`) requires breaking the proportional error scaling first (see the Advantage / Survival Decomposition entry in the plan doc's Future Work).
+
+The stationary rule exists to stop errors compounding through repeated solver passes. The endgame solve works backward one line at a time and does not compound errors the same way; the asymmetric boundary with margin `0` produced zero spires across all 100 slices of `L = 130..229`. All other Universal Health Gates still apply, with two endgame-specific notes: (1) check `OOD` probes across multiple lines (`L_min`, midpoint, `L_max`) using `max(0, V_nn)`, and (2) `maxVBoard` spire gating requires `maxV <= theoreticalMax` on every slice (legitimate `holes = 4` overhang-uncover setups can be optimal on `L >= 224` well below `theoreticalMax`).
