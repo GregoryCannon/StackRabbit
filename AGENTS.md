@@ -90,7 +90,9 @@ The purpose of this doc is to share any quantitative or qualitative results, as 
 
 ### Doc Style
 
-The writing style of docs varies by what the intended audience is:
+- **Avoid excessive inline code formatting (backticks).** Reserve backticks strictly for actual code identifiers, file names/paths, binary/tool names, CLI flags, and binary format IDs (e.g., `l18_rt2_15m_v3.tb.bin`, `--merge-mode=compete`, `SRTBS001`). Write numbers, percentages, scores, sizes, metrics, parameters, and plain abbreviations (e.g., 15M, 99.2%, 643,496 ± 1,729, 1.03 GB, NB, TB, γ = 0.975, 2-ply) as plain text (or **bold** for emphasis) — wrapping them in backticks clutters rendered Markdown prose and tables with highlighted code pills.
+
+The writing style of docs also varies by what the intended audience is:
 
 #### Planning docs
 The target audience is agents, so make sure the doc is as clear and specific as possible, without being verbose. Human-readability, while important, is not as much of a priority.
