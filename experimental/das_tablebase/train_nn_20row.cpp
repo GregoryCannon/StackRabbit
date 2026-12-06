@@ -1033,6 +1033,7 @@ int main(int argc, char **argv) {
   }
 
   int fhMinLines = 0;
+  int fhMaxLines = 0;
   int fhTerminalLines = 0;
   if (isFhTb) {
     if (stagedPrefixTb.isLoaded()) {
@@ -1051,6 +1052,7 @@ int main(int argc, char **argv) {
       return 1;
     }
     fhMinLines = fhTb.minLines();
+    fhMaxLines = fhTb.maxLines();
     fhTerminalLines = fhTb.terminalLines();
     printf("Indexed FH V_RT TB %s (%llu boards, L%d [%d..%d/%d slices, term=%d], K=%d [%d "
            "outputs], rt=%uf, rng=%s, E[V(0,%d)]=%.1f, E[V(0,%d)]=%.1f)\n",
@@ -1341,9 +1343,18 @@ int main(int argc, char **argv) {
   }
 
   if (isFhTb) {
-    float fhProbeHorizon[3] = {};
-    das::fillFhHorizonFeatures(fhMinLines, fhTerminalLines, fhProbeHorizon);
-    das::printOodProbes(trained, fhProbeHorizon);
+    const int fhMidLines = fhMinLines + (fhMaxLines - fhMinLines) / 2;
+    const int probeLines[3] = {fhMinLines, fhMidLines, fhMaxLines};
+    for (int i = 0; i < 3; ++i) {
+      if (i > 0 && probeLines[i] == probeLines[i - 1]) {
+        continue;
+      }
+      float fhProbeHorizon[3] = {};
+      das::fillFhHorizonFeatures(probeLines[i], fhTerminalLines, fhProbeHorizon);
+      char suffix[32];
+      snprintf(suffix, sizeof(suffix), "L=%d", probeLines[i]);
+      das::printOodProbes(trained, fhProbeHorizon, suffix);
+    }
   } else {
     das::printOodProbes(trained);
   }

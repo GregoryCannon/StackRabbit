@@ -157,6 +157,33 @@ inline FhOutBoundaryScale fhComputeOutBoundaryScale(int curLines, int lc, int te
   return out;
 }
 
+// Computes fixed prior-round out-of-TB boundary scale & physical cap for a same-regime SRNNF001
+// boundary net landing at `nextLines < terminalLines`:
+//   B_k(b', n, k', nl) = min(capPts, max(0, f_{NN_{k-1}}(b', n, k', repLine(nl)) - m) *
+//   E_{k-1}(nl))
+// Scaling by fixed prior-round E_{k-1}(nl) cancels the Round-(k-1) normalization factor identically
+// and avoids dynamic E_k coupling across lc == 0 transitions.
+inline FhOutBoundaryScale fhComputeFixedFhBoundaryScale(int nextLines, int terminalLines,
+                                                        double priorEmptyAtNext,
+                                                        double fhMargin) noexcept {
+  FhOutBoundaryScale out{};
+  if (nextLines < 0
+      || nextLines >= terminalLines
+      || !(priorEmptyAtNext > 0.0)
+      || !std::isfinite(priorEmptyAtNext)) {
+    return out;
+  }
+  const double dpNext = fhTheoreticalMaxScore(nextLines, terminalLines, 0.0);
+  if (!(dpNext > 0.0) || !std::isfinite(dpNext)) {
+    return out;
+  }
+  const double m = (std::isfinite(fhMargin) && fhMargin > 0.0) ? fhMargin : 0.0;
+  const double marginFrac = std::clamp(1.0 - m, 0.5, 1.0);
+  out.scalePts = priorEmptyAtNext;
+  out.capPts = dpNext * marginFrac;
+  return out;
+}
+
 // Maximum upper-bound value across terminalTb's handoff lines [terminalLines .. terminalLines + 3],
 // supporting both dense and sparse-anchor terminal tablebases.
 template <typename FhTbType>
@@ -483,6 +510,138 @@ inline bool pwriteAllChecked(int fd, const void *data, size_t bytes, uint64_t of
 #endif
 
 } // namespace detail
+
+// Lightweight header + slice-directory reader for SRTBS001 that validates file bounds and slice
+// metadata without mapping or reading board keys or slice payloads.
+inline bool readFhTablebaseHeaderAndDir(const std::string &path, TablebaseHeaderFh &hdrOut,
+                                        std::vector<FhSliceMeta> &dirOut,
+                                        std::string *errOut = nullptr) {
+  std::ifstream in(path, std::ios::binary | std::ios::ate);
+  if (!in) {
+    if (errOut)
+      *errOut = "Failed to open SRTBS001 file: " + path;
+    return false;
+  }
+  const std::streamoff endPos = in.tellg();
+  if (endPos < static_cast<std::streamoff>(sizeof(TablebaseHeaderFh))) {
+    if (errOut)
+      *errOut = "SRTBS001 file smaller than header: " + path;
+    return false;
+  }
+  const uint64_t fileSize = static_cast<uint64_t>(endPos);
+  TablebaseHeaderFh hdr{};
+  in.seekg(0, std::ios::beg);
+  in.read(reinterpret_cast<char *>(&hdr), sizeof(hdr));
+  if (!in.good()) {
+    if (errOut)
+      *errOut = "Failed reading SRTBS001 header: " + path;
+    return false;
+  }
+  if (std::memcmp(hdr.magic, TABLEBASE_FH_MAGIC, sizeof(TABLEBASE_FH_MAGIC)) != 0) {
+    if (errOut)
+      *errOut = "Invalid SRTBS001 magic: " + path;
+    return false;
+  }
+  if (hdr.numSlices == 0U || hdr.numSlices > static_cast<uint32_t>(FH_MAX_SUPPORTED_LINES)) {
+    if (errOut)
+      *errOut = "Invalid numSlices in SRTBS001: " + path;
+    return false;
+  }
+  const uint64_t dirBytes = static_cast<uint64_t>(hdr.numSlices) * sizeof(FhSliceMeta);
+  if (hdr.dirOffset < sizeof(TablebaseHeaderFh)
+      || !detail::rangeFitsInFile(hdr.dirOffset, dirBytes, fileSize)) {
+    if (errOut)
+      *errOut = "Slice directory out of bounds in SRTBS001: " + path;
+    return false;
+  }
+  std::vector<FhSliceMeta> dir(static_cast<size_t>(hdr.numSlices));
+  in.seekg(static_cast<std::streamoff>(hdr.dirOffset), std::ios::beg);
+  in.read(reinterpret_cast<char *>(dir.data()), static_cast<std::streamsize>(dirBytes));
+  if (!in.good()) {
+    if (errOut)
+      *errOut = "Failed reading SRTBS001 slice directory: " + path;
+    return false;
+  }
+  if (!detail::validateFhHeaderAndDir(hdr, dir, fileSize, path, errOut)) {
+    return false;
+  }
+  hdrOut = hdr;
+  dirOut = std::move(dir);
+  return true;
+}
+
+// Extracts E[V(0, full, L)] for every L in [minLines..maxLines] from a validated SRTBS001 slice
+// directory (exact lookup on dense slices, linear interpolation across sparse anchors), storing
+// the result into `outEmptyByLine[L]` (sized to `terminalLines`). Fails if the directory is empty
+// or malformed, if `[minLines..maxLines]` is not covered, or if any covered line lacks a finite
+// positive emptyBoardValue.
+inline bool extractFhEmptyByLineFromDir(const TablebaseHeaderFh &hdr,
+                                        const std::vector<FhSliceMeta> &dir, int minLines,
+                                        int maxLines, std::vector<double> &outEmptyByLine,
+                                        std::string *errOut = nullptr) {
+  if (dir.empty()
+      || dir.size() != static_cast<size_t>(hdr.numSlices)
+      || hdr.terminalLines == 0U
+      || hdr.terminalLines > static_cast<uint32_t>(FH_MAX_SUPPORTED_LINES)) {
+    if (errOut)
+      *errOut = "Invalid or empty SRTBS001 slice directory";
+    return false;
+  }
+  for (size_t i = 1; i < dir.size(); ++i) {
+    if (dir[i].lineCount <= dir[i - 1].lineCount) {
+      if (errOut)
+        *errOut = "SRTBS001 slice directory is not strictly ascending by lineCount";
+      return false;
+    }
+  }
+  if (minLines < 0
+      || maxLines < minLines
+      || static_cast<uint32_t>(minLines) < hdr.minLines
+      || static_cast<uint32_t>(maxLines) > hdr.maxLines
+      || static_cast<uint32_t>(maxLines) >= hdr.terminalLines) {
+    if (errOut)
+      *errOut = "SRTBS001 ["
+                + std::to_string(hdr.minLines)
+                + ".."
+                + std::to_string(hdr.maxLines)
+                + ", term="
+                + std::to_string(hdr.terminalLines)
+                + "] does not cover requested ["
+                + std::to_string(minLines)
+                + ".."
+                + std::to_string(maxLines)
+                + "]";
+    return false;
+  }
+  std::vector<double> empty(static_cast<size_t>(hdr.terminalLines), 0.0);
+  size_t sIdx = 0;
+  for (int l = minLines; l <= maxLines; ++l) {
+    const uint32_t lu = static_cast<uint32_t>(l);
+    while (sIdx + 1 < dir.size() && dir[sIdx + 1].lineCount <= lu) {
+      ++sIdx;
+    }
+    double val = MISSING_BOARD_VALUE;
+    if (dir[sIdx].lineCount == lu) {
+      val = dir[sIdx].emptyBoardValue;
+    } else if (sIdx + 1 < dir.size() && dir[sIdx].lineCount < lu && lu < dir[sIdx + 1].lineCount) {
+      const double vLo = dir[sIdx].emptyBoardValue;
+      const double vHi = dir[sIdx + 1].emptyBoardValue;
+      if (vLo > 0.0 && vHi > 0.0 && std::isfinite(vLo) && std::isfinite(vHi)) {
+        const double t = static_cast<double>(lu - dir[sIdx].lineCount)
+                         / static_cast<double>(dir[sIdx + 1].lineCount - dir[sIdx].lineCount);
+        val = (1.0 - t) * vLo + t * vHi;
+      }
+    }
+    if (!(val > 0.0) || !std::isfinite(val)) {
+      if (errOut)
+        *errOut = "SRTBS001 lacks positive emptyBoardValue at L=" + std::to_string(l);
+      return false;
+    }
+    empty[static_cast<size_t>(l)] = val;
+  }
+  outEmptyByLine = std::move(empty);
+  return true;
+}
 
 // Streaming multi-slice writer for SRTBS001.
 // Stages writes to a sibling `.tmp.<pid>.<seq>` file using POSIX fd I/O (+ F_NOCACHE on macOS for

@@ -5868,7 +5868,7 @@ TEST_CASE("Finite-Horizon NNUE (SRNNF001): horizon features, FH gradient check, 
     CHECK(!badInsp.reloadConfigured(&inspErr));
     CHECK(inspErr.find("SRNNF001") != std::string::npos);
 
-    // solveFh20 must reject SRNNF001 boundary NNUE.
+    // solveFh20 must reject SRNNF001 paired with statEmptyVal / missing boundaryEmptyByLine.
     {
       das::SolveFhConfig20 badSolve{};
       badSolve.levelBand = 19;
@@ -13206,5 +13206,860 @@ TEST_CASE("NNB Dig suite playability, SRDIG002/SRDIGT02 hostile guards, rollout 
       CHECK(nearF(xB[das::NN_V3_RIGHT4_EXCESS_OFF], 2.0f / 10.0f));
       CHECK(nearF(xB[das::NN_V3_RIGHT4_BLOCKED_OFF], 1.0f));
     }
+  }
+}
+
+namespace {
+
+das::TinyDasNet makeDetFhTestNet(uint32_t fv, int h1, int h2, int outDim, uint64_t seed,
+                                 float biasShift, float horizonScale = 1.0f) {
+  das::TinyDasNet net;
+  net.playMode = das::PlayMode::NextBox;
+  net.featureVersion = fv;
+  net.trainedLevel = 19U;
+  net.inDim = das::nnInputDimForFeatureVersion(fv);
+  net.h1 = h1;
+  net.h2 = h2;
+  net.outDim = outDim;
+  net.rngMode = das::RngMode::Nes;
+  net.isHorizonNormalized = true;
+  net.params.resize(das::TinyDasNet::totalParams(net.inDim, h1, h2, outDim), 0.0f);
+  uint64_t st = seed;
+  auto nextF = [&]() -> float {
+    st = das::detail::splitmix64Mix(st + 0x9E3779B97F4A7C15ULL);
+    const double u = static_cast<double>(st & 0xFFFFFFULL) / static_cast<double>(0x1000000ULL);
+    return static_cast<float>((u - 0.5) * 0.12);
+  };
+  for (float &w : net.params) {
+    w = nextF();
+  }
+  if (horizonScale != 1.0f) {
+    const size_t w1Off = net.offW1();
+    for (int f = das::NN_FEAT_HORIZON_OFF; f < das::NN_FEAT_HORIZON_OFF + 3; ++f) {
+      for (int j = 0; j < h1; ++j) {
+        net.params[w1Off + static_cast<size_t>(f * h1 + j)] *= horizonScale;
+      }
+    }
+  }
+  for (int o = 0; o < outDim; ++o) {
+    net.params[net.offB3() + static_cast<size_t>(o)] = biasShift + 0.01f * static_cast<float>(o);
+  }
+  REQUIRE(net.isLoaded());
+  return net;
+}
+
+std::vector<das::BoardKey> makeFhSoftBoundaryFixtureKeys(const das::DasRtMoveTables &tables) {
+  std::vector<das::BoardKey> keys;
+  keys.push_back(das::EMPTY_BOARD_KEY);
+
+  // 4-row-ready Tetris well (col 9 open) + 3-piece non-repeat line-clear chain from EMPTY so
+  // Round-1 V_out=0 has substantial, low-variance NES line-clear returns (thousands of points).
+  uint16_t well4Rows[das::BOARD_ROWS] = {};
+  for (int r = 16; r < 20; ++r) {
+    well4Rows[r] = static_cast<uint16_t>(das::FULL_ROW_MASK & ~1U);
+  }
+  das::BoardKey well4Key{};
+  REQUIRE(das::encodeBoardKey(well4Rows, well4Key));
+  keys.push_back(well4Key);
+
+  {
+    uint16_t r1[das::BOARD_ROWS] = {};
+    r1[das::BOARD_ROWS - 1] = 0b1111000000U;
+    das::BoardKey k1{};
+    REQUIRE(das::encodeBoardKey(r1, k1));
+    keys.push_back(k1);
+
+    uint16_t r2[das::BOARD_ROWS] = {};
+    r2[das::BOARD_ROWS - 1] = 0b1111110000U;
+    r2[das::BOARD_ROWS - 2] = 0b0000110000U;
+    das::BoardKey k2{};
+    REQUIRE(das::encodeBoardKey(r2, k2));
+    keys.push_back(k2);
+
+    uint16_t r3[das::BOARD_ROWS] = {};
+    r3[das::BOARD_ROWS - 1] = 0b0000110000U;
+    das::BoardKey k3{};
+    REQUIRE(das::encodeBoardKey(r3, k3));
+    keys.push_back(k3);
+  }
+
+  // Add all 1-ply children of EMPTY for I/O/T and a few reachable 2-ply follow-ups so both in-TB
+  // continuations and out-of-TB exits are heavily exercised.
+  das::RtDecisionWorkspace ws;
+  int reps[2] = {5, 15};
+  uint16_t afterRows[das::BOARD_ROWS];
+  for (int p : {0, 1, 4}) {
+    ws.search(tables, das::Board20::empty(), p, reps, 2);
+    for (int i = 0; i < ws.numCells(); ++i) {
+      const uint8_t lc = ws.computeAfterRows(das::Board20::empty(), p, i, afterRows);
+      const int sr = (lc == 0) ? static_cast<int>(ws.cell(i).y) : 0;
+      das::BoardKey k{};
+      if (das::encodeBoardKey(afterRows, k, sr)) {
+        keys.push_back(k);
+      }
+    }
+  }
+  // Add a compact random walk from EMPTY so the state set stays ~150 boards (fast + rich exits).
+  das::Rng rng(424242ULL);
+  das::DasMoveList pl;
+  for (int g = 0; g < 14 && keys.size() < 150; ++g) {
+    das::Board20 b = das::Board20::empty();
+    int p = rng.sampleOpeningPiece(das::RngMode::Nes);
+    for (int step = 0; step < 10 && keys.size() < 150; ++step) {
+      tables.searchMoves(b, p, das::DasStartState::spawn(p, 16), pl);
+      if (pl.count == 0) {
+        break;
+      }
+      const das::DasLockMove &mv = pl.data[rng.nextU64() % static_cast<uint64_t>(pl.count)];
+      const uint8_t lc = das::applyPlacement20(b, p, mv.rot, mv.x, mv.y, afterRows);
+      const int sr =
+          (lc == 0)
+              ? std::max(0, std::min(static_cast<int>(b.topNonEmptyRow), static_cast<int>(mv.y)))
+              : 0;
+      das::BoardKey k{};
+      if (das::encodeBoardKey(afterRows, k, sr)) {
+        keys.push_back(k);
+        b = das::Board20::fromKey(k);
+      } else {
+        break;
+      }
+      p = rng.sampleNextPiece(das::RngMode::Nes, p);
+    }
+  }
+  std::sort(keys.begin(), keys.end());
+  keys.erase(std::unique(keys.begin(), keys.end()), keys.end());
+  return keys;
+}
+
+} // namespace
+
+TEST_CASE("SRNNF001 evalMultiHorizonAll, evalFhBoundaryMultiHorizonQuant8 edge cases, band plans, "
+          "and dir scale extraction") {
+  // 1. evalMultiHorizonAll bit-identity (batch-4 == single-1) and parity vs evalAllOutputs across
+  //    v2/v3, specialized (128x64, 192x64, 256x64), and generic (48x24) architectures.
+  {
+    uint16_t boardRows[das::BOARD_ROWS] = {};
+    boardRows[16] = 0x3FEU;
+    boardRows[17] = 0x3B6U;
+    boardRows[18] = 0x3FEU;
+    boardRows[19] = 0x3DFU;
+
+    float horizons[4][3] = {};
+    for (int p = 0; p < 4; ++p) {
+      das::fillFhHorizonFeatures(229 - p, 230, horizons[p]);
+    }
+
+    struct ArchSpec {
+      uint32_t fv;
+      int h1;
+      int h2;
+      int outDim;
+      uint64_t seed;
+    };
+    const ArchSpec specs[] = {
+        {das::NN_FEATURE_VERSION_V2, 128, 64, 14, 101ULL},
+        {das::NN_FEATURE_VERSION_V3, 128, 64, 14, 102ULL},
+        {das::NN_FEATURE_VERSION_V3, 192, 64, 14, 103ULL},
+        {das::NN_FEATURE_VERSION_V3, 256, 64, 14, 104ULL},
+        {das::NN_FEATURE_VERSION_V3, 48, 24, 7, 105ULL},
+        {das::NN_FEATURE_VERSION_V3, 48, 24, 14, 106ULL},
+    };
+    for (const ArchSpec &sp : specs) {
+      const das::TinyDasNet net = makeDetFhTestNet(sp.fv, sp.h1, sp.h2, sp.outDim, sp.seed, 0.75f);
+      float batchOut[4 * das::NN_MAX_OUT_DIM] = {};
+      net.evalMultiHorizonAll(boardRows, horizons, 4, batchOut);
+      for (int p = 0; p < 4; ++p) {
+        float singleOut[das::NN_MAX_OUT_DIM] = {};
+        float refOut[das::NN_MAX_OUT_DIM] = {};
+        net.evalMultiHorizonAll(boardRows, &horizons[p], 1, singleOut);
+        net.evalAllOutputs(boardRows, refOut, horizons[p]);
+        for (int o = 0; o < sp.outDim; ++o) {
+          const float bv = batchOut[p * sp.outDim + o];
+          CHECK(bv == singleOut[o]); // exact bit-identity: 4-phase == 1-phase
+          CHECK(std::abs(bv - refOut[o]) <= 1e-5f);
+        }
+      }
+    }
+  }
+
+  // 2. evalFhBoundaryMultiHorizonQuant8 edge cases: spawn collision, all-blocked short-circuit,
+  //    margin clamp to 0, > 2.0 saturation to 255, and invalid K / numHorizons bounds.
+  {
+    const das::TinyDasNet net =
+        makeDetFhTestNet(das::NN_FEATURE_VERSION_V3, 128, 64, 14, 201ULL, 0.85f);
+    float h1[1][3] = {};
+    das::fillFhHorizonFeatures(226, 230, h1[0]);
+    uint8_t q8[4 * das::MAX_RT_VALUES_PER_BOARD];
+
+    // All-blocked spawn rows -> every output must be 0.
+    uint16_t fullTop[das::BOARD_ROWS] = {};
+    fullTop[0] = das::FULL_ROW_MASK;
+    fullTop[1] = das::FULL_ROW_MASK;
+    std::memset(q8, 0xAA, sizeof(q8));
+    das::evalFhBoundaryMultiHorizonQuant8(net, fullTop, 2, 0.0, h1, 1, q8);
+    for (int o = 0; o < 14; ++o) {
+      CHECK(q8[o] == 0U);
+    }
+
+    // Partial spawn collision: block col 3 on row 0 (blocks I spawn at x=3..6, leaves O at x=4..5
+    // open!). Verify I outputs are 0 while O outputs stay positive.
+    uint16_t blockI[das::BOARD_ROWS] = {};
+    blockI[0] = das::colBitMask(3);
+    das::evalFhBoundaryMultiHorizonQuant8(net, blockI, 2, 0.0, h1, 1, q8);
+    CHECK(q8[das::rtValueIndex(0, 0, 2)] == 0U); // I blocked
+    CHECK(q8[das::rtValueIndex(0, 1, 2)] == 0U);
+    CHECK(q8[das::rtValueIndex(1, 0, 2)] > 0U); // O can still spawn
+    CHECK(q8[das::rtValueIndex(1, 1, 2)] > 0U);
+
+    // Large margin clamps all outputs to 0.
+    uint16_t emptyRows[das::BOARD_ROWS] = {};
+    das::evalFhBoundaryMultiHorizonQuant8(net, emptyRows, 2, 5.0, h1, 1, q8);
+    for (int o = 0; o < 14; ++o) {
+      CHECK(q8[o] == 0U);
+    }
+
+    // High bias (> FH_OUT_U8_MAX = 2.0) saturates cleanly to 255.
+    const das::TinyDasNet satNet =
+        makeDetFhTestNet(das::NN_FEATURE_VERSION_V3, 128, 64, 14, 202ULL, 3.5f);
+    das::evalFhBoundaryMultiHorizonQuant8(satNet, emptyRows, 2, 0.0, h1, 1, q8);
+    for (int o = 0; o < 14; ++o) {
+      CHECK(q8[o] == 255U);
+    }
+
+    // Invalid numHorizons (0 / 5) and invalid K (0 / 4) return safely without OOB writes.
+    q8[0] = 77U;
+    das::evalFhBoundaryMultiHorizonQuant8(net, emptyRows, 2, 0.0, h1, 0, q8);
+    CHECK(q8[0] == 77U);
+    das::evalFhBoundaryMultiHorizonQuant8(net, emptyRows, 2, 0.0, h1, 5, q8);
+    CHECK(q8[0] == 77U);
+    das::evalFhBoundaryMultiHorizonQuant8(net, emptyRows, 0, 0.0, h1, 1, q8);
+    CHECK(q8[0] == 77U);
+    das::evalFhBoundaryMultiHorizonQuant8(net, emptyRows, 4, 0.0, h1, 1, q8);
+    CHECK(q8[0] == 77U);
+  }
+
+  // 3. buildFhBoundaryBands partition invariants across numBands = 0, 1, 2, 3, 4, 99 and partial
+  //    lowest bands (activePhaseMask != 0x0F).
+  {
+    for (int req : {0, 1, 2, 3, 4, 99}) {
+      const das::FhBoundaryBandPlan plan = das::buildFhBoundaryBands(200, 229, 230, req);
+      REQUIRE(!plan.bands.empty());
+      if (req == 0 || req >= 8) {
+        CHECK(plan.bands.size() == 8U);
+        for (int l = 200; l <= 229; ++l) {
+          CHECK(plan.repLineFor(l) == l);
+        }
+      } else {
+        CHECK(plan.bands.size() == static_cast<size_t>(req));
+      }
+      CHECK(plan.bands.front().hiLine == 229);
+      CHECK(plan.bands.back().loLine == 200);
+      // Verify contiguous descending partition and exact mod-4 phase preservation.
+      for (size_t i = 1; i < plan.bands.size(); ++i) {
+        CHECK(plan.bands[i].hiLine + 1 == plan.bands[i - 1].loLine);
+      }
+      for (int l = 200; l <= 229; ++l) {
+        const int b = plan.bandFor(l);
+        const int rep = plan.repLineFor(l);
+        CHECK(b >= 0);
+        CHECK(b < static_cast<int>(plan.bands.size()));
+        CHECK(rep >= plan.bands[static_cast<size_t>(b)].loLine);
+        CHECK(rep <= plan.bands[static_cast<size_t>(b)].hiLine);
+        CHECK(plan.phaseFor(rep) == plan.phaseFor(l));
+      }
+    }
+
+    // Specific expected boundaries for L=200..229 with D=3: [226..229], [218..225], [200..217].
+    const das::FhBoundaryBandPlan b3 = das::buildFhBoundaryBands(200, 229, 230, 3);
+    REQUIRE(b3.bands.size() == 3U);
+    CHECK(b3.bands[0].loLine == 226);
+    CHECK(b3.bands[0].hiLine == 229);
+    CHECK(b3.bands[1].loLine == 218);
+    CHECK(b3.bands[1].hiLine == 225);
+    CHECK(b3.bands[2].loLine == 200);
+    CHECK(b3.bands[2].hiLine == 217);
+
+    // Partial lowest band: L=227..229 (3 slices -> activePhaseMask has only bits 0,1,2 = 0x07).
+    const das::FhBoundaryBandPlan partial3 = das::buildFhBoundaryBands(227, 229, 230, 3);
+    REQUIRE(partial3.bands.size() == 1U);
+    CHECK(partial3.bands[0].activePhaseMask == 0x07U);
+    CHECK(partial3.repLineFor(227) == 227);
+    CHECK(partial3.repLineFor(228) == 228);
+    CHECK(partial3.repLineFor(229) == 229);
+
+    // Partial lowest band in multi-band plan: L=201..229 with exact blocks (0) -> lowest band
+    // covers only L=201 (phase 0) so activePhaseMask == 0x01.
+    const das::FhBoundaryBandPlan partialExact = das::buildFhBoundaryBands(201, 229, 230, 0);
+    REQUIRE(partialExact.bands.size() == 8U);
+    CHECK(partialExact.bands.back().loLine == 201);
+    CHECK(partialExact.bands.back().hiLine == 201);
+    CHECK(partialExact.bands.back().activePhaseMask == 0x01U);
+  }
+
+  // 4. extractFhEmptyByLineFromDir validation: dense, sparse-anchor interpolation, unsorted dir,
+  //    missing slice, non-positive emptyBoardValue, and corrupt header checks.
+  {
+    das::TablebaseHeaderFh hdr{};
+    hdr.minLines = 226;
+    hdr.maxLines = 229;
+    hdr.terminalLines = 230;
+    hdr.numSlices = 2;
+    // Sparse anchors at L=226 and L=229 -> linear interpolation at L=227 and L=228.
+    std::vector<das::FhSliceMeta> sparseDir(2);
+    sparseDir[0].lineCount = 226;
+    sparseDir[0].emptyBoardValue = 35000.0;
+    sparseDir[1].lineCount = 229;
+    sparseDir[1].emptyBoardValue = 26000.0;
+
+    std::vector<double> out;
+    std::string err;
+    REQUIRE(das::extractFhEmptyByLineFromDir(hdr, sparseDir, 226, 229, out, &err));
+    REQUIRE(out.size() == 230U);
+    CHECK(out[226] == 35000.0);
+    CHECK(std::abs(out[227] - 32000.0) < 1e-9);
+    CHECK(std::abs(out[228] - 29000.0) < 1e-9);
+    CHECK(out[229] == 26000.0);
+
+    // Unsorted directory rejected cleanly.
+    auto unsortedDir = sparseDir;
+    std::swap(unsortedDir[0], unsortedDir[1]);
+    CHECK(!das::extractFhEmptyByLineFromDir(hdr, unsortedDir, 226, 229, out, &err));
+    CHECK(err.find("ascending") != std::string::npos);
+
+    // Missing requested line (225) rejected.
+    CHECK(!das::extractFhEmptyByLineFromDir(hdr, sparseDir, 225, 229, out, &err));
+    CHECK(err.find("225") != std::string::npos);
+
+    // Non-positive emptyBoardValue rejected.
+    auto badDir = sparseDir;
+    badDir[1].emptyBoardValue = 0.0;
+    CHECK(!das::extractFhEmptyByLineFromDir(hdr, badDir, 226, 229, out, &err));
+
+    // dir.size() != hdr.numSlices rejected.
+    auto shortDir = sparseDir;
+    shortDir.pop_back();
+    CHECK(!das::extractFhEmptyByLineFromDir(hdr, shortDir, 226, 229, out, &err));
+
+    // Invalid terminalLines == 0 rejected.
+    das::TablebaseHeaderFh badHdr = hdr;
+    badHdr.terminalLines = 0;
+    CHECK(!das::extractFhEmptyByLineFromDir(badHdr, sparseDir, 226, 229, out, &err));
+  }
+
+  // 5. resolveFhScratchDir: honors $TMPDIR when set, uses parent dir for nested outPath, and
+  //    stays in "." for bare filenames rather than falling back to /tmp tmpfs.
+  {
+    const char *origTmp = std::getenv("TMPDIR");
+    const std::string savedTmp = (origTmp != nullptr) ? std::string(origTmp) : std::string();
+    const bool hadTmp = (origTmp != nullptr);
+#ifndef _WIN32
+    ::unsetenv("TMPDIR");
+    CHECK(das::fh_detail::resolveFhScratchDir("fh_r2.tbs.bin") == std::filesystem::path("."));
+    const std::filesystem::path nested =
+        std::filesystem::temp_directory_path() / "sr_resolve_scratch_sub" / "out.tbs.bin";
+    CHECK(das::fh_detail::resolveFhScratchDir(nested.string()) == nested.parent_path());
+    std::error_code rmEc;
+    std::filesystem::remove_all(nested.parent_path(), rmEc);
+    ::setenv("TMPDIR", "/custom/sr_tmp_override", 1);
+    CHECK(das::fh_detail::resolveFhScratchDir("fh_r2.tbs.bin")
+          == std::filesystem::path("/custom/sr_tmp_override"));
+    if (hadTmp) {
+      ::setenv("TMPDIR", savedTmp.c_str(), 1);
+    } else {
+      ::unsetenv("TMPDIR");
+    }
+#endif
+  }
+}
+
+TEST_CASE("SRNNF001 SRFHGR02 solver end-to-end: 1T RAM == 4T Disk, cache reuse, band parity & "
+          "divergence, K=3, and Soft-MC") {
+  const std::filesystem::path tmpDir =
+      std::filesystem::temp_directory_path() / "sr_das_tb_f2_srnnf_e2e_test";
+  std::error_code rmEc;
+  std::filesystem::remove_all(tmpDir, rmEc);
+  std::filesystem::create_directories(tmpDir);
+  struct DirGuard {
+    std::filesystem::path p;
+    ~DirGuard() {
+      std::error_code ec;
+      std::filesystem::remove_all(p, ec);
+    }
+  } dirGuard{tmpDir};
+
+  das::MoveSearchConfig mc{};
+  mc.gravity = das::GRAVITY_L19;
+  mc.reactionTime = 18;
+  mc.enableQuicktaps = false;
+  const das::DasRtMoveTables tables(mc);
+  const std::vector<das::BoardKey> keys = makeFhSoftBoundaryFixtureKeys(tables);
+  REQUIRE(keys.size() >= 60U);
+
+  // Round 1 (V_out = 0) across L = 214..229 (16 slices -> 3 bands under numBands=3:
+  // [226..229], [222..225], [214..221], testing 2 seams and multi-line band approximation).
+  const std::string r1Path = (tmpDir / "r1.tbs.bin").string();
+  das::SolveFhConfig20 r1Cfg{};
+  r1Cfg.levelBand = 19;
+  r1Cfg.minLines = 214;
+  r1Cfg.maxLines = 229;
+  r1Cfg.terminalLines = 230;
+  r1Cfg.numDasBuckets = 2;
+  r1Cfg.rngMode = das::RngMode::Nes;
+  r1Cfg.move = mc;
+  r1Cfg.numThreads = 2;
+  r1Cfg.verbose = false;
+  const das::SolveFhResult20 r1Res = das::solveFh20(keys, r1Cfg, r1Path);
+  REQUIRE(r1Res.ok);
+  REQUIRE(!r1Res.anySliceExceededTheoreticalMax);
+
+  // Lightweight header + dir scale extraction (no mmap / slice payload reads).
+  das::TablebaseHeaderFh scaleHdr{};
+  std::vector<das::FhSliceMeta> scaleDir;
+  std::string err;
+  REQUIRE(das::readFhTablebaseHeaderAndDir(r1Path, scaleHdr, scaleDir, &err));
+  CHECK(scaleHdr.minLines == 214U);
+  CHECK(scaleHdr.maxLines == 229U);
+  std::vector<double> boundaryEmpty;
+  REQUIRE(das::extractFhEmptyByLineFromDir(scaleHdr, scaleDir, 214, 229, boundaryEmpty, &err));
+  REQUIRE(boundaryEmpty.size() == 230U);
+  CHECK(boundaryEmpty[214]
+        > 2.0); // non-trivial in-TB 3-piece line-clear chain from EMPTY_BOARD_KEY
+
+  // Amplify horizon weights on netA so Band 2 (L=214..221) genuinely varies across same-phase
+  // horizons, ensuring exact (bands=0) and coarse (bands=3) agree bit-for-bit in Band 0 while
+  // diverging in Band 2.
+  const das::TinyDasNet netA =
+      makeDetFhTestNet(das::NN_FEATURE_VERSION_V3, 128, 64, 14, 7001ULL, 0.72f, 8.0f);
+  const das::TinyDasNet netB =
+      makeDetFhTestNet(das::NN_FEATURE_VERSION_V3, 256, 64, 14, 7002ULL, 0.45f, 1.0f);
+
+  const std::string geomCachePath = (tmpDir / "geom.graph.bin").string();
+  const std::string outRam1T = (tmpDir / "r2_ram_1t.tbs.bin").string();
+  const std::string outDisk4T = (tmpDir / "r2_disk_4t.tbs.bin").string();
+  const std::string outReuseB = (tmpDir / "r2_reuse_b.tbs.bin").string();
+  const std::string outExact0 = (tmpDir / "r2_exact_b0.tbs.bin").string();
+
+  das::SolveFhConfig20 r2Cfg = r1Cfg;
+  r2Cfg.fhBoundaryMargin = 0.015;
+  r2Cfg.boundaryEmptyByLine = boundaryEmpty;
+  r2Cfg.fhBoundaryBands = 3;
+  r2Cfg.numThreads = 1;
+  r2Cfg.forceDiskGraph = false;
+  const das::SolveFhResult20 resRam1T = das::solveFh20(keys, r2Cfg, outRam1T, &netA);
+  REQUIRE(resRam1T.ok);
+  CHECK(!resRam1T.usedDiskGraph);
+  CHECK(!resRam1T.anySliceExceededTheoreticalMax);
+  for (const auto &sl : resRam1T.slices) {
+    CHECK(sl.lc0Passes == 1); // fixed E_{k-1}(L) eliminates lc==0 secant passes
+  }
+
+  das::SolveFhConfig20 r2DiskCfg = r2Cfg;
+  r2DiskCfg.numThreads = 4;
+  r2DiskCfg.forceDiskGraph = true;
+  r2DiskCfg.graphCachePath = geomCachePath;
+  const das::SolveFhResult20 resDisk4T = das::solveFh20(keys, r2DiskCfg, outDisk4T, &netA);
+  REQUIRE(resDisk4T.ok);
+  CHECK(resDisk4T.usedDiskGraph);
+  CHECK(!resDisk4T.reusedGraphCache);
+  CHECK(!resDisk4T.anySliceExceededTheoreticalMax);
+
+  // 1T RAM == 4T Disk bit-for-bit on every board and slice.
+  das::IndexedFhDasTablebase tbRam, tbDisk;
+  REQUIRE(tbRam.open(outRam1T, &err));
+  REQUIRE(tbDisk.open(outDisk4T, &err));
+  float rowA[das::MAX_RT_VALUES_PER_BOARD] = {};
+  float rowB[das::MAX_RT_VALUES_PER_BOARD] = {};
+  for (int l = 214; l <= 229; ++l) {
+    CHECK(tbRam.emptyBoardValueAt(l) == tbDisk.emptyBoardValueAt(l));
+    for (uint64_t bi = 0; bi < tbRam.size(); ++bi) {
+      REQUIRE(tbRam.decodeRowForLine(l, bi, rowA));
+      REQUIRE(tbDisk.decodeRowForLine(l, bi, rowB));
+      for (int o = 0; o < tbRam.valuesPerBoard(); ++o) {
+        CHECK(rowA[o] == rowB[o]);
+      }
+    }
+  }
+
+  // Reuse the EXACT SAME SRFHGR02 geometry cache with a completely different SRNNF001 netB and
+  // different fhBoundaryMargin.
+  das::SolveFhConfig20 r2ReuseCfg = r2DiskCfg;
+  r2ReuseCfg.fhBoundaryMargin = 0.0;
+  const das::SolveFhResult20 resReuseB = das::solveFh20(keys, r2ReuseCfg, outReuseB, &netB);
+  REQUIRE(resReuseB.ok);
+  CHECK(resReuseB.reusedGraphCache);
+  CHECK(!resReuseB.anySliceExceededTheoreticalMax);
+  CHECK(
+      std::abs(resReuseB.slices.front().emptyBoardValue - resDisk4T.slices.front().emptyBoardValue)
+      > 0.5);
+
+  // Exact per-slice mode (fhBoundaryBands = 0) reusing the same SRFHGR02 cache.
+  das::SolveFhConfig20 r2ExactCfg = r2DiskCfg;
+  r2ExactCfg.fhBoundaryBands = 0;
+  const das::SolveFhResult20 resExact0 = das::solveFh20(keys, r2ExactCfg, outExact0, &netA);
+  REQUIRE(resExact0.ok);
+  CHECK(resExact0.reusedGraphCache);
+
+  das::IndexedFhDasTablebase tbExact0;
+  REQUIRE(tbExact0.open(outExact0, &err));
+  // Band 0 (L = 226..229) is exact in BOTH bands=0 and bands=3 -> bit-identical on every slice.
+  for (int l = 226; l <= 229; ++l) {
+    CHECK(tbExact0.emptyBoardValueAt(l) == tbDisk.emptyBoardValueAt(l));
+  }
+  // Band 2 (L = 214..221) uses a single representative per phase in bands=3 -> diverges from
+  // exact0 when horizon weights are active.
+  CHECK(std::abs(tbExact0.emptyBoardValueAt(214) - tbDisk.emptyBoardValueAt(214)) > 1e-4);
+
+  // Exact Soft-MC verification via SoftMcFhOptions20 on BOTH multi-band (3 bands) and exact (0).
+  das::SoftMcFhOptions20 mcOpts{};
+  mcOpts.boundaryNn = &netA;
+  mcOpts.fhBoundaryMargin = r2DiskCfg.fhBoundaryMargin;
+  mcOpts.boundaryEmptyByLine = &boundaryEmpty;
+  mcOpts.fhBoundaryBands = 3;
+  const das::SoftMcFhResult20 mc3 =
+      das::evaluateSoftBoundaryMcFhRt20(tbDisk, tables, 214, 4000, 91000001ULL, 2, mcOpts);
+  REQUIRE(mc3.ok);
+  CHECK(mc3.numGames == 4000);
+  CHECK(mc3.zScore <= 3.5);
+  CHECK(mc3.exitRate > 5.0);
+
+  mcOpts.fhBoundaryBands = 0;
+  const das::SoftMcFhResult20 mc0 =
+      das::evaluateSoftBoundaryMcFhRt20(tbExact0, tables, 214, 4000, 91000002ULL, 2, mcOpts);
+  REQUIRE(mc0.ok);
+  CHECK(mc0.numGames == 4000);
+  CHECK(mc0.zScore <= 3.5);
+  CHECK(mc0.exitRate > 5.0);
+
+  // K=3 + 7-output SRNNF001 broadcast (1T RAM == 2T Disk + Soft-MC parity).
+  const das::TinyDasNet netK3Broadcast =
+      makeDetFhTestNet(das::NN_FEATURE_VERSION_V2, 128, 64, 7, 7003ULL, 0.65f);
+  das::SolveFhConfig20 k3Cfg = r2Cfg;
+  k3Cfg.numDasBuckets = 3;
+  k3Cfg.minLines = 224;
+  k3Cfg.maxLines = 229;
+  k3Cfg.fhBoundaryBands = 2;
+  const std::string k3RamPath = (tmpDir / "k3_ram.tbs.bin").string();
+  const std::string k3DiskPath = (tmpDir / "k3_disk.tbs.bin").string();
+  const das::SolveFhResult20 resK3Ram = das::solveFh20(keys, k3Cfg, k3RamPath, &netK3Broadcast);
+  REQUIRE(resK3Ram.ok);
+  k3Cfg.numThreads = 2;
+  k3Cfg.forceDiskGraph = true;
+  const das::SolveFhResult20 resK3Disk = das::solveFh20(keys, k3Cfg, k3DiskPath, &netK3Broadcast);
+  REQUIRE(resK3Disk.ok);
+  das::IndexedFhDasTablebase tbK3Ram, tbK3Disk;
+  REQUIRE(tbK3Ram.open(k3RamPath, &err));
+  REQUIRE(tbK3Disk.open(k3DiskPath, &err));
+  for (int l = 224; l <= 229; ++l) {
+    CHECK(tbK3Ram.emptyBoardValueAt(l) == tbK3Disk.emptyBoardValueAt(l));
+  }
+  das::SoftMcFhOptions20 mcK3Opts{};
+  mcK3Opts.boundaryNn = &netK3Broadcast;
+  mcK3Opts.fhBoundaryMargin = k3Cfg.fhBoundaryMargin;
+  mcK3Opts.boundaryEmptyByLine = &boundaryEmpty;
+  mcK3Opts.fhBoundaryBands = 2;
+  const das::SoftMcFhResult20 mcK3 =
+      das::evaluateSoftBoundaryMcFhRt20(tbK3Disk, tables, 224, 3000, 91000003ULL, 2, mcK3Opts);
+  REQUIRE(mcK3.ok);
+  CHECK(mcK3.numGames == 3000);
+  CHECK(mcK3.zScore <= 3.5);
+
+  // K=3 + 21-output native SRNNF001 (1T RAM == 2T Disk + Soft-MC parity).
+  const das::TinyDasNet netK3Full =
+      makeDetFhTestNet(das::NN_FEATURE_VERSION_V3, 128, 64, 21, 7004ULL, 0.62f);
+  das::SolveFhConfig20 k3FullCfg = r2Cfg;
+  k3FullCfg.numDasBuckets = 3;
+  k3FullCfg.minLines = 224;
+  k3FullCfg.maxLines = 229;
+  k3FullCfg.fhBoundaryBands = 2;
+  const std::string k3FullRamPath = (tmpDir / "k3_full_ram.tbs.bin").string();
+  const std::string k3FullDiskPath = (tmpDir / "k3_full_disk.tbs.bin").string();
+  REQUIRE(das::solveFh20(keys, k3FullCfg, k3FullRamPath, &netK3Full).ok);
+  k3FullCfg.numThreads = 2;
+  k3FullCfg.forceDiskGraph = true;
+  REQUIRE(das::solveFh20(keys, k3FullCfg, k3FullDiskPath, &netK3Full).ok);
+  das::IndexedFhDasTablebase tbK3FullRam, tbK3FullDisk;
+  REQUIRE(tbK3FullRam.open(k3FullRamPath, &err));
+  REQUIRE(tbK3FullDisk.open(k3FullDiskPath, &err));
+  for (int l = 224; l <= 229; ++l) {
+    CHECK(tbK3FullRam.emptyBoardValueAt(l) == tbK3FullDisk.emptyBoardValueAt(l));
+  }
+  das::SoftMcFhOptions20 mcK3FullOpts{};
+  mcK3FullOpts.boundaryNn = &netK3Full;
+  mcK3FullOpts.fhBoundaryMargin = k3FullCfg.fhBoundaryMargin;
+  mcK3FullOpts.boundaryEmptyByLine = &boundaryEmpty;
+  mcK3FullOpts.fhBoundaryBands = 2;
+  const das::SoftMcFhResult20 mcK3Full = das::evaluateSoftBoundaryMcFhRt20(
+      tbK3FullDisk, tables, 224, 3000, 91000004ULL, 2, mcK3FullOpts);
+  REQUIRE(mcK3Full.ok);
+  CHECK(mcK3Full.numGames == 3000);
+  CHECK(mcK3Full.zScore <= 3.5);
+}
+
+TEST_CASE("SRNNF001 solver, bidirectional cache-magic, and Soft-MC negative validation") {
+  const std::filesystem::path tmpDir =
+      std::filesystem::temp_directory_path() / "sr_das_tb_f2_srnnf_neg_test";
+  std::error_code rmEc;
+  std::filesystem::remove_all(tmpDir, rmEc);
+  std::filesystem::create_directories(tmpDir);
+  struct DirGuard {
+    std::filesystem::path p;
+    ~DirGuard() {
+      std::error_code ec;
+      std::filesystem::remove_all(p, ec);
+    }
+  } dirGuard{tmpDir};
+
+  das::MoveSearchConfig mc{};
+  mc.gravity = das::GRAVITY_L19;
+  mc.reactionTime = 18;
+  mc.enableQuicktaps = false;
+  const das::DasRtMoveTables tables(mc);
+  const std::vector<das::BoardKey> keys = {das::EMPTY_BOARD_KEY};
+
+  const das::TinyDasNet fhNet =
+      makeDetFhTestNet(das::NN_FEATURE_VERSION_V3, 128, 64, 14, 8001ULL, 0.70f);
+  das::TinyDasNet statNet = fhNet;
+  statNet.isHorizonNormalized = false;
+
+  std::vector<double> boundaryEmpty(230, 0.0);
+  boundaryEmpty[228] = 30000.0;
+  boundaryEmpty[229] = 25000.0;
+
+  das::SolveFhConfig20 baseCfg{};
+  baseCfg.levelBand = 19;
+  baseCfg.minLines = 228;
+  baseCfg.maxLines = 229;
+  baseCfg.terminalLines = 230;
+  baseCfg.numDasBuckets = 2;
+  baseCfg.rngMode = das::RngMode::Nes;
+  baseCfg.move = mc;
+  baseCfg.numThreads = 1;
+  baseCfg.verbose = false;
+
+  das::SolveFhConfig20 fhCfg = baseCfg;
+  fhCfg.fhBoundaryMargin = 0.02;
+  fhCfg.boundaryEmptyByLine = boundaryEmpty;
+  fhCfg.fhBoundaryBands = 2;
+
+  // Build valid SRFHGR02 and SRFHGR01 caches + valid mini FH TB for negative & cross-magic tests.
+  const std::string geomCachePath = (tmpDir / "cache_geom.graph.bin").string();
+  const std::string statCachePath = (tmpDir / "cache_stat.graph.bin").string();
+  const std::string validFhTbPath = (tmpDir / "valid_fh.tbs.bin").string();
+  const std::string validStatTbPath = (tmpDir / "valid_stat.tbs.bin").string();
+  {
+    das::SolveFhConfig20 c = fhCfg;
+    c.forceDiskGraph = true;
+    c.graphCachePath = geomCachePath;
+    REQUIRE(das::solveFh20(keys, c, validFhTbPath, &fhNet).ok);
+  }
+  {
+    das::SolveFhConfig20 c = baseCfg;
+    c.statEmptyVal = 7.0;
+    c.forceDiskGraph = true;
+    c.graphCachePath = statCachePath;
+    REQUIRE(das::solveFh20(keys, c, validStatTbPath, &statNet).ok);
+  }
+
+  // 1. solveFh20 negative checks with error message assertions.
+  {
+    das::SolveFhConfig20 bad = fhCfg;
+    bad.boundaryEmptyByLine.clear();
+    const auto r1 = das::solveFh20(keys, bad, (tmpDir / "b1.tbs.bin").string(), &fhNet);
+    CHECK(!r1.ok);
+    CHECK(r1.error.find("boundaryEmptyByLine") != std::string::npos);
+
+    bad = fhCfg;
+    bad.statEmptyVal = 7.0;
+    const auto r2 = das::solveFh20(keys, bad, (tmpDir / "b2.tbs.bin").string(), &fhNet);
+    CHECK(!r2.ok);
+    CHECK(r2.error.find("statEmptyVal") != std::string::npos);
+
+    bad = fhCfg;
+    bad.enableOutTb2 = true;
+    const auto r3 = das::solveFh20(keys, bad, (tmpDir / "b3.tbs.bin").string(), &fhNet);
+    CHECK(!r3.ok);
+    CHECK(r3.error.find("enableOutTb2") != std::string::npos);
+
+    das::MappedFhDasTablebase termTb;
+    std::string err;
+    REQUIRE(termTb.open(validFhTbPath, &err));
+    bad = fhCfg;
+    bad.minLines = 226;
+    bad.maxLines = 227;
+    bad.terminalLines = 228;
+    bad.boundaryEmptyByLine.assign(228, 35000.0);
+    const auto r4 = das::solveFh20(keys, bad, (tmpDir / "b4.tbs.bin").string(), &fhNet, &termTb);
+    CHECK(!r4.ok);
+    CHECK(r4.error.find("terminalTb") != std::string::npos);
+
+    bad = fhCfg;
+    bad.fhBoundaryBands = 9;
+    const auto r5 = das::solveFh20(keys, bad, (tmpDir / "b5.tbs.bin").string(), &fhNet);
+    CHECK(!r5.ok);
+    CHECK(r5.error.find("fhBoundaryBands") != std::string::npos);
+
+    bad = fhCfg;
+    bad.fhBoundaryMargin = std::numeric_limits<double>::quiet_NaN();
+    const auto r6 = das::solveFh20(keys, bad, (tmpDir / "b6.tbs.bin").string(), &fhNet);
+    CHECK(!r6.ok);
+    CHECK(r6.error.find("fhBoundaryMargin") != std::string::npos);
+
+    bad = fhCfg;
+    bad.fhBoundaryMargin = 1.5;
+    const auto r6b = das::solveFh20(keys, bad, (tmpDir / "b6b.tbs.bin").string(), &fhNet);
+    CHECK(!r6b.ok);
+    CHECK(r6b.error.find("fhBoundaryMargin") != std::string::npos);
+
+    // Unused boundaryEmptyByLine / fhBoundaryMargin rejected for nullptr and SRNNV001.
+    const auto r7 = das::solveFh20(keys, fhCfg, (tmpDir / "b7.tbs.bin").string(), nullptr);
+    CHECK(!r7.ok);
+    bad = baseCfg;
+    bad.fhBoundaryMargin = 0.05;
+    const auto r8 = das::solveFh20(keys, bad, (tmpDir / "b8.tbs.bin").string(), nullptr);
+    CHECK(!r8.ok);
+    CHECK(r8.error.find("fhBoundaryMargin") != std::string::npos);
+
+    bad = baseCfg;
+    bad.statEmptyVal = 7.0;
+    bad.fhBoundaryMargin = 0.05;
+    const auto r9 = das::solveFh20(keys, bad, (tmpDir / "b9.tbs.bin").string(), &statNet);
+    CHECK(!r9.ok);
+    CHECK(r9.error.find("fhBoundaryMargin") != std::string::npos);
+
+    bad = baseCfg;
+    bad.statEmptyVal = 7.0;
+    bad.boundaryEmptyByLine = boundaryEmpty;
+    const auto r10 = das::solveFh20(keys, bad, (tmpDir / "b10.tbs.bin").string(), &statNet);
+    CHECK(!r10.ok);
+    CHECK(r10.error.find("boundaryEmptyByLine") != std::string::npos);
+  }
+
+  // 2. Bidirectional cache-magic rejection: SRFHGR02 -> SRNNV001 and SRFHGR01 -> SRNNF001.
+  {
+    das::SolveFhConfig20 statUseGeom = baseCfg;
+    statUseGeom.statEmptyVal = 7.0;
+    statUseGeom.graphCachePath = geomCachePath;
+    const auto cross1 =
+        das::solveFh20(keys, statUseGeom, (tmpDir / "c1.tbs.bin").string(), &statNet);
+    CHECK(!cross1.ok);
+    CHECK(cross1.error.find("SRFHGR01") != std::string::npos);
+
+    das::SolveFhConfig20 fhUseStat = fhCfg;
+    fhUseStat.graphCachePath = statCachePath;
+    const auto cross2 = das::solveFh20(keys, fhUseStat, (tmpDir / "c2.tbs.bin").string(), &fhNet);
+    CHECK(!cross2.ok);
+    CHECK(cross2.error.find("SRFHGR02") != std::string::npos);
+  }
+
+  // 3. Soft-MC negative validation: must return ok=false with non-empty error (never false pass).
+  {
+    das::IndexedFhDasTablebase unloadedTb;
+    const auto m0 = das::evaluateSoftBoundaryMcFhRt20(unloadedTb, tables, 228, 100, 1ULL, 1);
+    CHECK(!m0.ok);
+    CHECK(!m0.error.empty());
+
+    das::IndexedFhDasTablebase fhTb;
+    std::string err;
+    REQUIRE(fhTb.open(validFhTbPath, &err));
+
+    das::SoftMcFhOptions20 validOpts{};
+    validOpts.boundaryNn = &fhNet;
+    validOpts.fhBoundaryMargin = 0.02;
+    validOpts.boundaryEmptyByLine = &boundaryEmpty;
+    validOpts.fhBoundaryBands = 2;
+
+    // Missing startLines.
+    const auto m1 = das::evaluateSoftBoundaryMcFhRt20(fhTb, tables, 220, 100, 1ULL, 1, validOpts);
+    CHECK(!m1.ok);
+    CHECK(!m1.error.empty());
+
+    // NaN and > 1.0 fhBoundaryMargin.
+    auto o2 = validOpts;
+    o2.fhBoundaryMargin = std::numeric_limits<double>::quiet_NaN();
+    const auto m2 = das::evaluateSoftBoundaryMcFhRt20(fhTb, tables, 228, 100, 1ULL, 1, o2);
+    CHECK(!m2.ok);
+    CHECK(m2.error.find("fhBoundaryMargin") != std::string::npos);
+
+    o2.fhBoundaryMargin = 1.25;
+    const auto m2b = das::evaluateSoftBoundaryMcFhRt20(fhTb, tables, 228, 100, 1ULL, 1, o2);
+    CHECK(!m2b.ok);
+    CHECK(m2b.error.find("fhBoundaryMargin") != std::string::npos);
+
+    // Non-zero statEmptyVal with SRNNF001.
+    auto o3 = validOpts;
+    o3.statEmptyVal = 7.0;
+    const auto m3 = das::evaluateSoftBoundaryMcFhRt20(fhTb, tables, 228, 100, 1ULL, 1, o3);
+    CHECK(!m3.ok);
+    CHECK(m3.error.find("statEmptyVal") != std::string::npos);
+
+    // Missing / non-positive boundaryEmptyByLine with SRNNF001.
+    auto o4 = validOpts;
+    o4.boundaryEmptyByLine = nullptr;
+    const auto m4 = das::evaluateSoftBoundaryMcFhRt20(fhTb, tables, 228, 100, 1ULL, 1, o4);
+    CHECK(!m4.ok);
+    CHECK(m4.error.find("boundaryEmptyByLine") != std::string::npos);
+
+    std::vector<double> badEmpty = boundaryEmpty;
+    badEmpty[229] = 0.0;
+    auto o5 = validOpts;
+    o5.boundaryEmptyByLine = &badEmpty;
+    const auto m5 = das::evaluateSoftBoundaryMcFhRt20(fhTb, tables, 228, 100, 1ULL, 1, o5);
+    CHECK(!m5.ok);
+    CHECK(m5.error.find("boundaryEmptyByLine") != std::string::npos);
+
+    // boundaryEmptyByLine / fhBoundaryMargin paired with stationary SRNNV001 rejected.
+    das::SoftMcFhOptions20 o6{};
+    o6.boundaryNn = &statNet;
+    o6.statEmptyVal = 7.0;
+    o6.boundaryEmptyByLine = &boundaryEmpty;
+    const auto m6 = das::evaluateSoftBoundaryMcFhRt20(fhTb, tables, 228, 100, 1ULL, 1, o6);
+    CHECK(!m6.ok);
+    CHECK(m6.error.find("boundaryEmptyByLine") != std::string::npos);
+
+    das::SoftMcFhOptions20 o7{};
+    o7.boundaryNn = &statNet;
+    o7.statEmptyVal = 7.0;
+    o7.fhBoundaryMargin = 0.05;
+    const auto m7 = das::evaluateSoftBoundaryMcFhRt20(fhTb, tables, 228, 100, 1ULL, 1, o7);
+    CHECK(!m7.ok);
+    CHECK(m7.error.find("fhBoundaryMargin") != std::string::npos);
+
+    // enableOutTb2 with SRNNF001 rejected.
+    auto o8 = validOpts;
+    o8.enableOutTb2 = true;
+    const auto m8 = das::evaluateSoftBoundaryMcFhRt20(fhTb, tables, 228, 100, 1ULL, 1, o8);
+    CHECK(!m8.ok);
+    CHECK(m8.error.find("enableOutTb2") != std::string::npos);
+  }
+
+  // 4. Corrupt SRFHGR02 batch payload unwinds cleanly under 4T disk execution without deadlock.
+  {
+    const std::string corruptCachePath = (tmpDir / "corrupt_geom.graph.bin").string();
+    std::filesystem::copy_file(geomCachePath, corruptCachePath,
+                               std::filesystem::copy_options::overwrite_existing);
+    {
+      std::fstream f(corruptCachePath, std::ios::in | std::ios::out | std::ios::binary);
+      REQUIRE(f.good());
+      das::FhGraphHeader gh{};
+      f.read(reinterpret_cast<char *>(&gh), sizeof(gh));
+      REQUIRE(gh.numBatches >= 1U);
+      das::FhGraphBatchMeta bm{};
+      f.seekg(static_cast<std::streamoff>(gh.batchDirOffset));
+      f.read(reinterpret_cast<char *>(&bm), sizeof(bm));
+      REQUIRE(bm.byteSize >= 8U);
+      // Overwrite boardId in batch 0 with out-of-range sentinel so encodeBandSidecarBatch fails.
+      const uint32_t badBoardId = 0xDEADBEEFU;
+      f.seekp(static_cast<std::streamoff>(bm.byteOffset));
+      f.write(reinterpret_cast<const char *>(&badBoardId), sizeof(badBoardId));
+      REQUIRE(f.good());
+    }
+    das::SolveFhConfig20 corruptCfg = fhCfg;
+    corruptCfg.numThreads = 4;
+    corruptCfg.forceDiskGraph = true;
+    corruptCfg.graphCachePath = corruptCachePath;
+    const auto cr =
+        das::solveFh20(keys, corruptCfg, (tmpDir / "corrupt_out.tbs.bin").string(), &fhNet);
+    CHECK(!cr.ok);
+    CHECK(cr.error.find("boardId") != std::string::npos);
   }
 }

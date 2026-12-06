@@ -1,7 +1,8 @@
 // solve_fh_20row.cpp — Finite-horizon undiscounted single-pass DAG solver CLI (SRTBS001).
-// Builds (or reuses via --graph-cache) a compact SRFHGR01 transition graph, solves exact
-// V_RT(b, c, d, L) across L = maxLines down to minLines, runs per-slice unmasked maxVBoard
-// checks, and verifies the written SRTBS001 via Finite-Horizon RT Soft-MC.
+// Builds (or reuses via --graph-cache) an SRFHGR01 (hard/stationary/OUT->TB2) or boundary-agnostic
+// SRFHGR02 (SRNNF001 + sequential band sidecars) transition graph, solves exact V_RT(b, c, d, L)
+// across L = maxLines down to minLines, runs per-slice unmasked maxVBoard checks, and verifies
+// the written SRTBS001 via Finite-Horizon RT Soft-MC.
 
 #include "cli_utils_20row.hpp"
 #include "solver_fh_20row.hpp"
@@ -32,14 +33,23 @@ void printUsage(FILE *stream, const char *prog) {
       "  --rt=0..60               Reaction time in frames (default 18)\n"
       "  --quicktaps=0|1          Enable X.X quicktaps in move search (default 0)\n"
       "  --rng=nes|uniform        RNG mode (default nes)\n"
-      "  --boundary-nn=PATH       Optional stationary SRNNV001 (v2/v3) soft-boundary NNUE\n"
-      "  --boundary-margin=F      Stationary NNUE margin (default 0.15; needs --boundary-nn)\n"
+      "  --boundary-nn=PATH       Optional Next-Box SRNNV001 (stationary) or SRNNF001 (FH) NNUE\n"
+      "  --boundary-margin=F      Boundary NNUE safety margin (SRNNV001: Tetris-eq, default 0.15;\n"
+      "                           SRNNF001: normalized [0..1] fraction of E_{k-1}(L), default "
+      "0.0;\n"
+      "                           needs --boundary-nn)\n"
+      "  --boundary-scale-tb=PATH Prior-round SRTBS001 for fixed E_{k-1}(L) scaling (required\n"
+      "                           for SRNNF001; header+dir only; mutually exclusive with\n"
+      "                           --stat-tb, --stat-empty, --terminal-tb, --out-tb2=1)\n"
+      "  --fh-boundary-bands=N    SRNNF001 distance bands (0=exact 4-line blocks, 1..8;\n"
+      "                           default 3; requires SRNNF001 --boundary-nn)\n"
       "  --out-tb2=0|1            Enable ply-2 OUT->TB2 re-entry inside solver (default 0;\n"
-      "                           mutually exclusive with --terminal-tb)\n"
-      "  --stat-tb=PATH           Stationary SRTBV004/SRTBV003 for E[V_stat(0,full)] (SRTBV004\n"
-      "                           also provides O(1) ply-2 ranking when --out-tb2=1)\n"
-      "  --stat-empty=F           Explicit E[V_stat(0,full)] (mutually exclusive with --stat-tb)\n"
-      "  --graph-cache=PATH       Optional persistent SRFHGR01 transition graph cache\n"
+      "                           mutually exclusive with --terminal-tb and SRNNF001)\n"
+      "  --stat-tb=PATH           Stationary SRTBV004/SRTBV003 for E[V_stat(0,full)] (SRNNV001;\n"
+      "                           SRTBV004 also provides O(1) ply-2 ranking when --out-tb2=1)\n"
+      "  --stat-empty=F           Explicit E[V_stat(0,full)] (SRNNV001; mutually exclusive with\n"
+      "                           --stat-tb and --boundary-scale-tb)\n"
+      "  --graph-cache=PATH       Optional persistent SRFHGR01 / SRFHGR02 transition graph cache\n"
       "  --limit=N                Solve only the first N sorted boards (smoke tests)\n"
       "  --mc-games=N             Finite-horizon RT Soft-MC games (default 4000, 0=skip)\n"
       "  --mc-seed=U64            Soft-MC seed (default 90000000)\n"
@@ -52,9 +62,11 @@ void printUsage(FILE *stream, const char *prog) {
 int main(int argc, char **argv) {
   using namespace das::cli;
 
-  std::string inPath, outPath, boundaryNnPath, statTbPath, terminalTbPath;
+  std::string inPath, outPath, boundaryNnPath, statTbPath, terminalTbPath, boundaryScaleTbPath;
+  double rawBoundaryMargin = 0.0;
   bool hasBoundaryMargin = false;
   bool hasStatEmpty = false;
+  bool hasFhBoundaryBands = false;
   int mcGames = 4000;
   uint64_t mcSeed = 90000000ULL;
   size_t limit = 0;
@@ -101,6 +113,13 @@ int main(int argc, char **argv) {
     if (tryPrefix(arg, "--stat-tb=", val)) {
       if (!markUniqueFlag(seenFlags, "--stat-tb")
           || !parseNonEmptyPath(val, "--stat-tb", statTbPath)) {
+        return 1;
+      }
+      continue;
+    }
+    if (tryPrefix(arg, "--boundary-scale-tb=", val)) {
+      if (!markUniqueFlag(seenFlags, "--boundary-scale-tb")
+          || !parseNonEmptyPath(val, "--boundary-scale-tb", boundaryScaleTbPath)) {
         return 1;
       }
       continue;
@@ -168,8 +187,16 @@ int main(int argc, char **argv) {
       if (!markUniqueFlag(seenFlags, "--boundary-margin")) {
         return 1;
       }
-      ok = parseStrictDouble(val, cfg.boundaryMargin) && cfg.boundaryMargin >= 0.0;
+      ok = parseStrictDouble(val, rawBoundaryMargin) && rawBoundaryMargin >= 0.0;
       hasBoundaryMargin = true;
+    } else if (tryPrefix(arg, "--fh-boundary-bands=", val)) {
+      if (!markUniqueFlag(seenFlags, "--fh-boundary-bands")) {
+        return 1;
+      }
+      ok = parseStrictInt(val, cfg.fhBoundaryBands)
+           && cfg.fhBoundaryBands >= 0
+           && cfg.fhBoundaryBands <= das::FH_MAX_BOUNDARY_BANDS;
+      hasFhBoundaryBands = true;
     } else if (tryPrefix(arg, "--out-tb2=", val)) {
       if (!markUniqueFlag(seenFlags, "--out-tb2")) {
         return 1;
@@ -230,22 +257,52 @@ int main(int argc, char **argv) {
     fprintf(stderr, "Error: --boundary-margin requires --boundary-nn\n");
     return 1;
   }
+  if (hasFhBoundaryBands && boundaryNnPath.empty()) {
+    fprintf(stderr, "Error: --fh-boundary-bands requires an SRNNF001 --boundary-nn\n");
+    return 1;
+  }
+  if (hasFhBoundaryBands
+      && (!statTbPath.empty() || hasStatEmpty || cfg.enableOutTb2 || !terminalTbPath.empty())) {
+    fprintf(stderr, "Error: --fh-boundary-bands is only valid with SRNNF001 --boundary-nn "
+                    "(mutually exclusive with --stat-tb, --stat-empty, --out-tb2=1, "
+                    "--terminal-tb)\n");
+    return 1;
+  }
+  if (!boundaryScaleTbPath.empty() && boundaryNnPath.empty()) {
+    fprintf(stderr, "Error: --boundary-scale-tb requires an SRNNF001 --boundary-nn\n");
+    return 1;
+  }
   if (!statTbPath.empty() && hasStatEmpty) {
     fprintf(stderr, "Error: --stat-tb and --stat-empty are mutually exclusive\n");
+    return 1;
+  }
+  if (!boundaryScaleTbPath.empty() && (!statTbPath.empty() || hasStatEmpty)) {
+    fprintf(stderr,
+            "Error: --boundary-scale-tb is mutually exclusive with --stat-tb / --stat-empty\n");
+    return 1;
+  }
+  if (!boundaryScaleTbPath.empty() && (cfg.enableOutTb2 || !terminalTbPath.empty())) {
+    fprintf(
+        stderr,
+        "Error: --boundary-scale-tb is mutually exclusive with --out-tb2=1 and --terminal-tb\n");
     return 1;
   }
   if ((!statTbPath.empty() || hasStatEmpty) && boundaryNnPath.empty()) {
     fprintf(stderr, "Error: --stat-tb / --stat-empty require --boundary-nn\n");
     return 1;
   }
-  if (!boundaryNnPath.empty() && statTbPath.empty() && !hasStatEmpty) {
-    fprintf(stderr, "Error: --boundary-nn requires --stat-tb or --stat-empty for NES-point "
-                    "scaling\n");
+  if (!boundaryNnPath.empty()
+      && statTbPath.empty()
+      && !hasStatEmpty
+      && boundaryScaleTbPath.empty()) {
+    fprintf(stderr, "Error: --boundary-nn requires --stat-tb / --stat-empty (for SRNNV001) or "
+                    "--boundary-scale-tb (for SRNNF001)\n");
     return 1;
   }
   if (das::detail::isSameFilePath(inPath, outPath)
       || das::detail::isSameFilePath(boundaryNnPath, outPath)
       || das::detail::isSameFilePath(statTbPath, outPath)
+      || das::detail::isSameFilePath(boundaryScaleTbPath, outPath)
       || das::detail::isSameFilePath(terminalTbPath, outPath)
       || das::detail::isSameFilePath(cfg.graphCachePath, outPath)) {
     fprintf(stderr, "Error: --out must not alias any input or cache file\n");
@@ -255,6 +312,7 @@ int main(int argc, char **argv) {
       && (das::detail::isSameFilePath(cfg.graphCachePath, inPath)
           || das::detail::isSameFilePath(cfg.graphCachePath, boundaryNnPath)
           || das::detail::isSameFilePath(cfg.graphCachePath, statTbPath)
+          || das::detail::isSameFilePath(cfg.graphCachePath, boundaryScaleTbPath)
           || das::detail::isSameFilePath(cfg.graphCachePath, terminalTbPath))) {
     fprintf(stderr, "Error: --graph-cache must not alias any input file\n");
     return 1;
@@ -265,6 +323,99 @@ int main(int argc, char **argv) {
   cfg.move.gravity = das::getGravity20(cfg.levelBand);
 
   std::string err;
+  das::TinyDasNet boundaryNn;
+  if (!boundaryNnPath.empty()) {
+    if (!boundaryNn.loadForMode(boundaryNnPath, das::PlayMode::NextBox, &err)) {
+      fprintf(stderr, "Error loading --boundary-nn: %s\n", err.c_str());
+      return 1;
+    }
+    if (!das::nnLevelMatches(boundaryNn, cfg.levelBand)) {
+      fprintf(
+          stderr, "Error: --boundary-nn (v%u, level=%u) is incompatible with solver --level=%d\n",
+          boundaryNn.featureVersion, static_cast<unsigned>(boundaryNn.trainedLevel), cfg.levelBand);
+      return 1;
+    }
+    if (boundaryNn.rngMode != cfg.rngMode) {
+      fprintf(stderr, "Error: --boundary-nn rng (%s) does not match --rng=%s\n",
+              das::rngModeName(boundaryNn.rngMode), das::rngModeName(cfg.rngMode));
+      return 1;
+    }
+    if (!das::nnSupportsDasBuckets(boundaryNn, cfg.numDasBuckets)) {
+      fprintf(stderr, "Error: --boundary-nn outDim (%d) incompatible with K=%d\n",
+              boundaryNn.outDim, cfg.numDasBuckets);
+      return 1;
+    }
+    if (boundaryNn.isHorizonNormalized) {
+      if (boundaryScaleTbPath.empty()) {
+        fprintf(stderr,
+                "Error: SRNNF001 finite-horizon --boundary-nn requires --boundary-scale-tb\n");
+        return 1;
+      }
+      if (!statTbPath.empty() || hasStatEmpty) {
+        fprintf(stderr,
+                "Error: --stat-tb / --stat-empty cannot be used with SRNNF001 --boundary-nn\n");
+        return 1;
+      }
+      if (cfg.enableOutTb2 || !terminalTbPath.empty()) {
+        fprintf(stderr, "Error: --out-tb2=1 and --terminal-tb are unsupported with SRNNF001 "
+                        "--boundary-nn\n");
+        return 1;
+      }
+      if (hasBoundaryMargin && rawBoundaryMargin > 1.0) {
+        fprintf(stderr, "Error: --boundary-margin for SRNNF001 must be in [0.0, 1.0] (normalized "
+                        "fraction of E_{k-1}(L))\n");
+        return 1;
+      }
+      cfg.fhBoundaryMargin = hasBoundaryMargin ? rawBoundaryMargin : 0.0;
+      das::TablebaseHeaderFh scaleHdr{};
+      std::vector<das::FhSliceMeta> scaleDir;
+      if (!das::readFhTablebaseHeaderAndDir(boundaryScaleTbPath, scaleHdr, scaleDir, &err)) {
+        fprintf(stderr, "Error loading --boundary-scale-tb: %s\n", err.c_str());
+        return 1;
+      }
+      if (static_cast<int>(scaleHdr.levelBand) != cfg.levelBand
+          || static_cast<int>(scaleHdr.numDasBuckets) != cfg.numDasBuckets
+          || scaleHdr.rngMode != static_cast<uint32_t>(cfg.rngMode)
+          || static_cast<int>(scaleHdr.terminalLines) != cfg.terminalLines
+          || static_cast<int>(scaleHdr.reactionTimeFrames) != cfg.move.reactionTime) {
+        fprintf(
+            stderr,
+            "Error: --boundary-scale-tb metadata (L%u, K=%u, %s, term=%u, rt=%u) does not "
+            "match CLI (L%d, K=%d, %s, term=%d, rt=%d)\n",
+            scaleHdr.levelBand, scaleHdr.numDasBuckets,
+            das::rngModeName(scaleHdr.rngMode == 1U ? das::RngMode::Nes : das::RngMode::Uniform),
+            scaleHdr.terminalLines, scaleHdr.reactionTimeFrames, cfg.levelBand, cfg.numDasBuckets,
+            das::rngModeName(cfg.rngMode), cfg.terminalLines, cfg.move.reactionTime);
+        return 1;
+      }
+      das::FhGraphHeader tmpMoveHdr{};
+      das::fillMoveSearchHeaderFields(tmpMoveHdr, cfg.move);
+      if (!das::moveSearchHeaderRulesMatch(tmpMoveHdr, scaleHdr)) {
+        fprintf(stderr, "Error: --boundary-scale-tb move-search rules do not match CLI\n");
+        return 1;
+      }
+      if (!das::extractFhEmptyByLineFromDir(scaleHdr, scaleDir, cfg.minLines, cfg.maxLines,
+                                            cfg.boundaryEmptyByLine, &err)) {
+        fprintf(stderr, "Error validating --boundary-scale-tb: %s\n", err.c_str());
+        return 1;
+      }
+    } else {
+      if (!boundaryScaleTbPath.empty()) {
+        fprintf(stderr,
+                "Error: --boundary-scale-tb requires an SRNNF001 --boundary-nn (got SRNNV001)\n");
+        return 1;
+      }
+      if (hasFhBoundaryBands) {
+        fprintf(stderr,
+                "Error: --fh-boundary-bands requires an SRNNF001 --boundary-nn (got SRNNV001)\n");
+        return 1;
+      }
+      if (hasBoundaryMargin) {
+        cfg.boundaryMargin = rawBoundaryMargin;
+      }
+    }
+  }
+
   das::MappedDasRtTablebase statRtTb;
   if (!statTbPath.empty()) {
     const std::string magic = das::peekFileMagic(statTbPath);
@@ -306,36 +457,31 @@ int main(int argc, char **argv) {
     }
   }
 
-  das::TinyDasNet boundaryNn;
-  if (!boundaryNnPath.empty()) {
-    if (!boundaryNn.loadForMode(boundaryNnPath, das::PlayMode::NextBox, &err)) {
-      fprintf(stderr, "Error loading --boundary-nn: %s\n", err.c_str());
-      return 1;
-    }
+  if (boundaryNn.isLoaded()) {
+    const char *marginSrc = hasBoundaryMargin ? "explicit" : "default";
     if (boundaryNn.isHorizonNormalized) {
-      fprintf(stderr, "Error: --boundary-nn is an SRNNF001 finite-horizon net (requires stationary "
-                      "SRNNV001)\n");
-      return 1;
+      const das::FhBoundaryBandPlan previewPlan = das::buildFhBoundaryBands(
+          cfg.minLines, cfg.maxLines, cfg.terminalLines, cfg.fhBoundaryBands);
+      char bandsBuf[32];
+      if (cfg.fhBoundaryBands == 0) {
+        std::snprintf(bandsBuf, sizeof(bandsBuf), "%zu (exact)", previewPlan.bands.size());
+      } else {
+        std::snprintf(bandsBuf, sizeof(bandsBuf), "%zu (req=%d)", previewPlan.bands.size(),
+                      cfg.fhBoundaryBands);
+      }
+      printf("Soft-Boundary FH NNUE (SRNNF001): %s (v%u, %dx%d, outDim=%d, margin=%.4f [norm, %s], "
+             "bands=%s, scaleTb=%s [E(%d)=%.1f .. E(%d)=%.1f])\n",
+             boundaryNnPath.c_str(), boundaryNn.featureVersion, boundaryNn.h1, boundaryNn.h2,
+             boundaryNn.outDim, cfg.fhBoundaryMargin, marginSrc, bandsBuf,
+             boundaryScaleTbPath.c_str(), cfg.minLines,
+             cfg.boundaryEmptyByLine[static_cast<size_t>(cfg.minLines)], cfg.maxLines,
+             cfg.boundaryEmptyByLine[static_cast<size_t>(cfg.maxLines)]);
+    } else {
+      printf("Soft-Boundary NNUE (SRNNV001): %s (v%u, %dx%d, outDim=%d, margin=%.3f [tet, %s], "
+             "statEmpty=%.6f)\n",
+             boundaryNnPath.c_str(), boundaryNn.featureVersion, boundaryNn.h1, boundaryNn.h2,
+             boundaryNn.outDim, cfg.boundaryMargin, marginSrc, cfg.statEmptyVal);
     }
-    if (!das::nnLevelMatches(boundaryNn, cfg.levelBand)) {
-      fprintf(
-          stderr, "Error: --boundary-nn (v%u, level=%u) is incompatible with solver --level=%d\n",
-          boundaryNn.featureVersion, static_cast<unsigned>(boundaryNn.trainedLevel), cfg.levelBand);
-      return 1;
-    }
-    if (boundaryNn.rngMode != cfg.rngMode) {
-      fprintf(stderr, "Error: --boundary-nn rng (%s) does not match --rng=%s\n",
-              das::rngModeName(boundaryNn.rngMode), das::rngModeName(cfg.rngMode));
-      return 1;
-    }
-    if (!das::nnSupportsDasBuckets(boundaryNn, cfg.numDasBuckets)) {
-      fprintf(stderr, "Error: --boundary-nn outDim (%d) incompatible with K=%d\n",
-              boundaryNn.outDim, cfg.numDasBuckets);
-      return 1;
-    }
-    printf("Soft-Boundary NNUE: %s (v%u, %dx%d, outDim=%d, margin=%.3f, statEmpty=%.6f)\n",
-           boundaryNnPath.c_str(), boundaryNn.featureVersion, boundaryNn.h1, boundaryNn.h2,
-           boundaryNn.outDim, cfg.boundaryMargin, cfg.statEmptyVal);
   }
 
   das::MappedFhDasTablebase terminalTb;
@@ -414,9 +560,25 @@ int main(int argc, char **argv) {
       return 1;
     }
     const das::DasRtMoveTables tables(cfg.move);
+    das::SoftMcFhOptions20 mcOpts{};
+    mcOpts.boundaryNn = pNn;
+    mcOpts.boundaryMargin = cfg.boundaryMargin;
+    mcOpts.statEmptyVal = cfg.statEmptyVal;
+    mcOpts.fhBoundaryMargin = cfg.fhBoundaryMargin;
+    mcOpts.boundaryEmptyByLine =
+        (pNn != nullptr && pNn->isHorizonNormalized) ? &cfg.boundaryEmptyByLine : nullptr;
+    mcOpts.fhBoundaryBands = cfg.fhBoundaryBands;
+    mcOpts.outBoundaryScale = cfg.outBoundaryScale;
+    mcOpts.terminalTb = pTerm;
+    mcOpts.maxSteps = 2000;
+    mcOpts.enableOutTb2 = cfg.enableOutTb2;
+    mcOpts.rankTb = pRankTb;
     const das::SoftMcFhResult20 mc = das::evaluateSoftBoundaryMcFhRt20(
-        written, tables, cfg.minLines, mcGames, mcSeed, cfg.numThreads, pNn, cfg.boundaryMargin,
-        cfg.statEmptyVal, cfg.outBoundaryScale, pTerm, 2000, cfg.enableOutTb2, pRankTb);
+        written, tables, cfg.minLines, mcGames, mcSeed, cfg.numThreads, mcOpts);
+    if (!mc.ok) {
+      fprintf(stderr, "ERROR: FH RT Soft-MC verification failed to run: %s\n", mc.error.c_str());
+      return 1;
+    }
     printf("  FH RT Soft-MC (L=%d -> %d, %d games): mean=%.1f +/- %.1f | E[V(0,full,%d)]=%.1f | "
            "z=%.2f | endLines=%.2f | reachTerm=%.1f%% | steps=%.1f | exit=%.1f%%\n",
            mc.startLines, cfg.terminalLines, mc.numGames, mc.meanReturn, mc.stdError, mc.startLines,

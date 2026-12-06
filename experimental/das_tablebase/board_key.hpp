@@ -231,8 +231,9 @@ inline void decodeBoardKey(BoardKey key, RowT outRows[BOARD_ROWS],
   }
 }
 
-// Strict structural validation for untrusted or file-loaded 16-byte BoardKeys.
-inline bool isValidBoardKey(BoardKey key) noexcept {
+// Strict structural validation + single-pass decode for untrusted or file-loaded 16-byte
+// BoardKeys. Writes decoded row bitmasks to `outRows` on success.
+inline bool decodeAndValidateBoardKey(BoardKey key, uint16_t outRows[BOARD_ROWS]) noexcept {
   if ((key.lo >> 62) != 0ULL) {
     return false;
   }
@@ -267,14 +268,19 @@ inline bool isValidBoardKey(BoardKey key) noexcept {
     }
   }
 
-  uint16_t rows[BOARD_ROWS];
-  decodeBoardKey(key, rows);
+  decodeBoardKey(key, outRows);
   for (int r = 0; r < BOARD_ROWS; ++r) {
-    if (rows[r] == FULL_ROW_MASK) {
+    if (outRows[r] == FULL_ROW_MASK) {
       return false;
     }
   }
   return true;
+}
+
+// Strict structural validation for untrusted or file-loaded 16-byte BoardKeys.
+inline bool isValidBoardKey(BoardKey key) noexcept {
+  uint16_t rows[BOARD_ROWS];
+  return decodeAndValidateBoardKey(key, rows);
 }
 
 } // namespace das

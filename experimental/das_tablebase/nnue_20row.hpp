@@ -932,6 +932,46 @@ public:
     forwardFeaturesAll(x, out);
   }
 
+  // Evaluates `numHorizons` (>= 1) distinct horizon triples for one board while extracting board
+  // features and accumulating the board-dependent Layer-1 pre-activation
+  // (`i != NN_FEAT_HORIZON_OFF..+2`) once. Writes `numHorizons * outDim` floats into `outRows`
+  // (horizon `h` at `outRows + h * outDim`).
+  //
+  // Horizon slots are added after the board features (including v3 suffix `[272..334]`), so v3
+  // outputs can differ by ~1 ULP (~1e-6) from `evalAllOutputs()`, while calling with
+  // `numHorizons == 1` executes the exact same accumulation order as `numHorizons == 4`,
+  // guaranteeing bit-identical outputs between batched and single-horizon callers.
+  void evalMultiHorizonAll(const uint16_t rows[BOARD_ROWS], const float horizons[][3],
+                           int numHorizons, float *outRows) const noexcept {
+    if (numHorizons <= 0) {
+      return;
+    }
+    assert(horizons != nullptr && outRows != nullptr);
+    if (!isLoaded()) {
+      const size_t n = static_cast<size_t>(numHorizons) * static_cast<size_t>(std::max(0, outDim));
+      for (size_t i = 0; i < n; ++i) {
+        outRows[i] = 0.0f;
+      }
+      return;
+    }
+    assert(inDim >= NN_FEAT_HORIZON_OFF + 3);
+    float x[NN_MAX_INPUT_DIM];
+    extractInputFeatures(rows, x, nullptr);
+    if (h1 == 128 && h2 == 64) {
+      evalMultiHorizonImpl<128, 64>(x, horizons, numHorizons, outRows);
+      return;
+    }
+    if (h1 == 192 && h2 == 64) {
+      evalMultiHorizonImpl<192, 64>(x, horizons, numHorizons, outRows);
+      return;
+    }
+    if (h1 == 256 && h2 == 64) {
+      evalMultiHorizonImpl<256, 64>(x, horizons, numHorizons, outRows);
+      return;
+    }
+    evalMultiHorizonGeneric(x, horizons, numHorizons, outRows);
+  }
+
   // Stationary expected value E[V(b)] (non-negative clamped per piece; works for both NB and NNB).
   double evalExpected(const uint16_t rows[BOARD_ROWS], RngMode mode,
                       const float horizon[3] = nullptr) const noexcept {
@@ -1396,6 +1436,179 @@ private:
     }
   }
 
+  // Unified multi-horizon hidden+output pass. When FixedH1/FixedH2 > 0, dimensions are compile-time
+  // constants with register-tiled Layer 1 (compacted non-zeros, 64-wide tiles) and 4-horizon
+  // W2-tiled Layer 2 (reading each 64B W2 cache line once across all 4 horizons while preserving
+  // exact j = 0..H1-1 accumulation order for bit-identity against numHorizons == 1).
+  template <int FixedH1, int FixedH2>
+  void evalMultiHorizonImpl(const float *__restrict__ x, const float horizons[][3], int numHorizons,
+                            float *__restrict__ outRows) const noexcept {
+    constexpr bool kFixed = (FixedH1 > 0 && FixedH2 > 0);
+    constexpr int kBufH1 = kFixed ? FixedH1 : NN_MAX_HIDDEN_DIM;
+    constexpr int kBufH2 = kFixed ? FixedH2 : NN_MAX_HIDDEN_DIM;
+    const int H1 = kFixed ? FixedH1 : h1;
+    const int H2 = kFixed ? FixedH2 : h2;
+
+    const float *__restrict__ w1 = params.data() + offW1();
+    const float *__restrict__ b1 = params.data() + offB1();
+    const float *__restrict__ w2 = params.data() + offW2();
+    const float *__restrict__ b2 = params.data() + offB2();
+    const float *__restrict__ w3 = params.data() + offW3();
+    const float *__restrict__ b3 = params.data() + offB3();
+
+    uint16_t nzIdx[NN_MAX_INPUT_DIM];
+    float nzVal[NN_MAX_INPUT_DIM];
+    int nzCount = 0;
+    const int nIn = inDim;
+    for (int i = 0; i < nIn; ++i) {
+      const float xi = x[i];
+      if (xi != 0.0f) {
+        nzIdx[nzCount] = static_cast<uint16_t>(i);
+        nzVal[nzCount] = xi;
+        ++nzCount;
+      }
+    }
+
+    alignas(64) float baseA1[kBufH1];
+    if constexpr (kFixed && (FixedH1 % 64) == 0) {
+      for (int jb = 0; jb < FixedH1; jb += 64) {
+        alignas(64) float acc[64];
+        for (int t = 0; t < 64; ++t) {
+          acc[t] = b1[jb + t];
+        }
+        for (int s = 0; s < nzCount; ++s) {
+          const float xi = nzVal[s];
+          const float *__restrict__ row =
+              w1 + static_cast<size_t>(nzIdx[s]) * static_cast<size_t>(FixedH1) + jb;
+          for (int t = 0; t < 64; ++t) {
+            acc[t] += xi * row[t];
+          }
+        }
+        for (int t = 0; t < 64; ++t) {
+          baseA1[jb + t] = acc[t];
+        }
+      }
+    } else {
+      for (int j = 0; j < H1; ++j) {
+        baseA1[j] = b1[j];
+      }
+      for (int s = 0; s < nzCount; ++s) {
+        const float xi = nzVal[s];
+        const float *__restrict__ row =
+            w1 + static_cast<size_t>(nzIdx[s]) * static_cast<size_t>(H1);
+        for (int j = 0; j < H1; ++j) {
+          baseA1[j] += xi * row[j];
+        }
+      }
+    }
+
+    const size_t h1Sz = static_cast<size_t>(H1);
+    const float *__restrict__ wH0 = w1 + static_cast<size_t>(NN_FEAT_HORIZON_OFF + 0) * h1Sz;
+    const float *__restrict__ wH1 = w1 + static_cast<size_t>(NN_FEAT_HORIZON_OFF + 1) * h1Sz;
+    const float *__restrict__ wH2 = w1 + static_cast<size_t>(NN_FEAT_HORIZON_OFF + 2) * h1Sz;
+
+    auto fuseHorizonA1 = [&](const float h[3], float *__restrict__ dstA1) noexcept {
+      const float h0 = h[0];
+      const float h1v = h[1];
+      const float h2v = h[2];
+      for (int j = 0; j < H1; ++j) {
+        float v = baseA1[j];
+        v += h0 * wH0[j];
+        v += h1v * wH1[j];
+        v += h2v * wH2[j];
+        dstA1[j] = (v > 0.0f) ? v : 0.0f;
+      }
+    };
+
+    // Specialized 4-horizon Layer-2 path: streams W2 once across all 4 phases in 16-float
+    // (64B cache-line) register tiles, cutting L2 bandwidth 4x with identical accumulation order.
+    if constexpr (kFixed && (FixedH2 % 16) == 0) {
+      if (numHorizons == 4) {
+        alignas(64) float a1All[4][FixedH1];
+        alignas(64) float a2All[4][FixedH2];
+        for (int m = 0; m < 4; ++m) {
+          fuseHorizonA1(horizons[m], a1All[m]);
+        }
+        for (int kb = 0; kb < FixedH2; kb += 16) {
+          alignas(64) float acc0[16];
+          alignas(64) float acc1[16];
+          alignas(64) float acc2[16];
+          alignas(64) float acc3[16];
+          for (int t = 0; t < 16; ++t) {
+            const float bv = b2[kb + t];
+            acc0[t] = bv;
+            acc1[t] = bv;
+            acc2[t] = bv;
+            acc3[t] = bv;
+          }
+          for (int j = 0; j < FixedH1; ++j) {
+            const float *__restrict__ row =
+                w2 + static_cast<size_t>(j) * static_cast<size_t>(FixedH2) + kb;
+            const float aj0 = a1All[0][j];
+            const float aj1 = a1All[1][j];
+            const float aj2 = a1All[2][j];
+            const float aj3 = a1All[3][j];
+            for (int t = 0; t < 16; ++t) {
+              const float w = row[t];
+              acc0[t] += aj0 * w;
+              acc1[t] += aj1 * w;
+              acc2[t] += aj2 * w;
+              acc3[t] += aj3 * w;
+            }
+          }
+          for (int t = 0; t < 16; ++t) {
+            a2All[0][kb + t] = (acc0[t] > 0.0f) ? acc0[t] : 0.0f;
+            a2All[1][kb + t] = (acc1[t] > 0.0f) ? acc1[t] : 0.0f;
+            a2All[2][kb + t] = (acc2[t] > 0.0f) ? acc2[t] : 0.0f;
+            a2All[3][kb + t] = (acc3[t] > 0.0f) ? acc3[t] : 0.0f;
+          }
+        }
+        for (int m = 0; m < 4; ++m) {
+          float *__restrict__ dst = outRows + static_cast<size_t>(m) * static_cast<size_t>(outDim);
+          for (int o = 0; o < outDim; ++o) {
+            dst[o] =
+                b3[o]
+                + detail::dotProduct4(w3 + static_cast<size_t>(o) * static_cast<size_t>(FixedH2),
+                                      a2All[m], FixedH2);
+          }
+        }
+        return;
+      }
+    }
+
+    alignas(64) float a1[kBufH1];
+    alignas(64) float a2[kBufH2];
+    for (int m = 0; m < numHorizons; ++m) {
+      fuseHorizonA1(horizons[m], a1);
+      for (int k = 0; k < H2; ++k) {
+        a2[k] = b2[k];
+      }
+      for (int j = 0; j < H1; ++j) {
+        const float aj = a1[j];
+        const float *__restrict__ row = w2 + static_cast<size_t>(j) * static_cast<size_t>(H2);
+        for (int k = 0; k < H2; ++k) {
+          a2[k] += aj * row[k];
+        }
+      }
+      for (int k = 0; k < H2; ++k) {
+        const float v = a2[k];
+        a2[k] = (v > 0.0f) ? v : 0.0f;
+      }
+      float *__restrict__ dst = outRows + static_cast<size_t>(m) * static_cast<size_t>(outDim);
+      for (int o = 0; o < outDim; ++o) {
+        dst[o] =
+            b3[o]
+            + detail::dotProduct4(w3 + static_cast<size_t>(o) * static_cast<size_t>(H2), a2, H2);
+      }
+    }
+  }
+
+  DAS_NN_NOINLINE void evalMultiHorizonGeneric(const float *__restrict__ x,
+                                               const float horizons[][3], int numHorizons,
+                                               float *__restrict__ outRows) const noexcept {
+    evalMultiHorizonImpl<0, 0>(x, horizons, numHorizons, outRows);
+  }
+
   // Writes `count` outputs: out[i] = output row (first + i * stride).
   void forwardRows(const float *x, float *out, int first, int stride, int count) const noexcept {
     assert(isLoaded());
@@ -1458,7 +1671,8 @@ inline bool nnLevelMatches(const TinyDasNet &net, int targetLevel) noexcept {
 
 // Prints OOD diagnostic probes (E[V_nn] raw) across canonical clean, holed, and spire stacks for
 // both Next-Box and No-Next-Box checkpoints.
-inline void printOodProbes(const TinyDasNet &net, const float horizon[3] = nullptr) {
+inline void printOodProbes(const TinyDasNet &net, const float horizon[3] = nullptr,
+                           const char *labelSuffix = nullptr) {
   auto makeClean = [](int h) {
     std::array<uint16_t, BOARD_ROWS> rows{};
     const uint16_t mask9 = 0x3FEU; // cols 0..8 filled, col 9 open well
@@ -1500,7 +1714,11 @@ inline void printOodProbes(const TinyDasNet &net, const float horizon[3] = nullp
       {"3hole_H12", makeHoled(12, 3)},
       {"spire_H18", makeSpire()},
   }};
-  printf("OOD probes (E[V_nn]):");
+  if (labelSuffix != nullptr && labelSuffix[0] != '\0') {
+    printf("OOD probes (E[V_nn], %s):", labelSuffix);
+  } else {
+    printf("OOD probes (E[V_nn]):");
+  }
   for (const auto &p : probes) {
     const double raw = net.evalExpectedRaw(p.rows.data(), net.rngMode, horizon);
     printf(" %s=%.4f", p.name, raw);
