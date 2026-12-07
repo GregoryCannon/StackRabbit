@@ -14,7 +14,7 @@
 //   - 1-time cached transition graph precomputes RT move/phantom geometry and child IDs once per
 //     (stateSet, gravity): SRFHGR01 (hard boundary, stationary SRNNV001, terminal handoff, or
 //     ply-2 OUT->TB2) or boundary-agnostic SRFHGR02 (out-of-TB BoardKeys paired with sequential
-//     per-distance-band 4-phase uint8 sidecars for same-regime SRNNF001 boundaries).
+//     exact per-slice or banded uint8 sidecars for SRNNF002 / SRNNF001 boundary ensembles).
 
 #include "rt_nn_boundary_20row.hpp"
 #include "solver_rt_20row.hpp"
@@ -46,6 +46,9 @@
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#if defined(__APPLE__)
+#include <sys/sysctl.h>
+#endif
 #endif
 
 namespace das {
@@ -63,8 +66,15 @@ inline constexpr float FH_OUT8_MAX_VAL =
     2.0f; // [0, 2.0] normalized SRNNF001 units, half-step 0.0039
 inline constexpr float FH_OUT8_SCALE = FH_OUT8_MAX_VAL / 255.0f;
 inline constexpr double FH_OUT8_INV_SCALE = 255.0 / static_cast<double>(FH_OUT8_MAX_VAL);
-inline constexpr int FH_DEFAULT_BOUNDARY_BANDS = 3;
+inline constexpr int FH_DEFAULT_BOUNDARY_BANDS = 0; // 0 = exact per-slice windows
 inline constexpr int FH_MAX_BOUNDARY_BANDS = 8;
+inline constexpr int FH_MAX_BOUNDARY_ENSEMBLE = 4;
+inline constexpr int FH_EXACT_SIDECAR_MAX_SLICES = 6;
+inline constexpr int FH_EXACT_SIDECAR_FALLBACK_SLICES = 4;
+inline constexpr int FH_EXACT_SIDECAR_MAX_HORIZONS = FH_EXACT_SIDECAR_MAX_SLICES + 4; // 10
+inline constexpr uint64_t FH_SIDECAR_6SLICE_MIN_FREE_BYTES = 210ULL * 1024ULL * 1024ULL * 1024ULL;
+inline constexpr uint64_t FH_HIGH_RAM_THRESHOLD_BYTES = 48ULL * 1024ULL * 1024ULL * 1024ULL;
+inline constexpr uint64_t FH_GRAPH_PIN_HEADROOM_BYTES = 20ULL * 1024ULL * 1024ULL * 1024ULL;
 
 // Bitfield layout constants for serialized SRFHGR01 / SRFHGR02 records.
 inline constexpr uint16_t FH_PIECE_WIDE_EDGES_BIT = 0x8000U;
@@ -212,6 +222,124 @@ inline double unpackFhOut8(uint8_t q) noexcept {
   return static_cast<double>(static_cast<float>(q) * FH_OUT8_SCALE);
 }
 
+// Per-horizon 8-bit linear quantization for raw-point SRNNF002 boundary predictions in
+// [0, maxUnits], where maxUnits = fhTheoreticalMaxScore(evalLine, terminalLines) / FH_POINT_UNIT.
+// Unpacks via `q * (fhTheoreticalMaxScore(evalLine, terminalLines) / 255.0)` game points.
+inline uint8_t packFhRawOut8(double u, double maxUnits) noexcept {
+  if (!(u > 0.0) || !std::isfinite(u) || !(maxUnits > 0.0) || !std::isfinite(maxUnits)) {
+    return 0U;
+  }
+  const double scaled = std::floor(u * (255.0 / maxUnits) + 0.5);
+  if (scaled >= 255.0) {
+    return 255U;
+  }
+  return static_cast<uint8_t>(scaled);
+}
+
+// Detects host physical RAM in bytes (0 if unavailable).
+inline uint64_t detectHostTotalRamBytes() noexcept {
+#if defined(__APPLE__)
+  uint64_t mem = 0;
+  size_t len = sizeof(mem);
+  if (::sysctlbyname("hw.memsize", &mem, &len, nullptr, 0) == 0 && len == sizeof(mem)) {
+    return mem;
+  }
+  return 0ULL;
+#elif defined(__linux__)
+  const long pages = ::sysconf(_SC_PHYS_PAGES);
+  const long pageSize = ::sysconf(_SC_PAGESIZE);
+  if (pages > 0 && pageSize > 0) {
+    return static_cast<uint64_t>(pages) * static_cast<uint64_t>(pageSize);
+  }
+  return 0ULL;
+#else
+  return 0ULL;
+#endif
+}
+
+// On Linux hosts with >= 48 GiB RAM, pins a RAM-sized prefix of `.graph.bin` in OS page cache by
+// applying POSIX_FADV_DONTNEED only to tail batches beyond `totalRam - 20 GiB`, preventing cyclic
+// LRU thrashing across sidecar builds and slice sweeps.
+inline uint64_t computeFhGraphPinPrefixBytes(uint64_t totalRamBytes) noexcept {
+#if defined(__linux__)
+  if (totalRamBytes >= FH_HIGH_RAM_THRESHOLD_BYTES && totalRamBytes > FH_GRAPH_PIN_HEADROOM_BYTES) {
+    return totalRamBytes - FH_GRAPH_PIN_HEADROOM_BYTES;
+  }
+#else
+  (void)totalRamBytes;
+#endif
+  return 0ULL;
+}
+
+// Non-owning view of 0..4 compatible boundary NNUEs evaluated via pointwise minimum across members.
+struct FhBoundaryEnsemble {
+  std::array<const TinyDasNet *, FH_MAX_BOUNDARY_ENSEMBLE> nets{};
+  int count = 0;
+
+  bool empty() const noexcept { return count == 0; }
+  const TinyDasNet *primary() const noexcept { return (count > 0) ? nets[0] : nullptr; }
+  bool isFiniteHorizon() const noexcept { return count > 0 && nets[0]->isFiniteHorizon(); }
+  bool isFhRawPoints() const noexcept { return count > 0 && nets[0]->isFhRawPoints; }
+  bool isHorizonNormalized() const noexcept { return count > 0 && nets[0]->isHorizonNormalized; }
+};
+
+inline bool validateFhBoundaryEnsemble(const TinyDasNet *const *rawNets, int rawCount,
+                                       int levelBand, int K, RngMode rngMode,
+                                       FhBoundaryEnsemble &out, std::string *errOut = nullptr) {
+  out = {};
+  auto fail = [&](const char *msg) -> bool {
+    if (errOut != nullptr) {
+      *errOut = msg;
+    }
+    return false;
+  };
+  if (rawCount == 0) {
+    return true;
+  }
+  if (rawCount < 0 || rawCount > FH_MAX_BOUNDARY_ENSEMBLE || rawNets == nullptr) {
+    return fail("Boundary NNUE ensemble size must be 0..4");
+  }
+  for (int m = 0; m < rawCount; ++m) {
+    const TinyDasNet *net = rawNets[m];
+    if (net == nullptr || !net->isLoaded()) {
+      return fail("Boundary NNUE ensemble contains an unloaded or null model");
+    }
+    if (net->playMode != PlayMode::NextBox) {
+      return fail("Boundary NNUE must be a Next-Box net (NNB nets are unsupported)");
+    }
+    if (net->rngMode != rngMode) {
+      return fail("Boundary NNUE rngMode does not match solver rngMode");
+    }
+    if (!nnSupportsDasBuckets(*net, K)) {
+      return fail("Boundary NNUE outDim is incompatible with numDasBuckets");
+    }
+    if (!nnLevelMatches(*net, levelBand)) {
+      return fail("Boundary NNUE speed level does not match solver levelBand");
+    }
+    if (m > 0) {
+      const TinyDasNet *ref = rawNets[0];
+      if (!ref->isFiniteHorizon()) {
+        return fail("Multi-model boundary ensemble requires finite-horizon NNUEs "
+                    "(SRNNF002 or SRNNF001)");
+      }
+      if (net->isHorizonNormalized != ref->isHorizonNormalized
+          || net->isFhRawPoints != ref->isFhRawPoints
+          || net->playMode != ref->playMode
+          || net->rngMode != ref->rngMode
+          || net->featureVersion != ref->featureVersion
+          || net->trainedLevel != ref->trainedLevel
+          || net->inDim != ref->inDim
+          || net->outDim != ref->outDim) {
+        return fail("Boundary NNUE ensemble members must match identically in format magic, "
+                    "playMode, rngMode, featureVersion, trainedLevel, inDim, and outDim");
+      }
+    }
+    out.nets[static_cast<size_t>(m)] = net;
+  }
+  out.count = rawCount;
+  return true;
+}
+
 // Cyclic mod-4 phase index matching fillFhHorizonFeatures() for lines < terminalLines:
 //   0 at terminalLines-1 (e.g. L=229), 1 at -2 (228), 2 at -3 (227), 3 at -4 (226).
 inline constexpr int fhPhaseForLine(int lineCount, int terminalLines) noexcept {
@@ -229,17 +357,42 @@ inline constexpr int fhPhaseAfterClear(int pCur, int lc) noexcept {
 struct FhBoundaryBand {
   int loLine = 0;
   int hiLine = 0;
+  bool isExactWindow = false;
+  int numSlabs = 4;    // exact window: hiLine - loLine + 1 (<= 6); banded: 4 mod-4 phases
+  int numHorizons = 4; // exact window: min(term-1, hiLine+4) - loLine + 1 (<= 10); banded: 4
   std::array<int, 4> repLineForPhase = {0, 0, 0, 0};
-  uint8_t activePhaseMask = 0U; // bit pCur set iff some slice in [loLine..hiLine] has phase pCur
+  std::array<int, FH_EXACT_SIDECAR_MAX_HORIZONS> evalLineForHorizon = {};
+  uint8_t activeSlabMask = 0U; // bit s set iff slab s is used by some slice in [loLine..hiLine]
+
+  int slabIndexForLine(int lineCount, int terminalLines) const noexcept {
+    if (isExactWindow) {
+      assert(lineCount >= loLine && lineCount <= hiLine);
+      return lineCount - loLine;
+    }
+    return fhPhaseForLine(lineCount, terminalLines);
+  }
+
+  // Horizon index (0..numHorizons-1) for a cell starting in slab `s` clearing `lc` lines,
+  // or -1 if the transition crosses terminalLines (exact 0.0 continuation).
+  int horizonIndexForSlabClear(int slabIdx, int lc, int terminalLines) const noexcept {
+    if (isExactWindow) {
+      const int nl = loLine + slabIdx + lc;
+      return (nl < terminalLines) ? (slabIdx + lc) : -1;
+    }
+    return fhPhaseAfterClear(slabIdx, lc);
+  }
 };
 
-// Distance-band partition of [minLines..maxLines] ordered from Band 0 (highest lines, exact final
-// 4-line block whenever numBands != 1) down to minLines. Preserves exact mod-4 burn-alignment
-// phase for every line via per-phase representative lines inside each band.
+// Distance-band partition of [minLines..maxLines] ordered from Band 0 (highest lines) down to
+// minLines. In exact mode (`numBands == 0`), partitions into contiguous windows of up to
+// `exactWindowSlices` (4 or 6) slices evaluating all reachable child horizons [loLine ..
+// min(term-1, hiLine+4)] with zero seam misses. In banded mode (`numBands >= 1`), preserves exact
+// mod-4 alignment via per-phase representative lines inside each band.
 struct FhBoundaryBandPlan {
   int minLines = 0;
   int maxLines = 0;
   int terminalLines = 0;
+  bool isExact = false;
   std::vector<FhBoundaryBand> bands;
   std::vector<int> bandByLine; // indexed by (lineCount - minLines)
 
@@ -250,19 +403,29 @@ struct FhBoundaryBandPlan {
 
   int phaseFor(int lineCount) const noexcept { return fhPhaseForLine(lineCount, terminalLines); }
 
+  int slabFor(int lineCount) const noexcept {
+    return bands[static_cast<size_t>(bandFor(lineCount))].slabIndexForLine(lineCount,
+                                                                           terminalLines);
+  }
+
   int repLineFor(int lineCount) const noexcept {
+    if (isExact) {
+      return lineCount;
+    }
     const int b = bandFor(lineCount);
     return bands[static_cast<size_t>(b)].repLineForPhase[static_cast<size_t>(phaseFor(lineCount))];
   }
 };
 
 // Builds a deterministic distance-band partition of [minLines..maxLines].
-//   - `numBands == 0`: exact per-slice 4-line blocks (repLineFor(L) == L for every L).
+//   - `numBands == 0`: exact per-slice windows of width `exactWindowSlices` (clamped to 4..6,
+//     default 4 if unspecified) with `repLineFor(L) == L` for every L and zero seam misses.
 //   - `numBands >= 1`: up to `numBands` bands aligned on 4-line boundaries from `maxLines`
 //     downward; Band 0 is always the exact final 4-line block whenever >= 2 bands exist, and
 //     deeper bands grow geometrically so resolution concentrates near `terminalLines`.
-inline FhBoundaryBandPlan buildFhBoundaryBands(int minLines, int maxLines, int terminalLines,
-                                               int numBands) {
+inline FhBoundaryBandPlan
+buildFhBoundaryBands(int minLines, int maxLines, int terminalLines, int numBands,
+                     int exactWindowSlices = FH_EXACT_SIDECAR_FALLBACK_SLICES) {
   FhBoundaryBandPlan plan{};
   plan.minLines = minLines;
   plan.maxLines = maxLines;
@@ -271,8 +434,45 @@ inline FhBoundaryBandPlan buildFhBoundaryBands(int minLines, int maxLines, int t
     return plan;
   }
   const int numSlices = maxLines - minLines + 1;
+  if (numBands <= 0) {
+    const int winW = std::clamp(exactWindowSlices, FH_EXACT_SIDECAR_FALLBACK_SLICES,
+                                FH_EXACT_SIDECAR_MAX_SLICES);
+    const int numWindows = (numSlices + winW - 1) / winW;
+    plan.isExact = true;
+    plan.bands.reserve(static_cast<size_t>(numWindows));
+    plan.bandByLine.assign(static_cast<size_t>(numSlices), 0);
+    int curHi = maxLines;
+    for (int b = 0; b < numWindows; ++b) {
+      const int curLo = std::max(minLines, curHi - winW + 1);
+      FhBoundaryBand band{};
+      band.loLine = curLo;
+      band.hiLine = curHi;
+      band.isExactWindow = true;
+      band.numSlabs = curHi - curLo + 1;
+      const int hHi = std::min(terminalLines - 1, curHi + 4);
+      band.numHorizons = hHi - curLo + 1;
+      assert(band.numSlabs >= 1 && band.numSlabs <= FH_EXACT_SIDECAR_MAX_SLICES);
+      assert(band.numHorizons >= 1 && band.numHorizons <= FH_EXACT_SIDECAR_MAX_HORIZONS);
+      for (int h = 0; h < band.numHorizons; ++h) {
+        band.evalLineForHorizon[static_cast<size_t>(h)] = curLo + h;
+      }
+      for (int p = 0; p < 4; ++p) {
+        band.repLineForPhase[static_cast<size_t>(p)] = curLo;
+      }
+      for (int l = curLo; l <= curHi; ++l) {
+        plan.bandByLine[static_cast<size_t>(l - minLines)] = b;
+        const int s = l - curLo;
+        band.activeSlabMask |= static_cast<uint8_t>(1U << static_cast<unsigned>(s));
+        band.repLineForPhase[static_cast<size_t>(fhPhaseForLine(l, terminalLines))] = l;
+      }
+      plan.bands.push_back(band);
+      curHi = curLo - 1;
+    }
+    return plan;
+  }
+
   const int exactBlocks = (numSlices + 3) / 4;
-  const int targetBands = (numBands <= 0 || numBands >= exactBlocks) ? exactBlocks : numBands;
+  const int targetBands = (numBands >= exactBlocks) ? exactBlocks : numBands;
 
   std::vector<int> blockCounts(static_cast<size_t>(targetBands), 1);
   const int extra = exactBlocks - targetBands;
@@ -305,6 +505,9 @@ inline FhBoundaryBandPlan buildFhBoundaryBands(int minLines, int maxLines, int t
     FhBoundaryBand band{};
     band.loLine = curLo;
     band.hiLine = curHi;
+    band.isExactWindow = false;
+    band.numSlabs = 4;
+    band.numHorizons = 4;
     const double mid = 0.5 * static_cast<double>(curLo + curHi);
     for (int p = 0; p < 4; ++p) {
       int bestLine = -1;
@@ -319,10 +522,12 @@ inline FhBoundaryBandPlan buildFhBoundaryBands(int minLines, int maxLines, int t
         }
       }
       band.repLineForPhase[static_cast<size_t>(p)] = (bestLine >= 0) ? bestLine : curLo;
+      band.evalLineForHorizon[static_cast<size_t>(p)] =
+          band.repLineForPhase[static_cast<size_t>(p)];
     }
     for (int l = curLo; l <= curHi; ++l) {
       plan.bandByLine[static_cast<size_t>(l - minLines)] = b;
-      band.activePhaseMask |=
+      band.activeSlabMask |=
           static_cast<uint8_t>(1U << static_cast<unsigned>(fhPhaseForLine(l, terminalLines)));
     }
     plan.bands.push_back(band);
@@ -331,68 +536,222 @@ inline FhBoundaryBandPlan buildFhBoundaryBands(int minLines, int maxLines, int t
   return plan;
 }
 
-// Evaluates an SRNNF001 boundary net for `numHorizons` (1..4) horizons on `afterRows`, applying
-// direct top-row spawn-collision gating (short-circuiting when all pieces top out), margin
-// subtraction, and 8-bit quantization. Calling with `numHorizons=1` uses the exact same forward
-// pass as `numHorizons=4`, ensuring bit-identical quantization across band sidecars,
-// seam-crossing evaluations, and FH RT Soft-MC.
-inline void evalFhBoundaryMultiHorizonQuant8(const TinyDasNet &net,
-                                             const uint16_t afterRows[BOARD_ROWS], int K,
-                                             double margin, const float horizons[][NN_HORIZON_DIM],
-                                             int numHorizons, uint8_t *outQ8) noexcept {
-  if (numHorizons <= 0 || numHorizons > 4 || !isValidDasBucketCount(K) || outQ8 == nullptr) {
+// Reusable heap-allocated scratch for `evalFhEnsembleBatchMultiHorizonQuant8` (keeps worker
+// threads well below macOS's 512 KB secondary-thread stack limit).
+struct FhEnsembleBatchScratch {
+  alignas(64) float xBatch[NN_EVAL_MAX_BATCH][NN_MAX_INPUT_DIM];
+  alignas(64) float minRaw[NN_EVAL_MAX_BATCH * FH_EXACT_SIDECAR_MAX_HORIZONS * NN_MAX_OUT_DIM];
+  alignas(64) float curRaw[NN_EVAL_MAX_BATCH * FH_EXACT_SIDECAR_MAX_HORIZONS * NN_MAX_OUT_DIM];
+};
+
+// Computes 7-bit spawn-survivability mask for `afterRows` (bit n set iff piece n spawns cleanly).
+inline uint8_t computeSpawnClearMask20(const uint16_t afterRows[BOARD_ROWS]) noexcept {
+  if (((afterRows[0] | afterRows[1] | afterRows[2]) & FULL_ROW_MASK) == 0U) {
+    return static_cast<uint8_t>((1U << NUM_PIECES) - 1U);
+  }
+  const uint16_t spawnPadded[6] = {
+      0U,
+      0U,
+      static_cast<uint16_t>(afterRows[0] & FULL_ROW_MASK),
+      static_cast<uint16_t>(afterRows[1] & FULL_ROW_MASK),
+      static_cast<uint16_t>(afterRows[2] & FULL_ROW_MASK),
+      static_cast<uint16_t>(afterRows[3] & FULL_ROW_MASK),
+  };
+  uint8_t mask = 0U;
+  for (int n = 0; n < NUM_PIECES; ++n) {
+    const int y = PIECES_20[n].initialY;
+    assert(y >= -2 && y <= 0);
+    uint64_t board4 = 0ULL;
+    std::memcpy(&board4, &spawnPadded[y + 2], sizeof(uint64_t));
+    if ((board4 & detail::PIECE_MASK_64.mask[n][0][SPAWN_COL + detail::PIECE_MASK_X_OFFSET])
+        == 0ULL) {
+      mask |= static_cast<uint8_t>(1U << static_cast<unsigned>(n));
+    }
+  }
+  return mask;
+}
+
+// Evaluates a batch of `numBoards` (1..NN_EVAL_MAX_BATCH) boards across `numHorizons`
+// (1..FH_EXACT_SIDECAR_MAX_HORIZONS) horizons using a 1..4 member finite-horizon ensemble
+// (pointwise minimum across members). Decodes spawn-collision gating and extracts zero-horizon
+// input features ONCE per board across all ensemble members.
+//   - For SRNNF002 (`ensemble.isFhRawPoints()`): quantizes horizon `h` against
+//     `rawMaxUnits[h] = fhTheoreticalMaxScore(evalLine[h], terminalLines) / FH_POINT_UNIT`.
+//   - For SRNNF001 (`ensemble.isHorizonNormalized()`): quantizes against `FH_OUT8_MAX_VAL` (2.0).
+// Bit-identical between `numBoards == 1` and `numBoards == 64`, and between `numHorizons == 1`
+// and `numHorizons == 10`.
+inline void evalFhEnsembleBatchMultiHorizonQuant8(
+    const FhBoundaryEnsemble &ensemble, const uint16_t (*afterRowsBatch)[BOARD_ROWS], int numBoards,
+    int K, double margin, const float horizons[][NN_HORIZON_DIM], const double *rawMaxUnits,
+    int numHorizons, uint8_t *outQ8, FhEnsembleBatchScratch *scratch = nullptr) noexcept {
+  if (numBoards <= 0
+      || numBoards > NN_EVAL_MAX_BATCH
+      || numHorizons <= 0
+      || numHorizons > FH_EXACT_SIDECAR_MAX_HORIZONS
+      || !isValidDasBucketCount(K)
+      || outQ8 == nullptr) {
     return;
   }
   const int vpb = NUM_PIECES * K;
-  if (!nnSupportsDasBuckets(net, K)
-      || !net.isHorizonNormalized
+  const size_t boardQ8Stride = static_cast<size_t>(numHorizons) * static_cast<size_t>(vpb);
+  if (ensemble.empty()
+      || ensemble.count > FH_MAX_BOUNDARY_ENSEMBLE
+      || !ensemble.isFiniteHorizon()
+      || !nnSupportsDasBuckets(*ensemble.primary(), K)
       || !std::isfinite(margin)
-      || horizons == nullptr) {
-    std::memset(outQ8, 0, static_cast<size_t>(numHorizons * vpb));
+      || afterRowsBatch == nullptr
+      || horizons == nullptr
+      || (ensemble.isFhRawPoints() && rawMaxUnits == nullptr)) {
+    std::memset(outQ8, 0, static_cast<size_t>(numBoards) * boardQ8Stride);
     return;
   }
+
+  std::unique_ptr<FhEnsembleBatchScratch> ownedScratch;
+  if (scratch == nullptr) {
+    ownedScratch = std::make_unique<FhEnsembleBatchScratch>();
+    scratch = ownedScratch.get();
+  }
+
+  const TinyDasNet &refNet = *ensemble.primary();
+  const bool isRawPts = refNet.isFhRawPoints;
+  const bool broadcast = (refNet.outDim == NUM_PIECES);
   const double m = std::max(0.0, margin);
-  const bool topClear = ((afterRows[0] | afterRows[1] | afterRows[2]) & FULL_ROW_MASK) == 0U;
-  bool canSpawn[NUM_PIECES];
-  bool anyCanSpawn = false;
-  if (topClear) {
-    for (int n = 0; n < NUM_PIECES; ++n) {
-      canSpawn[n] = true;
-    }
-    anyCanSpawn = true;
-  } else {
-    const uint16_t spawnPadded[6] = {
-        0U,
-        0U,
-        static_cast<uint16_t>(afterRows[0] & FULL_ROW_MASK),
-        static_cast<uint16_t>(afterRows[1] & FULL_ROW_MASK),
-        static_cast<uint16_t>(afterRows[2] & FULL_ROW_MASK),
-        static_cast<uint16_t>(afterRows[3] & FULL_ROW_MASK),
-    };
-    for (int n = 0; n < NUM_PIECES; ++n) {
-      const int y = PIECES_20[n].initialY;
-      assert(y >= -2 && y <= 0);
-      uint64_t board4 = 0ULL;
-      std::memcpy(&board4, &spawnPadded[y + 2], sizeof(uint64_t));
-      const bool ok =
-          (board4 & detail::PIECE_MASK_64.mask[n][0][SPAWN_COL + detail::PIECE_MASK_X_OFFSET])
-          == 0ULL;
-      canSpawn[n] = ok;
-      anyCanSpawn = anyCanSpawn || ok;
+
+  // Extract zero-horizon features and spawn masks once per board, compacting live boards so
+  // all-blocked top-out boards skip NN evaluation completely.
+  uint8_t spawnMask[NN_EVAL_MAX_BATCH];
+  int liveOrigIdx[NN_EVAL_MAX_BATCH];
+  int liveCount = 0;
+
+  for (int b = 0; b < numBoards; ++b) {
+    const uint16_t *afterRows = afterRowsBatch[b];
+    const uint8_t mask = computeSpawnClearMask20(afterRows);
+    spawnMask[b] = mask;
+    if (mask == 0U) {
+      std::memset(outQ8 + static_cast<size_t>(b) * boardQ8Stride, 0, boardQ8Stride);
+    } else {
+      refNet.extractInputFeatures(afterRows, scratch->xBatch[liveCount], nullptr);
+      liveOrigIdx[liveCount] = b;
+      ++liveCount;
     }
   }
-  if (!anyCanSpawn) {
-    std::memset(outQ8, 0, static_cast<size_t>(numHorizons * vpb));
+  if (liveCount == 0) {
     return;
   }
-  float raw[4 * NN_MAX_OUT_DIM];
-  net.evalMultiHorizonAll(afterRows, horizons, numHorizons, raw);
-  const bool broadcast = (net.outDim == NUM_PIECES);
+
+  const int outDim = refNet.outDim;
+  const size_t totalRawElems = static_cast<size_t>(liveCount)
+                               * static_cast<size_t>(numHorizons)
+                               * static_cast<size_t>(outDim);
+
+  ensemble.nets[0]->evalBatchMultiHorizonFromFeatures(
+      &scratch->xBatch[0][0], liveCount, NN_MAX_INPUT_DIM, horizons, numHorizons, scratch->minRaw);
+  for (int e = 1; e < ensemble.count; ++e) {
+    ensemble.nets[static_cast<size_t>(e)]->evalBatchMultiHorizonFromFeatures(
+        &scratch->xBatch[0][0], liveCount, NN_MAX_INPUT_DIM, horizons, numHorizons,
+        scratch->curRaw);
+    for (size_t idx = 0; idx < totalRawElems; ++idx) {
+      const float a = scratch->minRaw[idx];
+      const float b = scratch->curRaw[idx];
+      if (!std::isfinite(a) || !std::isfinite(b)) {
+        scratch->minRaw[idx] = std::numeric_limits<float>::quiet_NaN();
+      } else if (b < a) {
+        scratch->minRaw[idx] = b;
+      }
+    }
+  }
+
+  for (int lb = 0; lb < liveCount; ++lb) {
+    const int origB = liveOrigIdx[lb];
+    const uint8_t mask = spawnMask[origB];
+    const float *bRaw =
+        scratch->minRaw
+        + static_cast<size_t>(lb) * static_cast<size_t>(numHorizons) * static_cast<size_t>(outDim);
+    uint8_t *bDst = outQ8 + static_cast<size_t>(origB) * boardQ8Stride;
+    for (int h = 0; h < numHorizons; ++h) {
+      const float *hRaw = bRaw + static_cast<size_t>(h) * static_cast<size_t>(outDim);
+      uint8_t *hDst = bDst + static_cast<size_t>(h) * static_cast<size_t>(vpb);
+      const double maxU = isRawPts ? rawMaxUnits[h] : 0.0;
+      for (int n = 0; n < NUM_PIECES; ++n) {
+        if (((mask >> n) & 1U) == 0U) {
+          for (int k = 0; k < K; ++k) {
+            hDst[n * K + k] = 0U;
+          }
+          continue;
+        }
+        for (int k = 0; k < K; ++k) {
+          const double pred = static_cast<double>(broadcast ? hRaw[n] : hRaw[n * K + k]);
+          const double u = (std::isfinite(pred) && pred > m) ? (pred - m) : 0.0;
+          hDst[n * K + k] = isRawPts ? packFhRawOut8(u, maxU) : packFhOut8(u);
+        }
+      }
+    }
+  }
+}
+
+// Single-board ensemble fast path (zero heap allocation, ~3 KB stack, bit-identical to batch=64).
+inline void evalFhEnsembleMultiHorizonQuant8(const FhBoundaryEnsemble &ensemble,
+                                             const uint16_t afterRows[BOARD_ROWS], int K,
+                                             double margin, const float horizons[][NN_HORIZON_DIM],
+                                             const double *rawMaxUnits, int numHorizons,
+                                             uint8_t *outQ8) noexcept {
+  if (numHorizons <= 0
+      || numHorizons > FH_EXACT_SIDECAR_MAX_HORIZONS
+      || !isValidDasBucketCount(K)
+      || outQ8 == nullptr) {
+    return;
+  }
+  const int vpb = NUM_PIECES * K;
+  const size_t totalOutBytes = static_cast<size_t>(numHorizons) * static_cast<size_t>(vpb);
+  if (ensemble.empty()
+      || ensemble.count > FH_MAX_BOUNDARY_ENSEMBLE
+      || !ensemble.isFiniteHorizon()
+      || !nnSupportsDasBuckets(*ensemble.primary(), K)
+      || !std::isfinite(margin)
+      || afterRows == nullptr
+      || horizons == nullptr
+      || (ensemble.isFhRawPoints() && rawMaxUnits == nullptr)) {
+    std::memset(outQ8, 0, totalOutBytes);
+    return;
+  }
+  const uint8_t mask = computeSpawnClearMask20(afterRows);
+  if (mask == 0U) {
+    std::memset(outQ8, 0, totalOutBytes);
+    return;
+  }
+
+  const TinyDasNet &refNet = *ensemble.primary();
+  const bool isRawPts = refNet.isFhRawPoints;
+  const bool broadcast = (refNet.outDim == NUM_PIECES);
+  const int outDim = refNet.outDim;
+  const double m = std::max(0.0, margin);
+  const size_t totalRawElems = static_cast<size_t>(numHorizons) * static_cast<size_t>(outDim);
+
+  alignas(64) float xFeat[NN_MAX_INPUT_DIM];
+  alignas(64) float minRaw[FH_EXACT_SIDECAR_MAX_HORIZONS * NN_MAX_OUT_DIM];
+  alignas(64) float curRaw[FH_EXACT_SIDECAR_MAX_HORIZONS * NN_MAX_OUT_DIM];
+  refNet.extractInputFeatures(afterRows, xFeat, nullptr);
+  ensemble.nets[0]->evalMultiHorizonFromFeatures(xFeat, horizons, numHorizons, minRaw);
+  for (int e = 1; e < ensemble.count; ++e) {
+    ensemble.nets[static_cast<size_t>(e)]->evalMultiHorizonFromFeatures(xFeat, horizons,
+                                                                        numHorizons, curRaw);
+    for (size_t idx = 0; idx < totalRawElems; ++idx) {
+      const float a = minRaw[idx];
+      const float b = curRaw[idx];
+      if (!std::isfinite(a) || !std::isfinite(b)) {
+        minRaw[idx] = std::numeric_limits<float>::quiet_NaN();
+      } else if (b < a) {
+        minRaw[idx] = b;
+      }
+    }
+  }
+
   for (int h = 0; h < numHorizons; ++h) {
-    const float *hRaw = raw + static_cast<size_t>(h) * static_cast<size_t>(net.outDim);
+    const float *hRaw = minRaw + static_cast<size_t>(h) * static_cast<size_t>(outDim);
     uint8_t *hDst = outQ8 + static_cast<size_t>(h) * static_cast<size_t>(vpb);
+    const double maxU = isRawPts ? rawMaxUnits[h] : 0.0;
     for (int n = 0; n < NUM_PIECES; ++n) {
-      if (!canSpawn[n]) {
+      if (((mask >> n) & 1U) == 0U) {
         for (int k = 0; k < K; ++k) {
           hDst[n * K + k] = 0U;
         }
@@ -401,10 +760,29 @@ inline void evalFhBoundaryMultiHorizonQuant8(const TinyDasNet &net,
       for (int k = 0; k < K; ++k) {
         const double pred = static_cast<double>(broadcast ? hRaw[n] : hRaw[n * K + k]);
         const double u = (std::isfinite(pred) && pred > m) ? (pred - m) : 0.0;
-        hDst[n * K + k] = packFhOut8(u);
+        hDst[n * K + k] = isRawPts ? packFhRawOut8(u, maxU) : packFhOut8(u);
       }
     }
   }
+}
+
+// Evaluates a single finite-horizon boundary net (SRNNF001 or SRNNF002) for `numHorizons` (1..4)
+// horizons on `afterRows`. Use `evalFhEnsembleMultiHorizonQuant8` for 1..10 horizons or ensembles.
+inline void evalFhBoundaryMultiHorizonQuant8(const TinyDasNet &net,
+                                             const uint16_t afterRows[BOARD_ROWS], int K,
+                                             double margin, const float horizons[][NN_HORIZON_DIM],
+                                             int numHorizons, uint8_t *outQ8,
+                                             const double *rawMaxUnits = nullptr) noexcept {
+  if (numHorizons <= 0 || numHorizons > 4) {
+    return;
+  }
+  FhBoundaryEnsemble ens{};
+  if (net.isLoaded()) {
+    ens.nets[0] = &net;
+    ens.count = 1;
+  }
+  evalFhEnsembleMultiHorizonQuant8(ens, afterRows, K, margin, horizons, rawMaxUnits, numHorizons,
+                                   outQ8);
 }
 
 struct FhGraphHeader {
@@ -446,16 +824,21 @@ struct SolveFhConfig20 {
   int numDasBuckets = 2;                         // 2 or 3
   RngMode rngMode = RngMode::Nes;
   MoveSearchConfig move{}; // move.gravity must match levelBand
-  // Stationary SRNNV001 safety margin in normalized Tetris-equivalents (ignored by SRNNF001).
+  // Stationary SRNNV001 safety margin in normalized Tetris-equivalents (ignored by FH NNUEs).
   double boundaryMargin = 0.15;
-  // Stationary E[V_stat(0, full)] for SRNNV001 dynamic L' scaling (mutually exclusive w/ SRNNF001).
+  // Stationary E[V_stat(0, full)] for SRNNV001 dynamic L' scaling (mutually exclusive w/ FH NNUE).
   double statEmptyVal = 0.0;
-  // Finite-horizon SRNNF001 safety margin as a fraction of E_{k-1}(L) in [0, 1] (default 0.0).
+  // Finite-horizon boundary margin in [0, 1] (SRNNF002: 36k-pt units; SRNNF001: fraction of
+  // E_{k-1}(L); default 0.0).
   double fhBoundaryMargin = 0.0;
-  // Fixed prior-round E_{k-1}(L) table indexed by line L for SRNNF001 boundary scaling.
+  // Fixed prior-round E_{k-1}(L) table indexed by line L (SRNNF001 only; rejected for SRNNF002).
   std::vector<double> boundaryEmptyByLine;
-  // SRNNF001 distance bands (0 = exact 4-line blocks, 1..8, default 3).
+  // Finite-horizon distance bands (0 = exact per-slice windows [default], 1..8 = banded).
   int fhBoundaryBands = FH_DEFAULT_BOUNDARY_BANDS;
+  // Optional exact-window slice width when fhBoundaryBands == 0 (0 = auto: 6 when RAM graph or
+  // free scratch disk covers 6 estimated slabs + output TB + 24 GiB headroom, else 4; explicit 4
+  // or 6 overrides auto-detection).
+  int fhExactWindowSlices = 0;
   // Linear quantization scale for SRFHGR01 stationary uint16 outVals (unused by SRFHGR02).
   float outBoundaryScale = FH_DEFAULT_OUT_BOUNDARY_SCALE;
   int numThreads = 0; // 0 = hardware_concurrency
@@ -512,11 +895,14 @@ struct SoftMcFhResult20 {
 
 struct SoftMcFhOptions20 {
   const TinyDasNet *boundaryNn = nullptr;
+  // Optional 1..4 member boundary NNUE list (1 stationary SRNNV001 or 1..4 finite-horizon
+  // SRNNF002/SRNNF001 seeds; mutually exclusive with `boundaryNn`).
+  std::vector<const TinyDasNet *> boundaryEnsemble;
   double boundaryMargin = 0.15;  // Stationary SRNNV001 margin (Tetris-eq)
   double statEmptyVal = 0.0;     // Stationary E[V_stat(0, full)] for SRNNV001
-  double fhBoundaryMargin = 0.0; // Finite-horizon SRNNF001 margin (normalized [0..1] fraction)
-  const std::vector<double> *boundaryEmptyByLine = nullptr; // Fixed prior-round E_{k-1}(L)
-  int fhBoundaryBands = FH_DEFAULT_BOUNDARY_BANDS;          // 0=exact, 1..8
+  double fhBoundaryMargin = 0.0; // FH margin in [0..1] (SRNNF002: 36k-pt units; SRNNF001: E(L))
+  const std::vector<double> *boundaryEmptyByLine = nullptr; // SRNNF001 E_{k-1}(L) (null for F002)
+  int fhBoundaryBands = FH_DEFAULT_BOUNDARY_BANDS;          // 0=exact [default], 1..8
   float outBoundaryScale = FH_DEFAULT_OUT_BOUNDARY_SCALE;   // SRFHGR01 uint16 scale
   const MappedFhDasTablebase *terminalTb = nullptr;
   int maxSteps = 2000;
@@ -526,74 +912,80 @@ struct SoftMcFhOptions20 {
 
 namespace fh_detail {
 
-inline const char *validateSolveFhConfig(const SolveFhConfig20 &cfg,
-                                         const TinyDasNet *boundaryNn) noexcept {
+inline bool validateSolveFhConfig(const SolveFhConfig20 &cfg, const FhBoundaryEnsemble &ensemble,
+                                  std::string &errOut) {
+  auto fail = [&](const char *msg) -> bool {
+    errOut = msg;
+    return false;
+  };
   if (cfg.levelBand != 18 && cfg.levelBand != 19)
-    return "Invalid levelBand (expected 18 or 19)";
+    return fail("Invalid levelBand (expected 18 or 19)");
   if (cfg.minLines < 0
       || cfg.maxLines < cfg.minLines
       || cfg.terminalLines <= 0
       || cfg.terminalLines > FH_MAX_SUPPORTED_LINES)
-    return "Invalid line range (require 0 <= minLines <= maxLines and 1 <= terminalLines <= 500)";
+    return fail(
+        "Invalid line range (require 0 <= minLines <= maxLines and 1 <= terminalLines <= 500)");
   if (cfg.maxLines != cfg.terminalLines - 1)
-    return "maxLines must equal terminalLines - 1 (use --terminal-lines=(maxLines+1) "
-           "--terminal-tb=... for partial-band continuation)";
+    return fail("maxLines must equal terminalLines - 1 (use --terminal-lines=(maxLines+1) "
+                "--terminal-tb=... for partial-band continuation)");
   if (!isValidDasBucketCount(cfg.numDasBuckets))
-    return "numDasBuckets must be 2 or 3";
+    return fail("numDasBuckets must be 2 or 3");
   if (!cfg.move.isValid())
-    return "Invalid MoveSearchConfig";
+    return fail("Invalid MoveSearchConfig");
   if (cfg.move.gravity != getGravity20(cfg.levelBand))
-    return "MoveSearchConfig gravity does not match levelBand";
+    return fail("MoveSearchConfig gravity does not match levelBand");
   if (!std::isfinite(cfg.boundaryMargin) || cfg.boundaryMargin < 0.0)
-    return "Invalid boundaryMargin (must be finite >= 0)";
+    return fail("Invalid boundaryMargin (must be finite >= 0)");
   if (!std::isfinite(cfg.fhBoundaryMargin)
       || cfg.fhBoundaryMargin < 0.0
       || cfg.fhBoundaryMargin > 1.0)
-    return "Invalid fhBoundaryMargin (must be finite in [0, 1])";
+    return fail("Invalid fhBoundaryMargin (must be finite in [0, 1])");
   if (cfg.fhBoundaryBands < 0 || cfg.fhBoundaryBands > FH_MAX_BOUNDARY_BANDS)
-    return "Invalid fhBoundaryBands (expected 0 for exact or 1..8)";
+    return fail("Invalid fhBoundaryBands (expected 0 for exact or 1..8)");
+  if (cfg.fhExactWindowSlices != 0
+      && cfg.fhExactWindowSlices != FH_EXACT_SIDECAR_FALLBACK_SLICES
+      && cfg.fhExactWindowSlices != FH_EXACT_SIDECAR_MAX_SLICES)
+    return fail("Invalid fhExactWindowSlices (expected 0 for auto, 4, or 6)");
   if (!std::isfinite(cfg.outBoundaryScale) || cfg.outBoundaryScale <= 0.0f)
-    return "Invalid outBoundaryScale (must be finite > 0)";
-  if (boundaryNn != nullptr && boundaryNn->isLoaded()) {
-    if (boundaryNn->playMode != PlayMode::NextBox)
-      return "Boundary NNUE must be a Next-Box net (NNB nets are unsupported)";
-    if (boundaryNn->rngMode != cfg.rngMode)
-      return "Boundary NNUE rngMode does not match solver rngMode";
-    if (!nnSupportsDasBuckets(*boundaryNn, cfg.numDasBuckets))
-      return "Boundary NNUE outDim is incompatible with numDasBuckets";
-    if (!nnLevelMatches(*boundaryNn, cfg.levelBand))
-      return "Boundary NNUE speed level does not match solver levelBand";
-    if (boundaryNn->isFhRawPoints)
-      return "SRNNF002 boundary NNUE is not yet supported by solver_fh_20row";
-    if (boundaryNn->isHorizonNormalized) {
+    return fail("Invalid outBoundaryScale (must be finite > 0)");
+  if (!ensemble.empty()) {
+    if (ensemble.isFiniteHorizon()) {
       if (cfg.enableOutTb2)
-        return "enableOutTb2 is unsupported with SRNNF001 finite-horizon boundary NNUE";
+        return fail("enableOutTb2 is unsupported with finite-horizon boundary NNUE");
       if (cfg.statEmptyVal != 0.0)
-        return "statEmptyVal is mutually exclusive with SRNNF001 finite-horizon boundary NNUE";
-      if (cfg.boundaryEmptyByLine.size() <= static_cast<size_t>(cfg.maxLines))
-        return "boundaryEmptyByLine covering [minLines..maxLines] is required for SRNNF001 "
-               "boundary NNUE";
-      for (int l = cfg.minLines; l <= cfg.maxLines; ++l) {
-        const double e = cfg.boundaryEmptyByLine[static_cast<size_t>(l)];
-        if (!std::isfinite(e) || !(e > 0.0))
-          return "boundaryEmptyByLine must contain finite positive E_{k-1}(L) for every L in "
-                 "[minLines..maxLines]";
+        return fail("statEmptyVal is mutually exclusive with finite-horizon boundary NNUE");
+      if (ensemble.isFhRawPoints()) {
+        if (!cfg.boundaryEmptyByLine.empty())
+          return fail("boundaryEmptyByLine (--boundary-scale-tb) is unsupported with SRNNF002 "
+                      "raw-point boundary NNUE");
+      } else {
+        if (cfg.boundaryEmptyByLine.size() <= static_cast<size_t>(cfg.maxLines))
+          return fail("boundaryEmptyByLine covering [minLines..maxLines] is required for SRNNF001 "
+                      "boundary NNUE");
+        for (int l = cfg.minLines; l <= cfg.maxLines; ++l) {
+          const double e = cfg.boundaryEmptyByLine[static_cast<size_t>(l)];
+          if (!std::isfinite(e) || !(e > 0.0))
+            return fail("boundaryEmptyByLine must contain finite positive E_{k-1}(L) for every L "
+                        "in [minLines..maxLines]");
+        }
       }
     } else {
       if (!cfg.boundaryEmptyByLine.empty())
-        return "boundaryEmptyByLine is only valid with an SRNNF001 finite-horizon boundary NNUE";
+        return fail(
+            "boundaryEmptyByLine is only valid with an SRNNF001 finite-horizon boundary NNUE");
       if (cfg.fhBoundaryMargin != 0.0)
-        return "fhBoundaryMargin is only valid with an SRNNF001 finite-horizon boundary NNUE";
+        return fail("fhBoundaryMargin is only valid with a finite-horizon boundary NNUE");
       if (!std::isfinite(cfg.statEmptyVal) || cfg.statEmptyVal <= 0.0)
-        return "Positive statEmptyVal is required when stationary boundary NNUE is enabled";
+        return fail("Positive statEmptyVal is required when stationary boundary NNUE is enabled");
     }
   } else {
     if (!cfg.boundaryEmptyByLine.empty())
-      return "boundaryEmptyByLine requires an SRNNF001 boundary NNUE";
+      return fail("boundaryEmptyByLine requires an SRNNF001 boundary NNUE");
     if (cfg.fhBoundaryMargin != 0.0)
-      return "fhBoundaryMargin requires an SRNNF001 boundary NNUE";
+      return fail("fhBoundaryMargin requires a finite-horizon boundary NNUE");
   }
-  return nullptr;
+  return true;
 }
 
 template <typename T> inline void appendPod(std::vector<uint8_t> &buf, const T &val) {
@@ -708,6 +1100,36 @@ inline bool readAllAt(int fd, void *data, size_t bytes, uint64_t offset, std::st
 inline void adviseFdDontNeedRange(int fd, uint64_t offset, uint64_t bytes) noexcept {
 #if defined(__linux__)
   if (fd >= 0 && bytes > 0) {
+    ::posix_fadvise(fd, static_cast<off_t>(offset), static_cast<off_t>(bytes), POSIX_FADV_DONTNEED);
+  }
+#else
+  (void)fd;
+  (void)offset;
+  (void)bytes;
+#endif
+}
+
+inline void startAsyncWritebackRange(int fd, uint64_t offset, uint64_t bytes) noexcept {
+#if defined(__linux__) && defined(SYNC_FILE_RANGE_WRITE)
+  if (fd >= 0 && bytes > 0) {
+    ::sync_file_range(fd, static_cast<off_t>(offset), static_cast<off_t>(bytes),
+                      SYNC_FILE_RANGE_WRITE);
+  }
+#else
+  (void)fd;
+  (void)offset;
+  (void)bytes;
+#endif
+}
+
+inline void flushAndEvictWrittenRange(int fd, uint64_t offset, uint64_t bytes) noexcept {
+#if defined(__linux__)
+  if (fd >= 0 && bytes > 0) {
+#if defined(SYNC_FILE_RANGE_WRITE)
+    ::sync_file_range(
+        fd, static_cast<off_t>(offset), static_cast<off_t>(bytes),
+        SYNC_FILE_RANGE_WAIT_BEFORE | SYNC_FILE_RANGE_WRITE | SYNC_FILE_RANGE_WAIT_AFTER);
+#endif
     ::posix_fadvise(fd, static_cast<off_t>(offset), static_cast<off_t>(bytes), POSIX_FADV_DONTNEED);
   }
 #else
@@ -1639,6 +2061,7 @@ public:
     }
     header_ = {};
     totalBytes_ = 0;
+    graphPinPrefixBytes_ = 0;
     inRam_ = false;
     opened_ = false;
   }
@@ -1754,6 +2177,7 @@ public:
     header_ = hdr;
     batches_ = std::move(dir);
     totalBytes_ = fileSize;
+    graphPinPrefixBytes_ = computeFhGraphPinPrefixBytes(detectHostTotalRamBytes());
     inRam_ = false;
     opened_ = true;
     return true;
@@ -1897,10 +2321,13 @@ public:
 
     std::atomic<bool> sawOutOverflow{false};
     std::atomic<uint64_t> writtenBytesAtomic{writeOffset};
+    const uint64_t buildPinPrefixBytes = computeFhGraphPinPrefixBytes(detectHostTotalRamBytes());
     const auto t0 = std::chrono::steady_clock::now();
     size_t boardsDone = 0;
     size_t nextLogBoards = std::max<size_t>(250000, sortedKeys.size() / 10);
     std::string wrErr;
+    uint64_t prevEvictOff = 0;
+    uint64_t prevEvictLen = 0;
 
     auto drainWaveSync = [&](int bank, size_t waveStart, size_t waveCount) -> bool {
       const uint64_t waveStartOff = writeOffset;
@@ -1928,7 +2355,17 @@ public:
       }
       writtenBytesAtomic.store(writeOffset, std::memory_order_relaxed);
       if (!useRam && useNoCache && writeOffset > waveStartOff) {
-        adviseFdDontNeedRange(fdGuard.fd, waveStartOff, writeOffset - waveStartOff);
+        if (prevEvictLen > 0) {
+          flushAndEvictWrittenRange(fdGuard.fd, prevEvictOff, prevEvictLen);
+          prevEvictLen = 0;
+        }
+        if (writeOffset > buildPinPrefixBytes) {
+          const uint64_t evictOff = std::max(waveStartOff, buildPinPrefixBytes);
+          const uint64_t evictLen = writeOffset - evictOff;
+          startAsyncWritebackRange(fdGuard.fd, evictOff, evictLen);
+          prevEvictOff = evictOff;
+          prevEvictLen = evictLen;
+        }
       }
       return true;
     };
@@ -1996,6 +2433,9 @@ public:
         buildAborted = true;
       }
     }
+    if (!buildAborted && !useRam && useNoCache && prevEvictLen > 0) {
+      flushAndEvictWrittenRange(fdGuard.fd, prevEvictOff, prevEvictLen);
+    }
 
     if (buildAborted) {
       if (errOut)
@@ -2059,6 +2499,7 @@ public:
     batches_ = std::move(dir);
     layerBatchRange_ = plan.layerBatchRange;
     totalBytes_ = writeOffset;
+    graphPinPrefixBytes_ = useRam ? 0ULL : buildPinPrefixBytes;
     inRam_ = useRam;
     opened_ = true;
     return true;
@@ -2078,7 +2519,7 @@ public:
     if (!readAllAt(fd_, dst.data(), bm.byteSize, bm.byteOffset, errOut)) {
       return false;
     }
-    if (header_.numBoards >= FH_NOCACHE_MIN_BOARDS) {
+    if (header_.numBoards >= FH_NOCACHE_MIN_BOARDS && bm.byteOffset >= graphPinPrefixBytes_) {
       adviseFdDontNeedRange(fd_, bm.byteOffset, bm.byteSize);
     }
     return true;
@@ -2148,6 +2589,7 @@ private:
   std::vector<uint8_t> ramData_;
   std::filesystem::path tempPath_;
   uint64_t totalBytes_ = 0;
+  uint64_t graphPinPrefixBytes_ = 0;
   int fd_ = -1;
   bool inRam_ = false;
   bool opened_ = false;
@@ -2207,6 +2649,24 @@ public:
     size_ += n;
   }
 
+  void appendZero(size_t n) {
+    if (size_ + n > cap_) {
+      reserve(size_ + n);
+    }
+    std::memset(data_.get() + size_, 0, n);
+    size_ += n;
+  }
+
+  size_t allocBytes(size_t n) {
+    if (size_ + n > cap_) {
+      reserve(size_ + n);
+    }
+    const size_t off = size_;
+    size_ += n;
+    return off;
+  }
+
+  uint8_t *data() noexcept { return data_.get(); }
   const uint8_t *data() const noexcept { return data_.get(); }
   size_t size() const noexcept { return size_; }
   bool empty() const noexcept { return size_ == 0; }
@@ -2217,55 +2677,93 @@ private:
   size_t cap_ = 0;
 };
 
-// 4-way set-associative SoA per-worker cache for 4-phase quantized SRNNF001 boundary rows during
-// band sidecar construction. Each 4-way key set occupies exactly one 64-byte cache line; values
-// live in a separate packed array and are written in-place via insertSlot() to avoid extra copies.
-class FhBand4PhaseCache {
+// Thread-safe striped 4-way set-associative SoA cache shared across all sidecar-build workers.
+// Scales capacity with host RAM (4M slots on <= 24 GB hosts, up to 32M slots on >= 48 GB hosts;
+// tiny 4096 slots on small in-RAM test graphs). Because every BoardKey maps deterministically to
+// identical quantized bytes regardless of hit/miss order, 1T == MT output is bit-identical.
+class FhSharedBoundaryCache {
 public:
   struct alignas(64) KeySet {
     BoardKey keys[4] = {EMPTY_KEY, EMPTY_KEY, EMPTY_KEY, EMPTY_KEY};
   };
-  static_assert(sizeof(KeySet) == 64, "FhBand4PhaseCache::KeySet must be one 64-byte cache line");
+  static_assert(sizeof(KeySet) == 64, "FhSharedBoundaryCache::KeySet must be 64 bytes");
 
-  explicit FhBand4PhaseCache(size_t numSlots = 131072,
-                             size_t rowBytes = 4 * MAX_RT_VALUES_PER_BOARD)
-      : keySets_(numSlots / 4), vals_(numSlots * rowBytes), rr_(numSlots / 4, 0U),
-        setMask_((numSlots / 4) - 1), rowBytes_(rowBytes) {
+  struct alignas(64) PaddedMutex {
+    std::mutex mu;
+  };
+
+  static size_t selectSlotCount(uint64_t numBoards, size_t rowBytes,
+                                uint64_t totalRamBytes) noexcept {
+    if (numBoards <= FH_IN_RAM_GRAPH_MAX_BOARDS) {
+      return 4096U;
+    }
+    const bool highRam = (totalRamBytes >= FH_HIGH_RAM_THRESHOLD_BYTES);
+    size_t slots = highRam ? (size_t{32U} << 20) : (size_t{4U} << 20);
+    const uint64_t maxBytes =
+        highRam ? (5500ULL * 1024ULL * 1024ULL) : (768ULL * 1024ULL * 1024ULL);
+    const uint64_t bytesPerSlot = 16ULL + static_cast<uint64_t>(rowBytes) + 1ULL;
+    while (slots > 65536U && static_cast<uint64_t>(slots) * bytesPerSlot > maxBytes) {
+      slots >>= 1;
+    }
+    return slots;
+  }
+
+  FhSharedBoundaryCache(size_t numSlots, size_t rowBytes)
+      : keySets_(numSlots / 4), vals_(new uint8_t[numSlots * rowBytes]), rr_(numSlots / 4, 0U),
+        stripes_(std::min<size_t>(4096U, numSlots / 4)), setMask_((numSlots / 4) - 1),
+        stripeMask_(stripes_.size() - 1), rowBytes_(rowBytes), numSlots_(numSlots) {
     assert(numSlots >= 4 && (numSlots & (numSlots - 1)) == 0);
     assert(rowBytes > 0);
   }
 
-  const uint8_t *lookupPtr(BoardKey key) const noexcept {
+  size_t numSlots() const noexcept { return numSlots_; }
+  size_t rowBytes() const noexcept { return rowBytes_; }
+
+  bool lookup(BoardKey key, uint8_t *dstOut) noexcept {
     const size_t setIdx = static_cast<size_t>(hashBoardKeySlot(key)) & setMask_;
+    std::lock_guard<std::mutex> lk(stripes_[setIdx & stripeMask_].mu);
     const KeySet &ks = keySets_[setIdx];
     for (int w = 0; w < 4; ++w) {
       if (ks.keys[w] == key) {
-        return vals_.data() + ((setIdx << 2) + static_cast<size_t>(w)) * rowBytes_;
+        std::memcpy(dstOut, vals_.get() + ((setIdx << 2) + static_cast<size_t>(w)) * rowBytes_,
+                    rowBytes_);
+        return true;
       }
     }
-    return nullptr;
+    return false;
   }
 
-  uint8_t *insertSlot(BoardKey key) noexcept {
+  void insert(BoardKey key, const uint8_t *srcRow) noexcept {
     const size_t setIdx = static_cast<size_t>(hashBoardKeySlot(key)) & setMask_;
+    std::lock_guard<std::mutex> lk(stripes_[setIdx & stripeMask_].mu);
     KeySet &ks = keySets_[setIdx];
+    for (int w = 0; w < 4; ++w) {
+      if (ks.keys[w] == key) {
+        std::memcpy(vals_.get() + ((setIdx << 2) + static_cast<size_t>(w)) * rowBytes_, srcRow,
+                    rowBytes_);
+        return;
+      }
+    }
     uint8_t &rr = rr_[setIdx];
     const size_t w = static_cast<size_t>(rr);
     rr = static_cast<uint8_t>((rr + 1U) & 3U);
     ks.keys[w] = key;
-    return vals_.data() + ((setIdx << 2) + w) * rowBytes_;
+    std::memcpy(vals_.get() + ((setIdx << 2) + w) * rowBytes_, srcRow, rowBytes_);
   }
 
 private:
   std::vector<KeySet> keySets_;
-  std::vector<uint8_t> vals_;
+  std::unique_ptr<uint8_t[]> vals_;
   std::vector<uint8_t> rr_;
+  std::vector<PaddedMutex> stripes_;
   size_t setMask_ = 0;
+  size_t stripeMask_ = 0;
   size_t rowBytes_ = 0;
+  size_t numSlots_ = 0;
 };
 
-// Direct-mapped per-worker cache for on-the-fly seam-crossing SRNNF001 boundary lookups keyed by
-// (afterKey, repLine). Used only on the <= 4 seam slices immediately below a band boundary.
+// Direct-mapped per-worker cache for on-the-fly seam-crossing boundary lookups keyed by
+// (afterKey, repLine). Used only in banded mode (`fhBoundaryBands >= 1`).
 class FhSeamBoundaryCache {
 public:
   struct Entry {
@@ -2308,35 +2806,164 @@ private:
 };
 
 struct FhBandSidecarBatchMeta {
-  uint64_t slabOffset[4] = {};
+  uint64_t slabOffset[FH_EXACT_SIDECAR_MAX_SLICES] = {};
   uint32_t slabBytes = 0;
 };
 
-// Evaluates all `hasOut` cells in one SRFHGR02 geometry batch across the active band's 4 mod-4
-// representative horizons, writing each active `pCur` slab directly into `outSlabs[pCur]` so
-// slice sweeps read only the single slab matching `pCur = phase(curLines)` (zero intermediate
-// scratch copy and 4x less slice-sweep I/O).
+struct FhSidecarBatchCacheStats {
+  uint64_t hits = 0;
+  uint64_t misses = 0;
+  uint64_t uniqueEvals = 0;
+};
+
+struct FhSidecarPendingWrite {
+  uint32_t slabOff = 0;
+  uint8_t lc = 0;
+  uint8_t missIdx = 0;
+};
+
+// Reusable heap-allocated per-worker scratch for `encodeBandSidecarBatchK`. Holds all batch
+// buffers off-stack (macOS secondary threads have 512 KB stacks) plus a lock-free 4096-slot L1
+// direct-mapped filter cache in front of `FhSharedBoundaryCache` to absorb hot-parent duplicates.
+struct FhSidecarWorkerScratch {
+  static constexpr size_t L1_SLOTS = 4096U;
+  static constexpr size_t L1_MASK = L1_SLOTS - 1U;
+  static constexpr size_t L1_ROW_STRIDE =
+      static_cast<size_t>(FH_EXACT_SIDECAR_MAX_HORIZONS) * MAX_RT_VALUES_PER_BOARD;
+
+  FhEnsembleBatchScratch evalScratch;
+  BoardKey missKeys[NN_EVAL_MAX_BATCH];
+  uint16_t missRows[NN_EVAL_MAX_BATCH][BOARD_ROWS];
+  uint8_t missQ8[NN_EVAL_MAX_BATCH * L1_ROW_STRIDE];
+  std::vector<FhSidecarPendingWrite> pending;
+  BoardKey l1Keys[L1_SLOTS];
+  uint8_t l1Vals[L1_SLOTS * L1_ROW_STRIDE];
+
+  FhSidecarWorkerScratch() {
+    pending.reserve(256);
+    resetL1();
+  }
+
+  void resetL1() noexcept { std::fill(std::begin(l1Keys), std::end(l1Keys), EMPTY_KEY); }
+};
+
+// Selects exact sidecar window width when `fhBoundaryBands == 0`:
+// 6 slices/pass when in-RAM or free scratch disk comfortably fits 6 slabs + output TB + 24 GiB
+// safety headroom (accounting for K=2 vs K=3 slab expansion), else 4 slices/pass.
+inline int selectFhExactWindowSlices(const std::string &outPath, bool useRam, int overrideSlices,
+                                     uint64_t graphBytes = 0ULL, int K = 2, uint64_t numBoards = 0,
+                                     int numSlices = 0) noexcept {
+  if (overrideSlices == FH_EXACT_SIDECAR_FALLBACK_SLICES
+      || overrideSlices == FH_EXACT_SIDECAR_MAX_SLICES) {
+    return overrideSlices;
+  }
+  if (useRam) {
+    return FH_EXACT_SIDECAR_MAX_SLICES;
+  }
+  uint64_t minFreeBytes = FH_SIDECAR_6SLICE_MIN_FREE_BYTES;
+  if (graphBytes > 0ULL) {
+    const uint64_t kU64 = static_cast<uint64_t>(std::max(2, K));
+    // Conservative upper bound: ~0.35 * graphBytes per slab at K=2, scaling linearly with K/2.
+    const uint64_t estSlabBytes = (graphBytes / 200ULL) * 35ULL * kU64;
+    const uint64_t est6Slabs = estSlabBytes * static_cast<uint64_t>(FH_EXACT_SIDECAR_MAX_SLICES);
+    const uint64_t outTbBytes = numBoards
+                                * (16ULL
+                                   + static_cast<uint64_t>(std::max(1, numSlices))
+                                         * static_cast<uint64_t>(NUM_PIECES)
+                                         * kU64
+                                         * 2ULL);
+    const uint64_t safetyBytes = 24ULL * 1024ULL * 1024ULL * 1024ULL;
+    minFreeBytes = est6Slabs + outTbBytes + safetyBytes;
+  }
+  const std::filesystem::path baseDir = resolveFhScratchDir(outPath);
+  std::error_code ec;
+  const std::filesystem::space_info sp = std::filesystem::space(baseDir, ec);
+  if (!ec && sp.available >= minFreeBytes) {
+    return FH_EXACT_SIDECAR_MAX_SLICES;
+  }
+  return FH_EXACT_SIDECAR_FALLBACK_SLICES;
+}
+
+// Evaluates all `hasOut` cells in one SRFHGR02 geometry batch across the active band/window's
+// horizons, batching up to 64 unique cache-miss boards per register-blocked ensemble call and
+// writing each active slab directly into `outSlabs[s]`.
 template <int K>
-inline bool
-encodeBandSidecarBatchK(const uint8_t *data, size_t byteSize, uint32_t expectedBoards,
-                        uint32_t numBoards, uint8_t activePhaseMask, const TinyDasNet &boundaryNn,
-                        double boundaryMargin, const float bandHorizons[4][NN_HORIZON_DIM],
-                        FhBand4PhaseCache &cache, std::array<RawByteBuffer, 4> &outSlabs,
-                        FhBandSidecarBatchMeta &metaOut, std::string *errOut) {
+inline bool encodeBandSidecarBatchK(
+    const uint8_t *data, size_t byteSize, uint32_t expectedBoards, uint32_t numBoards,
+    const FhBoundaryBand &band, int terminalLines, const FhBoundaryEnsemble &ensemble,
+    double boundaryMargin, const float bandHorizons[FH_EXACT_SIDECAR_MAX_HORIZONS][NN_HORIZON_DIM],
+    const double bandRawMaxUnits[FH_EXACT_SIDECAR_MAX_HORIZONS], FhSharedBoundaryCache &sharedCache,
+    FhSidecarWorkerScratch &scratch,
+    std::array<RawByteBuffer, FH_EXACT_SIDECAR_MAX_SLICES> &outSlabs,
+    FhBandSidecarBatchMeta &metaOut, FhSidecarBatchCacheStats &statsOut, std::string *errOut) {
   constexpr int vpb = NUM_PIECES * K;
   static constexpr const char *TAG = "SRFHGR02 batch";
+  const int numSlabs = band.numSlabs;
+  const int numHorizons = band.numHorizons;
+  const uint8_t activeMask = band.activeSlabMask;
+  const size_t rowBytes = static_cast<size_t>(numHorizons * vpb);
+  assert(numSlabs >= 1 && numSlabs <= FH_EXACT_SIDECAR_MAX_SLICES);
+  assert(numHorizons >= 1 && numHorizons <= FH_EXACT_SIDECAR_MAX_HORIZONS);
+  assert(sharedCache.rowBytes() == rowBytes);
 
-  // Move slab accumulators to stack-local storage to eliminate cross-thread false sharing on
-  // outWaveSlabs[bank][tid].
-  std::array<RawByteBuffer, 4> localSlabs = std::move(outSlabs);
-  for (int p = 0; p < 4; ++p) {
-    localSlabs[static_cast<size_t>(p)].clear();
+  std::array<RawByteBuffer, FH_EXACT_SIDECAR_MAX_SLICES> localSlabs = std::move(outSlabs);
+  for (int s = 0; s < FH_EXACT_SIDECAR_MAX_SLICES; ++s) {
+    localSlabs[static_cast<size_t>(s)].clear();
   }
   metaOut = {};
 
+  // Precompute slab -> horizon index for each (s, lc) so inner loops are pure table lookups.
+  int hIdxLut[FH_EXACT_SIDECAR_MAX_SLICES][5];
+  for (int s = 0; s < numSlabs; ++s) {
+    for (int lc = 0; lc <= 4; ++lc) {
+      hIdxLut[s][lc] = band.horizonIndexForSlabClear(s, lc, terminalLines);
+    }
+  }
+
+  scratch.pending.clear();
+  uint8_t localSlot[128];
+  std::memset(localSlot, 0xFF, sizeof(localSlot));
+  int missCount = 0;
+
+  auto flushMisses = [&]() noexcept {
+    if (missCount == 0) {
+      return;
+    }
+    evalFhEnsembleBatchMultiHorizonQuant8(ensemble, scratch.missRows, missCount, K, boundaryMargin,
+                                          bandHorizons, bandRawMaxUnits, numHorizons,
+                                          scratch.missQ8, &scratch.evalScratch);
+    for (int m = 0; m < missCount; ++m) {
+      const uint8_t *qRow = scratch.missQ8 + static_cast<size_t>(m) * rowBytes;
+      const BoardKey mk = scratch.missKeys[m];
+      sharedCache.insert(mk, qRow);
+      const size_t l1Idx =
+          static_cast<size_t>(hashBoardKeySlot(mk)) & FhSidecarWorkerScratch::L1_MASK;
+      scratch.l1Keys[l1Idx] = mk;
+      std::memcpy(scratch.l1Vals + l1Idx * FhSidecarWorkerScratch::L1_ROW_STRIDE, qRow, rowBytes);
+    }
+    for (const FhSidecarPendingWrite &pw : scratch.pending) {
+      const uint8_t *qRowAll = scratch.missQ8 + static_cast<size_t>(pw.missIdx) * rowBytes;
+      for (int s = 0; s < numSlabs; ++s) {
+        if ((activeMask & (1U << static_cast<unsigned>(s))) == 0U) {
+          continue;
+        }
+        uint8_t *dst = localSlabs[static_cast<size_t>(s)].data() + pw.slabOff;
+        const int hIdx = hIdxLut[s][pw.lc];
+        if (hIdx >= 0) {
+          std::memcpy(dst, qRowAll + static_cast<size_t>(hIdx * vpb), static_cast<size_t>(vpb));
+        } else {
+          std::memset(dst, 0, static_cast<size_t>(vpb));
+        }
+      }
+    }
+    statsOut.uniqueEvals += static_cast<uint64_t>(missCount);
+    missCount = 0;
+    scratch.pending.clear();
+    std::memset(localSlot, 0xFF, sizeof(localSlot));
+  };
+
   const uint8_t *ptr = data;
   const uint8_t *const end = data + byteSize;
-  uint16_t afterRows[BOARD_ROWS];
   uint32_t outCellCount = 0;
 
   for (uint32_t b = 0; b < expectedBoards; ++b) {
@@ -2377,26 +3004,77 @@ encodeBandSidecarBatchK(const uint8_t *data, size_t byteSize, uint32_t expectedB
             outSlabs = std::move(localSlabs);
             return false;
           }
-          const uint8_t *q8All4 = cache.lookupPtr(afterKey);
-          if (q8All4 == nullptr) {
-            if (!decodeAndValidateBoardKey(afterKey, afterRows)) {
+          const size_t l1Idx =
+              static_cast<size_t>(hashBoardKeySlot(afterKey)) & FhSidecarWorkerScratch::L1_MASK;
+          uint8_t *l1Ptr = scratch.l1Vals + l1Idx * FhSidecarWorkerScratch::L1_ROW_STRIDE;
+          bool cacheHit = (scratch.l1Keys[l1Idx] == afterKey);
+          if (!cacheHit && sharedCache.lookup(afterKey, l1Ptr)) {
+            scratch.l1Keys[l1Idx] = afterKey;
+            cacheHit = true;
+          }
+          if (cacheHit) {
+            ++statsOut.hits;
+            for (int s = 0; s < numSlabs; ++s) {
+              if ((activeMask & (1U << static_cast<unsigned>(s))) == 0U) {
+                continue;
+              }
+              const int hIdx = hIdxLut[s][lc];
+              if (hIdx >= 0) {
+                localSlabs[static_cast<size_t>(s)].append(l1Ptr + static_cast<size_t>(hIdx * vpb),
+                                                          static_cast<size_t>(vpb));
+              } else {
+                localSlabs[static_cast<size_t>(s)].appendZero(static_cast<size_t>(vpb));
+              }
+            }
+          } else {
+            ++statsOut.misses;
+            // Deduplicate within the current 64-board miss window.
+            uint32_t slot = static_cast<uint32_t>(hashBoardKeySlot(afterKey)) & 127U;
+            int foundIdx = -1;
+            while (localSlot[slot] != 0xFFU) {
+              const int cand = static_cast<int>(localSlot[slot]);
+              if (scratch.missKeys[cand] == afterKey) {
+                foundIdx = cand;
+                break;
+              }
+              slot = (slot + 1U) & 127U;
+            }
+            if (foundIdx < 0) {
+              if (!decodeAndValidateBoardKey(afterKey, scratch.missRows[missCount])) {
+                if (errOut)
+                  *errOut = "Invalid afterKey in SRFHGR02 batch";
+                outSlabs = std::move(localSlabs);
+                return false;
+              }
+              foundIdx = missCount;
+              scratch.missKeys[missCount] = afterKey;
+              localSlot[slot] = static_cast<uint8_t>(missCount);
+              ++missCount;
+            }
+            const uint64_t slabOff64 =
+                static_cast<uint64_t>(outCellCount) * static_cast<uint64_t>(vpb);
+            if (slabOff64 + static_cast<uint64_t>(vpb)
+                > static_cast<uint64_t>(std::numeric_limits<uint32_t>::max())) {
               if (errOut)
-                *errOut = "Invalid afterKey in SRFHGR02 batch";
+                *errOut = "FH band sidecar slab size exceeds uint32_t";
               outSlabs = std::move(localSlabs);
               return false;
             }
-            uint8_t *dstSlot = cache.insertSlot(afterKey);
-            evalFhBoundaryMultiHorizonQuant8(boundaryNn, afterRows, K, boundaryMargin, bandHorizons,
-                                             4, dstSlot);
-            q8All4 = dstSlot;
-          }
-          for (int pCur = 0; pCur < 4; ++pCur) {
-            if ((activePhaseMask & (1U << static_cast<unsigned>(pCur))) == 0U) {
-              continue;
+            for (int s = 0; s < numSlabs; ++s) {
+              if ((activeMask & (1U << static_cast<unsigned>(s))) == 0U) {
+                continue;
+              }
+              const size_t gotOff =
+                  localSlabs[static_cast<size_t>(s)].allocBytes(static_cast<size_t>(vpb));
+              assert(gotOff == static_cast<size_t>(slabOff64));
+              (void)gotOff;
             }
-            const int cellPhase = fhPhaseAfterClear(pCur, lc);
-            localSlabs[static_cast<size_t>(pCur)].append(
-                q8All4 + static_cast<size_t>(cellPhase * vpb), static_cast<size_t>(vpb));
+            scratch.pending.push_back(FhSidecarPendingWrite{static_cast<uint32_t>(slabOff64),
+                                                            static_cast<uint8_t>(lc),
+                                                            static_cast<uint8_t>(foundIdx)});
+            if (missCount == NN_EVAL_MAX_BATCH) {
+              flushMisses();
+            }
           }
           ++outCellCount;
         }
@@ -2414,6 +3092,7 @@ encodeBandSidecarBatchK(const uint8_t *data, size_t byteSize, uint32_t expectedB
     outSlabs = std::move(localSlabs);
     return false;
   }
+  flushMisses();
 
   const uint64_t slabBytes64 = static_cast<uint64_t>(outCellCount) * static_cast<uint64_t>(vpb);
   if (slabBytes64 > static_cast<uint64_t>(std::numeric_limits<uint32_t>::max())) {
@@ -2427,26 +3106,27 @@ encodeBandSidecarBatchK(const uint8_t *data, size_t byteSize, uint32_t expectedB
   return true;
 }
 
-inline bool encodeBandSidecarBatch(const uint8_t *data, size_t byteSize, uint32_t expectedBoards,
-                                   uint32_t numBoards, int K, uint8_t activePhaseMask,
-                                   const TinyDasNet &boundaryNn, double boundaryMargin,
-                                   const float bandHorizons[4][NN_HORIZON_DIM],
-                                   FhBand4PhaseCache &cache, std::array<RawByteBuffer, 4> &outSlabs,
-                                   FhBandSidecarBatchMeta &metaOut, std::string *errOut) {
+inline bool encodeBandSidecarBatch(
+    const uint8_t *data, size_t byteSize, uint32_t expectedBoards, uint32_t numBoards, int K,
+    const FhBoundaryBand &band, int terminalLines, const FhBoundaryEnsemble &ensemble,
+    double boundaryMargin, const float bandHorizons[FH_EXACT_SIDECAR_MAX_HORIZONS][NN_HORIZON_DIM],
+    const double bandRawMaxUnits[FH_EXACT_SIDECAR_MAX_HORIZONS], FhSharedBoundaryCache &sharedCache,
+    FhSidecarWorkerScratch &scratch,
+    std::array<RawByteBuffer, FH_EXACT_SIDECAR_MAX_SLICES> &outSlabs,
+    FhBandSidecarBatchMeta &metaOut, FhSidecarBatchCacheStats &statsOut, std::string *errOut) {
   if (K == 2) {
-    return encodeBandSidecarBatchK<2>(data, byteSize, expectedBoards, numBoards, activePhaseMask,
-                                      boundaryNn, boundaryMargin, bandHorizons, cache, outSlabs,
-                                      metaOut, errOut);
+    return encodeBandSidecarBatchK<2>(
+        data, byteSize, expectedBoards, numBoards, band, terminalLines, ensemble, boundaryMargin,
+        bandHorizons, bandRawMaxUnits, sharedCache, scratch, outSlabs, metaOut, statsOut, errOut);
   }
-  return encodeBandSidecarBatchK<3>(data, byteSize, expectedBoards, numBoards, activePhaseMask,
-                                    boundaryNn, boundaryMargin, bandHorizons, cache, outSlabs,
-                                    metaOut, errOut);
+  return encodeBandSidecarBatchK<3>(data, byteSize, expectedBoards, numBoards, band, terminalLines,
+                                    ensemble, boundaryMargin, bandHorizons, bandRawMaxUnits,
+                                    sharedCache, scratch, outSlabs, metaOut, statsOut, errOut);
 }
 
-// Temporary per-distance-band 4-phase uint8 sidecar paired 1-to-1 with an SRFHGR02 geometry graph.
-// Lives in RAM for small graphs and in an immediately-unlinked scratch file (honoring $TMPDIR,
-// else `outPath`'s parent directory) for large graphs; destroyed before building the next band so
-// peak disk never holds more than one band.
+// Temporary per-window/per-band uint8 sidecar paired 1-to-1 with an SRFHGR02 geometry graph.
+// Holds up to 6 slabs per batch (6-slice exact window or 4-phase band); lives in RAM for small
+// graphs and in an immediately-unlinked scratch file for large graphs.
 class FhBandSidecarStore {
 public:
   FhBandSidecarStore() = default;
@@ -2469,7 +3149,8 @@ public:
     std::vector<uint8_t>().swap(ramData_);
     std::vector<FhBandSidecarBatchMeta>().swap(batches_);
     totalBytes_ = 0;
-    activePhaseMask_ = 0U;
+    activeSlabMask_ = 0U;
+    numSlabs_ = 0;
     useNoCache_ = false;
     inRam_ = false;
     opened_ = false;
@@ -2479,10 +3160,10 @@ public:
   bool isDisk() const noexcept { return opened_ && !inRam_; }
   uint64_t totalBytes() const noexcept { return totalBytes_; }
 
-  const uint8_t *ramSlabPtr(size_t batchIdx, int pCur) const noexcept {
-    assert(opened_ && inRam_ && batchIdx < batches_.size() && pCur >= 0 && pCur < 4);
-    assert((activePhaseMask_ & (1U << static_cast<unsigned>(pCur))) != 0U);
-    return ramData_.data() + batches_[batchIdx].slabOffset[pCur];
+  const uint8_t *ramSlabPtr(size_t batchIdx, int slabIdx) const noexcept {
+    assert(opened_ && inRam_ && batchIdx < batches_.size() && slabIdx >= 0 && slabIdx < numSlabs_);
+    assert((activeSlabMask_ & (1U << static_cast<unsigned>(slabIdx))) != 0U);
+    return ramData_.data() + batches_[batchIdx].slabOffset[slabIdx];
   }
 
   uint32_t slabBytes(size_t batchIdx) const noexcept {
@@ -2490,43 +3171,51 @@ public:
     return batches_[batchIdx].slabBytes;
   }
 
-  bool readSlab(size_t batchIdx, int pCur, std::vector<uint8_t> &dst, std::string *errOut) const {
-    assert(opened_ && batchIdx < batches_.size() && pCur >= 0 && pCur < 4);
-    assert((activePhaseMask_ & (1U << static_cast<unsigned>(pCur))) != 0U);
+  bool readSlab(size_t batchIdx, int slabIdx, std::vector<uint8_t> &dst,
+                std::string *errOut) const {
+    assert(opened_ && batchIdx < batches_.size() && slabIdx >= 0 && slabIdx < numSlabs_);
+    assert((activeSlabMask_ & (1U << static_cast<unsigned>(slabIdx))) != 0U);
     const FhBandSidecarBatchMeta &bm = batches_[batchIdx];
     dst.resize(bm.slabBytes);
     if (bm.slabBytes == 0U) {
       return true;
     }
     if (inRam_) {
-      std::memcpy(dst.data(), ramData_.data() + bm.slabOffset[pCur], bm.slabBytes);
+      std::memcpy(dst.data(), ramData_.data() + bm.slabOffset[slabIdx], bm.slabBytes);
       return true;
     }
-    if (!readAllAt(fd_, dst.data(), bm.slabBytes, bm.slabOffset[pCur], errOut)) {
+    if (!readAllAt(fd_, dst.data(), bm.slabBytes, bm.slabOffset[slabIdx], errOut)) {
       return false;
     }
     if (useNoCache_) {
-      adviseFdDontNeedRange(fd_, bm.slabOffset[pCur], bm.slabBytes);
+      adviseFdDontNeedRange(fd_, bm.slabOffset[slabIdx], bm.slabBytes);
     }
     return true;
   }
 
   bool build(const FhGraphStore &graph, const FhBoundaryBand &band, int bandIdx, int terminalLines,
-             int K, const TinyDasNet &boundaryNn, double boundaryMargin, const std::string &outPath,
-             std::vector<FhDiskStreamSlot> &slotPool, int threads,
+             int K, const FhBoundaryEnsemble &ensemble, double boundaryMargin,
+             const std::string &outPath, std::vector<FhDiskStreamSlot> &slotPool, int threads,
              detail::PersistentWorkerPool &pool, bool verbose, std::string *errOut) {
     close();
     const size_t numBatches = graph.batches().size();
     const uint32_t numBoardsU32 = static_cast<uint32_t>(graph.header().numBoards);
     const bool useRam = !graph.isDisk();
     const bool useNoCache = (graph.header().numBoards >= FH_NOCACHE_MIN_BOARDS);
-    const uint8_t activeMask = band.activePhaseMask;
+    const uint8_t activeMask = band.activeSlabMask;
+    const int numSlabs = band.numSlabs;
+    const int numHorizons = band.numHorizons;
     assert(useRam || slotPool.size() >= static_cast<size_t>(threads));
+    assert(numSlabs >= 1 && numSlabs <= FH_EXACT_SIDECAR_MAX_SLICES);
+    assert(numHorizons >= 1 && numHorizons <= FH_EXACT_SIDECAR_MAX_HORIZONS);
 
-    float bandHorizons[4][NN_HORIZON_DIM] = {};
-    for (int p = 0; p < 4; ++p) {
-      fillFhHorizonFeatures(band.repLineForPhase[static_cast<size_t>(p)], terminalLines,
-                            bandHorizons[p]);
+    float bandHorizons[FH_EXACT_SIDECAR_MAX_HORIZONS][NN_HORIZON_DIM] = {};
+    double bandRawMaxUnits[FH_EXACT_SIDECAR_MAX_HORIZONS] = {};
+    for (int h = 0; h < numHorizons; ++h) {
+      const int evalL = band.evalLineForHorizon[static_cast<size_t>(h)];
+      const double tMax = fhTheoreticalMaxScore(evalL, terminalLines, 0.0);
+      fillFhHorizonFeaturesWithTheoMax(evalL, terminalLines, tMax, bandHorizons[h]);
+      bandRawMaxUnits[h] = tMax / FH_POINT_UNIT;
     }
 
     FdTempCleanupGuard fdGuard;
@@ -2539,22 +3228,27 @@ public:
     }
 
     std::vector<FhBandSidecarBatchMeta> metaDir(numBatches);
-    const size_t cacheSlots =
-        (graph.header().numBoards <= FH_IN_RAM_GRAPH_MAX_BOARDS) ? 1024U : 131072U;
-    const size_t rowBytes = static_cast<size_t>(4 * NUM_PIECES * K);
-    std::vector<std::unique_ptr<FhBand4PhaseCache>> caches(static_cast<size_t>(threads));
-    std::array<std::vector<std::array<RawByteBuffer, 4>>, 2> outWaveSlabs;
+    const size_t rowBytes = static_cast<size_t>(numHorizons * NUM_PIECES * K);
+    const size_t cacheSlots = FhSharedBoundaryCache::selectSlotCount(
+        graph.header().numBoards, rowBytes, detectHostTotalRamBytes());
+    FhSharedBoundaryCache sharedCache(cacheSlots, rowBytes);
+    std::vector<std::unique_ptr<FhSidecarWorkerScratch>> workerScratches(
+        static_cast<size_t>(threads));
+    for (int t = 0; t < threads; ++t) {
+      workerScratches[static_cast<size_t>(t)] = std::make_unique<FhSidecarWorkerScratch>();
+    }
+    std::vector<FhSidecarBatchCacheStats> workerStats(static_cast<size_t>(threads));
+    std::array<std::vector<std::array<RawByteBuffer, FH_EXACT_SIDECAR_MAX_SLICES>>, 2> outWaveSlabs;
     std::array<std::vector<FhBandSidecarBatchMeta>, 2> outWaveMeta;
     for (int bank = 0; bank < 2; ++bank) {
       outWaveSlabs[static_cast<size_t>(bank)].resize(static_cast<size_t>(threads));
       outWaveMeta[static_cast<size_t>(bank)].resize(static_cast<size_t>(threads));
     }
-    for (int t = 0; t < threads; ++t) {
-      caches[static_cast<size_t>(t)] = std::make_unique<FhBand4PhaseCache>(cacheSlots, rowBytes);
-    }
     std::vector<std::string> workerErrs(static_cast<size_t>(threads));
 
     uint64_t writeOffset = 0;
+    uint64_t prevEvictOff = 0;
+    uint64_t prevEvictLen = 0;
     std::string wrErr;
     auto drainWaveSync = [&](int bank, size_t waveStart, size_t waveCount) -> bool {
       const uint64_t waveStartOff = writeOffset;
@@ -2562,14 +3256,14 @@ public:
         const size_t bi = waveStart + slot;
         const auto &slabs = outWaveSlabs[static_cast<size_t>(bank)][slot];
         FhBandSidecarBatchMeta m = outWaveMeta[static_cast<size_t>(bank)][slot];
-        for (int p = 0; p < 4; ++p) {
-          if ((activeMask & (1U << static_cast<unsigned>(p))) == 0U) {
-            m.slabOffset[p] = 0ULL;
+        for (int s = 0; s < numSlabs; ++s) {
+          if ((activeMask & (1U << static_cast<unsigned>(s))) == 0U) {
+            m.slabOffset[s] = 0ULL;
             continue;
           }
-          const RawByteBuffer &slab = slabs[static_cast<size_t>(p)];
+          const RawByteBuffer &slab = slabs[static_cast<size_t>(s)];
           assert(slab.size() == m.slabBytes);
-          m.slabOffset[p] = writeOffset;
+          m.slabOffset[s] = writeOffset;
           if (!slab.empty()) {
             if (useRam) {
               ramData_.insert(ramData_.end(), slab.data(), slab.data() + slab.size());
@@ -2582,7 +3276,14 @@ public:
         metaDir[bi] = m;
       }
       if (!useRam && useNoCache && writeOffset > waveStartOff) {
-        adviseFdDontNeedRange(fdGuard.fd, waveStartOff, writeOffset - waveStartOff);
+        if (prevEvictLen > 0) {
+          flushAndEvictWrittenRange(fdGuard.fd, prevEvictOff, prevEvictLen);
+          prevEvictLen = 0;
+        }
+        const uint64_t evictLen = writeOffset - waveStartOff;
+        startAsyncWritebackRange(fdGuard.fd, waveStartOff, evictLen);
+        prevEvictOff = waveStartOff;
+        prevEvictLen = evictLen;
       }
       return true;
     };
@@ -2624,11 +3325,12 @@ public:
             srcPtr = inBuf.data();
             srcBytes = inBuf.size();
           }
-          if (!encodeBandSidecarBatch(srcPtr, srcBytes, bm.numBoards, numBoardsU32, K, activeMask,
-                                      boundaryNn, boundaryMargin, bandHorizons,
-                                      *caches[static_cast<size_t>(tid)],
-                                      bankSlabs[static_cast<size_t>(tid)],
-                                      bankMeta[static_cast<size_t>(tid)], &localErr)) {
+          if (!encodeBandSidecarBatch(
+                  srcPtr, srcBytes, bm.numBoards, numBoardsU32, K, band, terminalLines, ensemble,
+                  boundaryMargin, bandHorizons, bandRawMaxUnits, sharedCache,
+                  *workerScratches[static_cast<size_t>(tid)], bankSlabs[static_cast<size_t>(tid)],
+                  bankMeta[static_cast<size_t>(tid)], workerStats[static_cast<size_t>(tid)],
+                  &localErr)) {
             workerErrs[static_cast<size_t>(tid)] = std::move(localErr);
           }
         });
@@ -2654,6 +3356,9 @@ public:
         buildAborted = true;
       }
     }
+    if (!buildAborted && !useRam && useNoCache && prevEvictLen > 0) {
+      flushAndEvictWrittenRange(fdGuard.fd, prevEvictOff, prevEvictLen);
+    }
 
     if (buildAborted) {
       if (errOut) {
@@ -2674,19 +3379,50 @@ public:
     fdGuard.fallbackTmpPath.clear();
     batches_ = std::move(metaDir);
     totalBytes_ = writeOffset;
-    activePhaseMask_ = activeMask;
+    activeSlabMask_ = activeMask;
+    numSlabs_ = numSlabs;
     useNoCache_ = useNoCache;
     inRam_ = useRam;
     opened_ = true;
 
     if (verbose) {
+      uint64_t sumHits = 0;
+      uint64_t sumMisses = 0;
+      uint64_t sumEvals = 0;
+      for (const auto &ws : workerStats) {
+        sumHits += ws.hits;
+        sumMisses += ws.misses;
+        sumEvals += ws.uniqueEvals;
+      }
+      const uint64_t totalCells = sumHits + sumMisses;
+      const double hitPct =
+          (totalCells > 0)
+              ? (100.0 * static_cast<double>(sumHits) / static_cast<double>(totalCells))
+              : 0.0;
       const double sec =
           std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-      printf("  [FH-band %d L=%d..%d rep=(%d,%d,%d,%d)] sidecar=%.2f GB (%s) | %.1fs\n", bandIdx,
-             band.loLine, band.hiLine, band.repLineForPhase[0], band.repLineForPhase[1],
-             band.repLineForPhase[2], band.repLineForPhase[3],
-             static_cast<double>(totalBytes_) / (1024.0 * 1024.0 * 1024.0), useRam ? "ram" : "disk",
-             sec);
+      char slotBuf[32];
+      if (cacheSlots >= (size_t{1U} << 20)) {
+        std::snprintf(slotBuf, sizeof(slotBuf), "%zuM", cacheSlots >> 20);
+      } else {
+        std::snprintf(slotBuf, sizeof(slotBuf), "%zuK", cacheSlots >> 10);
+      }
+      if (band.isExactWindow) {
+        printf("  [FH-win %d L=%d..%d exact %ds/%dh M=%d] sidecar=%.2f GB (%s) | "
+               "cache=%.1f%% (%llu evals, %s slots) | %.1fs\n",
+               bandIdx, band.loLine, band.hiLine, numSlabs, numHorizons, ensemble.count,
+               static_cast<double>(totalBytes_) / (1024.0 * 1024.0 * 1024.0),
+               useRam ? "ram" : "disk", hitPct, static_cast<unsigned long long>(sumEvals), slotBuf,
+               sec);
+      } else {
+        printf("  [FH-band %d L=%d..%d rep=(%d,%d,%d,%d) M=%d] sidecar=%.2f GB (%s) | "
+               "cache=%.1f%% (%llu evals, %s slots) | %.1fs\n",
+               bandIdx, band.loLine, band.hiLine, band.repLineForPhase[0], band.repLineForPhase[1],
+               band.repLineForPhase[2], band.repLineForPhase[3], ensemble.count,
+               static_cast<double>(totalBytes_) / (1024.0 * 1024.0 * 1024.0),
+               useRam ? "ram" : "disk", hitPct, static_cast<unsigned long long>(sumEvals), slotBuf,
+               sec);
+      }
       fflush(stdout);
     }
     return true;
@@ -2698,7 +3434,8 @@ private:
   std::filesystem::path tempPath_;
   uint64_t totalBytes_ = 0;
   int fd_ = -1;
-  uint8_t activePhaseMask_ = 0U;
+  int numSlabs_ = 0;
+  uint8_t activeSlabMask_ = 0U;
   bool useNoCache_ = false;
   bool inRam_ = false;
   bool opened_ = false;
@@ -3163,20 +3900,22 @@ inline bool evalFhGraphBatch(const uint8_t *data, size_t byteSize, uint32_t expe
 
 struct FhGeomSliceCtx {
   const FhBandSidecarStore *sidecar = nullptr;
-  const TinyDasNet *boundaryNn = nullptr;
+  FhBoundaryEnsemble ensemble{};
   double boundaryMargin = 0.0;
   int activeBand = 0;
-  int pCur = 0;
+  int slabIdx = 0;
+  bool isExactWindow = false;
+  bool isRawPoints = false;
   std::array<int, 5> bandForLc = {};
   std::array<uint16_t, 5> repLineForLc = {};
   float repHorizonForLc[5][NN_HORIZON_DIM] = {};
+  std::array<double, 5> rawMaxUnitsForLc = {};
   std::vector<std::unique_ptr<FhSeamBoundaryCache>> *seamCaches = nullptr;
 };
 
-// Evaluates one serialized SRFHGR02 geometry batch paired with its active-phase uint8 sidecar slab
-// for slice `curLines`. Cells staying in `activeBand` read quantized boundary values directly from
-// the sidecar slab via a per-lc 256-entry L1 LUT; cells crossing into a higher band on seam slices
-// evaluate on-the-fly via `seamCache` using the exact same 8-bit quantization.
+// Evaluates one serialized SRFHGR02 geometry batch paired with its active uint8 sidecar slab for
+// slice `curLines`. Exact windows have zero seam misses; legacy banded mode evaluates seam
+// crossings on-the-fly via `seamCache` using the exact same ensemble quantization.
 template <typename SliceValT, int K>
 inline bool evalFhGraphBatchGeomK(const uint8_t *data, size_t byteSize, const uint8_t *sideData,
                                   size_t sideBytes, uint32_t expectedBoards, uint32_t numBoards,
@@ -3194,7 +3933,7 @@ inline bool evalFhGraphBatchGeomK(const uint8_t *data, size_t byteSize, const ui
     qBuf.resize(needQ, 0.0);
   }
 
-  // Precompute bit-exact rew + min(capPts, unpackFhOut8(q) * scalePts) LUT per lc (10 KB, L1d).
+  // Precompute bit-exact boundary LUT per lc (10 KB, L1d).
   double outLut[5][256];
   bool hasOutScaleForLc[5] = {};
   bool isSeamLc[5] = {};
@@ -3202,12 +3941,19 @@ inline bool evalFhGraphBatchGeomK(const uint8_t *data, size_t byteSize, const ui
     const double rew = rewByLc[static_cast<size_t>(lc)];
     const FhOutBoundaryScale &os = outScaleByLc[static_cast<size_t>(lc)];
     hasOutScaleForLc[lc] = (curLines + lc < terminalLines) && (os.scalePts > 0.0);
-    isSeamLc[lc] = (curLines + lc < terminalLines)
+    isSeamLc[lc] = !geomCtx.isExactWindow
+                   && (curLines + lc < terminalLines)
                    && (geomCtx.bandForLc[static_cast<size_t>(lc)] != geomCtx.activeBand);
     if (hasOutScaleForLc[lc]) {
-      for (int q = 0; q < 256; ++q) {
-        outLut[lc][q] =
-            rew + std::min(os.capPts, unpackFhOut8(static_cast<uint8_t>(q)) * os.scalePts);
+      if (geomCtx.isRawPoints) {
+        for (int q = 0; q < 256; ++q) {
+          outLut[lc][q] = rew + std::min(os.capPts, static_cast<double>(q) * os.scalePts);
+        }
+      } else {
+        for (int q = 0; q < 256; ++q) {
+          outLut[lc][q] =
+              rew + std::min(os.capPts, unpackFhOut8(static_cast<uint8_t>(q)) * os.scalePts);
+        }
       }
     }
   }
@@ -3293,9 +4039,10 @@ inline bool evalFhGraphBatchGeomK(const uint8_t *data, size_t byteSize, const ui
                   *errOut = "Invalid afterKey on seam boundary in SRFHGR02 batch";
                 return false;
               }
-              evalFhBoundaryMultiHorizonQuant8(
-                  *geomCtx.boundaryNn, afterRows, K, geomCtx.boundaryMargin,
-                  &geomCtx.repHorizonForLc[static_cast<size_t>(lc)], 1, seamQ8);
+              evalFhEnsembleMultiHorizonQuant8(
+                  geomCtx.ensemble, afterRows, K, geomCtx.boundaryMargin,
+                  &geomCtx.repHorizonForLc[static_cast<size_t>(lc)],
+                  &geomCtx.rawMaxUnitsForLc[static_cast<size_t>(lc)], 1, seamQ8);
               if (seamCache != nullptr) {
                 seamCache->store(afterKey, repLine, seamQ8, vpb);
               }
@@ -3444,7 +4191,7 @@ inline bool runFhSlicePopcountSweep(
             break;
           const FhGraphBatchMeta &bm = graph.batches()[bi];
           const uint8_t *sPtr =
-              (geomCtx != nullptr) ? geomCtx->sidecar->ramSlabPtr(bi, geomCtx->pCur) : nullptr;
+              (geomCtx != nullptr) ? geomCtx->sidecar->ramSlabPtr(bi, geomCtx->slabIdx) : nullptr;
           const size_t sBytes = (geomCtx != nullptr) ? geomCtx->sidecar->slabBytes(bi) : 0U;
           if (!evalBatch(tid, graph.ramBatchPtr(bi), bm.byteSize, sPtr, sBytes, bm.numBoards, qBuf,
                          &localErr)) {
@@ -3459,7 +4206,7 @@ inline bool runFhSlicePopcountSweep(
           return false;
         }
         if (geomCtx != nullptr
-            && !geomCtx->sidecar->readSlab(bi, geomCtx->pCur, slotPool[0].sideData, &errOut)) {
+            && !geomCtx->sidecar->readSlab(bi, geomCtx->slabIdx, slotPool[0].sideData, &errOut)) {
           return false;
         }
         const FhGraphBatchMeta &bm = graph.batches()[bi];
@@ -3502,7 +4249,7 @@ inline bool runFhSlicePopcountSweep(
             }
             const bool readOk = graph.readBatch(bi, slotPool[sIdx].data, &rErr)
                                 && (geomCtx == nullptr
-                                    || geomCtx->sidecar->readSlab(bi, geomCtx->pCur,
+                                    || geomCtx->sidecar->readSlab(bi, geomCtx->slabIdx,
                                                                   slotPool[sIdx].sideData, &rErr));
             if (!readOk) {
               workerErrs[0] = std::move(rErr);
@@ -3585,7 +4332,7 @@ inline bool runFhSlicePopcountSweep(
 
 template <typename SliceValT>
 inline bool runFhSliceSweep(const std::vector<BoardKey> &sortedKeys, const SolveFhConfig20 &cfg,
-                            const FhGraphStore &graph, const TinyDasNet *boundaryNn,
+                            const FhGraphStore &graph, const FhBoundaryEnsemble &ensemble,
                             const MappedFhDasTablebase *terminalTb, const std::string &outPath,
                             SolveFhResult20 &res) {
   const size_t n = sortedKeys.size();
@@ -3679,10 +4426,13 @@ inline bool runFhSliceSweep(const std::vector<BoardKey> &sortedKeys, const Solve
   std::vector<std::unique_ptr<FhSeamBoundaryCache>> seamCaches;
   int loadedBandIdx = -1;
   if (isGeomGraph) {
-    assert(boundaryNn != nullptr && boundaryNn->isLoaded() && boundaryNn->isHorizonNormalized);
-    bandPlan =
-        buildFhBoundaryBands(cfg.minLines, cfg.maxLines, cfg.terminalLines, cfg.fhBoundaryBands);
-    if (bandPlan.bands.size() > 1) {
+    assert(!ensemble.empty() && ensemble.isFiniteHorizon());
+    const int exactWinW =
+        selectFhExactWindowSlices(outPath, !graph.isDisk(), cfg.fhExactWindowSlices,
+                                  graph.totalBytes(), K, static_cast<uint64_t>(n), numSlices);
+    bandPlan = buildFhBoundaryBands(cfg.minLines, cfg.maxLines, cfg.terminalLines,
+                                    cfg.fhBoundaryBands, exactWinW);
+    if (!bandPlan.isExact && bandPlan.bands.size() > 1) {
       const size_t seamSlots = (n <= FH_IN_RAM_GRAPH_MAX_BOARDS) ? 1024U : 65536U;
       seamCaches.resize(static_cast<size_t>(threads));
       for (int t = 0; t < threads; ++t) {
@@ -3719,7 +4469,7 @@ inline bool runFhSliceSweep(const std::vector<BoardKey> &sortedKeys, const Solve
       if (targetBand != loadedBandIdx) {
         bandSidecar.close();
         if (!bandSidecar.build(graph, bandPlan.bands[static_cast<size_t>(targetBand)], targetBand,
-                               cfg.terminalLines, K, *boundaryNn, cfg.fhBoundaryMargin, outPath,
+                               cfg.terminalLines, K, ensemble, cfg.fhBoundaryMargin, outPath,
                                slotPool, threads, pool, cfg.verbose, &err)) {
           res.error = err;
           writer.abort();
@@ -3728,10 +4478,12 @@ inline bool runFhSliceSweep(const std::vector<BoardKey> &sortedKeys, const Solve
         loadedBandIdx = targetBand;
       }
       geomCtx.sidecar = &bandSidecar;
-      geomCtx.boundaryNn = boundaryNn;
+      geomCtx.ensemble = ensemble;
       geomCtx.boundaryMargin = cfg.fhBoundaryMargin;
       geomCtx.activeBand = loadedBandIdx;
-      geomCtx.pCur = bandPlan.phaseFor(curLines);
+      geomCtx.slabIdx = bandPlan.slabFor(curLines);
+      geomCtx.isExactWindow = bandPlan.isExact;
+      geomCtx.isRawPoints = ensemble.isFhRawPoints();
       geomCtx.seamCaches = seamCaches.empty() ? nullptr : &seamCaches;
       for (int lc = 0; lc <= 4; ++lc) {
         const int nl = curLines + lc;
@@ -3739,10 +4491,14 @@ inline bool runFhSliceSweep(const std::vector<BoardKey> &sortedKeys, const Solve
           geomCtx.bandForLc[static_cast<size_t>(lc)] = bandPlan.bandFor(nl);
           const int repL = bandPlan.repLineFor(nl);
           geomCtx.repLineForLc[static_cast<size_t>(lc)] = static_cast<uint16_t>(repL);
-          fillFhHorizonFeatures(repL, cfg.terminalLines, geomCtx.repHorizonForLc[lc]);
+          const double tMax = fhTheoreticalMaxScore(repL, cfg.terminalLines, 0.0);
+          fillFhHorizonFeaturesWithTheoMax(repL, cfg.terminalLines, tMax,
+                                           geomCtx.repHorizonForLc[lc]);
+          geomCtx.rawMaxUnitsForLc[static_cast<size_t>(lc)] = tMax / FH_POINT_UNIT;
         } else {
           geomCtx.bandForLc[static_cast<size_t>(lc)] = loadedBandIdx;
           geomCtx.repLineForLc[static_cast<size_t>(lc)] = 0U;
+          geomCtx.rawMaxUnitsForLc[static_cast<size_t>(lc)] = 0.0;
         }
       }
       geomCtxPtr = &geomCtx;
@@ -3768,9 +4524,14 @@ inline bool runFhSliceSweep(const std::vector<BoardKey> &sortedKeys, const Solve
       }
       if (isGeomGraph) {
         if (nl < cfg.terminalLines) {
-          outScaleByLc[static_cast<size_t>(lc)] = fhComputeFixedFhBoundaryScale(
-              nl, cfg.terminalLines, cfg.boundaryEmptyByLine[static_cast<size_t>(nl)],
-              cfg.fhBoundaryMargin);
+          if (ensemble.isFhRawPoints()) {
+            outScaleByLc[static_cast<size_t>(lc)] = fhComputeFixedFhRawBoundaryScale(
+                nl, bandPlan.repLineFor(nl), cfg.terminalLines, cfg.fhBoundaryMargin);
+          } else {
+            outScaleByLc[static_cast<size_t>(lc)] = fhComputeFixedFhBoundaryScale(
+                nl, cfg.terminalLines, cfg.boundaryEmptyByLine[static_cast<size_t>(nl)],
+                cfg.fhBoundaryMargin);
+          }
         }
       } else if (hasStatBoundary) {
         if (nl < cfg.terminalLines) {
@@ -3981,23 +4742,30 @@ inline bool runFhSliceSweep(const std::vector<BoardKey> &sortedKeys, const Solve
 } // namespace fh_detail
 
 // Solves finite-horizon V_RT(b, c, d, L) across L = cfg.maxLines down to cfg.minLines and writes
-// SRTBS001 atomically to `outPath`. Reuses `cfg.graphCachePath` if present and exact-matching.
+// SRTBS001 atomically to `outPath`. Accepts 0..4 boundary NNUEs (pointwise minimum across 1..4
+// finite-horizon ensemble members, or 0..1 stationary SRNNV001 net).
 inline SolveFhResult20 solveFh20(const std::vector<BoardKey> &sortedKeys,
                                  const SolveFhConfig20 &cfg, const std::string &outPath,
-                                 const TinyDasNet *boundaryNn = nullptr,
+                                 const std::vector<const TinyDasNet *> &boundaryNns,
                                  const MappedFhDasTablebase *terminalTb = nullptr,
                                  const MappedDasRtTablebase *rankTb = nullptr) {
   SolveFhResult20 res{};
   const auto tTotal0 = std::chrono::steady_clock::now();
-  if (const char *cfgErr = fh_detail::validateSolveFhConfig(cfg, boundaryNn)) {
-    res.error = cfgErr;
+  std::string err;
+  FhBoundaryEnsemble ensemble{};
+  if (!validateFhBoundaryEnsemble(boundaryNns.data(), static_cast<int>(boundaryNns.size()),
+                                  cfg.levelBand, cfg.numDasBuckets, cfg.rngMode, ensemble, &err)) {
+    res.error = err;
+    return res;
+  }
+  if (!fh_detail::validateSolveFhConfig(cfg, ensemble, err)) {
+    res.error = err;
     return res;
   }
   if (cfg.enableOutTb2 && terminalTb != nullptr) {
     res.error = "enableOutTb2 is currently unsupported with terminalTb handoff";
     return res;
   }
-  std::string err;
   if (!detail::validateSortedKeys(sortedKeys, &err)) {
     res.error = err;
     return res;
@@ -4048,10 +4816,11 @@ inline SolveFhResult20 solveFh20(const std::vector<BoardKey> &sortedKeys,
     }
   }
 
-  const bool hasBoundary = (boundaryNn != nullptr && boundaryNn->isLoaded());
-  const bool isFhBoundary = hasBoundary && boundaryNn->isHorizonNormalized;
+  const TinyDasNet *boundaryNn = ensemble.primary();
+  const bool hasBoundary = !ensemble.empty();
+  const bool isFhBoundary = ensemble.isFiniteHorizon();
   if (isFhBoundary && terminalTb != nullptr) {
-    res.error = "terminalTb handoff is unsupported with SRNNF001 finite-horizon boundary NNUE";
+    res.error = "terminalTb handoff is unsupported with finite-horizon boundary NNUE";
     return res;
   }
   FhGraphHeader expectedHdr{};
@@ -4145,9 +4914,9 @@ inline SolveFhResult20 solveFh20(const std::vector<BoardKey> &sortedKeys,
       std::chrono::duration<double>(std::chrono::steady_clock::now() - tGraph0).count();
 
   const bool ok = (sortedKeys.size() <= FH_HIGH_PREC_RING_MAX_BOARDS)
-                      ? fh_detail::runFhSliceSweep<double>(sortedKeys, cfg, graph, boundaryNn,
+                      ? fh_detail::runFhSliceSweep<double>(sortedKeys, cfg, graph, ensemble,
                                                            terminalTb, outPath, res)
-                      : fh_detail::runFhSliceSweep<float>(sortedKeys, cfg, graph, boundaryNn,
+                      : fh_detail::runFhSliceSweep<float>(sortedKeys, cfg, graph, ensemble,
                                                           terminalTb, outPath, res);
   if (!ok) {
     return res;
@@ -4156,6 +4925,19 @@ inline SolveFhResult20 solveFh20(const std::vector<BoardKey> &sortedKeys,
       std::chrono::duration<double>(std::chrono::steady_clock::now() - tTotal0).count();
   res.ok = true;
   return res;
+}
+
+// Single-boundary overload forwarding to the ensemble implementation.
+inline SolveFhResult20 solveFh20(const std::vector<BoardKey> &sortedKeys,
+                                 const SolveFhConfig20 &cfg, const std::string &outPath,
+                                 const TinyDasNet *boundaryNn = nullptr,
+                                 const MappedFhDasTablebase *terminalTb = nullptr,
+                                 const MappedDasRtTablebase *rankTb = nullptr) {
+  std::vector<const TinyDasNet *> nns;
+  if (boundaryNn != nullptr && boundaryNn->isLoaded()) {
+    nns.push_back(boundaryNn);
+  }
+  return solveFh20(sortedKeys, cfg, outPath, nns, terminalTb, rankTb);
 }
 
 // Exact Finite-Horizon RT Soft-Boundary Monte Carlo verifier.
@@ -4210,51 +4992,58 @@ inline SoftMcFhResult20 evaluateSoftBoundaryMcFhRt20(const FhTbType &tb,
   const int threads = std::max(1, std::min(numThreads, numGames));
   const RngMode rngMode = tb.rngMode();
   const auto transProb = detail::buildTransitionProbMatrix(rngMode);
-  const TinyDasNet *const boundaryNn = opts.boundaryNn;
   const MappedFhDasTablebase *const terminalTb = opts.terminalTb;
   const MappedDasRtTablebase *const rankTb = opts.rankTb;
-  const bool hasLoadedNn = (boundaryNn != nullptr && boundaryNn->isLoaded());
-  if (hasLoadedNn && boundaryNn->isFhRawPoints) {
-    return fail("SRNNF002 boundary NNUE is not yet supported by evaluateSoftBoundaryMcFhRt20");
+
+  if (opts.boundaryNn != nullptr && !opts.boundaryEnsemble.empty()) {
+    return fail("Specify either boundaryNn or boundaryEnsemble, not both");
   }
-  const bool hasFhBoundary = hasLoadedNn && boundaryNn->isHorizonNormalized;
-  const bool hasStatBoundary = hasLoadedNn && !boundaryNn->isFiniteHorizon();
-  const bool hasBoundary = hasFhBoundary || hasStatBoundary;
+  std::vector<const TinyDasNet *> rawBoundaryNns = opts.boundaryEnsemble;
+  if (rawBoundaryNns.empty() && opts.boundaryNn != nullptr && opts.boundaryNn->isLoaded()) {
+    rawBoundaryNns.push_back(opts.boundaryNn);
+  }
+  FhBoundaryEnsemble ensemble{};
+  std::string ensErr;
+  if (!validateFhBoundaryEnsemble(rawBoundaryNns.data(), static_cast<int>(rawBoundaryNns.size()),
+                                  tb.levelBand(), K, rngMode, ensemble, &ensErr)) {
+    out.ok = false;
+    out.error = ensErr;
+    return out;
+  }
+  const TinyDasNet *const boundaryNn = ensemble.primary();
+  const bool hasFhBoundary = ensemble.isFiniteHorizon();
+  const bool hasFhRawBoundary = ensemble.isFhRawPoints();
+  const bool hasStatBoundary = !ensemble.empty() && !hasFhBoundary;
+  const bool hasBoundary = !ensemble.empty();
 
   if (hasFhBoundary) {
     if (opts.enableOutTb2) {
-      return fail("enableOutTb2 is unsupported with SRNNF001 boundary NNUE");
+      return fail("enableOutTb2 is unsupported with finite-horizon boundary NNUE");
     }
     if (terminalTb != nullptr) {
-      return fail("terminalTb is unsupported with SRNNF001 boundary NNUE");
+      return fail("terminalTb is unsupported with finite-horizon boundary NNUE");
     }
     if (opts.statEmptyVal != 0.0) {
-      return fail("statEmptyVal is mutually exclusive with SRNNF001 boundary NNUE");
-    }
-    if (boundaryNn->playMode != PlayMode::NextBox) {
-      return fail("Boundary NNUE must be a Next-Box net");
-    }
-    if (!nnSupportsDasBuckets(*boundaryNn, K)) {
-      return fail("Boundary NNUE outDim is incompatible with tablebase K");
-    }
-    if (boundaryNn->rngMode != rngMode) {
-      return fail("Boundary NNUE rngMode does not match tablebase");
-    }
-    if (!nnLevelMatches(*boundaryNn, tb.levelBand())) {
-      return fail("Boundary NNUE speed level does not match tablebase");
-    }
-    if (opts.boundaryEmptyByLine == nullptr
-        || opts.boundaryEmptyByLine->size() <= static_cast<size_t>(tb.maxLines())) {
-      return fail("boundaryEmptyByLine covering [minLines..maxLines] is required for SRNNF001");
+      return fail("statEmptyVal is mutually exclusive with finite-horizon boundary NNUE");
     }
     if (opts.fhBoundaryBands < 0 || opts.fhBoundaryBands > FH_MAX_BOUNDARY_BANDS) {
       return fail("Invalid fhBoundaryBands (expected 0 for exact or 1..8)");
     }
-    for (int l = tb.minLines(); l <= tb.maxLines(); ++l) {
-      const double e = (*opts.boundaryEmptyByLine)[static_cast<size_t>(l)];
-      if (!std::isfinite(e) || !(e > 0.0)) {
-        return fail("boundaryEmptyByLine must contain finite positive values across "
-                    "[minLines..maxLines]");
+    if (hasFhRawBoundary) {
+      if (opts.boundaryEmptyByLine != nullptr) {
+        return fail("boundaryEmptyByLine is unsupported with SRNNF002 boundary NNUE");
+      }
+    } else {
+      if (opts.boundaryEmptyByLine == nullptr
+          || opts.boundaryEmptyByLine->size() <= static_cast<size_t>(tb.maxLines())) {
+        return fail("boundaryEmptyByLine covering [minLines..maxLines] is required for SRNNF001");
+      }
+      for (int l = tb.minLines(); l <= tb.maxLines(); ++l) {
+        const double e = (*opts.boundaryEmptyByLine)[static_cast<size_t>(l)];
+        if (!std::isfinite(e) || !(e > 0.0)) {
+          return fail("boundaryEmptyByLine must contain finite positive values across "
+                      "[minLines..maxLines]");
+        }
       }
     }
   } else {
@@ -4262,21 +5051,9 @@ inline SoftMcFhResult20 evaluateSoftBoundaryMcFhRt20(const FhTbType &tb,
       return fail("boundaryEmptyByLine is only valid with SRNNF001 boundary NNUE");
     }
     if (opts.fhBoundaryMargin != 0.0) {
-      return fail("fhBoundaryMargin is only valid with SRNNF001 boundary NNUE");
+      return fail("fhBoundaryMargin is only valid with finite-horizon boundary NNUE");
     }
     if (hasStatBoundary) {
-      if (boundaryNn->playMode != PlayMode::NextBox) {
-        return fail("Boundary NNUE must be a Next-Box net");
-      }
-      if (!nnSupportsDasBuckets(*boundaryNn, K)) {
-        return fail("Boundary NNUE outDim is incompatible with tablebase K");
-      }
-      if (boundaryNn->rngMode != rngMode) {
-        return fail("Boundary NNUE rngMode does not match tablebase");
-      }
-      if (!nnLevelMatches(*boundaryNn, tb.levelBand())) {
-        return fail("Boundary NNUE speed level does not match tablebase");
-      }
       if (!std::isfinite(opts.statEmptyVal) || opts.statEmptyVal <= 0.0) {
         return fail("Positive statEmptyVal is required for stationary SRNNV001 boundary NNUE");
       }
@@ -4339,10 +5116,16 @@ inline SoftMcFhResult20 evaluateSoftBoundaryMcFhRt20(const FhTbType &tb,
       for (int lc = 0; lc <= 4; ++lc) {
         const int nl = l + lc;
         if (nl < terminalLines) {
-          scaleTable[static_cast<size_t>(l)][static_cast<size_t>(lc)] =
-              fhComputeFixedFhBoundaryScale(nl, terminalLines,
-                                            (*opts.boundaryEmptyByLine)[static_cast<size_t>(nl)],
-                                            opts.fhBoundaryMargin);
+          if (hasFhRawBoundary) {
+            scaleTable[static_cast<size_t>(l)][static_cast<size_t>(lc)] =
+                fhComputeFixedFhRawBoundaryScale(nl, fhBandPlan.repLineFor(nl), terminalLines,
+                                                 opts.fhBoundaryMargin);
+          } else {
+            scaleTable[static_cast<size_t>(l)][static_cast<size_t>(lc)] =
+                fhComputeFixedFhBoundaryScale(nl, terminalLines,
+                                              (*opts.boundaryEmptyByLine)[static_cast<size_t>(nl)],
+                                              opts.fhBoundaryMargin);
+          }
         }
       }
     }
@@ -4403,12 +5186,21 @@ inline SoftMcFhResult20 evaluateSoftBoundaryMcFhRt20(const FhTbType &tb,
                                 const FhOutBoundaryScale &os) {
       if (hasFhBoundary) {
         if (nextLines < terminalLines && os.scalePts > 0.0) {
+          const int repL = fhBandPlan.repLineFor(nextLines);
+          const double tMax = fhTheoreticalMaxScore(repL, terminalLines, 0.0);
           float repH[NN_HORIZON_DIM] = {};
-          fillFhHorizonFeatures(fhBandPlan.repLineFor(nextLines), terminalLines, repH);
-          evalFhBoundaryMultiHorizonQuant8(*boundaryNn, afterRows, K, opts.fhBoundaryMargin, &repH,
-                                           1, q8);
-          for (int o = 0; o < vpb; ++o) {
-            qc[o] = rew + std::min(os.capPts, unpackFhOut8(q8[o]) * os.scalePts);
+          fillFhHorizonFeaturesWithTheoMax(repL, terminalLines, tMax, repH);
+          const double rawMaxU = tMax / FH_POINT_UNIT;
+          evalFhEnsembleMultiHorizonQuant8(ensemble, afterRows, K, opts.fhBoundaryMargin, &repH,
+                                           &rawMaxU, 1, q8);
+          if (hasFhRawBoundary) {
+            for (int o = 0; o < vpb; ++o) {
+              qc[o] = rew + std::min(os.capPts, static_cast<double>(q8[o]) * os.scalePts);
+            }
+          } else {
+            for (int o = 0; o < vpb; ++o) {
+              qc[o] = rew + std::min(os.capPts, unpackFhOut8(q8[o]) * os.scalePts);
+            }
           }
         } else {
           for (int o = 0; o < vpb; ++o) {
@@ -4641,7 +5433,7 @@ inline SoftMcFhResult20 evaluateSoftBoundaryMcFhRt20(
     int fhBoundaryBands = FH_DEFAULT_BOUNDARY_BANDS) {
   SoftMcFhOptions20 opts{};
   opts.boundaryNn = boundaryNn;
-  if (boundaryNn != nullptr && boundaryNn->isLoaded() && boundaryNn->isHorizonNormalized) {
+  if (boundaryNn != nullptr && boundaryNn->isLoaded() && boundaryNn->isFiniteHorizon()) {
     opts.boundaryMargin = 0.0;
     opts.fhBoundaryMargin = boundaryMargin;
   } else {

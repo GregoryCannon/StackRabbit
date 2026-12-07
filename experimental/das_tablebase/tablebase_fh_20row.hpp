@@ -125,6 +125,30 @@ inline FhOutBoundaryScale fhComputeFixedFhBoundaryScale(int nextLines, int termi
   return out;
 }
 
+// Computes per-horizon uint8-unpack scale & physical cap for a raw-point SRNNF002 boundary net
+// evaluated at `evalLines` (== `nextLines` in exact mode) and applied at `nextLines <
+// terminalLines`:
+//   B(b', nextLines) = min(capPts, q8 * scalePts),
+// where scalePts = fhTheoreticalMaxScore(evalLines, terminalLines) / 255.0 and
+// capPts = max(0, fhTheoreticalMaxScore(nextLines, terminalLines) - fhMargin * FH_POINT_UNIT).
+inline FhOutBoundaryScale fhComputeFixedFhRawBoundaryScale(int nextLines, int evalLines,
+                                                           int terminalLines,
+                                                           double fhMargin) noexcept {
+  FhOutBoundaryScale out{};
+  if (nextLines < 0 || nextLines >= terminalLines || evalLines < 0 || evalLines >= terminalLines) {
+    return out;
+  }
+  const double dpNext = fhTheoreticalMaxScore(nextLines, terminalLines, 0.0);
+  const double dpEval = fhTheoreticalMaxScore(evalLines, terminalLines, 0.0);
+  if (!(dpNext > 0.0) || !std::isfinite(dpNext) || !(dpEval > 0.0) || !std::isfinite(dpEval)) {
+    return out;
+  }
+  const double m = (std::isfinite(fhMargin) && fhMargin > 0.0) ? fhMargin : 0.0;
+  out.scalePts = dpEval / 255.0;
+  out.capPts = std::max(0.0, dpNext - m * FH_POINT_UNIT);
+  return out;
+}
+
 // Maximum upper-bound value across terminalTb's handoff lines [terminalLines .. terminalLines + 3],
 // supporting both dense and sparse-anchor terminal tablebases.
 template <typename FhTbType>

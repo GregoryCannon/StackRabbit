@@ -82,6 +82,7 @@ inline constexpr int NN_INPUT_DIM_V2 = 272;
 inline constexpr int NN_INPUT_DIM_V3 = 335;
 inline constexpr int NN_INPUT_DIM_V4 = 336;
 inline constexpr int NN_MAX_INPUT_DIM = NN_INPUT_DIM_V4;
+inline constexpr int NN_EVAL_MAX_BATCH = 64;
 inline constexpr int NN_INPUT_DIM = NN_INPUT_DIM_V2; // Legacy v2 alias
 
 // FeatureVersion 3 appended feature offsets (indices 272..334; [0..271] identical to v2).
@@ -1025,6 +1026,74 @@ public:
     evalMultiHorizonGeneric(x, horizons, numHorizons, outRows);
   }
 
+  // Evaluates `numBoards` (>= 1) pre-extracted zero-horizon board feature rows across
+  // `numHorizons` (>= 1) horizons in L1d-resident 16-board register-blocked tiles, preserving
+  // bit-identical float accumulation order against `evalMultiHorizonFromFeatures` (`numBoards==1`).
+  // Board `b`'s features start at `xBatch + b * xStride` (`xStride >= inDim`).
+  // Writes `(b * numHorizons + m) * outDim` into `outRows`.
+  void evalBatchMultiHorizonFromFeatures(const float *__restrict__ xBatch, int numBoards,
+                                         int xStride, const float horizons[][NN_HORIZON_DIM],
+                                         int numHorizons,
+                                         float *__restrict__ outRows) const noexcept {
+    if (numBoards <= 0 || numHorizons <= 0) {
+      return;
+    }
+    assert(xBatch != nullptr && horizons != nullptr && outRows != nullptr);
+    if (!isLoaded()) {
+      const size_t n = static_cast<size_t>(numBoards)
+                       * static_cast<size_t>(numHorizons)
+                       * static_cast<size_t>(std::max(0, outDim));
+      for (size_t i = 0; i < n; ++i) {
+        outRows[i] = 0.0f;
+      }
+      return;
+    }
+    assert(xStride >= inDim && inDim >= NN_FEAT_HORIZON_OFF + 3);
+#ifndef NDEBUG
+    for (int b = 0; b < numBoards; ++b) {
+      const float *xb = xBatch + static_cast<size_t>(b) * static_cast<size_t>(xStride);
+      assert(xb[NN_FEAT_HORIZON_OFF + 0] == 0.0f
+             && xb[NN_FEAT_HORIZON_OFF + 1] == 0.0f
+             && xb[NN_FEAT_HORIZON_OFF + 2] == 0.0f);
+      assert(featureVersion < NN_FEATURE_VERSION_V4 || xb[NN_V4_FH_THEO_MAX_OFF] == 0.0f);
+    }
+#endif
+    const size_t boardOutStride = static_cast<size_t>(numHorizons) * static_cast<size_t>(outDim);
+    constexpr int kTileBoards = 16;
+    if (h1 == 128 && h2 == 64) {
+      for (int base = 0; base < numBoards; base += kTileBoards) {
+        const int cnt = std::min(kTileBoards, numBoards - base);
+        evalBatchMultiHorizonImpl<128, 64>(
+            xBatch + static_cast<size_t>(base) * static_cast<size_t>(xStride), cnt, xStride,
+            horizons, numHorizons, outRows + static_cast<size_t>(base) * boardOutStride);
+      }
+      return;
+    }
+    if (h1 == 192 && h2 == 64) {
+      for (int base = 0; base < numBoards; base += kTileBoards) {
+        const int cnt = std::min(kTileBoards, numBoards - base);
+        evalBatchMultiHorizonImpl<192, 64>(
+            xBatch + static_cast<size_t>(base) * static_cast<size_t>(xStride), cnt, xStride,
+            horizons, numHorizons, outRows + static_cast<size_t>(base) * boardOutStride);
+      }
+      return;
+    }
+    if (h1 == 256 && h2 == 64) {
+      for (int base = 0; base < numBoards; base += kTileBoards) {
+        const int cnt = std::min(kTileBoards, numBoards - base);
+        evalBatchMultiHorizonImpl<256, 64>(
+            xBatch + static_cast<size_t>(base) * static_cast<size_t>(xStride), cnt, xStride,
+            horizons, numHorizons, outRows + static_cast<size_t>(base) * boardOutStride);
+      }
+      return;
+    }
+    for (int b = 0; b < numBoards; ++b) {
+      evalMultiHorizonGeneric(xBatch + static_cast<size_t>(b) * static_cast<size_t>(xStride),
+                              horizons, numHorizons,
+                              outRows + static_cast<size_t>(b) * boardOutStride);
+    }
+  }
+
   // Evaluates `numHorizons` (>= 1) distinct horizon vectors for one board while extracting board
   // features and accumulating the board-dependent Layer-1 pre-activation once.
   void evalMultiHorizonAll(const uint16_t rows[BOARD_ROWS], const float horizons[][NN_HORIZON_DIM],
@@ -1704,6 +1773,252 @@ private:
                                                int numHorizons,
                                                float *__restrict__ outRows) const noexcept {
     evalMultiHorizonImpl<0, 0>(x, horizons, numHorizons, outRows);
+  }
+
+  // Register-blocked multi-board evaluator for fixed hidden dimensions (128x64, 192x64, 256x64).
+  // Processes L1d-resident tiles of up to 16 boards (baseA1 <= 16 KB) and tiles W2 across 8-row
+  // (board, horizon) blocks in 16-float column strips while preserving bit-identical float
+  // accumulation order against single-board evalMultiHorizonImpl.
+  template <int FixedH1, int FixedH2>
+  DAS_NN_NOINLINE void
+  evalBatchMultiHorizonImpl(const float *__restrict__ xBatch, int numBoards, int xStride,
+                            const float horizons[][NN_HORIZON_DIM], int numHorizons,
+                            float *__restrict__ outRows) const noexcept {
+    static_assert((FixedH2 % 16) == 0, "FixedH2 must be a multiple of 16");
+    constexpr int kTileBoards = 16;
+    assert(numBoards >= 1 && numBoards <= kTileBoards);
+    const float *__restrict__ w1 = params.data() + offW1();
+    const float *__restrict__ b1 = params.data() + offB1();
+    const float *__restrict__ w2 = params.data() + offW2();
+    const float *__restrict__ b2 = params.data() + offB2();
+    const float *__restrict__ w3 = params.data() + offW3();
+    const float *__restrict__ b3 = params.data() + offB3();
+
+    alignas(64) float baseA1[kTileBoards][FixedH1];
+    for (int b = 0; b < numBoards; ++b) {
+      for (int j = 0; j < FixedH1; ++j) {
+        baseA1[b][j] = b1[j];
+      }
+    }
+
+    uint8_t activeB[kTileBoards];
+    float activeV[kTileBoards];
+    const int nIn = inDim;
+    for (int i = 0; i < nIn; ++i) {
+      int cnt = 0;
+      for (int b = 0; b < numBoards; ++b) {
+        const float xi =
+            xBatch[static_cast<size_t>(b) * static_cast<size_t>(xStride) + static_cast<size_t>(i)];
+        if (xi != 0.0f) {
+          activeB[cnt] = static_cast<uint8_t>(b);
+          activeV[cnt] = xi;
+          ++cnt;
+        }
+      }
+      if (cnt == 0) {
+        continue;
+      }
+      const float *__restrict__ wRow = w1 + static_cast<size_t>(i) * static_cast<size_t>(FixedH1);
+      int s = 0;
+      for (; s + 4 <= cnt; s += 4) {
+        float *__restrict__ d0 = baseA1[activeB[s + 0]];
+        float *__restrict__ d1 = baseA1[activeB[s + 1]];
+        float *__restrict__ d2 = baseA1[activeB[s + 2]];
+        float *__restrict__ d3 = baseA1[activeB[s + 3]];
+        const float v0 = activeV[s + 0];
+        const float v1 = activeV[s + 1];
+        const float v2 = activeV[s + 2];
+        const float v3 = activeV[s + 3];
+        for (int j = 0; j < FixedH1; ++j) {
+          const float w = wRow[j];
+          d0[j] += v0 * w;
+          d1[j] += v1 * w;
+          d2[j] += v2 * w;
+          d3[j] += v3 * w;
+        }
+      }
+      for (; s < cnt; ++s) {
+        float *__restrict__ d0 = baseA1[activeB[s]];
+        const float v0 = activeV[s];
+        for (int j = 0; j < FixedH1; ++j) {
+          d0[j] += v0 * wRow[j];
+        }
+      }
+    }
+
+    const size_t h1Sz = static_cast<size_t>(FixedH1);
+    const float *__restrict__ wH0 = w1 + static_cast<size_t>(NN_FEAT_HORIZON_OFF + 0) * h1Sz;
+    const float *__restrict__ wH1 = w1 + static_cast<size_t>(NN_FEAT_HORIZON_OFF + 1) * h1Sz;
+    const float *__restrict__ wH2 = w1 + static_cast<size_t>(NN_FEAT_HORIZON_OFF + 2) * h1Sz;
+    const bool hasV4Horizon = (featureVersion >= NN_FEATURE_VERSION_V4);
+    const float *__restrict__ wH3 =
+        hasV4Horizon ? (w1 + static_cast<size_t>(NN_V4_FH_THEO_MAX_OFF) * h1Sz) : nullptr;
+
+    auto fuseBoardHorizonA1 = [&](const float *__restrict__ srcBase, const float h[NN_HORIZON_DIM],
+                                  float *__restrict__ dstA1) noexcept {
+      const float h0 = h[0];
+      const float h1v = h[1];
+      const float h2v = h[2];
+      if (hasV4Horizon) {
+        const float h3v = h[3];
+        for (int j = 0; j < FixedH1; ++j) {
+          float v = srcBase[j];
+          v += h0 * wH0[j];
+          v += h1v * wH1[j];
+          v += h2v * wH2[j];
+          v += h3v * wH3[j];
+          dstA1[j] = (v > 0.0f) ? v : 0.0f;
+        }
+      } else {
+        for (int j = 0; j < FixedH1; ++j) {
+          float v = srcBase[j];
+          v += h0 * wH0[j];
+          v += h1v * wH1[j];
+          v += h2v * wH2[j];
+          dstA1[j] = (v > 0.0f) ? v : 0.0f;
+        }
+      }
+    };
+
+    // Process 8 (board, horizon) rows per L1d-resident W2 column strip (8 KB a1 + 16 KB W2 tile
+    // = 24 KB < 32 KB L1d), running two zero-spill 4x16 register microkernels per kb strip.
+    const int totalRows = numBoards * numHorizons;
+    alignas(64) float a1All[8][FixedH1];
+    alignas(64) float a2All[8][FixedH2];
+    int curB = 0;
+    int curM = 0;
+    auto advanceBM = [&]() noexcept {
+      if (++curM == numHorizons) {
+        curM = 0;
+        ++curB;
+      }
+    };
+
+    int r = 0;
+    for (; r + 8 <= totalRows; r += 8) {
+      for (int u = 0; u < 8; ++u) {
+        fuseBoardHorizonA1(baseA1[curB], horizons[curM], a1All[u]);
+        advanceBM();
+      }
+      for (int kb = 0; kb < FixedH2; kb += 16) {
+        for (int grp = 0; grp < 8; grp += 4) {
+          alignas(64) float acc0[16];
+          alignas(64) float acc1[16];
+          alignas(64) float acc2[16];
+          alignas(64) float acc3[16];
+          for (int t = 0; t < 16; ++t) {
+            const float bv = b2[kb + t];
+            acc0[t] = bv;
+            acc1[t] = bv;
+            acc2[t] = bv;
+            acc3[t] = bv;
+          }
+          for (int j = 0; j < FixedH1; ++j) {
+            const float *__restrict__ row =
+                w2 + static_cast<size_t>(j) * static_cast<size_t>(FixedH2) + kb;
+            const float aj0 = a1All[grp + 0][j];
+            const float aj1 = a1All[grp + 1][j];
+            const float aj2 = a1All[grp + 2][j];
+            const float aj3 = a1All[grp + 3][j];
+            for (int t = 0; t < 16; ++t) {
+              const float w = row[t];
+              acc0[t] += aj0 * w;
+              acc1[t] += aj1 * w;
+              acc2[t] += aj2 * w;
+              acc3[t] += aj3 * w;
+            }
+          }
+          for (int t = 0; t < 16; ++t) {
+            a2All[grp + 0][kb + t] = (acc0[t] > 0.0f) ? acc0[t] : 0.0f;
+            a2All[grp + 1][kb + t] = (acc1[t] > 0.0f) ? acc1[t] : 0.0f;
+            a2All[grp + 2][kb + t] = (acc2[t] > 0.0f) ? acc2[t] : 0.0f;
+            a2All[grp + 3][kb + t] = (acc3[t] > 0.0f) ? acc3[t] : 0.0f;
+          }
+        }
+      }
+      for (int o = 0; o < outDim; ++o) {
+        const float *__restrict__ w3Row =
+            w3 + static_cast<size_t>(o) * static_cast<size_t>(FixedH2);
+        const float bias3 = b3[o];
+        for (int u = 0; u < 8; ++u) {
+          outRows[static_cast<size_t>(r + u) * static_cast<size_t>(outDim)
+                  + static_cast<size_t>(o)] = bias3 + detail::dotProduct4(w3Row, a2All[u], FixedH2);
+        }
+      }
+    }
+    for (; r + 4 <= totalRows; r += 4) {
+      for (int u = 0; u < 4; ++u) {
+        fuseBoardHorizonA1(baseA1[curB], horizons[curM], a1All[u]);
+        advanceBM();
+      }
+      for (int kb = 0; kb < FixedH2; kb += 16) {
+        alignas(64) float acc0[16];
+        alignas(64) float acc1[16];
+        alignas(64) float acc2[16];
+        alignas(64) float acc3[16];
+        for (int t = 0; t < 16; ++t) {
+          const float bv = b2[kb + t];
+          acc0[t] = bv;
+          acc1[t] = bv;
+          acc2[t] = bv;
+          acc3[t] = bv;
+        }
+        for (int j = 0; j < FixedH1; ++j) {
+          const float *__restrict__ row =
+              w2 + static_cast<size_t>(j) * static_cast<size_t>(FixedH2) + kb;
+          const float aj0 = a1All[0][j];
+          const float aj1 = a1All[1][j];
+          const float aj2 = a1All[2][j];
+          const float aj3 = a1All[3][j];
+          for (int t = 0; t < 16; ++t) {
+            const float w = row[t];
+            acc0[t] += aj0 * w;
+            acc1[t] += aj1 * w;
+            acc2[t] += aj2 * w;
+            acc3[t] += aj3 * w;
+          }
+        }
+        for (int t = 0; t < 16; ++t) {
+          a2All[0][kb + t] = (acc0[t] > 0.0f) ? acc0[t] : 0.0f;
+          a2All[1][kb + t] = (acc1[t] > 0.0f) ? acc1[t] : 0.0f;
+          a2All[2][kb + t] = (acc2[t] > 0.0f) ? acc2[t] : 0.0f;
+          a2All[3][kb + t] = (acc3[t] > 0.0f) ? acc3[t] : 0.0f;
+        }
+      }
+      for (int o = 0; o < outDim; ++o) {
+        const float *__restrict__ w3Row =
+            w3 + static_cast<size_t>(o) * static_cast<size_t>(FixedH2);
+        const float bias3 = b3[o];
+        for (int u = 0; u < 4; ++u) {
+          outRows[static_cast<size_t>(r + u) * static_cast<size_t>(outDim)
+                  + static_cast<size_t>(o)] = bias3 + detail::dotProduct4(w3Row, a2All[u], FixedH2);
+        }
+      }
+    }
+    for (; r < totalRows; ++r) {
+      fuseBoardHorizonA1(baseA1[curB], horizons[curM], a1All[0]);
+      advanceBM();
+      for (int k = 0; k < FixedH2; ++k) {
+        a2All[0][k] = b2[k];
+      }
+      for (int j = 0; j < FixedH1; ++j) {
+        const float aj = a1All[0][j];
+        const float *__restrict__ row = w2 + static_cast<size_t>(j) * static_cast<size_t>(FixedH2);
+        for (int k = 0; k < FixedH2; ++k) {
+          a2All[0][k] += aj * row[k];
+        }
+      }
+      for (int k = 0; k < FixedH2; ++k) {
+        const float v = a2All[0][k];
+        a2All[0][k] = (v > 0.0f) ? v : 0.0f;
+      }
+      float *__restrict__ dst = outRows + static_cast<size_t>(r) * static_cast<size_t>(outDim);
+      for (int o = 0; o < outDim; ++o) {
+        dst[o] = b3[o]
+                 + detail::dotProduct4(w3 + static_cast<size_t>(o) * static_cast<size_t>(FixedH2),
+                                       a2All[0], FixedH2);
+      }
+    }
   }
 
   // Writes `count` outputs: out[i] = output row (first + i * stride).

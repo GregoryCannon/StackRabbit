@@ -13484,21 +13484,21 @@ TEST_CASE("SRNNF001 evalMultiHorizonAll, evalFhBoundaryMultiHorizonQuant8 edge c
     CHECK(b3.bands[2].loLine == 200);
     CHECK(b3.bands[2].hiLine == 217);
 
-    // Partial lowest band: L=227..229 (3 slices -> activePhaseMask has only bits 0,1,2 = 0x07).
+    // Partial lowest band: L=227..229 (3 slices -> activeSlabMask has only bits 0,1,2 = 0x07).
     const das::FhBoundaryBandPlan partial3 = das::buildFhBoundaryBands(227, 229, 230, 3);
     REQUIRE(partial3.bands.size() == 1U);
-    CHECK(partial3.bands[0].activePhaseMask == 0x07U);
+    CHECK(partial3.bands[0].activeSlabMask == 0x07U);
     CHECK(partial3.repLineFor(227) == 227);
     CHECK(partial3.repLineFor(228) == 228);
     CHECK(partial3.repLineFor(229) == 229);
 
     // Partial lowest band in multi-band plan: L=201..229 with exact blocks (0) -> lowest band
-    // covers only L=201 (phase 0) so activePhaseMask == 0x01.
+    // covers only L=201 (slab 0) so activeSlabMask == 0x01.
     const das::FhBoundaryBandPlan partialExact = das::buildFhBoundaryBands(201, 229, 230, 0);
     REQUIRE(partialExact.bands.size() == 8U);
     CHECK(partialExact.bands.back().loLine == 201);
     CHECK(partialExact.bands.back().hiLine == 201);
-    CHECK(partialExact.bands.back().activePhaseMask == 0x01U);
+    CHECK(partialExact.bands.back().activeSlabMask == 0x01U);
   }
 
   // 4. extractFhEmptyByLineFromDir validation: dense, sparse-anchor interpolation, unsorted dir,
@@ -15547,6 +15547,420 @@ TEST_CASE("SRNNF002 raw-point finite-horizon NNUE and featureVersion=4") {
       badFv.featureVersion = das::NN_FEATURE_VERSION_V3;
       CHECK_THROWS_AS(das::trainTinyDasNet(trDs.decisions, {}, das::RngMode::Nes, badFv),
                       std::invalid_argument);
+    }
+  }
+}
+
+TEST_CASE("Batched M=3 SRNNF002 ensemble, exact 6-slice sidecars, and Soft-MC parity") {
+  namespace fs = std::filesystem;
+  const fs::path tmpDir = fs::temp_directory_path() / "das_tb_test_fh_ensemble";
+  struct DirCleanup {
+    fs::path p;
+    ~DirCleanup() {
+      std::error_code ec;
+      fs::remove_all(p, ec);
+    }
+  } cleanup{tmpDir};
+  fs::remove_all(tmpDir);
+  fs::create_directories(tmpDir);
+
+  auto makeDetSrnnf002Net = [](int h1, int h2, int outDim, uint64_t seed, float biasShift) {
+    das::TinyDasNet net;
+    net.initRandom(h1, h2, das::RngMode::Nes, seed, outDim, /*horizonNormalized=*/false,
+                   das::NN_FEATURE_VERSION_V4, das::PlayMode::NextBox, 19U, /*fhRawPoints=*/true);
+    for (int o = 0; o < outDim; ++o) {
+      net.params[net.offB3() + static_cast<size_t>(o)] += biasShift;
+    }
+    return net;
+  };
+
+  // 1. evalBatchMultiHorizonFromFeatures bit-exactness (batch=1 vs batch=7 vs batch=64) across
+  //    h1=128/192/256, fv=3 & fv=4, numHorizons=1/4/10, and evalFhEnsembleBatchMultiHorizonQuant8
+  //    pointwise-min exactness against brute-force per-net evaluation.
+  {
+    constexpr int B = das::NN_EVAL_MAX_BATCH;
+    uint16_t batchRows[B][das::BOARD_ROWS] = {};
+    das::Rng rng(99112233ULL);
+    for (int b = 0; b < B; ++b) {
+      if (b == 3 || b == 37) {
+        // All-blocked spawn rows to test mixed live + top-out compaction.
+        batchRows[b][0] = das::FULL_ROW_MASK;
+        batchRows[b][1] = das::FULL_ROW_MASK;
+        continue;
+      }
+      if (b == 11) {
+        // Block I-piece spawn only (col 3 row 0).
+        batchRows[b][0] = das::colBitMask(3);
+      }
+      const int h = 1 + rng.nextInt(12);
+      for (int r = das::BOARD_ROWS - h; r < das::BOARD_ROWS; ++r) {
+        batchRows[b][r] = static_cast<uint16_t>(rng.nextInt(1024) & 0x3FE);
+      }
+    }
+
+    float horizons10[das::FH_EXACT_SIDECAR_MAX_HORIZONS][das::NN_HORIZON_DIM] = {};
+    double rawMax10[das::FH_EXACT_SIDECAR_MAX_HORIZONS] = {};
+    for (int h = 0; h < das::FH_EXACT_SIDECAR_MAX_HORIZONS; ++h) {
+      const int l = 218 + h;
+      const double tMax = das::fhTheoreticalMaxScore(l, 230, 0.0);
+      das::fillFhHorizonFeaturesWithTheoMax(l, 230, tMax, horizons10[h]);
+      rawMax10[h] = tMax / das::FH_POINT_UNIT;
+    }
+
+    for (int h1 : {48, 128, 192, 256}) {
+      const das::TinyDasNet net = makeDetSrnnf002Net(h1, 64, 14, 1100ULL + h1, 1.4f);
+      alignas(64) float xBatch[B][das::NN_MAX_INPUT_DIM] = {};
+      for (int b = 0; b < B; ++b) {
+        net.extractInputFeatures(batchRows[b], xBatch[b], nullptr);
+      }
+      for (int numH : {1, 4, 10}) {
+        std::vector<float> out64(static_cast<size_t>(B * numH * 14), 0.0f);
+        net.evalBatchMultiHorizonFromFeatures(&xBatch[0][0], B, das::NN_MAX_INPUT_DIM, horizons10,
+                                              numH, out64.data());
+        std::vector<float> out7(static_cast<size_t>(7 * numH * 14), 0.0f);
+        net.evalBatchMultiHorizonFromFeatures(&xBatch[0][0], 7, das::NN_MAX_INPUT_DIM, horizons10,
+                                              numH, out7.data());
+        for (int b = 0; b < B; ++b) {
+          float out1[das::FH_EXACT_SIDECAR_MAX_HORIZONS * 14] = {};
+          net.evalMultiHorizonFromFeatures(xBatch[b], horizons10, numH, out1);
+          for (int idx = 0; idx < numH * 14; ++idx) {
+            CHECK(out64[static_cast<size_t>(b * numH * 14 + idx)] == out1[idx]);
+            if (b < 7) {
+              CHECK(out7[static_cast<size_t>(b * numH * 14 + idx)] == out1[idx]);
+            }
+          }
+        }
+      }
+    }
+    // Also verify fv=3 (SRNNF001) batched vs single-board parity.
+    {
+      const das::TinyDasNet netV3 =
+          makeDetFhTestNet(das::NN_FEATURE_VERSION_V3, 128, 64, 14, 1555ULL, 0.9f);
+      alignas(64) float xV3[7][das::NN_MAX_INPUT_DIM] = {};
+      for (int b = 0; b < 7; ++b) {
+        netV3.extractInputFeatures(batchRows[b], xV3[b], nullptr);
+      }
+      std::vector<float> outV3(static_cast<size_t>(7 * 10 * 14), 0.0f);
+      netV3.evalBatchMultiHorizonFromFeatures(&xV3[0][0], 7, das::NN_MAX_INPUT_DIM, horizons10, 10,
+                                              outV3.data());
+      for (int b = 0; b < 7; ++b) {
+        float out1[10 * 14] = {};
+        netV3.evalMultiHorizonFromFeatures(xV3[b], horizons10, 10, out1);
+        for (int idx = 0; idx < 10 * 14; ++idx) {
+          CHECK(outV3[static_cast<size_t>(b * 10 * 14 + idx)] == out1[idx]);
+        }
+      }
+    }
+
+    // 3-net SRNNF002 ensemble pointwise min: batch=64 == batch=7 == batch=1 == brute-force min,
+    // plus NaN propagation across ensemble members.
+    const das::TinyDasNet n0 = makeDetSrnnf002Net(128, 64, 14, 2101ULL, 1.8f);
+    const das::TinyDasNet n1 = makeDetSrnnf002Net(128, 64, 14, 2102ULL, 1.5f);
+    const das::TinyDasNet n2 = makeDetSrnnf002Net(128, 64, 14, 2103ULL, 1.6f);
+    const das::TinyDasNet *ensPtrs[3] = {&n0, &n1, &n2};
+    das::FhBoundaryEnsemble ens{};
+    std::string err;
+    REQUIRE(das::validateFhBoundaryEnsemble(ensPtrs, 3, 19, 2, das::RngMode::Nes, ens, &err));
+
+    constexpr int numH = 10;
+    constexpr double margin = 0.05;
+    std::vector<uint8_t> qBatch(static_cast<size_t>(B * numH * 14), 0xCC);
+    das::evalFhEnsembleBatchMultiHorizonQuant8(ens, batchRows, B, 2, margin, horizons10, rawMax10,
+                                               numH, qBatch.data());
+    std::vector<uint8_t> qBatch7(static_cast<size_t>(7 * numH * 14), 0xCC);
+    das::evalFhEnsembleBatchMultiHorizonQuant8(ens, batchRows, 7, 2, margin, horizons10, rawMax10,
+                                               numH, qBatch7.data());
+    for (int b = 0; b < B; ++b) {
+      uint8_t qSingle[numH * 14] = {};
+      das::evalFhEnsembleMultiHorizonQuant8(ens, batchRows[b], 2, margin, horizons10, rawMax10,
+                                            numH, qSingle);
+      for (int idx = 0; idx < numH * 14; ++idx) {
+        CHECK(qBatch[static_cast<size_t>(b * numH * 14 + idx)] == qSingle[idx]);
+        if (b < 7) {
+          CHECK(qBatch7[static_cast<size_t>(b * numH * 14 + idx)] == qSingle[idx]);
+        }
+      }
+      // Check brute-force pointwise min on board 0 (all spawn) and board 3 (all blocked).
+      if (b == 0) {
+        float r0[numH * 14], r1[numH * 14], r2[numH * 14];
+        n0.evalMultiHorizonAll(batchRows[b], horizons10, numH, r0);
+        n1.evalMultiHorizonAll(batchRows[b], horizons10, numH, r1);
+        n2.evalMultiHorizonAll(batchRows[b], horizons10, numH, r2);
+        for (int h = 0; h < numH; ++h) {
+          for (int o = 0; o < 14; ++o) {
+            const float mn = std::min({r0[h * 14 + o], r1[h * 14 + o], r2[h * 14 + o]});
+            const double u = std::max(0.0, static_cast<double>(mn) - margin);
+            CHECK(qSingle[h * 14 + o] == das::packFhRawOut8(u, rawMax10[h]));
+          }
+        }
+      } else if (b == 3) {
+        for (int idx = 0; idx < numH * 14; ++idx) {
+          CHECK(qSingle[idx] == 0U);
+        }
+      }
+    }
+
+    // NaN propagation: if member 1 outputs NaN for output 0, both batch and single-board quantize
+    // 0.
+    das::TinyDasNet nNan = n1;
+    nNan.params[nNan.offB3()] = std::numeric_limits<float>::quiet_NaN();
+    const das::TinyDasNet *nanPtrs[2] = {&n0, &nNan};
+    das::FhBoundaryEnsemble nanEns{};
+    REQUIRE(das::validateFhBoundaryEnsemble(nanPtrs, 2, 19, 2, das::RngMode::Nes, nanEns, &err));
+    uint8_t qNanSingle[14] = {};
+    uint8_t qNanBatch[14] = {};
+    das::evalFhEnsembleMultiHorizonQuant8(nanEns, batchRows[0], 2, 0.0, horizons10, rawMax10, 1,
+                                          qNanSingle);
+    das::evalFhEnsembleBatchMultiHorizonQuant8(nanEns, batchRows, 1, 2, 0.0, horizons10, rawMax10,
+                                               1, qNanBatch);
+    CHECK(qNanSingle[0] == 0U);
+    CHECK(qNanBatch[0] == 0U);
+
+    // parseCommaPathList validation (valid 1..3 paths + malformed inputs rejected).
+    std::vector<std::string> parsed;
+    CHECK(das::cli::parseCommaPathList("a.nn,b.nn,c.nn", "--boundary-nn", 4, parsed));
+    REQUIRE(parsed.size() == 3U);
+    CHECK(parsed[0] == "a.nn");
+    CHECK(parsed[1] == "b.nn");
+    CHECK(parsed[2] == "c.nn");
+    CHECK(!das::cli::parseCommaPathList("", "--boundary-nn", 4, parsed));
+    CHECK(!das::cli::parseCommaPathList(",a.nn", "--boundary-nn", 4, parsed));
+    CHECK(!das::cli::parseCommaPathList("a.nn,", "--boundary-nn", 4, parsed));
+    CHECK(!das::cli::parseCommaPathList("a.nn,,b.nn", "--boundary-nn", 4, parsed));
+    CHECK(!das::cli::parseCommaPathList("a,b,c,d,e", "--boundary-nn", 4, parsed));
+  }
+
+  // 2. buildFhBoundaryBands exact 6-slice vs 4-slice window structure for L=200..229.
+  {
+    const das::FhBoundaryBandPlan p6 = das::buildFhBoundaryBands(200, 229, 230, 0, 6);
+    CHECK(p6.isExact);
+    REQUIRE(p6.bands.size() == 5U);
+    CHECK(p6.bands[0].loLine == 224);
+    CHECK(p6.bands[0].hiLine == 229);
+    CHECK(p6.bands[0].numSlabs == 6);
+    CHECK(p6.bands[0].numHorizons == 6);
+    CHECK(p6.bands[1].loLine == 218);
+    CHECK(p6.bands[1].hiLine == 223);
+    CHECK(p6.bands[1].numSlabs == 6);
+    CHECK(p6.bands[1].numHorizons == 10);
+    CHECK(p6.bands[4].loLine == 200);
+    CHECK(p6.bands[4].hiLine == 205);
+    for (int l = 200; l <= 229; ++l) {
+      CHECK(p6.repLineFor(l) == l);
+    }
+  }
+
+  // 3. Full solveFh20 with 3-net SRNNF002 ensemble across L=220..229:
+  //    1T == 4T bit-exact, W=4 == W=6 bit-exact, RAM == Disk bit-exact, brute-force Bellman
+  //    reference parity, Soft-MC parity, and mismatched-ensemble / hostile flag rejection.
+  {
+    das::MoveSearchConfig mc{};
+    mc.gravity = das::GRAVITY_L19;
+    mc.reactionTime = 18;
+    mc.enableQuicktaps = false;
+    const das::DasRtMoveTables tables(mc);
+    const std::vector<das::BoardKey> keys = makeFhSoftBoundaryFixtureKeys(tables);
+    REQUIRE(keys.size() >= 60U);
+
+    const das::TinyDasNet e0 = makeDetSrnnf002Net(128, 64, 14, 3101ULL, 1.3f);
+    const das::TinyDasNet e1 = makeDetSrnnf002Net(128, 64, 14, 3102ULL, 1.1f);
+    const das::TinyDasNet e2 = makeDetSrnnf002Net(128, 64, 14, 3103ULL, 1.5f);
+    const std::vector<const das::TinyDasNet *> ensVec = {&e0, &e1, &e2};
+
+    das::SolveFhConfig20 baseCfg{};
+    baseCfg.levelBand = 19;
+    baseCfg.minLines = 220;
+    baseCfg.maxLines = 229;
+    baseCfg.terminalLines = 230;
+    baseCfg.numDasBuckets = 2;
+    baseCfg.rngMode = das::RngMode::Nes;
+    baseCfg.move = mc;
+    baseCfg.fhBoundaryMargin = 0.04;
+    baseCfg.fhBoundaryBands = 0;
+    baseCfg.verbose = false;
+    CHECK(baseCfg.fhBoundaryBands == das::FH_DEFAULT_BOUNDARY_BANDS);
+
+    const std::string p1tW6Ram = (tmpDir / "ens_1t_w6_ram.tbs.bin").string();
+    const std::string p4tW6Ram = (tmpDir / "ens_4t_w6_ram.tbs.bin").string();
+    const std::string p4tW4Ram = (tmpDir / "ens_4t_w4_ram.tbs.bin").string();
+    const std::string p4tW6Disk = (tmpDir / "ens_4t_w6_disk.tbs.bin").string();
+
+    das::SolveFhConfig20 c1 = baseCfg;
+    c1.numThreads = 1;
+    c1.fhExactWindowSlices = 6;
+    c1.forceDiskGraph = false;
+    REQUIRE(das::solveFh20(keys, c1, p1tW6Ram, ensVec).ok);
+
+    das::SolveFhConfig20 c2 = baseCfg;
+    c2.numThreads = 4;
+    c2.fhExactWindowSlices = 6;
+    c2.forceDiskGraph = false;
+    REQUIRE(das::solveFh20(keys, c2, p4tW6Ram, ensVec).ok);
+
+    das::SolveFhConfig20 c3 = baseCfg;
+    c3.numThreads = 4;
+    c3.fhExactWindowSlices = 4;
+    c3.forceDiskGraph = false;
+    REQUIRE(das::solveFh20(keys, c3, p4tW4Ram, ensVec).ok);
+
+    das::SolveFhConfig20 c4 = baseCfg;
+    c4.numThreads = 4;
+    c4.fhExactWindowSlices = 6;
+    c4.forceDiskGraph = true;
+    REQUIRE(das::solveFh20(keys, c4, p4tW6Disk, ensVec).ok);
+
+    // Compare all 4 written tablebases bit-for-bit across all 10 slices and all boards.
+    das::IndexedFhDasTablebase tb1, tb2, tb3, tb4;
+    std::string err;
+    REQUIRE(tb1.open(p1tW6Ram, &err));
+    REQUIRE(tb2.open(p4tW6Ram, &err));
+    REQUIRE(tb3.open(p4tW4Ram, &err));
+    REQUIRE(tb4.open(p4tW6Disk, &err));
+    float r1[14], r2[14], r3[14], r4[14];
+    for (int l = 220; l <= 229; ++l) {
+      CHECK(tb1.emptyBoardValueAt(l) == tb2.emptyBoardValueAt(l));
+      CHECK(tb1.emptyBoardValueAt(l) == tb3.emptyBoardValueAt(l));
+      CHECK(tb1.emptyBoardValueAt(l) == tb4.emptyBoardValueAt(l));
+      for (const das::BoardKey &k : keys) {
+        REQUIRE(tb1.lookupSlice(l, k, r1));
+        REQUIRE(tb2.lookupSlice(l, k, r2));
+        REQUIRE(tb3.lookupSlice(l, k, r3));
+        REQUIRE(tb4.lookupSlice(l, k, r4));
+        for (int o = 0; o < 14; ++o) {
+          CHECK(r1[o] == r2[o]); // 1T == 4T
+          CHECK(r1[o] == r3[o]); // W=6 == W=4
+          CHECK(r1[o] == r4[o]); // RAM == Disk
+        }
+      }
+    }
+
+    // Brute-force 1-ply Bellman check at L=220 and L=225 on EMPTY_BOARD_KEY + first non-empty key.
+    {
+      das::FhBoundaryEnsemble ens{};
+      REQUIRE(
+          das::validateFhBoundaryEnsemble(ensVec.data(), 3, 19, 2, das::RngMode::Nes, ens, &err));
+      const auto transProb = das::detail::buildTransitionProbMatrix(das::RngMode::Nes);
+      auto ws = std::make_unique<das::RtDecisionWorkspace>();
+      const int startDas[2] = {das::dasBucketRepresentativeCharge(0, 2),
+                               das::dasBucketRepresentativeCharge(1, 2)};
+      uint16_t afterRows[das::BOARD_ROWS];
+      for (int l : {220, 225, 229}) {
+        for (size_t ki : {size_t{0}, keys.size() / 2}) {
+          const das::BoardKey bk = keys[ki];
+          const das::Board20 b20 = das::Board20::fromKey(bk);
+          REQUIRE(tb1.lookupSlice(l, bk, r1));
+          for (int c = 0; c < das::NUM_PIECES; ++c) {
+            ws->search(tables, b20, c, startDas, 2);
+            const int nCells = ws->numCells();
+            for (int i = 0; i < nCells; ++i) {
+              const uint8_t lc = ws->computeAfterRows(b20, c, i, afterRows);
+              const double rew = das::fhRewardAtLines18Start(l, lc);
+              const int nl = l + static_cast<int>(lc);
+              double *qc = ws->q(i);
+              if (nl >= 230) {
+                for (int o = 0; o < 14; ++o) {
+                  qc[o] = rew;
+                }
+              } else {
+                const int sr = (lc == 0)
+                                   ? std::max(0, std::min(static_cast<int>(b20.topNonEmptyRow),
+                                                          static_cast<int>(ws->cell(i).y)))
+                                   : 0;
+                das::BoardKey ak{};
+                float childRow[14];
+                if (das::encodeBoardKey(afterRows, ak, sr) && tb1.lookupSlice(nl, ak, childRow)) {
+                  for (int o = 0; o < 14; ++o) {
+                    qc[o] = rew + static_cast<double>(childRow[o]);
+                  }
+                } else if (das::encodeBoardKey(afterRows, ak, sr)) {
+                  const double tMax = das::fhTheoreticalMaxScore(nl, 230, 0.0);
+                  float hArr[1][das::NN_HORIZON_DIM] = {};
+                  das::fillFhHorizonFeaturesWithTheoMax(nl, 230, tMax, hArr[0]);
+                  const double rawMaxU = tMax / das::FH_POINT_UNIT;
+                  uint8_t q8[14] = {};
+                  das::evalFhEnsembleMultiHorizonQuant8(ens, afterRows, 2, baseCfg.fhBoundaryMargin,
+                                                        hArr, &rawMaxU, 1, q8);
+                  const das::FhOutBoundaryScale os =
+                      das::fhComputeFixedFhRawBoundaryScale(nl, nl, 230, baseCfg.fhBoundaryMargin);
+                  for (int o = 0; o < 14; ++o) {
+                    qc[o] = rew + std::min(os.capPts, static_cast<double>(q8[o]) * os.scalePts);
+                  }
+                } else {
+                  for (int o = 0; o < 14; ++o) {
+                    qc[o] = rew;
+                  }
+                }
+              }
+            }
+            for (int k = 0; k < 2; ++k) {
+              const auto ch = ws->chooseAction(k, 2, transProb[static_cast<size_t>(c)]);
+              const double refV = ch.any ? ch.value : 0.0;
+              CHECK(std::abs(static_cast<double>(r1[das::rtValueIndex(c, k, 2)]) - refV) <= 1.0);
+            }
+          }
+        }
+      }
+    }
+
+    // Soft-MC parity with 3-net SRNNF002 ensemble.
+    {
+      das::SoftMcFhOptions20 mcOpts{};
+      mcOpts.boundaryEnsemble = ensVec;
+      mcOpts.fhBoundaryMargin = baseCfg.fhBoundaryMargin;
+      mcOpts.fhBoundaryBands = 0;
+      const auto mcRes =
+          das::evaluateSoftBoundaryMcFhRt20(tb1, tables, 220, 400, 91234567ULL, 2, mcOpts);
+      REQUIRE(mcRes.ok);
+      CHECK(std::abs(mcRes.zScore) < 3.5);
+
+      // Mutually exclusive boundaryNn + boundaryEnsemble must fail.
+      mcOpts.boundaryNn = &e0;
+      CHECK(!das::evaluateSoftBoundaryMcFhRt20(tb1, tables, 220, 10, 1ULL, 1, mcOpts).ok);
+
+      // SRNNF002 in banded mode (fhBoundaryBands=2, exercising seam-crossing eval) + Soft-MC.
+      das::SolveFhConfig20 bandCfg = baseCfg;
+      bandCfg.numThreads = 2;
+      bandCfg.fhBoundaryBands = 2;
+      const std::string pBanded = (tmpDir / "ens_srnnf002_b2.tbs.bin").string();
+      REQUIRE(das::solveFh20(keys, bandCfg, pBanded, ensVec).ok);
+      das::IndexedFhDasTablebase tbBanded;
+      REQUIRE(tbBanded.open(pBanded, &err));
+      das::SoftMcFhOptions20 mcBandOpts{};
+      mcBandOpts.boundaryEnsemble = ensVec;
+      mcBandOpts.fhBoundaryMargin = bandCfg.fhBoundaryMargin;
+      mcBandOpts.fhBoundaryBands = 2;
+      const auto mcBandRes =
+          das::evaluateSoftBoundaryMcFhRt20(tbBanded, tables, 220, 400, 91234568ULL, 2, mcBandOpts);
+      REQUIRE(mcBandRes.ok);
+      CHECK(std::abs(mcBandRes.zScore) < 3.5);
+    }
+
+    // Hostile & mismatched-ensemble validation.
+    {
+      // SRNNF002 + boundaryEmptyByLine must fail.
+      das::SolveFhConfig20 badScale = baseCfg;
+      badScale.boundaryEmptyByLine.assign(230, 50000.0);
+      CHECK(!das::solveFh20(keys, badScale, (tmpDir / "bad1.tbs.bin").string(), ensVec).ok);
+
+      // Mixed SRNNF002 + SRNNF001 ensemble must fail.
+      const das::TinyDasNet f001 =
+          makeDetFhTestNet(das::NN_FEATURE_VERSION_V3, 128, 64, 14, 3201ULL, 0.7f);
+      const std::vector<const das::TinyDasNet *> mixed = {&e0, &f001};
+      CHECK(!das::solveFh20(keys, baseCfg, (tmpDir / "bad2.tbs.bin").string(), mixed).ok);
+
+      // >4 ensemble members must fail.
+      const std::vector<const das::TinyDasNet *> tooMany = {&e0, &e1, &e2, &e0, &e1};
+      CHECK(!das::solveFh20(keys, baseCfg, (tmpDir / "bad3.tbs.bin").string(), tooMany).ok);
+
+      // Stationary multi-net ensemble must fail.
+      das::TinyDasNet statNet;
+      statNet.initRandom(32, 16, das::RngMode::Nes, 3301ULL, 14, false, das::NN_FEATURE_VERSION_V3,
+                         das::PlayMode::NextBox, 19U);
+      das::SolveFhConfig20 statCfg = baseCfg;
+      statCfg.fhBoundaryMargin = 0.0;
+      statCfg.statEmptyVal = 6.5;
+      const std::vector<const das::TinyDasNet *> statEns = {&statNet, &statNet};
+      CHECK(!das::solveFh20(keys, statCfg, (tmpDir / "bad4.tbs.bin").string(), statEns).ok);
     }
   }
 }

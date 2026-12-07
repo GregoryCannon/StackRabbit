@@ -15,6 +15,7 @@
 #include <string_view>
 #include <type_traits>
 #include <unordered_set>
+#include <vector>
 
 namespace das::cli {
 
@@ -103,6 +104,39 @@ inline bool parseNonEmptyPath(std::string_view val, const char *flagName, std::s
   }
   out = std::string(val);
   return true;
+}
+
+// Splits a comma-separated list of 1..`maxCount` non-empty paths (rejects empty tokens such as
+// leading/trailing/consecutive commas).
+inline bool parseCommaPathList(std::string_view val, const char *flagName, size_t maxCount,
+                               std::vector<std::string> &out) {
+  out.clear();
+  if (val.empty()) {
+    fprintf(stderr, "Error: empty path list for %s\n", flagName);
+    return false;
+  }
+  size_t pos = 0;
+  while (pos <= val.size()) {
+    const size_t comma = val.find(',', pos);
+    const std::string_view tok =
+        (comma == std::string_view::npos) ? val.substr(pos) : val.substr(pos, comma - pos);
+    if (tok.empty()) {
+      out.clear();
+      fprintf(stderr, "Error: empty path entry in %s\n", flagName);
+      return false;
+    }
+    if (out.size() >= maxCount) {
+      out.clear();
+      fprintf(stderr, "Error: %s accepts at most %zu comma-separated paths\n", flagName, maxCount);
+      return false;
+    }
+    out.emplace_back(tok);
+    if (comma == std::string_view::npos) {
+      break;
+    }
+    pos = comma + 1;
+  }
+  return !out.empty();
 }
 
 inline bool parseAllOutPly2TopK(std::string_view val, int allMovesVal, int &out) {
