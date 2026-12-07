@@ -1,0 +1,52 @@
+# Compute-Time Estimation Reference & Accountability Scoreboard
+
+**Audience:** Agents proposing or running builds, state generation, tablebase solves, teacher harvests, NNUE training, shootouts, benchmarks, or large artifact transfers.
+
+## Mandatory Estimation Rules
+
+1. **Same-host, same-RAM-mode rates only:** Always compute ETAs from the matching host and RAM-mode column in the chart below (or an earlier log from the exact same host and mode), and show the `units × rate` math alongside the estimate. Never extrapolate 61 GB resident-RAM cloud (`CCX43`, 16T) timings onto the 16 GB local Mac (8–10T), where multi-GB finite-horizon tablebases drop into **disk-streaming mode** and run 2×–9× slower.
+2. **No gaming with wide ranges:** Before launching any job expected to take 5+ minutes, state a **single point estimate** (or a tight range no wider than ±20% around its midpoint). If a workload/host/mode combination is unmeasured, label it explicitly as *unmeasured on this host* with a conservative range, and add the measured rate to the chart once complete.
+3. **Mandatory Scoreboard Entry (±25% rule):** After any compute job whose original estimate OR actual wall time is **≥ 5 minutes** finishes, append a row to the **Merits** or **Demerits** scoreboard below:
+   - **Merits:** `|actual − est| / est ≤ 25%` (using the point estimate or range midpoint).
+   - **Demerits:** `|actual − est| / est > 25%` — must include the specific root cause so future agents do not repeat it.
+4. **Keep the chart fresh:** Whenever you measure a previously unmeasured host/mode combination or a major throughput shift, update the chart in the same edit.
+
+---
+
+## 1. Measured Throughput Reference Chart
+
+| Binary / Workload | Local 16 GB Mac (8–10T) | Hetzner CCX43 (16T / 61 GB NVMe) | Scaling & RAM-Mode Gotchas |
+|---|---|---|---|
+| `generate_20row` (FH 15M refresh, 2M games, v3) | Unmeasured (~1.5–2.5h est., streaming) | **~29m** (2M games, 69M moves) | Scales linearly with games; FH `SRTBS001` drops to disk-streaming on 16 GB Mac. |
+| `solve_20row` (0-frame stationary, 5M / 15M) | **~8–10m** (5M, 10T) | **~12–15m** (15M, 16T) | Always bootstrap stationary `V_RT` here before `solve_rt_20row`. |
+| `solve_rt_20row` (15M stationary `V_RT`, K = 2) | **~2.0–2.5h** (v2, `--policy-cache=disk`, 10T) | **~2.5–3.5h** (v3 256×64, `--policy-cache=ram`, 16T) | v3 256×64 boundary adds ~20–25% vs v2 128×64; `--policy-cache=disk` mandatory on 16 GB Mac. |
+| `solve_fh_20row` (`V_out = 0` R1, 15M × 30 slices) | **~22.7m** (graph 12.9m + solve 9.8m, 10T) | **~14–16m** | `V_out = 0` skips boundary NN + band sidecars (62 GB disk). |
+| `solve_fh_20row` (soft-boundary v3 256×64, 15M × 30 slices, 3 bands) | **~46m** (v2 20 slices, 10T); 30-slice v3 unmeasured (~2.5–3.5h, ~206 GB disk) | **~1h 46m** fresh (13.7m graph + 92m solve) / **~1h 22m** cached graph | Reusing `--graph-cache` saves ~14m; each band writes/reclaims ~112 GB sidecar on NVMe. |
+| `harvest_out_of_tb_teacher_20row` (stationary 15M `V_RT`, v3) | Unmeasured (~25–35m per 12k est., resident 1 GB TB) | **~8–13m** (12k dec) / **~16m** (16k dec) | Stationary 15M TB is ~1.1 GB (fits in 16 GB Mac RAM); v3 leaf eval is ~1.6× slower than v2. |
+| `harvest_out_of_tb_teacher_20row` (FH 15M `SRTBS001`, v3) | **~8.4m per 1k dec** (~100m per 12k, **streaming** 8T) | **~0.9–1.0m per 1k dec** (**~11.5m** / 12k, **~13m** / 16k, **resident** 16T) | **~6–9× slower on 16 GB Mac** because 8–12 GB FH TB forces band-streaming mode; never scale CCX43 FH harvest times to Mac. |
+| `train_nn_20row` (v3 256×64, 1.0M clean dec) | **~12–16m** (50 ep cold) / **~8.6m** (35 ep warm, 10T) | **~6.3–10.2m** (30–50 ep) / **~3.8–4.5m** (20–25 ep, 16T) | ~1.3–1.6× slower on Mac; v2 128×64 (600k dec, 35 ep) is ~3.5m on Mac. |
+| `eval_dig_suite_20row` (500 × 4, v3 256×64) | **~1.5–2.5m** (10T) | **~50–70s** (16T) | Stationary 1 GB TB stays resident on both hosts. |
+| `fh_shootout_20row` (1,000g L = 200→230, v3 256×64, 3-ply) | **~11–16m / arm** (8T streaming: newTB ~11–13m, oldTB ~14–16m; `stat_only` ~7.3m; v2 ~8.5m) | **~5.2–6.3m / arm** (2,000g: ~12–13.5m / arm; `stat_only` ~3.7m / 1k, ~7.2m / 2k, 16T resident) | **~2.2–2.8× slower on Mac** (8T + SSD streaming). Lower TB hit rate (m = 0.015 or weaker NN) adds +15–25% per arm. |
+| `benchmark_20row` Stationary L19 0→100 (1,000g, v3, 3-ply) | **~12–16m** (500g L19→29 w/ FH v3: **16.2m**, v2: **12.6m**, 10T) | **~10.2–10.4m** (1,000g L19 0→100, 16T) | Scales linearly with games; FH v3 adds ~25–30% vs FH v2. |
+| `benchmark_20row` Full 18→29 (300g / 500g, 3-TB v3, 3-ply) | **~14.7m** (300g FH v3, 10T) / **~12.0m** (300g FH v2, 10T); 500g ~24–25m | **~7.5m** (300g) / **~12.7–13.2m** (500g, 16T) | ~2.0× slower on Mac; higher `mFh` (0.15 vs 0.05) trims ~5% wall time via higher TB hit rate. |
+| `rsync -avz --compress-level=1` (12 GiB `SRTBS001` pull) | **~21m** on home Wi-Fi (~10 MB/s avg); **~25–50m** on hotspot (~4–8 MB/s) | — | Compresses ~1.16× (`SRTBS001`); small files (states/teachers/NNs/logs, 342 MB) compress ~5.9× (~20s). |
+
+---
+
+## 2. Merits Scoreboard (Within ±25% of Original Estimate)
+
+| Date | Host | Computation | Original Est | Final Time | Error | Notes |
+|---|---|---|---:|---:|---:|---|
+| 2026-12-06 | CCX43 (16T) | `fh_shootout_20row` 5-arm 1,000g upper-margin sweep (`f6a_s3_hi_margin_1k`) | 27m | 28.2m | +4.4% | Anchored on same-host F6a Stage 2 per-arm rate. |
+| 2026-12-06 | CCX43 (16T) | `fh_shootout_20row` 4-arm 1,000g peak-margin sweep (`f6a_s4_peak_1k`) | 19m | 20.8m | +9.5% | Anchored on same-host Stage 3 per-arm rate. |
+| 2026-12-06 | CCX43 (16T) | `benchmark_20row` 300g + 500g Full 18→29 (`mFh = 0.150`) | 20m | 20.2m | +1.0% | Anchored on same-host F6b 500g (`13.2m`) rate. |
+
+---
+
+## 3. Demerits Scoreboard (Outside ±25% of Original Estimate)
+
+| Date | Host | Computation | Original Est | Final Time | Error | Root Cause |
+|---|---|---|---:|---:|---:|---|
+| 2026-12-06 | Local Mac (8T) | `fh_shootout_20row` 4-arm 1,000g Old 210–229 baseline (`old_eg210_1k_seed31m`) | 22.5m | 44.8m | +99% | Underestimated Mac 8T SSD-streaming cost for `v3 256×64` arms (`14–15m/arm` actual vs ~6m assumed). |
+| 2026-12-06 | Local Mac (8T) | `harvest_out_of_tb_teacher_20row` 3 × 1,000-dec FH probes (`Old 210–229 TB`) | 2.5m | 25.8m | +931% | Extrapolated CCX43 61 GB resident harvest speed (~1m/1k) onto 16 GB Mac disk-streaming mode (`8.4m/1k`). |
+| 2026-12-06 | Local Mac (8T) | `fh_shootout_20row` 5-arm 1,000g TB×NN cross-swap (`cross_swap_1k_seed31m`) | 30m | 67.5m | +125% | Anchored on CCX43 16T resident rate (`~6m/arm`) despite having just measured `14–15m/arm` on the same Mac. |

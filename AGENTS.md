@@ -63,10 +63,15 @@ rebuilding on disk does not update it. Rebuild and restart `live_game_server`
   that proposed the redesign to sign off on its own work.
 - **Mandatory Section 0 pre-flight check before any tablebase run (interactive or autonomous).**
   Before proposing or launching any `generate_20row`, `solve_20row`, `solve_rt_20row`,
-  `solve_fh_20row`, `train_nn_20row`, or `benchmark_20row` command, re-read Section 0
+  `solve_fh_20row`, `train_nn_20row`, `harvest_out_of_tb_teacher_20row`, `fh_shootout_20row`,
+  or `benchmark_20row` command, re-read Section 0
   (**Non-Negotiable Tablebase Training Invariants & Pre-Flight Checklist**) of
   `docs/tetris_20row_tablebase_plan.md` — never verify from memory — and include a concise
   pre-flight check against every applicable invariant alongside the proposed command.
+- **Same-host time estimates & scoreboard (`docs/time_estimation.md`).**
+  Before quoting any ETA, check [docs/time_estimation.md](docs/time_estimation.md) and compute
+  from a same-host, same-RAM-mode rate (never extrapolate CCX43 timings to the 16 GB Mac).
+  After any job ≥ 5 min finishes, log it on the Merits (±25%) or Demerits scoreboard there.
 - **Code comments describe end-state behavior, not process.** Never reference
   migration phases/steps or retired implementations in code comments — that
   context belongs in the docs (`TESTING.md`, `docs/*.md`). Unintuitive temporary
