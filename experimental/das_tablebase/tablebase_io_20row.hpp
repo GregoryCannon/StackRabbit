@@ -2561,13 +2561,119 @@ inline bool loadInputBoardKeysAnyFormat(const std::string &path, std::vector<Boa
   return false;
 }
 
-// Fills the 3 reserved featureVersion=2 horizon slots [NN_FEAT_HORIZON_OFF .. +2]:
-//   out[0] = max(0, terminalLines - lines) / 100.0f   (remaining lines to cap)
-//   out[1] = cos(pi * r / 2)                          (cyclic mod-4 burn-alignment phase)
-//   out[2] = sin(pi * r / 2)
+inline constexpr int FH_DEFAULT_TERMINAL_LINES = 230;
+inline constexpr int FH_MAX_SUPPORTED_LINES = 500;
+// Constant finite-horizon point unit for SRNNF002 (1.0 = one Level-29 30x Tetris = 36,000 pts).
+inline constexpr double FH_POINT_UNIT = 36000.0;
+// Divisor scaling fhTheoreticalMaxScore(L, terminalLines) into O(1) Layer-1 input slot 335.
+inline constexpr double FH_THEO_MAX_FEAT_SCALE = 10.0 * FH_POINT_UNIT;
+inline constexpr int NN_HORIZON_DIM = 4;
+
+// Exact NTSC 18-start level at line count L (0..129 -> 18, 130..139 -> 19, ..., 220..229 -> 28,
+// 230..239 -> 29, ...). Matches getLevelAfterLineClears20() at every transition.
+inline constexpr int fhLevelAtLines18Start(int lines) noexcept {
+  return (lines < 130) ? 18 : (19 + (lines - 130) / 10);
+}
+
+// Exact NTSC 18-start raw NES points awarded when clearing `lc` lines starting at line count
+// `lines`. Increments level before scoring when crossing a level boundary (e.g. 226..229 -> 230+
+// scores at level 29 / 30x = 36,000 for a Tetris; 126..129 -> 130+ scores at level 19 / 20x).
+inline constexpr double fhRewardAtLines18Start(int lines, int lc) noexcept {
+  if (lc <= 0 || lc > 4 || lines < 0) {
+    return 0.0;
+  }
+  const int curLv = fhLevelAtLines18Start(lines);
+  const int lvAfter = getLevelAfterLineClears20(curLv, lines, lc);
+  return static_cast<double>(nesRawScore(lc, lvAfter));
+}
+
+// Exact mathematical supremum of NES points achievable from `lines` before stopping once
+// `L >= terminalLines` (solved by 1D dynamic programming over clears lc in 1..4 using a 4-double
+// sliding window in registers).
+// Examples at terminalLines = 230:
+//   L = 229: 36,000 (229 -> 233 Tetris @ 30x)
+//   L = 228: 37,160 (228 -> 229 single @ 29x + 229 -> 233 Tetris @ 30x)
+//   L = 226: 44,700 (226 -> 229 triple @ 29x + 229 -> 233 Tetris @ 30x)
+namespace detail {
+
+template <int TermLines> constexpr std::array<double, TermLines> buildFhTheoMaxTable() noexcept {
+  std::array<double, TermLines> tbl{};
+  double dp[4] = {0.0, 0.0, 0.0, 0.0};
+  for (int l = TermLines - 1; l >= 0; --l) {
+    double best = 0.0;
+    for (int lc = 1; lc <= 4; ++lc) {
+      const double cand = fhRewardAtLines18Start(l, lc) + dp[lc - 1];
+      if (cand > best) {
+        best = cand;
+      }
+    }
+    tbl[static_cast<size_t>(l)] = best;
+    dp[3] = dp[2];
+    dp[2] = dp[1];
+    dp[1] = dp[0];
+    dp[0] = best;
+  }
+  return tbl;
+}
+
+inline constexpr auto FH_THEO_MAX_130 = buildFhTheoMaxTable<130>();
+inline constexpr auto FH_THEO_MAX_230 = buildFhTheoMaxTable<230>();
+inline constexpr auto FH_THEO_MAX_330 = buildFhTheoMaxTable<330>();
+
+} // namespace detail
+
+inline double fhTheoreticalMaxScore(int lines, int terminalLines = FH_DEFAULT_TERMINAL_LINES,
+                                    double terminalHandoffMax = 0.0) noexcept {
+  if (lines < 0 || terminalLines <= 0) {
+    return 0.0;
+  }
+  const double termBase = std::max(0.0, terminalHandoffMax);
+  if (lines >= terminalLines) {
+    return termBase;
+  }
+  if (termBase == 0.0) {
+    if (terminalLines == 230) {
+      return detail::FH_THEO_MAX_230[static_cast<size_t>(lines)];
+    }
+    if (terminalLines == 130) {
+      return detail::FH_THEO_MAX_130[static_cast<size_t>(lines)];
+    }
+    if (terminalLines == 330) {
+      return detail::FH_THEO_MAX_330[static_cast<size_t>(lines)];
+    }
+  }
+  if (terminalLines - lines > FH_MAX_SUPPORTED_LINES) {
+    return std::numeric_limits<double>::infinity();
+  }
+  // dp[k] holds optimal score from l + 1 + k (k = 0..3).
+  double dp[4] = {termBase, termBase, termBase, termBase};
+  double cur = termBase;
+  for (int l = terminalLines - 1; l >= lines; --l) {
+    double best = 0.0;
+    for (int lc = 1; lc <= 4; ++lc) {
+      const double cand = fhRewardAtLines18Start(l, lc) + dp[lc - 1];
+      if (cand > best) {
+        best = cand;
+      }
+    }
+    cur = best;
+    dp[3] = dp[2];
+    dp[2] = dp[1];
+    dp[1] = dp[0];
+    dp[0] = best;
+  }
+  return cur;
+}
+
+// Fills the 4 finite-horizon NNUE horizon features from a caller-supplied theoretical max score:
+//   out[0] = max(0, terminalLines - lines) / 100.0f   (remaining lines to cap; slot 269)
+//   out[1] = cos(pi * r / 2)                          (cyclic mod-4 alignment; slot 270)
+//   out[2] = sin(pi * r / 2)                          (cyclic mod-4 alignment; slot 271)
+//   out[3] = theoMax / 360000.0f                      (v4 ceiling baseline; slot 335)
 // where r = (terminalLines - 1 - lines) % 4 in {0, 1, 2, 3} for lines < terminalLines
 // (r = 0 at L = 229 -> 233 Tetris, r = 1 at 228, r = 2 at 227, r = 3 at 226).
-inline void fillFhHorizonFeatures(int lines, int terminalLines, float out[3]) noexcept {
+inline void fillFhHorizonFeaturesWithTheoMax(int lines, int terminalLines, double theoMax,
+                                             float (&out)[NN_HORIZON_DIM]) noexcept {
   const int rem = std::max(0, terminalLines - lines);
   out[0] = static_cast<float>(rem) * 0.01f;
   const int r = (rem > 0) ? ((rem - 1) & 3) : 0;
@@ -2575,6 +2681,26 @@ inline void fillFhHorizonFeatures(int lines, int terminalLines, float out[3]) no
   static constexpr float SIN_MOD4[4] = {0.0f, 1.0f, 0.0f, -1.0f};
   out[1] = COS_MOD4[r];
   out[2] = SIN_MOD4[r];
+  out[3] = (lines >= 0 && lines < terminalLines && std::isfinite(theoMax) && theoMax > 0.0)
+               ? static_cast<float>(theoMax / FH_THEO_MAX_FEAT_SCALE)
+               : 0.0f;
+}
+
+inline void fillFhHorizonFeatures(int lines, int terminalLines,
+                                  float (&out)[NN_HORIZON_DIM]) noexcept {
+  const double theoMax = (lines >= 0 && lines < terminalLines)
+                             ? fhTheoreticalMaxScore(lines, terminalLines, 0.0)
+                             : 0.0;
+  fillFhHorizonFeaturesWithTheoMax(lines, terminalLines, theoMax, out);
+}
+
+inline void fillFhHorizonFeatures(int lines, int terminalLines,
+                                  std::array<float, NN_HORIZON_DIM> &out) noexcept {
+  float tmp[NN_HORIZON_DIM];
+  fillFhHorizonFeatures(lines, terminalLines, tmp);
+  for (int i = 0; i < NN_HORIZON_DIM; ++i) {
+    out[static_cast<size_t>(i)] = tmp[i];
+  }
 }
 
 } // namespace das

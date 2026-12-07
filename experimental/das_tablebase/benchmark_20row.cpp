@@ -162,11 +162,11 @@ struct RegimeModel {
   const das::TinyDasNet *fhNnPtr() const noexcept { return nnFh.isLoaded() ? &nnFh : nnPtr(); }
   bool hasFhHorizonNn() const noexcept {
     const das::TinyDasNet *p = fhNnPtr();
-    return p != nullptr && p->isHorizonNormalized;
+    return p != nullptr && p->isFiniteHorizon();
   }
   std::string nnLabel() const {
     if (nnFh.isLoaded()) {
-      const char *fhTag = nnFh.isHorizonNormalized ? "fh" : "on";
+      const char *fhTag = nnFh.isFiniteHorizon() ? "fh" : "on";
       if (nn.isLoaded()) {
         return std::string("on+") + fhTag;
       }
@@ -761,20 +761,20 @@ bool stageRegimeModel(const RegimeCliSpec &spec, const BenchConfig &cfg, RegimeM
               targetLevel);
       return false;
     }
-    if (loadedNn.isHorizonNormalized) {
+    if (loadedNn.isFiniteHorizon()) {
       const bool fhOnly = staged.mappedFhTb.isLoaded()
                           && !staged.mappedRtTb.isLoaded()
                           && !staged.mappedTb.isLoaded();
       if (!spec.allowFhNnOnMainFlag || !fhOnly) {
         fprintf(stderr,
-                "Error: %s is an SRNNF001 finite-horizon net (use %s with an SRTBS001 tablebase, "
-                "or pass SRNNF001 to --nn only in single-regime SRTBS001-only mode)\n",
-                spec.nnFlag, spec.fhNnFlag);
+                "Error: %s is an %s finite-horizon net (use %s with an SRTBS001 tablebase, "
+                "or pass %s to --nn only in single-regime SRTBS001-only mode)\n",
+                spec.nnFlag, loadedNn.formatMagicTag(), spec.fhNnFlag, loadedNn.formatMagicTag());
         return false;
       }
       if (!spec.fhNnPath.empty()) {
-        fprintf(stderr, "Error: %s is already an SRNNF001 net; cannot also pass %s\n", spec.nnFlag,
-                spec.fhNnFlag);
+        fprintf(stderr, "Error: %s is already an %s net; cannot also pass %s\n", spec.nnFlag,
+                loadedNn.formatMagicTag(), spec.fhNnFlag);
         return false;
       }
       if (!das::nnSupportsDasBuckets(loadedNn, staged.mappedFhTb.numDasBuckets())) {
@@ -872,7 +872,7 @@ bool finishIndexRegimeModel(const char *tbFlag, const char *fhFlag, StagedRegime
     out.statEmptyVal = out.rtTb.emptyBoardValue();
   } else if (out.tb.isLoaded() && out.tb.emptyBoardValue() > 0.0) {
     out.statEmptyVal = out.tb.emptyBoardValue();
-  } else if (fhNn != nullptr && !fhNn->isHorizonNormalized && out.fhTb.isLoaded()) {
+  } else if (fhNn != nullptr && !fhNn->isFiniteHorizon() && out.fhTb.isLoaded()) {
     out.statEmptyVal =
         das::evalNnEmptyBoardExpectedRt(*fhNn, out.fhTb.numDasBuckets(), out.fhTb.rngMode());
   }
@@ -968,9 +968,11 @@ int runNnbBenchmark(const BenchConfig &cfg) {
       fprintf(stderr, "Error loading --nn: %s\n", err.c_str());
       return 1;
     }
-    if (nn.isHorizonNormalized) {
-      fprintf(stderr, "Error: --nn is a finite-horizon NNB net (SRNNNF01), not valid on "
-                      "stationary NNB slot\n");
+    if (nn.isFiniteHorizon()) {
+      fprintf(stderr,
+              "Error: --nn is a finite-horizon NNB net (%s), not valid on "
+              "stationary NNB slot\n",
+              nn.formatMagicTag());
       return 1;
     }
     if (nn.rngMode != cfg.rngMode) {
@@ -1260,28 +1262,28 @@ int main(int argc, char **argv) {
   for (int i = 1; i < argc; ++i) {
     const std::string_view arg(argv[i]);
     if (arg == "-h" || arg == "--help") {
-      printf(
-          "Usage: %s [--play-mode=nb|nnb] --mode=l19|l18|l19-28|full18 "
-          "--agent=eval1ply|eval2ply|precompute|tbnn|tbnn-precompute [options]\n"
-          "  --play-mode=nb|nnb         Play mode (auto-detected from SRTBN002/SRNNN002 or "
-          "--agent=eval1ply; NNB defaults --mode=l19)\n"
-          "  --games=N --seed=U64 --threads=N --rng=nes|uniform --max-lines=N|0|uncapped "
-          "--max-pieces=N\n"
-          "  --aggro=safe|aggro|hyper   eval.cpp aggression (eval1ply/eval2ply/precompute)\n"
-          "  --rt=0..60 --das=0|1 --playouts=N --playout-len=N --breadth=-2..1156 (NB)\n"
-          "  --tb=PATH --nn=PATH [--tb-fh=PATH] [--nn-fh=PATH] (single regime; --tb accepts "
-          "SRTBV003/V4/SRTBS001 [NB] or SRTBN002 [NNB]; --nn accepts SRNNV001/F001 or SRNNN002)\n"
-          "  --tb-l18=PATH --nn-l18=PATH --tb-l19=PATH --nn-l19=PATH [--tb-fh-l18=PATH] "
-          "[--nn-fh-l18=PATH] [--tb-fh-l19=PATH] [--nn-fh-l19=PATH] (NB dual full18)\n"
-          "  --gamma=F --discount-mode=piece|line --out-margin=F|inf [--out-margin-fh=F|inf "
-          "(SRNNF001 margin, default 0.04)]\n"
-          "  --out-ply=1|2|3 --out-topk=N --out-ply3-mode=always|allout|risk "
-          "--out-ply3-min-h=0..21 --out-ply3-min-holes=0..200 (NB)\n"
-          "  --trans-blend-start=0..128 --trans-blend-mode=full|fast2 --fh-min-line=N (NB)\n"
-          "  --allout-ply2-top-k=K|all  2-ply expectimax on NNB allOut turns (0=off)\n"
-          "  --allout-ply3-beam=K1xK2   Selective 3-ply beam on NNB allOut double-misses "
-          "(0x0=off; 1<=K1<=%d, 1<=K2<=%d)\n",
-          argv[0], das::MAX_PLY3_BEAM_K1, das::MAX_PLY3_BEAM_K2);
+      printf("Usage: %s [--play-mode=nb|nnb] --mode=l19|l18|l19-28|full18 "
+             "--agent=eval1ply|eval2ply|precompute|tbnn|tbnn-precompute [options]\n"
+             "  --play-mode=nb|nnb         Play mode (auto-detected from SRTBN002/SRNNN002 or "
+             "--agent=eval1ply; NNB defaults --mode=l19)\n"
+             "  --games=N --seed=U64 --threads=N --rng=nes|uniform --max-lines=N|0|uncapped "
+             "--max-pieces=N\n"
+             "  --aggro=safe|aggro|hyper   eval.cpp aggression (eval1ply/eval2ply/precompute)\n"
+             "  --rt=0..60 --das=0|1 --playouts=N --playout-len=N --breadth=-2..1156 (NB)\n"
+             "  --tb=PATH --nn=PATH [--tb-fh=PATH] [--nn-fh=PATH] (single regime; --tb accepts "
+             "SRTBV003/V4/SRTBS001 [NB] or SRTBN002 [NNB]; --nn accepts SRNNV001/F001/F002 or "
+             "SRNNN002)\n"
+             "  --tb-l18=PATH --nn-l18=PATH --tb-l19=PATH --nn-l19=PATH [--tb-fh-l18=PATH] "
+             "[--nn-fh-l18=PATH] [--tb-fh-l19=PATH] [--nn-fh-l19=PATH] (NB dual full18)\n"
+             "  --gamma=F --discount-mode=piece|line --out-margin=F|inf [--out-margin-fh=F|inf "
+             "(SRNNF002/SRNNF001 margin, default 0.04)]\n"
+             "  --out-ply=1|2|3 --out-topk=N --out-ply3-mode=always|allout|risk "
+             "--out-ply3-min-h=0..21 --out-ply3-min-holes=0..200 (NB)\n"
+             "  --trans-blend-start=0..128 --trans-blend-mode=full|fast2 --fh-min-line=N (NB)\n"
+             "  --allout-ply2-top-k=K|all  2-ply expectimax on NNB allOut turns (0=off)\n"
+             "  --allout-ply3-beam=K1xK2   Selective 3-ply beam on NNB allOut double-misses "
+             "(0x0=off; 1<=K1<=%d, 1<=K2<=%d)\n",
+             argv[0], das::MAX_PLY3_BEAM_K1, das::MAX_PLY3_BEAM_K2);
       return 0;
     }
 
@@ -1775,7 +1777,8 @@ int main(int argc, char **argv) {
         return 1;
       }
     } else if (magic == std::string(das::NN_FILE_MAGIC, 8)
-               || magic == std::string(das::NN_FH_FILE_MAGIC, 8)) {
+               || magic == std::string(das::NN_FH_FILE_MAGIC, 8)
+               || magic == std::string(das::NN_FH_RAW_FILE_MAGIC, 8)) {
       if (!mergeDetectedMode(das::PlayMode::NextBox, "--nn (Next-Box NNUE)")) {
         return 1;
       }
@@ -2039,7 +2042,8 @@ int main(int argc, char **argv) {
       return 1;
     }
     if (cfg.hasOutMarginFh && !modelL18.hasFhHorizonNn() && !modelL19.hasFhHorizonNn()) {
-      fprintf(stderr, "Error: --out-margin-fh requires an SRNNF001 finite-horizon NNUE\n");
+      fprintf(stderr,
+              "Error: --out-margin-fh requires a finite-horizon NNUE (SRNNF002 or SRNNF001)\n");
       return 1;
     }
     if (cfg.hasFhMinLine) {
@@ -2139,7 +2143,8 @@ int main(int argc, char **argv) {
       return 1;
     }
     if (cfg.hasOutMarginFh && !modelSingle.hasFhHorizonNn()) {
-      fprintf(stderr, "Error: --out-margin-fh requires an SRNNF001 finite-horizon NNUE\n");
+      fprintf(stderr,
+              "Error: --out-margin-fh requires a finite-horizon NNUE (SRNNF002 or SRNNF001)\n");
       return 1;
     }
     if (!validateFhMinLine(&stagedSingle, &modelSingle)) {

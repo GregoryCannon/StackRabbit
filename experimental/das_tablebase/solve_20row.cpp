@@ -407,6 +407,7 @@ int main(int argc, char **argv) {
         return 1;
       }
     } else if (magicMatches(nnMagic, das::NN_FH_FILE_MAGIC)
+               || magicMatches(nnMagic, das::NN_FH_RAW_FILE_MAGIC)
                || magicMatches(nnMagic, das::NN_NNB_FH_FILE_MAGIC)) {
       fprintf(stderr,
               "Error: --boundary-nn is a finite-horizon net (requires stationary SRNNV001 [nb] or "
@@ -445,7 +446,7 @@ int main(int argc, char **argv) {
       fprintf(stderr, "Error loading --boundary-nn: %s\n", err.c_str());
       return 1;
     }
-    if (boundaryNn.isHorizonNormalized) {
+    if (boundaryNn.isFiniteHorizon()) {
       fprintf(stderr,
               "Error: --boundary-nn is a finite-horizon net (requires stationary SRNNV001 [nb] or "
               "SRNNN002 [nnb])\n");

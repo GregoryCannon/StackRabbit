@@ -535,7 +535,7 @@ int main(int argc, char **argv) {
     fprintf(stderr, "Error loading --stat-nn: %s\n", err.c_str());
     return 1;
   }
-  if (statNn.isHorizonNormalized
+  if (statNn.isFiniteHorizon()
       || statNn.rngMode != statTb.rngMode()
       || !das::nnLevelMatches(statNn, statTb.level())
       || !das::nnSupportsDasBuckets(statNn, statTb.numDasBuckets())) {

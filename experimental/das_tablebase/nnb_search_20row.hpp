@@ -42,7 +42,7 @@ struct NnbSoftBoundaryEval20 {
     if (net == nullptr
         || !net->isLoaded()
         || net->playMode != PlayMode::NoNextBox
-        || net->isHorizonNormalized
+        || net->isFiniteHorizon()
         || !std::isfinite(boundaryScale)
         || boundaryScale <= 0.0
         || boundaryScale > 1.0) {
@@ -787,7 +787,7 @@ chooseHybridNnbMove20(const Board20 &board, int curPiece, int gravity, double ga
   const bool hasNn = (nn != nullptr
                       && nn->isLoaded()
                       && nn->playMode == PlayMode::NoNextBox
-                      && !nn->isHorizonNormalized);
+                      && !nn->isFiniteHorizon());
   const bool needKey = hasTb || opts.gateNonKeyToZero || (scoredOut != nullptr);
   const bool finiteMargin = std::isfinite(safetyMargin);
   const double clampedMargin = finiteMargin ? std::max(0.0, safetyMargin) : 0.0;
@@ -1000,7 +1000,7 @@ inline void sampleDistillDatasetNnb20(const IndexedNnbTablebase &tb, const TinyD
   }
   const bool hasGuide = (guideNn != nullptr && guideNn->isLoaded());
   if (guideNn != nullptr
-      && (guideNn->isHorizonNormalized
+      && (guideNn->isFiniteHorizon()
           || guideNn->playMode != PlayMode::NoNextBox
           || (hasGuide && !nnLevelMatches(*guideNn, tb.level())))) {
     return;

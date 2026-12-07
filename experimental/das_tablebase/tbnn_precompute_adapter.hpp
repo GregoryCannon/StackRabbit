@@ -245,7 +245,7 @@ chooseTbNnPrecomputeMove(const GameState &state, int curPieceIdx, int nextPieceI
                          const TbType *tb, const TinyDasNet *nn, const TbNnPrecomputeOptions &opts,
                          const BackendContexts &bc) {
   TbNnPrecomputeResult res{};
-  if (nn != nullptr && nn->isHorizonNormalized) {
+  if (nn != nullptr && nn->isFiniteHorizon()) {
     return res;
   }
   const Piece *curPiece = &PIECE_LIST[curPieceIdx];
@@ -1106,7 +1106,7 @@ chooseTbNnRtMove(const GameState &state, int curPieceIdx, int nextPieceIdx, cons
       || nextPieceIdx < 0
       || nextPieceIdx >= NUM_PIECES
       || opts.dasCharge < 0
-      || (nn != nullptr && nn->isHorizonNormalized)) {
+      || (nn != nullptr && nn->isFiniteHorizon())) {
     return res;
   }
 
@@ -1158,8 +1158,8 @@ inline TbNnPrecomputeResult chooseTbNnRtBlendedMove(
       || nextPieceIdx < 0
       || nextPieceIdx >= NUM_PIECES
       || opts.dasCharge < 0
-      || (regimeA.nn != nullptr && regimeA.nn->isHorizonNormalized)
-      || (regimeB.nn != nullptr && regimeB.nn->isHorizonNormalized)
+      || (regimeA.nn != nullptr && regimeA.nn->isFiniteHorizon())
+      || (regimeB.nn != nullptr && regimeB.nn->isFiniteHorizon())
       || !std::isfinite(alphaB)
       || alphaB < 0.0
       || alphaB > 1.0
@@ -1308,9 +1308,10 @@ inline TbNnPrecomputeResult chooseTbNnRtBlendedMove(
 
 namespace detail {
 
-// Converts stationary (SRNNV001) or horizon-normalized (SRNNF001) NNUE values into finite-horizon
-// NES points at line counts [baseLines .. baseLines + 12] (covering all 3 plies of a single move)
-// via O(1) precomputed lookup tables populated once per move in init().
+// Converts stationary (SRNNV001), horizon-normalized (SRNNF001), or raw-point finite-horizon
+// (SRNNF002) NNUE values into finite-horizon NES points at line counts [baseLines .. baseLines +
+// 12] (covering all 3 plies of a single move) via O(1) precomputed lookup tables populated once
+// per move in init().
 template <typename FhTbType> struct FhRuntimeNnScaler {
   static constexpr int MAX_HORIZON_OFFSETS = 13; // 3 plies * max 4 lines/ply + 1
   // Normalized-unit 3-ply prescreen slack matching stationary 1.8 / ~6.64 (~27% of E[V(0, L)]).
@@ -1318,27 +1319,30 @@ template <typename FhTbType> struct FhRuntimeNnScaler {
 
   const FhTbType *fhTb = nullptr;
   const FhTbType *terminalTb = nullptr;
-  // Divisor mapping NNUE output units to fraction of empty-board value:
-  //   1.0 for horizon-normalized SRNNF001 nets (already in V / E[V(0, full, L)] units),
+  // Divisor mapping NNUE output units to fraction of empty-board value (SRNNF001 / SRNNV001):
+  //   1.0 for finite-horizon nets (SRNNF001 / SRNNF002),
   //   E[V_stat(0, full)] for stationary SRNNV001 nets (in normalized Tetris-equivalents).
   double nnUnitScale = 0.0;
   double clampedMargin = 0.0;
   bool finiteMargin = true;
   bool useHorizonFeatures = false;
+  bool isRawPoints = false;
   int baseLines = 0;
   int terminalLines = FH_DEFAULT_TERMINAL_LINES;
   int effectiveTerminalLines = FH_DEFAULT_TERMINAL_LINES;
   double termHandoffMax = 0.0;
   double scalePts_[MAX_HORIZON_OFFSETS] = {};
+  double emptyPts_[MAX_HORIZON_OFFSETS] = {};
   double theoMax_[MAX_HORIZON_OFFSETS] = {};
   double groundedCap_[MAX_HORIZON_OFFSETS] = {};
-  float horizon_[MAX_HORIZON_OFFSETS][3] = {};
+  float horizon_[MAX_HORIZON_OFFSETS][NN_HORIZON_DIM] = {};
 
   void init(const FhTbType *tb, const FhTbType *termTb, const TinyDasNet *nn, int K,
             RngMode rngMode, double statEmpty, double outMargin, int curLines) {
     fhTb = tb;
     terminalTb = (termTb != nullptr && termTb->isLoaded()) ? termTb : nullptr;
-    useHorizonFeatures = (nn != nullptr && nn->isLoaded() && nn->isHorizonNormalized);
+    useHorizonFeatures = (nn != nullptr && nn->isLoaded() && nn->isFiniteHorizon());
+    isRawPoints = (nn != nullptr && nn->isLoaded() && nn->isFhRawPoints);
     if (useHorizonFeatures) {
       nnUnitScale = 1.0;
     } else {
@@ -1359,38 +1363,61 @@ template <typename FhTbType> struct FhRuntimeNnScaler {
         (nnUnitScale > 0.0) ? std::clamp(1.0 - (clampedMargin / nnUnitScale), 0.5, 1.0) : 1.0;
     for (int d = 0; d < MAX_HORIZON_OFFSETS; ++d) {
       scalePts_[d] = 0.0;
+      emptyPts_[d] = 0.0;
       theoMax_[d] = 0.0;
       groundedCap_[d] = 0.0;
-      horizon_[d][0] = 0.0f;
-      horizon_[d][1] = 0.0f;
-      horizon_[d][2] = 0.0f;
+      for (int h = 0; h < NN_HORIZON_DIM; ++h) {
+        horizon_[d][h] = 0.0f;
+      }
       const int l = curLines + d;
       if (l < 0 || nnUnitScale <= 0.0) {
         continue;
       }
       if (l >= terminalLines) {
         if (terminalTb != nullptr && terminalTb->hasLineCount(l)) {
-          fillFhHorizonFeatures(l, terminalTb->terminalLines(), horizon_[d]);
           const double termEmpty = terminalTb->emptyBoardValueAt(l);
           const double tMax = fhTheoreticalMaxScore(l, terminalTb->terminalLines(), 0.0);
           theoMax_[d] = tMax;
-          if (termEmpty > 0.0 && std::isfinite(termEmpty)) {
-            scalePts_[d] = termEmpty / nnUnitScale;
+          if (useHorizonFeatures) {
+            fillFhHorizonFeaturesWithTheoMax(l, terminalTb->terminalLines(), tMax, horizon_[d]);
           }
-          groundedCap_[d] = std::min(terminalTb->maxValueBoundAt(l), tMax) * mFrac;
+          const double effEmpty = (termEmpty > 0.0 && std::isfinite(termEmpty))
+                                      ? termEmpty
+                                      : (FH_FALLBACK_SCORING_EFFICIENCY * tMax);
+          emptyPts_[d] = effEmpty;
+          if (isRawPoints) {
+            scalePts_[d] = FH_POINT_UNIT;
+            groundedCap_[d] = std::max(0.0, std::min(terminalTb->maxValueBoundAt(l), tMax)
+                                                - clampedMargin * FH_POINT_UNIT);
+          } else {
+            if (termEmpty > 0.0 && std::isfinite(termEmpty)) {
+              scalePts_[d] = termEmpty / nnUnitScale;
+            }
+            groundedCap_[d] = std::min(terminalTb->maxValueBoundAt(l), tMax) * mFrac;
+          }
         }
         continue;
       }
-      fillFhHorizonFeatures(l, terminalLines, horizon_[d]);
       const double tMax = fhTheoreticalMaxScore(l, terminalLines, termHandoffMax);
       theoMax_[d] = tMax;
+      if (useHorizonFeatures) {
+        const double hTheoMax =
+            (termHandoffMax == 0.0) ? tMax : fhTheoreticalMaxScore(l, terminalLines, 0.0);
+        fillFhHorizonFeaturesWithTheoMax(l, terminalLines, hTheoMax, horizon_[d]);
+      }
       double emptyL = (fhTb != nullptr && fhTb->hasLineCount(l)) ? fhTb->emptyBoardValueAt(l)
                                                                  : MISSING_BOARD_VALUE;
       if (!(emptyL > 0.0) || !std::isfinite(emptyL)) {
         emptyL = FH_FALLBACK_SCORING_EFFICIENCY * tMax;
       }
-      scalePts_[d] = emptyL / nnUnitScale;
-      groundedCap_[d] = tMax * mFrac;
+      emptyPts_[d] = emptyL;
+      if (isRawPoints) {
+        scalePts_[d] = FH_POINT_UNIT;
+        groundedCap_[d] = std::max(0.0, tMax - clampedMargin * FH_POINT_UNIT);
+      } else {
+        scalePts_[d] = emptyL / nnUnitScale;
+        groundedCap_[d] = tMax * mFrac;
+      }
     }
   }
 
@@ -1447,9 +1474,15 @@ template <typename FhTbType> struct FhRuntimeNnScaler {
 
   double prescreenSlackPts(int lines) const noexcept {
     const int d = offsetIdx(lines);
+    if (d < 0 || !(scalePts_[d] > 0.0)) {
+      return 0.0;
+    }
+    if (isRawPoints) {
+      return FH_NORM_3PLY_PRESCREEN_SLACK * emptyPts_[d];
+    }
     const double slack =
         useHorizonFeatures ? FH_NORM_3PLY_PRESCREEN_SLACK : NN_3PLY_PRESCREEN_SLACK;
-    return (d >= 0 && scalePts_[d] > 0.0) ? (slack * scalePts_[d]) : 0.0;
+    return slack * scalePts_[d];
   }
 
   // Exact lookup in fhTb (or terminalTb when lines >= terminalLines).

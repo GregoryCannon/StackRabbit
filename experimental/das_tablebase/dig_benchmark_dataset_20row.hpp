@@ -663,7 +663,7 @@ inline bool hasPly3TbReentryRt20(const Board20 &board, int curPiece, int nextPie
   if (!isValidDasBucketCount(K)) {
     return false;
   }
-  const bool hasNn = (nn != nullptr && nnSupportsDasBuckets(*nn, K));
+  const bool hasNn = (nn != nullptr && !nn->isFiniteHorizon() && nnSupportsDasBuckets(*nn, K));
   const StepDiscountTable20 disc = StepDiscountTable20::make(gamma, discMode);
 
   ws1.search(tables, board, curPiece, &dasCharge, 1, /*forceZeroRt=*/false);

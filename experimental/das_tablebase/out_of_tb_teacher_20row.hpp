@@ -1209,18 +1209,20 @@ template <typename FhTbType> struct FhBellmanScaler {
   double clampedMargin = 0.0;
   double allOutMargin = 0.0;
   bool finiteMargin = true;
+  bool isRawPoints = false;
   int baseLines = 0;
   int terminalLines = FH_DEFAULT_TERMINAL_LINES;
   double scalePts_[MAX_HORIZON_OFFSETS] = {};
   double theoMax_[MAX_HORIZON_OFFSETS] = {};
   double groundedCap_[MAX_HORIZON_OFFSETS] = {};
   double allOutCap_[MAX_HORIZON_OFFSETS] = {};
-  float horizon_[MAX_HORIZON_OFFSETS][3] = {};
+  float horizon_[MAX_HORIZON_OFFSETS][NN_HORIZON_DIM] = {};
 
-  void init(const FhTbType &tb, double outMarginNorm, int curLines,
-            double allOutMarginNorm = 0.0) noexcept {
+  void init(const FhTbType &tb, double outMarginNorm, int curLines, double allOutMarginNorm = 0.0,
+            bool rawPoints = false) noexcept {
     fhTb = &tb;
     finiteMargin = std::isfinite(outMarginNorm);
+    isRawPoints = rawPoints;
     clampedMargin = finiteMargin ? std::max(0.0, outMarginNorm) : 0.0;
     allOutMargin = std::isfinite(allOutMarginNorm) ? std::max(0.0, allOutMarginNorm) : 0.0;
     baseLines = curLines;
@@ -1233,9 +1235,9 @@ template <typename FhTbType> struct FhBellmanScaler {
       theoMax_[d] = 0.0;
       groundedCap_[d] = 0.0;
       allOutCap_[d] = 0.0;
-      horizon_[d][0] = 0.0f;
-      horizon_[d][1] = 0.0f;
-      horizon_[d][2] = 0.0f;
+      for (int h = 0; h < NN_HORIZON_DIM; ++h) {
+        horizon_[d][h] = 0.0f;
+      }
     }
 
     // Single backward DP over [max(0, curLines) .. terminalLines - 1] matches
@@ -1276,15 +1278,21 @@ template <typename FhTbType> struct FhBellmanScaler {
       if (l < 0 || l >= terminalLines) {
         continue;
       }
-      fillFhHorizonFeatures(l, terminalLines, horizon_[d]);
       const double tMax = theoMax_[d];
-      double emptyL = tb.hasLineCount(l) ? tb.emptyBoardValueAt(l) : MISSING_BOARD_VALUE;
-      if (!(emptyL > 0.0) || !std::isfinite(emptyL)) {
-        emptyL = FH_FALLBACK_SCORING_EFFICIENCY * tMax;
+      fillFhHorizonFeaturesWithTheoMax(l, terminalLines, tMax, horizon_[d]);
+      if (isRawPoints) {
+        scalePts_[d] = FH_POINT_UNIT;
+        groundedCap_[d] = std::max(0.0, tMax - clampedMargin * FH_POINT_UNIT);
+        allOutCap_[d] = std::max(0.0, tMax - allOutMargin * FH_POINT_UNIT);
+      } else {
+        double emptyL = tb.hasLineCount(l) ? tb.emptyBoardValueAt(l) : MISSING_BOARD_VALUE;
+        if (!(emptyL > 0.0) || !std::isfinite(emptyL)) {
+          emptyL = FH_FALLBACK_SCORING_EFFICIENCY * tMax;
+        }
+        scalePts_[d] = emptyL;
+        groundedCap_[d] = tMax * mFrac;
+        allOutCap_[d] = tMax * aFrac;
       }
-      scalePts_[d] = emptyL;
-      groundedCap_[d] = tMax * mFrac;
-      allOutCap_[d] = tMax * aFrac;
     }
   }
 
@@ -1901,9 +1909,9 @@ inline bool hasPly3TbReentryFhRt20(const Board20 &board, int curPiece, int nextP
     return false;
   }
   const bool hasNn =
-      (nn != nullptr && nn->isLoaded() && nn->isHorizonNormalized && nnSupportsDasBuckets(*nn, K));
+      (nn != nullptr && nn->isLoaded() && nn->isFiniteHorizon() && nnSupportsDasBuckets(*nn, K));
   detail::FhBellmanScaler<FhTbType> scaler;
-  scaler.init(fhTb, /*outMargin=*/0.0, curLines);
+  scaler.init(fhTb, /*outMargin=*/0.0, curLines, /*allOutMargin=*/0.0, hasNn && nn->isFhRawPoints);
 
   ws1.search(tables, board, curPiece, &dasCharge, 1, /*forceZeroRt=*/false);
   const int nCells1 = ws1.numCells();
@@ -2061,7 +2069,7 @@ inline bool labelDecisionRtBellman20(const Board20 &board, int curPiece, int nex
   const RngMode rngMode = rtTb.rngMode();
   if (!isValidDasBucketCount(K)
       || !nn.isLoaded()
-      || nn.isHorizonNormalized
+      || nn.isFiniteHorizon()
       || !nnSupportsDasBuckets(nn, K)
       || nn.rngMode != rngMode
       || !nnLevelMatches(nn, rtTb.level())) {
@@ -2128,7 +2136,7 @@ inline bool labelDecisionFhRtBellman20(const Board20 &board, int curPiece, int n
   const RngMode rngMode = fhTb.rngMode();
   if (!isValidDasBucketCount(K)
       || !nn.isLoaded()
-      || !nn.isHorizonNormalized
+      || !nn.isFiniteHorizon()
       || !nnSupportsDasBuckets(nn, K)
       || nn.rngMode != rngMode
       || !nnLevelMatches(nn, fhTb.levelBand())) {
@@ -2136,7 +2144,7 @@ inline bool labelDecisionFhRtBellman20(const Board20 &board, int curPiece, int n
   }
   const auto transProb = detail::buildTransitionProbMatrix(rngMode);
   detail::FhBellmanScaler<FhTbType> scaler;
-  scaler.init(fhTb, outMarginNorm, curLines, allOutMarginNorm);
+  scaler.init(fhTb, outMarginNorm, curLines, allOutMarginNorm, nn.isFhRawPoints);
   const bool distinctMarginPass =
       (!scaler.finiteMargin || scaler.clampedMargin != scaler.allOutMargin);
   const detail::FhRtBellmanPolicy<FhTbType> policy{
@@ -2269,17 +2277,16 @@ inline void splitOutOfTbTeacherToLabeled(const OutOfTbTeacherDataset &ds,
 }
 
 // Converts a frozen finite-horizon SRDIGT03 dataset (stored in raw NES points) into
-// horizon-normalized LabeledDecision20 splits using E[V(0, full, L)] from `fhTb` (header+dir
-// metadata only; zero slice payload reads). Returns false with diagnostic `errOut` on any
-// metadata mismatch or missing positive empty-board normalization value.
+// LabeledDecision20 splits: either raw-point targets V / FH_POINT_UNIT (SRNNF002, when
+// `rawPointTargets == true`) or horizon-normalized V / E[V(0, full, L)] (SRNNF001, using `fhTb`
+// header+dir metadata only; zero slice payload reads). Returns false with diagnostic `errOut` on
+// any metadata mismatch or missing positive empty-board normalization value.
 template <typename FhTbType>
-inline bool splitOutOfTbTeacherToLabeledFh(const OutOfTbTeacherDataset &ds, const FhTbType &fhTb,
-                                           uint32_t valMod,
-                                           std::vector<LabeledDecision20> &trainOut,
-                                           std::vector<LabeledDecision20> &valOut,
-                                           std::vector<uint8_t> *valTiersOut = nullptr,
-                                           OutOfTbTeacherSplitStats *statsOut = nullptr,
-                                           std::string *errOut = nullptr) {
+inline bool splitOutOfTbTeacherToLabeledFh(
+    const OutOfTbTeacherDataset &ds, const FhTbType &fhTb, uint32_t valMod,
+    std::vector<LabeledDecision20> &trainOut, std::vector<LabeledDecision20> &valOut,
+    std::vector<uint8_t> *valTiersOut = nullptr, OutOfTbTeacherSplitStats *statsOut = nullptr,
+    std::string *errOut = nullptr, bool rawPointTargets = false) {
   trainOut.clear();
   valOut.clear();
   if (valTiersOut != nullptr) {
@@ -2300,21 +2307,25 @@ inline bool splitOutOfTbTeacherToLabeledFh(const OutOfTbTeacherDataset &ds, cons
   const int termLines = static_cast<int>(ds.fhMeta.terminalLines);
   const int dsMin = static_cast<int>(ds.fhMeta.minLines);
   const int dsMax = static_cast<int>(ds.fhMeta.maxLines);
-  // Precompute E[V(0, full, L)] for every L in [dsMin .. min(termLines - 1, dsMax + 4)] so both
-  // decision slices and all non-terminal child slices L + lc < termLines normalize cleanly.
+  // Precompute per-slice denominator for every L in [dsMin .. min(termLines - 1, dsMax + 4)]:
+  // FH_POINT_UNIT when rawPointTargets is true, or E[V(0, full, L)] from fhTb otherwise.
   const int needMax = std::min(termLines - 1, dsMax + 4);
-  std::vector<double> emptyByLine(static_cast<size_t>(termLines), 0.0);
+  std::vector<double> scaleByLine(static_cast<size_t>(termLines), 0.0);
   for (int l = dsMin; l <= needMax; ++l) {
-    const double ev = fhTb.hasLineCount(l) ? fhTb.emptyBoardValueAt(l) : MISSING_BOARD_VALUE;
-    if (!(ev > 0.0) || !std::isfinite(ev)) {
-      if (errOut != nullptr) {
-        *errOut = "FH tablebase lacks positive emptyBoardValue at L="
-                  + std::to_string(l)
-                  + " needed to normalize SRDIGT03";
+    if (rawPointTargets) {
+      scaleByLine[static_cast<size_t>(l)] = FH_POINT_UNIT;
+    } else {
+      const double ev = fhTb.hasLineCount(l) ? fhTb.emptyBoardValueAt(l) : MISSING_BOARD_VALUE;
+      if (!(ev > 0.0) || !std::isfinite(ev)) {
+        if (errOut != nullptr) {
+          *errOut = "FH tablebase lacks positive emptyBoardValue at L="
+                    + std::to_string(l)
+                    + " needed to normalize SRDIGT03";
+        }
+        return false;
       }
-      return false;
+      scaleByLine[static_cast<size_t>(l)] = ev;
     }
-    emptyByLine[static_cast<size_t>(l)] = ev;
   }
 
   OutOfTbTeacherSplitStats st{};
@@ -2342,8 +2353,8 @@ inline bool splitOutOfTbTeacherToLabeledFh(const OutOfTbTeacherDataset &ds, cons
       }
       return false;
     }
-    const double emptyCur = emptyByLine[static_cast<size_t>(curLines)];
-    const double invEmptyCur = 1.0 / emptyCur;
+    const double scaleCur = scaleByLine[static_cast<size_t>(curLines)];
+    const double invScaleCur = 1.0 / scaleCur;
 
     LabeledDecision20 dec{};
     std::memcpy(dec.rows.data(), d.rows, sizeof(d.rows));
@@ -2353,12 +2364,14 @@ inline bool splitOutOfTbTeacherToLabeledFh(const OutOfTbTeacherDataset &ds, cons
     dec.terminalLines = termLines;
     dec.boardInTb = false;
     dec.hasHorizon = true;
-    fillFhHorizonFeatures(curLines, termLines, dec.horizon.data());
+    fillFhHorizonFeatures(curLines, termLines, dec.horizon);
     for (int lc = 0; lc <= 4; ++lc) {
-      dec.stepRew[static_cast<size_t>(lc)] = fhRewardAtLines18Start(curLines, lc) * invEmptyCur;
+      dec.stepRew[static_cast<size_t>(lc)] = fhRewardAtLines18Start(curLines, lc) * invScaleCur;
       const int nl = curLines + lc;
       dec.stepContScale[static_cast<size_t>(lc)] =
-          (nl < termLines) ? (emptyByLine[static_cast<size_t>(nl)] * invEmptyCur) : 0.0;
+          (nl < termLines)
+              ? (rawPointTargets ? 1.0 : (scaleByLine[static_cast<size_t>(nl)] * invScaleCur))
+              : 0.0;
     }
     dec.vStarDim = vStarDim;
     dec.sampleWeight = 1.0f;
@@ -2383,8 +2396,8 @@ inline bool splitOutOfTbTeacherToLabeledFh(const OutOfTbTeacherDataset &ds, cons
       cand.superviseChildVal = !pastTerm && ((mr.flags & OUT_OF_TB_MOVE_FLAG_SUPERVISED) != 0U);
       cand.childValTarget =
           pastTerm ? 0.0
-                   : (static_cast<double>(mr.contBellman) / emptyByLine[static_cast<size_t>(nl)]);
-      cand.qStar = static_cast<double>(mr.qBellman) * invEmptyCur;
+                   : (static_cast<double>(mr.contBellman) / scaleByLine[static_cast<size_t>(nl)]);
+      cand.qStar = static_cast<double>(mr.qBellman) * invScaleCur;
       if (cand.superviseChildVal) {
         ++supCnt;
       }
@@ -2493,7 +2506,7 @@ evaluateOutOfTbTeacherSplit(const TinyDasNet &net, const std::vector<LabeledDeci
     };
     for (size_t i = begin; i < end; ++i) {
       const auto &d = valData[i];
-      if (d.hasHorizon != net.isHorizonNormalized) {
+      if (d.hasHorizon != net.isFiniteHorizon()) {
         loc.sawNonFinite = true;
         continue;
       }
@@ -2504,7 +2517,7 @@ evaluateOutOfTbTeacherSplit(const TinyDasNet &net, const std::vector<LabeledDeci
       const uint8_t tier = valTiers[i];
       const int tIdx = (tier >= 1U && tier <= 3U) ? static_cast<int>(tier) : 0;
 
-      float childHByLc[5][3];
+      float childHByLc[5][NN_HORIZON_DIM];
       if (d.hasHorizon) {
         for (int lc = 0; lc <= 4; ++lc) {
           fillFhHorizonFeatures(d.lineCount + lc, d.terminalLines, childHByLc[lc]);

@@ -5737,11 +5737,15 @@ TEST_CASE("Finite-Horizon NNUE (SRNNF001): horizon features, FH gradient check, 
 
   // 1. Exact fillFhHorizonFeatures across midgame, endgame mod-4 cycle, L >= cap, and L=130 cap.
   {
-    float h[3] = {};
+    float h[das::NN_HORIZON_DIM] = {};
     das::fillFhHorizonFeatures(229, 230, h);
     CHECK(std::abs(h[0] - 0.01f) < 1e-7f);
     CHECK(h[1] == 1.0f);
     CHECK(h[2] == 0.0f);
+    CHECK(std::abs(h[3]
+                   - static_cast<float>(das::fhTheoreticalMaxScore(229, 230, 0.0)
+                                        / das::FH_THEO_MAX_FEAT_SCALE))
+          < 1e-6f);
 
     das::fillFhHorizonFeatures(228, 230, h);
     CHECK(std::abs(h[0] - 0.02f) < 1e-7f);
@@ -5930,7 +5934,7 @@ TEST_CASE("Finite-Horizon NNUE (SRNNF001): horizon features, FH gradient check, 
     dec.hasRankingSignal = true;
     dec.hasHorizon = true;
     dec.vStarDim = 14;
-    das::fillFhHorizonFeatures(228, 230, dec.horizon.data());
+    das::fillFhHorizonFeatures(228, 230, dec.horizon);
     dec.stepRew = {0.0, 0.034, 0.10, 0.25, 1.045};
     dec.stepContScale = {1.0, 0.94, 0.0, 0.0, 0.0};
     for (int o = 0; o < 14; ++o) {
@@ -6222,11 +6226,12 @@ TEST_CASE("Finite-Horizon NNUE (SRNNF001): horizon features, FH gradient check, 
       CHECK(sc.nnUnitScale == 1.0);
       const double empty226 = fhTb.emptyBoardValueAt(226);
       REQUIRE(sc.horizonAt(226) != nullptr);
-      float expH[3];
+      float expH[das::NN_HORIZON_DIM];
       das::fillFhHorizonFeatures(226, 230, expH);
       CHECK(sc.horizonAt(226)[0] == expH[0]);
       CHECK(sc.horizonAt(226)[1] == expH[1]);
       CHECK(sc.horizonAt(226)[2] == expH[2]);
+      CHECK(sc.horizonAt(226)[3] == expH[3]);
       CHECK(std::abs(sc.toPtsAllOut(226, 0.5) - 0.5 * empty226) < 1e-6);
       CHECK(std::abs(sc.toPtsGrounded(226, 0.5) - (0.5 - 0.03) * empty226) < 1e-6);
       CHECK(std::abs(sc.prescreenSlackPts(226) - 0.27 * empty226) < 1e-6);
@@ -13344,7 +13349,7 @@ TEST_CASE("SRNNF001 evalMultiHorizonAll, evalFhBoundaryMultiHorizonQuant8 edge c
     boardRows[18] = 0x3FEU;
     boardRows[19] = 0x3DFU;
 
-    float horizons[4][3] = {};
+    float horizons[4][das::NN_HORIZON_DIM] = {};
     for (int p = 0; p < 4; ++p) {
       das::fillFhHorizonFeatures(229 - p, 230, horizons[p]);
     }
@@ -13387,7 +13392,7 @@ TEST_CASE("SRNNF001 evalMultiHorizonAll, evalFhBoundaryMultiHorizonQuant8 edge c
   {
     const das::TinyDasNet net =
         makeDetFhTestNet(das::NN_FEATURE_VERSION_V3, 128, 64, 14, 201ULL, 0.85f);
-    float h1[1][3] = {};
+    float h1[1][das::NN_HORIZON_DIM] = {};
     das::fillFhHorizonFeatures(226, 230, h1[0]);
     uint8_t q8[4 * das::MAX_RT_VALUES_PER_BOARD];
 
@@ -15129,4 +15134,419 @@ TEST_CASE("SRDIGT03 finite-horizon Out-of-TB Bellman teacher: IO, labeling, term
                                                          das::DiscountMode::PerLine, 1);
   CHECK(std::isfinite(repAfter.all.childMae));
   CHECK(repAfter.all.childMae < repBefore.all.childMae);
+}
+
+TEST_CASE("SRNNF002 raw-point finite-horizon NNUE and featureVersion=4") {
+  namespace fs = std::filesystem;
+  const fs::path tmpDir = fs::temp_directory_path() / "das_tb_test_srnnf002";
+  struct DirCleanup {
+    fs::path p;
+    ~DirCleanup() {
+      std::error_code ec;
+      fs::remove_all(p, ec);
+    }
+  } cleanup{tmpDir};
+  fs::remove_all(tmpDir);
+  fs::create_directories(tmpDir);
+
+  // 1. fillFhHorizonFeatures slot 3 and extractNnFeatures20 v4 (336-dim) exactness.
+  {
+    const int checkLines[] = {130, 200, 215, 226, 229, 230, 234};
+    for (int l : checkLines) {
+      float h[das::NN_HORIZON_DIM] = {};
+      das::fillFhHorizonFeatures(l, 230, h);
+      const float expSlot3 = (l < 230) ? static_cast<float>(das::fhTheoreticalMaxScore(l, 230, 0.0)
+                                                            / das::FH_THEO_MAX_FEAT_SCALE)
+                                       : 0.0f;
+      CHECK(std::abs(h[3] - expSlot3) < 1e-6f);
+    }
+
+    uint16_t rows[das::BOARD_ROWS] = {};
+    rows[17] = 0x3B6U;
+    rows[18] = 0x3FEU;
+    rows[19] = 0x3DFU;
+    float h205[das::NN_HORIZON_DIM] = {};
+    das::fillFhHorizonFeatures(205, 230, h205);
+    CHECK(h205[3] > 0.5f);
+
+    float x3[das::NN_MAX_INPUT_DIM] = {};
+    float x4[das::NN_MAX_INPUT_DIM] = {};
+    float x4Null[das::NN_MAX_INPUT_DIM] = {};
+    das::extractNnFeatures20(rows, das::NN_FEATURE_VERSION_V3, x3, das::GRAVITY_L19, h205);
+    das::extractNnFeatures20(rows, das::NN_FEATURE_VERSION_V4, x4, das::GRAVITY_L19, h205);
+    das::extractNnFeatures20(rows, das::NN_FEATURE_VERSION_V4, x4Null, das::GRAVITY_L19, nullptr);
+    for (int i = 0; i < das::NN_INPUT_DIM_V3; ++i) {
+      CHECK(x4[i] == x3[i]);
+    }
+    CHECK(x4[das::NN_V4_FH_THEO_MAX_OFF] == h205[3]);
+    CHECK(x4Null[das::NN_V4_FH_THEO_MAX_OFF] == 0.0f);
+  }
+
+  // 2. SRNNF002 initRandom, save/load round-trip, expandedToBuckets, scaledOutputCopy,
+  //    hostile header rejection, and evalMultiHorizonAll / evalMultiHorizonFromFeatures parity.
+  {
+    das::TinyDasNet net;
+    net.initRandom(32, 16, das::RngMode::Nes, 7701ULL, 7, /*horizonNormalized=*/false,
+                   das::NN_FEATURE_VERSION_V4, das::PlayMode::NextBox, 19U,
+                   /*fhRawPoints=*/true);
+    REQUIRE(net.isLoaded());
+    CHECK(net.inDim == das::NN_INPUT_DIM_V4);
+    CHECK(net.featureVersion == das::NN_FEATURE_VERSION_V4);
+    CHECK(!net.isHorizonNormalized);
+    CHECK(net.isFhRawPoints);
+    CHECK(net.isFiniteHorizon());
+    CHECK(std::string(net.formatMagicTag()) == "SRNNF002");
+
+    // expandedToBuckets and scaledOutputCopy preserve isFhRawPoints.
+    const das::TinyDasNet net14 = net.expandedToBuckets(2);
+    REQUIRE(net14.isLoaded());
+    CHECK(net14.isFhRawPoints);
+    CHECK(!net14.isHorizonNormalized);
+    CHECK(net14.outDim == 14);
+    const das::TinyDasNet netScaled = net14.scaledOutputCopy(0.5f);
+    REQUIRE(netScaled.isLoaded());
+    CHECK(netScaled.isFhRawPoints);
+    CHECK(!netScaled.isHorizonNormalized);
+    // 2-arg scaledOutputCopy (stationary <-> SRNNF001) must reject SRNNF002.
+    CHECK(!net14.scaledOutputCopy(0.5f, true).isLoaded());
+    CHECK(!net14.scaledOutputCopy(0.5f, false).isLoaded());
+
+    // Save/load round-trip.
+    const std::string nnPath = (tmpDir / "raw_fh.nn.bin").string();
+    std::string err;
+    REQUIRE(net14.save(nnPath, &err));
+    CHECK(das::peekFileMagic(nnPath) == std::string(das::NN_FH_RAW_FILE_MAGIC, 8));
+
+    das::TinyDasNet loaded;
+    REQUIRE(loaded.load(nnPath, &err));
+    CHECK(loaded.isLoaded());
+    CHECK(loaded.isFhRawPoints);
+    CHECK(!loaded.isHorizonNormalized);
+    CHECK(loaded.featureVersion == das::NN_FEATURE_VERSION_V4);
+    CHECK(loaded.trainedLevel == 19U);
+    CHECK(loaded.inDim == das::NN_INPUT_DIM_V4);
+    CHECK(loaded.params == net14.params);
+
+    das::TinyDasNet loadedNb;
+    REQUIRE(loadedNb.loadForMode(nnPath, das::PlayMode::NextBox, &err));
+    CHECK(loadedNb.params == net14.params);
+    das::TinyDasNet badNnb;
+    CHECK(!badNnb.loadForMode(nnPath, das::PlayMode::NoNextBox, &err));
+
+    // Hostile header 1: consistent v3 (inDim=335 + matching params) stamped with SRNNF002 magic
+    // must be rejected by the parsedFhRaw featureVersion==4 guard.
+    {
+      das::TinyDasNet v3Net;
+      v3Net.initRandom(32, 16, das::RngMode::Nes, 7702ULL, 14, /*horizonNormalized=*/true,
+                       das::NN_FEATURE_VERSION_V3, das::PlayMode::NextBox, 19U);
+      const std::string v3Path = (tmpDir / "v3_src.nn.bin").string();
+      REQUIRE(v3Net.save(v3Path, &err));
+      std::ifstream in(v3Path, std::ios::binary);
+      std::vector<char> bytes((std::istreambuf_iterator<char>(in)),
+                              std::istreambuf_iterator<char>());
+      REQUIRE(bytes.size() > sizeof(das::TinyNnHeader));
+      std::memcpy(bytes.data(), das::NN_FH_RAW_FILE_MAGIC, sizeof(das::NN_FH_RAW_FILE_MAGIC));
+      const std::string badPath = (tmpDir / "bad_v3_srnnf002.nn.bin").string();
+      std::ofstream out(badPath, std::ios::binary);
+      out.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+      out.close();
+      das::TinyDasNet badNet;
+      CHECK(!badNet.load(badPath, &err));
+    }
+
+    // Hostile header 2: valid v4 SRNNF002 with level=0 (offset 29) must be rejected.
+    {
+      std::ifstream in(nnPath, std::ios::binary);
+      std::vector<char> bytes((std::istreambuf_iterator<char>(in)),
+                              std::istreambuf_iterator<char>());
+      REQUIRE(bytes.size() > sizeof(das::TinyNnHeader));
+      bytes[29] = 0; // NnFileHeader::level
+      const std::string badPath = (tmpDir / "bad_lvl0_srnnf002.nn.bin").string();
+      std::ofstream out(badPath, std::ios::binary);
+      out.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+      out.close();
+      das::TinyDasNet badNet;
+      CHECK(!badNet.load(badPath, &err));
+    }
+
+    // evalAllOutputs vs evalMultiHorizonAll(1) vs evalMultiHorizonAll(4) vs
+    // evalMultiHorizonFromFeatures(4) across h1=128/192/256 and sensitivity to horizon[3].
+    uint16_t boardRows[das::BOARD_ROWS] = {};
+    boardRows[16] = 0x3FEU;
+    boardRows[17] = 0x3B6U;
+    boardRows[18] = 0x3FEU;
+    boardRows[19] = 0x3DFU;
+
+    float horizons[4][das::NN_HORIZON_DIM] = {};
+    for (int p = 0; p < 4; ++p) {
+      das::fillFhHorizonFeatures(229 - p, 230, horizons[p]);
+    }
+    const int h1List[] = {48, 128, 192, 256};
+    for (int h1 : h1List) {
+      das::TinyDasNet v4Net;
+      v4Net.initRandom(h1, 64, das::RngMode::Nes, 7800ULL + static_cast<uint64_t>(h1), 14, false,
+                       das::NN_FEATURE_VERSION_V4, das::PlayMode::NextBox, 19U, true);
+      float batchOut[4 * das::NN_MAX_OUT_DIM] = {};
+      float featOut[4 * das::NN_MAX_OUT_DIM] = {};
+      v4Net.evalMultiHorizonAll(boardRows, horizons, 4, batchOut);
+      float baseX[das::NN_MAX_INPUT_DIM] = {};
+      v4Net.extractInputFeatures(boardRows, baseX, nullptr);
+      v4Net.evalMultiHorizonFromFeatures(baseX, horizons, 4, featOut);
+      for (int p = 0; p < 4; ++p) {
+        float singleOut[das::NN_MAX_OUT_DIM] = {};
+        float refOut[das::NN_MAX_OUT_DIM] = {};
+        v4Net.evalMultiHorizonAll(boardRows, &horizons[p], 1, singleOut);
+        v4Net.evalAllOutputs(boardRows, refOut, horizons[p]);
+        for (int o = 0; o < 14; ++o) {
+          const float bv = batchOut[p * 14 + o];
+          CHECK(bv == singleOut[o]);
+          CHECK(bv == featOut[p * 14 + o]);
+          CHECK(std::abs(bv - refOut[o]) <= 1e-5f);
+        }
+      }
+
+      // Mutating only horizon[3] must change both evalAllOutputs and evalMultiHorizonAll
+      // identically.
+      float hMut[1][das::NN_HORIZON_DIM];
+      std::memcpy(hMut[0], horizons[0], sizeof(hMut[0]));
+      hMut[0][3] += 2.5f;
+      float mutMulti[das::NN_MAX_OUT_DIM] = {};
+      float mutRef[das::NN_MAX_OUT_DIM] = {};
+      v4Net.evalMultiHorizonAll(boardRows, hMut, 1, mutMulti);
+      v4Net.evalAllOutputs(boardRows, mutRef, hMut[0]);
+      bool anyDiff = false;
+      for (int o = 0; o < 14; ++o) {
+        CHECK(std::abs(mutMulti[o] - mutRef[o]) <= 1e-5f);
+        if (std::abs(mutMulti[o] - batchOut[o]) > 1e-6f) {
+          anyDiff = true;
+        }
+      }
+      CHECK(anyDiff);
+    }
+
+    // Stationary guards must reject SRNNF002.
+    CHECK(das::evalNnEmptyBoardExpectedRt(net14, 2, das::RngMode::Nes) == 0.0);
+    {
+      das::NnSoftBoundaryEvalRt20 sb{&net14, 0.15};
+      double cont[das::MAX_RT_VALUES_PER_BOARD];
+      sb.evalRowRt(boardRows, 2, cont);
+      for (int o = 0; o < 14; ++o) {
+        CHECK(cont[o] == 0.0);
+      }
+    }
+  }
+
+  // 3. Scaler parity (FhRuntimeNnScaler == FhBellmanScaler), chooseTbNnFhRtMove, sampling,
+  //    SRDIGT03 raw-point conversion, and deterministic 1T == 4T training on SRNNF002.
+  {
+    das::MoveSearchConfig mc{};
+    mc.gravity = das::GRAVITY_L19;
+    mc.reactionTime = 18;
+    mc.enableQuicktaps = false;
+    const das::DasRtMoveTables tables(mc);
+    const std::vector<das::BoardKey> keys = makeFhSoftBoundaryFixtureKeys(tables);
+    REQUIRE(keys.size() >= 60U);
+
+    const std::string fhPath = (tmpDir / "mini_fh_raw.tbs.bin").string();
+    das::SolveFhConfig20 scfg{};
+    scfg.levelBand = 19;
+    scfg.minLines = 224;
+    scfg.maxLines = 229;
+    scfg.terminalLines = 230;
+    scfg.numDasBuckets = 2;
+    scfg.rngMode = das::RngMode::Nes;
+    scfg.move = mc;
+    scfg.numThreads = 2;
+    scfg.verbose = false;
+    REQUIRE(das::solveFh20(keys, scfg, fhPath).ok);
+
+    das::IndexedFhDasTablebase fhTb;
+    std::string err;
+    REQUIRE(fhTb.open(fhPath, &err));
+
+    das::TinyDasNet rawNet;
+    rawNet.initRandom(32, 16, das::RngMode::Nes, 7901ULL, 14, /*horizonNormalized=*/false,
+                      das::NN_FEATURE_VERSION_V4, das::PlayMode::NextBox, 19U,
+                      /*fhRawPoints=*/true);
+    // Shift output bias positive so predictions are realistic (~1.2 * 36k = 43.2k).
+    for (int o = 0; o < 14; ++o) {
+      rawNet.params[rawNet.offB3() + static_cast<size_t>(o)] += 1.2f;
+    }
+
+    // FhRuntimeNnScaler vs FhBellmanScaler parity across finite margins and +inf.
+    const double margins[4] = {0.0, 0.05, 0.25, std::numeric_limits<double>::infinity()};
+    for (double m : margins) {
+      das::detail::FhBellmanScaler<das::IndexedFhDasTablebase> bs;
+      bs.init(fhTb, m, 224, /*allOutMarginNorm=*/0.0, /*rawPoints=*/true);
+      das::detail::FhRuntimeNnScaler<das::IndexedFhDasTablebase> rs;
+      rs.init(&fhTb, nullptr, &rawNet, 2, das::RngMode::Nes, 0.0, m, 224);
+      CHECK(rs.isRawPoints);
+      CHECK(bs.isRawPoints);
+      CHECK(rs.useHorizonFeatures);
+      for (int l = 224; l <= 229; ++l) {
+        const double tMax = das::fhTheoreticalMaxScore(l, 230, 0.0);
+        const double expCap = std::isfinite(m) ? std::max(0.0, tMax - m * das::FH_POINT_UNIT) : 0.0;
+        for (double u : {0.0, 0.04, 0.5, 1.5, 5.0}) {
+          CHECK(std::abs(bs.toPtsUnmargined(l, u) - rs.toPtsAllOut(l, u)) < 1e-6);
+          CHECK(std::abs(bs.toPtsGrounded(l, u) - rs.toPtsGrounded(l, u)) < 1e-6);
+        }
+        if (std::isfinite(m)) {
+          CHECK(std::abs(rs.toPtsGrounded(l, 100.0) - expCap) < 1e-6);
+          CHECK(std::abs(rs.marginPtsAt(l) - m * das::FH_POINT_UNIT) < 1e-6);
+        } else {
+          CHECK(rs.toPtsGrounded(l, 100.0) == 0.0);
+        }
+        const double emptyL = fhTb.emptyBoardValueAt(l);
+        CHECK(std::abs(rs.prescreenSlackPts(l) - 0.27 * emptyL) < 1e-6);
+      }
+    }
+
+    // Runtime chooseTbNnFhRtMove with SRNNF002 (both TB+NN and standalone NN-only).
+    {
+      const das::BackendContexts bc = das::BackendContexts::make10Hz();
+      das::RtDecisionWorkspace ws;
+      das::TbNnPrecomputeOptions opts;
+      opts.dasCharge = 16;
+      opts.reactionTime = 18;
+      opts.outMargin = 0.05;
+      opts.rngMode = das::RngMode::Nes;
+      opts.stationaryLevel = false;
+      opts.outCfg.ply = 2;
+
+      const GameState gs = das::board20ToGameState(das::Board20::empty(), 28, 225, bc, AGGRO);
+      for (const das::NnSearchConfig20 &ncfg : {
+               das::NnSearchConfig20::ply1(),
+               das::NnSearchConfig20::ply2(),
+               das::NnSearchConfig20::ply3(4, das::OutPly3Trigger::AllOut),
+           }) {
+        opts.outCfg = ncfg;
+        const auto rTb =
+            das::chooseTbNnFhRtMove(gs, 0, 1, &fhTb, &rawNet, 0.0, tables, ws, opts, bc);
+        CHECK(rTb.hasMove);
+      }
+
+      // FhRuntimeNnScaler works standalone (fhTb == nullptr) with SRNNF002.
+      {
+        das::detail::FhRuntimeNnScaler<das::IndexedFhDasTablebase> scNoTb;
+        scNoTb.init(nullptr, nullptr, &rawNet, 2, das::RngMode::Nes, 0.0, 0.05, 225);
+        CHECK(scNoTb.isRawPoints);
+        CHECK(scNoTb.useHorizonFeatures);
+        CHECK(std::abs(scNoTb.toPtsAllOut(225, 1.0) - das::FH_POINT_UNIT) < 1e-6);
+        CHECK(std::abs(scNoTb.marginPtsAt(225) - 0.05 * das::FH_POINT_UNIT) < 1e-6);
+      }
+
+      // Stationary chooseTbNnRtMove must reject SRNNF002.
+      const auto rBad =
+          das::chooseTbNnRtMove(gs, 0, 1, static_cast<const das::IndexedDasRtTablebase *>(nullptr),
+                                &rawNet, tables, ws, opts, bc);
+      CHECK(!rBad.hasMove);
+    }
+
+    // Sample raw-point distillation dataset (rawPointTargets=true) and verify targets.
+    das::FhDistillSampleConfig20 sCfg{};
+    sCfg.base.numGames = 24;
+    sCfg.base.maxDecisions = 120;
+    sCfg.base.numThreads = 2;
+    sCfg.base.baseSeed = 8801ULL;
+    sCfg.endgameStartLine = 224;
+    sCfg.rawPointTargets = true;
+    das::FhDistillSampleConfig20 vCfg = sCfg;
+    vCfg.base.numGames = 8;
+    vCfg.base.maxDecisions = 40;
+    vCfg.base.baseSeed = 8901ULL;
+
+    das::DistillDataset20 trDs;
+    das::DistillDataset20 vaDs;
+    das::sampleTrainAndValDistillFhRt20(fhTb, tables, &rawNet, sCfg, &vCfg, trDs, vaDs);
+    REQUIRE(!trDs.decisions.empty());
+    REQUIRE(!vaDs.decisions.empty());
+    for (const auto &d : trDs.decisions) {
+      CHECK(d.hasHorizon);
+      for (int lc = 0; lc <= 4; ++lc) {
+        const double expRew = das::fhRewardAtLines18Start(d.lineCount, lc) / das::FH_POINT_UNIT;
+        CHECK(std::abs(d.stepRew[static_cast<size_t>(lc)] - expRew) < 1e-9);
+        const double expScale = (d.lineCount + lc < d.terminalLines) ? 1.0 : 0.0;
+        CHECK(d.stepContScale[static_cast<size_t>(lc)] == expScale);
+      }
+      const float expH3 = static_cast<float>(das::fhTheoreticalMaxScore(d.lineCount, 230, 0.0)
+                                             / das::FH_THEO_MAX_FEAT_SCALE);
+      CHECK(std::abs(d.horizon[3] - expH3) < 1e-6f);
+    }
+
+    // Label out-of-TB decision with SRNNF002 and convert SRDIGT03 with rawPointTargets=true.
+    uint16_t messyRows[das::BOARD_ROWS] = {};
+    messyRows[18] = 0x3B6U;
+    messyRows[19] = 0x3DFU;
+    das::RtBellmanLabelScratch labelSc;
+    das::OutOfTbTeacherDecisionRec rec{};
+    std::vector<das::OutOfTbTeacherMoveRec> mvs;
+    REQUIRE(das::labelDecisionFhRtBellman20(das::Board20::fromRows(messyRows), 2, 5, 16, 225, 1U,
+                                            0U, fhTb, rawNet, tables, 0.05, 0.0, 0, labelSc, rec,
+                                            mvs));
+    REQUIRE(!mvs.empty());
+    das::OutOfTbTeacherDataset ds{};
+    rec.moveOffset = 0U;
+    ds.decisions.push_back(rec);
+    ds.moves = mvs;
+    das::setOutOfTbTeacherHeaderFh(ds, fhTb.header(), 77001ULL);
+    std::vector<das::LabeledDecision20> ootTr, ootVa;
+    std::vector<uint8_t> ootTiers;
+    REQUIRE(das::splitOutOfTbTeacherToLabeledFh(ds, fhTb, 1U, ootTr, ootVa, &ootTiers, nullptr,
+                                                &err, /*rawPointTargets=*/true));
+    REQUIRE(ootVa.size() == 1U);
+    CHECK(ootVa[0].stepContScale[0] == 1.0);
+    const auto ootRepBefore = das::evaluateOutOfTbTeacherSplit(rawNet, ootVa, ootTiers, 1.0,
+                                                               das::DiscountMode::PerLine, 1);
+    CHECK(std::isfinite(ootRepBefore.all.childMae));
+
+    // Train SRNNF002 (1T == 4T deterministic) and verify val MAE improves.
+    das::NnTrainConfig20 tcfg{};
+    tcfg.featureVersion = das::NN_FEATURE_VERSION_V4;
+    tcfg.level = 19U;
+    tcfg.h1 = 32;
+    tcfg.h2 = 16;
+    tcfg.outDim = 14;
+    tcfg.isHorizonNormalized = false;
+    tcfg.isFhRawPoints = true;
+    tcfg.epochs = 10;
+    tcfg.batchSize = 16;
+    tcfg.lr = 3e-3;
+    tcfg.huberDelta = 0.16;
+    tcfg.temperature = 0.16;
+    tcfg.valWeight = 10.5;
+    tcfg.childValWeight = 10.5;
+    tcfg.rankWeight = 1.5;
+    tcfg.selectBestOnVal = false;
+    tcfg.seed = 9001ULL;
+    tcfg.verbose = false;
+
+    const auto valBefore = das::evaluateNnOnDecisions20(rawNet, vaDs.decisions, 1.0, nullptr,
+                                                        das::DiscountMode::PerLine);
+    tcfg.numThreads = 1;
+    const das::TinyDasNet tr1 =
+        das::trainTinyDasNet(trDs.decisions, vaDs.decisions, das::RngMode::Nes, tcfg, &rawNet);
+    tcfg.numThreads = 4;
+    const das::TinyDasNet tr4 =
+        das::trainTinyDasNet(trDs.decisions, vaDs.decisions, das::RngMode::Nes, tcfg, &rawNet);
+    CHECK(tr1.isFhRawPoints);
+    CHECK(!tr1.isHorizonNormalized);
+    CHECK(tr1.featureVersion == das::NN_FEATURE_VERSION_V4);
+    CHECK(tr1.params == tr4.params);
+    const auto valAfter =
+        das::evaluateNnOnDecisions20(tr1, vaDs.decisions, 1.0, nullptr, das::DiscountMode::PerLine);
+    CHECK(std::isfinite(valAfter.valMae));
+    CHECK(valAfter.valMae < valBefore.valMae);
+
+    // Hostile trainTinyDasNet configs must throw: both flags true, or SRNNF002 with fv=3.
+    {
+      das::NnTrainConfig20 badBoth = tcfg;
+      badBoth.isHorizonNormalized = true;
+      CHECK_THROWS_AS(das::trainTinyDasNet(trDs.decisions, {}, das::RngMode::Nes, badBoth),
+                      std::invalid_argument);
+      das::NnTrainConfig20 badFv = tcfg;
+      badFv.featureVersion = das::NN_FEATURE_VERSION_V3;
+      CHECK_THROWS_AS(das::trainTinyDasNet(trDs.decisions, {}, das::RngMode::Nes, badFv),
+                      std::invalid_argument);
+    }
+  }
 }

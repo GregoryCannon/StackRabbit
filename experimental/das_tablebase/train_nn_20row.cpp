@@ -32,16 +32,18 @@
 
 namespace {
 
-const char *nnFormatTag(das::PlayMode playMode, bool isHorizonNormalized) noexcept {
+const char *nnFormatTag(das::PlayMode playMode, bool isHorizonNormalized,
+                        bool isFhRawPoints = false) noexcept {
   if (playMode == das::PlayMode::NoNextBox) {
     return isHorizonNormalized ? "SRNNNF01" : "SRNNN002";
+  }
+  if (isFhRawPoints) {
+    return "SRNNF002";
   }
   return isHorizonNormalized ? "SRNNF001" : "SRNNV001";
 }
 
-const char *nnFormatTag(const das::TinyDasNet &net) noexcept {
-  return nnFormatTag(net.playMode, net.isHorizonNormalized);
-}
+const char *nnFormatTag(const das::TinyDasNet &net) noexcept { return net.formatMagicTag(); }
 
 void printUsage(FILE *stream, const char *prog) {
   fprintf(
@@ -49,16 +51,18 @@ void printUsage(FILE *stream, const char *prog) {
       "Usage: %s --tb=TB_PATH --out=NN_PATH [options]\n"
       "  --tb=PATH                Input tablebase (auto-detects SRTBV003, SRTBV004, SRTBS001,\n"
       "                           or SRTBN002)\n"
-      "  --out=PATH               Output NNUE path (SRNNV001, SRNNF001, or SRNNN002)\n"
+      "  --out=PATH               Output NNUE path (SRNNV001, SRNNF002, SRNNF001, or SRNNN002)\n"
+      "  --nn-format=FMT          (SRTBS001 only) Output format: srnnf002 (raw-point, default)\n"
+      "                           or srnnf001 (horizon-normalized legacy)\n"
       "  --guide-nn=PATH          Optional prior NNUE for out-of-TB guidance (must match mode,\n"
       "                           level, rng, and output layout)\n"
       "  --init-nn=PATH           Optional warm-start NNUE matching mode/level/rng/h1/h2 (v2\n"
       "                           auto-expands to v3 when --feature-version=3; stationary\n"
-      "                           SRNNV001 auto-scales to SRNNF001 when --tb is SRTBS001)\n"
+      "                           SRNNV001 auto-scales to SRNNF001 when --nn-format=srnnf001)\n"
       "  --init-scale=F           Optional W3+b3 scale > 0 for --init-nn (default 1.0;\n"
-      "                           composes with FH normalization when warm-starting SRTBS001)\n"
-      "  --feature-version=2|3    Input features: 2=272 base, 3=335 dig+surface+reach\n"
-      "                           (default 3)\n"
+      "                           composes with FH normalization when warm-starting SRNNF001)\n"
+      "  --feature-version=2|3|4  Input features: 2=272 base, 3=335 dig+surface+reach,\n"
+      "                           4=336 + fhTheoreticalMaxScore (default 4 for SRNNF002, 3 else)\n"
       "  --h1=N                   Hidden layer 1 width (default 128)\n"
       "  --h2=N                   Hidden layer 2 width (default 64)\n"
       "  --games=N                Rollout games for training dataset (default 4000)\n"
@@ -69,20 +73,24 @@ void printUsage(FILE *stream, const char *prog) {
       "  --danger-frac=F          Fraction of danger-zone rollout games (default 0.15)\n"
       "  --danger-eps=F           Epsilon during danger-zone games (default 0.35)\n"
       "  --rollout-margin=F       Partial-OUT margin when --guide-nn is set (default 0.6\n"
-      "                           stationary, 0.09 for SRNNF001 guide)\n"
+      "                           stationary, 0.05 for SRNNF002, 0.09 for SRNNF001 guide)\n"
       "  --epochs=N               Training epochs (default 25)\n"
       "  --batch-size=N           Adam mini-batch size (default 256)\n"
       "  --lr=F                   Initial learning rate (default 2e-3)\n"
       "  --min-lr=F               Cosine floor learning rate (default 1e-4)\n"
       "  --weight-decay=F         L2 weight decay (default 1e-5)\n"
-      "  --huber-delta=F          Huber transition delta (default 0.5 stationary, 0.08 FH)\n"
+      "  --huber-delta=F          Huber transition delta (default 0.5 stat, 0.16 SRNNF002,\n"
+      "                           0.08 SRNNF001)\n"
       "  --overest-weight=F       Multiplier on positive Huber error pred > target (>= 1.0,\n"
       "                           default 1.0 = symmetric; > 1.0 trains pessimistic LCB)\n"
-      "  --temp=F                 Boltzmann ranking temperature (default 0.35 stationary,\n"
-      "                           0.05 FH)\n"
-      "  --val-weight=F           Parent Huber weight (default 1.0 stationary, 44.0 FH)\n"
-      "  --child-val-weight=F     Candidate-child Huber weight (default 1.0 stat, 44.0 FH)\n"
-      "  --rank-weight=F          Boltzmann move-ranking CE weight (default 4.0)\n"
+      "  --temp=F                 Boltzmann ranking temperature (default 0.35 stat, 0.16\n"
+      "                           SRNNF002, 0.05 SRNNF001)\n"
+      "  --val-weight=F           Parent Huber weight (default 1.0 stat, 10.5 SRNNF002,\n"
+      "                           44.0 SRNNF001)\n"
+      "  --child-val-weight=F     Candidate-child Huber weight (default 1.0 stat, 10.5\n"
+      "                           SRNNF002, 44.0 SRNNF001)\n"
+      "  --rank-weight=F          Boltzmann move-ranking CE weight (default 1.5 SRNNF002,\n"
+      "                           4.0 otherwise)\n"
       "  --out-of-tb-teacher=PATH (SRTBS001/SRTBV004/SRTBN002) Frozen SRDIGT03/02/01 out-of-TB\n"
       "                           teacher dataset (automatically sets selectBestOnVal=false)\n"
       "  --out-of-tb-frac=F       Gradient weight fraction for out-of-TB data in (0, 0.95]\n"
@@ -91,7 +99,8 @@ void printUsage(FILE *stream, const char *prog) {
       "                           requires --out-of-tb-teacher)\n"
       "  --out-of-tb-val-mod=N    Game-ID modulus for disjoint out-of-TB val split (default 12;\n"
       "                           0=all train, >=2=split; requires --out-of-tb-teacher)\n"
-      "  --endgame-start=N        (SRTBS001 only) Line count kept at 100%% rate (default 215)\n"
+      "  --endgame-start=N        (SRTBS001 only) Line count kept at 100%% rate (default minLines\n"
+      "                           when slices <= 40, else 215)\n"
       "  --midgame-stride=N       (SRTBS001 only) Keep 1 of N non-danger midgame steps\n"
       "                           (default 4)\n"
       "  --stat-tb=PATH           (SRTBS001 only) Optional SRTBV004 for exact statEmptyVal\n"
@@ -123,6 +132,8 @@ int main(int argc, char **argv) {
   std::string outPath;
 
   uint32_t featureVersion = das::NN_FEATURE_VERSION_V3;
+  bool hasFeatureVersion = false;
+  bool fhRawPointsFormat = true;
   double initScale = 1.0;
   bool hasInitScale = false;
   double outOfTbFrac = 0.50;
@@ -138,6 +149,8 @@ int main(int argc, char **argv) {
   bool hasTemp = false;
   bool hasValWeight = false;
   bool hasChildValWeight = false;
+  bool hasRankWeight = false;
+  bool hasEndgameStart = false;
   bool hasFhOnlyFlag = false;
   bool hasPrefixOptFlag = false;
   bool hasPrefixMargin = false;
@@ -197,10 +210,26 @@ int main(int argc, char **argv) {
       if (!parseStrictInt(val, fvInt)
           || fvInt < 0
           || !das::isValidNnFeatureVersion(static_cast<uint32_t>(fvInt))) {
-        fprintf(stderr, "Error: invalid --feature-version (expected 2 or 3)\n");
+        fprintf(stderr, "Error: invalid --feature-version (expected 2, 3, or 4)\n");
         return 1;
       }
       featureVersion = static_cast<uint32_t>(fvInt);
+      hasFeatureVersion = true;
+      continue;
+    }
+    if (tryPrefix(arg, "--nn-format=", val)) {
+      if (!markUniqueFlag(seenFlags, "--nn-format")) {
+        return 1;
+      }
+      if (val == "srnnf002") {
+        fhRawPointsFormat = true;
+      } else if (val == "srnnf001") {
+        fhRawPointsFormat = false;
+      } else {
+        fprintf(stderr, "Error: invalid --nn-format (expected srnnf002 or srnnf001)\n");
+        return 1;
+      }
+      hasFhOnlyFlag = true;
       continue;
     }
     if (tryPrefix(arg, "--out=", val)) {
@@ -434,6 +463,7 @@ int main(int argc, char **argv) {
         fprintf(stderr, "Error: invalid --rank-weight\n");
         return 1;
       }
+      hasRankWeight = true;
       continue;
     }
     if (tryPrefix(arg, "--out-of-tb-teacher=", val)) {
@@ -488,6 +518,7 @@ int main(int argc, char **argv) {
         fprintf(stderr, "Error: invalid --endgame-start (expected integer >= 0)\n");
         return 1;
       }
+      hasEndgameStart = true;
       hasFhOnlyFlag = true;
       continue;
     }
@@ -657,8 +688,9 @@ int main(int argc, char **argv) {
     return 1;
   }
   if (hasFhOnlyFlag && !isFhTb) {
-    fprintf(stderr, "Error: --endgame-start/--midgame-stride/--stat-tb/--prefix-* require an "
-                    "SRTBS001 --tb\n");
+    fprintf(stderr,
+            "Error: --nn-format/--endgame-start/--midgame-stride/--stat-tb/--prefix-* require an "
+            "SRTBS001 --tb\n");
     return 1;
   }
   if (!outOfTbTeacherPath.empty() && !isRtTb && !isNnbTb && !isFhTb) {
@@ -673,22 +705,60 @@ int main(int argc, char **argv) {
   }
 
   if (isFhTb) {
-    if (!hasHuberDelta) {
-      trainCfg.huberDelta = 0.08;
+    if (fhRawPointsFormat) {
+      if (!hasFeatureVersion) {
+        featureVersion = das::NN_FEATURE_VERSION_V4;
+      } else if (featureVersion != das::NN_FEATURE_VERSION_V4) {
+        fprintf(stderr, "Error: --nn-format=srnnf002 requires --feature-version=4 (got %u)\n",
+                featureVersion);
+        return 1;
+      }
+      if (!hasHuberDelta) {
+        trainCfg.huberDelta = 0.16;
+      }
+      if (!hasTemp) {
+        trainCfg.temperature = 0.16;
+      }
+      if (!hasValWeight) {
+        trainCfg.valWeight = 10.5;
+      }
+      if (!hasChildValWeight) {
+        trainCfg.childValWeight = 10.5;
+      }
+      if (!hasRankWeight) {
+        trainCfg.rankWeight = 1.5;
+      }
+      trainCfg.isFhRawPoints = true;
+      trainCfg.isHorizonNormalized = false;
+      fhSampleCfg.rawPointTargets = true;
+    } else {
+      if (featureVersion == das::NN_FEATURE_VERSION_V4) {
+        fprintf(stderr, "Error: --feature-version=4 is only supported for --nn-format=srnnf002\n");
+        return 1;
+      }
+      if (!hasHuberDelta) {
+        trainCfg.huberDelta = 0.08;
+      }
+      if (!hasTemp) {
+        trainCfg.temperature = 0.05;
+      }
+      // Targets are normalized by S ~= E[V_stat(0)] (~6.64), so Huber gradients shrink by 1/S while
+      // ranking CE gradients (1/T) grow by S; scaling Huber weights by S^2 (~44) preserves the
+      // exact stationary calibration-vs-ranking gradient balance.
+      if (!hasValWeight) {
+        trainCfg.valWeight = 44.0;
+      }
+      if (!hasChildValWeight) {
+        trainCfg.childValWeight = 44.0;
+      }
+      trainCfg.isHorizonNormalized = true;
+      trainCfg.isFhRawPoints = false;
+      fhSampleCfg.rawPointTargets = false;
     }
-    if (!hasTemp) {
-      trainCfg.temperature = 0.05;
-    }
-    // Targets are normalized by S ~= E[V_stat(0)] (~6.64), so Huber gradients shrink by 1/S while
-    // ranking CE gradients (1/T) grow by S; scaling Huber weights by S^2 (~44) preserves the
-    // exact stationary calibration-vs-ranking gradient balance.
-    if (!hasValWeight) {
-      trainCfg.valWeight = 44.0;
-    }
-    if (!hasChildValWeight) {
-      trainCfg.childValWeight = 44.0;
-    }
-    trainCfg.isHorizonNormalized = true;
+  } else if (featureVersion == das::NN_FEATURE_VERSION_V4) {
+    fprintf(stderr, "Error: --feature-version=4 requires an SRTBS001 finite-horizon --tb with "
+                    "--nn-format=srnnf002\n");
+    return 1;
   }
 
   das::IndexedDasTablebase tb;
@@ -721,6 +791,9 @@ int main(int argc, char **argv) {
     tbLevel = stagedFhTb.levelBand();
     rngMode = stagedFhTb.rngMode();
     tbDasBuckets = stagedFhTb.numDasBuckets();
+    if (!hasEndgameStart && stagedFhTb.numSlices() <= 40) {
+      fhSampleCfg.endgameStartLine = stagedFhTb.minLines();
+    }
     trainCfg.gamma = 1.0;
     trainCfg.discountMode = das::DiscountMode::PerLine;
     trainCfg.outDim = das::NUM_PIECES * tbDasBuckets;
@@ -854,7 +927,7 @@ int main(int argc, char **argv) {
       fprintf(stderr, "Error loading --guide-nn: %s\n", err.c_str());
       return 1;
     }
-    if (!isFhTb && guideNn.isHorizonNormalized) {
+    if (!isFhTb && guideNn.isFiniteHorizon()) {
       fprintf(stderr, "Error: --guide-nn is a finite-horizon net (requires SRTBS001 --tb)\n");
       return 1;
     }
@@ -885,8 +958,12 @@ int main(int argc, char **argv) {
               guideNn.outDim, das::NUM_PIECES);
       return 1;
     }
-    if (guideNn.isHorizonNormalized && !hasRolloutMargin) {
-      sampleCfg.rolloutMargin = 0.09;
+    if (!hasRolloutMargin) {
+      if (guideNn.isFhRawPoints) {
+        sampleCfg.rolloutMargin = 0.05;
+      } else if (guideNn.isHorizonNormalized) {
+        sampleCfg.rolloutMargin = 0.09;
+      }
     }
     printf("Loaded guide NNUE %s (fv=%u, L%u, %dx%d, out=%d, %s, rolloutMargin=%.3f)\n",
            guideNnPath.c_str(), guideNn.featureVersion, static_cast<unsigned>(guideNn.trainedLevel),
@@ -899,8 +976,19 @@ int main(int argc, char **argv) {
       fprintf(stderr, "Error loading --init-nn: %s\n", err.c_str());
       return 1;
     }
-    if (!isFhTb && initNn.isHorizonNormalized) {
+    if (!isFhTb && initNn.isFiniteHorizon()) {
       fprintf(stderr, "Error: --init-nn is a finite-horizon net (requires SRTBS001 --tb)\n");
+      return 1;
+    }
+    if (isFhTb && trainCfg.isFhRawPoints && !initNn.isFhRawPoints) {
+      fprintf(stderr,
+              "Error: --nn-format=srnnf002 only supports warm-starting from an SRNNF002 --init-nn "
+              "(got %s)\n",
+              nnFormatTag(initNn));
+      return 1;
+    }
+    if (isFhTb && trainCfg.isHorizonNormalized && initNn.isFhRawPoints) {
+      fprintf(stderr, "Error: --nn-format=srnnf001 cannot warm-start from an SRNNF002 --init-nn\n");
       return 1;
     }
     if (!das::nnLevelMatches(initNn, tbLevel)) {
@@ -959,7 +1047,7 @@ int main(int argc, char **argv) {
              trainCfg.outDim, tbDasBuckets);
     }
 
-    if (isFhTb && !initNn.isHorizonNormalized) {
+    if (isFhTb && trainCfg.isHorizonNormalized && !initNn.isHorizonNormalized) {
       double scaleDenom = statEmptyVal;
       if (!(scaleDenom > 0.0)) {
         scaleDenom = das::evalNnEmptyBoardExpectedRt(initNn, tbDasBuckets, rngMode);
@@ -1020,7 +1108,7 @@ int main(int argc, char **argv) {
     if (isFhTb) {
       if (!das::splitOutOfTbTeacherToLabeledFh(
               outOfTbDs, stagedFhTb, static_cast<uint32_t>(outOfTbValMod), outOfTbTrainData,
-              outOfTbValData, &outOfTbValTiers, &outOfTbStats, &err)) {
+              outOfTbValData, &outOfTbValTiers, &outOfTbStats, &err, trainCfg.isFhRawPoints)) {
         fprintf(stderr, "Error: %s\n", err.c_str());
         return 1;
       }
@@ -1251,10 +1339,11 @@ int main(int argc, char **argv) {
          "bs=%d, lr=%.1e, T=%.3f, delta=%.3f, overW=%.2f, vw=%.1f, cvw=%.1f, rw=%.1f, "
          "selectBest=%d)...\n",
          inDim, trainCfg.h1, trainCfg.h2, trainCfg.outDim,
-         nnFormatTag(trainCfg.playMode, trainCfg.isHorizonNormalized), trainCfg.featureVersion,
-         tbLevel, nParams, static_cast<double>(nParams * sizeof(float)) / 1024.0, trainCfg.epochs,
-         trainCfg.batchSize, trainCfg.lr, trainCfg.temperature, trainCfg.huberDelta,
-         trainCfg.overestWeight, trainCfg.valWeight, trainCfg.childValWeight, trainCfg.rankWeight,
+         nnFormatTag(trainCfg.playMode, trainCfg.isHorizonNormalized, trainCfg.isFhRawPoints),
+         trainCfg.featureVersion, tbLevel, nParams,
+         static_cast<double>(nParams * sizeof(float)) / 1024.0, trainCfg.epochs, trainCfg.batchSize,
+         trainCfg.lr, trainCfg.temperature, trainCfg.huberDelta, trainCfg.overestWeight,
+         trainCfg.valWeight, trainCfg.childValWeight, trainCfg.rankWeight,
          trainCfg.selectBestOnVal ? 1 : 0);
   fflush(stdout);
 
@@ -1359,7 +1448,7 @@ int main(int argc, char **argv) {
       if (i > 0 && probeLines[i] == probeLines[i - 1]) {
         continue;
       }
-      float fhProbeHorizon[3] = {};
+      float fhProbeHorizon[das::NN_HORIZON_DIM] = {};
       das::fillFhHorizonFeatures(probeLines[i], fhTerminalLines, fhProbeHorizon);
       char suffix[32];
       snprintf(suffix, sizeof(suffix), "L=%d", probeLines[i]);

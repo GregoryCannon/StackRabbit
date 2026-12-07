@@ -338,7 +338,7 @@ inline FhBoundaryBandPlan buildFhBoundaryBands(int minLines, int maxLines, int t
 // seam-crossing evaluations, and FH RT Soft-MC.
 inline void evalFhBoundaryMultiHorizonQuant8(const TinyDasNet &net,
                                              const uint16_t afterRows[BOARD_ROWS], int K,
-                                             double margin, const float horizons[][3],
+                                             double margin, const float horizons[][NN_HORIZON_DIM],
                                              int numHorizons, uint8_t *outQ8) noexcept {
   if (numHorizons <= 0 || numHorizons > 4 || !isValidDasBucketCount(K) || outQ8 == nullptr) {
     return;
@@ -563,6 +563,8 @@ inline const char *validateSolveFhConfig(const SolveFhConfig20 &cfg,
       return "Boundary NNUE outDim is incompatible with numDasBuckets";
     if (!nnLevelMatches(*boundaryNn, cfg.levelBand))
       return "Boundary NNUE speed level does not match solver levelBand";
+    if (boundaryNn->isFhRawPoints)
+      return "SRNNF002 boundary NNUE is not yet supported by solver_fh_20row";
     if (boundaryNn->isHorizonNormalized) {
       if (cfg.enableOutTb2)
         return "enableOutTb2 is unsupported with SRNNF001 finite-horizon boundary NNUE";
@@ -2315,12 +2317,12 @@ struct FhBandSidecarBatchMeta {
 // slice sweeps read only the single slab matching `pCur = phase(curLines)` (zero intermediate
 // scratch copy and 4x less slice-sweep I/O).
 template <int K>
-inline bool encodeBandSidecarBatchK(const uint8_t *data, size_t byteSize, uint32_t expectedBoards,
-                                    uint32_t numBoards, uint8_t activePhaseMask,
-                                    const TinyDasNet &boundaryNn, double boundaryMargin,
-                                    const float bandHorizons[4][3], FhBand4PhaseCache &cache,
-                                    std::array<RawByteBuffer, 4> &outSlabs,
-                                    FhBandSidecarBatchMeta &metaOut, std::string *errOut) {
+inline bool
+encodeBandSidecarBatchK(const uint8_t *data, size_t byteSize, uint32_t expectedBoards,
+                        uint32_t numBoards, uint8_t activePhaseMask, const TinyDasNet &boundaryNn,
+                        double boundaryMargin, const float bandHorizons[4][NN_HORIZON_DIM],
+                        FhBand4PhaseCache &cache, std::array<RawByteBuffer, 4> &outSlabs,
+                        FhBandSidecarBatchMeta &metaOut, std::string *errOut) {
   constexpr int vpb = NUM_PIECES * K;
   static constexpr const char *TAG = "SRFHGR02 batch";
 
@@ -2428,8 +2430,8 @@ inline bool encodeBandSidecarBatchK(const uint8_t *data, size_t byteSize, uint32
 inline bool encodeBandSidecarBatch(const uint8_t *data, size_t byteSize, uint32_t expectedBoards,
                                    uint32_t numBoards, int K, uint8_t activePhaseMask,
                                    const TinyDasNet &boundaryNn, double boundaryMargin,
-                                   const float bandHorizons[4][3], FhBand4PhaseCache &cache,
-                                   std::array<RawByteBuffer, 4> &outSlabs,
+                                   const float bandHorizons[4][NN_HORIZON_DIM],
+                                   FhBand4PhaseCache &cache, std::array<RawByteBuffer, 4> &outSlabs,
                                    FhBandSidecarBatchMeta &metaOut, std::string *errOut) {
   if (K == 2) {
     return encodeBandSidecarBatchK<2>(data, byteSize, expectedBoards, numBoards, activePhaseMask,
@@ -2521,7 +2523,7 @@ public:
     const uint8_t activeMask = band.activePhaseMask;
     assert(useRam || slotPool.size() >= static_cast<size_t>(threads));
 
-    float bandHorizons[4][3] = {};
+    float bandHorizons[4][NN_HORIZON_DIM] = {};
     for (int p = 0; p < 4; ++p) {
       fillFhHorizonFeatures(band.repLineForPhase[static_cast<size_t>(p)], terminalLines,
                             bandHorizons[p]);
@@ -3167,7 +3169,7 @@ struct FhGeomSliceCtx {
   int pCur = 0;
   std::array<int, 5> bandForLc = {};
   std::array<uint16_t, 5> repLineForLc = {};
-  float repHorizonForLc[5][3] = {};
+  float repHorizonForLc[5][NN_HORIZON_DIM] = {};
   std::vector<std::unique_ptr<FhSeamBoundaryCache>> *seamCaches = nullptr;
 };
 
@@ -4212,8 +4214,11 @@ inline SoftMcFhResult20 evaluateSoftBoundaryMcFhRt20(const FhTbType &tb,
   const MappedFhDasTablebase *const terminalTb = opts.terminalTb;
   const MappedDasRtTablebase *const rankTb = opts.rankTb;
   const bool hasLoadedNn = (boundaryNn != nullptr && boundaryNn->isLoaded());
+  if (hasLoadedNn && boundaryNn->isFhRawPoints) {
+    return fail("SRNNF002 boundary NNUE is not yet supported by evaluateSoftBoundaryMcFhRt20");
+  }
   const bool hasFhBoundary = hasLoadedNn && boundaryNn->isHorizonNormalized;
-  const bool hasStatBoundary = hasLoadedNn && !boundaryNn->isHorizonNormalized;
+  const bool hasStatBoundary = hasLoadedNn && !boundaryNn->isFiniteHorizon();
   const bool hasBoundary = hasFhBoundary || hasStatBoundary;
 
   if (hasFhBoundary) {
@@ -4398,7 +4403,7 @@ inline SoftMcFhResult20 evaluateSoftBoundaryMcFhRt20(const FhTbType &tb,
                                 const FhOutBoundaryScale &os) {
       if (hasFhBoundary) {
         if (nextLines < terminalLines && os.scalePts > 0.0) {
-          float repH[3] = {};
+          float repH[NN_HORIZON_DIM] = {};
           fillFhHorizonFeatures(fhBandPlan.repLineFor(nextLines), terminalLines, repH);
           evalFhBoundaryMultiHorizonQuant8(*boundaryNn, afterRows, K, opts.fhBoundaryMargin, &repH,
                                            1, q8);

@@ -34,7 +34,7 @@ inline bool nnSupportsDasBuckets(const TinyDasNet &net, int numBuckets) noexcept
 // Raw (un-margined, un-gated) NN predictions in [n * K + k] layout.
 inline void evalNnRtRow(const TinyDasNet &net, const uint16_t rows[BOARD_ROWS], int numBuckets,
                         float out[MAX_RT_VALUES_PER_BOARD],
-                        const float horizon[3] = nullptr) noexcept {
+                        const float *horizon = nullptr) noexcept {
   if (!nnSupportsDasBuckets(net, numBuckets)) {
     const int nOut = (numBuckets > 0 && numBuckets <= MAX_DAS_BUCKETS) ? (NUM_PIECES * numBuckets)
                                                                        : MAX_RT_VALUES_PER_BOARD;
@@ -63,7 +63,7 @@ struct NnSoftBoundaryEvalRt20 {
     const int vpb = NUM_PIECES * numBuckets;
     if (net == nullptr
         || !nnSupportsDasBuckets(*net, numBuckets)
-        || net->isHorizonNormalized
+        || net->isFiniteHorizon()
         || !std::isfinite(margin)) {
       for (int o = 0; o < vpb; ++o)
         outCont[o] = 0.0;
@@ -88,7 +88,7 @@ struct NnSoftBoundaryEvalRt20 {
 // Single-(piece, bucket) raw NN prediction; broadcasts 7-output nets across all buckets.
 inline float evalNnPieceBucket(const TinyDasNet &net, const uint16_t rows[BOARD_ROWS], int piece,
                                int bucket, int numBuckets,
-                               const float horizon[3] = nullptr) noexcept {
+                               const float *horizon = nullptr) noexcept {
   if (!nnSupportsDasBuckets(net, numBuckets)
       || piece < 0
       || piece >= NUM_PIECES
@@ -106,7 +106,7 @@ inline float evalNnPieceBucket(const TinyDasNet &net, const uint16_t rows[BOARD_
 // Uses TinyDasNet::evalBucket so only the 7 Layer-3 outputs for `bucket` are computed.
 inline double evalNnNextPieceExpectedRt(const TinyDasNet &net, const uint16_t rows[BOARD_ROWS],
                                         RngMode mode, int curPiece, int bucket, int numBuckets,
-                                        const float horizon[3] = nullptr) noexcept {
+                                        const float *horizon = nullptr) noexcept {
   if (!nnSupportsDasBuckets(net, numBuckets)
       || curPiece < 0
       || curPiece >= NUM_PIECES
@@ -128,7 +128,7 @@ inline double evalNnNextPieceExpectedRt(const TinyDasNet &net, const uint16_t ro
 // available (avoids loading a redundant 1+ GB stationary TB just for its empty-board scale).
 inline double evalNnEmptyBoardExpectedRt(const TinyDasNet &net, int numBuckets,
                                          RngMode rngMode) noexcept {
-  if (!nnSupportsDasBuckets(net, numBuckets) || net.isHorizonNormalized) {
+  if (!nnSupportsDasBuckets(net, numBuckets) || net.isFiniteHorizon()) {
     return 0.0;
   }
   uint16_t emptyRows[BOARD_ROWS] = {};
@@ -526,15 +526,17 @@ inline void fillFhGuidedOutCellQ(const TinyDasNet &nn, const uint16_t afterRows[
     inDst[o] = rew;
     rawDst[o] = rew;
   }
-  float childHorizon[3];
+  float childHorizon[NN_HORIZON_DIM];
   const float *hPtr = nullptr;
-  if (nn.isHorizonNormalized) {
+  if (nn.isFiniteHorizon()) {
     fillFhHorizonFeatures(nextLines, terminalLines, childHorizon);
     hPtr = childHorizon;
   }
   float nnRow[MAX_RT_VALUES_PER_BOARD];
   evalNnRtRow(nn, afterRows, numBuckets, nnRow, hPtr);
-  const double scalePts = nn.isHorizonNormalized ? emptyNext : (emptyNext / guideStatEmpty);
+  const double scalePts = nn.isFhRawPoints
+                              ? FH_POINT_UNIT
+                              : (nn.isHorizonNormalized ? emptyNext : (emptyNext / guideStatEmpty));
   for (int n = 0; n < NUM_PIECES; ++n) {
     const bool canSpawn =
         (n == knownPiece)
@@ -582,7 +584,7 @@ inline DistillDataset20 sampleDistillDatasetRt20(const RtTbType &tb, const DasRt
   if (!tb.isLoaded()
       || cfg.numGames <= 0
       || cfg.maxDecisions <= 0
-      || (guideNn != nullptr && guideNn->isHorizonNormalized)) {
+      || (guideNn != nullptr && guideNn->isFiniteHorizon())) {
     return out;
   }
   const int K = tb.numDasBuckets();
@@ -872,6 +874,9 @@ struct FhDistillSampleConfig20 {
   // Optional stationary E[V(0, full)] used when `guideNn` is a stationary SRNNV001 net (computed
   // directly from `guideNn` on an empty board when <= 0).
   double guideStatEmptyVal = 0.0;
+  // When true, emit raw-point targets V / FH_POINT_UNIT (SRNNF002); when false, normalize by
+  // E[V(0, full, L)] (SRNNF001).
+  bool rawPointTargets = false;
   // Stationary warm-up prefix parameters (active only when prefixTb != nullptr).
   FhPrefixWarmupConfig20 prefix{};
 };
@@ -949,8 +954,10 @@ inline bool validateFhPrefixInputs(const FhTbType &fhTb, const PrefixTbType *pre
     if (!prefixNn->isLoaded()) {
       return fail("prefixNn is not loaded");
     }
-    if (prefixNn->isHorizonNormalized) {
-      return fail("prefixNn must be a stationary SRNNV001 net (got SRNNF001)");
+    if (prefixNn->isFiniteHorizon()) {
+      return fail(std::string("prefixNn must be a stationary SRNNV001 net (got ")
+                  + prefixNn->formatMagicTag()
+                  + ")");
     }
     if (prefixNn->rngMode != fhTb.rngMode()) {
       return fail("prefixNn rngMode does not match FH tablebase");
@@ -1005,7 +1012,7 @@ inline bool runStationaryPrefixWarmupRt20(
   const int vpb = NUM_PIECES * K;
   const RngMode rngMode = prefixTb.rngMode();
   const bool hasNn =
-      (prefixNn != nullptr && !prefixNn->isHorizonNormalized && nnSupportsDasBuckets(*prefixNn, K));
+      (prefixNn != nullptr && !prefixNn->isFiniteHorizon() && nnSupportsDasBuckets(*prefixNn, K));
   const int maxPieces = effectiveMaxPrefixPieces(prefixCfg);
   float childRow[MAX_RT_VALUES_PER_BOARD];
   float nnRow[MAX_RT_VALUES_PER_BOARD];
@@ -1135,6 +1142,10 @@ inline void sampleTrainAndValDistillFhRt20(
   if (!fhTb.isLoaded() || (!wantTrain && !wantVal)) {
     return;
   }
+  if (wantTrain && wantVal && trainCfg.rawPointTargets != valCfg->rawPointTargets) {
+    return;
+  }
+  const bool rawPts = wantTrain ? trainCfg.rawPointTargets : valCfg->rawPointTargets;
   if (wantTrain && !detail::validateFhPrefixInputs(fhTb, prefixTb, prefixNn, trainCfg.prefix)) {
     return;
   }
@@ -1166,7 +1177,7 @@ inline void sampleTrainAndValDistillFhRt20(
       (std::isfinite(trainCfg.guideStatEmptyVal) && trainCfg.guideStatEmptyVal > 0.0)
           ? trainCfg.guideStatEmptyVal
           : 0.0;
-  if (hasGuide && !guideNn->isHorizonNormalized && !(guideStatEmpty > 0.0)) {
+  if (hasGuide && !guideNn->isFiniteHorizon() && !(guideStatEmpty > 0.0)) {
     if (hasPrefix
         && std::isfinite(prefixTb->emptyBoardValue())
         && prefixTb->emptyBoardValue() > 0.0) {
@@ -1175,7 +1186,7 @@ inline void sampleTrainAndValDistillFhRt20(
       guideStatEmpty = evalNnEmptyBoardExpectedRt(*guideNn, K, rngMode);
     }
   }
-  const bool useGuide = hasGuide && (guideNn->isHorizonNormalized || guideStatEmpty > 0.0);
+  const bool useGuide = hasGuide && (guideNn->isFiniteHorizon() || guideStatEmpty > 0.0);
 
   // Precompute E[V(0, full, L)] and theoretical max score for L in [minLines .. maxLines].
   const int lineSpan = maxLines - minLines + 1;
@@ -1406,7 +1417,7 @@ inline void sampleTrainAndValDistillFhRt20(
         RtDecisionWorkspace *ws = w.ws.get();
         float parentRow[MAX_RT_VALUES_PER_BOARD];
         float childRow[MAX_RT_VALUES_PER_BOARD];
-        float curHorizon[3];
+        float curHorizon[NN_HORIZON_DIM];
         bool localAnyAlive = false;
 
         while (true) {
@@ -1433,10 +1444,11 @@ inline void sampleTrainAndValDistillFhRt20(
                 break;
               }
               const double emptyCur = emptyByOff[static_cast<size_t>(curLines - minLines)];
-              if (!(emptyCur > 0.0)) {
+              if (!rawPts && !(emptyCur > 0.0)) {
                 gs.alive = false;
                 break;
               }
+              const double curScale = rawPts ? FH_POINT_UNIT : emptyCur;
 
               const int repDas = dasBucketRepresentativeCharge(gs.bucket, K);
               ws->search(tables, gs.board, gs.curP, &repDas, 1);
@@ -1468,11 +1480,15 @@ inline void sampleTrainAndValDistillFhRt20(
               double stepContScale[5] = {};
               if (keepStep) {
                 for (int lc = 0; lc <= 4; ++lc) {
-                  stepRew[lc] = fhRewardAtLines18Start(curLines, lc) / emptyCur;
+                  stepRew[lc] = fhRewardAtLines18Start(curLines, lc) / curScale;
                   const int nl = curLines + lc;
                   if (nl < terminalLines && nl >= minLines && nl <= maxLines) {
-                    const double eNext = emptyByOff[static_cast<size_t>(nl - minLines)];
-                    stepContScale[lc] = (eNext > 0.0) ? (eNext / emptyCur) : 0.0;
+                    if (rawPts) {
+                      stepContScale[lc] = 1.0;
+                    } else {
+                      const double eNext = emptyByOff[static_cast<size_t>(nl - minLines)];
+                      stepContScale[lc] = (eNext > 0.0) ? (eNext / emptyCur) : 0.0;
+                    }
                   } else {
                     stepContScale[lc] = 0.0;
                   }
@@ -1537,8 +1553,9 @@ inline void sampleTrainAndValDistillFhRt20(
                   for (int o = 0; o < vpb; ++o) {
                     qc[o] = rew + static_cast<double>(childRow[o]);
                   }
-                  if (keepStep && emptyNext > 0.0) {
-                    const double childNorm = static_cast<double>(childRow[outIdx]) / emptyNext;
+                  const double nextScale = rawPts ? FH_POINT_UNIT : emptyNext;
+                  if (keepStep && nextScale > 0.0) {
+                    const double childNorm = static_cast<double>(childRow[outIdx]) / nextScale;
                     const double qNorm = stepRew[lc] + stepContScale[lc] * childNorm;
                     LabeledMoveCand20 cand{};
                     cand.afterRows = afterRows;
@@ -1562,10 +1579,12 @@ inline void sampleTrainAndValDistillFhRt20(
                   const bool nextCanPlay =
                       topClear
                       || !collides20(bAfter, gs.nextP, SPAWN_COL, PIECES_20[gs.nextP].initialY, 0);
+                  const bool inSliceRange = (nextLines >= minLines && nextLines <= maxLines);
                   if (keepStep
                       && !nextCanPlay
                       && tBase.includeTerminalOutMoves
-                      && emptyNext > 0.0) {
+                      && inSliceRange
+                      && (rawPts || emptyNext > 0.0)) {
                     hasTerminalCand = true;
                     anyNonZeroContScale = true;
                     const double rewNorm = stepRew[lc];
@@ -1582,13 +1601,15 @@ inline void sampleTrainAndValDistillFhRt20(
                     if (rewNorm < minQ)
                       minQ = rewNorm;
                   }
-                  if (useGuide && fitsKey && emptyNext > 0.0) {
+                  if (useGuide && fitsKey && (guideNn->isFhRawPoints || emptyNext > 0.0)) {
                     w.cellIsGuidedOut[static_cast<size_t>(i)] = 1;
+                    const double capNext =
+                        inSliceRange ? theoMaxByOff[static_cast<size_t>(nextLines - minLines)]
+                                     : fhTheoreticalMaxScore(nextLines, terminalLines, 0.0);
                     detail::fillFhGuidedOutCellQ(
                         *guideNn, afterRows.data(), K, nextLines, terminalLines, rew, emptyNext,
-                        theoMaxByOff[static_cast<size_t>(nextLines - minLines)], guideStatEmpty,
-                        tBase.rolloutMargin, topClear, bAfter, gs.nextP, nextCanPlay,
-                        &w.inTbQ[static_cast<size_t>(i) * MAX_RT_VALUES_PER_BOARD],
+                        capNext, guideStatEmpty, tBase.rolloutMargin, topClear, bAfter, gs.nextP,
+                        nextCanPlay, &w.inTbQ[static_cast<size_t>(i) * MAX_RT_VALUES_PER_BOARD],
                         &w.rawNnQ[static_cast<size_t>(i) * MAX_RT_VALUES_PER_BOARD]);
                   } else {
                     for (int o = 0; o < vpb; ++o) {
@@ -1619,7 +1640,7 @@ inline void sampleTrainAndValDistillFhRt20(
                   sample.hasHorizon = true;
                   sample.vStarDim = static_cast<uint8_t>(vpb);
                   fillFhHorizonFeatures(curLines, terminalLines, curHorizon);
-                  sample.horizon = {curHorizon[0], curHorizon[1], curHorizon[2]};
+                  sample.horizon = {curHorizon[0], curHorizon[1], curHorizon[2], curHorizon[3]};
                   for (int lc = 0; lc <= 4; ++lc) {
                     sample.stepRew[static_cast<size_t>(lc)] = stepRew[lc];
                     sample.stepContScale[static_cast<size_t>(lc)] = stepContScale[lc];
@@ -1630,7 +1651,7 @@ inline void sampleTrainAndValDistillFhRt20(
                     sample.boardInTb = true;
                     for (int o = 0; o < vpb; ++o) {
                       sample.vStar[static_cast<size_t>(o)] =
-                          static_cast<float>(static_cast<double>(parentRow[o]) / emptyCur);
+                          static_cast<float>(static_cast<double>(parentRow[o]) / curScale);
                     }
                   }
                   sample.bestQStar = bestQ;

@@ -444,13 +444,16 @@ struct InspectorContext {
         if (!out.net.loadForMode(nnPath, PlayMode::NextBox, errOut)) {
           return false;
         }
-        if (out.net.isHorizonNormalized) {
-          // Allow SRNNF001 via --nn only for standalone FH-only regimes (no stationary TB and no
-          // explicit --nn-fh); otherwise require --nn-fh so stationary and FH nets stay separated.
+        if (out.net.isFiniteHorizon()) {
+          // Allow finite-horizon nets (SRNNF001 / SRNNF002) via --nn only for standalone FH-only
+          // regimes (no stationary TB and no explicit --nn-fh); otherwise require --nn-fh so
+          // stationary and FH nets stay separated.
           if (!out.fh.isLoaded() || out.v4.isLoaded() || out.v3.isLoaded() || !fhNnPath.empty()) {
             if (errOut)
               *errOut = std::string(label)
-                        + ": SRNNF001 finite-horizon NNUE must be passed via --nn-fh (or paired "
+                        + ": "
+                        + out.net.formatMagicTag()
+                        + " finite-horizon NNUE must be passed via --nn-fh (or paired "
                           "with standalone SRTBS001)";
             return false;
           }
@@ -544,7 +547,7 @@ struct InspectorContext {
                         + ": FH NNUE trainedLevel/featureVersion does not match SRTBS001 levelBand";
             return false;
           }
-          if (!out.netFh.isHorizonNormalized
+          if (!out.netFh.isFiniteHorizon()
               && (!out.v4.isLoaded() || !(out.v4.emptyBoardValue() > 0.0))) {
             if (errOut)
               *errOut =
@@ -652,9 +655,11 @@ struct InspectorContext {
       if (!stagedNnb.net.loadForMode(configuredNnbNnPath, PlayMode::NoNextBox, errOut)) {
         return false;
       }
-      if (stagedNnb.net.isHorizonNormalized) {
+      if (stagedNnb.net.isFiniteHorizon()) {
         if (errOut)
-          *errOut = "NNB: finite-horizon SRNNNF01 is not supported on stationary NNB slot";
+          *errOut = "NNB: finite-horizon "
+                    + std::string(stagedNnb.net.formatMagicTag())
+                    + " is not supported on stationary NNB slot";
         return false;
       }
     }
@@ -1363,7 +1368,7 @@ inline void appendRegimeFhFieldsJson(std::string &json, const InspectorRegimeVie
   json += ",\"fhNnLoaded\":";
   json += (r.hasFhNn() ? "true" : "false");
   json += ",\"fhNnHorizon\":";
-  json += ((effFhNn != nullptr && effFhNn->isHorizonNormalized) ? "true" : "false");
+  json += ((effFhNn != nullptr && effFhNn->isFiniteHorizon()) ? "true" : "false");
 }
 
 inline void appendRegimeSummaryJson(std::string &json, const InspectorRegimeView &r,

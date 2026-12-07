@@ -345,6 +345,10 @@ int main(int argc, char **argv) {
               boundaryNn.outDim, cfg.numDasBuckets);
       return 1;
     }
+    if (boundaryNn.isFhRawPoints) {
+      fprintf(stderr, "Error: SRNNF002 --boundary-nn is not yet supported by solve_fh_20row\n");
+      return 1;
+    }
     if (boundaryNn.isHorizonNormalized) {
       if (boundaryScaleTbPath.empty()) {
         fprintf(stderr,

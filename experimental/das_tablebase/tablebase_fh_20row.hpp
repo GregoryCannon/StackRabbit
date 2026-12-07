@@ -39,69 +39,10 @@ namespace das {
 inline constexpr char TABLEBASE_FH_MAGIC[8] = {'S', 'R', 'T', 'B', 'S', '0', '0', '1'};
 inline constexpr char TABLEBASE_FH_WIP_MAGIC[8] = {'S', 'R', 'T', 'B', 'S', 'W', 'I', 'P'};
 
-inline constexpr int FH_DEFAULT_TERMINAL_LINES = 230;
-inline constexpr int FH_MAX_SUPPORTED_LINES = 500;
 inline constexpr double FH_QUANT_MAX = 65535.0;
 inline constexpr double FH_FALLBACK_SCORING_EFFICIENCY = 0.85;
 inline constexpr size_t FH_NOCACHE_MIN_BOARDS = 250000;
 inline constexpr size_t FH_MAX_POSIX_IO_CHUNK = size_t{1} << 30; // 1 GB (< Darwin INT32_MAX)
-
-// Exact NTSC 18-start level at line count L (0..129 -> 18, 130..139 -> 19, ..., 220..229 -> 28,
-// 230..239 -> 29, ...). Matches getLevelAfterLineClears20() at every transition.
-inline constexpr int fhLevelAtLines18Start(int lines) noexcept {
-  return (lines < 130) ? 18 : (19 + (lines - 130) / 10);
-}
-
-// Exact NTSC 18-start raw NES points awarded when clearing `lc` lines starting at line count
-// `lines`. Increments level before scoring when crossing a level boundary (e.g. 226..229 -> 230+
-// scores at level 29 / 30x = 36,000 for a Tetris; 126..129 -> 130+ scores at level 19 / 20x).
-inline constexpr double fhRewardAtLines18Start(int lines, int lc) noexcept {
-  if (lc <= 0 || lc > 4 || lines < 0) {
-    return 0.0;
-  }
-  const int curLv = fhLevelAtLines18Start(lines);
-  const int lvAfter = getLevelAfterLineClears20(curLv, lines, lc);
-  return static_cast<double>(nesRawScore(lc, lvAfter));
-}
-
-// Exact mathematical supremum of NES points achievable from `lines` before stopping once
-// `L >= terminalLines` (solved by 1D dynamic programming over clears lc in 1..4 using a 4-double
-// sliding window in registers).
-// Examples at terminalLines = 230:
-//   L = 229: 36,000 (229 -> 233 Tetris @ 30x)
-//   L = 228: 37,160 (228 -> 229 single @ 29x + 229 -> 233 Tetris @ 30x)
-//   L = 226: 44,700 (226 -> 229 triple @ 29x + 229 -> 233 Tetris @ 30x)
-inline double fhTheoreticalMaxScore(int lines, int terminalLines = FH_DEFAULT_TERMINAL_LINES,
-                                    double terminalHandoffMax = 0.0) noexcept {
-  if (lines < 0 || terminalLines <= 0) {
-    return 0.0;
-  }
-  const double termBase = std::max(0.0, terminalHandoffMax);
-  if (lines >= terminalLines) {
-    return termBase;
-  }
-  if (terminalLines - lines > FH_MAX_SUPPORTED_LINES) {
-    return std::numeric_limits<double>::infinity();
-  }
-  // dp[k] holds optimal score from l + 1 + k (k = 0..3).
-  double dp[4] = {termBase, termBase, termBase, termBase};
-  double cur = termBase;
-  for (int l = terminalLines - 1; l >= lines; --l) {
-    double best = 0.0;
-    for (int lc = 1; lc <= 4; ++lc) {
-      const double cand = fhRewardAtLines18Start(l, lc) + dp[lc - 1];
-      if (cand > best) {
-        best = cand;
-      }
-    }
-    cur = best;
-    dp[3] = dp[2];
-    dp[2] = dp[1];
-    dp[1] = dp[0];
-    dp[0] = best;
-  }
-  return cur;
-}
 
 // Out-of-TB boundary conversion parameters for a single (L, lc) transition:
 //   B(b', n, k', L + lc) = min(capPts, u * scalePts)

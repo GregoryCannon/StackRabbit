@@ -640,8 +640,8 @@ int main(int argc, char **argv) {
       const std::string &fhNnSrc = fhNnPath.empty() ? nnPath : fhNnPath;
       printf("das_inspector [%s FH]: loaded %s (%dx%d -> %d, %zu params, %.1f KB, rng=%s) "
              "from %s\n",
-             tag, r.nnFh->isHorizonNormalized ? "SRNNF001" : "SRNNV001", r.nnFh->h1, r.nnFh->h2,
-             r.nnFh->outDim, r.nnFh->params.size(),
+             tag, r.nnFh->formatMagicTag(), r.nnFh->h1, r.nnFh->h2, r.nnFh->outDim,
+             r.nnFh->params.size(),
              static_cast<double>(r.nnFh->params.size() * sizeof(float)) / 1024.0,
              das::rngModeName(r.nnFh->rngMode), fhNnSrc.c_str());
     }

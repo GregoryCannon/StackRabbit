@@ -147,10 +147,11 @@ void printUsage(FILE *stream, const char *prog) {
       "  --explore-frac=F         Fraction of games with epsilon exploration (default 0.20)\n"
       "  --explore-eps=F          Epsilon on exploration games (default 0.15)\n"
       "  --out-margin=F           Mixed IN/OUT safety margin (stationary: Tetris-eq; SRTBS001:\n"
-      "                           normalized [0..1] fraction of E(L); default 0.05)\n"
-      "  --allout-margin=F        (SRTBS001 only) Finite normalized pessimism margin in [0..1)\n"
-      "                           (fraction of E(L)) applied to all-OUT (zero-TB-hit, typically "
-      "T3)\n"
+      "                           [0..1] in 36k-pt units for SRNNF002 or fraction of E(L) for\n"
+      "                           SRNNF001; default 0.05)\n"
+      "  --allout-margin=F        (SRTBS001 only) Finite pessimism margin in [0..1) (36k-pt units\n"
+      "                           for SRNNF002 or fraction of E(L) for SRNNF001) applied to "
+      "all-OUT\n"
       "                           Bellman leaves to prevent gamma=1.0 multi-ply max drift (def "
       "0.0)\n"
       "  --tier2-ply3-k2=K        Depth-consistent 2-step beam width (NB/FH: T2 & T3; NNB: T2;\n"
@@ -1756,8 +1757,9 @@ int main(int argc, char **argv) {
       return 1;
     }
     if (cfg.outMargin > 1.0) {
-      fprintf(stderr, "Error: --out-margin for SRTBS001 must be in [0.0, 1.0] (normalized "
-                      "fraction of E(L))\n");
+      fprintf(stderr,
+              "Error: --out-margin for SRTBS001 must be in [0.0, 1.0] (36k-pt units for SRNNF002 "
+              "or fraction of E(L) for SRNNF001)\n");
       return 1;
     }
 
@@ -1793,9 +1795,11 @@ int main(int argc, char **argv) {
       fprintf(stderr, "Error loading --nn: %s\n", err.c_str());
       return 1;
     }
-    if (!nn.isHorizonNormalized) {
-      fprintf(stderr, "Error: --nn must be a finite-horizon SRNNF001 net for SRTBS001 --tb "
-                      "(got stationary SRNNV001)\n");
+    if (!nn.isFiniteHorizon()) {
+      fprintf(stderr,
+              "Error: --nn must be a finite-horizon net (SRNNF002 or SRNNF001) for "
+              "SRTBS001 --tb (got %s)\n",
+              nn.formatMagicTag());
       return 1;
     }
     if (nn.rngMode != stagedFhTb.rngMode()) {
@@ -1880,8 +1884,9 @@ int main(int argc, char **argv) {
       fprintf(stderr, "Error loading --nn: %s\n", err.c_str());
       return 1;
     }
-    if (nn.isHorizonNormalized) {
-      fprintf(stderr, "Error: --nn must be a stationary SRNNN002 net (got horizon-normalized)\n");
+    if (nn.isFiniteHorizon()) {
+      fprintf(stderr, "Error: --nn must be a stationary SRNNN002 net (got %s)\n",
+              nn.formatMagicTag());
       return 1;
     }
     if (nn.rngMode != tb.rngMode()) {
@@ -1917,8 +1922,9 @@ int main(int argc, char **argv) {
     fprintf(stderr, "Error loading --nn: %s\n", err.c_str());
     return 1;
   }
-  if (nn.isHorizonNormalized) {
-    fprintf(stderr, "Error: --nn must be a stationary SRNNV001 net (got SRNNF001)\n");
+  if (nn.isFiniteHorizon()) {
+    fprintf(stderr, "Error: --nn must be a stationary SRNNV001 net (got %s)\n",
+            nn.formatMagicTag());
     return 1;
   }
   if (nn.rngMode != tb.rngMode()) {

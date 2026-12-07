@@ -65,7 +65,7 @@ template <typename V3TbType, typename RtTbType, typename FhTbType> struct Unifie
     return nn != nullptr
            && nn->isLoaded()
            && nn->playMode == PlayMode::NextBox
-           && !nn->isHorizonNormalized;
+           && !nn->isFiniteHorizon();
   }
   bool hasFhNn() const noexcept {
     return nnFh != nullptr && nnFh->isLoaded() && nnFh->playMode == PlayMode::NextBox;
@@ -95,7 +95,7 @@ template <typename NnbTbType> struct UnifiedNnbRegimeModels {
     return nn != nullptr
            && nn->isLoaded()
            && nn->playMode == PlayMode::NoNextBox
-           && !nn->isHorizonNormalized;
+           && !nn->isFiniteHorizon();
   }
   bool hasFhNn() const noexcept {
     return nnFh != nullptr && nnFh->isLoaded() && nnFh->playMode == PlayMode::NoNextBox;
@@ -265,7 +265,7 @@ resolveUnifiedRoute(int level, int lines,
       d.terminalFhTb = models.nb.l19Plus.fhTb;
     }
     const TinyDasNet *effFhNn = active.effectiveFhNn();
-    if (effFhNn != nullptr && effFhNn->isHorizonNormalized) {
+    if (effFhNn != nullptr && effFhNn->isFiniteHorizon()) {
       d.effectiveMargin = cfg.outMarginFh;
     }
     return d;

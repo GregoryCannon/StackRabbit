@@ -75,7 +75,8 @@ void printUsage(FILE *stream, const char *prog) {
       "rollouts\n"
       "  --fh-min-line=N           (--tb-fh only) Start line of FH recording window (default "
       "minLines)\n"
-      "  --nn=PATH                 SRNNV001 (NB), SRNNF001/SRNNV001 (--tb-fh), or SRNNN002 (NNB)\n"
+      "  --nn=PATH                 SRNNV001 (NB), SRNNF002/SRNNF001/SRNNV001 (--tb-fh), or "
+      "SRNNN002 (NNB)\n"
       "  --stat-tb=PATH            (--tb-fh only) Optional SRTBV004 for exact statEmptyVal\n"
       "                            (auto-inherited from --prefix-tb when omitted)\n"
       "  --prefix-tb=PATH          (--tb-fh only) Optional stationary SRTBV004 warm-up prefix so\n"
@@ -103,8 +104,8 @@ void printUsage(FILE *stream, const char *prog) {
       "  --max-pieces=N            Piece cap per rollout game (default 500)\n"
       "  --epsilon=F               Exploration rate (default 0.12)\n"
       "  --top-k=N                 Exploration runner-up beam (default 6)\n"
-      "  --out-margin=F            Partial-OUT margin during rollouts (default 0.6 stationary / "
-      "0.04 SRNNF001)\n"
+      "  --out-margin=F            Partial-OUT margin during rollouts (default 0.6 stationary /\n"
+      "                            0.05 SRNNF002 / 0.04 SRNNF001)\n"
       "  --allout-ply2-top-k=K|all (NNB only) 2-ply expectimax on greedy allOut moves during "
       "rollouts\n"
       "                            (0=off [default], K=top-K, all=all legal moves)\n"
@@ -356,7 +357,9 @@ bool detectNnPlayMode(const std::string &magic, das::PlayMode &out) noexcept {
     return true;
   }
   if (std::memcmp(magic.data(), das::NN_FILE_MAGIC, sizeof(das::NN_FILE_MAGIC)) == 0
-      || std::memcmp(magic.data(), das::NN_FH_FILE_MAGIC, sizeof(das::NN_FH_FILE_MAGIC)) == 0) {
+      || std::memcmp(magic.data(), das::NN_FH_FILE_MAGIC, sizeof(das::NN_FH_FILE_MAGIC)) == 0
+      || std::memcmp(magic.data(), das::NN_FH_RAW_FILE_MAGIC, sizeof(das::NN_FH_RAW_FILE_MAGIC))
+             == 0) {
     out = das::PlayMode::NextBox;
     return true;
   }
@@ -1148,12 +1151,15 @@ int main(int argc, char **argv) {
                 fhK);
         return 1;
       }
-      if (nn.isHorizonNormalized && !outMarginSet) {
-        cli.gen.outMargin = 0.04;
+      if (!outMarginSet) {
+        if (nn.isFhRawPoints) {
+          cli.gen.outMargin = 0.05;
+        } else if (nn.isHorizonNormalized) {
+          cli.gen.outMargin = 0.04;
+        }
       }
       printf("Loaded NNUE %s (%dx%d, out=%d, fv=%u, %s, outMargin=%.3f)\n", cli.nnPath.c_str(),
-             nn.h1, nn.h2, nn.outDim, nn.featureVersion,
-             nn.isHorizonNormalized ? "SRNNF001" : "SRNNV001", cli.gen.outMargin);
+             nn.h1, nn.h2, nn.outDim, nn.featureVersion, nn.formatMagicTag(), cli.gen.outMargin);
     }
 
     if (stagedPrefixTb.isLoaded()) {
@@ -1231,9 +1237,9 @@ int main(int argc, char **argv) {
         fprintf(stderr, "Error loading --nn: %s\n", err.c_str());
         return 1;
       }
-      if (nn.isHorizonNormalized) {
-        fprintf(stderr,
-                "Error: --nn is an SRNNNF01 finite-horizon net (requires stationary SRNNN002)\n");
+      if (nn.isFiniteHorizon()) {
+        fprintf(stderr, "Error: --nn is an %s finite-horizon net (requires stationary SRNNN002)\n",
+                nn.formatMagicTag());
         return 1;
       }
       if (!nnbTb.isLoaded()) {
@@ -1345,9 +1351,9 @@ int main(int argc, char **argv) {
         fprintf(stderr, "Error loading --nn: %s\n", err.c_str());
         return 1;
       }
-      if (nn.isHorizonNormalized) {
-        fprintf(stderr,
-                "Error: --nn is an SRNNF001 finite-horizon net (requires stationary SRNNV001)\n");
+      if (nn.isFiniteHorizon()) {
+        fprintf(stderr, "Error: --nn is an %s finite-horizon net (requires stationary SRNNV001)\n",
+                nn.formatMagicTag());
         return 1;
       }
       if (!isRtTb && !fastTb.isLoaded()) {

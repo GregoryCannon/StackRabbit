@@ -612,7 +612,7 @@ expandCoreSiblings20(const std::vector<std::pair<BoardKey, uint32_t>> &rawEntrie
   const bool tbActive = (fastTb != nullptr && fastTb->isLoaded());
   const bool nnActive = (nn != nullptr
                          && nn->isLoaded()
-                         && !nn->isHorizonNormalized
+                         && !nn->isFiniteHorizon()
                          && nn->playMode == (IS_NNB_TB ? PlayMode::NoNextBox : PlayMode::NextBox));
   if (!tbActive && !nnActive) {
     return {};
@@ -1074,7 +1074,7 @@ mergeFilterAndCap20(std::vector<std::pair<BoardKey, uint32_t>> &rawEntries,
   double fhEmptyRef = 0.0;
   double fhNnDenom = 1.0;
   double fhErrScale = FH_DEFAULT_STAT_EMPTY_SCALE;
-  float fhScoreHorizon[3] = {};
+  float fhScoreHorizon[NN_HORIZON_DIM] = {};
   bool fhNnIsHorizon = false;
   if constexpr (IS_FH_TB) {
     if (tbActive && fastTb->hasLineCount(fhScoreLine)) {
@@ -1085,8 +1085,13 @@ mergeFilterAndCap20(std::vector<std::pair<BoardKey, uint32_t>> &rawEntries,
       fillFhHorizonFeatures(fhScoreLine, fastTb->terminalLines(), fhScoreHorizon);
     }
     if (nn != nullptr && nn->isLoaded()) {
-      fhNnIsHorizon = nn->isHorizonNormalized;
-      if (fhNnIsHorizon) {
+      fhNnIsHorizon = nn->isFiniteHorizon();
+      if (nn->isFhRawPoints) {
+        fhNnDenom = (fhEmptyRef > 0.0) ? (fhEmptyRef / FH_POINT_UNIT) : 1.0;
+        fhErrScale = (std::isfinite(fhStatScale) && fhStatScale > 0.0)
+                         ? fhStatScale
+                         : FH_DEFAULT_STAT_EMPTY_SCALE;
+      } else if (fhNnIsHorizon) {
         fhNnDenom = 1.0;
         fhErrScale = (std::isfinite(fhStatScale) && fhStatScale > 0.0)
                          ? fhStatScale
@@ -1108,16 +1113,16 @@ mergeFilterAndCap20(std::vector<std::pair<BoardKey, uint32_t>> &rawEntries,
       return false;
     }
     if constexpr (IS_RT_TB) {
-      return nnSupportsDasBuckets(*nn, rtK);
+      return !nn->isFiniteHorizon() && nnSupportsDasBuckets(*nn, rtK);
     } else if constexpr (IS_FH_TB) {
       if (!nnSupportsDasBuckets(*nn, rtK) || !(fhNnDenom > 0.0)) {
         return false;
       }
       return !tbActive || (fhEmptyRef > 0.0);
     } else if constexpr (IS_NNB_TB) {
-      return nn->playMode == PlayMode::NoNextBox && !nn->isHorizonNormalized;
+      return nn->playMode == PlayMode::NoNextBox && !nn->isFiniteHorizon();
     } else {
-      return nn->playMode == PlayMode::NextBox && !nn->isHorizonNormalized;
+      return nn->playMode == PlayMode::NextBox && !nn->isFiniteHorizon();
     }
   }();
   if (useNnErr && (scoreScored || scoreSibling || scoreFiller)) {
@@ -1495,7 +1500,7 @@ inline std::vector<BoardKey> generateStateSetNnb20(const StateGenConfig20 &cfg,
   const bool hasNn = (nn != nullptr
                       && nn->isLoaded()
                       && nn->playMode == PlayMode::NoNextBox
-                      && !nn->isHorizonNormalized);
+                      && !nn->isFiniteHorizon());
   const int gravity = getGravity20(cfg.level);
   const double gamma = hasTb ? fastTb->gamma() : cfg.gamma;
   const DiscountMode discMode = hasTb ? fastTb->discountMode() : DiscountMode::PerPiece;
@@ -1627,7 +1632,7 @@ expandCoreSiblingsRt20(const std::vector<std::pair<BoardKey, uint32_t>> &rawEntr
   }
   const bool tbActive = (rtTb != nullptr && rtTb->isLoaded());
   const int K = resolveRtDasBuckets(rtTb, nn);
-  const bool nnActive = (nn != nullptr && nnSupportsDasBuckets(*nn, K));
+  const bool nnActive = (nn != nullptr && !nn->isFiniteHorizon() && nnSupportsDasBuckets(*nn, K));
   if (!tbActive && !nnActive) {
     return {};
   }
@@ -1779,7 +1784,7 @@ generateStateSetRt20(const StateGenConfig20 &cfg, const IndexedDasRtTablebase *r
   const bool tbActive = (rtTb != nullptr && rtTb->isLoaded());
   const int K = detail::resolveRtDasBuckets(rtTb, nn);
   const int vpb = NUM_PIECES * K;
-  const bool nnActive = (nn != nullptr && nnSupportsDasBuckets(*nn, K));
+  const bool nnActive = (nn != nullptr && !nn->isFiniteHorizon() && nnSupportsDasBuckets(*nn, K));
   const int threads = std::max(1, cfg.numThreads);
   const StepDiscountTable20 disc =
       StepDiscountTable20::make(cfg.gamma, tbActive ? rtTb->discountMode() : DiscountMode::PerLine);
@@ -2030,7 +2035,7 @@ expandCoreSiblingsFhRt20(const std::vector<std::pair<BoardKey, uint32_t>> &rawEn
   const bool useNn =
       (nn != nullptr
        && nnSupportsDasBuckets(*nn, K)
-       && (nn->isHorizonNormalized || (std::isfinite(guideStatEmpty) && guideStatEmpty > 0.0)));
+       && (nn->isFiniteHorizon() || (std::isfinite(guideStatEmpty) && guideStatEmpty > 0.0)));
   int startDas[MAX_DAS_BUCKETS];
   for (int k = 0; k < K; ++k) {
     startDas[k] = dasBucketRepresentativeCharge(k, K);
@@ -2039,15 +2044,17 @@ expandCoreSiblingsFhRt20(const std::vector<std::pair<BoardKey, uint32_t>> &rawEn
   double rewByLc[5] = {};
   double emptyNextByLc[5] = {};
   double theoMaxByLc[5] = {};
-  float horizonByLc[5][3] = {};
+  float horizonByLc[5][NN_HORIZON_DIM] = {};
   for (int lc = 0; lc <= 4; ++lc) {
     rewByLc[lc] = fhRewardAtLines18Start(refLine, lc);
     const int nl = refLine + lc;
-    if (nl < terminalLines && fhTb.hasLineCount(nl)) {
-      const double ev = fhTb.emptyBoardValueAt(nl);
-      emptyNextByLc[lc] = (std::isfinite(ev) && ev > 0.0) ? ev : 0.0;
+    if (nl < terminalLines) {
       theoMaxByLc[lc] = fhTheoreticalMaxScore(nl, terminalLines, 0.0);
-      fillFhHorizonFeatures(nl, terminalLines, horizonByLc[lc]);
+      fillFhHorizonFeaturesWithTheoMax(nl, terminalLines, theoMaxByLc[lc], horizonByLc[lc]);
+      if (fhTb.hasLineCount(nl)) {
+        const double ev = fhTb.emptyBoardValueAt(nl);
+        emptyNextByLc[lc] = (std::isfinite(ev) && ev > 0.0) ? ev : 0.0;
+      }
     }
   }
 
@@ -2121,13 +2128,15 @@ expandCoreSiblingsFhRt20(const std::vector<std::pair<BoardKey, uint32_t>> &rawEn
               }
             }
 
-            if (useNn && fits && emptyNextByLc[lc] > 0.0) {
-              const float *hPtr = nn->isHorizonNormalized ? horizonByLc[lc] : nullptr;
+            if (useNn && fits && (nn->isFhRawPoints || emptyNextByLc[lc] > 0.0)) {
+              const float *hPtr = nn->isFiniteHorizon() ? horizonByLc[lc] : nullptr;
               const double nnVal =
                   evalNnNextPieceExpectedRt(*nn, afterRows, rngMode, c, K - 1, K, hPtr);
-              const double scalePts = nn->isHorizonNormalized
-                                          ? emptyNextByLc[lc]
-                                          : (emptyNextByLc[lc] / guideStatEmpty);
+              const double scalePts =
+                  nn->isFhRawPoints
+                      ? FH_POINT_UNIT
+                      : (nn->isHorizonNormalized ? emptyNextByLc[lc]
+                                                 : (emptyNextByLc[lc] / guideStatEmpty));
               const double qNn = rew + std::min(theoMaxByLc[lc], nnVal * scalePts);
               if (!haveNnBest || qNn > bestNnQ) {
                 haveNnBest = true;
@@ -2198,7 +2207,7 @@ inline void chooseFhExploreMove(
     }
   }
   if (useNnProbe) {
-    float childHorizon[3];
+    float childHorizon[NN_HORIZON_DIM];
     for (int i : order) {
       const int kb = bestBucketForCell[static_cast<size_t>(i)];
       if (cellIsGuidedOut[static_cast<size_t>(i)] != 0U) {
@@ -2216,7 +2225,7 @@ inline void chooseFhExploreMove(
           && nextLines <= fhMaxLine
           && cellFitsKey[static_cast<size_t>(i)] != 0U) {
         const double emptyNext = emptyByOff[static_cast<size_t>(nextLines - fhMinLine)];
-        if (emptyNext > 0.0) {
+        if (nn->isFhRawPoints || emptyNext > 0.0) {
           const bool topClear =
               ((afterRows[0] | afterRows[1] | afterRows[2]) & FULL_ROW_MASK) == 0U;
           const bool canSpawn = topClear
@@ -2224,14 +2233,16 @@ inline void chooseFhExploreMove(
                                                SPAWN_COL, PIECES_20[nextP].initialY, 0);
           if (canSpawn) {
             const float *hPtr = nullptr;
-            if (nn->isHorizonNormalized) {
+            if (nn->isFiniteHorizon()) {
               fillFhHorizonFeatures(nextLines, terminalLines, childHorizon);
               hPtr = childHorizon;
             }
             const double est = std::max(0.0, static_cast<double>(evalNnPieceBucket(
                                                  *nn, afterRows.data(), nextP, kb, K, hPtr)));
             const double scalePts =
-                nn->isHorizonNormalized ? emptyNext : (emptyNext / guideStatEmpty);
+                nn->isFhRawPoints
+                    ? FH_POINT_UNIT
+                    : (nn->isHorizonNormalized ? emptyNext : (emptyNext / guideStatEmpty));
             const double capPts = theoMaxByOff[static_cast<size_t>(nextLines - fhMinLine)];
             contPts = std::min(capPts, est * scalePts);
           }
@@ -2315,10 +2326,10 @@ generateStateSetFhRt20(const StateGenConfig20 &cfg, const IndexedFhDasTablebase 
       && prefixTb->emptyBoardValue() > 0.0) {
     guideStatEmpty = prefixTb->emptyBoardValue();
   }
-  if (hasGuide && !nn->isHorizonNormalized && !(guideStatEmpty > 0.0)) {
+  if (hasGuide && !nn->isFiniteHorizon() && !(guideStatEmpty > 0.0)) {
     guideStatEmpty = evalNnEmptyBoardExpectedRt(*nn, K, rngMode);
   }
-  const bool useGuide = hasGuide && (nn->isHorizonNormalized || guideStatEmpty > 0.0);
+  const bool useGuide = hasGuide && (nn->isFiniteHorizon() || guideStatEmpty > 0.0);
 
   const int lineSpan = fhMaxLine - fhMinLine + 1;
   std::vector<double> emptyByOff(static_cast<size_t>(lineSpan), 0.0);
@@ -2570,21 +2581,23 @@ generateStateSetFhRt20(const StateGenConfig20 &cfg, const IndexedFhDasTablebase 
                     qc[o] = rew + static_cast<double>(childRow[o]);
                   }
                 } else {
+                  const bool inSliceRange = (nextLines >= fhMinLine && nextLines <= fhMaxLine);
                   const double emptyNext =
-                      (nextLines >= fhMinLine && nextLines <= fhMaxLine)
-                          ? emptyByOff[static_cast<size_t>(nextLines - fhMinLine)]
-                          : 0.0;
+                      inSliceRange ? emptyByOff[static_cast<size_t>(nextLines - fhMinLine)] : 0.0;
                   // Gate NN continuation strictly on fitsKey (!fitsKey / >= 10 holes -> 0.0).
-                  if (useGuide && fitsKey && emptyNext > 0.0) {
+                  if (useGuide && fitsKey && (nn->isFhRawPoints || emptyNext > 0.0)) {
                     w.cellIsGuidedOut[static_cast<size_t>(i)] = 1;
                     const bool topClear =
                         ((afterRows[0] | afterRows[1] | afterRows[2]) & FULL_ROW_MASK) == 0U;
                     const Board20 bAfter =
                         topClear ? Board20::empty() : Board20::fromRows(afterRows.data());
+                    const double capNext =
+                        inSliceRange ? theoMaxByOff[static_cast<size_t>(nextLines - fhMinLine)]
+                                     : fhTheoreticalMaxScore(nextLines, terminalLines, 0.0);
                     detail::fillFhGuidedOutCellQ(
-                        *nn, afterRows.data(), K, nextLines, terminalLines, rew, emptyNext,
-                        theoMaxByOff[static_cast<size_t>(nextLines - fhMinLine)], guideStatEmpty,
-                        cfg.outMargin, topClear, bAfter, /*knownPiece=*/-1, /*knownCanSpawn=*/false,
+                        *nn, afterRows.data(), K, nextLines, terminalLines, rew, emptyNext, capNext,
+                        guideStatEmpty, cfg.outMargin, topClear, bAfter, /*knownPiece=*/-1,
+                        /*knownCanSpawn=*/false,
                         &w.inTbQ[static_cast<size_t>(i) * MAX_RT_VALUES_PER_BOARD],
                         &w.rawNnQ[static_cast<size_t>(i) * MAX_RT_VALUES_PER_BOARD]);
                   } else {

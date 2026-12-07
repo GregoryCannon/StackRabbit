@@ -293,9 +293,10 @@ int main(int argc, char **argv) {
       fprintf(stderr, "Error loading --boundary-nn: %s\n", err.c_str());
       return 1;
     }
-    if (boundaryNn.isHorizonNormalized) {
-      fprintf(stderr, "Error: --boundary-nn is an SRNNF001 finite-horizon net (requires stationary "
-                      "SRNNV001)\n");
+    if (boundaryNn.isFiniteHorizon()) {
+      fprintf(stderr,
+              "Error: --boundary-nn is an %s finite-horizon net (requires stationary SRNNV001)\n",
+              boundaryNn.formatMagicTag());
       return 1;
     }
     if (!das::nnLevelMatches(boundaryNn, cfg.base.level)) {

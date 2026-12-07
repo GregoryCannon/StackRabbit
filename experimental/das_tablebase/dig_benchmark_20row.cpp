@@ -1268,8 +1268,9 @@ int main(int argc, char **argv) {
         fprintf(stderr, "Error loading --nn: %s\n", err.c_str());
         return 1;
       }
-      if (nn.isHorizonNormalized) {
-        fprintf(stderr, "Error: --nn must be a stationary SRNNN002 net (got horizon-normalized)\n");
+      if (nn.isFiniteHorizon()) {
+        fprintf(stderr, "Error: --nn must be a stationary SRNNN002 net (got %s)\n",
+                nn.formatMagicTag());
         return 1;
       }
       if (nn.rngMode != tb.rngMode()) {
@@ -1385,8 +1386,9 @@ int main(int argc, char **argv) {
       fprintf(stderr, "Error loading --nn: %s\n", err.c_str());
       return 1;
     }
-    if (nn.isHorizonNormalized) {
-      fprintf(stderr, "Error: --nn must be a stationary SRNNV001 net (got SRNNF001)\n");
+    if (nn.isFiniteHorizon()) {
+      fprintf(stderr, "Error: --nn must be a stationary SRNNV001 net (got %s)\n",
+              nn.formatMagicTag());
       return 1;
     }
     if (nn.rngMode != tb.rngMode()) {
