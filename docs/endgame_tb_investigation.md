@@ -248,9 +248,9 @@ Run `npm run format_cpp`, `npm run cpp_test_unit`, `npm run precompute_static_li
 - [x] Pass default checks + parallel **3-reviewer gate (Logic, Perf & Scale, Readability)** (all HIGH/MEDIUM findings resolved and re-verified), and commit.
 
 ### Phase E4: Two-Part Pre-Solve Frontier Gate Tool (`probe_fh_frontier_20row`)
-- [ ] Implement `probe_fh_frontier_20row.cpp` (wired into local build + `remote_tb.sh`): Part A stratified 5,000-key `.graph.bin` off-policy 2-ply Bellman frontier audit (excluding training teacher keys) + Part B board-disjoint validation teacher decade/tier breakdown, 6-board aligned diagnostic table, and 3-line OOD monotonicity gate (exiting non-zero on gate failure).
-- [ ] Add unit tests in `das_tb_test.cpp` verifying reservoir-sampling determinism, training-key exclusion, and 2-ply Bellman reference parity.
-- [ ] Pass default checks + parallel **3-reviewer gate**, and commit.
+- [x] Implement `probe_fh_frontier_20row.cpp` (with `probe_fh_frontier_20row.hpp`, wired into local build + `remote_tb.sh`): Part A parallel wave-batched stratified `.graph.bin` off-policy 2-ply Bellman frontier audit (excluding training teacher keys) + Part B fused single-pass board-disjoint validation teacher decade/tier breakdown, 6-board sloped-well aligned diagnostic table, unconditional two-sided empty-board ceiling check, and clamped `E[max(0, V_nn)]` 3-line OOD monotonicity gate (exiting non-zero on gate failure).
+- [x] Add unit tests in `das_tb_test.cpp` verifying 1T == 4T reservoir-sampling determinism, training-key exclusion, 2-ply Bellman reference parity, two-sided empty-board ceiling pass/fail, fused Part B `SRNNF002`/`SRNNF001` parity, sloped canonical reference boards, and 3-line OOD monotonicity (including 7-output broadcast nets and clamped single-piece hallucination rejection).
+- [x] Pass default checks + parallel **3-reviewer gate (Logic, Perf & Scale, Readability)** + fresh independent final audit (all HIGH/MEDIUM findings resolved and re-verified), and commit.
 
 ---
 

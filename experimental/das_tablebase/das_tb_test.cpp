@@ -13,6 +13,7 @@
 #include "nnb_search_20row.hpp"
 #include "nnue_20row.hpp"
 #include "out_of_tb_teacher_20row.hpp"
+#include "probe_fh_frontier_20row.hpp"
 #include "rt_nn_boundary_20row.hpp"
 #include "solver_20row.hpp"
 #include "solver_fh_20row.hpp"
@@ -16313,5 +16314,464 @@ TEST_CASE("2D-stratified FH frontier teacher harvest, Tier 4 Bellman, ensemble l
     CHECK(std::isfinite(rep.all.childMae));
     CHECK(rep.tier[das::OUT_OF_TB_TIER_FRONTIER].children > 0U);
     CHECK(std::isfinite(rep.tier[das::OUT_OF_TB_TIER_FRONTIER].childMae));
+  }
+}
+
+TEST_CASE("Pre-solve FH frontier gate: canonical reference boards and 3-line OOD monotonicity") {
+  const auto refBoards = das::makeCanonicalFhReferenceBoards();
+  REQUIRE(refBoards.size() == 6U);
+  CHECK(das::fhProbeStratumForBoard(refBoards[0].rows.data()) == 0); // Empty: H=0, 0 holes
+  CHECK(das::fhProbeStratumForBoard(refBoards[4].rows.data()) == 4); // Low 1-Hole H=5: hBand=1, 1h
+
+  // Verify exact sloped Tetris well column profiles (docs/endgame_tb_investigation.md):
+  //   4-Well H=5: [5,5,4,4,4,4,4,4,4,0], 8-Well H=9: [9,9,8..8,0], 10-Well H=11: [11,11,10..10,0].
+  auto checkSlopedProfile = [](const std::array<uint16_t, das::BOARD_ROWS> &rows, int wellDepth) {
+    das::BoardKey bk{};
+    REQUIRE(das::encodeBoardKey(rows.data(), bk));
+    CHECK(das::boardKeyNumHoles(bk) == 0);
+    CHECK(das::boardKeySurfaceCol(bk, 0) == wellDepth + 1);
+    CHECK(das::boardKeySurfaceCol(bk, 1) == wellDepth + 1);
+    for (int c = 2; c <= 8; ++c) {
+      CHECK(das::boardKeySurfaceCol(bk, c) == wellDepth);
+    }
+    CHECK(das::boardKeySurfaceCol(bk, 9) == 0);
+  };
+  checkSlopedProfile(refBoards[1].rows, 4);
+  checkSlopedProfile(refBoards[2].rows, 8);
+  checkSlopedProfile(refBoards[3].rows, 10);
+
+  auto makeHeightLinearNet = [](float b1Val, float heightSlope, float b3Shift) {
+    das::TinyDasNet net;
+    net.initRandom(32, 16, das::RngMode::Nes, 5501ULL, 14, /*horizonNormalized=*/false,
+                   das::NN_FEATURE_VERSION_V4, das::PlayMode::NextBox, 19U, /*fhRawPoints=*/true);
+    std::fill(net.params.begin(), net.params.end(), 0.0f);
+    const size_t h1 = static_cast<size_t>(net.h1);
+    const size_t h2 = static_cast<size_t>(net.h2);
+    const size_t outDim = static_cast<size_t>(net.outDim);
+    // Keep unit 0 strictly inside ClippedReLU's linear [0, 1] region across H12/H14/H16.
+    net.params[net.offB1() + 0U] = b1Val;
+    net.params[net.offW1() + static_cast<size_t>(das::NN_FEAT_GLOBALS_OFF + 13) * h1 + 0U] =
+        heightSlope;
+    net.params[net.offW2() + 0U * h2 + 0U] = 1.0f;
+    for (size_t o = 0; o < outDim; ++o) {
+      net.params[net.offW3() + o * h2 + 0U] = 1.0f;
+      net.params[net.offB3() + o] = b3Shift;
+    }
+    return net;
+  };
+
+  // H12=0.6, H14=0.7, H16=0.8 -> unit 0 stays in [0.1, 0.4] (strictly decreasing in maxH).
+  const das::TinyDasNet n0 = makeHeightLinearNet(0.95f, -1.0f, 1.0f);
+  const das::TinyDasNet n1 = makeHeightLinearNet(0.92f, -1.0f, 0.9f);
+  const das::TinyDasNet n2 = makeHeightLinearNet(0.98f, -1.0f, 1.1f);
+  const das::TinyDasNet *ensPtrs[3] = {&n0, &n1, &n2};
+  das::FhBoundaryEnsemble ens{};
+  std::string err;
+  REQUIRE(das::validateFhBoundaryEnsemble(ensPtrs, 3, 19, 2, das::RngMode::Nes, ens, &err));
+
+  const std::vector<int> oodLines = {200, 214, 229};
+  const auto oodPass = das::checkFhOodMonotonicityGate(ens, oodLines, 230, das::RngMode::Nes);
+  CHECK(oodPass.allPassed);
+  CHECK(oodPass.rows.size() == oodLines.size() * 4U);
+
+  // Flip slope on member 1 only (with higher b3 so ENS_MIN stays governed by n0/n2):
+  // member 1 fails while members 0, 2, and ENS_MIN still pass.
+  const das::TinyDasNet nBad = makeHeightLinearNet(0.0f, +1.0f, 2.0f);
+  const das::TinyDasNet *badPtrs[3] = {&n0, &nBad, &n2};
+  das::FhBoundaryEnsemble badEns{};
+  REQUIRE(das::validateFhBoundaryEnsemble(badPtrs, 3, 19, 2, das::RngMode::Nes, badEns, &err));
+  const auto oodFail = das::checkFhOodMonotonicityGate(badEns, oodLines, 230, das::RngMode::Nes);
+  CHECK(!oodFail.allPassed);
+  for (const auto &r : oodFail.rows) {
+    if (r.memberIdx == 1) {
+      CHECK(!r.passed);
+    } else {
+      CHECK(r.passed);
+    }
+  }
+
+  // Solver-visible clamping `E[max(0, V_nn)]`:
+  //   - A net with H12 > 0 and negative raw values on H14/H16 (both clamped to 0) passes.
+  //   - A single-piece hallucination on H16 (+0.70 on piece 0 while other pieces are negative)
+  //     makes E[max(0, V_nn)] > 0 on H16 even if raw E[V_nn] < 0, and must FAIL.
+  {
+    // H12: 0.90-0.60-0.20 = +0.10, H14: 0.90-0.70-0.20 = 0.00, H16: 0.90-0.80-0.20 = -0.10.
+    das::TinyDasNet nClamp = makeHeightLinearNet(0.90f, -1.0f, -0.20f);
+    const auto oodClampPass = das::checkFhOodMonotonicityGate(das::makeSingleNetEnsemble(&nClamp),
+                                                              {229}, 230, das::RngMode::Nes);
+    CHECK(oodClampPass.allPassed);
+
+    // Inject a single-piece positive spike at H16 (piece 0 full-DAS bucket index 1) via a high-maxH
+    // unit firing only when maxH > 14 (ClippedReLU(maxH/20 - 0.72) = 0.08 at H16, 0 at H12/H14).
+    const size_t h1 = static_cast<size_t>(nClamp.h1);
+    const size_t h2 = static_cast<size_t>(nClamp.h2);
+    nClamp.params[nClamp.offB1() + 1U] = -0.72f;
+    nClamp.params[nClamp.offW1() + static_cast<size_t>(das::NN_FEAT_GLOBALS_OFF + 13) * h1 + 1U] =
+        1.0f;
+    nClamp.params[nClamp.offW2() + 1U * h2 + 1U] = 10.0f;
+    nClamp.params[nClamp.offW3() + static_cast<size_t>(das::rtValueIndex(0, 1, 2)) * h2 + 1U] =
+        1.0f; // piece 0 full-DAS jumps to +0.70 at H16 while pieces 1..6 stay at -0.10
+    const auto oodSpikeFail = das::checkFhOodMonotonicityGate(das::makeSingleNetEnsemble(&nClamp),
+                                                              {229}, 230, das::RngMode::Nes);
+    CHECK(!oodSpikeFail.allPassed);
+  }
+
+  // 7-output broadcast FH net (outDim == 7, numDasBuckets() == 1) must also evaluate and pass OOD.
+  {
+    das::TinyDasNet n7;
+    n7.initRandom(32, 16, das::RngMode::Nes, 5509ULL, 7, /*horizonNormalized=*/false,
+                  das::NN_FEATURE_VERSION_V4, das::PlayMode::NextBox, 19U, /*fhRawPoints=*/true);
+    std::fill(n7.params.begin(), n7.params.end(), 0.0f);
+    const size_t h1 = static_cast<size_t>(n7.h1);
+    const size_t h2 = static_cast<size_t>(n7.h2);
+    n7.params[n7.offB1() + 0U] = 0.95f;
+    n7.params[n7.offW1() + static_cast<size_t>(das::NN_FEAT_GLOBALS_OFF + 13) * h1 + 0U] = -1.0f;
+    n7.params[n7.offW2() + 0U * h2 + 0U] = 1.0f;
+    for (size_t o = 0; o < 7U; ++o) {
+      n7.params[n7.offW3() + o * h2 + 0U] = 1.0f;
+      n7.params[n7.offB3() + o] = 1.0f;
+    }
+    const auto ood7 = das::checkFhOodMonotonicityGate(das::makeSingleNetEnsemble(&n7), oodLines,
+                                                      230, das::RngMode::Nes);
+    CHECK(ood7.allPassed);
+  }
+}
+
+TEST_CASE("Pre-solve FH frontier gate: stratified graph reservoir, Bellman audit, ceiling gate, "
+          "and fused decade/tier val") {
+  namespace fs = std::filesystem;
+  const fs::path tmpDir = fs::temp_directory_path() / "sr_das_tb_fh_frontier_probe_test";
+  std::error_code ec;
+  fs::remove_all(tmpDir, ec);
+  fs::create_directories(tmpDir, ec);
+  struct TmpCleanup {
+    fs::path dir;
+    ~TmpCleanup() {
+      std::error_code e;
+      fs::remove_all(dir, e);
+    }
+  } cleanup{tmpDir};
+
+  das::MoveSearchConfig mc{};
+  mc.gravity = das::GRAVITY_L19;
+  mc.reactionTime = 18;
+  mc.enableQuicktaps = false;
+  const das::DasRtMoveTables tables(mc);
+  const std::vector<das::BoardKey> keys = makeFhSoftBoundaryFixtureKeys(tables);
+  REQUIRE(keys.size() >= 60U);
+
+  auto makeSrnnfNet = [](bool rawPts, float biasShift, float heightSlope, uint64_t seed) {
+    das::TinyDasNet net;
+    net.initRandom(64, 32, das::RngMode::Nes, seed, 14, /*horizonNormalized=*/!rawPts,
+                   das::NN_FEATURE_VERSION_V4, das::PlayMode::NextBox, 19U, /*fhRawPoints=*/rawPts);
+    for (int o = 0; o < 14; ++o) {
+      net.params[net.offB3() + static_cast<size_t>(o)] += biasShift;
+    }
+    net.params[net.offW1() + static_cast<size_t>(das::NN_FEAT_GLOBALS_OFF + 13) * 64U + 0U] +=
+        heightSlope;
+    return net;
+  };
+  const das::TinyDasNet n0 = makeSrnnfNet(true, 0.35f, -0.4f, 5601ULL);
+  const das::TinyDasNet n1 = makeSrnnfNet(true, 0.25f, -0.3f, 5602ULL);
+  const das::TinyDasNet n2 = makeSrnnfNet(true, 0.45f, -0.5f, 5603ULL);
+  const das::TinyDasNet *ensPtrs[3] = {&n0, &n1, &n2};
+  das::FhBoundaryEnsemble ens{};
+  std::string err;
+  REQUIRE(das::validateFhBoundaryEnsemble(ensPtrs, 3, 19, 2, das::RngMode::Nes, ens, &err));
+
+  // Solve compact 30-slice TB and persist its SRFHGR02 `.graph.bin`.
+  const std::string tbPath = (tmpDir / "probe_fh.tbs.bin").string();
+  const std::string graphPath = (tmpDir / "probe_geom.srfhgr02.bin").string();
+  das::SolveFhConfig20 solveCfg{};
+  solveCfg.levelBand = 19;
+  solveCfg.minLines = 200;
+  solveCfg.maxLines = 229;
+  solveCfg.terminalLines = 230;
+  solveCfg.numDasBuckets = 2;
+  solveCfg.rngMode = das::RngMode::Nes;
+  solveCfg.move = mc;
+  solveCfg.fhBoundaryMargin = 0.0;
+  solveCfg.fhBoundaryBands = 0;
+  solveCfg.graphCachePath = graphPath;
+  solveCfg.numThreads = 2;
+  solveCfg.verbose = false;
+  REQUIRE(
+      das::solveFh20(keys, solveCfg, tbPath, std::vector<const das::TinyDasNet *>{&n0, &n1, &n2})
+          .ok);
+  das::IndexedFhDasTablebase fhTb;
+  REQUIRE(fhTb.open(tbPath, &err));
+
+  // 1. Stratified SRFHGR02 reservoir sampling: 1T == 4T determinism, tiny targetKeys (< 12),
+  //    stratumSelected sum invariant, and strict training-key exclusion.
+  const auto samp1T =
+      das::sampleStratifiedOutKeysFromGraph(graphPath, fhTb.header(), 40U, 91000001ULL, nullptr, 1);
+  REQUIRE(samp1T.ok);
+  REQUIRE(samp1T.keys.size() >= 20U);
+  REQUIRE(samp1T.keys.size() <= 40U);
+  CHECK(samp1T.totalOutCellsScanned > 0ULL);
+  CHECK(std::is_sorted(samp1T.keys.begin(), samp1T.keys.end()));
+  CHECK(std::adjacent_find(samp1T.keys.begin(), samp1T.keys.end()) == samp1T.keys.end());
+
+  const auto samp4T =
+      das::sampleStratifiedOutKeysFromGraph(graphPath, fhTb.header(), 40U, 91000001ULL, nullptr, 4);
+  REQUIRE(samp4T.ok);
+  CHECK(samp1T.keys == samp4T.keys);
+  CHECK(samp1T.totalOutCellsScanned == samp4T.totalOutCellsScanned);
+  CHECK(samp1T.stratumSelected == samp4T.stratumSelected);
+
+  size_t stratumSum = 0;
+  int populatedStrata = 0;
+  for (int s = 0; s < das::FH_PROBE_NUM_STRATA; ++s) {
+    stratumSum += samp1T.stratumSelected[static_cast<size_t>(s)];
+    if (samp1T.stratumSelected[static_cast<size_t>(s)] > 0U) {
+      ++populatedStrata;
+    }
+  }
+  CHECK(stratumSum == samp1T.keys.size());
+  CHECK(populatedStrata >= 2);
+
+  const auto sampDiffSeed =
+      das::sampleStratifiedOutKeysFromGraph(graphPath, fhTb.header(), 40U, 91000002ULL, nullptr, 2);
+  REQUIRE(sampDiffSeed.ok);
+  CHECK(sampDiffSeed.keys != samp1T.keys);
+
+  // targetKeys < FH_PROBE_NUM_STRATA: zero-cap strata stay safe and stratumSelected sums to 5.
+  const auto sampTiny =
+      das::sampleStratifiedOutKeysFromGraph(graphPath, fhTb.header(), 5U, 91000003ULL, nullptr, 2);
+  REQUIRE(sampTiny.ok);
+  CHECK(sampTiny.keys.size() == 5U);
+  size_t tinySum = 0;
+  for (size_t c : sampTiny.stratumSelected) {
+    tinySum += c;
+  }
+  CHECK(tinySum == 5U);
+
+  for (const das::BoardKey &bk : samp1T.keys) {
+    uint16_t rows[das::BOARD_ROWS];
+    REQUIRE(das::decodeAndValidateBoardKey(bk, rows));
+    CHECK(das::fhProbeStratumForKey(bk) == das::fhProbeStratumForBoard(rows));
+    CHECK(!fhTb.contains(bk));
+  }
+
+  das::OutOfTbBoardKeySet excludeSet;
+  for (size_t i = 0; i < samp1T.keys.size(); i += 2U) {
+    uint16_t rows[das::BOARD_ROWS];
+    das::decodeBoardKey(samp1T.keys[i], rows);
+    excludeSet.insertRows(rows);
+  }
+  REQUIRE(excludeSet.size() >= 10U);
+  const auto sampExcl = das::sampleStratifiedOutKeysFromGraph(graphPath, fhTb.header(), 40U,
+                                                              91000001ULL, &excludeSet, 2);
+  REQUIRE(sampExcl.ok);
+  CHECK(sampExcl.excludedCandidateHits > 0ULL);
+  REQUIRE(!sampExcl.keys.empty());
+  for (const das::BoardKey &bk : sampExcl.keys) {
+    uint16_t rows[das::BOARD_ROWS];
+    das::decodeBoardKey(bk, rows);
+    CHECK(!excludeSet.containsRows(rows));
+  }
+
+  // 2. Part A exact 2-ply Bellman reference audit: 1T == 4T bit-exactness, independent brute-force
+  //    reference parity (including independent quantization), tail & ceiling gates.
+  const std::vector<int> auditSlices = {202, 213, 227};
+  constexpr double margin = 0.02;
+  const auto audit1T = das::auditFhFrontier2PlyBellman(sampExcl.keys, fhTb, ens, tables,
+                                                       auditSlices, margin, 1e9, 1, 1e9);
+  REQUIRE(audit1T.ok);
+  REQUIRE(audit1T.slices.size() == auditSlices.size());
+  CHECK(audit1T.tailPassed);
+  CHECK(audit1T.ceilingPassed);
+  CHECK(audit1T.pooled.count > 0U);
+  CHECK(!audit1T.pooled.anyNonFinite);
+
+  const auto audit4T = das::auditFhFrontier2PlyBellman(sampExcl.keys, fhTb, ens, tables,
+                                                       auditSlices, margin, 1e9, 4, 1e9);
+  REQUIRE(audit4T.ok);
+  CHECK(audit1T.pooled.count == audit4T.pooled.count);
+  CHECK(audit1T.pooled.bias == audit4T.pooled.bias);
+  CHECK(audit1T.pooled.mae == audit4T.pooled.mae);
+  CHECK(audit1T.pooled.p99 == audit4T.pooled.p99);
+  CHECK(audit1T.pooled.maxOver == audit4T.pooled.maxOver);
+  CHECK(audit1T.pooled.minUnder == audit4T.pooled.minUnder);
+
+  // Independent brute-force reference check on slice 213 (independent single-board quantization).
+  {
+    const auto transProb = das::detail::buildTransitionProbMatrix(fhTb.rngMode());
+    const int K = fhTb.numDasBuckets();
+    int startDas[das::MAX_DAS_BUCKETS];
+    for (int k = 0; k < K; ++k) {
+      startDas[k] = das::dasBucketRepresentativeCharge(k, K);
+    }
+    auto independentQuantPts = [&](const uint16_t rows[das::BOARD_ROWS], int line,
+                                   double outPts[das::MAX_RT_VALUES_PER_BOARD]) {
+      const double tMax = das::fhTheoreticalMaxScore(line, fhTb.terminalLines(), 0.0);
+      float hArr[1][das::NN_HORIZON_DIM] = {};
+      das::fillFhHorizonFeaturesWithTheoMax(line, fhTb.terminalLines(), tMax, hArr[0]);
+      const double rawMaxU = tMax / das::FH_POINT_UNIT;
+      uint8_t q8[das::MAX_RT_VALUES_PER_BOARD] = {};
+      das::evalFhEnsembleMultiHorizonQuant8(ens, rows, K, margin, hArr, &rawMaxU, 1, q8);
+      const auto os =
+          das::fhComputeFixedFhRawBoundaryScale(line, line, fhTb.terminalLines(), margin);
+      for (int o = 0; o < das::NUM_PIECES * K; ++o) {
+        outPts[o] = std::min(os.capPts, static_cast<double>(q8[o]) * os.scalePts);
+      }
+    };
+    das::RtDecisionWorkspace ws;
+    std::vector<double> refErrs;
+    for (const das::BoardKey &bk : sampExcl.keys) {
+      uint16_t rows[das::BOARD_ROWS];
+      das::decodeBoardKey(bk, rows);
+      const uint8_t spawnMask = das::computeSpawnClearMask20(rows);
+      if (spawnMask == 0U) {
+        continue;
+      }
+      double bPts[das::MAX_RT_VALUES_PER_BOARD];
+      independentQuantPts(rows, 213, bPts);
+      const das::Board20 board = das::Board20::fromRows(rows);
+      for (int c = 0; c < das::NUM_PIECES; ++c) {
+        if (((spawnMask >> c) & 1U) == 0U) {
+          continue;
+        }
+        ws.search(tables, board, c, startDas, K, false);
+        for (int i = 0; i < ws.numCells(); ++i) {
+          uint16_t ar[das::BOARD_ROWS];
+          const uint8_t lc = ws.computeAfterRows(board, c, i, ar);
+          const double rew = das::fhRewardAtLines18Start(213, lc);
+          const int nl = 213 + static_cast<int>(lc);
+          double *qc = ws.q(i);
+          if (nl >= fhTb.terminalLines()) {
+            for (int o = 0; o < das::NUM_PIECES * K; ++o) {
+              qc[o] = rew;
+            }
+          } else {
+            const int sr = (lc == 0) ? std::max(0, std::min(static_cast<int>(board.topNonEmptyRow),
+                                                            static_cast<int>(ws.cell(i).y)))
+                                     : 0;
+            das::BoardKey ak{};
+            float tbRow[das::MAX_RT_VALUES_PER_BOARD];
+            if (!das::encodeBoardKey(ar, ak, sr)) {
+              for (int o = 0; o < das::NUM_PIECES * K; ++o) {
+                qc[o] = rew;
+              }
+            } else if (fhTb.lookupSlice(nl, ak, tbRow)) {
+              for (int o = 0; o < das::NUM_PIECES * K; ++o) {
+                qc[o] = rew + std::max(0.0, static_cast<double>(tbRow[o]));
+              }
+            } else {
+              double childPts[das::MAX_RT_VALUES_PER_BOARD];
+              independentQuantPts(ar, nl, childPts);
+              for (int o = 0; o < das::NUM_PIECES * K; ++o) {
+                qc[o] = rew + childPts[o];
+              }
+            }
+          }
+        }
+        for (int k = 0; k < K; ++k) {
+          const auto ch = ws.chooseAction(k, K, transProb[static_cast<size_t>(c)]);
+          const double vRef = ch.any ? std::max(0.0, ch.value) : 0.0;
+          const int o = das::rtValueIndex(c, k, K);
+          refErrs.push_back(bPts[o] - vRef);
+        }
+      }
+    }
+    const auto refStats = das::summarizeSignedErrors(refErrs);
+    REQUIRE(audit1T.slices[1].lineCount == 213);
+    const auto &got213 = audit1T.slices[1].stats;
+    REQUIRE(got213.count == refStats.count);
+    CHECK(std::abs(got213.bias - refStats.bias) < 1e-6);
+    CHECK(std::abs(got213.mae - refStats.mae) < 1e-6);
+    CHECK(std::abs(got213.p99 - refStats.p99) < 1e-6);
+    CHECK(std::abs(got213.maxOver - refStats.maxOver) < 1e-6);
+    CHECK(std::abs(got213.minUnder - refStats.minUnder) < 1e-6);
+  }
+
+  // Tight p99 ceiling below observed p99 must flip tailPassed to false.
+  REQUIRE(audit1T.pooled.p99 > 2.0);
+  const double tightLimit = audit1T.pooled.p99 - 1.0;
+  const auto auditTight = das::auditFhFrontier2PlyBellman(sampExcl.keys, fhTb, ens, tables,
+                                                          auditSlices, margin, tightLimit, 2);
+  REQUIRE(auditTight.ok);
+  CHECK(!auditTight.tailPassed);
+
+  // Two-sided empty-board ceiling gate: inflated net & NaN net must FAIL (not tautologically pass).
+  {
+    das::TinyDasNet nInflated = n0;
+    for (int o = 0; o < 14; ++o) {
+      nInflated.params[nInflated.offB3() + static_cast<size_t>(o)] += 25.0f; // +900k pts (> theo)
+    }
+    const auto ceilInfl = das::checkFhEmptyBoardCeiling(das::makeSingleNetEnsemble(&nInflated),
+                                                        fhTb, auditSlices, 0.0, 1500.0);
+    CHECK(!ceilInfl.allPassed);
+
+    das::TinyDasNet nNan = n0;
+    nNan.params[nNan.offB3() + 1U] = std::numeric_limits<float>::quiet_NaN();
+    const auto ceilNan = das::checkFhEmptyBoardCeiling(das::makeSingleNetEnsemble(&nNan), fhTb,
+                                                       auditSlices, 0.0, 1500.0);
+    CHECK(!ceilNan.allPassed);
+  }
+
+  // 3. Part B fused evaluator (`evaluateFhValTeacherEnsembleAndMembers`) & wrapper parity +
+  //    SRNNF001 horizon-normalized Part A & Part B coverage.
+  {
+    das::FhHarvestRunConfig hCfg{};
+    hCfg.outMargin = 0.02;
+    hCfg.allOutMargin = 0.0;
+    hCfg.numDecisions = 24;
+    hCfg.maxGames = 40;
+    hCfg.maxPerBand = 2;
+    hCfg.offPolicyFrac = 0.50;
+    hCfg.tier2Ply3K2 = 2;
+    hCfg.seed = 92000123ULL;
+    hCfg.threads = 2;
+    hCfg.verbose = false;
+    const auto harv = das::runHarvestFhRt20(fhTb, ens, hCfg);
+    REQUIRE(harv.ok);
+    REQUIRE(!harv.dataset.decisions.empty());
+
+    std::vector<das::LabeledDecision20> unusedTrain, valLabeled;
+    std::vector<uint8_t> valTiers;
+    REQUIRE(das::splitOutOfTbTeacherToLabeledFh(harv.dataset, fhTb, /*valMod=*/1U, unusedTrain,
+                                                valLabeled, &valTiers, nullptr, &err,
+                                                /*rawPointTargets=*/true));
+    const auto fused1T =
+        das::evaluateFhValTeacherEnsembleAndMembers(ens, fhTb, valLabeled, valTiers, 1);
+    const auto fused4T =
+        das::evaluateFhValTeacherEnsembleAndMembers(ens, fhTb, valLabeled, valTiers, 4);
+    REQUIRE(!fused1T.anyNonFinite);
+    REQUIRE(fused1T.ensembleMin.all.children > 0U);
+    REQUIRE(fused1T.members.size() == 3U);
+    CHECK(std::abs(fused1T.ensembleMin.all.childMae - fused4T.ensembleMin.all.childMae) < 1e-6);
+    CHECK(std::abs(fused1T.ensembleMin.all.childBias - fused4T.ensembleMin.all.childBias) < 1e-6);
+    CHECK(fused1T.ensembleMin.bandMetrics.size() == 3U);
+    CHECK(fused1T.ensembleMin.tier[das::OUT_OF_TB_TIER_FRONTIER].children > 0U);
+
+    // Wrapper parity + out-of-range memberIdx returns empty report.
+    const auto wrapEns = das::evaluateFhValTeacherPoints(ens, -1, fhTb, valLabeled, valTiers, 2);
+    CHECK(std::abs(wrapEns.all.childMae - fused1T.ensembleMin.all.childMae) < 1e-6);
+    const auto wrapM1 = das::evaluateFhValTeacherPoints(ens, 1, fhTb, valLabeled, valTiers, 2);
+    CHECK(std::abs(wrapM1.all.childMae - fused1T.members[1].all.childMae) < 1e-6);
+    const auto wrapOob = das::evaluateFhValTeacherPoints(ens, 3, fhTb, valLabeled, valTiers, 2);
+    CHECK(wrapOob.all.children == 0U);
+    CHECK(wrapOob.all.decisions == 0U);
+
+    // SRNNF001 (horizon-normalized) Part A + Part B + Ceiling coverage.
+    const das::TinyDasNet nNorm = makeSrnnfNet(false, 0.4f, -0.3f, 5701ULL);
+    const auto normEns = das::makeSingleNetEnsemble(&nNorm);
+    const auto normAudit = das::auditFhFrontier2PlyBellman(sampExcl.keys, fhTb, normEns, tables,
+                                                           {213}, 0.02, 1e9, 2, 1e9);
+    REQUIRE(normAudit.ok);
+    CHECK(!normAudit.pooled.anyNonFinite);
+    CHECK(normAudit.pooled.count > 0U);
+
+    std::vector<das::LabeledDecision20> unusedNormTrain, valNormLabeled;
+    std::vector<uint8_t> valNormTiers;
+    REQUIRE(das::splitOutOfTbTeacherToLabeledFh(harv.dataset, fhTb, /*valMod=*/1U, unusedNormTrain,
+                                                valNormLabeled, &valNormTiers, nullptr, &err,
+                                                /*rawPointTargets=*/false));
+    const auto normRep =
+        das::evaluateFhValTeacherEnsembleAndMembers(normEns, fhTb, valNormLabeled, valNormTiers, 2);
+    CHECK(!normRep.anyNonFinite);
+    CHECK(normRep.ensembleMin.all.children > 0U);
+    CHECK(std::isfinite(normRep.ensembleMin.all.childMae));
   }
 }

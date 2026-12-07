@@ -423,6 +423,7 @@ specs=(
   "experimental/das_tablebase/harvest_out_of_tb_teacher_20row.cpp:build/harvest_out_of_tb_teacher_20row"
   "experimental/das_tablebase/dig_benchmark_20row.cpp:build/dig_benchmark_20row"
   "experimental/das_tablebase/fh_shootout_20row.cpp:build/fh_shootout_20row"
+  "experimental/das_tablebase/probe_fh_frontier_20row.cpp:build/probe_fh_frontier_20row"
 )
 
 max_jobs="$(nproc)"
