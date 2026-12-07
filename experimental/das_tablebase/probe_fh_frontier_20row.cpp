@@ -379,8 +379,10 @@ void printCeilingReport(const das::FhCeilingGateResult &ceilRes, double maxEmpty
 }
 
 void printOodGateReport(const das::FhOodGateResult &ood) {
-  printf("\n  3-Line OOD Monotonicity Gate (clamped E[max(0, V_nn)], clean_H12 > clean_H14 >= "
-         "clean_H16):\n");
+  printf("\n  3-Line OOD Gate (clamped E[max(0, V_nn)], H8 > H12/H14, decay tol=%.3f, "
+         "dead caps H14<=%.2f/%.2f H16<=%.2f/%.2f):\n",
+         das::FH_OOD_INVERSION_TOL, das::FH_OOD_MEMBER_H14_CAP, das::FH_OOD_ENS_H14_CAP,
+         das::FH_OOD_MEMBER_H16_CAP, das::FH_OOD_ENS_H16_CAP);
   for (const auto &r : ood.rows) {
     char who[16];
     if (r.memberIdx < 0) {
@@ -388,8 +390,8 @@ void printOodGateReport(const das::FhOodGateResult &ood) {
     } else {
       std::snprintf(who, sizeof(who), "MEMBER_%d", r.memberIdx);
     }
-    printf("    L=%3d %s | H12=%.4f  H14=%.4f  H16=%.4f  [%s]\n", r.lineCount, who, r.h12, r.h14,
-           r.h16, r.passed ? "PASS" : "FAIL");
+    printf("    L=%3d %s | H8=%.4f  H12=%.4f  H14=%.4f  H16=%.4f  [%s]\n", r.lineCount, who, r.h8,
+           r.h12, r.h14, r.h16, r.passed ? "PASS" : "FAIL");
   }
 }
 

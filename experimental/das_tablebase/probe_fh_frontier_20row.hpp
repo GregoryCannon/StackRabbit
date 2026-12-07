@@ -36,6 +36,11 @@ inline constexpr int FH_PROBE_NUM_STRATA = FH_PROBE_HEIGHT_BANDS * FH_PROBE_HOLE
 inline constexpr size_t FH_PROBE_DEFAULT_KEYS = 5000U;
 inline constexpr double FH_PROBE_DEFAULT_MAX_P99_OVER_PTS = 12000.0;
 inline constexpr double FH_PROBE_DEFAULT_MAX_EMPTY_OVER_PTS = 1500.0;
+inline constexpr double FH_OOD_INVERSION_TOL = 0.025; // ~900 pts in SRNNF002
+inline constexpr double FH_OOD_MEMBER_H14_CAP = 0.20; // ~7,200 pts in SRNNF002
+inline constexpr double FH_OOD_MEMBER_H16_CAP = 0.15; // ~5,400 pts in SRNNF002
+inline constexpr double FH_OOD_ENS_H14_CAP = 0.10;    // ~3,600 pts in SRNNF002
+inline constexpr double FH_OOD_ENS_H16_CAP = 0.06;    // ~2,160 pts in SRNNF002
 
 struct FhProbeBoardKeyHash {
   size_t operator()(BoardKey k) const noexcept { return static_cast<size_t>(hashBoardKeySlot(k)); }
@@ -1387,7 +1392,8 @@ inline std::array<CanonicalRefBoard, 6> makeCanonicalFhReferenceBoards() noexcep
 struct FhOodCheckRow {
   int lineCount = 0;
   int memberIdx = -1; // -1 = ensemble minimum, 0..M-1 = individual member
-  double h12 = 0.0;   // solver-visible E[max(0, V_nn)] in native network output units
+  double h8 = 0.0;    // solver-visible E[max(0, V_nn)] in native network output units
+  double h12 = 0.0;
   double h14 = 0.0;
   double h16 = 0.0;
   bool passed = false;
@@ -1398,9 +1404,12 @@ struct FhOodGateResult {
   std::vector<FhOodCheckRow> rows;
 };
 
-// Checks 3-line OOD monotonicity (`clean_H12 > clean_H14 >= clean_H16`) on every ensemble member
-// and on the ensemble minimum using solver-visible clamped `E[max(0, V_nn)]` in native network
-// output units (failing immediately on any non-finite output).
+// Checks 3-line OOD health on every ensemble member and on the ensemble minimum using
+// solver-visible clamped `E[max(0, V_nn)]` in native network output units:
+//   1. Alive beats marginal/dead strictly: `clean_H8 > clean_H12` and `clean_H8 > clean_H14`.
+//   2. Monotonic decay within noise tolerance: `clean_H12 + tol >= clean_H14` and
+//      `clean_H14 + tol >= clean_H16` (avoiding false fails on ~0-value dead-ReLU ties).
+//   3. Dead-stack ceiling on exact-0 L19 boards: `clean_H14 <= h14Cap` and `clean_H16 <= h16Cap`.
 inline FhOodGateResult checkFhOodMonotonicityGate(const FhBoundaryEnsemble &ensemble,
                                                   const std::vector<int> &lines, int terminalLines,
                                                   RngMode rngMode) {
@@ -1409,6 +1418,7 @@ inline FhOodGateResult checkFhOodMonotonicityGate(const FhBoundaryEnsemble &ense
     res.allPassed = false;
     return res;
   }
+  const auto b8 = makeCleanWellBoard(8);
   const auto b12 = makeCleanWellBoard(12);
   const auto b14 = makeCleanWellBoard(14);
   const auto b16 = makeCleanWellBoard(16);
@@ -1437,14 +1447,21 @@ inline FhOodGateResult checkFhOodMonotonicityGate(const FhBoundaryEnsemble &ense
     FhOodCheckRow r{};
     r.lineCount = lineCount;
     r.memberIdx = memberIdx;
+    r.h8 = evalClampedExpected(e, b8, h);
     r.h12 = evalClampedExpected(e, b12, h);
     r.h14 = evalClampedExpected(e, b14, h);
     r.h16 = evalClampedExpected(e, b16, h);
-    r.passed = std::isfinite(r.h12)
-               && std::isfinite(r.h14)
-               && std::isfinite(r.h16)
-               && (r.h12 > r.h14)
-               && (r.h14 >= r.h16);
+    const double h14Cap = (memberIdx < 0) ? FH_OOD_ENS_H14_CAP : FH_OOD_MEMBER_H14_CAP;
+    const double h16Cap = (memberIdx < 0) ? FH_OOD_ENS_H16_CAP : FH_OOD_MEMBER_H16_CAP;
+    const bool allFin =
+        std::isfinite(r.h8) && std::isfinite(r.h12) && std::isfinite(r.h14) && std::isfinite(r.h16);
+    r.passed = allFin
+               && (r.h8 > r.h12)
+               && (r.h8 > r.h14)
+               && (r.h12 + FH_OOD_INVERSION_TOL >= r.h14)
+               && (r.h14 + FH_OOD_INVERSION_TOL >= r.h16)
+               && (r.h14 <= h14Cap)
+               && (r.h16 <= h16Cap);
     if (!r.passed) {
       res.allPassed = false;
     }

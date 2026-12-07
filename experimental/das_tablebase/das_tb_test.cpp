@@ -16360,10 +16360,11 @@ TEST_CASE("Pre-solve FH frontier gate: canonical reference boards and 3-line OOD
     return net;
   };
 
-  // H12=0.6, H14=0.7, H16=0.8 -> unit 0 stays in [0.1, 0.4] (strictly decreasing in maxH).
-  const das::TinyDasNet n0 = makeHeightLinearNet(0.95f, -1.0f, 1.0f);
-  const das::TinyDasNet n1 = makeHeightLinearNet(0.92f, -1.0f, 0.9f);
-  const das::TinyDasNet n2 = makeHeightLinearNet(0.98f, -1.0f, 1.1f);
+  // H8=0.4, H12=0.6, H14=0.7, H16=0.8 -> unit 0 stays positive and decreasing into dead H14/H16:
+  //   n0: H8=0.35, H12=0.15, H14=0.05, H16=0.00 (all <= dead caps).
+  const das::TinyDasNet n0 = makeHeightLinearNet(0.75f, -1.0f, 0.0f);
+  const das::TinyDasNet n1 = makeHeightLinearNet(0.74f, -1.0f, 0.0f);
+  const das::TinyDasNet n2 = makeHeightLinearNet(0.76f, -1.0f, 0.0f);
   const das::TinyDasNet *ensPtrs[3] = {&n0, &n1, &n2};
   das::FhBoundaryEnsemble ens{};
   std::string err;
@@ -16376,7 +16377,7 @@ TEST_CASE("Pre-solve FH frontier gate: canonical reference boards and 3-line OOD
 
   // Flip slope on member 1 only (with higher b3 so ENS_MIN stays governed by n0/n2):
   // member 1 fails while members 0, 2, and ENS_MIN still pass.
-  const das::TinyDasNet nBad = makeHeightLinearNet(0.0f, +1.0f, 2.0f);
+  const das::TinyDasNet nBad = makeHeightLinearNet(0.0f, +1.0f, 0.5f);
   const das::TinyDasNet *badPtrs[3] = {&n0, &nBad, &n2};
   das::FhBoundaryEnsemble badEns{};
   REQUIRE(das::validateFhBoundaryEnsemble(badPtrs, 3, 19, 2, das::RngMode::Nes, badEns, &err));
@@ -16390,19 +16391,36 @@ TEST_CASE("Pre-solve FH frontier gate: canonical reference boards and 3-line OOD
     }
   }
 
-  // Solver-visible clamping `E[max(0, V_nn)]`:
-  //   - A net with H12 > 0 and negative raw values on H14/H16 (both clamped to 0) passes.
-  //   - A single-piece hallucination on H16 (+0.70 on piece 0 while other pieces are negative)
-  //     makes E[max(0, V_nn)] > 0 on H16 even if raw E[V_nn] < 0, and must FAIL.
+  // Dead-ReLU flat floor at H12..H16 (H8=0.23 > H12=H14=H16=0.03) must PASS (no false failure on
+  // dead-stack ties), while an inflated dead stack (H14=0.30, H16=0.20, even though monotone)
+  // must FAIL the dead-stack ceiling!
   {
-    // H12: 0.90-0.60-0.20 = +0.10, H14: 0.90-0.70-0.20 = 0.00, H16: 0.90-0.80-0.20 = -0.10.
+    // H8=0.4 -> ReLU(0.60-0.40)+0.03 = 0.23; H12/H14/H16 -> ReLU(<=0)+0.03 = 0.03.
+    const das::TinyDasNet nDeadFloor = makeHeightLinearNet(0.60f, -1.0f, 0.03f);
+    CHECK(das::checkFhOodMonotonicityGate(das::makeSingleNetEnsemble(&nDeadFloor), {229}, 230,
+                                          das::RngMode::Nes)
+              .allPassed);
+
+    // Monotone but inflated dead stacks: H8=0.60, H12=0.40, H14=0.30 (>0.20 cap), H16=0.20 (>0.15).
+    const das::TinyDasNet nInflDead = makeHeightLinearNet(1.00f, -1.0f, 0.0f);
+    CHECK(!das::checkFhOodMonotonicityGate(das::makeSingleNetEnsemble(&nInflDead), {200}, 230,
+                                           das::RngMode::Nes)
+               .allPassed);
+  }
+
+  // Solver-visible clamping `E[max(0, V_nn)]`:
+  //   - A net with H8 > H12 > 0 and negative raw values on H14/H16 (both clamped to 0) passes.
+  //   - A single-piece hallucination on H16 (+0.70 on piece 0 while other pieces are negative)
+  //     makes E[max(0, V_nn)] = +0.10 > H14 + tol on H16 even if raw E[V_nn] < 0, and must FAIL.
+  {
+    // H8=+0.30, H12=+0.10, H14=0.00, H16=-0.10.
     das::TinyDasNet nClamp = makeHeightLinearNet(0.90f, -1.0f, -0.20f);
     const auto oodClampPass = das::checkFhOodMonotonicityGate(das::makeSingleNetEnsemble(&nClamp),
                                                               {229}, 230, das::RngMode::Nes);
     CHECK(oodClampPass.allPassed);
 
     // Inject a single-piece positive spike at H16 (piece 0 full-DAS bucket index 1) via a high-maxH
-    // unit firing only when maxH > 14 (ClippedReLU(maxH/20 - 0.72) = 0.08 at H16, 0 at H12/H14).
+    // unit firing only when maxH > 14 (ReLU(maxH/20 - 0.72) = 0.08 at H16, 0 at H8/H12/H14).
     const size_t h1 = static_cast<size_t>(nClamp.h1);
     const size_t h2 = static_cast<size_t>(nClamp.h2);
     nClamp.params[nClamp.offB1() + 1U] = -0.72f;
@@ -16424,12 +16442,12 @@ TEST_CASE("Pre-solve FH frontier gate: canonical reference boards and 3-line OOD
     std::fill(n7.params.begin(), n7.params.end(), 0.0f);
     const size_t h1 = static_cast<size_t>(n7.h1);
     const size_t h2 = static_cast<size_t>(n7.h2);
-    n7.params[n7.offB1() + 0U] = 0.95f;
+    n7.params[n7.offB1() + 0U] = 0.75f;
     n7.params[n7.offW1() + static_cast<size_t>(das::NN_FEAT_GLOBALS_OFF + 13) * h1 + 0U] = -1.0f;
     n7.params[n7.offW2() + 0U * h2 + 0U] = 1.0f;
     for (size_t o = 0; o < 7U; ++o) {
       n7.params[n7.offW3() + o * h2 + 0U] = 1.0f;
-      n7.params[n7.offB3() + o] = 1.0f;
+      n7.params[n7.offB3() + o] = 0.0f;
     }
     const auto ood7 = das::checkFhOodMonotonicityGate(das::makeSingleNetEnsemble(&n7), oodLines,
                                                       230, das::RngMode::Nes);
