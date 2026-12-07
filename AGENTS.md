@@ -61,6 +61,13 @@ rebuilding on disk does not update it. Rebuild and restart `live_game_server`
   Whenever a review (code or plan) leads to a substantial redesign, audit the revised
   design with a **fresh** independent reviewer subagent rather than asking the reviewer
   that proposed the redesign to sign off on its own work.
+- **Subagent search & lifecycle hygiene.** Never run recursive `grep`/`find` over
+  `experimental/das_tablebase/` without excluding `data/` (use `git grep`, `rg`, or
+  explicit globs like `experimental/das_tablebase/*.{hpp,cpp,sh}` — `data/` holds
+  hundreds of GB of binary tablebases/graphs that hang recursive `grep` and leave
+  subagents stuck in `waiting_for_dependents`). Include this reminder in reviewer
+  subagent prompts, and terminate completed one-shot `research` subagents via
+  `manage_subagents` once their review is digested (or at phase closeout).
 - **Mandatory Section 0 pre-flight check before any tablebase run (interactive or autonomous).**
   Before proposing or launching any `generate_20row`, `solve_20row`, `solve_rt_20row`,
   `solve_fh_20row`, `train_nn_20row`, `harvest_out_of_tb_teacher_20row`, `fh_shootout_20row`,
@@ -151,6 +158,6 @@ You will often to be asked to work autonomously. When doing so, you should alway
 
 - Always run code review agents after every major code change
 - Before launching any long-running or compute-heavy multi-step autonomous run (e.g., multi-stage training/solve pipelines or remote cloud jobs), launch **3 independent read-only review subagents in parallel** to verify: (1) **Logic & compliance** — the plan is sound and satisfies all documented invariants (including Section 0), (2) **Efficiency** — the plan is time- and compute-efficient with no unnecessary or redundant stages, and (3) **Script & CLI correctness** — any chained scripts or remote `tmux` commands are verified against actual binary flags, quoting, exit-code propagation, and gate assertions. Fix HIGH/MEDIUM findings before launching (and if findings trigger a substantial redesign, audit the revised plan with a fresh reviewer).
-- Run a 60 minute timer and provide text updates on the current in-progress work, as well as an updated ETA for the current step and the overall project. Each time you give an update, check for stale background processes that should be killed.
+- Run a 60 minute timer and provide text updates on the current in-progress work, as well as an updated ETA for the current step and the overall project. Each time you give an update (and before ending the session), check `manage_task(list)` and `manage_subagents(list)` to kill any stale background processes or finished one-shot subagents.
 - If a job fails or produces unexpected results, pause and brainstorm why it failed; don't simply retry it and brute force through the step. Fix any related tooling and make sure the system is resilient against the root cause of the mistake.
 - Never discard expensive computation results. Any stage that takes more than a few minutes and produces resumable/additive outputs (state sets, checkpoints, training datasets) must persist its output before exiting non-zero to halt downstream stages — never throw away completed work just to fail fast.
