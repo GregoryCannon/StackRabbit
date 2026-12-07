@@ -224,7 +224,7 @@ Every design change in this plan maps directly to one of the four confirmed root
 
 ---
 
-## 8. Phased Engineering Plan (Small, Independently Revertible Steps)
+## 8. Phased Engineering Plan (Endgame Phases E1–E4: Small, Independently Revertible Steps)
 
 Run `npm run format_cpp`, `npm run cpp_test_unit`, `npm run precompute_static_lint`, and `das_tb_test` (`-Wall -Wextra -Werror` and `-DNDEBUG -fsyntax-only`) after **every** step, and obtain parallel **3-reviewer sign-off (Logic, Perf & Scale, Readability)** before advancing. Keep `git diff --stat -- src/` empty.
 
@@ -254,7 +254,7 @@ Run `npm run format_cpp`, `npm run cpp_test_unit`, `npm run precompute_static_li
 
 ---
 
-## 9. Cloud Execution & Validation Plan (Hetzner CCX43: 16 Threads, 61 GB RAM, 338 GB NVMe)
+## 9. Cloud Execution & Validation Plan (Endgame Phases E5–E9 — Hetzner CCX43: 16 Threads, 61 GB RAM, 338 GB NVMe)
 
 ### 9.1 Section 0 Pre-Flight Check & Disjoint Seed Schedule
 - **Strict Regime Isolation:** Every step operates strictly inside Next-Box Level 19–29 finite-horizon (lines 200..229, terminal 0.0 at line 230, K = 2, 18-frame reaction time, 7.5 Hz pure delayed auto-shift). Stationary Level 19 (`rt2_15m.tb.bin` + `l19_dig_r3_v3_256_d05.nn.bin`) is used **only** as `--prefix-tb` / `--prefix-nn` to warm rollouts up to line 200 — never as a solver boundary, `--init-nn`, or `--guide-nn`.
@@ -265,49 +265,49 @@ Run `npm run format_cpp`, `npm run cpp_test_unit`, `npm run precompute_static_li
   - Teacher harvests (16k train / 2.4k board-disjoint val): 70M / 75M (Round 2), 71M / 76M (Round 3), 72M / 77M (Final).
   - Clean on-policy 15M state refresh (`generate_20row`): 12,000,000.
   - Soft-MC: 90,000,000; paired 200 → 230 validation shootouts: 31,000,000 (and 31,500,000 quick checks); Full 18 → 29 validation: 30,000,000; held-out 700,000 **untouched**.
-- **Pre-Launch Autonomous Gate ([AGENTS.md](../AGENTS.md)):** `experimental/das_tablebase/run_endgame_v2_pipeline.sh` encodes Phases R1–R5 with durable `.done` stamps, Section 0 health/OOD/steps/spire gates, and disk cleanup, and has passed the 3-reviewer gate (**Logic & Section 0**, **Efficiency**, **Script & CLI Correctness**).
+- **Pre-Launch Autonomous Gate ([AGENTS.md](../AGENTS.md)):** `experimental/das_tablebase/run_endgame_v2_pipeline.sh` encodes Endgame Phases E5–E9 with durable `.done` stamps, Section 0 health/OOD/steps/spire gates, and disk cleanup, and has passed the 3-reviewer gate (**Logic & Section 0**, **Efficiency**, **Script & CLI Correctness**).
 
 ### 9.2 Same-Host CCX43 Time Estimates (Anchored on [time_estimation.md](time_estimation.md) & Step 5.3f Logs)
 
 | Phase & Step | Units × Measured CCX43 (16T) Rate | Est. Wall Time | Log / Anchor Source |
 |---|---|---:|---|
-| **R1:** V_out = 0 solve (15M × 30 slices, fresh on VM) | 13.7m graph + 17.0m sweep (faster than uploading 12.8 GB) | **30.8m** | `f1a_solve.log` (1,845.5s) |
-| **R1:** K = 3 cold 50-ep clean `SRNNF002` models | 3 seeds × 10.2m (`selectBest` = 1) | **30.6m** | `f3_r2_nn.log` (611.6s) |
-| **R2:** 1st `SRFHGR02` 94.3 GB geometry graph build | 1 build × 13.7m | **13.7m** | `f3_r2_solve.log` (823.2s) |
-| **R2:** 2 climb rounds — teacher harvests (train + val) | 2 rounds × (18.4k × ~1.05m / 1k w/ K = 3 leaves) | **~38.0m** | `f5_s5_t3.log` (13.0m / 16k 1-net) |
-| **R2:** 2 climb rounds — K = 3 train (35 ep + 15 ep polish) | 2 rounds × 3 seeds × (6.4m + 3.0m, `selectBest` = 0) | **56.4m** | `f5_s2_nn1.log` (439s/40ep), `f5_s8d` (227s/20ep) |
-| **R2:** 2 climb rounds — `probe_fh_frontier_20row` gates | 2 rounds × ~3.0m (*unmeasured*, ~30k 2-ply backups) | **~6.0m** | Unmeasured (16T resident) |
-| **R2:** 2 climb rounds — `--boundary-bands=0` K = 3 solves | 2 solves × ~68m (5 bands × ~9.6m batched + 17.5m pinned sweeps + 2.5m Soft-MC) | **~136.0m** | *Unmeasured w/ E2 opts* (55–90m/solve range) |
-| **R3:** 15M `--merge-mode=compete` state refresh | 2.0M games × 13.25m / 1M games | **26.5m** | `f3_state_refresh.log` (1,591.5s) |
-| **R4:** 2nd `SRFHGR02` graph + gate + Round 4 solve | 13.7m graph + 3.0m gate + ~68m solve | **~84.7m** | Same anchors as R2 |
-| **R4:** Final harvest + K = 3 train + gate + runtime NN | 19.0m + 28.2m + 3.0m + 3.8m (20-ep runtime polish; +~68m if conditional 4th solve runs) | **~54.0m** | Same anchors + `f5_s8d` (226.9s) |
-| **R5:** `fh_shootout_20row` 1,000g sweeps & 3-TB cross-swap | 1 base (3.7m) + ~13 arms × 6.5m/arm | **~88.2m** | `f6a_s1_switch_1k.log` (222s base, 360–476s/arm) |
-| **R5:** `benchmark_20row` Full 18 → 29 (500g) | 2 comparison arms × 12.7m/arm | **25.4m** | `f6b_full18_500g_m150.log` (760.6s) |
-| **Total (Phases R1 → R5, 3 solves; 4 if conditional runs)** | **Sum = 590.3m (~9.8h; ~11.0h if 4th solve runs; ~9.5–12.5h range)** | **~9.8–11.0h** | **~3.8–5.0 EUR** at ~0.40 EUR/hour |
+| **E5:** Round 1 V_out = 0 solve (15M × 30 slices, fresh on VM) | 13.7m graph + 17.0m sweep (faster than uploading 12.8 GB) | **30.8m** | `f1a_solve.log` (1,845.5s) |
+| **E5:** Round 1 K = 3 cold 50-ep clean `SRNNF002` models | 3 seeds × 10.2m (`selectBest` = 1) | **30.6m** | `f3_r2_nn.log` (611.6s) |
+| **E6:** 1st `SRFHGR02` 94.3 GB geometry graph build | 1 build × 13.7m | **13.7m** | `f3_r2_solve.log` (823.2s) |
+| **E6:** 2 climb rounds (Rounds 2–3) — teacher harvests (train + val) | 2 rounds × (18.4k × ~1.05m / 1k w/ K = 3 leaves) | **~38.0m** | `f5_s5_t3.log` (13.0m / 16k 1-net) |
+| **E6:** 2 climb rounds (Rounds 2–3) — K = 3 train (35 ep + 15 ep polish) | 2 rounds × 3 seeds × (6.4m + 3.0m, `selectBest` = 0) | **56.4m** | `f5_s2_nn1.log` (439s/40ep), `f5_s8d` (227s/20ep) |
+| **E6:** 2 climb rounds (Rounds 2–3) — `probe_fh_frontier_20row` gates | 2 rounds × ~3.0m (*unmeasured*, ~30k 2-ply backups) | **~6.0m** | Unmeasured (16T resident) |
+| **E6:** 2 climb rounds (Rounds 2–3) — `--boundary-bands=0` K = 3 solves | 2 solves × ~68m (5 bands × ~9.6m batched + 17.5m pinned sweeps + 2.5m Soft-MC) | **~136.0m** | *Unmeasured w/ E2 opts* (55–90m/solve range) |
+| **E7:** 15M `--merge-mode=compete` state refresh | 2.0M games × 13.25m / 1M games | **26.5m** | `f3_state_refresh.log` (1,591.5s) |
+| **E8:** 2nd `SRFHGR02` graph + gate + Round 4 solve | 13.7m graph + 3.0m gate + ~68m solve | **~84.7m** | Same anchors as E6 |
+| **E8:** Final harvest + K = 3 train + gate + runtime NN | 19.0m + 28.2m + 3.0m + 3.8m (20-ep runtime polish; +~68m if conditional 4th solve runs) | **~54.0m** | Same anchors + `f5_s8d` (226.9s) |
+| **E9:** `fh_shootout_20row` 1,000g sweeps & 3-TB cross-swap | 1 base (3.7m) + ~13 arms × 6.5m/arm | **~88.2m** | `f6a_s1_switch_1k.log` (222s base, 360–476s/arm) |
+| **E9:** `benchmark_20row` Full 18 → 29 (500g) | 2 comparison arms × 12.7m/arm | **25.4m** | `f6b_full18_500g_m150.log` (760.6s) |
+| **Total (Endgame Phases E5 → E9, 3 solves; 4 if conditional runs)** | **Sum = 590.3m (~9.8h; ~11.0h if 4th solve runs; ~9.5–12.5h range)** | **~9.8–11.0h** | **~3.8–5.0 EUR** at ~0.40 EUR/hour |
 
 *(Per [time_estimation.md](time_estimation.md) Rule 2, update the unmeasured Phase E2 optimized per-solve point estimate immediately after Round 2 Band 0 logs its actual wall time.)*
 
-### 9.3 Execution Checklist (Phases R1–R5)
+### 9.3 Execution Checklist (Endgame Phases E5–E9)
 
-#### Phase R1: Round 1 Seed & First `SRNNF002` Ensemble (Existing 15M States)
+#### Phase E5: Round 1 Seed & First `SRNNF002` Ensemble (Existing 15M States)
 - [ ] Provision/verify CCX43 (16 threads), upload `eg200_15m_r2.states.bin` (229 MB), `rt2_15m.tb.bin` (1.08 GB), and `l19_dig_r3_v3_256_d05.nn.bin`, and solve `fh_l19_eg200_r1.tbs.bin` (V_out = 0, 30.8m on CCX43 — faster than uploading 12.84 GB over residential upload).
 - [ ] Train cold K = 3 symmetric `SRNNF002` ensemble `r1_nn_{a,b,c}.nn.bin` (50 epochs, clean in-TB + danger rollouts, seeds 40.0M..40.2M) and verify 3-line OOD monotonicity (`--danger-eps=0.50` if needed so all 3 pass OOD before guiding Round 2).
 
-#### Phase R2: Unbiased Interleaved Climb (Rounds 2–3, Reusing 1st `.graph.bin`)
+#### Phase E6: Unbiased Interleaved Climb (Rounds 2–3, Reusing 1st `.graph.bin`)
 - [ ] **Round 2:** Harvest 16k 2D-stratified teacher `t2_train.srdigt03.bin` (seed 70M, `--off-policy-frac=0.15`, `--allout-margin=0.0`) + 2.4k board-disjoint `t2_val.srdigt03.bin` (seed 75M, `--exclude-keys-from=t2_train.srdigt03.bin`) on Round 1 TB + `r1_nn_{a,b,c}` → train cold K = 3 symmetric `SRNNF002` ensemble `r2_nn_{a,b,c}` (35 ep at `--out-of-tb-frac=0.25` + 15 ep polish at `--out-of-tb-frac=0.08`) → pass `probe_fh_frontier_20row` gate → solve `fh_l19_eg200_v2_r2.tbs.bin` (`--boundary-bands=0`, ensemble minimum). Verify 0 spires, Soft-MC z <= 2.5, and healthy in-TB `steps`.
 - [ ] **Round 3:** Harvest `t3_train.srdigt03.bin` (seed 71M) + disjoint `t3_val.srdigt03.bin` (seed 76M) on Round 2 TB + `r2_nn_{a,b,c}` → train cold K = 3 symmetric ensemble `r3_nn_{a,b,c}` (35 ep + 15 ep polish) → pass `probe_fh_frontier_20row` gate → solve `fh_l19_eg200_v2_r3.tbs.bin` (`--boundary-bands=0`).
 - [ ] **Convergence Check:** Verify |E_3(200) − E_2(200)| / E_3(200) <= 1.0% and check that 10-Well H = 11 and Low 1-Hole H = 5 at line 213 have stabilized (if ΔE > 1.0%, run one additional climb round reusing `eg200_geom_climb.srfhgr02.bin` before refreshing states).
 
-#### Phase R3: Single On-Policy 15M State-Set Refresh
+#### Phase E7: Single On-Policy 15M State-Set Refresh
 - [ ] Run `generate_20row --merge=eg200_15m_r2.states.bin --merge-mode=compete --sibling-min-visits=0` (2.0M games, seed 12,000,000, stationary Level 19 prefix to line 200, driven on-policy by Round 3 TB + `r3_nn_a` with mild eps = 0.05) → `eg200_15m_clean.states.bin` (verify 15,000,000 pure visits >= 2 boards, `sibFill` == 0, < 94M raw uniques, and higher clean H >= 10 share).
-- [ ] Delete `eg200_geom_climb.srfhgr02.bin` to reclaim 94.3 GB NVMe space before Phase R4.
+- [ ] Delete `eg200_geom_climb.srfhgr02.bin` to reclaim 94.3 GB NVMe space before Phase E8.
 
-#### Phase R4: Final Frontier Lock on Refreshed 15M States (2nd `.graph.bin` Build)
+#### Phase E8: Final Frontier Lock on Refreshed 15M States (2nd `.graph.bin` Build)
 - [ ] Build `eg200_geom_clean.srfhgr02.bin` on `eg200_15m_clean.states.bin`, run `probe_fh_frontier_20row` with `r3_nn_{a,b,c}`, and solve `fh_l19_eg200_v2_r4.tbs.bin` (`--boundary-bands=0`).
 - [ ] Harvest final 16k teacher `t_final_train.srdigt03.bin` (seed 72M) + 2.4k disjoint `t_final_val.srdigt03.bin` (seed 77M) against Round 4 TB's outward-shifted frontier → train K = 3 symmetric ensemble `r4_nn_{a,b,c}` (35 ep + 15 ep polish) → run `probe_fh_frontier_20row` gate: if `r4_nn` vs. `r3_nn` frontier mean shifts > 0.5% (~750 points), solve `fh_l19_eg200_v2_final.tbs.bin` (0-second graph rebuild, `--boundary-bands=0`); otherwise promote `fh_l19_eg200_v2_r4.tbs.bin` directly as `fh_l19_eg200_v2_final.tbs.bin`.
 - [ ] Train/polish the single matched runtime model `fh_l19_eg200_v2_final_256.nn.bin` (`SRNNF002`, 256×64) against `fh_l19_eg200_v2_final.tbs.bin` + `t_final_train.srdigt03.bin` (verifying `t_final_val.srdigt03.bin` decade MAE/bias/regret and 3-line OOD).
 
-#### Phase R5: Paired Shootout Verification, Artifact Pull & Playbook Update
+#### Phase E9: Paired Shootout Verification, Artifact Pull & Playbook Update
 - [ ] **Paired Lines 200 → 230 Shootouts (`fh_shootout_20row`, seed 31,000,000, 1,000 games / 985 valid):**
   - Sweep constant-point `--out-margin-fh` across 0.00, 0.015, 0.030, 0.050, and 0.080 (0 to 2,880 points) and switch line `--fh-min-line` across 200, 205, 210, and 214.
   - Run 3-TB head-to-head + cross-swap against Old 210–229 (`fh_l19_eg_15m_r3`) and Step 5.3f (`fh_l19_eg200_final`) on the exact same 985 games, checking both 200 → 220 and 220 → 230 unconditional point splits, Mod-4 Alignment preservation at lines 213 and 217, and 1-hole / tall-well board probes.

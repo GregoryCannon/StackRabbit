@@ -5,12 +5,12 @@
 # Implements Section 9 of docs/endgame_tb_investigation.md with Section 0 pre-flight invariants.
 # Intended to run inside a remote tmux session on CCX43 (16T, 61 GB RAM, 338 GB NVMe) after
 # binaries are built via `./experimental/das_tablebase/remote_tb.sh build`.
-# Note: keep optional Phase R5 baseline TBs (OLD_210_TB, STEP53F_TB, STAT_L18_TB) off the VM
-# during Phases R1-R4 (upload before Phase R5) so 338 GB NVMe retains full 6-slice headroom.
+# Note: keep optional Phase E9 baseline TBs (OLD_210_TB, STEP53F_TB, STAT_L18_TB) off the VM
+# during Phases E5-E8 (upload before Phase E9) so 338 GB NVMe retains full 6-slice headroom.
 #
 # Usage:
 #   ./experimental/das_tablebase/run_endgame_v2_pipeline.sh [--dry-run] <phase>
-#   Phases: r1 | r2 | r3 | r4 | r5 | all
+#   Phases: e5 | e6 | e7 | e8 | e9 | all  (legacy aliases r1..r5 also accepted)
 #
 # Environment overrides:
 #   DATA_DIR              Default: experimental/das_tablebase/data (matches remote_tb.sh layout)
@@ -43,12 +43,19 @@ for arg in "$@"; do
       sed -n '2,33p' "$0"
       exit 0
       ;;
-    r1|r2|r3|r4|r5|all)
+    e5|e6|e7|e8|e9|r1|r2|r3|r4|r5|all)
       if [[ -n "$PHASE" ]]; then
         echo "Error: multiple phases specified ('$PHASE' and '$arg')" >&2
         exit 1
       fi
-      PHASE="$arg"
+      case "$arg" in
+        r1) PHASE="e5" ;;
+        r2) PHASE="e6" ;;
+        r3) PHASE="e7" ;;
+        r4) PHASE="e8" ;;
+        r5) PHASE="e9" ;;
+        *)  PHASE="$arg" ;;
+      esac
       ;;
     *)
       echo "Error: unknown argument '$arg' (use --help)" >&2
@@ -58,7 +65,7 @@ for arg in "$@"; do
 done
 
 if [[ -z "$PHASE" ]]; then
-  echo "Error: phase required (r1 | r2 | r3 | r4 | r5 | all)" >&2
+  echo "Error: phase required (e5 | e6 | e7 | e8 | e9 | all)" >&2
   exit 1
 fi
 
@@ -127,7 +134,7 @@ fi
 
 if [[ "$DRY_RUN" -eq 0 ]]; then
   mkdir -p "$FH_DIR" "$LOG_DIR" "$STAMP_DIR"
-  if [[ "$SKIP_CLEANUP" -eq 1 && ( "$PHASE" == "r4" || "$PHASE" == "all" ) ]]; then
+  if [[ "$SKIP_CLEANUP" -eq 1 && ( "$PHASE" == "e8" || "$PHASE" == "all" ) ]]; then
     avail_gib="$(df -Pk "$FH_DIR" | awk 'NR==2 { printf "%d", $4 / 1048576 }')"
     if [[ "$avail_gib" -lt 400 ]]; then
       echo "Error: SKIP_CLEANUP=1 requires >= 400 GiB free (have ${avail_gib} GiB; retaining both 94 GiB graphs + sidecar risks ENOSPC)" >&2
@@ -509,8 +516,8 @@ harvest_train_and_val() {
   fi
 }
 
-phase_r1() {
-  log_step "Phase R1: Round 1 V_out=0 Solve + Cold K=3 Clean SRNNF002 Ensemble"
+phase_e5() {
+  log_step "Phase E5: Round 1 V_out=0 Solve + Cold K=3 Clean SRNNF002 Ensemble"
   require_bins "$BIN_SOLVE" "$BIN_TRAIN" "$BIN_PROBE"
   require_files "$STATES_R2" "$STAT_L19_TB" "$STAT_L19_NN"
 
@@ -565,8 +572,8 @@ phase_r1() {
   write_stamp "phase_r1_complete" "eps=${R1_DANGER_EPS}"
 }
 
-phase_r2() {
-  log_step "Phase R2: Unbiased Interleaved Climb (Rounds 2 & 3, Reusing 1st SRFHGR02 Graph)"
+phase_e6() {
+  log_step "Phase E6: Unbiased Interleaved Climb (Rounds 2 & 3, Reusing 1st SRFHGR02 Graph)"
   require_bins "$BIN_HARVEST" "$BIN_TRAIN" "$BIN_PROBE" "$BIN_SOLVE"
   require_stamp "phase_r1_complete"
   require_files "$STATES_R2" "$STAT_L19_TB" "$STAT_L19_NN"
@@ -692,8 +699,8 @@ phase_r2() {
   fi
 }
 
-phase_r3() {
-  log_step "Phase R3: Single On-Policy 15M State-Set Refresh (--merge-mode=compete)"
+phase_e7() {
+  log_step "Phase E7: Single On-Policy 15M State-Set Refresh (--merge-mode=compete)"
   require_bins "$BIN_GEN"
   require_stamp "phase_r2_complete"
 
@@ -730,8 +737,8 @@ phase_r3() {
   fi
 }
 
-phase_r4() {
-  log_step "Phase R4: Final Frontier Lock on Refreshed 15M States + Matched Runtime NN"
+phase_e8() {
+  log_step "Phase E8: Final Frontier Lock on Refreshed 15M States + Matched Runtime NN"
   require_bins "$BIN_SOLVE" "$BIN_HARVEST" "$BIN_TRAIN" "$BIN_PROBE"
   require_stamp "phase_r3_complete"
   require_files "$STATES_CLEAN" "$STAT_L19_TB" "$STAT_L19_NN" \
@@ -888,8 +895,8 @@ phase_r4() {
   fi
 }
 
-phase_r5() {
-  log_step "Phase R5: Paired Lines 200->230 Shootouts + Full 18->29 Validation"
+phase_e9() {
+  log_step "Phase E9: Paired Lines 200->230 Shootouts + Full 18->29 Validation"
   require_bins "$BIN_SHOOTOUT" "$BIN_BENCH"
   require_stamp "phase_r4_complete"
   require_files "$STAT_L19_TB" "$STAT_L19_NN" "$TB_FINAL" "$NN_FINAL_RUNTIME"
@@ -969,17 +976,17 @@ phase_r5() {
 }
 
 case "$PHASE" in
-  r1) phase_r1 ;;
-  r2) phase_r2 ;;
-  r3) phase_r3 ;;
-  r4) phase_r4 ;;
-  r5) phase_r5 ;;
+  e5) phase_e5 ;;
+  e6) phase_e6 ;;
+  e7) phase_e7 ;;
+  e8) phase_e8 ;;
+  e9) phase_e9 ;;
   all)
-    phase_r1
-    phase_r2
-    phase_r3
-    phase_r4
-    phase_r5
+    phase_e5
+    phase_e6
+    phase_e7
+    phase_e8
+    phase_e9
     ;;
 esac
 
