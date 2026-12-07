@@ -2778,7 +2778,7 @@ struct FhSidecarWorkerScratch {
 };
 
 // Selects exact sidecar window width when `fhBoundaryBands == 0`:
-// 6 slices/pass when in-RAM or free scratch disk comfortably fits 6 slabs + output TB + 24 GiB
+// 6 slices/pass when in-RAM or free scratch disk comfortably fits 6 slabs + output TB + 16 GiB
 // safety headroom (accounting for K=2 vs K=3 slab expansion), else 4 slices/pass.
 inline int selectFhExactWindowSlices(const std::string &outPath, bool useRam, int overrideSlices,
                                      uint64_t graphBytes = 0ULL, int K = 2, uint64_t numBoards = 0,
@@ -2793,8 +2793,9 @@ inline int selectFhExactWindowSlices(const std::string &outPath, bool useRam, in
   uint64_t minFreeBytes = FH_SIDECAR_6SLICE_MIN_FREE_BYTES;
   if (graphBytes > 0ULL) {
     const uint64_t kU64 = static_cast<uint64_t>(std::max(2, K));
-    // Conservative upper bound: ~0.35 * graphBytes per slab at K=2, scaling linearly with K/2.
-    const uint64_t estSlabBytes = (graphBytes / 200ULL) * 35ULL * kU64;
+    // Calibrated upper bound: ~0.31 * graphBytes per slab at K=2 (measured 0.298x on 15M SRFHGR02),
+    // scaling linearly with K/2 so 338 GiB NVMe hosts with ~212 GiB free cleanly select 6 slices.
+    const uint64_t estSlabBytes = (graphBytes / 200ULL) * 31ULL * kU64;
     const uint64_t est6Slabs = estSlabBytes * static_cast<uint64_t>(FH_EXACT_SIDECAR_MAX_SLICES);
     const uint64_t outTbBytes = numBoards
                                 * (16ULL
@@ -2802,7 +2803,7 @@ inline int selectFhExactWindowSlices(const std::string &outPath, bool useRam, in
                                          * static_cast<uint64_t>(NUM_PIECES)
                                          * kU64
                                          * 2ULL);
-    const uint64_t safetyBytes = 24ULL * 1024ULL * 1024ULL * 1024ULL;
+    const uint64_t safetyBytes = 16ULL * 1024ULL * 1024ULL * 1024ULL;
     minFreeBytes = est6Slabs + outTbBytes + safetyBytes;
   }
   const std::filesystem::path baseDir = resolveFhScratchDir(outPath);

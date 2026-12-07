@@ -261,11 +261,11 @@ Run `npm run format_cpp`, `npm run cpp_test_unit`, `npm run precompute_static_li
 - **Cold-Start & Polish Hygiene:** All 3 symmetric ensemble members on every round train **cold** (35 epochs, `--out-of-tb-frac=0.25`, learning rate 2e-3 → 1e-4, `--overest-weight=1.0`) followed by a 15-epoch low-learning-rate calibration polish (`--out-of-tb-frac=0.08`, learning rate 3e-4 → 1.5e-5) per Section 0. Never pass an OOD-failing net as `--init-nn` or `--guide-nn`.
 - **Peak Disk Budget on CCX43 (338 GB NVMe):** 94.3 GB (`SRFHGR02` `.graph.bin`) + 168.6 GB (active 6-slice sidecar, unlinked per band; auto-falls back to 112.4 GB 4-slice sidecar if free disk < 210 GB) + ~26 GB (2 `SRTBS001` `.tbs.bin` checkpoints; remove superseded intermediate TBs after pull) = **~289 GB peak <= 338 GB**.
 - **Disjoint Random Seeds:**
-  - Round 1–4 `train_nn_20row` 3-seed ensembles: 26.0M / 26.1M / 26.2M (Round 1), 27.0M..27.2M (Round 2), 28.0M..28.2M (Round 3), 29.0M..29.2M (Round 4 / Final).
+  - Round 1–4 `train_nn_20row` 3-seed ensembles: 40.0M / 40.1M / 40.2M (Round 1), 41.0M..41.2M (Round 2), 42.0M..42.2M (Round 3), 43.0M..43.2M (Round 4 / Final; polish +50k, runtime polish 43.9M — internal `+5M` val seeds land in 45M–48.9M, 100% disjoint from 30M/31M validation shootouts).
   - Teacher harvests (16k train / 2.4k board-disjoint val): 70M / 75M (Round 2), 71M / 76M (Round 3), 72M / 77M (Final).
   - Clean on-policy 15M state refresh (`generate_20row`): 12,000,000.
   - Soft-MC: 90,000,000; paired 200 → 230 validation shootouts: 31,000,000 (and 31,500,000 quick checks); Full 18 → 29 validation: 30,000,000; held-out 700,000 **untouched**.
-- **Pre-Launch Autonomous Gate ([AGENTS.md](../AGENTS.md)):** Before starting the CCX43 pipeline, run **3 parallel independent read-only review subagents** (**Logic & Section 0 Compliance**, **Time & Compute Efficiency**, **Script & Command-Line Correctness**) on the exact chained remote command script and resolve all HIGH/MEDIUM findings.
+- **Pre-Launch Autonomous Gate ([AGENTS.md](../AGENTS.md)):** `experimental/das_tablebase/run_endgame_v2_pipeline.sh` encodes Phases R1–R5 with durable `.done` stamps, Section 0 health/OOD/steps/spire gates, and disk cleanup, and has passed the 3-reviewer gate (**Logic & Section 0**, **Efficiency**, **Script & CLI Correctness**).
 
 ### 9.2 Same-Host CCX43 Time Estimates (Anchored on [time_estimation.md](time_estimation.md) & Step 5.3f Logs)
 
@@ -291,7 +291,7 @@ Run `npm run format_cpp`, `npm run cpp_test_unit`, `npm run precompute_static_li
 
 #### Phase R1: Round 1 Seed & First `SRNNF002` Ensemble (Existing 15M States)
 - [ ] Provision/verify CCX43 (16 threads), upload `eg200_15m_r2.states.bin` (229 MB), `rt2_15m.tb.bin` (1.08 GB), and `l19_dig_r3_v3_256_d05.nn.bin`, and solve `fh_l19_eg200_r1.tbs.bin` (V_out = 0, 30.8m on CCX43 — faster than uploading 12.84 GB over residential upload).
-- [ ] Train cold K = 3 symmetric `SRNNF002` ensemble `r1_nn_{a,b,c}.nn.bin` (50 epochs, clean in-TB + danger rollouts, seeds 26.0M..26.2M) and verify 3-line OOD monotonicity (`--danger-eps=0.50` if needed so all 3 pass OOD before guiding Round 2).
+- [ ] Train cold K = 3 symmetric `SRNNF002` ensemble `r1_nn_{a,b,c}.nn.bin` (50 epochs, clean in-TB + danger rollouts, seeds 40.0M..40.2M) and verify 3-line OOD monotonicity (`--danger-eps=0.50` if needed so all 3 pass OOD before guiding Round 2).
 
 #### Phase R2: Unbiased Interleaved Climb (Rounds 2–3, Reusing 1st `.graph.bin`)
 - [ ] **Round 2:** Harvest 16k 2D-stratified teacher `t2_train.srdigt03.bin` (seed 70M, `--off-policy-frac=0.15`, `--allout-margin=0.0`) + 2.4k board-disjoint `t2_val.srdigt03.bin` (seed 75M, `--exclude-keys-from=t2_train.srdigt03.bin`) on Round 1 TB + `r1_nn_{a,b,c}` → train cold K = 3 symmetric `SRNNF002` ensemble `r2_nn_{a,b,c}` (35 ep at `--out-of-tb-frac=0.25` + 15 ep polish at `--out-of-tb-frac=0.08`) → pass `probe_fh_frontier_20row` gate → solve `fh_l19_eg200_v2_r2.tbs.bin` (`--boundary-bands=0`, ensemble minimum). Verify 0 spires, Soft-MC z <= 2.5, and healthy in-TB `steps`.
