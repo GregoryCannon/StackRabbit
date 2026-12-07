@@ -23,12 +23,98 @@
 
 namespace das {
 
+inline constexpr int FH_MAX_BOUNDARY_ENSEMBLE = 4;
+
 // True when `net` is a loaded Next-Box net that can supply values for `numBuckets` DAS buckets.
 inline bool nnSupportsDasBuckets(const TinyDasNet &net, int numBuckets) noexcept {
   return isValidDasBucketCount(numBuckets)
          && net.isLoaded()
          && net.playMode == PlayMode::NextBox
          && (net.outDim == NUM_PIECES || net.outDim == NUM_PIECES * numBuckets);
+}
+
+// Non-owning view of 0..4 compatible boundary NNUEs evaluated via pointwise minimum across members.
+struct FhBoundaryEnsemble {
+  std::array<const TinyDasNet *, FH_MAX_BOUNDARY_ENSEMBLE> nets{};
+  int count = 0;
+
+  bool empty() const noexcept { return count <= 0 || nets[0] == nullptr; }
+  const TinyDasNet *primary() const noexcept { return (count > 0) ? nets[0] : nullptr; }
+  bool isFiniteHorizon() const noexcept {
+    return count > 0 && nets[0] != nullptr && nets[0]->isFiniteHorizon();
+  }
+  bool isFhRawPoints() const noexcept {
+    return count > 0 && nets[0] != nullptr && nets[0]->isFhRawPoints;
+  }
+  bool isHorizonNormalized() const noexcept {
+    return count > 0 && nets[0] != nullptr && nets[0]->isHorizonNormalized;
+  }
+};
+
+inline bool validateFhBoundaryEnsemble(const TinyDasNet *const *rawNets, int rawCount,
+                                       int levelBand, int K, RngMode rngMode,
+                                       FhBoundaryEnsemble &out, std::string *errOut = nullptr) {
+  out = {};
+  auto fail = [&](const char *msg) -> bool {
+    if (errOut != nullptr) {
+      *errOut = msg;
+    }
+    return false;
+  };
+  if (rawCount == 0) {
+    return true;
+  }
+  if (rawCount < 0 || rawCount > FH_MAX_BOUNDARY_ENSEMBLE || rawNets == nullptr) {
+    return fail("Boundary NNUE ensemble size must be 0..4");
+  }
+  for (int m = 0; m < rawCount; ++m) {
+    const TinyDasNet *net = rawNets[m];
+    if (net == nullptr || !net->isLoaded()) {
+      return fail("Boundary NNUE ensemble contains an unloaded or null model");
+    }
+    if (net->playMode != PlayMode::NextBox) {
+      return fail("Boundary NNUE must be a Next-Box net (NNB nets are unsupported)");
+    }
+    if (net->rngMode != rngMode) {
+      return fail("Boundary NNUE rngMode does not match expected rngMode");
+    }
+    if (!nnSupportsDasBuckets(*net, K)) {
+      return fail("Boundary NNUE outDim is incompatible with numDasBuckets");
+    }
+    if (!nnLevelMatches(*net, levelBand)) {
+      return fail("Boundary NNUE speed level does not match expected levelBand");
+    }
+    if (m > 0) {
+      const TinyDasNet *ref = rawNets[0];
+      if (!ref->isFiniteHorizon()) {
+        return fail("Multi-model boundary ensemble requires finite-horizon NNUEs "
+                    "(SRNNF002 or SRNNF001)");
+      }
+      if (net->isHorizonNormalized != ref->isHorizonNormalized
+          || net->isFhRawPoints != ref->isFhRawPoints
+          || net->playMode != ref->playMode
+          || net->rngMode != ref->rngMode
+          || net->featureVersion != ref->featureVersion
+          || net->trainedLevel != ref->trainedLevel
+          || net->inDim != ref->inDim
+          || net->outDim != ref->outDim) {
+        return fail("Boundary NNUE ensemble members must match identically in format magic, "
+                    "playMode, rngMode, featureVersion, trainedLevel, inDim, and outDim");
+      }
+    }
+    out.nets[static_cast<size_t>(m)] = net;
+  }
+  out.count = rawCount;
+  return true;
+}
+
+inline FhBoundaryEnsemble makeSingleNetEnsemble(const TinyDasNet *net) noexcept {
+  FhBoundaryEnsemble ens{};
+  if (net != nullptr && net->isLoaded()) {
+    ens.nets[0] = net;
+    ens.count = 1;
+  }
+  return ens;
 }
 
 // Raw (un-margined, un-gated) NN predictions in [n * K + k] layout.
@@ -118,7 +204,150 @@ inline double evalNnNextPieceExpectedRt(const TinyDasNet &net, const uint16_t ro
   net.evalBucket(rows, bucket, numBuckets, v7, horizon);
   double acc = 0.0;
   for (int nx = 0; nx < NUM_PIECES; ++nx) {
-    const double val = std::max(0.0, static_cast<double>(v7[nx]));
+    const double val = (std::isfinite(v7[nx]) && v7[nx] > 0.0f) ? static_cast<double>(v7[nx]) : 0.0;
+    acc += pieceTransitionProb(mode, curPiece, nx) * val;
+  }
+  return acc;
+}
+
+// Pointwise-minimum raw (un-margined, un-gated) ensemble NN predictions in [n * K + k] layout.
+// Extracts board+horizon features once across all ensemble members; non-finite values propagate
+// as NaN so downstream callers clamp safely to 0.
+inline void evalEnsembleRtRowMin(const FhBoundaryEnsemble &ensemble,
+                                 const uint16_t rows[BOARD_ROWS], int numBuckets,
+                                 float out[MAX_RT_VALUES_PER_BOARD],
+                                 const float *horizon = nullptr) noexcept {
+  const int vpb = (numBuckets > 0 && numBuckets <= MAX_DAS_BUCKETS) ? (NUM_PIECES * numBuckets)
+                                                                    : MAX_RT_VALUES_PER_BOARD;
+  if (ensemble.count <= 0
+      || ensemble.count > FH_MAX_BOUNDARY_ENSEMBLE
+      || ensemble.primary() == nullptr
+      || !nnSupportsDasBuckets(*ensemble.primary(), numBuckets)) {
+    for (int o = 0; o < vpb; ++o) {
+      out[o] = 0.0f;
+    }
+    return;
+  }
+  if (ensemble.count == 1) {
+    evalNnRtRow(*ensemble.nets[0], rows, numBuckets, out, horizon);
+    return;
+  }
+  const TinyDasNet &ref = *ensemble.primary();
+  float x[NN_MAX_INPUT_DIM];
+  ref.extractInputFeatures(rows, x, horizon);
+  if (ref.outDim == NUM_PIECES) {
+    float minV[NUM_PIECES];
+    float curV[NUM_PIECES];
+    ref.forwardFeatures(x, minV);
+    for (int m = 1; m < ensemble.count; ++m) {
+      ensemble.nets[static_cast<size_t>(m)]->forwardFeatures(x, curV);
+      for (int n = 0; n < NUM_PIECES; ++n) {
+        if (!std::isfinite(minV[n]) || !std::isfinite(curV[n])) {
+          minV[n] = std::numeric_limits<float>::quiet_NaN();
+        } else if (curV[n] < minV[n]) {
+          minV[n] = curV[n];
+        }
+      }
+    }
+    for (int n = 0; n < NUM_PIECES; ++n) {
+      for (int k = 0; k < numBuckets; ++k) {
+        out[n * numBuckets + k] = minV[n];
+      }
+    }
+    return;
+  }
+  float minAll[NN_MAX_OUT_DIM];
+  float curAll[NN_MAX_OUT_DIM];
+  ref.forwardFeaturesAll(x, minAll);
+  for (int m = 1; m < ensemble.count; ++m) {
+    ensemble.nets[static_cast<size_t>(m)]->forwardFeaturesAll(x, curAll);
+    for (int o = 0; o < vpb; ++o) {
+      if (!std::isfinite(minAll[o]) || !std::isfinite(curAll[o])) {
+        minAll[o] = std::numeric_limits<float>::quiet_NaN();
+      } else if (curAll[o] < minAll[o]) {
+        minAll[o] = curAll[o];
+      }
+    }
+  }
+  for (int o = 0; o < vpb; ++o) {
+    out[o] = minAll[o];
+  }
+}
+
+// Single-(piece, bucket) pointwise-minimum ensemble prediction (extracts features once).
+inline float evalEnsemblePieceBucketMin(const FhBoundaryEnsemble &ensemble,
+                                        const uint16_t rows[BOARD_ROWS], int piece, int bucket,
+                                        int numBuckets, const float *horizon = nullptr) noexcept {
+  if (ensemble.count <= 0
+      || ensemble.count > FH_MAX_BOUNDARY_ENSEMBLE
+      || ensemble.primary() == nullptr
+      || !nnSupportsDasBuckets(*ensemble.primary(), numBuckets)
+      || piece < 0
+      || piece >= NUM_PIECES
+      || bucket < 0
+      || bucket >= numBuckets) {
+    return 0.0f;
+  }
+  if (ensemble.count == 1) {
+    return evalNnPieceBucket(*ensemble.nets[0], rows, piece, bucket, numBuckets, horizon);
+  }
+  const TinyDasNet &ref = *ensemble.primary();
+  float x[NN_MAX_INPUT_DIM];
+  ref.extractInputFeatures(rows, x, horizon);
+  const int outIdx = (ref.outDim == NUM_PIECES) ? piece : (piece * numBuckets + bucket);
+  float best = ref.forwardFeaturesOutput(x, outIdx);
+  for (int m = 1; m < ensemble.count; ++m) {
+    const float v = ensemble.nets[static_cast<size_t>(m)]->forwardFeaturesOutput(x, outIdx);
+    if (!std::isfinite(best) || !std::isfinite(v)) {
+      best = std::numeric_limits<float>::quiet_NaN();
+    } else if (v < best) {
+      best = v;
+    }
+  }
+  return best;
+}
+
+// Expected pointwise-minimum ensemble value over the next piece at `bucket` (extracts features
+// once, computes only the 7 outputs for `bucket` per member, and takes min per piece before
+// non-negative clamp and transition expectation, matching solver boundary semantics).
+inline double evalEnsembleNextPieceExpectedRtMin(const FhBoundaryEnsemble &ensemble,
+                                                 const uint16_t rows[BOARD_ROWS], RngMode mode,
+                                                 int curPiece, int bucket, int numBuckets,
+                                                 const float *horizon = nullptr) noexcept {
+  if (ensemble.count <= 0
+      || ensemble.count > FH_MAX_BOUNDARY_ENSEMBLE
+      || ensemble.primary() == nullptr
+      || !nnSupportsDasBuckets(*ensemble.primary(), numBuckets)
+      || curPiece < 0
+      || curPiece >= NUM_PIECES
+      || bucket < 0
+      || bucket >= numBuckets) {
+    return 0.0;
+  }
+  if (ensemble.count == 1) {
+    return evalNnNextPieceExpectedRt(*ensemble.nets[0], rows, mode, curPiece, bucket, numBuckets,
+                                     horizon);
+  }
+  const TinyDasNet &ref = *ensemble.primary();
+  float x[NN_MAX_INPUT_DIM];
+  ref.extractInputFeatures(rows, x, horizon);
+  float min7[NUM_PIECES];
+  float cur7[NUM_PIECES];
+  ref.forwardFeaturesBucket(x, bucket, numBuckets, min7);
+  for (int m = 1; m < ensemble.count; ++m) {
+    ensemble.nets[static_cast<size_t>(m)]->forwardFeaturesBucket(x, bucket, numBuckets, cur7);
+    for (int nx = 0; nx < NUM_PIECES; ++nx) {
+      if (!std::isfinite(min7[nx]) || !std::isfinite(cur7[nx])) {
+        min7[nx] = std::numeric_limits<float>::quiet_NaN();
+      } else if (cur7[nx] < min7[nx]) {
+        min7[nx] = cur7[nx];
+      }
+    }
+  }
+  double acc = 0.0;
+  for (int nx = 0; nx < NUM_PIECES; ++nx) {
+    const double val =
+        (std::isfinite(min7[nx]) && min7[nx] > 0.0f) ? static_cast<double>(min7[nx]) : 0.0;
     acc += pieceTransitionProb(mode, curPiece, nx) * val;
   }
   return acc;

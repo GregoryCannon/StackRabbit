@@ -1078,6 +1078,25 @@ public:
 #endif
   }
 
+  void adviseWillNeedKeys() const noexcept {
+#ifndef _WIN32
+    if (mapAddr_ != nullptr && header_.numBoards > 0) {
+      const long ps = ::sysconf(_SC_PAGESIZE);
+      if (ps <= 0)
+        return;
+      const uint64_t page = static_cast<uint64_t>(ps);
+      const uint64_t start = (header_.keysOffset / page) * page;
+      const uint64_t end =
+          std::min<uint64_t>(static_cast<uint64_t>(mapSize_),
+                             header_.keysOffset + header_.numBoards * sizeof(BoardKey));
+      if (end > start) {
+        ::madvise(static_cast<uint8_t *>(mapAddr_) + start, static_cast<size_t>(end - start),
+                  MADV_WILLNEED);
+      }
+    }
+#endif
+  }
+
   // Releases interior pages of the keys region after FlatBoardIndex has been built, leaving
   // header/directory and first slice pages untouched.
   void adviseDontNeedKeys() const noexcept {
@@ -1653,6 +1672,7 @@ public:
   }
 
   void adviseSequentialKeys() const noexcept { mapped_.adviseSequentialKeys(); }
+  void adviseWillNeedKeys() const noexcept { mapped_.adviseWillNeedKeys(); }
   void adviseDontNeedKeys() const noexcept { mapped_.adviseDontNeedKeys(); }
 
   BoardKey keyAt(uint64_t idx) const noexcept { return mapped_.keyAt(idx); }

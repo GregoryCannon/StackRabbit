@@ -68,7 +68,6 @@ inline constexpr float FH_OUT8_SCALE = FH_OUT8_MAX_VAL / 255.0f;
 inline constexpr double FH_OUT8_INV_SCALE = 255.0 / static_cast<double>(FH_OUT8_MAX_VAL);
 inline constexpr int FH_DEFAULT_BOUNDARY_BANDS = 0; // 0 = exact per-slice windows
 inline constexpr int FH_MAX_BOUNDARY_BANDS = 8;
-inline constexpr int FH_MAX_BOUNDARY_ENSEMBLE = 4;
 inline constexpr int FH_EXACT_SIDECAR_MAX_SLICES = 6;
 inline constexpr int FH_EXACT_SIDECAR_FALLBACK_SLICES = 4;
 inline constexpr int FH_EXACT_SIDECAR_MAX_HORIZONS = FH_EXACT_SIDECAR_MAX_SLICES + 4; // 10
@@ -269,75 +268,6 @@ inline uint64_t computeFhGraphPinPrefixBytes(uint64_t totalRamBytes) noexcept {
   (void)totalRamBytes;
 #endif
   return 0ULL;
-}
-
-// Non-owning view of 0..4 compatible boundary NNUEs evaluated via pointwise minimum across members.
-struct FhBoundaryEnsemble {
-  std::array<const TinyDasNet *, FH_MAX_BOUNDARY_ENSEMBLE> nets{};
-  int count = 0;
-
-  bool empty() const noexcept { return count == 0; }
-  const TinyDasNet *primary() const noexcept { return (count > 0) ? nets[0] : nullptr; }
-  bool isFiniteHorizon() const noexcept { return count > 0 && nets[0]->isFiniteHorizon(); }
-  bool isFhRawPoints() const noexcept { return count > 0 && nets[0]->isFhRawPoints; }
-  bool isHorizonNormalized() const noexcept { return count > 0 && nets[0]->isHorizonNormalized; }
-};
-
-inline bool validateFhBoundaryEnsemble(const TinyDasNet *const *rawNets, int rawCount,
-                                       int levelBand, int K, RngMode rngMode,
-                                       FhBoundaryEnsemble &out, std::string *errOut = nullptr) {
-  out = {};
-  auto fail = [&](const char *msg) -> bool {
-    if (errOut != nullptr) {
-      *errOut = msg;
-    }
-    return false;
-  };
-  if (rawCount == 0) {
-    return true;
-  }
-  if (rawCount < 0 || rawCount > FH_MAX_BOUNDARY_ENSEMBLE || rawNets == nullptr) {
-    return fail("Boundary NNUE ensemble size must be 0..4");
-  }
-  for (int m = 0; m < rawCount; ++m) {
-    const TinyDasNet *net = rawNets[m];
-    if (net == nullptr || !net->isLoaded()) {
-      return fail("Boundary NNUE ensemble contains an unloaded or null model");
-    }
-    if (net->playMode != PlayMode::NextBox) {
-      return fail("Boundary NNUE must be a Next-Box net (NNB nets are unsupported)");
-    }
-    if (net->rngMode != rngMode) {
-      return fail("Boundary NNUE rngMode does not match solver rngMode");
-    }
-    if (!nnSupportsDasBuckets(*net, K)) {
-      return fail("Boundary NNUE outDim is incompatible with numDasBuckets");
-    }
-    if (!nnLevelMatches(*net, levelBand)) {
-      return fail("Boundary NNUE speed level does not match solver levelBand");
-    }
-    if (m > 0) {
-      const TinyDasNet *ref = rawNets[0];
-      if (!ref->isFiniteHorizon()) {
-        return fail("Multi-model boundary ensemble requires finite-horizon NNUEs "
-                    "(SRNNF002 or SRNNF001)");
-      }
-      if (net->isHorizonNormalized != ref->isHorizonNormalized
-          || net->isFhRawPoints != ref->isFhRawPoints
-          || net->playMode != ref->playMode
-          || net->rngMode != ref->rngMode
-          || net->featureVersion != ref->featureVersion
-          || net->trainedLevel != ref->trainedLevel
-          || net->inDim != ref->inDim
-          || net->outDim != ref->outDim) {
-        return fail("Boundary NNUE ensemble members must match identically in format magic, "
-                    "playMode, rngMode, featureVersion, trainedLevel, inDim, and outDim");
-      }
-    }
-    out.nets[static_cast<size_t>(m)] = net;
-  }
-  out.count = rawCount;
-  return true;
 }
 
 // Cyclic mod-4 phase index matching fillFhHorizonFeatures() for lines < terminalLines:

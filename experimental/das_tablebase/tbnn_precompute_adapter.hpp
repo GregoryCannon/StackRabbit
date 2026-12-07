@@ -50,6 +50,7 @@ struct TbNnPrecomputeResult {
   int dasChargeAfter = DAS_CHARGE_MAX;
   int linesCleared = 0;
   bool anyPly1InTb = false;
+  bool anyPly1Out = false;
   bool chosenInTb = false;
   bool usedAllOutFallback = false;
   bool usedPly2 = false;
@@ -612,7 +613,15 @@ chooseTbNnPrecomputeMove(const GameState &state, int curPieceIdx, int nextPieceI
       res.chosenScore = vit->second / TBNN_PRECOMPUTE_SCALE;
     }
   }
+  bool anyOutOverall = false;
+  for (const auto &c : cells) {
+    if (!c.inTb) {
+      anyOutOverall = true;
+      break;
+    }
+  }
   res.anyPly1InTb = anyInTbOverall;
+  res.anyPly1Out = anyOutOverall;
   res.usedAllOutFallback =
       !(usePly2HybridPath ? anyTbGroundedForPiece[nextPieceIdx] : anyInTbOverall);
   res.usedPly3 = anyPly3Used;
@@ -1044,7 +1053,15 @@ finalizeRtMoveChoice(const GameState &state, int curPieceIdx, int nextPieceIdx, 
   }
 
   const RtDecisionWorkspace::Cell &cl = ws.cell(chosenCell);
+  bool anyPly1Out = false;
+  for (int i = 0; i < nCells; ++i) {
+    if (!inTbA[i] || (inTbB != nullptr && !inTbB[i])) {
+      anyPly1Out = true;
+      break;
+    }
+  }
   res.anyPly1InTb = anyPly1InTb;
+  res.anyPly1Out = anyPly1Out;
   res.chosenInTb = inTbA[chosenCell] && (inTbB == nullptr || inTbB[chosenCell]);
   res.usedAllOutFallback = usedAllOutFallback;
   res.usedPly3 = usedPly3;

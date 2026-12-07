@@ -2,13 +2,15 @@
 // SRDIGT02 (stationary SRTBV004 / SRTBN002) out-of-TB teacher datasets.
 //
 // Captures real messy/allOut decisions across Tier 1 (allOut/ply2TB2), Tier 2 (DoubleMiss/ply3TB3),
-// and Tier 3 (TripleMiss) via 3-phase batching with thread-count-independent batch sizes:
+// Tier 3 (TripleMiss), and (in FH mode) Tier 4 (direct mixed IN/OUT frontier exits) via
+// thread-count-independent batching:
+//   Phase 0 (FH): Parallel uniform off-policy 1-step mixed IN/OUT frontier exits from fhTb keys.
 //   Phase A: Parallel game simulation emitting lightweight pending capture descriptors (with
-//            optional stationary prefix warm-up and BAND_WIDTH = 2 lockstep sweeps for SRTBS001).
-//   Phase B: Single-threaded exact game-order quota acceptance (zero over-quota labeling waste).
+//            optional stationary prefix warm-up, staggered top-4 explore perturbations,
+//            non-terminating per-band caps, and BAND_WIDTH = 2 lockstep sweeps for SRTBS001).
+//   Phase B: Single-threaded exact game-order quota acceptance (2D 10-line band x tier for FH).
 //   Phase C: Per-decision dynamic work-stealing teacher labeling on accepted captures only
-//            (lineCount-sorted with slice prefetch/eviction for SRTBS001, reassembled in Phase-B
-//            order).
+//            (supporting 1..4 member FH ensemble pointwise-minimum Bellman leaves).
 // Guarantees 1T == MT bit-identical SRDIGT02 / SRDIGT03 outputs across all modes.
 //
 // Teacher targets per decision:
@@ -28,9 +30,10 @@
 
 #include "cli_utils_20row.hpp"
 #include "dig_benchmark_dataset_20row.hpp"
-#include "out_of_tb_teacher_20row.hpp"
 #include "eval_adapter.hpp"
+#include "fh_teacher_harvest_20row.hpp"
 #include "nnb_search_20row.hpp"
+#include "out_of_tb_teacher_20row.hpp"
 #include "tablebase_fh_20row.hpp"
 #include "tbnn_precompute_adapter.hpp"
 
@@ -48,40 +51,12 @@
 #include <unordered_set>
 #include <vector>
 
-#if defined(__APPLE__)
-#include <sys/sysctl.h>
-#elif defined(__linux__) || defined(__unix__)
-#include <unistd.h>
-#endif
-
 namespace {
-
-uint64_t detectHostRamBytes() noexcept {
-#if defined(__APPLE__)
-  uint64_t memBytes = 0ULL;
-  size_t len = sizeof(memBytes);
-  int mib[2] = {CTL_HW, HW_MEMSIZE};
-  if (::sysctl(mib, 2, &memBytes, &len, nullptr, 0) == 0) {
-    return memBytes;
-  }
-  return 0ULL;
-#elif defined(__linux__) || defined(__unix__)
-  const long pages = ::sysconf(_SC_PHYS_PAGES);
-  const long pageSize = ::sysconf(_SC_PAGE_SIZE);
-  if (pages > 0 && pageSize > 0) {
-    return static_cast<uint64_t>(pages) * static_cast<uint64_t>(pageSize);
-  }
-  return 0ULL;
-#else
-  return 0ULL;
-#endif
-}
 
 inline constexpr double TIER1_QUOTA_FRAC = 0.30;
 inline constexpr double TIER2_QUOTA_FRAC = 0.30;
 // Thread-count-independent batch sizes guarantee 1T == MT bit-identical harvests.
 inline constexpr int HARVEST_BATCH_GAMES = 256;
-inline constexpr int HARVEST_FH_BATCH_GAMES = 4096;
 
 inline uint64_t mixSeed64(uint64_t x) noexcept {
   x += 0x9E3779B97F4A7C15ULL;
@@ -119,12 +94,16 @@ struct HarvestTeacherConfig {
   int maxGames = 100000;
   int maxLines = 100;
   int maxPerGame = 8;
+  bool hasExplicitMaxPerGame = false;
+  int maxPerBand = das::FH_DEFAULT_MAX_PER_BAND;
   int minPieceSpacing = 2;
   double exploreFrac = 0.20;
   double exploreEps = 0.15;
+  double offPolicyFrac = das::FH_DEFAULT_OFF_POLICY_FRAC;
   int tier2Ply3K2 = 3;
   int ply3BeamK1 = 4;
   int ply3BeamK2 = 4;
+  bool tier4Ply3 = false;
   int rolloutN = 0;
   int rolloutLen = 10;
   uint64_t seed = 60000000ULL;
@@ -137,35 +116,45 @@ void printUsage(FILE *stream, const char *prog) {
       stream,
       "Usage (auto-detects SRTBS001 FH, SRTBV004 NB RT, or SRTBN002 NNB from --tb; rejects "
       "SRTBV003):\n"
-      "  %s --tb=TB_PATH --nn=NN_PATH --out=OUT_SRDIGT [options]\n"
-      "  --num-decisions=N        Target messy decisions (30%% T1 / 30%% T2 / 40%% T3; default "
-      "40000, max %llu)\n"
+      "  %s --tb=TB_PATH --nn=NN_PATHS --out=OUT_SRDIGT [options]\n"
+      "  --nn=PATHS               Teacher NNUE(s): 1..4 comma-separated SRNNF002/SRNNF001 seeds\n"
+      "                           for SRTBS001 (pointwise min), or 1 stationary net for "
+      "SRTBV004/SRTBN002\n"
+      "  --num-decisions=N        Target decisions (FH: 2D 10-line band x [35%% T4 / 25%% T1 /\n"
+      "                           20%% T2 / 20%% T3]; stat: 30/30/40%% T1/T2/T3; def 40000, max "
+      "%llu)\n"
       "  --max-games=N            Hard cap on harvest games (default 100000)\n"
       "  --max-lines=N            Stationary-only lines/game (default 100 L19 / 130 L18; 0=uncap)\n"
-      "  --max-per-game=N         Max decisions captured per game (default 8, max 64)\n"
+      "  --max-per-game=N         Max decisions per game (stat default 8; FH optional cap, 1..64)\n"
+      "  --max-per-band=N         (SRTBS001 only) Non-terminating max captures per 10-line band\n"
+      "                           per game (default 2, 1..64)\n"
       "  --min-spacing=N          Min pieces between captures in same game (default 2)\n"
       "  --explore-frac=F         Fraction of games with epsilon exploration (default 0.20)\n"
-      "  --explore-eps=F          Epsilon on exploration games (default 0.15)\n"
+      "  --explore-eps=F          Epsilon on exploration games (default 0.08 FH / 0.15 stat)\n"
+      "  --off-policy-frac=F      (SRTBS001 only) Fraction of each band from uniform in-TB 1-step\n"
+      "                           frontier exits in [0, 1] (default 0.15)\n"
       "  --out-margin=F           Mixed IN/OUT safety margin (stationary: Tetris-eq; SRTBS001:\n"
       "                           [0..1] in 36k-pt units for SRNNF002 or fraction of E(L) for\n"
       "                           SRNNF001; default 0.05)\n"
-      "  --allout-margin=F        (SRTBS001 only) Finite pessimism margin in [0..1) (36k-pt units\n"
-      "                           for SRNNF002 or fraction of E(L) for SRNNF001) applied to "
-      "all-OUT\n"
-      "                           Bellman leaves to prevent gamma=1.0 multi-ply max drift (def "
-      "0.0)\n"
+      "  --allout-margin=F        (SRTBS001 only) Finite pessimism margin in [0..1) applied to\n"
+      "                           all-OUT Bellman leaves (default 0.0)\n"
       "  --tier2-ply3-k2=K        Depth-consistent 2-step beam width (NB/FH: T2 & T3; NNB: T2;\n"
       "                           default 3, 0=1-step)\n"
+      "  --tier4-ply3=0|1         (SRTBS001 only) Use 2-step beam on Tier 4 out-of-TB moves\n"
+      "                           (default 0 = exact 1-step Bellman; requires --tier2-ply3-k2 > "
+      "0)\n"
       "  --allout-ply3-beam=K1xK2 Tier 2/3 ply-3 re-entry beam (default 4x4, 1<=K1,K2<=%d)\n"
+      "  --exclude-keys-from=PATHS Exclude decision root boards appearing in 1..4 comma-separated\n"
+      "                           SRDIGT03/02/01 teacher files (for board-disjoint val sets)\n"
       "  --prefix-tb=PATH         (SRTBS001 only) Stationary SRTBV004 for prefix warm-up\n"
       "  --prefix-nn=PATH         (SRTBS001 only) Stationary SRNNV001 for prefix warm-up\n"
       "  --prefix-lines=N         (SRTBS001 only) Warm-up lines before entering FH (default 20)\n"
       "  --prefix-margin=F        (SRTBS001 only) Prefix NNUE safety margin (default 0.10)\n"
       "  --prefix-empty-frac=F    (SRTBS001 only) Fraction of empty-board starts (default 0.05)\n"
-      "  --rollout-n=N            NNB-only Eval-AGGRO rollouts on T3 (default 64 NNB / 0 NB; "
-      "rejected >0 in NB/FH)\n"
-      "  --rollout-len=L          NNB-only rollout horizon in pieces (default 10; rejected in "
-      "NB/FH)\n"
+      "  --rollout-n=N            NNB-only Eval-AGGRO rollouts on T3 (default 64 NNB / 0 NB;\n"
+      "                           rejected >0 in NB/FH)\n"
+      "  --rollout-len=L          NNB-only rollout horizon in pieces (default 10; rejected in\n"
+      "                           NB/FH)\n"
       "  --seed=U64               Disjoint harvest base seed (default 60000000)\n"
       "  --threads=N              Worker threads (default auto)\n",
       prog, static_cast<unsigned long long>(das::OUT_OF_TB_TEACHER_MAX_DECISIONS),
@@ -463,7 +452,8 @@ DAS_NN_NOINLINE void labelOutOfTbDecisionNnb(
 }
 
 int runHarvestNnb(const das::IndexedNnbTablebase &tb, const das::TinyDasNet &nn,
-                  const HarvestTeacherConfig &cfg) {
+                  const HarvestTeacherConfig &cfg,
+                  const das::OutOfTbBoardKeySet *excludeKeys = nullptr) {
   const auto t0 = std::chrono::steady_clock::now();
   const int level = tb.level();
   const int gravity = das::getGravity20(level);
@@ -561,7 +551,8 @@ int runHarvestNnb(const das::IndexedNnbTablebase &tb, const das::TinyDasNet &nn,
             if (ch.usedPly2 && !ch.ply2HasTbBranch) {
               tier = (ch.usedPly3 && !ch.ply3HasTbBranch) ? 3U : 2U;
             }
-            if (needTier[tier]) {
+            if (needTier[tier]
+                && (excludeKeys == nullptr || !excludeKeys->containsRows(board.rows()))) {
               PendingCapture pc{};
               pc.board = board;
               pc.curPiece = static_cast<int8_t>(curPiece);
@@ -675,7 +666,8 @@ int runHarvestNnb(const das::IndexedNnbTablebase &tb, const das::TinyDasNet &nn,
 // ---------------- NB RT Pure-Bellman Harvester (SRTBV004 + DasRtMoveTables) ----------------
 
 int runHarvestRt(const das::IndexedDasRtTablebase &tb, const das::TinyDasNet &nn,
-                 const HarvestTeacherConfig &cfg) {
+                 const HarvestTeacherConfig &cfg,
+                 const das::OutOfTbBoardKeySet *excludeKeys = nullptr) {
   const auto t0 = std::chrono::steady_clock::now();
   const int level = tb.level();
   const int evalStartLines = stationaryEvalStartLines(level);
@@ -776,7 +768,8 @@ int runHarvestRt(const das::IndexedDasRtTablebase &tb, const das::TinyDasNet &nn
               && !ch.anyPly1InTb
               && nCells >= 2
               && capturedInGame < cfg.maxPerGame
-              && (step - lastCapStep) >= cfg.minPieceSpacing) {
+              && (step - lastCapStep) >= cfg.minPieceSpacing
+              && (excludeKeys == nullptr || !excludeKeys->containsRows(board.rows()))) {
             uint8_t tier = 0U;
             if (!ch.usedAllOutFallback) {
               if (needTier[1]) {
@@ -905,533 +898,83 @@ int runHarvestRt(const das::IndexedDasRtTablebase &tb, const das::TinyDasNet &nn
 
 // ---------------- Finite-Horizon NB RT Pure-Bellman Harvester (SRTBS001 -> SRDIGT03) ------------
 
-int runHarvestFhRt(const das::IndexedFhDasTablebase &fhTb, const das::TinyDasNet &nn,
+int runHarvestFhRt(const das::IndexedFhDasTablebase &fhTb, const das::FhBoundaryEnsemble &ensemble,
                    const HarvestTeacherConfig &cfg,
                    const das::IndexedDasRtTablebase *prefixTb = nullptr,
-                   const das::TinyDasNet *prefixNn = nullptr) {
+                   const das::TinyDasNet *prefixNn = nullptr,
+                   const das::OutOfTbBoardKeySet *excludeKeys = nullptr) {
   const auto t0 = std::chrono::steady_clock::now();
-  const int level = fhTb.levelBand();
-  const int K = fhTb.numDasBuckets();
-  const int minLines = fhTb.minLines();
-  const int maxLines = fhTb.maxLines();
-  const int terminalLines = fhTb.terminalLines();
-  const das::RngMode rngMode = fhTb.rngMode();
-  const int rtFrames = static_cast<int>(fhTb.header().reactionTimeFrames);
-  const das::MoveSearchConfig moveCfg = das::moveConfigFromHeaderFh(fhTb.header());
-  const das::DasRtMoveTables tables(moveCfg);
-  const das::BackendContexts bc = das::BackendContexts::make10Hz();
-  const auto transProb = das::detail::buildTransitionProbMatrix(rngMode);
+  das::FhHarvestRunConfig runCfg{};
+  runCfg.outMargin = cfg.outMargin;
+  runCfg.allOutMargin = cfg.allOutMargin;
+  runCfg.numDecisions = cfg.numDecisions;
+  runCfg.maxGames = cfg.maxGames;
+  runCfg.maxPerBand = cfg.maxPerBand;
+  runCfg.maxPerGame = cfg.maxPerGame;
+  runCfg.hasExplicitMaxPerGame = cfg.hasExplicitMaxPerGame;
+  runCfg.minPieceSpacing = cfg.minPieceSpacing;
+  runCfg.exploreFrac = cfg.exploreFrac;
+  runCfg.exploreEps = cfg.exploreEps;
+  runCfg.offPolicyFrac = cfg.offPolicyFrac;
+  runCfg.tier2Ply3K2 = cfg.tier2Ply3K2;
+  runCfg.ply3BeamK1 = cfg.ply3BeamK1;
+  runCfg.ply3BeamK2 = cfg.ply3BeamK2;
+  runCfg.tier4Ply3 = cfg.tier4Ply3;
+  runCfg.seed = cfg.seed;
+  runCfg.threads = cfg.threads;
+  runCfg.verbose = true;
+  runCfg.prefix = cfg.prefix;
 
-  const bool hasPrefix = (prefixTb != nullptr && prefixTb->isLoaded());
-  const das::StepDiscountTable20 prefixDisc =
-      hasPrefix ? das::StepDiscountTable20::make(prefixTb->gamma(), prefixTb->discountMode())
-                : das::StepDiscountTable20::make(0.975, das::DiscountMode::PerLine);
-
-  // Detect whether host RAM can hold the entire FH slice set + index + prefix TB comfortably
-  // (>= 2.5x working set). Resident hosts (e.g. 64 GB VM) warm slices once and run Phase C in a
-  // single LPT-sorted parallel pass with zero MADV_DONTNEED PTE zapping; constrained hosts (e.g.
-  // 16 GB laptop) stream 2-line bands with monotonic prefetch/eviction. Both paths are 100%
-  // bit-identical (1T == MT).
-  const uint64_t fhApproxBytes = fhTb.size()
-                                 * (static_cast<uint64_t>(fhTb.numSlices())
-                                        * static_cast<uint64_t>(fhTb.valuesPerBoard())
-                                        * sizeof(uint16_t)
-                                    + 48ULL);
-  const uint64_t prefixApproxBytes =
-      hasPrefix ? (prefixTb->size()
-                   * (static_cast<uint64_t>(prefixTb->valuesPerBoard()) * sizeof(float) + 48ULL))
-                : 0ULL;
-  const uint64_t hostRamBytes = detectHostRamBytes();
-  const uint64_t workingBytes = fhApproxBytes + prefixApproxBytes;
-  const bool fullRamResident =
-      (hostRamBytes > 0ULL) && (workingBytes <= (hostRamBytes * 2ULL) / 5ULL);
-  printf("FH harvest RAM mode: %s (working~%.2f GB, hostRAM=%.2f GB)\n",
-         fullRamResident ? "resident" : "streaming",
-         static_cast<double>(workingBytes) / (1024.0 * 1024.0 * 1024.0),
-         static_cast<double>(hostRamBytes) / (1024.0 * 1024.0 * 1024.0));
-  fflush(stdout);
-
-  int tierQuota[4] = {};
-  computeTierQuotas(cfg.numDecisions, tierQuota);
-  int tierGot[4] = {0, 0, 0, 0};
-
-  das::OutOfTbTeacherDataset ds{};
-  ds.decisions.reserve(static_cast<size_t>(cfg.numDecisions));
-  ds.moves.reserve(static_cast<size_t>(cfg.numDecisions) * 32U);
-
-  struct FhGameSlot {
-    das::Board20 board = das::Board20::empty();
-    das::Rng rng{0ULL};
-    int curPiece = 0;
-    int nextPiece = 0;
-    int dasCharge = das::DAS_MAX_CHARGE;
-    int lines = 0;
-    int step = 0;
-    int capturedInGame = 0;
-    int lastCapStep = 0;
-    uint32_t gameId = 0U;
-    bool isExploreGame = false;
-    bool wantPrefix = false;
-    bool usedPrefix = false;
-    bool alive = false;
-  };
-
-  std::vector<FhGameSlot> games;
-  std::vector<std::vector<PendingCapture>> batchPending;
-  std::vector<PendingCapture> acceptedBatch;
-  std::vector<size_t> capOrder;
-  std::vector<LabeledCapture> labeledBatch;
-
-  const int poolThreads = std::max(1, std::min(cfg.threads, cfg.maxGames));
-  das::detail::PersistentWorkerPool pool(poolThreads);
-  std::vector<das::RtBellmanLabelScratch> workerScratches(static_cast<size_t>(poolThreads));
-  struct alignas(128) PrefixScratchBufs {
-    std::vector<std::array<uint16_t, das::BOARD_ROWS>> cellRows;
-    std::vector<int> bestBucket;
-    std::vector<uint8_t> cellGuided;
-  };
-  std::vector<PrefixScratchBufs> prefixBufs(hasPrefix ? static_cast<size_t>(poolThreads) : 0U);
-  for (auto &pb : prefixBufs) {
-    pb.cellRows.resize(das::RtDecisionWorkspace::MAX_CELLS);
-    pb.bestBucket.resize(das::RtDecisionWorkspace::MAX_CELLS, 0);
-    pb.cellGuided.resize(das::RtDecisionWorkspace::MAX_CELLS, 0);
-  }
-
-  const int exploreBuckets =
-      std::clamp(static_cast<int>(std::llround(cfg.exploreFrac * 100.0)), 0, 100);
-  constexpr int BAND_WIDTH = 2;
-  constexpr int LABEL_BAND_WIDTH = 2;
-  bool advisedAllResident = false;
-  int64_t gamesRun = 0;
-  int64_t nextLogGames = 1024;
-  double lastLogSec = -10.0;
-  bool hitMoveCap = false;
-
-  for (int64_t batchStart = 0; batchStart < static_cast<int64_t>(cfg.maxGames)
-                               && static_cast<int>(ds.decisions.size()) < cfg.numDecisions
-                               && !hitMoveCap;) {
-    const int remNeeded = cfg.numDecisions - static_cast<int>(ds.decisions.size());
-    const int desiredBatch = std::clamp(remNeeded * 4, 64, HARVEST_FH_BATCH_GAMES);
-    const int batchCount = static_cast<int>(std::min<int64_t>(
-        static_cast<int64_t>(desiredBatch), static_cast<int64_t>(cfg.maxGames) - batchStart));
-    const int chunkSize = std::clamp(batchCount / (poolThreads * 8), 1, 16);
-    const bool needTier[4] = {
-        false,
-        tierGot[1] < tierQuota[1],
-        tierGot[2] < tierQuota[2],
-        tierGot[3] < tierQuota[3],
-    };
-
-    games.resize(static_cast<size_t>(batchCount));
-    batchPending.resize(static_cast<size_t>(batchCount));
-    for (int bi = 0; bi < batchCount; ++bi) {
-      const int64_t g = batchStart + static_cast<int64_t>(bi);
-      FhGameSlot &gs = games[static_cast<size_t>(bi)];
-      gs.board = das::Board20::empty();
-      gs.rng = das::Rng(cfg.seed + static_cast<uint64_t>(g) * 1009ULL);
-      gs.curPiece = gs.rng.sampleOpeningPiece(rngMode);
-      gs.nextPiece = gs.rng.sampleNextPiece(rngMode, gs.curPiece);
-      gs.dasCharge = das::DAS_MAX_CHARGE;
-      gs.lines = minLines;
-      gs.step = 0;
-      gs.capturedInGame = 0;
-      gs.lastCapStep = -cfg.minPieceSpacing;
-      gs.gameId = static_cast<uint32_t>(g);
-      gs.isExploreGame =
-          (static_cast<int>((static_cast<uint64_t>(g) * 37ULL) % 100ULL) < exploreBuckets);
-      gs.wantPrefix =
-          hasPrefix
-          && !das::detail::shouldSkipPrefixWarmup(static_cast<int>(g), cfg.prefix.emptyStartFrac);
-      gs.usedPrefix = false;
-      gs.alive = true;
-      batchPending[static_cast<size_t>(bi)].clear();
-    }
-
-    // Phase A0: Optional stationary prefix warm-up before touching FH slices.
-    if (hasPrefix) {
-      std::atomic<int> nextWarm{0};
-      pool.run([&](int tid) {
-        das::RtDecisionWorkspace *ws = workerScratches[static_cast<size_t>(tid)].ws1.get();
-        PrefixScratchBufs &pb = prefixBufs[static_cast<size_t>(tid)];
-        das::detail::RtPrefixWarmupScratch scratch{ws, &pb.cellRows, &pb.bestBucket,
-                                                   &pb.cellGuided};
-        for (;;) {
-          const int chunkStart = nextWarm.fetch_add(chunkSize, std::memory_order_relaxed);
-          if (chunkStart >= batchCount) {
-            break;
-          }
-          const int chunkEnd = std::min(batchCount, chunkStart + chunkSize);
-          for (int bi = chunkStart; bi < chunkEnd; ++bi) {
-            FhGameSlot &gs = games[static_cast<size_t>(bi)];
-            if (!gs.alive || !gs.wantPrefix) {
-              continue;
-            }
-            int bucket = K - 1;
-            int overshoot = 0;
-            const bool survived = das::detail::runStationaryPrefixWarmupRt20(
-                gs.board, gs.curPiece, gs.nextPiece, bucket, gs.rng, *prefixTb, prefixNn, tables,
-                prefixDisc, transProb, cfg.prefix, scratch, overshoot);
-            if (!survived) {
-              gs.alive = false;
-              continue;
-            }
-            gs.dasCharge = das::dasBucketRepresentativeCharge(bucket, K);
-            gs.lines = minLines + overshoot;
-            gs.usedPrefix = true;
-            if (gs.lines >= terminalLines || !fhTb.hasLineCount(gs.lines)) {
-              gs.alive = false;
-            }
-          }
-        }
-      });
-    }
-
-    // Phase A1: Lockstep BAND_WIDTH = 2 FH game simulation. In streaming mode, caps active page
-    // cache to <= 12 slices (2-line band + ply-2 clear lookahead <= 8 + prefetch +2); in resident
-    // mode, warms all slices once and skips MADV_DONTNEED.
-    int prefetchedHi = minLines - 1;
-    if (fullRamResident) {
-      if (!advisedAllResident) {
-        fhTb.adviseLineRangeWillNeed(minLines, maxLines);
-        advisedAllResident = true;
-      }
-    } else {
-      const int initHi = std::min(maxLines, minLines + BAND_WIDTH + 7);
-      fhTb.adviseLineRangeWillNeed(minLines, initHi);
-      prefetchedHi = initHi;
-    }
-    int prevEvictStart = minLines;
-    for (int bandStart = minLines; bandStart <= maxLines; bandStart += BAND_WIDTH) {
-      const int bandEnd = std::min(maxLines + 1, bandStart + BAND_WIDTH);
-      if (!fullRamResident) {
-        const int wantHi = std::min(maxLines, bandEnd + BAND_WIDTH + 7);
-        if (wantHi > prefetchedHi) {
-          fhTb.adviseLineRangeWillNeed(prefetchedHi + 1, wantHi);
-          prefetchedHi = wantHi;
-        }
-      }
-
-      std::atomic<int> nextBi{0};
-      std::atomic<bool> anyAliveAfterBand{false};
-      pool.run([&](int tid) {
-        das::RtDecisionWorkspace &ws = *workerScratches[static_cast<size_t>(tid)].ws1;
-        das::RtDecisionWorkspace &wsCheck = *workerScratches[static_cast<size_t>(tid)].ws2;
-        das::TbNnPrecomputeOptions playOpts{};
-        playOpts.outMargin = cfg.outMargin;
-        playOpts.outCfg = das::NnSearchConfig20::ply2();
-        playOpts.rngMode = rngMode;
-        playOpts.stationaryLevel = false;
-        bool localAnyAlive = false;
-
-        for (;;) {
-          const int chunkStart = nextBi.fetch_add(chunkSize, std::memory_order_relaxed);
-          if (chunkStart >= batchCount) {
-            break;
-          }
-          const int chunkEnd = std::min(batchCount, chunkStart + chunkSize);
-          for (int bi = chunkStart; bi < chunkEnd; ++bi) {
-            FhGameSlot &gs = games[static_cast<size_t>(bi)];
-            if (!gs.alive) {
-              continue;
-            }
-            if (gs.lines >= bandEnd) {
-              localAnyAlive = true;
-              continue;
-            }
-            auto &localPending = batchPending[static_cast<size_t>(bi)];
-            GameState state = das::board20ToGameState(
-                gs.board, das::fhLevelAtLines18Start(gs.lines), gs.lines, bc, AGGRO);
-
-            while (gs.alive && gs.lines < bandEnd && gs.step < 2000) {
-              if (gs.lines < minLines
-                  || gs.lines >= terminalLines
-                  || !fhTb.hasLineCount(gs.lines)) {
-                gs.alive = false;
-                break;
-              }
-              playOpts.dasCharge = gs.dasCharge;
-              playOpts.reactionTime = (gs.step == 0 && !gs.usedPrefix) ? 0 : rtFrames;
-              const auto ch =
-                  das::chooseTbNnFhRtMove(state, gs.curPiece, gs.nextPiece, &fhTb, &nn,
-                                          /*statEmptyVal=*/0.0, tables, ws, playOpts, bc);
-              if (!ch.hasMove) {
-                gs.alive = false;
-                break;
-              }
-              const int nCells = ws.numCells();
-              if ((gs.step >= 1 || gs.usedPrefix)
-                  && !ch.anyPly1InTb
-                  && nCells >= 2
-                  && gs.capturedInGame < cfg.maxPerGame
-                  && (gs.step - gs.lastCapStep) >= cfg.minPieceSpacing) {
-                uint8_t tier = 0U;
-                if (!ch.usedAllOutFallback) {
-                  if (needTier[1]) {
-                    tier = 1U;
-                  }
-                } else if (needTier[2] || needTier[3]) {
-                  const bool ply3Tb = das::hasPly3TbReentryFhRt20(
-                      gs.board, gs.curPiece, gs.nextPiece, gs.dasCharge, gs.lines, fhTb, &nn,
-                      tables, rngMode, cfg.ply3BeamK1, cfg.ply3BeamK2, wsCheck);
-                  tier = ply3Tb ? 2U : 3U;
-                }
-                if (tier != 0U && needTier[tier]) {
-                  PendingCapture pc{};
-                  pc.board = gs.board;
-                  pc.curPiece = static_cast<int8_t>(gs.curPiece);
-                  pc.nextPiece = static_cast<int8_t>(gs.nextPiece);
-                  pc.dasCharge = static_cast<int8_t>(gs.dasCharge);
-                  pc.crisisTier = tier;
-                  pc.lines = static_cast<uint16_t>(gs.lines);
-                  pc.sourceGame = gs.gameId;
-                  localPending.push_back(pc);
-                  ++gs.capturedInGame;
-                  gs.lastCapStep = gs.step;
-                  if (gs.capturedInGame >= cfg.maxPerGame) {
-                    gs.alive = false;
-                    break;
-                  }
-                }
-              }
-
-              if (gs.isExploreGame
-                  && cfg.exploreEps > 0.0
-                  && gs.rng.nextUniform01() < cfg.exploreEps) {
-                const auto &cells = ws.getOrCreateAuxScratch<das::detail::RtEvalScratch>().cells;
-                const int ridx = static_cast<int>(gs.rng.nextU64() % static_cast<uint64_t>(nCells));
-                const auto &rc = cells[ridx];
-                gs.lines += static_cast<int>(rc.lc);
-                gs.board = das::Board20::fromRows(rc.afterRows);
-                gs.dasCharge = static_cast<int>(rc.bestOverallDas);
-                state = das::board20ToGameState(gs.board, das::fhLevelAtLines18Start(gs.lines),
-                                                gs.lines, bc, AGGRO);
-              } else {
-                gs.lines += ch.linesCleared;
-                gs.board = ch.afterBoard;
-                gs.dasCharge = ch.dasChargeAfter;
-                state = ch.afterState;
-              }
-              gs.curPiece = gs.nextPiece;
-              gs.nextPiece = gs.rng.sampleNextPiece(rngMode, gs.curPiece);
-              ++gs.step;
-              if (gs.lines >= terminalLines || !fhTb.hasLineCount(gs.lines)) {
-                gs.alive = false;
-                break;
-              }
-            }
-            if (gs.step >= 2000) {
-              gs.alive = false;
-            }
-            if (gs.alive && gs.lines >= bandEnd) {
-              localAnyAlive = true;
-            }
-          }
-        }
-        if (localAnyAlive) {
-          anyAliveAfterBand.store(true, std::memory_order_relaxed);
-        }
-      });
-
-      if (!fullRamResident) {
-        fhTb.adviseSlicesDontNeedBefore(prevEvictStart, bandEnd);
-        prevEvictStart = bandEnd;
-      }
-      if (!anyAliveAfterBand.load(std::memory_order_relaxed)) {
-        break;
-      }
-    }
-    if (!fullRamResident) {
-      fhTb.adviseSlicesDontNeedBefore(prevEvictStart, maxLines + 1);
-    }
-
-    // Phase B: Single-threaded exact game-order quota acceptance.
-    acceptBatchQuota(batchPending, batchCount, static_cast<int>(ds.decisions.size()),
-                     cfg.numDecisions, tierQuota, tierGot, gamesRun, acceptedBatch);
-
-    // Phase C: Exact FH RT Bellman labeling (writes results into original Phase-B slot `ci` for
-    // 1T == MT determinism). Resident hosts run one LPT-sorted parallel pass across all accepted
-    // captures; streaming hosts sweep 2-line bands with monotonic prefetch/eviction and LPT
-    // ordering inside each band.
-    if (!acceptedBatch.empty()) {
-      const size_t nAccepted = acceptedBatch.size();
-      if (labeledBatch.size() < nAccepted) {
-        labeledBatch.resize(nAccepted);
-      }
-      capOrder.resize(nAccepted);
-      for (size_t ci = 0; ci < nAccepted; ++ci) {
-        capOrder[ci] = ci;
-      }
-
-      if (fullRamResident) {
-        std::sort(capOrder.begin(), capOrder.end(), [&](size_t a, size_t b) noexcept {
-          if (acceptedBatch[a].crisisTier != acceptedBatch[b].crisisTier) {
-            return acceptedBatch[a].crisisTier > acceptedBatch[b].crisisTier;
-          }
-          if (acceptedBatch[a].lines != acceptedBatch[b].lines) {
-            return acceptedBatch[a].lines < acceptedBatch[b].lines;
-          }
-          return a < b;
-        });
-
-        const int activeThreads = std::min(poolThreads, static_cast<int>(nAccepted));
-        std::atomic<size_t> nextOffset{0};
-        pool.run([&](int tid) {
-          if (tid >= activeThreads) {
-            return;
-          }
-          das::RtBellmanLabelScratch &sc = workerScratches[static_cast<size_t>(tid)];
-          for (;;) {
-            const size_t off = nextOffset.fetch_add(1, std::memory_order_relaxed);
-            if (off >= nAccepted) {
-              break;
-            }
-            const size_t ci = capOrder[off];
-            const auto &pc = acceptedBatch[ci];
-            auto &lc = labeledBatch[ci];
-            das::labelDecisionFhRtBellman20(
-                pc.board, static_cast<int>(pc.curPiece), static_cast<int>(pc.nextPiece),
-                static_cast<int>(pc.dasCharge), static_cast<int>(pc.lines), pc.crisisTier,
-                pc.sourceGame, fhTb, nn, tables, cfg.outMargin, cfg.allOutMargin, cfg.tier2Ply3K2,
-                sc, lc.rec, lc.moves);
-          }
-        });
-      } else {
-        auto bandOf = [&](size_t idx) noexcept -> int {
-          return (static_cast<int>(acceptedBatch[idx].lines) - minLines) / LABEL_BAND_WIDTH;
-        };
-        std::sort(capOrder.begin(), capOrder.end(), [&](size_t a, size_t b) noexcept {
-          const int ba = bandOf(a);
-          const int bb = bandOf(b);
-          if (ba != bb) {
-            return ba < bb;
-          }
-          if (acceptedBatch[a].crisisTier != acceptedBatch[b].crisisTier) {
-            return acceptedBatch[a].crisisTier > acceptedBatch[b].crisisTier;
-          }
-          return a < b;
-        });
-
-        int prevLabelLine = minLines + bandOf(capOrder[0]) * LABEL_BAND_WIDTH;
-        int labelPrefetchedHi = minLines - 1;
-        size_t pos = 0;
-        while (pos < nAccepted) {
-          const int curBand = bandOf(capOrder[pos]);
-          const int bandLoLine = minLines + curBand * LABEL_BAND_WIDTH;
-          int bandMaxLine = static_cast<int>(acceptedBatch[capOrder[pos]].lines);
-          bool bandNeeds3Ply =
-              (cfg.tier2Ply3K2 > 0 && acceptedBatch[capOrder[pos]].crisisTier >= 2U);
-          size_t grpEnd = pos + 1;
-          while (grpEnd < nAccepted && bandOf(capOrder[grpEnd]) == curBand) {
-            const auto &pc = acceptedBatch[capOrder[grpEnd]];
-            bandMaxLine = std::max(bandMaxLine, static_cast<int>(pc.lines));
-            if (cfg.tier2Ply3K2 > 0 && pc.crisisTier >= 2U) {
-              bandNeeds3Ply = true;
-            }
-            ++grpEnd;
-          }
-
-          if (bandLoLine > prevLabelLine) {
-            fhTb.adviseSlicesDontNeedBefore(prevLabelLine, bandLoLine);
-            prevLabelLine = bandLoLine;
-          }
-          // 1-step Bellman (T1 or k2=0) touches <= +8 lines; 2-step beam (T2/T3) touches <= +12.
-          const int lookahead = bandNeeds3Ply ? 12 : 8;
-          const int wantHi = std::min(maxLines, bandMaxLine + lookahead + 1);
-          const int prefLo = std::max(bandLoLine, labelPrefetchedHi + 1);
-          if (prefLo <= wantHi) {
-            fhTb.adviseLineRangeWillNeed(prefLo, wantHi);
-            labelPrefetchedHi = wantHi;
-          }
-
-          const size_t grpCount = grpEnd - pos;
-          const int activeThreads = std::min(poolThreads, static_cast<int>(grpCount));
-          std::atomic<size_t> nextOffset{0};
-          pool.run([&](int tid) {
-            if (tid >= activeThreads) {
-              return;
-            }
-            das::RtBellmanLabelScratch &sc = workerScratches[static_cast<size_t>(tid)];
-            for (;;) {
-              const size_t off = nextOffset.fetch_add(1, std::memory_order_relaxed);
-              if (off >= grpCount) {
-                break;
-              }
-              const size_t ci = capOrder[pos + off];
-              const auto &pc = acceptedBatch[ci];
-              auto &lc = labeledBatch[ci];
-              das::labelDecisionFhRtBellman20(
-                  pc.board, static_cast<int>(pc.curPiece), static_cast<int>(pc.nextPiece),
-                  static_cast<int>(pc.dasCharge), static_cast<int>(pc.lines), pc.crisisTier,
-                  pc.sourceGame, fhTb, nn, tables, cfg.outMargin, cfg.allOutMargin, cfg.tier2Ply3K2,
-                  sc, lc.rec, lc.moves);
-            }
-          });
-          pos = grpEnd;
-        }
-        fhTb.adviseSlicesDontNeedBefore(prevLabelLine, maxLines + 1);
-      }
-
-      appendLabeledBatch(labeledBatch, nAccepted, ds, tierGot, hitMoveCap);
-    }
-
-    batchStart += static_cast<int64_t>(batchCount);
-
-    const double el = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-    const bool doneLoop = (batchStart >= static_cast<int64_t>(cfg.maxGames)
-                           || static_cast<int>(ds.decisions.size()) >= cfg.numDecisions
-                           || hitMoveCap);
-    if (doneLoop || gamesRun >= nextLogGames || (el - lastLogSec) >= 5.0) {
-      fprintf(stderr,
-              "[out-of-tb-teacher-fh] games=%lld dec=%zu/%d (T1=%d/%d T2=%d/%d T3=%d/%d) moves=%zu "
-              "(%.1fs)\n",
-              static_cast<long long>(gamesRun), ds.decisions.size(), cfg.numDecisions, tierGot[1],
-              tierQuota[1], tierGot[2], tierQuota[2], tierGot[3], tierQuota[3], ds.moves.size(),
-              el);
-      fflush(stderr);
-      lastLogSec = el;
-      while (nextLogGames <= gamesRun) {
-        nextLogGames += 1024;
-      }
-    }
-  }
-
-  if (ds.decisions.empty()) {
-    fprintf(stderr, "Error: harvested 0 FH NB RT out-of-TB teacher decisions across %lld games\n",
-            static_cast<long long>(gamesRun));
+  const das::FhHarvestRunResult res =
+      das::runHarvestFhRt20(fhTb, ensemble, runCfg, prefixTb, prefixNn, excludeKeys);
+  if (!res.ok) {
+    fprintf(stderr, "Error: %s\n", res.error.c_str());
     return 1;
   }
 
-  das::setOutOfTbTeacherHeaderFh(ds, fhTb.header(), cfg.seed);
-
   std::string err;
-  if (!das::writeOutOfTbTeacherDataset(cfg.outPath, ds, &err)) {
+  if (!das::writeOutOfTbTeacherDataset(cfg.outPath, res.dataset, &err)) {
     fprintf(stderr, "Error saving SRDIGT03: %s\n", err.c_str());
     return 1;
   }
 
   const double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
   printf("Harvested %zu FH NB RT out-of-TB teacher decisions (%zu moves) -> %s in %.2fs (%lld "
-         "games, seed=%llu, L%d [%d..%d, term=%d], rt=%d, K=%d):\n",
-         ds.decisions.size(), ds.moves.size(), cfg.outPath.c_str(), sec,
-         static_cast<long long>(gamesRun), static_cast<unsigned long long>(cfg.seed), level,
-         minLines, maxLines, terminalLines, rtFrames, K);
-  printf("  tiers: T1(allOut/TB2)=%d | T2(DM/TB3)=%d | T3(TripleMiss)=%d "
-         "(2stepK2=%d, outMargin=%.4f, allOutMargin=%.4f)\n",
-         tierGot[1], tierGot[2], tierGot[3], cfg.tier2Ply3K2, cfg.outMargin, cfg.allOutMargin);
-  return finalizeHarvestExitCode(ds, cfg, hitMoveCap);
+         "games, %lld offPolicyTrials, seed=%llu, L%d [%d..%d, term=%d], rt=%u, K=%d, M=%d):\n",
+         res.dataset.decisions.size(), res.dataset.moves.size(), cfg.outPath.c_str(), sec,
+         static_cast<long long>(res.gamesRun), static_cast<long long>(res.offPolicyTrials),
+         static_cast<unsigned long long>(cfg.seed), fhTb.levelBand(), fhTb.minLines(),
+         fhTb.maxLines(), fhTb.terminalLines(), fhTb.header().reactionTimeFrames,
+         fhTb.numDasBuckets(), ensemble.count);
+  printf("  tiers: T1(allOut/TB2)=%d | T2(DM/TB3)=%d | T3(TripleMiss)=%d | T4(Frontier)=%d "
+         "[offPolicy=%zu] (2stepK2=%d, t4Ply3=%d, outMargin=%.4f, allOutMargin=%.4f)\n",
+         res.tierGot[1], res.tierGot[2], res.tierGot[3], res.tierGot[4], res.offPolicyCaptured,
+         cfg.tier2Ply3K2, cfg.tier4Ply3 ? 1 : 0, cfg.outMargin, cfg.allOutMargin);
+  for (size_t b = 0; b < res.quotaPlan.bands.size(); ++b) {
+    const auto &bs = res.quotaPlan.bands[b];
+    const auto &bg = res.bandTierGot[b];
+    printf("  band[%zu] L=%d..%d: total=%d/%d (T1=%d T2=%d T3=%d T4=%d [off=%d])\n", b, bs.loLine,
+           bs.hiLine, bg[1] + bg[2] + bg[3] + bg[4], bs.totalQuota, bg[1], bg[2], bg[3], bg[4],
+           res.bandOffPolicyGot[b]);
+  }
+  return finalizeHarvestExitCode(res.dataset, cfg, res.hitMoveCap);
 }
-
 } // namespace
 
 int main(int argc, char **argv) {
   using namespace das::cli;
 
   std::string tbPath;
-  std::string nnPath;
+  std::vector<std::string> nnPaths;
+  std::vector<std::string> excludePaths;
   std::string prefixTbPath;
   std::string prefixNnPath;
   HarvestTeacherConfig cfg{};
   bool hasMaxLines = false;
+  bool hasExploreEps = false;
+  bool hasMaxPerBand = false;
+  bool hasOffPolicyFrac = false;
+  bool hasTier4Ply3 = false;
   bool hasAllOutMargin = false;
   bool hasRolloutN = false;
   bool hasRolloutLen = false;
@@ -1454,7 +997,16 @@ int main(int argc, char **argv) {
       continue;
     }
     if (tryPrefix(arg, "--nn=", val)) {
-      if (!markUniqueFlag(seenFlags, "--nn") || !parseNonEmptyPath(val, "--nn", nnPath)) {
+      if (!markUniqueFlag(seenFlags, "--nn")
+          || !parseCommaPathList(val, "--nn", static_cast<size_t>(das::FH_MAX_BOUNDARY_ENSEMBLE),
+                                 nnPaths)) {
+        return 1;
+      }
+      continue;
+    }
+    if (tryPrefix(arg, "--exclude-keys-from=", val)) {
+      if (!markUniqueFlag(seenFlags, "--exclude-keys-from")
+          || !parseCommaPathList(val, "--exclude-keys-from", 4U, excludePaths)) {
         return 1;
       }
       continue;
@@ -1507,6 +1059,18 @@ int main(int argc, char **argv) {
         fprintf(stderr, "Error: invalid --max-per-game (expected 1..64)\n");
         return 1;
       }
+      cfg.hasExplicitMaxPerGame = true;
+      continue;
+    }
+    if (tryPrefix(arg, "--max-per-band=", val)) {
+      if (!markUniqueFlag(seenFlags, "--max-per-band")) {
+        return 1;
+      }
+      if (!parseStrictInt(val, cfg.maxPerBand) || cfg.maxPerBand <= 0 || cfg.maxPerBand > 64) {
+        fprintf(stderr, "Error: invalid --max-per-band (expected 1..64)\n");
+        return 1;
+      }
+      hasMaxPerBand = true;
       continue;
     }
     if (tryPrefix(arg, "--min-spacing=", val)) {
@@ -1539,6 +1103,20 @@ int main(int argc, char **argv) {
         fprintf(stderr, "Error: invalid --explore-eps (expected in [0, 1])\n");
         return 1;
       }
+      hasExploreEps = true;
+      continue;
+    }
+    if (tryPrefix(arg, "--off-policy-frac=", val)) {
+      if (!markUniqueFlag(seenFlags, "--off-policy-frac")) {
+        return 1;
+      }
+      if (!parseStrictDouble(val, cfg.offPolicyFrac)
+          || cfg.offPolicyFrac < 0.0
+          || cfg.offPolicyFrac > 1.0) {
+        fprintf(stderr, "Error: invalid --off-policy-frac (expected in [0, 1])\n");
+        return 1;
+      }
+      hasOffPolicyFrac = true;
       continue;
     }
     if (tryPrefix(arg, "--out-margin=", val)) {
@@ -1574,6 +1152,17 @@ int main(int argc, char **argv) {
         fprintf(stderr, "Error: invalid --tier2-ply3-k2 (expected 0..%d)\n", das::MAX_PLY3_BEAM_K2);
         return 1;
       }
+      continue;
+    }
+    if (tryPrefix(arg, "--tier4-ply3=", val)) {
+      if (!markUniqueFlag(seenFlags, "--tier4-ply3")) {
+        return 1;
+      }
+      if (!parseStrictBool01(val, cfg.tier4Ply3)) {
+        fprintf(stderr, "Error: invalid --tier4-ply3 (expected 0 or 1)\n");
+        return 1;
+      }
+      hasTier4Ply3 = true;
       continue;
     }
     if (tryPrefix(arg, "--allout-ply3-beam=", val)) {
@@ -1688,7 +1277,7 @@ int main(int argc, char **argv) {
     return 1;
   }
 
-  if (tbPath.empty() || nnPath.empty() || cfg.outPath.empty()) {
+  if (tbPath.empty() || nnPaths.empty() || cfg.outPath.empty()) {
     fprintf(stderr, "Error: --tb, --nn, and --out are required\n");
     return 1;
   }
@@ -1701,11 +1290,18 @@ int main(int argc, char **argv) {
     fprintf(stderr, "Error: --prefix-margin requires --prefix-nn\n");
     return 1;
   }
-  if (das::detail::isSameFilePath(cfg.outPath, tbPath)
-      || das::detail::isSameFilePath(cfg.outPath, nnPath)
-      || das::detail::isSameFilePath(cfg.outPath, prefixTbPath)
-      || das::detail::isSameFilePath(cfg.outPath, prefixNnPath)) {
-    fprintf(stderr, "Error: --out must not alias --tb, --nn, --prefix-tb, or --prefix-nn\n");
+  bool outAlias = das::detail::isSameFilePath(cfg.outPath, tbPath)
+                  || das::detail::isSameFilePath(cfg.outPath, prefixTbPath)
+                  || das::detail::isSameFilePath(cfg.outPath, prefixNnPath);
+  for (const auto &p : nnPaths) {
+    outAlias = outAlias || das::detail::isSameFilePath(cfg.outPath, p);
+  }
+  for (const auto &p : excludePaths) {
+    outAlias = outAlias || das::detail::isSameFilePath(cfg.outPath, p);
+  }
+  if (outAlias) {
+    fprintf(stderr, "Error: --out must not alias --tb, --nn, --exclude-keys-from, --prefix-tb, or "
+                    "--prefix-nn\n");
     return 1;
   }
   if (threads == 0) {
@@ -1739,13 +1335,39 @@ int main(int argc, char **argv) {
     fprintf(stderr, "Error: --prefix-* flags require a finite-horizon SRTBS001 --tb\n");
     return 1;
   }
-  if (!isFhTb && hasAllOutMargin) {
-    fprintf(stderr, "Error: --allout-margin requires a finite-horizon SRTBS001 --tb\n");
+  if (!isFhTb && (hasAllOutMargin || hasMaxPerBand || hasOffPolicyFrac || hasTier4Ply3)) {
+    fprintf(stderr,
+            "Error: --allout-margin/--max-per-band/--off-policy-frac/--tier4-ply3 require a "
+            "finite-horizon SRTBS001 --tb\n");
+    return 1;
+  }
+  if (!isFhTb && nnPaths.size() > 1U) {
+    fprintf(stderr,
+            "Error: multi-model comma-separated --nn ensemble requires a finite-horizon SRTBS001 "
+            "--tb\n");
     return 1;
   }
 
   std::string err;
+  das::OutOfTbBoardKeySet excludeKeys;
+  for (const std::string &exPath : excludePaths) {
+    das::OutOfTbTeacherDataset exDs;
+    if (!das::loadOutOfTbTeacherDataset(exPath, exDs, &err)) {
+      fprintf(stderr, "Error loading --exclude-keys-from '%s': %s\n", exPath.c_str(), err.c_str());
+      return 1;
+    }
+    excludeKeys.insertDecisionRoots(exDs);
+  }
+  if (!excludeKeys.empty()) {
+    printf("Loaded %zu excluded root boards from %zu --exclude-keys-from dataset(s)\n",
+           excludeKeys.size(), excludePaths.size());
+  }
+  const das::OutOfTbBoardKeySet *excludePtr = excludeKeys.empty() ? nullptr : &excludeKeys;
+
   if (isFhTb) {
+    if (!hasExploreEps) {
+      cfg.exploreEps = das::FH_DEFAULT_EXPLORE_EPS;
+    }
     if (cfg.rolloutN > 0 || hasRolloutLen) {
       fprintf(stderr, "Error: --rollout-n > 0 and --rollout-len are not supported in FH RT mode "
                       "(FH RT out-of-TB teacher uses pure Bellman without eval.cpp rollouts)\n");
@@ -1760,6 +1382,10 @@ int main(int argc, char **argv) {
       fprintf(stderr,
               "Error: --out-margin for SRTBS001 must be in [0.0, 1.0] (36k-pt units for SRNNF002 "
               "or fraction of E(L) for SRNNF001)\n");
+      return 1;
+    }
+    if (cfg.tier4Ply3 && cfg.tier2Ply3K2 <= 0) {
+      fprintf(stderr, "Error: --tier4-ply3=1 requires --tier2-ply3-k2 > 0\n");
       return 1;
     }
 
@@ -1790,31 +1416,28 @@ int main(int argc, char **argv) {
         return 1;
       }
     }
-    das::TinyDasNet nn;
-    if (!nn.loadForMode(nnPath, das::PlayMode::NextBox, &err)) {
-      fprintf(stderr, "Error loading --nn: %s\n", err.c_str());
-      return 1;
+    std::vector<das::TinyDasNet> nnModels(nnPaths.size());
+    std::vector<const das::TinyDasNet *> nnPtrs;
+    nnPtrs.reserve(nnPaths.size());
+    for (size_t ni = 0; ni < nnPaths.size(); ++ni) {
+      if (!nnModels[ni].loadForMode(nnPaths[ni], das::PlayMode::NextBox, &err)) {
+        fprintf(stderr, "Error loading --nn '%s': %s\n", nnPaths[ni].c_str(), err.c_str());
+        return 1;
+      }
+      if (!nnModels[ni].isFiniteHorizon()) {
+        fprintf(stderr,
+                "Error: --nn '%s' must be a finite-horizon net (SRNNF002 or SRNNF001) for "
+                "SRTBS001 --tb (got %s)\n",
+                nnPaths[ni].c_str(), nnModels[ni].formatMagicTag());
+        return 1;
+      }
+      nnPtrs.push_back(&nnModels[ni]);
     }
-    if (!nn.isFiniteHorizon()) {
-      fprintf(stderr,
-              "Error: --nn must be a finite-horizon net (SRNNF002 or SRNNF001) for "
-              "SRTBS001 --tb (got %s)\n",
-              nn.formatMagicTag());
-      return 1;
-    }
-    if (nn.rngMode != stagedFhTb.rngMode()) {
-      fprintf(stderr, "Error: --nn rng (%s) does not match --tb rng (%s)\n",
-              das::rngModeName(nn.rngMode), das::rngModeName(stagedFhTb.rngMode()));
-      return 1;
-    }
-    if (!das::nnLevelMatches(nn, stagedFhTb.levelBand())) {
-      fprintf(stderr, "Error: --nn trainedLevel (%u, fv=%u) does not match --tb levelBand (%d)\n",
-              static_cast<unsigned>(nn.trainedLevel), nn.featureVersion, stagedFhTb.levelBand());
-      return 1;
-    }
-    if (!das::nnSupportsDasBuckets(nn, stagedFhTb.numDasBuckets())) {
-      fprintf(stderr, "Error: --nn outDim (%d) is incompatible with --tb numDasBuckets (%d)\n",
-              nn.outDim, stagedFhTb.numDasBuckets());
+    das::FhBoundaryEnsemble ensemble{};
+    if (!das::validateFhBoundaryEnsemble(nnPtrs.data(), static_cast<int>(nnPtrs.size()),
+                                         stagedFhTb.levelBand(), stagedFhTb.numDasBuckets(),
+                                         stagedFhTb.rngMode(), ensemble, &err)) {
+      fprintf(stderr, "Error validating --nn ensemble: %s\n", err.c_str());
       return 1;
     }
 
@@ -1861,15 +1484,16 @@ int main(int argc, char **argv) {
       return 1;
     }
     printf("Indexed FH V_RT TB %s (%llu boards, L%d [%d..%d/%d slices, term=%d], K=%d, rt=%uf, "
-           "rng=%s)\n",
+           "rng=%s, nn=%s M=%d)\n",
            tbPath.c_str(), static_cast<unsigned long long>(fhTb.size()), fhTb.levelBand(),
            fhTb.minLines(), fhTb.maxLines(), fhTb.numSlices(), fhTb.terminalLines(),
-           fhTb.numDasBuckets(), fhTb.header().reactionTimeFrames,
-           das::rngModeName(fhTb.rngMode()));
+           fhTb.numDasBuckets(), fhTb.header().reactionTimeFrames, das::rngModeName(fhTb.rngMode()),
+           ensemble.primary()->formatMagicTag(), ensemble.count);
     fflush(stdout);
-    return runHarvestFhRt(fhTb, nn, cfg, prefixTb.isLoaded() ? &prefixTb : nullptr,
-                          prefixNn.isLoaded() ? &prefixNn : nullptr);
+    return runHarvestFhRt(fhTb, ensemble, cfg, prefixTb.isLoaded() ? &prefixTb : nullptr,
+                          prefixNn.isLoaded() ? &prefixNn : nullptr, excludePtr);
   }
+  const std::string &nnPath = nnPaths[0];
   if (isNnbTb) {
     if (!hasRolloutN) {
       cfg.rolloutN = 64;
@@ -1902,7 +1526,7 @@ int main(int argc, char **argv) {
     if (!hasMaxLines) {
       cfg.maxLines = (tb.level() == 18) ? 130 : 100;
     }
-    return runHarvestNnb(tb, nn, cfg);
+    return runHarvestNnb(tb, nn, cfg, excludePtr);
   }
 
   // Next-Box stationary RT mode (SRTBV004): pure eval.cpp-free Bellman only.
@@ -1945,5 +1569,5 @@ int main(int argc, char **argv) {
   if (!hasMaxLines) {
     cfg.maxLines = (tb.level() == 18) ? 130 : 100;
   }
-  return runHarvestRt(tb, nn, cfg);
+  return runHarvestRt(tb, nn, cfg, excludePtr);
 }

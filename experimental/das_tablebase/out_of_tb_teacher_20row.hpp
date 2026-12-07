@@ -26,6 +26,7 @@
 #include <limits>
 #include <memory>
 #include <string>
+#include <unordered_set>
 #include <vector>
 
 namespace das {
@@ -47,6 +48,9 @@ inline constexpr double OUT_OF_TB_RT_BEAM_MASK_SENTINEL = -1e30;
 inline constexpr uint8_t OUT_OF_TB_MOVE_FLAG_IN_TB = 1U << 0U;
 inline constexpr uint8_t OUT_OF_TB_MOVE_FLAG_TERMINAL = 1U << 1U;
 inline constexpr uint8_t OUT_OF_TB_MOVE_FLAG_SUPERVISED = 1U << 2U;
+
+inline constexpr uint8_t OUT_OF_TB_TIER_FRONTIER = 4U; // Mixed IN/OUT direct frontier exit
+inline constexpr uint8_t OUT_OF_TB_MAX_TIER = 4U;
 
 enum class OutOfTbRankSource : uint8_t {
   Bellman = 0,
@@ -155,7 +159,7 @@ struct OutOfTbTeacherDecisionRec {
   int8_t curPiece;           // [46] 0..6
   int8_t nextPiece;          // [47] -1 for NNB; 0..6 for NB
   int8_t dasCharge;          // [48] 16 (DAS_MAX_CHARGE) for NNB; 0..16 for NB
-  uint8_t crisisTier;        // [49] 1=allOut(TB2), 2=DoubleMiss(TB3), 3=TripleMiss
+  uint8_t crisisTier;        // [49] 1=allOut(TB2), 2=DoubleMiss(TB3), 3=TripleMiss, 4=Frontier(FH)
   uint8_t hasRolloutQ;       // [50] 0 or 1
   uint8_t reserved0;         // [51] 0
   uint16_t lines;       // [52..53] 0 for stationary SRDIGT02; [minLines..maxLines] for FH SRDIGT03
@@ -196,6 +200,83 @@ struct OutOfTbTeacherDataset {
   std::vector<OutOfTbTeacherMoveRec> moves;
 
   bool isFiniteHorizon() const noexcept { return fhMeta.isFiniteHorizon(); }
+};
+
+// Exact 20-row board set for zero-overlap validation harvesting (`--exclude-keys-from`) and
+// board-disjoint filtering. Handles both `fitsKey` and `!fitsKey` boards with zero hash-collision
+// false exclusions.
+struct OutOfTbBoardRowsHash {
+  size_t operator()(const std::array<uint16_t, BOARD_ROWS> &rows) const noexcept {
+    uint64_t h = 0xCBF29CE484222325ULL;
+    for (int r = 0; r < BOARD_ROWS; r += 2) {
+      const uint64_t w = (static_cast<uint64_t>(rows[static_cast<size_t>(r)]) << 16U)
+                         | static_cast<uint64_t>(rows[static_cast<size_t>(r + 1)]);
+      h ^= w;
+      h *= 0x100000001B3ULL;
+    }
+    return static_cast<size_t>(detail::splitmix64Mix(h));
+  }
+};
+
+class OutOfTbBoardKeySet {
+public:
+  void clear() { rowsSet_.clear(); }
+  size_t size() const noexcept { return rowsSet_.size(); }
+  bool empty() const noexcept { return rowsSet_.empty(); }
+
+  void insertRows(const uint16_t rows[BOARD_ROWS]) {
+    std::array<uint16_t, BOARD_ROWS> key{};
+    for (int r = 0; r < BOARD_ROWS; ++r) {
+      key[static_cast<size_t>(r)] = static_cast<uint16_t>(rows[r] & FULL_ROW_MASK);
+    }
+    rowsSet_.insert(key);
+  }
+
+  void insertBoardKey(BoardKey bk) {
+    uint16_t rows[BOARD_ROWS];
+    decodeBoardKey(bk, rows);
+    insertRows(rows);
+  }
+
+  void insertDecisionRoots(const OutOfTbTeacherDataset &ds) {
+    rowsSet_.reserve(rowsSet_.size() + ds.decisions.size());
+    for (const auto &d : ds.decisions) {
+      insertRows(d.rows);
+    }
+  }
+
+  void insertAllDecisionAndMoveBoards(const OutOfTbTeacherDataset &ds) {
+    rowsSet_.reserve(rowsSet_.size() + ds.decisions.size() + ds.moves.size());
+    for (const auto &d : ds.decisions) {
+      insertRows(d.rows);
+    }
+    for (const auto &m : ds.moves) {
+      insertRows(m.afterRows);
+    }
+  }
+
+  bool containsRows(const uint16_t rows[BOARD_ROWS]) const noexcept {
+    if (rowsSet_.empty()) {
+      return false;
+    }
+    std::array<uint16_t, BOARD_ROWS> key{};
+    for (int r = 0; r < BOARD_ROWS; ++r) {
+      key[static_cast<size_t>(r)] = static_cast<uint16_t>(rows[r] & FULL_ROW_MASK);
+    }
+    return rowsSet_.find(key) != rowsSet_.end();
+  }
+
+  bool containsBoardKey(BoardKey bk) const noexcept {
+    if (rowsSet_.empty()) {
+      return false;
+    }
+    uint16_t rows[BOARD_ROWS];
+    decodeBoardKey(bk, rows);
+    return containsRows(rows);
+  }
+
+private:
+  std::unordered_set<std::array<uint16_t, BOARD_ROWS>, OutOfTbBoardRowsHash> rowsSet_;
 };
 
 inline MoveSearchConfig
@@ -574,7 +655,8 @@ inline bool validateOutOfTbTeacherPayload(const OutOfTbTeacherHeaderV2 &hdr,
             std::string("Invalid dasCharge in NextBox ") + tag + " decision " + std::to_string(i));
       }
     }
-    if (d.crisisTier < 1U || d.crisisTier > 3U) {
+    const uint8_t maxAllowedTier = isFh ? OUT_OF_TB_MAX_TIER : 3U;
+    if (d.crisisTier < 1U || d.crisisTier > maxAllowedTier) {
       return fail(std::string("Invalid crisisTier in ") + tag + " decision " + std::to_string(i));
     }
     if (d.hasRolloutQ > 1U || d.reserved0 != 0U || d.reserved1 != 0U) {
@@ -1363,13 +1445,14 @@ template <typename FhTbType> struct FhBellmanScaler {
 // Evaluates a single finite-horizon RT leaf board at `nl = fromLines + lc` in raw NES points:
 //   - nl >= terminalLines -> exact 0.0 continuation (returns true, grounded).
 //   - in-TB hit -> exact fhTb.lookupSlice(nl, ...) (returns true, grounded).
-//   - out-of-TB -> SRNNF001 prediction scaled by E(nl) with spawn gating (returns false):
-//     `qGOut` applies `outMargin` (grounded channel), and optional `qUOut` applies `allOutMargin`
-//     (all-OUT channel used only when no sibling hits TB).
+//   - out-of-TB -> 1..4 member ensemble pointwise-min prediction scaled by `scaler` with spawn
+//     gating (returns false): `qGOut` applies `outMargin` (grounded channel), and optional `qUOut`
+//     applies `allOutMargin` (all-OUT channel used only when no sibling hits TB).
 template <typename FhTbType>
 inline bool evalFhRtBellmanLeaf20(const uint16_t afterRows[BOARD_ROWS], int startRow, uint8_t lc,
                                   int fromLines, int K, const FhBellmanScaler<FhTbType> &scaler,
-                                  const TinyDasNet &nn, double *qGOut, double *qUOut) noexcept {
+                                  const FhBoundaryEnsemble &ensemble, double *qGOut,
+                                  double *qUOut) noexcept {
   const int vpb = NUM_PIECES * K;
   const double rew = fhRewardAtLines18Start(fromLines, lc);
   const int nl = fromLines + static_cast<int>(lc);
@@ -1400,7 +1483,10 @@ inline bool evalFhRtBellmanLeaf20(const uint16_t afterRows[BOARD_ROWS], int star
   const uint8_t spawnMask = computeSpawnableMask20(afterRows);
   const int d = scaler.offsetIdx(nl);
   const double scalePts = (d >= 0) ? scaler.scalePts_[d] : 0.0;
-  if (spawnMask == 0U || !(scalePts > 0.0)) {
+  if (spawnMask == 0U
+      || !(scalePts > 0.0)
+      || ensemble.empty()
+      || (!scaler.finiteMargin && qUOut == nullptr)) {
     for (int o = 0; o < vpb; ++o) {
       qGOut[o] = rew;
       if (qUOut != nullptr) {
@@ -1411,7 +1497,7 @@ inline bool evalFhRtBellmanLeaf20(const uint16_t afterRows[BOARD_ROWS], int star
   }
 
   float nnRow[MAX_RT_VALUES_PER_BOARD];
-  evalNnRtRow(nn, afterRows, K, nnRow, scaler.horizon_[d]);
+  evalEnsembleRtRowMin(ensemble, afterRows, K, nnRow, scaler.horizon_[d]);
   const double groundedCap = scaler.groundedCap_[d];
   const double allOutCap = scaler.allOutCap_[d];
   const double margin = scaler.clampedMargin;
@@ -1453,6 +1539,14 @@ inline bool evalFhRtBellmanLeaf20(const uint16_t afterRows[BOARD_ROWS], int star
   return false;
 }
 
+template <typename FhTbType>
+inline bool evalFhRtBellmanLeaf20(const uint16_t afterRows[BOARD_ROWS], int startRow, uint8_t lc,
+                                  int fromLines, int K, const FhBellmanScaler<FhTbType> &scaler,
+                                  const TinyDasNet &nn, double *qGOut, double *qUOut) noexcept {
+  return evalFhRtBellmanLeaf20(afterRows, startRow, lc, fromLines, K, scaler,
+                               makeSingleNetEnsemble(&nn), qGOut, qUOut);
+}
+
 // Unified exact phantom-collapsed RT Bellman teacher implementation shared by stationary
 // `labelDecisionRtBellman20` and finite-horizon `labelDecisionFhRtBellman20`.
 template <typename Policy>
@@ -1462,9 +1556,12 @@ inline bool labelDecisionRtBellmanImpl20(
     const std::array<std::array<double, NUM_PIECES>, NUM_PIECES> &transProb,
     const DasRtMoveTables &tables, bool distinctMarginPass, int tier2Ply3K2, const Policy &policy,
     RtBellmanLabelScratch &sc, OutOfTbTeacherDecisionRec &recOut,
-    std::vector<OutOfTbTeacherMoveRec> &movesOut) {
+    std::vector<OutOfTbTeacherMoveRec> &movesOut, bool tier4Ply3 = false) {
   const int vpb = NUM_PIECES * K;
-  const bool use2Step = (crisisTier >= 2U && tier2Ply3K2 > 0);
+  const bool use2Step = (tier2Ply3K2 > 0)
+                        && (crisisTier == 2U
+                            || crisisTier == 3U
+                            || (crisisTier == OUT_OF_TB_TIER_FRONTIER && tier4Ply3));
 
   RtDecisionWorkspace &ws1 = *sc.ws1;
   RtDecisionWorkspace &ws2 = *sc.ws2;
@@ -1799,7 +1896,7 @@ template <typename RtTbType> struct StationaryRtBellmanPolicy {
 
 template <typename FhTbType> struct FhRtBellmanPolicy {
   const FhTbType &fhTb;
-  const TinyDasNet &nn;
+  const FhBoundaryEnsemble &ensemble;
   const FhBellmanScaler<FhTbType> &scaler;
   RngMode rngMode;
   int K;
@@ -1869,14 +1966,14 @@ template <typename FhTbType> struct FhRtBellmanPolicy {
                        int bestKb2) const noexcept {
     const double rew2 = fhRewardAtLines18Start(nl1, lc2);
     const int nl2 = nl1 + static_cast<int>(lc2);
-    const double ev = evalNnNextPieceExpectedRt(nn, after2, rngMode, nextPiece, bestKb2, K,
-                                                scaler.horizonAt(nl2));
+    const double ev = evalEnsembleNextPieceExpectedRtMin(ensemble, after2, rngMode, nextPiece,
+                                                         bestKb2, K, scaler.horizonAt(nl2));
     return rew2 + scaler.toPtsUnmargined(nl2, ev);
   }
 
   bool evalLeaf(const uint16_t afterRows[BOARD_ROWS], int sr, uint8_t lc, int fromLines,
                 double *qGOut, double *qUOut) const noexcept {
-    return evalFhRtBellmanLeaf20(afterRows, sr, lc, fromLines, K, scaler, nn, qGOut, qUOut);
+    return evalFhRtBellmanLeaf20(afterRows, sr, lc, fromLines, K, scaler, ensemble, qGOut, qUOut);
   }
 };
 
@@ -1884,12 +1981,13 @@ template <typename FhTbType> struct FhRtBellmanPolicy {
 
 // Bounded beam ply-3 FH RT TB-re-entry checker at `(board, curPiece, nextPiece, dasCharge,
 // curLines)`. Screens top-`k1` ply-1 cells and top-`k2` ply-2 moves in raw NES points using
-// SRNNF001 + FhBellmanScaler, then checks whether ANY reachable ply-3 placement either reaches
-// `terminalLines` (exact 0.0 continuation) or lands inside `fhTb`'s board key set. For
-// IndexedFhDasTablebase, checks flatIndex() directly without touching out-of-band slice pages.
+// a 1..4 member finite-horizon ensemble + FhBellmanScaler, then checks whether ANY reachable ply-3
+// placement either reaches `terminalLines` (exact 0.0 continuation) or lands inside `fhTb`'s board
+// key set. For IndexedFhDasTablebase, checks flatIndex() directly without touching slice pages.
 template <typename FhTbType>
 inline bool hasPly3TbReentryFhRt20(const Board20 &board, int curPiece, int nextPiece, int dasCharge,
-                                   int curLines, const FhTbType &fhTb, const TinyDasNet *nn,
+                                   int curLines, const FhTbType &fhTb,
+                                   const FhBoundaryEnsemble &ensemble,
                                    const DasRtMoveTables &tables, RngMode rngMode, int k1, int k2,
                                    RtDecisionWorkspace &ws1) noexcept {
   if (!fhTb.isLoaded()
@@ -1908,10 +2006,14 @@ inline bool hasPly3TbReentryFhRt20(const Board20 &board, int curPiece, int nextP
   if (!isValidDasBucketCount(K)) {
     return false;
   }
-  const bool hasNn =
-      (nn != nullptr && nn->isLoaded() && nn->isFiniteHorizon() && nnSupportsDasBuckets(*nn, K));
+  FhBoundaryEnsemble validatedEns{};
+  const bool hasNn = !ensemble.empty()
+                     && validateFhBoundaryEnsemble(ensemble.nets.data(), ensemble.count,
+                                                   fhTb.levelBand(), K, rngMode, validatedEns)
+                     && validatedEns.isFiniteHorizon();
   detail::FhBellmanScaler<FhTbType> scaler;
-  scaler.init(fhTb, /*outMargin=*/0.0, curLines, /*allOutMargin=*/0.0, hasNn && nn->isFhRawPoints);
+  scaler.init(fhTb, /*outMargin=*/0.0, curLines, /*allOutMargin=*/0.0,
+              hasNn && validatedEns.isFhRawPoints());
 
   ws1.search(tables, board, curPiece, &dasCharge, 1, /*forceZeroRt=*/false);
   const int nCells1 = ws1.numCells();
@@ -1939,7 +2041,8 @@ inline bool hasPly3TbReentryFhRt20(const Board20 &board, int curPiece, int nextP
     }
     double sc1 = fhRewardAtLines18Start(curLines, lc1);
     if (hasNn) {
-      const float v1 = evalNnPieceBucket(*nn, after1, nextPiece, kb1, K, scaler.horizonAt(nl1));
+      const float v1 = evalEnsemblePieceBucketMin(validatedEns, after1, nextPiece, kb1, K,
+                                                  scaler.horizonAt(nl1));
       sc1 += scaler.toPtsUnmargined(nl1, static_cast<double>(v1));
     }
     cands1[i] = {sc1, i, static_cast<uint8_t>(kb1), lc1};
@@ -1982,8 +2085,8 @@ inline bool hasPly3TbReentryFhRt20(const Board20 &board, int curPiece, int nextP
       }
       double sc2 = fhRewardAtLines18Start(nl1, lc2);
       if (hasNn) {
-        const double ev = evalNnNextPieceExpectedRt(*nn, after2, rngMode, nextPiece, kb2, K,
-                                                    scaler.horizonAt(nl2));
+        const double ev = evalEnsembleNextPieceExpectedRtMin(
+            validatedEns, after2, rngMode, nextPiece, kb2, K, scaler.horizonAt(nl2));
         sc2 += scaler.toPtsUnmargined(nl2, ev);
       }
       cands2[j] = {sc2, j, static_cast<uint8_t>(kb2), lc2};
@@ -2030,6 +2133,15 @@ inline bool hasPly3TbReentryFhRt20(const Board20 &board, int curPiece, int nextP
     }
   }
   return false;
+}
+
+template <typename FhTbType>
+inline bool hasPly3TbReentryFhRt20(const Board20 &board, int curPiece, int nextPiece, int dasCharge,
+                                   int curLines, const FhTbType &fhTb, const TinyDasNet *nn,
+                                   const DasRtMoveTables &tables, RngMode rngMode, int k1, int k2,
+                                   RtDecisionWorkspace &ws1) noexcept {
+  return hasPly3TbReentryFhRt20(board, curPiece, nextPiece, dasCharge, curLines, fhTb,
+                                makeSingleNetEnsemble(nn), tables, rngMode, k1, k2, ws1);
 }
 
 // Labels every unique ply-1 lock cell of a stationary NB RT crisis decision `(board, curPiece,
@@ -2087,28 +2199,28 @@ inline bool labelDecisionRtBellman20(const Board20 &board, int curPiece, int nex
       tables, distinctMarginPass, tier2Ply3K2, policy, sc, recOut, movesOut);
 }
 
-// Finite-horizon counterpart of labelDecisionRtBellman20 for SRTBS001 + SRNNF001:
+// Finite-horizon counterpart of labelDecisionRtBellman20 for SRTBS001 + SRNNF002/SRNNF001:
 //   - Labels every unique ply-1 lock cell of `(board, curPiece, nextPiece, dasCharge, curLines)`
 //     in undiscounted raw NES points using the exact RtDecisionWorkspace phantom-collapsed RT
-//     Bellman operator grounded in authoritative `fhTb` + frozen horizon-normalized `nn`.
+//     Bellman operator grounded in authoritative `fhTb` + a 1..4 member finite-horizon ensemble
+//     (pointwise minimum across members).
+//   - Accepts `crisisTier` in 1..4 (`OUT_OF_TB_TIER_FRONTIER = 4` defaults to exact 1-step Bellman
+//     unless `tier4Ply3 == true`).
 //   - Any transition with `L + lc >= terminalLines` pays exact continuation 0.0 (no NN query) and
 //     counts as grounded (`anyDecisionHitTb = true`); ply-1 exact-terminal clears omit
-//     OUT_OF_TB_MOVE_FLAG_SUPERVISED so SRNNF001 is never supervised past the horizon cutoff.
-//   - `outMarginNorm` is a normalized fraction of E[V(0, full, L)] in `[0.0, 1.0]` (or `+inf` for
-//     strict zero-OUT grounding when any sibling hits TB), applied uniformly across all sibling
-//     ply-1 moves via FhBellmanScaler. Rejects NaN, negative, or finite values > 1.0.
-//   - `allOutMarginNorm` is a finite normalized pessimism margin in `[0.0, 1.0)` applied to
-//     all-OUT (zero TB-hit) decisions so undiscounted (gamma = 1.0) multi-ply max backups do
-//     not compound positive NNUE noise across curriculum rounds (pass 0.0 for unmargined all-OUT).
+//     OUT_OF_TB_MOVE_FLAG_SUPERVISED so the student is never supervised past the horizon cutoff.
+//   - `outMarginNorm` is in `[0.0, 1.0]` (SRNNF002: 36k-pt units; SRNNF001: fraction of E(L); or
+//     `+inf` for strict zero-OUT grounding when any sibling hits TB).
+//   - `allOutMarginNorm` is a finite pessimism margin in `[0.0, 1.0)` applied to all-OUT decisions.
 template <typename FhTbType>
-inline bool labelDecisionFhRtBellman20(const Board20 &board, int curPiece, int nextPiece,
-                                       int dasCharge, int curLines, uint8_t crisisTier,
-                                       uint32_t sourceGame, const FhTbType &fhTb,
-                                       const TinyDasNet &nn, const DasRtMoveTables &tables,
-                                       double outMarginNorm, double allOutMarginNorm,
-                                       int tier2Ply3K2, RtBellmanLabelScratch &sc,
-                                       OutOfTbTeacherDecisionRec &recOut,
-                                       std::vector<OutOfTbTeacherMoveRec> &movesOut) {
+inline bool
+labelDecisionFhRtBellman20(const Board20 &board, int curPiece, int nextPiece, int dasCharge,
+                           int curLines, uint8_t crisisTier, uint32_t sourceGame,
+                           const FhTbType &fhTb, const FhBoundaryEnsemble &ensemble,
+                           const DasRtMoveTables &tables, double outMarginNorm,
+                           double allOutMarginNorm, int tier2Ply3K2, RtBellmanLabelScratch &sc,
+                           OutOfTbTeacherDecisionRec &recOut,
+                           std::vector<OutOfTbTeacherMoveRec> &movesOut, bool tier4Ply3 = false) {
   recOut = {};
   movesOut.clear();
   if (!fhTb.isLoaded()
@@ -2123,7 +2235,7 @@ inline bool labelDecisionFhRtBellman20(const Board20 &board, int curPiece, int n
       || dasCharge < 0
       || dasCharge > DAS_MAX_CHARGE
       || crisisTier < 1U
-      || crisisTier > 3U
+      || crisisTier > OUT_OF_TB_MAX_TIER
       || std::isnan(outMarginNorm)
       || outMarginNorm < 0.0
       || (std::isfinite(outMarginNorm) && outMarginNorm > 1.0)
@@ -2134,25 +2246,37 @@ inline bool labelDecisionFhRtBellman20(const Board20 &board, int curPiece, int n
   }
   const int K = fhTb.numDasBuckets();
   const RngMode rngMode = fhTb.rngMode();
-  if (!isValidDasBucketCount(K)
-      || !nn.isLoaded()
-      || !nn.isFiniteHorizon()
-      || !nnSupportsDasBuckets(nn, K)
-      || nn.rngMode != rngMode
-      || !nnLevelMatches(nn, fhTb.levelBand())) {
+  FhBoundaryEnsemble validatedEns{};
+  if (ensemble.empty()
+      || !validateFhBoundaryEnsemble(ensemble.nets.data(), ensemble.count, fhTb.levelBand(), K,
+                                     rngMode, validatedEns)
+      || !validatedEns.isFiniteHorizon()) {
     return false;
   }
   const auto transProb = detail::buildTransitionProbMatrix(rngMode);
   detail::FhBellmanScaler<FhTbType> scaler;
-  scaler.init(fhTb, outMarginNorm, curLines, allOutMarginNorm, nn.isFhRawPoints);
+  scaler.init(fhTb, outMarginNorm, curLines, allOutMarginNorm, validatedEns.isFhRawPoints());
   const bool distinctMarginPass =
       (!scaler.finiteMargin || scaler.clampedMargin != scaler.allOutMargin);
   const detail::FhRtBellmanPolicy<FhTbType> policy{
-      fhTb, nn, scaler, rngMode, K, fhTb.terminalLines(),
+      fhTb, validatedEns, scaler, rngMode, K, fhTb.terminalLines(),
   };
   return detail::labelDecisionRtBellmanImpl20(
       board, curPiece, nextPiece, dasCharge, curLines, crisisTier, sourceGame, K, transProb, tables,
-      distinctMarginPass, tier2Ply3K2, policy, sc, recOut, movesOut);
+      distinctMarginPass, tier2Ply3K2, policy, sc, recOut, movesOut, tier4Ply3);
+}
+
+template <typename FhTbType>
+inline bool labelDecisionFhRtBellman20(
+    const Board20 &board, int curPiece, int nextPiece, int dasCharge, int curLines,
+    uint8_t crisisTier, uint32_t sourceGame, const FhTbType &fhTb, const TinyDasNet &nn,
+    const DasRtMoveTables &tables, double outMarginNorm, double allOutMarginNorm, int tier2Ply3K2,
+    RtBellmanLabelScratch &sc, OutOfTbTeacherDecisionRec &recOut,
+    std::vector<OutOfTbTeacherMoveRec> &movesOut, bool tier4Ply3 = false) {
+  return labelDecisionFhRtBellman20(board, curPiece, nextPiece, dasCharge, curLines, crisisTier,
+                                    sourceGame, fhTb, makeSingleNetEnsemble(&nn), tables,
+                                    outMarginNorm, allOutMarginNorm, tier2Ply3K2, sc, recOut,
+                                    movesOut, tier4Ply3);
 }
 
 // ---------------- Conversion to LabeledDecision20 & Tiered OutOfTbVal Evaluation ----------------
@@ -2160,7 +2284,7 @@ inline bool labelDecisionFhRtBellman20(const Board20 &board, int curPiece, int n
 struct OutOfTbTeacherSplitStats {
   size_t trainCount = 0;
   size_t valCount = 0;
-  size_t tierCounts[4] = {}; // 1..3
+  size_t tierCounts[OUT_OF_TB_MAX_TIER + 1] = {}; // 1..4
   size_t rolloutRankedCount = 0;
   size_t totalSupervisedChildren = 0;
 };
@@ -2194,7 +2318,9 @@ inline void splitOutOfTbTeacherToLabeled(const OutOfTbTeacherDataset &ds,
   const uint8_t vStarDim =
       static_cast<uint8_t>((mode == PlayMode::NoNextBox) ? NUM_PIECES : (NUM_PIECES * K));
 
-  trainOut.reserve(ds.decisions.size());
+  if (valMod != 1U) {
+    trainOut.reserve(ds.decisions.size());
+  }
   if (valMod > 0U) {
     valOut.reserve(ds.decisions.size() / static_cast<size_t>(valMod) + 16U);
     if (valTiersOut != nullptr) {
@@ -2332,7 +2458,9 @@ inline bool splitOutOfTbTeacherToLabeledFh(
   const int K = static_cast<int>(ds.header.numDasBuckets);
   const uint8_t vStarDim = static_cast<uint8_t>(NUM_PIECES * K);
 
-  trainOut.reserve(ds.decisions.size());
+  if (valMod != 1U) {
+    trainOut.reserve(ds.decisions.size());
+  }
   if (valMod > 0U) {
     valOut.reserve(ds.decisions.size() / static_cast<size_t>(valMod) + 16U);
     if (valTiersOut != nullptr) {
@@ -2418,7 +2546,7 @@ inline bool splitOutOfTbTeacherToLabeledFh(
       continue;
     }
 
-    if (d.crisisTier >= 1U && d.crisisTier <= 3U) {
+    if (d.crisisTier >= 1U && d.crisisTier <= OUT_OF_TB_MAX_TIER) {
       ++st.tierCounts[d.crisisTier];
     }
     st.totalSupervisedChildren += supCnt;
@@ -2453,15 +2581,15 @@ struct OutOfTbValMetrics {
 
 struct OutOfTbTieredValReport {
   OutOfTbValMetrics all{};
-  OutOfTbValMetrics tier[4]{}; // 1..3
+  OutOfTbValMetrics tier[OUT_OF_TB_MAX_TIER + 1]{}; // 1..4
 };
 
 // Evaluates child continuation accuracy (against contBellman) and move-ranking accuracy (against
-// qStar) on a held-out out-of-TB validation split, broken down overall and by crisisTier 1..3.
+// qStar) on a held-out out-of-TB validation split, broken down overall and by crisisTier 1..4.
 // Supports both stationary decisions (d.hasHorizon == false, using gamma/discountMode) and
 // finite-horizon decisions (d.hasHorizon == true, using d.stepRew / d.stepContScale and per-child
 // horizon features). Computes detail::effectiveOutIdx20(net, d, mv) per move and returns NaN
-// metrics if d.hasHorizon != net.isHorizonNormalized or any non-finite value is encountered.
+// metrics if d.hasHorizon != net.isFiniteHorizon() or any non-finite value is encountered.
 inline OutOfTbTieredValReport
 evaluateOutOfTbTeacherSplit(const TinyDasNet &net, const std::vector<LabeledDecision20> &valData,
                             const std::vector<uint8_t> &valTiers, double gamma,
@@ -2473,14 +2601,15 @@ evaluateOutOfTbTeacherSplit(const TinyDasNet &net, const std::vector<LabeledDeci
   const int threads = std::max(1, std::min(numThreads, static_cast<int>(valData.size())));
   const StepDiscountTable20 disc = StepDiscountTable20::make(gamma, discountMode);
 
+  static constexpr int NUM_BUCKETS = OUT_OF_TB_MAX_TIER + 1;
   struct Acc {
-    double absErr[4] = {};
-    double sqErr[4] = {};
-    double biasSum[4] = {};
-    double regSum[4] = {};
-    size_t childCnt[4] = {};
-    size_t rankCnt[4] = {};
-    size_t top1Cnt[4] = {};
+    double absErr[NUM_BUCKETS] = {};
+    double sqErr[NUM_BUCKETS] = {};
+    double biasSum[NUM_BUCKETS] = {};
+    double regSum[NUM_BUCKETS] = {};
+    size_t childCnt[NUM_BUCKETS] = {};
+    size_t rankCnt[NUM_BUCKETS] = {};
+    size_t top1Cnt[NUM_BUCKETS] = {};
     bool sawNonFinite = false;
   };
   std::vector<Acc> accs(static_cast<size_t>(threads));
@@ -2515,7 +2644,7 @@ evaluateOutOfTbTeacherSplit(const TinyDasNet &net, const std::vector<LabeledDeci
         continue;
       }
       const uint8_t tier = valTiers[i];
-      const int tIdx = (tier >= 1U && tier <= 3U) ? static_cast<int>(tier) : 0;
+      const int tIdx = (tier >= 1U && tier <= OUT_OF_TB_MAX_TIER) ? static_cast<int>(tier) : 0;
 
       float childHByLc[5][NN_HORIZON_DIM];
       if (d.hasHorizon) {
@@ -2584,7 +2713,7 @@ evaluateOutOfTbTeacherSplit(const TinyDasNet &net, const std::vector<LabeledDeci
   Acc tot{};
   for (const auto &a : accs) {
     tot.sawNonFinite = tot.sawNonFinite || a.sawNonFinite;
-    for (int b = 0; b < 4; ++b) {
+    for (int b = 0; b < NUM_BUCKETS; ++b) {
       tot.absErr[b] += a.absErr[b];
       tot.sqErr[b] += a.sqErr[b];
       tot.biasSum[b] += a.biasSum[b];
@@ -2621,7 +2750,7 @@ evaluateOutOfTbTeacherSplit(const TinyDasNet &net, const std::vector<LabeledDeci
     return m;
   };
   rep.all = finalize(0);
-  for (int b = 1; b <= 3; ++b) {
+  for (int b = 1; b <= static_cast<int>(OUT_OF_TB_MAX_TIER); ++b) {
     rep.tier[b] = finalize(b);
   }
   return rep;

@@ -7,11 +7,12 @@
 #include "das_rt_move_gen.hpp"
 #include "das_rt_move_gen_ref.hpp"
 #include "dig_benchmark_dataset_20row.hpp"
-#include "out_of_tb_teacher_20row.hpp"
 #include "eval_adapter.hpp"
+#include "fh_teacher_harvest_20row.hpp"
 #include "inspector_routes.hpp"
 #include "nnb_search_20row.hpp"
 #include "nnue_20row.hpp"
+#include "out_of_tb_teacher_20row.hpp"
 #include "rt_nn_boundary_20row.hpp"
 #include "solver_20row.hpp"
 #include "solver_fh_20row.hpp"
@@ -14802,7 +14803,8 @@ TEST_CASE("SRDIGT03 finite-horizon Out-of-TB Bellman teacher: IO, labeling, term
                                            0.05, 0.0, 3, sc, badRec, badMvs));
     CHECK(!das::labelDecisionFhRtBellman20(bMessy, 5, 6, 16, 220, 1U, 0U, fhTb, fhNet, tables, 0.05,
                                            0.0, 3, sc, badRec, badMvs));
-    CHECK(!das::labelDecisionFhRtBellman20(bMessy, 5, 6, 16, 224, 4U, 0U, fhTb, fhNet, tables, 0.05,
+    // crisisTier 4 is valid OUT_OF_TB_TIER_FRONTIER on FH SRDIGT03; 5 is out of range.
+    CHECK(!das::labelDecisionFhRtBellman20(bMessy, 5, 6, 16, 224, 5U, 0U, fhTb, fhNet, tables, 0.05,
                                            0.0, 3, sc, badRec, badMvs));
     CHECK(!das::labelDecisionFhRtBellman20(bMessy, 5, 6, 16, 224, 1U, 0U, fhTb, fhNet, tables,
                                            -0.01, 0.0, 3, sc, badRec, badMvs));
@@ -15962,5 +15964,354 @@ TEST_CASE("Batched M=3 SRNNF002 ensemble, exact 6-slice sidecars, and Soft-MC pa
       const std::vector<const das::TinyDasNet *> statEns = {&statNet, &statNet};
       CHECK(!das::solveFh20(keys, statCfg, (tmpDir / "bad4.tbs.bin").string(), statEns).ok);
     }
+  }
+}
+
+TEST_CASE("2D-stratified FH frontier teacher harvest, Tier 4 Bellman, ensemble leaves, and "
+          "board-disjoint exclusion") {
+  namespace fs = std::filesystem;
+  const fs::path tmpDir = fs::temp_directory_path() / "das_tb_test_fh_frontier_teacher";
+  struct DirCleanup {
+    fs::path p;
+    ~DirCleanup() {
+      std::error_code ec;
+      fs::remove_all(p, ec);
+    }
+  } cleanup{tmpDir};
+  fs::remove_all(tmpDir);
+  fs::create_directories(tmpDir);
+
+  // 1. 2D (10-line band x tier) quota planner balance across 200..229.
+  {
+    const auto plan = das::buildFhHarvestQuotaPlan(200, 229, 16000, 0.15);
+    REQUIRE(plan.bands.size() == 3U);
+    CHECK(plan.bands[0].loLine == 200);
+    CHECK(plan.bands[0].hiLine == 209);
+    CHECK(plan.bands[1].loLine == 210);
+    CHECK(plan.bands[1].hiLine == 219);
+    CHECK(plan.bands[2].loLine == 220);
+    CHECK(plan.bands[2].hiLine == 229);
+    int sumAll = 0;
+    for (const auto &bs : plan.bands) {
+      CHECK(bs.totalQuota >= 5333);
+      CHECK(bs.totalQuota <= 5334);
+      CHECK(bs.offPolicyQuota == 800);
+      const int gpSum =
+          bs.gameplayQuota[1] + bs.gameplayQuota[2] + bs.gameplayQuota[3] + bs.gameplayQuota[4];
+      CHECK(bs.offPolicyQuota + gpSum == bs.totalQuota);
+      CHECK(bs.gameplayQuota[1] >= 1330);
+      CHECK(bs.gameplayQuota[2] >= 1065);
+      CHECK(bs.gameplayQuota[3] >= 1065);
+      CHECK(bs.gameplayQuota[4] >= 1065);
+      sumAll += bs.totalQuota;
+    }
+    CHECK(sumAll == 16000);
+    CHECK(plan.bandFor(200) == 0);
+    CHECK(plan.bandFor(209) == 0);
+    CHECK(plan.bandFor(210) == 1);
+    CHECK(plan.bandFor(219) == 1);
+    CHECK(plan.bandFor(220) == 2);
+    CHECK(plan.bandFor(229) == 2);
+
+    // High offPolicyFrac (> 0.35) keeps exact totals and zeros gameplay T4 cleanly.
+    const auto planOp = das::buildFhHarvestQuotaPlan(200, 229, 300, 0.60);
+    REQUIRE(planOp.bands.size() == 3U);
+    for (const auto &bs : planOp.bands) {
+      CHECK(bs.totalQuota == 100);
+      CHECK(bs.offPolicyQuota == 60);
+      CHECK(bs.gameplayQuota[4] == 0);
+      CHECK(bs.offPolicyQuota + bs.gameplayQuota[1] + bs.gameplayQuota[2] + bs.gameplayQuota[3]
+            == 100);
+    }
+  }
+
+  // Build a compact 30-slice (L=200..229, term=230) FH tablebase + 3-net SRNNF002 ensemble.
+  das::MoveSearchConfig mc{};
+  mc.gravity = das::GRAVITY_L19;
+  mc.reactionTime = 18;
+  mc.enableQuicktaps = false;
+  const das::DasRtMoveTables tables(mc);
+  const std::vector<das::BoardKey> keys = makeFhSoftBoundaryFixtureKeys(tables);
+  REQUIRE(keys.size() >= 60U);
+
+  auto makeDetSrnnf002 = [](uint64_t seed, float biasShift) {
+    das::TinyDasNet net;
+    net.initRandom(64, 32, das::RngMode::Nes, seed, 14, /*horizonNormalized=*/false,
+                   das::NN_FEATURE_VERSION_V4, das::PlayMode::NextBox, 19U, /*fhRawPoints=*/true);
+    for (int o = 0; o < 14; ++o) {
+      net.params[net.offB3() + static_cast<size_t>(o)] += biasShift;
+    }
+    return net;
+  };
+  const das::TinyDasNet n0 = makeDetSrnnf002(4101ULL, 1.4f);
+  const das::TinyDasNet n1 = makeDetSrnnf002(4102ULL, 1.1f);
+  const das::TinyDasNet n2 = makeDetSrnnf002(4103ULL, 1.6f);
+  const das::TinyDasNet *ensPtrs[3] = {&n0, &n1, &n2};
+  das::FhBoundaryEnsemble ens{};
+  std::string err;
+  REQUIRE(das::validateFhBoundaryEnsemble(ensPtrs, 3, 19, 2, das::RngMode::Nes, ens, &err));
+
+  das::SolveFhConfig20 solveCfg{};
+  solveCfg.levelBand = 19;
+  solveCfg.minLines = 200;
+  solveCfg.maxLines = 229;
+  solveCfg.terminalLines = 230;
+  solveCfg.numDasBuckets = 2;
+  solveCfg.rngMode = das::RngMode::Nes;
+  solveCfg.move = mc;
+  solveCfg.fhBoundaryMargin = 0.0;
+  solveCfg.fhBoundaryBands = 0;
+  solveCfg.numThreads = 2;
+  solveCfg.verbose = false;
+  const std::string tbPath = (tmpDir / "fh_200_229.tbs.bin").string();
+  REQUIRE(
+      das::solveFh20(keys, solveCfg, tbPath, std::vector<const das::TinyDasNet *>{&n0, &n1, &n2})
+          .ok);
+  das::IndexedFhDasTablebase fhTb;
+  REQUIRE(fhTb.open(tbPath, &err));
+
+  // 2. Tier 4 mixed IN/OUT Bellman exactness with 3-net SRNNF002 ensemble pointwise minimum.
+  {
+    // Find a board in `keys` that has BOTH at least one in-TB ply-1 move and at least one
+    // out-of-TB ply-1 move at L=213 for curPiece=0 (I), nextPiece=4 (T), dasCharge=16.
+    das::Board20 mixedBoard = das::Board20::empty();
+    bool foundMixed = false;
+    das::RtDecisionWorkspace wsProbe;
+    const int startDas = das::DAS_MAX_CHARGE;
+    uint16_t ar[das::BOARD_ROWS];
+    for (const das::BoardKey &bk : keys) {
+      const das::Board20 b = das::Board20::fromKey(bk);
+      wsProbe.search(tables, b, 0, &startDas, 1, false);
+      bool anyIn = false;
+      bool anyOut = false;
+      for (int i = 0; i < wsProbe.numCells(); ++i) {
+        const uint8_t lc = wsProbe.computeAfterRows(b, 0, i, ar);
+        const int sr = (lc == 0) ? std::max(0, std::min(static_cast<int>(b.topNonEmptyRow),
+                                                        static_cast<int>(wsProbe.cell(i).y)))
+                                 : 0;
+        das::BoardKey ak{};
+        if (das::encodeBoardKey(ar, ak, sr) && fhTb.contains(ak)) {
+          anyIn = true;
+        } else {
+          anyOut = true;
+        }
+      }
+      if (anyIn && anyOut) {
+        mixedBoard = b;
+        foundMixed = true;
+        break;
+      }
+    }
+    REQUIRE(foundMixed);
+
+    das::RtBellmanLabelScratch sc;
+    das::OutOfTbTeacherDecisionRec rec{};
+    std::vector<das::OutOfTbTeacherMoveRec> moves;
+    constexpr double outMargin = 0.04;
+    REQUIRE(das::labelDecisionFhRtBellman20(mixedBoard, 0, 4, das::DAS_MAX_CHARGE, 213,
+                                            das::OUT_OF_TB_TIER_FRONTIER, 7U, fhTb, ens, tables,
+                                            outMargin, 0.0, /*tier2Ply3K2=*/3, sc, rec, moves,
+                                            /*tier4Ply3=*/false));
+    CHECK(rec.crisisTier == das::OUT_OF_TB_TIER_FRONTIER);
+    REQUIRE(!moves.empty());
+
+    // Verify exact 1-step Bellman values: in-TB moves match fhTb slice lookup, and out-of-TB moves
+    // use pointwise min across n0/n1/n2 (bounded above by every single-net label).
+    das::OutOfTbTeacherDecisionRec rec0{}, rec1{}, rec2{};
+    std::vector<das::OutOfTbTeacherMoveRec> mv0, mv1, mv2;
+    REQUIRE(das::labelDecisionFhRtBellman20(mixedBoard, 0, 4, das::DAS_MAX_CHARGE, 213,
+                                            das::OUT_OF_TB_TIER_FRONTIER, 7U, fhTb, n0, tables,
+                                            outMargin, 0.0, 3, sc, rec0, mv0, false));
+    REQUIRE(das::labelDecisionFhRtBellman20(mixedBoard, 0, 4, das::DAS_MAX_CHARGE, 213,
+                                            das::OUT_OF_TB_TIER_FRONTIER, 7U, fhTb, n1, tables,
+                                            outMargin, 0.0, 3, sc, rec1, mv1, false));
+    REQUIRE(das::labelDecisionFhRtBellman20(mixedBoard, 0, 4, das::DAS_MAX_CHARGE, 213,
+                                            das::OUT_OF_TB_TIER_FRONTIER, 7U, fhTb, n2, tables,
+                                            outMargin, 0.0, 3, sc, rec2, mv2, false));
+    REQUIRE(mv0.size() == moves.size());
+    bool sawInTb = false;
+    bool sawOutTb = false;
+    for (size_t i = 0; i < moves.size(); ++i) {
+      const auto &m = moves[i];
+      if ((m.flags & das::OUT_OF_TB_MOVE_FLAG_IN_TB) != 0U) {
+        sawInTb = true;
+        CHECK(std::abs(m.contBellman - mv0[i].contBellman) < 1e-3f);
+        CHECK(std::abs(m.qBellman
+                       - (static_cast<float>(das::fhRewardAtLines18Start(213, m.linesCleared))
+                          + m.contBellman))
+              < 1e-2f);
+      } else {
+        sawOutTb = true;
+        // Pointwise-min ensemble Bellman backup must be <= every single-member backup.
+        const float minSingle =
+            std::min({mv0[i].contBellman, mv1[i].contBellman, mv2[i].contBellman});
+        CHECK(m.contBellman <= minSingle + 1e-2f);
+      }
+    }
+    CHECK(sawInTb);
+    CHECK(sawOutTb);
+
+    // Direct unit check on evalEnsembleRtRowMin / evalEnsemblePieceBucketMin /
+    // evalEnsembleNextPieceExpectedRtMin (exact pointwise min + Inf/NaN handling).
+    {
+      float h213[das::NN_HORIZON_DIM] = {};
+      das::fillFhHorizonFeatures(213, 230, h213);
+      float rEns[das::MAX_RT_VALUES_PER_BOARD], r0[das::MAX_RT_VALUES_PER_BOARD],
+          r1[das::MAX_RT_VALUES_PER_BOARD], r2[das::MAX_RT_VALUES_PER_BOARD];
+      das::evalEnsembleRtRowMin(ens, mixedBoard.rows(), 2, rEns, h213);
+      das::evalNnRtRow(n0, mixedBoard.rows(), 2, r0, h213);
+      das::evalNnRtRow(n1, mixedBoard.rows(), 2, r1, h213);
+      das::evalNnRtRow(n2, mixedBoard.rows(), 2, r2, h213);
+      for (int o = 0; o < 14; ++o) {
+        CHECK(rEns[o] == std::min({r0[o], r1[o], r2[o]}));
+      }
+      CHECK(das::evalEnsemblePieceBucketMin(ens, mixedBoard.rows(), 4, 1, 2, h213)
+            == rEns[das::rtValueIndex(4, 1, 2)]);
+      const double evEns = das::evalEnsembleNextPieceExpectedRtMin(
+          ens, mixedBoard.rows(), das::RngMode::Nes, 0, 1, 2, h213);
+      double evRef = 0.0;
+      for (int nx = 0; nx < das::NUM_PIECES; ++nx) {
+        evRef += das::pieceTransitionProb(das::RngMode::Nes, 0, nx)
+                 * std::max(0.0, static_cast<double>(rEns[das::rtValueIndex(nx, 1, 2)]));
+      }
+      CHECK(std::abs(evEns - evRef) < 1e-6);
+
+      // +Inf in one piece must zero only that piece for both M=1 and M=2.
+      das::TinyDasNet nInf = n0;
+      nInf.params[nInf.offB3() + 1] = std::numeric_limits<float>::infinity();
+      const double evInf1 = das::evalEnsembleNextPieceExpectedRtMin(
+          das::makeSingleNetEnsemble(&nInf), mixedBoard.rows(), das::RngMode::Nes, 0, 1, 2, h213);
+      const das::TinyDasNet *infPtrs[2] = {&nInf, &nInf};
+      das::FhBoundaryEnsemble infEns{};
+      REQUIRE(das::validateFhBoundaryEnsemble(infPtrs, 2, 19, 2, das::RngMode::Nes, infEns, &err));
+      const double evInf2 = das::evalEnsembleNextPieceExpectedRtMin(
+          infEns, mixedBoard.rows(), das::RngMode::Nes, 0, 1, 2, h213);
+      CHECK(std::isfinite(evInf1));
+      CHECK(std::abs(evInf1 - evInf2) < 1e-6);
+    }
+
+    // Also verify tier4Ply3 == true succeeds cleanly and preserves exact in-TB move values.
+    {
+      das::OutOfTbTeacherDecisionRec recP3{};
+      std::vector<das::OutOfTbTeacherMoveRec> mvP3;
+      REQUIRE(das::labelDecisionFhRtBellman20(mixedBoard, 0, 4, das::DAS_MAX_CHARGE, 213,
+                                              das::OUT_OF_TB_TIER_FRONTIER, 7U, fhTb, ens, tables,
+                                              outMargin, 0.0, /*tier2Ply3K2=*/2, sc, recP3, mvP3,
+                                              /*tier4Ply3=*/true));
+      REQUIRE(mvP3.size() == moves.size());
+      for (size_t i = 0; i < moves.size(); ++i) {
+        if ((moves[i].flags & das::OUT_OF_TB_MOVE_FLAG_IN_TB) != 0U) {
+          CHECK(std::abs(mvP3[i].contBellman - moves[i].contBellman) < 1e-3f);
+        }
+      }
+    }
+
+    // Round-trip save/load validation for SRDIGT03 with crisisTier == 4, plus rejection of tier 5
+    // and stationary SRDIGT02 tier 4.
+    das::OutOfTbTeacherDataset dsT4{};
+    dsT4.decisions.push_back(rec);
+    dsT4.moves = moves;
+    das::setOutOfTbTeacherHeaderFh(dsT4, fhTb.header(), 12345ULL);
+    const std::string t4Path = (tmpDir / "tier4_rt.srdigt03.bin").string();
+    REQUIRE(das::writeOutOfTbTeacherDataset(t4Path, dsT4, &err));
+    das::OutOfTbTeacherDataset loadedT4{};
+    REQUIRE(das::loadOutOfTbTeacherDataset(t4Path, loadedT4, &err));
+    REQUIRE(loadedT4.decisions.size() == 1U);
+    CHECK(loadedT4.decisions[0].crisisTier == das::OUT_OF_TB_TIER_FRONTIER);
+
+    dsT4.decisions[0].crisisTier = 5U;
+    CHECK(!das::validateOutOfTbTeacherPayload(dsT4.header, dsT4.decisions, dsT4.moves, &err,
+                                              &dsT4.fhMeta));
+    dsT4.decisions[0].crisisTier = das::OUT_OF_TB_TIER_FRONTIER;
+    dsT4.decisions[0].lines = 0U;
+    CHECK(!das::validateOutOfTbTeacherPayload(dsT4.header, dsT4.decisions, dsT4.moves, &err,
+                                              /*fhMeta=*/nullptr));
+  }
+
+  // 3. Full runHarvestFhRt20: 1T == 4T bit-exactness, 2D decade balance, off-policy slice
+  //    coverage, strict 0% root overlap under OutOfTbBoardKeySet, and SRNNF002 Tier 4 val eval.
+  {
+    das::FhHarvestRunConfig hCfg{};
+    hCfg.outMargin = 0.03;
+    hCfg.allOutMargin = 0.0;
+    hCfg.numDecisions = 90;
+    hCfg.maxGames = 600;
+    hCfg.maxPerBand = 2;
+    hCfg.minPieceSpacing = 2;
+    hCfg.exploreFrac = 0.30;
+    hCfg.exploreEps = 0.08;
+    hCfg.offPolicyFrac = 0.20;
+    hCfg.tier2Ply3K2 = 2;
+    hCfg.ply3BeamK1 = 3;
+    hCfg.ply3BeamK2 = 3;
+    hCfg.tier4Ply3 = false;
+    hCfg.seed = 70000123ULL;
+    hCfg.threads = 1;
+    hCfg.verbose = false;
+
+    const auto res1T = das::runHarvestFhRt20(fhTb, ens, hCfg);
+    REQUIRE(res1T.ok);
+    REQUIRE(res1T.dataset.decisions.size() >= 25U);
+    CHECK(res1T.offPolicyCaptured >= 15U);
+    CHECK(res1T.dataset.decisions.size() > res1T.offPolicyCaptured);
+    CHECK(res1T.tierGot[das::OUT_OF_TB_TIER_FRONTIER] >= 15);
+
+    // 1T == 4T bit-exact determinism.
+    das::FhHarvestRunConfig hCfg4T = hCfg;
+    hCfg4T.threads = 4;
+    const auto res4T = das::runHarvestFhRt20(fhTb, ens, hCfg4T);
+    REQUIRE(res4T.ok);
+    REQUIRE(res1T.dataset.decisions.size() == res4T.dataset.decisions.size());
+    REQUIRE(res1T.dataset.moves.size() == res4T.dataset.moves.size());
+    CHECK(std::memcmp(res1T.dataset.decisions.data(), res4T.dataset.decisions.data(),
+                      res1T.dataset.decisions.size() * sizeof(das::OutOfTbTeacherDecisionRec))
+          == 0);
+    CHECK(std::memcmp(res1T.dataset.moves.data(), res4T.dataset.moves.data(),
+                      res1T.dataset.moves.size() * sizeof(das::OutOfTbTeacherMoveRec))
+          == 0);
+
+    // Verify all 3 decades (200..209, 210..219, 220..229) are populated and off-policy covered
+    // multiple distinct slices across all bands.
+    REQUIRE(res1T.bandTierGot.size() == 3U);
+    std::array<std::unordered_set<int>, 3> slicesPerBand;
+    for (const auto &d : res1T.dataset.decisions) {
+      const int b = res1T.quotaPlan.bandFor(static_cast<int>(d.lines));
+      slicesPerBand[static_cast<size_t>(b)].insert(static_cast<int>(d.lines));
+    }
+    for (int b = 0; b < 3; ++b) {
+      CHECK(res1T.bandOffPolicyGot[static_cast<size_t>(b)] >= 4);
+      CHECK(slicesPerBand[static_cast<size_t>(b)].size() >= 3U);
+    }
+
+    // Strict 0% root-board overlap under OutOfTbBoardKeySet (--exclude-keys-from).
+    das::OutOfTbBoardKeySet trainRoots;
+    trainRoots.insertDecisionRoots(res1T.dataset);
+    REQUIRE(trainRoots.size() > 0U);
+
+    das::FhHarvestRunConfig valCfg = hCfg4T;
+    valCfg.numDecisions = 36;
+    valCfg.seed = 75000456ULL;
+    const auto resVal = das::runHarvestFhRt20(fhTb, ens, valCfg, nullptr, nullptr, &trainRoots);
+    REQUIRE(resVal.ok);
+    REQUIRE(!resVal.dataset.decisions.empty());
+    for (const auto &d : resVal.dataset.decisions) {
+      CHECK(!trainRoots.containsRows(d.rows));
+    }
+
+    // Convert disjoint val dataset (valMod=1, rawPointTargets=true) and verify Tier 4 eval metrics.
+    std::vector<das::LabeledDecision20> unusedTrain, valLabeled;
+    std::vector<uint8_t> valTiers;
+    das::OutOfTbTeacherSplitStats valStats{};
+    REQUIRE(das::splitOutOfTbTeacherToLabeledFh(resVal.dataset, fhTb, /*valMod=*/1U, unusedTrain,
+                                                valLabeled, &valTiers, &valStats, &err,
+                                                /*rawPointTargets=*/true));
+    CHECK(unusedTrain.empty());
+    REQUIRE(valLabeled.size() == resVal.dataset.decisions.size());
+    CHECK(valStats.tierCounts[das::OUT_OF_TB_TIER_FRONTIER] > 0U);
+    const auto rep = das::evaluateOutOfTbTeacherSplit(n0, valLabeled, valTiers, 1.0,
+                                                      das::DiscountMode::PerLine, 2);
+    CHECK(std::isfinite(rep.all.childMae));
+    CHECK(rep.tier[das::OUT_OF_TB_TIER_FRONTIER].children > 0U);
+    CHECK(std::isfinite(rep.tier[das::OUT_OF_TB_TIER_FRONTIER].childMae));
   }
 }

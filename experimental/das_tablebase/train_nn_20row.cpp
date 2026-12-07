@@ -96,9 +96,12 @@ void printUsage(FILE *stream, const char *prog) {
       "  --out-of-tb-frac=F       Gradient weight fraction for out-of-TB data in (0, 0.95]\n"
       "                           (default 0.50; requires --out-of-tb-teacher)\n"
       "  --out-of-tb-rank-source=SRC Ranking target source: bellman|rollout (default bellman;\n"
-      "                           requires --out-of-tb-teacher)\n"
+      "                           requires --out-of-tb-teacher or --out-of-tb-val-teacher)\n"
       "  --out-of-tb-val-mod=N    Game-ID modulus for disjoint out-of-TB val split (default 12;\n"
-      "                           0=all train, >=2=split; requires --out-of-tb-teacher)\n"
+      "                           0=all train, >=2=split; requires --out-of-tb-teacher; mutually\n"
+      "                           exclusive with --out-of-tb-val-teacher when > 0)\n"
+      "  --out-of-tb-val-teacher=PATH External board-disjoint SRDIGT03/02/01 validation teacher\n"
+      "                           dataset (auto-sets --out-of-tb-val-mod=0 when omitted)\n"
       "  --endgame-start=N        (SRTBS001 only) Line count kept at 100%% rate (default minLines\n"
       "                           when slices <= 40, else 215)\n"
       "  --midgame-stride=N       (SRTBS001 only) Keep 1 of N non-danger midgame steps\n"
@@ -129,6 +132,7 @@ int main(int argc, char **argv) {
   std::string prefixTbPath;
   std::string prefixNnPath;
   std::string outOfTbTeacherPath;
+  std::string outOfTbValTeacherPath;
   std::string outPath;
 
   uint32_t featureVersion = das::NN_FEATURE_VERSION_V3;
@@ -510,6 +514,13 @@ int main(int argc, char **argv) {
       hasOutOfTbValMod = true;
       continue;
     }
+    if (tryPrefix(arg, "--out-of-tb-val-teacher=", val)) {
+      if (!markUniqueFlag(seenFlags, "--out-of-tb-val-teacher")
+          || !parseNonEmptyPath(val, "--out-of-tb-val-teacher", outOfTbValTeacherPath)) {
+        return 1;
+      }
+      continue;
+    }
     if (tryPrefix(arg, "--endgame-start=", val)) {
       if (!markUniqueFlag(seenFlags, "--endgame-start")) {
         return 1;
@@ -633,10 +644,25 @@ int main(int argc, char **argv) {
     fprintf(stderr, "Error: --init-scale requires --init-nn\n");
     return 1;
   }
-  if ((hasOutOfTbFrac || hasOutOfTbRankSource || hasOutOfTbValMod) && outOfTbTeacherPath.empty()) {
-    fprintf(stderr, "Error: --out-of-tb-frac, --out-of-tb-rank-source, and --out-of-tb-val-mod "
-                    "require --out-of-tb-teacher\n");
+  if ((hasOutOfTbFrac || hasOutOfTbValMod) && outOfTbTeacherPath.empty()) {
+    fprintf(stderr,
+            "Error: --out-of-tb-frac and --out-of-tb-val-mod require --out-of-tb-teacher\n");
     return 1;
+  }
+  if (hasOutOfTbRankSource && outOfTbTeacherPath.empty() && outOfTbValTeacherPath.empty()) {
+    fprintf(stderr, "Error: --out-of-tb-rank-source requires --out-of-tb-teacher or "
+                    "--out-of-tb-val-teacher\n");
+    return 1;
+  }
+  if (!outOfTbValTeacherPath.empty()) {
+    if (hasOutOfTbValMod && outOfTbValMod > 0) {
+      fprintf(stderr, "Error: --out-of-tb-val-teacher and --out-of-tb-val-mod > 0 are mutually "
+                      "exclusive\n");
+      return 1;
+    }
+    if (!hasOutOfTbValMod) {
+      outOfTbValMod = 0;
+    }
   }
   if (hasRolloutMargin && guideNnPath.empty()) {
     fprintf(stderr, "Error: --rollout-margin requires --guide-nn\n");
@@ -661,9 +687,16 @@ int main(int argc, char **argv) {
       || das::detail::isSameFilePath(statTbPath, outPath)
       || das::detail::isSameFilePath(prefixTbPath, outPath)
       || das::detail::isSameFilePath(prefixNnPath, outPath)
-      || das::detail::isSameFilePath(outOfTbTeacherPath, outPath)) {
+      || das::detail::isSameFilePath(outOfTbTeacherPath, outPath)
+      || das::detail::isSameFilePath(outOfTbValTeacherPath, outPath)) {
     fprintf(stderr, "Error: --out must not alias --tb, --guide-nn, --init-nn, --stat-tb, "
-                    "--prefix-tb, --prefix-nn, or --out-of-tb-teacher\n");
+                    "--prefix-tb, --prefix-nn, --out-of-tb-teacher, or --out-of-tb-val-teacher\n");
+    return 1;
+  }
+  if (!outOfTbTeacherPath.empty()
+      && !outOfTbValTeacherPath.empty()
+      && das::detail::isSameFilePath(outOfTbTeacherPath, outOfTbValTeacherPath)) {
+    fprintf(stderr, "Error: --out-of-tb-val-teacher must not alias --out-of-tb-teacher\n");
     return 1;
   }
   if (trainCfg.numThreads == 0) {
@@ -693,9 +726,12 @@ int main(int argc, char **argv) {
             "SRTBS001 --tb\n");
     return 1;
   }
-  if (!outOfTbTeacherPath.empty() && !isRtTb && !isNnbTb && !isFhTb) {
-    fprintf(stderr, "Error: --out-of-tb-teacher is supported for SRTBV004, SRTBN002, and "
-                    "SRTBS001 --tb only\n");
+  if ((!outOfTbTeacherPath.empty() || !outOfTbValTeacherPath.empty())
+      && !isRtTb
+      && !isNnbTb
+      && !isFhTb) {
+    fprintf(stderr, "Error: --out-of-tb-teacher and --out-of-tb-val-teacher are supported for "
+                    "SRTBV004, SRTBN002, and SRTBS001 --tb only\n");
     return 1;
   }
   if (sampleCfg.recoverFrac + sampleCfg.dangerFrac > 1.0 + 1e-9) {
@@ -1129,6 +1165,43 @@ int main(int argc, char **argv) {
       return 1;
     }
   }
+  das::OutOfTbTeacherSplitStats outOfTbExtValStats{};
+  if (!outOfTbValTeacherPath.empty()) {
+    das::OutOfTbTeacherDataset outOfTbValDs;
+    if (!das::loadOutOfTbTeacherDataset(outOfTbValTeacherPath, outOfTbValDs, &err)) {
+      fprintf(stderr, "Error loading --out-of-tb-val-teacher: %s\n", err.c_str());
+      return 1;
+    }
+    if (outOfTbRankSource == das::OutOfTbRankSource::Rollout
+        && outOfTbValDs.header.rolloutCount == 0U) {
+      fprintf(stderr, "Error: --out-of-tb-rank-source=rollout requested but "
+                      "--out-of-tb-val-teacher has rolloutCount=0\n");
+      return 1;
+    }
+    std::vector<das::LabeledDecision20> unusedTrain;
+    if (isFhTb) {
+      if (!das::splitOutOfTbTeacherToLabeledFh(outOfTbValDs, stagedFhTb, /*valMod=*/1U, unusedTrain,
+                                               outOfTbValData, &outOfTbValTiers,
+                                               &outOfTbExtValStats, &err, trainCfg.isFhRawPoints)) {
+        fprintf(stderr, "Error validating --out-of-tb-val-teacher: %s\n", err.c_str());
+        return 1;
+      }
+    } else {
+      const bool hdrOk =
+          isRtTb ? das::outOfTbTeacherHeaderMatchesRtTb(outOfTbValDs.header, rtTb.header(), &err)
+                 : das::outOfTbTeacherHeaderMatchesNnbTb(outOfTbValDs.header, nnbTb.header(), &err);
+      if (!hdrOk) {
+        fprintf(stderr, "Error validating --out-of-tb-val-teacher: %s\n", err.c_str());
+        return 1;
+      }
+      das::splitOutOfTbTeacherToLabeled(outOfTbValDs, outOfTbRankSource, /*valMod=*/1U, unusedTrain,
+                                        outOfTbValData, &outOfTbValTiers, &outOfTbExtValStats);
+    }
+    if (outOfTbValData.empty()) {
+      fprintf(stderr, "Error: --out-of-tb-val-teacher produced 0 validation decisions\n");
+      return 1;
+    }
+  }
 
   int fhMinLines = 0;
   int fhMaxLines = 0;
@@ -1298,11 +1371,18 @@ int main(int argc, char **argv) {
   if (!outOfTbTeacherPath.empty()) {
     printf(
         "  outOfTbTeacher (%s, outOfTbFrac=%.2f, w=%.3f, selectBestOnVal=false): train=%zu val=%zu "
-        "(T1=%zu T2=%zu T3=%zu, rolloutRanked=%zu, supChild=%zu)\n",
+        "(T1=%zu T2=%zu T3=%zu T4=%zu, rolloutRanked=%zu, supChild=%zu)\n",
         das::outOfTbRankSourceName(outOfTbRankSource), outOfTbFrac, outOfTbWeight,
         outOfTbStats.trainCount, outOfTbStats.valCount, outOfTbStats.tierCounts[1],
-        outOfTbStats.tierCounts[2], outOfTbStats.tierCounts[3], outOfTbStats.rolloutRankedCount,
-        outOfTbStats.totalSupervisedChildren);
+        outOfTbStats.tierCounts[2], outOfTbStats.tierCounts[3], outOfTbStats.tierCounts[4],
+        outOfTbStats.rolloutRankedCount, outOfTbStats.totalSupervisedChildren);
+  }
+  if (!outOfTbValTeacherPath.empty()) {
+    printf("  outOfTbValTeacher (%s): val=%zu (T1=%zu T2=%zu T3=%zu T4=%zu, supChild=%zu)\n",
+           outOfTbValTeacherPath.c_str(), outOfTbExtValStats.valCount,
+           outOfTbExtValStats.tierCounts[1], outOfTbExtValStats.tierCounts[2],
+           outOfTbExtValStats.tierCounts[3], outOfTbExtValStats.tierCounts[4],
+           outOfTbExtValStats.totalSupervisedChildren);
   }
   if (isFhTb && !trainDs.decisions.empty()) {
     size_t trEndgame = 0, vaEndgame = 0;
@@ -1466,7 +1546,7 @@ int main(int argc, char **argv) {
            "regret=%.4f\n",
            drep.all.decisions, drep.all.children, drep.all.childMae, drep.all.childRmse,
            drep.all.childBias, drep.all.top1Pct, drep.all.meanRegret);
-    for (int t = 1; t <= 3; ++t) {
+    for (int t = 1; t <= static_cast<int>(das::OUT_OF_TB_MAX_TIER); ++t) {
       if (drep.tier[t].children > 0 || drep.tier[t].decisions > 0) {
         printf("  OutOfTbVal T%d (%zu dec, %zu ch): childMAE=%.4f bias=%+.4f top1=%.2f%% "
                "regret=%.4f\n",

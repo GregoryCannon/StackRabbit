@@ -958,6 +958,24 @@ public:
     forwardRows(x, out, 0, 1, outDim);
   }
 
+  // Forward pass writing only the 7 piece outputs for a single DAS `bucket` (broadcasts 7-output
+  // nets identically to `evalBucket`).
+  void forwardFeaturesBucket(const float *x, int bucket, int numBuckets,
+                             float out[NUM_PIECES]) const noexcept {
+    if (!isLoaded() || numBuckets <= 0) {
+      for (int p = 0; p < NUM_PIECES; ++p) {
+        out[p] = 0.0f;
+      }
+      return;
+    }
+    if (outDim == NUM_PIECES) {
+      forwardRows(x, out, 0, 1, NUM_PIECES);
+      return;
+    }
+    const int k = std::clamp(bucket, 0, numDasBuckets() - 1);
+    forwardRows(x, out, k, numDasBuckets(), NUM_PIECES);
+  }
+
   float forwardFeaturesPiece(const float *x, int pieceIdx) const noexcept {
     assert(pieceIdx >= 0 && pieceIdx < NUM_PIECES);
     return forwardFeaturesOutput(x, legacyOutIdx(pieceIdx));
