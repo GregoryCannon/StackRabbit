@@ -44,6 +44,8 @@
 | 2026-12-06 | CCX43 (16T) | `benchmark_20row` 300g + 500g Full 18→29 (`mFh = 0.150`) | 20m | 20.2m | +1.0% | Anchored on same-host F6b 500g (`13.2m`) rate. |
 | 2026-12-07 | CCX43 (16T) | `train_nn_20row` Phase E5 3 × 50-ep cold `SRNNF002` (`r1_nn_{a,b,c}`) | 30.6m | 27.3m | −10.8% | Anchored on same-host Step 5.3f 50-ep v3 256×64 rate (`3 × 9.1m`). |
 | 2026-12-07 | CCX43 (16T) | `train_nn_20row` Phase E6 3 × (35-ep cold + 15-ep polish) (`r2_nn_{a,b,c}`) | 28.2m | 28.7m | +1.8% | Anchored on same-host 40-ep + 20-ep rates (`3 × 9.6m`). |
+| 2026-12-08 | CCX43 (16T) | `solve_fh_20row` Phase E6 Round 2 (`r2_solve`, `--boundary-bands=0`, M = 3, v4 256×64, fresh graph) | 438m (7.30h) | 438.1m (7.30h) | 0.0% | Re-anchored on measured Window 0/1 sidecar + sweep times after the first-quote demerit; Windows 2–4 reproduced Window 1 within 4s. |
+| 2026-12-08 | CCX43 (16T) | `harvest_out_of_tb_teacher_20row` Phase E6 Round 3 16k train + 2.4k disjoint val (M = 3 leaves) | 35.1m | 39.0m (30.7m + 8.3m) | +11% | Anchored on same-host Round 2 M = 3 harvest rate (`26.9m` + `8.2m`); Round 3 `TB_R2` frontier is slightly harder to fill. |
 
 ---
 

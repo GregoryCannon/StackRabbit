@@ -1,8 +1,15 @@
 # Universal Tablebase & Neural Network Training Strategy (`NB` & `NNB`)
 
-This document defines the **single standard training strategy** for all stationary 20-row Nintendo Entertainment System Tetris tablebase (`TB`) and neural network (`NN`) projects — covering both **Next-Box (`NB`)** and **No-Next-Box (`NNB`)**, all levels (Level 18, Level 19, and future levels), and all discount factors (`γ`).
+This document defines the **standard training strategy** for all stationary 20-row NES Tetris tablebase (`TB`) and neural network (`NN`) projects — covering both **Next-Box (`NB`)** and **No-Next-Box (`NNB`)**, all levels (Level 18, Level 19, and future levels), and all discount factors (`γ`).
 
-It replaces earlier ad-hoc per-step bridges and shortcut recipes after the lessons documented in [postmortem_step_5_3e_g980.md](postmortem_step_5_3e_g980.md). For the underlying solver and data-hygiene invariants, read alongside **Section 0** of [tetris_20row_tablebase_plan.md](tetris_20row_tablebase_plan.md).
+> **Revision 2 (December 8, 2026):** Rewritten after the endgame Step 5.3f F7 investigation ([endgame_tb_investigation.md](endgame_tb_investigation.md)) disproved several Revision 1 prescriptions — most notably the cold `V_out = 0` finite-horizon climb and pessimism mechanisms applied during iterative climbs. Every claim now carries an **evidence tier**:
+> - **[VALIDATED]** — survived paired testing or repeated gate-checked use.
+> - **[DISPROVEN]** — falsified with quantitative evidence; do not re-run without a new mechanism that addresses the specific failure.
+> - **[PROPOSED]** — plausible but unvalidated; each lists the cheap experiment that would upgrade it.
+>
+> Revision 1 read as more self-assured than the evidence justified; this revision corrects that. The PROPOSED items are hypotheses, not prescriptions — promote them only after their upgrade experiments pass, and treat this document's FH section (Section 6) as an honest record of what is and is not solved.
+
+For the underlying solver and data-hygiene invariants, read alongside **Section 0** of [tetris_20row_tablebase_plan.md](tetris_20row_tablebase_plan.md); for cost-model rules, read alongside [time_estimation.md](time_estimation.md) (especially Mandatory Rule 5).
 
 ---
 
@@ -20,39 +27,53 @@ It replaces earlier ad-hoc per-step bridges and shortcut recipes after the lesso
 | **Out-of-TB Teacher Fraction (`--out-of-tb-frac`)** | Gradient weight given to pure-Bellman out-of-TB teacher decisions relative to clean on-policy decisions during `NN` training. |
 | **Out-of-Distribution (`OOD`) Probes** | Sanity checks measuring `V_NN` on synthetic tall/dead stacks (`H = 12, 14, 16`) to confirm values decrease monotonically toward zero. |
 | **Soft Monte Carlo (`Soft-MC`) `z` & `steps`** | Post-solve 4,000-game check verifying solver self-consistency (`z <= 3.5`) and healthy in-TB run length (`steps` has not collapsed). |
-| **Universal Base Convergence (U1)** | First stage of the universal pipeline: monotonic same-regime `TB ↔ NN` convergence starting from hard `V_out = 0` and climbing from below. Spell out in prose; use `U1` only where conciseness is needed (dense tables, step tags). |
-| **Universal Out-of-TB Curriculum (U2)** | Second stage of the universal pipeline: full 8-step, 3-round pure-Bellman out-of-TB teacher curriculum, calibration polish, and final `TB` re-solve + matched polish. Spell out in prose; use `U2` only where conciseness is needed (dense tables, step tags like `U2 Step 2`). |
+| **Universal Base Convergence (U1)** | First stage of the universal pipeline: monotonic same-regime `TB ↔ NN` convergence starting from hard `V_out = 0` and climbing from below. Spell out in prose; use `U1` only where conciseness is needed. |
+| **Universal Out-of-TB Curriculum (U2)** | Second stage of the universal pipeline: full 8-step, 3-round pure-Bellman out-of-TB teacher curriculum, calibration polish, and final `TB` re-solve + matched polish. Spell out in prose; use `U2` only where conciseness is needed. |
+| **Deficit Mechanism** | Any mechanism that subtracts value from boards for reasons *other than their true quality*: `V_out = 0` (deficit by exit probability), asymmetric LCB (deficit by outcome variance), flat margins (deficit by fiat). See Principle 4. |
+| **Evidence Tier** | The **[VALIDATED] / [DISPROVEN] / [PROPOSED]** tag marking how firmly each claim in this document is supported. |
+| **Pilot-First Scaling** | Running every new or modified pipeline end-to-end at `5M` states to measure per-round healing rate and per-stage cost before any `15M` commitment (Principle 5). |
+| **Healing Rate** | Round-over-round recovery speed of misvalued board classes (measured, e.g., ×1.3–2 per round in the endgame v2 run) — the convergence-rate measurement Principle 5 requires before scaling. |
 
 ---
 
-## 2. Three Non-Negotiable Principles
+## 2. Operating Principles
 
-> **Operating Mantra:** Don't try to be fancy, don't try to outsmart the process, and don't try to skip steps. Every time we improvised a clever shortcut or cross-regime bridge to shave minutes off a cloud run, we lost hours instead. Run the exact pipeline below end-to-end, cleanly and boringly, every time.
+> **Operating Mantra (revised):** Don't improvise mid-run, don't skip steps, and **don't launch a pipeline whose per-round healing rate and per-stage cost you haven't measured at pilot scale.** Improvised shortcuts to shave minutes have cost hours every time — and so has launching an unmeasured pipeline (the endgame v2 run spent 11.6 hours discovering a healing rate and cost a 5M pilot would have measured in ~1.5). Boring execution is necessary but not sufficient: boringly executing a wrong or unaffordable pipeline is still a loss.
 
-1. **Strict Regime Isolation (`(mode, level, γ)`):**
+> **Why these principles are strict (provenance).** The clean start-to-finish pipeline with no cross-run dependencies was not a stylistic preference — each rule below was earned by a specific failure. A scannable catalogue of those failures and the lesson each one bought lives in [mistakes_and_learnings.md](mistakes_and_learnings.md) (boundary cliffs baked into final artifacts while gates passed, cash-out spirals Soft-MC couldn't see, legacy-loss spires, OOD-net inheritance, state-set shrinkage, teacher pollution, unpriced cloud costs, and the ad-hoc per-run pipelines that Step 5.3e RC4 called *"confusing and fragile"* — the sentence that created this document). Deeper primary sources: the 19-attempt boundary-transfer ledger in [gamma_transfer_guide.md](gamma_transfer_guide.md), the incident anatomy in [postmortem_step_5_3e_g980.md](postmortem_step_5_3e_g980.md), and the sampling/boundary/`V(0)`-coupling discoveries in retrospective Section 7. Read the PROPOSED items below as attempts to *extend* this playbook safely — never as license to improvise around it.
+
+1. **Strict Regime Isolation (`(mode, level, γ)`)** **[VALIDATED]:**
    - Never pass a `TB`, `NN`, or digout teacher trained for a *different* `(mode, level, γ)` into any solver or trainer.
    - **Retired permanently:** `0-frame → RT` boundary handoffs, cross-`γ` boundaries (e.g., `γ = 0.985 → 0.980`), `--init-scale`, cross-`γ` `--guide-nn`, and resuming a training curriculum midway from another regime's checkpoints.
    - **Only allowed cross-`γ` reuse:** an unlabeled board state set (`.states.bin`) from the same `(mode, level)`, because board keys carry no `V` and no `γ`.
-2. **One Network Architecture & Loss Everywhere:**
+2. **One Network Architecture & Loss Everywhere** **[VALIDATED for stationary]:**
    - Always train **`v3 256×64`** (`--feature-version=3 --h1=256 --h2=64`) using value-focused Huber + mild ranking:
      ```text
      --val-weight=3.0 --child-val-weight=3.0 --rank-weight=1.5 --huber-delta=0.25
      --max-decisions=1000000 --val-decisions=15000
      ```
    - Leave `--danger-frac` at the unified built-in default (0.15 for both NB and NNB) unless an OOD probe fails monotonicity (in which case raise `--danger-eps=0.50`).
-   - **Cold-start by default; warm-start (`--init-nn`) only when quality requires it:**
-     - **Train cold (no `--init-nn`)** for every standalone symmetric distillation — including **all** Universal Base Convergence rounds (`R1`, `R2`, `R3`, ...), the first round of any new teacher curriculum (U2 Step 2), any feature or architecture change, and any transition across a state-set refresh or hard-to-soft boundary change. Size cold runs for full convergence (for `h1 >= 256`, at least 1.0M decisions and 40–50 epochs).
-     - **Warm-start (`--init-nn`) only when the new loss needs prior learned features to converge cleanly or retain a skill:** (1) asymmetric / tilted losses (`--overest-weight > 1`, e.g., LCB solver boundaries) from a converged symmetric checkpoint on the same TB so hidden layers learn unbiased board representations before tilting tails downward; and (2) multi-stage curriculum continuation & low-weight calibration polish (U2 Steps 4, 6, 7, 8a, 8d) from the preceding stage's checkpoint when lowering learning rate or auxiliary teacher weight (`--out-of-tb-frac` 0.30 → 0.05/0.10) so clean-value re-calibration preserves previously learned out-of-TB skills.
-     - **Never inherit or guide from an OOD-failing net:** never pass a net that failed its OOD gate as `--init-nn` or `--guide-nn`. If a prior symmetric net failed OOD (e.g., noisy `V_out = 0` Round 1), guide the next round's rollouts with that round's clean-OOD solver boundary net (or omit `--guide-nn`).
+   - **Cold-start by default; warm-start (`--init-nn`) only when quality requires it.** The default applies to **stationary** distillations, where it is validated (Steps 5.3c/5.3d). For iterative finite-horizon climbs, the deficit-based cold `V_out = 0` Round 1 is **[DISPROVEN]** — see Section 6.
+     - **Warm-start (`--init-nn`) validated uses:** (1) asymmetric / tilted losses from a converged symmetric checkpoint on the same TB — **but note the scope: LCB fine-tunes are validated as *one-shot frozen solver boundaries*** (Steps 5.2b/5.3a) *and* **[DISPROVEN] when re-applied on every round of a climb** (endgame Cause 1); and (2) multi-stage curriculum continuation & low-weight calibration polish (U2 Steps 4, 6, 7, 8a, 8d).
+     - **Never inherit or guide from an OOD-failing net:** never pass a net that failed its OOD gate as `--init-nn` or `--guide-nn`. If a prior symmetric net failed OOD, guide the next round's rollouts with that round's clean-OOD solver boundary net (or omit `--guide-nn`). **[VALIDATED]**
    - **Retired permanently:** `v2`, `128×64` solver shortcuts, and legacy `vw=1, rw=4, delta=0.50` 30-epoch runs.
-3. **Always Run the Full End-to-End Curriculum:**
-   - Every production `TB + NN` runs the complete **Universal Out-of-TB Curriculum** (3-round digout + calibration polish) from start to finish on its own converged `TB`. Never patch together half-finished checkpoints or borrow intermediate teachers from another run.
+3. **Always Run the Full End-to-End Curriculum** **[VALIDATED for stationary]:**
+   - Every production stationary `TB + NN` runs the complete **Universal Out-of-TB Curriculum** (3-round teacher + calibration polish) from start to finish on its own converged `TB`. Never patch together half-finished checkpoints or borrow intermediate teachers from another run.
+   - *Scope note:* this principle is validated for the stationary pipeline (Section 3). The finite-horizon variant of the curriculum is **under revision** — see Section 6; do not assume the stationary curriculum transfers.
+4. **No Value-Deficit Mechanisms on Iterative Climbs** **[VALIDATED as a diagnosis; replacement mechanisms PROPOSED]:**
+   - A *deficit mechanism* subtracts value from boards for reasons other than their true quality: `V_out = 0` (deficit by exit probability), asymmetric LCB (deficit by outcome variance), flat margins (deficit by fiat — proportionally brutal on low-value boards, e.g., a constant margin nearly halves a board worth 0.2 normalized units while barely touching one worth 2.0).
+   - Inside an iterative `TB ↔ NN` climb, every deficit lands hardest on exactly the boards the climb is trying to heal, persists into the solved `TB`, and is then distilled into the next `NN` — so healing stalls. Endgame evidence: with a fully *unbiased* boundary (symmetric ensemble-min, `m = 0`), buried-hole board classes still healed only ~1.3×/round because the *teacher labels* carried the deficit forward (2-ply labels bottoming out at the prior round's depressed values); boundary-side deficits (Steps 5.3f's LCB + `--allout-margin=0.10`) made it far worse (Cause 1: 2.45× multi-exit amplification at `γ = 1.0`).
+   - **Applies to:** the solver boundary, teacher margins (`--out-margin` / `--allout-margin`), and any training-time value clamp — during any multi-round climb.
+   - **Where deficit mechanisms remain acceptable:** (a) a *stationary* solve with `V_out = 0` Round 1 — the solver iterates internally to convergence within a single invocation, so the deficit never persists into a distilled artifact; (b) *runtime* margins — they never feed back into training; tune them freely by paired sweep after training completes. (c) LCB as a one-shot frozen boundary on a converged TB (validated in Steps 5.2b/5.3a) — but never re-applied per climb round.
+5. **Pilot-First Scaling** **[VALIDATED retroactively]:**
+   - Run every new (or newly modified) pipeline end-to-end at `5M` states and **measure** (a) the per-round healing rate on the value classes that matter and (b) per-stage wall cost, before committing `15M` (or cloud) compute.
+   - Evidence: Gen 4's cheap 5M pilots caught two game-saving bugs (`796600f` sibling eviction, `de05b5c` `lc = 0` overshoot) and measured a +8,588-point fix for ~1 hour of compute; the endgame v2 run skipped this, went straight to 15M on cloud, and spent 11.6 hours to learn a healing rate and cost a pilot would have measured for ~10% of that. Section 5's `γ` bracketing is pilot-first applied to `γ` — this principle generalizes it to whole pipelines.
 
 ---
 
-## 3. The Universal Pipeline
+## 3. The Universal Pipeline (Stationary — Validated)
 
-Every stationary training task — whether `NB` or `NNB`, changing `γ`, upgrading a boundary, or starting a brand-new level — uses this exact pipeline (**Universal Base Convergence (U1)** → **Universal Out-of-TB Curriculum (U2)**):
+Every **stationary** training task — whether `NB` or `NNB`, changing `γ`, upgrading a boundary, or starting a brand-new level — uses this exact pipeline (**Universal Base Convergence (U1)** → **Universal Out-of-TB Curriculum (U2)**). *(Validated end-to-end in Steps 5.3c/5.3d: Level 18 `643.5k / 99.6%` goal, Level 19 `430.1k / 96.5%` goal.)*
 
 ### Universal Base Convergence (U1) — Monotonic Same-Regime `TB` Convergence
 *(Skip straight to **Universal Out-of-TB Curriculum** if you already have a converged `TB` and clean `NN` at this exact `(mode, level, γ)` — e.g., Steps `5.3c` and `5.3d`.)*
@@ -63,6 +84,7 @@ Every stationary training task — whether `NB` or `NNB`, changing `γ`, upgradi
 - **Round 1 — Clean Hard-Boundary Seed (`V_out = 0`):**
   1. Solve directly in the target regime (`solve_rt_20row` for `NB`, `solve_20row --play-mode=nnb` for `NNB`) with **no `--boundary-nn`** (`V_out = 0`).
      - Zero `NN` evaluations (fast), zero spire risk, zero boundary cash-out risk.
+     - *Why this is affordable here and not in finite-horizon climbs (Principle 4):* the stationary solver iterates internally to convergence within this single invocation, so the Round-1 deficit never persists into a distilled artifact.
   2. Distill clean `NN_1` (`v3 256×64`, cold `50 ep`, `lr = 2e-3 → 5e-5`, standard loss, no digout teacher yet, no `--guide-nn`).
 - **Round `k >= 2` — Monotone Climb From Below:**
   1. Solve `TB_k` in the exact same regime using `--init = TB_{k-1}` and `--boundary-nn = NN_{k-1}` with safety margin:
@@ -89,26 +111,29 @@ Starting from the converged `TB` and its clean baseline `NN_0` (same exact `(mod
 
 - After each training step (`2`, `4`, `6`, `7`, `8`), run `dig_benchmark_20row` on that regime's held-out 500-state Dig Suite (`seed = 50M`) and check `OOD` monotonicity.
 - **State-Set Refresh Check:** After Step 8, evaluate paired full-game benchmarks (`seed = 30,000,000`). If in-TB hit rate drops below `94.5%`, refresh `.states.bin` via `generate_20row --merge-mode=compete` and re-run Step 8 once.
+- *Two honest caveats carried forward:* (1) the Step-1 `--out-margin=0.10` teacher margin is a mild deficit mechanism (Principle 4) — tolerated in the validated stationary runs, but treat it as suspect if a stationary curriculum ever shows the endgame-style healing stall; (2) the 2–3-ply teacher depth is sufficient when recovery takes 1–2 moves; regimes where correct valuation requires longer multi-move digs (deep buried holes) hit a label-accuracy ceiling — see Sections 6.4.1 and 7.
 
 ---
 
 ## 4. Universal Health Gates (Mandatory on Every Run)
 
-1. **Pre-Solve Gate (before any `solve_*` uses `--boundary-nn`):**
+1. **Pre-Solve Gate (before any `solve_*` uses `--boundary-nn`):** **[VALIDATED]**
    - Exact same `(mode, level, γ)` as the solver.
    - `E_bound − m <= E_target` (never pay more to exit the `TB` than to stay inside it).
-   - `m >= max(3 × valMAE, Messy_p95)` and no extreme `Messy p99` tail spike (stationary solves; endgame solves use the proportional-pessimism cap in Section 6.2 instead).
-   - Strictly monotonic `OOD` probes (`clean_H12 > clean_H14 >= clean_H16`, near or below `0`).
-2. **Post-Solve Gate (after every `solve_*`):**
-   - `maxVBoard` has `holes == 0` and `maxV < theoreticalMax` (no spires).
+   - `m >= max(3 × valMAE, Messy_p95)` and no extreme `Messy p99` tail spike (stationary solves; endgame solves follow Section 6.3 instead).
+   - Strictly monotonic `OOD` probes on alive-vs-dead board classes (with regime-appropriate dead-stack caps and inversion tolerance — see item 4 below).
+2. **Post-Solve Gate (after every `solve_*`):** **[VALIDATED]**
+   - `maxVBoard` has `holes == 0` and `maxV < theoreticalMax` (no spires). *(Endgame note: legitimate `holes = 4` overhang-uncover setups can be optimal on `L >= 224` well below `theoreticalMax`.)*
    - `Soft-MC` `z <= 3.5`.
    - `Soft-MC` `steps` has not collapsed compared to prior/expected in-TB length.
-3. **Pre-Launch Autonomous / Cloud Gate ([AGENTS.md](../AGENTS.md)):**
-   - Before launching any multi-step cloud or autonomous run, run **3 parallel independent read-only review subagents** covering (1) Logic & compliance with this strategy + Section 0, (2) Time & compute efficiency, and (3) Script & command-line correctness.
+3. **Pre-Launch Autonomous / Cloud Gate ([AGENTS.md](../AGENTS.md)):** **[VALIDATED]**
+   - Before launching any multi-step cloud or autonomous run, run **3 parallel independent read-only review subagents** covering (1) Logic & compliance with this strategy + Section 0, (2) Time & compute efficiency — including the DAG/FLOP audit — and (3) Script & command-line correctness.
+4. **Gate Thresholds Are Regime-Dependent:** **[VALIDATED as a lesson]**
+   - A gate failure means *"first check whether this threshold is meaningful in this regime"* before *"the model is broken."* The endgame v2 run required two mid-run threshold recalibrations that were both unmeasured defaults, not model failures (Part-A pooled p99 default vs. forced-death tails; dead-ReLU floor inversion tolerance at `L = terminalLines − 1`). New gates must ship with regime-calibrated defaults measured on a pilot, never guesses.
 
 ---
 
-## 5. Sweeping & Bracketing `γ`
+## 5. Sweeping & Bracketing `γ` **[VALIDATED]**
 
 Never guess a single `γ` and jump straight into an expensive `15M` run — whether on a brand-new regime or when re-bracketing after a major boundary upgrade (e.g., guessing `0.980` when the true peak could be `0.978` or `0.982`).
 
@@ -116,23 +141,61 @@ Never guess a single `γ` and jump straight into an expensive `15M` run — whet
 - **Test a 3-point bracket** spanning the plausible range (e.g., `0.975 / 0.980 / 0.985`) on paired `1,000g–2,000g` validation (`seed = 30,000,000`). If the peak lands on an endpoint, extend one step; if two adjacent points are far apart in Tetris rate/survival, bisect between them (e.g., `0.978` or `0.982`) while still at `5M`.
 - **Promote only the proven winner to `15M`:** Because `15M` has slightly higher TB hit rate than `5M` (`~95–97%` vs. `~92–94%`), `15M` experiences slightly less boundary margin drag and plays marginally more aggressively — break close ties at `5M` slightly toward the higher (safer) `γ` when scaling to `15M`.
 
+*(This section is pilot-first scaling applied to `γ`; Principle 5 generalizes it to whole pipelines.)*
+
 ---
 
-## 6. Finite-Horizon Endgame Solves (`solve_fh_20row`)
+## 6. Finite-Horizon Endgame Solves (`solve_fh_20row`) — **Under Revision After the F7 Investigation**
 
-Finite-horizon killscreen/endgame tablebases (`SRTBS001`, e.g., `L = 229 → 200` with exact terminal `0.0` at `L = 230`) follow the same three principles and the same **Universal Base Convergence → Universal Out-of-TB Curriculum** pipeline, with two endgame-specific adjustments below.
+> **Status:** Revision 1 prescribed a cold `V_out = 0` climb (§6.1) with warm-fine-tuned LCB pessimism (§6.2). The endgame v2 run followed that prescription exactly and produced: the Cause-1 value warp (open tall wells and 1-hole boards crushed to 4–25% of empty-board value at Round 1 and frozen halfway out by repeated pessimism), warp-healing rates of only ~1.3–2× per round that had not reached the *previous* run's final values after two full teacher rounds, a 426-minute solve against a 68-minute estimate (boundary-eval cost unpriced), and an interim best score still trailing the previous champion — at which point Phases E7–E9 were **discontinued**. Full record: [endgame_tb_investigation.md](endgame_tb_investigation.md) Sections 9.4–9.6. This section is now an honest account of what is validated, what is disproven, and what is proposed — not a pipeline prescription.
 
-### 6.1 Universal Base Convergence still applies (using fixed prior-round `E_{k-1}(L)` scaling)
-Each slice is solved in a single backward pass **given** a boundary `NN`, but the `TB` values depend on that boundary and the boundary is distilled from the `TB`. That is the same `TB ↔ NN` loop Universal Base Convergence solves, so run it as in Section 3:
-- **Round 1:** solve with no `--boundary-nn` (`V_out = 0`), then distill a clean endgame-format (`SRNNF001`) `v3 256×64` `NN_1`.
-- **Round `k >= 2`:** warm-fine-tune an asymmetric boundary from `NN_{k-1}`, re-solve using `NN_{k-1}` scaled by the **prior round's fixed `E_{k-1}(L')`** (`B_k(b', L') = max(0, f_{NN_{k-1}}(b', L') − m) · E_{k-1}(L')`, via `--boundary-scale-tb=<TB_{k-1}>` — never a stationary `SRNNV001` net, and never Round `k`'s dynamic `E_k(L')`, because `V_out = 0` depresses `E_1(L)` more at lower `L` and inflates normalized ratios on stacked boards). Scaling by fixed `E_{k-1}(L')` cancels the prior normalization identically (`B_k ≈ V_{k-1} <= V_k`), preserves monotone climbing from below, and solves each slice in 1 pass. Re-distill symmetric `NN_k` **cold** (50 ep, guided by a clean-OOD prior net such as `NN_{k-1}_lcb` or clean `NN_{k-1}`) and stop when `|E_k(0, L_min) − E_{k-1}(0, L_min)| / E_k(0, L_min) <= 1%`.
+### 6.1 What Remains Validated for Finite-Horizon Work
 
-### 6.2 Endgame margin rule (replaces `m >= max(3 × valMAE, Messy_p95)`)
-Endgame `NN` targets are normalized by the expected remaining score `E[V(0, L)]`, so both the `NN` error and any margin, measured in points, grow in proportion to the points still to come. The decisions they distort (roughly the cost of burning a single, `~5–7.5k` points across Levels 19–28) do not grow. When the out-of-TB pessimism exceeds about `40%` of that burn cost, the solver starts burning lines to avoid leaving the `TB` (the *Proportional Boundary-Margin Trap*: a baked-in `2.86%` solver margin — alongside off-policy stationary states and the pre-fix `lc == 0` overshoot bug on that 100-slice tablebase — cost `−3.9k` points once the window started at `L <= 210`).
-- **Use an asymmetric (pessimistic) boundary inside the solver instead of a large flat margin.** Pre-train the endgame `NN` symmetric, then warm-fine-tune with `--overest-weight=4..6` (selecting `W` so clean-board bias stays controlled), and solve with solver margin `m_solver ≈ 0`.
-- **Separate solver and runtime pessimism budgets (do not sum them):**
-  - **Solver pessimism:** keep `|clean_LCB_bias| + m_solver <= ~1.5%` of `E[V(0, L)]` for a window starting at `L = 200–210`. The stationary `3 × valMAE` rule would give `3.75–4.5%` here, which exceeds the setting that triggered the trap.
-  - **Runtime margin:** tune `--out-margin-fh` separately on the **symmetric** runtime `NN` (`bias ≈ 0%`), typically `0.010–0.015` (`1.0–1.5%`).
-- **Window start:** with today's error levels, keep the endgame window starting no earlier than about `L = 200`, and choose the runtime switch line (`--fh-min-line`) by paired shootout. Starting earlier (`L <= 190`) requires breaking the proportional error scaling first (see the Advantage / Survival Decomposition entry in the plan doc's Future Work).
+| Component | Tier | Evidence |
+|---|---|---|
+| Single-pass popcount-descending `solve_fh_20row` + `SRTBS001` + self-consistent `lc = 0` secant refinement | **[VALIDATED]** | Every Gen 1–6 solve passed spire/Soft-MC gates; the solver itself was never the failure |
+| `SRFHGR01` frozen stationary boundary for windows where out-of-TB share is modest (`L = 210..229`) | **[VALIDATED]** | The old champion: `134,232 ± 861` paired (1,897g, +2.88σ) and 1,147,246 full-game, from 45.8-minute solves |
+| On-policy FH state generation + stationary prefix warm-up | **[VALIDATED]** | Gen 4 state quality (3.9× tall-board coverage vs. stationary 5M) |
+| `SRNNF002` constant-point targets (1.0 = 36,000 pts, zero `E(L)` scaling, constant-point margins) | **[VALIDATED mechanics / UNVALIDATED end-to-end]** | Kills Cause 3's loss-scaling and the proportional-margin trap by construction; all gates passed; end-to-end score superiority never demonstrated (run discontinued mid-climb) |
+| 2D-stratified Tier-4 frontier teacher quotas + strict board-disjoint holdout | **[VALIDATED as a data mechanism]** | Balanced decade/tier coverage (vs. 17.3% starvation before); boundary-net top1 60.2% → 65.5% round-over-round |
+| Exact per-slice `--boundary-bands=0` | **[VALIDATED correctness]** | Eliminates band-seam artifacts (the 13-line `217 → 218` jump); **but its cost must be budgeted first** — see 6.5 |
 
-The stationary rule exists to stop errors compounding through repeated solver passes. The endgame solve works backward one line at a time and does not compound errors the same way; the asymmetric boundary with margin `0` produced zero spires across all 100 slices of `L = 130..229`. All other Universal Health Gates still apply, with two endgame-specific notes: (1) check `OOD` probes across multiple lines (`L_min`, midpoint, `L_max`) using `max(0, V_nn)`, and (2) `maxVBoard` spire gating requires `maxV <= theoreticalMax` on every slice (legitimate `holes = 4` overhang-uncover setups can be optimal on `L >= 224` well below `theoreticalMax`).
+### 6.2 What Is Disproven for Finite-Horizon Work
+
+| Disproven Prescription | Evidence |
+|---|---|
+| **Cold `V_out = 0` Round 1 for an FH climb** | Cause 1: exit-probability deficit crushes high-variance boards (wells/holes to 4–25% of empty) and the warp persists; canonical-board ratios still below the prior run's final values after two full teacher rounds |
+| **Asymmetric LCB pessimism re-applied on every climb round** | Cause 1 primary: quantile loss = variance-proportional deficit; multi-exit fixed point amplifies it ~2.45× at `γ = 1.0` (matching the 9,180-pt `E(200)` gap) |
+| **Flat or deficit margins anywhere inside the climb loop** | Margined values persist into the `TB` → next `NN`; proportionally brutal on near-zero boards (Principle 4) |
+| **2-ply-only teacher labels for deep dig regimes** | A 4–6-piece buried-hole dig is unreachable in 2 plies; buried-hole classes healed only ~1.3×/round vs. ~1.6–2×/round for shallow classes |
+| **Unpriced boundary-eval costs** | Measured sweep ladder 48 → 185 → 850 s/slice across generations; 426m vs. 68m estimate (+526%); forced skipping a climb round ([time_estimation.md](time_estimation.md) Rule 5) |
+| **"Run it boringly end-to-end" without pilot measurement** | The meta-lesson: 11.6 hours spent discovering what a 5M pilot would have measured for ~1.5 |
+
+### 6.3 Pessimism Rules for Finite-Horizon Solves (Replacing Revision 1 §6.2)
+
+- **During any climb: zero deficit.** Solver margin `m = 0` with an unbiased boundary (symmetric net, or ensemble-min where its cost is budgeted); teacher margins `0`; spire risk is managed by the unbiased boundary plus gates (Section 4), not by subtracting value.
+- **The Proportional Boundary-Margin Trap remains real** — a baked-in 2.86% proportional margin cost −3.9k points once a window started at `L <= 210` — but Revision 1's remedy (swap margin for LCB) traded it for Cause 1. The current direction: *no deficit during the climb*; handle tail risk with unbiased mechanisms and gates.
+- **After training completes, runtime margins are a free post-training tweak** — they never feed back into training. Tune `--out-margin-fh` by paired sweep, and with constant-point units span a full order of magnitude in the grid: the previous champion's optimum was a ~20,600-point normalized margin at `L = 210`, so do not assume small constants are optimal. Switch-line (`--fh-min-line`) is likewise a post-training paired-shootout decision, not a strategy input.
+
+### 6.4 Open Directions — **[PROPOSED, UNVALIDATED]** (each with its upgrade experiment)
+
+1. **Playout-based deep teacher oracle.** Exact 1–2-ply Bellman labels where the continuation stays in-TB; beyond the frontier, truncated greedy rollouts in the legacy StackRabbit style (current policy, TB hits where possible, ~10–20 lines, bootstrap at the cutoff), optionally 3–5-ply beam backups on frontier strata only. *Why:* removes the 2-ply label ceiling that keeps deep digs misvalued, and playout outcome distributions yield **honest aleatoric quantiles for free** (mean = value; low quantile = true game-variance pessimism with zero epistemic tax) — a principled replacement should pessimism ever be needed. *Upgrade experiment:* on a fixed 16k decision set, compare label accuracy vs. deep ground truth (e.g., 8-ply exhaustive on a small subset) for 2-ply vs. playout labels; then one 5M climb round measuring canonical-board healing rate against the measured 1.3–2×/round baseline.
+2. **Safe warm-start from a quality-gated prior.** *Mechanism clarification (corrects the original phrasing of this proposal):* in finite-horizon single-pass backward induction there are no outer iterations, so `--init` is a no-op and the **boundary is the only lever** — "warm-starting the climb from a prior TB" therefore means *shaping the boundary* (seeding it from a prior TB's distilled net or values), which is structurally the same pattern as the γ-transfer bridges in [gamma_transfer_guide.md](gamma_transfer_guide.md) — including the hazards. The guide's conclusion carries over unchanged: bridging is never a *quality* improvement over climbing from below; its only benefit is compute (starting near the top of the climb instead of from `V_out = 0`), which is exactly the motivation when rounds are expensive (Section 6.5). Its safety spec is inherited from the ledger's two explaining conditions (guide §2.3): a prior-seeded boundary is legitimate only as **scaffolding** — either the seeded payout sits within ~1–2 single-burn costs of the new fixed point (`|Δ| ≲ 1–2c`), **or** matched rounds from a net distilled on the new TB follow before anything is benchmarked — and every production artifact must end on a matched re-solve. Like the γ guide's §6 tool, prior-seeded boundaries **require explicit human approval** and are never agent-initiated. Protocol sketch (unvalidated): run full prior-quality gates first (canonical reference boards, OOD, ceiling, per-slice scale verification); clip/bridge the seed where the prior violates gates; first re-solve at `m = 0` with an unbiased boundary; per-round `.done` stamps with rollback; paired Soft-MC/canonical checkpoints each round. *Caution:* warm-starts have historically caused divergence, spiraling, and (sometimes) large wins — see [gamma_transfer_guide.md](gamma_transfer_guide.md); the constant-point `SRNNF002` format removes the `E(L)` rescaling hazard that made cross-`γ` transfers fragile, which is reason for optimism but not proof. *Upgrade experiment:* 5M prior-seeded scaffolding + matched rounds vs. pure from-below climb, same total round count, compare healing-to-target and cost. *Note the coupling:* a seeded boundary only pays off if the following rounds heal faster than the measured 1.3–2×/round baseline — a teacher-quality property (6.4.1), which is why the γ guide's top mitigation for from-below lag (targeted pessimism, guide §4.3.1) converges with Principle 4 and playout-derived aleatoric quantiles.
+3. **Solve at the end, not every round.** If labels come from a deep oracle (item 1), `NN` quality depends mostly on the teacher rather than `TB` freshness — so iterate *cheap* teacher+`NN` rounds against a frozen (warm-started) `TB`, and run exactly one full solve when val-teacher metrics plateau (optionally one verify solve). Converts `N × solve` into `1–2 × solve`. *Upgrade experiment:* 5M A/B against the per-round-solve climb.
+4. **Multi-resolution climb.** Intermediate rounds at `5M` (cheap, fast iteration), final lock at `15M`. *Tier:* **[VALIDATED in practice]** by Gen 4's pilots; **[PROPOSED as a formal rule]**.
+5. **Advantage / Survival decomposition** (`V = p_surv · E[V(0,L)] + ΔV`) to kill multiplicative error scaling at the boundary. Long-standing future-work item (retro §14); unchanged in its goal, though note `SRNNF002`'s constant-point targets already remove the `1/E(L)` loss-scaling and proportional-margin halves of the problem — the remaining benefit is separating survival probability (bimodal risk) from local board advantage for calibration on clean boards.
+
+### 6.5 Mandatory Boundary-Evaluation Cost Budget
+
+Before any finite-horizon solve: count the unique boundary evaluations the sweep will perform — `Σ over sweep passes of (unique out-of-TB cells × horizons touched × ensemble members)` — multiply by the *measured* per-eval cost, and quote the total per [time_estimation.md](time_estimation.md) Rule 5. The measured historical ladder for 15M boards: **48 s/slice** (frozen boundary, zero sweep NN work) → **185 s/slice** (boundary-agnostic graph, M = 1, banded horizons) → **850 s/slice** (M = 3 × exact per-slice horizons). If a pipeline needs many climb rounds, this budget — not preference — decides the loop structure (see 6.4.3), and a pipeline whose per-round cost × required rounds exceeds the compute envelope must be restructured, not funded.
+
+---
+
+## 7. Known Open Problems (Honest List)
+
+1. **No from-scratch finite-horizon pipeline has yet beaten the one-shot frozen-boundary approach end-to-end.** The old champion (one-pass solve + clean distillation, 45.8m solves) still leads on score-per-compute; the from-scratch same-regime climb is validated as *diagnosis* (Section 6.2) but has no validated *replacement pipeline*.
+2. **Finite-horizon for `NNB` is unattempted** and should not start until the Section 6.4 experiments pick a winning loop structure.
+3. **Teacher depth-vs-cost curve is unmeasured** (2-ply vs. 3-ply vs. playout labels; the deep-oracle experiment in 6.4.1 would fix this).
+4. **Warm-start safety in finite-horizon climbs is unvalidated** (protocol sketch in 6.4.2; a full gamma-transfer-style deep-dive document should be written only if that route is pursued).
+5. **Gate thresholds still need regime-calibrated defaults** (Section 4 item 4).
+6. **Every PROPOSED item in Section 6.4 is a hypothesis.** This document should not regain unearned confidence: promote items only after their upgrade experiments pass, and add new DISPROVEN entries whenever evidence contradicts anything above.

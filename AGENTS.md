@@ -68,6 +68,10 @@ rebuilding on disk does not update it. Rebuild and restart `live_game_server`
   subagents stuck in `waiting_for_dependents`). Include this reminder in reviewer
   subagent prompts, and terminate completed one-shot `research` subagents via
   `manage_subagents` once their review is digested (or at phase closeout).
+- **Check the mistakes index before proposing training/solver mechanisms (`docs/mistakes_and_learnings.md`).**
+  Before proposing any mechanism that touches solver boundaries, warm-starts or transfers, teacher/training-data construction, health gates, or cloud compute costs, scan
+  [docs/mistakes_and_learnings.md](docs/mistakes_and_learnings.md) — most ideas in those areas have already been tried and paid for, and the index lists each incident, the lesson it bought, and where the full story lives.
+  When a new incident produces a durable rule, add a row to the index alongside whatever postmortem/investigation doc records the full story.
 - **Mandatory Section 0 pre-flight check before any tablebase run (interactive or autonomous).**
   Before proposing or launching any `generate_20row`, `solve_20row`, `solve_rt_20row`,
   `solve_fh_20row`, `train_nn_20row`, `harvest_out_of_tb_teacher_20row`, `fh_shootout_20row`,
