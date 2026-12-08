@@ -93,13 +93,13 @@ SKIP_CLEANUP="${SKIP_CLEANUP:-0}"
 # Fixed stationary Level 19/18 inputs matching canonical `remote_tb.sh` paths.
 # Stationary L19 is used ONLY for --prefix-tb/--prefix-nn warm-up and R5 evaluation — NEVER as
 # solver --boundary-nn, --init-nn, or --guide-nn.
-STAT_L19_TB="${STAT_L19_TB:-${DATA_DIR}/l19/rt2_15m.tb.bin}"
-STAT_L19_NN="${STAT_L19_NN:-${DATA_DIR}/l19/l19_dig_r3_v3_256_d05.nn.bin}"
-STAT_L18_TB="${STAT_L18_TB:-${DATA_DIR}/l18/l18_rt2_15m_v3.tb.bin}"
-STAT_L18_NN="${STAT_L18_NN:-${DATA_DIR}/l18/l18_rt2_15m_v3_256_d10.nn.bin}"
+STAT_L19_TB="${STAT_L19_TB:-${DATA_DIR}/l19/nov26_19stat_nb_g975_15m.tb.bin}"
+STAT_L19_NN="${STAT_L19_NN:-${DATA_DIR}/l19/dec4_19stat_nb_dig_r3_d05.nn.bin}"
+STAT_L18_TB="${STAT_L18_TB:-${DATA_DIR}/l18/dec3_18stat_nb_g975_15m.tb.bin}"
+STAT_L18_NN="${STAT_L18_NN:-${DATA_DIR}/l18/dec3_18stat_nb_g975_15m_d10.nn.bin}"
 
 # Starting 15M state set and produced FH artifacts under $FH_DIR.
-STATES_R2="${STATES_R2:-${FH_DIR}/eg200_15m_r2.states.bin}"
+STATES_R2="${STATES_R2:-${FH_DIR}/dec5_19fh_nb_endgame200_229_15m_r2.states.bin}"
 STATES_CLEAN="${FH_DIR}/eg200_15m_clean.states.bin"
 
 GRAPH_CLIMB="${FH_DIR}/eg200_geom_climb.srfhgr02.bin"
@@ -113,10 +113,10 @@ TB_FINAL="${FH_DIR}/fh_l19_eg200_v2_final.tbs.bin"
 NN_FINAL_RUNTIME="${FH_DIR}/fh_l19_eg200_v2_final_256.nn.bin"
 
 # Optional baseline comparison TBs for Phase R5 cross-swap (canonical repo names).
-OLD_210_TB="${OLD_210_TB:-${FH_DIR}/fh_l19_eg_15m_r3.tbs.bin}"
-OLD_210_NN="${OLD_210_NN:-${FH_DIR}/fh_l19_eg_15m_r3_v3_256_w2.nn.bin}"
-STEP53F_TB="${STEP53F_TB:-${FH_DIR}/fh_l19_eg200_final.tbs.bin}"
-STEP53F_NN="${STEP53F_NN:-${FH_DIR}/fh_l19_eg200_final_v3_256.nn.bin}"
+OLD_210_TB="${OLD_210_TB:-${FH_DIR}/dec2_19fh_nb_endgame210_229_15m_r3.tbs.bin}"
+OLD_210_NN="${OLD_210_NN:-${FH_DIR}/dec5_19fh_nb_endgame210_229_15m_r3_polish.nn.bin}"
+STEP53F_TB="${STEP53F_TB:-${FH_DIR}/dec5_19fh_nb_endgame200_229_15m_final.tbs.bin}"
+STEP53F_NN="${STEP53F_NN:-${FH_DIR}/dec5_19fh_nb_endgame200_229_15m_final.nn.bin}"
 
 # Binaries.
 BIN_GEN="${BUILD_DIR}/generate_20row"

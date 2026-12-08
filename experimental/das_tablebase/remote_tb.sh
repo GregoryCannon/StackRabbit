@@ -18,10 +18,10 @@ DATA_ROOT_REL="experimental/das_tablebase/data"
 LOCAL_DATA_ROOT="$REPO_ROOT/$DATA_ROOT_REL"
 
 NNB_SEED_FILES=(
-  "l19_nnb/bp5m_pl95_r2.states.bin"
-  "l19_nnb/bp5m_pl95_r2.nnb.tb.bin"
-  "l19_nnb/bp5m_pl95_r2.nn.bin"
-  "l19_nnb/bp5m_pl95_r1.nn.bin"
+  "l19_nnb/nov30_19stat_nnb_g950_5m_r2.states.bin"
+  "l19_nnb/nov30_19stat_nnb_g950_5m_r2.nnb.tb.bin"
+  "l19_nnb/nov30_19stat_nnb_g950_5m_r2.nn.bin"
+  "l19_nnb/nov30_19stat_nnb_g950_5m_r1.nn.bin"
 )
 
 usage() {
@@ -734,8 +734,8 @@ cmd_verify_parity() {
     --mode=l19 \
     --agent=tbnn \
     --rng=nes \
-    --tb=$DATA_ROOT_REL/l19_nnb/bp5m_pl95_r2.nnb.tb.bin \
-    --nn=$DATA_ROOT_REL/l19_nnb/bp5m_pl95_r1.nn.bin \
+    --tb=$DATA_ROOT_REL/l19_nnb/nov30_19stat_nnb_g950_5m_r2.nnb.tb.bin \
+    --nn=$DATA_ROOT_REL/l19_nnb/nov30_19stat_nnb_g950_5m_r1.nn.bin \
     --games=200 \
     --max-lines=100 \
     --seed=30000000 \
