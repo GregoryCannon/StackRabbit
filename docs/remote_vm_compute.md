@@ -3,6 +3,7 @@
 Runbook for driving ephemeral **Hetzner Cloud CCX** Linux VMs from a local macOS workstation / Antigravity session for StackRabbit 20-row tablebase + NNUE training (both Next-Box and No-Next-Box).
 
 Companion scripts:
+
 - [hetzner_cloud_init.yaml](../experimental/das_tablebase/hetzner_cloud_init.yaml) — Ubuntu 24.04/26.04 LTS cloud-init bootstrap (toolchain, `dev` user, SSH hardening, `ufw`).
 - [remote_tb.sh](../experimental/das_tablebase/remote_tb.sh) — macOS `bash 3.2` + `openrsync` orchestration CLI (SSH config, code sync, parallel builds, `tmux` jobs, resumable data sync).
 
@@ -24,6 +25,7 @@ Pure multi-threaded CPU workload (`-O3 -march=native` on AMD EPYC measured `~1.1
 - **Location:** **Helsinki (`hel`)** (lowest hourly rate).
 - **Recommended tiers:** **`CCX33`** (`8` vCPU / `32 GB` RAM — fits `15M–20M` in RAM), **`CCX43`** (`16` vCPU / `64 GB` — `~2.2×` Mac speed, fits `30M+` in RAM), or **`CCX53`** (`32` vCPU / `128 GB` — `~4.4×` Mac speed for burst sprints). Use `CCX13` only for cheap setup smoke tests.
 - **Stop billing = Delete server:** Powering off a CCX VM still bills hourly; always **delete** the VM after pulling final checkpoints back to Mac.
+- **Limitations:** Due to new account restrictions, the user is unable to provision machines more powerful than CCX43. As tempting as it may be to propose using a CCX53, it is an unviable workflow.
 
 ---
 
@@ -55,8 +57,9 @@ Pure multi-threaded CPU workload (`-O3 -march=native` on AMD EPYC measured `~1.1
    ./experimental/das_tablebase/remote_tb.sh setup-host <VM_IP> ~/.ssh/id_ed25519_hetzner
    ./experimental/das_tablebase/remote_tb.sh bootstrap
    ```
+
    - `setup-host` updates a managed `Host hetzner-tb` block in `~/.ssh/config` (with `ControlMaster` multiplexing + keepalives, replacing any legacy `stackrabbit-nnb` block) and clears any stale `known_hosts` entry or control socket for reused cloud IPs.
-   - *(Forgot Cloud config?)* Run `./experimental/das_tablebase/remote_tb.sh init-vm <VM_IP> ~/.ssh/id_ed25519_hetzner` first instead of deleting the VM — it installs the identical toolchain, `dev` user, firewall, and sentinel over `root` SSH, then proceed straight to `bootstrap`.
+   - _(Forgot Cloud config?)_ Run `./experimental/das_tablebase/remote_tb.sh init-vm <VM_IP> ~/.ssh/id_ed25519_hetzner` first instead of deleting the VM — it installs the identical toolchain, `dev` user, firewall, and sentinel over `root` SSH, then proceed straight to `bootstrap`.
    - `bootstrap` runs `wait-ready` → `sync` → `build` (parallel `clang++ -O3 -march=native` of all 10 unified binaries — 9 tools + `das_tb_test` — and runs `das_tb_test`) → optional `push-seed` → `verify-parity`. Pass `--no-seed` (skips both `push-seed` and `verify-parity`) or `--no-parity` when starting a pure Next-Box sprint.
 3. Interactive shell anytime:
    ```bash
@@ -71,25 +74,26 @@ This section is the command reference for [remote_tb.sh](../experimental/das_tab
 
 Environment overrides (optional; legacy `NNB_REMOTE_*` variables also honored as fallback): `TB_REMOTE_HOST` (default `hetzner-tb`), `TB_REMOTE_USER` (`dev`), `TB_REMOTE_DIR` (`StackRabbit`), `TB_REMOTE_LOGS` (`logs`).
 
-| Command | Behavior |
-|---|---|
-| `setup-host <ip> [key]` | Point `~/.ssh/config` `hetzner-tb` at a fresh VM IP; replace any legacy `stackrabbit-nnb` block; clear stale `known_hosts` / socket |
-| `init-vm <ip> [key]` | Fallback: bootstrap a plain Ubuntu VM over `root` SSH if `hetzner_cloud_init.yaml` was omitted at creation (installs toolchain, `dev` user, `ufw`, sentinel) |
-| `wait-ready [timeout]` | Wait for SSH + `~/.tb_cloud_init_done` (or legacy `~/.nnb_cloud_init_done`) sentinel; print CPU, SIMD flags, compiler, RAM, NVMe |
-| `bootstrap [--no-parity] [--no-seed]` | One-shot fresh VM setup: `wait-ready` → `sync` → `build` [→ `push-seed` → `verify-parity`] (`--no-seed` skips both `push-seed` and `verify-parity`) |
-| `sync` | One-way `rsync --delete` (Mac → VM), excluding & preserving remote `build/` and `*/data/` |
-| `build [--no-test] [--compiler=clang++\|g++]` | Parallel `-O3 -march=native -Wall -Wextra -Werror` build of all 10 unified binaries (9 tools + `das_tb_test`) and run `das_tb_test` |
-| `verify-parity` | Deterministic `200g` NNB parity check (`benchmark_20row --play-mode=nnb`, `seed=30000000`) checking Mac↔Linux parity & `ms/mv` |
-| `push-seed` | Push minimal NNB seed bundle under `experimental/das_tablebase/data/l19_nnb/` |
-| `push <relpath...>` / `pull <relpath...>` | Resumable `rsync --partial --progress` of paths relative to `experimental/das_tablebase/data/` (e.g. `l19/foo.tb.bin`, `l19_nnb/bar.nn.bin`) |
-| `pull-nns [subdir]` | Pull all `*.nn.bin` under `data/` (or `data/<subdir>/`) from VM → Mac |
-| `ls-data [subdir]` | List checkpoint files & sizes on the VM under `data/` (or `data/<subdir>/`) |
-| `run <job> "<cmd>"` | Upload `<cmd>` verbatim to `~/logs/<job>.cmd.sh` and launch in detached `tmux` `tb-<job>` with log + `.rc` |
-| `status [job]` | Show remote uptime/RAM/disk, active `tmux` sessions, and job completion exit codes |
-| `logs <job> [lines]` | Show job state (`RUNNING` / `FINISHED rc=...`) and tail last `N` lines (default `60`) |
-| `kill <job>` | Send `Ctrl-C` and terminate `tmux` session `tb-<job>` |
+| Command                                       | Behavior                                                                                                                                                     |
+| --------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `setup-host <ip> [key]`                       | Point `~/.ssh/config` `hetzner-tb` at a fresh VM IP; replace any legacy `stackrabbit-nnb` block; clear stale `known_hosts` / socket                          |
+| `init-vm <ip> [key]`                          | Fallback: bootstrap a plain Ubuntu VM over `root` SSH if `hetzner_cloud_init.yaml` was omitted at creation (installs toolchain, `dev` user, `ufw`, sentinel) |
+| `wait-ready [timeout]`                        | Wait for SSH + `~/.tb_cloud_init_done` (or legacy `~/.nnb_cloud_init_done`) sentinel; print CPU, SIMD flags, compiler, RAM, NVMe                             |
+| `bootstrap [--no-parity] [--no-seed]`         | One-shot fresh VM setup: `wait-ready` → `sync` → `build` [→ `push-seed` → `verify-parity`] (`--no-seed` skips both `push-seed` and `verify-parity`)          |
+| `sync`                                        | One-way `rsync --delete` (Mac → VM), excluding & preserving remote `build/` and `*/data/`                                                                    |
+| `build [--no-test] [--compiler=clang++\|g++]` | Parallel `-O3 -march=native -Wall -Wextra -Werror` build of all 10 unified binaries (9 tools + `das_tb_test`) and run `das_tb_test`                          |
+| `verify-parity`                               | Deterministic `200g` NNB parity check (`benchmark_20row --play-mode=nnb`, `seed=30000000`) checking Mac↔Linux parity & `ms/mv`                               |
+| `push-seed`                                   | Push minimal NNB seed bundle under `experimental/das_tablebase/data/l19_nnb/`                                                                                |
+| `push <relpath...>` / `pull <relpath...>`     | Resumable `rsync --partial --progress` of paths relative to `experimental/das_tablebase/data/` (e.g. `l19/foo.tb.bin`, `l19_nnb/bar.nn.bin`)                 |
+| `pull-nns [subdir]`                           | Pull all `*.nn.bin` under `data/` (or `data/<subdir>/`) from VM → Mac                                                                                        |
+| `ls-data [subdir]`                            | List checkpoint files & sizes on the VM under `data/` (or `data/<subdir>/`)                                                                                  |
+| `run <job> "<cmd>"`                           | Upload `<cmd>` verbatim to `~/logs/<job>.cmd.sh` and launch in detached `tmux` `tb-<job>` with log + `.rc`                                                   |
+| `status [job]`                                | Show remote uptime/RAM/disk, active `tmux` sessions, and job completion exit codes                                                                           |
+| `logs <job> [lines]`                          | Show job state (`RUNNING` / `FINISHED rc=...`) and tail last `N` lines (default `60`)                                                                        |
+| `kill <job>`                                  | Send `Ctrl-C` and terminate `tmux` session `tb-<job>`                                                                                                        |
 
 **Notes:**
+
 - `remote_tb.sh` is verified against macOS stock **bash 3.2** and **openrsync (protocol 29)**; excluded directories (`/build/`, `/experimental/das_tablebase/data/`, `/experimental/tablebase/data/`, `/.git/`, `/node_modules/`) are protected from `--delete` on the VM.
 - Remember all Section 0 tablebase invariants in [tetris_20row_tablebase_plan.md](tetris_20row_tablebase_plan.md#L13-L52) still apply on remote runs (disjoint seeds, `α <= 1.0`, `m >= 3× valMAE`, `maxVBoard` / Soft-MC `z` / OOD monotonicity gates); `caffeinate` is not needed on Linux.
 
@@ -111,6 +115,7 @@ Environment overrides (optional; legacy `NNB_REMOTE_*` variables also honored as
 ## 7. Verified First-Boot Baseline
 
 Validated end-to-end on `CCX13` (`ubuntu-8gb-hil-1`, Hillsboro, Ubuntu 26.04 LTS x86_64, `2` AMD EPYC-Milan vCPUs with `avx2` + `fma`, `Ubuntu clang 21.1.8`, `7.6 GiB` RAM, `69 GiB` free NVMe):
+
 - **Sync & build:** `47.3 MB` repo sync at `22.7 MB/s`; all binaries compiled cleanly (`0` warnings); unit tests PASS.
 - **Seed push (`287 MB`):** `32.8 MB/s` (`8s` total).
 - **Binary parity (`200g`, `bp5m_pl95_r2.nnb.tb.bin + bp5m_pl95_r1.nn.bin`, `seed=30000000`, `2-ply all`):** `336,426 ± 7,460`, `med = 375,200` (exact match with Mac median), `TRT = 56.08%`, `0.5587 ms/mv` on `2` vCPUs.
