@@ -372,12 +372,17 @@ run_train_stage() {
   done
 }
 
+# Args: tag tb_path nn_path out_teacher tb_max_v prev_t3_mean_or_none max_t3_jump
 run_relabel_stage() {
   local tag="$1"
   local tb_path="$2"
   local nn_path="$3"
   local out_teacher="$4"
+  local tb_max_v="$5"
+  local prev_t3_mean="$6"
+  local max_t3_jump="$7"
   local log_path="$LOG_DIR/${tag}.log"
+  local meta_json="$OUT_DIR/${tag}.meta.json"
   local done_flag="$OUT_DIR/${tag}.done"
 
   if [ -f "$done_flag" ] && [ -f "$out_teacher" ]; then
@@ -386,16 +391,50 @@ run_relabel_stage() {
   fi
 
   CURRENT_LOG="$log_path"
-  log_msg "START $tag (tb=$(basename "$tb_path"), nn=$(basename "$nn_path"))"
+  log_msg "START $tag (tb=$(basename "$tb_path"), nn=$(basename "$nn_path"), allout_m=0.10)"
   "$RELABEL_BIN" \
     --tb="$tb_path" \
     --nn="$nn_path" \
     --relabel-from="$SRC_TEACHER" \
     --out="$out_teacher" \
-    --out-margin=0.10 --tier2-ply3-k2=3 --allout-ply3-beam=4x4 \
+    --out-margin=0.10 --allout-margin=0.10 --tier2-ply3-k2=3 --allout-ply3-beam=4x4 \
     --threads="$THREADS" \
     > "$log_path" 2>&1
   cat "$log_path"
+
+  # Hard unmasked teacher sanity gate: catches OOD leaf spikes (> maxV + 0.25) and T3 drift.
+  python3 - "$log_path" "$meta_json" "$tb_max_v" "$prev_t3_mean" "$max_t3_jump" <<'PY'
+import json, os, re, sys
+log_path, meta_json, tb_max_v_s, prev_t3_s, max_jump_s = sys.argv[1:6]
+tb_max_v = float(tb_max_v_s)
+prev_t3 = None if prev_t3_s == "none" else float(prev_t3_s)
+max_jump = float(max_jump_s)
+text = open(log_path, "r", encoding="utf-8", errors="replace").read()
+m = re.search(
+    r"labels:\s*T1_mean=([0-9.]+)\s*\|\s*T2_mean=([0-9.]+)\s*\|\s*T3_mean=([0-9.]+)\s*\|\s*maxVp=([0-9.]+)\s*\|\s*maxCont=([0-9.]+)",
+    text,
+)
+if not m:
+    sys.stderr.write(f"RELABEL GATE FAIL ({log_path}): missing labels summary line\n")
+    sys.exit(1)
+t1, t2, t3, max_vp, max_cont = map(float, m.groups())
+meta = {"T1_mean": t1, "T2_mean": t2, "T3_mean": t3, "maxVp": max_vp, "maxCont": max_cont}
+tmp = meta_json + ".tmp"
+with open(tmp, "w", encoding="utf-8") as f:
+    json.dump(meta, f, indent=2)
+os.replace(tmp, meta_json)
+
+errors = []
+max_allowed_cont = tb_max_v + 0.25
+if max_cont > max_allowed_cont:
+    errors.append(f"maxCont={max_cont:.3f} > maxV+0.25={max_allowed_cont:.3f} (unmasked OOD spike)")
+if prev_t3 is not None and (t3 - prev_t3) > max_jump:
+    errors.append(f"T3_mean jumped +{t3 - prev_t3:.3f} ({prev_t3:.3f} -> {t3:.3f} > +{max_jump:.3f} runaway)")
+if errors:
+    sys.stderr.write(f"RELABEL GATE FAIL ({log_path}): " + "; ".join(errors) + "\n")
+    sys.exit(1)
+print(f"RELABEL GATE PASS: T1={t1:.3f} T2={t2:.3f} T3={t3:.3f} maxCont={max_cont:.3f} <= {max_allowed_cont:.3f}")
+PY
   touch "$done_flag"
 }
 
@@ -405,6 +444,7 @@ run_dig_eval() {
   local nn_path="$3"
   local tb_e="$4"
   local log_path="$LOG_DIR/${tag}.log"
+  local meta_json="$OUT_DIR/${tag}.meta.json"
   local done_flag="$OUT_DIR/${tag}.done"
 
   if [ -f "$done_flag" ] && [ -f "$log_path" ]; then
@@ -428,6 +468,33 @@ run_dig_eval() {
       --seed=50000000 --threads="$THREADS"
   } > "$log_path" 2>&1
   grep -E 'Recovered|RecoveryVal|---' "$log_path" || true
+
+  # Hard Dig Suite floor gate: catches poisoned/collapsed digout NNs before wasting a final solve.
+  python3 - "$log_path" "$meta_json" <<'PY'
+import json, os, re, sys
+log_path, meta_json = sys.argv[1:3]
+text = open(log_path, "r", encoding="utf-8", errors="replace").read()
+recs = [float(x) for x in re.findall(r"Recovered\(V>=[0-9.]+\):\s*([0-9.]+)%", text)]
+if len(recs) < 2:
+    sys.stderr.write(f"DIG GATE FAIL ({log_path}): expected nn-only and 2-ply Recovered lines\n")
+    sys.exit(1)
+nn_only_rec, ply2_rec = recs[0], recs[1]
+meta = {"nn_only_rec": nn_only_rec, "ply2_rec": ply2_rec}
+tmp = meta_json + ".tmp"
+with open(tmp, "w", encoding="utf-8") as f:
+    json.dump(meta, f, indent=2)
+os.replace(tmp, meta_json)
+
+errors = []
+if nn_only_rec < 50.0:
+    errors.append(f"nn-only recovery {nn_only_rec:.2f}% < 50.0%")
+if ply2_rec < 68.0:
+    errors.append(f"2-ply recovery {ply2_rec:.2f}% < 68.0%")
+if errors:
+    sys.stderr.write(f"DIG GATE FAIL ({log_path}): " + "; ".join(errors) + "\n")
+    sys.exit(1)
+print(f"DIG GATE PASS: nn-only={nn_only_rec:.2f}% (>=50%) | 2-ply={ply2_rec:.2f}% (>=68%)")
+PY
   touch "$done_flag"
 }
 
@@ -439,6 +506,7 @@ run_bench_arm() {
   local out_margin="$5"
   local games="$6"
   local log_path="$LOG_DIR/${tag}.log"
+  local csv_path="$OUT_DIR/${tag}.games.csv"
   local done_flag="$OUT_DIR/${tag}.done"
 
   if [ -f "$done_flag" ] && [ -f "$log_path" ]; then
@@ -455,6 +523,7 @@ run_bench_arm() {
     --tb="$tb_path" --nn="$nn_path" \
     --out-margin="$out_margin" --out-ply=3 --out-ply3-mode=allout --out-topk=6 \
     --games="$games" --seed=30000000 --threads="$THREADS" \
+    --dump-games="$csv_path" \
     > "$log_path" 2>&1
   grep -E 'BENCH|Score:|NormTetris:|Rates:|TB Stats:|Speed:' "$log_path" || true
   touch "$done_flag"
@@ -477,11 +546,11 @@ calc_min_steps() {
 # Run one complete gamma point with identical pipeline depth & gates across all 3 gammas:
 #   - Base convergence: r1 (@2e-4) -> c1 -> r2 (@2e-4) [-> c2 -> r3 (@2e-4) if |E_r2 - E_r1| > 0.15]
 #   - 2-pass --relabel-from teacher + polish: T1 -> dig1_d25 -> T2 -> pol_d05 (+ Dig eval)
-#   - Final matched solve (@1e-5) with hard |E_final - E_prev| <= 0.06 gate (up to 2 extra matched rounds)
+#   - Final matched solve (@1e-5) with hard |E_final - E_prev| <= 0.06 gate (up to 3 extra matched rounds)
 #   - Final matched d10 runtime & bridge NN (reusing t2 / t_ext per Strategy §3 Step 8 since |dE| <= 0.06)
-#   - Dig Suite eval + immediate 2,000-game paired benchmark (m=0.10, seed=30000000)
+#   - Dig Suite eval + immediate paired benchmark (m=0.10, seed=30000000, --dump-games CSV)
 #
-# Args: prefix gamma seed_base init_tb bridge_nn bridge_margin bridge_nn_empty prev_tb_e prev_steps is_upward_bridge
+# Args: prefix gamma seed_base init_tb bridge_nn bridge_margin bridge_nn_empty prev_tb_e prev_steps is_upward_bridge bench_games
 run_gamma_point() {
   local pfx="$1"
   local gamma="$2"
@@ -493,6 +562,7 @@ run_gamma_point() {
   local prev_tb_e="$8"
   local prev_steps="$9"
   local is_upward="${10}"
+  local bench_games="${11}"
 
   log_msg "========================================================================"
   log_msg "GAMMA POINT $pfx (gamma=$gamma, is_upward=$is_upward, bridge_m=$bridge_m)"
@@ -535,6 +605,8 @@ run_gamma_point() {
   local base_tb="$tb_r2"
   local base_nn="$nn_c1"
   local e_base="$e_r2"
+  local maxv_base
+  maxv_base="$(json_field "$OUT_DIR/${pfx}_r2.meta.json" maxV)"
   local steps_base="$steps_r2"
   local payout_base="$payout_c1"
 
@@ -556,19 +628,35 @@ run_gamma_point() {
     base_tb="$tb_r3"
     base_nn="$nn_c2"
     e_base="$(json_field "$OUT_DIR/${pfx}_r3.meta.json" E)"
+    maxv_base="$(json_field "$OUT_DIR/${pfx}_r3.meta.json" maxV)"
     steps_base="$(json_field "$OUT_DIR/${pfx}_r3.meta.json" mc_steps)"
     payout_base="$payout_c2"
   fi
 
   # Identical 2-pass --relabel-from teacher + calibration polish at every gamma point.
+  # Use verified teachered bridge_nn as T1 leaf evaluator (zero OOD spire hallucinations)
+  # rather than blind clean-only c1, then native dig1_d25 for T2.
   local t1="$OUT_DIR/${pfx}_t1.srdigt02.bin"
-  run_relabel_stage "${pfx}_relabel_t1" "$base_tb" "$base_nn" "$t1"
+  run_relabel_stage "${pfx}_relabel_t1" "$base_tb" "$bridge_nn" "$t1" "$maxv_base" "none" "0.20"
+  local t1_t3="none"
+  if [ -f "$OUT_DIR/${pfx}_relabel_t1.meta.json" ]; then
+    t1_t3="$(json_field "$OUT_DIR/${pfx}_relabel_t1.meta.json" T3_mean)"
+  fi
 
   local nn_dig1="$OUT_DIR/${pfx}_dig1_d25.nn.bin"
   run_train_stage "${pfx}_dig1_d25" "$base_tb" "$nn_dig1" 40 2e-3 1e-4 "$((sb + 100000))" "$base_nn" "none" "$t1" "0.25" "0"
 
+  # Allow cross-gamma scale shift + d10->d25 shift on T1->T2 when bridging upward.
+  local t2_max_jump="0.25"
+  if [ "$is_upward" = "1" ]; then
+    t2_max_jump="$(python3 -c 'import sys; print(f"{0.25 + 0.60 * max(0.0, float(sys.argv[1]) - float(sys.argv[2])):.3f}")' "$e_base" "$prev_tb_e")"
+  fi
   local t2="$OUT_DIR/${pfx}_t2.srdigt02.bin"
-  run_relabel_stage "${pfx}_relabel_t2" "$base_tb" "$nn_dig1" "$t2"
+  run_relabel_stage "${pfx}_relabel_t2" "$base_tb" "$nn_dig1" "$t2" "$maxv_base" "$t1_t3" "$t2_max_jump"
+  local t2_t3="none"
+  if [ -f "$OUT_DIR/${pfx}_relabel_t2.meta.json" ]; then
+    t2_t3="$(json_field "$OUT_DIR/${pfx}_relabel_t2.meta.json" T3_mean)"
+  fi
 
   local nn_pol="$OUT_DIR/${pfx}_pol_d05.nn.bin"
   run_train_stage "${pfx}_pol_d05" "$base_tb" "$nn_pol" 30 3.5e-4 1.5e-5 "$((sb + 200000))" "$nn_dig1" "$nn_dig1" "$t2" "0.05" "1"
@@ -585,14 +673,17 @@ run_gamma_point() {
   final_min_e="$(calc_min_e "$e_base" "$payout_base" "$payout_pol")"
   final_min_steps="$(calc_min_steps "$steps_base")"
   run_solve_stage "${pfx}_final" "$gamma" "1e-5" "$base_tb" "$nn_pol" "$m_pol" "$tb_final" "$final_min_steps" "$final_min_e" "$payout_pol" "$e_base"
-  local e_final steps_final
+  local e_final maxv_final steps_final
   e_final="$(json_field "$OUT_DIR/${pfx}_final.meta.json" E)"
+  maxv_final="$(json_field "$OUT_DIR/${pfx}_final.meta.json" maxV)"
   steps_final="$(json_field "$OUT_DIR/${pfx}_final.meta.json" mc_steps)"
 
   local active_tb="$tb_final"
   local active_pol="$nn_pol"
   local active_teacher="$t2"
+  local active_t3="$t2_t3"
   local active_e="$e_final"
+  local active_maxv="$maxv_final"
   local active_steps="$steps_final"
   local active_payout="$payout_pol"
   local prev_e="$e_base"
@@ -604,14 +695,18 @@ run_gamma_point() {
   log_msg "$pfx: E_base=$prev_e -> E_final=$active_e (|dE|=$delta_e, tol=0.06)"
 
   local extra_idx=1
-  while [ "$is_conv" != "1" ] && [ "$extra_idx" -le 2 ]; do
-    log_msg "$pfx: |dE|=$delta_e > 0.06; running extra matched round $extra_idx/2 to close lag <= 0.06"
+  while [ "$is_conv" != "1" ] && [ "$extra_idx" -le 3 ]; do
+    log_msg "$pfx: |dE|=$delta_e > 0.06; running extra matched round $extra_idx/3 to close lag <= 0.06"
     local t_ext="$OUT_DIR/${pfx}_t_extra${extra_idx}.srdigt02.bin"
-    run_relabel_stage "${pfx}_relabel_extra${extra_idx}" "$active_tb" "$active_pol" "$t_ext"
+    run_relabel_stage "${pfx}_relabel_extra${extra_idx}" "$active_tb" "$active_pol" "$t_ext" "$active_maxv" "$active_t3" "0.20"
+    if [ -f "$OUT_DIR/${pfx}_relabel_extra${extra_idx}.meta.json" ]; then
+      active_t3="$(json_field "$OUT_DIR/${pfx}_relabel_extra${extra_idx}.meta.json" T3_mean)"
+    fi
 
     local nn_pol_ext="$OUT_DIR/${pfx}_pol_extra${extra_idx}_d05.nn.bin"
     local ext_seed="$((sb + 300000 + extra_idx * 100000))"
     run_train_stage "${pfx}_pol_extra${extra_idx}_d05" "$active_tb" "$nn_pol_ext" 25 3.0e-4 1.5e-5 "$ext_seed" "$active_pol" "$active_pol" "$t_ext" "0.05" "1"
+    run_dig_eval "${pfx}_dig_pol_extra${extra_idx}" "$active_tb" "$nn_pol_ext" "$active_e"
 
     local m_ext e_ext_nn payout_ext
     m_ext="$(json_field "$OUT_DIR/${pfx}_pol_extra${extra_idx}_d05.meta.json" solver_margin)"
@@ -629,6 +724,7 @@ run_gamma_point() {
     active_pol="$nn_pol_ext"
     active_teacher="$t_ext"
     active_e="$(json_field "$OUT_DIR/${pfx}_final$((extra_idx + 1)).meta.json" E)"
+    active_maxv="$(json_field "$OUT_DIR/${pfx}_final$((extra_idx + 1)).meta.json" maxV)"
     active_steps="$(json_field "$OUT_DIR/${pfx}_final$((extra_idx + 1)).meta.json" mc_steps)"
     active_payout="$payout_ext"
 
@@ -640,7 +736,7 @@ run_gamma_point() {
   done
 
   if [ "$is_conv" != "1" ]; then
-    echo "FATAL: $pfx failed convergence gate after 2 extra rounds (|dE|=$delta_e > 0.06; all intermediate outputs persisted)" >&2
+    echo "FATAL: $pfx failed convergence gate after 3 extra rounds (|dE|=$delta_e > 0.06; all intermediate outputs persisted)" >&2
     return 1
   fi
 
@@ -674,7 +770,8 @@ os.replace(tmp_path, out_path)
 PY
 
   # Benchmark this gamma point immediately per gamma_transfer_guide.md §6.3 Step 5.
-  run_bench_arm "bench_${pfx}_m10_2k" "$gamma" "$active_tb" "$nn_d10" "0.10" 2000
+  local bench_tag="bench_${pfx}_m10_$((bench_games / 1000))k"
+  run_bench_arm "$bench_tag" "$gamma" "$active_tb" "$nn_d10" "0.10" "$bench_games"
 }
 
 # ==============================================================================
@@ -684,7 +781,7 @@ PY
 # both the ~0.30 15M->3.64M offset and 15M Messy_p95 (+0.29), then converged
 # identically to g9775 and g980 (r1 -> c1 -> r2 -> T1/dig1/T2/pol -> final -> d10).
 # ==============================================================================
-run_gamma_point "g975" "0.975" 71000000 "$SEED_TB_15M" "$SEED_NN_15M" "0.60" "6.6736" "6.3500" "57.0" "0"
+run_gamma_point "g975" "0.975" 71000000 "$SEED_TB_15M" "$SEED_NN_15M" "0.60" "6.6736" "6.3500" "57.0" "0" 2000
 
 # ==============================================================================
 # Stage 2: gamma = 0.9775 (Approved upward alpha = 1.0 bridge from 0.975)
@@ -695,7 +792,7 @@ G975_M="$(json_field "$OUT_DIR/g975_champion.json" nn_solver_margin)"
 G975_NN_E="$(json_field "$OUT_DIR/g975_champion.json" nn_empty)"
 G975_TB_E="$(json_field "$OUT_DIR/g975_champion.json" E)"
 G975_STEPS="$(json_field "$OUT_DIR/g975_champion.json" steps)"
-run_gamma_point "g9775" "0.9775" 72000000 "$G975_TB" "$G975_NN" "$G975_M" "$G975_NN_E" "$G975_TB_E" "$G975_STEPS" "1"
+run_gamma_point "g9775" "0.9775" 72000000 "$G975_TB" "$G975_NN" "$G975_M" "$G975_NN_E" "$G975_TB_E" "$G975_STEPS" "1" 1000
 
 # ==============================================================================
 # Stage 3: gamma = 0.980 (Approved upward alpha = 1.0 bridge from 0.9775)
@@ -706,7 +803,7 @@ G9775_M="$(json_field "$OUT_DIR/g9775_champion.json" nn_solver_margin)"
 G9775_NN_E="$(json_field "$OUT_DIR/g9775_champion.json" nn_empty)"
 G9775_TB_E="$(json_field "$OUT_DIR/g9775_champion.json" E)"
 G9775_STEPS="$(json_field "$OUT_DIR/g9775_champion.json" steps)"
-run_gamma_point "g980" "0.980" 73000000 "$G9775_TB" "$G9775_NN" "$G9775_M" "$G9775_NN_E" "$G9775_TB_E" "$G9775_STEPS" "1"
+run_gamma_point "g980" "0.980" 73000000 "$G9775_TB" "$G9775_NN" "$G9775_M" "$G9775_NN_E" "$G9775_TB_E" "$G9775_STEPS" "1" 1000
 
 # ==============================================================================
 # Final Summary Report
@@ -720,7 +817,10 @@ out_dir, log_dir = sys.argv[1:3]
 rows = []
 for pfx in ("g975", "g9775", "g980"):
     c = json.load(open(os.path.join(out_dir, f"{pfx}_champion.json")))
-    blog = open(os.path.join(log_dir, f"bench_{pfx}_m10_2k.log"), encoding="utf-8", errors="replace").read()
+    blog_path = os.path.join(log_dir, f"bench_{pfx}_m10_2k.log")
+    if not os.path.exists(blog_path):
+        blog_path = os.path.join(log_dir, f"bench_{pfx}_m10_1k.log")
+    blog = open(blog_path, encoding="utf-8", errors="replace").read()
     m_sc = re.search(r"Score:\s*(.+)", blog)
     m_rt = re.search(r"Rates:\s*(.+)", blog)
     m_tb = re.search(r"TB Stats:\s*(.+)", blog)

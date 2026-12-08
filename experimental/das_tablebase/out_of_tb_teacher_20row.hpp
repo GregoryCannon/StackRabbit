@@ -1265,11 +1265,18 @@ inline void computeBucketMasksForCells(const RtDecisionWorkspace &ws, int numBuc
 // Evaluates a single RT leaf board against authoritative `rtTb` first, falling back to frozen
 // teacher `nn` (computing margined `qGOut` and optional unmargined `qUOut` continuations with exact
 // spawn gating per piece). Returns true iff the leaf landed in `rtTb`.
+// Evaluates a single stationary NB RT leaf board `(afterRows, startRow, lc)` against `(rtTb, nn)`:
+//   - In-TB hits return `true` and populate both `qGOut` and optional `qUOut` with exact TB values.
+//   - Unspawnable boards return `false` with terminal reward `rew` only.
+//   - Out-of-TB boards evaluate `nn` without silent value clamping: `qGOut` subtracts
+//   `clampedMargin`
+//     (mixed IN/OUT channel), while optional `qUOut` subtracts `clampedAllOutMargin` (all-OUT
+//     channel).
 template <typename RtTbType>
 inline bool evalRtBellmanLeaf20(const uint16_t afterRows[BOARD_ROWS], int startRow, uint8_t lc,
                                 int K, const StepDiscountTable20 &disc, const RtTbType &rtTb,
                                 const TinyDasNet &nn, double clampedMargin, double *qGOut,
-                                double *qUOut) noexcept {
+                                double *qUOut, double clampedAllOutMargin = 0.0) noexcept {
   const int vpb = NUM_PIECES * K;
   const double rew = REWARD_NORM_TETRIS[lc];
   const double dFac = disc.f[lc];
@@ -1314,8 +1321,9 @@ inline bool evalRtBellmanLeaf20(const uint16_t afterRows[BOARD_ROWS], int startR
       const double uGnd = (std::isfinite(raw) && raw > clampedMargin) ? (raw - clampedMargin) : 0.0;
       qGOut[o] = rew + dFac * uGnd;
       if (qUOut != nullptr) {
-        const double uUnm = (std::isfinite(raw) && raw > 0.0) ? raw : 0.0;
-        qUOut[o] = rew + dFac * uUnm;
+        const double uAllOut =
+            (std::isfinite(raw) && raw > clampedAllOutMargin) ? (raw - clampedAllOutMargin) : 0.0;
+        qUOut[o] = rew + dFac * uAllOut;
       }
     }
   }
@@ -1888,6 +1896,7 @@ template <typename RtTbType> struct StationaryRtBellmanPolicy {
   RngMode rngMode;
   int K;
   double clampedMargin;
+  double clampedAllOutMargin;
 
   double reward(int /*fromLines*/, uint8_t lc) const noexcept { return REWARD_NORM_TETRIS[lc]; }
   double discount(uint8_t lc) const noexcept { return disc.f[lc]; }
@@ -1935,7 +1944,8 @@ template <typename RtTbType> struct StationaryRtBellmanPolicy {
 
   bool evalLeaf(const uint16_t afterRows[BOARD_ROWS], int sr, uint8_t lc, int /*fromLines*/,
                 double *qGOut, double *qUOut) const noexcept {
-    return evalRtBellmanLeaf20(afterRows, sr, lc, K, disc, rtTb, nn, clampedMargin, qGOut, qUOut);
+    return evalRtBellmanLeaf20(afterRows, sr, lc, K, disc, rtTb, nn, clampedMargin, qGOut, qUOut,
+                               clampedAllOutMargin);
   }
 };
 
@@ -2198,17 +2208,16 @@ inline bool hasPly3TbReentryFhRt20(const Board20 &board, int curPiece, int nextP
 //     dasBucketRepresentativeCharge(endingDasBucket, K))`.
 //   - Tier 2 & Tier 3 (tier2Ply3K2 >= 1): depth-consistent 2-step RT beam Bellman with -1e30
 //     masking on unexpanded out-of-TB ply-2 cells.
-//   - Applies `outMargin` (in stationary normalized-Tetris units) uniformly across the decision:
-//     if ANY ply-1 cell hits a TB leaf, all OUT leaves of all sibling ply-1 cells are margined;
-//     otherwise all siblings are evaluated unmargined (`max(0, V_nn)`).
+//   - Applies `outMargin` / `allOutMargin` (in stationary normalized-Tetris units) uniformly across
+//     the decision: if ANY ply-1 cell hits a TB leaf, all OUT leaves of all sibling ply-1 cells
+//     subtract `outMargin`; otherwise all siblings subtract `allOutMargin` (default 0.0). No upper
+//     value clamping is applied so OOD hallucinations remain visible to health gates.
 template <typename RtTbType>
-inline bool labelDecisionRtBellman20(const Board20 &board, int curPiece, int nextPiece,
-                                     int dasCharge, uint8_t crisisTier, uint32_t sourceGame,
-                                     const RtTbType &rtTb, const TinyDasNet &nn,
-                                     const DasRtMoveTables &tables, double outMargin,
-                                     int tier2Ply3K2, RtBellmanLabelScratch &sc,
-                                     OutOfTbTeacherDecisionRec &recOut,
-                                     std::vector<OutOfTbTeacherMoveRec> &movesOut) {
+inline bool labelDecisionRtBellman20(
+    const Board20 &board, int curPiece, int nextPiece, int dasCharge, uint8_t crisisTier,
+    uint32_t sourceGame, const RtTbType &rtTb, const TinyDasNet &nn, const DasRtMoveTables &tables,
+    double outMargin, int tier2Ply3K2, RtBellmanLabelScratch &sc, OutOfTbTeacherDecisionRec &recOut,
+    std::vector<OutOfTbTeacherMoveRec> &movesOut, double allOutMargin = 0.0) {
   recOut = {};
   movesOut.clear();
   if (!rtTb.isLoaded()
@@ -2219,7 +2228,9 @@ inline bool labelDecisionRtBellman20(const Board20 &board, int curPiece, int nex
       || dasCharge < 0
       || dasCharge > DAS_MAX_CHARGE
       || crisisTier < 1U
-      || crisisTier > 3U) {
+      || crisisTier > 3U
+      || !std::isfinite(allOutMargin)
+      || allOutMargin < 0.0) {
     return false;
   }
   const int K = rtTb.numDasBuckets();
@@ -2235,9 +2246,10 @@ inline bool labelDecisionRtBellman20(const Board20 &board, int curPiece, int nex
   const StepDiscountTable20 disc = StepDiscountTable20::make(rtTb.gamma(), rtTb.discountMode());
   const auto transProb = detail::buildTransitionProbMatrix(rngMode);
   const double clampedMargin = std::isfinite(outMargin) ? std::max(0.0, outMargin) : 0.0;
-  const bool distinctMarginPass = (clampedMargin > 0.0);
+  const double clampedAllOutMargin = std::max(0.0, allOutMargin);
+  const bool distinctMarginPass = (clampedMargin != clampedAllOutMargin);
   const detail::StationaryRtBellmanPolicy<RtTbType> policy{
-      rtTb, nn, disc, rngMode, K, clampedMargin,
+      rtTb, nn, disc, rngMode, K, clampedMargin, clampedAllOutMargin,
   };
   return detail::labelDecisionRtBellmanImpl20(
       board, curPiece, nextPiece, dasCharge, /*curLines=*/0, crisisTier, sourceGame, K, transProb,
@@ -2821,6 +2833,7 @@ struct alignas(128) RelabelSlot {
 
 struct RelabelOutOfTbTeacherRtConfig {
   double outMargin = 0.05;
+  double allOutMargin = 0.0;
   int tier2Ply3K2 = 3;
   int ply3BeamK1 = 4;
   int ply3BeamK2 = 4;
@@ -3084,6 +3097,9 @@ relabelOutOfTbTeacherRt20(const OutOfTbTeacherDataset &srcDs, const RtTbType &rt
   if (!std::isfinite(cfg.outMargin) || cfg.outMargin < 0.0) {
     return fail("invalid outMargin (expected finite value >= 0.0)");
   }
+  if (!std::isfinite(cfg.allOutMargin) || cfg.allOutMargin < 0.0) {
+    return fail("invalid allOutMargin (expected finite value >= 0.0)");
+  }
   if (cfg.tier2Ply3K2 < 0 || cfg.tier2Ply3K2 > MAX_RT_PLY3_BEAM) {
     return fail("invalid tier2Ply3K2 (expected 0..32)");
   }
@@ -3133,7 +3149,7 @@ relabelOutOfTbTeacherRt20(const OutOfTbTeacherDataset &srcDs, const RtTbType &rt
         if (!labelDecisionRtBellman20(
                 board, static_cast<int>(src.curPiece), static_cast<int>(src.nextPiece),
                 static_cast<int>(src.dasCharge), tier, src.sourceGame, rtTb, nn, tables,
-                cfg.outMargin, cfg.tier2Ply3K2, sc, slot.rec, slot.moves)
+                cfg.outMargin, cfg.tier2Ply3K2, sc, slot.rec, slot.moves, cfg.allOutMargin)
             || slot.moves.empty()) {
           slot.status = RelabelSlotStatus::SkippedUnplayable;
           slot.moves.clear();

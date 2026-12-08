@@ -136,8 +136,9 @@ void printUsage(FILE *stream, const char *prog) {
       "  --out-margin=F           Mixed IN/OUT safety margin (stationary: Tetris-eq; SRTBS001:\n"
       "                           [0..1] in 36k-pt units for SRNNF002 or fraction of E(L) for\n"
       "                           SRNNF001; default 0.05)\n"
-      "  --allout-margin=F        (SRTBS001 only) Finite pessimism margin in [0..1) applied to\n"
-      "                           all-OUT Bellman leaves (default 0.0)\n"
+      "  --allout-margin=F        (SRTBS001 & SRTBV004) Finite pessimism margin applied to\n"
+      "                           all-OUT Bellman leaves (SRTBS001: [0..1); SRTBV004: Tetris-eq\n"
+      "                           >= 0; default 0.0)\n"
       "  --tier2-ply3-k2=K        Depth-consistent 2-step beam width (NB/FH: T2 & T3; NNB: T2;\n"
       "                           default 3, 0=1-step)\n"
       "  --tier4-ply3=0|1         (SRTBS001 only) Use 2-step beam on Tier 4 out-of-TB moves\n"
@@ -873,6 +874,28 @@ int runRelabelNnb(const std::string &relabelFromPath, const das::IndexedNnbTable
 
 // ---------------- NB RT Pure-Bellman Harvester (SRTBV004 + DasRtMoveTables) ----------------
 
+void printStationaryRtLabelSummary(const das::OutOfTbTeacherDataset &ds) {
+  double sumVp[4] = {0.0, 0.0, 0.0, 0.0};
+  int cntVp[4] = {0, 0, 0, 0};
+  double maxVp = 0.0;
+  for (const auto &d : ds.decisions) {
+    if (d.crisisTier >= 1U && d.crisisTier <= 3U) {
+      sumVp[d.crisisTier] += static_cast<double>(d.vParentBellman);
+      ++cntVp[d.crisisTier];
+    }
+    maxVp = std::max(maxVp, static_cast<double>(d.vParentBellman));
+  }
+  double maxCont = 0.0;
+  for (const auto &m : ds.moves) {
+    maxCont = std::max(maxCont, static_cast<double>(m.contBellman));
+  }
+  auto meanT = [&](int t) {
+    return (cntVp[t] > 0) ? (sumVp[t] / static_cast<double>(cntVp[t])) : 0.0;
+  };
+  printf("  labels: T1_mean=%.3f | T2_mean=%.3f | T3_mean=%.3f | maxVp=%.3f | maxCont=%.3f\n",
+         meanT(1), meanT(2), meanT(3), maxVp, maxCont);
+}
+
 int runHarvestRt(const das::IndexedDasRtTablebase &tb, const das::TinyDasNet &nn,
                  const HarvestTeacherConfig &cfg,
                  const das::OutOfTbBoardKeySet *excludeKeys = nullptr) {
@@ -1053,7 +1076,7 @@ int runHarvestRt(const das::IndexedDasRtTablebase &tb, const das::TinyDasNet &nn
           das::labelDecisionRtBellman20(
               pc.board, static_cast<int>(pc.curPiece), static_cast<int>(pc.nextPiece),
               static_cast<int>(pc.dasCharge), pc.crisisTier, pc.sourceGame, tb, nn, tables,
-              cfg.outMargin, cfg.tier2Ply3K2, sc, lc.rec, lc.moves);
+              cfg.outMargin, cfg.tier2Ply3K2, sc, lc.rec, lc.moves, cfg.allOutMargin);
         }
       });
 
@@ -1099,8 +1122,10 @@ int runHarvestRt(const das::IndexedDasRtTablebase &tb, const das::TinyDasNet &nn
          ds.decisions.size(), ds.moves.size(), cfg.outPath.c_str(), sec,
          static_cast<long long>(gamesRun), static_cast<unsigned long long>(cfg.seed), rtFrames,
          tb.numDasBuckets());
-  printf("  tiers: T1(allOut/TB2)=%d | T2(DM/TB3)=%d | T3(TripleMiss)=%d (2stepK2=%d)\n",
-         tierGot[1], tierGot[2], tierGot[3], cfg.tier2Ply3K2);
+  printf(
+      "  tiers: T1(allOut/TB2)=%d | T2(DM/TB3)=%d | T3(TripleMiss)=%d (2stepK2=%d, allOutM=%.3f)\n",
+      tierGot[1], tierGot[2], tierGot[3], cfg.tier2Ply3K2, cfg.allOutMargin);
+  printStationaryRtLabelSummary(ds);
   return finalizeHarvestExitCode(ds, cfg, hitMoveCap);
 }
 
@@ -1120,6 +1145,7 @@ int runRelabelRt(const std::string &relabelFromPath, const das::IndexedDasRtTabl
 
   das::RelabelOutOfTbTeacherRtConfig relCfg{};
   relCfg.outMargin = cfg.outMargin;
+  relCfg.allOutMargin = cfg.allOutMargin;
   relCfg.tier2Ply3K2 = cfg.tier2Ply3K2;
   relCfg.ply3BeamK1 = cfg.ply3BeamK1;
   relCfg.ply3BeamK2 = cfg.ply3BeamK2;
@@ -1144,8 +1170,10 @@ int runRelabelRt(const std::string &relabelFromPath, const das::IndexedDasRtTabl
          res.skippedInTb, res.skippedExcluded, res.skippedUnplayable, cfg.outPath.c_str(), sec,
          tb.header().reactionTimeFrames, tb.numDasBuckets(), tb.gamma(),
          das::discountModeName(tb.discountMode()));
-  printf("  tiers: T1(allOut/TB2)=%d | T2(DM/TB3)=%d | T3(TripleMiss)=%d (2stepK2=%d)\n",
-         res.tierGot[1], res.tierGot[2], res.tierGot[3], cfg.tier2Ply3K2);
+  printf(
+      "  tiers: T1(allOut/TB2)=%d | T2(DM/TB3)=%d | T3(TripleMiss)=%d (2stepK2=%d, allOutM=%.3f)\n",
+      res.tierGot[1], res.tierGot[2], res.tierGot[3], cfg.tier2Ply3K2, cfg.allOutMargin);
+  printStationaryRtLabelSummary(res.dataset);
   if (res.hitMoveCap) {
     fprintf(stderr,
             "Warning: hit OUT_OF_TB_TEACHER_MAX_MOVES (%llu) with %zu/%zu decisions (saved)\n",
@@ -1410,10 +1438,8 @@ int main(int argc, char **argv) {
       if (!markUniqueFlag(seenFlags, "--allout-margin")) {
         return 1;
       }
-      if (!parseStrictDouble(val, cfg.allOutMargin)
-          || cfg.allOutMargin < 0.0
-          || cfg.allOutMargin >= 1.0) {
-        fprintf(stderr, "Error: invalid --allout-margin (expected finite number in [0.0, 1.0))\n");
+      if (!parseStrictDouble(val, cfg.allOutMargin) || cfg.allOutMargin < 0.0) {
+        fprintf(stderr, "Error: invalid --allout-margin (expected finite number >= 0.0)\n");
         return 1;
       }
       hasAllOutMargin = true;
@@ -1579,7 +1605,6 @@ int main(int argc, char **argv) {
           || hasExploreEps
           || hasOffPolicyFrac
           || hasTier4Ply3
-          || hasAllOutMargin
           || !prefixTbPath.empty()
           || hasPrefixOptFlag
           || hasSeed)) {
@@ -1587,7 +1612,7 @@ int main(int argc, char **argv) {
             "Error: --relabel-from is mutually exclusive with harvest simulation/quota and FH-only "
             "flags (--num-decisions, --max-games, --max-lines, --max-per-game, --max-per-band, "
             "--min-spacing, --explore-frac, --explore-eps, --off-policy-frac, --tier4-ply3, "
-            "--allout-margin, --prefix-*, --seed)\n");
+            "--prefix-*, --seed)\n");
     return 1;
   }
   bool outAlias = das::detail::isSameFilePath(cfg.outPath, tbPath)
@@ -1645,10 +1670,18 @@ int main(int argc, char **argv) {
     fprintf(stderr, "Error: --prefix-* flags require a finite-horizon SRTBS001 --tb\n");
     return 1;
   }
-  if (!isFhTb && (hasAllOutMargin || hasMaxPerBand || hasOffPolicyFrac || hasTier4Ply3)) {
+  if (!isFhTb && (hasMaxPerBand || hasOffPolicyFrac || hasTier4Ply3)) {
+    fprintf(stderr, "Error: --max-per-band/--off-policy-frac/--tier4-ply3 require a finite-horizon "
+                    "SRTBS001 --tb\n");
+    return 1;
+  }
+  if (isFhTb && hasAllOutMargin && cfg.allOutMargin >= 1.0) {
     fprintf(stderr,
-            "Error: --allout-margin/--max-per-band/--off-policy-frac/--tier4-ply3 require a "
-            "finite-horizon SRTBS001 --tb\n");
+            "Error: invalid --allout-margin for SRTBS001 (expected finite in [0.0, 1.0))\n");
+    return 1;
+  }
+  if (isNnbTb && hasAllOutMargin) {
+    fprintf(stderr, "Error: --allout-margin is supported for SRTBS001 and SRTBV004 only\n");
     return 1;
   }
   if (!isFhTb && nnPaths.size() > 1U) {

@@ -10967,6 +10967,61 @@ TEST_CASE("NB RT Bellman teacher labeling parity (1-step, 2-step beam, uniform o
       CHECK(tierRt0 == expectedTierRt0);
     }
 
+    // Stationary allOutMargin: all-OUT T3 decisions subtract allOutMargin without silent upper
+    // value clamping, TB-grounded T1 decisions remain unchanged, outMargin == allOutMargin matches
+    // the distinct-pass path, and invalid allOutMargin values are rejected.
+    {
+      das::TinyDasNet nnHi = nn;
+      for (int o = 0; o < vpb; ++o) {
+        nnHi.params[nnHi.offB3() + static_cast<size_t>(o)] += 9.0f;
+      }
+      auto cfgBase = relCfg;
+      cfgBase.outMargin = 0.10;
+      cfgBase.allOutMargin = 0.0;
+      const auto resUnm = das::relabelOutOfTbTeacherRt20(srcDs, tbAllOut, nnHi, cfgBase);
+      REQUIRE(resUnm.ok);
+      REQUIRE(resUnm.dataset.decisions.size() == 2U);
+      CHECK(resUnm.dataset.decisions[0].crisisTier == 3U);
+
+      auto cfgMargin = cfgBase;
+      cfgMargin.allOutMargin = 0.50;
+      const auto resMargin = das::relabelOutOfTbTeacherRt20(srcDs, tbAllOut, nnHi, cfgMargin);
+      REQUIRE(resMargin.ok);
+      CHECK(resMargin.dataset.decisions[0].vParentBellman
+            < resUnm.dataset.decisions[0].vParentBellman - 0.30f);
+
+      // Fast path (outMargin == allOutMargin == 0.10) matches explicit distinct-margin path.
+      auto cfgEqual = cfgBase;
+      cfgEqual.outMargin = 0.10;
+      cfgEqual.allOutMargin = 0.10;
+      const auto resEqual = das::relabelOutOfTbTeacherRt20(srcDs, tbAllOut, nnHi, cfgEqual);
+      REQUIRE(resEqual.ok);
+      auto cfgNear = cfgBase;
+      cfgNear.outMargin = 0.100001;
+      cfgNear.allOutMargin = 0.10;
+      const auto resNear = das::relabelOutOfTbTeacherRt20(srcDs, tbAllOut, nnHi, cfgNear);
+      REQUIRE(resNear.ok);
+      CHECK(resEqual.dataset.decisions[0].vParentBellman
+            == doctest::Approx(resNear.dataset.decisions[0].vParentBellman).epsilon(1e-5));
+
+      // TB-grounded T1 decision is invariant to allOutMargin (uses outMargin channel only).
+      const auto resT1Base = das::relabelOutOfTbTeacherRt20(srcDs, tbG980, nn980, cfgBase);
+      const auto resT1M = das::relabelOutOfTbTeacherRt20(srcDs, tbG980, nn980, cfgMargin);
+      REQUIRE(resT1Base.ok);
+      REQUIRE(resT1M.ok);
+      REQUIRE(resT1Base.dataset.decisions[0].crisisTier == 1U);
+      CHECK(resT1Base.dataset.decisions[0].vParentBellman
+            == doctest::Approx(resT1M.dataset.decisions[0].vParentBellman).epsilon(1e-6));
+
+      // Invalid allOutMargin rejections.
+      auto badCfg = relCfg;
+      badCfg.allOutMargin = -0.10;
+      CHECK(!das::relabelOutOfTbTeacherRt20(srcDs, tbG980, nn980, badCfg).ok);
+      badCfg = relCfg;
+      badCfg.allOutMargin = std::numeric_limits<double>::infinity();
+      CHECK(!das::relabelOutOfTbTeacherRt20(srcDs, tbG980, nn980, badCfg).ok);
+    }
+
     // Boundary rejections: negative outMargin, out-of-range beams, and uncleared full row (0x3FF).
     {
       auto badCfg = relCfg;

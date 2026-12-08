@@ -23,6 +23,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <limits>
 #include <optional>
 #include <string>
@@ -122,6 +123,8 @@ struct BenchConfig {
   int allOutPly3BeamK1 = 0;
   int allOutPly3BeamK2 = 0;
   bool hasAllOutPly3 = false;
+
+  std::string dumpGamesPath;
 };
 
 // Loaded tablebases (stationary tb/rtTb and/or finite-horizon fhTb) and NNUEs (stationary nn and
@@ -885,6 +888,7 @@ struct NnbGameOutcome {
   int tetrisLines = 0;
   int pieces = 0;
   bool reachedGoal = false;
+  bool toppedOut = false;
   uint64_t sumMaxH = 0;
   uint64_t tbHits = 0;
   uint64_t allOutMoves = 0;
@@ -922,6 +926,79 @@ MeanAndSe computeNnbMeanAndSe(const std::vector<NnbGameOutcome> &outcomes, Gette
   }
   return {mean, std::sqrt((sumSqDiff / (dn - 1.0)) / dn)};
 }
+
+bool validateDumpGamesPath(const std::string &path) {
+  if (path.empty()) {
+    return true;
+  }
+  const std::filesystem::path p(path);
+  const std::filesystem::path parent = p.parent_path();
+  std::error_code ec;
+  if (!parent.empty() && !std::filesystem::is_directory(parent, ec)) {
+    fprintf(stderr, "Error: --dump-games parent directory does not exist: %s\n",
+            parent.string().c_str());
+    return false;
+  }
+  if (std::filesystem::is_directory(p, ec)) {
+    fprintf(stderr, "Error: --dump-games path is a directory: %s\n", path.c_str());
+    return false;
+  }
+  return true;
+}
+
+template <typename OutcomeT, typename RowGetter>
+bool writeGamesCsv(const std::string &path, uint64_t baseSeed,
+                   const std::vector<OutcomeT> &outcomes, RowGetter &&getRow) {
+  if (path.empty()) {
+    return true;
+  }
+  const std::string tmpPath = path + ".tmp";
+  FILE *f = std::fopen(tmpPath.c_str(), "wb");
+  if (f == nullptr) {
+    fprintf(stderr, "Error: failed to open --dump-games output '%s' for writing\n",
+            tmpPath.c_str());
+    return false;
+  }
+  bool ok =
+      (std::fprintf(f, "game_idx,seed,score,lines,pieces,tetris_lines,reached_goal,topped_out\n")
+       > 0);
+  for (size_t g = 0; ok && g < outcomes.size(); ++g) {
+    const uint64_t gameSeed = baseSeed + static_cast<uint64_t>(g) * 1009ULL;
+    const auto row = getRow(outcomes[g]);
+    ok = (std::fprintf(f, "%zu,%llu,%llu,%d,%d,%d,%d,%d\n", g,
+                       static_cast<unsigned long long>(gameSeed),
+                       static_cast<unsigned long long>(row.score), row.lines, row.pieces,
+                       row.tetrisLines, row.reachedGoal ? 1 : 0, row.toppedOut ? 1 : 0)
+          > 0);
+  }
+  if (std::fflush(f) != 0) {
+    ok = false;
+  }
+  if (std::fclose(f) != 0) {
+    ok = false;
+  }
+  if (!ok) {
+    std::remove(tmpPath.c_str());
+    fprintf(stderr, "Error: failed writing --dump-games CSV '%s'\n", path.c_str());
+    return false;
+  }
+  if (std::rename(tmpPath.c_str(), path.c_str()) != 0) {
+    std::remove(tmpPath.c_str());
+    fprintf(stderr, "Error: failed renaming temp CSV '%s' -> '%s'\n", tmpPath.c_str(),
+            path.c_str());
+    return false;
+  }
+  return true;
+}
+
+struct CsvGameRow {
+  uint64_t score = 0;
+  int lines = 0;
+  int pieces = 0;
+  int tetrisLines = 0;
+  bool reachedGoal = false;
+  bool toppedOut = false;
+};
 
 int runNnbBenchmark(const BenchConfig &cfg) {
   int level = (cfg.mode == BenchMode::L18) ? 18 : 19;
@@ -1080,6 +1157,7 @@ int runNnbBenchmark(const BenchConfig &cfg) {
           const auto res =
               das::chooseEval1PlyMove10Hz(st, curPiece, bc, cfg.aggro, true, evalMoves);
           if (!res.hasMove) {
+            out.toppedOut = true;
             break;
           }
           st = res.afterState;
@@ -1098,6 +1176,7 @@ int runNnbBenchmark(const BenchConfig &cfg) {
           assert(um.error == nullptr);
           const das::TbNnPrecomputeResult &mv = um.move;
           if (!mv.hasMove) {
+            out.toppedOut = true;
             break;
           }
           if (mv.chosenInTb) {
@@ -1249,6 +1328,16 @@ int runNnbBenchmark(const BenchConfig &cfg) {
     printf("  empPerLine975 [uncapped]: %.4f +/- %.4f | empPerLine985 [uncapped]: %.4f +/- %.4f\n",
            emp975Stats.mean, emp975Stats.se, emp985Stats.mean, emp985Stats.se);
   }
+  if (!writeGamesCsv(cfg.dumpGamesPath, cfg.seed, outcomes, [](const NnbGameOutcome &o) {
+        return CsvGameRow{static_cast<uint64_t>(std::max<int64_t>(0, o.score)),
+                          o.lines,
+                          o.pieces,
+                          o.tetrisLines,
+                          o.reachedGoal,
+                          o.toppedOut};
+      })) {
+    return 1;
+  }
   return 0;
 }
 
@@ -1282,7 +1371,9 @@ int main(int argc, char **argv) {
              "  --trans-blend-start=0..128 --trans-blend-mode=full|fast2 --fh-min-line=N (NB)\n"
              "  --allout-ply2-top-k=K|all  2-ply expectimax on NNB allOut turns (0=off)\n"
              "  --allout-ply3-beam=K1xK2   Selective 3-ply beam on NNB allOut double-misses "
-             "(0x0=off; 1<=K1<=%d, 1<=K2<=%d)\n",
+             "(0x0=off; 1<=K1<=%d, 1<=K2<=%d)\n"
+             "  --dump-games=PATH          Write per-game CSV (game_idx,seed,score,lines,pieces,"
+             "tetris_lines,reached_goal,topped_out)\n",
              argv[0], das::MAX_PLY3_BEAM_K1, das::MAX_PLY3_BEAM_K2);
       return 0;
     }
@@ -1708,7 +1799,21 @@ int main(int argc, char **argv) {
       cfg.hasTbNnFlag = true;
       continue;
     }
+    if (tryPrefix(arg, "--dump-games=", val)) {
+      if (!markUniqueFlag(seenFlags, "--dump-games")) {
+        return 1;
+      }
+      if (val.empty()) {
+        fprintf(stderr, "Error: --dump-games requires a non-empty path\n");
+        return 1;
+      }
+      cfg.dumpGamesPath = std::string(val);
+      continue;
+    }
     fprintf(stderr, "Error: unknown arg '%.*s'\n", static_cast<int>(arg.size()), arg.data());
+    return 1;
+  }
+  if (!validateDumpGamesPath(cfg.dumpGamesPath)) {
     return 1;
   }
 
@@ -2619,5 +2724,11 @@ int main(int argc, char **argv) {
   printf("  Speed:      %.2fs total | %.1f mv/s | %.3f ms/mv (wall)\n", elapsed,
          static_cast<double>(totalPieces) / std::max(1e-6, elapsed),
          (elapsed * 1000.0) / std::max<uint64_t>(1, totalPieces));
+  if (!writeGamesCsv(cfg.dumpGamesPath, cfg.seed, outcomes, [](const GameOutcome &o) {
+        return CsvGameRow{o.score,           o.lines,       o.pieces,
+                          o.tetrisCount * 4, o.reachedGoal, o.toppedOut};
+      })) {
+    return 1;
+  }
   return 0;
 }
