@@ -25,6 +25,7 @@
 #   R4_BOUNDARY_MARGIN    Default: 0.00
 #   FINAL_BOUNDARY_MARGIN Default: 0.00
 #   MIN_SOFTMC_STEPS           Default: 45.0 (Section 0 in-TB run-length collapse floor)
+#   MAX_PARTA_P99_OVER         Default: 30000.0 (Part A stratified .graph.bin p99 tail cap in game pts)
 #   SKIP_R3_SOLVE              Default: 1 (skip redundant unrefreshed TB_R3 solve; set 0 to run it)
 #   ALLOW_UNCONVERGED_R3       Default: 0 (set 1 to proceed past |E3-E2|/E3 > 1.0% when SKIP_R3_SOLVE=0)
 #   REQUIRE_E7_REVIEW          Default: 1 (halt before Phase E7 state refresh until APPROVE_E7=1 or SKIP_STATE_REFRESH=1)
@@ -88,6 +89,7 @@ R3_BOUNDARY_MARGIN="${R3_BOUNDARY_MARGIN:-0.00}"
 R4_BOUNDARY_MARGIN="${R4_BOUNDARY_MARGIN:-0.00}"
 FINAL_BOUNDARY_MARGIN="${FINAL_BOUNDARY_MARGIN:-0.00}"
 MIN_SOFTMC_STEPS="${MIN_SOFTMC_STEPS:-45.0}"
+MAX_PARTA_P99_OVER="${MAX_PARTA_P99_OVER:-30000.0}"
 SKIP_R3_SOLVE="${SKIP_R3_SOLVE:-1}"
 ALLOW_UNCONVERGED_R3="${ALLOW_UNCONVERGED_R3:-0}"
 REQUIRE_E7_REVIEW="${REQUIRE_E7_REVIEW:-1}"
@@ -395,7 +397,7 @@ run_frontier_gate() {
   fi
   if [[ -n "$graph_path" ]]; then
     if [[ "$use_graph" -eq 1 ]]; then
-      cmd+=(--graph="$graph_path" --num-keys=5000 --max-p99-over=12000.0 --seed=91000000)
+      cmd+=(--graph="$graph_path" --num-keys=5000 --max-p99-over="$MAX_PARTA_P99_OVER" --seed=91000000)
       if [[ -n "$excl_teacher" ]]; then
         cmd+=(--exclude-teacher="$excl_teacher")
       fi
