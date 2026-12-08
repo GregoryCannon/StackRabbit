@@ -634,6 +634,136 @@ inline bool isPlayableDigStateRt20(const Board20 &board, int curPiece, int nextP
   return isPlayableDigStateRt20(board, curPiece, nextPiece, dasCharge, tables, ws, forceZeroRt);
 }
 
+// Heap-allocatable per-thread scratch for bounded beam ply-3 RT TB-re-entry checks (keeps hot
+// worker stack frames well below 4 KB on macOS).
+struct Ply3ReentryScratchRt20 {
+  struct BeamCand {
+    double score = 0.0;
+    int idx = 0;
+    uint8_t bucket = 0U;
+  };
+  BeamCand cands1[DAS_MAX_LOCK_MOVES] = {};
+  BeamCand cands2[DAS_MAX_LOCK_MOVES] = {};
+  DasMoveList pl2{};
+  DasMoveList pl3{};
+};
+
+// Pre-searched ply-3 TB-re-entry checker reusing an existing ply-1 `ws1` search and cached
+// `afterRows1` / `lc1` / `bestBucket1` arrays with heap-backed `scratch` (zero duplicate root RT
+// search and < 512 B stack frame).
+template <typename RtTbType>
+inline bool hasPly3TbReentryRt20Presearched(int nextPiece, const RtTbType &rtTb,
+                                            const TinyDasNet *nn, const DasRtMoveTables &tables,
+                                            double gamma, DiscountMode discMode, RngMode rngMode,
+                                            int k1, int k2, int nCells1,
+                                            const std::array<uint16_t, BOARD_ROWS> *afterRows1,
+                                            const uint8_t *lc1Arr, const uint8_t *bestBucket1,
+                                            Ply3ReentryScratchRt20 &scratch) noexcept {
+  if (!rtTb.isLoaded()
+      || nextPiece < 0
+      || nextPiece >= NUM_PIECES
+      || k1 <= 0
+      || k2 <= 0
+      || nCells1 <= 0
+      || nCells1 > DAS_MAX_LOCK_MOVES
+      || afterRows1 == nullptr
+      || lc1Arr == nullptr
+      || bestBucket1 == nullptr) {
+    return false;
+  }
+  const int K = rtTb.numDasBuckets();
+  if (!isValidDasBucketCount(K)) {
+    return false;
+  }
+  const bool hasNn = (nn != nullptr && !nn->isFiniteHorizon() && nnSupportsDasBuckets(*nn, K));
+  const StepDiscountTable20 disc = StepDiscountTable20::make(gamma, discMode);
+
+  for (int i = 0; i < nCells1; ++i) {
+    const uint8_t lc1 = lc1Arr[i];
+    const int kb1 = static_cast<int>(bestBucket1[i]);
+    double sc1 = REWARD_NORM_TETRIS[lc1];
+    if (hasNn && disc.f[lc1] != 0.0) {
+      const float v1 = evalNnPieceBucket(*nn, afterRows1[i].data(), nextPiece, kb1, K);
+      if (std::isfinite(v1) && v1 > 0.0f) {
+        sc1 += disc.f[lc1] * static_cast<double>(v1);
+      }
+    }
+    scratch.cands1[i] = {sc1, i, static_cast<uint8_t>(kb1)};
+  }
+
+  const int keep1 = std::min(nCells1, std::min(k1, MAX_RT_PLY3_BEAM));
+  auto cmpCand = [](const Ply3ReentryScratchRt20::BeamCand &a,
+                    const Ply3ReentryScratchRt20::BeamCand &b) noexcept {
+    return (a.score != b.score) ? (a.score > b.score) : (a.idx < b.idx);
+  };
+  if (keep1 < nCells1) {
+    std::partial_sort(scratch.cands1, scratch.cands1 + keep1, scratch.cands1 + nCells1, cmpCand);
+  } else {
+    std::sort(scratch.cands1, scratch.cands1 + nCells1, cmpCand);
+  }
+
+  uint16_t after2[BOARD_ROWS];
+  uint16_t after3[BOARD_ROWS];
+  float tbRow[MAX_RT_VALUES_PER_BOARD];
+
+  for (int ci1 = 0; ci1 < keep1; ++ci1) {
+    const int idx1 = scratch.cands1[ci1].idx;
+    const Board20 b1 = Board20::fromRows(afterRows1[idx1].data());
+    const int repDas2 =
+        dasBucketRepresentativeCharge(static_cast<int>(scratch.cands1[ci1].bucket), K);
+    tables.searchMoves(b1, nextPiece, DasStartState::spawn(nextPiece, repDas2), scratch.pl2);
+    if (scratch.pl2.count <= 0) {
+      continue;
+    }
+
+    for (int j = 0; j < scratch.pl2.count; ++j) {
+      const DasLockMove &m2 = scratch.pl2.data[j];
+      const uint8_t lc2 = applyPlacement20(b1, nextPiece, m2.rot, m2.x, m2.y, after2);
+      const int kb2 = dasChargeToBucket(m2.dasChargeAfter, K);
+      double sc2 = REWARD_NORM_TETRIS[lc2];
+      if (hasNn && disc.f[lc2] != 0.0) {
+        sc2 += disc.f[lc2] * evalNnNextPieceExpectedRt(*nn, after2, rngMode, nextPiece, kb2, K);
+      }
+      scratch.cands2[j] = {sc2, j, static_cast<uint8_t>(kb2)};
+    }
+
+    const int keep2 = std::min(scratch.pl2.count, std::min(k2, MAX_RT_PLY3_BEAM));
+    if (keep2 < scratch.pl2.count) {
+      std::partial_sort(scratch.cands2, scratch.cands2 + keep2, scratch.cands2 + scratch.pl2.count,
+                        cmpCand);
+    } else {
+      std::sort(scratch.cands2, scratch.cands2 + scratch.pl2.count, cmpCand);
+    }
+
+    for (int ci2 = 0; ci2 < keep2; ++ci2) {
+      const DasLockMove &m2 = scratch.pl2.data[scratch.cands2[ci2].idx];
+      applyPlacement20(b1, nextPiece, m2.rot, m2.x, m2.y, after2);
+      const Board20 b2 = Board20::fromRows(after2);
+      const int repDas3 =
+          dasBucketRepresentativeCharge(static_cast<int>(scratch.cands2[ci2].bucket), K);
+
+      for (int p3 = 0; p3 < NUM_PIECES; ++p3) {
+        if (pieceTransitionProb(rngMode, nextPiece, p3) <= 0.0) {
+          continue;
+        }
+        tables.searchMoves(b2, p3, DasStartState::spawn(p3, repDas3), scratch.pl3);
+        for (int m = 0; m < scratch.pl3.count; ++m) {
+          const DasLockMove &m3 = scratch.pl3.data[m];
+          const uint8_t lc3 = applyPlacement20(b2, p3, m3.rot, m3.x, m3.y, after3);
+          const int sr3 = (lc3 == 0) ? std::max(0, std::min(static_cast<int>(b2.topNonEmptyRow),
+                                                            static_cast<int>(m3.y)))
+                                     : 0;
+          BoardKey key3{};
+          if (encodeBoardKey(after3, key3, sr3) && rtTb.lookup(key3, tbRow)) {
+            return true;
+          }
+        }
+      }
+    }
+  }
+  return false;
+}
+
 // Bounded beam ply-3 RT TB-re-entry checker on actual `(curPiece, nextPiece, dasCharge)`:
 //   - Screens top-`k1` ply-1 cells of `curPiece` (under `tables` at `dasCharge`) by NN/reward
 //     using each cell's highest reachable ending DAS bucket.

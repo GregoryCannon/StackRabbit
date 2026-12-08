@@ -16,6 +16,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cassert>
 #include <cmath>
 #include <cstddef>
@@ -749,6 +750,96 @@ inline bool validateOutOfTbTeacherPayload(const OutOfTbTeacherHeaderV2 &hdr,
   return true;
 }
 
+// Regime-geometry compatibility checks for cross-gamma / cross-discount `--relabel-from` (requires
+// matching stationary format, playMode, level, rngMode, and RT move-search config, while allowing
+// `gamma` and `discountMode` to change).
+inline bool outOfTbTeacherHeaderMatchesRtTbForRelabel(const OutOfTbTeacherHeaderV2 &hdr,
+                                                      const TablebaseHeaderV4 &tbHdr,
+                                                      std::string *errOut = nullptr,
+                                                      const char *srcLabel = "--relabel-from") {
+  const std::string tag =
+      (srcLabel != nullptr && srcLabel[0] != '\0') ? srcLabel : "--relabel-from";
+  auto fail = [&](const std::string &msg) {
+    if (errOut != nullptr) {
+      *errOut = msg;
+    }
+    return false;
+  };
+  if (std::memcmp(hdr.magic, OUT_OF_TB_TEACHER_V3_MAGIC, sizeof(OUT_OF_TB_TEACHER_V3_MAGIC)) == 0) {
+    return fail(tag + " is finite-horizon SRDIGT03, but --tb is stationary SRTBV004");
+  }
+  if (std::memcmp(hdr.magic, OUT_OF_TB_TEACHER_V2_MAGIC, sizeof(OUT_OF_TB_TEACHER_V2_MAGIC)) != 0
+      || hdr.version != OUT_OF_TB_TEACHER_V2_VERSION) {
+    return fail(tag
+                + " has invalid/unsupported header magic or version for stationary SRTBV004 "
+                  "(expected SRDIGT02)");
+  }
+  if (static_cast<PlayMode>(hdr.playMode) != PlayMode::NextBox) {
+    return fail(tag + " playMode is NoNextBox, but --tb is NextBox SRTBV004");
+  }
+  if (hdr.level != tbHdr.level) {
+    return fail(tag
+                + " level ("
+                + std::to_string(hdr.level)
+                + ") does not match --tb level ("
+                + std::to_string(tbHdr.level)
+                + ")");
+  }
+  if (hdr.rngMode != tbHdr.rngMode) {
+    return fail(tag + " rngMode does not match --tb rngMode");
+  }
+  if (hdr.numDasBuckets != tbHdr.numDasBuckets) {
+    return fail(tag
+                + " numDasBuckets ("
+                + std::to_string(hdr.numDasBuckets)
+                + ") does not match --tb numDasBuckets ("
+                + std::to_string(tbHdr.numDasBuckets)
+                + ")");
+  }
+  if (moveConfigFromOutOfTbTeacherHeader(hdr) != moveConfigFromHeaderV4(tbHdr)) {
+    return fail(tag + " move-search config (rt/flags/gaps) does not match --tb SRTBV004");
+  }
+  return true;
+}
+
+inline bool outOfTbTeacherHeaderMatchesNnbTbForRelabel(const OutOfTbTeacherHeaderV2 &hdr,
+                                                       const NnbTablebaseHeader &tbHdr,
+                                                       std::string *errOut = nullptr,
+                                                       const char *srcLabel = "--relabel-from") {
+  const std::string tag =
+      (srcLabel != nullptr && srcLabel[0] != '\0') ? srcLabel : "--relabel-from";
+  auto fail = [&](const std::string &msg) {
+    if (errOut != nullptr) {
+      *errOut = msg;
+    }
+    return false;
+  };
+  if (std::memcmp(hdr.magic, OUT_OF_TB_TEACHER_V3_MAGIC, sizeof(OUT_OF_TB_TEACHER_V3_MAGIC)) == 0) {
+    return fail(tag + " is finite-horizon SRDIGT03, but --tb is stationary SRTBN002");
+  }
+  if (std::memcmp(hdr.magic, OUT_OF_TB_TEACHER_V2_MAGIC, sizeof(OUT_OF_TB_TEACHER_V2_MAGIC)) != 0
+      || hdr.version != OUT_OF_TB_TEACHER_V2_VERSION) {
+    return fail(tag
+                + " has invalid/unsupported header magic or version for stationary SRTBN002 "
+                  "(expected SRDIGT02)");
+  }
+  if (static_cast<PlayMode>(hdr.playMode) != PlayMode::NoNextBox) {
+    return fail(tag + " playMode is NextBox, but --tb is NoNextBox SRTBN002");
+  }
+  if (hdr.level != tbHdr.level) {
+    return fail(tag
+                + " level ("
+                + std::to_string(hdr.level)
+                + ") does not match --tb level ("
+                + std::to_string(tbHdr.level)
+                + ")");
+  }
+  if (hdr.rngMode != tbHdr.rngMode) {
+    return fail(tag + " rngMode does not match --tb rngMode");
+  }
+  return true;
+}
+
 // Strict compatibility checks for training against stationary SRTBV004 / SRTBN002 or finite-horizon
 // SRTBS001 tablebases.
 inline bool outOfTbTeacherHeaderMatchesRtTb(const OutOfTbTeacherHeaderV2 &hdr,
@@ -760,26 +851,8 @@ inline bool outOfTbTeacherHeaderMatchesRtTb(const OutOfTbTeacherHeaderV2 &hdr,
     }
     return false;
   };
-  if (std::memcmp(hdr.magic, OUT_OF_TB_TEACHER_V3_MAGIC, sizeof(OUT_OF_TB_TEACHER_V3_MAGIC)) == 0) {
-    return fail("--out-of-tb-teacher is finite-horizon SRDIGT03, but --tb is stationary SRTBV004");
-  }
-  if (std::memcmp(hdr.magic, OUT_OF_TB_TEACHER_V2_MAGIC, sizeof(OUT_OF_TB_TEACHER_V2_MAGIC)) != 0
-      || hdr.version != OUT_OF_TB_TEACHER_V2_VERSION) {
-    return fail("--out-of-tb-teacher has invalid/unsupported header magic or version for "
-                "stationary SRTBV004 (expected SRDIGT02)");
-  }
-  if (static_cast<PlayMode>(hdr.playMode) != PlayMode::NextBox) {
-    return fail("--out-of-tb-teacher playMode is NoNextBox, but --tb is NextBox SRTBV004");
-  }
-  if (hdr.level != tbHdr.level) {
-    return fail("--out-of-tb-teacher level ("
-                + std::to_string(hdr.level)
-                + ") does not match --tb level ("
-                + std::to_string(tbHdr.level)
-                + ")");
-  }
-  if (hdr.rngMode != tbHdr.rngMode) {
-    return fail("--out-of-tb-teacher rngMode does not match --tb rngMode");
+  if (!outOfTbTeacherHeaderMatchesRtTbForRelabel(hdr, tbHdr, errOut, "--out-of-tb-teacher")) {
+    return false;
   }
   const uint32_t tbDiscMode = static_cast<uint32_t>(
       ((tbHdr.flags & TB_FLAG_DISCOUNT_PER_LINE) != 0U) ? DiscountMode::PerLine
@@ -789,17 +862,6 @@ inline bool outOfTbTeacherHeaderMatchesRtTb(const OutOfTbTeacherHeaderV2 &hdr,
   }
   if (std::abs(hdr.gamma - tbHdr.gamma) > 1e-12) {
     return fail("--out-of-tb-teacher gamma does not match --tb gamma");
-  }
-  if (hdr.numDasBuckets != tbHdr.numDasBuckets) {
-    return fail("--out-of-tb-teacher numDasBuckets ("
-                + std::to_string(hdr.numDasBuckets)
-                + ") does not match --tb numDasBuckets ("
-                + std::to_string(tbHdr.numDasBuckets)
-                + ")");
-  }
-  if (moveConfigFromOutOfTbTeacherHeader(hdr) != moveConfigFromHeaderV4(tbHdr)) {
-    return fail(
-        "--out-of-tb-teacher move-search config (rt/flags/gaps) does not match --tb SRTBV004");
   }
   return true;
 }
@@ -813,26 +875,8 @@ inline bool outOfTbTeacherHeaderMatchesNnbTb(const OutOfTbTeacherHeaderV2 &hdr,
     }
     return false;
   };
-  if (std::memcmp(hdr.magic, OUT_OF_TB_TEACHER_V3_MAGIC, sizeof(OUT_OF_TB_TEACHER_V3_MAGIC)) == 0) {
-    return fail("--out-of-tb-teacher is finite-horizon SRDIGT03, but --tb is stationary SRTBN002");
-  }
-  if (std::memcmp(hdr.magic, OUT_OF_TB_TEACHER_V2_MAGIC, sizeof(OUT_OF_TB_TEACHER_V2_MAGIC)) != 0
-      || hdr.version != OUT_OF_TB_TEACHER_V2_VERSION) {
-    return fail("--out-of-tb-teacher has invalid/unsupported header magic or version for "
-                "stationary SRTBN002 (expected SRDIGT02)");
-  }
-  if (static_cast<PlayMode>(hdr.playMode) != PlayMode::NoNextBox) {
-    return fail("--out-of-tb-teacher playMode is NextBox, but --tb is NoNextBox SRTBN002");
-  }
-  if (hdr.level != tbHdr.level) {
-    return fail("--out-of-tb-teacher level ("
-                + std::to_string(hdr.level)
-                + ") does not match --tb level ("
-                + std::to_string(tbHdr.level)
-                + ")");
-  }
-  if (hdr.rngMode != tbHdr.rngMode) {
-    return fail("--out-of-tb-teacher rngMode does not match --tb rngMode");
+  if (!outOfTbTeacherHeaderMatchesNnbTbForRelabel(hdr, tbHdr, errOut, "--out-of-tb-teacher")) {
+    return false;
   }
   const uint32_t tbDiscMode = static_cast<uint32_t>(
       ((tbHdr.flags & TB_FLAG_DISCOUNT_PER_LINE) != 0U) ? DiscountMode::PerLine
@@ -1150,6 +1194,7 @@ struct alignas(128) RtBellmanLabelScratch {
   std::unique_ptr<RtDecisionWorkspace> ws1 = std::make_unique<RtDecisionWorkspace>();
   std::unique_ptr<RtDecisionWorkspace> ws2 = std::make_unique<RtDecisionWorkspace>();
   std::unique_ptr<RtDecisionWorkspace> ws3 = std::make_unique<RtDecisionWorkspace>();
+  std::unique_ptr<Ply3ReentryScratchRt20> ply3Scratch = std::make_unique<Ply3ReentryScratchRt20>();
   std::vector<int> bestBucket1 = std::vector<int>(DAS_MAX_LOCK_MOVES, 0);
   std::vector<MoveTmp> tmp1 = std::vector<MoveTmp>(DAS_MAX_LOCK_MOVES);
   std::vector<std::array<uint16_t, BOARD_ROWS>> afterRows2 =
@@ -2754,6 +2799,365 @@ evaluateOutOfTbTeacherSplit(const TinyDasNet &net, const std::vector<LabeledDeci
     rep.tier[b] = finalize(b);
   }
   return rep;
+}
+
+// ---------------- Stationary Cross-Gamma / Cross-TB Relabeling ----------------
+
+inline constexpr size_t RELABEL_BATCH_SIZE = 4096U;
+
+enum class RelabelSlotStatus : uint8_t {
+  Unset = 0,
+  Kept = 1,
+  SkippedExcluded = 2,
+  SkippedInTb = 3,
+  SkippedUnplayable = 4,
+};
+
+struct alignas(128) RelabelSlot {
+  RelabelSlotStatus status = RelabelSlotStatus::Unset;
+  OutOfTbTeacherDecisionRec rec{};
+  std::vector<OutOfTbTeacherMoveRec> moves;
+};
+
+struct RelabelOutOfTbTeacherRtConfig {
+  double outMargin = 0.05;
+  int tier2Ply3K2 = 3;
+  int ply3BeamK1 = 4;
+  int ply3BeamK2 = 4;
+  int threads = 1;
+};
+
+struct RelabelOutOfTbTeacherResult {
+  bool ok = false;
+  bool hitMoveCap = false;
+  std::string error;
+  OutOfTbTeacherDataset dataset{};
+  int tierGot[4] = {0, 0, 0, 0};
+  size_t skippedInTb = 0;
+  size_t skippedExcluded = 0;
+  size_t skippedUnplayable = 0;
+};
+
+namespace detail {
+
+inline int relabelWorkerThreads(size_t nSrc, int requestedThreads) noexcept {
+  const size_t batchCap = std::min(nSrc, RELABEL_BATCH_SIZE);
+  return std::max(1, std::min(std::max(1, requestedThreads),
+                              static_cast<int>(std::min<size_t>(batchCap, 256U))));
+}
+
+// Mode-agnostic chunked parallel relabel driver shared by NB RT (`relabelOutOfTbTeacherRt20`) and
+// NNB (`runRelabelNnb`). Reuses a bounded `RELABEL_BATCH_SIZE` slot buffer across batches to avoid
+// 3x full-dataset RAM overlap and per-decision heap reallocations, dispatches each batch in
+// descending source `crisisTier` order to avoid stragglers, compacts in exact source order
+// (`1T == MT` bit-identical), and halts immediately on `OUT_OF_TB_TEACHER_MAX_MOVES`.
+template <typename WorkerFn>
+inline void runParallelRelabelBatches(const OutOfTbTeacherDataset &srcDs, int requestedThreads,
+                                      const OutOfTbBoardKeySet *excludeKeys,
+                                      RelabelOutOfTbTeacherResult &res, WorkerFn &&labelOneFn) {
+  const size_t nSrc = srcDs.decisions.size();
+  const size_t batchCap = std::min(nSrc, RELABEL_BATCH_SIZE);
+  const int poolThreads = relabelWorkerThreads(nSrc, requestedThreads);
+  PersistentWorkerPool pool(poolThreads);
+
+  std::vector<RelabelSlot> slots(batchCap);
+  std::vector<size_t> dispatchOrder(batchCap);
+
+  res.dataset.decisions.reserve(nSrc);
+  const uint64_t estMoves =
+      std::min<uint64_t>(OUT_OF_TB_TEACHER_MAX_MOVES,
+                         std::max<uint64_t>(static_cast<uint64_t>(srcDs.moves.size()),
+                                            static_cast<uint64_t>(srcDs.header.totalMoves)));
+  res.dataset.moves.reserve(static_cast<size_t>(estMoves));
+
+  for (size_t batchStart = 0; batchStart < nSrc && !res.hitMoveCap; batchStart += batchCap) {
+    const size_t batchCount = std::min(batchCap, nSrc - batchStart);
+    size_t writePos = 0;
+    for (uint8_t tier = 3U; tier >= 1U; --tier) {
+      for (size_t bi = 0; bi < batchCount; ++bi) {
+        if (srcDs.decisions[batchStart + bi].crisisTier == tier) {
+          dispatchOrder[writePos++] = bi;
+        }
+      }
+    }
+    for (size_t bi = 0; bi < batchCount; ++bi) {
+      const uint8_t t = srcDs.decisions[batchStart + bi].crisisTier;
+      if (t < 1U || t > 3U) {
+        dispatchOrder[writePos++] = bi;
+      }
+    }
+
+    std::atomic<size_t> nextPos{0};
+    const int activeThreads = std::min(poolThreads, static_cast<int>(batchCount));
+    pool.run([&](int tid) {
+      if (tid >= activeThreads) {
+        return;
+      }
+      for (;;) {
+        const size_t pos = nextPos.fetch_add(1, std::memory_order_relaxed);
+        if (pos >= batchCount) {
+          break;
+        }
+        const size_t bi = dispatchOrder[pos];
+        const auto &src = srcDs.decisions[batchStart + bi];
+        RelabelSlot &slot = slots[bi];
+        slot.status = RelabelSlotStatus::Unset;
+        slot.moves.clear();
+        if (excludeKeys != nullptr && excludeKeys->containsRows(src.rows)) {
+          slot.status = RelabelSlotStatus::SkippedExcluded;
+          continue;
+        }
+        labelOneFn(tid, src, slot);
+      }
+    });
+
+    for (size_t bi = 0; bi < batchCount; ++bi) {
+      auto &slot = slots[bi];
+      if (slot.status == RelabelSlotStatus::SkippedExcluded) {
+        ++res.skippedExcluded;
+        continue;
+      }
+      if (slot.status == RelabelSlotStatus::SkippedInTb) {
+        ++res.skippedInTb;
+        continue;
+      }
+      if (slot.status != RelabelSlotStatus::Kept || slot.moves.empty()) {
+        ++res.skippedUnplayable;
+        continue;
+      }
+      if (static_cast<uint64_t>(res.dataset.moves.size()) + slot.moves.size()
+          > OUT_OF_TB_TEACHER_MAX_MOVES) {
+        res.hitMoveCap = true;
+        break;
+      }
+      slot.rec.moveOffset = static_cast<uint32_t>(res.dataset.moves.size());
+      res.dataset.decisions.push_back(slot.rec);
+      res.dataset.moves.insert(res.dataset.moves.end(), slot.moves.begin(), slot.moves.end());
+      if (slot.rec.crisisTier < 4U) {
+        ++res.tierGot[slot.rec.crisisTier];
+      }
+    }
+  }
+}
+
+} // namespace detail
+
+// Re-classifies a stationary NB RT decision `(board, curPiece, nextPiece, dasCharge)` into exact
+// crisis tier 1..3 against `(rtTb, nn)` using `sc` heap buffers (returning 0 if `< 2` legal lock
+// cells exist, arguments are invalid, or any ply-1 lock cell lands inside `rtTb`, setting
+// `outSkippedInTb` accordingly):
+//   - Tier 1: pure ply-1 `allOut` with at least one ply-2 placement of `nextPiece` (across all
+//     reachable ply-1 ending DAS buckets) landing in `rtTb`.
+//   - Tier 2: double-miss (`!anyPly1InTb && !anyPly2InTb`) with bounded beam ply-3 `rtTb` re-entry.
+//   - Tier 3: triple-miss (`!anyPly1InTb && !anyPly2InTb && !ply3Tb`).
+template <typename RtTbType>
+inline uint8_t
+classifyOutOfTbCrisisTierRt20(const Board20 &board, int curPiece, int nextPiece, int dasCharge,
+                              const RtTbType &rtTb, const TinyDasNet &nn,
+                              const DasRtMoveTables &tables, int ply3BeamK1, int ply3BeamK2,
+                              RtBellmanLabelScratch &sc, bool &outSkippedInTb) noexcept {
+  outSkippedInTb = false;
+  if (!rtTb.isLoaded()
+      || !nn.isLoaded()
+      || curPiece < 0
+      || curPiece >= NUM_PIECES
+      || nextPiece < 0
+      || nextPiece >= NUM_PIECES
+      || dasCharge < 0
+      || dasCharge > DAS_MAX_CHARGE
+      || ply3BeamK1 <= 0
+      || ply3BeamK1 > MAX_RT_PLY3_BEAM
+      || ply3BeamK2 <= 0
+      || ply3BeamK2 > MAX_RT_PLY3_BEAM) {
+    return 0U;
+  }
+  const int K = rtTb.numDasBuckets();
+  if (!isValidDasBucketCount(K)) {
+    return 0U;
+  }
+
+  RtDecisionWorkspace &ws1 = *sc.ws1;
+  ws1.search(tables, board, curPiece, &dasCharge, 1, /*forceZeroRt=*/false);
+  const int nCells1 = ws1.numCells();
+  if (nCells1 < 2 || nCells1 > DAS_MAX_LOCK_MOVES) {
+    return 0U;
+  }
+
+  // Temporarily reuse `sc`'s `DAS_MAX_LOCK_MOVES`-sized ply-2 vectors to store ply-1 geometry prior
+  // to `labelDecisionRtBellman20` (zero extra heap allocations and < 512 B stack frame).
+  detail::computeBucketMasksForCells(ws1, K, sc.bucketMask2.data(), sc.bestBucket2.data());
+  if (tables.config().reactionTime == 0) {
+    for (int i = 0; i < nCells1; ++i) {
+      sc.bucketMask2[static_cast<size_t>(i)] =
+          static_cast<uint8_t>(1U << sc.bestBucket2[static_cast<size_t>(i)]);
+    }
+  }
+
+  float tbRow[MAX_RT_VALUES_PER_BOARD];
+  for (int i = 0; i < nCells1; ++i) {
+    auto &after1 = sc.afterRows2[static_cast<size_t>(i)];
+    const uint8_t lc1 = ws1.computeAfterRows(board, curPiece, i, after1.data());
+    sc.lc2[static_cast<size_t>(i)] = lc1;
+    const int sr1 = (lc1 == 0) ? std::max(0, std::min(static_cast<int>(board.topNonEmptyRow),
+                                                      static_cast<int>(ws1.cell(i).y)))
+                               : 0;
+    BoardKey ak{};
+    if (encodeBoardKey(after1.data(), ak, sr1) && rtTb.lookup(ak, tbRow)) {
+      outSkippedInTb = true;
+      return 0U;
+    }
+  }
+
+  DasMoveList &pl2 = sc.ply3Scratch->pl2;
+  uint16_t after2[BOARD_ROWS];
+  for (int i = 0; i < nCells1; ++i) {
+    const uint8_t mask1 = sc.bucketMask2[static_cast<size_t>(i)];
+    const Board20 b1 = Board20::fromRows(sc.afterRows2[static_cast<size_t>(i)].data());
+    for (int kb = K - 1; kb >= 0; --kb) {
+      if (((mask1 >> kb) & 1U) == 0U) {
+        continue;
+      }
+      const int repDas = dasBucketRepresentativeCharge(kb, K);
+      tables.searchMoves(b1, nextPiece, DasStartState::spawn(nextPiece, repDas), pl2);
+      for (int j = 0; j < pl2.count; ++j) {
+        const DasLockMove &p = pl2.data[j];
+        const uint8_t lc2 = applyPlacement20(b1, nextPiece, p.rot, p.x, p.y, after2);
+        const int sr2 =
+            (lc2 == 0)
+                ? std::max(0, std::min(static_cast<int>(b1.topNonEmptyRow), static_cast<int>(p.y)))
+                : 0;
+        BoardKey key2{};
+        if (encodeBoardKey(after2, key2, sr2) && rtTb.lookup(key2, tbRow)) {
+          return 1U;
+        }
+      }
+    }
+  }
+
+  const bool ply3Tb = hasPly3TbReentryRt20Presearched(
+      nextPiece, rtTb, &nn, tables, rtTb.gamma(), rtTb.discountMode(), rtTb.rngMode(), ply3BeamK1,
+      ply3BeamK2, nCells1, sc.afterRows2.data(), sc.lc2.data(), sc.bestBucket2.data(),
+      *sc.ply3Scratch);
+  return ply3Tb ? 2U : 3U;
+}
+
+// Re-labels an existing stationary NB RT SRDIGT02 dataset against a target `(rtTb, nn)` (allowing
+// `gamma`, `discountMode`, and state-set size to change while requiring matching `playMode`,
+// `level`, `rngMode`, `numDasBuckets`, and RT move-search config). Preserves input decision order
+// and `sourceGame` train/val split with 1T == MT bit-identical outputs.
+template <typename RtTbType>
+inline RelabelOutOfTbTeacherResult
+relabelOutOfTbTeacherRt20(const OutOfTbTeacherDataset &srcDs, const RtTbType &rtTb,
+                          const TinyDasNet &nn, const RelabelOutOfTbTeacherRtConfig &cfg,
+                          const OutOfTbBoardKeySet *excludeKeys = nullptr) {
+  RelabelOutOfTbTeacherResult res{};
+  auto fail = [&](const std::string &msg) {
+    res.ok = false;
+    res.error = msg;
+    return res;
+  };
+  if (!rtTb.isLoaded()) {
+    return fail("target SRTBV004 tablebase is not loaded");
+  }
+  if (srcDs.isFiniteHorizon()) {
+    return fail("--relabel-from source dataset is finite-horizon SRDIGT03 (expected stationary "
+                "SRDIGT02)");
+  }
+  if (!outOfTbTeacherHeaderMatchesRtTbForRelabel(srcDs.header, rtTb.header(), &res.error,
+                                                 "--relabel-from")) {
+    return res;
+  }
+  if (srcDs.decisions.empty()) {
+    return fail("--relabel-from source dataset has 0 decisions");
+  }
+  if (static_cast<uint64_t>(srcDs.decisions.size()) > OUT_OF_TB_TEACHER_MAX_DECISIONS) {
+    return fail("--relabel-from source dataset exceeds OUT_OF_TB_TEACHER_MAX_DECISIONS");
+  }
+  const int K = rtTb.numDasBuckets();
+  if (!nn.isLoaded()
+      || nn.isFiniteHorizon()
+      || nn.rngMode != rtTb.rngMode()
+      || !nnLevelMatches(nn, rtTb.level())
+      || !nnSupportsDasBuckets(nn, K)) {
+    return fail("teacher NNUE is incompatible with target SRTBV004 tablebase");
+  }
+  if (!std::isfinite(cfg.outMargin) || cfg.outMargin < 0.0) {
+    return fail("invalid outMargin (expected finite value >= 0.0)");
+  }
+  if (cfg.tier2Ply3K2 < 0 || cfg.tier2Ply3K2 > MAX_RT_PLY3_BEAM) {
+    return fail("invalid tier2Ply3K2 (expected 0..32)");
+  }
+  if (cfg.ply3BeamK1 <= 0
+      || cfg.ply3BeamK1 > MAX_RT_PLY3_BEAM
+      || cfg.ply3BeamK2 <= 0
+      || cfg.ply3BeamK2 > MAX_RT_PLY3_BEAM) {
+    return fail("invalid allout-ply3-beam dimensions (expected 1..32)");
+  }
+
+  const size_t nSrc = srcDs.decisions.size();
+  for (size_t idx = 0; idx < nSrc; ++idx) {
+    const auto &d = srcDs.decisions[idx];
+    if (d.curPiece < 0
+        || d.curPiece >= NUM_PIECES
+        || d.nextPiece < 0
+        || d.nextPiece >= NUM_PIECES
+        || d.dasCharge < 0
+        || d.dasCharge > DAS_MAX_CHARGE) {
+      return fail("--relabel-from source decision has out-of-range piece or dasCharge");
+    }
+    if (!validateOutOfTbTeacherRows(d.rows, "decision", idx, &res.error)) {
+      return res;
+    }
+  }
+
+  const size_t scratchThreads =
+      static_cast<size_t>(detail::relabelWorkerThreads(nSrc, cfg.threads));
+  std::vector<RtBellmanLabelScratch> scratches(scratchThreads);
+  const DasRtMoveTables tables(moveConfigFromHeaderV4(rtTb.header()));
+
+  detail::runParallelRelabelBatches(
+      srcDs, cfg.threads, excludeKeys, res,
+      [&](int tid, const OutOfTbTeacherDecisionRec &src, RelabelSlot &slot) {
+        RtBellmanLabelScratch &sc = scratches[static_cast<size_t>(tid)];
+        const Board20 board = Board20::fromRows(src.rows);
+        bool skippedInTb = false;
+        const uint8_t tier = classifyOutOfTbCrisisTierRt20(
+            board, static_cast<int>(src.curPiece), static_cast<int>(src.nextPiece),
+            static_cast<int>(src.dasCharge), rtTb, nn, tables, cfg.ply3BeamK1, cfg.ply3BeamK2, sc,
+            skippedInTb);
+        if (tier == 0U) {
+          slot.status =
+              skippedInTb ? RelabelSlotStatus::SkippedInTb : RelabelSlotStatus::SkippedUnplayable;
+          return;
+        }
+        if (!labelDecisionRtBellman20(
+                board, static_cast<int>(src.curPiece), static_cast<int>(src.nextPiece),
+                static_cast<int>(src.dasCharge), tier, src.sourceGame, rtTb, nn, tables,
+                cfg.outMargin, cfg.tier2Ply3K2, sc, slot.rec, slot.moves)
+            || slot.moves.empty()) {
+          slot.status = RelabelSlotStatus::SkippedUnplayable;
+          slot.moves.clear();
+          return;
+        }
+        slot.status = RelabelSlotStatus::Kept;
+      });
+
+  if (res.dataset.decisions.empty()) {
+    return fail("--relabel-from produced 0 out-of-TB decisions against target tablebase "
+                "(skippedInTb="
+                + std::to_string(res.skippedInTb)
+                + ", skippedExcluded="
+                + std::to_string(res.skippedExcluded)
+                + ", skippedUnplayable="
+                + std::to_string(res.skippedUnplayable)
+                + ")");
+  }
+
+  res.dataset.header = makeOutOfTbTeacherHeaderRt(
+      static_cast<uint32_t>(res.dataset.decisions.size()),
+      static_cast<uint32_t>(res.dataset.moves.size()), rtTb.header(), srcDs.header.harvestSeed);
+  res.ok = true;
+  return res;
 }
 
 } // namespace das

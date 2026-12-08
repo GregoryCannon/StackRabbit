@@ -10739,6 +10739,443 @@ TEST_CASE("NB RT Bellman teacher labeling parity (1-step, 2-step beam, uniform o
     CHECK(das::hasPly3TbReentryRt20(startBoard, curPiece, nextPiece, dasCharge, tbPly3, &nn, tables,
                                     gamma, discMode, rngMode, 32, 32, wsProbe1));
   }
+
+  // 6. relabelOutOfTbTeacherRt20 & NNB relabel header checks: cross-gamma / cross-discount
+  //    relabeling, dynamic tier reclassification (T1 -> T2 -> T3), rt == 0 bucketMask collapse,
+  //    skip-in-TB, excludeKeys, boundary rejections, and 1T == 4T determinism.
+  {
+    const das::Board20 b2_0 = das::Board20::fromRows(after2_0);
+    das::DasMoveList pl3;
+    tables.searchMoves(b2_0, 0, das::DasStartState::spawn(0, 15), pl3);
+    REQUIRE(pl3.count > 0);
+    uint16_t after3_0[das::BOARD_ROWS];
+    das::applyPlacement20(b2_0, 0, pl3.data[0].rot, pl3.data[0].x, pl3.data[0].y, after3_0);
+    das::BoardKey ply3HitKey{};
+    REQUIRE(das::encodeBoardKey(after3_0, ply3HitKey));
+    const auto tbPly3 = makeTinyRtTb("tb_ply3_rel.tb.bin", {{distantKey, 6.0}, {ply3HitKey, 7.0}});
+
+    uint16_t secondRows[das::BOARD_ROWS] = {};
+    secondRows[18] = 0x030U;
+    secondRows[19] = 0x078U;
+    const das::Board20 secondBoard = das::Board20::fromRows(secondRows);
+
+    das::OutOfTbTeacherDataset srcDs{};
+    {
+      das::OutOfTbTeacherDecisionRec r0{}, r1{};
+      std::vector<das::OutOfTbTeacherMoveRec> m0, m1;
+      REQUIRE(das::labelDecisionRtBellman20(startBoard, curPiece, nextPiece, dasCharge, 1U, 101U,
+                                            tbMixedPly2, nn, tables, 0.10, 2, sc, r0, m0));
+      REQUIRE(das::labelDecisionRtBellman20(secondBoard, 2, 3, 16, 3U, 202U, tbMixedPly2, nn,
+                                            tables, 0.10, 2, sc, r1, m1));
+      r0.moveOffset = 0U;
+      srcDs.decisions.push_back(r0);
+      srcDs.moves.insert(srcDs.moves.end(), m0.begin(), m0.end());
+      r1.moveOffset = static_cast<uint32_t>(srcDs.moves.size());
+      srcDs.decisions.push_back(r1);
+      srcDs.moves.insert(srcDs.moves.end(), m1.begin(), m1.end());
+      srcDs.header = das::makeOutOfTbTeacherHeaderRt(static_cast<uint32_t>(srcDs.decisions.size()),
+                                                     static_cast<uint32_t>(srcDs.moves.size()),
+                                                     tbMixedPly2.header(), 77700011ULL);
+    }
+
+    auto makeCustomRtTb = [&](const std::string &name,
+                              std::vector<std::pair<das::BoardKey, double>> entries, double tbGamma,
+                              uint32_t tbLevel = 19U, int rtOverride = -1) {
+      std::sort(entries.begin(), entries.end(),
+                [](const auto &a, const auto &b) { return a.first < b.first; });
+      entries.erase(std::unique(entries.begin(), entries.end(),
+                                [](const auto &a, const auto &b) { return a.first == b.first; }),
+                    entries.end());
+      std::vector<das::BoardKey> keys;
+      std::vector<double> vals;
+      for (const auto &kv : entries) {
+        keys.push_back(kv.first);
+        for (int p = 0; p < das::NUM_PIECES; ++p) {
+          for (int kb = 0; kb < K; ++kb) {
+            vals.push_back(kv.second + 0.05 * p + 0.25 * kb);
+          }
+        }
+      }
+      das::MoveSearchConfig mc = mcfg;
+      if (rtOverride >= 0) {
+        mc.reactionTime = rtOverride;
+      }
+      das::TablebaseHeaderV4 hdr{};
+      hdr.rngMode = static_cast<uint32_t>(rngMode);
+      hdr.level = tbLevel;
+      hdr.flags = das::TB_FLAG_DISCOUNT_PER_LINE;
+      hdr.numDasBuckets = K;
+      hdr.gamma = tbGamma;
+      hdr.emptyBoardValue = 6.5;
+      hdr.bellmanResidual = 0.0;
+      das::fillHeaderV4MoveFields(hdr, mc);
+      const std::string path = (tmpDir / name).string();
+      std::string ioErr;
+      REQUIRE(das::writeTablebaseV4(path, keys, vals, hdr, &ioErr));
+      das::IndexedDasRtTablebase outTb;
+      REQUIRE(outTb.open(path, &ioErr));
+      return outTb;
+    };
+
+    const auto tbG980 =
+        makeCustomRtTb("tb_mixed_g980.tb.bin", {{distantKey, 7.5}, {ply2HitKey, 9.8}}, 0.980);
+    das::TinyDasNet nn980 = nn;
+    for (int o = 0; o < vpb; ++o) {
+      nn980.params[nn980.offB3() + static_cast<size_t>(o)] += 1.1f;
+    }
+
+    std::string hErr;
+    CHECK(!das::outOfTbTeacherHeaderMatchesRtTb(srcDs.header, tbG980.header(), &hErr));
+    CHECK(das::outOfTbTeacherHeaderMatchesRtTbForRelabel(srcDs.header, tbG980.header(), &hErr));
+
+    das::RelabelOutOfTbTeacherRtConfig relCfg{};
+    relCfg.outMargin = 0.12;
+    relCfg.tier2Ply3K2 = 2;
+    relCfg.ply3BeamK1 = 4;
+    relCfg.ply3BeamK2 = 4;
+    relCfg.threads = 1;
+    const auto rel1T = das::relabelOutOfTbTeacherRt20(srcDs, tbG980, nn980, relCfg);
+    relCfg.threads = 4;
+    const auto rel4T = das::relabelOutOfTbTeacherRt20(srcDs, tbG980, nn980, relCfg);
+    REQUIRE(rel1T.ok);
+    REQUIRE(rel4T.ok);
+    CHECK(das::outOfTbTeacherHeaderMatchesRtTb(rel1T.dataset.header, tbG980.header(), &hErr));
+    CHECK(rel1T.dataset.header.gamma == doctest::Approx(0.980).epsilon(1e-12));
+    CHECK(rel1T.dataset.header.harvestSeed == 77700011ULL);
+    REQUIRE(rel1T.dataset.decisions.size() == 2U);
+    REQUIRE(rel4T.dataset.decisions.size() == 2U);
+    REQUIRE(rel1T.dataset.moves.size() == rel4T.dataset.moves.size());
+    CHECK(std::memcmp(&rel1T.dataset.header, &rel4T.dataset.header, sizeof(rel1T.dataset.header))
+          == 0);
+    CHECK(std::memcmp(rel1T.dataset.decisions.data(), rel4T.dataset.decisions.data(),
+                      rel1T.dataset.decisions.size() * sizeof(das::OutOfTbTeacherDecisionRec))
+          == 0);
+    CHECK(std::memcmp(rel1T.dataset.moves.data(), rel4T.dataset.moves.data(),
+                      rel1T.dataset.moves.size() * sizeof(das::OutOfTbTeacherMoveRec))
+          == 0);
+    CHECK(rel1T.dataset.decisions[0].sourceGame == 101U);
+    CHECK(rel1T.dataset.decisions[1].sourceGame == 202U);
+    CHECK(rel1T.dataset.decisions[0].crisisTier == 1U);
+
+    // Reference check: relabeled decision 0 matches direct labelDecisionRtBellman20 on (tbG980,
+    // nn980) and differs from gamma=0.975 values.
+    das::OutOfTbTeacherDecisionRec refRec0{};
+    std::vector<das::OutOfTbTeacherMoveRec> refMv0;
+    REQUIRE(das::labelDecisionRtBellman20(startBoard, curPiece, nextPiece, dasCharge, 1U, 101U,
+                                          tbG980, nn980, tables, 0.12, 2, sc, refRec0, refMv0));
+    REQUIRE(refMv0.size() == static_cast<size_t>(rel1T.dataset.decisions[0].moveCount));
+    for (size_t m = 0; m < refMv0.size(); ++m) {
+      CHECK(rel1T.dataset.moves[m].contBellman
+            == doctest::Approx(refMv0[m].contBellman).epsilon(1e-6));
+      CHECK(rel1T.dataset.moves[m].qBellman == doctest::Approx(refMv0[m].qBellman).epsilon(1e-6));
+    }
+    CHECK(rel1T.dataset.moves[0].contBellman > srcDs.moves[0].contBellman + 0.5f);
+
+    // Dynamic tier reclassification when ply-2 TB2 re-entry disappears (T1 -> T2 on tbPly3, T1 ->
+    // T3 on tbAllOut).
+    relCfg.ply3BeamK1 = 32;
+    relCfg.ply3BeamK2 = 32;
+    const auto relPly3 = das::relabelOutOfTbTeacherRt20(srcDs, tbPly3, nn, relCfg);
+    REQUIRE(relPly3.ok);
+    REQUIRE(relPly3.dataset.decisions.size() == 2U);
+    CHECK(relPly3.dataset.decisions[0].crisisTier == 2U);
+    CHECK(relPly3.tierGot[2] >= 1);
+
+    const auto relAllOut = das::relabelOutOfTbTeacherRt20(srcDs, tbAllOut, nn, relCfg);
+    REQUIRE(relAllOut.ok);
+    REQUIRE(relAllOut.dataset.decisions.size() == 2U);
+    CHECK(relAllOut.dataset.decisions[0].crisisTier == 3U);
+
+    // Skip-in-TB when a decision now hits ply-1 TB, plus excludeKeys and header mismatch errors.
+    das::BoardKey ply1HitKey{};
+    REQUIRE(das::encodeBoardKey(after1_0, ply1HitKey));
+    const auto tbPly1Hit =
+        makeTinyRtTb("tb_ply1_hit.tb.bin", {{distantKey, 6.0}, {ply1HitKey, 8.5}});
+    const auto relSkip1 = das::relabelOutOfTbTeacherRt20(srcDs, tbPly1Hit, nn, relCfg);
+    REQUIRE(relSkip1.ok);
+    CHECK(relSkip1.skippedInTb == 1U);
+    CHECK(relSkip1.dataset.decisions.size() == 1U);
+    CHECK(relSkip1.dataset.decisions[0].sourceGame == 202U);
+
+    das::OutOfTbBoardKeySet excl;
+    excl.insertRows(secondRows);
+    const auto relSkipAll = das::relabelOutOfTbTeacherRt20(srcDs, tbPly1Hit, nn, relCfg, &excl);
+    CHECK(!relSkipAll.ok);
+
+    const auto tbBadLvl = makeCustomRtTb("tb_bad_lvl.tb.bin", {{distantKey, 6.0}}, 0.980, 18U);
+    const auto badLvlRes = das::relabelOutOfTbTeacherRt20(srcDs, tbBadLvl, nn, relCfg);
+    CHECK(!badLvlRes.ok);
+    CHECK(badLvlRes.error.find("--relabel-from") != std::string::npos);
+    const auto tbBadRt = makeCustomRtTb("tb_bad_rt.tb.bin", {{distantKey, 6.0}}, 0.980, 19U, 12);
+    CHECK(!das::relabelOutOfTbTeacherRt20(srcDs, tbBadRt, nn, relCfg).ok);
+
+    // Cross-discountMode relabeling (PerLine -> PerPiece) succeeds with updated header flags.
+    {
+      das::TablebaseHeaderV4 ppHdr = tbG980.header();
+      ppHdr.flags &= ~das::TB_FLAG_DISCOUNT_PER_LINE;
+      std::vector<das::BoardKey> ppKeys = {distantKey, ply2HitKey};
+      std::sort(ppKeys.begin(), ppKeys.end());
+      std::vector<double> ppVals(ppKeys.size() * static_cast<size_t>(vpb), 7.5);
+      const std::string ppPath = (tmpDir / "tb_perpiece_g995.tb.bin").string();
+      ppHdr.gamma = 0.995;
+      std::string ppErr;
+      REQUIRE(das::writeTablebaseV4(ppPath, ppKeys, ppVals, ppHdr, &ppErr));
+      das::IndexedDasRtTablebase tbPp;
+      REQUIRE(tbPp.open(ppPath, &ppErr));
+      CHECK(!das::outOfTbTeacherHeaderMatchesRtTb(srcDs.header, tbPp.header(), &ppErr));
+      CHECK(das::outOfTbTeacherHeaderMatchesRtTbForRelabel(srcDs.header, tbPp.header(), &ppErr));
+      const auto relPp = das::relabelOutOfTbTeacherRt20(srcDs, tbPp, nn980, relCfg);
+      REQUIRE(relPp.ok);
+      CHECK(relPp.dataset.header.discountMode
+            == static_cast<uint32_t>(das::DiscountMode::PerPiece));
+      CHECK(das::outOfTbTeacherHeaderMatchesRtTb(relPp.dataset.header, tbPp.header(), &ppErr));
+    }
+
+    // reactionTime == 0 bucketMask collapse parity with chooseTbNnRtMove + hasPly3TbReentryRt20.
+    {
+      const auto tbRt0 =
+          makeCustomRtTb("tb_rt0.tb.bin", {{distantKey, 6.0}, {ply2HitKey, 8.0}}, 0.980, 19U, 0);
+      const das::DasRtMoveTables tablesRt0(das::moveConfigFromHeaderV4(tbRt0.header()));
+      bool skipRt0 = false;
+      const uint8_t tierRt0 = das::classifyOutOfTbCrisisTierRt20(
+          startBoard, curPiece, nextPiece, dasCharge, tbRt0, nn, tablesRt0, 4, 4, sc, skipRt0);
+
+      const das::BackendContexts bcRt0 = das::BackendContexts::make10Hz();
+      const GameState gsRt0 = das::board20ToGameState(startBoard, 19, 130, bcRt0, AGGRO);
+      das::TbNnPrecomputeOptions optsRt0{};
+      optsRt0.gamma = tbRt0.gamma();
+      optsRt0.discountMode = tbRt0.discountMode();
+      optsRt0.outMargin = 0.10;
+      optsRt0.outCfg = das::NnSearchConfig20::ply2();
+      optsRt0.rngMode = tbRt0.rngMode();
+      optsRt0.stationaryLevel = true;
+      optsRt0.dasCharge = dasCharge;
+      optsRt0.reactionTime = 0;
+      const auto chRt0 = das::chooseTbNnRtMove(gsRt0, curPiece, nextPiece, &tbRt0, &nn, tablesRt0,
+                                               wsProbe1, optsRt0, bcRt0);
+      REQUIRE(chRt0.hasMove);
+      REQUIRE(!chRt0.anyPly1InTb);
+      uint8_t expectedTierRt0 = 1U;
+      if (chRt0.usedAllOutFallback) {
+        expectedTierRt0 = das::hasPly3TbReentryRt20(
+                              startBoard, curPiece, nextPiece, dasCharge, tbRt0, &nn, tablesRt0,
+                              tbRt0.gamma(), tbRt0.discountMode(), tbRt0.rngMode(), 4, 4, wsProbe2)
+                              ? 2U
+                              : 3U;
+      }
+      CHECK(!skipRt0);
+      CHECK(tierRt0 == expectedTierRt0);
+    }
+
+    // Boundary rejections: negative outMargin, out-of-range beams, and uncleared full row (0x3FF).
+    {
+      auto badCfg = relCfg;
+      badCfg.outMargin = -0.05;
+      CHECK(!das::relabelOutOfTbTeacherRt20(srcDs, tbG980, nn980, badCfg).ok);
+      badCfg = relCfg;
+      badCfg.ply3BeamK1 = das::MAX_RT_PLY3_BEAM + 1;
+      CHECK(!das::relabelOutOfTbTeacherRt20(srcDs, tbG980, nn980, badCfg).ok);
+      badCfg = relCfg;
+      badCfg.tier2Ply3K2 = das::MAX_RT_PLY3_BEAM + 1;
+      CHECK(!das::relabelOutOfTbTeacherRt20(srcDs, tbG980, nn980, badCfg).ok);
+
+      das::OutOfTbTeacherDataset fullRowDs = srcDs;
+      fullRowDs.decisions[0].rows[19] = das::FULL_ROW_MASK;
+      CHECK(!das::relabelOutOfTbTeacherRt20(fullRowDs, tbG980, nn980, relCfg).ok);
+
+      bool dummySkip = false;
+      CHECK(das::classifyOutOfTbCrisisTierRt20(startBoard, curPiece, nextPiece, dasCharge, tbG980,
+                                               nn980, tables, 0, 4, sc, dummySkip)
+            == 0U);
+      das::TinyDasNet emptyNn;
+      CHECK(das::classifyOutOfTbCrisisTierRt20(startBoard, curPiece, nextPiece, dasCharge, tbG980,
+                                               emptyNn, tables, 4, 4, sc, dummySkip)
+            == 0U);
+    }
+
+    // NNB relabel header matcher: accepts cross-gamma / cross-discountMode, rejects level/rng/mode
+    // mismatches with `--relabel-from` diagnostic label.
+    {
+      das::NnbTablebaseHeader nnbTbHdr{};
+      nnbTbHdr.level = 19U;
+      nnbTbHdr.rngMode = static_cast<uint32_t>(rngMode);
+      nnbTbHdr.flags = das::TB_FLAG_DISCOUNT_PER_LINE;
+      nnbTbHdr.gamma = 0.960;
+      const das::OutOfTbTeacherHeaderV2 nnbSrcHdr = das::makeOutOfTbTeacherHeaderNnb(
+          4U, 80U, 19, rngMode, das::DiscountMode::PerPiece, 0.955, 60000001ULL, 0U, 0U);
+      std::string nErr;
+      CHECK(!das::outOfTbTeacherHeaderMatchesNnbTb(nnbSrcHdr, nnbTbHdr, &nErr));
+      CHECK(nErr.find("--out-of-tb-teacher") != std::string::npos);
+      CHECK(das::outOfTbTeacherHeaderMatchesNnbTbForRelabel(nnbSrcHdr, nnbTbHdr, &nErr));
+
+      das::NnbTablebaseHeader badNnbLvl = nnbTbHdr;
+      badNnbLvl.level = 18U;
+      CHECK(!das::outOfTbTeacherHeaderMatchesNnbTbForRelabel(nnbSrcHdr, badNnbLvl, &nErr));
+      CHECK(nErr.find("--relabel-from") != std::string::npos);
+
+      CHECK(!das::outOfTbTeacherHeaderMatchesNnbTbForRelabel(srcDs.header, nnbTbHdr, &nErr));
+      CHECK(nErr.find("--relabel-from") != std::string::npos);
+    }
+
+    // Fused NNB relabel classifier + pure-Bellman labeler parity with chooseHybridNnbMove20 across
+    // Tier 1 / Tier 2 (with 2-ply beam Bellman) / Tier 3 / SkippedInTb, plus
+    // SPAWN_DEATH_RAW_PENALTY tie-breaking on a near-top-out board with negative-raw NNUE outputs.
+    {
+      const int nnbGrav = das::getGravity20(19);
+      const double nnbGamma = 0.960;
+      const auto nnbDisc = das::StepDiscountTable20::make(nnbGamma, das::DiscountMode::PerLine);
+      auto makeTinyNnbTb = [&](const std::string &name,
+                               std::vector<std::pair<das::BoardKey, double>> entries) {
+        std::sort(entries.begin(), entries.end(),
+                  [](const auto &a, const auto &b) { return a.first < b.first; });
+        entries.erase(std::unique(entries.begin(), entries.end(),
+                                  [](const auto &a, const auto &b) { return a.first == b.first; }),
+                      entries.end());
+        std::vector<das::BoardKey> keys;
+        std::vector<double> vals;
+        for (const auto &kv : entries) {
+          keys.push_back(kv.first);
+          for (int p = 0; p < das::NUM_PIECES; ++p) {
+            vals.push_back(kv.second + 0.05 * p);
+          }
+        }
+        const auto nh = das::makeNnbHeader(keys.size(), rngMode, 19, nnbGamma,
+                                           das::DiscountMode::PerLine, 4.0, 0.0);
+        const std::string pth = (tmpDir / name).string();
+        std::string ioErr;
+        REQUIRE(das::writeNnbTablebase(pth, nh, keys, vals, &ioErr));
+        das::IndexedNnbTablebase outTb;
+        REQUIRE(outTb.load(pth, &ioErr));
+        return outTb;
+      };
+
+      das::TinyDasNet nnbNet;
+      nnbNet.initRandom(16, 16, rngMode, 54321ULL, das::NUM_PIECES, false,
+                        das::NN_FEATURE_VERSION_V3, das::PlayMode::NoNextBox, 19U);
+      for (int p = 0; p < das::NUM_PIECES; ++p) {
+        nnbNet.params[nnbNet.offB3() + static_cast<size_t>(p)] = 1.4f + 0.1f * p;
+      }
+
+      das::PlacementList pl1, pl2, pl3;
+      das::findPlacements10Hz(startBoard, curPiece, nnbGrav, pl1);
+      REQUIRE(pl1.count >= 2);
+      uint16_t nnbA1[das::BOARD_ROWS], nnbA2[das::BOARD_ROWS], nnbA3[das::BOARD_ROWS];
+      das::applyPlacement20(startBoard, curPiece, pl1.data[0].rot, pl1.data[0].x, pl1.data[0].y,
+                            nnbA1);
+      das::BoardKey k1{};
+      REQUIRE(das::encodeBoardKey(nnbA1, k1));
+      const das::Board20 b1Nnb = das::Board20::fromRows(nnbA1);
+      das::findPlacements10Hz(b1Nnb, 1, nnbGrav, pl2);
+      REQUIRE(pl2.count > 0);
+      das::applyPlacement20(b1Nnb, 1, pl2.data[0].rot, pl2.data[0].x, pl2.data[0].y, nnbA2);
+      das::BoardKey k2{};
+      REQUIRE(das::encodeBoardKey(nnbA2, k2));
+      const das::Board20 b2Nnb = das::Board20::fromRows(nnbA2);
+      das::findPlacements10Hz(b2Nnb, 2, nnbGrav, pl3);
+      REQUIRE(pl3.count > 0);
+      das::applyPlacement20(b2Nnb, 2, pl3.data[0].rot, pl3.data[0].x, pl3.data[0].y, nnbA3);
+      das::BoardKey k3{};
+      REQUIRE(das::encodeBoardKey(nnbA3, k3));
+
+      const auto nnbTbPly1 = makeTinyNnbTb("nnb_p1.tb.bin", {{distantKey, 4.0}, {k1, 6.0}});
+      const auto nnbTbPly2 = makeTinyNnbTb("nnb_p2.tb.bin", {{distantKey, 4.0}, {k2, 40.0}});
+      const auto nnbTbPly3 = makeTinyNnbTb("nnb_p3.tb.bin", {{distantKey, 4.0}, {k3, 200.0}});
+      const auto nnbTbAllOut = makeTinyNnbTb("nnb_ao.tb.bin", {{distantKey, 4.0}});
+
+      std::vector<das::NnbRelabelBellmanMove20> relMoves;
+      const auto rSkip = das::classifyAndLabelNnbBellman20(
+          startBoard, curPiece, nnbGrav, nnbDisc, nnbTbPly1, nnbNet, 0.10, 4, 4, 2, pl1, relMoves);
+      CHECK(rSkip.outcome == das::NnbRelabelOutcome::SkippedInTb);
+
+      das::HybridNnbOptions20 refOpts{};
+      refOpts.allOutPly2TopK = das::ALL_OUT_PLY2_ALL_MOVES;
+      refOpts.allOutPly3BeamK1 = 4;
+      refOpts.allOutPly3BeamK2 = 4;
+
+      auto checkNnbParity = [&](const das::Board20 &b, int cp, const das::IndexedNnbTablebase &tb,
+                                const das::TinyDasNet &net, int k1Beam, int k2Beam, int t2K2) {
+        refOpts.allOutPly3BeamK1 = k1Beam;
+        refOpts.allOutPly3BeamK2 = k2Beam;
+        das::PlacementList plRef, plRel;
+        const auto chRef = das::chooseHybridNnbMove20(
+            b, cp, nnbGrav, nnbGamma, das::DiscountMode::PerLine, &tb, &net, 0.10, plRef, refOpts);
+        REQUIRE(chRef.hasMove);
+        REQUIRE(chRef.allOut);
+        const uint8_t expTier = das::classifyNnbCrisisTier20(chRef);
+        std::vector<das::NnbRelabelBellmanMove20> mvs;
+        const auto got = das::classifyAndLabelNnbBellman20(b, cp, nnbGrav, nnbDisc, tb, net, 0.10,
+                                                           k1Beam, k2Beam, t2K2, plRel, mvs);
+        REQUIRE(got.outcome == das::NnbRelabelOutcome::Kept);
+        CHECK(got.crisisTier == expTier);
+        REQUIRE(mvs.size() == static_cast<size_t>(plRef.count));
+        return got.crisisTier;
+      };
+
+      CHECK(checkNnbParity(startBoard, curPiece, nnbTbPly2, nnbNet, 4, 4, 2) == 1U);
+      CHECK(checkNnbParity(startBoard, curPiece, nnbTbPly3, nnbNet, 32, 32, 2) == 2U);
+      CHECK(checkNnbParity(startBoard, curPiece, nnbTbAllOut, nnbNet, 4, 4, 2) == 3U);
+
+      // Near-top-out board with negative-raw NNUE: terminal ply-1 move must receive
+      // SPAWN_DEATH_RAW_PENALTY so surviving negative-raw move wins Stage-1 raw tie-breaker.
+      uint16_t deadMixRows[das::BOARD_ROWS] = {};
+      for (int r = 3; r < das::BOARD_ROWS; ++r) {
+        deadMixRows[r] = 0x3F8U; // cols 0..2 open, cols 3..9 filled up to row 3
+      }
+      deadMixRows[2] = 0x300U;
+      const das::Board20 deadMixBoard = das::Board20::fromRows(deadMixRows);
+      das::TinyDasNet negNnbNet = nnbNet;
+      for (int p = 0; p < das::NUM_PIECES; ++p) {
+        negNnbNet.params[negNnbNet.offB3() + static_cast<size_t>(p)] = -5.0f;
+      }
+      // Verify the board indeed has both a terminal and a surviving ply-1 placement for piece O (1)
+      // or I (0), and insert a ply-3 TB hit reachable only from a surviving move.
+      das::findPlacements10Hz(deadMixBoard, 0, nnbGrav, pl1);
+      bool sawTerm = false;
+      bool sawSurv = false;
+      das::BoardKey survPly3Key{};
+      bool hasSurvPly3 = false;
+      for (int i = 0; i < pl1.count; ++i) {
+        das::applyPlacement20(deadMixBoard, 0, pl1.data[i].rot, pl1.data[i].x, pl1.data[i].y,
+                              nnbA1);
+        if (!das::anyPieceHasLegalMove10Hz(nnbA1, nnbGrav)) {
+          sawTerm = true;
+        } else {
+          sawSurv = true;
+          if (!hasSurvPly3) {
+            const das::Board20 sb1 = das::Board20::fromRows(nnbA1);
+            for (int p2 = 0; p2 < das::NUM_PIECES && !hasSurvPly3; ++p2) {
+              das::findPlacements10Hz(sb1, p2, nnbGrav, pl2);
+              for (int j = 0; j < pl2.count && !hasSurvPly3; ++j) {
+                das::applyPlacement20(sb1, p2, pl2.data[j].rot, pl2.data[j].x, pl2.data[j].y,
+                                      nnbA2);
+                const das::Board20 sb2 = das::Board20::fromRows(nnbA2);
+                for (int p3 = 0; p3 < das::NUM_PIECES && !hasSurvPly3; ++p3) {
+                  das::findPlacements10Hz(sb2, p3, nnbGrav, pl3);
+                  if (pl3.count > 0) {
+                    das::applyPlacement20(sb2, p3, pl3.data[0].rot, pl3.data[0].x, pl3.data[0].y,
+                                          nnbA3);
+                    if (das::encodeBoardKey(nnbA3, survPly3Key)) {
+                      hasSurvPly3 = true;
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+      REQUIRE(sawTerm);
+      REQUIRE(sawSurv);
+      REQUIRE(hasSurvPly3);
+      {
+        const auto tbDeadMix =
+            makeTinyNnbTb("nnb_dead_mix.tb.bin", {{distantKey, 4.0}, {survPly3Key, 6.0}});
+        // With k1 = 1, only Stage-1's winning move enters ply-3 beam; SPAWN_DEATH_RAW_PENALTY
+        // ensures the surviving move (raw ~ -5) beats the instant-death move (raw = -1000).
+        checkNnbParity(deadMixBoard, 0, tbDeadMix, negNnbNet, 1, 32, 2);
+      }
+    }
+  }
 }
 
 TEST_CASE("Weighted v3 gradient parity (0.5 / 3.25 / 0.0) and sampleDistillDatasetNnb20 1T == 4T "

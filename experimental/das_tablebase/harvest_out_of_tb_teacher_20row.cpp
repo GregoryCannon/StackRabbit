@@ -144,6 +144,9 @@ void printUsage(FILE *stream, const char *prog) {
       "                           (default 0 = exact 1-step Bellman; requires --tier2-ply3-k2 > "
       "0)\n"
       "  --allout-ply3-beam=K1xK2 Tier 2/3 ply-3 re-entry beam (default 4x4, 1<=K1,K2<=%d)\n"
+      "  --relabel-from=PATH      (SRTBV004/SRTBN002) Skip Phase A simulation and re-label an\n"
+      "                           existing SRDIGT02/01 dataset's crisis boards against (--tb, "
+      "--nn)\n"
       "  --exclude-keys-from=PATHS Exclude decision root boards appearing in 1..4 comma-separated\n"
       "                           SRDIGT03/02/01 teacher files (for board-disjoint val sets)\n"
       "  --prefix-tb=PATH         (SRTBS001 only) Stationary SRTBV004 for prefix warm-up\n"
@@ -318,6 +321,98 @@ struct MoveBellmanTmpNnb {
   bool fixed = false;
 };
 
+struct NnbEvalContexts {
+  EvalContext ctxStd{};
+  EvalContext ctxOutOfTb{};
+};
+
+NnbEvalContexts makeNnbEvalContexts(int level, const das::BackendContexts &bc) {
+  const int evalStartLines = stationaryEvalStartLines(level);
+  GameState gsStd{};
+  gsStd.level = level;
+  gsStd.lines = evalStartLines;
+  gsStd.numTrueHoles = 0;
+  GameState gsOutOfTb = gsStd;
+  gsOutOfTb.numTrueHoles = 1;
+  NnbEvalContexts out{};
+  out.ctxStd = getEvalContext(gsStd, bc.lookup, false, AGGRO);
+  out.ctxOutOfTb = getEvalContext(gsOutOfTb, bc.lookup, false, AGGRO);
+  return out;
+}
+
+void appendTier3RolloutsNnb(const das::Board20 &board, int curPiece, uint8_t crisisTier, int level,
+                            const das::StepDiscountTable20 &disc,
+                            const das::IndexedNnbTablebase &tb, const das::TinyDasNet &nn,
+                            const das::BackendContexts &bc, const EvalContext &ctxOutOfTb,
+                            const EvalContext &ctxStd, const HarvestTeacherConfig &cfg,
+                            std::vector<LockPlacement> &evalMoves, std::vector<int8_t> &seqBuf,
+                            das::OutOfTbTeacherDecisionRec &recOut,
+                            std::vector<das::OutOfTbTeacherMoveRec> &movesOut) {
+  if (crisisTier != 3U || cfg.rolloutN <= 0 || cfg.rolloutLen <= 0) {
+    return;
+  }
+  const int moveCount = static_cast<int>(movesOut.size());
+  recOut.hasRolloutQ = 1U;
+  seqBuf.resize(static_cast<size_t>(cfg.rolloutN) * static_cast<size_t>(cfg.rolloutLen));
+  das::Rng rrng(hashBoardPiece(board.rows(), curPiece));
+  for (int r = 0; r < cfg.rolloutN; ++r) {
+    int p = curPiece;
+    int8_t *row = &seqBuf[static_cast<size_t>(r) * static_cast<size_t>(cfg.rolloutLen)];
+    for (int t = 0; t < cfg.rolloutLen; ++t) {
+      p = rrng.sampleNextPiece(tb.rngMode(), p);
+      row[t] = static_cast<int8_t>(p);
+    }
+  }
+  const int evalStartLines = stationaryEvalStartLines(level);
+  for (int m = 0; m < moveCount; ++m) {
+    das::OutOfTbTeacherMoveRec &mr = movesOut[static_cast<size_t>(m)];
+    if ((mr.flags & (das::OUT_OF_TB_MOVE_FLAG_IN_TB | das::OUT_OF_TB_MOVE_FLAG_TERMINAL)) != 0U) {
+      mr.qRollout = mr.qBellman;
+      continue;
+    }
+    const double rew1 = das::REWARD_NORM_TETRIS[mr.linesCleared];
+    const double dFac1 = disc.f[mr.linesCleared];
+    const das::Board20 b1 = das::Board20::fromRows(mr.afterRows);
+    const GameState gs1 = das::board20ToGameState(b1, level, evalStartLines, bc, AGGRO);
+    double sumQ = 0.0;
+    for (int r = 0; r < cfg.rolloutN; ++r) {
+      const int8_t *seqPtr = &seqBuf[static_cast<size_t>(r) * static_cast<size_t>(cfg.rolloutLen)];
+      sumQ += runOneEvalRolloutNnb(gs1, rew1, dFac1, seqPtr, cfg.rolloutLen, level, evalStartLines,
+                                   ctxOutOfTb, ctxStd, tb, nn, disc, cfg.outMargin, evalMoves);
+    }
+    mr.qRollout = static_cast<float>(std::max(0.0, sumQ / static_cast<double>(cfg.rolloutN)));
+  }
+}
+
+void finalizeNnbDecisionMoves(const das::Board20 &board, int curPiece, uint8_t crisisTier,
+                              int level, const das::StepDiscountTable20 &disc,
+                              const das::IndexedNnbTablebase &tb, const das::TinyDasNet &nn,
+                              const das::BackendContexts &bc, const EvalContext &ctxOutOfTb,
+                              const EvalContext &ctxStd, const HarvestTeacherConfig &cfg,
+                              bool anyMoveHitTb, const std::vector<MoveBellmanTmpNnb> &tmpBuf,
+                              std::vector<LockPlacement> &evalMoves, std::vector<int8_t> &seqBuf,
+                              das::OutOfTbTeacherDecisionRec &recOut,
+                              std::vector<das::OutOfTbTeacherMoveRec> &movesOut) {
+  const int moveCount = static_cast<int>(movesOut.size());
+  float bestBellmanQ = 0.0f;
+  for (int m = 0; m < moveCount; ++m) {
+    das::OutOfTbTeacherMoveRec &mr = movesOut[static_cast<size_t>(m)];
+    const double rew = das::REWARD_NORM_TETRIS[mr.linesCleared];
+    const double dFac = disc.f[mr.linesCleared];
+    const MoveBellmanTmpNnb &tm = tmpBuf[static_cast<size_t>(m)];
+    const double cont =
+        tm.fixed ? tm.contGrounded : (anyMoveHitTb ? tm.contGrounded : tm.contNonNeg);
+    mr.contBellman = static_cast<float>(std::max(0.0, cont));
+    mr.qBellman = static_cast<float>(std::max(0.0, rew + dFac * cont));
+    if (m == 0 || mr.qBellman > bestBellmanQ) {
+      bestBellmanQ = mr.qBellman;
+    }
+  }
+  recOut.vParentBellman = bestBellmanQ;
+  appendTier3RolloutsNnb(board, curPiece, crisisTier, level, disc, tb, nn, bc, ctxOutOfTb, ctxStd,
+                         cfg, evalMoves, seqBuf, recOut, movesOut);
+}
+
 DAS_NN_NOINLINE void labelOutOfTbDecisionNnb(
     const PendingCapture &cap, int level, int gravity, const das::StepDiscountTable20 &disc,
     const das::IndexedNnbTablebase &tb, const das::TinyDasNet &nn, const das::BackendContexts &bc,
@@ -399,56 +494,64 @@ DAS_NN_NOINLINE void labelOutOfTbDecisionNnb(
     }
   }
 
-  float bestBellmanQ = 0.0f;
-  for (int m = 0; m < pl.count; ++m) {
-    das::OutOfTbTeacherMoveRec &mr = out.moves[static_cast<size_t>(m)];
-    const double rew = das::REWARD_NORM_TETRIS[mr.linesCleared];
-    const double dFac = disc.f[mr.linesCleared];
-    const MoveBellmanTmpNnb &tm = tmpBuf[static_cast<size_t>(m)];
-    const double cont =
-        tm.fixed ? tm.contGrounded : (anyMoveHitTb ? tm.contGrounded : tm.contNonNeg);
-    mr.contBellman = static_cast<float>(std::max(0.0, cont));
-    mr.qBellman = static_cast<float>(std::max(0.0, rew + dFac * cont));
-    if (m == 0 || mr.qBellman > bestBellmanQ) {
-      bestBellmanQ = mr.qBellman;
-    }
-  }
-  out.rec.vParentBellman = bestBellmanQ;
+  finalizeNnbDecisionMoves(board, curPiece, cap.crisisTier, level, disc, tb, nn, bc, ctxOutOfTb,
+                           ctxStd, cfg, anyMoveHitTb, tmpBuf, evalMoves, seqBuf, out.rec,
+                           out.moves);
+}
 
-  if (cap.crisisTier == 3U && cfg.rolloutN > 0 && cfg.rolloutLen > 0) {
-    out.rec.hasRolloutQ = 1U;
-    seqBuf.resize(static_cast<size_t>(cfg.rolloutN) * static_cast<size_t>(cfg.rolloutLen));
-    das::Rng rrng(hashBoardPiece(board.rows(), curPiece));
-    for (int r = 0; r < cfg.rolloutN; ++r) {
-      int p = curPiece;
-      int8_t *row = &seqBuf[static_cast<size_t>(r) * static_cast<size_t>(cfg.rolloutLen)];
-      for (int t = 0; t < cfg.rolloutLen; ++t) {
-        p = rrng.sampleNextPiece(tb.rngMode(), p);
-        row[t] = static_cast<int8_t>(p);
-      }
-    }
-    const int evalStartLines = stationaryEvalStartLines(level);
-    for (int m = 0; m < pl.count; ++m) {
-      das::OutOfTbTeacherMoveRec &mr = out.moves[static_cast<size_t>(m)];
-      if ((mr.flags & (das::OUT_OF_TB_MOVE_FLAG_IN_TB | das::OUT_OF_TB_MOVE_FLAG_TERMINAL)) != 0U) {
-        mr.qRollout = mr.qBellman;
-        continue;
-      }
-      const double rew1 = das::REWARD_NORM_TETRIS[mr.linesCleared];
-      const double dFac1 = disc.f[mr.linesCleared];
-      const das::Board20 b1 = das::Board20::fromRows(mr.afterRows);
-      const GameState gs1 = das::board20ToGameState(b1, level, evalStartLines, bc, AGGRO);
-      double sumQ = 0.0;
-      for (int r = 0; r < cfg.rolloutN; ++r) {
-        const int8_t *seqPtr =
-            &seqBuf[static_cast<size_t>(r) * static_cast<size_t>(cfg.rolloutLen)];
-        sumQ +=
-            runOneEvalRolloutNnb(gs1, rew1, dFac1, seqPtr, cfg.rolloutLen, level, evalStartLines,
-                                 ctxOutOfTb, ctxStd, tb, nn, disc, cfg.outMargin, evalMoves);
-      }
-      mr.qRollout = static_cast<float>(std::max(0.0, sumQ / static_cast<double>(cfg.rolloutN)));
-    }
+// Fused NNB relabel classifier + Bellman labeler delegating core classification/Bellman math to
+// `das::classifyAndLabelNnbBellman20`, followed by optional Tier 3 Eval-AGGRO paired rollouts.
+DAS_NN_NOINLINE void classifyAndLabelNnbForRelabel(
+    const das::OutOfTbTeacherDecisionRec &src, int level, int gravity,
+    const das::StepDiscountTable20 &disc, const das::IndexedNnbTablebase &tb,
+    const das::TinyDasNet &nn, const das::BackendContexts &bc, const EvalContext &ctxOutOfTb,
+    const EvalContext &ctxStd, const HarvestTeacherConfig &cfg, das::PlacementList &pl,
+    std::vector<LockPlacement> &evalMoves, std::vector<int8_t> &seqBuf,
+    std::vector<das::NnbRelabelBellmanMove20> &bellmanMoves, das::RelabelSlot &slot) {
+  const das::Board20 board = das::Board20::fromRows(src.rows);
+  const int curPiece = static_cast<int>(src.curPiece);
+  const das::NnbRelabelBellmanResult20 rel = das::classifyAndLabelNnbBellman20(
+      board, curPiece, gravity, disc, tb, nn, cfg.outMargin, cfg.ply3BeamK1, cfg.ply3BeamK2,
+      cfg.tier2Ply3K2, pl, bellmanMoves);
+  if (rel.outcome == das::NnbRelabelOutcome::SkippedInTb) {
+    slot.status = das::RelabelSlotStatus::SkippedInTb;
+    return;
   }
+  if (rel.outcome != das::NnbRelabelOutcome::Kept || bellmanMoves.empty()) {
+    slot.status = das::RelabelSlotStatus::SkippedUnplayable;
+    return;
+  }
+
+  slot.rec = {};
+  std::memcpy(slot.rec.rows, board.rows(), sizeof(slot.rec.rows));
+  slot.rec.moveCount = static_cast<uint16_t>(bellmanMoves.size());
+  slot.rec.curPiece = src.curPiece;
+  slot.rec.nextPiece = -1;
+  slot.rec.dasCharge = static_cast<int8_t>(das::DAS_MAX_CHARGE);
+  slot.rec.crisisTier = rel.crisisTier;
+  slot.rec.hasRolloutQ = 0U;
+  slot.rec.lines = 0U;
+  slot.rec.sourceGame = src.sourceGame;
+  slot.rec.vParentBellman = rel.vParentBellman;
+
+  slot.moves.resize(bellmanMoves.size());
+  for (size_t m = 0; m < bellmanMoves.size(); ++m) {
+    const auto &bm = bellmanMoves[m];
+    auto &mr = slot.moves[m];
+    mr = {};
+    std::memcpy(mr.afterRows, bm.afterRows, sizeof(mr.afterRows));
+    mr.linesCleared = bm.linesCleared;
+    mr.flags = bm.isTerminal
+                   ? (das::OUT_OF_TB_MOVE_FLAG_TERMINAL | das::OUT_OF_TB_MOVE_FLAG_SUPERVISED)
+                   : das::OUT_OF_TB_MOVE_FLAG_SUPERVISED;
+    mr.endingDasBucket = 0U;
+    mr.contBellman = bm.contBellman;
+    mr.qBellman = bm.qBellman;
+  }
+
+  appendTier3RolloutsNnb(board, curPiece, rel.crisisTier, level, disc, tb, nn, bc, ctxOutOfTb,
+                         ctxStd, cfg, evalMoves, seqBuf, slot.rec, slot.moves);
+  slot.status = das::RelabelSlotStatus::Kept;
 }
 
 int runHarvestNnb(const das::IndexedNnbTablebase &tb, const das::TinyDasNet &nn,
@@ -463,15 +566,9 @@ int runHarvestNnb(const das::IndexedNnbTablebase &tb, const das::TinyDasNet &nn,
   const auto disc = das::StepDiscountTable20::make(gamma, discMode);
   const das::BackendContexts bc = das::BackendContexts::make10Hz();
 
-  const int evalStartLines = stationaryEvalStartLines(level);
-  GameState gsStd{};
-  gsStd.level = level;
-  gsStd.lines = evalStartLines;
-  gsStd.numTrueHoles = 0;
-  GameState gsOutOfTb = gsStd;
-  gsOutOfTb.numTrueHoles = 1;
-  const EvalContext ctxStd = getEvalContext(gsStd, bc.lookup, false, AGGRO);
-  const EvalContext ctxOutOfTb = getEvalContext(gsOutOfTb, bc.lookup, false, AGGRO);
+  const NnbEvalContexts evalCtxs = makeNnbEvalContexts(level, bc);
+  const EvalContext &ctxStd = evalCtxs.ctxStd;
+  const EvalContext &ctxOutOfTb = evalCtxs.ctxOutOfTb;
 
   int tierQuota[4] = {};
   computeTierQuotas(cfg.numDecisions, tierQuota);
@@ -547,10 +644,7 @@ int runHarvestNnb(const das::IndexedNnbTablebase &tb, const das::TinyDasNet &nn,
               && pl.count >= 2
               && capturedInGame < cfg.maxPerGame
               && (step - lastCapStep) >= cfg.minPieceSpacing) {
-            uint8_t tier = 1U;
-            if (ch.usedPly2 && !ch.ply2HasTbBranch) {
-              tier = (ch.usedPly3 && !ch.ply3HasTbBranch) ? 3U : 2U;
-            }
+            const uint8_t tier = das::classifyNnbCrisisTier20(ch);
             if (needTier[tier]
                 && (excludeKeys == nullptr || !excludeKeys->containsRows(board.rows()))) {
               PendingCapture pc{};
@@ -661,6 +755,120 @@ int runHarvestNnb(const das::IndexedNnbTablebase &tb, const das::TinyDasNet &nn,
          "(rolloutN=%d L=%u)\n",
          tierGot[1], tierGot[2], cfg.tier2Ply3K2, tierGot[3], cfg.rolloutN, effRolloutLen);
   return finalizeHarvestExitCode(ds, cfg, hitMoveCap);
+}
+
+int runRelabelNnb(const std::string &relabelFromPath, const das::IndexedNnbTablebase &tb,
+                  const das::TinyDasNet &nn, const HarvestTeacherConfig &cfg,
+                  const das::OutOfTbBoardKeySet *excludeKeys = nullptr) {
+  const auto t0 = std::chrono::steady_clock::now();
+  std::string err;
+  das::OutOfTbTeacherDataset srcDs;
+  if (!das::loadOutOfTbTeacherDataset(relabelFromPath, srcDs, &err)) {
+    fprintf(stderr, "Error loading --relabel-from '%s': %s\n", relabelFromPath.c_str(),
+            err.c_str());
+    return 1;
+  }
+  // Source move payloads are unused during relabeling; drop immediately to avoid 2x-3x RAM overlap.
+  std::vector<das::OutOfTbTeacherMoveRec>().swap(srcDs.moves);
+
+  if (srcDs.isFiniteHorizon()) {
+    fprintf(stderr, "Error: --relabel-from source is finite-horizon SRDIGT03 (expected stationary "
+                    "SRDIGT02/01)\n");
+    return 1;
+  }
+  if (!das::outOfTbTeacherHeaderMatchesNnbTbForRelabel(srcDs.header, tb.header(), &err,
+                                                       "--relabel-from")) {
+    fprintf(stderr, "Error: %s\n", err.c_str());
+    return 1;
+  }
+  if (srcDs.decisions.empty()) {
+    fprintf(stderr, "Error: --relabel-from '%s' has 0 decisions\n", relabelFromPath.c_str());
+    return 1;
+  }
+  const size_t nSrc = srcDs.decisions.size();
+  if (static_cast<uint64_t>(nSrc) > das::OUT_OF_TB_TEACHER_MAX_DECISIONS) {
+    fprintf(stderr, "Error: --relabel-from '%s' exceeds OUT_OF_TB_TEACHER_MAX_DECISIONS\n",
+            relabelFromPath.c_str());
+    return 1;
+  }
+  for (size_t idx = 0; idx < nSrc; ++idx) {
+    const auto &d = srcDs.decisions[idx];
+    if (d.curPiece < 0 || d.curPiece >= das::NUM_PIECES) {
+      fprintf(stderr, "Error: --relabel-from decision %zu has out-of-range curPiece\n", idx);
+      return 1;
+    }
+    if (!das::validateOutOfTbTeacherRows(d.rows, "decision", idx, &err)) {
+      fprintf(stderr, "Error: %s\n", err.c_str());
+      return 1;
+    }
+  }
+
+  const int level = tb.level();
+  const int gravity = das::getGravity20(level);
+  const das::RngMode rngMode = tb.rngMode();
+  const double gamma = tb.gamma();
+  const das::DiscountMode discMode = tb.discountMode();
+  const auto disc = das::StepDiscountTable20::make(gamma, discMode);
+  const das::BackendContexts bc = das::BackendContexts::make10Hz();
+  const NnbEvalContexts evalCtxs = makeNnbEvalContexts(level, bc);
+
+  struct alignas(128) NnbWorkerScratch {
+    das::PlacementList pl{};
+    std::vector<LockPlacement> evalMoves;
+    std::vector<int8_t> seqBuf;
+    std::vector<das::NnbRelabelBellmanMove20> bellmanMoves;
+  };
+  const size_t scratchThreads =
+      static_cast<size_t>(das::detail::relabelWorkerThreads(nSrc, cfg.threads));
+  std::vector<NnbWorkerScratch> scratches(scratchThreads);
+
+  das::RelabelOutOfTbTeacherResult res{};
+  das::detail::runParallelRelabelBatches(
+      srcDs, cfg.threads, excludeKeys, res,
+      [&](int tid, const das::OutOfTbTeacherDecisionRec &src, das::RelabelSlot &slot) {
+        NnbWorkerScratch &ws = scratches[static_cast<size_t>(tid)];
+        classifyAndLabelNnbForRelabel(src, level, gravity, disc, tb, nn, bc, evalCtxs.ctxOutOfTb,
+                                      evalCtxs.ctxStd, cfg, ws.pl, ws.evalMoves, ws.seqBuf,
+                                      ws.bellmanMoves, slot);
+      });
+
+  if (res.dataset.decisions.empty()) {
+    fprintf(stderr,
+            "Error: --relabel-from produced 0 out-of-TB NNB decisions against target TB "
+            "(skippedInTb=%zu, skippedExcluded=%zu, skippedUnplayable=%zu)\n",
+            res.skippedInTb, res.skippedExcluded, res.skippedUnplayable);
+    return 1;
+  }
+
+  const uint32_t effRolloutLen = static_cast<uint32_t>(cfg.rolloutN > 0 ? cfg.rolloutLen : 0);
+  res.dataset.header = das::makeOutOfTbTeacherHeaderNnb(
+      static_cast<uint32_t>(res.dataset.decisions.size()),
+      static_cast<uint32_t>(res.dataset.moves.size()), level, rngMode, discMode, gamma,
+      srcDs.header.harvestSeed, effRolloutLen, static_cast<uint32_t>(cfg.rolloutN));
+
+  if (!das::writeOutOfTbTeacherDataset(cfg.outPath, res.dataset, &err)) {
+    fprintf(stderr, "Error saving SRDIGT02: %s\n", err.c_str());
+    return 1;
+  }
+
+  const double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+  printf("Relabeled %zu/%zu NNB out-of-TB teacher decisions (%zu moves, skippedInTb=%zu, "
+         "skippedExcluded=%zu, skippedUnplayable=%zu) -> %s in %.2fs (gamma=%.5f [%s]):\n",
+         res.dataset.decisions.size(), nSrc, res.dataset.moves.size(), res.skippedInTb,
+         res.skippedExcluded, res.skippedUnplayable, cfg.outPath.c_str(), sec, gamma,
+         das::discountModeName(discMode));
+  printf("  tiers: T1(allOut/TB2)=%d | T2(DM/TB3)=%d (ply3K2=%d) | T3(TripleMiss)=%d "
+         "(rolloutN=%d L=%u)\n",
+         res.tierGot[1], res.tierGot[2], cfg.tier2Ply3K2, res.tierGot[3], cfg.rolloutN,
+         effRolloutLen);
+  if (res.hitMoveCap) {
+    fprintf(stderr,
+            "Warning: hit OUT_OF_TB_TEACHER_MAX_MOVES (%llu) with %zu/%zu decisions (saved)\n",
+            static_cast<unsigned long long>(das::OUT_OF_TB_TEACHER_MAX_MOVES),
+            res.dataset.decisions.size(), nSrc);
+    return 2;
+  }
+  return 0;
 }
 
 // ---------------- NB RT Pure-Bellman Harvester (SRTBV004 + DasRtMoveTables) ----------------
@@ -896,6 +1104,58 @@ int runHarvestRt(const das::IndexedDasRtTablebase &tb, const das::TinyDasNet &nn
   return finalizeHarvestExitCode(ds, cfg, hitMoveCap);
 }
 
+int runRelabelRt(const std::string &relabelFromPath, const das::IndexedDasRtTablebase &tb,
+                 const das::TinyDasNet &nn, const HarvestTeacherConfig &cfg,
+                 const das::OutOfTbBoardKeySet *excludeKeys = nullptr) {
+  const auto t0 = std::chrono::steady_clock::now();
+  std::string err;
+  das::OutOfTbTeacherDataset srcDs;
+  if (!das::loadOutOfTbTeacherDataset(relabelFromPath, srcDs, &err)) {
+    fprintf(stderr, "Error loading --relabel-from '%s': %s\n", relabelFromPath.c_str(),
+            err.c_str());
+    return 1;
+  }
+  // Source move payloads are unused during relabeling; drop immediately to avoid 2x-3x RAM overlap.
+  std::vector<das::OutOfTbTeacherMoveRec>().swap(srcDs.moves);
+
+  das::RelabelOutOfTbTeacherRtConfig relCfg{};
+  relCfg.outMargin = cfg.outMargin;
+  relCfg.tier2Ply3K2 = cfg.tier2Ply3K2;
+  relCfg.ply3BeamK1 = cfg.ply3BeamK1;
+  relCfg.ply3BeamK2 = cfg.ply3BeamK2;
+  relCfg.threads = cfg.threads;
+
+  const das::RelabelOutOfTbTeacherResult res =
+      das::relabelOutOfTbTeacherRt20(srcDs, tb, nn, relCfg, excludeKeys);
+  if (!res.ok) {
+    fprintf(stderr, "Error: %s\n", res.error.c_str());
+    return 1;
+  }
+  if (!das::writeOutOfTbTeacherDataset(cfg.outPath, res.dataset, &err)) {
+    fprintf(stderr, "Error saving SRDIGT02: %s\n", err.c_str());
+    return 1;
+  }
+
+  const double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+  printf("Relabeled %zu/%zu NB RT out-of-TB teacher decisions (%zu moves, skippedInTb=%zu, "
+         "skippedExcluded=%zu, skippedUnplayable=%zu) -> %s in %.2fs (rt=%u, K=%d, gamma=%.5f "
+         "[%s]):\n",
+         res.dataset.decisions.size(), srcDs.decisions.size(), res.dataset.moves.size(),
+         res.skippedInTb, res.skippedExcluded, res.skippedUnplayable, cfg.outPath.c_str(), sec,
+         tb.header().reactionTimeFrames, tb.numDasBuckets(), tb.gamma(),
+         das::discountModeName(tb.discountMode()));
+  printf("  tiers: T1(allOut/TB2)=%d | T2(DM/TB3)=%d | T3(TripleMiss)=%d (2stepK2=%d)\n",
+         res.tierGot[1], res.tierGot[2], res.tierGot[3], cfg.tier2Ply3K2);
+  if (res.hitMoveCap) {
+    fprintf(stderr,
+            "Warning: hit OUT_OF_TB_TEACHER_MAX_MOVES (%llu) with %zu/%zu decisions (saved)\n",
+            static_cast<unsigned long long>(das::OUT_OF_TB_TEACHER_MAX_MOVES),
+            res.dataset.decisions.size(), srcDs.decisions.size());
+    return 2;
+  }
+  return 0;
+}
+
 // ---------------- Finite-Horizon NB RT Pure-Bellman Harvester (SRTBS001 -> SRDIGT03) ------------
 
 int runHarvestFhRt(const das::IndexedFhDasTablebase &fhTb, const das::FhBoundaryEnsemble &ensemble,
@@ -967,10 +1227,15 @@ int main(int argc, char **argv) {
   std::string tbPath;
   std::vector<std::string> nnPaths;
   std::vector<std::string> excludePaths;
+  std::string relabelFromPath;
   std::string prefixTbPath;
   std::string prefixNnPath;
   HarvestTeacherConfig cfg{};
+  bool hasNumDecisions = false;
+  bool hasMaxGames = false;
   bool hasMaxLines = false;
+  bool hasMinSpacing = false;
+  bool hasExploreFrac = false;
   bool hasExploreEps = false;
   bool hasMaxPerBand = false;
   bool hasOffPolicyFrac = false;
@@ -980,6 +1245,7 @@ int main(int argc, char **argv) {
   bool hasRolloutLen = false;
   bool hasPrefixOptFlag = false;
   bool hasPrefixMargin = false;
+  bool hasSeed = false;
   int threads = 0;
   std::unordered_set<std::string> seenFlags;
 
@@ -1000,6 +1266,13 @@ int main(int argc, char **argv) {
       if (!markUniqueFlag(seenFlags, "--nn")
           || !parseCommaPathList(val, "--nn", static_cast<size_t>(das::FH_MAX_BOUNDARY_ENSEMBLE),
                                  nnPaths)) {
+        return 1;
+      }
+      continue;
+    }
+    if (tryPrefix(arg, "--relabel-from=", val)) {
+      if (!markUniqueFlag(seenFlags, "--relabel-from")
+          || !parseNonEmptyPath(val, "--relabel-from", relabelFromPath)) {
         return 1;
       }
       continue;
@@ -1028,6 +1301,7 @@ int main(int argc, char **argv) {
                 static_cast<unsigned long long>(das::OUT_OF_TB_TEACHER_MAX_DECISIONS));
         return 1;
       }
+      hasNumDecisions = true;
       continue;
     }
     if (tryPrefix(arg, "--max-games=", val)) {
@@ -1038,6 +1312,7 @@ int main(int argc, char **argv) {
         fprintf(stderr, "Error: invalid --max-games (expected positive integer)\n");
         return 1;
       }
+      hasMaxGames = true;
       continue;
     }
     if (tryPrefix(arg, "--max-lines=", val)) {
@@ -1081,6 +1356,7 @@ int main(int argc, char **argv) {
         fprintf(stderr, "Error: invalid --min-spacing (expected integer >= 1)\n");
         return 1;
       }
+      hasMinSpacing = true;
       continue;
     }
     if (tryPrefix(arg, "--explore-frac=", val)) {
@@ -1093,6 +1369,7 @@ int main(int argc, char **argv) {
         fprintf(stderr, "Error: invalid --explore-frac (expected in [0, 1])\n");
         return 1;
       }
+      hasExploreFrac = true;
       continue;
     }
     if (tryPrefix(arg, "--explore-eps=", val)) {
@@ -1261,6 +1538,7 @@ int main(int argc, char **argv) {
         fprintf(stderr, "Error: invalid --seed (expected uint64)\n");
         return 1;
       }
+      hasSeed = true;
       continue;
     }
     if (tryPrefix(arg, "--threads=", val)) {
@@ -1290,7 +1568,30 @@ int main(int argc, char **argv) {
     fprintf(stderr, "Error: --prefix-margin requires --prefix-nn\n");
     return 1;
   }
+  if (!relabelFromPath.empty()
+      && (hasNumDecisions
+          || hasMaxGames
+          || hasMaxLines
+          || cfg.hasExplicitMaxPerGame
+          || hasMaxPerBand
+          || hasMinSpacing
+          || hasExploreFrac
+          || hasExploreEps
+          || hasOffPolicyFrac
+          || hasTier4Ply3
+          || hasAllOutMargin
+          || !prefixTbPath.empty()
+          || hasPrefixOptFlag
+          || hasSeed)) {
+    fprintf(stderr,
+            "Error: --relabel-from is mutually exclusive with harvest simulation/quota and FH-only "
+            "flags (--num-decisions, --max-games, --max-lines, --max-per-game, --max-per-band, "
+            "--min-spacing, --explore-frac, --explore-eps, --off-policy-frac, --tier4-ply3, "
+            "--allout-margin, --prefix-*, --seed)\n");
+    return 1;
+  }
   bool outAlias = das::detail::isSameFilePath(cfg.outPath, tbPath)
+                  || das::detail::isSameFilePath(cfg.outPath, relabelFromPath)
                   || das::detail::isSameFilePath(cfg.outPath, prefixTbPath)
                   || das::detail::isSameFilePath(cfg.outPath, prefixNnPath);
   for (const auto &p : nnPaths) {
@@ -1298,10 +1599,14 @@ int main(int argc, char **argv) {
   }
   for (const auto &p : excludePaths) {
     outAlias = outAlias || das::detail::isSameFilePath(cfg.outPath, p);
+    if (!relabelFromPath.empty() && das::detail::isSameFilePath(relabelFromPath, p)) {
+      fprintf(stderr, "Error: --relabel-from must not alias --exclude-keys-from\n");
+      return 1;
+    }
   }
   if (outAlias) {
-    fprintf(stderr, "Error: --out must not alias --tb, --nn, --exclude-keys-from, --prefix-tb, or "
-                    "--prefix-nn\n");
+    fprintf(stderr, "Error: --out must not alias --tb, --nn, --relabel-from, --exclude-keys-from, "
+                    "--prefix-tb, or --prefix-nn\n");
     return 1;
   }
   if (threads == 0) {
@@ -1329,6 +1634,11 @@ int main(int argc, char **argv) {
     fprintf(stderr,
             "Error: unsupported --tb magic in '%s' (expected SRTBS001, SRTBV004, or SRTBN002)\n",
             tbPath.c_str());
+    return 1;
+  }
+  if (isFhTb && !relabelFromPath.empty()) {
+    fprintf(stderr,
+            "Error: --relabel-from supports stationary SRTBV004 and SRTBN002 tablebases only\n");
     return 1;
   }
   if (!isFhTb && (!prefixTbPath.empty() || hasPrefixOptFlag)) {
@@ -1526,6 +1836,9 @@ int main(int argc, char **argv) {
     if (!hasMaxLines) {
       cfg.maxLines = (tb.level() == 18) ? 130 : 100;
     }
+    if (!relabelFromPath.empty()) {
+      return runRelabelNnb(relabelFromPath, tb, nn, cfg, excludePtr);
+    }
     return runHarvestNnb(tb, nn, cfg, excludePtr);
   }
 
@@ -1568,6 +1881,9 @@ int main(int argc, char **argv) {
   }
   if (!hasMaxLines) {
     cfg.maxLines = (tb.level() == 18) ? 130 : 100;
+  }
+  if (!relabelFromPath.empty()) {
+    return runRelabelRt(relabelFromPath, tb, nn, cfg, excludePtr);
   }
   return runHarvestRt(tb, nn, cfg, excludePtr);
 }

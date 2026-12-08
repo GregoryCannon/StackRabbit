@@ -1280,6 +1280,207 @@ inline void sampleDistillDatasetNnb20(const IndexedNnbTablebase &tb, const TinyD
   }
 }
 
+// ---------------- Fused NNB Out-of-TB Relabel Classifier & Pure-Bellman Labeler ----------------
+
+enum class NnbRelabelOutcome : uint8_t {
+  Unplayable = 0,
+  SkippedInTb = 1,
+  Kept = 2,
+};
+
+struct NnbRelabelBellmanMove20 {
+  uint16_t afterRows[BOARD_ROWS] = {};
+  uint8_t linesCleared = 0U;
+  bool isTerminal = false;
+  double contGrounded = 0.0;
+  double contNonNeg = 0.0;
+  float contBellman = 0.0f;
+  float qBellman = 0.0f;
+};
+
+struct NnbRelabelBellmanResult20 {
+  NnbRelabelOutcome outcome = NnbRelabelOutcome::Unplayable;
+  uint8_t crisisTier = 0U;
+  float vParentBellman = 0.0f;
+};
+
+inline uint8_t classifyNnbCrisisTier20(const HybridNnbChoice20 &ch) noexcept {
+  if (ch.usedPly2 && !ch.ply2HasTbBranch) {
+    return (ch.usedPly3 && !ch.ply3HasTbBranch) ? 3U : 2U;
+  }
+  return 1U;
+}
+
+// Single-pass NNB relabel classifier + pure-Bellman labeler (bit-exact parity with
+// `chooseHybridNnbMove20` + 1-ply/2-ply-beam Bellman labeling):
+//   - Checks ply-1 TB hits once (returning SkippedInTb with zero NNUE evals if any hit).
+//   - Runs Stage-1 2-ply expectimax once for both Tier 1/2/3 classification (preserving
+//     `SPAWN_DEATH_RAW_PENALTY` on terminal ply-1 moves for exact raw tie-breaking) and Tier 1/3
+//     Bellman labels.
+//   - Runs `evalPostLockExpectimax2PlyBeam` only when classified as Tier 2 with `tier2Ply3K2 > 0`.
+template <typename NnbTbType>
+inline NnbRelabelBellmanResult20 classifyAndLabelNnbBellman20(
+    const Board20 &board, int curPiece, int gravity, const StepDiscountTable20 &disc,
+    const NnbTbType &tb, const TinyDasNet &nn, double outMargin, int ply3BeamK1, int ply3BeamK2,
+    int tier2Ply3K2, PlacementList &pl, std::vector<NnbRelabelBellmanMove20> &movesOut) {
+  NnbRelabelBellmanResult20 out{};
+  movesOut.clear();
+  if (!tb.isLoaded() || !nn.isLoaded() || curPiece < 0 || curPiece >= NUM_PIECES) {
+    return out;
+  }
+  findPlacements10Hz(board, curPiece, gravity, pl);
+  if (pl.count < 2) {
+    return out;
+  }
+
+  movesOut.resize(static_cast<size_t>(pl.count));
+  uint16_t afterRows[BOARD_ROWS];
+  for (int m = 0; m < pl.count; ++m) {
+    const CompactPlacement &p = pl.data[m];
+    const uint8_t lc = applyPlacement20(board, curPiece, p.rot, p.x, p.y, afterRows);
+    const int sr =
+        (lc == 0)
+            ? std::max(0, std::min(static_cast<int>(board.topNonEmptyRow), static_cast<int>(p.y)))
+            : 0;
+    BoardKey ak{};
+    if (encodeBoardKey(afterRows, ak, sr) && tb.findBoardId(ak) != INVALID_BOARD_ID) {
+      out.outcome = NnbRelabelOutcome::SkippedInTb;
+      movesOut.clear();
+      return out;
+    }
+    auto &mv = movesOut[static_cast<size_t>(m)];
+    mv = {};
+    std::memcpy(mv.afterRows, afterRows, sizeof(mv.afterRows));
+    mv.linesCleared = lc;
+  }
+
+  HybridNnbOptions20 searchOpts{};
+  searchOpts.allOutPly2TopK = ALL_OUT_PLY2_ALL_MOVES;
+  searchOpts.allOutPly3BeamK1 = ply3BeamK1;
+  searchOpts.allOutPly3BeamK2 = ply3BeamK2;
+  detail::HybridSearchCtx20<NnbTbType> ctx{};
+  ctx.disc = disc;
+  ctx.tb = &tb;
+  ctx.nn = &nn;
+  ctx.opts = &searchOpts;
+  ctx.clampedMargin = std::max(0.0, outMargin);
+  ctx.gravity = gravity;
+  ctx.modelRng = tb.rngMode();
+  ctx.hasTb = true;
+  ctx.hasNn = true;
+  ctx.needKey = true;
+  ctx.finiteMargin = true;
+
+  const int k1Cap = std::min(pl.count, std::min(std::max(1, ply3BeamK1), MAX_PLY3_BEAM_K1));
+  const int k2Cap = std::min(std::max(1, ply3BeamK2), MAX_PLY3_BEAM_K2);
+  detail::PlyCandWinner20 topG[MAX_PLY3_BEAM_K1];
+  detail::PlyNonNegCand20 topNN[MAX_PLY3_BEAM_K1];
+  uint16_t stage1Idxs[MAX_PLY3_BEAM_K1];
+  int topGCount = 0;
+  int topNNCount = 0;
+
+  bool anyCandHitTb2 = false;
+  detail::PlyCandWinner20 bestG = detail::PlyCandWinner20::worst();
+  detail::PlyCandWinner20 bestNN = detail::PlyCandWinner20::worst();
+
+  for (int m = 0; m < pl.count; ++m) {
+    auto &mv = movesOut[static_cast<size_t>(m)];
+    const double rew1 = REWARD_NORM_TETRIS[mv.linesCleared];
+    const double dFac1 = disc.f[mv.linesCleared];
+    detail::PostLockExpectimax20 ex{};
+    if (!anyPieceHasLegalMove10Hz(mv.afterRows, gravity)) {
+      mv.isTerminal = true;
+      mv.contGrounded = 0.0;
+      mv.contNonNeg = 0.0;
+      for (int n = 0; n < NUM_PIECES; ++n) {
+        const double wn = pieceTransitionProb(ctx.modelRng, curPiece, n);
+        if (wn > 0.0) {
+          ex.expRaw += wn * detail::SPAWN_DEATH_RAW_PENALTY;
+        }
+      }
+    } else {
+      const Board20 b1 = Board20::fromRows(mv.afterRows);
+      ex = detail::evalPostLockExpectimax1Ply(b1, curPiece, ctx);
+      mv.contGrounded = std::max(0.0, ex.expGrounded);
+      mv.contNonNeg = std::max(0.0, ex.expNonNeg);
+    }
+    const detail::PlyCandWinner20 cand{rew1 + dFac1 * ex.expGrounded, rew1 + dFac1 * ex.expNonNeg,
+                                       rew1 + dFac1 * ex.expRaw,      m,
+                                       static_cast<uint16_t>(m),      ex.anyBestTb};
+    if (ex.anyBestTb) {
+      anyCandHitTb2 = true;
+    }
+    if (m == 0 || detail::betterPlyGrounded20(cand, bestG)) {
+      bestG = cand;
+    }
+    if (m == 0 || detail::betterPlyNonNeg20(cand, bestNN)) {
+      bestNN = cand;
+    }
+    detail::insertTopK20(topG, topGCount, k1Cap, cand, detail::strictBetterPlyGrounded20);
+    detail::insertTopK20(
+        topNN, topNNCount, k1Cap,
+        detail::PlyNonNegCand20{cand.nonNeg, cand.raw, static_cast<uint16_t>(m), cand.rank},
+        detail::strictBetterPlyNonNeg20);
+  }
+
+  const detail::PlyCandWinner20 &win = anyCandHitTb2 ? bestG : bestNN;
+  uint8_t tier = 1U;
+  if (!win.hitTb) {
+    const uint16_t winIdx = static_cast<uint16_t>(win.idx);
+    const int srcCount = anyCandHitTb2 ? topGCount : topNNCount;
+    int outCount = 0;
+    stage1Idxs[outCount++] = winIdx;
+    for (int i = 0; i < srcCount && outCount < k1Cap; ++i) {
+      const uint16_t candIdx = anyCandHitTb2 ? static_cast<uint16_t>(topG[i].idx) : topNN[i].idx;
+      if (candIdx != winIdx) {
+        stage1Idxs[outCount++] = candIdx;
+      }
+    }
+    HybridNnbChoice20 ply3Choice{};
+    ply3Choice.usedPly2 = true;
+    ply3Choice.ply2HasTbBranch = false;
+    detail::refineAllOutMovePly3Beam(board, curPiece, ctx, pl, stage1Idxs, outCount, k2Cap,
+                                     ply3Choice);
+    tier = classifyNnbCrisisTier20(ply3Choice);
+  }
+
+  bool anyMoveHitTb = anyCandHitTb2;
+  if (tier == 2U && tier2Ply3K2 > 0) {
+    anyMoveHitTb = false;
+    for (int m = 0; m < pl.count; ++m) {
+      auto &mv = movesOut[static_cast<size_t>(m)];
+      if (mv.isTerminal) {
+        continue;
+      }
+      const Board20 b1 = Board20::fromRows(mv.afterRows);
+      const auto ex = detail::evalPostLockExpectimax2PlyBeam(b1, curPiece, ctx, tier2Ply3K2);
+      mv.contGrounded = std::max(0.0, ex.expGrounded);
+      mv.contNonNeg = std::max(0.0, ex.expNonNeg);
+      if (ex.anyBestTb) {
+        anyMoveHitTb = true;
+      }
+    }
+  }
+
+  float bestBellmanQ = 0.0f;
+  for (int m = 0; m < pl.count; ++m) {
+    auto &mv = movesOut[static_cast<size_t>(m)];
+    const double rew = REWARD_NORM_TETRIS[mv.linesCleared];
+    const double dFac = disc.f[mv.linesCleared];
+    const double cont = mv.isTerminal ? 0.0 : (anyMoveHitTb ? mv.contGrounded : mv.contNonNeg);
+    mv.contBellman = static_cast<float>(std::max(0.0, cont));
+    mv.qBellman = static_cast<float>(std::max(0.0, rew + dFac * cont));
+    if (m == 0 || mv.qBellman > bestBellmanQ) {
+      bestBellmanQ = mv.qBellman;
+    }
+  }
+
+  out.outcome = NnbRelabelOutcome::Kept;
+  out.crisisTier = tier;
+  out.vParentBellman = bestBellmanQ;
+  return out;
+}
+
 } // namespace das
 
 #endif // DAS_TABLEBASE_NNB_SEARCH_20ROW_HPP
