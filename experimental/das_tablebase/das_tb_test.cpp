@@ -16072,6 +16072,79 @@ TEST_CASE("Batched M=3 SRNNF002 ensemble, exact 6-slice sidecars, and Soft-MC pa
         }
       }
     }
+    // High-sparsity (~85% dead Layer-1 ReLUs) bit-exactness between batched (8-row, 4-row, and
+    // 1-row tails) and single-board multi-horizon kernels, plus <= 1e-5f parity against
+    // evalAllOutputs() and non-finite W2 fallback verification.
+    {
+      das::TinyDasNet sparseNet = makeDetSrnnf002Net(256, 64, 14, 1777ULL, 1.4f);
+      for (int j = 0; j < 256; ++j) {
+        if ((j % 7) != 0) {
+          sparseNet.params[sparseNet.offB1() + static_cast<size_t>(j)] = -3.0f;
+        }
+      }
+      alignas(64) float xSparse[B][das::NN_MAX_INPUT_DIM] = {};
+      for (int b = 0; b < B; ++b) {
+        sparseNet.extractInputFeatures(batchRows[b], xSparse[b], nullptr);
+      }
+      for (int numH : {1, 4, 6, 10}) {
+        std::vector<float> out64(static_cast<size_t>(B * numH * 14), 0.0f);
+        sparseNet.evalBatchMultiHorizonFromFeatures(&xSparse[0][0], B, das::NN_MAX_INPUT_DIM,
+                                                    horizons10, numH, out64.data());
+        std::vector<float> out5(static_cast<size_t>(5 * numH * 14), 0.0f);
+        sparseNet.evalBatchMultiHorizonFromFeatures(&xSparse[0][0], 5, das::NN_MAX_INPUT_DIM,
+                                                    horizons10, numH, out5.data());
+        for (int b = 0; b < 16; ++b) {
+          float out1[das::FH_EXACT_SIDECAR_MAX_HORIZONS * 14] = {};
+          sparseNet.evalMultiHorizonFromFeatures(xSparse[b], horizons10, numH, out1);
+          for (int h = 0; h < numH; ++h) {
+            float refRow[das::NN_MAX_OUT_DIM] = {};
+            sparseNet.evalAllOutputs(batchRows[b], refRow, horizons10[h]);
+            for (int o = 0; o < 14; ++o) {
+              const int idx = h * 14 + o;
+              CHECK(std::fabs(out1[idx] - refRow[o]) <= 1e-5f);
+              CHECK(out64[static_cast<size_t>(b * numH * 14 + idx)] == out1[idx]);
+              if (b < 5) {
+                CHECK(out5[static_cast<size_t>(b * numH * 14 + idx)] == out1[idx]);
+              }
+            }
+          }
+        }
+      }
+
+      // Non-finite W2 on a dead ReLU row (j = 1, b1 = -100 -> aj == 0) must fall back to full
+      // IEEE-754 `0.0f * (+Inf) = NaN`, which Layer-2 ReLU (`NaN > 0.0f` == false) clamps to 0.0f
+      // rather than skipping row j = 1 and leaving positive pre-activation (`b2[0] = 50`) intact.
+      das::TinyDasNet finiteRefNet = sparseNet;
+      finiteRefNet.params[finiteRefNet.offB1() + 1U] = -100.0f;
+      finiteRefNet.params[finiteRefNet.offB2() + 0U] = 50.0f;
+      finiteRefNet.params[finiteRefNet.offW3() + 0U] = 1.0f;
+      finiteRefNet.params[finiteRefNet.offW2() + 1U * 64U + 0U] = 0.0f;
+
+      das::TinyDasNet infW2Net = finiteRefNet;
+      infW2Net.params[infW2Net.offW2() + 1U * 64U + 0U] = std::numeric_limits<float>::infinity();
+
+      for (int numH : {1, 4, 10}) {
+        std::vector<float> outB(static_cast<size_t>(5 * numH * 14), 0.0f);
+        infW2Net.evalBatchMultiHorizonFromFeatures(&xSparse[0][0], 5, das::NN_MAX_INPUT_DIM,
+                                                   horizons10, numH, outB.data());
+        for (int b = 0; b < 5; ++b) {
+          float out1[10 * 14] = {};
+          float finiteOut1[10 * 14] = {};
+          infW2Net.evalMultiHorizonFromFeatures(xSparse[b], horizons10, numH, out1);
+          finiteRefNet.evalMultiHorizonFromFeatures(xSparse[b], horizons10, numH, finiteOut1);
+          CHECK(std::fabs(out1[0] - finiteOut1[0]) > 10.0f);
+          for (int h = 0; h < numH; ++h) {
+            float refRow[das::NN_MAX_OUT_DIM] = {};
+            infW2Net.evalAllOutputs(batchRows[b], refRow, horizons10[h]);
+            for (int o = 0; o < 14; ++o) {
+              const int idx = h * 14 + o;
+              CHECK(std::fabs(out1[idx] - refRow[o]) <= 1e-5f);
+              CHECK(outB[static_cast<size_t>(b * numH * 14 + idx)] == out1[idx]);
+            }
+          }
+        }
+      }
+    }
     // Also verify fv=3 (SRNNF001) batched vs single-board parity.
     {
       const das::TinyDasNet netV3 =

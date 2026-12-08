@@ -1076,6 +1076,8 @@ public:
       assert(featureVersion < NN_FEATURE_VERSION_V4 || xb[NN_V4_FH_THEO_MAX_OFF] == 0.0f);
     }
 #endif
+    const bool w2AllFinite = isW2AllFinite();
+
     const size_t boardOutStride = static_cast<size_t>(numHorizons) * static_cast<size_t>(outDim);
     constexpr int kTileBoards = 16;
     if (h1 == 128 && h2 == 64) {
@@ -1083,7 +1085,8 @@ public:
         const int cnt = std::min(kTileBoards, numBoards - base);
         evalBatchMultiHorizonImpl<128, 64>(
             xBatch + static_cast<size_t>(base) * static_cast<size_t>(xStride), cnt, xStride,
-            horizons, numHorizons, outRows + static_cast<size_t>(base) * boardOutStride);
+            horizons, numHorizons, w2AllFinite,
+            outRows + static_cast<size_t>(base) * boardOutStride);
       }
       return;
     }
@@ -1092,7 +1095,8 @@ public:
         const int cnt = std::min(kTileBoards, numBoards - base);
         evalBatchMultiHorizonImpl<192, 64>(
             xBatch + static_cast<size_t>(base) * static_cast<size_t>(xStride), cnt, xStride,
-            horizons, numHorizons, outRows + static_cast<size_t>(base) * boardOutStride);
+            horizons, numHorizons, w2AllFinite,
+            outRows + static_cast<size_t>(base) * boardOutStride);
       }
       return;
     }
@@ -1101,7 +1105,8 @@ public:
         const int cnt = std::min(kTileBoards, numBoards - base);
         evalBatchMultiHorizonImpl<256, 64>(
             xBatch + static_cast<size_t>(base) * static_cast<size_t>(xStride), cnt, xStride,
-            horizons, numHorizons, outRows + static_cast<size_t>(base) * boardOutStride);
+            horizons, numHorizons, w2AllFinite,
+            outRows + static_cast<size_t>(base) * boardOutStride);
       }
       return;
     }
@@ -1703,14 +1708,35 @@ private:
       }
     };
 
-    // Specialized 4-horizon Layer-2 path: streams W2 once across all 4 phases in 16-float
-    // (64B cache-line) register tiles, cutting L2 bandwidth 4x with identical accumulation order.
+    // Only compact dead ReLUs on multi-horizon calls (for numHorizons == 1, scanning all H1*H2
+    // entries of W2 costs more than running the dense Layer-2 loop directly).
+    const bool w2AllFinite = (numHorizons >= 2) && isW2AllFinite();
+
+    // Specialized 4-horizon Layer-2 path: streams active W2 rows once across all 4 phases in
+    // 16-float (64B cache-line) register tiles with identical accumulation order.
     if constexpr (kFixed && (FixedH2 % 16) == 0) {
       if (numHorizons == 4) {
         alignas(64) float a1All[4][FixedH1];
         alignas(64) float a2All[4][FixedH2];
         for (int m = 0; m < 4; ++m) {
           fuseHorizonA1(horizons[m], a1All[m]);
+        }
+        uint16_t activeJ[FixedH1];
+        int nAct = 0;
+        if (w2AllFinite) {
+          for (int j = 0; j < FixedH1; ++j) {
+            if ((a1All[0][j] != 0.0f)
+                | (a1All[1][j] != 0.0f)
+                | (a1All[2][j] != 0.0f)
+                | (a1All[3][j] != 0.0f)) {
+              activeJ[nAct++] = static_cast<uint16_t>(j);
+            }
+          }
+        } else {
+          for (int j = 0; j < FixedH1; ++j) {
+            activeJ[j] = static_cast<uint16_t>(j);
+          }
+          nAct = FixedH1;
         }
         for (int kb = 0; kb < FixedH2; kb += 16) {
           alignas(64) float acc0[16];
@@ -1724,9 +1750,9 @@ private:
             acc2[t] = bv;
             acc3[t] = bv;
           }
-          for (int j = 0; j < FixedH1; ++j) {
-            const float *__restrict__ row =
-                w2 + static_cast<size_t>(j) * static_cast<size_t>(FixedH2) + kb;
+          for (int idx = 0; idx < nAct; ++idx) {
+            const size_t j = activeJ[idx];
+            const float *__restrict__ row = w2 + j * static_cast<size_t>(FixedH2) + kb;
             const float aj0 = a1All[0][j];
             const float aj1 = a1All[1][j];
             const float aj2 = a1All[2][j];
@@ -1761,14 +1787,29 @@ private:
 
     alignas(64) float a1[kBufH1];
     alignas(64) float a2[kBufH2];
+    uint16_t activeJ[kBufH1];
     for (int m = 0; m < numHorizons; ++m) {
       fuseHorizonA1(horizons[m], a1);
+      int nAct = 0;
+      if (w2AllFinite) {
+        for (int j = 0; j < H1; ++j) {
+          if (a1[j] != 0.0f) {
+            activeJ[nAct++] = static_cast<uint16_t>(j);
+          }
+        }
+      } else {
+        for (int j = 0; j < H1; ++j) {
+          activeJ[j] = static_cast<uint16_t>(j);
+        }
+        nAct = H1;
+      }
       for (int k = 0; k < H2; ++k) {
         a2[k] = b2[k];
       }
-      for (int j = 0; j < H1; ++j) {
+      for (int idx = 0; idx < nAct; ++idx) {
+        const size_t j = activeJ[idx];
         const float aj = a1[j];
-        const float *__restrict__ row = w2 + static_cast<size_t>(j) * static_cast<size_t>(H2);
+        const float *__restrict__ row = w2 + j * static_cast<size_t>(H2);
         for (int k = 0; k < H2; ++k) {
           a2[k] += aj * row[k];
         }
@@ -1786,6 +1827,20 @@ private:
     }
   }
 
+  // Skipping dead Layer-1 ReLU rows (`aj == +0.0f`) is IEEE-754 bit-exact iff every W2 weight is
+  // finite; if W2 contains +/-Inf or NaN, `0.0f * Inf = NaN` must execute so Layer-2 ReLU zeroes
+  // the poisoned accumulator instead of preserving a positive pre-activation.
+  bool isW2AllFinite() const noexcept {
+    const size_t w2Count = static_cast<size_t>(h1) * static_cast<size_t>(h2);
+    const float *__restrict__ w2Ptr = params.data() + offW2();
+    for (size_t idx = 0; idx < w2Count; ++idx) {
+      if (!std::isfinite(w2Ptr[idx])) {
+        return false;
+      }
+    }
+    return true;
+  }
+
   DAS_NN_NOINLINE void evalMultiHorizonGeneric(const float *__restrict__ x,
                                                const float horizons[][NN_HORIZON_DIM],
                                                int numHorizons,
@@ -1794,14 +1849,14 @@ private:
   }
 
   // Register-blocked multi-board evaluator for fixed hidden dimensions (128x64, 192x64, 256x64).
-  // Processes L1d-resident tiles of up to 16 boards (baseA1 <= 16 KB) and tiles W2 across 8-row
-  // (board, horizon) blocks in 16-float column strips while preserving bit-identical float
-  // accumulation order against single-board evalMultiHorizonImpl.
+  // Processes L1d-resident tiles of up to 16 boards (baseA1 <= 16 KB) and tiles active post-ReLU
+  // W2 rows across 8-row (board, horizon) blocks in 16-float column strips while preserving
+  // bit-identical float accumulation order against single-board evalMultiHorizonImpl.
   template <int FixedH1, int FixedH2>
   DAS_NN_NOINLINE void
   evalBatchMultiHorizonImpl(const float *__restrict__ xBatch, int numBoards, int xStride,
                             const float horizons[][NN_HORIZON_DIM], int numHorizons,
-                            float *__restrict__ outRows) const noexcept {
+                            bool w2AllFinite, float *__restrict__ outRows) const noexcept {
     static_assert((FixedH2 % 16) == 0, "FixedH2 must be a multiple of 16");
     constexpr int kTileBoards = 16;
     assert(numBoards >= 1 && numBoards <= kTileBoards);
@@ -1912,14 +1967,47 @@ private:
       }
     };
 
+    uint16_t activeJ[2][FixedH1];
+    int nAct[2] = {0, 0};
+
     int r = 0;
     for (; r + 8 <= totalRows; r += 8) {
       for (int u = 0; u < 8; ++u) {
         fuseBoardHorizonA1(baseA1[curB], horizons[curM], a1All[u]);
         advanceBM();
       }
+      if (w2AllFinite) {
+        int c0 = 0;
+        int c1 = 0;
+        for (int j = 0; j < FixedH1; ++j) {
+          if ((a1All[0][j] != 0.0f)
+              | (a1All[1][j] != 0.0f)
+              | (a1All[2][j] != 0.0f)
+              | (a1All[3][j] != 0.0f)) {
+            activeJ[0][c0++] = static_cast<uint16_t>(j);
+          }
+          if ((a1All[4][j] != 0.0f)
+              | (a1All[5][j] != 0.0f)
+              | (a1All[6][j] != 0.0f)
+              | (a1All[7][j] != 0.0f)) {
+            activeJ[1][c1++] = static_cast<uint16_t>(j);
+          }
+        }
+        nAct[0] = c0;
+        nAct[1] = c1;
+      } else {
+        for (int j = 0; j < FixedH1; ++j) {
+          activeJ[0][j] = static_cast<uint16_t>(j);
+          activeJ[1][j] = static_cast<uint16_t>(j);
+        }
+        nAct[0] = FixedH1;
+        nAct[1] = FixedH1;
+      }
       for (int kb = 0; kb < FixedH2; kb += 16) {
-        for (int grp = 0; grp < 8; grp += 4) {
+        for (int g = 0; g < 2; ++g) {
+          const int grp = g * 4;
+          const int cnt = nAct[g];
+          const uint16_t *__restrict__ idxList = activeJ[g];
           alignas(64) float acc0[16];
           alignas(64) float acc1[16];
           alignas(64) float acc2[16];
@@ -1931,9 +2019,9 @@ private:
             acc2[t] = bv;
             acc3[t] = bv;
           }
-          for (int j = 0; j < FixedH1; ++j) {
-            const float *__restrict__ row =
-                w2 + static_cast<size_t>(j) * static_cast<size_t>(FixedH2) + kb;
+          for (int idx = 0; idx < cnt; ++idx) {
+            const size_t j = idxList[idx];
+            const float *__restrict__ row = w2 + j * static_cast<size_t>(FixedH2) + kb;
             const float aj0 = a1All[grp + 0][j];
             const float aj1 = a1All[grp + 1][j];
             const float aj2 = a1All[grp + 2][j];
@@ -1969,6 +2057,22 @@ private:
         fuseBoardHorizonA1(baseA1[curB], horizons[curM], a1All[u]);
         advanceBM();
       }
+      int cnt = 0;
+      if (w2AllFinite) {
+        for (int j = 0; j < FixedH1; ++j) {
+          if ((a1All[0][j] != 0.0f)
+              | (a1All[1][j] != 0.0f)
+              | (a1All[2][j] != 0.0f)
+              | (a1All[3][j] != 0.0f)) {
+            activeJ[0][cnt++] = static_cast<uint16_t>(j);
+          }
+        }
+      } else {
+        for (int j = 0; j < FixedH1; ++j) {
+          activeJ[0][j] = static_cast<uint16_t>(j);
+        }
+        cnt = FixedH1;
+      }
       for (int kb = 0; kb < FixedH2; kb += 16) {
         alignas(64) float acc0[16];
         alignas(64) float acc1[16];
@@ -1981,9 +2085,9 @@ private:
           acc2[t] = bv;
           acc3[t] = bv;
         }
-        for (int j = 0; j < FixedH1; ++j) {
-          const float *__restrict__ row =
-              w2 + static_cast<size_t>(j) * static_cast<size_t>(FixedH2) + kb;
+        for (int idx = 0; idx < cnt; ++idx) {
+          const size_t j = activeJ[0][idx];
+          const float *__restrict__ row = w2 + j * static_cast<size_t>(FixedH2) + kb;
           const float aj0 = a1All[0][j];
           const float aj1 = a1All[1][j];
           const float aj2 = a1All[2][j];
@@ -2016,12 +2120,26 @@ private:
     for (; r < totalRows; ++r) {
       fuseBoardHorizonA1(baseA1[curB], horizons[curM], a1All[0]);
       advanceBM();
+      int cnt = 0;
+      if (w2AllFinite) {
+        for (int j = 0; j < FixedH1; ++j) {
+          if (a1All[0][j] != 0.0f) {
+            activeJ[0][cnt++] = static_cast<uint16_t>(j);
+          }
+        }
+      } else {
+        for (int j = 0; j < FixedH1; ++j) {
+          activeJ[0][j] = static_cast<uint16_t>(j);
+        }
+        cnt = FixedH1;
+      }
       for (int k = 0; k < FixedH2; ++k) {
         a2All[0][k] = b2[k];
       }
-      for (int j = 0; j < FixedH1; ++j) {
+      for (int idx = 0; idx < cnt; ++idx) {
+        const size_t j = activeJ[0][idx];
         const float aj = a1All[0][j];
-        const float *__restrict__ row = w2 + static_cast<size_t>(j) * static_cast<size_t>(FixedH2);
+        const float *__restrict__ row = w2 + j * static_cast<size_t>(FixedH2);
         for (int k = 0; k < FixedH2; ++k) {
           a2All[0][k] += aj * row[k];
         }

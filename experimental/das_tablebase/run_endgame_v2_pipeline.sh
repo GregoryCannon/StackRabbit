@@ -24,13 +24,15 @@
 #   R3_BOUNDARY_MARGIN    Default: 0.00
 #   R4_BOUNDARY_MARGIN    Default: 0.00
 #   FINAL_BOUNDARY_MARGIN Default: 0.00
-#   MIN_SOFTMC_STEPS      Default: 45.0 (Section 0 in-TB run-length collapse floor)
-#   ALLOW_UNCONVERGED_R3  Default: 0 (set 1 to proceed past |E3-E2|/E3 > 1.0%)
-#   FORCE_FINAL_SOLVE     Default: 0 (set 1 to force conditional 4th solve on r4_nn_{a,b,c})
-#   SKIP_FINAL_SOLVE      Default: 0 (set 1 to force direct promotion even if shift > 750 pts)
-#   R5_BEST_FH_MARGIN     Default: 0.030 (override after reviewing R5 margin sweep)
-#   R5_BEST_FH_MIN_LINE   Default: 200 (override after reviewing R5 switch-line sweep)
-#   SKIP_CLEANUP          Default: 0 (set 1 only on >= 400 GiB free disks)
+#   MIN_SOFTMC_STEPS           Default: 45.0 (Section 0 in-TB run-length collapse floor)
+#   SKIP_R3_SOLVE              Default: 1 (skip redundant unrefreshed TB_R3 solve; set 0 to run it)
+#   ALLOW_UNCONVERGED_R3       Default: 0 (set 1 to proceed past |E3-E2|/E3 > 1.0% when SKIP_R3_SOLVE=0)
+#   REQUIRE_FINAL_SOLVE_REVIEW Default: 1 (halt before optional final solve until FORCE/SKIP_FINAL_SOLVE=1)
+#   FORCE_FINAL_SOLVE          Default: 0 (set 1 to run extra final solve on r4_nn_{a,b,c})
+#   SKIP_FINAL_SOLVE           Default: 0 (set 1 to promote TB_R4 directly without extra final solve)
+#   R5_BEST_FH_MARGIN          Default: 0.030 (override after reviewing R5 margin sweep)
+#   R5_BEST_FH_MIN_LINE        Default: 200 (override after reviewing R5 switch-line sweep)
+#   SKIP_CLEANUP               Default: 0 (set 1 only on >= 400 GiB free disks)
 
 set -euo pipefail
 
@@ -40,7 +42,7 @@ for arg in "$@"; do
   case "$arg" in
     --dry-run) DRY_RUN=1 ;;
     -h|--help)
-      sed -n '2,33p' "$0"
+      sed -n '2,35p' "$0"
       exit 0
       ;;
     e5|e6|e7|e8|e9|r1|r2|r3|r4|r5|all)
@@ -83,23 +85,36 @@ R3_BOUNDARY_MARGIN="${R3_BOUNDARY_MARGIN:-0.00}"
 R4_BOUNDARY_MARGIN="${R4_BOUNDARY_MARGIN:-0.00}"
 FINAL_BOUNDARY_MARGIN="${FINAL_BOUNDARY_MARGIN:-0.00}"
 MIN_SOFTMC_STEPS="${MIN_SOFTMC_STEPS:-45.0}"
+SKIP_R3_SOLVE="${SKIP_R3_SOLVE:-1}"
 ALLOW_UNCONVERGED_R3="${ALLOW_UNCONVERGED_R3:-0}"
+REQUIRE_FINAL_SOLVE_REVIEW="${REQUIRE_FINAL_SOLVE_REVIEW:-1}"
 FORCE_FINAL_SOLVE="${FORCE_FINAL_SOLVE:-0}"
 SKIP_FINAL_SOLVE="${SKIP_FINAL_SOLVE:-0}"
 R5_BEST_FH_MARGIN="${R5_BEST_FH_MARGIN:-0.030}"
 R5_BEST_FH_MIN_LINE="${R5_BEST_FH_MIN_LINE:-200}"
 SKIP_CLEANUP="${SKIP_CLEANUP:-0}"
 
-# Fixed stationary Level 19/18 inputs matching canonical `remote_tb.sh` paths.
-# Stationary L19 is used ONLY for --prefix-tb/--prefix-nn warm-up and R5 evaluation — NEVER as
+resolve_default_path() {
+  local primary="$1"
+  local legacy="$2"
+  if [[ ! -f "$primary" && -f "$legacy" ]]; then
+    printf '%s\n' "$legacy"
+  else
+    printf '%s\n' "$primary"
+  fi
+}
+
+# Fixed stationary Level 19/18 inputs matching canonical `remote_tb.sh` paths (with automatic
+# fallback to pre-rename filenames on already-provisioned VMs so existing `.done` stamps match).
+# Stationary L19 is used ONLY for --prefix-tb/--prefix-nn warm-up and E9 evaluation — NEVER as
 # solver --boundary-nn, --init-nn, or --guide-nn.
-STAT_L19_TB="${STAT_L19_TB:-${DATA_DIR}/l19/nov26_19stat_nb_g975_15m.tb.bin}"
-STAT_L19_NN="${STAT_L19_NN:-${DATA_DIR}/l19/dec4_19stat_nb_dig_r3_d05.nn.bin}"
-STAT_L18_TB="${STAT_L18_TB:-${DATA_DIR}/l18/dec3_18stat_nb_g975_15m.tb.bin}"
-STAT_L18_NN="${STAT_L18_NN:-${DATA_DIR}/l18/dec3_18stat_nb_g975_15m_d10.nn.bin}"
+STAT_L19_TB="${STAT_L19_TB:-$(resolve_default_path "${DATA_DIR}/l19/nov26_19stat_nb_g975_15m.tb.bin" "${DATA_DIR}/l19/rt2_15m.tb.bin")}"
+STAT_L19_NN="${STAT_L19_NN:-$(resolve_default_path "${DATA_DIR}/l19/dec4_19stat_nb_dig_r3_d05.nn.bin" "${DATA_DIR}/l19/l19_dig_r3_v3_256_d05.nn.bin")}"
+STAT_L18_TB="${STAT_L18_TB:-$(resolve_default_path "${DATA_DIR}/l18/dec3_18stat_nb_g975_15m.tb.bin" "${DATA_DIR}/l18/l18_rt2_15m_v3.tb.bin")}"
+STAT_L18_NN="${STAT_L18_NN:-$(resolve_default_path "${DATA_DIR}/l18/dec3_18stat_nb_g975_15m_d10.nn.bin" "${DATA_DIR}/l18/l18_rt2_15m_v3_256_d10.nn.bin")}"
 
 # Starting 15M state set and produced FH artifacts under $FH_DIR.
-STATES_R2="${STATES_R2:-${FH_DIR}/dec5_19fh_nb_endgame200_229_15m_r2.states.bin}"
+STATES_R2="${STATES_R2:-$(resolve_default_path "${FH_DIR}/dec5_19fh_nb_endgame200_229_15m_r2.states.bin" "${FH_DIR}/eg200_15m_r2.states.bin")}"
 STATES_CLEAN="${FH_DIR}/eg200_15m_clean.states.bin"
 
 GRAPH_CLIMB="${FH_DIR}/eg200_geom_climb.srfhgr02.bin"
@@ -112,11 +127,11 @@ TB_R4="${FH_DIR}/fh_l19_eg200_v2_r4.tbs.bin"
 TB_FINAL="${FH_DIR}/fh_l19_eg200_v2_final.tbs.bin"
 NN_FINAL_RUNTIME="${FH_DIR}/fh_l19_eg200_v2_final_256.nn.bin"
 
-# Optional baseline comparison TBs for Phase R5 cross-swap (canonical repo names).
-OLD_210_TB="${OLD_210_TB:-${FH_DIR}/dec2_19fh_nb_endgame210_229_15m_r3.tbs.bin}"
-OLD_210_NN="${OLD_210_NN:-${FH_DIR}/dec5_19fh_nb_endgame210_229_15m_r3_polish.nn.bin}"
-STEP53F_TB="${STEP53F_TB:-${FH_DIR}/dec5_19fh_nb_endgame200_229_15m_final.tbs.bin}"
-STEP53F_NN="${STEP53F_NN:-${FH_DIR}/dec5_19fh_nb_endgame200_229_15m_final.nn.bin}"
+# Optional baseline comparison TBs for Phase E9 cross-swap (canonical repo names with pre-rename fallback).
+OLD_210_TB="${OLD_210_TB:-$(resolve_default_path "${FH_DIR}/dec2_19fh_nb_endgame210_229_15m_r3.tbs.bin" "${FH_DIR}/fh_l19_eg_15m_r3.tbs.bin")}"
+OLD_210_NN="${OLD_210_NN:-$(resolve_default_path "${FH_DIR}/dec5_19fh_nb_endgame210_229_15m_r3_polish.nn.bin" "${FH_DIR}/fh_l19_eg_r3_polish_v3_256.nn.bin")}"
+STEP53F_TB="${STEP53F_TB:-$(resolve_default_path "${FH_DIR}/dec5_19fh_nb_endgame200_229_15m_final.tbs.bin" "${FH_DIR}/fh_l19_eg200_final.tbs.bin")}"
+STEP53F_NN="${STEP53F_NN:-$(resolve_default_path "${FH_DIR}/dec5_19fh_nb_endgame200_229_15m_final.nn.bin" "${FH_DIR}/fh_l19_eg200_final_v3_256.nn.bin")}"
 
 # Binaries.
 BIN_GEN="${BUILD_DIR}/generate_20row"
@@ -342,11 +357,15 @@ run_frontier_gate() {
   local excl_teacher="$5"
   local val_teacher="$6"
   local margin="$7"
+  local extra_sig="${8:-}"
   local use_graph=0
   if [[ -n "$graph_path" && -s "$graph_path" ]]; then
     use_graph=1
   fi
   local sig="tb=${tb_path}|nn=${nn_csv}|ug=${use_graph}|g=${graph_path}|ex=${excl_teacher}|v=${val_teacher}|m=${margin}|r1eps=${R1_DANGER_EPS}|teps=${TEACHER_DANGER_EPS}"
+  if [[ -n "$extra_sig" ]]; then
+    sig="${sig}|${extra_sig}"
+  fi
 
   if stamp_matches "$log_tag" "$sig"; then
     echo "[SKIP] ${log_tag} already passed"
@@ -405,6 +424,7 @@ train_k3_teacher_ensemble() {
   local seed_a="$5"
   local seed_b="$6"
   local seed_c="$7"
+  local extra_sig="${8:-}"
   local seeds=("$seed_a" "$seed_b" "$seed_c")
   local tags=("a" "b" "c")
 
@@ -417,6 +437,10 @@ train_k3_teacher_ensemble() {
     local final_nn="${FH_DIR}/${round_tag}_nn_${tag}.nn.bin"
     local cold_sig="tb=${tb_path}|tr=${train_teacher}|va=${val_teacher}|eps=${TEACHER_DANGER_EPS}|seed=${cold_seed}"
     local pol_sig="tb=${tb_path}|tr=${train_teacher}|va=${val_teacher}|eps=${TEACHER_DANGER_EPS}|seed=${polish_seed}"
+    if [[ -n "$extra_sig" ]]; then
+      cold_sig="${cold_sig}|${extra_sig}"
+      pol_sig="${pol_sig}|${extra_sig}"
+    fi
 
     if stamp_matches "${round_tag}_train_polish_${tag}" "$pol_sig" && [[ -s "$final_nn" ]]; then
       echo "[SKIP] ${final_nn} already trained & polished"
@@ -473,8 +497,13 @@ harvest_train_and_val() {
   local val_out="$5"
   local train_seed="$6"
   local val_seed="$7"
+  local extra_sig="${8:-}"
   local tr_sig="tb=${tb_path}|nn=${nn_csv}|seed=${train_seed}"
   local va_sig="tb=${tb_path}|nn=${nn_csv}|ex=${train_out}|seed=${val_seed}"
+  if [[ -n "$extra_sig" ]]; then
+    tr_sig="${tr_sig}|${extra_sig}"
+    va_sig="${va_sig}|${extra_sig}"
+  fi
 
   if ! (stamp_matches "${tag}_harvest_train" "$tr_sig" && [[ -s "$train_out" ]]); then
     run_logged "${tag}_harvest_train" \
@@ -578,9 +607,9 @@ phase_e6() {
   require_stamp "phase_r1_complete"
   require_files "$STATES_R2" "$STAT_L19_TB" "$STAT_L19_NN"
 
-  local r2_phase_sig="m2=${R2_BOUNDARY_MARGIN}|m3=${R3_BOUNDARY_MARGIN}|r1eps=${R1_DANGER_EPS}|teps=${TEACHER_DANGER_EPS}"
+  local r2_phase_sig="m2=${R2_BOUNDARY_MARGIN}|m3=${R3_BOUNDARY_MARGIN}|r1eps=${R1_DANGER_EPS}|teps=${TEACHER_DANGER_EPS}|skipR3=${SKIP_R3_SOLVE}"
   if stamp_matches "phase_r2_complete" "$r2_phase_sig"; then
-    echo "[SKIP] Phase R2 already completed"
+    echo "[SKIP] Phase E6 already completed"
     return 0
   fi
 
@@ -646,6 +675,18 @@ phase_e6() {
   local r3_csv="${FH_DIR}/r3_nn_a.nn.bin,${FH_DIR}/r3_nn_b.nn.bin,${FH_DIR}/r3_nn_c.nn.bin"
   run_frontier_gate "r3_probe_presolve" "$TB_R2" "$r3_csv" "$GRAPH_CLIMB" "$t3_train" "$t3_val" "$R3_BOUNDARY_MARGIN"
 
+  if [[ "$SKIP_R3_SOLVE" -eq 1 ]]; then
+    echo "[SKIP] Skipping redundant unrefreshed r3_solve (SKIP_R3_SOLVE=1); retaining ${TB_R2} for Phase E7 state refresh."
+    if [[ "$DRY_RUN" -eq 0 && -f "${LOG_DIR}/r2_probe_presolve.log" && -f "${LOG_DIR}/r3_probe_presolve.log" ]]; then
+      echo "  R2 canonical boards:"
+      latest_log_slice "${LOG_DIR}/r2_probe_presolve.log" | grep -E '10-Well H=11|Low 1-Hole H=5' || true
+      echo "  R3 canonical boards:"
+      latest_log_slice "${LOG_DIR}/r3_probe_presolve.log" | grep -E '10-Well H=11|Low 1-Hole H=5' || true
+    fi
+    write_stamp "phase_r2_complete" "$r2_phase_sig"
+    return 0
+  fi
+
   local r3_solve_sig="in=${STATES_R2}|m=${R3_BOUNDARY_MARGIN}|eps=${TEACHER_DANGER_EPS}"
   if ! (stamp_matches "r3_solve" "$r3_solve_sig" && [[ -s "$TB_R3" ]]); then
     run_logged "r3_solve" \
@@ -665,8 +706,8 @@ phase_e6() {
     echo "[SKIP] ${TB_R3} already solved & verified"
   fi
 
-  # Section 9.3 convergence gate: verify |E3(200) - E2(200)| / E3(200) <= 1.0% before Phase R3
-  # deletes GRAPH_CLIMB (94.3 GiB). Halt non-zero unless ALLOW_UNCONVERGED_R3=1.
+  # Section 9.3 convergence gate (when SKIP_R3_SOLVE=0): verify |E3(200) - E2(200)| / E3(200) <= 1.0%
+  # before Phase E7 deletes GRAPH_CLIMB (94.3 GiB). Halt non-zero unless ALLOW_UNCONVERGED_R3=1.
   if [[ "$DRY_RUN" -eq 0 ]]; then
     local e2 e3 rel
     e2="$(extract_empty_l200 "r2_solve")"
@@ -704,16 +745,21 @@ phase_e7() {
   require_bins "$BIN_GEN"
   require_stamp "phase_r2_complete"
 
-  local r3_gen_sig="tb=${TB_R3}|nn=${FH_DIR}/r3_nn_a.nn.bin|seed=12000000"
+  local climb_tb="$TB_R3"
+  if [[ "$SKIP_R3_SOLVE" -eq 1 ]]; then
+    climb_tb="$TB_R2"
+  fi
+
+  local r3_gen_sig="tb=${climb_tb}|nn=${FH_DIR}/r3_nn_a.nn.bin|seed=12000000"
   if stamp_matches "phase_r3_complete" "$r3_gen_sig" && [[ -s "$STATES_CLEAN" ]]; then
-    echo "[SKIP] Phase R3 already completed (${STATES_CLEAN})"
+    echo "[SKIP] Phase E7 already completed (${STATES_CLEAN})"
     return 0
   fi
 
-  require_files "$STATES_R2" "$TB_R3" "${FH_DIR}/r3_nn_a.nn.bin" "$STAT_L19_TB" "$STAT_L19_NN"
+  require_files "$STATES_R2" "$climb_tb" "${FH_DIR}/r3_nn_a.nn.bin" "$STAT_L19_TB" "$STAT_L19_NN"
   run_logged "r3_state_refresh" \
     "$BIN_GEN" \
-    --tb-fh="$TB_R3" \
+    --tb-fh="$climb_tb" \
     --nn="${FH_DIR}/r3_nn_a.nn.bin" \
     --prefix-tb="$STAT_L19_TB" --prefix-nn="$STAT_L19_NN" --prefix-lines=20 \
     --merge="$STATES_R2" \
@@ -733,7 +779,7 @@ phase_e7() {
 
   if [[ "$SKIP_CLEANUP" -eq 0 && "$DRY_RUN" -eq 0 && -f "$GRAPH_CLIMB" ]]; then
     rm -f "$GRAPH_CLIMB"
-    echo "[CLEANUP] Removed ${GRAPH_CLIMB} (reclaimed ~94.3 GiB NVMe before Phase R4)"
+    echo "[CLEANUP] Removed ${GRAPH_CLIMB} (reclaimed ~94.3 GiB NVMe before Phase E8)"
   fi
 }
 
@@ -744,26 +790,41 @@ phase_e8() {
   require_files "$STATES_CLEAN" "$STAT_L19_TB" "$STAT_L19_NN" \
     "${FH_DIR}/r3_nn_a.nn.bin" "${FH_DIR}/r3_nn_b.nn.bin" "${FH_DIR}/r3_nn_c.nn.bin"
 
-  local r4_phase_sig="m4=${R4_BOUNDARY_MARGIN}|mf=${FINAL_BOUNDARY_MARGIN}|teps=${TEACHER_DANGER_EPS}|force=${FORCE_FINAL_SOLVE}|skip=${SKIP_FINAL_SOLVE}"
+  local r4_phase_base="m4=${R4_BOUNDARY_MARGIN}|mf=${FINAL_BOUNDARY_MARGIN}|teps=${TEACHER_DANGER_EPS}|skipR3=${SKIP_R3_SOLVE}"
+  local r4_phase_sig="${r4_phase_base}|force=${FORCE_FINAL_SOLVE}|skip=${SKIP_FINAL_SOLVE}"
   if stamp_matches "phase_r4_complete" "$r4_phase_sig" && [[ -s "$TB_FINAL" && -s "$NN_FINAL_RUNTIME" ]]; then
-    echo "[SKIP] Phase R4 already completed (${TB_FINAL}, ${NN_FINAL_RUNTIME})"
+    echo "[SKIP] Phase E8 already completed (${TB_FINAL}, ${NN_FINAL_RUNTIME})"
     return 0
   fi
-  # Preserve an already-completed solved TB_FINAL when re-running `all` without FORCE_FINAL_SOLVE=1.
-  local r4_fin_sig="in=${STATES_CLEAN}|m=${FINAL_BOUNDARY_MARGIN}|teps=${TEACHER_DANGER_EPS}|solved=1"
-  if [[ "$FORCE_FINAL_SOLVE" -eq 0 && "$SKIP_FINAL_SOLVE" -eq 0 ]] && stamp_matches "r4_final_tb" "$r4_fin_sig" && [[ -s "$TB_FINAL" && -s "$NN_FINAL_RUNTIME" && -f "${STAMP_DIR}/phase_r4_complete.done" ]]; then
-    echo "[SKIP] Phase R4 already completed with solved ${TB_FINAL} (preserving existing 4th solve)"
-    return 0
+  # Preserve an already-completed TB_FINAL (solved or human-approved promotion) when re-running `all`
+  # with default FORCE_FINAL_SOLVE=0 / SKIP_FINAL_SOLVE=0 (e.g., to re-run Phase E9), provided none
+  # of the upstream margin/eps/skipR3 flags changed.
+  local r4_fin_sig="in=${STATES_CLEAN}|m4=${R4_BOUNDARY_MARGIN}|m=${FINAL_BOUNDARY_MARGIN}|teps=${TEACHER_DANGER_EPS}|skipR3=${SKIP_R3_SOLVE}|solved=1"
+  local r4_prom_sig="src=${TB_R4}|m4=${R4_BOUNDARY_MARGIN}|teps=${TEACHER_DANGER_EPS}|skipR3=${SKIP_R3_SOLVE}|promoted=1"
+  if [[ "$FORCE_FINAL_SOLVE" -eq 0 && "$SKIP_FINAL_SOLVE" -eq 0 && -s "$TB_FINAL" && -s "$NN_FINAL_RUNTIME" ]]; then
+    if (stamp_matches "phase_r4_complete" "${r4_phase_base}|force=1|skip=0" && stamp_matches "r4_final_tb" "$r4_fin_sig") \
+      || (stamp_matches "phase_r4_complete" "${r4_phase_base}|force=0|skip=1" && stamp_matches "r4_final_tb" "$r4_prom_sig"); then
+      echo "[SKIP] Phase E8 already completed (${TB_FINAL}, ${NN_FINAL_RUNTIME})"
+      return 0
+    fi
+  fi
+
+  local climb_tb="$TB_R3"
+  local prev_solve_tag="r3_solve"
+  if [[ "$SKIP_R3_SOLVE" -eq 1 ]]; then
+    climb_tb="$TB_R2"
+    prev_solve_tag="r2_solve"
   fi
 
   local r3_csv="${FH_DIR}/r3_nn_a.nn.bin,${FH_DIR}/r3_nn_b.nn.bin,${FH_DIR}/r3_nn_c.nn.bin"
   local t3_train="${FH_DIR}/t3_train.srdigt03.bin"
   local t3_val="${FH_DIR}/t3_val.srdigt03.bin"
-  local r4_solve_sig="in=${STATES_CLEAN}|m=${R4_BOUNDARY_MARGIN}|teps=${TEACHER_DANGER_EPS}"
+  local r4_upstream_sig="m4=${R4_BOUNDARY_MARGIN}|skipR3=${SKIP_R3_SOLVE}"
+  local r4_solve_sig="in=${STATES_CLEAN}|m=${R4_BOUNDARY_MARGIN}|teps=${TEACHER_DANGER_EPS}|skipR3=${SKIP_R3_SOLVE}"
 
   if ! (stamp_matches "r4_solve" "$r4_solve_sig" && [[ -s "$TB_R4" ]]); then
-    require_files "$TB_R3" "$t3_train" "$t3_val"
-    run_frontier_gate "r4_probe_r3nn_presolve" "$TB_R3" "$r3_csv" "$GRAPH_CLEAN" "$t3_train" "$t3_val" "$R4_BOUNDARY_MARGIN"
+    require_files "$climb_tb" "$t3_train" "$t3_val"
+    run_frontier_gate "r4_probe_r3nn_presolve" "$climb_tb" "$r3_csv" "$GRAPH_CLEAN" "$t3_train" "$t3_val" "$R4_BOUNDARY_MARGIN" "$r4_upstream_sig"
     run_logged "r4_solve" \
       "$BIN_SOLVE" \
       --in="$STATES_CLEAN" \
@@ -775,13 +836,18 @@ phase_e8() {
       --boundary-margin="$R4_BOUNDARY_MARGIN" \
       --graph-cache="$GRAPH_CLEAN" \
       --mc-games=4000 --mc-seed=90000000 --threads="$THREADS"
-    check_solve_log_health "r4_solve" "2.5" "r3_solve"
+    check_solve_log_health "r4_solve" "2.5" "$prev_solve_tag"
     write_stamp "r4_solve" "$r4_solve_sig"
 
-    # Reclaim TB_R3 (12.0 GiB) immediately so peak NVMe stays well within 325 GiB f_bavail.
-    if [[ "$SKIP_CLEANUP" -eq 0 && "$DRY_RUN" -eq 0 && -f "$TB_R3" ]]; then
-      rm -f "$TB_R3"
-      echo "[CLEANUP] Removed superseded ${TB_R3} (reclaimed ~12.0 GiB)"
+    # Reclaim superseded climb TB (TB_R2 / TB_R3, 12.0 GiB) immediately so peak NVMe stays well within 325 GiB f_bavail.
+    if [[ "$SKIP_CLEANUP" -eq 0 && "$DRY_RUN" -eq 0 ]]; then
+      local sup_tb
+      for sup_tb in "$TB_R2" "$TB_R3"; do
+        if [[ -f "$sup_tb" ]]; then
+          rm -f "$sup_tb"
+          echo "[CLEANUP] Removed superseded ${sup_tb} (reclaimed ~12.0 GiB)"
+        fi
+      done
     fi
   else
     echo "[SKIP] ${TB_R4} already solved & verified"
@@ -789,9 +855,9 @@ phase_e8() {
 
   local tf_train="${FH_DIR}/t_final_train.srdigt03.bin"
   local tf_val="${FH_DIR}/t_final_val.srdigt03.bin"
-  harvest_train_and_val "r4_final" "$TB_R4" "$r3_csv" "$tf_train" "$tf_val" 72000000 77000000
+  harvest_train_and_val "r4_final" "$TB_R4" "$r3_csv" "$tf_train" "$tf_val" 72000000 77000000 "$r4_upstream_sig"
 
-  train_k3_teacher_ensemble "r4" "$TB_R4" "$tf_train" "$tf_val" 43000000 43100000 43200000
+  train_k3_teacher_ensemble "r4" "$TB_R4" "$tf_train" "$tf_val" 43000000 43100000 43200000 "$r4_upstream_sig"
   local r4_csv="${FH_DIR}/r4_nn_a.nn.bin,${FH_DIR}/r4_nn_b.nn.bin,${FH_DIR}/r4_nn_c.nn.bin"
 
   # Apples-to-apples paired frontier comparison on TB_R4 + GRAPH_CLEAN + tf_val using identical
@@ -800,8 +866,8 @@ phase_e8() {
   if [[ -s "$t3_train" ]]; then
     paired_excl="${t3_train},${tf_train}"
   fi
-  run_frontier_gate "r4_probe_r3nn_on_clean" "$TB_R4" "$r3_csv" "$GRAPH_CLEAN" "$paired_excl" "$tf_val" "$FINAL_BOUNDARY_MARGIN"
-  run_frontier_gate "r4_probe_r4nn" "$TB_R4" "$r4_csv" "$GRAPH_CLEAN" "$paired_excl" "$tf_val" "$FINAL_BOUNDARY_MARGIN"
+  run_frontier_gate "r4_probe_r3nn_on_clean" "$TB_R4" "$r3_csv" "$GRAPH_CLEAN" "$paired_excl" "$tf_val" "$FINAL_BOUNDARY_MARGIN" "$r4_upstream_sig"
+  run_frontier_gate "r4_probe_r4nn" "$TB_R4" "$r4_csv" "$GRAPH_CLEAN" "$paired_excl" "$tf_val" "$FINAL_BOUNDARY_MARGIN" "$r4_upstream_sig"
 
   local need_final_solve="$FORCE_FINAL_SOLVE"
   if [[ "$DRY_RUN" -eq 0 && "$SKIP_FINAL_SOLVE" -ne 1 && "$need_final_solve" -eq 0 ]]; then
@@ -813,17 +879,38 @@ phase_e8() {
       exit 1
     fi
     shift_pts="$(awk -v a="$b3" -v b="$b4" 'BEGIN { d = b - a; if (d < 0) d = -d; printf "%.1f", d }')"
-    echo "  Frontier shift check (Part A pooled bias): r3_nn=${b3} pts, r4_nn=${b4} pts, |shift|=${shift_pts} pts (trigger > 750.0 pts)"
+    echo "  Frontier shift check (Part A pooled bias): r3_nn=${b3} pts, r4_nn=${b4} pts, |shift|=${shift_pts} pts (advisory threshold > 750.0 pts)"
+    if [[ "$REQUIRE_FINAL_SOLVE_REVIEW" -eq 1 ]]; then
+      echo "  --- r3_nn Part B summary on clean frontier ---"
+      latest_log_slice "${LOG_DIR}/r4_probe_r3nn_on_clean.log" \
+        | awk '/\[ENS_MIN\] ALL/ { f=1; print; next } /^  \[MEMBER_/ { f=0 } f && /Tier 4 / { print }' || true
+      echo "  --- r4_nn Part B summary on clean frontier ---"
+      latest_log_slice "${LOG_DIR}/r4_probe_r4nn.log" \
+        | awk '/\[ENS_MIN\] ALL/ { f=1; print; next } /^  \[MEMBER_/ { f=0 } f && /Tier 4 / { print }' || true
+      echo ""
+      echo "[HUMAN REVIEW REQUIRED] Pausing before optional final solve (r4_final_solve)."
+      echo "  All completed artifacts (${TB_R4}, ${tf_train}, ${tf_val}, r4_nn_{a,b,c}) are persisted and stamped."
+      echo "  (Preserve any non-default env overrides used on this run when resuming below.)"
+      echo "  - To promote ${TB_R4} directly (0s solve) and finish runtime NN + Phase E9 shootouts:"
+      echo "      SKIP_FINAL_SOLVE=1 ./experimental/das_tablebase/run_endgame_v2_pipeline.sh all"
+      echo "  - To approve running the extra r4_final_solve on r4_nn_{a,b,c}:"
+      echo "      FORCE_FINAL_SOLVE=1 ./experimental/das_tablebase/run_endgame_v2_pipeline.sh all"
+      exit 3
+    fi
     if awk -v s="$shift_pts" 'BEGIN { exit !(s > 750.0) }'; then
       need_final_solve=1
-      echo "  -> Triggering conditional 4th solve (0-second graph rebuild via ${GRAPH_CLEAN})"
+      echo "  -> Triggering conditional final solve (0-second graph rebuild via ${GRAPH_CLEAN})"
     fi
+  elif [[ "$DRY_RUN" -eq 1 && "$REQUIRE_FINAL_SOLVE_REVIEW" -eq 1 && "$FORCE_FINAL_SOLVE" -eq 0 && "$SKIP_FINAL_SOLVE" -eq 0 ]]; then
+    echo "[DRY-RUN NOTE] REQUIRE_FINAL_SOLVE_REVIEW=1: live run will pause after r4_probe_r4nn for human sign-off (SKIP_FINAL_SOLVE=1 vs FORCE_FINAL_SOLVE=1)"
   fi
 
   local ran_final_solve=0
   if [[ "$need_final_solve" -eq 1 && "$SKIP_FINAL_SOLVE" -ne 1 ]]; then
     if ! (stamp_matches "r4_final_tb" "$r4_fin_sig" && [[ -s "$TB_FINAL" ]]); then
-      rm -f "$TB_FINAL"
+      if [[ "$DRY_RUN" -eq 0 ]]; then
+        rm -f "$TB_FINAL"
+      fi
       run_logged "r4_final_solve" \
         "$BIN_SOLVE" \
         --in="$STATES_CLEAN" \
@@ -842,7 +929,6 @@ phase_e8() {
     fi
     ran_final_solve=1
   else
-    local r4_prom_sig="src=${TB_R4}|promoted=1"
     if ! (stamp_matches "r4_final_tb" "$r4_prom_sig" && [[ -s "$TB_FINAL" ]]); then
       if [[ "$DRY_RUN" -eq 0 ]]; then
         ln -f "$TB_R4" "$TB_FINAL"
@@ -862,7 +948,7 @@ phase_e8() {
   if [[ "$ran_final_solve" -eq 1 ]]; then
     rt_init_nn="${FH_DIR}/r4_nn_a.nn.bin"
   fi
-  local rt_sig="tb=${TB_FINAL}|init=${rt_init_nn}|solved=${ran_final_solve}|eps=${TEACHER_DANGER_EPS}"
+  local rt_sig="tb=${TB_FINAL}|init=${rt_init_nn}|solved=${ran_final_solve}|m4=${R4_BOUNDARY_MARGIN}|mf=${FINAL_BOUNDARY_MARGIN}|eps=${TEACHER_DANGER_EPS}|skipR3=${SKIP_R3_SOLVE}"
   if ! (stamp_matches "r4_runtime_nn_polish" "$rt_sig" && [[ -s "$NN_FINAL_RUNTIME" ]]); then
     run_logged "r4_runtime_nn_polish" \
       "$BIN_TRAIN" \
@@ -886,7 +972,7 @@ phase_e8() {
 
   # Runtime NN audit: Part B decade/tier MAE/bias/regret + Ceiling + 3-line OOD (no Part A
   # K=3 ensemble solver p99 ceiling on a single symmetric runtime model).
-  run_frontier_gate "r4_probe_runtime_nn" "$TB_FINAL" "$NN_FINAL_RUNTIME" "" "" "$tf_val" "0.0"
+  run_frontier_gate "r4_probe_runtime_nn" "$TB_FINAL" "$NN_FINAL_RUNTIME" "" "" "$tf_val" "0.0" "$rt_sig"
   write_stamp "phase_r4_complete" "$r4_phase_sig"
 
   if [[ "$SKIP_CLEANUP" -eq 0 && "$DRY_RUN" -eq 0 && -f "$GRAPH_CLEAN" ]]; then
@@ -901,9 +987,14 @@ phase_e9() {
   require_stamp "phase_r4_complete"
   require_files "$STAT_L19_TB" "$STAT_L19_NN" "$TB_FINAL" "$NN_FINAL_RUNTIME"
 
+  local final_tb_tag="pending"
+  if [[ -f "${STAMP_DIR}/r4_final_tb.done" ]]; then
+    final_tb_tag="$(cat "${STAMP_DIR}/r4_final_tb.done")"
+  fi
+
   # Combined margin + switch-line sweep in one process (1 TB load, 1 warmup, zero duplicate arms).
   local base_scores="${LOG_DIR}/r5_base_scores.bin"
-  local sweep_sig="tb=${TB_FINAL}|nn=${NN_FINAL_RUNTIME}|seed=31000000"
+  local sweep_sig="tb=${TB_FINAL}|nn=${NN_FINAL_RUNTIME}|seed=31000000|ftb=${final_tb_tag}"
   if ! (stamp_matches "r5_shootout_sweep" "$sweep_sig" && [[ -s "$base_scores" ]]); then
     run_logged "r5_shootout_sweep" \
       "$BIN_SHOOTOUT" \
@@ -928,7 +1019,7 @@ phase_e9() {
   # 3-TB head-to-head + cross-swap using each prior TB's champion operating point, grouped by TB
   # path so each 12.0 GiB tablebase is loaded at most once.
   if [[ ( -s "$OLD_210_TB" && -s "$OLD_210_NN" && -s "$STEP53F_TB" && -s "$STEP53F_NN" ) || "$DRY_RUN" -eq 1 ]]; then
-    local xswap_sig="tb=${TB_FINAL}|nn=${NN_FINAL_RUNTIME}|m=${R5_BEST_FH_MARGIN}|l=${R5_BEST_FH_MIN_LINE}"
+    local xswap_sig="tb=${TB_FINAL}|nn=${NN_FINAL_RUNTIME}|m=${R5_BEST_FH_MARGIN}|l=${R5_BEST_FH_MIN_LINE}|ftb=${final_tb_tag}"
     if ! stamp_matches "r5_shootout_cross_swap" "$xswap_sig"; then
       run_logged "r5_shootout_cross_swap" \
         "$BIN_SHOOTOUT" \
@@ -953,7 +1044,7 @@ phase_e9() {
   # (agent=tbnn-precompute, rt=18, das=1, m=0.10, transBlend=124->130[full], seed=30,000,000;
   # held-out seed 700,000 remains untouched).
   if [[ ( -s "$STAT_L18_TB" && -s "$STAT_L18_NN" ) || "$DRY_RUN" -eq 1 ]]; then
-    local f18_sig="tb=${TB_FINAL}|nn=${NN_FINAL_RUNTIME}|m=${R5_BEST_FH_MARGIN}|l=${R5_BEST_FH_MIN_LINE}"
+    local f18_sig="tb=${TB_FINAL}|nn=${NN_FINAL_RUNTIME}|m=${R5_BEST_FH_MARGIN}|l=${R5_BEST_FH_MIN_LINE}|ftb=${final_tb_tag}"
     if ! stamp_matches "r5_full18_500g_v2" "$f18_sig"; then
       run_logged "r5_full18_500g_v2" \
         "$BIN_BENCH" \
