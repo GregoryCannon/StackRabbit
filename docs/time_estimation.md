@@ -10,6 +10,7 @@
    - **Merits:** `|actual − est| / est ≤ 25%` (using the point estimate or range midpoint).
    - **Demerits:** `|actual − est| / est > 25%` — must include the specific root cause so future agents do not repeat it.
 4. **Keep the chart fresh:** Whenever you measure a previously unmeasured host/mode combination or a major throughput shift, update the chart in the same edit.
+5. **Never guess cache hit rates or batching speedups on multi-hour cloud jobs:** Whenever a change multiplies per-board work (e.g., M ensemble members × W windows × H horizons), compute raw FLOPs against measured host throughput **and/or** time a 1% batch slice (~30s) before quoting wall time or cloud cost to the user.
 
 ---
 
@@ -20,10 +21,11 @@
 | `generate_20row` (FH 15M refresh, 2M games, v3) | Unmeasured (~1.5–2.5h est., streaming) | **~29m** (2M games, 69M moves) | Scales linearly with games; FH `SRTBS001` drops to disk-streaming on 16 GB Mac. |
 | `solve_20row` (0-frame stationary, 5M / 15M) | **~8–10m** (5M, 10T) | **~12–15m** (15M, 16T) | Always bootstrap stationary `V_RT` here before `solve_rt_20row`. |
 | `solve_rt_20row` (15M stationary `V_RT`, K = 2) | **~2.0–2.5h** (v2, `--policy-cache=disk`, 10T) | **~2.5–3.5h** (v3 256×64, `--policy-cache=ram`, 16T) | v3 256×64 boundary adds ~20–25% vs v2 128×64; `--policy-cache=disk` mandatory on 16 GB Mac. |
-| `solve_fh_20row` (`V_out = 0` R1, 15M × 30 slices) | **~22.7m** (graph 12.9m + solve 9.8m, 10T) | **~30.8m** (graph 13.7m + solve 17.0m, 16T, `f1a_solve.log`) | `V_out = 0` skips boundary NN + band sidecars (62 GB disk); Mac SSD streaming is faster on pure sequential `SRFHGR01` reads. |
-| `solve_fh_20row` (soft-boundary v3 256×64, 15M × 30 slices, 3 bands) | **~46m** (v2 20 slices, 10T); 30-slice v3 unmeasured (~2.5–3.5h, ~206 GB disk) | **~1h 46m** fresh (13.7m graph + 92m solve) / **~1h 22m** cached graph | Reusing `--graph-cache` saves ~14m; each band writes/reclaims ~112 GB sidecar on NVMe. |
+| `solve_fh_20row` (V_out = 0 R1, 15M × 30 slices) | **~22.7m** (graph 12.9m + solve 9.8m, 10T) | **~21.8–30.8m** (`r1_solve.log`: 12.5m graph + 9.1m solve) | V_out = 0 skips boundary NN + band sidecars (62 GB disk). |
+| `solve_fh_20row` (soft-boundary v3 256×64, 15M × 30 slices, 3 bands, M = 1) | **~46m** (v2 20 slices, 10T); 30-slice v3 unmeasured (~2.5–3.5h, ~206 GB disk) | **~1h 46m** fresh (13.7m graph + 92m solve) / **~1h 22m** cached graph | Reusing `--graph-cache` saves ~14m; each band writes/reclaims ~112 GB sidecar on NVMe. |
+| `solve_fh_20row` (`--boundary-bands=0` exact 5-win, M = 3, v4 256×64, 15M × 30 slices) | Unmeasured (infeasible w/o 200+ GB free disk & ~15–20h) | **~7h 06m** cached (426m: Win 0 6h = 63.4m, Win 1–4 10h = 90.2m ea) / **~7h 18m** fresh (+12.4m `SRFHGR02`) | **9.5% cache hit rate** on 32M slots (1.95B unique M = 3 evals/win = 9.74B/solve); 168.55 GB 6-slice sidecar. |
 | `harvest_out_of_tb_teacher_20row` (stationary 15M `V_RT`, v3) | Unmeasured (~25–35m per 12k est., resident 1 GB TB) | **~8–13m** (12k dec) / **~16m** (16k dec) | Stationary 15M TB is ~1.1 GB (fits in 16 GB Mac RAM); v3 leaf eval is ~1.6× slower than v2. |
-| `harvest_out_of_tb_teacher_20row` (FH 15M `SRTBS001`, v3) | **~8.4m per 1k dec** (~100m per 12k, **streaming** 8T) | **~0.9–1.0m per 1k dec** (**~11.5m** / 12k, **~13m** / 16k, **resident** 16T) | **~6–9× slower on 16 GB Mac** because 8–12 GB FH TB forces band-streaming mode; never scale CCX43 FH harvest times to Mac. |
+| `harvest_out_of_tb_teacher_20row` (FH 15M `SRTBS001`, v3/v4) | **~8.4m per 1k dec** (~100m per 12k, **streaming** 8T) | **M = 1: ~13m** / 16k; **M = 3: 26.9m** / 16k + **8.2m** / 2.4k disjoint val (**35.1m** total, **resident** 16T) | M = 3 ensemble leaves ~2× harvest time vs M = 1; **~6–9× slower on 16 GB Mac** (band-streaming mode). |
 | `train_nn_20row` (v3 256×64, 1.0M clean dec) | **~12–16m** (50 ep cold) / **~8.6m** (35 ep warm, 10T) | **~6.3–10.2m** (30–50 ep) / **~3.8–4.5m** (20–25 ep, 16T) | ~1.3–1.6× slower on Mac; v2 128×64 (600k dec, 35 ep) is ~3.5m on Mac. |
 | `eval_dig_suite_20row` (500 × 4, v3 256×64) | **~1.5–2.5m** (10T) | **~50–70s** (16T) | Stationary 1 GB TB stays resident on both hosts. |
 | `fh_shootout_20row` (1,000g L = 200→230, v3 256×64, 3-ply) | **~11–16m / arm** (8T streaming: newTB ~11–13m, oldTB ~14–16m; `stat_only` ~7.3m; v2 ~8.5m) | **~5.2–6.3m / arm** (2,000g: ~12–13.5m / arm; `stat_only` ~3.7m / 1k, ~7.2m / 2k, 16T resident) | **~2.2–2.8× slower on Mac** (8T + SSD streaming). Lower TB hit rate (m = 0.015 or weaker NN) adds +15–25% per arm. |
@@ -40,6 +42,8 @@
 | 2026-12-06 | CCX43 (16T) | `fh_shootout_20row` 5-arm 1,000g upper-margin sweep (`f6a_s3_hi_margin_1k`) | 27m | 28.2m | +4.4% | Anchored on same-host F6a Stage 2 per-arm rate. |
 | 2026-12-06 | CCX43 (16T) | `fh_shootout_20row` 4-arm 1,000g peak-margin sweep (`f6a_s4_peak_1k`) | 19m | 20.8m | +9.5% | Anchored on same-host Stage 3 per-arm rate. |
 | 2026-12-06 | CCX43 (16T) | `benchmark_20row` 300g + 500g Full 18→29 (`mFh = 0.150`) | 20m | 20.2m | +1.0% | Anchored on same-host F6b 500g (`13.2m`) rate. |
+| 2026-12-07 | CCX43 (16T) | `train_nn_20row` Phase E5 3 × 50-ep cold `SRNNF002` (`r1_nn_{a,b,c}`) | 30.6m | 27.3m | −10.8% | Anchored on same-host Step 5.3f 50-ep v3 256×64 rate (`3 × 9.1m`). |
+| 2026-12-07 | CCX43 (16T) | `train_nn_20row` Phase E6 3 × (35-ep cold + 15-ep polish) (`r2_nn_{a,b,c}`) | 28.2m | 28.7m | +1.8% | Anchored on same-host 40-ep + 20-ep rates (`3 × 9.6m`). |
 
 ---
 
@@ -50,3 +54,6 @@
 | 2026-12-06 | Local Mac (8T) | `fh_shootout_20row` 4-arm 1,000g Old 210–229 baseline (`old_eg210_1k_seed31m`) | 22.5m | 44.8m | +99% | Underestimated Mac 8T SSD-streaming cost for `v3 256×64` arms (`14–15m/arm` actual vs ~6m assumed). |
 | 2026-12-06 | Local Mac (8T) | `harvest_out_of_tb_teacher_20row` 3 × 1,000-dec FH probes (`Old 210–229 TB`) | 2.5m | 25.8m | +931% | Extrapolated CCX43 61 GB resident harvest speed (~1m/1k) onto 16 GB Mac disk-streaming mode (`8.4m/1k`). |
 | 2026-12-06 | Local Mac (8T) | `fh_shootout_20row` 5-arm 1,000g TB×NN cross-swap (`cross_swap_1k_seed31m`) | 30m | 67.5m | +125% | Anchored on CCX43 16T resident rate (`~6m/arm`) despite having just measured `14–15m/arm` on the same Mac. |
+| 2026-12-07 | CCX43 (16T) | `solve_fh_20row` Phase E5 V_out = 0 seed solve (`r1_solve`, 15M × 30 slices) | 30.8m | 21.8m | −29% | Did not discount `f1a_solve.log` sweep time (`17.0m -> 9.1m`) for Phase E2 Linux 41 GiB `.graph.bin` page-cache prefix pinning. |
+| 2026-12-07 | CCX43 (16T) | `harvest_out_of_tb_teacher_20row` Phase E6 16k train + 2.4k disjoint val (M = 3 leaves) | 19.0m | 35.1m | +85% | Assumed +5% overhead for M = 3 `--nn` ensemble leaves (`1.05m/1k`), whereas M = 3 triples leaf NN evals in 2/3-ply Bellman search (`26.9m` train + `8.2m` `--exclude-keys-from` val). |
+| 2026-12-07 | CCX43 (16T) | `solve_fh_20row` (`--boundary-bands=0`, M = 3, v4 256×64, 15M × 30 slices) & Endgame v2 pipeline quote | 68m / solve (8.7h / ~€3.50 total) | 426m / solve (26.0h / ~€10.40 unmitigated) | +526% (+199% total) | Expanded boundary NN passes by 11.5× (3 nets × 46 horizons = 138 vs Step 5.3f's 1 net × 3 bands × 4 horizons = 12) and guessed a ~65–70% hit rate on the 32M-slot boundary cache without FLOP-counting or timing a 30s batch slice; actual cache hit rate is **9.5%** (1.95B unique M = 3 evals/window = 9.74B/solve). |

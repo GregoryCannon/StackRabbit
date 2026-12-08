@@ -76,9 +76,12 @@ rebuilding on disk does not update it. Rebuild and restart `live_game_server`
   `docs/tetris_20row_tablebase_plan.md` — never verify from memory — and include a concise
   pre-flight check against every applicable invariant alongside the proposed command.
 - **Same-host time estimates & scoreboard (`docs/time_estimation.md`).**
-  Before quoting any ETA, check [docs/time_estimation.md](docs/time_estimation.md) and compute
-  from a same-host, same-RAM-mode rate (never extrapolate CCX43 timings to the 16 GB Mac).
-  After any job ≥ 5 min finishes, log it on the Merits (±25%) or Demerits scoreboard there.
+  Before quoting any ETA or cloud cost, check [docs/time_estimation.md](docs/time_estimation.md)
+  and compute from a same-host, same-RAM-mode rate (never extrapolate CCX43 timings to the 16 GB
+  Mac). Whenever a change multiplies per-board or per-step work (e.g., ensemble members × windows
+  × horizons), compute raw FLOPs against measured host throughput **and/or** time a ~30s 1% batch
+  slice before quoting — never guess cache hit rates or batching speedups. After any job ≥ 5 min
+  finishes, log it on the Merits (±25%) or Demerits scoreboard there.
 - **Code comments describe end-state behavior, not process.** Never reference
   migration phases/steps or retired implementations in code comments — that
   context belongs in the docs (`TESTING.md`, `docs/*.md`). Unintuitive temporary
@@ -157,7 +160,7 @@ The target audience is humans, so comprehensibility is the #1 priority.
 You will often to be asked to work autonomously. When doing so, you should always be following an existing plan doc, and your goal should be to make as much progress as you can through the stated plan while working autonomously. Other guidelines:
 
 - Always run code review agents after every major code change
-- Before launching any long-running or compute-heavy multi-step autonomous run (e.g., multi-stage training/solve pipelines or remote cloud jobs), launch **3 independent read-only review subagents in parallel** to verify: (1) **Logic & compliance** — the plan is sound and satisfies all documented invariants (including Section 0), (2) **Efficiency** — the plan is time- and compute-efficient with no unnecessary or redundant stages, and (3) **Script & CLI correctness** — any chained scripts or remote `tmux` commands are verified against actual binary flags, quoting, exit-code propagation, and gate assertions. Fix HIGH/MEDIUM findings before launching (and if findings trigger a substantial redesign, audit the revised plan with a fresh reviewer).
+- Before launching any long-running or compute-heavy multi-step run (e.g., multi-stage training/solve pipelines or remote cloud jobs, whether interactive or autonomous), launch **3 independent read-only review subagents in parallel** to verify: (1) **Logic & compliance** — the plan and script satisfy all documented invariants (including Section 0), without treating the plan doc's stage list as untouchable spec if a stage is redundant, (2) **Efficiency & DAG audit** — trace the end-to-end artifact dependency DAG (`TB_X → NN_X → States_Y`) to flag any expensive stage that neither advances model weights nor survives into final kept artifacts, and independently verify wall-time/cost estimates from raw operation/FLOP counts and [docs/time_estimation.md](docs/time_estimation.md) rather than inheriting unmeasured numbers or assumed cache hit rates from the plan doc, and (3) **Script & CLI correctness** — any chained scripts or remote `tmux` commands are verified against actual binary flags, quoting, exit-code propagation, and gate assertions. Fix HIGH/MEDIUM findings before launching (and if findings trigger a substantial redesign, audit the revised plan with a fresh reviewer).
 - Run a 60 minute timer and provide text updates on the current in-progress work, as well as an updated ETA for the current step and the overall project. Each time you give an update (and before ending the session), check `manage_task(list)` and `manage_subagents(list)` to kill any stale background processes or finished one-shot subagents.
 - If a job fails or produces unexpected results, pause and brainstorm why it failed; don't simply retry it and brute force through the step. Fix any related tooling and make sure the system is resilient against the root cause of the mistake.
 - Never discard expensive computation results. Any stage that takes more than a few minutes and produces resumable/additive outputs (state sets, checkpoints, training datasets) must persist its output before exiting non-zero to halt downstream stages — never throw away completed work just to fail fast.
