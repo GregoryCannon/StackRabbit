@@ -663,6 +663,8 @@ public:
   RngMode rngMode = RngMode::Nes;
   bool isHorizonNormalized = false; // True for SRNNF001 / SRNNNF01 (V / E(L))
   bool isFhRawPoints = false;       // True for SRNNF002 (V / FH_POINT_UNIT)
+  bool pieceAgnosticRead = false;   // Experiment: read the π-mean of all 7 NNB outputs
+                                    // instead of the just-placed slot (piece-agnostic value)
   std::vector<float> params;
 
   bool isFiniteHorizon() const noexcept { return isHorizonNormalized || isFhRawPoints; }
@@ -1286,6 +1288,18 @@ public:
 
   // No-Next-Box single-pass post-lock continuation evaluator computing both unclamped (raw, for
   // all-OUT ranking) and non-negative clamped (for mixed IN/OUT safety-margin pricing) values from
+  // Piece-agnostic read: π-weighted average over all `outDim` per-prev outputs, using the
+  // net's own rngMode. Only called when `pieceAgnosticRead` is set.
+  double pieceAgnosticOutput(const float *x) const noexcept {
+    float all[NN_MAX_OUT_DIM];
+    forwardFeaturesAll(x, all);
+    double ev = 0.0;
+    for (int p = 0; p < outDim; ++p) {
+      ev += openingPieceProb(rngMode, p) * static_cast<double>(all[p]);
+    }
+    return ev;
+  }
+
   // one forward pass, reading slot `prevPiece` (the piece just locked to reach `rows`).
   // When gravity >= 0 and rows 0..2 are occupied, guaranteed spawn-death boards are gated to 0.0
   // (non-negative) and <= 0.0 (raw). Rejects Next-Box nets cleanly with (0.0, 0.0).
@@ -1303,7 +1317,9 @@ public:
     extractInputFeatures(rows, x, nullptr);
 
     const bool deadSpawn = checkSpawn && !anyPieceHasLegalMove10Hz(rows, gravity);
-    const float vSlot = forwardFeaturesOutput(x, prevPiece);
+    const float vSlot = pieceAgnosticRead
+        ? static_cast<float>(pieceAgnosticOutput(x))
+        : forwardFeaturesOutput(x, prevPiece);
     const double raw = std::isfinite(vSlot) ? static_cast<double>(vSlot) : 0.0;
     if (deadSpawn) {
       outRaw = std::min(0.0, raw);

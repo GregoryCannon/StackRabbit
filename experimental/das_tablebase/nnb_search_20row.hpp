@@ -79,6 +79,8 @@ struct ScoredNnbMove20 {
   double qAllOut = 0.0;
 };
 
+
+
 struct HybridNnbOptions20 {
   bool gateNonKeyToZero = false;
   const TuckSetupInfo *precomputedTucks = nullptr;

@@ -667,6 +667,12 @@ int runEvalNnb(const das::DigDatasetHeaderV2 &hdr, const std::vector<das::DigSta
   const double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
   const char *agentLabel = cfg.nnOnly ? "nn-only" : (nn != nullptr ? "tbnn-nnb" : "tb-only");
   std::string tag = das::cli::formatAllOutPly2Tag(opts.allOutPly2TopK, das::ALL_OUT_PLY2_ALL_MOVES);
+  if (nn != nullptr && nn->pieceAgnosticRead) {
+    if (!tag.empty()) {
+      tag += ", ";
+    }
+    tag += "nnAgnostic";
+  }
   if (opts.allOutPly3BeamK1 > 0 && opts.allOutPly3BeamK2 > 0) {
     if (!tag.empty()) {
       tag += ", ";
@@ -842,6 +848,7 @@ int main(int argc, char **argv) {
   std::string digPath;
   std::string outPath;
   bool nnOnly = false;
+  bool nnAgnostic = false;
   double outMargin = 0.05;
   bool hasOutMargin = false;
 
@@ -879,6 +886,13 @@ int main(int argc, char **argv) {
     if (arg == "-h" || arg == "--help") {
       printUsage(stdout, argv[0]);
       return 0;
+    }
+    if (arg == "--nn-agnostic") {
+      if (!markUniqueFlag(seenFlags, "--nn-agnostic")) {
+        return 1;
+      }
+      nnAgnostic = true;
+      continue;
     }
     if (arg == "--nn-only") {
       if (!markUniqueFlag(seenFlags, "--nn-only")) {
@@ -1283,6 +1297,10 @@ int main(int argc, char **argv) {
                 static_cast<unsigned>(nn.trainedLevel), nn.featureVersion, tb.level());
         return 1;
       }
+    }
+
+    if (nnAgnostic) {
+      nn.pieceAgnosticRead = true;
     }
 
     das::HybridNnbOptions20 nnbOpts{};
