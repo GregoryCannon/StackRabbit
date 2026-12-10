@@ -8,6 +8,7 @@ This document defines the **standard training strategy** for all stationary 20-r
 > - **[PROPOSED]** — plausible but unvalidated; each lists the cheap experiment that would upgrade it.
 >
 > Revision 1 read as more self-assured than the evidence justified; this revision corrects that. The PROPOSED items are hypotheses, not prescriptions — promote them only after their upgrade experiments pass, and treat this document's FH section (Section 6) as an honest record of what is and is not solved.
+> **Revision 3 (December 10, 2026):** Re-allows the one-time `PerPiece (γ=0.995) → PerLine (target γ)` bridge as the default cold-start for absolute-scratch stationary models in both NB and NNB (Section 3, Step B0). All other cross-`(mode,level,γ)` reuse remains retired. This aligns the strategy with `tetris_20row_tablebase_plan.md` Section 0 ("No cold PerLine from V=0") and `tetris_20row_nnb_plan.md` Section 0 ("No cold PerLine from V=0").
 
 For the underlying solver and data-hygiene invariants, read alongside **Section 0** of [tetris_20row_tablebase_plan.md](tetris_20row_tablebase_plan.md); for cost-model rules, read alongside [time_estimation.md](time_estimation.md) (especially Mandatory Rule 5).
 
@@ -22,6 +23,8 @@ For the underlying solver and data-hygiene invariants, read alongside **Section 
 | **Next-Box (`NB`) & No-Next-Box (`NNB`)** | Our two game modes: `NB` sees the next piece preview and solves live 18-frame reaction time (`RT`) via `solve_rt_20row`; `NNB` plays without next-piece preview via `solve_20row --play-mode=nnb`. |
 | **Reaction Time (`RT`)** | 18-frame human reaction delay simulated in live `NB` play (`solve_rt_20row`). |
 | **Discount Factor (`γ`)** | Per-line discount factor governing aggression vs. survival (higher `γ` raises equilibrium value `E[V(0)]` and favors survival). |
+| **PerPiece vs PerLine Discounting** | PerPiece multiplies future value by `γ` once per piece placement. PerLine multiplies by `γ^lines_cleared`, charging an opportunity cost per line. They are different regimes even at the same numeric `γ`. |
+| **PerPiece Bootstrap (B0)** | One-time scratch procedure: converge `PerPiece γ=0.995` from `V_out=0` from below in the *same* `(mode,level)`, then downward-bridge (`α≤1.0`) once into the target PerLine `γ` to seed PerLine Universal Base Convergence (U1). Never repeated for later γ changes. |
 | **Boundary `NN` & Safety Margin (`m`)** | Out-of-TB exits inside a solver are scored as `max(0, V_NN − m)`. The margin `m` guards against positive `NN` estimation errors causing spires or premature exits. |
 | **Mean Absolute Error (`MAE`) & Tail `p95` / `p99`** | `MAE` is average `NN` error on held-out boards; `Messy p95` and `Messy p99` are the 95th and 99th percentile *signed* positive errors (`pred − target`) on messy (`holes > 0` or `H > 8`) boards. |
 | **Out-of-TB Teacher Fraction (`--out-of-tb-frac`)** | Gradient weight given to pure-Bellman out-of-TB teacher decisions relative to clean on-policy decisions during `NN` training. |
@@ -44,8 +47,9 @@ For the underlying solver and data-hygiene invariants, read alongside **Section 
 
 1. **Strict Regime Isolation (`(mode, level, γ)`)** **[VALIDATED]:**
    - Never pass a `TB`, `NN`, or digout teacher trained for a *different* `(mode, level, γ)` into any solver or trainer.
-   - **Retired permanently:** `0-frame → RT` boundary handoffs, cross-`γ` boundaries (e.g., `γ = 0.985 → 0.980`), `--init-scale`, cross-`γ` `--guide-nn`, and resuming a training curriculum midway from another regime's checkpoints.
-   - **Only allowed cross-`γ` reuse:** an unlabeled board state set (`.states.bin`) from the same `(mode, level)`, because board keys carry no `V` and no `γ`.
+   - **Retired permanently:** `0-frame → RT` boundary handoffs, cross-level/mode boundaries, cross-`γ` `PerLine→PerLine` boundaries, `--init-scale` / cross-`γ` `--guide-nn` for γ changes, and resuming a training curriculum midway from another regime's checkpoints.
+   - **Exactly one exception — one-time scratch bootstrap:** a `PerPiece γ=0.995 → PerLine (target γ)` bridge **within the same `(mode,level)` at absolute scratch only** (Section 3 Step B0), downward-only (`α≤1.0`), followed immediately by matched unscaled PerLine rounds. This is the default cold-start; it is not a γ-sweep tool and is never reused for bracketing, boundary upgrades, or history.
+   - **Only other allowed cross-regime reuse:** an unlabeled board state set (`.states.bin`) from the same `(mode, level)`, because board keys carry no `V` and no `γ`.
 2. **One Network Architecture & Loss Everywhere** **[VALIDATED for stationary]:**
    - Always train **`v3 256×64`** (`--feature-version=3 --h1=256 --h2=64`) using value-focused Huber + mild ranking:
      ```text
@@ -76,15 +80,23 @@ For the underlying solver and data-hygiene invariants, read alongside **Section 
 Every **stationary** training task — whether `NB` or `NNB`, changing `γ`, upgrading a boundary, or starting a brand-new level — uses this exact pipeline (**Universal Base Convergence (U1)** → **Universal Out-of-TB Curriculum (U2)**). *(Validated end-to-end in Steps 5.3c/5.3d: Level 18 `643.5k / 99.6%` goal, Level 19 `430.1k / 96.5%` goal.)*
 
 ### Universal Base Convergence (U1) — Monotonic Same-Regime `TB` Convergence
-*(Skip straight to **Universal Out-of-TB Curriculum** if you already have a converged `TB` and clean `NN` at this exact `(mode, level, γ)` — e.g., Steps `5.3c` and `5.3d`.)*
+*(Skip straight to **Universal Out-of-TB Curriculum** if you already have a converged PerLine `TB` and clean `NN` at this exact `(mode, level, γ)` — e.g., Steps `5.3c` and `5.3d`.)*
+**For absolute scratch (no converged PerLine `TB` at target γ exists), run Step B0 first. Never run PerLine Round 1 cold from `V_out=0`.**
 
 - **State Set Setup:**
   - If a `15M` pure `visits >= 2` `.states.bin` already exists for this `(mode, level)`, reuse it directly.
   - For a brand-new level/mode with no `.states.bin`, start at `5M` pure `visits >= 2` states via `generate_20row`, refresh with `--merge-mode=compete` between rounds, and scale to `15M` via `--merge-mode=pin` (`< 94M` raw uniques/pass) once converged.
+- **Step B0 — PerPiece Bootstrap (one-time, same `(mode,level)` only):**
+  1. Converge `PerPiece γ=0.995` from below: `r0` Hard `V_out=0` → `r1..r2` Soft MPI (`m≥max(3×valMAE, Messy_p95)`, `v3 256×64` [NNB may use locked `192×64` exception], cold distill per round, no cross-regime inputs) until `E[V_pp(0)]` is near/above the target PerLine equilibrium (NB rule of thumb `≥~7.5`; NNB rule: `≥` pilot-measured PerLine target estimate). Do not bridge while `E_pp` is still depressed — continue PerPiece rounds.
+  2. **Downward bridge once:** solve the target PerLine `γ` with `--boundary-scale=α≤1.0` (and `--init-scale≤1.0`, scaled `--guide-nn` only) using the converged PerPiece NNUE as the frozen boundary. Guardrails (from `gamma_transfer_guide.md` ledger #2/#7/#12 worked, #11/#13 failed):
+     - `α>1.0` **never**; never use the bridge to lift a depressed fixed point — lift via TB capacity instead.
+     - Pre-solve gate still applies: `E_bound − m ≤ E_target_est` and `m≥max(3×valMAE, Messy_p95)`; if `E_pp < E_target_est` choose `α<1.0` or abort and add PerPiece rounds rather than forcing `α=1.0`.
+  3. **Matched PerLine convergence (mandatory):** run ≥1–2 unscaled (`α=1.0`) same-regime PerLine rounds (`--init` from bridged TB, boundary = distilled PerLine NNUE) until `|E_k−E_{k-1}|≤0.15`. The bridged solve is scaffolding — **the benchmarked TB must never be the bridged solve itself.**
+  4. **B0 health gates:** `maxVBoard` `holes==0` & `maxV<theoreticalMax`, Soft-MC `z≤3.5`, `steps` not collapsed vs PerPiece baseline, monotonic OOD. Any failure → halt, do not enter U2.
 - **Round 1 — Clean Hard-Boundary Seed (`V_out = 0`):**
   1. Solve directly in the target regime (`solve_rt_20row` for `NB`, `solve_20row --play-mode=nnb` for `NNB`) with **no `--boundary-nn`** (`V_out = 0`).
      - Zero `NN` evaluations (fast), zero spire risk, zero boundary cash-out risk.
-     - *Why this is affordable here and not in finite-horizon climbs (Principle 4):* the stationary solver iterates internally to convergence within this single invocation, so the Round-1 deficit never persists into a distilled artifact.
+     - *Why this is affordable here and not in finite-horizon climbs (Principle 4):* the stationary solver iterates internally to convergence within this single invocation, so the Round-1 deficit never persists into a distilled artifact. (For PerLine scratch runs this Round 1 is the *PerPiece-internal* Round 1 inside Step B0; the PerLine Round 1 is the bridged solve + first matched round above. If B0 is skipped because a converged PerLine TB already exists, this Round 1 text applies verbatim.)
   2. Distill clean `NN_1` (`v3 256×64`, cold `50 ep`, `lr = 2e-3 → 5e-5`, standard loss, no digout teacher yet, no `--guide-nn`).
 - **Round `k >= 2` — Monotone Climb From Below:**
   1. Solve `TB_k` in the exact same regime using `--init = TB_{k-1}` and `--boundary-nn = NN_{k-1}` with safety margin:
@@ -118,8 +130,8 @@ Starting from the converged `TB` and its clean baseline `NN_0` (same exact `(mod
 ## 4. Universal Health Gates (Mandatory on Every Run)
 
 1. **Pre-Solve Gate (before any `solve_*` uses `--boundary-nn`):** **[VALIDATED]**
-   - Exact same `(mode, level, γ)` as the solver.
-   - `E_bound − m <= E_target` (never pay more to exit the `TB` than to stay inside it).
+   - Exact same `(mode, level, γ)` as the solver — with the sole exception of the one-time Step B0 `PerPiece → PerLine` bridge (same `(mode,level)`, downward-only, §3), whose boundary is the converged PerPiece NNUE.
+   - `E_bound − m <= E_target` (never pay more to exit the `TB` than to stay inside it). The B0 bridge boundary is subject to the same check; `α≤1.0` does not substitute for it (`gamma_transfer_guide.md` #9 `α=1.0` still failed at +11c).
    - `m >= max(3 × valMAE, Messy_p95)` and no extreme `Messy p99` tail spike (stationary solves; endgame solves follow Section 6.3 instead).
    - Strictly monotonic `OOD` probes on alive-vs-dead board classes (with regime-appropriate dead-stack caps and inversion tolerance — see item 4 below).
 2. **Post-Solve Gate (after every `solve_*`):** **[VALIDATED]**
@@ -137,7 +149,7 @@ Starting from the converged `TB` and its clean baseline `NN_0` (same exact `(mod
 
 Never guess a single `γ` and jump straight into an expensive `15M` run — whether on a brand-new regime or when re-bracketing after a major boundary upgrade (e.g., guessing `0.980` when the true peak could be `0.978` or `0.982`).
 
-- **Always bracket `γ` at `5M` first using the exact same Universal Strategy** (`~3×` faster per solve than `15M`, reusing the same `5M` `.states.bin` across candidates, with zero `0-frame` or `v2` proxies).
+- **Always bracket `γ` at `5M` first using the exact same Universal Strategy** (`~3×` faster per solve than `15M`, reusing the same `5M` `.states.bin` across candidates, with zero `0-frame` or `v2` proxies). Bracketing is PerLine→PerLine and **never** via B0 or α-bridging. After B0 converges one target `γ`, bracket alternatives at 5M with fresh same-regime U1 (`V_out=0` PerPiece history does not transfer across PerLine `γ` candidates).
 - **Test a 3-point bracket** spanning the plausible range (e.g., `0.975 / 0.980 / 0.985`) on paired `1,000g–2,000g` validation (`seed = 30,000,000`). If the peak lands on an endpoint, extend one step; if two adjacent points are far apart in Tetris rate/survival, bisect between them (e.g., `0.978` or `0.982`) while still at `5M`.
 - **Promote only the proven winner to `15M`:** Because `15M` has slightly higher TB hit rate than `5M` (`~95–97%` vs. `~92–94%`), `15M` experiences slightly less boundary margin drag and plays marginally more aggressively — break close ties at `5M` slightly toward the higher (safer) `γ` when scaling to `15M`.
 
