@@ -4,7 +4,7 @@
 //
 // Build:
 //   g++ -O3 -DNDEBUG -std=c++17 -pthread -Wall -Wextra -Werror \
-//       experimental/tablebase/train_nn.cpp -o build/tablebase_train_nn
+//       experimental/four_row_tablebase/train_nn.cpp -o build/tablebase_train_nn
 //
 // Usage:
 //   ./build/tablebase_train_nn <nextbox.tb.bin> --out=<model.nn.bin> [options]

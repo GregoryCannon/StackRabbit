@@ -6,7 +6,7 @@
 // empirical Monte Carlo game rollouts.
 //
 // Build:
-//   g++ -O3 -std=c++17 -pthread -Wall -Wextra -Werror experimental/tablebase/solve_oracle.cpp -o
+//   g++ -O3 -std=c++17 -pthread -Wall -Wextra -Werror experimental/four_row_tablebase/solve_oracle.cpp -o
 //   build/tablebase_oracle
 //
 // Usage:
@@ -99,8 +99,8 @@ int main(int argc, char **argv) {
   }
 
   if (outPath.empty()) {
-    outPath = pureSurface ? "experimental/tablebase/data/oracle_0hole.tb.bin"
-                          : "experimental/tablebase/data/oracle_1overhang.tb.bin";
+    outPath = pureSurface ? "experimental/four_row_tablebase/data/oracle_0hole.tb.bin"
+                          : "experimental/four_row_tablebase/data/oracle_1overhang.tb.bin";
   }
 
   const int hwThreads = std::max(1, static_cast<int>(std::thread::hardware_concurrency()));

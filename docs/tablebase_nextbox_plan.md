@@ -1,6 +1,6 @@
 # Plan: 1-Piece Next-Box Tablebase (`V(b, c)`) for Very Low Lineout
 
-Goal: Upgrade the isolated `experimental/tablebase/` testbed from No-Next-Box (`V(b)`) to **exact 1-piece Next-Box play (`V(b, c)`)**, while testing the exact speed and low-RAM techniques we'll need for full-game Level 19 DAS stacking tablebases:
+Goal: Upgrade the isolated `experimental/four_row_tablebase/` testbed from No-Next-Box (`V(b)`) to **exact 1-piece Next-Box play (`V(b, c)`)**, while testing the exact speed and low-RAM techniques we'll need for full-game Level 19 DAS stacking tablebases:
 - **Disk-streamed policy cache** (keeping RAM flat at `~88 bytes/board` by streaming the big temporary winning-moves list through a temp SSD file),
 - **Warm-starting** (reusing last round's solved values instead of starting over from `0.0`),
 - **Hash-table rollouts** (building `FlatBoardIndex` in RAM for `~1` memory read per move instead of `~24` binary-search jumps), and
@@ -125,7 +125,7 @@ Build the `V(b, c)` solver with low RAM (`~88 bytes/board`) and full Monte Carlo
   - Configurable `--inner-sweeps` (default `50` since NES Next-Box games run 5–7× longer than No-Next-Box) and `--init=prev.tb.bin` warm-starting (safe because adding boards can only raise values, so starting from last round's values climbs straight to the same exact answer in fewer sweeps).
   - Verifies exact largest update error across all `N × 7` entries after freeing the temp policy file/buffers.
 - [ ] Implement `chooseNextBoxTablebaseMove(b, c, n, tb, closedWorld, w)` and multi-threaded `evaluateNextBoxPolicy` (closed-world Monte Carlo check against expected `V(0, c_0)` + live TB + 2-ply Next-Box fallback stats with hole-stratified coverage).
-- [ ] Build `experimental/tablebase/solve_nextbox.cpp` (`./build/tablebase_solve_nb <in.states.bin> <out.tb.bin> [options]`) with strict flag validation (`--rng=uniform|nes`, `--policy-cache=auto|ram|disk`, `--init=PATH`, `--tol`, `--inner-sweeps`, `--mc-games`, `--eval-games`, `--seed`, `--threads`).
+- [ ] Build `experimental/four_row_tablebase/solve_nextbox.cpp` (`./build/tablebase_solve_nb <in.states.bin> <out.tb.bin> [options]`) with strict flag validation (`--rng=uniform|nes`, `--policy-cache=auto|ram|disk`, `--init=PATH`, `--tol`, `--inner-sweeps`, `--mc-games`, `--eval-games`, `--seed`, `--threads`).
 - [ ] **Verification**:
   - Unit tests in `tablebase_test.cpp`:
     - Exact 2-row brute-force check against an independent plain double-precision solver (both `Uniform` and `Nes`).
@@ -137,7 +137,7 @@ Build the `V(b, c)` solver with low RAM (`~88 bytes/board`) and full Monte Carlo
 ### Phase NB-4: Fast Next-Box State Generator & Multi-Round Expansion (`nextbox_gen.hpp`, `generate_nextbox.cpp`)
 Sample Next-Box-specific board shapes and run the head-to-head comparison.
 
-- [x] Build `nextbox_gen.hpp` + `experimental/tablebase/generate_nextbox.cpp` (`./build/tablebase_gen_nb <out.states.bin> [options]`) and `--mode=nextbox-tb` in `benchmark_cli.cpp`:
+- [x] Build `nextbox_gen.hpp` + `experimental/four_row_tablebase/generate_nextbox.cpp` (`./build/tablebase_gen_nb <out.states.bin> [options]`) and `--mode=nextbox-tb` in `benchmark_cli.cpp`:
   - Plays Next-Box self-play games `(b, c, n)` using `IndexedNextBoxTablebase` (`~1.8M–2.4M mv/s` on 10 threads).
   - Splits exploration (`ε`) 50/50 between tablebase runner-up moves and 2-ply Next-Box heuristic probes (sharing `detail::selectExploreTransition`, `detail::collectRolloutVisits`, `detail::collectCoreSiblings`, `detail::mergeFilterAndCapBoards`, and `detail::runCoverageEval` with `state_generator.hpp`).
   - Expands 1-ply heuristic + all-7-next-piece TB sibling replies on frequently visited core boards with per-worker deduplication to bound peak RAM.
@@ -184,10 +184,10 @@ Make the Next-Box tablebase playable and inspectable interactively in the browse
 ## 4. Quality Gates & Review Protocol
 
 Every phase follows the same checklist as v0:
-- Keep all experimental code isolated under `experimental/tablebase/` (`src/backend/` stays untouched).
+- Keep all experimental code isolated under `experimental/four_row_tablebase/` (`src/backend/` stays untouched).
 - Validate inputs strictly at every boundary (CLI flags, binary readers, HTTP query params).
 - After each phase:
   1. `npm run format_cpp`
-  2. Compile all `experimental/tablebase/` binaries with `-Wall -Wextra -Werror`
+  2. Compile all `experimental/four_row_tablebase/` binaries with `-Wall -Wextra -Werror`
   3. Run `./build/tablebase_test`, `npm run cpp_test_unit`, and `npm run precompute_static_lint`
   4. Run both **`logic_reviewer`** and **`readability_reviewer`** subagents and fix any issues before moving on.

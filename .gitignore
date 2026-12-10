@@ -13,7 +13,7 @@ src/server/fceux/reference_only/
 compiledWasmRabbit.js
 compiledWasmRabbit.wasm
 src/benchmark/agent_results
-experimental/tablebase/data/
+experimental/four_row_tablebase/data/
 experimental/das_tablebase/data/
 
 # Media

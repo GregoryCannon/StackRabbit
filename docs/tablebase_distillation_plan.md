@@ -41,7 +41,7 @@ Instead of iterating rows of `.tb.bin` uniformly, we sample `(b, c, n)` position
 ### Strict Split & Zero-Dependency C++17 Toolchain
 - **Train rollouts**: seeds `20,000,000+`
 - **Validation rollouts** (value MAE/R², top-1 move agreement, mean regret in lines/move): seeds `30,000,000+`
-- **Held-out gameplay benchmark**: exact same **10,000 NES games (`seed=700000`)** used across Phases NB-1–NB-4, keeping `src/` completely untouched and writing everything in zero-dependency multi-threaded C++17 under `experimental/tablebase/` (no Python/PyTorch dependencies needed; native 10-core Apple M5 speed and 100% bit-exact feature parity between training and inference).
+- **Held-out gameplay benchmark**: exact same **10,000 NES games (`seed=700000`)** used across Phases NB-1–NB-4, keeping `src/` completely untouched and writing everything in zero-dependency multi-threaded C++17 under `experimental/four_row_tablebase/` (no Python/PyTorch dependencies needed; native 10-core Apple M5 speed and 100% bit-exact feature parity between training and inference).
 
 ```mermaid
 flowchart LR
@@ -131,7 +131,7 @@ Make the distilled evaluator inspectable side-by-side with the tablebase in the 
 ## 4. Quality Gates & Review Protocol
 
 Follow the upgraded workflow from [tablebase_retrospective.md](tablebase_retrospective.md#L237-L251):
-- Keep all code isolated under `experimental/tablebase/` (`src/` untouched) with zero external build dependencies.
+- Keep all code isolated under `experimental/four_row_tablebase/` (`src/` untouched) with zero external build dependencies.
 - After every phase:
   1. `npm run format_cpp`
   2. Compile all binaries with `-Wall -Wextra -Werror` and `-DNDEBUG -fsyntax-only`

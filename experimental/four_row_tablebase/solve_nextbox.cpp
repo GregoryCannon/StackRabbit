@@ -3,7 +3,7 @@
 //
 // Build:
 //   g++ -O3 -std=c++17 -pthread -Wall -Wextra -Werror \
-//       experimental/tablebase/solve_nextbox.cpp -o build/tablebase_solve_nb
+//       experimental/four_row_tablebase/solve_nextbox.cpp -o build/tablebase_solve_nb
 //
 // Usage:
 //   ./build/tablebase_solve_nb <input.states.bin|input.tb.bin> <output.tb.bin> [options]

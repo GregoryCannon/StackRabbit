@@ -14,7 +14,7 @@ Companion references:
 
 ## 0. Non-Negotiable Architecture & Safety Invariants
 
-1. **Zero edits to production `src/` or `experimental/tablebase/`.** All work stays strictly inside `experimental/das_tablebase/` and `docs/`.
+1. **Zero edits to production `src/` or `experimental/four_row_tablebase/`.** All work stays strictly inside `experimental/das_tablebase/` and `docs/`.
 2. **Orthogonal `PlayMode × Horizon` design everywhere (models are 2×2; `TransBlend` is orchestration-only):**
    - `enum class PlayMode : uint8_t { NextBox = 0, NoNextBox = 1 };`
    - **Model/training layer (TBs, solvers, NNUEs):** strictly **2×2**: `(PlayMode: NextBox | NoNextBox) × (Horizon: Stationary | FiniteHorizon)`. `TransBlend` never exists in TBs, NNUEs, or trainers.

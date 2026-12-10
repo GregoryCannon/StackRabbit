@@ -1,6 +1,6 @@
 # Very Low Lineout Tablebase Retrospective — Lessons for Real DAS 18 / DAS 19 Stacking
 
-This document captures the empirical findings, engineering lessons, and cost models from building the isolated 4×10 **Very Low Lineout** tablebase testbed (`experimental/tablebase/`), from No-Next-Box (`V(b)`) through exact 1-piece Next-Box (`V(b, c)`) with true 7×7 NES RNG.
+This document captures the empirical findings, engineering lessons, and cost models from building the isolated 4×10 **Very Low Lineout** tablebase testbed (`experimental/four_row_tablebase/`), from No-Next-Box (`V(b)`) through exact 1-piece Next-Box (`V(b, c)`) with true 7×7 NES RNG.
 
 Everything here is written from one perspective: **what directly transfers — and what changes — when we port this exact pipeline onto real NES Tetris stacking (Level 18 / Level 19 DAS).**
 
@@ -68,7 +68,7 @@ In Level 18/19 DAS stacking, legality and placement cost depend on `dasCharge` e
 ## 3. Piece RNG Details (Uniform `1/7` vs. Exact 7×7 NES RNG)
 
 ### Why Exact NES RNG Is Free Once You Have a Next Box
-NES Tetris generates each next piece using a 1-step Markov transition matrix conditioned on the previous piece ([src/backend/piece_rng.cpp](file:///Users/gregcannon/Documents/StackRabbit/src/backend/piece_rng.cpp), remapped to `I, O, L, J, T, S, Z` in [core.hpp](file:///Users/gregcannon/Documents/StackRabbit/experimental/tablebase/core.hpp)):
+NES Tetris generates each next piece using a 1-step Markov transition matrix conditioned on the previous piece ([src/backend/piece_rng.cpp](file:///Users/gregcannon/Documents/StackRabbit/src/backend/piece_rng.cpp), remapped to `I, O, L, J, T, S, Z` in [core.hpp](file:///Users/gregcannon/Documents/StackRabbit/experimental/four_row_tablebase/core.hpp)):
 - Repeat probability drops from `14.3%` (`1/7`) down to `3.1%–6.25%` (`2/64` or `4/64`), while non-repeat pieces occur at `15.6%–18.75%` (`10/64` or `12/64`).
 - In a **No-Next-Box** tablebase `V(b)`, modeling NES RNG would force you to widen the state to `V(b, prevPiece)` (`7×` larger).
 - In a **Next-Box** tablebase `V(b, c)`, the current piece `c` **already IS** `prevPiece` for the next box spawn `n`! Conditioning on exact NES RNG costs **0 extra bytes** and **0 extra flops** — you literally swap `1.0 / 7.0` for `transProb[c][n]`.
@@ -220,7 +220,7 @@ Where:
 ## 8. Takeaways for Future Agent Sessions & Workflow
 
 ### What Worked Exceptionally Well (Keep Doing!)
-- **Strict isolation (`experimental/tablebase/`)**: Keeping `src/` completely untouched eliminated merge risk and kept regression testing fast (`cpp_test_unit` + `precompute_static_lint` stayed green on every commit).
+- **Strict isolation (`experimental/four_row_tablebase/`)**: Keeping `src/` completely untouched eliminated merge risk and kept regression testing fast (`cpp_test_unit` + `precompute_static_lint` stayed green on every commit).
 - **Phase-by-phase cadence + dual subagent reviews (`logic_reviewer` + `readability_reviewer`)**: Every single phase caught real bugs before they compounded — including subtle tie-breaking parity bugs, `float32` vs `double` precision issues, peak-RAM spikes in `expandNextBoxCoreSiblings`, silent `--rng` defaults in `benchmark_cli`, missing `anyLeafInTb` parity in hybrid `/state-info`, and misleading UI dropdown options. The `~5 min/phase` review cost paid for itself many times over.
 - **Exact mathematical self-checks built into every CLI**:
   - `1T` vs `4T` bit-for-bit determinism tests (caught race conditions and non-determinism immediately).

@@ -16,7 +16,7 @@ Companion docs:
    - **Forbidden during training/generation/tuning**: `nb_final_nes.tb.bin`, `nb_final_uniform.tb.bin`, `nb_round0_nes.tb.bin`, `round8.tb.bin`, `nb_nn_64x32.nn.bin`, `nb_nn_128x64.nn.bin`, or any state list / weight file derived from `> 2.5M` boards.
    - **Allowed starting point**: Either scratch (`nb_small_nes.tb.bin` / `nb_mid_nes.tb.bin`, `<= 2,487,192` boards, built solely from heuristic rollouts + small-TB self-play) or freshly generated `<= 2.5M` sets.
    - **Allowed oracle-only usage**: `nb_final_nes.tb.bin` may be read **only** for post-hoc diagnostics (out-of-distribution value MAE, bias/inflation checks, top-1 move agreement vs oracle) on already-frozen models — never to select states, label targets, or tune training gradients.
-3. **Code isolation & dependencies**: All code stays in `experimental/tablebase/` (`src/` untouched), zero external dependencies (pure C++17), binary artifacts stay in gitignored `experimental/tablebase/data/small_tb/`.
+3. **Code isolation & dependencies**: All code stays in `experimental/four_row_tablebase/` (`src/` untouched), zero external dependencies (pure C++17), binary artifacts stay in gitignored `experimental/four_row_tablebase/data/small_tb/`.
 
 ### Fixed Benchmarks & Baselines
 - **Validation split** (margin sweeps, hyperparameter selection): `2,000` NES games, `seed=30000000` (disjoint from train & test).

@@ -2,7 +2,7 @@
 //
 // Build:
 //   g++ -O3 -std=c++17 -pthread -Wall -Wextra -Werror \
-//       experimental/tablebase/generate_states.cpp -o build/tablebase_gen
+//       experimental/four_row_tablebase/generate_states.cpp -o build/tablebase_gen
 //
 // Usage:
 //   ./build/tablebase_gen <output.states.bin> [options]

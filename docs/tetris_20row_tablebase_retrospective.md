@@ -4,7 +4,7 @@
 
 This retrospective documents how we transferred our Hybrid Tablebase + Neural Network architecture from a 4-row survival testbed (4×10 Very Low Lineout) onto a **full 20-row Nintendo Entertainment System (NES) Tetris board** under pure **10 Hz Delayed Auto Shift (DAS)** rules (no quicktaps, 18-frame reaction time), with the long-term goal of beating production StackRabbit on average score in full **Level 18 → Level 29 killscreen** games.
 
-Everything so far lives in pure C++17 under `experimental/das_tablebase/`, leaving StackRabbit's production `src/` engine and our earlier `experimental/tablebase/` code completely untouched. Every training, validation, and held-out benchmark uses disjoint random seeds (seed = 10,000,000+ for training/state generation, seed = 30,000,000 for validation tuning and mid-project comparisons, and seed = 700,000 reserved strictly for untouched final held-out scores).
+Everything so far lives in pure C++17 under `experimental/das_tablebase/`, leaving StackRabbit's production `src/` engine and our earlier `experimental/four_row_tablebase/` code completely untouched. Every training, validation, and held-out benchmark uses disjoint random seeds (seed = 10,000,000+ for training/state generation, seed = 30,000,000 for validation tuning and mid-project comparisons, and seed = 700,000 reserved strictly for untouched final held-out scores).
 
 Companion documents:
 - [docs/universal_tb_training_strategy.md](universal_tb_training_strategy.md) — unified `NB` & `NNB` tablebase and neural network training strategy (strict regime isolation, `v3 256×64` standard recipe, monotonic convergence + full 3-round pure-Bellman digout curriculum).

@@ -382,7 +382,7 @@ cmd_sync() {
     --exclude '/build/' \
     --exclude '/node_modules/' \
     --exclude '/experimental/das_tablebase/data/' \
-    --exclude '/experimental/tablebase/data/' \
+    --exclude '/experimental/four_row_tablebase/data/' \
     --exclude '.DS_Store' \
     --exclude '*.o' \
     --exclude 'compiledWasmRabbit.*' \

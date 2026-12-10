@@ -1,7 +1,7 @@
 // server.cpp — standalone local HTTP server for the Very Low Lineout tablebase harness.
 //
 // Build (from repo root):
-//   g++ -O2 -std=c++17 -Wall -Wextra -Werror experimental/tablebase/server.cpp -o
+//   g++ -O2 -std=c++17 -Wall -Wextra -Werror experimental/four_row_tablebase/server.cpp -o
 //   build/tablebase_server
 //
 // Run:
@@ -169,7 +169,7 @@ std::string defaultHtmlPath() {
   if (slash != std::string::npos) {
     return src.substr(0, slash + 1) + "index.html";
   }
-  return "experimental/tablebase/index.html";
+  return "experimental/four_row_tablebase/index.html";
 }
 
 bool readTextFile(const std::string &path, std::string &out) {

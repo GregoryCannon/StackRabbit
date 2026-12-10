@@ -4,7 +4,7 @@ This retrospective explains how we took a small partial **Very Low Lineout** tab
 
 Why did we impose this artificial 2.5M-board cap when we already had a 19.54M-board tablebase on 4×10? Because on a real **20-row Nintendo Entertainment System Tetris** board (Level 18 / Level 19 Delayed Auto Shift stacking), an exhaustive tablebase is impossible — any practical tablebase will always be a small partial slice of the full game. Testing every improvement under strict small-tablebase rules on our fast 4×10 testbed let us find out *which* ideas genuinely carry a partial tablebase, *why* they interact, and *which* complex ideas (like self-play reinforcement learning) are **not** worth bringing into the 20-row engine.
 
-Everything was built in pure C++17 inside `experimental/tablebase/` (leaving StackRabbit's production `src/` engine completely untouched) and evaluated on the exact same **10,000 held-out games** (`seed=700000`) used in [docs/tablebase_retrospective.md](tablebase_retrospective.md) and [docs/tablebase_distillation_retrospective.md](tablebase_distillation_retrospective.md).
+Everything was built in pure C++17 inside `experimental/four_row_tablebase/` (leaving StackRabbit's production `src/` engine completely untouched) and evaluated on the exact same **10,000 held-out games** (`seed=700000`) used in [docs/tablebase_retrospective.md](tablebase_retrospective.md) and [docs/tablebase_distillation_retrospective.md](tablebase_distillation_retrospective.md).
 
 Companion docs:
 - [docs/small_tablebase_improvement_plan.md](small_tablebase_improvement_plan.md) — technical design, phase checklists, and raw run logs for Phases S-1 through S-5.
@@ -158,7 +158,7 @@ Look at those round-over-round deltas: `+7.87 → +4.95 → +3.44 → +2.61 → 
 - **Scale Mismatch / TB-Fleeing**: A failure mode where the NN predicts systematically higher values than the TB (`V_nn > V_tb`). Even after subtracting a safety margin, out-of-TB moves look artificially better than in-TB moves, causing the agent to abandon the TB unnecessarily.
 
 ### What We Built and What Worked vs. Failed in Isolation
-We implemented a full, deterministic, multithreaded RL fine-tuner ([experimental/tablebase/rl_finetune.hpp](file:///Users/gregcannon/Documents/StackRabbit/experimental/tablebase/rl_finetune.hpp), [experimental/tablebase/rl_finetune_nn.cpp](file:///Users/gregcannon/Documents/StackRabbit/experimental/tablebase/rl_finetune_nn.cpp)) with an exact 2-ply memoization cache (`Eval2PlyCache`, `10×` faster rollouts), exact backward `TD(λ)` returns, 2-ply Expert Iteration child + ranking losses, Polyak target averaging, and an enforced `<= 2.5M` TB replay anchor.
+We implemented a full, deterministic, multithreaded RL fine-tuner ([experimental/four_row_tablebase/rl_finetune.hpp](file:///Users/gregcannon/Documents/StackRabbit/experimental/four_row_tablebase/rl_finetune.hpp), [experimental/four_row_tablebase/rl_finetune_nn.cpp](file:///Users/gregcannon/Documents/StackRabbit/experimental/four_row_tablebase/rl_finetune_nn.cpp)) with an exact 2-ply memoization cache (`Eval2PlyCache`, `10×` faster rollouts), exact backward `TD(λ)` returns, 2-ply Expert Iteration child + ranking losses, Polyak target averaging, and an enforced `<= 2.5M` TB replay anchor.
 
 Testing RL components in isolation on the weak hard-`V=0` baseline (`mid_self_128x64`, `59.40` standalone) uncovered three fascinating failure modes and lessons:
 
@@ -269,7 +269,7 @@ This project directly answers what our 20-row DAS 18/19 tablebase architecture s
    - Precompute the frozen best-out-of-TB terminal payoff (`bestOutStore`) once on outer iteration 1 of each MPI solve — on 20-row DAS boards (where NN features are slightly heavier), avoiding redundant NN calls across inner sweeps turns an overnight solve into minutes.
 2. **Skip self-play RL (at least for v1).**
    - Soft-Boundary MPI already achieves the entire theoretical purpose of RL (bootstrapping unbiased long-horizon values past a partial TB boundary) — **deterministically, without exploration death spirals, without Huber-median distortion, and without TB-fleeing scale drift**.
-   - Keep `rl_finetune.hpp` in `experimental/tablebase/` as a reference benchmark, not a production dependency.
+   - Keep `rl_finetune.hpp` in `experimental/four_row_tablebase/` as a reference benchmark, not a production dependency.
 3. **Choose between `256×64` 2-ply vs. `128×64` 3-ply Top-K based on latency budget.**
    - In our 4×10 testbed, **`s5_final` + `128×64` 3-ply Top-6 (`m = 0.5`)** (`102.17` lines, `22.4k moves/sec`) and **`s5_final` + `256×64` 2-ply (`m = 0.5`)** (`98.88` lines, `23.3k moves/sec`) ran at almost the **exact same speed**, with `128×64` 2-ply (`m = 1.0`, `97.00` lines) running **`2.1×` faster (`48.2k moves/sec`)**!
    - On 20-row DAS, where each legal move requires a much more expensive DAS move search, **`256×64` 2-ply** (zero ply-3 branching!) or **`128×64` 2-ply with selective 3-ply Top-K only on high-risk/out-of-TB turns (via 2-ply pre-screening slack)** will fit comfortably inside real-time NES frame budgets while preserving nearly all the strength of an impossibly huge tablebase.

@@ -4,7 +4,7 @@
 //
 // Build:
 //   g++ -O3 -std=c++17 -pthread -Wall -Wextra -Werror \
-//       experimental/tablebase/distill_linear.cpp -o build/tablebase_distill_linear
+//       experimental/four_row_tablebase/distill_linear.cpp -o build/tablebase_distill_linear
 //
 // Usage:
 //   ./build/tablebase_distill_linear <tablebase.tb.bin> [options]

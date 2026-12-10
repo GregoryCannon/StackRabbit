@@ -5,7 +5,7 @@
 //
 // Build:
 //   g++ -O3 -DNDEBUG -std=c++17 -pthread -Wall -Wextra -Werror \
-//       experimental/tablebase/benchmark_cli.cpp -o build/tablebase_bench
+//       experimental/four_row_tablebase/benchmark_cli.cpp -o build/tablebase_bench
 //
 // Usage:
 //   ./build/tablebase_bench [games=500] [maxPiecesPerGame=50000]

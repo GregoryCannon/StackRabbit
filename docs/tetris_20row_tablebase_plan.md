@@ -78,7 +78,7 @@ All future stationary tablebase and neural network training runs (both `NB` and 
 - **Headline metric**: **Average NES score on held-out NTSC 18 → 29 DAS games** (18-frame reaction time, pure DAS) vs. production StackRabbit (`precompute` tournament `200 ms b = -2` and `49×2 b = 20`). Secondary metrics: Level 19 transition score (`scoreAt130`), maxout rate, `docs/benchmark_hard_positions.md` accuracy.
 - **Primary deployment target**: **Hybrid TB + NNUE** (desktop / `live_game_server`). Standalone NNUE (for WASM) is a secondary follow-up after TB+NNUE wins.
 
-### Proven Architecture (Ported From `experimental/tablebase/` & Extended in Phases 1–3)
+### Proven Architecture (Ported From `experimental/four_row_tablebase/` & Extended in Phases 1–3)
 1. **Native 1-Piece Next-Box `V(b, c)` (`SRTBV003`, `7` floats/board) & Live 2-Bucket `V_RT(b, c, d)` (`SRTBV004`, `K = 2` `{15, 5}`, `14` floats/board) + Exact 7×7 NES RNG**:
    - Remap `src/backend/piece_rng.cpp` (`T,J,Z,O,S,L,I`) → `PIECE_LIST` (`I,O,L,J,T,S,Z`); weight openings by exact stationary $\pi_{\text{NES}}$.
    - Generate `Moves(b, c)` / unique lock cells and hash children **once** per `(b, c)` and reuse across all 7 next pieces `n = 0..6` (and all DAS buckets `d` in `V_RT`).
@@ -135,7 +135,7 @@ Every binary artifact under `experimental/das_tablebase/data/` starts with an 8-
 *(Crash-safety staging magics: `SRTBSWIP` and `SRFHGRWP` are written while `.tmp` files stream and atomically stamped to `SRTBS001`/`SRFHGR01` + renamed only upon clean completion.)*
 
 ### Isolation, Verification & Seed Hygiene
-- **Strict isolation**: Put all new code in `experimental/das_tablebase/` (data in gitignored `experimental/das_tablebase/data/`). Keep `git diff --stat -- src/` empty and `experimental/tablebase/` untouched & passing through Phase 5. Only touch `src/` in an explicit user-approved integration step.
+- **Strict isolation**: Put all new code in `experimental/das_tablebase/` (data in gitignored `experimental/das_tablebase/data/`). Keep `git diff --stat -- src/` empty and `experimental/four_row_tablebase/` untouched & passing through Phase 5. Only touch `src/` in an explicit user-approved integration step.
 - **Disjoint RNG seeds**:
   - Training / state generation: `seed = 10,000,000+`
   - Validation (margin/$\gamma$/hyperparam sweeps only): `seed = 30,000,000` (`500` games for full 18→29 / slow `precompute`; up to `2,000` for fast stationary checks)
@@ -232,7 +232,7 @@ Prove the full 4-pillar flywheel on Stationary Level 19 (`gravity = 2`, 10 Hz) a
     - 18f Live DAS (`200g`, `rt=18, das=1, m=0.40`): **`323,186 ± 7,840`** (`+9,848` over `r5`, **`54.2%` TRT**, `74.5%` goal, `3.11 ms/mv`).
 - [x] **Verification & 3-Reviewer Passes (Phase 2 + Post-Phase-2 Diff)**:
   - Phase 2 + Post-Phase-2 3-reviewer subagent passes (**Logic**, **Perf & Scale**, **Readability**) completed and all HIGH/MEDIUM findings fixed (including `valDs` bijective interleaving `(g*37)%100`, `PerLine` 3-ply & inspector routes, zero-alloc `FlatSecondMoveCache`, DAS penalty grounded-margin parity, duplicate `"ply2Move"` JSON removal, and `2×` Soft-Boundary disk threshold).
-  - `das_tb_test`: `13/13` suites (`11,424,479 / 11,424,479` assertions), `format_cpp`, `-O3 -Wall -Wextra -Werror`, `-DNDEBUG -fsyntax-only`, `git diff --stat -- src/` & `experimental/tablebase/` empty.
+  - `das_tb_test`: `13/13` suites (`11,424,479 / 11,424,479` assertions), `format_cpp`, `-O3 -Wall -Wextra -Werror`, `-DNDEBUG -fsyntax-only`, `git diff --stat -- src/` & `experimental/four_row_tablebase/` empty.
 
 ---
 

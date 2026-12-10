@@ -7,7 +7,7 @@
 //
 // Build:
 //   g++ -O3 -std=c++17 -pthread -Wall -Wextra -Werror \
-//       experimental/tablebase/solve_vi.cpp -o build/tablebase_solve
+//       experimental/four_row_tablebase/solve_vi.cpp -o build/tablebase_solve
 //
 // Usage:
 //   ./build/tablebase_solve <input.states.bin> <output.tb.bin> [options]

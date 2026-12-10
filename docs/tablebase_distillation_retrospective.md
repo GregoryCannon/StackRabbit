@@ -2,7 +2,7 @@
 
 This retrospective explains what we learned from using our solved 4×10 **Very Low Lineout** tablebase (19.54 million boards, 136.8 million exact board-and-piece values) to train stronger standalone heuristics and smarter out-of-tablebase fallbacks.
 
-Everything here was built in pure C++17 inside `experimental/tablebase/` (leaving StackRabbit's production `src/` engine untouched) and measured on the exact same **10,000 held-out NES Tetris games** (`seed=700000`) used in [docs/tablebase_retrospective.md](tablebase_retrospective.md).
+Everything here was built in pure C++17 inside `experimental/four_row_tablebase/` (leaving StackRabbit's production `src/` engine untouched) and measured on the exact same **10,000 held-out NES Tetris games** (`seed=700000`) used in [docs/tablebase_retrospective.md](tablebase_retrospective.md).
 
 For the follow-up project pushing a strictly capped `<= 2.5M`-board tablebase (zero leakage from the `19.54M` TB) from `67.59` to **`102.17` lines**, see [docs/small_tablebase_improvement_retrospective.md](small_tablebase_improvement_retrospective.md).
 
@@ -315,16 +315,16 @@ Online Play (combining Core TB + Tiny NNUE):
 - **Transactional Reload**: Staging newly loaded TB and NN files in temporary memory first and swapping them in only if *both* files validate cleanly, so a corrupted file never breaks a running session.
 
 ### Usage & Capabilities
-To make it easy to visually inspect *where* and *why* the compact NN agrees or disagrees with the 671 MB TB, we extended the local HTTP server ([experimental/tablebase/server.cpp](file:///Users/gregcannon/Documents/StackRabbit/experimental/tablebase/server.cpp), [experimental/tablebase/server_routes.hpp](file:///Users/gregcannon/Documents/StackRabbit/experimental/tablebase/server_routes.hpp)) and browser interface ([experimental/tablebase/index.html](file:///Users/gregcannon/Documents/StackRabbit/experimental/tablebase/index.html)) to load any NN evaluator via `--nn=PATH` — either alongside a TB or completely standalone:
+To make it easy to visually inspect *where* and *why* the compact NN agrees or disagrees with the 671 MB TB, we extended the local HTTP server ([experimental/four_row_tablebase/server.cpp](file:///Users/gregcannon/Documents/StackRabbit/experimental/four_row_tablebase/server.cpp), [experimental/four_row_tablebase/server_routes.hpp](file:///Users/gregcannon/Documents/StackRabbit/experimental/four_row_tablebase/server_routes.hpp)) and browser interface ([experimental/four_row_tablebase/index.html](file:///Users/gregcannon/Documents/StackRabbit/experimental/four_row_tablebase/index.html)) to load any NN evaluator via `--nn=PATH` — either alongside a TB or completely standalone:
 
 ```bash
 # Side-by-side Full TB + 78.6 KB Tiny NN inspector:
 ./build/tablebase_server 3030 \
-  experimental/tablebase/data/nb_final_nes.tb.bin \
-  --nn=experimental/tablebase/data/nb_nn_128x64.nn.bin
+  experimental/four_row_tablebase/data/nb_final_nes.tb.bin \
+  --nn=experimental/four_row_tablebase/data/nb_nn_128x64.nn.bin
 
 # Standalone NN mode (no TB required):
-./build/tablebase_server 3030 --nn=experimental/tablebase/data/nb_nn_128x64.nn.bin
+./build/tablebase_server 3030 --nn=experimental/four_row_tablebase/data/nb_nn_128x64.nn.bin
 ```
 
 In the browser (`http://127.0.0.1:3030/`), you can:

@@ -4,7 +4,7 @@
 //
 // Build:
 //   g++ -O3 -DNDEBUG -std=c++17 -pthread -Wall -Wextra -Werror \
-//       experimental/tablebase/rl_finetune_nn.cpp -o build/tablebase_rl_nn
+//       experimental/four_row_tablebase/rl_finetune_nn.cpp -o build/tablebase_rl_nn
 //
 // Usage:
 //   ./build/tablebase_rl_nn --init-nn=<in.nn.bin> --out=<out.nn.bin> [options]

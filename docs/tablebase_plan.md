@@ -1,6 +1,6 @@
 # Plan: "Very Low Lineout" Tablebase Experiment
 
-Goal: Build an isolated, end-to-end experimental testbed (`experimental/tablebase/`) for solving a constrained NES Tetris subgame (**Very Low Lineout**) via sampled state-space generation and Value Iteration, validating the infrastructure and algorithms needed before tackling real Level 19 DAS stacking tablebases.
+Goal: Build an isolated, end-to-end experimental testbed (`experimental/four_row_tablebase/`) for solving a constrained NES Tetris subgame (**Very Low Lineout**) via sampled state-space generation and Value Iteration, validating the infrastructure and algorithms needed before tackling real Level 19 DAS stacking tablebases.
 
 ---
 
@@ -46,10 +46,10 @@ To eliminate tap/DAS timeline complexity while retaining overhang play:
 
 ## 2. Directory Layout & Isolation
 
-All code lives under `experimental/tablebase/` so production StackRabbit code (`src/backend/`) stays completely untouched:
+All code lives under `experimental/four_row_tablebase/` so production StackRabbit code (`src/backend/`) stays completely untouched:
 
 ```text
-experimental/tablebase/
+experimental/four_row_tablebase/
 ├── core.hpp              # 40-bit board ops, tetromino masks, drop + 1-tuck move gen, PRNG
 ├── heuristic.hpp         # Fast 4-row lineout eval + 1-ply / 2-ply expectimax baseline agent
 ├── tablebase_io.hpp      # Compact binary state-set & mmap-ready tablebase file format + flat hash index

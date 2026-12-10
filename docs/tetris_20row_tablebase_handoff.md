@@ -57,11 +57,11 @@ Together, these four pieces carried a `2.50M`-board partial tablebase (`12.8%` o
 
 ---
 
-## 3. Existing 4×10 Reference Codebase & Technical Specs (`experimental/tablebase/`)
+## 3. Existing 4×10 Reference Codebase & Technical Specs (`experimental/four_row_tablebase/`)
 
-Everything built so far lives cleanly under `experimental/tablebase/` (zero external dependencies, pure C++17, `src/` untouched). Treat this directory as your **reference implementation** — keep 4×10 passing and put new 20-row code in a separate folder (e.g., `experimental/das_tablebase/`), sharing or porting clean primitives rather than mutating the 4×10 testbed.
+Everything built so far lives cleanly under `experimental/four_row_tablebase/` (zero external dependencies, pure C++17, `src/` untouched). Treat this directory as your **reference implementation** — keep 4×10 passing and put new 20-row code in a separate folder (e.g., `experimental/das_tablebase/`), sharing or porting clean primitives rather than mutating the 4×10 testbed.
 
-### File Map (`experimental/tablebase/`)
+### File Map (`experimental/four_row_tablebase/`)
 
 | File(s) | Role | Reuse for 20-Row? |
 |---|---|---|
@@ -112,7 +112,7 @@ StackRabbit already has battle-tested, fuzz-verified 20-row NES Tetris mechanics
 - **`src/backend/move_result.hpp`**:
   - `getNewBoardAndLinesCleared(board, lockPlacement, newBoard)` and `advanceGameState(gameState, lockPlacement, evalContext)`.
 - **`src/backend/piece_rng.cpp`**:
-  - Exact NES `transitionProbability[7][7]` (denominator `64`). **Watch the index trap**: `transitionProbability` is in `T, J, Z, O, S, L, I` order while `PIECE_LIST` is in `I, O, L, J, T, S, Z` order — always remap via `pieceIndexToTableIndex` / `tableIndexToPieceIndex` (already verified in `experimental/tablebase/core.hpp`!).
+  - Exact NES `transitionProbability[7][7]` (denominator `64`). **Watch the index trap**: `transitionProbability` is in `T, J, Z, O, S, L, I` order while `PIECE_LIST` is in `I, O, L, J, T, S, Z` order — always remap via `pieceIndexToTableIndex` / `tableIndexToPieceIndex` (already verified in `experimental/four_row_tablebase/core.hpp`!).
 - **`src/backend/eval.cpp`, `src/backend/params.hpp`, `src/backend/config.hpp`**:
   - Production linear weights (`MAIN_WEIGHTS`, `DIG_WEIGHTS`, `LINEOUT_WEIGHTS`, `WELL_COLUMN = 9`, `USE_BASE_7_RANKS = 1`).
   - **How to use `eval.cpp` (Round 0 seed ONLY — then drop it!)**: Do **not** build a weak toy linear heuristic from scratch for Round 0, and do **not** keep `eval.cpp` inside Rounds 1–5. Instead, call `eval.cpp` through a single thin read-only adapter **strictly for Round 0 state seeding and baseline benchmarking**, so Round 0 immediately visits grandmaster Level 18/19 shapes. From Round 1 onward, drop `eval.cpp` completely and run pure `TB + NNUE` (`nn-error` + Soft-Boundary MPI) so the flywheel breaks free of `eval.cpp`'s bespoke assumptions (`WELL_COLUMN = 9`, mode switches, hand-tuned burn penalties).

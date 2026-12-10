@@ -2,7 +2,7 @@
 //
 // Build:
 //   g++ -O3 -std=c++17 -pthread -Wall -Wextra -Werror \
-//       experimental/tablebase/generate_nextbox.cpp -o build/tablebase_gen_nb
+//       experimental/four_row_tablebase/generate_nextbox.cpp -o build/tablebase_gen_nb
 //
 // Usage:
 //   ./build/tablebase_gen_nb <output.states.bin> [options]
