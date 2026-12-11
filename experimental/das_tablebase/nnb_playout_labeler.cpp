@@ -73,6 +73,8 @@ struct Config {
   int h = 8;
   int threads = 1;
   double safetyMargin = 0.05; // production NNB harvest default
+  double bootstrapScale =
+      1.0; // multiplier on the horizon bootstrap read (gamma-change scaffolding)
   double epsilon = 0.0;
   double gamma = 0.950; // structural: the pilot's discount factor (was the TB's γ)
   das::DiscountMode discMode = das::DiscountMode::PerLine; // structural (was the TB's)
@@ -313,7 +315,7 @@ struct TrajResult {
 static TrajResult walkPlayout(const Board20 &board, int curPiece, int startLine, int h,
                               double epsilon, double gamma, das::DiscountMode discMode,
                               das::RngMode rngMode, const das::StepDiscountTable20 &disc,
-                              const das::TinyDasNet &nn, double safetyMargin,
+                              const das::TinyDasNet &nn, double safetyMargin, double bootstrapScale,
                               das::PlacementList &pl, das::Rng &rng) {
   TrajResult res;
   das::HybridNnbOptions20 opts;
@@ -389,7 +391,7 @@ static TrajResult walkPlayout(const Board20 &board, int curPiece, int startLine,
   // over-value exactly the boards whose warp we measure.
   float preds[das::NN_MAX_OUT_DIM];
   nn.evalAllOutputs(work.rows(), preds, nullptr);
-  res.discountedReturn += discount * das::expectedValueFromRow(preds, rngMode);
+  res.discountedReturn += discount * bootstrapScale * das::expectedValueFromRow(preds, rngMode);
   return res;
 }
 
@@ -517,8 +519,9 @@ static void rankPassForBoard(const BoardEntry &be, const Config &cfg, const das:
       for (long p = 0; p < cfg.rankPlays; ++p) {
         das::Rng seqRng(decisionSeed + static_cast<uint64_t>(p) * 7919ULL);
         const int nextPiece = static_cast<int>(seqRng.sampleNextPiece(rngMode, rootPiece));
-        auto r = walkPlayout(c.child, nextPiece, startLine, cfg.h, cfg.epsilon, cfg.gamma,
-                             cfg.discMode, rngMode, disc, nn, cfg.safetyMargin, pl, seqRng);
+        auto r =
+            walkPlayout(c.child, nextPiece, startLine, cfg.h, cfg.epsilon, cfg.gamma, cfg.discMode,
+                        rngMode, disc, nn, cfg.safetyMargin, cfg.bootstrapScale, pl, seqRng);
         sum += r.discountedReturn;
         sumSq += r.discountedReturn * r.discountedReturn;
         if (!r.survived)
@@ -626,7 +629,7 @@ static int runLabel(const Config &cfg, const das::TinyDasNet &nn,
                             ? be.rootPiece
                             : static_cast<int>(seqRng.sampleNextPiece(rngMode, be.prevPiece));
         auto r = walkPlayout(be.board, cur, startLine, cfg.h, cfg.epsilon, cfg.gamma, cfg.discMode,
-                             rngMode, disc, nn, cfg.safetyMargin, pl, seqRng);
+                             rngMode, disc, nn, cfg.safetyMargin, cfg.bootstrapScale, pl, seqRng);
         returns.push_back(r.discountedReturn);
         sumLines += r.linesCleared;
         sumRawScore += static_cast<double>(r.rawScore);
@@ -709,6 +712,8 @@ static int runLabel(const Config &cfg, const das::TinyDasNet &nn,
       << cfg.epsilon
       << " margin="
       << cfg.safetyMargin
+      << " bootstrap_scale="
+      << cfg.bootstrapScale
       << " nn="
       << cfg.nnPath
       << " states="
@@ -884,6 +889,8 @@ int main(int argc, char **argv) {
       cfg.threads = std::atoi(val("threads").c_str());
     else if (a.rfind("--safety-margin=", 0) == 0)
       cfg.safetyMargin = std::atof(val("safety-margin").c_str());
+    else if (a.rfind("--bootstrap-scale=", 0) == 0)
+      cfg.bootstrapScale = std::atof(val("bootstrap-scale").c_str());
     else if (a.rfind("--epsilon=", 0) == 0)
       cfg.epsilon = std::atof(val("epsilon").c_str());
     else if (a.rfind("--gamma=", 0) == 0) {
@@ -937,6 +944,9 @@ int main(int argc, char **argv) {
           "  --threads=N          worker threads (default 1; capped at 16)\n"
           "  --safety-margin=F    NNB safety margin (default 0.05; inert with the NN-only\n"
           "                       walker — kept for config parity with production harvests)\n"
+          "  --bootstrap-scale=F  multiplier on the horizon bootstrap read (default 1.0;\n"
+          "                       use the measured cross-gamma scale ratio when --gamma\n"
+          "                       differs from the walker's trained gamma)\n"
           "  --epsilon=F          ε-greedy exploration in [0,1] (default 0)\n"
           "  --gamma=F            discount factor in (0,1] (default 0.950)\n"
           "  --disc-mode=line|piece  discount mode (default line)\n"
@@ -959,13 +969,17 @@ int main(int argc, char **argv) {
                     " never reads the frozen TB, so it cannot sample boards from it)\n");
     return 1;
   }
-  if (cfg.h <= 0 || cfg.h > 200 || cfg.m < 1 || cfg.perStratum < 1) {
-    fprintf(stderr, "Error: --h must be [1,200] (upper bound guards against runaway"
+  if (cfg.h <= 0 || cfg.h > 1000 || cfg.m < 1 || cfg.perStratum < 1) {
+    fprintf(stderr, "Error: --h must be [1,1000] (upper bound guards against runaway"
                     " trajectory costs), --m and --per-stratum must be >= 1\n");
     return 1;
   }
   if (cfg.epsilon < 0.0 || cfg.epsilon > 1.0) {
     fprintf(stderr, "Error: --epsilon must be in [0,1]\n");
+    return 1;
+  }
+  if (!(cfg.bootstrapScale > 0.0) || !std::isfinite(cfg.bootstrapScale)) {
+    fprintf(stderr, "Error: --bootstrap-scale must be a positive finite number\n");
     return 1;
   }
   if (!cfg.rankOutPath.empty() && (cfg.rankCands < 2 || cfg.rankPlays < 1)) {

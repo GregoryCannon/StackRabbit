@@ -7,8 +7,10 @@
 // Per S6's corollary, prev ~ π rows make the MSE-optimal per-head read the π-averaged
 // value — this trains single-output semantics into the (currently 7-output) net.
 //
-// TB-free by construction: inputs are the labels TSV and an optional warm-start net.
-// The frozen tablebase is never opened.
+// Modes: label-only (TB-free; inputs are the labels TSV and an optional warm-start
+// net, the frozen tablebase is never opened), or mixed (--tb: TB distillation
+// decisions sampled from the frozen TB and merged with the label rows, which then
+// carry --fringe-frac of total sample weight).
 //
 // Build (repo root):
 //   clang++ -O3 -march=native -std=c++17 -pthread -Wall -Wextra -Werror -I. -Isrc \
@@ -18,17 +20,24 @@
 //   ./build/nnb_label_trainer --labels=gen1_train_labels.tsv \
 //     --init-nn=data/l19_nnb/dec1_19stat_nnb_g950_15m_r2.nn.bin \
 //     --out=data/l19_nnb/gen1_playout.nn.bin --epochs=40 --threads=8
+//
+// Example (mixed distillation + fringe persistence, cold):
+//   ./build/nnb_label_trainer --labels=fringe_reads.tsv --tb=tb.nnb.tb.bin \
+//     --fringe-frac=0.15 --feature-version=3 --epochs=35 --out=clean_mixed.nn.bin
 
 #include "board_key.hpp"
 #include "core_20row.hpp"
+#include "nnb_search_20row.hpp"
 #include "nnue_20row.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <iterator>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -54,6 +63,21 @@ struct Args {
   int featureVersion = 0;  // 0 = inherit from --init-nn (or v2 for cold starts); 3 = fv3
   std::string rankPath;    // rank-group TSV from the labeler's --rank-out
   double rankWeight = 4.0; // Boltzmann CE weight (the old pipeline's 4.0)
+  // Mixed distillation mode (--tb): sample TB decisions and merge with the label
+  // rows (fringe values), weighted so fringe rows carry --fringe-frac of total
+  // gradient weight. Without --tb the label rows alone are the training set.
+  std::string tbPath;
+  std::string guidePath; // optional sampler guide net (nullptr behavior when absent)
+  int games = 12000;
+  int maxDecisions = 600000;
+  int valDecisions = 15000;
+  double fringeFrac = 0.15; // label-row share of total sample weight (mixed mode)
+  // Sampler pass-throughs: see NnbDistillSampleConfig20 in nnb_search_20row.hpp.
+  double dangerFrac = 0.15;
+  double dangerEps = 0.35;
+  double recoverFrac = 0.25;
+  double recoverEps = 0.08;
+  double rolloutMargin = 0.6;
 };
 
 bool parseHexKey(const std::string &hex, BoardKey &out) {
@@ -83,6 +107,7 @@ bool parseHexKey(const std::string &hex, BoardKey &out) {
 int main(int argc, char **argv) {
   const das::DiscountMode cfg_default_disc = das::DiscountMode::PerLine;
   Args a;
+  bool mixedFlagSet = false;
   for (int i = 1; i < argc; ++i) {
     const std::string arg = argv[i];
     auto val = [&](const char *flag) -> std::string {
@@ -118,13 +143,51 @@ int main(int argc, char **argv) {
       a.rankPath = v;
     else if ((v = val("rank-weight")).size() > 0)
       a.rankWeight = std::atof(v.c_str());
-    else {
+    else if ((v = val("tb")).size() > 0)
+      a.tbPath = v;
+    else if ((v = val("guide-nn")).size() > 0) {
+      a.guidePath = v;
+      mixedFlagSet = true;
+    } else if ((v = val("games")).size() > 0) {
+      a.games = std::atoi(v.c_str());
+      mixedFlagSet = true;
+    } else if ((v = val("max-decisions")).size() > 0) {
+      a.maxDecisions = std::atoi(v.c_str());
+      mixedFlagSet = true;
+    } else if ((v = val("val-decisions")).size() > 0) {
+      a.valDecisions = std::atoi(v.c_str());
+      mixedFlagSet = true;
+    } else if ((v = val("fringe-frac")).size() > 0) {
+      a.fringeFrac = std::atof(v.c_str());
+      mixedFlagSet = true;
+    } else if ((v = val("danger-frac")).size() > 0) {
+      a.dangerFrac = std::atof(v.c_str());
+      mixedFlagSet = true;
+    } else if ((v = val("danger-eps")).size() > 0) {
+      a.dangerEps = std::atof(v.c_str());
+      mixedFlagSet = true;
+    } else if ((v = val("recover-frac")).size() > 0) {
+      a.recoverFrac = std::atof(v.c_str());
+      mixedFlagSet = true;
+    } else if ((v = val("recover-eps")).size() > 0) {
+      a.recoverEps = std::atof(v.c_str());
+      mixedFlagSet = true;
+    } else if ((v = val("rollout-margin")).size() > 0) {
+      a.rolloutMargin = std::atof(v.c_str());
+      mixedFlagSet = true;
+    } else {
       fprintf(stderr,
               "Unknown arg: %s\n"
-              "Usage: nnb_label_trainer (TB-free) --labels=TSV --out=NN [--init-nn=NN]\n"
+              "Usage: nnb_label_trainer --labels=TSV --out=NN [--init-nn=NN]\n"
               "  [--epochs=40] [--lr=2e-3] [--bs=256] [--val-every=20] [--seed=N]\n"
               "  [--threads=8] [--h1=128] [--h2=64] [--feature-version=2|3]\n"
-              "  [--rank=TSV] [--rank-weight=4.0]  rank groups (Boltzmann CE over sibling trueQ)\n",
+              "  [--rank=TSV] [--rank-weight=4.0]  rank groups (Boltzmann CE over sibling trueQ)\n"
+              "  [--tb=TB] [--guide-nn=NN] [--games=12000] [--max-decisions=600000]\n"
+              "  [--val-decisions=15000] [--fringe-frac=0.15] [--danger-frac=0.15]\n"
+              "  [--danger-eps=0.35] [--recover-frac=0.25] [--recover-eps=0.08]\n"
+              "  [--rollout-margin=0.6]  mixed mode (requires --labels + --tb): fringe rows carry\n"
+              "  --fringe-frac share of total sample weight (not row count); rank rows keep weight "
+              "1.0\n",
               arg.c_str());
       return 1;
     }
@@ -135,6 +198,35 @@ int main(int argc, char **argv) {
   }
   if (a.epochs < 1 || a.batchSize < 1 || a.valEvery < 2 || a.h1 < 1 || a.h2 < 1) {
     fprintf(stderr, "Error: invalid training hyperparameters\n");
+    return 1;
+  }
+  const bool mixedMode = !a.tbPath.empty();
+  if (mixedFlagSet && !mixedMode) {
+    fprintf(stderr,
+            "Error: mixed-mode flags (--guide-nn/--games/--fringe-frac/...) require --tb\n");
+    return 1;
+  }
+  if (!(a.fringeFrac >= 0.0 && a.fringeFrac <= 0.95)
+      || a.games < 1
+      || a.maxDecisions < 1
+      || a.valDecisions < 1
+      || a.dangerFrac < 0.0
+      || a.dangerFrac > 1.0
+      || a.recoverFrac < 0.0
+      || a.recoverFrac > 1.0
+      || a.recoverFrac + a.dangerFrac > 1.0
+      || a.dangerEps < 0.0
+      || a.dangerEps > 1.0
+      || a.recoverEps < 0.0
+      || a.recoverEps > 1.0
+      || a.rolloutMargin < 0.0
+      || (mixedMode && !(a.fringeFrac > 0.0))) {
+    fprintf(stderr,
+            "Error: invalid mixed-mode hyperparameters (fringe=%.3f games=%d maxDec=%d "
+            "valDec=%d dangerFrac=%.3f dangerEps=%.3f recoverFrac=%.3f recoverEps=%.3f "
+            "rolloutMargin=%.3f)\n",
+            a.fringeFrac, a.games, a.maxDecisions, a.valDecisions, a.dangerFrac, a.dangerEps,
+            a.recoverFrac, a.recoverEps, a.rolloutMargin);
     return 1;
   }
 
@@ -153,9 +245,11 @@ int main(int argc, char **argv) {
       return 1;
     }
   }
-  const uint32_t featVer = (a.featureVersion != 0)
-                               ? static_cast<uint32_t>(a.featureVersion)
-                               : (warmStart ? warm.featureVersion : das::NN_FEATURE_VERSION_V2);
+  const uint32_t featVer =
+      (a.featureVersion != 0)
+          ? static_cast<uint32_t>(a.featureVersion)
+          : (warmStart ? warm.featureVersion
+                       : (mixedMode ? das::NN_FEATURE_VERSION_V3 : das::NN_FEATURE_VERSION_V2));
   if (featVer != das::NN_FEATURE_VERSION_V2 && featVer != das::NN_FEATURE_VERSION_V3) {
     fprintf(stderr, "Error: --feature-version must be 2 or 3\n");
     return 1;
@@ -204,8 +298,24 @@ int main(int argc, char **argv) {
                     " current labeler (the rank predQ table must match the trueQ table)\n");
     return 1;
   }
-  // Level: stamp wins when present; warm net next (legacy 0 = L19); cold defaults to
-  // the stamp level, or L19 for unstamped legacy files.
+  // Mixed mode: open the TB now so its level joins the derivation below.
+  das::IndexedNnbTablebase tb;
+  int tbLevel = 0;
+  if (!a.tbPath.empty()) {
+    std::string tbErr;
+    if (!tb.open(a.tbPath, &tbErr)) {
+      fprintf(stderr, "Error loading --tb: %s\n", tbErr.c_str());
+      return 1;
+    }
+    tbLevel = tb.level();
+  }
+  // Level: valid (18/19) labels stamp wins, then TB level, then warm net (legacy 0 = L19);
+  // cold unstamped runs default to L19. tbLevel==0 means no --tb was given.
+  if (stampLevel != -1 && stampLevel != 0 && stampLevel != 18 && stampLevel != 19) {
+    fprintf(stderr, "Error: labels stamp carries unsupported level=%d (want 18 or 19)\n",
+            stampLevel);
+    return 1;
+  }
   int trainLevel = 19;
   if (stampLevel == 18 || stampLevel == 19) {
     trainLevel = stampLevel;
@@ -214,12 +324,26 @@ int main(int argc, char **argv) {
               static_cast<unsigned>(warm.trainedLevel));
       return 1;
     }
+    if (tbLevel != 0 && tbLevel != stampLevel) {
+      fprintf(stderr, "Error: labels level=%d != --tb level=%d\n", stampLevel, tbLevel);
+      return 1;
+    }
+  } else if (tbLevel != 0) {
+    trainLevel = tbLevel;
+    if (warmStart && warm.trainedLevel != 0 && warm.trainedLevel != tbLevel) {
+      fprintf(stderr, "Error: --tb level=%d != --init-nn trainedLevel=%u\n", tbLevel,
+              static_cast<unsigned>(warm.trainedLevel));
+      return 1;
+    }
   } else if (warmStart && warm.trainedLevel != 0) {
     trainLevel = static_cast<int>(warm.trainedLevel);
   }
   if (trainLevel != 18 && trainLevel != 19) {
-    fprintf(stderr, "Error: unsupported training level %d (labels stamp level=%d)\n", trainLevel,
-            stampLevel);
+    fprintf(stderr,
+            "Error: unsupported training level %d (labels stamp level=%d, tb level=%d, "
+            "warm level=%u)\n",
+            trainLevel, stampLevel, tbLevel,
+            warmStart ? static_cast<unsigned>(warm.trainedLevel) : 0U);
     return 1;
   }
 
@@ -272,6 +396,9 @@ int main(int argc, char **argv) {
     else
       train.push_back(d);
   }
+  // Snapshot: mixed-mode fringe weighting applies to label rows only; any rank
+  // decisions appended below keep weight 1.0.
+  const size_t labelTrainCount = train.size();
   // Rank groups (optional): Boltzmann-CE samples over sibling candidates.
   // The decision's parent value is NOT supervised here (boardInTb=false) — the root
   // board's value comes from its own row in the labels TSV; no double supervision.
@@ -400,11 +527,94 @@ int main(int argc, char **argv) {
       i = j;
     }
   }
+  // Mixed mode: sample TB distillation decisions and merge with the label rows,
+  // weighted so label (fringe) rows carry --fringe-frac of total gradient weight.
+  // Weights preserve the unweighted total: tbW*nTbTrain + fringeW*nFringe == nTot.
+  if (mixedMode) {
+    if (std::abs(tb.gamma() - stampGamma) > 1e-12) {
+      fprintf(stderr, "Error: --tb gamma=%.17g != labels stamp gamma=%.17g\n", tb.gamma(),
+              stampGamma);
+      return 1;
+    }
+    if (tb.discountMode() != stampDisc) {
+      fprintf(stderr, "Error: --tb discount mode != labels stamp disc mode\n");
+      return 1;
+    }
+    das::TinyDasNet guide;
+    const bool hasGuide = !a.guidePath.empty();
+    if (hasGuide) {
+      std::string guideErr;
+      if (!guide.loadForMode(a.guidePath, das::PlayMode::NoNextBox, &guideErr)) {
+        fprintf(stderr, "Error loading --guide-nn: %s\n", guideErr.c_str());
+        return 1;
+      }
+      if (!das::nnLevelMatches(guide, trainLevel)) {
+        fprintf(stderr, "Error: --guide-nn (level=%u) is incompatible with training level %d\n",
+                static_cast<unsigned>(guide.trainedLevel), trainLevel);
+        return 1;
+      }
+      if (guide.isFiniteHorizon()
+          || guide.outDim != das::NUM_PIECES
+          || guide.rngMode != tb.rngMode()) {
+        fprintf(stderr, "Error: --guide-nn must be a stationary 7-output net matching --tb rng\n");
+        return 1;
+      }
+    }
+    das::NnbDistillSampleConfig20 scfg{};
+    scfg.numGames = a.games;
+    scfg.maxDecisions = a.maxDecisions;
+    scfg.maxLinesPerGame = (trainLevel == 18) ? 130 : 100;
+    scfg.recoverFrac = a.recoverFrac;
+    scfg.recoverEps = a.recoverEps;
+    scfg.dangerFrac = a.dangerFrac;
+    scfg.dangerEps = a.dangerEps;
+    scfg.rolloutMargin = a.rolloutMargin;
+    scfg.baseSeed = a.seed;
+    scfg.numThreads = a.threads;
+    std::vector<LabeledDecision20> tbTrain, tbVal;
+    das::NnbDistillSampleStats20 tbStats{};
+    das::sampleDistillDatasetNnb20(tb, hasGuide ? &guide : nullptr, scfg, tbTrain, tbStats);
+    das::NnbDistillSampleConfig20 vcfg = scfg;
+    vcfg.maxDecisions = a.valDecisions;
+    vcfg.numGames = std::max(200, a.valDecisions / 15);
+    vcfg.baseSeed = scfg.baseSeed ^ 0xA5A5A5A5A5A5A5A5ULL;
+    das::NnbDistillSampleStats20 tbValStats{};
+    das::sampleDistillDatasetNnb20(tb, hasGuide ? &guide : nullptr, vcfg, tbVal, tbValStats);
+    tb.clear(); // free index+values before training; sampling is synchronous above
+    const size_t nTbTrain = tbTrain.size();
+    const size_t nFringe = labelTrainCount;
+    const size_t nTot = nTbTrain + nFringe;
+    if (nTbTrain == 0 || nFringe == 0 || tbVal.empty()) {
+      fprintf(stderr, "Error: mixed sampling produced tbTrain=%zu fringe=%zu tbVal=%zu decisions\n",
+              nTbTrain, nFringe, tbVal.size());
+      return 1;
+    }
+    const double tbW =
+        ((1.0 - a.fringeFrac) * static_cast<double>(nTot)) / static_cast<double>(nTbTrain);
+    const double fringeW =
+        (a.fringeFrac * static_cast<double>(nTot)) / static_cast<double>(nFringe);
+    for (auto &d : tbTrain)
+      d.sampleWeight = static_cast<float>(tbW);
+    for (size_t i = 0; i < labelTrainCount; ++i)
+      train[i].sampleWeight = static_cast<float>(fringeW);
+    train.reserve(train.size() + tbTrain.size());
+    train.insert(train.end(), std::make_move_iterator(tbTrain.begin()),
+                 std::make_move_iterator(tbTrain.end()));
+    val.reserve(val.size() + tbVal.size());
+    val.insert(val.end(), std::make_move_iterator(tbVal.begin()),
+               std::make_move_iterator(tbVal.end()));
+    printf("  mixed: tb=%s tbTrain=%zu (parentInTb=%zu, children/dec=%.1f, w=%.3f) fringe=%zu "
+           "(w=%.3f, frac=%.2f)\n",
+           a.tbPath.c_str(), nTbTrain, tbStats.parentInTb,
+           static_cast<double>(tbStats.supervisedChildren) / std::max<size_t>(1, nTbTrain), tbW,
+           nFringe, fringeW, a.fringeFrac);
+  }
   if (train.empty() || val.empty()) {
     fprintf(stderr, "Error: dataset too small (train=%zu val=%zu)\n", train.size(), val.size());
     return 1;
   }
-  printf("## Playout-label trainer (TB-free)\n");
+  printf("## Playout-label trainer (%s)\n",
+         mixedMode ? "mixed TB-distill + fringe labels" : "TB-free");
   printf("  labels: %s\n", a.labelsPath.c_str());
   if (!a.rankPath.empty()) {
     printf("  rank: %s (weight %.2f, groups=%ld cands=%ld bad=%ld)\n", a.rankPath.c_str(),
@@ -419,7 +629,7 @@ int main(int argc, char **argv) {
   das::NnTrainConfig20 cfg;
   cfg.featureVersion = featVer;
   cfg.playMode = das::PlayMode::NoNextBox;
-  cfg.level = trainLevel; // warm net's level / labels stamp; cold defaults to L19
+  cfg.level = trainLevel; // labels stamp / TB / warm net level; cold unstamped defaults to L19
   cfg.outDim = das::NUM_PIECES;
   cfg.gamma = stampGamma;       // from the labels TSV's provenance stamp
   cfg.discountMode = stampDisc; // ditto — predQ's discount table matches trueQ's
@@ -428,13 +638,24 @@ int main(int argc, char **argv) {
   cfg.epochs = a.epochs;
   cfg.batchSize = a.batchSize;
   cfg.lr = a.lr;
-  cfg.valWeight = 1.0;
-  cfg.childValWeight = 0.0; // child values are their own value rows, not childVal targets
-  cfg.rankWeight = a.rankPath.empty() ? 0.0 : a.rankWeight;
-  cfg.huberDelta = 0.5;
+  // Mixed mode uses the universal stationary recipe (val 3 / child 3 / rank 1.5 /
+  // Huber 0.25); label-only mode keeps the playout mini-trainer defaults (parent
+  // value only, since child values are their own rows).
+  constexpr double kMixedValWeight = 3.0;
+  constexpr double kMixedChildValWeight = 3.0;
+  constexpr double kMixedRankWeight = 1.5;
+  constexpr double kMixedHuberDelta = 0.25;
+  cfg.valWeight = mixedMode ? kMixedValWeight : 1.0;
+  cfg.childValWeight = mixedMode ? kMixedChildValWeight : 0.0;
+  // Rank loss applies when rank groups are present; mixed mode without --rank still
+  // ranks TB-distillation moves (weight 1.5), label-only mode disables it.
+  cfg.rankWeight = !a.rankPath.empty() ? a.rankWeight : (mixedMode ? kMixedRankWeight : 0.0);
+  cfg.huberDelta = mixedMode ? kMixedHuberDelta : 0.5;
   cfg.overestWeight = 1.0;
-  cfg.selectBestOnVal = true;
-  cfg.seed = a.seed;
+  // Mixed val mixes distillation and fringe rows at unequal weights, so pooled
+  // val MAE is not a clean selection metric: keep the final (cosine-decayed) epoch.
+  cfg.selectBestOnVal = !mixedMode;
+  cfg.seed = mixedMode ? (a.seed ^ 0x517CC1B727220A95ULL) : a.seed;
   cfg.numThreads = a.threads;
 
   das::TinyDasNet net;
