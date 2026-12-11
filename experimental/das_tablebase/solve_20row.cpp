@@ -43,6 +43,9 @@ void printUsage(FILE *stream, const char *prog) {
       "                                1.0; needs --boundary-nn)\n"
       "  --boundary-ply=1|2            (nb only) Soft-boundary eval depth (default 1;\n"
       "                                needs --boundary-nn)\n"
+      "  --boundary-allow-cross-level  (nnb only) Allow level mismatch instead of erroring;\n"
+      "                                boundary keeps its trained gravity; needs\n"
+      "                                --boundary-nn\n"
       "  --tol=F                       Outer convergence tolerance (default 1e-5)\n"
       "  --inner-sweeps=N              Max policy-eval sweeps per outer iter (default 200)\n"
       "  --max-outer=N                 Max outer MPI iterations (default 80)\n"
@@ -92,6 +95,7 @@ int main(int argc, char **argv) {
   bool hasBoundaryMargin = false;
   bool hasBoundaryScale = false;
   bool hasBoundaryPly = false;
+  bool allowCrossLevelBoundary = false;
   int mcGames = 10000;
   uint64_t mcSeed = 90000000ULL;
 
@@ -238,6 +242,13 @@ int main(int argc, char **argv) {
       hasBoundaryPly = true;
       continue;
     }
+    if (arg == "--boundary-allow-cross-level") {
+      if (!markUniqueFlag(seenFlags, "--boundary-allow-cross-level")) {
+        return 1;
+      }
+      allowCrossLevelBoundary = true;
+      continue;
+    }
     if (tryPrefix(arg, "--tol=", val)) {
       if (!markUniqueFlag(seenFlags, "--tol")) {
         return 1;
@@ -324,6 +335,10 @@ int main(int argc, char **argv) {
   if ((hasBoundaryMargin || hasBoundaryScale || hasBoundaryPly) && boundaryNnPath.empty()) {
     fprintf(stderr,
             "Error: --boundary-margin/--boundary-scale/--boundary-ply require --boundary-nn\n");
+    return 1;
+  }
+  if (allowCrossLevelBoundary && boundaryNnPath.empty()) {
+    fprintf(stderr, "Error: --boundary-allow-cross-level requires --boundary-nn\n");
     return 1;
   }
   if (das::detail::isSameFilePath(inPath, outPath)
@@ -433,6 +448,11 @@ int main(int argc, char **argv) {
             "Error: --boundary-scale is only supported in No-Next-Box mode (--play-mode=nnb)\n");
     return 1;
   }
+  if (playMode == das::PlayMode::NextBox && allowCrossLevelBoundary) {
+    fprintf(stderr, "Error: --boundary-allow-cross-level is only supported in No-Next-Box mode "
+                    "(--play-mode=nnb)\n");
+    return 1;
+  }
 
   if (cfg.numThreads == 0) {
     cfg.numThreads = std::max(1, static_cast<int>(std::thread::hardware_concurrency()));
@@ -458,10 +478,24 @@ int main(int argc, char **argv) {
       return 1;
     }
     if (!das::nnLevelMatches(boundaryNn, cfg.level)) {
+      if (!allowCrossLevelBoundary) {
+        fprintf(stderr,
+                "Error: --boundary-nn (v%u, level=%u) is incompatible with solver --level=%d; "
+                "pass --boundary-allow-cross-level to allow it\n",
+                boundaryNn.featureVersion, static_cast<unsigned>(boundaryNn.trainedLevel),
+                cfg.level);
+        return 1;
+      }
       fprintf(stderr,
-              "Error: --boundary-nn (v%u, level=%u) is incompatible with solver --level=%d\n",
-              boundaryNn.featureVersion, static_cast<unsigned>(boundaryNn.trainedLevel), cfg.level);
-      return 1;
+              "WARNING: --boundary-allow-cross-level: boundary trainedLevel=%u (gravity=%d) "
+              "!= solver --level=%d (gravity=%d); cross-level boundary used as trained\n",
+              static_cast<unsigned>(boundaryNn.trainedLevel), boundaryNn.v3Gravity(), cfg.level,
+              das::getGravity20(cfg.level));
+    } else if (allowCrossLevelBoundary) {
+      fprintf(stderr,
+              "WARNING: --boundary-allow-cross-level set but boundary level matches solver "
+              "--level=%d; flag has no effect\n",
+              cfg.level);
     }
   }
 

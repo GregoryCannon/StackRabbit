@@ -1,4 +1,4 @@
-// nnb_playout_labeler.cpp — Phase 2 tool: playout-based value labels for NNB L19
+// nnb_playout_labeler.cpp — Phase 2 tool: playout-based value labels for stationary NNB (L18/L19)
 //
 // TB-FREE by construction: the frozen tablebase is never opened, never read, never
 // consulted — not for values, not for structure, not for board sources. All inputs are
@@ -74,7 +74,7 @@ struct Config {
   int threads = 1;
   double safetyMargin = 0.05; // production NNB harvest default
   double epsilon = 0.0;
-  double gamma = 0.950;       // structural: the pilot's discount factor (was the TB's γ)
+  double gamma = 0.950; // structural: the pilot's discount factor (was the TB's γ)
   das::DiscountMode discMode = das::DiscountMode::PerLine; // structural (was the TB's)
   std::string rankOutPath;    // rank-group TSV output (empty = rank pass disabled)
   int rankCands = 8;          // top-K candidates by the net's read (+ random off-top-K)
@@ -87,8 +87,12 @@ struct Config {
 // ---------------- strata ----------------
 
 enum Stratum {
-  S_CLEAN_LOW = 0, S_CLEAN_MID, S_CLEAN_TALL,
-  S_ONE_HOLE, S_MULTI_HOLE, S_WRECK,
+  S_CLEAN_LOW = 0,
+  S_CLEAN_MID,
+  S_CLEAN_TALL,
+  S_ONE_HOLE,
+  S_MULTI_HOLE,
+  S_WRECK,
   S_DIG_SUITE,
   S_COUNT
 };
@@ -96,7 +100,8 @@ enum Stratum {
 const char *stratumName(int s) {
   static const char *k[S_COUNT] = {
       "clean_low(0h,H<=8)", "clean_mid(0h,H9-11)", "clean_tall(0h,H>=12)",
-      "one_hole", "multi_hole(2-3)", "wreck(4+)", "dig_suite"};
+      "one_hole",           "multi_hole(2-3)",     "wreck(4+)",
+      "dig_suite"};
   return k[s];
 }
 
@@ -105,18 +110,22 @@ int stratumOf(const Board20 &b) {
   const int height =
       (b.topNonEmptyRow < das::BOARD_ROWS) ? (das::BOARD_ROWS - b.topNonEmptyRow) : 0;
   if (holes == 0) {
-    if (height <= 8) return S_CLEAN_LOW;
-    if (height <= 11) return S_CLEAN_MID;
+    if (height <= 8)
+      return S_CLEAN_LOW;
+    if (height <= 11)
+      return S_CLEAN_MID;
     return S_CLEAN_TALL;
   }
-  if (holes == 1) return S_ONE_HOLE;
-  if (holes <= 3) return S_MULTI_HOLE;
+  if (holes == 1)
+    return S_ONE_HOLE;
+  if (holes <= 3)
+    return S_MULTI_HOLE;
   return S_WRECK;
 }
 
 // ---------------- helpers ----------------
 
-// Starting line counter for stationary eval at a given level (L19 TB → line 130).
+// Starting line counter for stationary eval at a given level (L19 → line 130, L18 → 0).
 static int stationaryEvalStartLines(int level) noexcept {
   return (level == 19) ? 130 : ((level == 29) ? 230 : 0);
 }
@@ -127,10 +136,10 @@ struct BoardEntry {
   Board20 board;
   BoardKey key;
   int stratum;
-  int prevPiece;  // piece placed to reach this board — conditions the root-piece sample
-                  // P(·|prev) and the residual tool's V_TB(b, prev) diagnostic join
-  int rootPiece;  // dealt piece at the root: >= 0 fixes it (Dig Suite records it);
-                  // -1 = sample per trajectory from P(·|prevPiece)
+  int prevPiece; // piece placed to reach this board — conditions the root-piece sample
+                 // P(·|prev) and the residual tool's V_TB(b, prev) diagnostic join
+  int rootPiece; // dealt piece at the root: >= 0 fixes it (Dig Suite records it);
+                 // -1 = sample per trajectory from P(·|prevPiece)
 };
 
 static bool loadBoards(const Config &cfg, const das::TinyDasNet &nn,
@@ -152,34 +161,42 @@ static bool loadBoards(const Config &cfg, const das::TinyDasNet &nn,
     }
   }
   std::vector<BoardKey> keys;
-  if (!das::loadInputBoardKeysAnyFormat(cfg.statesPath, keys, &err)) return false;
+  if (!das::loadInputBoardKeysAnyFormat(cfg.statesPath, keys, &err))
+    return false;
   std::mt19937_64 shuffler(cfg.seed);
   std::shuffle(keys.begin(), keys.end(), shuffler);
 
   // prevPiece sampling follows the TB's piece distribution (NES stationary marginal,
   // or uniform) so the (board, prev) label pair matches the TB's conditioning.
   static constexpr uint64_t PIECE_RNG_DOMAIN_XOR = 0xA5A5A5A5A5A5A5A5ULL; // decorrelates
-  das::Rng pieceRng(cfg.seed ^ PIECE_RNG_DOMAIN_XOR);                    //  the two streams
+  das::Rng pieceRng(cfg.seed ^ PIECE_RNG_DOMAIN_XOR);                     //  the two streams
 
   long got[S_COUNT] = {};
   for (const BoardKey &k : keys) {
     bool done = true;
-    for (int s = 0; s < S_DIG_SUITE; ++s) done = done && (got[s] >= cfg.perStratum);
-    if (done) break;
+    for (int s = 0; s < S_DIG_SUITE; ++s)
+      done = done && (got[s] >= cfg.perStratum);
+    if (done)
+      break;
     uint16_t rows[das::BOARD_ROWS];
-    if (!das::decodeAndValidateBoardKey(k, rows)) continue;
+    if (!das::decodeAndValidateBoardKey(k, rows))
+      continue;
     Board20 b = Board20::fromRows(rows);
     const int s = stratumOf(b);
-    if (got[s] >= cfg.perStratum) continue;
+    if (got[s] >= cfg.perStratum)
+      continue;
     BoardEntry e;
-    e.board = b; e.key = k; e.stratum = s;
+    e.board = b;
+    e.key = k;
+    e.stratum = s;
     e.prevPiece = pieceRng.sampleOpeningPiece(nn.rngMode);
     e.rootPiece = -1;
     boards[s].push_back(e);
     ++got[s];
   }
 
-  // Dig Suite boards: use loadDigDataset (SRDIG format, not readable by loadInputBoardKeysAnyFormat).
+  // Dig Suite boards: use loadDigDataset (SRDIG format, not readable by
+  // loadInputBoardKeysAnyFormat).
   if (!cfg.digSuitePath.empty()) {
     das::DigDatasetHeaderV2 hdr;
     std::vector<das::DigState20> digStates;
@@ -194,15 +211,21 @@ static bool loadBoards(const Config &cfg, const das::TinyDasNet &nn,
     // The suite must match the labeling configuration (the NN's level/rngMode and the
     // CLI γ/discount mode), or labels would be computed under mismatched discounts,
     // levels, or piece distributions.
-    const int level = (nn.trainedLevel != 0) ? static_cast<int>(nn.trainedLevel) : 19;
+    const int level = static_cast<int>(nn.trainedLevel);
     if (hdr.level != static_cast<uint32_t>(level)) {
-      err = "Dig Suite level mismatch (suite=" + std::to_string(hdr.level) +
-            ", nn=" + std::to_string(level) + ")";
+      err = "Dig Suite level mismatch (suite="
+            + std::to_string(hdr.level)
+            + ", nn="
+            + std::to_string(level)
+            + ")";
       return false;
     }
     if (hdr.gamma != cfg.gamma) {
-      err = "Dig Suite gamma mismatch (suite=" + std::to_string(hdr.gamma) +
-            ", --gamma=" + std::to_string(cfg.gamma) + ")";
+      err = "Dig Suite gamma mismatch (suite="
+            + std::to_string(hdr.gamma)
+            + ", --gamma="
+            + std::to_string(cfg.gamma)
+            + ")";
       return false;
     }
     if (hdr.rngMode != static_cast<uint32_t>(nn.rngMode)) {
@@ -253,7 +276,10 @@ static bool loadBoards(const Config &cfg, const das::TinyDasNet &nn,
              static_cast<long>(boards[s].size()), cfg.perStratum);
     }
   }
-  if (total == 0) { err = "No boards decoded"; return false; }
+  if (total == 0) {
+    err = "No boards decoded";
+    return false;
+  }
   return true;
 }
 
@@ -262,10 +288,10 @@ static bool loadBoards(const Config &cfg, const das::TinyDasNet &nn,
 struct RankCandRow {
   BoardKey rootKey;
   BoardKey childKey;
-  int rootPiece;   // the dealt piece at the decision (= the piece placed to reach the child)
+  int rootPiece; // the dealt piece at the decision (= the piece placed to reach the child)
   int candIdx;
   int lc;
-  double trueQ;    // reward + disc.f[lc] × mean child playout return (Teq)
+  double trueQ; // reward + disc.f[lc] × mean child playout return (Teq)
   double se;
   long count;
 };
@@ -275,7 +301,7 @@ struct RankCandRow {
 struct TrajResult {
   double discountedReturn = 0; // γ-discounted return in Teq (the TB's own units)
   int linesCleared = 0;
-  int64_t rawScore = 0;        // secondary metric: NES points
+  int64_t rawScore = 0; // secondary metric: NES points
   bool survived = true;
 };
 
@@ -284,11 +310,11 @@ struct TrajResult {
 // the full per-clear reward is applied at the pre-clear discount, then the discount
 // is multiplied by disc.f[lc] (which folds in the PerLine step tie-break, or reduces
 // to gamma per move for PerPiece discounting).
-static TrajResult walkPlayout(
-    const Board20 &board, int curPiece, int startLine, int h,
-    double epsilon, double gamma, das::DiscountMode discMode, das::RngMode rngMode,
-    const das::StepDiscountTable20 &disc, const das::TinyDasNet &nn,
-    double safetyMargin, das::PlacementList &pl, das::Rng &rng) {
+static TrajResult walkPlayout(const Board20 &board, int curPiece, int startLine, int h,
+                              double epsilon, double gamma, das::DiscountMode discMode,
+                              das::RngMode rngMode, const das::StepDiscountTable20 &disc,
+                              const das::TinyDasNet &nn, double safetyMargin,
+                              das::PlacementList &pl, das::Rng &rng) {
   TrajResult res;
   das::HybridNnbOptions20 opts;
   opts.gateNonKeyToZero = true;
@@ -298,7 +324,8 @@ static TrajResult walkPlayout(
   int placedPiece = curPiece;
   int lastPlaced = -1; // the piece just placed to reach `work` (valid after ≥ 1 placement)
   int linesSoFar = 0;
-  int level = 19; // main() guards: trainedLevel must be 19 (or 0 = legacy, treated as 19)
+  const int gravity = nn.v3Gravity();
+  int level = static_cast<int>(nn.trainedLevel); // main() guards: trainedLevel is 18 or 19
   double discount = 1.0;
 
   for (int t = 0; t < h; ++t) {
@@ -306,9 +333,11 @@ static TrajResult walkPlayout(
     das::HybridNnbChoice20 ch;
     if (epsilon > 0 && rng.nextUniform01() < epsilon) {
       // Enumerate placements and pick one uniformly at random.
-      das::findPlacements10Hz(work, das::computeTuckSetupInfo(work), placedPiece,
-                              /*gravity=*/2, pl);
-      if (pl.count == 0) { res.survived = false; break; }
+      das::findPlacements10Hz(work, das::computeTuckSetupInfo(work), placedPiece, gravity, pl);
+      if (pl.count == 0) {
+        res.survived = false;
+        break;
+      }
       const auto &rp = pl.data[rng.nextU64() % static_cast<uint64_t>(pl.count)];
       uint16_t aRows[das::BOARD_ROWS];
       const uint8_t rlc = das::applyPlacement20(work, placedPiece, rp.rot, rp.x, rp.y, aRows);
@@ -320,10 +349,12 @@ static TrajResult walkPlayout(
       // Walker policy (S8): NN-only by construction — the playouts measure the IMPROVING
       // policy, so the walk consults the current value estimates (the NN). The structural
       // discount parameters (γ, discMode) still shape the search's semantics.
-      ch = das::chooseHybridNnbMove20(work, placedPiece, /*gravity=*/2,
-                                      gamma, discMode, /*tb=*/nullptr, &nn,
-                                      safetyMargin, pl, opts);
-      if (!ch.hasMove) { res.survived = false; break; }
+      ch = das::chooseHybridNnbMove20(work, placedPiece, gravity, gamma, discMode,
+                                      /*tb=*/nullptr, &nn, safetyMargin, pl, opts);
+      if (!ch.hasMove) {
+        res.survived = false;
+        break;
+      }
     }
 
     const int lc = ch.linesCleared;
@@ -346,7 +377,8 @@ static TrajResult walkPlayout(
     placedPiece = static_cast<int>(rng.sampleNextPiece(rngMode, lastPlaced));
   }
 
-  if (!res.survived || lastPlaced < 0) return res; // deaths contribute 0 after death
+  if (!res.survived || lastPlaced < 0)
+    return res; // deaths contribute 0 after death
 
   // Bootstrap: γ^(total lines) × V̂(horizon board) — the NN's piece-agnostic π-mean read
   // (S6/S7). The bootstrap carries weight γ^(lines at horizon) ≈ 0.85–1.0 at h=6 (few lines
@@ -370,7 +402,7 @@ struct BoardResult {
   double meanDiscountedReturn = 0; // Teq
   double seDiscountedReturn = 0;   // Teq
   double meanLines = 0;
-  double meanRawScore = 0;         // NES points (secondary)
+  double meanRawScore = 0; // NES points (secondary)
   double survivalPct = 0;
   long count = 0;
 };
@@ -388,27 +420,28 @@ struct BoardResult {
 //     the teacher's own contrasts; no playouts).
 // Emits one RankCandRow per selected candidate. Child value labels are emitted to the
 // main TSV by the caller (playout source only).
-static void rankPassForBoard(
-    const BoardEntry &be, const Config &cfg, const das::TinyDasNet &nn,
-    const das::StepDiscountTable20 &disc, das::RngMode rngMode, int startLine,
-    das::PlacementList &pl, std::vector<RankCandRow> &out,
-    std::vector<BoardResult> &childValueRows) {
+static void rankPassForBoard(const BoardEntry &be, const Config &cfg, const das::TinyDasNet &nn,
+                             const das::StepDiscountTable20 &disc, das::RngMode rngMode,
+                             int startLine, das::PlacementList &pl, std::vector<RankCandRow> &out,
+                             std::vector<BoardResult> &childValueRows) {
+  const int gravity = nn.v3Gravity();
   // The decision's dealt piece: recorded for Dig Suite states, else drawn once
   // (deterministically from the board identity).
-  const int rootPiece = (be.rootPiece >= 0)
-      ? be.rootPiece
-      : static_cast<int>(das::Rng(das::hashBoardKeyShard(be.key) ^ cfg.seed)
-                             .sampleNextPiece(rngMode, be.prevPiece)); // P(·|prev), on-policy
+  const int rootPiece =
+      (be.rootPiece >= 0)
+          ? be.rootPiece
+          : static_cast<int>(das::Rng(das::hashBoardKeyShard(be.key) ^ cfg.seed)
+                                 .sampleNextPiece(rngMode, be.prevPiece)); // P(·|prev), on-policy
 
-  das::findPlacements10Hz(be.board, das::computeTuckSetupInfo(be.board), rootPiece,
-                          /*gravity=*/2, pl);
-  if (pl.count < 2) return; // no ranking signal
+  das::findPlacements10Hz(be.board, das::computeTuckSetupInfo(be.board), rootPiece, gravity, pl);
+  if (pl.count < 2)
+    return; // no ranking signal
 
   struct Cand {
     das::CompactPlacement placement;
     Board20 child;
     int lc;
-    double score;    // net read used for thinning
+    double score; // net read used for thinning
     double trueQ = 0, se = 0, meanRet = 0;
     BoardKey key;
     bool keyable = false;
@@ -418,14 +451,15 @@ static void rankPassForBoard(
   cands.reserve(static_cast<size_t>(pl.count));
   for (int m = 0; m < pl.count; ++m) {
     uint16_t aRows[das::BOARD_ROWS];
-    const uint8_t lc = das::applyPlacement20(be.board, rootPiece, pl.data[static_cast<size_t>(m)].rot,
-                                             pl.data[static_cast<size_t>(m)].x,
-                                             pl.data[static_cast<size_t>(m)].y, aRows);
+    const uint8_t lc = das::applyPlacement20(
+        be.board, rootPiece, pl.data[static_cast<size_t>(m)].rot, pl.data[static_cast<size_t>(m)].x,
+        pl.data[static_cast<size_t>(m)].y, aRows);
     // Unkeyable children (≥10 empty cells below surface) are excluded uniformly for BOTH
     // sources: their keys cannot round-trip through the rank TSV, and the trainer would
     // silently drop any group containing one.
     BoardKey k;
-    if (!das::encodeBoardKey(aRows, k)) continue;
+    if (!das::encodeBoardKey(aRows, k))
+      continue;
     Cand c;
     c.placement = pl.data[static_cast<size_t>(m)];
     c.child = Board20::fromRows(aRows);
@@ -433,33 +467,36 @@ static void rankPassForBoard(
     c.key = k;
     c.keyable = true;
     double raw = 0, nonNeg = 0;
-    nn.evalContinuationPair(aRows, rootPiece, raw, nonNeg, /*gravity=*/2);
+    nn.evalContinuationPair(aRows, rootPiece, raw, nonNeg, gravity);
     // Thin by the RAW slot read: matches the walker's all-out ordering (tb=nullptr) and
     // the trainer's ungated predQ — nonNeg would clamp negative reads into fake ties.
     c.score = raw;
     cands.push_back(c);
   }
-  if (cands.size() < 2) return; // no ranking signal among keyable candidates
+  if (cands.size() < 2)
+    return; // no ranking signal among keyable candidates
 
   // Thin: top-K by score + 1 random off-top-K (guards thinning bias).
   std::vector<size_t> order(cands.size());
-  for (size_t i = 0; i < cands.size(); ++i) order[i] = i;
-  std::sort(order.begin(), order.end(), [&](size_t a, size_t b) {
-    return cands[a].score > cands[b].score;
-  });
+  for (size_t i = 0; i < cands.size(); ++i)
+    order[i] = i;
+  std::sort(order.begin(), order.end(),
+            [&](size_t a, size_t b) { return cands[a].score > cands[b].score; });
   das::Rng pickRng(das::hashBoardKeyShard(be.key) ^ (cfg.seed + 0x5EEDULL));
   std::vector<size_t> chosen;
   const int K = std::min<int>(cfg.rankCands, static_cast<int>(cands.size()));
-  for (int i = 0; i < K && i < static_cast<int>(order.size()); ++i) chosen.push_back(order[static_cast<size_t>(i)]);
+  for (int i = 0; i < K && i < static_cast<int>(order.size()); ++i)
+    chosen.push_back(order[static_cast<size_t>(i)]);
   if (static_cast<int>(order.size()) > K) {
-    const size_t off = order[static_cast<size_t>(K) + pickRng.nextU64()
-                             % static_cast<uint64_t>(order.size() - static_cast<size_t>(K))];
+    const size_t off =
+        order[static_cast<size_t>(K)
+              + pickRng.nextU64() % static_cast<uint64_t>(order.size() - static_cast<size_t>(K))];
     chosen.push_back(off);
   }
 
   // Estimate trueQ per chosen candidate.
-  const uint64_t decisionSeed = das::hashBoardKeyShard(be.key)
-      * 0x9E3779B97F4A7C15ULL + static_cast<uint64_t>(rootPiece) * 31ULL;
+  const uint64_t decisionSeed = das::hashBoardKeyShard(be.key) * 0x9E3779B97F4A7C15ULL
+                                + static_cast<uint64_t>(rootPiece) * 31ULL;
   for (size_t ci : chosen) {
     Cand &c = cands[ci];
     if (cfg.rankSourceNet) {
@@ -469,9 +506,10 @@ static void rankPassForBoard(
       double raw = 0, nonNeg = 0;
       uint16_t aRows[das::BOARD_ROWS];
       std::memcpy(aRows, c.child.rows(), sizeof(uint16_t) * das::BOARD_ROWS);
-      nn.evalContinuationPair(aRows, rootPiece, raw, nonNeg, /*gravity=*/2);
+      nn.evalContinuationPair(aRows, rootPiece, raw, nonNeg, gravity);
       c.trueQ = das::REWARD_NORM_TETRIS[c.lc] + disc.f[c.lc] * raw;
-      c.se = 0; c.count = 0;
+      c.se = 0;
+      c.count = 0;
     } else {
       // CRN: the same per-playout seed for every candidate of this decision.
       double sum = 0, sumSq = 0;
@@ -479,12 +517,12 @@ static void rankPassForBoard(
       for (long p = 0; p < cfg.rankPlays; ++p) {
         das::Rng seqRng(decisionSeed + static_cast<uint64_t>(p) * 7919ULL);
         const int nextPiece = static_cast<int>(seqRng.sampleNextPiece(rngMode, rootPiece));
-        auto r = walkPlayout(c.child, nextPiece, startLine, cfg.h, cfg.epsilon,
-                             cfg.gamma, cfg.discMode, rngMode, disc, nn,
-                             cfg.safetyMargin, pl, seqRng);
+        auto r = walkPlayout(c.child, nextPiece, startLine, cfg.h, cfg.epsilon, cfg.gamma,
+                             cfg.discMode, rngMode, disc, nn, cfg.safetyMargin, pl, seqRng);
         sum += r.discountedReturn;
         sumSq += r.discountedReturn * r.discountedReturn;
-        if (!r.survived) ++deaths;
+        if (!r.survived)
+          ++deaths;
       }
       const double n = static_cast<double>(cfg.rankPlays);
       c.meanRet = sum / n;
@@ -522,14 +560,14 @@ static void rankPassForBoard(
 
 static int runLabel(const Config &cfg, const das::TinyDasNet &nn,
                     const std::vector<BoardEntry> boards[S_COUNT]) {
-  const int startLine =
-      stationaryEvalStartLines((nn.trainedLevel != 0) ? static_cast<int>(nn.trainedLevel) : 19);
+  const int startLine = stationaryEvalStartLines(static_cast<int>(nn.trainedLevel));
   const das::StepDiscountTable20 disc = das::StepDiscountTable20::make(cfg.gamma, cfg.discMode);
   const das::RngMode rngMode = nn.rngMode;
 
-  printf("## NNB Playout Labels (per-stratum=%ld, M=%ld, h=%d, ε=%.2f, margin=%.2f, γ=%.4f, disc=%s)\n\n",
-         cfg.perStratum, cfg.m, cfg.h, cfg.epsilon, cfg.safetyMargin,
-         cfg.gamma, das::discountModeName(cfg.discMode));
+  printf("## NNB Playout Labels (per-stratum=%ld, M=%ld, h=%d, ε=%.2f, margin=%.2f, γ=%.4f, "
+         "disc=%s)\n\n",
+         cfg.perStratum, cfg.m, cfg.h, cfg.epsilon, cfg.safetyMargin, cfg.gamma,
+         das::discountModeName(cfg.discMode));
 
   // Flatten all boards into one work list, INTERLEAVING strata round-robin: the static
   // equal partition of runSubrange would otherwise hand each thread a near-pure stratum,
@@ -537,11 +575,13 @@ static int runLabel(const Config &cfg, const das::TinyDasNet &nn,
   // wall time (~28% inflation at 100k boards). Interleaving blends costs per chunk.
   std::vector<BoardEntry> all;
   size_t total = 0;
-  for (int s = 0; s < S_COUNT; ++s) total += boards[s].size();
+  for (int s = 0; s < S_COUNT; ++s)
+    total += boards[s].size();
   all.reserve(total);
   for (size_t idx = 0; all.size() < total; ++idx) {
     for (int s = 0; s < S_COUNT; ++s) {
-      if (idx < boards[s].size()) all.push_back(boards[s][idx]);
+      if (idx < boards[s].size())
+        all.push_back(boards[s][idx]);
     }
   }
 
@@ -558,8 +598,7 @@ static int runLabel(const Config &cfg, const das::TinyDasNet &nn,
 
   // Parallel over disjoint board subranges: each board is processed by exactly one
   // thread, writing only results[i] (no shared mutable state during the parallel phase).
-  pool.runSubrange(0, all.size(), /*minParallelWork=*/2,
-                   [&](int, size_t begin, size_t end) {
+  pool.runSubrange(0, all.size(), /*minParallelWork=*/2, [&](int, size_t begin, size_t end) {
     das::PlacementList pl;
     for (size_t i = begin; i < end; ++i) {
       const BoardEntry &be = all[i];
@@ -572,7 +611,7 @@ static int runLabel(const Config &cfg, const das::TinyDasNet &nn,
       // Walk M playouts. Per-trajectory RNG: mixed with the board's key hash so
       // different boards never share piece/ε streams (S2: fresh RNG per trajectory).
       static constexpr uint64_t GOLDEN_RATIO_64 = 0x9E3779B97F4A7C15ULL; // hash avalanche
-      static constexpr uint64_t TRAJ_STRIDE = 7919ULL;                  // per-trajectory stride
+      static constexpr uint64_t TRAJ_STRIDE = 7919ULL;                   // per-trajectory stride
       const uint64_t boardSeed = das::hashBoardKeyShard(be.key) * GOLDEN_RATIO_64;
       std::vector<double> returns;
       returns.reserve(static_cast<size_t>(cfg.m));
@@ -584,25 +623,31 @@ static int runLabel(const Config &cfg, const das::TinyDasNet &nn,
         // recorded state); sampled from P(·|prev) for state-set boards, matching the
         // value function's next-piece distribution.
         const int cur = (be.rootPiece >= 0)
-            ? be.rootPiece
-            : static_cast<int>(seqRng.sampleNextPiece(rngMode, be.prevPiece));
-        auto r = walkPlayout(be.board, cur, startLine, cfg.h, cfg.epsilon,
-                             cfg.gamma, cfg.discMode, rngMode, disc, nn,
-                             cfg.safetyMargin, pl, seqRng);
+                            ? be.rootPiece
+                            : static_cast<int>(seqRng.sampleNextPiece(rngMode, be.prevPiece));
+        auto r = walkPlayout(be.board, cur, startLine, cfg.h, cfg.epsilon, cfg.gamma, cfg.discMode,
+                             rngMode, disc, nn, cfg.safetyMargin, pl, seqRng);
         returns.push_back(r.discountedReturn);
         sumLines += r.linesCleared;
         sumRawScore += static_cast<double>(r.rawScore);
-        if (!r.survived) ++deaths;
+        if (!r.survived)
+          ++deaths;
       }
 
       // Per-board stats.
       br.count = static_cast<long>(returns.size());
       double sum = 0, sumSq = 0;
-      for (double v : returns) { sum += v; sumSq += v * v; }
+      for (double v : returns) {
+        sum += v;
+        sumSq += v * v;
+      }
       br.meanDiscountedReturn = sum / br.count;
-      br.seDiscountedReturn = br.count > 1
-          ? std::sqrt(std::max(0.0, sumSq / br.count - br.meanDiscountedReturn * br.meanDiscountedReturn) / br.count)
-          : 0;
+      br.seDiscountedReturn =
+          br.count > 1
+              ? std::sqrt(std::max(0.0, sumSq / br.count
+                                            - br.meanDiscountedReturn * br.meanDiscountedReturn)
+                          / br.count)
+              : 0;
       br.meanLines = sumLines / br.count;
       br.meanRawScore = sumRawScore / br.count;
       br.survivalPct = 100.0 * (1.0 - static_cast<double>(deaths) / br.count);
@@ -618,7 +663,8 @@ static int runLabel(const Config &cfg, const das::TinyDasNet &nn,
           if (lastProgress.compare_exchange_strong(last, done)) {
             const double sec =
                 std::chrono::duration<double>(std::chrono::steady_clock::now() - labelT0).count();
-            const double eta = sec / static_cast<double>(done) * (static_cast<double>(all.size()) - done);
+            const double eta =
+                sec / static_cast<double>(done) * (static_cast<double>(all.size()) - done);
             fprintf(stderr, "  [progress] %ld/%zu boards (%.0f%%) — %.1fs elapsed, ETA %.0fs\n",
                     done, all.size(), 100.0 * done / static_cast<double>(all.size()), sec, eta);
           }
@@ -642,15 +688,34 @@ static int runLabel(const Config &cfg, const das::TinyDasNet &nn,
     fprintf(stderr, "Error: cannot open output file %s\n", cfg.outPath.c_str());
     return 1;
   }
-  out << "stratum\tboard_key\tprev_piece\tmean_return_teq\tse\tmean_lines"
+  out
+      << "stratum\tboard_key\tprev_piece\tmean_return_teq\tse\tmean_lines"
       << "\tmean_raw_score\tsurvival_pct\tcount\n";
   // Provenance stamp (the residual join tool parses it to verify γ agreement).
   char gammaStamp[32];
   snprintf(gammaStamp, sizeof(gammaStamp), "%.17g", cfg.gamma); // exact double round-trip
-  out << "# gamma=" << gammaStamp << " disc=" << das::discountModeName(cfg.discMode)
-      << " h=" << cfg.h << " m=" << cfg.m << " eps=" << cfg.epsilon
-      << " margin=" << cfg.safetyMargin << " nn=" << cfg.nnPath
-      << " states=" << cfg.statesPath << " seed=" << cfg.seed << "\n";
+  out
+      << "# gamma="
+      << gammaStamp
+      << " disc="
+      << das::discountModeName(cfg.discMode)
+      << " level="
+      << static_cast<unsigned>(nn.trainedLevel)
+      << " h="
+      << cfg.h
+      << " m="
+      << cfg.m
+      << " eps="
+      << cfg.epsilon
+      << " margin="
+      << cfg.safetyMargin
+      << " nn="
+      << cfg.nnPath
+      << " states="
+      << cfg.statesPath
+      << " seed="
+      << cfg.seed
+      << "\n";
 
   struct StratumAgg {
     long nBoards = 0;
@@ -660,12 +725,27 @@ static int runLabel(const Config &cfg, const das::TinyDasNet &nn,
 
   for (const BoardResult &br : results) {
     char keyHex[37];
-    snprintf(keyHex, sizeof(keyHex), "%016lx%016lx",
-             static_cast<unsigned long>(br.key.lo), static_cast<unsigned long>(br.key.hi));
-    out << stratumName(br.stratum) << "\t" << keyHex << "\t" << br.prevPiece
-        << "\t" << br.meanDiscountedReturn << "\t" << br.seDiscountedReturn
-        << "\t" << br.meanLines << "\t" << br.meanRawScore
-        << "\t" << br.survivalPct << "\t" << br.count << "\n";
+    snprintf(keyHex, sizeof(keyHex), "%016lx%016lx", static_cast<unsigned long>(br.key.lo),
+             static_cast<unsigned long>(br.key.hi));
+    out
+        << stratumName(br.stratum)
+        << "\t"
+        << keyHex
+        << "\t"
+        << br.prevPiece
+        << "\t"
+        << br.meanDiscountedReturn
+        << "\t"
+        << br.seDiscountedReturn
+        << "\t"
+        << br.meanLines
+        << "\t"
+        << br.meanRawScore
+        << "\t"
+        << br.survivalPct
+        << "\t"
+        << br.count
+        << "\n";
 
     auto &ag = aggs[br.stratum];
     ++ag.nBoards;
@@ -679,29 +759,62 @@ static int runLabel(const Config &cfg, const das::TinyDasNet &nn,
   for (size_t i = 0; rankEnabled && i < all.size(); ++i) {
     for (const BoardResult &br : childValueRows[i]) {
       char keyHex[37];
-      snprintf(keyHex, sizeof(keyHex), "%016lx%016lx",
-               static_cast<unsigned long>(br.key.lo), static_cast<unsigned long>(br.key.hi));
-      out << stratumName(br.stratum) << "\t" << keyHex << "\t" << br.prevPiece
-          << "\t" << br.meanDiscountedReturn << "\t" << br.seDiscountedReturn
-          << "\t" << br.meanLines << "\t" << br.meanRawScore
-          << "\t" << br.survivalPct << "\t" << br.count << "\n";
+      snprintf(keyHex, sizeof(keyHex), "%016lx%016lx", static_cast<unsigned long>(br.key.lo),
+               static_cast<unsigned long>(br.key.hi));
+      out
+          << stratumName(br.stratum)
+          << "\t"
+          << keyHex
+          << "\t"
+          << br.prevPiece
+          << "\t"
+          << br.meanDiscountedReturn
+          << "\t"
+          << br.seDiscountedReturn
+          << "\t"
+          << br.meanLines
+          << "\t"
+          << br.meanRawScore
+          << "\t"
+          << br.survivalPct
+          << "\t"
+          << br.count
+          << "\n";
     }
   }
   if (rankEnabled) {
     long groups = 0;
     for (size_t i = 0; i < all.size(); ++i) {
-      if (rankRows[i].empty()) continue;
+      if (rankRows[i].empty())
+        continue;
       ++groups;
       char rootHex[37];
-      snprintf(rootHex, sizeof(rootHex), "%016lx%016lx",
-               static_cast<unsigned long>(all[i].key.lo), static_cast<unsigned long>(all[i].key.hi));
+      snprintf(rootHex, sizeof(rootHex), "%016lx%016lx", static_cast<unsigned long>(all[i].key.lo),
+               static_cast<unsigned long>(all[i].key.hi));
       for (const RankCandRow &r : rankRows[i]) {
         char childHex[37];
         snprintf(childHex, sizeof(childHex), "%016lx%016lx",
-                 static_cast<unsigned long>(r.childKey.lo), static_cast<unsigned long>(r.childKey.hi));
-        rankOut << rootHex << "\t" << r.rootPiece << "\t" << r.candIdx
-                << "\t" << childHex << "\t" << r.rootPiece << "\t" << r.lc
-                << "\t" << r.trueQ << "\t" << r.se << "\t" << r.count << "\n";
+                 static_cast<unsigned long>(r.childKey.lo),
+                 static_cast<unsigned long>(r.childKey.hi));
+        rankOut
+            << rootHex
+            << "\t"
+            << r.rootPiece
+            << "\t"
+            << r.candIdx
+            << "\t"
+            << childHex
+            << "\t"
+            << r.rootPiece
+            << "\t"
+            << r.lc
+            << "\t"
+            << r.trueQ
+            << "\t"
+            << r.se
+            << "\t"
+            << r.count
+            << "\n";
       }
     }
     rankOut.close();
@@ -710,8 +823,8 @@ static int runLabel(const Config &cfg, const das::TinyDasNet &nn,
   out.close();
 
   // Per-stratum summary table.
-  printf("\n  %-22s %6s %12s %10s %12s %8s\n",
-         "stratum", "boards", "mean_ret(Teq)", "mean_lns", "mean_scr(pts)", "surv%");
+  printf("\n  %-22s %6s %12s %10s %12s %8s\n", "stratum", "boards", "mean_ret(Teq)", "mean_lns",
+         "mean_scr(pts)", "surv%");
   printf("  %s\n", std::string(76, '-').c_str());
   for (int s = 0; s < S_COUNT; ++s) {
     const auto &ag = aggs[s];
@@ -723,16 +836,16 @@ static int runLabel(const Config &cfg, const das::TinyDasNet &nn,
     const double meanLns = ag.sumMeanLines / ag.nBoards;
     const double meanScr = ag.sumMeanScore / ag.nBoards;
     const double surv = ag.sumSurvival / ag.nBoards;
-    printf("  %-22s %6ld %12.4f %10.2f %12.0f %8.1f\n",
-           stratumName(s), ag.nBoards, meanRet, meanLns, meanScr, surv);
+    printf("  %-22s %6ld %12.4f %10.2f %12.0f %8.1f\n", stratumName(s), ag.nBoards, meanRet,
+           meanLns, meanScr, surv);
   }
 
   const long childRowCount = rankEnabled
-      ? std::accumulate(childValueRows.begin(), childValueRows.end(), 0L,
-                        [](long acc, const std::vector<BoardResult> &v) {
-                          return acc + static_cast<long>(v.size());
-                        })
-      : 0;
+                                 ? std::accumulate(childValueRows.begin(), childValueRows.end(), 0L,
+                                                   [](long acc, const std::vector<BoardResult> &v) {
+                                                     return acc + static_cast<long>(v.size());
+                                                   })
+                                 : 0;
   printf("\n  Per-board labels written to: %s (%zu root boards + %ld rank-child rows)\n",
          cfg.outPath.c_str(), all.size(), childRowCount);
   printf("  Units: γ-discounted Teq (1.0 = one Tetris = 4 lines; level-independent).\n"
@@ -753,50 +866,68 @@ int main(int argc, char **argv) {
       const std::string pfx = std::string("--") + flag + "=";
       return (a.rfind(pfx, 0) == 0) ? a.substr(pfx.size()) : std::string();
     };
-    if (a.rfind("--nn=", 0) == 0) cfg.nnPath = val("nn");
-    else if (a.rfind("--states=", 0) == 0) cfg.statesPath = val("states");
-    else if (a.rfind("--dig-suite=", 0) == 0) cfg.digSuitePath = val("dig-suite");
-    else if (a.rfind("--out=", 0) == 0) cfg.outPath = val("out");
-    else if (a.rfind("--per-stratum=", 0) == 0) cfg.perStratum = std::atol(val("per-stratum").c_str());
-    else if (a.rfind("--m=", 0) == 0) cfg.m = std::atol(val("m").c_str());
-    else if (a.rfind("--h=", 0) == 0) cfg.h = std::atoi(val("h").c_str());
-    else if (a.rfind("--threads=", 0) == 0) cfg.threads = std::atoi(val("threads").c_str());
-    else if (a.rfind("--safety-margin=", 0) == 0) cfg.safetyMargin = std::atof(val("safety-margin").c_str());
-    else if (a.rfind("--epsilon=", 0) == 0) cfg.epsilon = std::atof(val("epsilon").c_str());
+    if (a.rfind("--nn=", 0) == 0)
+      cfg.nnPath = val("nn");
+    else if (a.rfind("--states=", 0) == 0)
+      cfg.statesPath = val("states");
+    else if (a.rfind("--dig-suite=", 0) == 0)
+      cfg.digSuitePath = val("dig-suite");
+    else if (a.rfind("--out=", 0) == 0)
+      cfg.outPath = val("out");
+    else if (a.rfind("--per-stratum=", 0) == 0)
+      cfg.perStratum = std::atol(val("per-stratum").c_str());
+    else if (a.rfind("--m=", 0) == 0)
+      cfg.m = std::atol(val("m").c_str());
+    else if (a.rfind("--h=", 0) == 0)
+      cfg.h = std::atoi(val("h").c_str());
+    else if (a.rfind("--threads=", 0) == 0)
+      cfg.threads = std::atoi(val("threads").c_str());
+    else if (a.rfind("--safety-margin=", 0) == 0)
+      cfg.safetyMargin = std::atof(val("safety-margin").c_str());
+    else if (a.rfind("--epsilon=", 0) == 0)
+      cfg.epsilon = std::atof(val("epsilon").c_str());
     else if (a.rfind("--gamma=", 0) == 0) {
       cfg.gamma = std::atof(val("gamma").c_str());
       if (cfg.gamma <= 0.0 || cfg.gamma > 1.0) {
         fprintf(stderr, "Error: --gamma must be in (0, 1]\n");
         return 1;
       }
-    }
-    else if (a.rfind("--disc-mode=", 0) == 0) {
+    } else if (a.rfind("--disc-mode=", 0) == 0) {
       const std::string dm = val("disc-mode");
-      if (dm == "line") cfg.discMode = das::DiscountMode::PerLine;
-      else if (dm == "piece") cfg.discMode = das::DiscountMode::PerPiece;
+      if (dm == "line")
+        cfg.discMode = das::DiscountMode::PerLine;
+      else if (dm == "piece")
+        cfg.discMode = das::DiscountMode::PerPiece;
       else {
         fprintf(stderr, "Error: invalid --disc-mode '%s' (expected line or piece)\n", dm.c_str());
         return 1;
       }
-    }
-    else if (a.rfind("--rank-out=", 0) == 0) cfg.rankOutPath = val("rank-out");
-    else if (a.rfind("--rank-cands=", 0) == 0) cfg.rankCands = std::atoi(val("rank-cands").c_str());
-    else if (a.rfind("--rank-plays=", 0) == 0) cfg.rankPlays = std::atol(val("rank-plays").c_str());
+    } else if (a.rfind("--rank-out=", 0) == 0)
+      cfg.rankOutPath = val("rank-out");
+    else if (a.rfind("--rank-cands=", 0) == 0)
+      cfg.rankCands = std::atoi(val("rank-cands").c_str());
+    else if (a.rfind("--rank-plays=", 0) == 0)
+      cfg.rankPlays = std::atol(val("rank-plays").c_str());
     else if (a.rfind("--rank-source=", 0) == 0) {
       const std::string rs = val("rank-source");
-      if (rs == "playout") cfg.rankSourceNet = false;
-      else if (rs == "net") cfg.rankSourceNet = true;
+      if (rs == "playout")
+        cfg.rankSourceNet = false;
+      else if (rs == "net")
+        cfg.rankSourceNet = true;
       else {
-        fprintf(stderr, "Error: invalid --rank-source '%s' (expected playout or net)\n", rs.c_str());
+        fprintf(stderr, "Error: invalid --rank-source '%s' (expected playout or net)\n",
+                rs.c_str());
         return 1;
       }
-    }
-    else if (a.rfind("--seed=", 0) == 0) cfg.seed = std::strtoull(a.c_str() + 7, nullptr, 10);
+    } else if (a.rfind("--seed=", 0) == 0)
+      cfg.seed = std::strtoull(a.c_str() + 7, nullptr, 10);
     else {
-      fprintf(stderr,
+      fprintf(
+          stderr,
           "Unknown arg: %s\n"
           "Usage: nnb_playout_labeler (TB-free: never reads the frozen tablebase)\n"
-          "  --nn=PATH            NNB net (PlayMode::NoNextBox) — walker, bootstrap, level, rngMode\n"
+          "  --nn=PATH            NNB net (PlayMode::NoNextBox) — walker, bootstrap, level, "
+          "rngMode\n"
           "  --states=PATH        unlabeled state-set file (required board source)\n"
           "  --dig-suite=PATH     optional NNB Dig Suite (.dig.bin)\n"
           "  --out=PATH           per-board labels output TSV (default: nnb_playout_labels.tsv)\n"
@@ -855,25 +986,22 @@ int main(int argc, char **argv) {
     fprintf(stderr, "Error: --nn must be a stationary NNB net (got %s)\n", nn.formatMagicTag());
     return 1;
   }
-  if (nn.trainedLevel != 0 && nn.trainedLevel != 19) {
-    fprintf(stderr, "Error: --nn must be an L19 net (got trainedLevel %u)\n",
+  if (nn.trainedLevel != 18 && nn.trainedLevel != 19) {
+    fprintf(stderr, "Error: --nn must be an L18 or L19 net (got trainedLevel %u)\n",
             static_cast<unsigned>(nn.trainedLevel));
     return 1;
   }
   if (nn.outDim != das::NUM_PIECES) {
-    fprintf(stderr, "Error: --nn must have %d outputs V̂(b, prev) (got outDim %d —"
-                    " single-output nets need the §9.7 migration first)\n",
+    fprintf(stderr,
+            "Error: --nn must have %d outputs V̂(b, prev) (got outDim %d —"
+            " single-output nets need the §9.7 migration first)\n",
             das::NUM_PIECES, nn.outDim);
     return 1;
   }
-  if (nn.trainedLevel == 0) {
-    printf("  (note: legacy net with trainedLevel=0; level check skipped)\n");
-  }
-
   printf("## NNB Playout Labeler (TB-free)\n");
   printf("  NN: %s (fv=%u, inDim=%d, outDim=%d, lvl=%u, rng=%s)\n", cfg.nnPath.c_str(),
-         nn.featureVersion, nn.inDim, nn.outDim,
-         static_cast<unsigned>(nn.trainedLevel), das::rngModeName(nn.rngMode));
+         nn.featureVersion, nn.inDim, nn.outDim, static_cast<unsigned>(nn.trainedLevel),
+         das::rngModeName(nn.rngMode));
 
   std::vector<BoardEntry> boards[S_COUNT];
   if (!loadBoards(cfg, nn, boards, err)) {

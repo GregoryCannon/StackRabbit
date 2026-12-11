@@ -4,10 +4,10 @@
 // trainer's 3hole_H12 and spire_H18 probes), reports:
 //   - V_TB per-prev row + π-mean (the frozen TB's claim)
 //   - each supplied net's π-mean read (gen-0, gen-4, ...)
-//   - ORACLE: M full episodes with the PRODUCTION hybrid policy (TB+NN, 1-ply,
-//     margin 0.05), discounted realized return, SE — the value the strongest
-//     available player actually achieves from there (no truncation, no bootstrap;
-//     episodes end at death or when γ^lines < 1e-4)
+//   - ORACLE: M full episodes with an oracle policy (default: production hybrid
+//     TB+NN, 1-ply, margin 0.05; --oracle-nn-only: standalone oracle NN), discounted
+//     realized return, SE — the value that player actually achieves from there (no
+//     truncation, no bootstrap; episodes end at death or when γ^lines < 1e-4)
 //
 // The oracle is a policy value, not V*: if the TB's claim sits BELOW the oracle on
 // tall boards, the TB under-values them (even a suboptimal player beats its "optimum"
@@ -44,7 +44,7 @@ using das::Board20;
 
 // Canonical clean stack: cols 0..7 flat at height h, col 8 stepped down, col 9 the well.
 // (cols 0..8 uniformly filled is degenerate: at H>=10 the well becomes unreachable at
-// L19 gravity and every policy dies on approach — col 8 must step down, as in real play.)
+// fast gravity and every policy dies on approach — col 8 must step down, as in real play.)
 // col8 height g = min(h-3, 6), adjusted by -1 when needed for checkerboard parity
 // (reachable boards need even cell count and equal black/white; the uniform-slab trainer
 // probes use even heights for the same reason). All heights 0..20 come out parity-valid.
@@ -57,17 +57,23 @@ std::array<uint16_t, das::BOARD_ROWS> makeClean(int h) {
     long cells = 0, black = 0;
     for (int r = 0; r < das::BOARD_ROWS; ++r) {
       for (int c = 0; c < 10; ++c) {
-        const bool filled = (r >= das::BOARD_ROWS - h && c < 8) ||
-                            (r >= das::BOARD_ROWS - gg && c == 8);
-        if (filled) { ++cells; if (((r + c) & 1) == 0) ++black; }
+        const bool filled =
+            (r >= das::BOARD_ROWS - h && c < 8) || (r >= das::BOARD_ROWS - gg && c == 8);
+        if (filled) {
+          ++cells;
+          if (((r + c) & 1) == 0)
+            ++black;
+        }
       }
     }
     return cells % 2 == 0 && black * 2 == cells;
   };
-  while (!parityOk(g) && g > 0) --g;
+  while (!parityOk(g) && g > 0)
+    --g;
   for (int r = das::BOARD_ROWS - h; r < das::BOARD_ROWS; ++r) {
     uint16_t row = cols0to7;
-    if (r >= das::BOARD_ROWS - g) row |= col8;
+    if (r >= das::BOARD_ROWS - g)
+      row |= col8;
     rows[static_cast<size_t>(r)] = row;
   }
   return rows;
@@ -83,7 +89,8 @@ std::array<uint16_t, das::BOARD_ROWS> makeHoled(int h, int holeCount) {
 }
 std::array<uint16_t, das::BOARD_ROWS> makeSpire() {
   std::array<uint16_t, das::BOARD_ROWS> rows{};
-  for (int r = 2; r < das::BOARD_ROWS; ++r) rows[static_cast<size_t>(r)] = 0x070U;
+  for (int r = 2; r < das::BOARD_ROWS; ++r)
+    rows[static_cast<size_t>(r)] = 0x070U;
   return rows;
 }
 
@@ -91,6 +98,7 @@ std::array<uint16_t, das::BOARD_ROWS> makeSpire() {
 
 int main(int argc, char **argv) {
   std::string tbPath, oracleNnPath;
+  bool oracleNnOnly = false;
   std::vector<std::pair<std::string, std::string>> nets;
   long plays = 2000;
   int threads = 9;
@@ -102,8 +110,10 @@ int main(int argc, char **argv) {
       return (a.rfind(pfx, 0) == 0) ? a.substr(pfx.size()) : std::string();
     };
     std::string v;
-    if ((v = val("tb")).size() > 0) tbPath = v;
-    else if ((v = val("oracle-nn")).size() > 0) oracleNnPath = v;
+    if ((v = val("tb")).size() > 0)
+      tbPath = v;
+    else if ((v = val("oracle-nn")).size() > 0)
+      oracleNnPath = v;
     else if ((v = val("nn")).size() > 0) {
       const std::size_t c = v.find(':');
       if (c == std::string::npos) {
@@ -111,12 +121,24 @@ int main(int argc, char **argv) {
         return 1;
       }
       nets.push_back({v.substr(0, c), v.substr(c + 1)});
-    }
-    else if ((v = val("plays")).size() > 0) plays = std::atol(v.c_str());
-    else if ((v = val("threads")).size() > 0) threads = std::atoi(v.c_str());
-    else if ((v = val("seed")).size() > 0) seed = std::strtoull(v.c_str(), nullptr, 10);
+    } else if (a == "--oracle-nn-only") {
+      if (oracleNnOnly) {
+        fprintf(stderr, "Error: duplicate flag --oracle-nn-only\n");
+        return 1;
+      }
+      oracleNnOnly = true;
+    } else if ((v = val("plays")).size() > 0)
+      plays = std::atol(v.c_str());
+    else if ((v = val("threads")).size() > 0)
+      threads = std::atoi(v.c_str());
+    else if ((v = val("seed")).size() > 0)
+      seed = std::strtoull(v.c_str(), nullptr, 10);
     else {
-      fprintf(stderr, "Unknown arg: %s\nUsage: --tb=TB --oracle-nn=NN [--nn=NAME:PATH]... [--plays=M] [--threads=N] [--seed=N]\n", a.c_str());
+      fprintf(stderr,
+              "Unknown arg: %s\nUsage: --tb=TB --oracle-nn=NN [--oracle-nn-only] "
+              "[--nn=NAME:PATH]... [--plays=M] "
+              "[--threads=N] [--seed=N]\n",
+              a.c_str());
       return 1;
     }
   }
@@ -124,7 +146,10 @@ int main(int argc, char **argv) {
     fprintf(stderr, "Error: --tb and --oracle-nn are required\n");
     return 1;
   }
-  if (plays < 1) { fprintf(stderr, "Error: --plays must be >= 1\n"); return 1; }
+  if (plays < 1) {
+    fprintf(stderr, "Error: --plays must be >= 1\n");
+    return 1;
+  }
 
   std::string err;
   das::IndexedNnbTablebase tb;
@@ -132,8 +157,8 @@ int main(int argc, char **argv) {
     fprintf(stderr, "Error loading --tb: %s\n", err.c_str());
     return 1;
   }
-  if (tb.level() != 19) {
-    fprintf(stderr, "Error: --tb must be an L19 tablebase\n");
+  if (tb.level() != 18 && tb.level() != 19) {
+    fprintf(stderr, "Error: --tb must be a stationary L18 or L19 tablebase\n");
     return 1;
   }
   das::TinyDasNet oracleNn;
@@ -147,13 +172,29 @@ int main(int argc, char **argv) {
       fprintf(stderr, "Error loading --nn %s: %s\n", nets[i].first.c_str(), err.c_str());
       return 1;
     }
+    if (!das::nnLevelMatches(scored[i], tb.level())) {
+      fprintf(stderr, "Error: --nn %s (level=%u) is incompatible with TB level (%d)\n",
+              nets[i].first.c_str(), static_cast<unsigned>(scored[i].trainedLevel), tb.level());
+      return 1;
+    }
+  }
+  if (!das::nnLevelMatches(oracleNn, tb.level())) {
+    fprintf(stderr, "Error: --oracle-nn (level=%u) is incompatible with TB level (%d)\n",
+            static_cast<unsigned>(oracleNn.trainedLevel), tb.level());
+    return 1;
   }
   const das::RngMode rngMode = tb.rngMode();
   const double gamma = tb.gamma();
+  const int gravity = tb.gravity();
   const auto discMode = tb.discountMode();
   const das::StepDiscountTable20 disc = das::StepDiscountTable20::make(gamma, discMode);
 
-  struct ProbeRow { std::string name; std::array<uint16_t, das::BOARD_ROWS> rows; double tbPi; double tbMin, tbMax; };
+  struct ProbeRow {
+    std::string name;
+    std::array<uint16_t, das::BOARD_ROWS> rows;
+    double tbPi;
+    double tbMin, tbMax;
+  };
   std::vector<ProbeRow> probes;
   for (int hNum = 0; hNum <= 20; ++hNum) {
     ProbeRow pr;
@@ -161,8 +202,18 @@ int main(int argc, char **argv) {
     pr.rows = makeClean(hNum);
     probes.push_back(pr);
   }
-  { ProbeRow pr; pr.name = "3hole_H12"; pr.rows = makeHoled(12, 3); probes.push_back(pr); }
-  { ProbeRow pr; pr.name = "spire_H18"; pr.rows = makeSpire(); probes.push_back(pr); }
+  {
+    ProbeRow pr;
+    pr.name = "3hole_H12";
+    pr.rows = makeHoled(12, 3);
+    probes.push_back(pr);
+  }
+  {
+    ProbeRow pr;
+    pr.name = "spire_H18";
+    pr.rows = makeSpire();
+    probes.push_back(pr);
+  }
   // F7 canonical boards (endgame investigation), identical shapes to oracle_stick.dig.bin.
   auto fromProfile = [](const int prof[10]) {
     std::array<uint16_t, das::BOARD_ROWS> rows{};
@@ -171,10 +222,34 @@ int main(int argc, char **argv) {
         rows[static_cast<size_t>(das::BOARD_ROWS - 1 - k)] |= static_cast<uint16_t>(1U << (9 - c));
     return rows;
   };
-  { ProbeRow pr; pr.name = "f7_4well_H5"; const int p_[10] = {5,5,4,4,4,4,4,4,4,0}; pr.rows = fromProfile(p_); probes.push_back(pr); }
-  { ProbeRow pr; pr.name = "f7_8well_H9"; const int p_[10] = {9,9,8,8,8,8,8,8,8,0}; pr.rows = fromProfile(p_); probes.push_back(pr); }
-  { ProbeRow pr; pr.name = "f7_10well_H11"; const int p_[10] = {11,11,10,10,10,10,10,10,10,0}; pr.rows = fromProfile(p_); probes.push_back(pr); }
-  { ProbeRow pr; pr.name = "f7_low1hole_H5"; pr.rows = makeClean(5); pr.rows[17] &= static_cast<uint16_t>(~(1U << (9 - 8))); probes.push_back(pr); }
+  {
+    ProbeRow pr;
+    pr.name = "f7_4well_H5";
+    const int p_[10] = {5, 5, 4, 4, 4, 4, 4, 4, 4, 0};
+    pr.rows = fromProfile(p_);
+    probes.push_back(pr);
+  }
+  {
+    ProbeRow pr;
+    pr.name = "f7_8well_H9";
+    const int p_[10] = {9, 9, 8, 8, 8, 8, 8, 8, 8, 0};
+    pr.rows = fromProfile(p_);
+    probes.push_back(pr);
+  }
+  {
+    ProbeRow pr;
+    pr.name = "f7_10well_H11";
+    const int p_[10] = {11, 11, 10, 10, 10, 10, 10, 10, 10, 0};
+    pr.rows = fromProfile(p_);
+    probes.push_back(pr);
+  }
+  {
+    ProbeRow pr;
+    pr.name = "f7_low1hole_H5";
+    pr.rows = makeClean(5);
+    pr.rows[17] &= static_cast<uint16_t>(~(1U << (9 - 8)));
+    probes.push_back(pr);
+  }
 
   for (auto &pr : probes) {
     das::BoardKey k;
@@ -196,7 +271,10 @@ int main(int argc, char **argv) {
     }
   }
 
-  struct OracleRes { double mean = 0, se = 0, meanAlt = 0; long pieces = 0; };
+  struct OracleRes {
+    double mean = 0, se = 0, meanAlt = 0;
+    long pieces = 0;
+  };
   std::vector<OracleRes> oracle(probes.size());
   {
     std::atomic<size_t> nextBoard{0};
@@ -209,26 +287,30 @@ int main(int argc, char **argv) {
       opts.allOutPly2TopK = 0;
       for (;;) {
         const size_t bi = nextBoard.fetch_add(1, std::memory_order_relaxed);
-        if (bi >= probes.size()) break;
+        if (bi >= probes.size())
+          break;
         const Board20 root = Board20::fromRows(probes[bi].rows.data());
         double sum = 0, sumSq = 0, sumAlt = 0;
         long totPieces = 0;
         for (long ep = 0; ep < plays; ++ep) {
-          das::Rng rng(seed + static_cast<uint64_t>(bi) * 1000003ULL +
-                       static_cast<uint64_t>(ep) * 7919ULL);
+          das::Rng rng(
+              seed + static_cast<uint64_t>(bi) * 1000003ULL + static_cast<uint64_t>(ep) * 7919ULL);
           Board20 work = root;
           int placed = static_cast<int>(rng.sampleOpeningPiece(rngMode));
           double ret = 0, discount = 1.0;
           double retPiece = 0, discPiece = 1.0; // PerPiece accounting (same trajectories)
           for (int step = 0; step < 20000; ++step) {
-            const auto ch = das::chooseHybridNnbMove20(work, placed, /*gravity=*/2, gamma,
-                                                       discMode, &tb, &oracleNn, 0.05, pl, opts);
-            if (!ch.hasMove) break;
+            const auto ch =
+                das::chooseHybridNnbMove20(work, placed, gravity, gamma, discMode,
+                                           oracleNnOnly ? nullptr : &tb, &oracleNn, 0.05, pl, opts);
+            if (!ch.hasMove)
+              break;
             ret += discount * das::REWARD_NORM_TETRIS[ch.linesCleared];
             discount *= disc.f[ch.linesCleared];
             retPiece += discPiece * das::REWARD_NORM_TETRIS[ch.linesCleared];
             discPiece *= gamma; // PerPiece: gamma per move, whatever the clear size
-            if (discount < 1e-6) break; // remaining value < ~1e-5 — negligible
+            if (discount < 1e-6)
+              break; // remaining value < ~1e-5 — negligible
             work = ch.afterBoard;
             placed = static_cast<int>(rng.sampleNextPiece(rngMode, placed));
             ++totPieces;
@@ -247,17 +329,20 @@ int main(int argc, char **argv) {
     });
   }
 
-  printf("## Clean-board value stick (TB vs nets vs hybrid-play oracle, M=%ld episodes/board)\n\n", plays);
-  printf("  %-12s %9s %9s %10s %9s %9s %8s\n", "board", "TB(pi)",
-         "TBrange", "", "", "oracle", "pieces");
+  printf("## Clean-board value stick (TB vs nets vs %s oracle, M=%ld episodes/board)\n\n",
+         oracleNnOnly ? "nn-only" : "hybrid-play", plays);
+  printf("  %-12s %9s %9s %10s %9s %9s %8s\n", "board", "TB(pi)", "TBrange", "", "", "oracle",
+         "pieces");
   for (size_t i = 0; i < nets.size(); ++i) {
     printf("%s", nets[i].first.c_str());
   }
   printf("\n");
   auto fmt = [](double v, const char *f) {
     char buf[32];
-    if (std::isnan(v)) snprintf(buf, sizeof(buf), "  (miss)");
-    else snprintf(buf, sizeof(buf), f, v);
+    if (std::isnan(v))
+      snprintf(buf, sizeof(buf), "  (miss)");
+    else
+      snprintf(buf, sizeof(buf), f, v);
     return std::string(buf);
   };
   char nameBuf[64];
@@ -278,10 +363,11 @@ int main(int argc, char **argv) {
     printf("%s\n", line.c_str());
     (void)nameBuf;
   }
-  printf("\n  oracle = realized discounted return of the PRODUCTION hybrid policy"
-         " (TB+oracle-NN, 1-ply), full episodes to death or γ^lines < 1e-4.\n"
+  printf("\n  oracle = realized discounted return of the oracle policy"
+         " (%s, 1-ply), full episodes to death or γ^lines < 1e-4.\n"
          "  TB pi-mean over prev pieces; nets report the same π-mean read.\n"
-         "  If oracle > TB-pi on tall boards, even the suboptimal hybrid exceeds\n"
-         "  the TB's claimed optimum there — the undervaluation is measurable.\n");
+         "  If oracle > TB-pi on tall boards, even the suboptimal oracle exceeds\n"
+         "  the TB's claimed optimum there — the undervaluation is measurable.\n",
+         oracleNnOnly ? "standalone oracle-NN" : "TB+oracle-NN hybrid");
   return 0;
 }
