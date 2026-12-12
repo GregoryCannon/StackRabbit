@@ -47,25 +47,6 @@ All TBs and NNs produced by this pilot, in training order. Later sections refer 
 | 16 | nn_g | Polish of dig_g, frac 0.10, 20 ep | valMAE 0.0288, Messy p95 +0.075; tb2g+nn_g **495,242** (5,000g: 494,651, Goal 82.2%); dig 76.3% |
 | 17 | reserve800k + r3g states (state sets) | 800k stratified fringe reserve (tall-holed/mid-holed/tall-clean quotas from label pools, hi-epsilon gen, dig harvest, states0 tail; stick excluded), pinned under 4.2M fresh on-policy core boards (tb2g+nn_g rollouts, ε=0.08) | 5,000,000 boards, sibFill 0; avgMaxH 8.32, H≥12 11.3%, holes>0 50.0% |
 | 18 | tb3g | Init tb2g, boundary nn_g, margin 0.15, on refreshed r3g states (warmMatched 2.55M) | E = 3.479, steps 38.5, Soft-MC z = 0.68; tb3g+nn_g **498,134** (5,000g, Goal 82.9%, Hit 82.4%); 2-ply 524,686 (2,000g) |
-| 19 | tb_g975r0 | Fresh γ=0.975 solve, boundary nn_g unscaled (γ=0.955 net, margin 0.0), init tb4g, pure-core r4core states | E = 4.301 (depressed fixed point), steps 55.1 |
-| 20 | clean_g975r0 | Cold distill of tb_g975r0, 600k decisions, 35 ep | valMAE 0.0454, Messy p95 +0.134; pool walker/bootstrap for PPI labels |
-| 21 | gen975 | Warm from clean_g975r0 on γ=0.975 playout labels (clean_g975r0 walker, unscaled bootstrap, h=80), value-only | stick core MAE 0.31, bias −0.275 vs own-policy oracle |
-| 22 | tb_g975r1 | Init tb_g975r0, boundary gen975, margin 0.35 (stick-maxpos-sized) | E = 5.539, steps 47.8; post-stick mean gap +0.134 (gate pass) |
-| 23 | mixedclean_g975 | Cold mixed distill of tb_g975r1 + fringe150k at gen975 reads (15%) | tb_g975r1+mixed 479,264; dig 83.0% |
-| 24 | control_g975 | Cold distill of tb_g975r1 only (A/B control) | valMAE 0.0356; 481,315; dig 80.8% |
-| 25 | mixeddig_g975 | Warm from mixedclean_g975, teacher from (tb_g975r1, mixedclean), 12k, frac 0.15, 20 ep | valMAE 0.0393 |
-| 26 | final975 (mixedpolish) | Polish of mixeddig_g975, frac 0.10, 20 ep | valMAE 0.0378; tb_g975r1+final975 **509,484** (5,000g, Goal 90.5%); dig 90.5% |
-| 27 | gen975b | Warm from final975 on pass-2 playout labels (final975 walker, γ=0.975 unscaled) | stick bias +0.56 vs own-policy oracle (overvalues) |
-| 28 | tb_g975r2 | Init tb_g975r1, boundary gen975b, margin 0.80 | E = 5.971, steps 45.2 — inflated anchor (post-stick mean gap −0.321); lineage abandoned, no dig stage |
-| 29 | mixedp2 (failed) | Mixed distill of tb_g975r2 + fringe at gen975b reads | tb_g975r2+mixedp2 259,891 (Goal 48.3%); dig 60.4% — do not use |
-| 30 | tb_g965r0 | Fresh γ=0.965 solve, boundary nn_g unscaled (margin 0.0), init tb4g, r4core states | E = 3.887 (depressed), steps 48.4 |
-| 31 | clean_g965r0 | Cold distill of tb_g965r0, 600k decisions, 35 ep | valMAE 0.0341; pool walker/bootstrap for PPI labels |
-| 32 | gen965b | Warm from clean_g965r0 on γ=0.965 playout labels (unscaled bootstrap), value-only | stick core MAE 0.201, bias +0.201, maxpos +0.431 |
-| 33 | tb_g965r1 | Init tb_g965r0, boundary gen965b, margin 0.45 (stick-maxpos-sized) | E = 4.446, steps 42.4; post-stick mean gap −0.142 (gate pass) |
-| 34 | mixedclean_g965 | Mixed distill of tb_g965r1 + fringe150k at gen965b reads (15%) | 453,090 (Goal 68.8%); dig 78.4% |
-| 35 | control_g965 | Cold distill of tb_g965r1 only (A/B control) | valMAE 0.0279; 472,509 (Goal 74.4%); dig 80.0% |
-| 36 | mixeddig_g965 | Warm from mixedclean_g965, teacher from (tb_g965r1, mixedclean), 12k, frac 0.15, 20 ep | valMAE 0.0312 |
-| 37 | final965 (mixedpolish) | Polish of mixeddig_g965, frac 0.10, 20 ep | valMAE 0.0317, Messy p95 +0.080; tb_g965r1+final965 **514,098** (5,000g, Goal 88.2%); 2-ply 549,351 (500g, Goal 96.6%); dig 89.3% |
 | 19 | fringe150k (state set) | Fixed 150k stratified subset selected once from candidate pools (tall-holed 37.5k, mid-holed 37.5k, tall-clean 28k, wreck/low-label/fringe redistribution; stick excluded); labels = nn_g plain π-reads | 150,000 boards, 150k read labels (reads in ~1 s) |
 | 20 | r4core states (state set) | Pure on-policy compete refresh from r3g states (tb3g+nn_g rollouts, ε=0.08, oversample to 6M qualified then trim to cap; no pinned reserve) | 5,000,000 boards (prior kept 3.73M, new 1.27M, sibFill 265k); avgMaxH 8.40, holes>0 39.3% |
 | 21 | tb4g | Init tb3g, boundary nn_g, margin 0.15, on r4core states (warmMatched 3.73M) | E = 3.497, steps 42.2, Soft-MC z = 0.38 |
@@ -73,6 +54,42 @@ All TBs and NNs produced by this pilot, in training order. Later sections refer 
 | 23 | control clean (r4g_clean) | Cold distill of tb4g only (distill-only A/B control), 519,387 decisions, 35 ep | valMAE 0.0272, Messy p95 +0.075; tb4g+control 467,897; dig 73.6% |
 | 24 | mixeddig | Warm from mixedclean, teacher from (tb4g, mixedclean), 12k seed 63M, out-margin 0.10, frac 0.15, 20 ep | valMAE 0.0305, Messy p95 +0.087, OutOfTbVal top1 79.2% |
 | 25 | nn6 (mixedpolish) | Polish of mixeddig, frac 0.10, 20 ep | valMAE 0.0303, Messy p95 +0.078; tb4g+nn6 **499,408** (5,000g, Goal 86.6%); 2-ply 527,988 (500g); dig 83.8% |
+| 26 | tb_g975r0 | Fresh γ=0.975 solve, boundary nn_g unscaled (γ=0.955 net, margin 0.0), init tb4g, pure-core r4core states | E = 4.301 (depressed fixed point), steps 55.1 |
+| 27 | clean_g975r0 | Cold distill of tb_g975r0, 600k decisions, 35 ep | valMAE 0.0454, Messy p95 +0.134; pool walker/bootstrap for PPI labels |
+| 28 | gen975 | Warm from clean_g975r0 on γ=0.975 playout labels (clean_g975r0 walker, unscaled bootstrap, h=80), value-only | stick core MAE 0.31, bias −0.275 vs own-policy oracle |
+| 29 | tb_g975r1 | Init tb_g975r0, boundary gen975, margin 0.35 (stick-maxpos-sized) | E = 5.539, steps 47.8; post-stick mean gap +0.134 (gate pass) |
+| 30 | mixedclean_g975 | Cold mixed distill of tb_g975r1 + fringe150k at gen975 reads (15%) | tb_g975r1+mixed 479,264; dig 83.0% |
+| 31 | control_g975 | Cold distill of tb_g975r1 only (A/B control) | valMAE 0.0356; 481,315; dig 80.8% |
+| 32 | mixeddig_g975 | Warm from mixedclean_g975, teacher from (tb_g975r1, mixedclean), 12k, frac 0.15, 20 ep | valMAE 0.0393 |
+| 33 | final975 (mixedpolish) | Polish of mixeddig_g975, frac 0.10, 20 ep | valMAE 0.0378; tb_g975r1+final975 **509,484** (5,000g, Goal 90.5%); dig 90.5% |
+| 34 | gen975b | Warm from final975 on pass-2 playout labels (final975 walker, γ=0.975 unscaled) | stick bias +0.56 vs own-policy oracle (overvalues) |
+| 35 | tb_g975r2 | Init tb_g975r1, boundary gen975b, margin 0.80 | E = 5.971, steps 45.2 — inflated anchor (post-stick mean gap −0.321); lineage abandoned, no dig stage |
+| 36 | mixedp2 (failed) | Mixed distill of tb_g975r2 + fringe at gen975b reads | tb_g975r2+mixedp2 259,891 (Goal 48.3%); dig 60.4% — do not use |
+| 37 | tb_g965r0 | Fresh γ=0.965 solve, boundary nn_g unscaled (margin 0.0), init tb4g, r4core states | E = 3.887 (depressed), steps 48.4 |
+| 38 | clean_g965r0 | Cold distill of tb_g965r0, 600k decisions, 35 ep | valMAE 0.0341; pool walker/bootstrap for PPI labels |
+| 39 | gen965b | Warm from clean_g965r0 on γ=0.965 playout labels (unscaled bootstrap), value-only | stick core MAE 0.201, bias +0.201, maxpos +0.431 |
+| 40 | tb_g965r1 | Init tb_g965r0, boundary gen965b, margin 0.45 (stick-maxpos-sized) | E = 4.446, steps 42.4; post-stick mean gap −0.142 (gate pass) |
+| 41 | mixedclean_g965 | Mixed distill of tb_g965r1 + fringe150k at gen965b reads (15%) | 453,090 (Goal 68.8%); dig 78.4% |
+| 42 | control_g965 | Cold distill of tb_g965r1 only (A/B control) | valMAE 0.0279; 472,509 (Goal 74.4%); dig 80.0% |
+| 43 | mixeddig_g965 | Warm from mixedclean_g965, teacher from (tb_g965r1, mixedclean), 12k, frac 0.15, 20 ep | valMAE 0.0312 |
+| 44 | final965 (mixedpolish) | Polish of mixeddig_g965, frac 0.10, 20 ep | valMAE 0.0317, Messy p95 +0.080; tb_g965r1+final965 **514,098** (5,000g, Goal 88.2%); 2-ply 549,351 (500g, Goal 96.6%); dig 89.3% |
+| 45 | gen975c (rank retry) | Warm final975 on pass-2 labels + rank groups (rw=4, 100 ep) | stick bias +0.784, standalone 322,055 — failed gate, do not use |
+| 46 | sweepA–D (PPI config sweep) | Warm final975 on pass-2 labels: A value-only lr3e-4, B value-only lr1e-3, C rank1.5 lr1e-3, D rank4 lr3e-4 (all 20 ep) | standalone 364,656 / 321,710 / 411,583 / 397,324 — all failed gate |
+| 47 | gen975d (h8+rank) | Warm final975 on h=8 labels + rank groups (rw=4, 150 ep) | stick bias −0.487, standalone 398,796; dig 83.9% (held-out suite) — failed gate |
+| 48 | gen975d2 (proximal) | Warm final975 on h=8 labels + rank (rw=4, lr3e-4 × 20 ep) | stick bias −1.29, standalone 494,489 (≈ final975; policy preserved, values lag) |
+| 49 | gen975e (mixed-anchor) | Warm final975, mixed trainer: tb_g975r1 decisions (85%) + h=8 labels (15%), lr3e-4 × 20 ep | stick bias −0.929, standalone 452,017 — failed gate |
+| 50 | gen975f (proximal gen 2) | Warm gen975d2 on h=8 labels under gen975d2 + rank (lr3e-4 × 20 ep) | stick bias −1.105, standalone 465,872 — failed gate; PPI refinement abandoned |
+| 51 | gen975g (imitation) | Warm final975 on pass-2 h=80 labels + rank-source=net groups (rw=4, 100 ep) | stick bias −0.171, maxpos −0.006, standalone 448,913; dig 86.3% (held-out suite) |
+| 52 | tb_g975r3 | Init tb_g975r2, boundary gen975g, margin 0.15, r4core states | E = 6.433, steps 39.6, Soft-MC z = 0.84; post-stick mean gap +0.103 (gate pass) |
+| 53 | mixedclean_r3 | Cold mixed distill of tb_g975r3 + fringe150k at gen975g reads (15%) | tb_g975r3+mixedclean 517,514 (2,000g, Goal 88.9%); dig 90.6% |
+| 54 | mixeddig_r3 | Warm from mixedclean_r3, teacher from (tb_g975r3, mixedclean_r3), 12k seed 67M, frac 0.15, 20 ep | valMAE 0.0301, Messy p95 +0.082 |
+| 55 | final975b (mixedpolish) | Polish of mixeddig_r3, frac 0.10, 20 ep | valMAE 0.0288, Messy p95 +0.081; tb_g975r3+final975b **529,936** (5,000g, Goal 92.5%); 2-ply 546,990 (500g); dig 93.2% |
+| 56 | r5core states (state set) | Pure on-policy compete refresh from r4core states (tb_g975r3+final975b rollouts, ε=0.08, oversample to 6M qualified then trim; no pinned reserve) | 5,000,000 boards (prior kept 3.71M, new 1.29M, sibFill 290k); avgMaxH 8.15, holes>0 34.8% |
+| 57 | tb_g975r4 | Init tb_g975r3, boundary gen975g, margin 0.15, on r5core states | E = 6.440, steps 41.8, Soft-MC z = 0.34 — flat vs tb_g975r3 (plateau at this boundary/margin/coverage) |
+| 58 | mixedclean_r4 | Cold mixed distill of tb_g975r4 + fringe150k at gen975g reads (15%) | tb_g975r4+mixedclean 519,405 (2,000g, Goal 89.6%); dig 90.2% |
+| 59 | mixeddig_r4 | Warm from mixedclean_r4, teacher from (tb_g975r4, mixedclean_r4), 12k seed 69M, frac 0.15, 20 ep | valMAE 0.0313, Messy p95 +0.087 |
+| 60 | final975c (mixedpolish) | Polish of mixeddig_r4, frac 0.10, 20 ep | valMAE 0.0298, Messy p95 +0.081; tb_g975r4+final975c **528,517** (5,000g, Goal 92.6%); 2-ply 546,103 (500g); dig 93.6% |
+
 
 The linear model from Phase 2 is not a file artifact (ridge coefficients in scratch space only) and is excluded from the registry.
 
@@ -194,7 +211,7 @@ Estimated cost: implementation + review ~1–2 h; per round, fringe labeling ~1 
 
 - **Screen (0.955 vs 0.965, same 3,000 boards, full-depth):** E(0.965)/E(0.955) = 1.233–1.260 per stratum (paired median 1.242, theoretical 1.266). Fitted bootstrap scales vs nn_g reads: α = 1.48 (clean) → 1.62 (wreck), decomposing as γ-ratio × nn_g's own 1.23 level depression. (The 0.975 screen leg was stopped after 0.965 per operator decision; its α was extrapolated, then not needed — see below.)
 - **0.975 lineage (pass 1):** fresh solve with the unscaled γ=0.955 nn_g as boundary (margin 0.0 — already depressed, margin would only deepen it) → depressed fixed point E = 4.301 → cold distill → PPI labels under that distill (unscaled bootstrap) → gen975 → grounded solve (margin 0.35, stick-maxpos-sized) E = 5.539, post-stick mean gap +0.134 (gate pass) → mixed distill (dig 83.0% vs control 80.8%; runtime tied ~480k) → dig stage → **final975: 509,484 @5,000g, Goal 90.5%**, dig 90.5%.
-- **0.975 pass 2 — dig stage aborted, TB sound:** PPI labels under final975 → gen975b, which *overvalues* its own policy by +0.56 core stick bias (labels are returns under the stronger final975 policy; the value-only student's greedy policy is weaker — standalone 357,578). The re-solve at margin 0.80 did **not** leap out globally (steps 45.2 healthy, E = 5.971) and tb_g975r2 paired with final975 benches 506,390 (Goal 89.3%, Hit 86.4%) — on par with tb_g975r1+final975. The collapse came downstream: mixedp2 distilled tb_g975r2 plus fringe rows labeled by the inflated gen975b (259,891, Goal 48.3%, Hit 40.7% at margin 0.05; 466,956 at margin 0.80 with gen975b itself), so the dig stage was skipped by gate. Lesson: check the *sign* of boundary bias on the stick before re-solving — an overvaluing PPI student mainly poisons downstream distills and pairings, even when the TB solve itself survives at a covering margin. Rank-augmented PPI (the known ordering fix) on tb_g975r2 is the documented retry path.
+- **0.975 pass 2 — dig stage aborted, TB sound:** PPI labels under final975 → gen975b, which *overvalues* its own policy by +0.56 core stick bias (labels are returns under the stronger final975 policy; the value-only student's greedy policy is weaker — standalone 357,578). The re-solve at margin 0.80 did **not** leap out globally (steps 45.2 healthy, E = 5.971) and tb_g975r2 paired with final975 benches 506,390 (Goal 89.3%, Hit 86.4%) — on par with tb_g975r1+final975. The collapse came downstream: mixedp2 distilled tb_g975r2 plus fringe rows labeled by the inflated gen975b (259,891, Goal 48.3%, Hit 40.7% at margin 0.05; 466,956 at margin 0.80 with gen975b itself), so the dig stage was skipped by gate. Lesson: check the *sign* of boundary bias on the stick before re-solving — an overvaluing PPI student mainly poisons downstream distills and pairings, even when the TB solve itself survives at a covering margin. (Rank-augmented PPI was subsequently tested as the retry and also failed — see Phase 7; the recovery path is a mixed distill on tb_g975r2 with final975 fringe labels.) **Recovery (same night):** tb_g975r2 was re-solved with the policy-imitation net gen975g as boundary (margin 0.15, stick-calibrated) → tb_g975r3 (E = 6.433, post-stick mean gap +0.103) → mixed distill with gen975g fringe reads (dig 90.6%, 517,514 @2,000g at the clean stage) → dig stage → **final975b: 529,936 @5,000g, Goal 92.5%**, 2-ply 546,990 (500g). The sound TB plus a calibrated boundary recovered pass 2 without any new PPI student.
 - **0.965 lineage (fresh, pass 1):** same unscaled process (fresh solve E = 3.887 depressed → distill → labels → gen965b, stick bias +0.201/maxpos +0.431 → grounded solve at margin 0.45, E = 4.446, post-stick gap −0.142 gate pass → mixed distill (dig 78.4%, 453,090 — *below* its control 472,509/80.0%: fringe labels from the overvaluing gen965b hurt here, unlike 0.955/0.975) → dig stage → **final965: 514,098 @5,000g, Goal 88.2%**, 2-ply 549,351 (500g, Goal 96.6%), dig 89.3%.
 
 **Gamma readout (pass-1 vs pass-1, 1-ply):**
@@ -204,12 +221,71 @@ Estimated cost: implementation + review ~1–2 h; per round, fringe labeling ~1 
 | 0.955 (incumbent) | tb4g + nn6 | 499,408 | 86.6% | 527,988 (93.8%) |
 | 0.965 | tb_g965r1 + final965 | **514,098** | 88.2% | **549,351** (96.6%) |
 | 0.975 | tb_g975r1 + final975 | 509,484 | **90.5%** | not run |
+| 0.975 (pass-2 recovery) | tb_g975r3 + final975b | **529,936** | **92.5%** | 546,990 (95.6%) |
 
-Both higher-γ candidates beat the incumbent on score and Goal at pass-1 depth; 0.965 leads score, 0.975 leads Goal. Bracket is not closed: 0.975's pass 2 failed downstream of an overvaluing PPI student (tb_g975r2 itself is sound — see above; rank-augmented PPI is the known fix, untested here), and no candidate has had a 15M solve, a fringe-frac sweep, or a γ=0.98 probe.
+Both higher-γ candidates beat the incumbent on score and Goal at pass-1 depth; 0.965 leads score, 0.975 leads Goal. The 0.975 pass-2 recovery (imitation boundary on tb_g975r2) then reached 529,936 / Goal 92.5%, leading both metrics — but at pass-2 depth vs 0.965's pass-1, so the γ decision still needs a matched-depth 0.965 pass 2. No candidate has had a 15M solve, a fringe-frac sweep, or a γ=0.98 probe.
+
+**0.975 refresh iteration (r4, plateau check):** a pure-core state refresh (compete from r4core under tb_g975r3+final975b) + re-solve at the same boundary/margin (gen975g, m=0.15) converged flat (E = 6.440 vs 6.433, steps 41.8), and the ensuing mixed distill + dig stage (final975c) tied the r3 pairing within noise (528,517 @5,000g, Goal 92.6%; 2-ply 546,103 @500g). At 5M with this boundary/margin the γ=0.975 pipeline is converged; further gains need a different lever (15M coverage, lower solver margin, or a better boundary), not more rounds.
+
+## Phase 7 — PPI investigation: bootstrapping weak walkers vs refining strong ones
+
+
+Pass 2's failure was investigated as its own experiment series: every PPI variant trained *from* final975 (standalone 493,039, Goal 89.0%) degraded its policy, while the same recipe from weak walkers (clean0 → gen1, clean_g975r0 → gen975) had worked. Results (standalone 2,000g; stick bias = core reads − own-policy oracle, 17 boards):
+
+| Student | Recipe | Standalone | Stick bias |
+|---|---|---:|---:|
+| gen975b | h=80 value-only, lr1e-3 × 100ep | 357,578 | +0.56 |
+| gen975c | h=80 + rank4, lr1e-3 × 100ep | 322,055 | +0.78 |
+| sweepA/B | h=80 value-only, 20ep, lr3e-4 / lr1e-3 | 364,656 / 321,710 | — |
+| sweepC/D | h=80 + rank1.5/rank4, 20ep | 411,583 / 397,324 | — |
+| gen975d | h=8 + rank4, lr1e-3 × 150ep | 398,796 | −0.49 |
+| gen975d2 | h=8 + rank4, lr3e-4 × 20ep (proximal) | **494,489** | −1.29 |
+| gen975e | mixed-anchor (TB 85% + h=8 labels 15%), lr3e-4 × 20ep | 452,017 | −0.93 |
+| gen975f | proximal gen-2 (labels under gen975d2), lr3e-4 × 20ep | 465,872 | −1.11 |
+| gen975g | h=80 labels + rank-source=net imitation contrasts (rw=4, 100ep) | 448,913 | −0.171 |
+
+Mechanism, in one decomposition: **Δ(student − walker) ≈ level gain − ordering loss**, where level gain scales with the walker's miscalibration and ordering loss (regression noise flipping sibling argmaxes whose true gaps are ~0.1–0.5 Teq) is roughly walker-independent. Weak walkers (level error 0.5–1.3 Teq) gain net-positive; dig-refined final975 (levels already consistent) only pays the ordering loss. But there is a second, structural reason a strong walker cannot stay put under PPI: **the two operators have different fixed points.** PPI's operator maps V → V^π_V (value of the greedy policy w.r.t. V); its fixed point is a self-consistent greedy policy. The TB solve's operator is Bellman optimality against a boundary; final975 sits near *that* fixed point (plus dig refinements), not PPI's. A PPI step from final975 therefore moves toward a different fixed point — the best self-consistent standalone-net policy — which is worse than the hybrid TB+NN policy final975 was distilled from. "Near-optimal should stay stationary" holds only within one operator. Contributing factors measured along the way:
+
+- **Distribution shift:** stratified label pools oversample tall/holed boards 10–50× vs on-policy frequency; every failed student plays taller (avgMaxH 8.6–9.3 vs final975's 7.75) — fringe fitting leaks into mainline height preferences.
+- **Bootstrap anchoring is output-space, not parameter-space:** at h=8 labels are ~93% walker reads, yet 150 epochs on 5.6k boards still moved stick reads by ±0.5–0.8 (memorization + interference). Proximal stepping (gen975d2) preserves policy but leaves values lagging realized returns by −1.29; a second proximal generation (gen975f) erodes policy again (−28k) while bias barely shrinks (−1.11) — the exchange rate is unfavorable from a strong start.
+- **Rank loss needs anchored levels:** at rw=4 with valWeight=1.0 (label-only defaults) levels float (+0.78 bias, gen975c); the playout plan's successful gen-1_rank paired rank4 with h=4 anchored targets and a 200k-board value corpus. Checkpoint selection by label valMAE does not protect ordering either — valMAE improves while policy rots.
+- **Sign diagnostic:** student stick bias ≈ V^walker − V^student realized gap. Negative from weak walkers (student better than walker), positive from strong (student worse). The stick therefore predicts PPI-step viability before training: if the walker already realizes its reads, skip the step *as policy generation*; it may still be worth it as boundary calibration if frontier reads are miscalibrated (check bias/max-positive-error per stratum, not just the mean).
+
+Practical consequence, refined: PPI's reliable product in this system is **calibrated values for downstream exact operators**, not a better standalone policy. From weak walkers both effects coincide (pass-1 gen nets at all three γs). From strong walkers the policy still degrades, but the values can still be the best boundary available: gen975g (imitation-trained, stick bias −0.171, maxpos −0.006 — the most calibrated boundary reads measured) as tb_g975r3's boundary lifted E by +0.46 to 6.433 despite its own standalone policy being 44k below final975's, and gen1's grounded levels unlocked tb1g/tb2g at γ=0.955/0.975 despite its standalone policy merely matching clean0's. Judge a PPI student by the downstream operator it feeds (solve lift, distill dig recovery), not by standalone score alone. Refinement of the *policy itself* from a dig-trained walker should use exact Bellman machinery (TB re-solves + dig teacher), both already in the loop. Untested variants that could change the policy side: policy imitation at larger scale (gen975g was the first test — calibration fixed, policy still −44k), high-M′ (≥500) CRN rank contrasts on few boards, and checkpoint selection by standalone bench rather than label valMAE.
+
+### Frontier alignment audit — specification (settled design, v2 not yet implemented)
+
+**Purpose.** Answer one question for a candidate boundary net N at planned margin m: *can N be safely used as the solver boundary for the next solve, and at what margin?* “Safely” splits into two separately measurable claims:
+
+- **Stability:** reads on the solver-exit distribution do not overpay realized continuations beyond m (positive tail ≤ m). Underestimating boundaries (including V(exit)=0) are always stable — their fixed points sit below V\* — but may be arbitrarily inaccurate.
+- **Accuracy:** signed bias on that distribution is small vs the burn cost (c ≈ 0.12 Teq/line), so the resulting TB fixed point is not materially depressed or inflated. A boundary can be stable-but-inaccurate (scaffolding: legitimate only when a grounding step follows, never benchmarked as-is) or accurate-but-unstable (inflated tail: cash-out/spire risk). Production boundaries need both.
+
+**Board set (fixed, ~2,700 boards, stick excluded).** Three strata by construction, identified post-hoc by TB lookup: **A — clean in-TB** (~700 low/mid clean boards from the current core state set; measures distill fidelity + anchor depression), **B — one-step-out frontier** (~700 OUT children of in-TB boards; the distribution the solver margin actually faces), **C — deep frontier** (~700 dig-harvest crisis boards + stratified states; measures calibration where distills/PPI labels do their work). The v1 audit (2,062 pooled boards) is superseded by this stratification — its blended bias conflated A-depression with B/C-calibration (e.g. final975 −1.35 pooled = faithful distill of a depressed TB, not a net defect).
+
+**Oracle and termination.** Each audit board is played out repeatedly (M=128 episodes) and the average discounted return is the board's label. Two choices of who plays:
+
+- *Hybrid policy (primary for post-solve accuracy checks, when a paired TB exists):* play exactly as the runtime agent does — exact TB values for in-TB children, candidate-net reads elsewhere (1-ply, margin 0.05). Returns under this policy approximate optimal play, so read-vs-label bias measures accuracy against near-optimal continuations. Comparable across candidates only against the same TB, and unavailable pre-solve (the paired TB does not exist yet; the predecessor TB is often depressed, which would contaminate the labels).
+- *Own policy (candidate alone, no TB; the pre-solve and conservative check):* if reads never exceed this policy's own realized returns by more than the margin, they also cannot overpay against optimal continuations (optimal returns are always at least as high as this policy's, pointwise). It needs no paired TB, so it is the only option for margin sizing before a solve and the only TB-independent measure across generations. At the quality frontier it is also usually the *only* oracle available — there is no stronger reference policy to label with.
+
+Episodes stop early to cap cost and variance: play at least 80 pieces (~32 lines), then stop at topout, or at a high-quality board (TB value ≥ 0.85·E[V(0)] if in-TB, else candidate read ≥ 0.85·empty-board read), filling the tail with the TB value where available (exact) and the candidate read otherwise. For the audit specifically the tail source barely matters — termination boards are mostly in-TB, so labels are exact continuations regardless of the 80-piece minimum (echo weight 0.45 at γ=0.975 applies only to the minority of episodes terminating off-TB). For PPI *training* labels the same rule should use minH=120, where the candidate-read tail weight falls to 0.30.
+
+**Metrics (per stratum, π-mean reads).** Strata: **A** = clean boards inside the TB; **B** = boards one step outside it (children of in-TB boards the solver might exit to); **C** = deep-frontier crisis boards (dig-harvest style, several misses from the TB).
+
+- **Fidelity:** *(read − TB)* on A. "Is the net faithful to its teacher TB where the TB exists?"
+- **Anchor depression:** *(TB − label)* on A. "Does realized play beat the TB's own claims (TB depressed)?"
+- **Boundary error:** *read − label)* on B and C separately. Report bias, MAE, and p95 of positive error (the stability tail), plus TB-termination fraction as a contamination diagnostic (below ~0.5, labels partly echo candidate reads and bias is understated).
+
+**Gates.**
+- *Margin sizing:* m = clamp(ceil(p95pos on B to 0.05), 0.15, 0.80). (v1 evidence: gen975g grounded cleanly at m=0.15 despite deep-frontier p95pos +1.25 on tall dig boards — sizing from deep boards over-depresses; B is the margin-relevant distribution. The 1/3-of-p95 factor implied by that single case is provisional until B-stratum data accumulates.)
+- *Boundary-ready:* B bias within ±0.2 (≈1.5 burn-units) and p95pos_B ≤ m. C-stratum bias/p95 are distill-poisoning warnings, not solve blockers.
+- *Pre-PPI decision:* audit the walker net first; PPI is indicated iff |bias| > 0.2 on B/C or anchor depression > 0.2 on A (ground the TB first in the latter case). If the walker already passes, skip PPI — from a calibrated walker it can only erode ordering.
+- *Post-PPI verification:* same boards, require bias and p95pos_B to shrink before boundary use; a student whose bias grows or flips sign (gen975b pattern) is rejected regardless of label valMAE.
+
+**Cost:** ~5–8 min per net at M=128, minH=80 (v1 measured ~2.5 min/net at M=64; M=128 is needed for tail estimation — at M=64 per-board label SE ≈ 0.2–0.4 Teq on crisis boards makes p95pos noisy by ~±0.1–0.15, acceptable for bias but thin for margin sizing). Implementation remaining: B-set generation (OUT-child enumeration from a TB) and hybrid mode in the audit tool; v1 tooling (selection from existing stratify stats, own-policy rollouts, hybrid termination) is in place.
 
 ## Appendix: all full-game benchmarks
 
-Every `benchmark_20row` run from this pilot, in execution order. Unless noted: paired games, seed 30,000,000, L18 130-line cap, NES RNG, runtime margin 0.05, 1-ply hybrid. Standalone rows omit the TB (NN-only agent).
+Every `benchmark_20row` run from this pilot, in execution order (condensed: margin sweeps and A/B pairs share a row; bold rows are the load-bearing comparisons). Unless noted: paired games, seed 30,000,000, L18 130-line cap, NES RNG, runtime margin 0.05, 1-ply hybrid. Standalone rows omit the TB (NN-only agent).
 
 | # | Pairing | Games / mode | Score ± SE | Goal | TRT | TB Hit |
 |---|---|---|---:|---:|---:|---:|
@@ -231,21 +307,28 @@ Every `benchmark_20row` run from this pilot, in execution order. Unless noted: p
 | **16** | **tb3g + nn_g** | **2,000 + 5,000, 1-ply, m0.05 (m0.09 similar)** | **500,413 / 498,134** | **83.0% / 82.9%** | **67.6% / 67.4%** | **82.4%** |
 | **17** | **tb3g + nn_g** | **2,000, 2-ply allOut, m0.05** | **524,686 ± 2,305** | **93.6%** | **67.2%** | **81.9%** |
 | 18 | nn_g standalone | 5,000, NN-only | 461,691 ± 1,859 | 82.7% | 61.1% | — |
-| 19 | tb_g975r1 + final975 | 2,000 + 5,000, 1-ply, m0.05 | **507,211 / 509,484** | **89.8% / 90.5%** | **66.5% / 66.4%** | **86.9%** |
-| 20 | tb_g975r1 + mixedclean_g975 | 2,000, 1-ply, m0.05 | 479,264 ± 3,308 | 80.0% | 66.6% | 86.6% |
-| 21 | tb_g975r1 + control_g975 | 2,000, 1-ply, m0.05 | 481,315 ± 3,175 | 80.4% | 66.1% | 86.4% |
-| 22 | tb_g975r2 + mixedp2 (failed lineage) | 2,000, 1-ply, m0.05 | 259,891 ± 3,322 | 48.3% | 38.4% | 40.7% |
-| 23 | tb_g965r1 + final965 | 2,000 + 5,000, 1-ply, m0.05 | **516,502 / 514,098** | **89.2% / 88.2%** | **67.9% / 67.9%** | **82.8%** |
-| 24 | tb_g965r1 + mixedclean_g965 | 2,000, 1-ply, m0.05 | 453,090 ± 3,773 | 68.8% | 67.0% | 78.6% |
-| 25 | tb_g965r1 + control_g965 | 2,000, 1-ply, m0.05 | 472,509 ± 3,659 | 74.4% | 68.0% | 83.9% |
-| **26** | **tb_g965r1 + final965** | **500, 2-ply allOut, m0.05** | **549,351 ± 3,395** | **96.6%** | **70.0%** | **85.7%** |
-| 27 | tb_g965 (α lineage, superseded) + gen965 | 2,000, 1-ply, m0.05/m0.15 | 283,518 / 376,297 | 44.4% / 57.8% | 47.9% / 59.8% | 31.5% / 56.8% |
 | 19 | tb4g + control clean | 2,000, 1-ply, m0.05 | 467,897 ± 3,600 | 74.3% | 66.4% | 82.0% |
 | 20 | tb4g + mixedclean | 2,000, 1-ply, m0.05 | 495,097 ± 3,066 | 82.9% | 66.9% | 82.6% |
 | **21** | **tb4g + nn6 (mixedpolish)** | **2,000 + 5,000, 1-ply, m0.05** | **503,415 / 499,408** | **86.9% / 86.6%** | **66.1% / 66.0%** | **81.6% / 81.4%** |
 | **22** | **tb4g + nn6** | **500, 2-ply allOut, m0.05** | **527,988 ± 4,194** | **93.8%** | **67.1%** | **82.2%** |
+| **23** | **tb_g975r1 + final975** | **2,000 + 5,000, 1-ply, m0.05** | **507,211 / 509,484** | **89.8% / 90.5%** | **66.5% / 66.4%** | **86.9%** |
+| 24 | tb_g975r1 + mixedclean_g975 | 2,000, 1-ply, m0.05 | 479,264 ± 3,308 | 80.0% | 66.6% | 86.6% |
+| 25 | tb_g975r1 + control_g975 | 2,000, 1-ply, m0.05 | 481,315 ± 3,175 | 80.4% | 66.1% | 86.4% |
+| 26 | tb_g975r2 + mixedp2 (failed lineage) | 2,000, 1-ply, m0.05 | 259,891 ± 3,322 | 48.3% | 38.4% | 40.7% |
+| **27** | **tb_g965r1 + final965** | **2,000 + 5,000, 1-ply, m0.05** | **516,502 / 514,098** | **89.2% / 88.2%** | **67.9% / 67.9%** | **82.8%** |
+| 28 | tb_g965r1 + mixedclean_g965 | 2,000, 1-ply, m0.05 | 453,090 ± 3,773 | 68.8% | 67.0% | 78.6% |
+| 29 | tb_g965r1 + control_g965 | 2,000, 1-ply, m0.05 | 472,509 ± 3,659 | 74.4% | 68.0% | 83.9% |
+| **30** | **tb_g965r1 + final965** | **500, 2-ply allOut, m0.05** | **549,351 ± 3,395** | **96.6%** | **70.0%** | **85.7%** |
+| 31 | tb_g965 (α lineage, superseded) + gen965 | 2,000, 1-ply, m0.05/m0.15 | 283,518 / 376,297 | 44.4% / 57.8% | 47.9% / 59.8% | 31.5% / 56.8% |
+| 32 | PPI-from-final975 students standalone (gen975b / gen975c / sweepA–D / gen975d / gen975d2 / gen975e / gen975f / gen975g) | 2,000, NN-only | 357,578 / 322,055 / 322–412k / 398,796 / 494,489 / 452,017 / 465,872 / 448,913 | 59.9% / 55.0% / 46–75% / 64.7% / 87.6% / 77.7% / 78.0% / 77.1% | — | — |
+| 33 | tb_g975r4 + mixedclean_r4 | 2,000, 1-ply, m0.05 | 519,405 ± 2,526 | 89.6% | 68.2% | 84.7% |
+| **34** | **tb_g975r4 + final975c** | **2,000 + 5,000, 1-ply, m0.05** | **531,033 / 528,517** | **93.0% / 92.6%** | **68.6% / 68.3%** | **85.6% / 85.3%** |
+| **35** | **tb_g975r4 + final975c** | **500, 2-ply allOut, m0.05** | **546,103 ± 3,621** | **95.6%** | **69.6%** | **86.7%** |
+| 33 | tb_g975r3 + mixedclean_r3 | 2,000, 1-ply, m0.05 | 517,514 ± 2,585 | 88.9% | 68.2% | 84.0% |
+| **34** | **tb_g975r3 + final975b** | **2,000 + 5,000, 1-ply, m0.05** | **532,348 / 529,936** | **92.4% / 92.5%** | **68.9% / 68.5%** | **85.1% / 84.8%** |
+| **35** | **tb_g975r3 + final975b** | **500, 2-ply allOut, m0.05** | **546,990 ± 3,794** | **95.6%** | **70.1%** | **86.2%** |
 
-Rows 9, 11, and 12 are the level-mismatch margin sweeps: gen1's grounded levels sit ~0.5 above tb0 (shrinking to ~0.2 above tb2g), so each pairing has an optimal compensating runtime margin; the scale-matched pairings play best at the standard 0.05.
+Rows 9, 11, and 12 are the level-mismatch margin sweeps: gen1's grounded levels sit ~0.5 above tb0 (shrinking to ~0.2 above tb2g), so each pairing has an optimal compensating runtime margin; the scale-matched pairings play best at the standard 0.05. Row 32 collects the failed PPI-refinement students (see Phase 6 subsection); final975 standalone reference is 493,039 (2,000g, Goal 89.0%).
 
 ## Conclusions
 
@@ -253,9 +336,10 @@ Rows 9, 11, and 12 are the level-mismatch margin sweeps: gen1's grounded levels 
 2. **Digging works iff the anchor is grounded.** Same recipe, same states: −22k/−11.7pp from tb0, +31k/+4.6pp from tb2g. Check anchor quality with a stick oracle gap *before* dig training; a uniform oracle−TB gap anywhere near 0.5 Teq means stop and ground first.
 3. **Playout labels break the echo.** One PPI generation (h=80, warm, value-only) produced a net whose levels match realized returns (bias ≈ 0 vs −0.47) and whose dig recovery jumped 20pp, at ~15 min of labeling. The remaining bias after grounding is margin-shaped: solver margin should be sized from stick-calibrated error (~0.1 → m≈0.3), not label valMAE.
 4. **Rank weight on echo targets is a dead knob** (measured nil effect, rw 1.5→4.0). Rank targets must come from realized sibling returns to matter — consistent with the playout plan's control experiment (echo-rank 31.2% vs reality-rank 50.0% recovery).
-5. **The salvageable loop:** biased/cheap TB → playout gen-1 (grounded levels, clean ordering) → re-solve TB with gen-1 boundary at stick-calibrated margin → mixed clean distill (TB decisions + fixed fringe subset at prior-gen reads) → U2 dig curriculum on the grounded TB → (optionally iterate PPI gens with rank groups). Total wall time here was ~1 h50 m including diagnostics for Phases 1–3; the Phase 5 mixed iteration adds ~1 h.
+5. **The salvageable loop:** biased/cheap TB → playout gen-1 (grounded levels, clean ordering — PPI as bootstrap only) → re-solve TB with gen-1 boundary at stick-calibrated margin → mixed clean distill (TB decisions + fixed fringe subset at prior-gen reads) → U2 dig curriculum on the grounded TB. Subsequent refinement uses TB re-solves + dig stages, not further PPI generations from strong walkers (see conclusion 8). Total wall time here was ~1 h50 m including diagnostics for Phases 1–3; the Phase 5 mixed iteration adds ~1 h.
 6. **Fringe diversity belongs in training data, not TB slots.** An 800k stratified reserve pinned inside the TB bought ~+3.5k runtime and +1.7pp hit (Phase 4) at the cost of 16% of core slots, because disconnected fringe values are boundary-priced anyway. The same fixed 150k subset as a distillation supplement (prior-gen plain π-reads at ~15% weight) instead bought +27k runtime and +7.7pp dig recovery at the clean stage alone (Phase 5) — persistence is a training-data property, and it works. Caveat from Phase 6: at γ=0.965 the same recipe *hurt* (−19k vs control) when the fringe labeler (gen965b) overvalued fringe boards — fringe labels inherit the labeler net's bias sign.
-7. **γ is a real lever, and fresh unscaled lineages beat α-bridges.** Both unscaled-boundary candidates beat the 0.955 incumbent at pass-1 depth (0.965: 514,098, Goal 88.2%; 0.975: 509,484, Goal 90.5%; incumbent: 499,408, Goal 86.6%). The α-bootstrap candidate at 0.965 failed at the policy level (standalone 362,588; TB claims exceeded realized returns by ~1.8 Teq at empty) — value-only training through a scale shift damages ordering. And a PPI student that *overvalues* its own policy (+0.56 stick bias) poisons the next TB solve even at margin 0.80: check bias sign on the stick before every grounded re-solve.
+7. **γ is a real lever, and fresh unscaled lineages beat α-bridges.** Both unscaled-boundary candidates beat the 0.955 incumbent at pass-1 depth (0.965: 514,098, Goal 88.2%; 0.975: 509,484, Goal 90.5%; incumbent: 499,408, Goal 86.6%), and the 0.975 pass-2 recovery (imitation-net boundary on the sound tb_g975r2, then mixed distill + dig) reached **529,936 @5,000g, Goal 92.5%** — leading both metrics, albeit at pass-2 depth vs 0.965's pass-1. A further refresh+resolve iteration at γ=0.975 then tied within noise (528,517, Goal 92.6%): at 5M with this boundary/margin the pipeline is converged, so remaining gains must come from coverage (15M), margin, or γ extension — not more rounds. The α-bootstrap candidate at 0.965 failed at the policy level (standalone 362,588; TB claims exceeded realized returns by ~1.8 Teq at empty) — value-only training through a scale shift damages ordering. And a PPI student that *overvalues* its own policy (+0.56 stick bias) poisons downstream distills even when its TB solve survives at a covering margin: check bias sign on the stick before every grounded re-solve. Note TRT is γ-invariant in Teq terms (burn cost (1−γ)E − 1/30 ≈ 0.12–0.13 at all three γs because E scales ~1/(1−γ⁴)); higher γ buys Goal% (survival tail), not Tetris rate.
+8. **PPI is a value-grounding operator, not a policy-refinement operator.** Its fixed point (self-consistent greedy policy) differs from the TB Bellman-optimal fixed point, so a step from a dig-refined walker moves toward a different optimum — seven configurations from final975 all degraded standalone policy (322–494k vs 493k) via ordering drift from noisy regression on small stratified label sets, while the same recipes from weak walkers gained (level correction ≫ ordering loss; student stick bias sign predicts the regime). But the step's *product* — calibrated values — still pays downstream even when the student policy is worse: gen975g (standalone 448,913) as boundary lifted tb_g975r3 to E = 6.433, and gen1's grounded levels unlocked tb1g/tb2g despite its policy merely matching clean0's. Judge PPI students by the downstream operator they feed (solve lift, distill dig recovery), not by standalone score alone; refine policies with exact Bellman machinery (TB re-solves + dig teacher).
 
 ## Artifacts
 
@@ -265,6 +349,6 @@ Rows 9, 11, and 12 are the level-mismatch margin sweeps: gen1's grounded levels 
 
 ## Open follow-ups (not done here)
 
-- PPI gen-2 with rank groups (rw=4, uncertainty-aware temperature) and a freshly harvested dig suite for honest dig evaluation (gen1's suite was in its training pool). At γ=0.975 this is also the hypothesized fix for the failed pass-2 anchor (gen975b overvaluation) — untested.
+- PPI from a strong walker via high-M′ (≥500) CRN rank contrasts with policy-metric checkpointing, or policy imitation at larger scale — the untested variants from Phase 7 (imitation at 5.6k boards fixed calibration, bias −0.171, but standalone policy still fell 493k → 449k; plain value/rank regression at h=8/h=80 is measured-negative from dig-trained walkers).
 - Fringe-frac sweep for mixed distillation (0.15 tested at three γs; try 0.30 and a rotating-supplement variant), plus a control dig stage for full attribution of the Phase 5 dig gain.
-- γ decision between 0.965 (score-optimal) and 0.975 (Goal-optimal) needs a fixed-anchor 0.975 pass 2 (rank-augmented PPI) and/or a 0.98 probe, then 15M scale-up of the winner. Lower-margin / 15M solves also address the remaining margin-and-coverage gap (Hit still ~82–87% vs the 94.5% refresh trigger at 15M-class coverage).
+- γ decision between 0.965 (score-optimal at pass 1) and 0.975 (Goal-optimal; pass-2 recovery now leads both metrics at unequal depth) needs a matched-depth 0.965 pass 2, a lower-margin solve probe, and/or a 0.98 fresh lineage, then 15M scale-up of the winner. Lower-margin / 15M solves also address the remaining margin-and-coverage gap (Hit still ~82–87% vs the 94.5% refresh trigger at 15M-class coverage).
