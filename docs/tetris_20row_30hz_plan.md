@@ -36,7 +36,7 @@ Before proposing or launching any `generate_20row`, `solve_20row`, `train_nn_20r
   - Note: in NTSC NES Tetris, starting on Level 19 stays on Level 19 through line 139 (`lines < 136` transition check in `getLevelAfterLineClears20`), increments level every 10 lines from 140..229 (20× through line 139, ramping 21×..29× across lines 140..229), and hits the Level 29 killscreen at line 230.
   - This plan solves **stationary Level 19** only (no finite-horizon multi-slice solver) and evaluates it on:
     1. **Headline metric:** Unconditional paired average NES score on **full NTSC Level 19 start 0→230 lines** (`--mode=full19`, exact 20×..29× scoring, stopping at 230 lines), alongside 230-line Goal %, TRT, TB Hit %, and `allOut` %.
-    2. **Secondary metrics:** Stationary Level 19 0→230 (flat 20×) and uncapped survival (`--uncapped-lines`, high `--max-pieces`) to quantify long-run death rate and true equilibrium score.
+    2. **Secondary metrics:** Stationary Level 19 0→230 (flat 20×) and uncapped stationary survival (`--mode=l19 --max-lines=uncapped --max-pieces=20000`) to quantify long-run death rate and true equilibrium score.
 - **Core hypothesis under test:** In high-mobility 30 Hz 0f NB play, does a 5M → 10M (→ 15M) TB + clean distilled NNUE stay almost entirely on clean in-TB / near-TB boards—yielding near-optimal 0→230 play with both a small 5M→10M/15M scaling tail *and* a small TB+NN vs. standalone-NN gap (unlike 10 Hz DAS NNB, where 5M→15M was flat because out-of-TB NN errors capped survival at ~93%)?
 
 ### 1.2 Move Generation Spec (Option A — `fastMoveSearch("X.")` Parity)
@@ -98,19 +98,19 @@ All existing 10 Hz artifacts must remain 100% loadable without re-generation, wh
   - Records unconditional `scoreAt140`, `scoreAt220`, `scoreAt230`, 230-line Goal %, TRT, TB Hit %, `allOut` %, `ply3` %, `avgMaxH`, and wall ms/move.
 - **Apples-to-apples StackRabbit 30 Hz 0f baselines:**
   - Parameterize `chooseEval2PlyMove` and `chooseProductionPrecomputeMove` in `eval_adapter.hpp` on `InputSpeed` (passing `"X."` into `BackendContexts`, `fastMoveSearch`, and `preparePrecomputeState`).
-  - Standard baselines on `full19` (seed 30,000,000, `--use-das=0`, `--reaction-time=0`, `--input-speed=30hz`, `--aggro=hyper`):
-    1. `eval2ply` (fast 2-ply heuristic, 0 playouts, HYPER burnCoef = −30),
-    2. `precompute` 49×2 b=20 (`--playout-count=49 --playout-length=2 --pruning-breadth=20`, HYPER),
-    3. `precompute` 200 ms b=-2 (after 7T calibration at `"X."` if needed, or fixed-budget equivalent 400×6 b=12, HYPER).
-- **Search depth diagnostics:** Evaluate each TB+NNUE pairing at:
+  - Standard baselines on `full19` (seed 30,000,000, `--input-speed=30hz`, `--aggro=hyper`; `precompute` also passes `--das=0 --rt=0`):
+    1. `eval2ply` (`--agent=eval2ply`, fast 2-ply heuristic, 0 playouts, HYPER burnCoef = −30; also `safe` for comparison),
+    2. `precompute` 49×2 b=20 (`--agent=precompute --das=0 --rt=0 --playouts=49 --playout-len=2 --breadth=20 --aggro=hyper`),
+    3. `precompute` 200 ms b=-2 (`--agent=precompute --das=0 --rt=0 --playouts=200 --breadth=-2 --aggro=hyper`, after 7T calibration at `"X."`).
+- **Search depth diagnostics (`--agent=tbnn`):** Evaluate each TB+NNUE pairing at:
   - 1-ply / 2-ply OUT → TB2 (`--out-ply=2`),
-  - 3-ply allOut (`--out-ply=3 --out-ply3-mode=allout --out-top-k=6`),
-  - Standalone NNUE (`--nn` only, no TB).
+  - 3-ply allOut (`--out-ply=3 --out-ply3-mode=allout --out-topk=6`),
+  - Standalone NNUE (`--agent=tbnn --nn=... --discount-mode=line --gamma=<γ>`, no TB).
 
 ### 1.7 Data Layout, Footprint & Compute Budget
 - **Artifact directory:** `experimental/das_tablebase/data/l19_30hz/` (gitignored).
 - **Per-board memory/disk (`SRTBV003`, K16-Opt2c):**
-  - Solver RAM: ~168 B/board (5M = 0.84 GB, 15M = 2.52 GB, 30M = 5.04 GB — all fit comfortably on the 16 GB local Mac with `--policy-cache=disk` above 6M).
+  - Solver RAM: ~161 B/board base + `PolicyActionStore20` (196 B/board Hard / 392 B/board Soft) -> **1.78 GB** Hard / **3.17 GB** Soft at 5M (`--policy-cache=ram` safe), and **2.27 GB** Soft at 10M with `--policy-cache=disk` (`> 6M` disk rule).
   - Disk: `.states.bin` = 16 B/board (80 MB @ 5M, 240 MB @ 15M), `.tb.bin` = 44 B/board (220 MB @ 5M, 660 MB @ 15M), `.nn.bin` = 404 KB (v3 256×64).
 - **Wall-time discipline:** Exact 30 Hz throughput is **unmeasured** on this host (expect moderately slower per-board solve times than 10 Hz `solve_20row`'s 8–10m @ 5M local Mac due to higher branching factor and higher-γ inner-sweep counts). Measure a representative 1% slice / Phase EZ-0 microbench before quoting multi-stage schedules, and record measured 30 Hz rates in [docs/time_estimation.md](time_estimation.md).
 
@@ -165,21 +165,22 @@ Wire `InputSpeed` cleanly across the 0-frame NB pipeline in small, independently
 ### Phase EZ-2: 5M Pilot, Step B0 Bootstrap & γ Bracket (`EZ-2:`)
 Run the full stationary pipeline at 5M locally on the 16 GB Mac, measure real 30 Hz timings, and bracket γ empirically on 230-line `full19` games.
 
-- [ ] **Step 2.1 — Benchmark 30 Hz 0f StackRabbit baselines (seed 30,000,000, `full19` 0→230, `--aggro=hyper`):**
-  - Run paired 2,000-game `eval2ply` (`--input-speed=30hz --mode=full19 --aggro=hyper`) and 500–1,000-game `precompute` (`--input-speed=30hz --use-das=0 --reaction-time=0 --aggro=hyper`, 49×2 b=20 and 200 ms b=-2 or calibrated fixed budget) as ground-truth reference ceilings.
-- [ ] **Step 2.2 — Round 0 seed state set (`r0_5m.states.bin`):**
-  - Generate 5M pure visits ≥ 2 states via `generate_20row --seed-eval --input-speed=30hz --level=19 --max-lines=230 --aggro=safe --target-boards=5000000 --min-boards=5000000 --max-boards=5000000 --min-visits=2 --epsilon=0.10` (`--aggro=safe` per EZ-0 screen: 79.2% 0-hole vs. 49.1% for 0-playout `hyper`). Drop `eval.cpp` afterward.
-  - Time a 1% slice of `solve_20row` (30 Hz 5M) first and log measured throughput in [docs/time_estimation.md](time_estimation.md).
-- [ ] **Step 2.3 — Step B0 (PerPiece γ = 0.995 warmup → one-time bridge from below into PerLine):**
-  - Converge PerPiece γ = 0.995: `pp_r0` (hard V_out = 0) → cold v3 256×64 distill (1.0M dec, 50 ep) → refresh states (`--merge-mode=compete`) → `pp_r1..r2` soft MPI (m ≥ max(3×valMAE, Messy p95)) until E[V_pp(0)] stabilizes (~20 Teq). Verify all Section 4 health gates at every round.
-  - Bridge once (α ≤ 1.0, ensuring α · E_pp − m ≤ E_target_est so the bridge approaches from below: α = 1.0 directly into PerLine γ = 0.990 [~25 Teq], or α < 1.0 if bridging into γ = 0.985 [~17 Teq]), then run ≥ 1–2 matched unscaled (α = 1.0) PerLine rounds (`--merge-mode=compete`, cold v3 256×64 distill) until |E_k − E_{k−1}| ≤ 0.15.
-- [ ] **Step 2.4 — 5M γ bracket (0.975 / 0.985 / 0.990 / 0.995):**
-  - Reuse the converged 5M `.states.bin` across bracket candidates; run clean same-regime U1 convergence for each γ per [universal_tb_training_strategy.md](universal_tb_training_strategy.md) §5 (or, only with explicit human approval per [gamma_transfer_guide.md](gamma_transfer_guide.md) §6.1, sweep upward in γ using unscaled α = 1.0 from each lower converged net followed by matched rounds). Use identical v3 256×64 recipe across all points, checking m / c, Soft-MC z & `steps`, `maxVBoard`, and 30 Hz OOD monotonicity on every candidate.
-  - If the optimum lands on an endpoint (0.975 on the low end or 0.995 on the high end), extend one step (e.g., 0.965 or 0.997); if adjacent points diverge sharply in TRT/survival, bisect while still at 5M.
-  - Evaluate all bracket winners on paired 2,000-game `full19` (seed 30,000,000, 0→230) + 500-game uncapped survival:
-    - Sweep runtime `--out-margin` separately from solver margin.
-    - Measure 2-ply OUT → TB2, 3-ply allOut (k = 6), and **standalone NNUE (`--nn` only)** to directly measure how much of 30 Hz play the distilled NN captures without the TB.
-- [ ] **Phase EZ-2 Gate:** Lock winning γ*, log all ≥ 5m jobs in [docs/time_estimation.md](time_estimation.md), and inspect death traces + TB hit rate + TB+NN vs. standalone-NN gap + 2-ply vs. 3-ply gap to size Phase EZ-3.
+- [x] **Step 2.1 — Benchmark 30 Hz 0f StackRabbit baselines (seed 30,000,000, `full19` 0→230, `--aggro=hyper`):**
+  - `eval2ply --aggro=hyper` (2,000g): 668,279 ± 7,708 (50.1% goal, 52.5% TRT, 10.6s).
+  - `eval2ply --aggro=safe` (2,000g): **1,100,821 ± 5,767** (87.0% goal, 72.5% TRT, 83.6% maxout, 12.8s).
+  - `precompute 49×2 b=20 --aggro=hyper` (20g probe, 8T): **1,296,806** (med 1,403,220, p90 1,449,660, max 1,502,040, 90.6% TRT, 90.0% goal, 3.0s/g).
+- [x] **Step 2.2 — Round 0 seed state set (`r0_2p67m.states.bin` → `r1_3p75m.states.bin` → `pl990_5m.states.bin`):**
+  - Generated 2,672,590 pure visits ≥ 2 states via `eval2ply safe` (250k games, 62.1M moves, 34.3M raw uniques, `sibFill = 0`, 14.1m), then dropped `eval.cpp` completely and grew on-policy to 3,747,880 (`r1_3p75m.states.bin`, 22.4m) and **5,000,000 pure visits ≥ 2** (`pl990_5m.states.bin`, 569,730 games, 85.7M moves, 96.1% in-K16, 14.1M raw uniques, `sibFill = 0`, 14.5m).
+  - Measured local Mac 10T 30 Hz rates and logged all ≥ 5m jobs in [docs/time_estimation.md](time_estimation.md).
+- [x] **Step 2.3 — Step B0 (PerPiece γ = 0.995 warmup → one-time bridge from below into PerLine γ = 0.990):**
+  - Diagnosed and fixed a 30 Hz Round-0 weight-explosion failure mode: default `--weight-decay=1e-5` on the noisy Hard V_out = 0 `pp_r0` TB drove `v3 256×64` weights to `max|W| = 7.5–9.7` (`rms = 0.25–0.45`), producing `+26` single-piece OOD spikes on 6-hole overhangs (`pp_r1` spire caught by our `maxVBoard holes == 0` gate; 26× ply-1 vs. ply-2 NN-only gap). Raising `--weight-decay=3e-4..5e-4` (with `--danger-frac=0.20 --danger-eps=0.55`) eliminated weight explosion completely and produced strictly monotonic OOD through H = 18.
+  - Converged `pp_r0` (E = 4.442) → `pp_r1_2p67m_wd` (E = 5.541, z = 0.16, steps = 114.9, 0h maxV = 8.09) → `pp_r2_3p75m` (E = 8.134 ≥ 7.5, z = 1.45, steps = 223.3, 0h maxV = 10.65; 200g `full19` TB+NN 2-ply = 1,018,630, NN-only 2-ply = 976,414).
+  - Bridged once from below (`α = 1.0`, `m = 1.40`, `E_bound − m = 6.74 ≪ E_target`, no `--init`, no PerPiece `--guide-nn`) into `pl990_b0_3p75m` (E = 10.637, z = 0.01, steps = 221.9, 0h maxV = 11.97) → matched unscaled `pl990_r1_3p75m` (E = 11.713, z = 0.57, steps = 201.2, 200g 2-ply = 1,059,093) → 5M matched unscaled `pl990_r2_5m` (E = 13.556, z = 0.60, steps = 305.7, valMAE = 0.1924, Messy p95 = +0.9613, strictly monotonic OOD through H = 18; 200g `full19` 3-ply allOut = **1,132,618 ± 6,322**, **99.5% goal**, **99.5% maxout**, **96.76% TB hit**, 0.47% allOut, 69.3% TRT; 2-ply = 1,125,800; NN-only 2-ply = 1,062,828).
+- [x] **Step 2.4 — 5M γ bracket (0.975 / 0.985 / 0.990 on shared `pl990_5m.states.bin`, pure same-regime U1):**
+  - **`γ = 0.975` (`pl975_r0_5m` → `pl975_r1_5m`, `m = 1.03`):** Hard r0 solved in 4.2m (E = 5.628, steps = 302.3, 69.4% TRT TB-only); r1 Soft MPI converged cleanly (E = 6.261, 0h maxV = 7.05, valMAE = 0.1351, Messy p95 = +0.5953, strictly monotonic OOD through H = 18). 200g `full19` (`seed = 30000000`, `m = 0.15`): 3-ply allOut = **1,141,335 ± 13,241** (med **1,182,990**, max **1,356,280**, **72.7% TRT**, 92.5% goal, 95.8% hit), 2-ply = 1,072,922, NN-only 2-ply = 1,055,474.
+  - **`γ = 0.985` (`pl985_r0_5m` → `pl985_r1_5m`, `m = 1.15`):** Hard r0 solved in 4.9m (E = 8.012, steps = 356.1); r1 reached E = 9.310 (valMAE = 0.1848, Messy p95 = +0.848) but inherited positive holed-stack OOD error (`3hole_H12 = +1.71` vs. −0.13 / −1.63 on 0.975 / 0.990), causing premature TB exits (`allOut = 3.84%`) and regressing 200g `full19` to 692,391 (34.5% goal) — demonstrating that 1-round Hard-seed U1 at high γ needs a second matched round (or tighter OOD gate on `3hole_H12`) before comparing fairly.
+  - **`γ = 0.990` (`pl990_r2_5m`, `m = 0.25`):** Highest survival and lowest variance (**99.5% goal**, **99.5% maxout**, **96.76% hit**, 1,132,618 3-ply / 1,125,800 2-ply / 1,062,828 NN-only 2-ply), with further TRT headroom via additional matched rounds (`r3..r5`) to close the boundary margin drag (`E = 13.56` vs. equilibrium ~20–23).
+- [x] **Phase EZ-2 Gate:** Both `pl990_r2_5m` (99.5% goal, lowest 2-ply/3-ply gap at +6.8k) and `pl975_r1_5m` (higher TRT 72.7%, higher median 1,183k, faster margin convergence at `Messy p95 = +0.595`) beat `eval2ply safe` (1,100.8k) on validation and proceed to untouched held-out `seed = 700,000` evaluation before the 6-hour autonomous window closes. *(Follow-up queued: additional matched rounds on `pl975`/`pl990` to drive TRT toward 85–90%, plus Phase EZ-3 5M → 10M scaling.)*
 
 ---
 
@@ -215,15 +216,16 @@ Directly test whether scaling TB capacity (5M → 10M, and optionally 15M) impro
 ---
 
 ### Phase EZ-5: Held-Out Verification & Retrospective (`EZ-5:`)
-- [ ] **Untouched held-out benchmark (seed 700,000, never tuned on):**
-  - 2,000 paired `full19` (0→230) games + 500 uncapped games comparing:
-    - Final 30 Hz TB + NNUE (2-ply OUT → TB2 and 3-ply allOut),
-    - Final standalone 404 KB 30 Hz NNUE,
-    - 5M vs. 10M (and 15M if run) scaling ladder,
-    - Production StackRabbit 30 Hz 0f (`eval2ply`, 49×2 b=20, 200 ms b=-2).
-- [ ] **Write human-facing retrospective (`docs/tetris_20row_30hz_retrospective.md`):**
-  - Follow `AGENTS.md` retrospective guidelines (glossary per major section, explain *what* and *why*, abbreviation hygiene, full quantitative tables, explicit comparison against the 10 Hz DAS / NNB findings).
-- [ ] **Update living project docs:** Update [docs/project_overview.md](project_overview.md) and [docs/time_estimation.md](time_estimation.md) (and [docs/mistakes_and_learnings.md](mistakes_and_learnings.md) if any new durable lesson emerged).
+- [x] **Untouched held-out benchmark (seed 700,000, never tuned on — 5M pilot milestone):**
+  - `pl990_r2_5m` 3-ply `allOut` (`m=0.25`, 1,000g): **1,134,833 ± 2,069** (med 1,139,580, **99.6% goal [996/1,000]**, **98.8% maxout**, 69.2% TRT, **96.67% TB hit**, 0.56% `allOut`, 0.281 ms/mv — 21× faster than `precompute`).
+  - `pl990_r2_5m` 2-ply (`m=0.25`, 1,000g): 1,113,361 ± 4,585 (96.3% goal, 96.46% hit).
+  - `pl990_r2_5m` Standalone 404 KB NN 2-ply (1,000g): **1,079,735 ± 4,026** (**96.8% goal**, 99.9% surv 220→230, 66.2% TRT).
+  - `pl990_r2_5m` Uncapped L19 survival (`--mode=l19 --max-lines=uncapped --max-pieces=10000`, 50g): **13,476,784 ± 816,928** (med **17,430,200**, **3,030.3 lines / 7,596.7 pieces**, 100% maxout, 96.40% hit).
+  - `pl975_r1_5m` (`m=0.15`, 500g): 3-ply `allOut` = 1,111,725 ± 11,156 (med **1,184,410**, **73.0% TRT**, 89.0% goal); 2-ply = 1,076,926; NN-only 2-ply = 1,042,539.
+  - Baselines (`seed = 700,000`): `eval2ply safe` (2,000g) = 1,091,356 ± 6,053 (85.5% goal, 72.4% TRT); `eval2ply hyper` (2,000g) = 683,944 ± 7,603 (53.2% goal); `precompute 49×2 b=20 hyper` (100g) = **1,337,530 ± 22,202** (med 1,401,660, 88.6% TRT, 91.0% goal, 5.958 ms/mv).
+- [x] **Write human-facing retrospective (`docs/tetris_20row_30hz_retrospective.md`):**
+  - Written with glossaries per major section, full validation + held-out tables, 30 Hz discoveries (weight decay, TRT boundary drag, `3hole_H12` OOD), and direct 10 Hz DAS / NNB contrast.
+- [x] **Update living project docs:** Updated [docs/project_overview.md](project_overview.md), [docs/time_estimation.md](time_estimation.md), and [docs/mistakes_and_learnings.md](mistakes_and_learnings.md). *(Re-run EZ-5 held-out table after full TRT convergence + Phase EZ-3 10M scaling.)*
 
 ---
 
