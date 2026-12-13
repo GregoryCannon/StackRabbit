@@ -136,14 +136,16 @@ struct TinyNnHeader {
   uint32_t h1;
   uint32_t h2;
   uint32_t outDim;
-  uint8_t rngMode;   // 0 = Uniform, 1 = Nes
-  uint8_t level;     // 0 = legacy/unspecified; 18, 19, or 29 for speed-tagged nets
-  uint16_t reserved; // Must be 0
+  uint8_t rngMode;    // 0 = Uniform, 1 = Nes
+  uint8_t level;      // 0 = legacy/unspecified; 18, 19, or 29 for speed-tagged nets
+  uint8_t inputSpeed; // 0 = 10 Hz (legacy/default), 1 = 30 Hz
+  uint8_t reserved;   // Must be 0
 };
 static_assert(sizeof(TinyNnHeader) == 32, "TinyNnHeader must be 32 bytes");
 static_assert(offsetof(TinyNnHeader, rngMode) == 28, "TinyNnHeader::rngMode offset mismatch");
 static_assert(offsetof(TinyNnHeader, level) == 29, "TinyNnHeader::level offset mismatch");
-static_assert(offsetof(TinyNnHeader, reserved) == 30, "TinyNnHeader::reserved offset mismatch");
+static_assert(offsetof(TinyNnHeader, inputSpeed) == 30, "TinyNnHeader::inputSpeed offset mismatch");
+static_assert(offsetof(TinyNnHeader, reserved) == 31, "TinyNnHeader::reserved offset mismatch");
 
 constexpr bool isValidNnFeatureVersion(uint32_t fv) noexcept {
   return fv == NN_FEATURE_VERSION_V2 || fv == NN_FEATURE_VERSION_V3 || fv == NN_FEATURE_VERSION_V4;
@@ -217,9 +219,10 @@ inline double asymmetricHuberLossAndGrad(double err, double delta, double overes
   return baseLoss;
 }
 
-// Exact 10 Hz ("X.....") accessibility surface caps from src/backend/piece_ranges.cpp for
-// gravity in {GRAVITY_L18 (3), GRAVITY_L19 (2), GRAVITY_L29 (1)}. Signed int caps for L29 go
-// negative on far-left columns where 4-5 left taps cannot clear column 0 even on an empty board.
+// Exact 10 Hz ("X.....") and 30 Hz ("X.") accessibility surface caps from
+// src/backend/piece_ranges.cpp for gravity in {GRAVITY_L18 (3), GRAVITY_L19 (2), GRAVITY_L29 (1)}.
+// Signed int caps for 10 Hz L29 go negative on far-left columns where 4-5 left taps cannot clear
+// column 0 even on an empty board.
 inline constexpr int V3_L18_LEFT5_CAP[BOARD_WIDTH] = {10, 10, 11, 13, 15, 17, 19, 20, 20, 20};
 inline constexpr int V3_L18_LEFTL_CAP[BOARD_WIDTH] = {11, 12, 12, 13, 15, 17, 19, 20, 20, 20};
 inline constexpr int V3_L18_RIGHT4_CAP[BOARD_WIDTH] = {20, 20, 20, 20, 20, 18, 16, 14, 12, 12};
@@ -232,10 +235,23 @@ inline constexpr int V3_L29_LEFT5_CAP[BOARD_WIDTH] = {-6, -6, -5, 1, 7, 13, 19, 
 inline constexpr int V3_L29_LEFTL_CAP[BOARD_WIDTH] = {-1, 0, 0, 1, 7, 13, 19, 20, 20, 20};
 inline constexpr int V3_L29_RIGHT4_CAP[BOARD_WIDTH] = {20, 20, 20, 20, 20, 18, 12, 6, 0, 0};
 
+inline constexpr int V3_30HZ_L18_LEFT5_CAP[BOARD_WIDTH] = {16, 16, 17, 17, 18, 19, 19, 20, 20, 20};
+inline constexpr int V3_30HZ_L18_LEFTL_CAP[BOARD_WIDTH] = {15, 16, 16, 17, 18, 19, 19, 20, 20, 20};
+inline constexpr int V3_30HZ_L18_RIGHT4_CAP[BOARD_WIDTH] = {20, 20, 20, 20, 20, 18, 18, 17, 16, 16};
+
+inline constexpr int V3_30HZ_L19_LEFT5_CAP[BOARD_WIDTH] = {14, 14, 15, 16, 17, 18, 19, 20, 20, 20};
+inline constexpr int V3_30HZ_L19_LEFTL_CAP[BOARD_WIDTH] = {14, 15, 15, 16, 17, 18, 19, 20, 20, 20};
+inline constexpr int V3_30HZ_L19_RIGHT4_CAP[BOARD_WIDTH] = {20, 20, 20, 20, 20, 18, 17, 16, 15, 15};
+
+inline constexpr int V3_30HZ_L29_LEFT5_CAP[BOARD_WIDTH] = {10, 10, 11, 13, 15, 17, 19, 20, 20, 20};
+inline constexpr int V3_30HZ_L29_LEFTL_CAP[BOARD_WIDTH] = {11, 12, 12, 13, 15, 17, 19, 20, 20, 20};
+inline constexpr int V3_30HZ_L29_RIGHT4_CAP[BOARD_WIDTH] = {20, 20, 20, 20, 20, 18, 16, 14, 12, 12};
+
 // Outlined v3 suffix extractor writing indices [272..334] so v2 callers inline
 // extractNnFeatures20 with zero register-spill or stack-canary overhead.
 DAS_NN_NOINLINE inline void extractV3Suffix20(const uint16_t rows[BOARD_ROWS], float *out,
-                                              int gravity = GRAVITY_L19) noexcept {
+                                              int gravity = GRAVITY_L19,
+                                              InputSpeed inputSpeed = InputSpeed::Hz10) noexcept {
   // Only [272..302] (holeWeight, perColBurial, isHoleWeightRow) are sparsely written; [303..334]
   // are unconditionally overwritten below.
   std::memset(out + NN_INPUT_DIM_V2, 0,
@@ -364,7 +380,21 @@ DAS_NN_NOINLINE inline void extractV3Suffix20(const uint16_t rows[BOARD_ROWS], f
   const int *left5Cap = V3_L19_LEFT5_CAP;
   const int *leftLCap = V3_L19_LEFTL_CAP;
   const int *right4Cap = V3_L19_RIGHT4_CAP;
-  if (gravity == GRAVITY_L18) {
+  if (inputSpeed == InputSpeed::Hz30) {
+    if (gravity == GRAVITY_L18) {
+      left5Cap = V3_30HZ_L18_LEFT5_CAP;
+      leftLCap = V3_30HZ_L18_LEFTL_CAP;
+      right4Cap = V3_30HZ_L18_RIGHT4_CAP;
+    } else if (gravity == GRAVITY_L29) {
+      left5Cap = V3_30HZ_L29_LEFT5_CAP;
+      leftLCap = V3_30HZ_L29_LEFTL_CAP;
+      right4Cap = V3_30HZ_L29_RIGHT4_CAP;
+    } else {
+      left5Cap = V3_30HZ_L19_LEFT5_CAP;
+      leftLCap = V3_30HZ_L19_LEFTL_CAP;
+      right4Cap = V3_30HZ_L19_RIGHT4_CAP;
+    }
+  } else if (gravity == GRAVITY_L18) {
     left5Cap = V3_L18_LEFT5_CAP;
     leftLCap = V3_L18_LEFTL_CAP;
     right4Cap = V3_L18_RIGHT4_CAP;
@@ -405,23 +435,29 @@ constexpr bool isValidNnOutDimForMode(int outDim, PlayMode playMode) noexcept {
   return (playMode == PlayMode::NoNextBox) ? (outDim == NUM_PIECES) : isValidNnOutDim(outDim);
 }
 
-inline bool anyPieceHasLegalMove10Hz(const uint16_t rows[BOARD_ROWS], int gravity) noexcept {
+inline bool anyPieceHasLegalMove(const uint16_t rows[BOARD_ROWS], int gravity,
+                                 InputSpeed inputSpeed = InputSpeed::Hz10) noexcept {
   if (((rows[0] | rows[1] | rows[2]) & FULL_ROW_MASK) == 0U) {
     return true;
   }
   const Board20 b = Board20::fromRows(rows);
   for (int p = 0; p < NUM_PIECES; ++p) {
-    if (hasAnyLegalMove10Hz(b, p, gravity)) {
+    if (hasAnyLegalMove(b, p, gravity, inputSpeed)) {
       return true;
     }
   }
   return false;
 }
 
+inline bool anyPieceHasLegalMove10Hz(const uint16_t rows[BOARD_ROWS], int gravity) noexcept {
+  return anyPieceHasLegalMove(rows, gravity, InputSpeed::Hz10);
+}
+
 // Extracts 272 normalized floats from any 20x10 row bitmask array (works both inside and outside
 // the K16 key domain). Optional horizon supplies line-count features when non-null (slots 0..2).
 inline void extractNnFeatures20(const uint16_t rows[BOARD_ROWS], float out[NN_INPUT_DIM_V2],
-                                const float *horizon = nullptr) noexcept {
+                                const float *horizon = nullptr,
+                                InputSpeed inputSpeed = InputSpeed::Hz10) noexcept {
   // Zero output once so empty top rows skip cell writes completely.
   std::memset(out, 0, sizeof(float) * NN_INPUT_DIM_V2);
 
@@ -534,9 +570,14 @@ inline void extractNnFeatures20(const uint16_t rows[BOARD_ROWS], float out[NN_IN
   int maxWellDepth = 0;
   int wellDepthSq = 0;
 
-  // Level 19 10Hz ("X.....") approximate tap-reach height caps for left/right columns.
-  static constexpr int L19_LEFT_CAP[5] = {5, 5, 8, 11, 14};
-  static constexpr int L19_RIGHT_CAP[4] = {14, 11, 8, 8}; // cols 6, 7, 8, 9
+  // Level 19 approximate tap-reach height caps for left/right columns (10 Hz vs. 30 Hz).
+  static constexpr int L19_LEFT_CAP_10HZ[5] = {5, 5, 8, 11, 14};
+  static constexpr int L19_RIGHT_CAP_10HZ[4] = {14, 11, 8, 8}; // cols 6, 7, 8, 9
+  static constexpr int L19_LEFT_CAP_30HZ[5] = {14, 14, 15, 16, 17};
+  static constexpr int L19_RIGHT_CAP_30HZ[4] = {17, 16, 15, 15}; // cols 6, 7, 8, 9
+  const int *l19LeftCap = (inputSpeed == InputSpeed::Hz30) ? L19_LEFT_CAP_30HZ : L19_LEFT_CAP_10HZ;
+  const int *l19RightCap =
+      (inputSpeed == InputSpeed::Hz30) ? L19_RIGHT_CAP_30HZ : L19_RIGHT_CAP_10HZ;
   int inaccLeft = 0;
   int inaccRight = 0;
 
@@ -559,10 +600,10 @@ inline void extractNnFeatures20(const uint16_t rows[BOARD_ROWS], float out[NN_IN
     }
 
     if (c < 5) {
-      inaccLeft = std::max(inaccLeft, h - L19_LEFT_CAP[c]);
+      inaccLeft = std::max(inaccLeft, h - l19LeftCap[c]);
     }
     if (c >= 6) {
-      inaccRight = std::max(inaccRight, h - L19_RIGHT_CAP[c - 6]);
+      inaccRight = std::max(inaccRight, h - l19RightCap[c - 6]);
     }
 
     if (c + 1 < BOARD_WIDTH) {
@@ -639,13 +680,14 @@ inline void extractNnFeatures20(const uint16_t rows[BOARD_ROWS], float out[NN_IN
 // v3 and appends slot 335 = horizon[3] (fhTheoreticalMaxScore / 360000, or 0.0 when stationary).
 inline void extractNnFeatures20(const uint16_t rows[BOARD_ROWS], uint32_t featureVersion,
                                 float *out, int gravity = GRAVITY_L19,
-                                const float horizon[NN_HORIZON_DIM] = nullptr) noexcept {
+                                const float horizon[NN_HORIZON_DIM] = nullptr,
+                                InputSpeed inputSpeed = InputSpeed::Hz10) noexcept {
   assert(isValidNnFeatureVersion(featureVersion));
-  extractNnFeatures20(rows, out, horizon);
+  extractNnFeatures20(rows, out, horizon, inputSpeed);
   if (featureVersion < NN_FEATURE_VERSION_V3) {
     return;
   }
-  detail::extractV3Suffix20(rows, out, gravity);
+  detail::extractV3Suffix20(rows, out, gravity, inputSpeed);
   if (featureVersion >= NN_FEATURE_VERSION_V4) {
     out[NN_V4_FH_THEO_MAX_OFF] = (horizon != nullptr) ? horizon[3] : 0.0f;
   }
@@ -656,6 +698,7 @@ public:
   PlayMode playMode = PlayMode::NextBox;
   uint32_t featureVersion = NN_FEATURE_VERSION_V2;
   uint8_t trainedLevel = 0U; // 0 = legacy/unspecified; 18, 19, or 29
+  InputSpeed inputSpeed = InputSpeed::Hz10;
   int inDim = NN_INPUT_DIM_V2;
   int h1 = 0;
   int h2 = 0;
@@ -735,8 +778,8 @@ public:
 
   void initRandom(int hid1, int hid2, RngMode mode, uint64_t seed, int outD = NUM_PIECES,
                   bool horizonNormalized = false, uint32_t featVer = NN_FEATURE_VERSION_V2,
-                  PlayMode pMode = PlayMode::NextBox, uint8_t level = 0U,
-                  bool fhRawPoints = false) {
+                  PlayMode pMode = PlayMode::NextBox, uint8_t level = 0U, bool fhRawPoints = false,
+                  InputSpeed inputSpeedArg = InputSpeed::Hz10) {
     assert(hid1 > 0 && hid1 <= NN_MAX_HIDDEN_DIM);
     assert(hid2 > 0 && hid2 <= NN_MAX_HIDDEN_DIM);
     assert(isValidNnFeatureVersion(featVer));
@@ -750,6 +793,7 @@ public:
     playMode = pMode;
     featureVersion = featVer;
     trainedLevel = level;
+    inputSpeed = inputSpeedArg;
     inDim = nnInputDimForFeatureVersion(featVer);
     h1 = hid1;
     h2 = hid2;
@@ -790,6 +834,7 @@ public:
     out.playMode = playMode;
     out.featureVersion = NN_FEATURE_VERSION_V3;
     out.trainedLevel = (targetLevel != 0U) ? targetLevel : trainedLevel;
+    out.inputSpeed = inputSpeed;
     out.inDim = NN_INPUT_DIM_V3;
     out.h1 = h1;
     out.h2 = h2;
@@ -822,6 +867,7 @@ public:
     out.playMode = playMode;
     out.featureVersion = featureVersion;
     out.trainedLevel = trainedLevel;
+    out.inputSpeed = inputSpeed;
     out.inDim = inDim;
     out.h1 = h1;
     out.h2 = h2;
@@ -886,10 +932,11 @@ public:
     return out;
   }
 
-  // Extracts `inDim` features matching this net's `featureVersion` and `v3Gravity()`.
+  // Extracts `inDim` features matching this net's `featureVersion`, `v3Gravity()`, and
+  // `inputSpeed`.
   void extractInputFeatures(const uint16_t rows[BOARD_ROWS], float *x,
                             const float horizon[NN_HORIZON_DIM] = nullptr) const noexcept {
-    extractNnFeatures20(rows, featureVersion, x, v3Gravity(), horizon);
+    extractNnFeatures20(rows, featureVersion, x, v3Gravity(), horizon, inputSpeed);
   }
 
   // Public hidden-layer forward pass shared by inference and training.
@@ -1316,10 +1363,9 @@ public:
     float x[NN_MAX_INPUT_DIM];
     extractInputFeatures(rows, x, nullptr);
 
-    const bool deadSpawn = checkSpawn && !anyPieceHasLegalMove10Hz(rows, gravity);
-    const float vSlot = pieceAgnosticRead
-        ? static_cast<float>(pieceAgnosticOutput(x))
-        : forwardFeaturesOutput(x, prevPiece);
+    const bool deadSpawn = checkSpawn && !anyPieceHasLegalMove(rows, gravity, inputSpeed);
+    const float vSlot = pieceAgnosticRead ? static_cast<float>(pieceAgnosticOutput(x))
+                                          : forwardFeaturesOutput(x, prevPiece);
     const double raw = std::isfinite(vSlot) ? static_cast<double>(vSlot) : 0.0;
     if (deadSpawn) {
       outRaw = std::min(0.0, raw);
@@ -1394,6 +1440,7 @@ public:
     hdr.outDim = static_cast<uint32_t>(outDim);
     hdr.rngMode = static_cast<uint8_t>(rngMode);
     hdr.level = trainedLevel;
+    hdr.inputSpeed = static_cast<uint8_t>(inputSpeed);
     hdr.reserved = 0U;
 
 #ifndef _WIN32
@@ -1527,6 +1574,12 @@ private:
         || hdr.h2 > static_cast<uint32_t>(NN_MAX_HIDDEN_DIM)
         || hdr.rngMode > 1U
         || !isValidNnHeaderLevel(hdr.level)
+        || hdr.inputSpeed > 1U
+        || (hdr.inputSpeed != 0U
+            && (parsedMode == PlayMode::NoNextBox
+                || parsedFhNorm
+                || parsedFhRaw
+                || hdr.outDim > static_cast<uint32_t>(NUM_PIECES)))
         || hdr.reserved != 0U
         || (parsedFhRaw
             && (hdr.featureVersion != NN_FEATURE_VERSION_V4 || !isValidNnSpeedLevel(hdr.level)))) {
@@ -1570,6 +1623,7 @@ private:
     playMode = parsedMode;
     featureVersion = hdr.featureVersion;
     trainedLevel = hdr.level;
+    inputSpeed = (hdr.inputSpeed == 1U) ? InputSpeed::Hz30 : InputSpeed::Hz10;
     inDim = static_cast<int>(hdr.inDim);
     h1 = static_cast<int>(hdr.h1);
     h2 = static_cast<int>(hdr.h2);
@@ -2270,11 +2324,12 @@ inline void printOodProbes(const TinyDasNet &net, const float horizon[NN_HORIZON
     const char *name;
     std::array<uint16_t, BOARD_ROWS> rows;
   };
-  const std::array<Probe, 6> probes = {{
+  const std::array<Probe, 7> probes = {{
       {"empty", {}},
       {"clean_H12", makeClean(12)},
       {"clean_H14", makeClean(14)},
       {"clean_H16", makeClean(16)},
+      {"clean_H18", makeClean(18)},
       {"3hole_H12", makeHoled(12, 3)},
       {"spire_H18", makeSpire()},
   }};
@@ -2284,6 +2339,9 @@ inline void printOodProbes(const TinyDasNet &net, const float horizon[NN_HORIZON
     printf("OOD probes (E[V_nn]):");
   }
   for (const auto &p : probes) {
+    if (std::strcmp(p.name, "clean_H18") == 0 && net.inputSpeed != InputSpeed::Hz30) {
+      continue;
+    }
     const double raw = net.evalExpectedRaw(p.rows.data(), net.rngMode, horizon);
     printf(" %s=%.4f", p.name, raw);
   }
@@ -2362,9 +2420,10 @@ namespace detail {
 inline double bestReplyNn2Ply20(const uint16_t rows[BOARD_ROWS], int piece, int gravity,
                                 double gamma, const TinyDasNet &net, RngMode mode,
                                 PlacementList &pl,
-                                DiscountMode discountMode = DiscountMode::PerPiece) noexcept {
+                                DiscountMode discountMode = DiscountMode::PerPiece,
+                                InputSpeed inputSpeed = InputSpeed::Hz10) noexcept {
   const Board20 b20 = Board20::fromRows(rows);
-  findPlacements10Hz(b20, piece, gravity, pl);
+  findPlacements(b20, piece, gravity, pl, inputSpeed);
   if (pl.count == 0) {
     return 0.0;
   }
@@ -2405,12 +2464,13 @@ inline Ply2HybridEval20
 bestReplyHybrid2Ply20(const Board20 &b20, const TuckSetupInfo &tucks, int nextPiece, int gravity,
                       const StepDiscountTable20 &disc, const TbType *tb, const TinyDasNet *nn,
                       double safetyMargin, RngMode mode, PlacementList &pl,
-                      bool alreadyGrounded = false) noexcept {
+                      bool alreadyGrounded = false,
+                      InputSpeed inputSpeed = InputSpeed::Hz10) noexcept {
   Ply2HybridEval20 res{};
   if (nextPiece < 0 || nextPiece >= NUM_PIECES) {
     return res;
   }
-  findPlacements10Hz(b20, tucks, nextPiece, gravity, pl);
+  findPlacements(b20, tucks, nextPiece, gravity, pl, inputSpeed);
   if (pl.count == 0) {
     return res;
   }
@@ -2500,7 +2560,8 @@ inline Ply2HybridEval20
 bestReplyHybrid2Ply20(const uint16_t rows[BOARD_ROWS], int nextPiece, int gravity, double gamma,
                       const TbType *tb, const TinyDasNet *nn, double safetyMargin, RngMode mode,
                       PlacementList &pl, DiscountMode discountMode = DiscountMode::PerPiece,
-                      bool alreadyGrounded = false) noexcept {
+                      bool alreadyGrounded = false,
+                      InputSpeed inputSpeed = InputSpeed::Hz10) noexcept {
   if (nextPiece < 0 || nextPiece >= NUM_PIECES) {
     return Ply2HybridEval20{};
   }
@@ -2508,13 +2569,14 @@ bestReplyHybrid2Ply20(const uint16_t rows[BOARD_ROWS], int nextPiece, int gravit
   const TuckSetupInfo tucks = computeTuckSetupInfo(b20);
   const StepDiscountTable20 disc = StepDiscountTable20::make(gamma, discountMode);
   return bestReplyHybrid2Ply20(b20, tucks, nextPiece, gravity, disc, tb, nn, safetyMargin, mode, pl,
-                               alreadyGrounded);
+                               alreadyGrounded, inputSpeed);
 }
 
 inline double bestReplyNn3PlyTopK20(const uint16_t afterRows[BOARD_ROWS], int nextPiece,
                                     int gravity, double gamma, const TinyDasNet &net, RngMode mode,
                                     int topK = NN_DEFAULT_3PLY_TOPK,
-                                    DiscountMode discountMode = DiscountMode::PerPiece) noexcept {
+                                    DiscountMode discountMode = DiscountMode::PerPiece,
+                                    InputSpeed inputSpeed = InputSpeed::Hz10) noexcept {
   if (!net.isLoaded()
       || net.playMode != PlayMode::NextBox
       || nextPiece < 0
@@ -2523,12 +2585,13 @@ inline double bestReplyNn3PlyTopK20(const uint16_t afterRows[BOARD_ROWS], int ne
   }
   const Board20 b2 = Board20::fromRows(afterRows);
   PlacementList pl2;
-  findPlacements10Hz(b2, nextPiece, gravity, pl2);
+  findPlacements(b2, nextPiece, gravity, pl2, inputSpeed);
   if (pl2.count == 0) {
     return 0.0;
   }
   if (topK <= 0) {
-    return bestReplyNn2Ply20(afterRows, nextPiece, gravity, gamma, net, mode, pl2, discountMode);
+    return bestReplyNn2Ply20(afterRows, nextPiece, gravity, gamma, net, mode, pl2, discountMode,
+                             inputSpeed);
   }
   const StepDiscountTable20 disc = StepDiscountTable20::make(gamma, discountMode);
 
@@ -2559,8 +2622,8 @@ inline double bestReplyNn3PlyTopK20(const uint16_t afterRows[BOARD_ROWS], int ne
   for (int k = 0; k < keep; ++k) {
     double expPly3 = 0.0;
     for (int p3 = 0; p3 < NUM_PIECES; ++p3) {
-      const double b3 =
-          bestReplyNn2Ply20(cands[k].rows, p3, gravity, gamma, net, mode, pl3, discountMode);
+      const double b3 = bestReplyNn2Ply20(cands[k].rows, p3, gravity, gamma, net, mode, pl3,
+                                          discountMode, inputSpeed);
       expPly3 += pieceTransitionProb(mode, nextPiece, p3) * b3;
     }
     const double sc2 = REWARD_NORM_TETRIS[cands[k].lc] + disc.f[cands[k].lc] * expPly3;
@@ -2575,7 +2638,8 @@ inline double bestReplyNn3PlyTopK20(const uint16_t afterRows[BOARD_ROWS], int ne
 
 inline double scoreMoveNn1Ply20(const uint16_t afterRows[BOARD_ROWS], uint8_t linesCleared,
                                 int nextPiece, int gravity, double gamma, const TinyDasNet &net,
-                                DiscountMode discountMode = DiscountMode::PerPiece) noexcept {
+                                DiscountMode discountMode = DiscountMode::PerPiece,
+                                InputSpeed inputSpeed = InputSpeed::Hz10) noexcept {
   const double r1 = REWARD_NORM_TETRIS[linesCleared];
   if (!net.isLoaded()
       || net.playMode != PlayMode::NextBox
@@ -2584,7 +2648,7 @@ inline double scoreMoveNn1Ply20(const uint16_t afterRows[BOARD_ROWS], uint8_t li
     return r1;
   }
   const Board20 b20 = Board20::fromRows(afterRows);
-  if (!hasAnyLegalMove10Hz(b20, nextPiece, gravity)) {
+  if (!hasAnyLegalMove(b20, nextPiece, gravity, inputSpeed)) {
     return r1;
   }
   const double dFac = stepDiscount20(gamma, discountMode, linesCleared);
@@ -2593,8 +2657,8 @@ inline double scoreMoveNn1Ply20(const uint16_t afterRows[BOARD_ROWS], uint8_t li
 
 inline double scoreMoveNn2Ply20(const uint16_t afterRows[BOARD_ROWS], uint8_t linesCleared,
                                 int nextPiece, int gravity, double gamma, const TinyDasNet &net,
-                                RngMode mode,
-                                DiscountMode discountMode = DiscountMode::PerPiece) noexcept {
+                                RngMode mode, DiscountMode discountMode = DiscountMode::PerPiece,
+                                InputSpeed inputSpeed = InputSpeed::Hz10) noexcept {
   const double r1 = REWARD_NORM_TETRIS[linesCleared];
   if (!net.isLoaded()
       || net.playMode != PlayMode::NextBox
@@ -2607,13 +2671,14 @@ inline double scoreMoveNn2Ply20(const uint16_t afterRows[BOARD_ROWS], uint8_t li
   return r1
          + dFac
                * detail::bestReplyNn2Ply20(afterRows, nextPiece, gravity, gamma, net, mode, pl2,
-                                           discountMode);
+                                           discountMode, inputSpeed);
 }
 
 inline double scoreMoveNn3PlyTopK20(const uint16_t afterRows[BOARD_ROWS], uint8_t linesCleared,
                                     int nextPiece, int gravity, double gamma, const TinyDasNet &net,
                                     RngMode mode, int topK = NN_DEFAULT_3PLY_TOPK,
-                                    DiscountMode discountMode = DiscountMode::PerPiece) noexcept {
+                                    DiscountMode discountMode = DiscountMode::PerPiece,
+                                    InputSpeed inputSpeed = InputSpeed::Hz10) noexcept {
   const double r1 = REWARD_NORM_TETRIS[linesCleared];
   if (!net.isLoaded()
       || net.playMode != PlayMode::NextBox
@@ -2625,22 +2690,24 @@ inline double scoreMoveNn3PlyTopK20(const uint16_t afterRows[BOARD_ROWS], uint8_
   return r1
          + dFac
                * detail::bestReplyNn3PlyTopK20(afterRows, nextPiece, gravity, gamma, net, mode,
-                                               topK, discountMode);
+                                               topK, discountMode, inputSpeed);
 }
 
 inline double scoreMoveNn20(const uint16_t afterRows[BOARD_ROWS], uint8_t linesCleared,
                             int nextPiece, int gravity, double gamma, const TinyDasNet &net,
                             RngMode mode, NnSearchConfig20 cfg = {},
-                            DiscountMode discountMode = DiscountMode::PerPiece) noexcept {
+                            DiscountMode discountMode = DiscountMode::PerPiece,
+                            InputSpeed inputSpeed = InputSpeed::Hz10) noexcept {
   if (cfg.ply >= 3) {
     return scoreMoveNn3PlyTopK20(afterRows, linesCleared, nextPiece, gravity, gamma, net, mode,
-                                 cfg.topK, discountMode);
+                                 cfg.topK, discountMode, inputSpeed);
   }
   if (cfg.ply == 2) {
     return scoreMoveNn2Ply20(afterRows, linesCleared, nextPiece, gravity, gamma, net, mode,
-                             discountMode);
+                             discountMode, inputSpeed);
   }
-  return scoreMoveNn1Ply20(afterRows, linesCleared, nextPiece, gravity, gamma, net, discountMode);
+  return scoreMoveNn1Ply20(afterRows, linesCleared, nextPiece, gravity, gamma, net, discountMode,
+                           inputSpeed);
 }
 
 struct HybridMoveChoice20 {
@@ -2670,8 +2737,8 @@ template <typename TbType>
 inline HybridMoveChoice20
 chooseHybridMove20(const Board20 &board, int curPiece, int nextPiece, int gravity, double gamma,
                    const TbType *tb, const TinyDasNet *nn, double safetyMargin, RngMode rngMode,
-                   NnSearchConfig20 outCfg = {},
-                   DiscountMode discountMode = DiscountMode::PerPiece) noexcept {
+                   NnSearchConfig20 outCfg = {}, DiscountMode discountMode = DiscountMode::PerPiece,
+                   InputSpeed inputSpeed = InputSpeed::Hz10) noexcept {
   HybridMoveChoice20 out{};
   if (curPiece < 0
       || curPiece >= NUM_PIECES
@@ -2681,7 +2748,7 @@ chooseHybridMove20(const Board20 &board, int curPiece, int nextPiece, int gravit
     return out;
   }
   PlacementList pl;
-  findPlacements10Hz(board, curPiece, gravity, pl);
+  findPlacements(board, curPiece, gravity, pl, inputSpeed);
   if (pl.count == 0) {
     return out;
   }
@@ -2740,7 +2807,7 @@ chooseHybridMove20(const Board20 &board, int curPiece, int nextPiece, int gravit
       if (!cm.inTb) {
         cm.ply2 =
             detail::bestReplyHybrid2Ply20(cm.rows, nextPiece, gravity, gamma, tb, nn, safetyMargin,
-                                          rngMode, pl2, discountMode, anyTbGrounded);
+                                          rngMode, pl2, discountMode, anyTbGrounded, inputSpeed);
         if (cm.ply2.anyInTb) {
           anyTbGrounded = true;
         }
@@ -2810,7 +2877,7 @@ chooseHybridMove20(const Board20 &board, int curPiece, int nextPiece, int gravit
           if (cm.ply2.hasMove) {
             usedPly3 = true;
             est3 = detail::bestReplyNn3PlyTopK20(cm.rows, nextPiece, gravity, gamma, *nn, rngMode,
-                                                 outCfg.topK, discountMode);
+                                                 outCfg.topK, discountMode, inputSpeed);
           }
           const double q = rew + dFac * est3;
           if (best3Idx < 0 || q > best3Q) {
@@ -2846,8 +2913,9 @@ chooseHybridMove20(const Board20 &board, int curPiece, int nextPiece, int gravit
                 && cm.ply2.hasMove
                 && ply2Q + NN_3PLY_PRESCREEN_SLACK >= bestTbGroundedQ) {
               usedPly3 = true;
-              const double est3 = detail::bestReplyNn3PlyTopK20(
-                  cm.rows, nextPiece, gravity, gamma, *nn, rngMode, outCfg.topK, discountMode);
+              const double est3 =
+                  detail::bestReplyNn3PlyTopK20(cm.rows, nextPiece, gravity, gamma, *nn, rngMode,
+                                                outCfg.topK, discountMode, inputSpeed);
               double cont = std::max(0.0, est3 - clampedMargin);
               // 3-ply NN leaves skip TB lookup, so floor against any exact ply-2 TB re-entry.
               if (cm.ply2.anyInTb && cm.ply2.bestTbOnly >= cont - tieEps) {
@@ -2885,7 +2953,7 @@ chooseHybridMove20(const Board20 &board, int curPiece, int nextPiece, int gravit
     for (int i = 0; i < pl.count; ++i) {
       const auto &cm = metas[i];
       const double sc = hasNn ? scoreMoveNn20(cm.rows, cm.lc, nextPiece, gravity, gamma, *nn,
-                                              rngMode, outCfg, discountMode)
+                                              rngMode, outCfg, discountMode, inputSpeed)
                               : REWARD_NORM_TETRIS[cm.lc];
       if (i == 0 || sc > bestSc) {
         bestSc = sc;
@@ -2924,18 +2992,18 @@ chooseHybridMove20(const Board20 &board, int curPiece, int nextPiece, int gravit
       if (outCfg.ply >= 3) {
         PlacementList pl2;
         const double est2 = detail::bestReplyNn2Ply20(cm.rows, nextPiece, gravity, gamma, *nn,
-                                                      rngMode, pl2, discountMode);
+                                                      rngMode, pl2, discountMode, inputSpeed);
         if (rew + dFac * std::max(0.0, est2 - clampedMargin) + NN_3PLY_PRESCREEN_SLACK
             < bestInTbQ) {
           estCont = est2;
         } else {
           usedPly3 = true;
           estCont = detail::bestReplyNn3PlyTopK20(cm.rows, nextPiece, gravity, gamma, *nn, rngMode,
-                                                  outCfg.topK, discountMode);
+                                                  outCfg.topK, discountMode, inputSpeed);
         }
       } else {
         const Board20 bAfter = Board20::fromRows(cm.rows);
-        if (hasAnyLegalMove10Hz(bAfter, nextPiece, gravity)) {
+        if (hasAnyLegalMove(bAfter, nextPiece, gravity, inputSpeed)) {
           estCont = std::max(0.0, static_cast<double>(nn->evalPiece(cm.rows, nextPiece)));
         }
       }
@@ -2968,23 +3036,33 @@ chooseHybridMove20(const Board20 &board, int curPiece, int nextPiece, int gravit
 }
 
 // Frozen neural soft-boundary evaluator for solve20MPI:
-// Returns conservative B(b', n) = max(0, estCont(b', n) - margin) across all 7 next pieces.
+// Returns conservative B(b', n) = max(0, scale * estCont(b', n) - margin) across all 7 next pieces
+// in 1-ply mode, or max(0, estCont(b', n) - margin) in 2-ply mode (`scale` must be 1.0 when
+// `use2Ply` is true).
 struct NnSoftBoundaryEval20 {
   static constexpr bool enabled = true;
   const TinyDasNet *net = nullptr;
   double margin = 0.6;
+  double scale =
+      1.0; // Multiplier in (0, 1.0] applied to 1-ply continuations; must be 1.0 if use2Ply
   int gravity = GRAVITY_L19;
+  InputSpeed inputSpeed = InputSpeed::Hz10;
   double gamma = 0.995;
   DiscountMode discountMode = DiscountMode::PerPiece;
   RngMode rngMode = RngMode::Nes;
   bool use2Ply = false;
 
   void evalRow(const uint16_t afterRows[BOARD_ROWS], double outCont[NUM_PIECES]) const noexcept {
+    assert(!use2Ply || scale == 1.0);
     if (net == nullptr
         || !net->isLoaded()
         || net->playMode != PlayMode::NextBox
         || net->isFiniteHorizon()
-        || !std::isfinite(margin)) {
+        || !std::isfinite(margin)
+        || !std::isfinite(scale)
+        || scale <= 0.0
+        || scale > 1.0
+        || (use2Ply && scale != 1.0)) {
       for (int n = 0; n < NUM_PIECES; ++n)
         outCont[n] = 0.0;
       return;
@@ -2994,7 +3072,7 @@ struct NnSoftBoundaryEval20 {
       PlacementList pl2;
       for (int n = 0; n < NUM_PIECES; ++n) {
         const double est = detail::bestReplyNn2Ply20(afterRows, n, gravity, gamma, *net, rngMode,
-                                                     pl2, discountMode);
+                                                     pl2, discountMode, inputSpeed);
         outCont[n] = (std::isfinite(est) && est > m) ? (est - m) : 0.0;
       }
       return;
@@ -3002,19 +3080,19 @@ struct NnSoftBoundaryEval20 {
     float v[NUM_PIECES];
     net->evalAll(afterRows, v);
     // When rows 0..2 are completely empty (~95% of boards), every piece trivially has a legal spawn
-    // placement, avoiding Board20::fromRows + 7x hasAnyLegalMove10Hz.
+    // placement, avoiding Board20::fromRows + 7x hasAnyLegalMove.
     const bool topClear = ((afterRows[0] | afterRows[1] | afterRows[2]) & FULL_ROW_MASK) == 0U;
     if (topClear) {
       for (int n = 0; n < NUM_PIECES; ++n) {
-        const double pred = static_cast<double>(v[n]);
+        const double pred = scale * static_cast<double>(v[n]);
         outCont[n] = (std::isfinite(pred) && pred > m) ? (pred - m) : 0.0;
       }
       return;
     }
     const Board20 bAfter = Board20::fromRows(afterRows);
     for (int n = 0; n < NUM_PIECES; ++n) {
-      const double pred = static_cast<double>(v[n]);
-      if (!std::isfinite(pred) || pred <= m || !hasAnyLegalMove10Hz(bAfter, n, gravity)) {
+      const double pred = scale * static_cast<double>(v[n]);
+      if (!std::isfinite(pred) || pred <= m || !hasAnyLegalMove(bAfter, n, gravity, inputSpeed)) {
         outCont[n] = 0.0;
       } else {
         outCont[n] = pred - m;
@@ -3197,11 +3275,15 @@ inline DistillDataset20 sampleDistillDataset20(const TbType &tb, const TinyDasNe
       || cfg.numGames <= 0
       || cfg.maxDecisions <= 0
       || (guideNn != nullptr
-          && (guideNn->isFiniteHorizon() || guideNn->playMode != PlayMode::NextBox))) {
+          && guideNn->isLoaded()
+          && (guideNn->isFiniteHorizon()
+              || guideNn->playMode != PlayMode::NextBox
+              || guideNn->inputSpeed != tb.inputSpeed()))) {
     return out;
   }
   const RngMode rngMode = tb.rngMode();
   const int gravity = tb.gravity();
+  const InputSpeed inputSpeed = tb.inputSpeed();
   const StepDiscountTable20 disc = StepDiscountTable20::make(tb.gamma(), tb.discountMode());
   const int threads = std::max(1, cfg.numThreads);
   const int dangerMod = std::clamp(static_cast<int>(std::lround(cfg.dangerFrac * 100.0)), 0, 100);
@@ -3264,7 +3346,7 @@ inline DistillDataset20 sampleDistillDataset20(const TbType &tb, const TinyDasNe
         uint64_t skipped = 0;
 
         for (int step = 0; step < cfg.maxPiecesPerGame; ++step) {
-          findPlacements10Hz(board, curP, gravity, pl);
+          findPlacements(board, curP, gravity, pl, inputSpeed);
           if (pl.count == 0)
             break;
 
@@ -3311,7 +3393,8 @@ inline DistillDataset20 sampleDistillDataset20(const TbType &tb, const TinyDasNe
               const bool topClear =
                   ((afterRows[0] | afterRows[1] | afterRows[2]) & FULL_ROW_MASK) == 0U;
               const bool nextCanPlay =
-                  topClear || hasAnyLegalMove10Hz(Board20::fromRows(afterRows), nextP, gravity);
+                  topClear
+                  || hasAnyLegalMove(Board20::fromRows(afterRows), nextP, gravity, inputSpeed);
               if (!nextCanPlay) {
                 if (cfg.includeTerminalOutMoves) {
                   hasTerminalCand = true;
@@ -3439,7 +3522,8 @@ struct NnTrainConfig20 {
   DiscountMode discountMode = DiscountMode::PerPiece;
   PlayMode playMode = PlayMode::NextBox;
   uint32_t featureVersion = NN_FEATURE_VERSION_V2;
-  uint8_t level = 0U;               // Required in {18, 19, 29} when featureVersion >= 3
+  uint8_t level = 0U; // Required in {18, 19, 29} when featureVersion >= 3
+  InputSpeed inputSpeed = InputSpeed::Hz10;
   int outDim = NUM_PIECES;          // 7 (NNB or NB 0f) or 7 * K (NB RT/FH)
   bool isHorizonNormalized = false; // True: train/save SRNNF001/SRNNNF01 normalized FH net
   bool isFhRawPoints = false;       // True: train/save SRNNF002 constant-point FH net
@@ -3673,7 +3757,7 @@ inline double computeBatchSliceLossAndGrad(const TinyDasNet &net,
     // 1. Parent outDim-output Huber value loss (single extract + single forward)
     if (d.boardInTb && cfg.valWeight > 0.0) {
       extractNnFeatures20(d.rows.data(), featVer, parentX, v3Grav,
-                          d.hasHorizon ? d.horizon.data() : nullptr);
+                          d.hasHorizon ? d.horizon.data() : nullptr, net.inputSpeed);
       net.computeHidden(parentX, sc.parentA1.data(), sc.parentA2.data());
       double dOut[NN_MAX_OUT_DIM] = {};
       const double scale = (sw * cfg.valWeight) / static_cast<double>(outD);
@@ -3729,7 +3813,7 @@ inline double computeBatchSliceLossAndGrad(const TinyDasNet &net,
           float *ma1 = sc.candA1.data() + m * static_cast<size_t>(h1);
           float *ma2 = sc.candA2.data() + m * static_cast<size_t>(h2);
           extractNnFeatures20(mv.afterRows.data(), featVer, mx, v3Grav,
-                              d.hasHorizon ? childHByLc[mv.linesCleared] : nullptr);
+                              d.hasHorizon ? childHByLc[mv.linesCleared] : nullptr, net.inputSpeed);
           net.computeHidden(mx, ma1, ma2);
           const float *__restrict__ w3Row = w3 + static_cast<size_t>(oi) * static_cast<size_t>(h2);
           vPred = static_cast<double>(b3[oi] + dotProduct4(w3Row, ma2, h2));
@@ -3875,7 +3959,8 @@ inline NnEvalMetrics20 evaluateNnOnDecisions20Unchecked(
           double sc = rewTerm;
           if (contScale != 0.0) {
             extractNnFeatures20(mv.afterRows.data(), featVer, x, v3Grav,
-                                d.hasHorizon ? childHByLc[mv.linesCleared] : nullptr);
+                                d.hasHorizon ? childHByLc[mv.linesCleared] : nullptr,
+                                net.inputSpeed);
             const float v = net.forwardFeaturesOutput(x, effectiveOutIdx20(net, d, mv));
             sc += contScale * static_cast<double>(v);
           }
@@ -4192,7 +4277,8 @@ evaluateNnSplitOnDecisions20(const TinyDasNet &net, const std::vector<LabeledDec
           double sc = rewTerm;
           if (contScale != 0.0) {
             extractNnFeatures20(mv.afterRows.data(), featVer, x, v3Grav,
-                                d.hasHorizon ? childHByLc[mv.linesCleared] : nullptr);
+                                d.hasHorizon ? childHByLc[mv.linesCleared] : nullptr,
+                                net.inputSpeed);
             const float v = net.forwardFeaturesOutput(x, detail::effectiveOutIdx20(net, d, mv));
             sc += contScale * static_cast<double>(v);
           }
@@ -4334,6 +4420,9 @@ inline TinyDasNet trainTinyDasNet(const std::vector<LabeledDecision20> &trainDat
     if (warmStart->trainedLevel != 0U && cfg.level != 0U && warmStart->trainedLevel != cfg.level) {
       throw std::invalid_argument("trainTinyDasNet: warmStart trainedLevel does not match cfg");
     }
+    if (warmStart->inputSpeed != cfg.inputSpeed) {
+      throw std::invalid_argument("trainTinyDasNet: warmStart inputSpeed does not match cfg");
+    }
     if (cfg.featureVersion >= NN_FEATURE_VERSION_V3
         && warmStart->trainedLevel == 0U
         && cfg.level != 19U) {
@@ -4349,13 +4438,14 @@ inline TinyDasNet trainTinyDasNet(const std::vector<LabeledDecision20> &trainDat
       throw std::invalid_argument("trainTinyDasNet: warmStart outDim incompatible with cfg.outDim");
     }
     net.rngMode = rngMode;
+    net.inputSpeed = cfg.inputSpeed;
     // Stamp trainedLevel BEFORE feature extraction so v3/v4 uses the target gravity from Epoch 1.
     if (cfg.level != 0U) {
       net.trainedLevel = cfg.level;
     }
   } else {
     net.initRandom(cfg.h1, cfg.h2, rngMode, cfg.seed, cfg.outDim, cfg.isHorizonNormalized,
-                   cfg.featureVersion, cfg.playMode, cfg.level, cfg.isFhRawPoints);
+                   cfg.featureVersion, cfg.playMode, cfg.level, cfg.isFhRawPoints, cfg.inputSpeed);
   }
   if (trainData.empty() || cfg.epochs <= 0) {
     return net;

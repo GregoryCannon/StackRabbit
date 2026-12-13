@@ -45,6 +45,7 @@ enum class BenchMode {
   L18,     // Stationary Level 18 (default 130 lines; stationary eval lines=0)
   L19To28, // Non-stationary Level 19 -> 28 (L=130..230 with exact 20x..29x/30x scoring)
   Full18,  // Full NTSC 18 -> 29 (L=0..230 with exact level-ups & NES scoring)
+  Full19,  // Full NTSC 19 -> 29 (L=0..230; L19 for 0..139, L20..L28 for 140..229)
 };
 
 enum class AgentKind {
@@ -58,6 +59,8 @@ enum class AgentKind {
 struct BenchConfig {
   das::PlayMode playMode = das::PlayMode::NextBox;
   bool hasPlayMode = false;
+  das::InputSpeed inputSpeed = das::InputSpeed::Hz10;
+  bool hasInputSpeed = false;
   BenchMode mode = BenchMode::Full18;
   bool hasMode = false;
   AgentKind agent = AgentKind::Eval2Ply;
@@ -69,7 +72,9 @@ struct BenchConfig {
   bool uncappedLines = false;
   int maxPieces = 2000;
   int reactionTime = 18;
+  bool hasRt = false;
   int useDas = 1;
+  bool hasDas = false;
   int playoutCount = 0;
   int playoutLength = 0;
   int pruningBreadth = 12;
@@ -246,6 +251,8 @@ const char *modeName(BenchMode m) {
     return "l19-28";
   case BenchMode::Full18:
     return "full18";
+  case BenchMode::Full19:
+    return "full19";
   }
   return "unknown";
 }
@@ -297,7 +304,11 @@ struct GameSimSlot {
 
 void initGameSlot(GameSimSlot &gs, const BenchConfig &cfg, const das::BackendContexts &bc,
                   int gameIdx) {
-  const int startLevel = (cfg.mode == BenchMode::L19 || cfg.mode == BenchMode::L19To28) ? 19 : 18;
+  const int startLevel = (cfg.mode == BenchMode::L19
+                          || cfg.mode == BenchMode::L19To28
+                          || cfg.mode == BenchMode::Full19)
+                             ? 19
+                             : 18;
   const int startLines = (cfg.mode == BenchMode::L19 || cfg.mode == BenchMode::L19To28) ? 130 : 0;
   gs.rng = das::Rng(cfg.seed + static_cast<uint64_t>(gameIdx) * 1009ULL);
   gs.st = das::board20ToGameState(das::Board20::empty(), startLevel, startLines, bc, cfg.aggro);
@@ -306,7 +317,7 @@ void initGameSlot(GameSimSlot &gs, const BenchConfig &cfg, const das::BackendCon
   gs.curLevel = startLevel;
   gs.curP = gs.rng.sampleOpeningPiece(cfg.rngMode);
   gs.nextP = gs.rng.sampleNextPiece(cfg.rngMode, gs.curP);
-  gs.dasCharge = cfg.useDas ? 0 : -1;
+  gs.dasCharge = (cfg.inputSpeed == das::InputSpeed::Hz30 || !cfg.useDas) ? -1 : 0;
   gs.done = false;
   gs.out = GameOutcome{};
 }
@@ -322,7 +333,9 @@ void advanceGameUntil(GameSimSlot &gs, int stopAtGameLines, const BenchConfig &c
   if (gs.done) {
     return;
   }
-  const bool isNonStationary = (cfg.mode == BenchMode::Full18 || cfg.mode == BenchMode::L19To28);
+  const bool isNonStationary = (cfg.mode == BenchMode::Full18
+                                || cfg.mode == BenchMode::Full19
+                                || cfg.mode == BenchMode::L19To28);
   const bool stationary = !isNonStationary;
   const int startLines = (cfg.mode == BenchMode::L19 || cfg.mode == BenchMode::L19To28) ? 130 : 0;
   const int lineGoal = resolvedLineGoal(cfg);
@@ -353,6 +366,7 @@ void advanceGameUntil(GameSimSlot &gs, int stopAtGameLines, const BenchConfig &c
   }
   das::UnifiedEngineConfig engineCfg{};
   engineCfg.playMode = das::PlayMode::NextBox;
+  engineCfg.inputSpeed = cfg.inputSpeed;
   engineCfg.outMargin = cfg.outMargin;
   engineCfg.outMarginFh =
       cfg.hasOutMarginFh ? cfg.outMarginFh : (cfg.hasOutMargin ? cfg.outMargin : 0.04);
@@ -391,7 +405,7 @@ void advanceGameUntil(GameSimSlot &gs, int stopAtGameLines, const BenchConfig &c
     if (cfg.agent == AgentKind::Eval2Ply) {
       out.sumMaxHeight += static_cast<uint64_t>(boardMaxHeight(das::gameStateToBoard20(st)));
       das::Eval2PlyResult er =
-          das::chooseEval2PlyMove10Hz(st, curP, nextP, bc, cfg.aggro, stationary, m1, m2);
+          das::chooseEval2PlyMove(st, curP, nextP, bc, cfg.aggro, stationary, m1, m2);
       if (!er.hasMove) {
         out.toppedOut = true;
         break;
@@ -402,7 +416,8 @@ void advanceGameUntil(GameSimSlot &gs, int stopAtGameLines, const BenchConfig &c
     } else if (cfg.agent == AgentKind::Precompute) {
       out.sumMaxHeight += static_cast<uint64_t>(boardMaxHeight(das::gameStateToBoard20(st)));
       das::PrecomputeOptions opts;
-      opts.dasCharge = dasCharge;
+      opts.inputSpeed = cfg.inputSpeed;
+      opts.dasCharge = (cfg.inputSpeed == das::InputSpeed::Hz30) ? -1 : dasCharge;
       opts.reactionTime = (out.pieces == 0) ? 0 : cfg.reactionTime;
       opts.playoutCount = cfg.playoutCount;
       opts.playoutLength = cfg.playoutLength;
@@ -417,7 +432,7 @@ void advanceGameUntil(GameSimSlot &gs, int stopAtGameLines, const BenchConfig &c
         break;
       }
       cleared = pr.linesCleared;
-      dasCharge = cfg.useDas ? pr.dasChargeAfter : -1;
+      dasCharge = (cfg.inputSpeed == das::InputSpeed::Hz30 || !cfg.useDas) ? -1 : pr.dasChargeAfter;
       st = pr.afterState;
       curLevel = st.level;
     } else if (cfg.agent == AgentKind::TbNn && !useRtTbPath) {
@@ -429,7 +444,7 @@ void advanceGameUntil(GameSimSlot &gs, int stopAtGameLines, const BenchConfig &c
       const int gravity = das::getGravity20(curLevel);
       das::HybridMoveChoice20 ch = das::chooseHybridMove20(
           b20, curP, nextP, gravity, activeModel->gamma, activeModel->tbPtr(), activeModel->nnPtr(),
-          cfg.outMargin, cfg.rngMode, outCfg, activeModel->discountMode);
+          cfg.outMargin, cfg.rngMode, outCfg, activeModel->discountMode, cfg.inputSpeed);
       if (!ch.found) {
         out.toppedOut = true;
         break;
@@ -522,6 +537,12 @@ void advanceGameUntil(GameSimSlot &gs, int stopAtGameLines, const BenchConfig &c
           out.scoreAt140 = out.score;
           out.maxHAt140 = postMaxH;
         }
+      } else if (cfg.mode == BenchMode::Full19) {
+        if (prevGameLines < FULL18_TRANS_WINDOW_HI && newGameLines >= FULL18_TRANS_WINDOW_HI) {
+          out.scoreAt140 = out.score;
+          out.maxHAt140 = static_cast<int8_t>(
+              boardMaxHeight(b20Authoritative ? b20 : das::gameStateToBoard20(st)));
+        }
       }
       if (isNonStationary) {
         if (prevGameLines < FULL18_ENDGAME_LO && newGameLines >= FULL18_ENDGAME_LO) {
@@ -544,7 +565,9 @@ void advanceGameUntil(GameSimSlot &gs, int stopAtGameLines, const BenchConfig &c
 }
 
 GameOutcome finalizeGameSlot(GameSimSlot &gs, const BenchConfig &cfg) {
-  const bool isNonStationary = (cfg.mode == BenchMode::Full18 || cfg.mode == BenchMode::L19To28);
+  const bool isNonStationary = (cfg.mode == BenchMode::Full18
+                                || cfg.mode == BenchMode::Full19
+                                || cfg.mode == BenchMode::L19To28);
   const int startLines = (cfg.mode == BenchMode::L19 || cfg.mode == BenchMode::L19To28) ? 130 : 0;
   const int lineGoal = resolvedLineGoal(cfg);
   GameOutcome &out = gs.out;
@@ -554,6 +577,9 @@ GameOutcome finalizeGameSlot(GameSimSlot &gs, const BenchConfig &cfg) {
       out.scoreAt120 = out.score;
     if (finalGameLines < FULL18_TRANSITION_LINES)
       out.scoreAt130 = out.score;
+    if (finalGameLines < FULL18_TRANS_WINDOW_HI)
+      out.scoreAt140 = out.score;
+  } else if (cfg.mode == BenchMode::Full19) {
     if (finalGameLines < FULL18_TRANS_WINDOW_HI)
       out.scoreAt140 = out.score;
   }
@@ -566,7 +592,8 @@ GameOutcome finalizeGameSlot(GameSimSlot &gs, const BenchConfig &cfg) {
   out.reached120 = (cfg.mode == BenchMode::Full18) && (finalGameLines >= FULL18_TRANS_WINDOW_LO);
   out.reachedTransition = (cfg.mode == BenchMode::Full18 || cfg.mode == BenchMode::L18)
                           && (out.lines >= FULL18_TRANSITION_LINES);
-  out.reached140 = (cfg.mode == BenchMode::Full18) && (finalGameLines >= FULL18_TRANS_WINDOW_HI);
+  out.reached140 = (cfg.mode == BenchMode::Full18 || cfg.mode == BenchMode::Full19)
+                   && (finalGameLines >= FULL18_TRANS_WINDOW_HI);
   out.reached220 = isNonStationary && (finalGameLines >= FULL18_ENDGAME_LO);
   out.reachedKillscreen = isNonStationary && (finalGameLines >= FULL18_KILLSCREEN_LINES);
   out.reachedGoal = (lineGoal > 0) && (out.lines >= lineGoal);
@@ -638,12 +665,14 @@ struct RegimeCliSpec {
 };
 
 bool stageRegimeModel(const RegimeCliSpec &spec, const BenchConfig &cfg, RegimeModel &out,
-                      StagedRegimeTb &staged) {
+                      StagedRegimeTb &staged, das::cli::InputSpeedResolver &speedResolver) {
   out.gamma = cfg.gamma;
   out.discountMode = cfg.discountMode;
   std::string effectiveFhTbPath = spec.fhTbPath;
   const char *effectiveFhFlag = spec.fhFlag;
-  const bool isNonStationary = (cfg.mode == BenchMode::Full18 || cfg.mode == BenchMode::L19To28);
+  const bool isNonStationary = (cfg.mode == BenchMode::Full18
+                                || cfg.mode == BenchMode::Full19
+                                || cfg.mode == BenchMode::L19To28);
 
   if (!spec.tbPath.empty()) {
     auto openAndValidateMapped = [&](auto &mapped, const char *fmtPrefix) -> bool {
@@ -690,20 +719,26 @@ bool stageRegimeModel(const RegimeCliSpec &spec, const BenchConfig &cfg, RegimeM
     } else if (magic == std::string(das::TABLEBASE_V4_MAGIC, 8)) {
       if (!openAndValidateMapped(staged.mappedRtTb, "SRTBV004 "))
         return false;
+      if (!speedResolver.checkOrAdopt(das::InputSpeed::Hz10, spec.tbFlag))
+        return false;
     } else {
       if (!openAndValidateMapped(staged.mappedTb, ""))
+        return false;
+      if (!speedResolver.checkOrAdopt(staged.mappedTb.inputSpeed(), spec.tbFlag))
         return false;
     }
   }
   staged.fhSourceFlag = effectiveFhFlag;
   if (!effectiveFhTbPath.empty()) {
     if (!isNonStationary) {
-      fprintf(
-          stderr,
-          "Error: SRTBS001 %s requires a non-stationary mode (--mode=l19-28 or --mode=full18)\n",
-          effectiveFhFlag);
+      fprintf(stderr,
+              "Error: SRTBS001 %s requires a non-stationary mode (--mode=l19-28, --mode=full18, or "
+              "--mode=full19)\n",
+              effectiveFhFlag);
       return false;
     }
+    if (!speedResolver.checkOrAdopt(das::InputSpeed::Hz10, effectiveFhFlag))
+      return false;
     std::string err;
     if (!staged.mappedFhTb.open(effectiveFhTbPath, &err, /*verifyKeys=*/false)) {
       fprintf(stderr, "Error loading SRTBS001 %s: %s\n", effectiveFhFlag, err.c_str());
@@ -748,6 +783,15 @@ bool stageRegimeModel(const RegimeCliSpec &spec, const BenchConfig &cfg, RegimeM
     if (loadedNn.rngMode != cfg.rngMode) {
       fprintf(stderr, "Error: %s rng (%s) does not match --rng=%s\n", spec.nnFlag,
               das::rngModeName(loadedNn.rngMode), das::rngModeName(cfg.rngMode));
+      return false;
+    }
+    if (!speedResolver.checkOrAdopt(loadedNn.inputSpeed, spec.nnFlag)) {
+      return false;
+    }
+    if (loadedNn.inputSpeed != das::InputSpeed::Hz10
+        && (loadedNn.outDim > das::NUM_PIECES || loadedNn.isFiniteHorizon())) {
+      fprintf(stderr, "Error: %s 30hz NNUE is only supported for stationary 0f (outDim=7)\n",
+              spec.nnFlag);
       return false;
     }
     const int targetLevel =
@@ -822,6 +866,9 @@ bool stageRegimeModel(const RegimeCliSpec &spec, const BenchConfig &cfg, RegimeM
     if (out.nnFh.rngMode != cfg.rngMode) {
       fprintf(stderr, "Error: %s rng (%s) does not match --rng=%s\n", spec.fhNnFlag,
               das::rngModeName(out.nnFh.rngMode), das::rngModeName(cfg.rngMode));
+      return false;
+    }
+    if (!speedResolver.checkOrAdopt(out.nnFh.inputSpeed, spec.fhNnFlag)) {
       return false;
     }
     const int fhTargetLevel =
@@ -1052,6 +1099,11 @@ int runNnbBenchmark(const BenchConfig &cfg) {
               nn.formatMagicTag());
       return 1;
     }
+    if (nn.inputSpeed != das::InputSpeed::Hz10) {
+      fprintf(stderr, "Error: --nn input-speed (%s) is not supported in No-Next-Box mode\n",
+              das::inputSpeedName(nn.inputSpeed));
+      return 1;
+    }
     if (nn.rngMode != cfg.rngMode) {
       fprintf(stderr, "Error: --nn rng (%s) does not match --rng=%s\n",
               das::rngModeName(nn.rngMode), das::rngModeName(cfg.rngMode));
@@ -1154,8 +1206,7 @@ int runNnbBenchmark(const BenchConfig &cfg) {
           if (maxLines > 0 && out.lines >= maxLines) {
             break;
           }
-          const auto res =
-              das::chooseEval1PlyMove10Hz(st, curPiece, bc, cfg.aggro, true, evalMoves);
+          const auto res = das::chooseEval1PlyMove(st, curPiece, bc, cfg.aggro, true, evalMoves);
           if (!res.hasMove) {
             out.toppedOut = true;
             break;
@@ -1351,30 +1402,39 @@ int main(int argc, char **argv) {
   for (int i = 1; i < argc; ++i) {
     const std::string_view arg(argv[i]);
     if (arg == "-h" || arg == "--help") {
-      printf("Usage: %s [--play-mode=nb|nnb] --mode=l19|l18|l19-28|full18 "
-             "--agent=eval1ply|eval2ply|precompute|tbnn|tbnn-precompute [options]\n"
-             "  --play-mode=nb|nnb         Play mode (auto-detected from SRTBN002/SRNNN002 or "
-             "--agent=eval1ply; NNB defaults --mode=l19)\n"
-             "  --games=N --seed=U64 --threads=N --rng=nes|uniform --max-lines=N|0|uncapped "
-             "--max-pieces=N\n"
-             "  --aggro=safe|aggro|hyper   eval.cpp aggression (eval1ply/eval2ply/precompute)\n"
-             "  --rt=0..60 --das=0|1 --playouts=N --playout-len=N --breadth=-2..1156 (NB)\n"
-             "  --tb=PATH --nn=PATH [--tb-fh=PATH] [--nn-fh=PATH] (single regime; --tb accepts "
-             "SRTBV003/V4/SRTBS001 [NB] or SRTBN002 [NNB]; --nn accepts SRNNV001/F001/F002 or "
-             "SRNNN002)\n"
-             "  --tb-l18=PATH --nn-l18=PATH --tb-l19=PATH --nn-l19=PATH [--tb-fh-l18=PATH] "
-             "[--nn-fh-l18=PATH] [--tb-fh-l19=PATH] [--nn-fh-l19=PATH] (NB dual full18)\n"
-             "  --gamma=F --discount-mode=piece|line --out-margin=F|inf [--out-margin-fh=F|inf "
-             "(SRNNF002/SRNNF001 margin, default 0.04)]\n"
-             "  --out-ply=1|2|3 --out-topk=N --out-ply3-mode=always|allout|risk "
-             "--out-ply3-min-h=0..21 --out-ply3-min-holes=0..200 (NB)\n"
-             "  --trans-blend-start=0..128 --trans-blend-mode=full|fast2 --fh-min-line=N (NB)\n"
-             "  --allout-ply2-top-k=K|all  2-ply expectimax on NNB allOut turns (0=off)\n"
-             "  --allout-ply3-beam=K1xK2   Selective 3-ply beam on NNB allOut double-misses "
-             "(0x0=off; 1<=K1<=%d, 1<=K2<=%d)\n"
-             "  --dump-games=PATH          Write per-game CSV (game_idx,seed,score,lines,pieces,"
-             "tetris_lines,reached_goal,topped_out)\n",
-             argv[0], das::MAX_PLY3_BEAM_K1, das::MAX_PLY3_BEAM_K2);
+      printf(
+          "Usage: %s [--play-mode=nb|nnb] --mode=l19|l18|l19-28|full18|full19 "
+          "--agent=eval1ply|eval2ply|precompute|tbnn|tbnn-precompute [options]\n"
+          "  --play-mode=nb|nnb         Play mode (auto-detected from SRTBN002/SRNNN002 or "
+          "--agent=eval1ply; NNB defaults --mode=l19)\n"
+          "  --mode=M                   l19 (stat L19, 100l), l18 (stat L18, 130l), l19-28\n"
+          "                             (L19->28, 130..230l), full18 (L18->29, 0..230l), or\n"
+          "                             full19 (L19->29, 0..230l; L19 0..139, L20..L28 140..229;\n"
+          "                             single-regime only)\n"
+          "  --input-speed=10hz|30hz    Input speed (default 10hz, or inherited from\n"
+          "                             SRTBV003/SRNNV001; 30hz is NB stationary-0f tap-mode\n"
+          "                             only: defaults --das=0 --rt=0, rejects --das=1 and\n"
+          "                             SRTBV004/SRTBS001/FH/NNB)\n"
+          "  --games=N --seed=U64 --threads=N --rng=nes|uniform --max-lines=N|0|uncapped "
+          "--max-pieces=N\n"
+          "  --aggro=safe|aggro|hyper   eval.cpp aggression (eval1ply/eval2ply/precompute)\n"
+          "  --rt=0..60 --das=0|1 --playouts=N --playout-len=N --breadth=-2..1156 (NB)\n"
+          "  --tb=PATH --nn=PATH [--tb-fh=PATH] [--nn-fh=PATH] (single regime; --tb accepts "
+          "SRTBV003/V4/SRTBS001 [NB] or SRTBN002 [NNB]; --nn accepts SRNNV001/F001/F002 or "
+          "SRNNN002)\n"
+          "  --tb-l18=PATH --nn-l18=PATH --tb-l19=PATH --nn-l19=PATH [--tb-fh-l18=PATH] "
+          "[--nn-fh-l18=PATH] [--tb-fh-l19=PATH] [--nn-fh-l19=PATH] (NB dual full18)\n"
+          "  --gamma=F --discount-mode=piece|line --out-margin=F|inf [--out-margin-fh=F|inf "
+          "(SRNNF002/SRNNF001 margin, default 0.04)]\n"
+          "  --out-ply=1|2|3 --out-topk=N --out-ply3-mode=always|allout|risk "
+          "--out-ply3-min-h=0..21 --out-ply3-min-holes=0..200 (NB)\n"
+          "  --trans-blend-start=0..128 --trans-blend-mode=full|fast2 --fh-min-line=N (NB)\n"
+          "  --allout-ply2-top-k=K|all  2-ply expectimax on NNB allOut turns (0=off)\n"
+          "  --allout-ply3-beam=K1xK2   Selective 3-ply beam on NNB allOut double-misses "
+          "(0x0=off; 1<=K1<=%d, 1<=K2<=%d)\n"
+          "  --dump-games=PATH          Write per-game CSV (game_idx,seed,score,lines,pieces,"
+          "tetris_lines,reached_goal,topped_out)\n",
+          argv[0], das::MAX_PLY3_BEAM_K1, das::MAX_PLY3_BEAM_K2);
       return 0;
     }
 
@@ -1391,6 +1451,18 @@ int main(int argc, char **argv) {
       cfg.hasPlayMode = true;
       continue;
     }
+    if (tryPrefix(arg, "--input-speed=", val)) {
+      if (!markUniqueFlag(seenFlags, "--input-speed")) {
+        return 1;
+      }
+      if (!das::parseInputSpeed(val, cfg.inputSpeed)) {
+        fprintf(stderr, "Error: invalid --input-speed '%.*s' (expected 10hz or 30hz)\n",
+                static_cast<int>(val.size()), val.data());
+        return 1;
+      }
+      cfg.hasInputSpeed = true;
+      continue;
+    }
     if (tryPrefix(arg, "--mode=", val)) {
       if (!markUniqueFlag(seenFlags, "--mode")) {
         return 1;
@@ -1403,8 +1475,11 @@ int main(int argc, char **argv) {
         cfg.mode = BenchMode::L19To28;
       } else if (val == "full18") {
         cfg.mode = BenchMode::Full18;
+      } else if (val == "full19") {
+        cfg.mode = BenchMode::Full19;
       } else {
-        fprintf(stderr, "Error: invalid --mode '%.*s' (expected l19, l18, l19-28, or full18)\n",
+        fprintf(stderr,
+                "Error: invalid --mode '%.*s' (expected l19, l18, l19-28, full18, or full19)\n",
                 static_cast<int>(val.size()), val.data());
         return 1;
       }
@@ -1559,6 +1634,7 @@ int main(int argc, char **argv) {
         fprintf(stderr, "Error: invalid --rt (expected integer in 0..60)\n");
         return 1;
       }
+      cfg.hasRt = true;
       cfg.hasPrecomputeOnlyFlag = true;
       continue;
     }
@@ -1570,6 +1646,7 @@ int main(int argc, char **argv) {
         fprintf(stderr, "Error: invalid --das (expected 0 or 1)\n");
         return 1;
       }
+      cfg.hasDas = true;
       cfg.hasPrecomputeOnlyFlag = true;
       continue;
     }
@@ -1909,6 +1986,10 @@ int main(int argc, char **argv) {
                             || !cfg.nnFhL19Path.empty();
 
   if (cfg.playMode == das::PlayMode::NoNextBox) {
+    if (cfg.hasInputSpeed && cfg.inputSpeed != das::InputSpeed::Hz10) {
+      fprintf(stderr, "Error: --input-speed=30hz is not supported with --play-mode=nnb\n");
+      return 1;
+    }
     if (!cfg.hasAgent) {
       cfg.agent =
           (!cfg.tbPath.empty() || !cfg.nnPath.empty()) ? AgentKind::TbNn : AgentKind::Eval1Ply;
@@ -2133,6 +2214,11 @@ int main(int argc, char **argv) {
     return true;
   };
 
+  InputSpeedResolver speedResolver{};
+  if (cfg.hasInputSpeed) {
+    speedResolver.checkOrAdopt(cfg.inputSpeed, "--input-speed");
+  }
+
   if (hasDualModel) {
     StagedRegimeTb stagedL18;
     StagedRegimeTb stagedL19;
@@ -2142,8 +2228,8 @@ int main(int argc, char **argv) {
     const RegimeCliSpec specL19{
         cfg.tbL19Path, cfg.nnL19Path, cfg.tbFhL19Path, cfg.nnFhL19Path, 19,
         "--tb-l19",    "--nn-l19",    "--tb-fh-l19",   "--nn-fh-l19",   false};
-    if (!stageRegimeModel(specL18, cfg, modelL18, stagedL18)
-        || !stageRegimeModel(specL19, cfg, modelL19, stagedL19)) {
+    if (!stageRegimeModel(specL18, cfg, modelL18, stagedL18, speedResolver)
+        || !stageRegimeModel(specL19, cfg, modelL19, stagedL19, speedResolver)) {
       return 1;
     }
     if (cfg.hasOutMarginFh && !modelL18.hasFhHorizonNn() && !modelL19.hasFhHorizonNn()) {
@@ -2236,7 +2322,9 @@ int main(int argc, char **argv) {
     models = {&modelL18, &modelL19};
   } else if (hasSingleModel) {
     std::optional<int> expectedLevel;
-    if (cfg.mode == BenchMode::L19 || cfg.mode == BenchMode::L19To28)
+    if (cfg.mode == BenchMode::L19
+        || cfg.mode == BenchMode::L19To28
+        || cfg.mode == BenchMode::Full19)
       expectedLevel = 19;
     else if (cfg.mode == BenchMode::L18)
       expectedLevel = 18;
@@ -2244,7 +2332,7 @@ int main(int argc, char **argv) {
     const RegimeCliSpec specSingle{cfg.tbPath,    cfg.nnPath, cfg.tbFhPath, cfg.nnFhPath,
                                    expectedLevel, "--tb",     "--nn",       "--tb-fh",
                                    "--nn-fh",     true};
-    if (!stageRegimeModel(specSingle, cfg, modelSingle, stagedSingle)) {
+    if (!stageRegimeModel(specSingle, cfg, modelSingle, stagedSingle, speedResolver)) {
       return 1;
     }
     if (cfg.hasOutMarginFh && !modelSingle.hasFhHorizonNn()) {
@@ -2261,9 +2349,9 @@ int main(int argc, char **argv) {
                                   "l19-28")) {
         return 1;
       }
-    } else if (cfg.mode == BenchMode::Full18) {
+    } else if (cfg.mode == BenchMode::Full18 || cfg.mode == BenchMode::Full19) {
       const int reqMax = (lineGoal > 0) ? (lineGoal - 1) : -1;
-      if (!validateFhOnlyCoverage(stagedSingle, modelSingle, 0, reqMax, "full18")) {
+      if (!validateFhOnlyCoverage(stagedSingle, modelSingle, 0, reqMax, modeName(cfg.mode))) {
         return 1;
       }
     }
@@ -2279,6 +2367,19 @@ int main(int argc, char **argv) {
     }
     models = {&modelSingle, &modelSingle};
   }
+  cfg.inputSpeed = speedResolver.resolvedOrDefault();
+  if (cfg.inputSpeed == das::InputSpeed::Hz30) {
+    if (cfg.hasDas && cfg.useDas == 1) {
+      fprintf(stderr, "Error: --das=1 is incompatible with 30hz input speed (tap mode)\n");
+      return 1;
+    }
+    if (!cfg.hasDas) {
+      cfg.useDas = 0;
+    }
+    if (!cfg.hasRt) {
+      cfg.reactionTime = 0;
+    }
+  }
   std::array<std::unique_ptr<das::DasRtMoveTables>, 4> rtTablesByGrav{};
   if (needRtTables) {
     const auto buildForGravity = [&](int g, const RegimeModel &src) {
@@ -2293,6 +2394,11 @@ int main(int argc, char **argv) {
     };
     if (cfg.mode == BenchMode::L19) {
       buildForGravity(das::GRAVITY_L19, *models.l19Plus);
+    } else if (cfg.mode == BenchMode::Full19) {
+      buildForGravity(das::GRAVITY_L19, *models.l19Plus);
+      if (lineGoal == 0 || lineGoal > FULL18_KILLSCREEN_LINES) {
+        buildForGravity(das::GRAVITY_L29, *models.l19Plus);
+      }
     } else if (cfg.mode == BenchMode::L19To28) {
       buildForGravity(das::GRAVITY_L19, *models.l19Plus);
       if (lineGoal == 0 || FULL18_TRANSITION_LINES + lineGoal > FULL18_KILLSCREEN_LINES) {
@@ -2317,7 +2423,7 @@ int main(int argc, char **argv) {
     }
   }
 
-  const das::BackendContexts bc = das::BackendContexts::make10Hz();
+  const das::BackendContexts bc = das::BackendContexts::make(cfg.inputSpeed);
   double calibratedMovesPerMs7T = 0.0;
   if (cfg.agent == AgentKind::Precompute && cfg.pruningBreadth == -2) {
     calibratedMovesPerMs7T = das::calibratePrecomputeSpeed7T(bc);
@@ -2354,10 +2460,11 @@ int main(int argc, char **argv) {
                                                   && models.l19Plus->fhTb.numSlices() >= 16)
                                                      ? &models.l19Plus->fhTb
                                                      : nullptr;
-  const bool useLockstepFhBands =
-      (cfg.games >= 32)
-      && (cfg.mode == BenchMode::Full18 || cfg.mode == BenchMode::L19To28)
-      && (largeFhL18 != nullptr || largeFhL19 != nullptr);
+  const bool useLockstepFhBands = (cfg.games >= 32)
+                                  && (cfg.mode == BenchMode::Full18
+                                      || cfg.mode == BenchMode::Full19
+                                      || cfg.mode == BenchMode::L19To28)
+                                  && (largeFhL18 != nullptr || largeFhL19 != nullptr);
 
   std::vector<GameOutcome> outcomes(static_cast<size_t>(cfg.games));
   std::atomic<int> nextGame{0};
@@ -2574,21 +2681,22 @@ int main(int argc, char **argv) {
       totalPieces ? (static_cast<double>(totalHeightSum) / static_cast<double>(totalPieces)) : 0.0;
 
   if (cfg.agent == AgentKind::Eval2Ply) {
-    printf("BENCH mode=%s agent=%s games=%d seed=%llu rng=%s aggro=%s goal=%d threads=%d\n",
-           modeName(cfg.mode), agentName(cfg.agent), cfg.games,
-           static_cast<unsigned long long>(cfg.seed), das::rngModeName(cfg.rngMode),
-           das::aggroLevelName(cfg.aggro), lineGoal, numThreads);
+    printf(
+        "BENCH mode=%s speed=%s agent=%s games=%d seed=%llu rng=%s aggro=%s goal=%d threads=%d\n",
+        modeName(cfg.mode), das::inputSpeedName(cfg.inputSpeed), agentName(cfg.agent), cfg.games,
+        static_cast<unsigned long long>(cfg.seed), das::rngModeName(cfg.rngMode),
+        das::aggroLevelName(cfg.aggro), lineGoal, numThreads);
   } else if (cfg.agent == AgentKind::Precompute) {
-    printf("BENCH mode=%s agent=%s games=%d seed=%llu rng=%s aggro=%s goal=%d rt=%d das=%d "
-           "playouts=%dx%d b=%d threads=%d\n",
-           modeName(cfg.mode), agentName(cfg.agent), cfg.games,
+    printf("BENCH mode=%s speed=%s agent=%s games=%d seed=%llu rng=%s aggro=%s goal=%d rt=%d "
+           "das=%d playouts=%dx%d b=%d threads=%d\n",
+           modeName(cfg.mode), das::inputSpeedName(cfg.inputSpeed), agentName(cfg.agent), cfg.games,
            static_cast<unsigned long long>(cfg.seed), das::rngModeName(cfg.rngMode),
            das::aggroLevelName(cfg.aggro), lineGoal, cfg.reactionTime, cfg.useDas, cfg.playoutCount,
            cfg.playoutLength, cfg.pruningBreadth, numThreads);
   } else {
-    printf("BENCH mode=%s agent=%s games=%d seed=%llu rng=%s goal=%d", modeName(cfg.mode),
-           agentName(cfg.agent), cfg.games, static_cast<unsigned long long>(cfg.seed),
-           das::rngModeName(cfg.rngMode), lineGoal);
+    printf("BENCH mode=%s speed=%s agent=%s games=%d seed=%llu rng=%s goal=%d", modeName(cfg.mode),
+           das::inputSpeedName(cfg.inputSpeed), agentName(cfg.agent), cfg.games,
+           static_cast<unsigned long long>(cfg.seed), das::rngModeName(cfg.rngMode), lineGoal);
     if (cfg.agent == AgentKind::TbNnPrecompute) {
       printf(" rt=%d das=%d", cfg.reactionTime, cfg.useDas);
     }
@@ -2698,6 +2806,14 @@ int main(int argc, char **argv) {
       printf(" | avgH(@120/@130/@140)=%s/%s/%s | scoreAt120=%.0f scoreAt140=%.0f\n", h120.c_str(),
              h130.c_str(), h140.c_str(), sumScore120 / n, sumScore140 / n);
     }
+    if (lineGoal == 0 || lineGoal >= FULL18_KILLSCREEN_LINES) {
+      printEndgameSummary();
+    }
+  } else if (cfg.mode == BenchMode::Full19) {
+    printf("  Rates:      trans(L>=140)=%.1f%% | ks(L>=230)=%.1f%% | goal(%dl)=%.1f%% | "
+           "maxout(>=1M)=%.1f%% | scoreAt140=%.0f | scoreAt230=%.0f\n",
+           100.0 * count140 / n, 100.0 * ksCount / n, lineGoal, 100.0 * goalCount / n,
+           100.0 * maxoutCount / n, sumScore140 / n, sumScore230 / n);
     if (lineGoal == 0 || lineGoal >= FULL18_KILLSCREEN_LINES) {
       printEndgameSummary();
     }

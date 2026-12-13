@@ -19,7 +19,33 @@
 
 namespace das::cli {
 
+using das::parseInputSpeed;
 using das::parsePlayMode;
+
+struct InputSpeedResolver {
+  bool hasResolved = false;
+  das::InputSpeed speed = das::InputSpeed::Hz10;
+  const char *source = nullptr;
+
+  bool checkOrAdopt(das::InputSpeed candidate, const char *candidateSource) {
+    if (!hasResolved) {
+      hasResolved = true;
+      speed = candidate;
+      source = candidateSource;
+      return true;
+    }
+    if (speed != candidate) {
+      fprintf(stderr, "Error: input-speed conflict between %s (%s) and %s (%s)\n", source,
+              das::inputSpeedName(speed), candidateSource, das::inputSpeedName(candidate));
+      return false;
+    }
+    return true;
+  }
+
+  das::InputSpeed resolvedOrDefault() const noexcept {
+    return hasResolved ? speed : das::InputSpeed::Hz10;
+  }
+};
 
 template <typename IntT> inline bool parseStrictInt(std::string_view s, IntT &out) {
   if (s.empty()) {

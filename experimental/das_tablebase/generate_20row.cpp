@@ -95,6 +95,9 @@ void printUsage(FILE *stream, const char *prog) {
       "                            boards while backfilling to --max-boards so size never shrinks\n"
       "  --level=19|18             Stationary level (default 19, or inherited from "
       "--tb/--tb-fh/--nn)\n"
+      "  --input-speed=10hz|30hz   Input speed (default 10hz, or inherited from "
+      "SRTBV003/SRNNV001;\n"
+      "                            30hz is nb stationary 0f and --seed-eval only)\n"
       "  --rng=nes|uniform         RNG mode (default nes, or inherited from --tb/--tb-fh/--nn)\n"
       "  --gamma=F                 Discount factor (default 0.995, or inherited from --tb)\n"
       "  --games=N                 Rollout games (or max games ceiling when --target-boards>0, "
@@ -141,7 +144,7 @@ std::vector<das::BoardKey> runSeedEvalGeneration(const GenCliConfig &cli,
   const auto t0 = std::chrono::steady_clock::now();
   statsOut = {};
 
-  const das::BackendContexts bc = das::BackendContexts::make10Hz();
+  const das::BackendContexts bc = das::BackendContexts::make(cli.gen.inputSpeed);
   const int threads = std::max(1, cli.gen.numThreads);
   const int startLines = (cli.gen.level == 19) ? 130 : 0;
 
@@ -257,7 +260,7 @@ std::vector<das::BoardKey> runSeedEvalNnbGeneration(const GenCliConfig &cli,
   const auto t0 = std::chrono::steady_clock::now();
   statsOut = {};
 
-  const das::BackendContexts bc = das::BackendContexts::make10Hz();
+  const das::BackendContexts bc = das::BackendContexts::make(cli.gen.inputSpeed);
   const int threads = std::max(1, cli.gen.numThreads);
   const int startLines = (cli.gen.level == 19) ? 130 : 0;
 
@@ -288,8 +291,8 @@ std::vector<das::BoardKey> runSeedEvalNnbGeneration(const GenCliConfig &cli,
         }
         const bool explore = (cli.gen.epsilon > 0.0 && rng.nextUniform01() < cli.gen.epsilon);
         const auto res =
-            das::chooseEval1PlyMove10Hz(st, curPiece, bc, cli.aggro, /*stationaryLevel=*/true,
-                                        movesBuf, explore ? &scoredMoves : nullptr);
+            das::chooseEval1PlyMove(st, curPiece, bc, cli.aggro, /*stationaryLevel=*/true, movesBuf,
+                                    explore ? &scoredMoves : nullptr);
         if (!res.hasMove) {
           break;
         }
@@ -373,6 +376,7 @@ int main(int argc, char **argv) {
 
   GenCliConfig cli;
   bool hasLevel = false;
+  bool hasInputSpeed = false;
   bool hasRng = false;
   bool hasAggro = false;
   bool hasAllOutPly2 = false;
@@ -582,6 +586,17 @@ int main(int argc, char **argv) {
         return 1;
       }
       hasLevel = true;
+      continue;
+    }
+    if (tryPrefix(arg, "--input-speed=", val)) {
+      if (!markUniqueFlag(seenFlags, "--input-speed")) {
+        return 1;
+      }
+      if (!das::parseInputSpeed(val, cli.gen.inputSpeed)) {
+        fprintf(stderr, "Error: invalid --input-speed (expected 10hz or 30hz)\n");
+        return 1;
+      }
+      hasInputSpeed = true;
       continue;
     }
     if (tryPrefix(arg, "--gamma=", val)) {
@@ -820,6 +835,14 @@ int main(int argc, char **argv) {
             "Error: --seed-eval-nnb is No-Next-Box only (use --seed-eval for --play-mode=nb)\n");
     return 1;
   }
+  if (cli.seedEvalNnb && hasInputSpeed && cli.gen.inputSpeed != das::InputSpeed::Hz10) {
+    fprintf(stderr, "Error: --input-speed=30hz is not supported with --seed-eval-nnb\n");
+    return 1;
+  }
+  if (hasFh && hasInputSpeed && cli.gen.inputSpeed != das::InputSpeed::Hz10) {
+    fprintf(stderr, "Error: --input-speed=30hz is not supported with --tb-fh\n");
+    return 1;
+  }
   if (hasFh && !cli.tbPath.empty()) {
     fprintf(stderr, "Error: --tb-fh is mutually exclusive with --tb\n");
     return 1;
@@ -972,6 +995,13 @@ int main(int argc, char **argv) {
                       "SRTBN002) mode\n");
       return 1;
     }
+    if (effectivePlayMode == das::PlayMode::NoNextBox
+        && hasInputSpeed
+        && cli.gen.inputSpeed != das::InputSpeed::Hz10) {
+      fprintf(stderr,
+              "Error: --input-speed=30hz is not supported in No-Next-Box (--play-mode=nnb) mode\n");
+      return 1;
+    }
   }
 
   if (!maxLinesSet) {
@@ -981,9 +1011,35 @@ int main(int argc, char **argv) {
     cli.gen.numThreads = std::max(1, static_cast<int>(std::thread::hardware_concurrency()));
   }
 
+  InputSpeedResolver speedResolver{};
+  if (hasInputSpeed) {
+    speedResolver.checkOrAdopt(cli.gen.inputSpeed, "--input-speed");
+  }
+  if (cli.seedEvalNnb || hasFh || effectivePlayMode == das::PlayMode::NoNextBox) {
+    if (!speedResolver.checkOrAdopt(das::InputSpeed::Hz10, "mode")) {
+      return 1;
+    }
+  }
+
   std::vector<das::BoardKey> priorBoards;
   if (!cli.mergePath.empty()) {
     std::string err;
+    const std::string mergeMagic = das::peekFileMagic(cli.mergePath);
+    if (mergeMagic == std::string(das::TABLEBASE_V3_MAGIC, 8)) {
+      das::MappedDasTablebase mergeTbHdr;
+      if (!mergeTbHdr.open(cli.mergePath, &err, /*verifyRecords=*/false)) {
+        fprintf(stderr, "Error inspecting --merge SRTBV003 header: %s\n", err.c_str());
+        return 1;
+      }
+      if (!speedResolver.checkOrAdopt(mergeTbHdr.inputSpeed(), "--merge (SRTBV003)")) {
+        return 1;
+      }
+    } else if (mergeMagic == std::string(das::TABLEBASE_V4_MAGIC, 8)
+               || mergeMagic == std::string(das::NNB_TB_MAGIC, 8)) {
+      if (!speedResolver.checkOrAdopt(das::InputSpeed::Hz10, "--merge (10hz TB)")) {
+        return 1;
+      }
+    }
     if (!das::loadInputBoardKeysAnyFormat(cli.mergePath, priorBoards, &err)) {
       fprintf(stderr, "Error loading --merge: %s\n", err.c_str());
       return 1;
@@ -1016,11 +1072,12 @@ int main(int argc, char **argv) {
   std::vector<das::BoardKey> boards;
 
   if (cli.seedEval) {
-    printf("Generating Round 0 NB states via 2-ply eval.cpp (L%d, rng=%s, aggro=%s, games=%d, "
+    cli.gen.inputSpeed = speedResolver.resolvedOrDefault();
+    printf("Generating Round 0 NB states via 2-ply eval.cpp (L%d, %s, rng=%s, aggro=%s, games=%d, "
            "targetBoards=%zu, eps=%.2f, maxBoards=%zu, threads=%d)...\n",
-           cli.gen.level, das::rngModeName(cli.gen.rngMode), das::aggroLevelName(cli.aggro),
-           cli.gen.numGames, cli.gen.targetBoards, cli.gen.epsilon, cli.gen.maxBoards,
-           cli.gen.numThreads);
+           cli.gen.level, das::inputSpeedName(cli.gen.inputSpeed),
+           das::rngModeName(cli.gen.rngMode), das::aggroLevelName(cli.aggro), cli.gen.numGames,
+           cli.gen.targetBoards, cli.gen.epsilon, cli.gen.maxBoards, cli.gen.numThreads);
     fflush(stdout);
     boards = runSeedEvalGeneration(cli, priorBoards, stats);
   } else if (cli.seedEvalNnb) {
@@ -1106,6 +1163,11 @@ int main(int argc, char **argv) {
           fprintf(stderr, "Error loading --prefix-nn: %s\n", err.c_str());
           return 1;
         }
+        if (prefixNn.inputSpeed != das::InputSpeed::Hz10) {
+          fprintf(stderr, "Error: --prefix-nn input-speed (%s) is not supported for --tb-fh\n",
+                  das::inputSpeedName(prefixNn.inputSpeed));
+          return 1;
+        }
         if (!das::nnLevelMatches(prefixNn, stagedPrefixTb.level())) {
           fprintf(stderr,
                   "Error: --prefix-nn (fv=%u, level=%u) is incompatible with --prefix-tb L%d\n",
@@ -1134,6 +1196,11 @@ int main(int argc, char **argv) {
     if (!cli.nnPath.empty()) {
       if (!nn.loadForMode(cli.nnPath, das::PlayMode::NextBox, &err)) {
         fprintf(stderr, "Error loading --nn: %s\n", err.c_str());
+        return 1;
+      }
+      if (nn.inputSpeed != das::InputSpeed::Hz10) {
+        fprintf(stderr, "Error: --nn input-speed (%s) is not supported for --tb-fh\n",
+                das::inputSpeedName(nn.inputSpeed));
         return 1;
       }
       if (!das::nnLevelMatches(nn, stagedFhTb.levelBand())) {
@@ -1242,6 +1309,11 @@ int main(int argc, char **argv) {
                 nn.formatMagicTag());
         return 1;
       }
+      if (nn.inputSpeed != das::InputSpeed::Hz10) {
+        fprintf(stderr, "Error: --nn input-speed (%s) is not supported in No-Next-Box mode\n",
+                das::inputSpeedName(nn.inputSpeed));
+        return 1;
+      }
       if (!nnbTb.isLoaded()) {
         if (!hasRng) {
           cli.gen.rngMode = nn.rngMode;
@@ -1286,6 +1358,9 @@ int main(int argc, char **argv) {
       std::string err;
       if (!rtTb.open(cli.tbPath, &err)) {
         fprintf(stderr, "Error loading SRTBV004 --tb: %s\n", err.c_str());
+        return 1;
+      }
+      if (!speedResolver.checkOrAdopt(das::InputSpeed::Hz10, "--tb (SRTBV004)")) {
         return 1;
       }
       if (hasLevel && rtTb.level() != cli.gen.level) {
@@ -1333,15 +1408,19 @@ int main(int argc, char **argv) {
                 fastTb.gamma());
         return 1;
       }
+      if (!speedResolver.checkOrAdopt(fastTb.inputSpeed(), "--tb (SRTBV003)")) {
+        return 1;
+      }
       cli.gen.level = fastTb.level();
+      cli.gen.inputSpeed = speedResolver.resolvedOrDefault();
       cli.gen.rngMode = fastTb.rngMode();
       cli.gen.gamma = fastTb.gamma();
       if (!maxLinesSet) {
         cli.gen.maxLinesPerGame = (cli.gen.level == 19) ? 100 : 130;
       }
-      printf("Indexed TB %s (%llu boards, L%d, E[V(0)]=%.4f)\n", cli.tbPath.c_str(),
+      printf("Indexed TB %s (%llu boards, L%d, %s, E[V(0)]=%.4f)\n", cli.tbPath.c_str(),
              static_cast<unsigned long long>(fastTb.size()), fastTb.level(),
-             fastTb.emptyBoardValue());
+             das::inputSpeedName(fastTb.inputSpeed()), fastTb.emptyBoardValue());
     }
 
     das::TinyDasNet nn;
@@ -1356,6 +1435,10 @@ int main(int argc, char **argv) {
                 nn.formatMagicTag());
         return 1;
       }
+      if (!speedResolver.checkOrAdopt(nn.inputSpeed, "--nn")) {
+        return 1;
+      }
+      cli.gen.inputSpeed = speedResolver.resolvedOrDefault();
       if (!isRtTb && !fastTb.isLoaded()) {
         if (!hasRng) {
           cli.gen.rngMode = nn.rngMode;
@@ -1389,11 +1472,16 @@ int main(int argc, char **argv) {
                 nn.outDim, das::NUM_PIECES);
         return 1;
       }
-      printf("Loaded NNUE %s (%dx%d, out=%d, fv=%u, rng=%s)\n", cli.nnPath.c_str(), nn.h1, nn.h2,
-             nn.outDim, nn.featureVersion, das::rngModeName(nn.rngMode));
+      printf("Loaded NNUE %s (%dx%d, out=%d, fv=%u, %s, rng=%s)\n", cli.nnPath.c_str(), nn.h1,
+             nn.h2, nn.outDim, nn.featureVersion, das::inputSpeedName(nn.inputSpeed),
+             das::rngModeName(nn.rngMode));
     }
 
     const bool useRtGen = isRtTb || (nn.isLoaded() && nn.outDim > das::NUM_PIECES);
+    if (useRtGen && cli.gen.inputSpeed != das::InputSpeed::Hz10) {
+      fprintf(stderr, "Error: --input-speed=30hz is not supported in live-RT mode\n");
+      return 1;
+    }
     if (useRtGen) {
       das::MoveSearchConfig mcfg =
           isRtTb ? das::moveConfigFromHeaderV4(rtTb.header()) : das::MoveSearchConfig{};
@@ -1408,9 +1496,10 @@ int main(int argc, char **argv) {
       boards = das::generateStateSetRt20(cli.gen, rtTb.isLoaded() ? &rtTb : nullptr, tables,
                                          nn.isLoaded() ? &nn : nullptr, priorBoards, stats);
     } else {
-      printf("Generating states via TB+NN (L%d, games=%d, targetBoards=%zu, eps=%.2f, mode=%s, "
+      printf("Generating states via TB+NN (L%d, %s, games=%d, targetBoards=%zu, eps=%.2f, mode=%s, "
              "core=%zu, maxBoards=%zu, threads=%d)...\n",
-             cli.gen.level, cli.gen.numGames, cli.gen.targetBoards, cli.gen.epsilon,
+             cli.gen.level, das::inputSpeedName(cli.gen.inputSpeed), cli.gen.numGames,
+             cli.gen.targetBoards, cli.gen.epsilon,
              das::boardPriorityModeName(cli.gen.priorityMode), cli.gen.protectedCore,
              cli.gen.maxBoards, cli.gen.numThreads);
       fflush(stdout);

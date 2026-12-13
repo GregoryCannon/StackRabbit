@@ -35,19 +35,23 @@
 
 namespace das {
 
-inline constexpr const char *TIMELINE_10HZ_STR = "X.....";
-
 struct BackendContexts {
   PieceRangeContext lookup[4];
+  InputSpeed inputSpeed = InputSpeed::Hz10;
 
-  static BackendContexts make10Hz() {
+  static BackendContexts make(InputSpeed speed) {
+    const char *tl = inputSpeedTimelineStr(speed);
     BackendContexts bc = {};
-    bc.lookup[0] = getPieceRangeContext(TIMELINE_10HZ_STR, 1, /* gravityDoubled= */ true);
-    bc.lookup[1] = getPieceRangeContext(TIMELINE_10HZ_STR, 1, /* gravityDoubled= */ false);
-    bc.lookup[2] = getPieceRangeContext(TIMELINE_10HZ_STR, 2, /* gravityDoubled= */ false);
-    bc.lookup[3] = getPieceRangeContext(TIMELINE_10HZ_STR, 3, /* gravityDoubled= */ false);
+    bc.inputSpeed = speed;
+    bc.lookup[0] = getPieceRangeContext(tl, 1, /* gravityDoubled= */ true);
+    bc.lookup[1] = getPieceRangeContext(tl, 1, /* gravityDoubled= */ false);
+    bc.lookup[2] = getPieceRangeContext(tl, 2, /* gravityDoubled= */ false);
+    bc.lookup[3] = getPieceRangeContext(tl, 3, /* gravityDoubled= */ false);
     return bc;
   }
+
+  static BackendContexts make10Hz() { return make(InputSpeed::Hz10); }
+  static BackendContexts make30Hz() { return make(InputSpeed::Hz30); }
 };
 
 // Reconstructs a canonical GameState from clean 20x10 occupancy (matching src/backend/main.cpp).
@@ -84,14 +88,14 @@ struct Eval2PlyResult {
   GameState afterState = {};
 };
 
-// Fast 2-ply eval.cpp move selector (10 Hz, 0-frame, no playouts).
+// Fast 2-ply eval.cpp move selector (0-frame, no playouts; input speed comes from `bc`).
 // Returns canonicalized post-move GameState (matching production main.cpp per-turn state rebuild).
 // Ply-2 top-outs receive -1e6f + r1 so the current piece still gets placed if legal.
-inline Eval2PlyResult chooseEval2PlyMove10Hz(const GameState &state, int curPieceIdx,
-                                             int nextPieceIdx, const BackendContexts &bc,
-                                             AggressionLevel aggro, bool stationaryLevel,
-                                             std::vector<LockPlacement> &firstMoves,
-                                             std::vector<LockPlacement> &secondMoves) {
+inline Eval2PlyResult chooseEval2PlyMove(const GameState &state, int curPieceIdx, int nextPieceIdx,
+                                         const BackendContexts &bc, AggressionLevel aggro,
+                                         bool stationaryLevel,
+                                         std::vector<LockPlacement> &firstMoves,
+                                         std::vector<LockPlacement> &secondMoves) {
   Eval2PlyResult res = {};
   const EvalContext ctx1 = getEvalContext(state, bc.lookup, false, aggro);
   firstMoves.clear();
@@ -160,8 +164,18 @@ inline Eval2PlyResult chooseEval2PlyMove10Hz(const GameState &state, int curPiec
   return res;
 }
 
+inline Eval2PlyResult chooseEval2PlyMove10Hz(const GameState &state, int curPieceIdx,
+                                             int nextPieceIdx, const BackendContexts &bc,
+                                             AggressionLevel aggro, bool stationaryLevel,
+                                             std::vector<LockPlacement> &firstMoves,
+                                             std::vector<LockPlacement> &secondMoves) {
+  return chooseEval2PlyMove(state, curPieceIdx, nextPieceIdx, bc, aggro, stationaryLevel,
+                            firstMoves, secondMoves);
+}
+
 struct PrecomputeOptions {
-  int dasCharge = DAS_CHARGE_MAX; // -1 = tap mode, 0..16 = DAS mode
+  InputSpeed inputSpeed = InputSpeed::Hz10;
+  int dasCharge = DAS_CHARGE_MAX; // -1 = tap mode, 0..16 = DAS mode (forced to -1 for Hz30)
   int reactionTime = 18;          // 0..60 frames
   int playoutCount = 0;
   int playoutLength = 0;
@@ -198,17 +212,19 @@ inline double calibratePrecomputeSpeed7T(const BackendContexts &bc) {
     const GameState gs = board20ToGameState(b, 18, 20, bc, SAFE);
     const EvalContext ctx = getEvalContext(gs, bc.lookup, false, SAFE);
     const Piece *curPiece = &PIECE_LIST[4]; // T piece, matching live_game_server.cpp
-    const char *calibTimeline = "X..";
+    const char *calibTimeline = (bc.inputSpeed == InputSpeed::Hz30) ? TIMELINE_30HZ_STR : "X..";
+    const int calibDas = (bc.inputSpeed == InputSpeed::Hz30) ? -1 : DAS_CHARGE_MAX;
+    const int calibRt = (bc.inputSpeed == InputSpeed::Hz30) ? 0 : 18;
 
     auto t0 = std::chrono::steady_clock::now();
-    (void)preparePrecomputeState(gs, curPiece, calibTimeline, DAS_CHARGE_MAX, 18, -1, 0,
+    (void)preparePrecomputeState(gs, curPiece, calibTimeline, calibDas, calibRt, -1, 0,
                                  CALIB_LENGTH, &ctx, bc.lookup, nullptr);
     const double baseMs =
         std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
 
     auto t1 = std::chrono::steady_clock::now();
-    (void)preparePrecomputeState(gs, curPiece, calibTimeline, DAS_CHARGE_MAX, 18, -1,
-                                 CALIB_PLAYOUTS, CALIB_LENGTH, &ctx, bc.lookup, nullptr);
+    (void)preparePrecomputeState(gs, curPiece, calibTimeline, calibDas, calibRt, -1, CALIB_PLAYOUTS,
+                                 CALIB_LENGTH, &ctx, bc.lookup, nullptr);
     const double workMs =
         std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t1).count();
 
@@ -258,8 +274,12 @@ inline PrecomputeMoveResult chooseProductionPrecomputeMove(const GameState &stat
     budgetPtr = &timedBudget;
   }
 
+  const char *timeline = inputSpeedTimelineStr(opts.inputSpeed);
+  // 30 Hz is tap mode (dasCharge = -1); fullMoveSearch ignores inputFrameTimeline when dasCharge >=
+  // 0.
+  const int effectiveDasCharge = (opts.inputSpeed == InputSpeed::Hz30) ? -1 : opts.dasCharge;
   PrecomputeState pState = preparePrecomputeState(
-      state, curPiece, TIMELINE_10HZ_STR, opts.dasCharge, opts.reactionTime, opts.pruningBreadth,
+      state, curPiece, timeline, effectiveDasCharge, opts.reactionTime, opts.pruningBreadth,
       opts.playoutCount, opts.playoutLength, &ctx, bc.lookup, budgetPtr);
   if (pState.phantoms.empty()) {
     return res;
@@ -343,13 +363,13 @@ struct Eval1PlyResult {
   GameState afterState{};
 };
 
-// Fast 1-ply eval.cpp move selector (10 Hz pure DAS, no next-box lookahead).
+// Fast 1-ply eval.cpp move selector (no next-box lookahead; input speed comes from `bc`).
 // fastEval() already includes getLineClearFactor() for the placement.
 inline Eval1PlyResult
-chooseEval1PlyMove10Hz(const GameState &state, int curPieceIdx, const BackendContexts &bc,
-                       AggressionLevel aggro, bool stationaryLevel,
-                       std::vector<LockPlacement> &movesBuf,
-                       std::vector<std::pair<float, LockPlacement>> *scoredOut = nullptr) {
+chooseEval1PlyMove(const GameState &state, int curPieceIdx, const BackendContexts &bc,
+                   AggressionLevel aggro, bool stationaryLevel,
+                   std::vector<LockPlacement> &movesBuf,
+                   std::vector<std::pair<float, LockPlacement>> *scoredOut = nullptr) {
   Eval1PlyResult res{};
   if (scoredOut != nullptr) {
     scoredOut->clear();
@@ -400,6 +420,14 @@ chooseEval1PlyMove10Hz(const GameState &state, int curPieceIdx, const BackendCon
   res.afterState =
       board20ToGameState(gameStateToBoard20(bestAfter), nextLevel, nextLines, bc, aggro);
   return res;
+}
+
+inline Eval1PlyResult
+chooseEval1PlyMove10Hz(const GameState &state, int curPieceIdx, const BackendContexts &bc,
+                       AggressionLevel aggro, bool stationaryLevel,
+                       std::vector<LockPlacement> &movesBuf,
+                       std::vector<std::pair<float, LockPlacement>> *scoredOut = nullptr) {
+  return chooseEval1PlyMove(state, curPieceIdx, bc, aggro, stationaryLevel, movesBuf, scoredOut);
 }
 
 } // namespace das

@@ -173,6 +173,7 @@ struct InspectorContext {
   int nnbAllOutPly3BeamK2 = 0;
 
   BackendContexts bc = BackendContexts::make10Hz();
+  InputSpeed inputSpeed = InputSpeed::Hz10;
   std::array<std::unique_ptr<DasRtMoveTables>, 4> rtTablesByGrav{};
   mutable std::unique_ptr<RtDecisionWorkspace> rtWs;
   MoveSearchConfig rtMoveCfg{};
@@ -282,7 +283,8 @@ struct InspectorContext {
                                         bool capUnbacked = true) const noexcept {
     UnifiedEngineConfig cfg{};
     cfg.playMode = PlayMode::NextBox;
-    cfg.dasCharge = dasCharge;
+    cfg.inputSpeed = inputSpeed;
+    cfg.dasCharge = (inputSpeed == InputSpeed::Hz30) ? -1 : dasCharge;
     cfg.reactionTime = rt;
     cfg.outMargin = margin;
     cfg.outMarginFh = marginFh;
@@ -472,6 +474,11 @@ struct InspectorContext {
         }
       }
       if (out.v4.isLoaded() && out.net.isLoaded()) {
+        if (out.net.inputSpeed != InputSpeed::Hz10) {
+          if (errOut)
+            *errOut = std::string(label) + ": 30hz NNUE is not supported with SRTBV004";
+          return false;
+        }
         if (out.v4.rngMode() != out.net.rngMode) {
           if (errOut)
             *errOut = std::string(label) + ": TB rngMode does not match NNUE rngMode";
@@ -489,6 +496,11 @@ struct InspectorContext {
         }
       }
       if (out.v3.isLoaded() && out.net.isLoaded()) {
+        if (out.v3.inputSpeed() != out.net.inputSpeed) {
+          if (errOut)
+            *errOut = std::string(label) + ": TB inputSpeed does not match NNUE inputSpeed";
+          return false;
+        }
         if (out.v3.rngMode() != out.net.rngMode) {
           if (errOut)
             *errOut = std::string(label) + ": TB rngMode does not match NNUE rngMode";
@@ -505,7 +517,21 @@ struct InspectorContext {
           return false;
         }
       }
+      if (!out.v3.isLoaded()
+          && out.net.isLoaded()
+          && out.net.inputSpeed != InputSpeed::Hz10
+          && out.net.outDim > NUM_PIECES) {
+        if (errOut)
+          *errOut = std::string(label) + ": 30hz NNUE only supports stationary 0f (7 outputs)";
+        return false;
+      }
       if (out.fh.isLoaded()) {
+        if ((out.net.isLoaded() && out.net.inputSpeed != InputSpeed::Hz10)
+            || (out.netFh.isLoaded() && out.netFh.inputSpeed != InputSpeed::Hz10)) {
+          if (errOut)
+            *errOut = std::string(label) + ": 30hz NNUE is not supported with SRTBS001";
+          return false;
+        }
         if (out.v4.isLoaded()) {
           if (out.v4.rngMode() != out.fh.rngMode()) {
             if (errOut)
@@ -660,6 +686,11 @@ struct InspectorContext {
           *errOut = "NNB: finite-horizon "
                     + std::string(stagedNnb.net.formatMagicTag())
                     + " is not supported on stationary NNB slot";
+        return false;
+      }
+      if (stagedNnb.net.inputSpeed != InputSpeed::Hz10) {
+        if (errOut)
+          *errOut = "NNB: 30hz NNUE is not supported in No-Next-Box mode";
         return false;
       }
     }
@@ -846,6 +877,27 @@ struct InspectorContext {
       }
     }
 
+    auto stagedInputSpeed = [](const StagedRegime &sr) noexcept -> InputSpeed {
+      if (sr.v3.isLoaded())
+        return sr.v3.inputSpeed();
+      if (sr.v4.isLoaded() || sr.fh.isLoaded())
+        return InputSpeed::Hz10;
+      if (sr.net.isLoaded())
+        return sr.net.inputSpeed;
+      return InputSpeed::Hz10;
+    };
+    const InputSpeed primarySpeed = stagedInputSpeed(primary);
+    if (dualRegime && primarySpeed != stagedInputSpeed(secondary)) {
+      if (errOut)
+        *errOut = "Dual-regime L18 and L19 inputSpeed do not match";
+      return false;
+    }
+    if (primarySpeed != InputSpeed::Hz10 && (stagedNnb.tb.isLoaded() || stagedNnb.net.isLoaded())) {
+      if (errOut)
+        *errOut = "Cannot mix 30hz Next-Box models with 10hz NNB models";
+      return false;
+    }
+
     const bool anyFhStaged = primary.fh.isLoaded() || (dualRegime && secondary.fh.isLoaded());
     if (fhMinLine > 0) {
       if (!anyFhStaged) {
@@ -953,6 +1005,11 @@ struct InspectorContext {
       defaultDiscountMode = stagedFallbackDisc;
       rtMoveCfg = stagedMoveCfg;
       rtTablesByGrav = std::move(stagedTables);
+      inputSpeed = primarySpeed;
+      bc = BackendContexts::make(primarySpeed);
+    } else {
+      inputSpeed = InputSpeed::Hz10;
+      bc = BackendContexts::make10Hz();
     }
     if (!configuredNnbTbPath.empty()) {
       nnbTb = std::move(stagedNnb.tb);
@@ -1404,6 +1461,7 @@ inline HttpRouteResult handlePing(const std::map<std::string, std::string> &para
   const InspectorRegimeView prim = ctx.primaryRegime();
   std::string json = "{\"ok\":true";
   json += ",\"level\":" + std::to_string(ctx.activeLevel());
+  json += ",\"inputSpeed\":\"" + std::string(inputSpeedName(ctx.inputSpeed)) + "\"";
   json += ",\"gamma\":" + fmtDouble(ctx.activeGamma());
   json += ",\"discountMode\":\"" + std::string(discountModeName(ctx.activeDiscountMode())) + "\"";
   json += ",\"rngMode\":\"" + std::string(rngModeName(ctx.activeRngMode())) + "\"";
@@ -2218,6 +2276,7 @@ inline HttpRouteResult handleStateInfo(const std::map<std::string, std::string> 
 
   std::string json = "{\"board\":\"" + formatBoard200(rows) + "\"";
   json += ",\"playMode\":\"nb\"";
+  json += ",\"inputSpeed\":\"" + std::string(inputSpeedName(ctx.inputSpeed)) + "\"";
   json += ",\"valueSemantics\":\"pre_move_v_cur\"";
   json += ",\"level\":" + std::to_string(reqLevel);
   json += ",\"activeRegime\":\"" + std::string(route.regimeLabel(reqLevel)) + "\"";
@@ -2281,7 +2340,7 @@ inline HttpRouteResult handleStateInfo(const std::map<std::string, std::string> 
         const TbNnPrecomputeResult nnOnly =
             chooseInspectorNnOnlyRtMove(gs, c, nextPiece, route, reg, reg19, ws, nnOpts, ctx);
         const Eval2PlyResult ev =
-            chooseEval2PlyMove10Hz(gs, c, nextPiece, ctx.bc, ctx.aggro, true, m1, m2);
+            chooseEval2PlyMove(gs, c, nextPiece, ctx.bc, ctx.aggro, true, m1, m2);
 
         const bool diffEval = hyb.hasMove
                               && ev.hasMove
@@ -2301,14 +2360,15 @@ inline HttpRouteResult handleStateInfo(const std::map<std::string, std::string> 
           json.push_back(',');
         const HybridMoveChoice20 hyb = chooseHybridMove20(
             board, c, nextPiece, gravity, gamma, reg.hasV3Tb() ? reg.tb : nullptr,
-            reg.hasNn() ? reg.nn : nullptr, margin, rngMode, outCfg, discountMode);
+            reg.hasNn() ? reg.nn : nullptr, margin, rngMode, outCfg, discountMode, ctx.inputSpeed);
         const HybridMoveChoice20 nnOnly =
-            reg.hasNn() ? chooseHybridMove20(board, c, nextPiece, gravity, gamma,
-                                             static_cast<const MappedDasTablebase *>(nullptr),
-                                             reg.nn, margin, rngMode, outCfg, discountMode)
-                        : HybridMoveChoice20{};
+            reg.hasNn()
+                ? chooseHybridMove20(board, c, nextPiece, gravity, gamma,
+                                     static_cast<const MappedDasTablebase *>(nullptr), reg.nn,
+                                     margin, rngMode, outCfg, discountMode, ctx.inputSpeed)
+                : HybridMoveChoice20{};
         const Eval2PlyResult ev =
-            chooseEval2PlyMove10Hz(gs, c, nextPiece, ctx.bc, ctx.aggro, true, m1, m2);
+            chooseEval2PlyMove(gs, c, nextPiece, ctx.bc, ctx.aggro, true, m1, m2);
 
         const bool diffEval = hyb.found
                               && ev.hasMove
@@ -2719,6 +2779,7 @@ inline HttpRouteResult handleMovesRt(const Board20 &board, const uint16_t rows[B
   json.reserve(640 + static_cast<size_t>(nCells) * 440);
   json += "{\"board\":\"" + formatBoard200(rows) + "\"";
   json += ",\"playMode\":\"nb\"";
+  json += ",\"inputSpeed\":\"" + std::string(inputSpeedName(ctx.inputSpeed)) + "\"";
   json += ",\"piece\":" + std::to_string(curPiece);
   json += ",\"pieceChar\":\"";
   json.push_back(PIECE_CHARS[curPiece]);
@@ -3122,12 +3183,12 @@ inline HttpRouteResult handleMoves(const std::map<std::string, std::string> &par
   const GameState parentGs = board20ToGameState(board, reqLevel, reqLines, ctx.bc, ctx.aggro);
 
   PlacementList pl;
-  findPlacements10Hz(board, curPiece, gravity, pl);
+  findPlacements(board, curPiece, gravity, pl, ctx.inputSpeed);
 
   const NnSearchConfig20 outCfg{ply, NN_DEFAULT_3PLY_TOPK, OutPly3Trigger::AllOut};
   const HybridMoveChoice20 hybBest = chooseHybridMove20(
       board, curPiece, nextPiece, gravity, gamma, reg.hasV3Tb() ? reg.tb : nullptr,
-      reg.hasNn() ? reg.nn : nullptr, margin, rngMode, outCfg, discountMode);
+      reg.hasNn() ? reg.nn : nullptr, margin, rngMode, outCfg, discountMode, ctx.inputSpeed);
 
   struct MoveView {
     CompactPlacement p;
@@ -3172,7 +3233,8 @@ inline HttpRouteResult handleMoves(const std::map<std::string, std::string> &par
       if (!mv.inTb) {
         mv.ply2 = detail::bestReplyHybrid2Ply20(
             mv.afterRows, nextPiece, gravity, gamma, reg.hasV3Tb() ? reg.tb : nullptr,
-            reg.hasNn() ? reg.nn : nullptr, margin, rngMode, pl2, discountMode);
+            reg.hasNn() ? reg.nn : nullptr, margin, rngMode, pl2, discountMode,
+            /*alreadyGrounded=*/false, ctx.inputSpeed);
         if (mv.ply2.anyInTb) {
           anyTbGrounded = true;
         }
@@ -3194,10 +3256,10 @@ inline HttpRouteResult handleMoves(const std::map<std::string, std::string> &par
     mv.tbQ = mv.inTb ? (rew + dFac * static_cast<double>(mv.tbVal)) : rew;
     if (!fast) {
       mv.nnQ1 = reg.hasNn() ? scoreMoveNn1Ply20(mv.afterRows, mv.lc, nextPiece, gravity, gamma,
-                                                *reg.nn, discountMode)
+                                                *reg.nn, discountMode, ctx.inputSpeed)
                             : 0.0;
       mv.nnQ2 = reg.hasNn() ? scoreMoveNn2Ply20(mv.afterRows, mv.lc, nextPiece, gravity, gamma,
-                                                *reg.nn, rngMode, discountMode)
+                                                *reg.nn, rngMode, discountMode, ctx.inputSpeed)
                             : 0.0;
       const double chosenNnQ = (ply >= 2) ? mv.nnQ2 : mv.nnQ1;
       if (mv.inTb) {
@@ -3241,6 +3303,7 @@ inline HttpRouteResult handleMoves(const std::map<std::string, std::string> &par
   json.reserve(512 + static_cast<size_t>(pl.count) * 420);
   json += "{\"board\":\"" + formatBoard200(rows) + "\"";
   json += ",\"playMode\":\"nb\"";
+  json += ",\"inputSpeed\":\"" + std::string(inputSpeedName(ctx.inputSpeed)) + "\"";
   json += ",\"piece\":" + std::to_string(curPiece);
   json += ",\"pieceChar\":\"";
   json.push_back(PIECE_CHARS[curPiece]);
@@ -3583,9 +3646,9 @@ inline HttpRouteResult handleStepDisagreement(const std::map<std::string, std::s
       }
       return out;
     }
-    const HybridMoveChoice20 h =
-        chooseHybridMove20(b, cp, np, gravity, gamma, (allowTb && reg.hasV3Tb()) ? reg.tb : nullptr,
-                           reg.hasNn() ? reg.nn : nullptr, margin, rngMode, outCfg, discountMode);
+    const HybridMoveChoice20 h = chooseHybridMove20(
+        b, cp, np, gravity, gamma, (allowTb && reg.hasV3Tb()) ? reg.tb : nullptr,
+        reg.hasNn() ? reg.nn : nullptr, margin, rngMode, outCfg, discountMode, ctx.inputSpeed);
     if (h.found) {
       out.found = true;
       out.rot = h.placement.rot;
@@ -3613,7 +3676,7 @@ inline HttpRouteResult handleStepDisagreement(const std::map<std::string, std::s
       if (mode == "tb-vs-eval") {
         const GameState gs = board20ToGameState(board, reqLevel, startLines, ctx.bc, ctx.aggro);
         const Eval2PlyResult ev =
-            chooseEval2PlyMove10Hz(gs, curP, nextP, ctx.bc, ctx.aggro, true, m1, m2);
+            chooseEval2PlyMove(gs, curP, nextP, ctx.bc, ctx.aggro, true, m1, m2);
         disagree = ev.hasMove
                    && (hyb.rot != ev.bestMove.rotationIndex
                        || hyb.x != ev.bestMove.x
@@ -3626,7 +3689,7 @@ inline HttpRouteResult handleStepDisagreement(const std::map<std::string, std::s
         const SimpleMove nnOnly = runPolicy(board, curP, nextP, curDas, false);
         const GameState gs = board20ToGameState(board, reqLevel, startLines, ctx.bc, ctx.aggro);
         const Eval2PlyResult ev =
-            chooseEval2PlyMove10Hz(gs, curP, nextP, ctx.bc, ctx.aggro, true, m1, m2);
+            chooseEval2PlyMove(gs, curP, nextP, ctx.bc, ctx.aggro, true, m1, m2);
         disagree = nnOnly.found
                    && ev.hasMove
                    && (nnOnly.rot != ev.bestMove.rotationIndex

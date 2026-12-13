@@ -214,6 +214,7 @@ private:
 struct StateGenConfig20 {
   RngMode rngMode = RngMode::Nes;
   int level = 19;
+  InputSpeed inputSpeed = InputSpeed::Hz10;
   double gamma = 0.995;
   int numGames = 30000;
   int maxPiecesPerGame = 500;
@@ -696,7 +697,7 @@ expandCoreSiblings20(const std::vector<std::pair<BoardKey, uint32_t>> &rawEntrie
           }
         } else {
           for (int c = 0; c < NUM_PIECES; ++c) {
-            findPlacements10Hz(board, tucks, c, gravity, pl);
+            findPlacements(board, tucks, c, gravity, pl, cfg.inputSpeed);
             if (pl.count == 0)
               continue;
 
@@ -1358,7 +1359,7 @@ inline std::vector<BoardKey> generateStateSetTbNn20(const StateGenConfig20 &cfg,
         const bool hasKey = encodeBoardKey(board.rows(), curKey, board.topNonEmptyRow);
         recorder.recordStep(hasKey, curKey);
 
-        findPlacements10Hz(board, curP, gravity, pl);
+        findPlacements(board, curP, gravity, pl, cfg.inputSpeed);
         if (pl.count == 0)
           break;
 
@@ -1374,7 +1375,8 @@ inline std::vector<BoardKey> generateStateSetTbNn20(const StateGenConfig20 &cfg,
           if (!nnActive)
             return rew;
           const bool topClear = ((rows[0] | rows[1] | rows[2]) & FULL_ROW_MASK) == 0U;
-          if (topClear || hasAnyLegalMove10Hz(Board20::fromRows(rows), nextP, gravity)) {
+          if (topClear
+              || hasAnyLegalMove(Board20::fromRows(rows), nextP, gravity, cfg.inputSpeed)) {
             outCont = std::max(0.0, static_cast<double>(nn->evalPiece(rows, nextP)));
           }
           return rew + disc.f[lc] * outCont;

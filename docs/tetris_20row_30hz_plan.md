@@ -1,0 +1,237 @@
+# Plan: 20-Row Level 19 30 Hz 0-Frame Next-Box Hybrid TB + NNUE (V(b, c))
+
+**Audience:** Engineering agents executing Phases EZ-0 through EZ-5.
+**Commit Tag Prefix:** `EZ-<phase>:` (e.g., `EZ-0:`, `EZ-1:`). Qualitative changes only — never put benchmark numbers in commit messages.
+**Goal:** Build, train, and evaluate a **30 Hz (`"X."`), 0-frame reaction time, stationary Level 19 Next-Box (NB)** Hybrid Tablebase + NNUE engine under `experimental/das_tablebase/`, testing the hypothesis that high-mobility clean-board play is an "easy" regime where the agent stays almost entirely in-TB or on clean near-TB boards that the distilled NNUE evaluates accurately (achieving near-optimal 0→230 play without the out-of-TB crisis bottleneck seen in 10 Hz DAS / NNB).
+
+Companion references:
+- [docs/universal_tb_training_strategy.md](universal_tb_training_strategy.md) — **Universal Tablebase & NNUE Training Strategy** (strict regime isolation, Step B0 scratch bootstrap, v3 256×64 standard loss, Universal Base Convergence U1, optional Universal Out-of-TB Curriculum U2, Pilot-First Scaling, Health Gates).
+- [docs/tetris_20row_tablebase_plan.md](tetris_20row_tablebase_plan.md) — **Section 0 Non-Negotiable Tablebase Training Invariants & Pre-Flight Checklist** (mandatory re-read before every CLI run).
+- [docs/mistakes_and_learnings.md](mistakes_and_learnings.md) — failure catalogue (margins, boundary cliffs, OOD probes, sampling traps, cost estimation).
+- [docs/time_estimation.md](time_estimation.md) — same-host throughput anchors, Rule 5 slice timing, and ±25% Merits/Demerits scoreboard.
+- [AGENTS.md](../AGENTS.md) — change discipline, verification matrix, mandatory 3-reviewer gate.
+
+---
+
+## 0. Mandatory Pre-Flight Checklist & 30 Hz Invariants
+
+Before proposing or launching any `generate_20row`, `solve_20row`, `train_nn_20row`, `harvest_out_of_tb_teacher_20row`, or `benchmark_20row` run, re-read **Section 0 of [docs/tetris_20row_tablebase_plan.md](tetris_20row_tablebase_plan.md#L13-L68)** and verify every applicable invariant plus the 30 Hz-specific rules below:
+
+1. **Strict `(inputSpeed, mode, level, γ)` isolation:** Never mix 10 Hz and 30 Hz tablebases, NNUEs, state sets (except noting that `.states.bin` is unlabeled — do **not** seed 30 Hz from 10 Hz states because height/mobility distributions differ sharply), or dig teachers. Binary headers must enforce `InputSpeed` equality at every load boundary.
+2. **No cold PerLine from V = 0 (always approach from below):** Start absolute-scratch PerLine training via Step B0 (converge same-regime PerPiece γ = 0.995 from V_out = 0, bridge once with α ≤ 1.0 such that the boundary payout lands **below** the target equilibrium — α · E_src − m ≤ E_target, i.e., Δ ≤ 0 — then converge unscaled matched PerLine rounds until |E_k − E_{k−1}| ≤ 0.15). Never benchmark a bridged TB; never use α > 1.0. *(Per [gamma_transfer_guide.md](gamma_transfer_guide.md) §2.1 & §6.1: α = 1.0 is ideal whenever E_src already sits slightly below E_target; α < 1.0 is used only when E_src > E_target so exits never overpay.)*
+3. **High-γ margin vs. burn-cost discipline:** At near-100% TRT, equilibrium value grows as $E[V(0)] \approx \frac{1}{1 - \gamma^4}$ (~17 Teq at γ = 0.985, ~25 at 0.990, ~50 at 0.995) while single-burn cost stays roughly constant at $c \approx 0.22$ Teq. Keep stationary solver margin $m \ge \max(\lceil 3 \times \text{valMAE} \rceil_{0.01}, \lceil \text{Messy p95} \rceil_{0.01})$ and enforce E_bound − m ≤ E_target, **and** explicitly inspect m / c, Soft-MC `steps`, and burn rate so proportional NNUE error scaling does not silently turn solver margin into a multi-burn cliff.
+4. **30 Hz-calibrated OOD probes:** At 30 Hz on Level 19, column-0 reachability extends to height 14 and column-9 to height 15 — so `clean_H12` and `clean_H14` are genuinely alive (unlike 10 Hz L19 where they are dead). Gate OOD monotonicity on the 30 Hz alive-to-dead ladder (`clean_H12` > `clean_H14` > `clean_H16` ≥ `clean_H18`, with `clean_H18` and `spire_H18` near/below 0).
+5. **`!fitsKey -> 0.0`, no silent clamping, and full post-solve gates:** Keep ≥ 10-hole continuation strictly 0.0 in solvers and state gen. After every solve verify unmasked `maxVBoard` (`holes == 0`, `maxV < theoreticalMax`), Soft-MC z ≤ 3.5, and non-collapsed Soft-MC `steps`.
+6. **Pilot-first & measured timings:** Never quote unmeasured 30 Hz solve/harvest/bench wall times without timing a small representative slice first ([docs/time_estimation.md](time_estimation.md) Rule 5), and log every ≥ 5m run on the Merits/Demerits scoreboard.
+7. **Strict `src/` isolation & seed hygiene:** Keep `git diff --stat -- src/` and `experimental/four_row_tablebase/` completely empty. Store all data under gitignored `experimental/das_tablebase/data/l19_30hz/`. Disjoint seeds: train 10,000,000+, validation 30,000,000, held-out test 700,000 (strictly untouched until Phase EZ-5). Wrap chained macOS runs in `caffeinate -ims zsh -c '...'`.
+
+---
+
+## 1. Locked Technical Design Decisions
+
+### 1.1 Scope, Hypothesis & Ruleset
+- **Play mode:** Next-Box (`PlayMode::NextBox`) only. Both current piece `c` and next piece `n` are known at spawn (frame 0). No-Next-Box 30 Hz is out of scope for this plan (though parameterizing `core_20row.hpp` makes it trivial later).
+- **Input speed & reaction time:** 30 Hz periodic tap timeline (`"X."`, period 2 frames, `dasCharge = -1`), **0-frame reaction time** (`reactionTime = 0`). No DAS charge state (K = 1), no mid-air reaction-time adjustment tree, no `solve_rt_20row`.
+- **Gravity & horizon:** Stationary Level 19 (`gravity = 2`, drops on odd frames `frameIndex & 1`).
+  - Note: in NTSC NES Tetris, starting on Level 19 stays on Level 19 through line 139 (`lines < 136` transition check in `getLevelAfterLineClears20`), increments level every 10 lines from 140..229 (20× through line 139, ramping 21×..29× across lines 140..229), and hits the Level 29 killscreen at line 230.
+  - This plan solves **stationary Level 19** only (no finite-horizon multi-slice solver) and evaluates it on:
+    1. **Headline metric:** Unconditional paired average NES score on **full NTSC Level 19 start 0→230 lines** (`--mode=full19`, exact 20×..29× scoring, stopping at 230 lines), alongside 230-line Goal %, TRT, TB Hit %, and `allOut` %.
+    2. **Secondary metrics:** Stationary Level 19 0→230 (flat 20×) and uncapped survival (`--uncapped-lines`, high `--max-pieces`) to quantify long-run death rate and true equilibrium score.
+- **Core hypothesis under test:** In high-mobility 30 Hz 0f NB play, does a 5M → 10M (→ 15M) TB + clean distilled NNUE stay almost entirely on clean in-TB / near-TB boards—yielding near-optimal 0→230 play with both a small 5M→10M/15M scaling tail *and* a small TB+NN vs. standalone-NN gap (unlike 10 Hz DAS NNB, where 5M→15M was flat because out-of-TB NN errors capped survival at ~93%)?
+
+### 1.2 Move Generation Spec (Option A — `fastMoveSearch("X.")` Parity)
+- **Locked fidelity:** Exact bit-for-bit parity with `src/backend/move_search.cpp::fastMoveSearch(gs, piece, "X.", moves)` (identical lock set to `src/backend/full_move_search.cpp` tap mode `dasCharge = -1, reactionTime = 0, timeline = "X."` for basic placements + depth-1 tucks/spins under `CAN_TUCK == 1`).
+  - Full frame-exact multi-tuck / delayed-spin BFS (Option B) is explicitly deferred; on clean 0-hole stacks Option A and Option B are virtually identical, and Option A preserves exact parity with StackRabbit's production `"X."` engine and tap playback.
+  - Soft-drop adds zero extra placements on Level 19 because Level 19 gravity is already 1 row every 2 frames.
+- **Parameterization (`core_20row.hpp`):**
+  - Introduce `enum class InputSpeed : uint8_t { Hz10 = 0U, Hz30 = 1U };` with helpers `inputSpeedName`, `parseInputSpeed`, `inputTimelinePeriod(InputSpeed)` (6 vs. 2), and `inputTimelineStr(InputSpeed)` (`"X....."` vs. `"X."`).
+  - Generalize `SHIFT_Y` lookup table to `SHIFT_Y_TABLE[2][4][2]` indexed by `[speed][gravity][initialY == -2]`.
+    - Check for `Hz30, gravity = 2`: `initialY = -1` gives `{0, -1, 0, 1, 2, 3, 4}`; `initialY = -2` (I-piece) gives `{0, -2, -1, 0, 1, 2, 3}`.
+  - Generalize `exploreHorizontally` / `runBasicSearch` / `findPlacements` / `hasAnyLegalMove` / `generateTransitions`:
+    - Keep existing `findPlacements10Hz` / `hasAnyLegalMove10Hz` / `generateTransitions10Hz` as thin inline wrappers delegating to `InputSpeed::Hz10` so all existing 10 Hz callers and tests remain unaffected and zero-overhead.
+    - **Cycle specialization correctness note:**
+      - For `Hz30` (`period = 2`) with `Gravity = 2` (L19): frame 0 = input only, frame 1 = gravity only — uniform 2-frame cycle with `DROPS_AFTER_INPUT = 1`.
+      - For `Hz30` with `Gravity = 1` (L29): frame 0 = input + 1 drop (before `emitDroppedPlacement`), frame 1 = 1 drop (`DROPS_AFTER_INPUT = 1`).
+      - For `Hz30` with `Gravity = 3` (L18): `lcm(2, 3) = 6`, so input and gravity collide on frame 2 (`isGravityFrame` varies per input step). **Do not** use a constant `DROPS_AFTER_INPUT` for `(Hz30, Gravity = 3)` — use a frame-exact loop matching `src/backend/move_search.cpp::exploreHorizontally` so all gravities `{1, 2, 3}` maintain 100% bit-exact parity.
+  - Verify `MAX_PLACEMENTS = 256` never truncates at 30 Hz (assert in debug builds and audit peak placement count in Phase EZ-0 & unit tests).
+
+### 1.3 Bellman Formulation & High-γ Dynamics
+- **Exact stationary Next-Box V(b, c) (`SRTBV003`, 7 floats/board):**
+  $$V(b, c) = \sum_{n=0}^{6} P_{\text{NES}}(n \mid c) \max_{a \in \text{Moves}_{30\text{Hz}}(b, c)} \Big[\, r(\text{lc}_a) + \delta(\text{lc}_a)\, V(b'_a, n) \,\Big]$$
+  - Reward: normalized NES Tetris-equivalents $r(0..4) = \{0, 1/30, 1/12, 1/4, 1.0\}$.
+  - Discount $\delta(\text{lc})$: PerPiece (γ) during Step B0 warmup; PerLine (`PER_LINE_STEP_TIEBREAK` $\cdot \gamma^{\text{lc}}$, with `PER_LINE_STEP_TIEBREAK = 0.9999`) for production solves.
+  - Out-of-TB boundary payoff (`fitsKey == true` only; ≥ 10 holes strictly 0.0):
+    $$B(b', n) = \max\!\big(0,\; \alpha \cdot \max(0, \hat{V}_{\text{NN}}(b', n)) - m\big), \quad \alpha \le 1.0$$
+  - Empty-board metric: $E[V(0)] = \sum_{c=0}^{6} \pi_{\text{NES}}(c)\, V(0, c)$.
+- **Solver adjustments (`solve_20row.cpp`, `solver_20row.hpp`):**
+  - Thread `InputSpeed` into `SolveConfig20`, `SoftBoundaryEval20`, `computeBellmanBackup20`, `solveTablebase20`, and `evaluateSoftBoundaryMc20`.
+  - Enable `--boundary-scale=F` in (0, 1.0] for Next-Box `SRTBV003` solves (currently restricted to NNB at [solve_20row.cpp](file:///Users/gregcannon/Documents/StackRabbit/experimental/das_tablebase/solve_20row.cpp#L448)) so Step B0's one-time downward PerPiece → PerLine bridge is supported natively.
+  - **High-γ convergence headroom:** At PerLine γ = 0.990–0.995, effective per-piece contraction is $\approx \gamma^{0.4} \approx 0.996\text{–}0.998$. Allow `--inner-sweeps` up to 400–600 (and confirm `--max-v-guard=500.0` stays well above E[V(0)] ≈ 50 Teq; `TERMINAL_MAX_PAYOFF = 2047.0` in `solver_20row.hpp` has >40× headroom).
+  - **Loss hyperparameter check at high γ:** Standard Universal Strategy loss (`--val-weight=3.0 --child-val-weight=3.0 --rank-weight=1.5 --huber-delta=0.25 --temp=0.35`) was calibrated at E ≈ 6–10 Teq. Keep defaults for the initial pilot, and inspect valMAE, Messy p95, and move-ranking top1 at γ ≥ 0.990 before changing any loss knob (if E = 25–50 makes Huber linear over almost all errors while burn advantage remains ~0.22 Teq, record empirically and A/B before modifying).
+
+### 1.4 Binary Format Tagging & Backwards Compatibility
+All existing 10 Hz artifacts must remain 100% loadable without re-generation, while any 10 Hz ↔ 30 Hz cross-pairing must fail loudly:
+
+| Format | Struct & Existing Reserved Field | 30 Hz Encoding | Validation Contract |
+|---|---|---|---|
+| `SRSTV002` (`.states.bin`) | Unchanged (`StatesHeaderV2`) | Unlabeled `BoardKey` set (stored in `data/l19_30hz/`) | Mode/speed-neutral; never reuse 10 Hz state sets for 30 Hz by convention. |
+| `SRTBV003` (`.tb.bin`) | `TablebaseHeaderV3::flags` (`uint32_t`, bit 0 = PerLine, bits 1..31 currently 0) | Add `TB_FLAG_INPUT_30HZ = 1U << 1`; helper `tbInputSpeed(hdr)` returns `Hz30` iff set, else `Hz10`. | Update `validateTbHeaderV3` mask to `TB_FLAG_DISCOUNT_PER_LINE \| TB_FLAG_INPUT_30HZ`. Every loader/CLI enforces `tb.inputSpeed() == expectedSpeed` (and `--init` / `--boundary-nn` / `--tb` speed match). |
+| `SRNNV001` (`.nn.bin`) | `TinyNnHeader::reserved` (`uint16_t` at offset 30, currently must be 0) | Split into `uint8_t inputSpeed` (offset 30: 0 = `Hz10`, 1 = `Hz30`) + `uint8_t reserved` (offset 31: must be 0). Preserves `sizeof(TinyNnHeader) == 32` and endian-safe zero-byte compatibility with all existing 10 Hz `.nn.bin` files. | `TinyDasNet::inputSpeed` populated on load/save; reject `inputSpeed > 1` or `reserved != 0`; update `offsetof` static asserts. Enforce `net.inputSpeed == tb.inputSpeed()` in `solve_20row`, `train_nn_20row` (`--guide-nn` / `--init-nn`), `generate_20row`, and `benchmark_20row`. |
+| `SRDIGT02` *(Tier B only)* | `OutOfTbTeacherHeader` flags/reserved | Tag `inputSpeed` only if Phase EZ-4 is triggered. | Reject cross-speed teacher datasets in `train_nn_20row`. |
+
+### 1.5 NNUE Architecture, 30 Hz Feature Caps & OOD Probes (`nnue_20row.hpp`)
+- **Architecture:** Standard Universal Strategy v3 256×64 (`--feature-version=3 --h1=256 --h2=64`, 335 inputs, 7 outputs, ~404 KB), cold-started on each U1 round, 1.0M clean decisions / 15k val decisions, 50 epochs (lr = 2e-3 → 5e-5), unified `--danger-frac=0.15`.
+- **Exact 30 Hz reachability caps:** Dispatch both v2 globals (`inaccLeft` / `inaccRight` at lines 537–541) and v3 suffix (`NN_V3_LEFT5_*`, `NN_V3_LEFTL_*`, `NN_V3_RIGHT4_*` at lines 223–233, 364–392) on `(inputSpeed, gravity)`:
+  - `V3_30HZ_L19_LEFT5_CAP[10]  = {14, 14, 15, 16, 17, 18, 19, 20, 20, 20}`
+  - `V3_30HZ_L19_LEFTL_CAP[10]  = {14, 15, 15, 16, 17, 18, 19, 20, 20, 20}`
+  - `V3_30HZ_L19_RIGHT4_CAP[10] = {20, 20, 20, 20, 20, 18, 17, 16, 15, 15}`
+  - For v2 globals `[240..268]`: when `inputSpeed == InputSpeed::Hz30`, derive `L19_30HZ_LEFT_CAP[5] = {14, 14, 15, 16, 17}` and `L19_30HZ_RIGHT_CAP[4] = {17, 16, 15, 15}` (preserving bit-exact 10 Hz values when `inputSpeed == InputSpeed::Hz10`).
+  - Also add 30 Hz caps for `GRAVITY_L18` and `GRAVITY_L29` computed directly from `src/backend/piece_ranges.cpp::getPieceRangeContext("X.", g, false)` and pin them in a unit test!
+  - `TinyDasNet::extractInputFeatures` passes `this->inputSpeed` automatically alongside `this->effectiveGravity()`.
+- **OOD probes (`printOodProbes`):**
+  - Keep existing 6 probes (`empty`, `clean_H12`, `clean_H14`, `clean_H16`, `3hole_H12`, `spire_H18`) and add `clean_H18` when `net.inputSpeed == InputSpeed::Hz30` (or unconditionally as a 7th probe), since at 30 Hz L19 `clean_H12` and `clean_H14` are alive while `clean_H16` is marginal and `clean_H18` is dead.
+
+### 1.6 Runtime Search, Benchmark Modes & Baselines (`benchmark_20row.cpp`, `eval_adapter.hpp`)
+- **Fast 0-frame TB+NNUE path:** `benchmark_20row.cpp` lines 423–455 already routes `SRTBV003` through `chooseHybridMove20` (pure `Board20`, zero `GameState` rebuild overhead). Thread `InputSpeed` into `chooseHybridMove20` and `UnifiedEngineConfig` / `TbNnPrecomputeOptions`.
+- **New `BenchMode::Full19` (`--mode=full19`):**
+  - Starts at `level = 19, lines = 0`, non-stationary (`stationary = false`), default `maxLines = 230` (killscreen stop at 230), using exact `getLevelAfterLineClears20` (stays L19 until line 140, increments 20..28 every 10 lines, hits L29 at 230) and exact `nesRawScore`.
+  - Records unconditional `scoreAt140`, `scoreAt220`, `scoreAt230`, 230-line Goal %, TRT, TB Hit %, `allOut` %, `ply3` %, `avgMaxH`, and wall ms/move.
+- **Apples-to-apples StackRabbit 30 Hz 0f baselines:**
+  - Parameterize `chooseEval2PlyMove` and `chooseProductionPrecomputeMove` in `eval_adapter.hpp` on `InputSpeed` (passing `"X."` into `BackendContexts`, `fastMoveSearch`, and `preparePrecomputeState`).
+  - Standard baselines on `full19` (seed 30,000,000, `--use-das=0`, `--reaction-time=0`, `--input-speed=30hz`, `--aggro=hyper`):
+    1. `eval2ply` (fast 2-ply heuristic, 0 playouts, HYPER burnCoef = −30),
+    2. `precompute` 49×2 b=20 (`--playout-count=49 --playout-length=2 --pruning-breadth=20`, HYPER),
+    3. `precompute` 200 ms b=-2 (after 7T calibration at `"X."` if needed, or fixed-budget equivalent 400×6 b=12, HYPER).
+- **Search depth diagnostics:** Evaluate each TB+NNUE pairing at:
+  - 1-ply / 2-ply OUT → TB2 (`--out-ply=2`),
+  - 3-ply allOut (`--out-ply=3 --out-ply3-mode=allout --out-top-k=6`),
+  - Standalone NNUE (`--nn` only, no TB).
+
+### 1.7 Data Layout, Footprint & Compute Budget
+- **Artifact directory:** `experimental/das_tablebase/data/l19_30hz/` (gitignored).
+- **Per-board memory/disk (`SRTBV003`, K16-Opt2c):**
+  - Solver RAM: ~168 B/board (5M = 0.84 GB, 15M = 2.52 GB, 30M = 5.04 GB — all fit comfortably on the 16 GB local Mac with `--policy-cache=disk` above 6M).
+  - Disk: `.states.bin` = 16 B/board (80 MB @ 5M, 240 MB @ 15M), `.tb.bin` = 44 B/board (220 MB @ 5M, 660 MB @ 15M), `.nn.bin` = 404 KB (v3 256×64).
+- **Wall-time discipline:** Exact 30 Hz throughput is **unmeasured** on this host (expect moderately slower per-board solve times than 10 Hz `solve_20row`'s 8–10m @ 5M local Mac due to higher branching factor and higher-γ inner-sweep counts). Measure a representative 1% slice / Phase EZ-0 microbench before quoting multi-stage schedules, and record measured 30 Hz rates in [docs/time_estimation.md](time_estimation.md).
+
+---
+
+## 2. Phased Implementation & Execution Plan
+
+### Phase EZ-0: 30 Hz Feasibility & Revisit-Rate Spike (`EZ-0:`)
+Measure real 30 Hz Level 19 revisit rates, height/hole distribution, K16-Opt2c coverage, and branching factor *before* modifying solver/trainer code.
+
+- [x] **Parameterize `phase0_spike.cpp` with `--timeline=STR` (default `"X....."`) and `--start-lines=N`:**
+  - Keep read-only against `src/backend/`. Added `--timeline=X.` validation, `goalGames`, `tetrisLines`, and `maxBranch` reporting. Compiled cleanly with `-O3 -std=c++17 -pthread -Wall -Wextra -Werror`.
+- [x] **Run 30 Hz Level 19 spike (`--timeline=X. --level=19 --start-lines=0 --max-lines=230 --stationary=0`):**
+  - 2k-game aggression screen (`eval2ply`, 0 playouts): `hyper` = 665,946 (52.2% goal, 49.1% 0h — over-greedy without playouts), `aggro` = 1,014,772 (79.4% goal, 74.3% 0h), `safe` = **1,091,829** (86.0% goal, 72.1% TRT, 79.2% 0h). Note: `eval2ply` Round-0 seed will use `--aggro=safe` (much cleaner seed states), while `precompute` baselines use `--aggro=hyper`.
+  - Full 25k-game spike (`safe`, 13.91M train moves / 4.91M unique boards, 1,000 disjoint test games, `data/l19_30hz/logs/ez0_spike.log`):
+    - Out-of-sample TB Hit Rate: 100k = 40.49% | 500k = 59.52% | 1M = 65.46% | 2.5M = 69.83% | 5M/ALL = **72.98%** (0-hole: **86.79%**; vs. 10 Hz L19 59.5% / L18 63.7%).
+    - Height stratification: H ≤ 8 = 61.77% (hit 82.09%), H = 9..12 = 32.08% (hit 65.56%), H = 13..15 = 5.22% (hit 23.53%), H ≥ 16 = 0.92%.
+    - Hole stratification: 0h = 79.49%, 1h = 5.60%, 2..4h = 6.20%, 5..9h = 6.79%, 10+h = 1.91%.
+    - K16-Opt2c coverage: **98.09%** of ALL moves, **99.89%** of revisited moves (99.92% @ 2.5M).
+    - `fastMoveSearch("X.")`: 308 ns/call, `avgBranch` = 23.1, `maxBranch` = 40 (< 256).
+- [x] **Phase EZ-0 Gate:** PASS — K16-Opt2c covers 98.09% of all / 99.89% of revisited moves, `maxBranch` = 40 ≪ 256, and 72.98% hit rate from heuristic play alone strongly supports 5M → 10M scaling.
+
+---
+
+### Phase EZ-1: Tier-A 30 Hz Engine, Format Tagging, Features & Verification (`EZ-1:`)
+Wire `InputSpeed` cleanly across the 0-frame NB pipeline in small, independently revertible steps.
+
+- [x] **Step 1.1 — Core 30 Hz physics (`core_20row.hpp`, `eval_adapter.hpp`):**
+  - Add `InputSpeed` enum (`Hz10`, `Hz30`), generalized `SHIFT_Y_TABLE`, `findPlacements(..., InputSpeed)`, `hasAnyLegalMove(..., InputSpeed)`, and `generateTransitions(..., InputSpeed)` (keeping `*10Hz` inline wrappers).
+  - Implement uniform fast path for `(Hz30, Gravity ∈ {1, 2})` and frame-exact loop for `(Hz30, Gravity = 3)`.
+  - Parameterize `BackendContexts::make(InputSpeed)`, `chooseEval2PlyMove`, `chooseEval1PlyMove`, and `chooseProductionPrecomputeMove` in `eval_adapter.hpp`.
+- [x] **Step 1.2 — Binary format tagging & NNUE features (`tablebase_io_20row.hpp`, `nnue_20row.hpp`):**
+  - Add `TB_FLAG_INPUT_30HZ` to `TablebaseHeaderV3::flags`, update `validateTbHeaderV3` / `writeTablebaseV3`, and expose `inputSpeed()` on `MappedDasTablebase` & `IndexedDasTablebase`.
+  - Split `TinyNnHeader::reserved` into `uint8_t inputSpeed` + `uint8_t reserved`; update `TinyDasNet::save` / `loadImpl` and validate `inputSpeed <= 1 && reserved == 0` (rejecting 30 Hz on NNB/FH/multi-bucket formats).
+  - Add exact 30 Hz L18/L19/L29 reachability caps to `nnue_20row.hpp` (both v2 globals and v3 suffix), thread `InputSpeed` through `extractNnFeatures20`, `computeBatchSliceLossAndGrad`, `evaluateNnOnDecisions*`, `anyPieceHasLegalMove`, `bestReplyNn*`, `chooseHybridMove20`, `sampleDistillDataset20`, and add `clean_H18` to `printOodProbes`.
+- [x] **Step 1.3 — Solver, state-gen, trainer & benchmark CLIs:**
+  - `solver_20row.hpp` + `solve_20row.cpp`: add `--input-speed=10hz|30hz` (auto-inherited via shared `das::cli::InputSpeedResolver` from `--init` / `--boundary-nn` / `--in`, erroring on any mismatch), stamp `TB_FLAG_INPUT_30HZ`, thread into `NnSoftBoundaryEval20` & `evaluateSoftBoundaryMC20`, and enable `--boundary-scale` (≤ 1.0, mutually exclusive with `--boundary-ply=2`) for NB `SRTBV003`.
+  - `state_gen_20row.hpp` + `generate_20row.cpp`: add `--input-speed=10hz|30hz` (validated against `--tb`, `--nn`, and `--merge`), thread into `--seed-eval` and on-policy `SRTBV003` rollouts.
+  - `train_nn_20row.cpp`: inherit `inputSpeed` from `SRTBV003` `--tb`, enforce match on `--guide-nn` / `--init-nn`, stamp `TinyDasNet::inputSpeed`, and pass `inputSpeed` into `sampleDistillDataset20` and `trainTinyDasNet`.
+  - `das_engine_20row.hpp`, `tbnn_precompute_adapter.hpp`, `benchmark_20row.cpp`: add `--input-speed=10hz|30hz` (auto-detected & mismatch-checked against `--tb`/`--nn`), add `BenchMode::Full19` (`--mode=full19`, `level=19, startLines=0, default maxLines=230`), wire `"X."` + `dasCharge = -1, reactionTime = 0` defaults into `eval2ply` / `precompute` / `tbnn-precompute`, and optimize `rt=0` in `tbnn_precompute_adapter.hpp`.
+  - `inspector_routes.hpp`, `inspector_server.cpp`: auto-detect `InputSpeed` from loaded `SRTBV003`/`SRNNV001` (rejecting cross-speed pairings), initialize `BackendContexts::make(inputSpeed)`, thread `inputSpeed` through `findPlacements`, `chooseEval2PlyMove`, and `UnifiedEngineConfig`, and display input speed in the startup log, `/ping`, `/state-info`, and `/moves`.
+- [x] **Step 1.4 — Unit tests, verification matrix & mandatory 3-reviewer gate:**
+  - Added 30 Hz parity, v3 cap parity, header/cross-speed rejection, H1 train/eval feature-speed parity, tiny 30 Hz MPI 1T==4T + Soft-MC + `--boundary-scale` + NNUE distill + Inspector + `Full19` tests in `das_tb_test.cpp` (57/57 test cases, 11,821,017/11,821,017 assertions PASS).
+  - Full verification passed: `npm run format_cpp` (drift reverted), `-Wall -Wextra -Werror` + `-DNDEBUG -fsyntax-only` on all modified binaries, `./build/das_tb_test`, `npm run cpp_test_unit` (85/85), `npm run precompute_static_lint` (0), `git diff --stat -- src/` empty.
+  - **Parallel 3-Reviewer Sign-Off (Logic, Perf & Scale, Readability):** all HIGH/MEDIUM findings fixed and re-verified before Phase EZ-2.
+    - [x] Logic Reviewer: **SIGNED OFF** (caught H1 `extractNnFeatures20` missing `net.inputSpeed` in 4 train/val calls, M1 `--merge` speed check, M2 NNB `inputSpeed` guard, L1–L5 — all fixed + H1/M2 pinned by unit tests).
+    - [x] Perf & Scale Reviewer: **SIGNED OFF** (0 HIGH; fixed M1 `rt=0` duplicate `fullMoveSearch` & 7× redundant ply-2/3 work in `tbnn_precompute_adapter.hpp`; verified 0-byte struct widening and branchless ARM64 codegen).
+    - [x] Readability Reviewer: **SIGNED OFF** (0 HIGH; fixed M1 `chooseEval2PlyMove`/`chooseEval1PlyMove` naming, M2 `NnSoftBoundaryEval20` mutual-exclusion guard/comments, M3 shared `InputSpeedResolver` in `cli_utils_20row.hpp`, M4 `phase0_spike.cpp` `--help` & strict parsing, M5 `benchmark_20row.cpp` `--help` docs, L1–L5).
+
+---
+
+### Phase EZ-2: 5M Pilot, Step B0 Bootstrap & γ Bracket (`EZ-2:`)
+Run the full stationary pipeline at 5M locally on the 16 GB Mac, measure real 30 Hz timings, and bracket γ empirically on 230-line `full19` games.
+
+- [ ] **Step 2.1 — Benchmark 30 Hz 0f StackRabbit baselines (seed 30,000,000, `full19` 0→230, `--aggro=hyper`):**
+  - Run paired 2,000-game `eval2ply` (`--input-speed=30hz --mode=full19 --aggro=hyper`) and 500–1,000-game `precompute` (`--input-speed=30hz --use-das=0 --reaction-time=0 --aggro=hyper`, 49×2 b=20 and 200 ms b=-2 or calibrated fixed budget) as ground-truth reference ceilings.
+- [ ] **Step 2.2 — Round 0 seed state set (`r0_5m.states.bin`):**
+  - Generate 5M pure visits ≥ 2 states via `generate_20row --seed-eval --input-speed=30hz --level=19 --max-lines=230 --aggro=safe --target-boards=5000000 --min-boards=5000000 --max-boards=5000000 --min-visits=2 --epsilon=0.10` (`--aggro=safe` per EZ-0 screen: 79.2% 0-hole vs. 49.1% for 0-playout `hyper`). Drop `eval.cpp` afterward.
+  - Time a 1% slice of `solve_20row` (30 Hz 5M) first and log measured throughput in [docs/time_estimation.md](time_estimation.md).
+- [ ] **Step 2.3 — Step B0 (PerPiece γ = 0.995 warmup → one-time bridge from below into PerLine):**
+  - Converge PerPiece γ = 0.995: `pp_r0` (hard V_out = 0) → cold v3 256×64 distill (1.0M dec, 50 ep) → refresh states (`--merge-mode=compete`) → `pp_r1..r2` soft MPI (m ≥ max(3×valMAE, Messy p95)) until E[V_pp(0)] stabilizes (~20 Teq). Verify all Section 4 health gates at every round.
+  - Bridge once (α ≤ 1.0, ensuring α · E_pp − m ≤ E_target_est so the bridge approaches from below: α = 1.0 directly into PerLine γ = 0.990 [~25 Teq], or α < 1.0 if bridging into γ = 0.985 [~17 Teq]), then run ≥ 1–2 matched unscaled (α = 1.0) PerLine rounds (`--merge-mode=compete`, cold v3 256×64 distill) until |E_k − E_{k−1}| ≤ 0.15.
+- [ ] **Step 2.4 — 5M γ bracket (0.975 / 0.985 / 0.990 / 0.995):**
+  - Reuse the converged 5M `.states.bin` across bracket candidates; run clean same-regime U1 convergence for each γ per [universal_tb_training_strategy.md](universal_tb_training_strategy.md) §5 (or, only with explicit human approval per [gamma_transfer_guide.md](gamma_transfer_guide.md) §6.1, sweep upward in γ using unscaled α = 1.0 from each lower converged net followed by matched rounds). Use identical v3 256×64 recipe across all points, checking m / c, Soft-MC z & `steps`, `maxVBoard`, and 30 Hz OOD monotonicity on every candidate.
+  - If the optimum lands on an endpoint (0.975 on the low end or 0.995 on the high end), extend one step (e.g., 0.965 or 0.997); if adjacent points diverge sharply in TRT/survival, bisect while still at 5M.
+  - Evaluate all bracket winners on paired 2,000-game `full19` (seed 30,000,000, 0→230) + 500-game uncapped survival:
+    - Sweep runtime `--out-margin` separately from solver margin.
+    - Measure 2-ply OUT → TB2, 3-ply allOut (k = 6), and **standalone NNUE (`--nn` only)** to directly measure how much of 30 Hz play the distilled NN captures without the TB.
+- [ ] **Phase EZ-2 Gate:** Lock winning γ*, log all ≥ 5m jobs in [docs/time_estimation.md](time_estimation.md), and inspect death traces + TB hit rate + TB+NN vs. standalone-NN gap + 2-ply vs. 3-ply gap to size Phase EZ-3.
+
+---
+
+### Phase EZ-3: Capacity Scaling (5M → 10M → 15M) & Hypothesis Test (`EZ-3:`)
+Directly test whether scaling TB capacity (5M → 10M, and optionally 15M) improves score/survival in high-mobility 30 Hz NB play, and quantify how close the distilled NN alone gets to the full TB+NN hybrid.
+
+- [ ] **Step 3.1 — Grow state set to 10M (`--merge-mode=pin`):**
+  - Grow winning γ* 5M `.states.bin` to 10M pure visits ≥ 2 (`--merge-mode=pin`, < 94M raw uniques/pass; verify `sibFill == 0`).
+  - Run same-regime U1 convergence at 10M (`--policy-cache=disk` on 16 GB Mac) with matched v3 256×64 cold distillation until |E_k − E_{k−1}| ≤ 0.15; if TB hit rate < 96% after policy shift, run one `--merge-mode=compete` refresh + re-solve.
+  - Pass all Section 4 health gates (`maxVBoard`, Soft-MC z & `steps`, 30 Hz OOD probes).
+- [ ] **Step 3.2 — Controlled 5M vs. 10M paired readout (seed 30,000,000, 5,000g `full19` + 500g uncapped):**
+  - Compare 5M vs. 10M across 2-ply OUT → TB2, 3-ply allOut, and standalone NNUE (unconditional mean ± SE, median, p90, 230l Goal %, TRT, TB Hit %, allOut %, uncapped mean lines/score).
+- [ ] **Step 3.3 — Optional 15M scaling probe (gated):**
+  - Run 10M → 15M (`--merge-mode=pin`) if 5M → 10M shows a meaningful score/survival/hit-rate lift; skip if 5M → 10M is already saturated at ≥ 99.5% Goal and flat score.
+- [ ] **Phase EZ-3 Decision Gate for Phase EZ-4 (U2 Dig Curriculum):**
+  - **Skip Phase EZ-4** (proceed straight to Phase EZ-5) if the best scaled TB+NN already meets **all three**: TB hit rate ≥ 97.0%, 230-line Goal ≥ 99.5%, and 2-ply vs. 3-ply allOut gap ≤ 5,000 points.
+  - **Execute Phase EZ-4** if any of those three thresholds is missed (indicating out-of-TB NN quality is still a meaningful bottleneck).
+
+---
+
+### Phase EZ-4 (Conditional): Tier-B `SRTBV003` Out-of-TB Dig Curriculum (`EZ-4:`)
+*Execute only if triggered by the Phase EZ-3 gate.*
+
+- [ ] **Step 4.1 — Wire `SRTBV003` + `InputSpeed` into U2 teacher tooling:**
+  - `out_of_tb_teacher_20row.hpp`: add `inputSpeed` field to `OutOfTbTeacherHeader` (strictly matched against `SRTBV003` TB) and add 0-frame `SRTBV003` exact 2-ply / 3-ply beam Bellman labeler (simpler than `SRTBV004` — no RT phantom collapse).
+  - `harvest_out_of_tb_teacher_20row.cpp` & `dig_benchmark_20row.cpp`: lift `SRTBV003` rejection, add `SRTBV003` 0-frame harvest + 500-board held-out 30 Hz Dig Suite (seed 50,000,000).
+  - `train_nn_20row.cpp`: enable `--out-of-tb-teacher` mixing for `SRTBV003` with strict `inputSpeed` validation.
+  - Add unit tests (1T == MT harvest parity, `SRTBV003` teacher round-trip, cross-speed rejection) and pass parallel **3-reviewer sign-off** (Logic, Perf & Scale, Readability).
+- [ ] **Step 4.2 — Run full Universal Out-of-TB Curriculum (U2, Steps 1–8):**
+  - Execute all 8 steps end-to-end from [universal_tb_training_strategy.md](universal_tb_training_strategy.md#L110-L125) on the converged 10M/15M `SRTBV003` TB (R1 12k seed 60M cold 40 ep `--out-of-tb-frac=0.30` → R2 12k seed 61M warm 25 ep `--out-of-tb-frac=0.30` → R3 16k seed 62M warm 25 ep `--out-of-tb-frac=0.25` → calibration polish 30–35 ep `--out-of-tb-frac=0.05–0.10` → final TB re-solve + matched 20 ep polish).
+  - Check 30 Hz Dig Suite + OOD monotonicity after every training step; refresh states via `--merge-mode=compete` if hit rate drops below 96%.
+
+---
+
+### Phase EZ-5: Held-Out Verification & Retrospective (`EZ-5:`)
+- [ ] **Untouched held-out benchmark (seed 700,000, never tuned on):**
+  - 2,000 paired `full19` (0→230) games + 500 uncapped games comparing:
+    - Final 30 Hz TB + NNUE (2-ply OUT → TB2 and 3-ply allOut),
+    - Final standalone 404 KB 30 Hz NNUE,
+    - 5M vs. 10M (and 15M if run) scaling ladder,
+    - Production StackRabbit 30 Hz 0f (`eval2ply`, 49×2 b=20, 200 ms b=-2).
+- [ ] **Write human-facing retrospective (`docs/tetris_20row_30hz_retrospective.md`):**
+  - Follow `AGENTS.md` retrospective guidelines (glossary per major section, explain *what* and *why*, abbreviation hygiene, full quantitative tables, explicit comparison against the 10 Hz DAS / NNB findings).
+- [ ] **Update living project docs:** Update [docs/project_overview.md](project_overview.md) and [docs/time_estimation.md](time_estimation.md) (and [docs/mistakes_and_learnings.md](mistakes_and_learnings.md) if any new durable lesson emerged).
+
+---
+
+## 3. File Touch Map & Verification Matrix
+
+| Scope | Files Touched | Required Checks |
+|---|---|---|
+| **Phase EZ-0** | `experimental/das_tablebase/phase0_spike.cpp` | `-Wall -Wextra -Werror`, verify `git diff --stat -- src/` empty |
+| **Phase EZ-1** | `core_20row.hpp`, `tablebase_io_20row.hpp`, `nnue_20row.hpp`, `eval_adapter.hpp`, `solver_20row.hpp`, `solve_20row.cpp`, `state_gen_20row.hpp`, `generate_20row.cpp`, `train_nn_20row.cpp`, `das_engine_20row.hpp`, `tbnn_precompute_adapter.hpp`, `benchmark_20row.cpp`, `inspector_routes.hpp`, `inspector_server.cpp`, `das_tb_test.cpp` *(all under `experimental/das_tablebase/`)* | `npm run format_cpp` (revert drift), `-Wall -Wextra -Werror`, `-DNDEBUG -fsyntax-only`, `./build/das_tb_test` (incl. 30 Hz parity & cross-speed guards), `npm run cpp_test_unit`, `npm run precompute_static_lint`, `git diff --stat -- src/` empty, parallel 3-reviewer sign-off |
+| **Phase EZ-4** *(conditional)* | `out_of_tb_teacher_20row.hpp`, `harvest_out_of_tb_teacher_20row.cpp`, `dig_benchmark_20row.cpp`, `train_nn_20row.cpp`, `das_tb_test.cpp` | Same verification matrix + 1T == MT harvest determinism + parallel 3-reviewer sign-off |
+| **Untouched** | `src/**`, `experimental/four_row_tablebase/**`, `solve_rt_20row*`, `solve_fh_20row*`, `das_rt_move_gen*` | Verify clean `git status` |

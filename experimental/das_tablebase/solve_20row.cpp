@@ -1,7 +1,7 @@
-// solve_20row.cpp — Unified Stationary 20-row 10 Hz MPI solver CLI (Next-Box SRTBV003 and
-// No-Next-Box SRTBN002).
+// solve_20row.cpp — Unified Stationary 20-row MPI solver CLI (Next-Box SRTBV003 [10Hz/30Hz] and
+// No-Next-Box SRTBN002 [10Hz]).
 // Supports Hard-Boundary and Frozen-NN Soft-Boundary MPI (v2/v3), warm-start (--init /
-// --init-scale), --boundary-scale in (0, 1.0] (NNB), auto/ram/disk policy caching, unmasked
+// --init-scale), --boundary-scale in (0, 1.0], auto/ram/disk policy caching, unmasked
 // maxVBoard inspection, and automatic Soft-Boundary Monte Carlo verification.
 
 #include "cli_utils_20row.hpp"
@@ -33,14 +33,16 @@ void printUsage(FILE *stream, const char *prog) {
       "  --init-scale=F                Warm-start value multiplier > 0 (default 1.0; needs "
       "--init)\n"
       "  --level=19|18                 Stationary level (default 19)\n"
+      "  --input-speed=10hz|30hz       Input speed (default 10hz; auto-inherited from SRTBV003 /\n"
+      "                                SRNNV001 inputs; 30hz is nb-only)\n"
       "  --rng=nes|uniform             RNG mode (default nes)\n"
       "  --gamma=F                     Discount factor in (0, 1] (default 0.995)\n"
       "  --discount-mode=piece|line    Per-piece or per-line discount (default piece)\n"
       "  --boundary-nn=PATH            Frozen SRNNV001 (nb) or SRNNN002 (nnb) soft-boundary NNUE\n"
       "  --boundary-margin=F           Conservative soft-boundary subtraction (default 0.6;\n"
       "                                needs --boundary-nn)\n"
-      "  --boundary-scale=F            (nnb only) Boundary NNUE multiplier in (0, 1.0] (default\n"
-      "                                1.0; needs --boundary-nn)\n"
+      "  --boundary-scale=F            Boundary NNUE multiplier in (0, 1.0] (default 1.0; needs\n"
+      "                                --boundary-nn; incompatible with --boundary-ply=2)\n"
       "  --boundary-ply=1|2            (nb only) Soft-boundary eval depth (default 1;\n"
       "                                needs --boundary-nn)\n"
       "  --boundary-allow-cross-level  (nnb only) Allow level mismatch instead of erroring;\n"
@@ -88,6 +90,8 @@ int main(int argc, char **argv) {
   std::string boundaryNnPath;
   bool hasPlayMode = false;
   das::PlayMode playMode = das::PlayMode::NextBox;
+  bool hasInputSpeed = false;
+  das::InputSpeed cliInputSpeed = das::InputSpeed::Hz10;
   double boundaryMargin = 0.6;
   double boundaryScale = 1.0;
   int boundaryPly = 1;
@@ -187,6 +191,17 @@ int main(int argc, char **argv) {
         fprintf(stderr, "Error: invalid --level (expected 18 or 19)\n");
         return 1;
       }
+      continue;
+    }
+    if (tryPrefix(arg, "--input-speed=", val)) {
+      if (!markUniqueFlag(seenFlags, "--input-speed")) {
+        return 1;
+      }
+      if (!das::parseInputSpeed(val, cliInputSpeed)) {
+        fprintf(stderr, "Error: invalid --input-speed (expected 10hz or 30hz)\n");
+        return 1;
+      }
+      hasInputSpeed = true;
       continue;
     }
     if (tryPrefix(arg, "--gamma=", val)) {
@@ -348,10 +363,16 @@ int main(int argc, char **argv) {
     return 1;
   }
 
-  // Fail-fast 8-byte magic inspection & orthogonal play-mode resolution across all inputs.
+  // Fail-fast 8-byte magic inspection & orthogonal play-mode / input-speed resolution across
+  // inputs.
   bool hasResolvedMode = hasPlayMode;
   das::PlayMode resolvedMode = playMode;
   const char *modeSource = hasPlayMode ? "--play-mode" : nullptr;
+  InputSpeedResolver speedResolver{};
+  if (hasInputSpeed) {
+    speedResolver.checkOrAdopt(cliInputSpeed, "--input-speed");
+  }
+  bool inIsTbV3 = false;
 
   {
     const std::string inMagic = das::peekFileMagic(inPath);
@@ -364,10 +385,17 @@ int main(int argc, char **argv) {
                             "--in (SRTBN002)")) {
         return 1;
       }
+      if (!speedResolver.checkOrAdopt(das::InputSpeed::Hz10, "--in (SRTBN002)")) {
+        return 1;
+      }
     } else if (magicMatches(inMagic, das::TABLEBASE_V3_MAGIC)
                || magicMatches(inMagic, das::TABLEBASE_V4_MAGIC)) {
+      inIsTbV3 = magicMatches(inMagic, das::TABLEBASE_V3_MAGIC);
       if (!checkOrAdoptMode(hasResolvedMode, resolvedMode, modeSource, das::PlayMode::NextBox,
                             "--in (SRTBV003/SRTBV004)")) {
+        return 1;
+      }
+      if (!inIsTbV3 && !speedResolver.checkOrAdopt(das::InputSpeed::Hz10, "--in (SRTBV004)")) {
         return 1;
       }
     } else if (!magicMatches(inMagic, das::STATES_V2_MAGIC)) {
@@ -443,14 +471,20 @@ int main(int argc, char **argv) {
     fprintf(stderr, "Error: --boundary-ply is only supported in Next-Box mode (--play-mode=nb)\n");
     return 1;
   }
-  if (playMode == das::PlayMode::NextBox && hasBoundaryScale) {
-    fprintf(stderr,
-            "Error: --boundary-scale is only supported in No-Next-Box mode (--play-mode=nnb)\n");
+  if (playMode == das::PlayMode::NextBox && hasBoundaryScale && boundaryPly == 2) {
+    fprintf(stderr, "Error: --boundary-scale cannot be combined with --boundary-ply=2\n");
     return 1;
   }
   if (playMode == das::PlayMode::NextBox && allowCrossLevelBoundary) {
     fprintf(stderr, "Error: --boundary-allow-cross-level is only supported in No-Next-Box mode "
                     "(--play-mode=nnb)\n");
+    return 1;
+  }
+  if (playMode == das::PlayMode::NoNextBox
+      && speedResolver.hasResolved
+      && speedResolver.speed != das::InputSpeed::Hz10) {
+    fprintf(stderr, "Error: --input-speed=30hz is only supported in Next-Box mode "
+                    "(--play-mode=nb)\n");
     return 1;
   }
 
@@ -475,6 +509,14 @@ int main(int argc, char **argv) {
     if (boundaryNn.rngMode != cfg.rngMode) {
       fprintf(stderr, "Error: --boundary-nn rng (%s) does not match solver --rng (%s)\n",
               das::rngModeName(boundaryNn.rngMode), das::rngModeName(cfg.rngMode));
+      return 1;
+    }
+    if (!speedResolver.checkOrAdopt(boundaryNn.inputSpeed, "--boundary-nn")) {
+      return 1;
+    }
+    if (playMode == das::PlayMode::NoNextBox && speedResolver.speed != das::InputSpeed::Hz10) {
+      fprintf(stderr, "Error: --boundary-nn input-speed (%s) is not supported in NNB mode\n",
+              das::inputSpeedName(speedResolver.speed));
       return 1;
     }
     if (!das::nnLevelMatches(boundaryNn, cfg.level)) {
@@ -645,7 +687,18 @@ int main(int argc, char **argv) {
     return 0;
   }
 
-  // Next-Box stationary 0-frame 10 Hz MPI mode (SRTBV003).
+  // Next-Box stationary 0-frame MPI mode (SRTBV003, 10Hz or 30Hz).
+  if (inIsTbV3) {
+    das::MappedDasTablebase inTbHdr;
+    if (!inTbHdr.open(inPath, &err)) {
+      fprintf(stderr, "Error inspecting --in SRTBV003 header: %s\n", err.c_str());
+      return 1;
+    }
+    if (!speedResolver.checkOrAdopt(inTbHdr.inputSpeed(), "--in (SRTBV003)")) {
+      return 1;
+    }
+  }
+
   std::vector<das::BoardKey> keys;
   if (!das::loadInputBoardKeysAnyFormat(inPath, keys, &err)) {
     fprintf(stderr, "Error loading --in: %s\n", err.c_str());
@@ -665,10 +718,13 @@ int main(int argc, char **argv) {
               das::rngModeName(cfg.rngMode));
       return 1;
     }
-    printf("Warm-start TB: %s (%llu boards, %s, gamma=%.5f, E[V(0)]=%.5f, scale=%.4f)\n",
+    if (!speedResolver.checkOrAdopt(initTb.inputSpeed(), "--init (SRTBV003)")) {
+      return 1;
+    }
+    printf("Warm-start TB: %s (%llu boards, %s, %s, gamma=%.5f, E[V(0)]=%.5f, scale=%.4f)\n",
            initPath.c_str(), static_cast<unsigned long long>(initTb.size()),
-           das::discountModeName(initTb.discountMode()), initTb.gamma(), initTb.emptyBoardValue(),
-           cfg.initScale);
+           das::inputSpeedName(initTb.inputSpeed()), das::discountModeName(initTb.discountMode()),
+           initTb.gamma(), initTb.emptyBoardValue(), cfg.initScale);
     if (initTb.discountMode() != cfg.discountMode) {
       fprintf(stderr, "Note: warm-start TB discount mode (%s) differs from CLI (%s)\n",
               das::discountModeName(initTb.discountMode()),
@@ -676,13 +732,16 @@ int main(int argc, char **argv) {
     }
   }
 
+  cfg.inputSpeed = speedResolver.resolvedOrDefault();
+
   if (useSoft) {
-    printf("Soft-Boundary NNUE: %s (v%u, %dx%d, margin=%.3f, ply=%d)\n", boundaryNnPath.c_str(),
-           boundaryNn.featureVersion, boundaryNn.h1, boundaryNn.h2, boundaryMargin, boundaryPly);
+    printf("Soft-Boundary NNUE: %s (v%u, %dx%d, %s, margin=%.3f, scale=%.4f, ply=%d)\n",
+           boundaryNnPath.c_str(), boundaryNn.featureVersion, boundaryNn.h1, boundaryNn.h2,
+           das::inputSpeedName(boundaryNn.inputSpeed), boundaryMargin, boundaryScale, boundaryPly);
   }
 
-  printf("Solving NB SRTBV003 L%d (%s, gamma=%.5f [%s], tol=%.1e, cache=%s, threads=%d)...\n",
-         cfg.level, das::rngModeName(cfg.rngMode), cfg.gamma,
+  printf("Solving NB SRTBV003 L%d (%s, %s, gamma=%.5f [%s], tol=%.1e, cache=%s, threads=%d)...\n",
+         cfg.level, das::inputSpeedName(cfg.inputSpeed), das::rngModeName(cfg.rngMode), cfg.gamma,
          das::discountModeName(cfg.discountMode), cfg.tolerance,
          das::policyCacheModeName(cfg.policyCacheMode), cfg.numThreads);
   fflush(stdout);
@@ -692,7 +751,9 @@ int main(int argc, char **argv) {
   if (useSoft) {
     softBound.net = &boundaryNn;
     softBound.margin = boundaryMargin;
+    softBound.scale = boundaryScale;
     softBound.gravity = das::getGravity20(cfg.level);
+    softBound.inputSpeed = cfg.inputSpeed;
     softBound.gamma = cfg.gamma;
     softBound.discountMode = cfg.discountMode;
     softBound.rngMode = cfg.rngMode;
@@ -717,7 +778,8 @@ int main(int argc, char **argv) {
   hdr.lineCount = 0U;
   hdr.reactionTimeFrames = 0U;
   hdr.flags =
-      (cfg.discountMode == das::DiscountMode::PerLine) ? das::TB_FLAG_DISCOUNT_PER_LINE : 0U;
+      ((cfg.discountMode == das::DiscountMode::PerLine) ? das::TB_FLAG_DISCOUNT_PER_LINE : 0U)
+      | ((cfg.inputSpeed == das::InputSpeed::Hz30) ? das::TB_FLAG_INPUT_30HZ : 0U);
   hdr.gamma = cfg.gamma;
   hdr.emptyBoardValue = res.emptyBoardValue;
   hdr.bellmanResidual = res.bellmanResidual;

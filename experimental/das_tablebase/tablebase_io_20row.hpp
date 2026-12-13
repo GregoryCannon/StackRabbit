@@ -40,6 +40,8 @@ inline constexpr char NNB_TB_MAGIC[8] = {'S', 'R', 'T', 'B', 'N', '0', '0', '2'}
 inline constexpr uint32_t KEY_ENCODING_K16_OPT2C = 1U;
 inline constexpr uint32_t REWARD_MODE_NORM_TETRIS = 0U;
 inline constexpr uint32_t TB_FLAG_DISCOUNT_PER_LINE = 1U;
+inline constexpr uint32_t TB_FLAG_INPUT_30HZ = 1U << 1;
+inline constexpr uint32_t TB_V3_FLAGS_MASK = TB_FLAG_DISCOUNT_PER_LINE | TB_FLAG_INPUT_30HZ;
 inline constexpr uint32_t TB_V4_MOVE_SLOW_TAPS = 1U << 0;
 inline constexpr uint32_t TB_V4_MOVE_POLE_VAULTS = 1U << 1;
 inline constexpr uint32_t TB_V4_MOVE_QUICKTAPS = 1U << 2;
@@ -72,7 +74,7 @@ struct TablebaseHeaderV3 {
   uint32_t level;              // 18, 19, or 29
   uint32_t lineCount;          // 0 = stationary
   uint32_t reactionTimeFrames; // 0 for standard V(b, c)
-  uint32_t flags;              // Bit 0: TB_FLAG_DISCOUNT_PER_LINE; bits 1..31 reserved (0)
+  uint32_t flags;              // Bit 0: PerLine; Bit 1: 30 Hz input; bits 2..31 reserved (0)
   double gamma;                // Discount factor in (0, 1]
   double emptyBoardValue;      // E[V(0, c)] under rngMode, or MISSING_BOARD_VALUE
   double bellmanResidual;
@@ -309,7 +311,7 @@ inline bool validateTbHeaderV3(const TablebaseHeaderV3 &hdr, uint64_t payloadByt
   }
   if (hdr.rngMode > 1U
       || hdr.rewardMode != REWARD_MODE_NORM_TETRIS
-      || (hdr.flags & ~TB_FLAG_DISCOUNT_PER_LINE) != 0U) {
+      || (hdr.flags & ~TB_V3_FLAGS_MASK) != 0U) {
     if (errOut)
       *errOut = "Unsupported rngMode/rewardMode/flags in SRTBV003: " + path;
     return false;
@@ -706,6 +708,9 @@ public:
   DiscountMode discountMode() const noexcept {
     return ((header_.flags & TB_FLAG_DISCOUNT_PER_LINE) != 0U) ? DiscountMode::PerLine
                                                                : DiscountMode::PerPiece;
+  }
+  InputSpeed inputSpeed() const noexcept {
+    return ((header_.flags & TB_FLAG_INPUT_30HZ) != 0U) ? InputSpeed::Hz30 : InputSpeed::Hz10;
   }
   double emptyBoardValue() const noexcept {
     return loaded_ ? header_.emptyBoardValue : MISSING_BOARD_VALUE;
@@ -1169,6 +1174,9 @@ public:
     return ((header_.flags & TB_FLAG_DISCOUNT_PER_LINE) != 0U) ? DiscountMode::PerLine
                                                                : DiscountMode::PerPiece;
   }
+  InputSpeed inputSpeed() const noexcept {
+    return ((header_.flags & TB_FLAG_INPUT_30HZ) != 0U) ? InputSpeed::Hz30 : InputSpeed::Hz10;
+  }
   double emptyBoardValue() const noexcept {
     return loaded_ ? header_.emptyBoardValue : MISSING_BOARD_VALUE;
   }
@@ -1503,6 +1511,7 @@ public:
     return ((header_.flags & TB_FLAG_DISCOUNT_PER_LINE) != 0U) ? DiscountMode::PerLine
                                                                : DiscountMode::PerPiece;
   }
+  InputSpeed inputSpeed() const noexcept { return InputSpeed::Hz10; }
   double emptyBoardValue() const noexcept {
     return loaded_ ? header_.emptyBoardValue : MISSING_BOARD_VALUE;
   }
@@ -1750,6 +1759,7 @@ public:
     return ((header_.flags & TB_FLAG_DISCOUNT_PER_LINE) != 0U) ? DiscountMode::PerLine
                                                                : DiscountMode::PerPiece;
   }
+  InputSpeed inputSpeed() const noexcept { return InputSpeed::Hz10; }
   double emptyBoardValue() const noexcept {
     return loaded_ ? header_.emptyBoardValue : MISSING_BOARD_VALUE;
   }
@@ -2110,6 +2120,7 @@ public:
     return ((header_.flags & TB_FLAG_DISCOUNT_PER_LINE) != 0U) ? DiscountMode::PerLine
                                                                : DiscountMode::PerPiece;
   }
+  InputSpeed inputSpeed() const noexcept { return InputSpeed::Hz10; }
   double emptyBoardValue() const noexcept {
     return loaded_ ? header_.emptyBoardValue : MISSING_BOARD_VALUE;
   }
@@ -2421,6 +2432,7 @@ public:
     return ((header_.flags & TB_FLAG_DISCOUNT_PER_LINE) != 0U) ? DiscountMode::PerLine
                                                                : DiscountMode::PerPiece;
   }
+  InputSpeed inputSpeed() const noexcept { return InputSpeed::Hz10; }
   double emptyBoardValue() const noexcept {
     return loaded_ ? header_.emptyBoardValue : MISSING_BOARD_VALUE;
   }

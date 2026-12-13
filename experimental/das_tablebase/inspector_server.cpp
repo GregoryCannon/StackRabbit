@@ -613,11 +613,12 @@ int main(int argc, char **argv) {
              das::discountModeName(r.discountMode()), r.emptyBoardValue(), r.bellmanResidual(),
              tbPath.c_str());
     } else if (r.hasV3Tb()) {
-      printf("das_inspector [%s]: loaded SRTBV003 (%llu boards, L%d, rng=%s, gamma=%.4f [%s], "
+      printf("das_inspector [%s]: loaded SRTBV003 (%llu boards, L%d, %s, rng=%s, gamma=%.4f [%s], "
              "E[V(0)]=%.5f, res=%.2e) from %s\n",
              tag, static_cast<unsigned long long>(r.tb->size()), r.tbLevel(),
-             das::rngModeName(r.rngMode()), r.gamma(), das::discountModeName(r.discountMode()),
-             r.emptyBoardValue(), r.bellmanResidual(), tbPath.c_str());
+             das::inputSpeedName(r.tb->inputSpeed()), das::rngModeName(r.rngMode()), r.gamma(),
+             das::discountModeName(r.discountMode()), r.emptyBoardValue(), r.bellmanResidual(),
+             tbPath.c_str());
     }
     if (r.hasFhTb()) {
       const std::string &fhSrc = fhTbPath.empty() ? tbPath : fhTbPath;
@@ -630,11 +631,12 @@ int main(int argc, char **argv) {
              ctx.defaultMarginFh, fhSrc.c_str());
     }
     if (r.hasNn()) {
-      printf("das_inspector [%s]: loaded TinyDasNet (%dx%d -> %d, %zu params, %.1f KB, rng=%s) "
+      printf("das_inspector [%s]: loaded TinyDasNet (%dx%d -> %d, %zu params, %.1f KB, %s, rng=%s) "
              "from %s\n",
              tag, r.nn->h1, r.nn->h2, r.nn->outDim, r.nn->params.size(),
              static_cast<double>(r.nn->params.size() * sizeof(float)) / 1024.0,
-             das::rngModeName(r.nn->rngMode), nnPath.c_str());
+             das::inputSpeedName(r.nn->inputSpeed), das::rngModeName(r.nn->rngMode),
+             nnPath.c_str());
     }
     if (r.hasFhNn()) {
       const std::string &fhNnSrc = fhNnPath.empty() ? nnPath : fhNnPath;
@@ -713,7 +715,8 @@ int main(int argc, char **argv) {
   }
 
   const std::string htmlPath = defaultHtmlPath();
-  printf("das_inspector: listening on http://127.0.0.1:%d/\n", port);
+  printf("das_inspector: listening on http://127.0.0.1:%d/ (inputSpeed=%s)\n", port,
+         das::inputSpeedName(ctx.inputSpeed));
   fflush(stdout);
 
   for (;;) {

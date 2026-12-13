@@ -1399,9 +1399,9 @@ TEST_CASE("Per-line discounting: SRTBV003 flag round-trip, 1T == 4T, and Soft-MC
   CHECK(mappedTb.discountMode() == das::DiscountMode::PerLine);
   mappedTb.close();
 
-  // Unknown flag bits must be rejected on write.
+  // Unknown flag bits must be rejected on write (bit 0 = PerLine, bit 1 = 30Hz, bit 2+ invalid).
   das::TablebaseHeaderV3 badHdr = hdr;
-  badHdr.flags = 2U;
+  badHdr.flags = 4U;
   CHECK(!das::writeTablebaseV3((tmpDir / "badflags.tb.bin").string(), keys, s1.values, badHdr));
 
   const auto mc = das::evaluateSoftBoundaryMC20(tb, 4000, 91000000ULL, 4);
@@ -8071,23 +8071,28 @@ TEST_CASE("Unified NNUE v3 gravity caps, header level tag, mode isolation, fast 
     std::ifstream src(pValid, std::ios::binary);
     const std::vector<char> origBytes((std::istreambuf_iterator<char>(src)),
                                       std::istreambuf_iterator<char>());
-    auto writeTampered = [&](const char *fname, uint8_t rngB, uint8_t lvlB, uint16_t resB) {
+    auto writeTampered = [&](const char *fname, uint8_t rngB, uint8_t lvlB, uint8_t speedB,
+                             uint8_t resB) {
       std::vector<char> bytes = origBytes;
       bytes[offsetof(das::TinyNnHeader, rngMode)] = static_cast<char>(rngB);
       bytes[offsetof(das::TinyNnHeader, level)] = static_cast<char>(lvlB);
-      std::memcpy(bytes.data() + offsetof(das::TinyNnHeader, reserved), &resB, sizeof(resB));
+      bytes[offsetof(das::TinyNnHeader, inputSpeed)] = static_cast<char>(speedB);
+      bytes[offsetof(das::TinyNnHeader, reserved)] = static_cast<char>(resB);
       const std::string p = (tmpDir / fname).string();
       std::ofstream dst(p, std::ios::binary | std::ios::trunc);
       dst.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
       return p;
     };
-    const std::string pBadRes = writeTampered("bad_reserved.nn.bin", 1U, 18U, 1U);
-    const std::string pBadLvl = writeTampered("bad_level.nn.bin", 1U, 20U, 0U);
-    const std::string pBadRng = writeTampered("bad_rng.nn.bin", 2U, 18U, 0U);
+    const std::string pBadRes = writeTampered("bad_reserved.nn.bin", 1U, 18U, 0U, 1U);
+    const std::string pBadSpd = writeTampered("bad_speed.nn.bin", 1U, 18U, 2U, 0U);
+    const std::string pBadLvl = writeTampered("bad_level.nn.bin", 1U, 20U, 0U, 0U);
+    const std::string pBadRng = writeTampered("bad_rng.nn.bin", 2U, 18U, 0U, 0U);
 
     const float savedP0 = reloaded.params[0];
     CHECK(!reloaded.load(pBadRes, &err));
     CHECK(!reloaded.loadAnyMode(pBadRes, &err));
+    CHECK(!reloaded.load(pBadSpd, &err));
+    CHECK(!reloaded.loadAnyMode(pBadSpd, &err));
     CHECK(!reloaded.load(pBadLvl, &err));
     CHECK(!reloaded.loadAnyMode(pBadLvl, &err));
     CHECK(!reloaded.load(pBadRng, &err));
@@ -17356,5 +17361,490 @@ TEST_CASE("Pre-solve FH frontier gate: stratified graph reservoir, Bellman audit
     CHECK(!normRep.anyNonFinite);
     CHECK(normRep.ensembleMin.all.children > 0U);
     CHECK(std::isfinite(normRep.ensembleMin.all.childMae));
+  }
+}
+
+TEST_CASE(
+    "30Hz move-gen parity, v3 caps, TB/NN headers, MPI solve, distill, inspector, and Full19") {
+  // 1. Exact bit-for-bit move-gen parity: findPlacements(..., Hz30) vs fastMoveSearch(..., "X.")
+  //    across 2,100 diverse/holed/high-stack/overhang boards for gravities {1, 2, 3}.
+  {
+    const das::BackendContexts bc30 = das::BackendContexts::make30Hz();
+    das::Rng rng(30303019ULL);
+    std::vector<LockPlacement> refMoves;
+    refMoves.reserve(64);
+    das::PlacementList fastPl;
+    int maxObservedBranch = 0;
+
+    const int gravs[3] = {das::GRAVITY_L29, das::GRAVITY_L19, das::GRAVITY_L18};
+    const int lvls[3] = {29, 19, 18};
+    for (int gi = 0; gi < 3; ++gi) {
+      const int g = gravs[gi];
+      const int lv = lvls[gi];
+      for (int trial = 0; trial < 700; ++trial) {
+        uint16_t rows[das::BOARD_ROWS] = {};
+        if (trial == 0) {
+          // Empty board.
+        } else if (trial < 200) {
+          // High clean stacks (H up to 18) to stress 30 Hz reachability ceilings.
+          const int baseH = 10 + rng.nextInt(8);
+          for (int c = 0; c < das::BOARD_WIDTH; ++c) {
+            const int h = std::clamp(baseH + rng.nextInt(5) - 2, 0, 19);
+            for (int r = das::BOARD_ROWS - h; r < das::BOARD_ROWS; ++r) {
+              rows[r] |= das::colBitMask(c);
+            }
+          }
+        } else if (trial < 450) {
+          // Overhangs / tuck setups at varied heights (including near top).
+          for (int c = 0; c < das::BOARD_WIDTH; ++c) {
+            const int h = rng.nextInt(17);
+            for (int r = das::BOARD_ROWS - h; r < das::BOARD_ROWS; ++r) {
+              rows[r] |= das::colBitMask(c);
+            }
+          }
+          const int numCarve = 1 + rng.nextInt(5);
+          for (int k = 0; k < numCarve; ++k) {
+            const int r = 4 + rng.nextInt(15);
+            const int c = rng.nextInt(das::BOARD_WIDTH);
+            rows[r] &= static_cast<uint16_t>(~das::colBitMask(c));
+          }
+        } else {
+          // Random noisy boards including spawn-area clutter.
+          const int topRow = rng.nextInt(14);
+          for (int r = topRow; r < das::BOARD_ROWS; ++r) {
+            uint16_t mask = 0;
+            for (int c = 0; c < das::BOARD_WIDTH; ++c) {
+              if (rng.nextInt(100) < 55) {
+                mask |= das::colBitMask(c);
+              }
+            }
+            if (mask == das::FULL_ROW_MASK) {
+              mask &= static_cast<uint16_t>(~das::colBitMask(rng.nextInt(das::BOARD_WIDTH)));
+            }
+            rows[r] = mask;
+          }
+        }
+
+        const das::Board20 b = das::Board20::fromRows(rows);
+        const das::TuckSetupInfo tucks = das::computeTuckSetupInfo(b);
+        const GameState gs = das::board20ToGameState(b, lv, (lv == 19 ? 130 : 0), bc30, SAFE);
+
+        for (int p = 0; p < das::NUM_PIECES; ++p) {
+          refMoves.clear();
+          fastMoveSearch(gs, &PIECE_LIST[p], das::TIMELINE_30HZ_STR, refMoves);
+          das::findPlacements(b, tucks, p, g, fastPl, das::InputSpeed::Hz30);
+          REQUIRE(fastPl.count < das::MAX_PLACEMENTS);
+          if (fastPl.count > maxObservedBranch) {
+            maxObservedBranch = fastPl.count;
+          }
+          const auto refSorted = sortPlacements(refMoves);
+          const auto fastSorted = sortPlacements(fastPl);
+          REQUIRE(fastSorted == refSorted);
+          CHECK(das::hasAnyLegalMove(b, p, g, das::InputSpeed::Hz30) == !refMoves.empty());
+        }
+      }
+    }
+    CHECK(maxObservedBranch > 0);
+    CHECK(maxObservedBranch < das::MAX_PLACEMENTS);
+  }
+
+  // 2. Exact v3 reachability cap parity vs getPieceRangeContext("X.", gravity, false) for g=1,2,3.
+  {
+    const int lvls[3] = {29, 19, 18};
+    const int gravs[3] = {das::GRAVITY_L29, das::GRAVITY_L19, das::GRAVITY_L18};
+    for (int i = 0; i < 3; ++i) {
+      const PieceRangeContext ref = getPieceRangeContext(das::TIMELINE_30HZ_STR, gravs[i], false);
+      das::TinyDasNet net30;
+      net30.initRandom(16, 8, das::RngMode::Nes, 7700ULL + static_cast<uint64_t>(i),
+                       das::NUM_PIECES, false, das::NN_FEATURE_VERSION_V3, das::PlayMode::NextBox,
+                       static_cast<uint8_t>(lvls[i]), false, das::InputSpeed::Hz30);
+      // Verify 30 Hz v3 reachability caps match getPieceRangeContext("X.", g, false) exactly.
+      const int *l5 = (gravs[i] == das::GRAVITY_L18)
+                          ? das::detail::V3_30HZ_L18_LEFT5_CAP
+                          : ((gravs[i] == das::GRAVITY_L29) ? das::detail::V3_30HZ_L29_LEFT5_CAP
+                                                            : das::detail::V3_30HZ_L19_LEFT5_CAP);
+      const int *lL = (gravs[i] == das::GRAVITY_L18)
+                          ? das::detail::V3_30HZ_L18_LEFTL_CAP
+                          : ((gravs[i] == das::GRAVITY_L29) ? das::detail::V3_30HZ_L29_LEFTL_CAP
+                                                            : das::detail::V3_30HZ_L19_LEFTL_CAP);
+      const int *r4 = (gravs[i] == das::GRAVITY_L18)
+                          ? das::detail::V3_30HZ_L18_RIGHT4_CAP
+                          : ((gravs[i] == das::GRAVITY_L29) ? das::detail::V3_30HZ_L29_RIGHT4_CAP
+                                                            : das::detail::V3_30HZ_L19_RIGHT4_CAP);
+      for (int c = 0; c < das::BOARD_WIDTH; ++c) {
+        CHECK(l5[c] == ref.maxAccessibleLeft5Surface[c]);
+        CHECK(lL[c] == ref.maxAccessibleLeftLPieceSurface[c]);
+        CHECK(r4[c] == ref.maxAccessibleRightSurface[c]);
+      }
+      // Also verify v3 features differ between 10 Hz and 30 Hz on a high L19 stack (H=12).
+      uint16_t hiRows[das::BOARD_ROWS] = {};
+      for (int r = 8; r < das::BOARD_ROWS; ++r) {
+        hiRows[r] = 0x3FEU; // H=12 cols 0..8, col 9 well
+      }
+      das::TinyDasNet net10;
+      net10.initRandom(16, 8, das::RngMode::Nes, 7700ULL + static_cast<uint64_t>(i),
+                       das::NUM_PIECES, false, das::NN_FEATURE_VERSION_V3, das::PlayMode::NextBox,
+                       static_cast<uint8_t>(lvls[i]), false, das::InputSpeed::Hz10);
+      float f10[das::NN_INPUT_DIM_V3] = {};
+      float f30[das::NN_INPUT_DIM_V3] = {};
+      net10.extractInputFeatures(hiRows, f10);
+      net30.extractInputFeatures(hiRows, f30);
+      if (lvls[i] == 19) {
+        bool anyDiff = false;
+        for (int k = 0; k < das::NN_INPUT_DIM_V3; ++k) {
+          if (std::abs(f10[k] - f30[k]) > 1e-5f) {
+            anyDiff = true;
+            break;
+          }
+        }
+        CHECK(anyDiff);
+      }
+    }
+  }
+
+  // 3. End-to-end 30 Hz SRTBV003 MPI solve (1T == 4T, Soft-MC, boundary scale, cross-speed reject),
+  //    30 Hz SRNNV001 distillation, hybrid/precompute move selection, and Inspector 30 Hz routes.
+  {
+    const std::filesystem::path tmpDir =
+        std::filesystem::temp_directory_path() / "sr_das_tb_test_30hz_suite";
+    std::error_code ec;
+    std::filesystem::remove_all(tmpDir, ec);
+    std::filesystem::create_directories(tmpDir, ec);
+
+    // Build a compact 30 Hz L19 state set (~350 boards) via fast 30 Hz exploration from empty.
+    std::vector<das::BoardKey> keys;
+    {
+      std::vector<das::BoardKey> raw;
+      raw.push_back(das::EMPTY_BOARD_KEY);
+      das::PlacementList pl;
+      uint16_t afterRows[das::BOARD_ROWS];
+      das::Rng rng(44556677ULL);
+      for (int g = 0; g < 60; ++g) {
+        das::Board20 b = das::Board20::empty();
+        int curP = rng.sampleOpeningPiece(das::RngMode::Nes);
+        for (int step = 0; step < 25; ++step) {
+          das::findPlacements(b, curP, das::GRAVITY_L19, pl, das::InputSpeed::Hz30);
+          if (pl.count == 0) {
+            break;
+          }
+          // Pick low-height placements so states stay compact & clean.
+          int bestIdx = 0;
+          int bestY = -100;
+          for (int m = 0; m < pl.count; ++m) {
+            const int score = static_cast<int>(pl.data[m].y) * 4 + rng.nextInt(5);
+            if (score > bestY) {
+              bestY = score;
+              bestIdx = m;
+            }
+          }
+          const auto &p = pl.data[bestIdx];
+          das::applyPlacement20(b, curP, p.rot, p.x, p.y, afterRows);
+          das::BoardKey k{};
+          if (das::encodeBoardKey(afterRows, k)) {
+            raw.push_back(k);
+          }
+          b = das::Board20::fromRows(afterRows);
+          curP = rng.sampleNextPiece(das::RngMode::Nes, curP);
+        }
+      }
+      std::sort(raw.begin(), raw.end());
+      raw.erase(std::unique(raw.begin(), raw.end()), raw.end());
+      if (raw.size() > 350U) {
+        raw.resize(350U);
+      }
+      keys = std::move(raw);
+    }
+    REQUIRE(keys.size() >= 100U);
+    REQUIRE(std::binary_search(keys.begin(), keys.end(), das::EMPTY_BOARD_KEY));
+
+    das::SolveConfig20 scfg{};
+    scfg.rngMode = das::RngMode::Nes;
+    scfg.level = 19;
+    scfg.inputSpeed = das::InputSpeed::Hz30;
+    scfg.gamma = 0.990;
+    scfg.discountMode = das::DiscountMode::PerPiece;
+    scfg.tolerance = 1e-6;
+    scfg.maxOuterIterations = 40;
+    scfg.numThreads = 1;
+    scfg.minParallelBoards = 32;
+    const das::SolveResult20 r1 = das::solve20MPI(keys, scfg);
+    REQUIRE(r1.ok);
+    REQUIRE(r1.converged);
+    CHECK(r1.bellmanResidual < 1e-5);
+    CHECK(r1.emptyBoardValue > 0.0);
+
+    scfg.numThreads = 4;
+    const das::SolveResult20 r4 = das::solve20MPI(keys, scfg);
+    REQUIRE(r4.ok);
+    REQUIRE(r4.converged);
+    CHECK(r1.values == r4.values);
+
+    // Save 30 Hz SRTBV003 and verify header flag round-trip + Soft-MC parity.
+    const std::string tb30Path = (tmpDir / "l19_30hz.tb.bin").string();
+    das::TablebaseHeaderV3 hdr{};
+    hdr.rngMode = static_cast<uint32_t>(scfg.rngMode);
+    hdr.rewardMode = das::REWARD_MODE_NORM_TETRIS;
+    hdr.level = 19U;
+    hdr.flags = das::TB_FLAG_INPUT_30HZ;
+    hdr.gamma = scfg.gamma;
+    hdr.emptyBoardValue = r1.emptyBoardValue;
+    hdr.bellmanResidual = r1.bellmanResidual;
+    std::string err;
+    REQUIRE(das::writeTablebaseV3(tb30Path, keys, r1.values, hdr, &err));
+
+    das::MappedDasTablebase mapped30;
+    REQUIRE(mapped30.open(tb30Path, &err));
+    CHECK(mapped30.inputSpeed() == das::InputSpeed::Hz30);
+
+    das::IndexedDasTablebase idx30;
+    REQUIRE(idx30.open(tb30Path, &err));
+    CHECK(idx30.inputSpeed() == das::InputSpeed::Hz30);
+
+    const das::SoftMcResult20 mcHard = das::evaluateSoftBoundaryMC20(mapped30, 4000, 9123456ULL, 4);
+    CHECK(mcHard.zScore <= 3.5);
+
+    // Cross-speed warm-start rejection: 10 Hz initTb into 30 Hz solve must fail.
+    const std::string tb10Path = (tmpDir / "l19_10hz.tb.bin").string();
+    das::TablebaseHeaderV3 hdr10 = hdr;
+    hdr10.flags = 0U;
+    REQUIRE(das::writeTablebaseV3(tb10Path, keys, r1.values, hdr10, &err));
+    das::MappedDasTablebase mapped10;
+    REQUIRE(mapped10.open(tb10Path, &err));
+    CHECK(mapped10.inputSpeed() == das::InputSpeed::Hz10);
+    const das::SolveResult20 badWarm = das::solve20MPI(keys, scfg, &mapped10);
+    CHECK(!badWarm.ok);
+
+    // Distill a tiny 30 Hz SRNNV001 and verify inputSpeed persistence & expandV2ToV3 preservation.
+    das::DistillSampleConfig20 dCfg{};
+    dCfg.numGames = 80;
+    dCfg.maxPiecesPerGame = 60;
+    dCfg.maxDecisions = 800;
+    dCfg.baseSeed = 20202019ULL;
+    dCfg.numThreads = 2;
+    const das::DistillDataset20 trDs = das::sampleDistillDataset20(idx30, nullptr, dCfg);
+    REQUIRE(!trDs.decisions.empty());
+
+    das::NnTrainConfig20 tCfg{};
+    tCfg.h1 = 16;
+    tCfg.h2 = 8;
+    tCfg.outDim = das::NUM_PIECES;
+    tCfg.featureVersion = das::NN_FEATURE_VERSION_V3;
+    tCfg.level = 19U;
+    tCfg.inputSpeed = das::InputSpeed::Hz30;
+    tCfg.gamma = scfg.gamma;
+    tCfg.discountMode = scfg.discountMode;
+    tCfg.epochs = 2;
+    tCfg.batchSize = 64;
+    tCfg.numThreads = 2;
+    tCfg.verbose = false;
+    const das::TinyDasNet nn30 =
+        das::trainTinyDasNet(trDs.decisions, {}, das::RngMode::Nes, tCfg, nullptr);
+    REQUIRE(nn30.isLoaded());
+    CHECK(nn30.inputSpeed == das::InputSpeed::Hz30);
+
+    const std::string nn30Path = (tmpDir / "l19_30hz.nn.bin").string();
+    REQUIRE(nn30.save(nn30Path, &err));
+    das::TinyDasNet nn30Reloaded;
+    REQUIRE(nn30Reloaded.load(nn30Path, &err));
+    CHECK(nn30Reloaded.inputSpeed == das::InputSpeed::Hz30);
+    CHECK(nn30Reloaded.params == nn30.params);
+
+    // Verify training & validation use 30 Hz features (regression guard for H1 train/infer parity):
+    // Construct a high-stack L19 board (H=12, where 10 Hz vs 30 Hz reachability features diverge)
+    // and confirm evaluateNnOnDecisions20 child ranking and trainTinyDasNet parent Huber loss match
+    // net.evalAll() with 30 Hz features!
+    {
+      das::TinyDasNet net30Check;
+      net30Check.initRandom(16, 8, das::RngMode::Nes, 888999ULL, das::NUM_PIECES, false,
+                            das::NN_FEATURE_VERSION_V3, das::PlayMode::NextBox, 19U, false,
+                            das::InputSpeed::Hz30);
+      uint16_t hiA[das::BOARD_ROWS] = {};
+      uint16_t hiB[das::BOARD_ROWS] = {};
+      for (int r = 8; r < das::BOARD_ROWS; ++r) {
+        hiA[r] = 0x3FEU; // H=12 cols 0..8
+      }
+      for (int r = 6; r < das::BOARD_ROWS; ++r) {
+        hiB[r] = 0x3FDU; // H=14
+      }
+      float vA30[das::NUM_PIECES] = {}, vB30[das::NUM_PIECES] = {};
+      net30Check.evalAll(hiA, vA30);
+      net30Check.evalAll(hiB, vB30);
+      // Force weights so 30 Hz features produce a distinct preference vs 10 Hz features.
+      das::LabeledDecision20 dec{};
+      std::copy(std::begin(hiA), std::end(hiA), dec.rows.begin());
+      dec.boardInTb = true;
+      for (int p = 0; p < das::NUM_PIECES; ++p) {
+        dec.vStar[static_cast<size_t>(p)] = vA30[p];
+      }
+      dec.nextPiece = 0;
+      dec.hasRankingSignal = true;
+      das::LabeledMoveCand20 c0{}, c1{};
+      std::copy(std::begin(hiA), std::end(hiA), c0.afterRows.begin());
+      c0.linesCleared = 0;
+      c0.qStar = 0.99 * static_cast<double>(vA30[0]);
+      c0.childValTarget = vA30[0];
+      c0.superviseChildVal = true;
+      std::copy(std::begin(hiB), std::end(hiB), c1.afterRows.begin());
+      c1.linesCleared = 0;
+      c1.qStar = 0.99 * static_cast<double>(vB30[0]);
+      c1.childValTarget = vB30[0];
+      c1.superviseChildVal = true;
+      dec.moves = {c0, c1};
+
+      // If evaluateNnOnDecisions20 extracts 30 Hz features for both parent & children, exact vStar
+      // & qStar match gives 0.0 MAE and 100% top1 (0.0 regret).
+      const std::vector<das::LabeledDecision20> oneDec = {dec};
+      const das::NnEvalMetrics20 ev30 =
+          das::evaluateNnOnDecisions20(net30Check, oneDec, 0.99, nullptr);
+      CHECK(ev30.valMae < 1e-5);
+      CHECK(ev30.top1ExactPct == doctest::Approx(100.0));
+      CHECK(ev30.meanRegret < 1e-6);
+
+      // Similarly, computeBatchSliceLossAndGrad with zero residual on exact 30 Hz targets must
+      // yield ~0 loss (with rankWeight=0 so only parent + child Huber terms are evaluated).
+      das::NnTrainConfig20 zCfg{};
+      zCfg.h1 = 16;
+      zCfg.h2 = 8;
+      zCfg.outDim = das::NUM_PIECES;
+      zCfg.featureVersion = das::NN_FEATURE_VERSION_V3;
+      zCfg.level = 19U;
+      zCfg.inputSpeed = das::InputSpeed::Hz30;
+      zCfg.gamma = 0.99;
+      zCfg.valWeight = 1.0;
+      zCfg.childValWeight = 1.0;
+      zCfg.rankWeight = 0.0;
+      const int idx0[1] = {0};
+      std::vector<double> grad(net30Check.params.size(), 0.0);
+      const double loss =
+          das::detail::computeBatchSliceLossAndGrad(net30Check, oneDec, idx0, 1, zCfg, grad);
+      CHECK(loss < 1e-10);
+    }
+
+    // Reject 30 Hz flag on NNB SRNNN002 at loadImpl boundary.
+    {
+      das::TinyDasNet nnbNet;
+      nnbNet.initRandom(16, 8, das::RngMode::Nes, 777ULL, das::NUM_PIECES, false,
+                        das::NN_FEATURE_VERSION_V3, das::PlayMode::NoNextBox, 19U);
+      const std::string badNnb30 = (tmpDir / "bad_nnb_30hz.nn.bin").string();
+      REQUIRE(nnbNet.save(badNnb30, &err));
+      std::fstream f(badNnb30, std::ios::binary | std::ios::in | std::ios::out);
+      f.seekp(static_cast<std::streamoff>(offsetof(das::TinyNnHeader, inputSpeed)));
+      const char one = 1;
+      f.write(&one, 1);
+      f.close();
+      das::TinyDasNet probeNnb;
+      CHECK(!probeNnb.loadForMode(badNnb30, das::PlayMode::NoNextBox, &err));
+      CHECK(!probeNnb.loadAnyMode(badNnb30, &err));
+    }
+
+    // Test v2 -> v3 expansion preserves Hz30.
+    das::TinyDasNet nn30V2;
+    nn30V2.initRandom(16, 8, das::RngMode::Nes, 555ULL, das::NUM_PIECES, false,
+                      das::NN_FEATURE_VERSION_V2, das::PlayMode::NextBox, 19U, false,
+                      das::InputSpeed::Hz30);
+    const das::TinyDasNet nn30V3Exp = nn30V2.expandV2ToV3(19U);
+    REQUIRE(nn30V3Exp.isLoaded());
+    CHECK(nn30V3Exp.inputSpeed == das::InputSpeed::Hz30);
+
+    // Soft-boundary solve with boundaryScale = 0.5 vs 1.0 + Soft-MC check.
+    das::NnSoftBoundaryEval20 sbFull{};
+    sbFull.net = &nn30Reloaded;
+    sbFull.margin = 0.0;
+    sbFull.scale = 1.0;
+    sbFull.gravity = das::GRAVITY_L19;
+    sbFull.inputSpeed = das::InputSpeed::Hz30;
+    sbFull.gamma = scfg.gamma;
+    sbFull.discountMode = scfg.discountMode;
+    sbFull.rngMode = scfg.rngMode;
+    const das::SolveResult20 rSoft1 = das::solve20MPI(keys, scfg, nullptr, sbFull);
+    REQUIRE(rSoft1.ok);
+    REQUIRE(rSoft1.converged);
+
+    das::NnSoftBoundaryEval20 sbHalf = sbFull;
+    sbHalf.scale = 0.5;
+    const das::SolveResult20 rSoftHalf = das::solve20MPI(keys, scfg, nullptr, sbHalf);
+    REQUIRE(rSoftHalf.ok);
+    REQUIRE(rSoftHalf.converged);
+    CHECK(rSoftHalf.emptyBoardValue <= rSoft1.emptyBoardValue + 1e-6);
+
+    const std::string tbSoftHalfPath = (tmpDir / "l19_30hz_soft_half.tb.bin").string();
+    das::TablebaseHeaderV3 hdrHalf = hdr;
+    hdrHalf.emptyBoardValue = rSoftHalf.emptyBoardValue;
+    hdrHalf.bellmanResidual = rSoftHalf.bellmanResidual;
+    REQUIRE(das::writeTablebaseV3(tbSoftHalfPath, keys, rSoftHalf.values, hdrHalf, &err));
+    das::MappedDasTablebase mappedHalf;
+    REQUIRE(mappedHalf.open(tbSoftHalfPath, &err));
+    const das::SoftMcResult20 mcSoftHalf =
+        das::evaluateSoftBoundaryMC20(mappedHalf, 4000, 9654321ULL, 4, sbHalf);
+    CHECK(mcSoftHalf.zScore <= 3.5);
+
+    // Hybrid & precompute adapter smoke at 30 Hz.
+    const das::HybridMoveChoice20 hyb30 = das::chooseHybridMove20(
+        das::Board20::empty(), 0, 1, das::GRAVITY_L19, scfg.gamma, &idx30, &nn30Reloaded, 0.25,
+        das::RngMode::Nes, das::NnSearchConfig20::ply2(), scfg.discountMode, das::InputSpeed::Hz30);
+    CHECK(hyb30.found);
+
+    const das::BackendContexts bc30 = das::BackendContexts::make30Hz();
+    const GameState gsEmpty = das::board20ToGameState(das::Board20::empty(), 19, 0, bc30, SAFE);
+    das::TbNnPrecomputeOptions pOpts{};
+    pOpts.inputSpeed = das::InputSpeed::Hz30;
+    pOpts.reactionTime = 0;
+    pOpts.gamma = scfg.gamma;
+    pOpts.discountMode = scfg.discountMode;
+    const das::TbNnPrecomputeResult pr30 =
+        das::chooseTbNnPrecomputeMove(gsEmpty, 0, 1, &idx30, &nn30Reloaded, pOpts, bc30);
+    CHECK(pr30.hasMove);
+
+    // Inspector 30 Hz routes + cross-speed rejection.
+    das::InspectorContext ic;
+    ic.configuredTbPath = tb30Path;
+    ic.configuredNnPath = nn30Path;
+    ic.level = 19;
+    REQUIRE(ic.reloadConfigured(&err));
+    CHECK(ic.inputSpeed == das::InputSpeed::Hz30);
+    CHECK(ic.bc.inputSpeed == das::InputSpeed::Hz30);
+
+    const auto pingRes = das::inspector::handleApiRequest("/ping", "", ic);
+    CHECK(pingRes.status == 200);
+    CHECK(pingRes.body.find("\"inputSpeed\":\"30hz\"") != std::string::npos);
+
+    const std::string emptyBoardStr(200, '0');
+    const auto infoRes = das::inspector::handleApiRequest(
+        "/state-info", "board=" + emptyBoardStr + "&level=19&next=0", ic);
+    CHECK(infoRes.status == 200);
+    CHECK(infoRes.body.find("\"inputSpeed\":\"30hz\"") != std::string::npos);
+
+    const auto movesRes = das::inspector::handleApiRequest(
+        "/moves", "board=" + emptyBoardStr + "&piece=0&next=1&level=19", ic);
+    CHECK(movesRes.status == 200);
+    CHECK(movesRes.body.find("\"inputSpeed\":\"30hz\"") != std::string::npos);
+
+    // Cross-speed inspector reload (30 Hz TB + 10 Hz NN) must fail cleanly.
+    const std::string nn10Path = (tmpDir / "l19_10hz.nn.bin").string();
+    das::TinyDasNet nn10 = nn30Reloaded;
+    nn10.inputSpeed = das::InputSpeed::Hz10;
+    REQUIRE(nn10.save(nn10Path, &err));
+    ic.configuredNnPath = nn10Path;
+    CHECK(!ic.reloadConfigured(&err));
+    CHECK(ic.inputSpeed == das::InputSpeed::Hz30); // Transactional: live state untouched!
+
+    std::filesystem::remove_all(tmpDir, ec);
+  }
+
+  // 4. Full19 NTSC level-transition rules (L19 start at 0 lines -> L20 at 140 -> L29 at 230).
+  {
+    for (int l = 0; l < 136; ++l) {
+      for (int lc = 1; lc <= 4; ++lc) {
+        CHECK(das::getLevelAfterLineClears20(19, l, lc) == 19);
+        CHECK(das::getLevelAfterLineClears20(19, l, lc) == getLevelAfterLineClears(19, l, lc));
+      }
+    }
+    CHECK(das::getLevelAfterLineClears20(19, 136, 3) == 19);
+    CHECK(das::getLevelAfterLineClears20(19, 136, 4) == 20);
+    CHECK(das::getLevelAfterLineClears20(19, 139, 1) == 20);
+    CHECK(das::getLevelAfterLineClears20(20, 146, 4) == 21);
+    CHECK(das::getLevelAfterLineClears20(28, 226, 3) == 28);
+    CHECK(das::getLevelAfterLineClears20(28, 226, 4) == 29);
+    CHECK(das::getLevelAfterLineClears20(28, 229, 1) == 29);
   }
 }

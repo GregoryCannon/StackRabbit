@@ -808,6 +808,7 @@ int main(int argc, char **argv) {
 
   const das::PlayMode tbPlayMode = isNnbTb ? das::PlayMode::NoNextBox : das::PlayMode::NextBox;
   das::RngMode rngMode = das::RngMode::Nes;
+  das::InputSpeed tbInputSpeed = das::InputSpeed::Hz10;
   int tbLevel = 0;
   int tbDasBuckets = 1;
   double tbEmptyVal = 0.0;
@@ -872,15 +873,16 @@ int main(int argc, char **argv) {
       return 1;
     }
     tbLevel = tb.level();
+    tbInputSpeed = tb.inputSpeed();
     rngMode = tb.rngMode();
     tbEmptyVal = tb.emptyBoardValue();
     trainCfg.gamma = tb.gamma();
     trainCfg.discountMode = tb.discountMode();
     trainCfg.outDim = das::NUM_PIECES;
-    printf("Indexed TB %s (%llu boards, L%d, rng=%s, gamma=%.5f [%s], E[V(0)]=%.5f)\n",
+    printf("Indexed TB %s (%llu boards, L%d, %s, rng=%s, gamma=%.5f [%s], E[V(0)]=%.5f)\n",
            tbPath.c_str(), static_cast<unsigned long long>(tb.size()), tbLevel,
-           das::rngModeName(rngMode), tb.gamma(), das::discountModeName(tb.discountMode()),
-           tbEmptyVal);
+           das::inputSpeedName(tbInputSpeed), das::rngModeName(rngMode), tb.gamma(),
+           das::discountModeName(tb.discountMode()), tbEmptyVal);
   }
 
   if (!das::isValidNnSpeedLevel(static_cast<uint8_t>(tbLevel))) {
@@ -888,6 +890,7 @@ int main(int argc, char **argv) {
     return 1;
   }
   trainCfg.playMode = tbPlayMode;
+  trainCfg.inputSpeed = tbInputSpeed;
   trainCfg.featureVersion = featureVersion;
   trainCfg.level = static_cast<uint8_t>(tbLevel);
   // Keep final-epoch weights whenever out-of-TB teacher data is mixed so teacher progress is never
@@ -928,6 +931,11 @@ int main(int argc, char **argv) {
     if (!prefixNnPath.empty()) {
       if (!prefixNn.loadForMode(prefixNnPath, das::PlayMode::NextBox, &err)) {
         fprintf(stderr, "Error loading --prefix-nn: %s\n", err.c_str());
+        return 1;
+      }
+      if (prefixNn.inputSpeed != das::InputSpeed::Hz10) {
+        fprintf(stderr, "Error: --prefix-nn input-speed (%s) is not supported for SRTBS001\n",
+                das::inputSpeedName(prefixNn.inputSpeed));
         return 1;
       }
       if (!das::nnLevelMatches(prefixNn, stagedPrefixTb.level())) {
@@ -975,6 +983,11 @@ int main(int argc, char **argv) {
     if (guideNn.rngMode != rngMode) {
       fprintf(stderr, "Error: --guide-nn rng (%s) does not match --tb (%s)\n",
               das::rngModeName(guideNn.rngMode), das::rngModeName(rngMode));
+      return 1;
+    }
+    if (guideNn.inputSpeed != tbInputSpeed) {
+      fprintf(stderr, "Error: --guide-nn input-speed (%s) does not match --tb (%s)\n",
+              das::inputSpeedName(guideNn.inputSpeed), das::inputSpeedName(tbInputSpeed));
       return 1;
     }
     if (isNnbTb) {
@@ -1040,6 +1053,11 @@ int main(int argc, char **argv) {
     if (initNn.rngMode != rngMode) {
       fprintf(stderr, "Error: --init-nn rng (%s) does not match --tb (%s)\n",
               das::rngModeName(initNn.rngMode), das::rngModeName(rngMode));
+      return 1;
+    }
+    if (initNn.inputSpeed != tbInputSpeed) {
+      fprintf(stderr, "Error: --init-nn input-speed (%s) does not match --tb (%s)\n",
+              das::inputSpeedName(initNn.inputSpeed), das::inputSpeedName(tbInputSpeed));
       return 1;
     }
     if (isNnbTb) {
@@ -1415,12 +1433,12 @@ int main(int argc, char **argv) {
   const int inDim = das::nnInputDimForFeatureVersion(trainCfg.featureVersion);
   const size_t nParams =
       das::TinyDasNet::totalParams(inDim, trainCfg.h1, trainCfg.h2, trainCfg.outDim);
-  printf("Training TinyDasNet (%dx%dx%d -> %d, %s, fv=%u, L%d, %zu params, %.1f KB, epochs=%d, "
+  printf("Training TinyDasNet (%dx%dx%d -> %d, %s, %s, fv=%u, L%d, %zu params, %.1f KB, epochs=%d, "
          "bs=%d, lr=%.1e, T=%.3f, delta=%.3f, overW=%.2f, vw=%.1f, cvw=%.1f, rw=%.1f, "
          "selectBest=%d)...\n",
          inDim, trainCfg.h1, trainCfg.h2, trainCfg.outDim,
          nnFormatTag(trainCfg.playMode, trainCfg.isHorizonNormalized, trainCfg.isFhRawPoints),
-         trainCfg.featureVersion, tbLevel, nParams,
+         das::inputSpeedName(trainCfg.inputSpeed), trainCfg.featureVersion, tbLevel, nParams,
          static_cast<double>(nParams * sizeof(float)) / 1024.0, trainCfg.epochs, trainCfg.batchSize,
          trainCfg.lr, trainCfg.temperature, trainCfg.huberDelta, trainCfg.overestWeight,
          trainCfg.valWeight, trainCfg.childValWeight, trainCfg.rankWeight,

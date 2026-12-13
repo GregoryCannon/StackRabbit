@@ -19,7 +19,36 @@ inline constexpr int SPAWN_COL = 3;
 inline constexpr int GRAVITY_L18 = 3;
 inline constexpr int GRAVITY_L19 = 2;
 inline constexpr int GRAVITY_L29 = 1;
+enum class InputSpeed : uint8_t {
+  Hz10 = 0U, // "X.....": input on frame % 6 == 0
+  Hz30 = 1U, // "X.": input on frame % 2 == 0
+};
+
+inline constexpr const char *TIMELINE_10HZ_STR = "X.....";
+inline constexpr const char *TIMELINE_30HZ_STR = "X.";
 inline constexpr int TIMELINE_10HZ_PERIOD = 6; // "X.....": input on frame % 6 == 0
+inline constexpr int TIMELINE_30HZ_PERIOD = 2; // "X.": input on frame % 2 == 0
+
+constexpr const char *inputSpeedName(InputSpeed speed) noexcept {
+  return (speed == InputSpeed::Hz30) ? "30hz" : "10hz";
+}
+
+constexpr const char *inputSpeedTimelineStr(InputSpeed speed) noexcept {
+  return (speed == InputSpeed::Hz30) ? TIMELINE_30HZ_STR : TIMELINE_10HZ_STR;
+}
+
+constexpr bool parseInputSpeed(std::string_view s, InputSpeed &out) noexcept {
+  if (s == "10hz" || s == "10Hz" || s == "10") {
+    out = InputSpeed::Hz10;
+    return true;
+  }
+  if (s == "30hz" || s == "30Hz" || s == "30") {
+    out = InputSpeed::Hz30;
+    return true;
+  }
+  return false;
+}
+
 inline constexpr uint16_t PIECE_NONE = 0xFFFFU;
 inline constexpr int MAX_PLACEMENTS = 256;
 
@@ -440,13 +469,13 @@ constexpr bool isGravityFrame(int frameIndex, int gravity) noexcept {
   return true;
 }
 
-constexpr std::array<int8_t, 7> buildShiftYTable10Hz(int gravity, int initialY) noexcept {
+constexpr std::array<int8_t, 7> buildShiftYTable(int period, int gravity, int initialY) noexcept {
   std::array<int8_t, 7> res = {};
   int inputsPerformed = 0;
   int y = initialY;
   int frame = 0;
   while (inputsPerformed <= 5) {
-    if ((frame % TIMELINE_10HZ_PERIOD) == 0) {
+    if ((frame % period) == 0) {
       res[inputsPerformed + 1] = static_cast<int8_t>(y);
       inputsPerformed++;
     }
@@ -458,11 +487,25 @@ constexpr std::array<int8_t, 7> buildShiftYTable10Hz(int gravity, int initialY) 
   return res;
 }
 
-inline constexpr std::array<int8_t, 7> SHIFT_Y_10HZ[4][2] = {
-    {},
-    {buildShiftYTable10Hz(1, -1), buildShiftYTable10Hz(1, -2)},
-    {buildShiftYTable10Hz(2, -1), buildShiftYTable10Hz(2, -2)},
-    {buildShiftYTable10Hz(3, -1), buildShiftYTable10Hz(3, -2)},
+inline constexpr std::array<int8_t, 7> SHIFT_Y_TABLE[2][4][2] = {
+    {
+        {},
+        {buildShiftYTable(TIMELINE_10HZ_PERIOD, 1, -1),
+         buildShiftYTable(TIMELINE_10HZ_PERIOD, 1, -2)},
+        {buildShiftYTable(TIMELINE_10HZ_PERIOD, 2, -1),
+         buildShiftYTable(TIMELINE_10HZ_PERIOD, 2, -2)},
+        {buildShiftYTable(TIMELINE_10HZ_PERIOD, 3, -1),
+         buildShiftYTable(TIMELINE_10HZ_PERIOD, 3, -2)},
+    },
+    {
+        {},
+        {buildShiftYTable(TIMELINE_30HZ_PERIOD, 1, -1),
+         buildShiftYTable(TIMELINE_30HZ_PERIOD, 1, -2)},
+        {buildShiftYTable(TIMELINE_30HZ_PERIOD, 2, -1),
+         buildShiftYTable(TIMELINE_30HZ_PERIOD, 2, -2)},
+        {buildShiftYTable(TIMELINE_30HZ_PERIOD, 3, -1),
+         buildShiftYTable(TIMELINE_30HZ_PERIOD, 3, -2)},
+    },
 };
 
 inline int rotateTowardsGoal(int curRot, int goalRot) noexcept {
@@ -755,18 +798,20 @@ inline void emitDroppedPlacement(const Board20 &board, const PieceDef20 &piece, 
   out.push(x, lockY, rot, '.');
 }
 
-// Steps 1 full 6-frame 10Hz input cycle per iteration (exact parity with frame-by-frame
-// exploreHorizontally for gravity in {1, 2, 3} starting at frame=0, arr=0).
-template <int Gravity>
-inline void exploreHorizontally10HzCycle(const Board20 &board, const PieceDef20 &piece,
-                                         int pieceIdx, int shiftInc, int maxOrMinX, int goalRot,
-                                         bool trackTuckCols, int8_t availableTuckCols[40],
-                                         PlacementList &out) noexcept {
+// Steps 1 full uniform input cycle per iteration for (Period, Gravity) pairs where Period is a
+// multiple of Gravity (exact parity with frame-by-frame exploreHorizontally starting at frame=0).
+// Covers Period=6 (10 Hz) with Gravity in {1, 2, 3}, and Period=2 (30 Hz) with Gravity in {1, 2}.
+template <int Period, int Gravity>
+inline void exploreHorizontallyCycle(const Board20 &board, const PieceDef20 &piece, int pieceIdx,
+                                     int shiftInc, int maxOrMinX, int goalRot, bool trackTuckCols,
+                                     int8_t availableTuckCols[40], PlacementList &out) noexcept {
+  static_assert((Period % Gravity) == 0,
+                "exploreHorizontallyCycle requires Period divisible by Gravity");
   int x = SPAWN_COL;
   int y = piece.initialY;
   int rot = 0;
 
-  constexpr int DROPS_AFTER_INPUT = (Gravity == 3) ? 2 : ((Gravity == 2) ? 3 : 5);
+  constexpr int DROPS_AFTER_INPUT = (Gravity == 1) ? (Period - 1) : (Period / Gravity);
 
   while (x != maxOrMinX || rot != goalRot) {
     if (x != maxOrMinX) {
@@ -802,47 +847,118 @@ inline void exploreHorizontally10HzCycle(const Board20 &board, const PieceDef20 
       return;
     }
 
-    const int8_t *bot = piece.bottomSurface[rot];
-    int lockY = 99;
-    for (int c = 0; c < 4; ++c) {
-      if (bot[c] >= 0) {
-        const int colLockY = BOARD_ROWS - bot[c] - board.surface[x + c];
-        if (colLockY < lockY) {
-          lockY = colLockY;
+    if constexpr (DROPS_AFTER_INPUT == 1) {
+      if (collides20(board, pieceIdx, x, y + 1, rot)) {
+        return;
+      }
+      y++;
+    } else {
+      const int8_t *bot = piece.bottomSurface[rot];
+      int lockY = 99;
+      for (int c = 0; c < 4; ++c) {
+        if (bot[c] >= 0) {
+          const int colLockY = BOARD_ROWS - bot[c] - board.surface[x + c];
+          if (colLockY < lockY) {
+            lockY = colLockY;
+          }
         }
       }
-    }
-    if (y + DROPS_AFTER_INPUT <= lockY) {
-      y += DROPS_AFTER_INPUT;
-    } else {
-      for (int d = 0; d < DROPS_AFTER_INPUT; ++d) {
-        if (collides20(board, pieceIdx, x, y + 1, rot)) {
-          return;
+      if (y + DROPS_AFTER_INPUT <= lockY) {
+        y += DROPS_AFTER_INPUT;
+      } else {
+        for (int d = 0; d < DROPS_AFTER_INPUT; ++d) {
+          if (collides20(board, pieceIdx, x, y + 1, rot)) {
+            return;
+          }
+          y++;
         }
-        y++;
       }
     }
   }
 }
 
-template <int Gravity>
-inline void runBasicSearch10Hz(const Board20 &board, const PieceDef20 &piece, int pieceIdx,
-                               bool trackTuckCols, int8_t availableTuckCols[40],
-                               PlacementList &out) noexcept {
+// Frame-exact horizontal exploration for (Period, Gravity) pairs where Period is not divisible by
+// Gravity (e.g., 30 Hz Period=2 with L18 Gravity=3, where input and gravity collide on frame 2).
+// Matches src/backend/move_search.cpp::exploreHorizontally bit-for-bit.
+template <int Period, int Gravity>
+inline void exploreHorizontallyFrameExact(const Board20 &board, const PieceDef20 &piece,
+                                          int pieceIdx, int shiftInc, int maxOrMinX, int goalRot,
+                                          bool trackTuckCols, int8_t availableTuckCols[40],
+                                          PlacementList &out) noexcept {
+  int x = SPAWN_COL;
+  int y = piece.initialY;
+  int rot = 0;
+  int frame = 0;
+
+  while (x != maxOrMinX || rot != goalRot) {
+    const bool isInput = (frame % Period) == 0;
+    const bool isGrav = isGravityFrame(frame, Gravity);
+    bool foundNew = false;
+    bool didLock = false;
+
+    if (isInput) {
+      if (x != maxOrMinX) {
+        if (collides20(board, pieceIdx, x + shiftInc, y, rot)) {
+          return;
+        }
+        x += shiftInc;
+      }
+      if (rot != goalRot) {
+        const int nextRot = rotateTowardsGoal(rot, goalRot);
+        if (collides20(board, pieceIdx, x, y, nextRot)) {
+          return;
+        }
+        rot = nextRot;
+      }
+      if (rot == goalRot) {
+        foundNew = true;
+      }
+    }
+
+    if (isGrav) {
+      if (collides20(board, pieceIdx, x, y + 1, rot)) {
+        didLock = true;
+      } else {
+        y++;
+      }
+    }
+
+    frame++;
+    if (foundNew) {
+      emitDroppedPlacement(board, piece, x, y, rot, trackTuckCols, availableTuckCols, out);
+    }
+    if (didLock) {
+      return;
+    }
+  }
+}
+
+template <int Period, int Gravity>
+inline void runBasicSearch(const Board20 &board, const PieceDef20 &piece, int pieceIdx,
+                           bool trackTuckCols, int8_t availableTuckCols[40],
+                           PlacementList &out) noexcept {
+  auto explore = [&](int shiftInc, int maxOrMinX, int goalRot) noexcept {
+    if constexpr ((Period % Gravity) == 0) {
+      exploreHorizontallyCycle<Period, Gravity>(board, piece, pieceIdx, shiftInc, maxOrMinX,
+                                                goalRot, trackTuckCols, availableTuckCols, out);
+    } else {
+      exploreHorizontallyFrameExact<Period, Gravity>(board, piece, pieceIdx, shiftInc, maxOrMinX,
+                                                     goalRot, trackTuckCols, availableTuckCols,
+                                                     out);
+    }
+  };
+
   emitDroppedPlacement(board, piece, SPAWN_COL, piece.initialY, 0, trackTuckCols, availableTuckCols,
                        out);
 
   for (int goalRot = 0; goalRot < piece.numOrientations; ++goalRot) {
-    exploreHorizontally10HzCycle<Gravity>(board, piece, pieceIdx, -1, -99, goalRot, trackTuckCols,
-                                          availableTuckCols, out);
-    exploreHorizontally10HzCycle<Gravity>(board, piece, pieceIdx, 1, 99, goalRot, trackTuckCols,
-                                          availableTuckCols, out);
+    explore(-1, -99, goalRot);
+    explore(1, 99, goalRot);
     if (goalRot > 0) {
       const int rStart = (goalRot == 2) ? -1 : 0;
       const int rEnd = (goalRot == 2) ? 1 : 0;
       for (int xOff = rStart; xOff <= rEnd; ++xOff) {
-        exploreHorizontally10HzCycle<Gravity>(board, piece, pieceIdx, xOff, SPAWN_COL + xOff,
-                                              goalRot, trackTuckCols, availableTuckCols, out);
+        explore(xOff, SPAWN_COL + xOff, goalRot);
       }
     }
   }
@@ -883,11 +999,12 @@ inline char findTuckInput20(const Board20 &board, int pieceIdx, int x, int y, in
 
 } // namespace detail
 
-// Zero-allocation 10 Hz ("X.....") move generator matching
+// Zero-allocation periodic tap move generator (10 Hz "X....." or 30 Hz "X.") matching
 // src/backend/move_search.cpp::fastMoveSearch bit-for-bit (including CAN_TUCK == 1 tucks) for
 // gravity in {1, 2, 3}.
-inline int findPlacements10Hz(const Board20 &board, const TuckSetupInfo &tucks, int pieceIdx,
-                              int gravity, PlacementList &out, bool enableTucks = true) noexcept {
+inline int findPlacements(const Board20 &board, const TuckSetupInfo &tucks, int pieceIdx,
+                          int gravity, PlacementList &out, InputSpeed inputSpeed = InputSpeed::Hz10,
+                          bool enableTucks = true) noexcept {
   assert(pieceIdx >= 0 && pieceIdx < NUM_PIECES);
   assert(gravity >= 1 && gravity <= 3);
   const int safeGrav = (gravity >= 1 && gravity <= 3) ? gravity : GRAVITY_L19;
@@ -904,16 +1021,33 @@ inline int findPlacements10Hz(const Board20 &board, const TuckSetupInfo &tucks, 
     std::memset(availableTuckCols, 0, sizeof(availableTuckCols));
   }
 
-  if (safeGrav == 2) {
-    detail::runBasicSearch10Hz<2>(board, piece, pieceIdx, doTucks, availableTuckCols, out);
-  } else if (safeGrav == 3) {
-    detail::runBasicSearch10Hz<3>(board, piece, pieceIdx, doTucks, availableTuckCols, out);
+  if (inputSpeed == InputSpeed::Hz30) {
+    if (safeGrav == 2) {
+      detail::runBasicSearch<TIMELINE_30HZ_PERIOD, 2>(board, piece, pieceIdx, doTucks,
+                                                      availableTuckCols, out);
+    } else if (safeGrav == 3) {
+      detail::runBasicSearch<TIMELINE_30HZ_PERIOD, 3>(board, piece, pieceIdx, doTucks,
+                                                      availableTuckCols, out);
+    } else {
+      detail::runBasicSearch<TIMELINE_30HZ_PERIOD, 1>(board, piece, pieceIdx, doTucks,
+                                                      availableTuckCols, out);
+    }
   } else {
-    detail::runBasicSearch10Hz<1>(board, piece, pieceIdx, doTucks, availableTuckCols, out);
+    if (safeGrav == 2) {
+      detail::runBasicSearch<TIMELINE_10HZ_PERIOD, 2>(board, piece, pieceIdx, doTucks,
+                                                      availableTuckCols, out);
+    } else if (safeGrav == 3) {
+      detail::runBasicSearch<TIMELINE_10HZ_PERIOD, 3>(board, piece, pieceIdx, doTucks,
+                                                      availableTuckCols, out);
+    } else {
+      detail::runBasicSearch<TIMELINE_10HZ_PERIOD, 1>(board, piece, pieceIdx, doTucks,
+                                                      availableTuckCols, out);
+    }
   }
 
   if (doTucks) {
-    const auto &minTuckY = detail::SHIFT_Y_10HZ[safeGrav][piece.initialY == -2 ? 1 : 0];
+    const int speedIdx = (inputSpeed == InputSpeed::Hz30) ? 1 : 0;
+    const auto &minTuckY = detail::SHIFT_Y_TABLE[speedIdx][safeGrav][piece.initialY == -2 ? 1 : 0];
     const TuckSpotList20 &spotList = TUCK_SPOTS_20[pieceIdx];
     uint64_t seenTuck[BOARD_ROWS] = {};
 
@@ -956,15 +1090,17 @@ inline int findPlacements10Hz(const Board20 &board, const TuckSetupInfo &tucks, 
   return out.count;
 }
 
-inline int findPlacements10Hz(const Board20 &board, int pieceIdx, int gravity, PlacementList &out,
-                              bool enableTucks = true) noexcept {
+inline int findPlacements(const Board20 &board, int pieceIdx, int gravity, PlacementList &out,
+                          InputSpeed inputSpeed = InputSpeed::Hz10,
+                          bool enableTucks = true) noexcept {
   const TuckSetupInfo tucks =
       enableTucks ? computeTuckSetupInfo(board) : TuckSetupInfo{{}, 0U, false};
-  return findPlacements10Hz(board, tucks, pieceIdx, gravity, out, enableTucks);
+  return findPlacements(board, tucks, pieceIdx, gravity, out, inputSpeed, enableTucks);
 }
 
-inline bool hasAnyLegalMove10Hz(const Board20 &board, int pieceIdx, int gravity,
-                                bool enableTucks = true) noexcept {
+inline bool hasAnyLegalMove(const Board20 &board, int pieceIdx, int gravity,
+                            InputSpeed inputSpeed = InputSpeed::Hz10,
+                            bool enableTucks = true) noexcept {
   assert(pieceIdx >= 0 && pieceIdx < NUM_PIECES);
   assert(gravity >= 1 && gravity <= 3);
   const PieceDef20 &piece = PIECES_20[pieceIdx];
@@ -983,14 +1119,15 @@ inline bool hasAnyLegalMove10Hz(const Board20 &board, int pieceIdx, int gravity,
     return true;
   }
   PlacementList tmp;
-  return findPlacements10Hz(board, pieceIdx, gravity, tmp, enableTucks) > 0;
+  return findPlacements(board, pieceIdx, gravity, tmp, inputSpeed, enableTucks) > 0;
 }
 
-inline int generateTransitions10Hz(const Board20 &board, const TuckSetupInfo &tucks, int pieceIdx,
-                                   int gravity, TransitionList &out,
-                                   bool enableTucks = true) noexcept {
+inline int generateTransitions(const Board20 &board, const TuckSetupInfo &tucks, int pieceIdx,
+                               int gravity, TransitionList &out,
+                               InputSpeed inputSpeed = InputSpeed::Hz10,
+                               bool enableTucks = true) noexcept {
   PlacementList placements;
-  findPlacements10Hz(board, tucks, pieceIdx, gravity, placements, enableTucks);
+  findPlacements(board, tucks, pieceIdx, gravity, placements, inputSpeed, enableTucks);
   out.clear();
   uint16_t afterRows[BOARD_ROWS];
   for (int i = 0; i < placements.count; ++i) {
@@ -1008,11 +1145,38 @@ inline int generateTransitions10Hz(const Board20 &board, const TuckSetupInfo &tu
   return out.count;
 }
 
-inline int generateTransitions10Hz(const Board20 &board, int pieceIdx, int gravity,
-                                   TransitionList &out, bool enableTucks = true) noexcept {
+inline int generateTransitions(const Board20 &board, int pieceIdx, int gravity, TransitionList &out,
+                               InputSpeed inputSpeed = InputSpeed::Hz10,
+                               bool enableTucks = true) noexcept {
   const TuckSetupInfo tucks =
       enableTucks ? computeTuckSetupInfo(board) : TuckSetupInfo{{}, 0U, false};
-  return generateTransitions10Hz(board, tucks, pieceIdx, gravity, out, enableTucks);
+  return generateTransitions(board, tucks, pieceIdx, gravity, out, inputSpeed, enableTucks);
+}
+
+inline int findPlacements10Hz(const Board20 &board, const TuckSetupInfo &tucks, int pieceIdx,
+                              int gravity, PlacementList &out, bool enableTucks = true) noexcept {
+  return findPlacements(board, tucks, pieceIdx, gravity, out, InputSpeed::Hz10, enableTucks);
+}
+
+inline int findPlacements10Hz(const Board20 &board, int pieceIdx, int gravity, PlacementList &out,
+                              bool enableTucks = true) noexcept {
+  return findPlacements(board, pieceIdx, gravity, out, InputSpeed::Hz10, enableTucks);
+}
+
+inline bool hasAnyLegalMove10Hz(const Board20 &board, int pieceIdx, int gravity,
+                                bool enableTucks = true) noexcept {
+  return hasAnyLegalMove(board, pieceIdx, gravity, InputSpeed::Hz10, enableTucks);
+}
+
+inline int generateTransitions10Hz(const Board20 &board, const TuckSetupInfo &tucks, int pieceIdx,
+                                   int gravity, TransitionList &out,
+                                   bool enableTucks = true) noexcept {
+  return generateTransitions(board, tucks, pieceIdx, gravity, out, InputSpeed::Hz10, enableTucks);
+}
+
+inline int generateTransitions10Hz(const Board20 &board, int pieceIdx, int gravity,
+                                   TransitionList &out, bool enableTucks = true) noexcept {
+  return generateTransitions(board, pieceIdx, gravity, out, InputSpeed::Hz10, enableTucks);
 }
 
 // Mid-air piece state at `reactionTimeFrames` under 10 Hz ("X.....") input — O(1) closed form

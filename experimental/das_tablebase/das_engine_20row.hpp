@@ -148,6 +148,7 @@ struct UnifiedEngineModels {
 // chooseUnifiedDasMove / chooseUnifiedDasMoveBoard20.
 struct UnifiedEngineConfig {
   PlayMode playMode = PlayMode::NextBox;
+  InputSpeed inputSpeed = InputSpeed::Hz10;
   int dasCharge = DAS_CHARGE_MAX;
   int reactionTime = 18;
   double outMargin = 0.25;
@@ -393,6 +394,10 @@ chooseUnifiedDasMove(const GameState &state, int curPieceIdx, int nextPieceIdx,
   }
 
   if (cfg.playMode == PlayMode::NoNextBox) {
+    if (cfg.inputSpeed != InputSpeed::Hz10) {
+      out.error = "30hz inputSpeed is not supported in PlayMode::NoNextBox";
+      return out;
+    }
     if (nextPieceIdx < -1 || nextPieceIdx >= NUM_PIECES) {
       out.error = "Invalid nextPieceIdx for PlayMode::NoNextBox (expected -1 or 0..6)";
       return out;
@@ -426,7 +431,8 @@ chooseUnifiedDasMove(const GameState &state, int curPieceIdx, int nextPieceIdx,
   out.dasBuckets = route.dasBuckets;
 
   TbNnPrecomputeOptions opts;
-  opts.dasCharge = cfg.dasCharge;
+  opts.inputSpeed = cfg.inputSpeed;
+  opts.dasCharge = (cfg.inputSpeed == InputSpeed::Hz30) ? -1 : cfg.dasCharge;
   opts.reactionTime = cfg.reactionTime;
   opts.gamma = route.nbActive->gamma;
   opts.discountMode = route.nbActive->discountMode;
@@ -442,6 +448,11 @@ chooseUnifiedDasMove(const GameState &state, int curPieceIdx, int nextPieceIdx,
         chooseTbNnPrecomputeMove(state, curPieceIdx, nextPieceIdx,
                                  route.nbActive->hasV3Tb() ? route.nbActive->v3Tb : nullptr,
                                  route.nbActive->hasNn() ? route.nbActive->nn : nullptr, opts, bc);
+    return out;
+  }
+
+  if (cfg.inputSpeed != InputSpeed::Hz10) {
+    out.error = "30hz inputSpeed is only supported on Stationary0f routes";
     return out;
   }
 

@@ -29,7 +29,8 @@ namespace das {
 inline constexpr double TBNN_PRECOMPUTE_SCALE = 1000.0;
 
 struct TbNnPrecomputeOptions {
-  int dasCharge = DAS_CHARGE_MAX; // -1 = tap mode, 0..16 = DAS mode
+  InputSpeed inputSpeed = InputSpeed::Hz10;
+  int dasCharge = DAS_CHARGE_MAX; // -1 = tap mode, 0..16 = DAS mode (forced to -1 for Hz30)
   int reactionTime = 18;          // 0..60 frames
   double gamma = 0.995;
   DiscountMode discountMode = DiscountMode::PerPiece;
@@ -168,6 +169,8 @@ bestSecondPieceScoreForDas(const GameState &after1, const Board20 &bAfter1, int 
     *outAnyInTb = false;
   }
   buf.clear();
+  // DAS-only helper (dasBucket in {15, 10, 5}); fullMoveSearch ignores timeline when dasCharge >=
+  // 0.
   fullMoveSearch(after1, &PIECE_LIST[nextPieceIdx], TIMELINE_10HZ_STR, dasBucket,
                  /* trackInputSequences= */ false, buf);
   if (buf.empty()) {
@@ -253,9 +256,12 @@ chooseTbNnPrecomputeMove(const GameState &state, int curPieceIdx, int nextPieceI
   const int numOrientations = detail::numOrientations20(curPiece);
 
   // Step 1: fullMoveSearch for current piece with real timeline, DAS charge, and reactionTime.
+  // 30 Hz is tap mode (dasCharge = -1); fullMoveSearch ignores timeline when dasCharge >= 0.
+  const char *timeline = inputSpeedTimelineStr(opts.inputSpeed);
+  const int effectiveDasCharge = (opts.inputSpeed == InputSpeed::Hz30) ? -1 : opts.dasCharge;
   std::vector<FullMovePossibility> initialResults;
   std::vector<AdjTimeSimStateSlot> captures;
-  fullMoveSearch(state, curPiece, TIMELINE_10HZ_STR, opts.dasCharge,
+  fullMoveSearch(state, curPiece, timeline, effectiveDasCharge,
                  /* trackInputSequences= */ true, initialResults, FullMoveSearchContext(),
                  opts.reactionTime, &captures);
   if (initialResults.empty()) {
@@ -264,14 +270,20 @@ chooseTbNnPrecomputeMove(const GameState &state, int curPieceIdx, int nextPieceI
 
   PrecomputeState pState;
   pState.reactionTime = opts.reactionTime;
-  pState.useDAS = (opts.dasCharge != -1);
+  pState.useDAS = (effectiveDasCharge != -1);
 
   // Step 2: construct phantom list matching src/backend/precompute.cpp exactly.
   if (opts.reactionTime == 0) {
     PrecomputePhantom phantom;
     phantom.hasAdjustmentState = true;
     phantom.adjustmentCtx = FullMoveSearchContext();
-    phantom.adjustmentDasCharge = opts.dasCharge;
+    phantom.adjustmentDasCharge = effectiveDasCharge;
+    // Reuse Step 1's fullMoveSearch results directly instead of re-running an identical search.
+    phantom.possibleAdjustments.reserve(initialResults.size());
+    for (const FullMovePossibility &r : initialResults) {
+      phantom.possibleAdjustments.push_back(
+          detail::makePrecomputePossibility(r, 0, INITIAL_X, curPiece->initialY, numOrientations));
+    }
     pState.phantoms.push_back(std::move(phantom));
   } else {
     std::vector<PrecomputePossibility> initialPlacements;
@@ -315,20 +327,22 @@ chooseTbNnPrecomputeMove(const GameState &state, int curPieceIdx, int nextPieceI
   }
 
   // Step 3: mid-air adjustment search for each phantom that captured an adjustment state.
-  std::vector<FullMovePossibility> adjResults;
-  for (PrecomputePhantom &phantom : pState.phantoms) {
-    if (!phantom.hasAdjustmentState)
-      continue;
-    adjResults.clear();
-    fullMoveSearch(state, curPiece, TIMELINE_10HZ_STR, phantom.adjustmentDasCharge,
-                   /* trackInputSequences= */ true, adjResults, phantom.adjustmentCtx,
-                   /* reactionTime= */ -1, /* adjTimeCaptures= */ nullptr);
-    phantom.possibleAdjustments.reserve(adjResults.size());
-    for (const FullMovePossibility &r : adjResults) {
-      phantom.possibleAdjustments.push_back(detail::makePrecomputePossibility(
-          r, phantom.adjustmentCtx.existingRotation,
-          INITIAL_X + phantom.adjustmentCtx.existingXOffset,
-          curPiece->initialY + phantom.adjustmentCtx.existingYOffset, numOrientations));
+  if (opts.reactionTime > 0) {
+    std::vector<FullMovePossibility> adjResults;
+    for (PrecomputePhantom &phantom : pState.phantoms) {
+      if (!phantom.hasAdjustmentState)
+        continue;
+      adjResults.clear();
+      fullMoveSearch(state, curPiece, timeline, phantom.adjustmentDasCharge,
+                     /* trackInputSequences= */ true, adjResults, phantom.adjustmentCtx,
+                     /* reactionTime= */ -1, /* adjTimeCaptures= */ nullptr);
+      phantom.possibleAdjustments.reserve(adjResults.size());
+      for (const FullMovePossibility &r : adjResults) {
+        phantom.possibleAdjustments.push_back(detail::makePrecomputePossibility(
+            r, phantom.adjustmentCtx.existingRotation,
+            INITIAL_X + phantom.adjustmentCtx.existingXOffset,
+            curPiece->initialY + phantom.adjustmentCtx.existingYOffset, numOrientations));
+      }
     }
   }
 
@@ -437,9 +451,13 @@ chooseTbNnPrecomputeMove(const GameState &state, int curPieceIdx, int nextPieceI
       const Board20 bAfter = Board20::fromRows(u.afterRows);
       const TuckSetupInfo tucks = computeTuckSetupInfo(bAfter);
       for (int n = 0; n < NUM_PIECES; ++n) {
-        u.ply2[n] =
-            detail::bestReplyHybrid2Ply20(bAfter, tucks, n, gravity, disc, tb, nn, opts.outMargin,
-                                          opts.rngMode, pl2, anyTbGroundedForPiece[n]);
+        // At rt == 0 (single phantom), collapse only uses nextPieceIdx; skip the other 6 pieces.
+        if (opts.reactionTime == 0 && n != nextPieceIdx) {
+          continue;
+        }
+        u.ply2[n] = detail::bestReplyHybrid2Ply20(bAfter, tucks, n, gravity, disc, tb, nn,
+                                                  opts.outMargin, opts.rngMode, pl2,
+                                                  anyTbGroundedForPiece[n], opts.inputSpeed);
         if (u.ply2[n].anyInTb) {
           anyTbGroundedForPiece[n] = true;
           if (needRiskPrescreen) {
@@ -499,6 +517,10 @@ chooseTbNnPrecomputeMove(const GameState &state, int curPieceIdx, int nextPieceI
 
     const double dFac = disc.f[u.lc];
     for (int n = 0; n < NUM_PIECES; ++n) {
+      if (opts.reactionTime == 0 && n != nextPieceIdx) {
+        pState.lockValues[n][u.keyStr] = 0.0;
+        continue;
+      }
       double qFull = rew;
       if (u.inTb) {
         qFull = rew + dFac * static_cast<double>(u.tbRow[n]);
@@ -511,18 +533,18 @@ chooseTbNnPrecomputeMove(const GameState &state, int curPieceIdx, int nextPieceI
           if (!groundedPiece) {
             if (qFull + NN_3PLY_PRESCREEN_SLACK >= bestAllOutForPiece[n]) {
               anyPly3Used = true;
-              const double est3 =
-                  detail::bestReplyNn3PlyTopK20(u.afterRows, n, gravity, opts.gamma, *nn,
-                                                opts.rngMode, opts.outCfg.topK, opts.discountMode);
+              const double est3 = detail::bestReplyNn3PlyTopK20(u.afterRows, n, gravity, opts.gamma,
+                                                                *nn, opts.rngMode, opts.outCfg.topK,
+                                                                opts.discountMode, opts.inputSpeed);
               qFull = rew + dFac * est3;
             }
           } else if (needRiskPrescreen
                      && !u.ply2[n].bestGroundedFromTb
                      && qFull + NN_3PLY_PRESCREEN_SLACK >= bestTbGroundedForPiece[n]) {
             anyPly3Used = true;
-            const double est3 =
-                detail::bestReplyNn3PlyTopK20(u.afterRows, n, gravity, opts.gamma, *nn,
-                                              opts.rngMode, opts.outCfg.topK, opts.discountMode);
+            const double est3 = detail::bestReplyNn3PlyTopK20(u.afterRows, n, gravity, opts.gamma,
+                                                              *nn, opts.rngMode, opts.outCfg.topK,
+                                                              opts.discountMode, opts.inputSpeed);
             double cont = std::max(0.0, est3 - clampedMargin);
             // 3-ply NN leaves skip TB lookup, so floor against any exact ply-2 TB re-entry.
             if (u.ply2[n].anyInTb && u.ply2[n].bestTbOnly >= cont - tieEps) {
@@ -537,11 +559,11 @@ chooseTbNnPrecomputeMove(const GameState &state, int curPieceIdx, int nextPieceI
           double estCont = 0.0;
           if (opts.outCfg.ply >= 3) {
             anyPly3Used = true;
-            estCont =
-                detail::bestReplyNn3PlyTopK20(u.afterRows, n, gravity, opts.gamma, *nn,
-                                              opts.rngMode, opts.outCfg.topK, opts.discountMode);
+            estCont = detail::bestReplyNn3PlyTopK20(u.afterRows, n, gravity, opts.gamma, *nn,
+                                                    opts.rngMode, opts.outCfg.topK,
+                                                    opts.discountMode, opts.inputSpeed);
           } else {
-            if (topClear || hasAnyLegalMove10Hz(bAfter, n, gravity)) {
+            if (topClear || hasAnyLegalMove(bAfter, n, gravity, opts.inputSpeed)) {
               estCont = std::max(0.0, static_cast<double>(nnAllRow[n]));
             }
           }

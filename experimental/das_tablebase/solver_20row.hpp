@@ -445,13 +445,13 @@ private:
 template <bool RecordActions, typename BoundaryFn>
 inline double
 computeBellmanBackup20(const Board20 &board, const TuckSetupInfo &tucks, int curPiece, int gravity,
-                       const FlatBoardIndex &index, const std::vector<double> &vCur,
-                       const TransitionProbMatrix &transProb, const StepDiscountTable20 &disc,
-                       const BoundaryFn &boundaryFn, SoftBoundaryCache20 *cache,
-                       const uint32_t *bestOutRead, PlacementList &pl,
+                       InputSpeed inputSpeed, const FlatBoardIndex &index,
+                       const std::vector<double> &vCur, const TransitionProbMatrix &transProb,
+                       const StepDiscountTable20 &disc, const BoundaryFn &boundaryFn,
+                       SoftBoundaryCache20 *cache, const uint32_t *bestOutRead, PlacementList &pl,
                        uint32_t *outActions = nullptr, uint32_t *bestOutWrite = nullptr,
                        bool *sawOverflow = nullptr) noexcept {
-  findPlacements10Hz(board, tucks, curPiece, gravity, pl);
+  findPlacements(board, tucks, curPiece, gravity, pl, inputSpeed);
   if (pl.count == 0) {
     if constexpr (RecordActions) {
       const uint32_t emptyAct = packPolicyAction(INVALID_BOARD_ID, 0);
@@ -722,12 +722,13 @@ inline bool initializeValuesFromWarmStart(const std::vector<BoardKey> &sortedKey
 
 template <typename BoundaryFn>
 inline bool runPolicyImprovementSweep20(
-    const std::vector<BoardKey> &sortedKeys, int gravity, const FlatBoardIndex &index,
-    const TransitionProbMatrix &transProb, const StepDiscountTable20 &disc,
-    const BoundaryFn &boundaryFn, std::vector<SoftBoundaryCache20> *threadCaches,
-    PolicyActionStore20 *bestOutStore, bool writeBestOut, PersistentWorkerPool &pool,
-    size_t minParallelBoards, const std::vector<double> &vCur, std::vector<double> &vNext,
-    PolicyActionStore20 &policyStore, double &outMaxDiff, double &outMaxVal, std::string &errOut) {
+    const std::vector<BoardKey> &sortedKeys, int gravity, InputSpeed inputSpeed,
+    const FlatBoardIndex &index, const TransitionProbMatrix &transProb,
+    const StepDiscountTable20 &disc, const BoundaryFn &boundaryFn,
+    std::vector<SoftBoundaryCache20> *threadCaches, PolicyActionStore20 *bestOutStore,
+    bool writeBestOut, PersistentWorkerPool &pool, size_t minParallelBoards,
+    const std::vector<double> &vCur, std::vector<double> &vNext, PolicyActionStore20 &policyStore,
+    double &outMaxDiff, double &outMaxVal, std::string &errOut) {
   const size_t n = sortedKeys.size();
   const int threads = pool.numThreads();
   const size_t chunkStride =
@@ -787,8 +788,8 @@ inline bool runPolicyImprovementSweep20(
           for (int c = 0; c < NUM_PIECES; ++c) {
             const size_t cOff = static_cast<size_t>(c) * STATES_PER_BOARD;
             const double updatedV = computeBellmanBackup20</*RecordActions=*/true>(
-                board, tucks, c, gravity, index, vCur, transProb, disc, boundaryFn, cache,
-                (boardBestOutRead != nullptr) ? &boardBestOutRead[cOff] : nullptr, pl,
+                board, tucks, c, gravity, inputSpeed, index, vCur, transProb, disc, boundaryFn,
+                cache, (boardBestOutRead != nullptr) ? &boardBestOutRead[cOff] : nullptr, pl,
                 &boardActions[cOff],
                 (boardBestOutWrite != nullptr) ? &boardBestOutWrite[cOff] : nullptr,
                 &localOverflow);
@@ -930,7 +931,7 @@ inline bool runPolicyEvalSweep20(size_t numBoards, const TransitionProbMatrix &t
 
 template <typename BoundaryFn>
 inline bool computeBellmanResidual20(const std::vector<BoardKey> &sortedKeys, int gravity,
-                                     const FlatBoardIndex &index,
+                                     InputSpeed inputSpeed, const FlatBoardIndex &index,
                                      const TransitionProbMatrix &transProb,
                                      const StepDiscountTable20 &disc, const BoundaryFn &boundaryFn,
                                      PolicyActionStore20 *bestOutStore, PersistentWorkerPool &pool,
@@ -975,8 +976,8 @@ inline bool computeBellmanResidual20(const std::vector<BoardKey> &sortedKeys, in
                                    ? &boardBestOutRead[static_cast<size_t>(c) * STATES_PER_BOARD]
                                    : nullptr;
                            const double backup = computeBellmanBackup20</*RecordActions=*/false>(
-                               board, tucks, c, gravity, index, vCur, transProb, disc, boundaryFn,
-                               nullptr, cBestOut, pl);
+                               board, tucks, c, gravity, inputSpeed, index, vCur, transProb, disc,
+                               boundaryFn, nullptr, cBestOut, pl);
                            const double diff = std::abs(backup - curRow[c]);
                            if (diff > localMax)
                              localMax = diff;
@@ -997,6 +998,7 @@ inline bool computeBellmanResidual20(const std::vector<BoardKey> &sortedKeys, in
 struct SolveConfig20 {
   RngMode rngMode = RngMode::Nes;
   int level = 19;
+  InputSpeed inputSpeed = InputSpeed::Hz10;
   double gamma = 0.995;
   DiscountMode discountMode = DiscountMode::PerPiece;
   PolicyCacheMode policyCacheMode = PolicyCacheMode::Auto;
@@ -1169,6 +1171,14 @@ inline SolveResult20 solve20MPI(const std::vector<BoardKey> &sortedKeys, const S
     res.error = "Unsupported level (expected 18, 19, or 29)";
     return res;
   }
+  if (cfg.inputSpeed != InputSpeed::Hz10 && cfg.inputSpeed != InputSpeed::Hz30) {
+    res.error = "Unsupported inputSpeed";
+    return res;
+  }
+  if (initTb != nullptr && initTb->isLoaded() && initTb->inputSpeed() != cfg.inputSpeed) {
+    res.error = "Warm-start tablebase inputSpeed does not match solver inputSpeed";
+    return res;
+  }
   if (cfg.maxOuterIterations <= 0 || cfg.innerEvalSweeps < 0) {
     res.error = "Invalid iteration limits";
     return res;
@@ -1245,7 +1255,7 @@ inline SolveResult20 solve20MPI(const std::vector<BoardKey> &sortedKeys, const S
     double outerMaxV = 0.0;
 
     if (!detail::runPolicyImprovementSweep20(
-            sortedKeys, gravity, index, transProb, disc, boundaryFn,
+            sortedKeys, gravity, cfg.inputSpeed, index, transProb, disc, boundaryFn,
             BoundaryFn::enabled && writeBestOut ? &threadCaches : nullptr,
             BoundaryFn::enabled ? &bestOutStore : nullptr, writeBestOut, pool,
             cfg.minParallelBoards, vCur, vNext, policyStore, outerDiff, outerMaxV, res.error)) {
@@ -1319,9 +1329,9 @@ inline SolveResult20 solve20MPI(const std::vector<BoardKey> &sortedKeys, const S
   policyStore.close();
 
   // Exact Bellman residual check on converged vCur.
-  if (!detail::computeBellmanResidual20(sortedKeys, gravity, index, transProb, disc, boundaryFn,
-                                        BoundaryFn::enabled ? &bestOutStore : nullptr, pool,
-                                        cfg.minParallelBoards, vCur, res.bellmanResidual,
+  if (!detail::computeBellmanResidual20(sortedKeys, gravity, cfg.inputSpeed, index, transProb, disc,
+                                        boundaryFn, BoundaryFn::enabled ? &bestOutStore : nullptr,
+                                        pool, cfg.minParallelBoards, vCur, res.bellmanResidual,
                                         res.error)) {
     return res;
   }
@@ -1358,6 +1368,7 @@ evaluateSoftBoundaryMC20(const TbType &tb, int numGames, uint64_t seed, int numT
   }
   const int threads = std::max(1, std::min(numThreads, numGames));
   const int gravity = tb.gravity();
+  const InputSpeed inputSpeed = tb.inputSpeed();
   const StepDiscountTable20 disc = StepDiscountTable20::make(tb.gamma(), tb.discountMode());
   const RngMode rngMode = tb.rngMode();
 
@@ -1390,7 +1401,7 @@ evaluateSoftBoundaryMC20(const TbType &tb, int numGames, uint64_t seed, int numT
         }
         const Board20 board = Board20::fromKey(curKey);
         const TuckSetupInfo tucks = computeTuckSetupInfo(board);
-        findPlacements10Hz(board, tucks, curP, gravity, pl);
+        findPlacements(board, tucks, curP, gravity, pl, inputSpeed);
         if (pl.count == 0) {
           break;
         }
@@ -2289,6 +2300,10 @@ inline SolveResult20 solve20NnbMPI(const std::vector<BoardKey> &sortedKeys,
   }
   if (cfg.level != 18 && cfg.level != 19 && cfg.level != 29) {
     res.error = "Unsupported level (expected 18, 19, or 29)";
+    return res;
+  }
+  if (cfg.inputSpeed != InputSpeed::Hz10) {
+    res.error = "NNB stationary solver only supports 10hz input speed";
     return res;
   }
   if (cfg.maxOuterIterations <= 0) {
