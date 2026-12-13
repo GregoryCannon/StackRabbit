@@ -1,18 +1,21 @@
 // Phase 0 Feasibility Spike:
-// Measures 20-row NES Tetris (10 Hz "X.....", Level 19 & Level 18) board revisit rates,
-// out-of-sample TB hit-rate curves, candidate key-encoding coverage (Option 1 & Option 2),
-// height/hole distributions, and fastMoveSearch throughput.
+// Measures 20-row NES Tetris board revisit rates (configurable input timeline, e.g. 10 Hz
+// "X....." or 30 Hz "X.", Level 19 & Level 18), out-of-sample TB hit-rate curves, candidate
+// key-encoding coverage (Option 1 & Option 2), height/hole distributions, and fastMoveSearch
+// throughput.
 //
 // Strictly read-only against src/backend/ (zero modifications to src/).
 
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <charconv>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <unordered_set>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -439,8 +442,10 @@ struct TestAgg {
   };
 
   uint64_t games = 0;
+  uint64_t goalGames = 0;
   uint64_t totalMoves = 0;
   uint64_t totalLines = 0;
+  uint64_t tetrisLines = 0;
   uint64_t totalScore = 0;
   uint64_t capHits[NUM_CAPS] = {};
 
@@ -459,8 +464,10 @@ struct TestAgg {
 
   void merge(const TestAgg &o) {
     games += o.games;
+    goalGames += o.goalGames;
     totalMoves += o.totalMoves;
     totalLines += o.totalLines;
+    tetrisLines += o.tetrisLines;
     totalScore += o.totalScore;
     for (size_t i = 0; i < NUM_CAPS; ++i)
       capHits[i] += o.capHits[i];
@@ -494,6 +501,7 @@ struct Config {
   uint64_t trainSeed = 10000000ULL;
   uint64_t testSeed = 30000000ULL;
   AggressionLevel aggro = AGGRO;
+  std::string timeline = "X.....";
   bool runMicroBench = true;
 };
 
@@ -514,7 +522,7 @@ void runExperiment(const Config &cfg) {
   const int numThreads = cfg.threads > 0
                              ? cfg.threads
                              : std::max(1, static_cast<int>(std::thread::hardware_concurrency()));
-  const char *timeline = "X.....";
+  const char *timeline = cfg.timeline.c_str();
   const PieceRangeContext pieceRangeLookup[4] = {
       getPieceRangeContext(timeline, 1, true),
       getPieceRangeContext(timeline, 1, false),
@@ -523,8 +531,8 @@ void runExperiment(const Config &cfg) {
   };
 
   printf("\n====================================================================\n");
-  printf("Phase 0 Spike: Level %d (startLines=%d, maxLinesGain=%d, stationary=%d, 10Hz)\n",
-         cfg.startLevel, cfg.startLines, cfg.maxLinesGain, cfg.stationaryLevel ? 1 : 0);
+  printf("Phase 0 Spike: Level %d (startLines=%d, maxLinesGain=%d, stationary=%d, timeline=%s)\n",
+         cfg.startLevel, cfg.startLines, cfg.maxLinesGain, cfg.stationaryLevel ? 1 : 0, timeline);
   printf("trainGames=%d, testGames=%d, threads=%d\n", cfg.trainGames, cfg.testGames, numThreads);
   printf("====================================================================\n");
 
@@ -732,13 +740,20 @@ void runExperiment(const Config &cfg) {
               break;
             }
             int cleared = after.lines - st.lines;
+            if (cleared == 4) {
+              agg.tetrisLines += 4;
+            }
             agg.totalScore += static_cast<uint64_t>(nesLinePoints(cleared, after.level));
             st = after;
             curP = nextP;
             nextP = rng.sampleNextPiece(curP);
             pieces++;
           }
-          agg.totalLines += static_cast<uint64_t>(st.lines - cfg.startLines);
+          const int gained = st.lines - cfg.startLines;
+          if (cfg.maxLinesGain > 0 && gained >= cfg.maxLinesGain) {
+            agg.goalGames++;
+          }
+          agg.totalLines += static_cast<uint64_t>(gained);
         }
 
         if (!localSamples.empty()) {
@@ -765,11 +780,15 @@ void runExperiment(const Config &cfg) {
   const double invHitAll = 100.0 / std::max<uint64_t>(1, agg.capHits[TestAgg::NUM_CAPS - 1]);
   const double invHit25M = 100.0 / std::max<uint64_t>(1, agg.capHits[3]);
 
-  printf("\nHeld-Out Test (%llu games, %llu moves in %.2fs | avg %.1f lines, score %.0f):\n",
+  const uint64_t denomGames = std::max<uint64_t>(1, agg.games);
+  printf("\nHeld-Out Test (%llu games, %llu moves in %.2fs | avg %.1f lines, score %.0f, "
+         "goal %.2f%%, TRT %.2f%%):\n",
          static_cast<unsigned long long>(agg.games),
          static_cast<unsigned long long>(agg.totalMoves), testSec,
-         static_cast<double>(agg.totalLines) / agg.games,
-         static_cast<double>(agg.totalScore) / agg.games);
+         static_cast<double>(agg.totalLines) / denomGames,
+         static_cast<double>(agg.totalScore) / denomGames,
+         100.0 * static_cast<double>(agg.goalGames) / denomGames,
+         100.0 * static_cast<double>(agg.tetrisLines) / std::max<uint64_t>(1, agg.totalLines));
 
   printf("  Out-of-sample TB Hit Rate by Top-N Cap:\n");
   static constexpr const char *CAP_NAMES[TestAgg::NUM_CAPS] = {
@@ -819,6 +838,7 @@ void runExperiment(const Config &cfg) {
     std::vector<LockPlacement> out;
     out.reserve(64);
     uint64_t totalPlacements = 0;
+    size_t maxBranch = 0;
     uint64_t calls = static_cast<uint64_t>(sampleBoards.size()) * NUM_PIECES * reps;
     auto mb0 = std::chrono::steady_clock::now();
     for (int rep = 0; rep < reps; ++rep) {
@@ -827,6 +847,9 @@ void runExperiment(const Config &cfg) {
           out.clear();
           fastMoveSearch(gs, &PIECE_LIST[p], timeline, out);
           totalPlacements += out.size();
+          if (out.size() > maxBranch) {
+            maxBranch = out.size();
+          }
         }
       }
     }
@@ -841,7 +864,8 @@ void runExperiment(const Config &cfg) {
     double tOuter10M = (10.0e6 * 7.0 * nsPerCall * 1e-9) / (numThreads * 0.85);
     printf("\n  Move-Gen Micro-Benchmark (%zu live boards x 7 pieces x %d reps, 1T):\n",
            sampleBoards.size(), reps);
-    printf("    fastMoveSearch (10Hz): %.0f ns/call (avg %.1f moves/call)\n", nsPerCall, avgBranch);
+    printf("    fastMoveSearch (%s): %.0f ns/call (avg %.1f moves/call, max %zu)\n", timeline,
+           nsPerCall, avgBranch, maxBranch);
     printf("    Projected T_outer (%dT, 85%% eff): 2.5M=%.1fs | 5M=%.1fs | 10M=%.1fs (move-gen "
            "only)\n",
            numThreads, tOuter25M, tOuter5M, tOuter10M);
@@ -852,55 +876,109 @@ void runExperiment(const Config &cfg) {
 
 int main(int argc, char **argv) {
   phase0::Config cfg;
+  std::unordered_set<std::string> seen;
+  auto markUnique = [&](const char *flag) -> bool {
+    if (!seen.emplace(flag).second) {
+      fprintf(stderr, "Error: duplicate flag %s\n", flag);
+      return false;
+    }
+    return true;
+  };
   for (int i = 1; i < argc; ++i) {
     std::string arg = argv[i];
-    auto parseVal = [&](const char *prefix, auto &dst) -> bool {
-      size_t len = strlen(prefix);
-      if (arg.compare(0, len, prefix) == 0) {
-        dst = static_cast<std::decay_t<decltype(dst)>>(std::stoll(arg.substr(len)));
+    if (arg == "-h" || arg == "--help") {
+      printf("Usage: %s [options]\n"
+             "  --level=18|19          Start level (default 19)\n"
+             "  --start-lines=N        Start line count (default 130)\n"
+             "  --max-lines=N          Max line gain per game, 0=uncapped (default 100)\n"
+             "  --max-pieces=N         Max pieces per game (default 450)\n"
+             "  --train-games=N        Training rollout games (default 25000)\n"
+             "  --test-games=N         Held-out test games >= 1 (default 1000)\n"
+             "  --threads=N            Worker threads, 0=auto (default 0)\n"
+             "  --stationary=0|1       Hold level fixed (default 1)\n"
+             "  --aggro=safe|aggro|hyper  eval.cpp aggression (default aggro)\n"
+             "  --timeline=PATTERN     Input frame timeline of X/. containing X (default X.....)\n"
+             "  --no-bench             Skip move-gen micro-benchmark\n",
+             argv[0]);
+      return 0;
+    }
+    auto parseVal = [&](const char *prefix, const char *flagName, int &dst, bool &bad) -> bool {
+      const size_t len = strlen(prefix);
+      if (arg.compare(0, len, prefix) != 0) {
+        return false;
+      }
+      if (!markUnique(flagName)) {
+        bad = true;
         return true;
       }
-      return false;
+      const char *begin = arg.data() + len;
+      const char *end = arg.data() + arg.size();
+      int parsed = 0;
+      const auto rc = std::from_chars(begin, end, parsed);
+      if (rc.ec != std::errc() || rc.ptr != end) {
+        fprintf(stderr, "Error: invalid integer for %s: %s\n", flagName, arg.c_str() + len);
+        bad = true;
+        return true;
+      }
+      dst = parsed;
+      return true;
     };
-    if (parseVal("--level=", cfg.startLevel))
-      continue;
-    if (parseVal("--start-lines=", cfg.startLines))
-      continue;
-    if (parseVal("--max-lines=", cfg.maxLinesGain))
-      continue;
-    if (parseVal("--max-pieces=", cfg.maxPieces))
-      continue;
-    if (parseVal("--train-games=", cfg.trainGames))
-      continue;
-    if (parseVal("--test-games=", cfg.testGames))
-      continue;
-    if (parseVal("--threads=", cfg.threads))
-      continue;
-    if (arg == "--stationary=0") {
-      cfg.stationaryLevel = false;
+    bool bad = false;
+    if (parseVal("--level=", "--level", cfg.startLevel, bad)
+        || parseVal("--start-lines=", "--start-lines", cfg.startLines, bad)
+        || parseVal("--max-lines=", "--max-lines", cfg.maxLinesGain, bad)
+        || parseVal("--max-pieces=", "--max-pieces", cfg.maxPieces, bad)
+        || parseVal("--train-games=", "--train-games", cfg.trainGames, bad)
+        || parseVal("--test-games=", "--test-games", cfg.testGames, bad)
+        || parseVal("--threads=", "--threads", cfg.threads, bad)) {
+      if (bad)
+        return 1;
       continue;
     }
-    if (arg == "--stationary=1") {
-      cfg.stationaryLevel = true;
+    if (arg == "--stationary=0" || arg == "--stationary=1") {
+      if (!markUnique("--stationary"))
+        return 1;
+      cfg.stationaryLevel = (arg.back() == '1');
       continue;
     }
     if (arg == "--no-bench") {
+      if (!markUnique("--no-bench"))
+        return 1;
       cfg.runMicroBench = false;
       continue;
     }
-    if (arg == "--aggro=safe") {
-      cfg.aggro = SAFE;
+    if (arg == "--aggro=safe" || arg == "--aggro=aggro" || arg == "--aggro=hyper") {
+      if (!markUnique("--aggro"))
+        return 1;
+      cfg.aggro = (arg == "--aggro=safe") ? SAFE : ((arg == "--aggro=hyper") ? HYPER : AGGRO);
       continue;
     }
-    if (arg == "--aggro=aggro") {
-      cfg.aggro = AGGRO;
-      continue;
-    }
-    if (arg == "--aggro=hyper") {
-      cfg.aggro = HYPER;
+    if (arg.compare(0, 11, "--timeline=") == 0) {
+      if (!markUnique("--timeline"))
+        return 1;
+      std::string tl = arg.substr(11);
+      if (tl.empty()
+          || tl.find_first_not_of("X.") != std::string::npos
+          || tl.find('X') == std::string::npos) {
+        fprintf(stderr, "Invalid --timeline (must be non-empty X/. containing X): %s\n",
+                tl.c_str());
+        return 1;
+      }
+      cfg.timeline = std::move(tl);
       continue;
     }
     fprintf(stderr, "Unknown arg: %s\n", arg.c_str());
+    return 1;
+  }
+
+  if (cfg.testGames < 1
+      || cfg.trainGames < 0
+      || cfg.maxPieces < 1
+      || cfg.maxLinesGain < 0
+      || cfg.startLines < 0
+      || cfg.threads < 0) {
+    fprintf(stderr, "Error: invalid numeric bounds (require test-games>=1, train-games>=0, "
+                    "max-pieces>=1, max-lines>=0, start-lines>=0, threads>=0)\n");
     return 1;
   }
 
