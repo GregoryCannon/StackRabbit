@@ -34,13 +34,20 @@
 namespace das {
 
 // Packed 32-bit MPI policy word (49 words = 196 B/board):
-//   - Bit 31 == 0 (in-TB or zero-payoff out-of-TB transition):
+//   - Bit 31 == 0, bits 28..30 in [0 .. 4] (in-TB or zero-payoff out-of-TB ply-1 transition):
 //       bits  0..27 : childId in [0 .. 268,435,454] (0x0FFFFFFF = out-of-set / top-out)
 //       bits 28..30 : linesCleared in [0 .. 4] (mapped through REWARD_NORM_TETRIS[lc])
+//   - Bit 31 == 0, bits 28..30 in [5 .. 7] (ply-2 OUT->TB2 re-entry transition):
+//       word = ACTION_TB2_BASE + childId2 * 25 + (lc1 * 5 + lc2), childId2 < MAX_OUT_TB2_BOARDS
 //   - Bit 31 == 1 (terminal fixed-point soft-boundary payoff qFixed >= 0.0):
 //       bits  0..30 : round(clamp(qFixed, 0.0, TERMINAL_MAX_PAYOFF) * TERMINAL_PAYOFF_SCALE)
 //                     scale = 2^20 (9.54e-7 resolution, range [0, 2047.0])
 inline constexpr uint32_t ACTION_TERMINAL_FLAG = 0x80000000U;
+inline constexpr uint32_t ACTION_TB2_BASE = 0x50000000U;
+inline constexpr uint32_t ACTION_TB2_SLOTS = ACTION_TERMINAL_FLAG - ACTION_TB2_BASE; // 805,306,368
+inline constexpr uint32_t TB2_LINE_PAIRS = 25U; // lc1 in [0..4], lc2 in [0..4]
+inline constexpr size_t MAX_OUT_TB2_BOARDS =
+    static_cast<size_t>(ACTION_TB2_SLOTS / TB2_LINE_PAIRS); // 32,212,254
 inline constexpr uint32_t ACTION_CHILD_MASK = 0x0FFFFFFFU;
 inline constexpr uint32_t ACTION_OUT_CHILD = 0x0FFFFFFFU;
 inline constexpr int ACTION_REWARD_SHIFT = 28;
@@ -55,11 +62,41 @@ inline constexpr size_t NNB_DEFAULT_AUTO_DISK_THRESHOLD_BOARDS = 30000000;
 
 static_assert((ACTION_CHILD_MASK & ACTION_TERMINAL_FLAG) == 0U, "Mask overlap");
 static_assert((ACTION_CHILD_MASK >> ACTION_REWARD_SHIFT) == 0U, "Reward shift overlap");
+static_assert((4U << ACTION_REWARD_SHIFT) + ACTION_OUT_CHILD < ACTION_TB2_BASE,
+              "Ply-1 action range overlaps TB2 action range");
+static_assert(static_cast<uint64_t>(ACTION_TB2_BASE)
+                      + (static_cast<uint64_t>(MAX_OUT_TB2_BOARDS) - 1ULL) * TB2_LINE_PAIRS
+                      + (TB2_LINE_PAIRS - 1ULL)
+                  < static_cast<uint64_t>(ACTION_TERMINAL_FLAG),
+              "TB2 action range overlaps terminal flag");
 static_assert(static_cast<uint64_t>(TERMINAL_MAX_PAYOFF *TERMINAL_PAYOFF_SCALE) <= 0x7FFFFFFFULL,
               "Fixed-point terminal payoff overflow");
 
 constexpr bool isTerminalPayoff(uint32_t packed) noexcept {
   return (packed & ACTION_TERMINAL_FLAG) != 0U;
+}
+
+constexpr bool isTb2PolicyAction(uint32_t packed) noexcept {
+  return !isTerminalPayoff(packed) && packed >= ACTION_TB2_BASE;
+}
+
+constexpr uint32_t packTb2PolicyAction(uint32_t childId2, uint8_t lc1, uint8_t lc2) noexcept {
+  assert(lc1 <= 4U && lc2 <= 4U);
+  assert(static_cast<size_t>(childId2) < MAX_OUT_TB2_BOARDS);
+  return ACTION_TB2_BASE
+         + childId2 * TB2_LINE_PAIRS
+         + static_cast<uint32_t>(lc1) * 5U
+         + static_cast<uint32_t>(lc2);
+}
+
+constexpr void unpackTb2PolicyAction(uint32_t packed, uint32_t &childId2, uint8_t &lc1,
+                                     uint8_t &lc2) noexcept {
+  assert(isTb2PolicyAction(packed));
+  const uint32_t code = packed - ACTION_TB2_BASE;
+  childId2 = code / TB2_LINE_PAIRS;
+  const uint32_t rem = code % TB2_LINE_PAIRS;
+  lc1 = static_cast<uint8_t>(rem / 5U);
+  lc2 = static_cast<uint8_t>(rem % 5U);
 }
 
 constexpr uint32_t packPolicyAction(uint32_t childId, uint8_t linesCleared) noexcept {
@@ -80,7 +117,8 @@ constexpr double unpackTerminalPayoff(uint32_t packed) noexcept {
 }
 
 constexpr uint32_t unpackPolicyChild(uint32_t packed) noexcept {
-  if (isTerminalPayoff(packed)) {
+  assert(!isTb2PolicyAction(packed));
+  if (isTerminalPayoff(packed) || isTb2PolicyAction(packed)) {
     return INVALID_BOARD_ID;
   }
   const uint32_t raw = packed & ACTION_CHILD_MASK;
@@ -89,6 +127,7 @@ constexpr uint32_t unpackPolicyChild(uint32_t packed) noexcept {
 
 constexpr uint8_t unpackPolicyLines(uint32_t packed) noexcept {
   assert(!isTerminalPayoff(packed));
+  assert(!isTb2PolicyAction(packed));
   return static_cast<uint8_t>((packed >> ACTION_REWARD_SHIFT) & ACTION_REWARD_MASK);
 }
 
@@ -202,9 +241,159 @@ private:
   std::vector<Entry> slots_;
 };
 
+// Evaluates exact ply-2 continuation r(lc2) + d(lc2) * E_{n'|nextPiece}[V(childId2, n')].
+inline double evalTb2Cont20(uint32_t childId2, uint8_t lc2, int nextPiece, const double *vCurPtr,
+                            const TransitionProbMatrix &transProb,
+                            const StepDiscountTable20 &disc) noexcept {
+  const double *row2 = &vCurPtr[static_cast<size_t>(childId2) * STATES_PER_BOARD];
+  const auto &probs2 = transProb[static_cast<size_t>(nextPiece)];
+  double expV2 = 0.0;
+  for (int n2 = 0; n2 < NUM_PIECES; ++n2) {
+    expV2 += probs2[static_cast<size_t>(n2)] * row2[n2];
+  }
+  return REWARD_NORM_TETRIS[lc2] + disc.f[lc2] * expV2;
+}
+
+// Evaluates a packed ply-2 OUT->TB2 policy word under vCurPtr.
+inline double evalPackedTb2Action20(uint32_t packed, int nextPiece, const double *vCurPtr,
+                                    const TransitionProbMatrix &transProb,
+                                    const StepDiscountTable20 &disc) noexcept {
+  uint32_t cid2 = 0;
+  uint8_t lc1 = 0;
+  uint8_t lc2 = 0;
+  unpackTb2PolicyAction(packed, cid2, lc1, lc2);
+  return REWARD_NORM_TETRIS[lc1]
+         + disc.f[lc1] * evalTb2Cont20(cid2, lc2, nextPiece, vCurPtr, transProb, disc);
+}
+
+// Per-worker direct-mapped cache for ply-2 OUT->TB2 re-entry queries keyed by out-of-TB BoardKey.
+// Cleared before every full TB2 refresh sweep since entries depend on current vCur.
+class OutTb2Cache20 {
+public:
+  static constexpr size_t NUM_SLOTS = 262144; // 28 MiB/worker
+  static constexpr size_t MASK = NUM_SLOTS - 1;
+  static_assert(NUM_SLOTS > 0 && (NUM_SLOTS & (NUM_SLOTS - 1)) == 0,
+                "OutTb2Cache20::NUM_SLOTS must be a power of two");
+
+  struct Result {
+    double bestQ2[NUM_PIECES] = {};
+    uint32_t bestChild2[NUM_PIECES] = {};
+    uint8_t bestLc2[NUM_PIECES] = {};
+  };
+
+  struct Entry {
+    BoardKey key = EMPTY_KEY;
+    Result res{};
+  };
+
+  OutTb2Cache20() : slots_(NUM_SLOTS) {}
+
+  void clear() noexcept {
+    for (auto &e : slots_) {
+      e.key = EMPTY_KEY;
+    }
+  }
+
+  bool lookup(BoardKey key, Result &out) const noexcept {
+    const Entry &e = slots_[static_cast<size_t>(hashBoardKeySlot(key)) & MASK];
+    if (e.key != key) {
+      return false;
+    }
+    out = e.res;
+    return true;
+  }
+
+  void store(BoardKey key, const Result &res) noexcept {
+    Entry &e = slots_[static_cast<size_t>(hashBoardKeySlot(key)) & MASK];
+    e.key = key;
+    e.res = res;
+  }
+
+private:
+  std::vector<Entry> slots_;
+};
+
+// Computes exact best ply-2 in-TB re-entry for every nextPiece n in [0..6] from an out-of-TB
+// board `afterRows`. Pure deterministic function of (afterRows, index, vCur).
+// Uses a 6-deep prefetch ring buffer for FlatBoardIndex lookups while preserving exact placement
+// order for bit-identical tie breaking across thread counts.
+inline void evalOutTb2ForBoard20(const uint16_t afterRows[BOARD_ROWS], int gravity,
+                                 InputSpeed inputSpeed, const FlatBoardIndex &index,
+                                 const double *vCurPtr, const TransitionProbMatrix &transProb,
+                                 const StepDiscountTable20 &disc, PlacementList &pl2,
+                                 OutTb2Cache20::Result &out) noexcept {
+  for (int n = 0; n < NUM_PIECES; ++n) {
+    out.bestQ2[n] = -1.0;
+    out.bestChild2[n] = INVALID_BOARD_ID;
+    out.bestLc2[n] = 0;
+  }
+  const Board20 bAfter = Board20::fromRows(afterRows);
+  const TuckSetupInfo tucksAfter = computeTuckSetupInfo(bAfter);
+  uint16_t after2[BOARD_ROWS];
+
+  struct PendingProbe {
+    BoardKey key;
+    uint8_t lc2;
+    bool valid;
+  };
+  constexpr int PREFETCH_DIST = 6;
+  constexpr int RING_SIZE = 8; // Power-of-2 >= PREFETCH_DIST + 1
+  constexpr int RING_MASK = RING_SIZE - 1;
+  PendingProbe ring[RING_SIZE];
+
+  for (int n = 0; n < NUM_PIECES; ++n) {
+    findPlacements(bAfter, tucksAfter, n, gravity, pl2, inputSpeed);
+    const int count = pl2.count;
+    double bestQ = -1.0;
+    uint32_t bestCid = INVALID_BOARD_ID;
+    uint8_t bestLc = 0;
+
+    auto encodeAndPrefetch = [&](int idx) noexcept {
+      const CompactPlacement &p2 = pl2.data[idx];
+      const uint8_t lc2 = applyPlacement20(bAfter, n, p2.rot, p2.x, p2.y, after2);
+      const int sr2 = (lc2 == 0) ? std::max(0, std::min(static_cast<int>(bAfter.topNonEmptyRow),
+                                                        static_cast<int>(p2.y)))
+                                 : 0;
+      PendingProbe &slot = ring[idx & RING_MASK];
+      slot.lc2 = lc2;
+      slot.valid = encodeBoardKey(after2, slot.key, sr2);
+      if (slot.valid) {
+        index.prefetch(slot.key);
+      }
+    };
+
+    const int primeEnd = std::min(count, PREFETCH_DIST);
+    for (int m2 = 0; m2 < primeEnd; ++m2) {
+      encodeAndPrefetch(m2);
+    }
+    for (int m2 = 0; m2 < count; ++m2) {
+      if (m2 + PREFETCH_DIST < count) {
+        encodeAndPrefetch(m2 + PREFETCH_DIST);
+      }
+      const PendingProbe &slot = ring[m2 & RING_MASK];
+      if (!slot.valid) {
+        continue;
+      }
+      const uint32_t cid2 = index.find(slot.key);
+      if (cid2 == INVALID_BOARD_ID) {
+        continue;
+      }
+      const double q2 = evalTb2Cont20(cid2, slot.lc2, n, vCurPtr, transProb, disc);
+      if (bestCid == INVALID_BOARD_ID || q2 > bestQ) {
+        bestQ = q2;
+        bestCid = cid2;
+        bestLc = slot.lc2;
+      }
+    }
+    out.bestQ2[n] = bestQ;
+    out.bestChild2[n] = bestCid;
+    out.bestLc2[n] = bestLc;
+  }
+}
+
 // Sequential chunked storage for N * wordsPerBoard packed uint32_t words (49 words = 196 B/board
-// for NB V(b, c) MPI policy & bestOutStore; 7 words = 28 B/board for NNB V(b, prev) policy &
-// bestOutStore; 7 * K * 7 words/board for V_RT(b, c, d) MPI policy).
+// for NB V(b, c) MPI policy, bestOutStore, & bestTb2Store; 7 words = 28 B/board for NNB V(b, prev)
+// policy & bestOutStore; 7 * K * 7 words/board for V_RT(b, c, d) MPI policy).
 // Supports RAM or auto-unlinked 64-bit SSD temp files.
 class PolicyActionStore20 {
 public:
@@ -438,23 +627,60 @@ private:
   }
 };
 
+struct OutTb2BackupCtx20 {
+  bool enabled = false;
+  bool refresh = false;
+  OutTb2Cache20 *cache = nullptr;
+  const uint32_t *bestRead = nullptr;
+  uint32_t *bestWrite = nullptr;
+  PlacementList *pl2 = nullptr;
+};
+
+struct OutTb2SweepCtx20 {
+  bool enabled = false;
+  bool refresh = false;
+  std::vector<OutTb2Cache20> *caches = nullptr;
+  PolicyActionStore20 *bestStore = nullptr; // Null if not yet populated on non-refresh sweeps
+};
+
+struct BestPerNextPiece20 {
+  double q[NUM_PIECES];
+  uint32_t act[NUM_PIECES];
+  bool have[NUM_PIECES];
+
+  void reset(uint32_t emptyAct) noexcept {
+    for (int n = 0; n < NUM_PIECES; ++n) {
+      q[n] = -1.0;
+      act[n] = emptyAct;
+      have[n] = false;
+    }
+  }
+
+  void update(int n, double candQ, uint32_t candAct) noexcept {
+    if (!have[n] || candQ > q[n]) {
+      q[n] = candQ;
+      act[n] = candAct;
+      have[n] = true;
+    }
+  }
+};
+
 // Evaluates Bellman backup for one (board, curPiece) across all 7 next pieces simultaneously.
 // Generates legal placements once and reuses child board lookups across n = 0..6.
 // When `bestOutRead` is non-null (outer iterations >= 2 and residual check), skips all out-of-TB
-// NN calls completely and initializes bestQ[n] from the precomputed iter-1 packed terminal payoff!
+// NN calls completely and initializes bestOut from the precomputed iter-1 packed terminal payoff.
 template <bool RecordActions, typename BoundaryFn>
-inline double
-computeBellmanBackup20(const Board20 &board, const TuckSetupInfo &tucks, int curPiece, int gravity,
-                       InputSpeed inputSpeed, const FlatBoardIndex &index,
-                       const std::vector<double> &vCur, const TransitionProbMatrix &transProb,
-                       const StepDiscountTable20 &disc, const BoundaryFn &boundaryFn,
-                       SoftBoundaryCache20 *cache, const uint32_t *bestOutRead, PlacementList &pl,
-                       uint32_t *outActions = nullptr, uint32_t *bestOutWrite = nullptr,
-                       bool *sawOverflow = nullptr) noexcept {
+inline double computeBellmanBackup20(
+    const Board20 &board, const TuckSetupInfo &tucks, int curPiece, int gravity,
+    InputSpeed inputSpeed, const FlatBoardIndex &index, const std::vector<double> &vCur,
+    const TransitionProbMatrix &transProb, const StepDiscountTable20 &disc,
+    const BoundaryFn &boundaryFn, SoftBoundaryCache20 *cache, const uint32_t *bestOutRead,
+    const OutTb2BackupCtx20 &tb2, PlacementList &pl, uint32_t *outActions = nullptr,
+    uint32_t *bestOutWrite = nullptr, bool *sawOverflow = nullptr) noexcept {
+  const uint32_t emptyAct = packPolicyAction(INVALID_BOARD_ID, 0);
   findPlacements(board, tucks, curPiece, gravity, pl, inputSpeed);
   if (pl.count == 0) {
     if constexpr (RecordActions) {
-      const uint32_t emptyAct = packPolicyAction(INVALID_BOARD_ID, 0);
       for (int n = 0; n < NUM_PIECES; ++n) {
         outActions[n] = emptyAct;
         if constexpr (BoundaryFn::enabled) {
@@ -462,43 +688,48 @@ computeBellmanBackup20(const Board20 &board, const TuckSetupInfo &tucks, int cur
             bestOutWrite[n] = emptyAct;
           }
         }
+        if (tb2.bestWrite != nullptr) {
+          tb2.bestWrite[n] = emptyAct;
+        }
       }
     }
     return 0.0;
   }
 
-  double bestQ[NUM_PIECES];
-  uint32_t bestAct[NUM_PIECES];
-  bool haveBest[NUM_PIECES];
-  double bestOutQ[NUM_PIECES];
-  uint32_t bestOutAct[NUM_PIECES];
-  bool haveBestOut[NUM_PIECES];
+  BestPerNextPiece20 bestIn;
+  BestPerNextPiece20 bestTb2;
+  BestPerNextPiece20 bestOut;
+  bestIn.reset(emptyAct);
+  bestTb2.reset(emptyAct);
+  bestOut.reset(emptyAct);
 
-  for (int n = 0; n < NUM_PIECES; ++n) {
-    bestQ[n] = -1.0;
-    bestAct[n] = packPolicyAction(INVALID_BOARD_ID, 0);
-    haveBest[n] = false;
-    bestOutQ[n] = -1.0;
-    bestOutAct[n] = packPolicyAction(INVALID_BOARD_ID, 0);
-    haveBestOut[n] = false;
-  }
+  const double *vCurPtr = vCur.data();
 
-  // On outer iter >= 2 / residual check, seed bestQ from the iter-1 precomputed best-OUT word.
+  // On outer iter >= 2 / residual check, seed bestOut from the iter-1 precomputed best-OUT word.
   if constexpr (BoundaryFn::enabled) {
     if (bestOutRead != nullptr) {
       for (int n = 0; n < NUM_PIECES; ++n) {
         const uint32_t outWord = bestOutRead[n];
         if (isTerminalPayoff(outWord)) {
-          bestQ[n] = unpackTerminalPayoff(outWord);
-          bestAct[n] = outWord;
-          haveBest[n] = true;
+          bestOut.update(n, unpackTerminalPayoff(outWord), outWord);
         }
+      }
+    }
+  }
+
+  // On fast non-refresh outer sweeps, evaluate cached best OUT->TB2 transitions under current vCur.
+  if (tb2.enabled && !tb2.refresh && tb2.bestRead != nullptr) {
+    for (int n = 0; n < NUM_PIECES; ++n) {
+      const uint32_t tb2Word = tb2.bestRead[n];
+      if (isTb2PolicyAction(tb2Word)) {
+        bestTb2.update(n, evalPackedTb2Action20(tb2Word, n, vCurPtr, transProb, disc), tb2Word);
       }
     }
   }
 
   uint16_t afterRows[BOARD_ROWS];
   double boundCont[NUM_PIECES];
+  OutTb2Cache20::Result tb2Res;
 
   for (int m = 0; m < pl.count; ++m) {
     const CompactPlacement &p = pl.data[m];
@@ -513,110 +744,122 @@ computeBellmanBackup20(const Board20 &board, const TuckSetupInfo &tucks, int cur
     const uint32_t cid = fitsKey ? index.find(afterKey) : INVALID_BOARD_ID;
 
     if (cid != INVALID_BOARD_ID) {
-      const double *childRow = &vCur[static_cast<size_t>(cid) * STATES_PER_BOARD];
+      const double *childRow = &vCurPtr[static_cast<size_t>(cid) * STATES_PER_BOARD];
       const uint32_t packed = packPolicyAction(cid, lc);
       const double dFac = disc.f[lc];
       for (int n = 0; n < NUM_PIECES; ++n) {
-        const double q = rew + dFac * childRow[n];
-        // Strict '>' ensures precomputed best-OUT ties stay consistent across iter 1 and iter 2+.
-        if (!haveBest[n] || q > bestQ[n]) {
-          bestQ[n] = q;
-          bestAct[n] = packed;
-          haveBest[n] = true;
-        }
+        bestIn.update(n, rew + dFac * childRow[n], packed);
       }
     } else {
+      // 1. Out-of-TB boundary payoff (frozen soft NN or hard immediate reward).
       if constexpr (BoundaryFn::enabled) {
-        if (bestOutRead != nullptr) {
-          // Out-of-TB moves were already maximized into bestOutRead on iter 1.
-          continue;
-        }
-        if (fitsKey) {
-          bool cacheHit = false;
-          if (cache != nullptr) {
-            cacheHit = cache->lookup(afterKey, boundCont);
-          }
-          if (!cacheHit) {
-            boundaryFn.evalRow(afterRows, boundCont);
+        if (bestOutRead == nullptr) {
+          if (fitsKey) {
+            bool cacheHit = false;
             if (cache != nullptr) {
-              cache->store(afterKey, boundCont);
+              cacheHit = cache->lookup(afterKey, boundCont);
             }
-          }
-          const double dFac = disc.f[lc];
-          for (int n = 0; n < NUM_PIECES; ++n) {
-            const double cont =
-                (std::isfinite(boundCont[n]) && boundCont[n] > 0.0) ? boundCont[n] : 0.0;
-            const double qRaw = rew + dFac * cont;
-            if (qRaw > TERMINAL_MAX_PAYOFF && sawOverflow != nullptr) {
-              *sawOverflow = true;
+            if (!cacheHit) {
+              boundaryFn.evalRow(afterRows, boundCont);
+              if (cache != nullptr) {
+                cache->store(afterKey, boundCont);
+              }
             }
-            const uint32_t termWord = packTerminalPayoff(qRaw);
+            const double dFac = disc.f[lc];
+            for (int n = 0; n < NUM_PIECES; ++n) {
+              const double cont =
+                  (std::isfinite(boundCont[n]) && boundCont[n] > 0.0) ? boundCont[n] : 0.0;
+              const double qRaw = rew + dFac * cont;
+              if (qRaw > TERMINAL_MAX_PAYOFF && sawOverflow != nullptr) {
+                *sawOverflow = true;
+              }
+              const uint32_t termWord = packTerminalPayoff(qRaw);
+              bestOut.update(n, unpackTerminalPayoff(termWord), termWord);
+            }
+          } else {
+            // Unrepresentable boards (!fitsKey, e.g. >= 10 holes) are gated to 0 continuation.
+            const uint32_t termWord = packTerminalPayoff(rew);
             const double qQuant = unpackTerminalPayoff(termWord);
-            if (!haveBestOut[n] || qQuant > bestOutQ[n]) {
-              bestOutQ[n] = qQuant;
-              bestOutAct[n] = termWord;
-              haveBestOut[n] = true;
-            }
-            if (!haveBest[n] || qQuant > bestQ[n]) {
-              bestQ[n] = qQuant;
-              bestAct[n] = termWord;
-              haveBest[n] = true;
-            }
-          }
-        } else {
-          // Unrepresentable boards (!fitsKey, e.g. >= 10 holes) can never enter the tablebase,
-          // so gating Soft-Boundary NN continuation to 0.0 prevents uncorrectable OOD reward
-          // hacking. Pack as terminal payoff so iter-1 bestOutStore matches iter-2+ bit-for-bit.
-          const uint32_t termWord = packTerminalPayoff(rew);
-          const double qQuant = unpackTerminalPayoff(termWord);
-          for (int n = 0; n < NUM_PIECES; ++n) {
-            if (!haveBestOut[n] || qQuant > bestOutQ[n]) {
-              bestOutQ[n] = qQuant;
-              bestOutAct[n] = termWord;
-              haveBestOut[n] = true;
-            }
-            if (!haveBest[n] || qQuant > bestQ[n]) {
-              bestQ[n] = qQuant;
-              bestAct[n] = termWord;
-              haveBest[n] = true;
+            for (int n = 0; n < NUM_PIECES; ++n) {
+              bestOut.update(n, qQuant, termWord);
             }
           }
         }
       } else {
         const uint32_t packed = packPolicyAction(INVALID_BOARD_ID, lc);
         for (int n = 0; n < NUM_PIECES; ++n) {
-          if (!haveBest[n] || rew > bestQ[n]) {
-            bestQ[n] = rew;
-            bestAct[n] = packed;
-            haveBest[n] = true;
+          bestOut.update(n, rew, packed);
+        }
+      }
+
+      // 2. Exact ply-2 OUT->TB2 re-entry when enabled and refreshing.
+      if (tb2.enabled && tb2.refresh && fitsKey) {
+        assert(tb2.pl2 != nullptr);
+        bool tb2Hit = false;
+        if (tb2.cache != nullptr) {
+          tb2Hit = tb2.cache->lookup(afterKey, tb2Res);
+        }
+        if (!tb2Hit) {
+          evalOutTb2ForBoard20(afterRows, gravity, inputSpeed, index, vCurPtr, transProb, disc,
+                               *tb2.pl2, tb2Res);
+          if (tb2.cache != nullptr) {
+            tb2.cache->store(afterKey, tb2Res);
           }
+        }
+        const double dFac = disc.f[lc];
+        for (int n = 0; n < NUM_PIECES; ++n) {
+          const uint32_t cid2 = tb2Res.bestChild2[n];
+          if (cid2 == INVALID_BOARD_ID) {
+            continue;
+          }
+          bestTb2.update(n, rew + dFac * tb2Res.bestQ2[n],
+                         packTb2PolicyAction(cid2, lc, tb2Res.bestLc2[n]));
         }
       }
     }
   }
 
-  // Ensure iter-1 tie-breaking between IN and OUT matches iter-2+ (where OUT is seeded first, so
-  // IN only replaces OUT on strict `qIn > qOut`). Since we evaluated IN and OUT in move order on
-  // iter 1, reconcile exact `bestQ == bestOutQ` ties in favor of bestOutAct when bestOutStore is
-  // active so iter-1 and iter-2+ are bit-for-bit identical!
+  // Persist best-OUT and best-TB2 words when requested.
   if constexpr (BoundaryFn::enabled) {
     if (bestOutWrite != nullptr) {
       for (int n = 0; n < NUM_PIECES; ++n) {
-        bestOutWrite[n] = haveBestOut[n] ? bestOutAct[n] : packPolicyAction(INVALID_BOARD_ID, 0);
-        if (haveBestOut[n] && bestOutQ[n] == bestQ[n]) {
-          bestAct[n] = bestOutAct[n];
-        }
+        bestOutWrite[n] = bestOut.have[n] ? bestOut.act[n] : emptyAct;
       }
     }
   }
+  if (tb2.bestWrite != nullptr) {
+    for (int n = 0; n < NUM_PIECES; ++n) {
+      tb2.bestWrite[n] = bestTb2.have[n] ? bestTb2.act[n] : emptyAct;
+    }
+  }
 
+  // Combine bestOut, bestTb2, and bestIn in fixed deterministic priority (bestOut > bestTb2 >
+  // bestIn on exact ties) so refreshTb2=true and refreshTb2=false agree bit-for-bit.
   double expectedV = 0.0;
   const auto &probs = transProb[static_cast<size_t>(curPiece)];
   for (int n = 0; n < NUM_PIECES; ++n) {
-    if constexpr (RecordActions) {
-      outActions[n] = bestAct[n];
+    double bestQ = 0.0;
+    uint32_t bestAct = emptyAct;
+    bool haveBest = false;
+    if (bestOut.have[n]) {
+      bestQ = bestOut.q[n];
+      bestAct = bestOut.act[n];
+      haveBest = true;
     }
-    expectedV += probs[static_cast<size_t>(n)] * (haveBest[n] ? bestQ[n] : 0.0);
+    if (tb2.enabled && bestTb2.have[n] && (!haveBest || bestTb2.q[n] > bestQ)) {
+      bestQ = bestTb2.q[n];
+      bestAct = bestTb2.act[n];
+      haveBest = true;
+    }
+    if (bestIn.have[n] && (!haveBest || bestIn.q[n] > bestQ)) {
+      bestQ = bestIn.q[n];
+      bestAct = bestIn.act[n];
+      haveBest = true;
+    }
+    if constexpr (RecordActions) {
+      outActions[n] = bestAct;
+    }
+    expectedV += probs[static_cast<size_t>(n)] * (haveBest ? bestQ : 0.0);
   }
   return expectedV;
 }
@@ -726,9 +969,9 @@ inline bool runPolicyImprovementSweep20(
     const FlatBoardIndex &index, const TransitionProbMatrix &transProb,
     const StepDiscountTable20 &disc, const BoundaryFn &boundaryFn,
     std::vector<SoftBoundaryCache20> *threadCaches, PolicyActionStore20 *bestOutStore,
-    bool writeBestOut, PersistentWorkerPool &pool, size_t minParallelBoards,
-    const std::vector<double> &vCur, std::vector<double> &vNext, PolicyActionStore20 &policyStore,
-    double &outMaxDiff, double &outMaxVal, std::string &errOut) {
+    bool writeBestOut, const OutTb2SweepCtx20 &tb2Sweep, PersistentWorkerPool &pool,
+    size_t minParallelBoards, const std::vector<double> &vCur, std::vector<double> &vNext,
+    PolicyActionStore20 &policyStore, double &outMaxDiff, double &outMaxVal, std::string &errOut) {
   const size_t n = sortedKeys.size();
   const int threads = pool.numThreads();
   const size_t chunkStride =
@@ -739,6 +982,12 @@ inline bool runPolicyImprovementSweep20(
   std::vector<double> threadMaxVal(static_cast<size_t>(threads), 0.0);
   std::atomic<bool> sawNonFinite{false};
   std::atomic<bool> sawOverflow{false};
+
+  if (tb2Sweep.enabled && tb2Sweep.refresh && tb2Sweep.caches != nullptr) {
+    for (auto &c : *tb2Sweep.caches) {
+      c.clear();
+    }
+  }
 
   for (size_t chunkBegin = 0; chunkBegin < n; chunkBegin += chunkStride) {
     const size_t chunkEnd = std::min(n, chunkBegin + chunkStride);
@@ -757,13 +1006,27 @@ inline bool runPolicyImprovementSweep20(
         }
       }
     }
+    uint32_t *chunkBestTb2Write = nullptr;
+    const uint32_t *chunkBestTb2Read = nullptr;
+    if (tb2Sweep.enabled && tb2Sweep.bestStore != nullptr) {
+      if (tb2Sweep.refresh) {
+        chunkBestTb2Write = tb2Sweep.bestStore->beginWriteChunk(chunkBegin, chunkCount);
+      } else {
+        chunkBestTb2Read = tb2Sweep.bestStore->readChunk(chunkBegin, chunkCount, &errOut);
+        if (chunkBestTb2Read == nullptr)
+          return false;
+      }
+    }
     std::fill(threadMaxDiff.begin(), threadMaxDiff.end(), 0.0);
     std::fill(threadMaxVal.begin(), threadMaxVal.end(), 0.0);
 
     runDynamicBoardChunks(pool, chunkBegin, chunkEnd, minParallelBoards, [&](int tid, auto &&next) {
       PlacementList pl;
+      PlacementList pl2;
       SoftBoundaryCache20 *cache =
           (threadCaches != nullptr) ? &(*threadCaches)[static_cast<size_t>(tid)] : nullptr;
+      OutTb2Cache20 *tb2Cache =
+          (tb2Sweep.caches != nullptr) ? &(*tb2Sweep.caches)[static_cast<size_t>(tid)] : nullptr;
       double localMaxDiff = 0.0;
       double localMaxVal = 0.0;
       bool localOverflow = false;
@@ -782,15 +1045,28 @@ inline bool runPolicyImprovementSweep20(
           const uint32_t *boardBestOutRead = (chunkBestOutRead != nullptr)
                                                  ? &chunkBestOutRead[localIdx * ACTIONS_PER_BOARD]
                                                  : nullptr;
+          uint32_t *boardBestTb2Write = (chunkBestTb2Write != nullptr)
+                                            ? &chunkBestTb2Write[localIdx * ACTIONS_PER_BOARD]
+                                            : nullptr;
+          const uint32_t *boardBestTb2Read = (chunkBestTb2Read != nullptr)
+                                                 ? &chunkBestTb2Read[localIdx * ACTIONS_PER_BOARD]
+                                                 : nullptr;
           const double *oldRow = &vCur[i * STATES_PER_BOARD];
           double *newRow = &vNext[i * STATES_PER_BOARD];
 
           for (int c = 0; c < NUM_PIECES; ++c) {
             const size_t cOff = static_cast<size_t>(c) * STATES_PER_BOARD;
+            OutTb2BackupCtx20 tb2Ctx{};
+            tb2Ctx.enabled = tb2Sweep.enabled;
+            tb2Ctx.refresh = tb2Sweep.refresh;
+            tb2Ctx.cache = tb2Cache;
+            tb2Ctx.bestRead = (boardBestTb2Read != nullptr) ? &boardBestTb2Read[cOff] : nullptr;
+            tb2Ctx.bestWrite = (boardBestTb2Write != nullptr) ? &boardBestTb2Write[cOff] : nullptr;
+            tb2Ctx.pl2 = &pl2;
             const double updatedV = computeBellmanBackup20</*RecordActions=*/true>(
                 board, tucks, c, gravity, inputSpeed, index, vCur, transProb, disc, boundaryFn,
-                cache, (boardBestOutRead != nullptr) ? &boardBestOutRead[cOff] : nullptr, pl,
-                &boardActions[cOff],
+                cache, (boardBestOutRead != nullptr) ? &boardBestOutRead[cOff] : nullptr, tb2Ctx,
+                pl, &boardActions[cOff],
                 (boardBestOutWrite != nullptr) ? &boardBestOutWrite[cOff] : nullptr,
                 &localOverflow);
             newRow[c] = updatedV;
@@ -837,12 +1113,18 @@ inline bool runPolicyImprovementSweep20(
         }
       }
     }
+    if (tb2Sweep.enabled && tb2Sweep.bestStore != nullptr && tb2Sweep.refresh) {
+      if (!tb2Sweep.bestStore->finishWriteChunk(chunkBegin, chunkCount, &errOut)) {
+        return false;
+      }
+    }
   }
   outMaxDiff = sweepMaxDiff;
   outMaxVal = sweepMaxVal;
   return true;
 }
 
+template <bool EnableOutTb2>
 inline bool runPolicyEvalSweep20(size_t numBoards, const TransitionProbMatrix &transProb,
                                  const StepDiscountTable20 &disc, PersistentWorkerPool &pool,
                                  size_t minParallelBoards, const std::vector<double> &vCur,
@@ -886,9 +1168,8 @@ inline bool runPolicyEvalSweep20(size_t numBoards, const TransitionProbMatrix &t
               for (int n = 0; n < NUM_PIECES; ++n) {
                 const uint32_t packed = cActions[n];
                 double q = 0.0;
-                if (isTerminalPayoff(packed)) {
-                  q = unpackTerminalPayoff(packed);
-                } else {
+                if (packed < ACTION_TB2_BASE) {
+                  // Fast path (95%+ of actions): ply-1 in-TB or zero-continuation out-of-TB move.
                   const uint8_t lc = unpackPolicyLines(packed);
                   q = REWARD_NORM_TETRIS[lc];
                   const uint32_t rawChild = packed & ACTION_CHILD_MASK;
@@ -896,6 +1177,10 @@ inline bool runPolicyEvalSweep20(size_t numBoards, const TransitionProbMatrix &t
                                              ? zeroRowBase
                                              : (static_cast<size_t>(rawChild) * STATES_PER_BOARD);
                   q += localDisc.f[lc] * vCurPtr[rowBase + static_cast<size_t>(n)];
+                } else if (isTerminalPayoff(packed)) {
+                  q = unpackTerminalPayoff(packed);
+                } else if constexpr (EnableOutTb2) {
+                  q = evalPackedTb2Action20(packed, n, vCurPtr, transProb, localDisc);
                 }
                 updatedV += probs[static_cast<size_t>(n)] * q;
               }
@@ -934,16 +1219,24 @@ inline bool computeBellmanResidual20(const std::vector<BoardKey> &sortedKeys, in
                                      InputSpeed inputSpeed, const FlatBoardIndex &index,
                                      const TransitionProbMatrix &transProb,
                                      const StepDiscountTable20 &disc, const BoundaryFn &boundaryFn,
-                                     PolicyActionStore20 *bestOutStore, PersistentWorkerPool &pool,
+                                     PolicyActionStore20 *bestOutStore,
+                                     const OutTb2SweepCtx20 &tb2Sweep, PersistentWorkerPool &pool,
                                      size_t minParallelBoards, const std::vector<double> &vCur,
                                      double &outResidual, std::string &errOut) {
   const size_t n = sortedKeys.size();
   const int threads = pool.numThreads();
-  const size_t chunkStride = (bestOutStore != nullptr && bestOutStore->isDisk())
-                                 ? PolicyActionStore20::CHUNK_BOARDS
-                                 : std::max<size_t>(1, n);
+  const bool anyDisk =
+      (bestOutStore != nullptr && bestOutStore->isDisk())
+      || (!tb2Sweep.refresh && tb2Sweep.bestStore != nullptr && tb2Sweep.bestStore->isDisk());
+  const size_t chunkStride = anyDisk ? PolicyActionStore20::CHUNK_BOARDS : std::max<size_t>(1, n);
   double maxResidual = 0.0;
   std::vector<double> threadMaxDiff(static_cast<size_t>(threads), 0.0);
+
+  if (tb2Sweep.enabled && tb2Sweep.refresh && tb2Sweep.caches != nullptr) {
+    for (auto &c : *tb2Sweep.caches) {
+      c.clear();
+    }
+  }
 
   for (size_t chunkBegin = 0; chunkBegin < n; chunkBegin += chunkStride) {
     const size_t chunkEnd = std::min(n, chunkBegin + chunkStride);
@@ -956,35 +1249,56 @@ inline bool computeBellmanResidual20(const std::vector<BoardKey> &sortedKeys, in
           return false;
       }
     }
+    const uint32_t *chunkBestTb2Read = nullptr;
+    if (tb2Sweep.enabled && !tb2Sweep.refresh && tb2Sweep.bestStore != nullptr) {
+      chunkBestTb2Read = tb2Sweep.bestStore->readChunk(chunkBegin, chunkCount, &errOut);
+      if (chunkBestTb2Read == nullptr)
+        return false;
+    }
     std::fill(threadMaxDiff.begin(), threadMaxDiff.end(), 0.0);
 
-    pool.runSubrange(chunkBegin, chunkEnd, minParallelBoards,
-                     [&](int tid, size_t subBegin, size_t subEnd) {
-                       PlacementList pl;
-                       double localMax = 0.0;
-                       for (size_t i = subBegin; i < subEnd; ++i) {
-                         const Board20 board = Board20::fromKey(sortedKeys[i]);
-                         const TuckSetupInfo tucks = computeTuckSetupInfo(board);
-                         const double *curRow = &vCur[i * STATES_PER_BOARD];
-                         const uint32_t *boardBestOutRead =
-                             (chunkBestOutRead != nullptr)
-                                 ? &chunkBestOutRead[(i - chunkBegin) * ACTIONS_PER_BOARD]
-                                 : nullptr;
-                         for (int c = 0; c < NUM_PIECES; ++c) {
-                           const uint32_t *cBestOut =
-                               (boardBestOutRead != nullptr)
-                                   ? &boardBestOutRead[static_cast<size_t>(c) * STATES_PER_BOARD]
-                                   : nullptr;
-                           const double backup = computeBellmanBackup20</*RecordActions=*/false>(
-                               board, tucks, c, gravity, inputSpeed, index, vCur, transProb, disc,
-                               boundaryFn, nullptr, cBestOut, pl);
-                           const double diff = std::abs(backup - curRow[c]);
-                           if (diff > localMax)
-                             localMax = diff;
-                         }
-                       }
-                       threadMaxDiff[static_cast<size_t>(tid)] = localMax;
-                     });
+    runDynamicBoardChunks(pool, chunkBegin, chunkEnd, minParallelBoards, [&](int tid, auto &&next) {
+      PlacementList pl;
+      PlacementList pl2;
+      OutTb2Cache20 *tb2Cache =
+          (tb2Sweep.caches != nullptr) ? &(*tb2Sweep.caches)[static_cast<size_t>(tid)] : nullptr;
+      double localMax = 0.0;
+      size_t subBegin = 0;
+      size_t subEnd = 0;
+      while (next(subBegin, subEnd)) {
+        for (size_t i = subBegin; i < subEnd; ++i) {
+          const Board20 board = Board20::fromKey(sortedKeys[i]);
+          const TuckSetupInfo tucks = computeTuckSetupInfo(board);
+          const double *curRow = &vCur[i * STATES_PER_BOARD];
+          const uint32_t *boardBestOutRead =
+              (chunkBestOutRead != nullptr)
+                  ? &chunkBestOutRead[(i - chunkBegin) * ACTIONS_PER_BOARD]
+                  : nullptr;
+          const uint32_t *boardBestTb2Read =
+              (chunkBestTb2Read != nullptr)
+                  ? &chunkBestTb2Read[(i - chunkBegin) * ACTIONS_PER_BOARD]
+                  : nullptr;
+          for (int c = 0; c < NUM_PIECES; ++c) {
+            const size_t cOff = static_cast<size_t>(c) * STATES_PER_BOARD;
+            const uint32_t *cBestOut =
+                (boardBestOutRead != nullptr) ? &boardBestOutRead[cOff] : nullptr;
+            OutTb2BackupCtx20 tb2Ctx{};
+            tb2Ctx.enabled = tb2Sweep.enabled;
+            tb2Ctx.refresh = tb2Sweep.refresh;
+            tb2Ctx.cache = tb2Cache;
+            tb2Ctx.bestRead = (boardBestTb2Read != nullptr) ? &boardBestTb2Read[cOff] : nullptr;
+            tb2Ctx.pl2 = &pl2;
+            const double backup = computeBellmanBackup20</*RecordActions=*/false>(
+                board, tucks, c, gravity, inputSpeed, index, vCur, transProb, disc, boundaryFn,
+                nullptr, cBestOut, tb2Ctx, pl);
+            const double diff = std::abs(backup - curRow[c]);
+            if (diff > localMax)
+              localMax = diff;
+          }
+        }
+      }
+      threadMaxDiff[static_cast<size_t>(tid)] = localMax;
+    });
 
     maxResidual =
         std::max(maxResidual, *std::max_element(threadMaxDiff.begin(), threadMaxDiff.end()));
@@ -1011,6 +1325,7 @@ struct SolveConfig20 {
   double maxValueDivergenceGuard = 500.0;
   int numThreads = 1;
   size_t minParallelBoards = 4096;
+  bool enableOutTb2 = false; // Ply-2 OUT->TB2 re-entry inside stationary NB MPI solver
   bool verbose = false;
 };
 
@@ -1020,6 +1335,7 @@ struct SolveResult20 {
   std::vector<double> values; // Flat numBoards * 7 (double)
   int outerIterations = 0;
   int totalInnerSweeps = 0;
+  int tb2Refreshes = 0;
   double finalOuterDiff = 0.0;
   double bellmanResidual = 0.0;
   double emptyBoardValue = MISSING_BOARD_VALUE;
@@ -1188,6 +1504,11 @@ inline SolveResult20 solve20MPI(const std::vector<BoardKey> &sortedKeys, const S
     res.error = "Board count exceeds 28-bit packed childId capacity (268,435,454)";
     return res;
   }
+  if (cfg.enableOutTb2 && n > MAX_OUT_TB2_BOARDS) {
+    res.error =
+        "Board count exceeds packed OUT->TB2 capacity (" + std::to_string(MAX_OUT_TB2_BOARDS) + ")";
+    return res;
+  }
   if (!detail::validateSortedKeys(sortedKeys, &res.error)) {
     return res;
   }
@@ -1215,7 +1536,7 @@ inline SolveResult20 solve20MPI(const std::vector<BoardKey> &sortedKeys, const S
     initTb->adviseDontNeed();
   }
 
-  const size_t storeCount = BoundaryFn::enabled ? 2 : 1;
+  const size_t storeCount = 1U + (BoundaryFn::enabled ? 1U : 0U) + (cfg.enableOutTb2 ? 1U : 0U);
   const size_t diskThreshold = (cfg.autoDiskThresholdBoards > 0)
                                    ? cfg.autoDiskThresholdBoards
                                    : NB_DEFAULT_AUTO_DISK_THRESHOLD_BOARDS;
@@ -1236,6 +1557,13 @@ inline SolveResult20 solve20MPI(const std::vector<BoardKey> &sortedKeys, const S
     }
   }
 
+  detail::PolicyActionStore20 bestTb2Store;
+  if (cfg.enableOutTb2) {
+    if (!bestTb2Store.init(n, useDisk, &res.error)) {
+      return res;
+    }
+  }
+
   const int threads = std::max(1, cfg.numThreads);
   detail::PersistentWorkerPool pool(threads);
   const int gravity = getGravity20(cfg.level);
@@ -1247,23 +1575,42 @@ inline SolveResult20 solve20MPI(const std::vector<BoardKey> &sortedKeys, const S
   if constexpr (BoundaryFn::enabled) {
     threadCaches.resize(static_cast<size_t>(threads));
   }
+  std::vector<detail::OutTb2Cache20> tb2Caches;
 
+  // Cold starts (vCur == 0) converge ply-1 first before paying for the first exact TB2 refresh;
+  // warm starts run an exact TB2 refresh immediately on outer 1.
+  bool needTb2Refresh = cfg.enableOutTb2 && (res.warmStartMatched > 0);
+  bool tb2StorePopulated = false;
   for (int outer = 1; outer <= cfg.maxOuterIterations; ++outer) {
     const auto iterStart = std::chrono::steady_clock::now();
     const bool writeBestOut = (outer == 1);
+    const bool refreshTb2 = cfg.enableOutTb2 && needTb2Refresh;
+    if (refreshTb2 && tb2Caches.empty()) {
+      tb2Caches.resize(static_cast<size_t>(threads));
+    }
+    detail::OutTb2SweepCtx20 tb2Sweep{};
+    tb2Sweep.enabled = cfg.enableOutTb2;
+    tb2Sweep.refresh = refreshTb2;
+    tb2Sweep.caches = refreshTb2 ? &tb2Caches : nullptr;
+    tb2Sweep.bestStore =
+        (cfg.enableOutTb2 && (refreshTb2 || tb2StorePopulated)) ? &bestTb2Store : nullptr;
+
     double outerDiff = 0.0;
     double outerMaxV = 0.0;
-
     if (!detail::runPolicyImprovementSweep20(
             sortedKeys, gravity, cfg.inputSpeed, index, transProb, disc, boundaryFn,
             BoundaryFn::enabled && writeBestOut ? &threadCaches : nullptr,
-            BoundaryFn::enabled ? &bestOutStore : nullptr, writeBestOut, pool,
+            BoundaryFn::enabled ? &bestOutStore : nullptr, writeBestOut, tb2Sweep, pool,
             cfg.minParallelBoards, vCur, vNext, policyStore, outerDiff, outerMaxV, res.error)) {
       return res;
     }
     if (writeBestOut && !threadCaches.empty()) {
       // Free per-worker boundary caches once bestOutStore is populated.
       std::vector<detail::SoftBoundaryCache20>().swap(threadCaches);
+    }
+    if (refreshTb2) {
+      res.tb2Refreshes++;
+      tb2StorePopulated = true;
     }
 
     vCur.swap(vNext);
@@ -1287,8 +1634,15 @@ inline SolveResult20 solve20MPI(const std::vector<BoardKey> &sortedKeys, const S
     double innerMaxV = outerMaxV;
     if (outerDiff > cfg.tolerance && cfg.innerEvalSweeps > 0) {
       for (int k = 0; k < cfg.innerEvalSweeps; ++k) {
-        if (!detail::runPolicyEvalSweep20(n, transProb, disc, pool, cfg.minParallelBoards, vCur,
-                                          vNext, policyStore, innerDiff, innerMaxV, res.error)) {
+        const bool evalOk =
+            cfg.enableOutTb2
+                ? detail::runPolicyEvalSweep20<true>(n, transProb, disc, pool,
+                                                     cfg.minParallelBoards, vCur, vNext,
+                                                     policyStore, innerDiff, innerMaxV, res.error)
+                : detail::runPolicyEvalSweep20<false>(n, transProb, disc, pool,
+                                                      cfg.minParallelBoards, vCur, vNext,
+                                                      policyStore, innerDiff, innerMaxV, res.error);
+        if (!evalOk) {
           return res;
         }
         vCur.swap(vNext);
@@ -1313,14 +1667,21 @@ inline SolveResult20 solve20MPI(const std::vector<BoardKey> &sortedKeys, const S
               ? expectedValueFromRow(&vCur[static_cast<size_t>(emptyBoardId) * STATES_PER_BOARD],
                                      cfg.rngMode)
               : MISSING_BOARD_VALUE;
-      printf("  [MPI outer=%2d] outerDiff=%.3e inner=%d(%.2e) E[V(0)]=%.5f maxV=%.3f (%.2fs)\n",
-             outer, outerDiff, innerDone, innerDiff, v0, res.maxValue, iterSec);
+      printf("  [MPI outer=%2d]%s outerDiff=%.3e inner=%d(%.2e) E[V(0)]=%.5f maxV=%.3f (%.2fs)\n",
+             outer, refreshTb2 ? " [tb2]" : "", outerDiff, innerDone, innerDiff, v0, res.maxValue,
+             iterSec);
       fflush(stdout);
     }
 
     if (outerDiff <= cfg.tolerance) {
-      res.converged = true;
-      break;
+      if (!cfg.enableOutTb2 || refreshTb2) {
+        res.converged = true;
+        break;
+      }
+      // Fast cached-TB2 sweeps converged; schedule a full exact TB2 refresh sweep on next outer.
+      needTb2Refresh = true;
+    } else if (refreshTb2) {
+      needTb2Refresh = false;
     }
   }
 
@@ -1329,11 +1690,32 @@ inline SolveResult20 solve20MPI(const std::vector<BoardKey> &sortedKeys, const S
   policyStore.close();
 
   // Exact Bellman residual check on converged vCur.
+  // When enableOutTb2 converged on an exact refreshTb2 sweep, bestTb2Store was just computed on
+  // vPrev (within tolerance of vCur), so cached residual evaluation avoids a redundant full scan
+  // while non-converged exits run an uncached exact scan.
+  const bool residualRefreshTb2 = cfg.enableOutTb2 && !res.converged;
+  if (residualRefreshTb2) {
+    bestTb2Store.close();
+    if (tb2Caches.empty()) {
+      tb2Caches.resize(static_cast<size_t>(threads));
+    }
+  } else if (!tb2Caches.empty()) {
+    std::vector<detail::OutTb2Cache20>().swap(tb2Caches);
+  }
+  detail::OutTb2SweepCtx20 resTb2Sweep{};
+  resTb2Sweep.enabled = cfg.enableOutTb2;
+  resTb2Sweep.refresh = residualRefreshTb2;
+  resTb2Sweep.caches = residualRefreshTb2 ? &tb2Caches : nullptr;
+  resTb2Sweep.bestStore =
+      (cfg.enableOutTb2 && !residualRefreshTb2 && tb2StorePopulated) ? &bestTb2Store : nullptr;
   if (!detail::computeBellmanResidual20(sortedKeys, gravity, cfg.inputSpeed, index, transProb, disc,
                                         boundaryFn, BoundaryFn::enabled ? &bestOutStore : nullptr,
-                                        pool, cfg.minParallelBoards, vCur, res.bellmanResidual,
-                                        res.error)) {
+                                        resTb2Sweep, pool, cfg.minParallelBoards, vCur,
+                                        res.bellmanResidual, res.error)) {
     return res;
+  }
+  if (!tb2Caches.empty()) {
+    std::vector<detail::OutTb2Cache20>().swap(tb2Caches);
   }
 
   if (emptyBoardId != INVALID_BOARD_ID) {
@@ -1347,40 +1729,145 @@ inline SolveResult20 solve20MPI(const std::vector<BoardKey> &sortedKeys, const S
   return res;
 }
 
+inline constexpr int DEFAULT_SOFT_MC_MAX_STEPS = 25000;
+
 struct SoftMcResult20 {
   int numGames = 0;
   double meanReturn = 0.0;
   double stdError = 0.0;
   double meanSteps = 0.0;
+  double meanTb2Reentries = 0.0;
   double exitRate = 0.0;
   double zScore = 0.0; // |meanReturn - expectedV0| / stdError
 };
 
+namespace detail {
+
+struct SoftMcTb2Result20 {
+  double bestQ2 = -1.0;
+  BoardKey bestKey2 = EMPTY_KEY;
+  uint8_t bestLc2 = 0;
+  bool found = false;
+};
+
+// Small per-worker direct-mapped cache for (afterKey, nextP) OUT->TB2 lookups inside Soft-MC.
+class SoftMcTb2Cache20 {
+public:
+  static constexpr size_t NUM_SLOTS = 16384; // ~0.8 MiB/worker
+  static constexpr size_t MASK = NUM_SLOTS - 1;
+
+  struct Entry {
+    BoardKey key = EMPTY_KEY;
+    int piece = -1;
+    SoftMcTb2Result20 res{};
+  };
+
+  SoftMcTb2Cache20() : slots_(NUM_SLOTS) {}
+
+  bool lookup(BoardKey key, int piece, SoftMcTb2Result20 &out) const noexcept {
+    const uint64_t h =
+        hashBoardKeySlot(key) ^ (static_cast<uint64_t>(piece) * 0x9E3779B97F4A7C15ULL);
+    const Entry &e = slots_[static_cast<size_t>(h) & MASK];
+    if (e.key != key || e.piece != piece) {
+      return false;
+    }
+    out = e.res;
+    return true;
+  }
+
+  void store(BoardKey key, int piece, const SoftMcTb2Result20 &res) noexcept {
+    const uint64_t h =
+        hashBoardKeySlot(key) ^ (static_cast<uint64_t>(piece) * 0x9E3779B97F4A7C15ULL);
+    Entry &e = slots_[static_cast<size_t>(h) & MASK];
+    e.key = key;
+    e.piece = piece;
+    e.res = res;
+  }
+
+private:
+  std::vector<Entry> slots_;
+};
+
+template <typename TbType>
+inline SoftMcTb2Result20
+evalSoftMcOutTb2ForPiece20(const uint16_t afterRows[BOARD_ROWS], BoardKey afterKey, int nextP,
+                           int gravity, InputSpeed inputSpeed, const TbType &tb,
+                           const TransitionProbMatrix &transProb, const StepDiscountTable20 &disc,
+                           PlacementList &pl2, SoftMcTb2Cache20 *cache) noexcept {
+  SoftMcTb2Result20 res{};
+  if (cache != nullptr && cache->lookup(afterKey, nextP, res)) {
+    return res;
+  }
+  const Board20 bAfter = Board20::fromRows(afterRows);
+  const TuckSetupInfo tucksAfter = computeTuckSetupInfo(bAfter);
+  findPlacements(bAfter, tucksAfter, nextP, gravity, pl2, inputSpeed);
+  const auto &probs2 = transProb[static_cast<size_t>(nextP)];
+  uint16_t after2[BOARD_ROWS];
+  float row2[NUM_PIECES];
+  for (int m2 = 0; m2 < pl2.count; ++m2) {
+    const CompactPlacement &p2 = pl2.data[m2];
+    const uint8_t lc2 = applyPlacement20(bAfter, nextP, p2.rot, p2.x, p2.y, after2);
+    const int sr2 =
+        (lc2 == 0)
+            ? std::max(0, std::min(static_cast<int>(bAfter.topNonEmptyRow), static_cast<int>(p2.y)))
+            : 0;
+    BoardKey key2;
+    if (!encodeBoardKey(after2, key2, sr2) || !tb.lookup(key2, row2)) {
+      continue;
+    }
+    double expV2 = 0.0;
+    for (int n2 = 0; n2 < NUM_PIECES; ++n2) {
+      expV2 += probs2[static_cast<size_t>(n2)] * static_cast<double>(row2[n2]);
+    }
+    const double q2 = REWARD_NORM_TETRIS[lc2] + disc.f[lc2] * expV2;
+    if (!res.found || q2 > res.bestQ2) {
+      res.bestQ2 = q2;
+      res.bestKey2 = key2;
+      res.bestLc2 = lc2;
+      res.found = true;
+    }
+  }
+  if (cache != nullptr) {
+    cache->store(afterKey, nextP, res);
+  }
+  return res;
+}
+
+} // namespace detail
+
 // Exact Soft-Boundary Monte Carlo verification matching the Bellman equation solved by solve20MPI.
-// Uses the exact same quantized terminal payoffs when exiting the TB and step discount schedule.
+// Uses the exact same quantized terminal payoffs when exiting the TB, optional OUT->TB2 re-entry,
+// and step discount schedule.
 template <typename TbType, typename BoundaryFn = NoOpBoundaryEval20>
 inline SoftMcResult20
 evaluateSoftBoundaryMC20(const TbType &tb, int numGames, uint64_t seed, int numThreads,
-                         const BoundaryFn &boundaryFn = BoundaryFn{}, int maxSteps = 25000) {
+                         const BoundaryFn &boundaryFn = BoundaryFn{},
+                         int maxSteps = DEFAULT_SOFT_MC_MAX_STEPS, bool enableOutTb2 = false) {
   SoftMcResult20 out{};
   if (!tb.isLoaded() || numGames <= 0) {
     return out;
   }
+  const uint64_t maxStepsU64 = (maxSteps > 0) ? static_cast<uint64_t>(maxSteps) : 0ULL;
   const int threads = std::max(1, std::min(numThreads, numGames));
   const int gravity = tb.gravity();
   const InputSpeed inputSpeed = tb.inputSpeed();
   const StepDiscountTable20 disc = StepDiscountTable20::make(tb.gamma(), tb.discountMode());
   const RngMode rngMode = tb.rngMode();
+  const auto transProb = detail::buildTransitionProbMatrix(rngMode);
 
   std::vector<double> gameReturns(static_cast<size_t>(numGames), 0.0);
   std::vector<uint64_t> gameSteps(static_cast<size_t>(numGames), 0);
+  std::vector<uint64_t> gameTb2(static_cast<size_t>(numGames), 0);
   std::vector<uint8_t> gameExited(static_cast<size_t>(numGames), 0);
   std::atomic<int> nextG{0};
 
   detail::runWorkerPool(threads, static_cast<size_t>(numGames), 32, [&](int /*tid*/) {
     PlacementList pl;
+    PlacementList pl2;
     uint16_t afterRows[BOARD_ROWS];
     double boundCont[NUM_PIECES];
+    std::unique_ptr<detail::SoftMcTb2Cache20> mcTb2Cache =
+        enableOutTb2 ? std::make_unique<detail::SoftMcTb2Cache20>() : nullptr;
     while (true) {
       const int g = nextG.fetch_add(1, std::memory_order_relaxed);
       if (g >= numGames)
@@ -1393,9 +1880,10 @@ evaluateSoftBoundaryMC20(const TbType &tb, int numGames, uint64_t seed, int numT
       double total = 0.0;
       double discount = 1.0;
       uint64_t steps = 0;
+      uint64_t tb2Count = 0;
       bool exited = false;
 
-      for (int step = 0; step < maxSteps; ++step) {
+      while (steps < maxStepsU64) {
         if (discount < 1e-12) {
           break;
         }
@@ -1406,11 +1894,19 @@ evaluateSoftBoundaryMC20(const TbType &tb, int numGames, uint64_t seed, int numT
           break;
         }
 
-        double bestQ = -1.0;
-        bool bestIsInTb = false;
-        BoardKey bestNextKey = EMPTY_KEY;
-        uint8_t bestLc = 0;
-        bool haveBest = false;
+        double bestInQ = -1.0;
+        BoardKey bestInKey = EMPTY_KEY;
+        uint8_t bestInLc = 0;
+        bool haveBestIn = false;
+
+        double bestTb2Q = -1.0;
+        BoardKey bestTb2Key = EMPTY_KEY;
+        uint8_t bestTb2Lc1 = 0;
+        uint8_t bestTb2Lc2 = 0;
+        bool haveBestTb2 = false;
+
+        double bestOutQ = -1.0;
+        bool haveBestOut = false;
 
         for (int m = 0; m < pl.count; ++m) {
           const CompactPlacement &p = pl.data[m];
@@ -1427,51 +1923,92 @@ evaluateSoftBoundaryMC20(const TbType &tb, int numGames, uint64_t seed, int numT
 
           if (inTb) {
             const double q = rew + disc.f[lc] * static_cast<double>(vNextPiece);
-            if (!haveBest || q > bestQ) {
-              bestQ = q;
-              bestIsInTb = true;
-              bestNextKey = afterKey;
-              bestLc = lc;
-              haveBest = true;
-            }
-          } else if constexpr (BoundaryFn::enabled) {
-            double qQuant = 0.0;
-            if (fitsKey) {
-              boundaryFn.evalRow(afterRows, boundCont);
-              const double cont = (std::isfinite(boundCont[nextP]) && boundCont[nextP] > 0.0)
-                                      ? boundCont[nextP]
-                                      : 0.0;
-              qQuant = unpackTerminalPayoff(packTerminalPayoff(rew + disc.f[lc] * cont));
-            } else {
-              qQuant = unpackTerminalPayoff(packTerminalPayoff(rew));
-            }
-            if (!haveBest || qQuant > bestQ) {
-              bestQ = qQuant;
-              bestIsInTb = false;
-              bestLc = lc;
-              haveBest = true;
+            if (!haveBestIn || q > bestInQ) {
+              bestInQ = q;
+              bestInKey = afterKey;
+              bestInLc = lc;
+              haveBestIn = true;
             }
           } else {
-            if (!haveBest || rew > bestQ) {
-              bestQ = rew;
-              bestIsInTb = false;
-              bestLc = lc;
-              haveBest = true;
+            if constexpr (BoundaryFn::enabled) {
+              double qQuant = 0.0;
+              if (fitsKey) {
+                boundaryFn.evalRow(afterRows, boundCont);
+                const double cont = (std::isfinite(boundCont[nextP]) && boundCont[nextP] > 0.0)
+                                        ? boundCont[nextP]
+                                        : 0.0;
+                qQuant = unpackTerminalPayoff(packTerminalPayoff(rew + disc.f[lc] * cont));
+              } else {
+                qQuant = unpackTerminalPayoff(packTerminalPayoff(rew));
+              }
+              if (!haveBestOut || qQuant > bestOutQ) {
+                bestOutQ = qQuant;
+                haveBestOut = true;
+              }
+            } else {
+              if (!haveBestOut || rew > bestOutQ) {
+                bestOutQ = rew;
+                haveBestOut = true;
+              }
+            }
+
+            if (enableOutTb2 && fitsKey) {
+              const detail::SoftMcTb2Result20 tb2Res = detail::evalSoftMcOutTb2ForPiece20(
+                  afterRows, afterKey, nextP, gravity, inputSpeed, tb, transProb, disc, pl2,
+                  mcTb2Cache.get());
+              if (tb2Res.found) {
+                const double qTotal = rew + disc.f[lc] * tb2Res.bestQ2;
+                if (!haveBestTb2 || qTotal > bestTb2Q) {
+                  bestTb2Q = qTotal;
+                  bestTb2Key = tb2Res.bestKey2;
+                  bestTb2Lc1 = lc;
+                  bestTb2Lc2 = tb2Res.bestLc2;
+                  haveBestTb2 = true;
+                }
+              }
             }
           }
         }
 
-        if (!haveBest) {
+        // Fixed deterministic priority matching computeBellmanBackup20: bestOut > bestTb2 > bestIn.
+        enum class Pick { None, Out, Tb2, In };
+        Pick pick = Pick::None;
+        double bestQ = -1.0;
+        if (haveBestOut) {
+          pick = Pick::Out;
+          bestQ = bestOutQ;
+        }
+        if (haveBestTb2 && (pick == Pick::None || bestTb2Q > bestQ)) {
+          pick = Pick::Tb2;
+          bestQ = bestTb2Q;
+        }
+        if (haveBestIn && (pick == Pick::None || bestInQ > bestQ)) {
+          pick = Pick::In;
+          bestQ = bestInQ;
+        }
+
+        if (pick == Pick::None) {
           break;
         }
-        steps++;
-        if (bestIsInTb) {
-          total += discount * REWARD_NORM_TETRIS[bestLc];
-          discount *= disc.f[bestLc];
-          curKey = bestNextKey;
+        if (pick == Pick::In) {
+          steps++;
+          total += discount * REWARD_NORM_TETRIS[bestInLc];
+          discount *= disc.f[bestInLc];
+          curKey = bestInKey;
           curP = nextP;
           nextP = rng.sampleNextPiece(rngMode, curP);
+        } else if (pick == Pick::Tb2) {
+          steps += 2;
+          tb2Count++;
+          total += discount
+                   * (REWARD_NORM_TETRIS[bestTb2Lc1]
+                      + disc.f[bestTb2Lc1] * REWARD_NORM_TETRIS[bestTb2Lc2]);
+          discount *= disc.f[bestTb2Lc1] * disc.f[bestTb2Lc2];
+          curKey = bestTb2Key;
+          curP = rng.sampleNextPiece(rngMode, nextP);
+          nextP = rng.sampleNextPiece(rngMode, curP);
         } else {
+          steps++;
           // Terminal boundary exit: add exact quantized boundary payoff (or immediate reward).
           total += discount * bestQ;
           exited = true;
@@ -1481,16 +2018,19 @@ evaluateSoftBoundaryMC20(const TbType &tb, int numGames, uint64_t seed, int numT
 
       gameReturns[static_cast<size_t>(g)] = total;
       gameSteps[static_cast<size_t>(g)] = steps;
+      gameTb2[static_cast<size_t>(g)] = tb2Count;
       gameExited[static_cast<size_t>(g)] = exited ? 1 : 0;
     }
   });
 
   double sum = 0.0;
   uint64_t sumSteps = 0;
+  uint64_t sumTb2 = 0;
   int exits = 0;
   for (int g = 0; g < numGames; ++g) {
     sum += gameReturns[static_cast<size_t>(g)];
     sumSteps += gameSteps[static_cast<size_t>(g)];
+    sumTb2 += gameTb2[static_cast<size_t>(g)];
     exits += gameExited[static_cast<size_t>(g)];
   }
   const double n = static_cast<double>(numGames);
@@ -1506,6 +2046,7 @@ evaluateSoftBoundaryMC20(const TbType &tb, int numGames, uint64_t seed, int numT
   out.meanReturn = mean;
   out.stdError = se;
   out.meanSteps = static_cast<double>(sumSteps) / n;
+  out.meanTb2Reentries = static_cast<double>(sumTb2) / n;
   out.exitRate = 100.0 * static_cast<double>(exits) / n;
   out.zScore = (se > 1e-12 && tb.emptyBoardValue() >= 0.0)
                    ? std::abs(mean - tb.emptyBoardValue()) / se

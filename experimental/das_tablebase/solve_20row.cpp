@@ -44,7 +44,9 @@ void printUsage(FILE *stream, const char *prog) {
       "  --boundary-scale=F            Boundary NNUE multiplier in (0, 1.0] (default 1.0; needs\n"
       "                                --boundary-nn; incompatible with --boundary-ply=2)\n"
       "  --boundary-ply=1|2            (nb only) Soft-boundary eval depth (default 1;\n"
-      "                                needs --boundary-nn)\n"
+      "                                needs --boundary-nn; incompatible with --out-tb2=1)\n"
+      "  --out-tb2=0|1                 (nb only) Enable exact ply-2 OUT->TB2 re-entry inside\n"
+      "                                solver (default 0; incompatible with --boundary-ply=2)\n"
       "  --boundary-allow-cross-level  (nnb only) Allow level mismatch instead of erroring;\n"
       "                                boundary keeps its trained gravity; needs\n"
       "                                --boundary-nn\n"
@@ -99,6 +101,7 @@ int main(int argc, char **argv) {
   bool hasBoundaryMargin = false;
   bool hasBoundaryScale = false;
   bool hasBoundaryPly = false;
+  bool hasOutTb2 = false;
   bool allowCrossLevelBoundary = false;
   int mcGames = 10000;
   uint64_t mcSeed = 90000000ULL;
@@ -255,6 +258,19 @@ int main(int argc, char **argv) {
         return 1;
       }
       hasBoundaryPly = true;
+      continue;
+    }
+    if (tryPrefix(arg, "--out-tb2=", val)) {
+      if (!markUniqueFlag(seenFlags, "--out-tb2")) {
+        return 1;
+      }
+      int outTb2Int = 0;
+      if (!parseStrictInt(val, outTb2Int) || (outTb2Int != 0 && outTb2Int != 1)) {
+        fprintf(stderr, "Error: invalid --out-tb2 (expected 0 or 1)\n");
+        return 1;
+      }
+      cfg.enableOutTb2 = (outTb2Int == 1);
+      hasOutTb2 = true;
       continue;
     }
     if (arg == "--boundary-allow-cross-level") {
@@ -469,6 +485,14 @@ int main(int argc, char **argv) {
   playMode = hasResolvedMode ? resolvedMode : das::PlayMode::NextBox;
   if (playMode == das::PlayMode::NoNextBox && hasBoundaryPly) {
     fprintf(stderr, "Error: --boundary-ply is only supported in Next-Box mode (--play-mode=nb)\n");
+    return 1;
+  }
+  if (playMode == das::PlayMode::NoNextBox && hasOutTb2) {
+    fprintf(stderr, "Error: --out-tb2 is only supported in Next-Box mode (--play-mode=nb)\n");
+    return 1;
+  }
+  if (playMode == das::PlayMode::NextBox && cfg.enableOutTb2 && boundaryPly == 2) {
+    fprintf(stderr, "Error: --out-tb2=1 cannot be combined with --boundary-ply=2\n");
     return 1;
   }
   if (playMode == das::PlayMode::NextBox && hasBoundaryScale && boundaryPly == 2) {
@@ -740,9 +764,10 @@ int main(int argc, char **argv) {
            das::inputSpeedName(boundaryNn.inputSpeed), boundaryMargin, boundaryScale, boundaryPly);
   }
 
-  printf("Solving NB SRTBV003 L%d (%s, %s, gamma=%.5f [%s], tol=%.1e, cache=%s, threads=%d)...\n",
+  printf("Solving NB SRTBV003 L%d (%s, %s, gamma=%.5f [%s], outTb2=%s, tol=%.1e, cache=%s, "
+         "threads=%d)...\n",
          cfg.level, das::inputSpeedName(cfg.inputSpeed), das::rngModeName(cfg.rngMode), cfg.gamma,
-         das::discountModeName(cfg.discountMode), cfg.tolerance,
+         das::discountModeName(cfg.discountMode), cfg.enableOutTb2 ? "on" : "off", cfg.tolerance,
          das::policyCacheModeName(cfg.policyCacheMode), cfg.numThreads);
   fflush(stdout);
 
@@ -797,12 +822,14 @@ int main(int argc, char **argv) {
   std::vector<double>().swap(res.values);
   std::vector<das::BoardKey>().swap(keys);
 
+  const std::string tb2Tag =
+      cfg.enableOutTb2 ? (" | tb2Refreshes=" + std::to_string(res.tb2Refreshes)) : "";
   printf("DONE solve_20row (nb) -> %s\n"
-         "  Converged: %s | outer=%d inner=%d | warmMatched=%zu | cache=%s\n"
+         "  Converged: %s | outer=%d inner=%d | warmMatched=%zu | cache=%s%s\n"
          "  E[V(0)]: %.6f | maxV: %.4f | residual: %.3e | %.2fs\n",
          outPath.c_str(), res.converged ? "YES" : "NO", res.outerIterations, res.totalInnerSweeps,
-         res.warmStartMatched, res.usedDiskPolicyCache ? "disk" : "ram", res.emptyBoardValue,
-         res.maxValue, res.bellmanResidual, res.elapsedSeconds);
+         res.warmStartMatched, res.usedDiskPolicyCache ? "disk" : "ram", tb2Tag.c_str(),
+         res.emptyBoardValue, res.maxValue, res.bellmanResidual, res.elapsedSeconds);
   das::printMaxValueBoardSummary20(maxVSummary, 1);
   fflush(stdout);
 
@@ -817,12 +844,19 @@ int main(int argc, char **argv) {
     writtenTb.adviseRandom();
     const das::SoftMcResult20 mc =
         useSoft
-            ? das::evaluateSoftBoundaryMC20(writtenTb, mcGames, mcSeed, cfg.numThreads, softBound)
-            : das::evaluateSoftBoundaryMC20(writtenTb, mcGames, mcSeed, cfg.numThreads);
+            ? das::evaluateSoftBoundaryMC20(writtenTb, mcGames, mcSeed, cfg.numThreads, softBound,
+                                            das::DEFAULT_SOFT_MC_MAX_STEPS, cfg.enableOutTb2)
+            : das::evaluateSoftBoundaryMC20(writtenTb, mcGames, mcSeed, cfg.numThreads,
+                                            das::NoOpBoundaryEval20{},
+                                            das::DEFAULT_SOFT_MC_MAX_STEPS, cfg.enableOutTb2);
     printf("  Soft-MC (%d games): mean=%.5f +/- %.5f | E[V(0)]=%.5f | z=%.2f | steps=%.1f | "
-           "exit=%.1f%%\n",
+           "exit=%.1f%%",
            mc.numGames, mc.meanReturn, mc.stdError, writtenTb.emptyBoardValue(), mc.zScore,
            mc.meanSteps, mc.exitRate);
+    if (cfg.enableOutTb2) {
+      printf(" | tb2=%.2f/g", mc.meanTb2Reentries);
+    }
+    printf("\n");
     if (solvedEmptyVal >= 0.0 && (!std::isfinite(mc.zScore) || mc.zScore > 3.5)) {
       mcFailed = true;
     }

@@ -18668,3 +18668,422 @@ TEST_CASE("SRTBV003 0-frame 10Hz/30Hz Out-of-TB Bellman teacher, relabeling, dig
 
   std::filesystem::remove_all(tmpDir, ec);
 }
+
+TEST_CASE("Stationary NB solve20MPI --out-tb2=1: bit-packing, brute-force 2-step Bellman parity, "
+          "1T==4T==Disk, warm==cold, and Soft-MC") {
+  namespace fs = std::filesystem;
+  const fs::path tmpDir = fs::temp_directory_path() / "sr_das_tb_test_nb_out_tb2";
+  std::error_code ec;
+  fs::remove_all(tmpDir, ec);
+  fs::create_directories(tmpDir);
+
+  // 1. Packed TB2 action round-trip & disjointness across edge values.
+  {
+    const std::array<uint32_t, 4> cids = {0U, 1U, 1234567U,
+                                          static_cast<uint32_t>(das::MAX_OUT_TB2_BOARDS - 1U)};
+    for (uint32_t cid : cids) {
+      for (uint8_t lc1 = 0; lc1 <= 4; ++lc1) {
+        for (uint8_t lc2 = 0; lc2 <= 4; ++lc2) {
+          const uint32_t w = das::packTb2PolicyAction(cid, lc1, lc2);
+          CHECK(!das::isTerminalPayoff(w));
+          CHECK(das::isTb2PolicyAction(w));
+          uint32_t uCid = 999U;
+          uint8_t uLc1 = 99U, uLc2 = 99U;
+          das::unpackTb2PolicyAction(w, uCid, uLc1, uLc2);
+          CHECK(uCid == cid);
+          CHECK(uLc1 == lc1);
+          CHECK(uLc2 == lc2);
+        }
+      }
+    }
+    CHECK(!das::isTb2PolicyAction(das::packPolicyAction(0U, 0U)));
+    CHECK(!das::isTb2PolicyAction(das::packPolicyAction(das::INVALID_BOARD_ID, 4U)));
+    CHECK(!das::isTb2PolicyAction(das::packTerminalPayoff(0.0)));
+    CHECK(!das::isTb2PolicyAction(das::packTerminalPayoff(12.345)));
+  }
+
+  // 2. Build a compact 30 Hz state set with deliberate 1-move gaps so OUT->TB2 bridges across
+  //    omitted intermediate boards:
+  //      - EMPTY_BOARD_KEY
+  //      - EVEN-count 2-row O-block subsets (2, 4 O-blocks; 1 and 3 O-blocks OMITTED! So 2 O's
+  //        from EMPTY bridge across the omitted 1-O board -> 2-O in TB -> omitted 3-O -> 4-O in
+  //        TB -> 5th O clears Double right back to EMPTY!)
+  //      - Non-repeat chain: EMPTY --(I flat cols 0..3)--> b1 [OMITTED] --(O cols 4..5)--> b2 [IN]
+  //        --(I flat cols 6..9)--> clears Single -> b3 [IN]
+  std::vector<das::BoardKey> keys;
+  for (uint32_t mask = 0; mask < 31U; ++mask) {
+    const int pop = __builtin_popcount(mask);
+    if ((pop % 2) != 0) {
+      continue; // Omit odd O-block counts so every step from even count exits TB at ply 1!
+    }
+    uint16_t rowBits = 0U;
+    for (int pair = 0; pair < 5; ++pair) {
+      if ((mask & (1U << pair)) != 0U) {
+        rowBits |= static_cast<uint16_t>(0x3U << (pair * 2));
+      }
+    }
+    uint16_t rows[das::BOARD_ROWS] = {};
+    rows[das::BOARD_ROWS - 1] = rowBits;
+    rows[das::BOARD_ROWS - 2] = rowBits;
+    das::BoardKey k{};
+    REQUIRE(das::encodeBoardKey(rows, k));
+    keys.push_back(k);
+  }
+  {
+    uint16_t rows2[das::BOARD_ROWS] = {};
+    rows2[das::BOARD_ROWS - 1] = 0b1111110000U;
+    rows2[das::BOARD_ROWS - 2] = 0b0000110000U;
+    das::BoardKey k2{};
+    REQUIRE(das::encodeBoardKey(rows2, k2));
+    keys.push_back(k2);
+
+    uint16_t rows3[das::BOARD_ROWS] = {};
+    rows3[das::BOARD_ROWS - 1] = 0b0000110000U;
+    das::BoardKey k3{};
+    REQUIRE(das::encodeBoardKey(rows3, k3));
+    keys.push_back(k3);
+  }
+  std::sort(keys.begin(), keys.end());
+  keys.erase(std::unique(keys.begin(), keys.end()), keys.end());
+  REQUIRE(keys.size() >= 16U);
+
+  das::FlatBoardIndex index;
+  REQUIRE(index.build(keys));
+
+  // Independent brute-force 2-step Bellman residual verifier over ALL (board, curPiece).
+  auto verifyBruteForceResidual = [&](const std::vector<double> &vals,
+                                      const das::SolveConfig20 &cfg, const auto &boundaryFn) {
+    using BoundaryT = std::decay_t<decltype(boundaryFn)>;
+    const int gravity = das::getGravity20(cfg.level);
+    const auto transProb = das::detail::buildTransitionProbMatrix(cfg.rngMode);
+    const das::StepDiscountTable20 disc =
+        das::StepDiscountTable20::make(cfg.gamma, cfg.discountMode);
+    das::PlacementList pl1, pl2;
+    uint16_t after1[das::BOARD_ROWS], after2[das::BOARD_ROWS];
+    double boundCont[das::NUM_PIECES];
+
+    double maxErr = 0.0;
+    for (size_t i = 0; i < keys.size(); ++i) {
+      const das::Board20 board = das::Board20::fromKey(keys[i]);
+      const das::TuckSetupInfo tucks = das::computeTuckSetupInfo(board);
+      for (int c = 0; c < das::NUM_PIECES; ++c) {
+        das::findPlacements(board, tucks, c, gravity, pl1, cfg.inputSpeed);
+        double bestQ[das::NUM_PIECES];
+        bool have[das::NUM_PIECES] = {};
+        for (int n = 0; n < das::NUM_PIECES; ++n)
+          bestQ[n] = -1.0;
+
+        for (int m1 = 0; m1 < pl1.count; ++m1) {
+          const auto &p1 = pl1.data[m1];
+          const uint8_t lc1 = das::applyPlacement20(board, c, p1.rot, p1.x, p1.y, after1);
+          const double r1 = das::REWARD_NORM_TETRIS[lc1];
+          const int sr1 = (lc1 == 0) ? std::max(0, std::min(static_cast<int>(board.topNonEmptyRow),
+                                                            static_cast<int>(p1.y)))
+                                     : 0;
+          das::BoardKey k1{};
+          const bool fits1 = das::encodeBoardKey(after1, k1, sr1);
+          const uint32_t cid1 = fits1 ? index.find(k1) : das::INVALID_BOARD_ID;
+
+          if (cid1 != das::INVALID_BOARD_ID) {
+            for (int n = 0; n < das::NUM_PIECES; ++n) {
+              const double q = r1 + disc.f[lc1] * vals[static_cast<size_t>(cid1) * 7U + n];
+              if (!have[n] || q > bestQ[n]) {
+                bestQ[n] = q;
+                have[n] = true;
+              }
+            }
+          } else {
+            if constexpr (BoundaryT::enabled) {
+              if (fits1) {
+                boundaryFn.evalRow(after1, boundCont);
+                for (int n = 0; n < das::NUM_PIECES; ++n) {
+                  const double cont =
+                      (std::isfinite(boundCont[n]) && boundCont[n] > 0.0) ? boundCont[n] : 0.0;
+                  const double q =
+                      das::unpackTerminalPayoff(das::packTerminalPayoff(r1 + disc.f[lc1] * cont));
+                  if (!have[n] || q > bestQ[n]) {
+                    bestQ[n] = q;
+                    have[n] = true;
+                  }
+                }
+              } else {
+                const double q = das::unpackTerminalPayoff(das::packTerminalPayoff(r1));
+                for (int n = 0; n < das::NUM_PIECES; ++n) {
+                  if (!have[n] || q > bestQ[n]) {
+                    bestQ[n] = q;
+                    have[n] = true;
+                  }
+                }
+              }
+            } else {
+              for (int n = 0; n < das::NUM_PIECES; ++n) {
+                if (!have[n] || r1 > bestQ[n]) {
+                  bestQ[n] = r1;
+                  have[n] = true;
+                }
+              }
+            }
+
+            if (cfg.enableOutTb2 && fits1) {
+              const das::Board20 b1 = das::Board20::fromRows(after1);
+              const das::TuckSetupInfo t1 = das::computeTuckSetupInfo(b1);
+              for (int n = 0; n < das::NUM_PIECES; ++n) {
+                das::findPlacements(b1, t1, n, gravity, pl2, cfg.inputSpeed);
+                for (int m2 = 0; m2 < pl2.count; ++m2) {
+                  const auto &p2 = pl2.data[m2];
+                  const uint8_t lc2 = das::applyPlacement20(b1, n, p2.rot, p2.x, p2.y, after2);
+                  const int sr2 = (lc2 == 0)
+                                      ? std::max(0, std::min(static_cast<int>(b1.topNonEmptyRow),
+                                                             static_cast<int>(p2.y)))
+                                      : 0;
+                  das::BoardKey k2{};
+                  if (!das::encodeBoardKey(after2, k2, sr2)) {
+                    continue;
+                  }
+                  const uint32_t cid2 = index.find(k2);
+                  if (cid2 == das::INVALID_BOARD_ID) {
+                    continue;
+                  }
+                  double expV2 = 0.0;
+                  for (int n2 = 0; n2 < das::NUM_PIECES; ++n2) {
+                    expV2 += transProb[static_cast<size_t>(n)][static_cast<size_t>(n2)]
+                             * vals[static_cast<size_t>(cid2) * 7U + static_cast<size_t>(n2)];
+                  }
+                  const double q =
+                      r1 + disc.f[lc1] * (das::REWARD_NORM_TETRIS[lc2] + disc.f[lc2] * expV2);
+                  if (!have[n] || q > bestQ[n]) {
+                    bestQ[n] = q;
+                    have[n] = true;
+                  }
+                }
+              }
+            }
+          }
+        }
+        double expV = 0.0;
+        for (int n = 0; n < das::NUM_PIECES; ++n) {
+          expV += transProb[static_cast<size_t>(c)][static_cast<size_t>(n)]
+                  * (have[n] ? bestQ[n] : 0.0);
+        }
+        maxErr = std::max(maxErr, std::abs(expV - vals[i * 7U + static_cast<size_t>(c)]));
+      }
+    }
+    return maxErr;
+  };
+
+  // 3. Hard V_out=0 at 30 Hz PerLine: OUT->TB2 strictly dominates off, matches brute-force oracle,
+  //    and achieves bit-exact 1T == 4T == Disk + Soft-MC parity.
+  {
+    das::SolveConfig20 base{};
+    base.level = 19;
+    base.inputSpeed = das::InputSpeed::Hz30;
+    base.rngMode = das::RngMode::Nes;
+    base.gamma = 0.960;
+    base.discountMode = das::DiscountMode::PerLine;
+    base.tolerance = 1e-6;
+    base.maxOuterIterations = 60;
+    base.innerEvalSweeps = 200;
+    base.policyCacheMode = das::PolicyCacheMode::Ram;
+    base.numThreads = 1;
+
+    const auto resOff = das::solve20MPI(keys, base);
+    REQUIRE(resOff.ok);
+    REQUIRE(resOff.converged);
+
+    das::SolveConfig20 cfg1T = base;
+    cfg1T.enableOutTb2 = true;
+    const auto res1T = das::solve20MPI(keys, cfg1T);
+    REQUIRE(res1T.ok);
+    REQUIRE(res1T.converged);
+    CHECK(res1T.tb2Refreshes >= 2);
+    CHECK(res1T.bellmanResidual <= 1e-5);
+    CHECK(res1T.emptyBoardValue > resOff.emptyBoardValue + 1e-4);
+    for (size_t i = 0; i < res1T.values.size(); ++i) {
+      CHECK(res1T.values[i] + 1e-6 >= resOff.values[i]);
+    }
+    const double bfErr = verifyBruteForceResidual(res1T.values, cfg1T, das::NoOpBoundaryEval20{});
+    CHECK(bfErr <= 1e-5);
+
+    // 4T RAM and 4T Disk bit-exact parity.
+    das::SolveConfig20 cfg4T = cfg1T;
+    cfg4T.numThreads = 4;
+    const auto res4T = das::solve20MPI(keys, cfg4T);
+    REQUIRE(res4T.ok);
+    REQUIRE(res4T.converged);
+    CHECK(res4T.values == res1T.values);
+
+    das::SolveConfig20 cfgDisk = cfg4T;
+    cfgDisk.policyCacheMode = das::PolicyCacheMode::Disk;
+    const auto resDisk = das::solve20MPI(keys, cfgDisk);
+    REQUIRE(resDisk.ok);
+    REQUIRE(resDisk.converged);
+    CHECK(resDisk.usedDiskPolicyCache);
+    CHECK(resDisk.values == res1T.values);
+
+    // Soft-MC parity with enableOutTb2 = true.
+    const std::string hardPath = (tmpDir / "hard_tb2.tb.bin").string();
+    das::TablebaseHeaderV3 hdr{};
+    hdr.rngMode = static_cast<uint32_t>(cfg1T.rngMode);
+    hdr.rewardMode = das::REWARD_MODE_NORM_TETRIS;
+    hdr.level = static_cast<uint32_t>(cfg1T.level);
+    hdr.flags = das::TB_FLAG_DISCOUNT_PER_LINE | das::TB_FLAG_INPUT_30HZ;
+    hdr.gamma = cfg1T.gamma;
+    hdr.emptyBoardValue = res1T.emptyBoardValue;
+    hdr.bellmanResidual = res1T.bellmanResidual;
+    REQUIRE(das::writeTablebaseV3(hardPath, keys, res1T.values, hdr));
+
+    das::MappedDasTablebase mapped;
+    REQUIRE(mapped.open(hardPath));
+    const auto mc = das::evaluateSoftBoundaryMC20(
+        mapped, 8000, 912345ULL, 4, das::NoOpBoundaryEval20{}, das::DEFAULT_SOFT_MC_MAX_STEPS,
+        /*enableOutTb2=*/true);
+    CHECK(mc.meanTb2Reentries > 0.05);
+    CHECK(mc.zScore < 3.5);
+  }
+
+  // 4. Soft-Boundary NN at 30 Hz PerLine + 10 Hz PerPiece: brute-force oracle, cold == warm,
+  //    1T == 4T == Disk (3 stores on disk), non-converged exact residual, and Soft-MC parity.
+  {
+    das::TinyDasNet nn30;
+    nn30.initRandom(16, 8, das::RngMode::Nes, 7771ULL, das::NUM_PIECES, false,
+                    das::NN_FEATURE_VERSION_V3, das::PlayMode::NextBox, 19U, false,
+                    das::InputSpeed::Hz30);
+    // Keep soft boundary moderate so OUT->TB2 and NN exits both compete genuinely.
+    std::fill(nn30.params.begin(), nn30.params.end(), 0.0f);
+    for (int p = 0; p < das::NUM_PIECES; ++p) {
+      nn30.params[nn30.offB3() + static_cast<size_t>(p)] = 0.05f + 0.005f * static_cast<float>(p);
+    }
+
+    das::NnSoftBoundaryEval20 soft{};
+    soft.net = &nn30;
+    soft.margin = 0.02;
+    soft.scale = 1.0;
+    soft.gravity = das::GRAVITY_L19;
+    soft.inputSpeed = das::InputSpeed::Hz30;
+    soft.gamma = 0.960;
+    soft.discountMode = das::DiscountMode::PerLine;
+    soft.rngMode = das::RngMode::Nes;
+
+    das::SolveConfig20 cfg{};
+    cfg.level = 19;
+    cfg.inputSpeed = das::InputSpeed::Hz30;
+    cfg.rngMode = das::RngMode::Nes;
+    cfg.gamma = 0.960;
+    cfg.discountMode = das::DiscountMode::PerLine;
+    cfg.tolerance = 1e-6;
+    cfg.maxOuterIterations = 60;
+    cfg.innerEvalSweeps = 200;
+    cfg.policyCacheMode = das::PolicyCacheMode::Ram;
+    cfg.enableOutTb2 = false;
+    cfg.numThreads = 1;
+
+    const auto resSoftOff = das::solve20MPI(keys, cfg, nullptr, soft);
+    REQUIRE(resSoftOff.ok);
+    REQUIRE(resSoftOff.converged);
+
+    cfg.enableOutTb2 = true;
+    const auto resCold1T = das::solve20MPI(keys, cfg, nullptr, soft);
+    REQUIRE(resCold1T.ok);
+    REQUIRE(resCold1T.converged);
+    CHECK(resCold1T.emptyBoardValue > resSoftOff.emptyBoardValue + 1e-4);
+    CHECK(verifyBruteForceResidual(resCold1T.values, cfg, soft) <= 1e-5);
+
+    cfg.numThreads = 4;
+    const auto resCold4T = das::solve20MPI(keys, cfg, nullptr, soft);
+    REQUIRE(resCold4T.ok);
+    CHECK(resCold4T.values == resCold1T.values);
+
+    // 3-store Disk parity (policyStore + bestOutStore + bestTb2Store all on disk).
+    das::SolveConfig20 cfgDisk = cfg;
+    cfgDisk.policyCacheMode = das::PolicyCacheMode::Disk;
+    const auto resColdDisk = das::solve20MPI(keys, cfgDisk, nullptr, soft);
+    REQUIRE(resColdDisk.ok);
+    REQUIRE(resColdDisk.converged);
+    CHECK(resColdDisk.usedDiskPolicyCache);
+    CHECK(resColdDisk.values == resCold1T.values);
+
+    // Non-converged exact uncached residual path (maxOuterIterations = 1).
+    das::SolveConfig20 cfgNoConv = cfg;
+    cfgNoConv.maxOuterIterations = 1;
+    cfgNoConv.innerEvalSweeps = 0;
+    const auto resNoConv = das::solve20MPI(keys, cfgNoConv, nullptr, soft);
+    REQUIRE(resNoConv.ok);
+    CHECK(!resNoConv.converged);
+    const double exactNoConvErr = verifyBruteForceResidual(resNoConv.values, cfgNoConv, soft);
+    CHECK(std::abs(resNoConv.bellmanResidual - exactNoConvErr) <= 1e-11);
+
+    // Warm-start from a higher-valued TB must converge to the exact same unique fixed point.
+    const std::string warmPath = (tmpDir / "warm_src.tb.bin").string();
+    std::vector<double> highInit(keys.size() * 7U, 1.5);
+    das::TablebaseHeaderV3 hdr{};
+    hdr.rngMode = static_cast<uint32_t>(cfg.rngMode);
+    hdr.rewardMode = das::REWARD_MODE_NORM_TETRIS;
+    hdr.level = static_cast<uint32_t>(cfg.level);
+    hdr.flags = das::TB_FLAG_DISCOUNT_PER_LINE | das::TB_FLAG_INPUT_30HZ;
+    hdr.gamma = cfg.gamma;
+    hdr.emptyBoardValue = 1.5;
+    REQUIRE(das::writeTablebaseV3(warmPath, keys, highInit, hdr));
+    das::MappedDasTablebase warmTb;
+    REQUIRE(warmTb.open(warmPath));
+
+    const auto resWarm = das::solve20MPI(keys, cfg, &warmTb, soft);
+    REQUIRE(resWarm.ok);
+    REQUIRE(resWarm.converged);
+    double maxDiffWarm = 0.0;
+    for (size_t i = 0; i < resWarm.values.size(); ++i) {
+      maxDiffWarm = std::max(maxDiffWarm, std::abs(resWarm.values[i] - resCold1T.values[i]));
+    }
+    CHECK(maxDiffWarm <= 1e-4);
+
+    // Soft-MC verification on the converged soft+TB2 tablebase (both TB2 & NN exits fire).
+    const std::string softPath = (tmpDir / "soft_tb2.tb.bin").string();
+    hdr.emptyBoardValue = resCold1T.emptyBoardValue;
+    hdr.bellmanResidual = resCold1T.bellmanResidual;
+    REQUIRE(das::writeTablebaseV3(softPath, keys, resCold1T.values, hdr));
+    das::MappedDasTablebase softTb;
+    REQUIRE(softTb.open(softPath));
+    const auto mcSoft = das::evaluateSoftBoundaryMC20(softTb, 8000, 922345ULL, 4, soft,
+                                                      das::DEFAULT_SOFT_MC_MAX_STEPS,
+                                                      /*enableOutTb2=*/true);
+    CHECK(mcSoft.meanTb2Reentries > 0.05);
+    CHECK(mcSoft.exitRate > 0.0);
+    CHECK(mcSoft.zScore < 3.5);
+
+    // Negative maxSteps guard must return safely without wrapping unsigned.
+    const auto mcNeg = das::evaluateSoftBoundaryMC20(softTb, 16, 12345ULL, 2, soft, -5, true);
+    CHECK(mcNeg.meanSteps == 0.0);
+    CHECK(mcNeg.meanReturn == 0.0);
+
+    // 10 Hz + PerPiece discount mode: brute-force 2-step oracle & 1T == 4T parity.
+    das::TinyDasNet nn10;
+    nn10.initRandom(16, 8, das::RngMode::Nes, 7772ULL, das::NUM_PIECES, false,
+                    das::NN_FEATURE_VERSION_V3, das::PlayMode::NextBox, 19U, false,
+                    das::InputSpeed::Hz10);
+    std::fill(nn10.params.begin(), nn10.params.end(), 0.0f);
+    for (int p = 0; p < das::NUM_PIECES; ++p) {
+      nn10.params[nn10.offB3() + static_cast<size_t>(p)] = 0.04f;
+    }
+    das::NnSoftBoundaryEval20 soft10 = soft;
+    soft10.net = &nn10;
+    soft10.inputSpeed = das::InputSpeed::Hz10;
+    soft10.gamma = 0.990;
+    soft10.discountMode = das::DiscountMode::PerPiece;
+
+    das::SolveConfig20 cfg10 = cfg;
+    cfg10.inputSpeed = das::InputSpeed::Hz10;
+    cfg10.gamma = 0.990;
+    cfg10.discountMode = das::DiscountMode::PerPiece;
+    cfg10.numThreads = 1;
+    const auto res10_1T = das::solve20MPI(keys, cfg10, nullptr, soft10);
+    REQUIRE(res10_1T.ok);
+    REQUIRE(res10_1T.converged);
+    CHECK(verifyBruteForceResidual(res10_1T.values, cfg10, soft10) <= 1e-5);
+
+    cfg10.numThreads = 4;
+    const auto res10_4T = das::solve20MPI(keys, cfg10, nullptr, soft10);
+    REQUIRE(res10_4T.ok);
+    CHECK(res10_4T.values == res10_1T.values);
+  }
+
+  std::filesystem::remove_all(tmpDir, ec);
+}
