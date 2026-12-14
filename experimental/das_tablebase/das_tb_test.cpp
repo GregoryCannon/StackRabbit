@@ -19307,3 +19307,260 @@ TEST_CASE("Stationary NB solve20MPI --out-tb2=1: bit-packing, brute-force 2-step
 
   std::filesystem::remove_all(tmpDir, ec);
 }
+
+TEST_CASE("FlatBoardIndex SurfHoles Bloom filter and computeSurfHolesLc0 exactness") {
+  // 1. Empty index and default non-Bloom index semantics.
+  {
+    das::FlatBoardIndex emptyIdx;
+    CHECK(!emptyIdx.hasBloom());
+    CHECK(emptyIdx.bloomBytes() == 0);
+    CHECK(!emptyIdx.mayContainSurfHoles(das::EMPTY_BOARD_KEY));
+    CHECK(emptyIdx.findFiltered(das::EMPTY_BOARD_KEY) == das::INVALID_BOARD_ID);
+    REQUIRE(emptyIdx.build({}, nullptr, /*buildBloom=*/true));
+    CHECK(!emptyIdx.hasBloom());
+    CHECK(emptyIdx.bloomBytes() == 0);
+    CHECK(!emptyIdx.mayContainSurfHoles(das::EMPTY_BOARD_KEY));
+  }
+
+  // 2. Build a diverse set of clean, holed, overhang, and high-stack boards and verify:
+  //    (a) zero Bloom false negatives and exact findFiltered == find parity (both with and without
+  //        Bloom enabled),
+  //    (b) computeSurfHolesLc0 matches applyPlacement20 + encodeBoardKey bit-for-bit across all
+  //        legal 30 Hz + 10 Hz placements (clean, hole-adding, hole-filling tucks, >9h overflow,
+  //        and lc>0 clears), plus synthetic overlapping/out-of-bounds fallback safety,
+  //    (c) computeBellmanBackup20 fastSkipLc0Out parity for both Hard-Boundary (vCur==0 tie-break
+  //        and lc>0 out-of-TB) and Soft-Boundary cached sweeps.
+  std::vector<das::BoardKey> testKeys;
+  testKeys.push_back(das::EMPTY_BOARD_KEY);
+
+  uint64_t rng = 0x517CC1B727220A95ULL;
+  auto nextU64 = [&]() {
+    rng ^= rng >> 12;
+    rng ^= rng << 25;
+    rng ^= rng >> 27;
+    return rng * 2685821657736338717ULL;
+  };
+  for (int iter = 0; iter < 400; ++iter) {
+    uint16_t rows[das::BOARD_ROWS] = {};
+    const int height = 2 + static_cast<int>(nextU64() % 18); // Up to H=19 to exercise top clipping
+    for (int r = das::BOARD_ROWS - height; r < das::BOARD_ROWS; ++r) {
+      uint16_t mask = static_cast<uint16_t>(nextU64() & das::FULL_ROW_MASK);
+      if (mask == das::FULL_ROW_MASK) {
+        mask ^= 1U;
+      }
+      rows[r] = mask;
+    }
+    das::BoardKey k{};
+    if (das::encodeBoardKey(rows, k)) {
+      testKeys.push_back(k);
+    }
+  }
+  // Explicit overhang board with 2-wide cave at bottom for tuck testing.
+  {
+    uint16_t rows[das::BOARD_ROWS] = {};
+    rows[das::BOARD_ROWS - 1] = 0b1111000011U;
+    rows[das::BOARD_ROWS - 2] = 0b1111110011U;
+    rows[das::BOARD_ROWS - 3] = 0b1111000011U;
+    das::BoardKey k{};
+    REQUIRE(das::encodeBoardKey(rows, k));
+    testKeys.push_back(k);
+  }
+  std::sort(testKeys.begin(), testKeys.end());
+  testKeys.erase(std::unique(testKeys.begin(), testKeys.end()), testKeys.end());
+
+  // Default build (buildBloom = false): zero Bloom RAM, conservative mayContain, exact
+  // findFiltered.
+  das::FlatBoardIndex noBloomIdx;
+  REQUIRE(noBloomIdx.build(testKeys));
+  CHECK(!noBloomIdx.hasBloom());
+  CHECK(noBloomIdx.bloomBytes() == 0);
+  CHECK(noBloomIdx.mayContainSurfHoles(testKeys[0]));
+  CHECK(noBloomIdx.findFiltered(testKeys[0]) == 0U);
+
+  das::FlatBoardIndex idx;
+  REQUIRE(idx.build(testKeys, nullptr, /*buildBloom=*/true));
+  CHECK(idx.hasBloom());
+  CHECK(idx.bloomBytes() > 0);
+  for (size_t i = 0; i < testKeys.size(); ++i) {
+    CHECK(idx.mayContainSurfHoles(testKeys[i]));
+    CHECK(idx.findFiltered(testKeys[i]) == static_cast<uint32_t>(i));
+  }
+
+  das::PlacementList pl;
+  uint16_t refRows[das::BOARD_ROWS];
+  uint64_t checkedMoves = 0;
+  uint64_t fastLc0Hits = 0;
+  uint64_t overflowRejects = 0;
+  uint64_t lcGt0Fallbacks = 0;
+  uint64_t holeFillingTucks = 0;
+  uint64_t missingProbes = 0;
+  uint64_t bloomRejected = 0;
+
+  for (const das::InputSpeed spd : {das::InputSpeed::Hz30, das::InputSpeed::Hz10}) {
+    for (const das::BoardKey &bk : testKeys) {
+      const das::Board20 board = das::Board20::fromKey(bk);
+      const das::TuckSetupInfo tucks = das::computeTuckSetupInfo(board);
+      das::detail::BoardSurfHoles20 baseSurf{};
+      baseSurf.init(bk);
+      for (int c = 0; c < das::NUM_PIECES; ++c) {
+        das::findPlacements(board, tucks, c, das::GRAVITY_L19, pl, spd);
+        for (int m = 0; m < pl.count; ++m) {
+          checkedMoves++;
+          const das::CompactPlacement &p = pl.data[m];
+          const uint8_t refLc = das::applyPlacement20(board, c, p.rot, p.x, p.y, refRows);
+          const int sr = (refLc == 0) ? std::max(0, std::min<int>(board.topNonEmptyRow, p.y)) : 0;
+          das::BoardKey refKey{};
+          const bool refFits = das::encodeBoardKey(refRows, refKey, sr);
+
+          uint64_t sh54 = 0;
+          const auto st =
+              das::detail::computeSurfHolesLc0(board, baseSurf, c, p.rot, p.x, p.y, sh54);
+          if (st == das::detail::SurfHolesLc0Status::OverflowHoles) {
+            overflowRejects++;
+            CHECK(refLc == 0);
+            CHECK(!refFits);
+          } else if (st == das::detail::SurfHolesLc0Status::FastLc0) {
+            fastLc0Hits++;
+            CHECK(refLc == 0);
+            CHECK(refFits);
+            CHECK(sh54 == (refKey.lo & das::FlatBoardIndex::SURF_HOLES_MASK));
+            if (static_cast<int>((sh54 >> 50) & 0xFULL) < baseSurf.numHoles) {
+              holeFillingTucks++;
+            }
+          } else {
+            if (refLc > 0) {
+              lcGt0Fallbacks++;
+            }
+          }
+
+          if (refFits) {
+            const uint32_t refId = idx.find(refKey);
+            const uint32_t filtId = idx.findFiltered(refKey);
+            CHECK(filtId == refId);
+            CHECK(noBloomIdx.findFiltered(refKey) == refId);
+            if (refId == das::INVALID_BOARD_ID) {
+              missingProbes++;
+              if (!idx.mayContainSurfHoles(refKey)) {
+                bloomRejected++;
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+  CHECK(checkedMoves > 15000);
+  CHECK(fastLc0Hits > 0);
+  CHECK(overflowRejects > 0);
+  CHECK(lcGt0Fallbacks > 0);
+  CHECK(holeFillingTucks > 0);
+  CHECK(missingProbes > 1000);
+  CHECK(bloomRejected * 100 > missingProbes * 70);
+
+  // Synthetic overlapping and out-of-bounds placements must cleanly return Fallback (no UB).
+  {
+    uint16_t rows[das::BOARD_ROWS] = {};
+    rows[das::BOARD_ROWS - 1] = 0b1111100000U;
+    das::BoardKey k{};
+    REQUIRE(das::encodeBoardKey(rows, k));
+    const das::Board20 b = das::Board20::fromKey(k);
+    das::detail::BoardSurfHoles20 bs{};
+    bs.init(k);
+    uint64_t sh54 = 0;
+    CHECK(das::detail::computeSurfHolesLc0(b, bs, 1, 0, 1, das::BOARD_ROWS - 2, sh54)
+          == das::detail::SurfHolesLc0Status::Fallback);
+    CHECK(das::detail::computeSurfHolesLc0(b, bs, 0, 0, 3, -5, sh54)
+          == das::detail::SurfHolesLc0Status::Fallback);
+    CHECK(das::detail::computeSurfHolesLc0(b, bs, 0, 0, 3, das::BOARD_ROWS - 1, sh54)
+          == das::detail::SurfHolesLc0Status::Fallback);
+    CHECK(das::detail::computeSurfHolesLc0(b, bs, 0, 0, 3, das::BOARD_ROWS, sh54)
+          == das::detail::SurfHolesLc0Status::Fallback);
+    CHECK(das::detail::computeSurfHolesLc0(b, bs, 0, 0, -10, 10, sh54)
+          == das::detail::SurfHolesLc0Status::Fallback);
+    CHECK(das::detail::computeSurfHolesLc0(b, bs, 0, 0, 15, 10, sh54)
+          == das::detail::SurfHolesLc0Status::Fallback);
+  }
+
+  // 3. Direct computeBellmanBackup20 parity for fastSkipLc0Out (Hard vCur==0 tie-break & Soft
+  //    cached vs uncached).
+  {
+    const auto transProb = das::detail::buildTransitionProbMatrix(das::RngMode::Nes);
+    const auto disc = das::StepDiscountTable20::make(0.975, das::DiscountMode::PerLine);
+    const size_t n = testKeys.size();
+    const std::vector<double> vZero((n + 1) * das::STATES_PER_BOARD, 0.0);
+    std::vector<double> vNonZero((n + 1) * das::STATES_PER_BOARD, 0.0);
+    for (size_t i = 0; i < n; ++i) {
+      for (int c = 0; c < das::NUM_PIECES; ++c) {
+        vNonZero[i * das::STATES_PER_BOARD + static_cast<size_t>(c)] =
+            0.25 + 0.01 * static_cast<double>((i + static_cast<size_t>(c)) % 17);
+      }
+    }
+
+    // Hard-Boundary vCur == 0.0: verify sawHardLc0Out matches exact non-Bloom path (bestOut wins
+    // exact 0.0 tie with emptyAct, while lc>0 out-of-TB beats 0.0).
+    for (size_t i = 0; i < std::min<size_t>(n, 40); ++i) {
+      const das::Board20 b = das::Board20::fromKey(testKeys[i]);
+      das::detail::BoardSurfHoles20 bs{};
+      bs.init(testKeys[i]);
+      const das::TuckSetupInfo tucks = das::computeTuckSetupInfo(b);
+      das::detail::OutTb2BackupCtx20 tb2Off{};
+      for (int c = 0; c < das::NUM_PIECES; ++c) {
+        uint32_t actBloom[das::NUM_PIECES] = {};
+        uint32_t actNoBloom[das::NUM_PIECES] = {};
+        const double vB = das::detail::computeBellmanBackup20<true>(
+            b, bs, tucks, c, das::GRAVITY_L19, das::InputSpeed::Hz30, idx, vZero, transProb, disc,
+            das::NoOpBoundaryEval20{}, nullptr, nullptr, tb2Off, pl, actBloom);
+        const double vNB = das::detail::computeBellmanBackup20<true>(
+            b, bs, tucks, c, das::GRAVITY_L19, das::InputSpeed::Hz30, noBloomIdx, vZero, transProb,
+            disc, das::NoOpBoundaryEval20{}, nullptr, nullptr, tb2Off, pl, actNoBloom);
+        CHECK(vB == vNB);
+        for (int p = 0; p < das::NUM_PIECES; ++p) {
+          CHECK(actBloom[p] == actNoBloom[p]);
+        }
+      }
+    }
+
+    // Soft-Boundary cached (fastSkipLc0Out == true) vs uncached (fastSkipLc0Out == false) parity.
+    das::TinyDasNet nn;
+    nn.initRandom(16, 8, das::RngMode::Nes, 8881ULL, das::NUM_PIECES, false,
+                  das::NN_FEATURE_VERSION_V3, das::PlayMode::NextBox, 19U, false,
+                  das::InputSpeed::Hz30);
+    das::NnSoftBoundaryEval20 soft{};
+    soft.net = &nn;
+    soft.margin = 0.05;
+    soft.scale = 1.0;
+    soft.gravity = das::GRAVITY_L19;
+    soft.inputSpeed = das::InputSpeed::Hz30;
+    soft.gamma = 0.975;
+    soft.discountMode = das::DiscountMode::PerLine;
+    soft.rngMode = das::RngMode::Nes;
+
+    for (size_t i = 0; i < std::min<size_t>(n, 30); ++i) {
+      const das::Board20 b = das::Board20::fromKey(testKeys[i]);
+      das::detail::BoardSurfHoles20 bs{};
+      bs.init(testKeys[i]);
+      const das::TuckSetupInfo tucks = das::computeTuckSetupInfo(b);
+      das::detail::OutTb2BackupCtx20 tb2Off{};
+      for (int c = 0; c < das::NUM_PIECES; ++c) {
+        uint32_t actUncached[das::NUM_PIECES] = {};
+        uint32_t bestOutWords[das::NUM_PIECES] = {};
+        uint32_t actCached[das::NUM_PIECES] = {};
+        const double vUncached = das::detail::computeBellmanBackup20<true>(
+            b, bs, tucks, c, das::GRAVITY_L19, das::InputSpeed::Hz30, idx, vNonZero, transProb,
+            disc, soft, nullptr, nullptr, tb2Off, pl, actUncached, bestOutWords);
+        const double vCached = das::detail::computeBellmanBackup20<true>(
+            b, bs, tucks, c, das::GRAVITY_L19, das::InputSpeed::Hz30, idx, vNonZero, transProb,
+            disc, soft, nullptr, bestOutWords, tb2Off, pl, actCached);
+        CHECK(vCached == vUncached);
+        for (int p = 0; p < das::NUM_PIECES; ++p) {
+          CHECK(actCached[p] == actUncached[p]);
+        }
+      }
+    }
+  }
+
+  idx.clear();
+  CHECK(!idx.hasBloom());
+  CHECK(idx.bloomBytes() == 0);
+  CHECK(!idx.mayContainSurfHoles(das::EMPTY_BOARD_KEY));
+}

@@ -943,6 +943,8 @@ inline bool loadInputBoardKeys(const std::string &path, std::vector<BoardKey> &o
 class FlatBoardIndex {
 public:
   static constexpr size_t SLOTS_PER_BUCKET = 6;
+  // Low 54 bits of BoardKey::lo encode surface[0..9] (50 bits) + numHoles (4 bits).
+  static constexpr uint64_t SURF_HOLES_MASK = (1ULL << 54) - 1ULL;
 
   struct alignas(128) Bucket {
     BoardKey keys[SLOTS_PER_BUCKET];
@@ -951,16 +953,36 @@ public:
   };
   static_assert(sizeof(Bucket) == 128, "FlatBoardIndex::Bucket must fit one 128-byte cache line");
 
+  static uint64_t hashSurfHoles54(uint64_t sh54) noexcept {
+    sh54 ^= sh54 >> 33;
+    sh54 *= 0xff51afd7ed558ccdULL;
+    sh54 ^= sh54 >> 33;
+    sh54 *= 0xc4ceb9fe1a85ec53ULL;
+    sh54 ^= sh54 >> 33;
+    return sh54;
+  }
+
+  static uint64_t bloomWordMask(uint64_t h) noexcept {
+    // Low bits [0..28] select the Bloom word (up to 2^32 boards); bits [32..55] pick 4 positions.
+    return (1ULL << ((h >> 32) & 63U))
+           | (1ULL << ((h >> 38) & 63U))
+           | (1ULL << ((h >> 44) & 63U))
+           | (1ULL << ((h >> 50) & 63U));
+  }
+
   void clear() noexcept {
     std::vector<Bucket>().swap(buckets_);
+    std::vector<uint64_t>().swap(bloomWords_);
     numBuckets_ = 0;
+    bloomMask_ = 0;
     size_ = 0;
     buildReservedCount_ = 0;
   }
 
   template <typename KeyAtFn>
-  bool buildFromAccessor(size_t count, KeyAtFn &&keyAt, std::string *errOut = nullptr) {
-    if (!beginBuild(count, errOut)) {
+  bool buildFromAccessor(size_t count, KeyAtFn &&keyAt, std::string *errOut = nullptr,
+                         bool buildBloom = false) {
+    if (!beginBuild(count, errOut, buildBloom)) {
       return false;
     }
     for (size_t i = 0; i < count; ++i) {
@@ -971,9 +993,10 @@ public:
     return true;
   }
 
-  bool build(const std::vector<BoardKey> &sortedKeys, std::string *errOut = nullptr) {
+  bool build(const std::vector<BoardKey> &sortedKeys, std::string *errOut = nullptr,
+             bool buildBloom = false) {
     return buildFromAccessor(
-        sortedKeys.size(), [&](size_t i) noexcept { return sortedKeys[i]; }, errOut);
+        sortedKeys.size(), [&](size_t i) noexcept { return sortedKeys[i]; }, errOut, buildBloom);
   }
 
   void prefetch(BoardKey key) const noexcept {
@@ -981,6 +1004,27 @@ public:
       return;
     const size_t b = detail::fastRange64(hashBoardKeySlot(key), numBuckets_);
     __builtin_prefetch(&buckets_[b], 0, 1);
+  }
+
+  void prefetchSurfHolesHash(uint64_t shHash) const noexcept {
+    if (bloomWords_.empty())
+      return;
+    __builtin_prefetch(&bloomWords_[static_cast<size_t>(shHash) & bloomMask_], 0, 3);
+  }
+
+  // Returns false only when the board is guaranteed absent (zero false negatives).
+  // When built without Bloom (buildBloom == false), conservatively returns size_ > 0.
+  bool mayContainSurfHolesHash(uint64_t shHash) const noexcept {
+    if (bloomWords_.empty())
+      return size_ > 0;
+    const uint64_t m = bloomWordMask(shHash);
+    return (bloomWords_[static_cast<size_t>(shHash) & bloomMask_] & m) == m;
+  }
+
+  bool mayContainSurfHoles(BoardKey key) const noexcept {
+    if (bloomWords_.empty())
+      return size_ > 0;
+    return mayContainSurfHolesHash(hashSurfHoles54(key.lo & SURF_HOLES_MASK));
   }
 
   uint32_t find(BoardKey key) const noexcept {
@@ -1003,8 +1047,19 @@ public:
     }
   }
 
+  // Exact lookup guarded by the optional cache-resident (surface, numHoles) Bloom filter (zero
+  // false negatives; falls straight through to find() when built without Bloom).
+  uint32_t findFiltered(BoardKey key) const noexcept {
+    if (!bloomWords_.empty() && !mayContainSurfHoles(key)) {
+      return INVALID_BOARD_ID;
+    }
+    return find(key);
+  }
+
   size_t size() const noexcept { return size_; }
   size_t capacity() const noexcept { return numBuckets_ * SLOTS_PER_BUCKET; }
+  bool hasBloom() const noexcept { return !bloomWords_.empty(); }
+  size_t bloomBytes() const noexcept { return bloomWords_.size() * sizeof(uint64_t); }
 
 private:
   friend class IndexedDasTablebase;
@@ -1012,7 +1067,7 @@ private:
   friend class IndexedFhDasTablebase;
   friend class IndexedNnbTablebase;
 
-  bool beginBuild(size_t count, std::string *errOut = nullptr) {
+  bool beginBuild(size_t count, std::string *errOut = nullptr, bool buildBloom = false) {
     clear();
     if (count >= static_cast<size_t>(INVALID_BOARD_ID)) {
       if (errOut)
@@ -1035,8 +1090,24 @@ private:
       emptyBucket.keys[j] = EMPTY_KEY;
       emptyBucket.ids[j] = INVALID_BOARD_ID;
     }
-    buckets_.assign(nBuckets, emptyBucket);
+    std::vector<Bucket> newBuckets(nBuckets, emptyBucket);
+    std::vector<uint64_t> newBloom;
+    size_t newBloomMask = 0;
+    if (buildBloom) {
+      // Blocked 64-bit Bloom filter (8-16 bits/board via power-of-2 words: 8 MB @ 5M, 16 MB @
+      // 10M-15M).
+      const size_t targetWords = std::max<size_t>(1, (count + 7U) / 8U);
+      size_t bloomWords = 1;
+      while (bloomWords < targetWords && bloomWords <= (std::numeric_limits<size_t>::max() >> 1)) {
+        bloomWords <<= 1;
+      }
+      newBloom.assign(bloomWords, 0ULL);
+      newBloomMask = bloomWords - 1;
+    }
+    buckets_ = std::move(newBuckets);
+    bloomWords_ = std::move(newBloom);
     numBuckets_ = nBuckets;
+    bloomMask_ = newBloomMask;
     size_ = 0;
     buildReservedCount_ = count;
     return true;
@@ -1068,6 +1139,10 @@ private:
         if (bkt.keys[j] == EMPTY_KEY) {
           bkt.keys[j] = k;
           bkt.ids[j] = id;
+          if (!bloomWords_.empty()) {
+            const uint64_t shHash = hashSurfHoles54(k.lo & SURF_HOLES_MASK);
+            bloomWords_[static_cast<size_t>(shHash) & bloomMask_] |= bloomWordMask(shHash);
+          }
           ++size_;
           return true;
         }
@@ -1083,7 +1158,9 @@ private:
   }
 
   std::vector<Bucket> buckets_;
+  std::vector<uint64_t> bloomWords_;
   size_t numBuckets_ = 0;
+  size_t bloomMask_ = 0;
   size_t size_ = 0;
   size_t buildReservedCount_ = 0;
 };

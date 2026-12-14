@@ -314,12 +314,237 @@ private:
   std::vector<Entry> slots_;
 };
 
+// Precomputed 16-byte-aligned vertical column spans for each (piece, rotation) used by
+// computeSurfHolesLc0. Every NES tetromino has vertically contiguous cells in every touched column.
+struct alignas(16) PieceColSpan20 {
+  uint8_t numCols = 0;
+  int8_t dx[4] = {};
+  int8_t minDy[4] = {};
+  int8_t maxDy[4] = {};
+  uint8_t pad[3] = {};
+};
+static_assert(sizeof(PieceColSpan20) == 16, "PieceColSpan20 must be 16 bytes for shift indexing");
+
+struct PieceColSpanTable20 {
+  PieceColSpan20 spans[NUM_PIECES][4] = {};
+  bool allContiguous = true;
+};
+
+constexpr PieceColSpanTable20 buildPieceColSpanTable20() noexcept {
+  PieceColSpanTable20 t{};
+  for (int p = 0; p < NUM_PIECES; ++p) {
+    for (int r = 0; r < PIECES_20[p].numOrientations; ++r) {
+      PieceColSpan20 &sp = t.spans[p][r];
+      int minRowForCol[BOARD_WIDTH] = {};
+      int maxRowForCol[BOARD_WIDTH] = {};
+      int cellCountForCol[BOARD_WIDTH] = {};
+      for (int col = 0; col < BOARD_WIDTH; ++col) {
+        minRowForCol[col] = 99;
+        maxRowForCol[col] = -99;
+        cellCountForCol[col] = 0;
+      }
+      // Extract cells at x = 4 (board center, zero clipping).
+      const uint64_t pm = detail::PIECE_MASK_64.mask[p][r][4 + detail::PIECE_MASK_X_OFFSET];
+      for (int dy = 0; dy < 4; ++dy) {
+        const uint16_t rowBits = static_cast<uint16_t>((pm >> (dy * 16)) & FULL_ROW_MASK);
+        for (int col = 0; col < BOARD_WIDTH; ++col) {
+          if ((rowBits & (1U << (BOARD_WIDTH - 1 - col))) != 0U) {
+            if (dy < minRowForCol[col])
+              minRowForCol[col] = dy;
+            if (dy > maxRowForCol[col])
+              maxRowForCol[col] = dy;
+            cellCountForCol[col]++;
+          }
+        }
+      }
+      for (int col = 0; col < BOARD_WIDTH; ++col) {
+        if (cellCountForCol[col] > 0) {
+          if (cellCountForCol[col] != (maxRowForCol[col] - minRowForCol[col] + 1)
+              || sp.numCols >= 4) {
+            t.allContiguous = false;
+          } else {
+            sp.dx[sp.numCols] = static_cast<int8_t>(col - 4);
+            sp.minDy[sp.numCols] = static_cast<int8_t>(minRowForCol[col]);
+            sp.maxDy[sp.numCols] = static_cast<int8_t>(maxRowForCol[col]);
+            sp.numCols++;
+          }
+        }
+      }
+    }
+  }
+  return t;
+}
+
+inline constexpr PieceColSpanTable20 PIECE_COL_SPANS_20 = buildPieceColSpanTable20();
+static_assert(PIECE_COL_SPANS_20.allContiguous,
+              "All NES tetrominoes must be vertically contiguous in every touched column");
+
+// Pre-unpacked surface + hole count for a base BoardKey (amortized across all placements on that
+// board).
+struct BoardSurfHoles20 {
+  uint64_t surfBits50 = 0;
+  uint8_t topRow[BOARD_WIDTH] = {}; // BOARD_ROWS - surface[c], in [0..BOARD_ROWS]
+  int numHoles = 0;
+
+  void init(BoardKey k) noexcept {
+    surfBits50 = k.lo & ((1ULL << 50) - 1ULL);
+    uint64_t s = surfBits50;
+    for (int c = 0; c < BOARD_WIDTH; ++c) {
+      topRow[c] = static_cast<uint8_t>(BOARD_ROWS - static_cast<int>(s & 0x1FULL));
+      s >>= 5;
+    }
+    numHoles = static_cast<int>((k.lo >> 50) & 0xFULL);
+  }
+};
+
+enum class SurfHolesLc0Status : uint8_t {
+  FastLc0 = 0,       // lc == 0 and fits <= KEY_MAX_HOLES; outSurfHoles54 populated
+  OverflowHoles = 1, // lc == 0 and resulting holes > KEY_MAX_HOLES (guaranteed !fitsKey)
+  Fallback = 2,      // lc > 0, clipped, overlapping, or out-of-bounds: use apply+encode
+};
+
+// Exact fast path for computing the 54-bit (surface[0..9], numHoles) prefix of a post-placement
+// BoardKey without copying or scanning the 20-row board when lc == 0.
+inline SurfHolesLc0Status computeSurfHolesLc0(const Board20 &board, const BoardSurfHoles20 &base,
+                                              int pieceIdx, int rot, int x, int y,
+                                              uint64_t &outSurfHoles54) noexcept {
+  const int xIdx = x + detail::PIECE_MASK_X_OFFSET;
+  if (pieceIdx < 0
+      || pieceIdx >= NUM_PIECES
+      || rot < 0
+      || rot >= PIECES_20[pieceIdx].numOrientations
+      || y < -2
+      || y > BOARD_ROWS - 2
+      || xIdx < 0
+      || xIdx >= detail::PIECE_MASK_X_COUNT) {
+    return SurfHolesLc0Status::Fallback;
+  }
+  const uint64_t pieceMask = detail::PIECE_MASK_64.mask[pieceIdx][rot][xIdx];
+  uint64_t board4;
+  std::memcpy(&board4, &board.paddedRows[y + 2], sizeof(uint64_t));
+  if ((board4 & pieceMask) != 0ULL) {
+    return SurfHolesLc0Status::Fallback;
+  }
+  const uint64_t stamped = board4 | pieceMask;
+  const uint64_t fullMask = (stamped + 0x0001000100010001ULL) & 0x0400040004000400ULL;
+  if (fullMask != 0ULL) {
+    return SurfHolesLc0Status::Fallback;
+  }
+
+  const PieceColSpan20 &sp = PIECE_COL_SPANS_20.spans[pieceIdx][rot];
+  uint64_t surf = base.surfBits50;
+  int newHoles = base.numHoles;
+  for (int i = 0; i < sp.numCols; ++i) {
+    const int c = x + sp.dx[i];
+    const int rMin = y + sp.minDy[i];
+    const int rMax = y + sp.maxDy[i];
+    if (c < 0 || c >= BOARD_WIDTH || rMin < 0 || rMax >= BOARD_ROWS) {
+      return SurfHolesLc0Status::Fallback;
+    }
+    const int oldTop = base.topRow[c];
+    if (rMin < oldTop) {
+      if (rMax >= oldTop) {
+        return SurfHolesLc0Status::Fallback;
+      }
+      const uint64_t newH = static_cast<uint64_t>(BOARD_ROWS - rMin);
+      const int shift = c * 5;
+      surf = (surf & ~(0x1FULL << shift)) | (newH << shift);
+      newHoles += (oldTop - 1 - rMax);
+    } else {
+      // Piece tucked strictly below oldTop (non-overlapping, so every cell fills an existing hole).
+      if (rMin == oldTop) {
+        return SurfHolesLc0Status::Fallback;
+      }
+      newHoles -= (rMax - rMin + 1);
+    }
+  }
+  if (newHoles < 0) {
+    return SurfHolesLc0Status::Fallback;
+  }
+  if (newHoles > KEY_MAX_HOLES) {
+    return SurfHolesLc0Status::OverflowHoles;
+  }
+  outSurfHoles54 = surf | (static_cast<uint64_t>(newHoles) << 50);
+  return SurfHolesLc0Status::FastLc0;
+}
+
+// Streams placements in exact order through a 6-deep L1-prefetched (surface, numHoles) Bloom
+// filter. Invokes `onHit(lc, cid)` for every placement that passes Bloom and hits `index`,
+// `onRejectedLc0()` for Bloom/overflow-rejected lc==0 exits, and `onMiss(lc)` for all other
+// out-of-TB placements.
+template <typename OnHitFn, typename OnMissFn, typename OnRejectedLc0Fn>
+inline void
+forEachBloomFilteredPlacement20(const Board20 &board, const BoardSurfHoles20 &baseSurf,
+                                int pieceIdx, const PlacementList &pl, const FlatBoardIndex &index,
+                                uint16_t scratchRows[BOARD_ROWS], OnHitFn &&onHit,
+                                OnMissFn &&onMiss, OnRejectedLc0Fn &&onRejectedLc0) noexcept {
+  constexpr int PREFETCH_DIST = 6;
+  constexpr int RING_SIZE = 8; // Power-of-2 >= PREFETCH_DIST + 1
+  constexpr int RING_MASK = RING_SIZE - 1;
+  uint64_t ringHash[RING_SIZE];
+  SurfHolesLc0Status ringState[RING_SIZE];
+
+  auto prep = [&](int idx) noexcept {
+    const CompactPlacement &p = pl.data[idx];
+    const int slot = idx & RING_MASK;
+    uint64_t sh54 = 0;
+    const SurfHolesLc0Status st =
+        computeSurfHolesLc0(board, baseSurf, pieceIdx, p.rot, p.x, p.y, sh54);
+    ringState[slot] = st;
+    if (st == SurfHolesLc0Status::FastLc0) {
+      const uint64_t h = FlatBoardIndex::hashSurfHoles54(sh54);
+      ringHash[slot] = h;
+      index.prefetchSurfHolesHash(h);
+    }
+  };
+
+  const int count = pl.count;
+  const int primeEnd = std::min(count, PREFETCH_DIST);
+  for (int m = 0; m < primeEnd; ++m) {
+    prep(m);
+  }
+  for (int m = 0; m < count; ++m) {
+    if (m + PREFETCH_DIST < count) {
+      prep(m + PREFETCH_DIST);
+    }
+    const int slot = m & RING_MASK;
+    const SurfHolesLc0Status st = ringState[slot];
+    if (st == SurfHolesLc0Status::OverflowHoles) {
+      onRejectedLc0();
+      continue;
+    }
+    if (st == SurfHolesLc0Status::FastLc0 && !index.mayContainSurfHolesHash(ringHash[slot])) {
+      onRejectedLc0();
+      continue;
+    }
+    const CompactPlacement &p = pl.data[m];
+    const uint8_t lc = applyPlacement20(board, pieceIdx, p.rot, p.x, p.y, scratchRows);
+    const int sr =
+        (lc == 0)
+            ? std::max(0, std::min(static_cast<int>(board.topNonEmptyRow), static_cast<int>(p.y)))
+            : 0;
+    BoardKey afterKey;
+    uint32_t cid = INVALID_BOARD_ID;
+    if (encodeBoardKey(scratchRows, afterKey, sr)) {
+      if (st == SurfHolesLc0Status::FastLc0 || index.mayContainSurfHoles(afterKey)) {
+        cid = index.find(afterKey);
+      }
+    }
+    if (cid != INVALID_BOARD_ID) {
+      onHit(lc, cid);
+    } else {
+      onMiss(lc);
+    }
+  }
+}
+
 // Computes exact best ply-2 in-TB re-entry for every nextPiece n in [0..6] from an out-of-TB
-// board `afterRows`. Pure deterministic function of (afterRows, index, vCur).
-// Uses a 6-deep prefetch ring buffer for FlatBoardIndex lookups while preserving exact placement
-// order for bit-identical tie breaking across thread counts.
-inline void evalOutTb2ForBoard20(const uint16_t afterRows[BOARD_ROWS], int gravity,
-                                 InputSpeed inputSpeed, const FlatBoardIndex &index,
+// board `afterRows` (with pre-encoded `afterKey`). Pure deterministic function of
+// (afterRows, index, vCur). Uses a 6-deep prefetch ring buffer over the cache-resident
+// (surface, numHoles) Bloom filter to reject ~99% of misses before encoding full keys or probing
+// FlatBoardIndex, preserving exact placement order for bit-identical tie breaking across threads.
+inline void evalOutTb2ForBoard20(const uint16_t afterRows[BOARD_ROWS], BoardKey afterKey,
+                                 int gravity, InputSpeed inputSpeed, const FlatBoardIndex &index,
                                  const double *vCurPtr, const TransitionProbMatrix &transProb,
                                  const StepDiscountTable20 &disc, PlacementList &pl2,
                                  OutTb2Cache20::Result &out) noexcept {
@@ -330,62 +555,28 @@ inline void evalOutTb2ForBoard20(const uint16_t afterRows[BOARD_ROWS], int gravi
   }
   const Board20 bAfter = Board20::fromRows(afterRows);
   const TuckSetupInfo tucksAfter = computeTuckSetupInfo(bAfter);
+  BoardSurfHoles20 baseAfter{};
+  baseAfter.init(afterKey);
   uint16_t after2[BOARD_ROWS];
-
-  struct PendingProbe {
-    BoardKey key;
-    uint8_t lc2;
-    bool valid;
-  };
-  constexpr int PREFETCH_DIST = 6;
-  constexpr int RING_SIZE = 8; // Power-of-2 >= PREFETCH_DIST + 1
-  constexpr int RING_MASK = RING_SIZE - 1;
-  PendingProbe ring[RING_SIZE];
 
   for (int n = 0; n < NUM_PIECES; ++n) {
     findPlacements(bAfter, tucksAfter, n, gravity, pl2, inputSpeed);
-    const int count = pl2.count;
     double bestQ = -1.0;
     uint32_t bestCid = INVALID_BOARD_ID;
     uint8_t bestLc = 0;
 
-    auto encodeAndPrefetch = [&](int idx) noexcept {
-      const CompactPlacement &p2 = pl2.data[idx];
-      const uint8_t lc2 = applyPlacement20(bAfter, n, p2.rot, p2.x, p2.y, after2);
-      const int sr2 = (lc2 == 0) ? std::max(0, std::min(static_cast<int>(bAfter.topNonEmptyRow),
-                                                        static_cast<int>(p2.y)))
-                                 : 0;
-      PendingProbe &slot = ring[idx & RING_MASK];
-      slot.lc2 = lc2;
-      slot.valid = encodeBoardKey(after2, slot.key, sr2);
-      if (slot.valid) {
-        index.prefetch(slot.key);
-      }
-    };
+    forEachBloomFilteredPlacement20(
+        bAfter, baseAfter, n, pl2, index, after2,
+        [&](uint8_t lc2, uint32_t cid2) noexcept {
+          const double q2 = evalTb2Cont20(cid2, lc2, n, vCurPtr, transProb, disc);
+          if (bestCid == INVALID_BOARD_ID || q2 > bestQ) {
+            bestQ = q2;
+            bestCid = cid2;
+            bestLc = lc2;
+          }
+        },
+        [](uint8_t) noexcept {}, []() noexcept {});
 
-    const int primeEnd = std::min(count, PREFETCH_DIST);
-    for (int m2 = 0; m2 < primeEnd; ++m2) {
-      encodeAndPrefetch(m2);
-    }
-    for (int m2 = 0; m2 < count; ++m2) {
-      if (m2 + PREFETCH_DIST < count) {
-        encodeAndPrefetch(m2 + PREFETCH_DIST);
-      }
-      const PendingProbe &slot = ring[m2 & RING_MASK];
-      if (!slot.valid) {
-        continue;
-      }
-      const uint32_t cid2 = index.find(slot.key);
-      if (cid2 == INVALID_BOARD_ID) {
-        continue;
-      }
-      const double q2 = evalTb2Cont20(cid2, slot.lc2, n, vCurPtr, transProb, disc);
-      if (bestCid == INVALID_BOARD_ID || q2 > bestQ) {
-        bestQ = q2;
-        bestCid = cid2;
-        bestLc = slot.lc2;
-      }
-    }
     out.bestQ2[n] = bestQ;
     out.bestChild2[n] = bestCid;
     out.bestLc2[n] = bestLc;
@@ -671,13 +862,15 @@ struct BestPerNextPiece20 {
 // When `bestOutRead` is non-null (outer iterations >= 2 and residual check), skips all out-of-TB
 // NN calls completely and initializes bestOut from the precomputed iter-1 packed terminal payoff.
 template <bool RecordActions, typename BoundaryFn>
-inline double computeBellmanBackup20(
-    const Board20 &board, const TuckSetupInfo &tucks, int curPiece, int gravity,
-    InputSpeed inputSpeed, const FlatBoardIndex &index, const std::vector<double> &vCur,
-    const TransitionProbMatrix &transProb, const StepDiscountTable20 &disc,
-    const BoundaryFn &boundaryFn, SoftBoundaryCache20 *cache, const uint32_t *bestOutRead,
-    const OutTb2BackupCtx20 &tb2, PlacementList &pl, uint32_t *outActions = nullptr,
-    uint32_t *bestOutWrite = nullptr, bool *sawOverflow = nullptr) noexcept {
+inline double
+computeBellmanBackup20(const Board20 &board, const BoardSurfHoles20 &boardSurf,
+                       const TuckSetupInfo &tucks, int curPiece, int gravity, InputSpeed inputSpeed,
+                       const FlatBoardIndex &index, const std::vector<double> &vCur,
+                       const TransitionProbMatrix &transProb, const StepDiscountTable20 &disc,
+                       const BoundaryFn &boundaryFn, SoftBoundaryCache20 *cache,
+                       const uint32_t *bestOutRead, const OutTb2BackupCtx20 &tb2, PlacementList &pl,
+                       uint32_t *outActions = nullptr, uint32_t *bestOutWrite = nullptr,
+                       bool *sawOverflow = nullptr) noexcept {
   const uint32_t emptyAct = packPolicyAction(INVALID_BOARD_ID, 0);
   findPlacements(board, tucks, curPiece, gravity, pl, inputSpeed);
   if (pl.count == 0) {
@@ -732,89 +925,125 @@ inline double computeBellmanBackup20(
   double boundCont[NUM_PIECES];
   OutTb2Cache20::Result tb2Res;
 
-  for (int m = 0; m < pl.count; ++m) {
-    const CompactPlacement &p = pl.data[m];
-    const uint8_t lc = applyPlacement20(board, curPiece, p.rot, p.x, p.y, afterRows);
-    const double rew = REWARD_NORM_TETRIS[lc];
-    const int startRow =
-        (lc == 0)
-            ? std::max(0, std::min(static_cast<int>(board.topNonEmptyRow), static_cast<int>(p.y)))
-            : 0;
-    BoardKey afterKey;
-    const bool fitsKey = encodeBoardKey(afterRows, afterKey, startRow);
-    const uint32_t cid = fitsKey ? index.find(afterKey) : INVALID_BOARD_ID;
-
-    if (cid != INVALID_BOARD_ID) {
-      const double *childRow = &vCurPtr[static_cast<size_t>(cid) * STATES_PER_BOARD];
-      const uint32_t packed = packPolicyAction(cid, lc);
-      const double dFac = disc.f[lc];
-      for (int n = 0; n < NUM_PIECES; ++n) {
-        bestIn.update(n, rew + dFac * childRow[n], packed);
-      }
-    } else {
-      // 1. Out-of-TB boundary payoff (frozen soft NN or hard immediate reward).
-      if constexpr (BoundaryFn::enabled) {
-        if (bestOutRead == nullptr) {
-          if (fitsKey) {
-            bool cacheHit = false;
-            if (cache != nullptr) {
-              cacheHit = cache->lookup(afterKey, boundCont);
-            }
-            if (!cacheHit) {
-              boundaryFn.evalRow(afterRows, boundCont);
-              if (cache != nullptr) {
-                cache->store(afterKey, boundCont);
-              }
-            }
-            const double dFac = disc.f[lc];
+  // When out-of-TB continuations are already cached (or hard-boundary V_out=0) and we are not
+  // refreshing exact TB2, skip applyPlacement20 + encodeBoardKey + index.find on lc==0 misses via
+  // the cache-resident (surface, numHoles) Bloom filter.
+  const bool fastSkipLc0Out = !tb2.refresh && (!BoundaryFn::enabled || bestOutRead != nullptr);
+  if (fastSkipLc0Out) {
+    bool sawHardLc0Out = false;
+    forEachBloomFilteredPlacement20(
+        board, boardSurf, curPiece, pl, index, afterRows,
+        [&](uint8_t lc, uint32_t cid) noexcept {
+          const double *childRow = &vCurPtr[static_cast<size_t>(cid) * STATES_PER_BOARD];
+          const uint32_t packed = packPolicyAction(cid, lc);
+          const double rew = REWARD_NORM_TETRIS[lc];
+          const double dFac = disc.f[lc];
+          for (int n = 0; n < NUM_PIECES; ++n) {
+            bestIn.update(n, rew + dFac * childRow[n], packed);
+          }
+        },
+        [&](uint8_t lc) noexcept {
+          if constexpr (!BoundaryFn::enabled) {
+            const double rew = REWARD_NORM_TETRIS[lc];
+            const uint32_t packed = packPolicyAction(INVALID_BOARD_ID, lc);
             for (int n = 0; n < NUM_PIECES; ++n) {
-              const double cont =
-                  (std::isfinite(boundCont[n]) && boundCont[n] > 0.0) ? boundCont[n] : 0.0;
-              const double qRaw = rew + dFac * cont;
-              if (qRaw > TERMINAL_MAX_PAYOFF && sawOverflow != nullptr) {
-                *sawOverflow = true;
-              }
-              const uint32_t termWord = packTerminalPayoff(qRaw);
-              bestOut.update(n, unpackTerminalPayoff(termWord), termWord);
-            }
-          } else {
-            // Unrepresentable boards (!fitsKey, e.g. >= 10 holes) are gated to 0 continuation.
-            const uint32_t termWord = packTerminalPayoff(rew);
-            const double qQuant = unpackTerminalPayoff(termWord);
-            for (int n = 0; n < NUM_PIECES; ++n) {
-              bestOut.update(n, qQuant, termWord);
+              bestOut.update(n, rew, packed);
             }
           }
-        }
-      } else {
-        const uint32_t packed = packPolicyAction(INVALID_BOARD_ID, lc);
+        },
+        [&]() noexcept { sawHardLc0Out = true; });
+    if constexpr (!BoundaryFn::enabled) {
+      if (sawHardLc0Out) {
         for (int n = 0; n < NUM_PIECES; ++n) {
-          bestOut.update(n, rew, packed);
+          bestOut.update(n, 0.0, emptyAct);
         }
       }
+    }
+  } else {
+    for (int m = 0; m < pl.count; ++m) {
+      const CompactPlacement &p = pl.data[m];
+      const uint8_t lc = applyPlacement20(board, curPiece, p.rot, p.x, p.y, afterRows);
+      const double rew = REWARD_NORM_TETRIS[lc];
+      const int startRow =
+          (lc == 0)
+              ? std::max(0, std::min(static_cast<int>(board.topNonEmptyRow), static_cast<int>(p.y)))
+              : 0;
+      BoardKey afterKey;
+      const bool fitsKey = encodeBoardKey(afterRows, afterKey, startRow);
+      const uint32_t cid = fitsKey ? index.findFiltered(afterKey) : INVALID_BOARD_ID;
 
-      // 2. Exact ply-2 OUT->TB2 re-entry when enabled and refreshing.
-      if (tb2.enabled && tb2.refresh && fitsKey) {
-        assert(tb2.pl2 != nullptr);
-        bool tb2Hit = false;
-        if (tb2.cache != nullptr) {
-          tb2Hit = tb2.cache->lookup(afterKey, tb2Res);
-        }
-        if (!tb2Hit) {
-          evalOutTb2ForBoard20(afterRows, gravity, inputSpeed, index, vCurPtr, transProb, disc,
-                               *tb2.pl2, tb2Res);
-          if (tb2.cache != nullptr) {
-            tb2.cache->store(afterKey, tb2Res);
-          }
-        }
+      if (cid != INVALID_BOARD_ID) {
+        const double *childRow = &vCurPtr[static_cast<size_t>(cid) * STATES_PER_BOARD];
+        const uint32_t packed = packPolicyAction(cid, lc);
         const double dFac = disc.f[lc];
         for (int n = 0; n < NUM_PIECES; ++n) {
-          const uint32_t cid2 = tb2Res.bestChild2[n];
-          if (cid2 == INVALID_BOARD_ID) {
-            continue;
+          bestIn.update(n, rew + dFac * childRow[n], packed);
+        }
+      } else {
+        // 1. Out-of-TB boundary payoff (frozen soft NN or hard immediate reward).
+        if constexpr (BoundaryFn::enabled) {
+          if (bestOutRead == nullptr) {
+            if (fitsKey) {
+              bool cacheHit = false;
+              if (cache != nullptr) {
+                cacheHit = cache->lookup(afterKey, boundCont);
+              }
+              if (!cacheHit) {
+                boundaryFn.evalRow(afterRows, boundCont);
+                if (cache != nullptr) {
+                  cache->store(afterKey, boundCont);
+                }
+              }
+              const double dFac = disc.f[lc];
+              for (int n = 0; n < NUM_PIECES; ++n) {
+                const double cont =
+                    (std::isfinite(boundCont[n]) && boundCont[n] > 0.0) ? boundCont[n] : 0.0;
+                const double qRaw = rew + dFac * cont;
+                if (qRaw > TERMINAL_MAX_PAYOFF && sawOverflow != nullptr) {
+                  *sawOverflow = true;
+                }
+                const uint32_t termWord = packTerminalPayoff(qRaw);
+                bestOut.update(n, unpackTerminalPayoff(termWord), termWord);
+              }
+            } else {
+              // Unrepresentable boards (!fitsKey, e.g. >= 10 holes) are gated to 0 continuation.
+              const uint32_t termWord = packTerminalPayoff(rew);
+              const double qQuant = unpackTerminalPayoff(termWord);
+              for (int n = 0; n < NUM_PIECES; ++n) {
+                bestOut.update(n, qQuant, termWord);
+              }
+            }
           }
-          bestTb2.update(n, rew + dFac * tb2Res.bestQ2[n],
-                         packTb2PolicyAction(cid2, lc, tb2Res.bestLc2[n]));
+        } else {
+          const uint32_t packed = packPolicyAction(INVALID_BOARD_ID, lc);
+          for (int n = 0; n < NUM_PIECES; ++n) {
+            bestOut.update(n, rew, packed);
+          }
+        }
+
+        // 2. Exact ply-2 OUT->TB2 re-entry when enabled and refreshing.
+        if (tb2.enabled && tb2.refresh && fitsKey) {
+          assert(tb2.pl2 != nullptr);
+          bool tb2Hit = false;
+          if (tb2.cache != nullptr) {
+            tb2Hit = tb2.cache->lookup(afterKey, tb2Res);
+          }
+          if (!tb2Hit) {
+            evalOutTb2ForBoard20(afterRows, afterKey, gravity, inputSpeed, index, vCurPtr,
+                                 transProb, disc, *tb2.pl2, tb2Res);
+            if (tb2.cache != nullptr) {
+              tb2.cache->store(afterKey, tb2Res);
+            }
+          }
+          const double dFac = disc.f[lc];
+          for (int n = 0; n < NUM_PIECES; ++n) {
+            const uint32_t cid2 = tb2Res.bestChild2[n];
+            if (cid2 == INVALID_BOARD_ID) {
+              continue;
+            }
+            bestTb2.update(n, rew + dFac * tb2Res.bestQ2[n],
+                           packTb2PolicyAction(cid2, lc, tb2Res.bestLc2[n]));
+          }
         }
       }
     }
@@ -1081,6 +1310,8 @@ inline bool runPolicyImprovementSweep20(
         }
         for (size_t i = subBegin; i < subEnd; ++i) {
           const Board20 board = Board20::fromKey(sortedKeys[i]);
+          BoardSurfHoles20 boardSurf{};
+          boardSurf.init(sortedKeys[i]);
           const TuckSetupInfo tucks = computeTuckSetupInfo(board);
           const size_t localIdx = i - chunkBegin;
           uint32_t *boardActions = &chunkActions[localIdx * ACTIONS_PER_BOARD];
@@ -1109,9 +1340,10 @@ inline bool runPolicyImprovementSweep20(
             tb2Ctx.bestWrite = (boardBestTb2Write != nullptr) ? &boardBestTb2Write[cOff] : nullptr;
             tb2Ctx.pl2 = &pl2;
             const double updatedV = computeBellmanBackup20</*RecordActions=*/true>(
-                board, tucks, c, gravity, inputSpeed, index, vCur, transProb, disc, boundaryFn,
-                cache, (boardBestOutRead != nullptr) ? &boardBestOutRead[cOff] : nullptr, tb2Ctx,
-                pl, &boardActions[cOff],
+                board, boardSurf, tucks, c, gravity, inputSpeed, index, vCur, transProb, disc,
+                boundaryFn, cache,
+                (boardBestOutRead != nullptr) ? &boardBestOutRead[cOff] : nullptr, tb2Ctx, pl,
+                &boardActions[cOff],
                 (boardBestOutWrite != nullptr) ? &boardBestOutWrite[cOff] : nullptr,
                 &localOverflow);
             newRow[c] = updatedV;
@@ -1335,6 +1567,8 @@ inline bool computeBellmanResidual20(const std::vector<BoardKey> &sortedKeys, in
         }
         for (size_t i = subBegin; i < subEnd; ++i) {
           const Board20 board = Board20::fromKey(sortedKeys[i]);
+          BoardSurfHoles20 boardSurf{};
+          boardSurf.init(sortedKeys[i]);
           const TuckSetupInfo tucks = computeTuckSetupInfo(board);
           const double *curRow = &vCur[i * STATES_PER_BOARD];
           const uint32_t *boardBestOutRead =
@@ -1356,8 +1590,8 @@ inline bool computeBellmanResidual20(const std::vector<BoardKey> &sortedKeys, in
             tb2Ctx.bestRead = (boardBestTb2Read != nullptr) ? &boardBestTb2Read[cOff] : nullptr;
             tb2Ctx.pl2 = &pl2;
             const double backup = computeBellmanBackup20</*RecordActions=*/false>(
-                board, tucks, c, gravity, inputSpeed, index, vCur, transProb, disc, boundaryFn,
-                nullptr, cBestOut, tb2Ctx, pl);
+                board, boardSurf, tucks, c, gravity, inputSpeed, index, vCur, transProb, disc,
+                boundaryFn, nullptr, cBestOut, tb2Ctx, pl);
             const double diff = std::abs(backup - curRow[c]);
             if (diff > localMax)
               localMax = diff;
@@ -1625,7 +1859,7 @@ inline SolveResult20 solve20MPI(const std::vector<BoardKey> &sortedKeys, const S
   }
 
   FlatBoardIndex index;
-  if (!index.build(sortedKeys, &res.error)) {
+  if (!index.build(sortedKeys, &res.error, /*buildBloom=*/true)) {
     return res;
   }
 
