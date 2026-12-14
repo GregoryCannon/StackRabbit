@@ -15,6 +15,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <functional>
 #include <limits>
 #include <memory>
 #include <string>
@@ -877,14 +878,14 @@ inline void runDynamicBoardChunks(PersistentWorkerPool &pool, size_t chunkBegin,
   }
   const size_t chunkCount = chunkEnd - chunkBegin;
   if (pool.numThreads() <= 1 || chunkCount < minParallelBoards) {
-    bool done = false;
+    size_t cur = chunkBegin;
     threadBody(0, [&](size_t &b0, size_t &b1) noexcept -> bool {
-      if (done) {
+      if (cur >= chunkEnd) {
         return false;
       }
-      done = true;
-      b0 = chunkBegin;
-      b1 = chunkEnd;
+      b0 = cur;
+      b1 = std::min(chunkEnd, cur + IMPROVEMENT_DYNAMIC_BOARD_CHUNK);
+      cur = b1;
       return true;
     });
     return;
@@ -963,6 +964,36 @@ inline bool initializeValuesFromWarmStart(const std::vector<BoardKey> &sortedKey
   return true;
 }
 
+inline bool isStopRequested(const std::atomic<bool> *stopRequested) noexcept {
+  return stopRequested != nullptr && stopRequested->load(std::memory_order_relaxed);
+}
+
+inline void recordTb2SweepProgress(size_t sliceCount, size_t totalBoards, const char *label,
+                                   const std::chrono::steady_clock::time_point &sweepStart,
+                                   std::atomic<size_t> &boardsDone,
+                                   std::atomic<int> &nextReportPct) {
+  if (totalBoards == 0) {
+    return;
+  }
+  const size_t done = boardsDone.fetch_add(sliceCount, std::memory_order_relaxed) + sliceCount;
+  const int pct = static_cast<int>((done * 100ULL) / totalBoards);
+  int expected = nextReportPct.load(std::memory_order_relaxed);
+  while (pct < 100 && expected <= pct) {
+    const int nextTarget = std::min(100, ((pct / 10) + 1) * 10);
+    if (nextReportPct.compare_exchange_weak(expected, nextTarget, std::memory_order_relaxed)) {
+      const double elapsed =
+          std::chrono::duration<double>(std::chrono::steady_clock::now() - sweepStart).count();
+      const double frac = static_cast<double>(done) / static_cast<double>(totalBoards);
+      const double etaMin = (frac > 1e-6) ? ((elapsed * (1.0 - frac) / frac) / 60.0) : 0.0;
+      printf("    [%s] %.2fM/%.2fM (%d%%) -- %.1fs elapsed, ETA %.1fm\n", label,
+             static_cast<double>(done) / 1e6, static_cast<double>(totalBoards) / 1e6, pct, elapsed,
+             etaMin);
+      fflush(stdout);
+      break;
+    }
+  }
+}
+
 template <typename BoundaryFn>
 inline bool runPolicyImprovementSweep20(
     const std::vector<BoardKey> &sortedKeys, int gravity, InputSpeed inputSpeed,
@@ -971,7 +1002,9 @@ inline bool runPolicyImprovementSweep20(
     std::vector<SoftBoundaryCache20> *threadCaches, PolicyActionStore20 *bestOutStore,
     bool writeBestOut, const OutTb2SweepCtx20 &tb2Sweep, PersistentWorkerPool &pool,
     size_t minParallelBoards, const std::vector<double> &vCur, std::vector<double> &vNext,
-    PolicyActionStore20 &policyStore, double &outMaxDiff, double &outMaxVal, std::string &errOut) {
+    PolicyActionStore20 &policyStore, const std::atomic<bool> *stopRequested, bool reportProgress,
+    bool &outStopped, double &outMaxDiff, double &outMaxVal, std::string &errOut) {
+  outStopped = false;
   const size_t n = sortedKeys.size();
   const int threads = pool.numThreads();
   const size_t chunkStride =
@@ -982,6 +1015,10 @@ inline bool runPolicyImprovementSweep20(
   std::vector<double> threadMaxVal(static_cast<size_t>(threads), 0.0);
   std::atomic<bool> sawNonFinite{false};
   std::atomic<bool> sawOverflow{false};
+  std::atomic<bool> stopped{false};
+  const auto sweepStart = std::chrono::steady_clock::now();
+  std::atomic<size_t> boardsDone{0};
+  std::atomic<int> nextReportPct{10};
 
   if (tb2Sweep.enabled && tb2Sweep.refresh && tb2Sweep.caches != nullptr) {
     for (auto &c : *tb2Sweep.caches) {
@@ -990,6 +1027,10 @@ inline bool runPolicyImprovementSweep20(
   }
 
   for (size_t chunkBegin = 0; chunkBegin < n; chunkBegin += chunkStride) {
+    if (isStopRequested(stopRequested)) {
+      outStopped = true;
+      return true;
+    }
     const size_t chunkEnd = std::min(n, chunkBegin + chunkStride);
     const size_t chunkCount = chunkEnd - chunkBegin;
     uint32_t *chunkActions = policyStore.beginWriteChunk(chunkBegin, chunkCount);
@@ -1034,6 +1075,10 @@ inline bool runPolicyImprovementSweep20(
       size_t subEnd = 0;
 
       while (next(subBegin, subEnd)) {
+        if (isStopRequested(stopRequested)) {
+          stopped.store(true, std::memory_order_relaxed);
+          break;
+        }
         for (size_t i = subBegin; i < subEnd; ++i) {
           const Board20 board = Board20::fromKey(sortedKeys[i]);
           const TuckSetupInfo tucks = computeTuckSetupInfo(board);
@@ -1081,6 +1126,10 @@ inline bool runPolicyImprovementSweep20(
             }
           }
         }
+        if (reportProgress) {
+          recordTb2SweepProgress(subEnd - subBegin, n, "tb2-refresh", sweepStart, boardsDone,
+                                 nextReportPct);
+        }
       }
       if (localOverflow)
         sawOverflow.store(true, std::memory_order_relaxed);
@@ -1088,6 +1137,10 @@ inline bool runPolicyImprovementSweep20(
       threadMaxVal[static_cast<size_t>(tid)] = localMaxVal;
     });
 
+    if (stopped.load(std::memory_order_relaxed) || isStopRequested(stopRequested)) {
+      outStopped = true;
+      return true;
+    }
     if (sawNonFinite.load(std::memory_order_relaxed)) {
       errOut = "Non-finite value encountered during policy-improvement sweep";
       return false;
@@ -1222,7 +1275,9 @@ inline bool computeBellmanResidual20(const std::vector<BoardKey> &sortedKeys, in
                                      PolicyActionStore20 *bestOutStore,
                                      const OutTb2SweepCtx20 &tb2Sweep, PersistentWorkerPool &pool,
                                      size_t minParallelBoards, const std::vector<double> &vCur,
-                                     double &outResidual, std::string &errOut) {
+                                     const std::atomic<bool> *stopRequested, bool reportProgress,
+                                     bool &outStopped, double &outResidual, std::string &errOut) {
+  outStopped = false;
   const size_t n = sortedKeys.size();
   const int threads = pool.numThreads();
   const bool anyDisk =
@@ -1231,6 +1286,10 @@ inline bool computeBellmanResidual20(const std::vector<BoardKey> &sortedKeys, in
   const size_t chunkStride = anyDisk ? PolicyActionStore20::CHUNK_BOARDS : std::max<size_t>(1, n);
   double maxResidual = 0.0;
   std::vector<double> threadMaxDiff(static_cast<size_t>(threads), 0.0);
+  std::atomic<bool> stopped{false};
+  const auto sweepStart = std::chrono::steady_clock::now();
+  std::atomic<size_t> boardsDone{0};
+  std::atomic<int> nextReportPct{10};
 
   if (tb2Sweep.enabled && tb2Sweep.refresh && tb2Sweep.caches != nullptr) {
     for (auto &c : *tb2Sweep.caches) {
@@ -1239,6 +1298,10 @@ inline bool computeBellmanResidual20(const std::vector<BoardKey> &sortedKeys, in
   }
 
   for (size_t chunkBegin = 0; chunkBegin < n; chunkBegin += chunkStride) {
+    if (isStopRequested(stopRequested)) {
+      outStopped = true;
+      return true;
+    }
     const size_t chunkEnd = std::min(n, chunkBegin + chunkStride);
     const size_t chunkCount = chunkEnd - chunkBegin;
     const uint32_t *chunkBestOutRead = nullptr;
@@ -1266,6 +1329,10 @@ inline bool computeBellmanResidual20(const std::vector<BoardKey> &sortedKeys, in
       size_t subBegin = 0;
       size_t subEnd = 0;
       while (next(subBegin, subEnd)) {
+        if (isStopRequested(stopRequested)) {
+          stopped.store(true, std::memory_order_relaxed);
+          break;
+        }
         for (size_t i = subBegin; i < subEnd; ++i) {
           const Board20 board = Board20::fromKey(sortedKeys[i]);
           const TuckSetupInfo tucks = computeTuckSetupInfo(board);
@@ -1296,10 +1363,18 @@ inline bool computeBellmanResidual20(const std::vector<BoardKey> &sortedKeys, in
               localMax = diff;
           }
         }
+        if (reportProgress) {
+          recordTb2SweepProgress(subEnd - subBegin, n, "tb2-residual", sweepStart, boardsDone,
+                                 nextReportPct);
+        }
       }
       threadMaxDiff[static_cast<size_t>(tid)] = localMax;
     });
 
+    if (stopped.load(std::memory_order_relaxed) || isStopRequested(stopRequested)) {
+      outStopped = true;
+      return true;
+    }
     maxResidual =
         std::max(maxResidual, *std::max_element(threadMaxDiff.begin(), threadMaxDiff.end()));
   }
@@ -1325,7 +1400,16 @@ struct SolveConfig20 {
   double maxValueDivergenceGuard = 500.0;
   int numThreads = 1;
   size_t minParallelBoards = 4096;
+  // Next-Box solve20MPI-only controls (ignored by NNB and RT solvers).
   bool enableOutTb2 = false; // Ply-2 OUT->TB2 re-entry inside stationary NB MPI solver
+  double tb2Tolerance = 0.0; // 0 = use tolerance; when > 0, must be >= tolerance
+  int maxTb2Refreshes = 0;   // 0 = unlimited exact TB2 refreshes
+  int checkpointEvery = 0;   // 0 = auto-checkpoint on [tb2] plateaus only (when onCheckpoint set)
+  const std::atomic<bool> *stopRequested = nullptr;
+  using CheckpointCallback20 =
+      std::function<bool(const std::vector<double> &valuesFlat, int outerIter, int tb2Refreshes,
+                         double emptyV0, double outerDiff, std::string &errOut)>;
+  CheckpointCallback20 onCheckpoint;
   bool verbose = false;
 };
 
@@ -1337,12 +1421,14 @@ struct SolveResult20 {
   int totalInnerSweeps = 0;
   int tb2Refreshes = 0;
   double finalOuterDiff = 0.0;
-  double bellmanResidual = 0.0;
+  double bellmanResidual = 0.0; // On interrupt: finalOuterDiff; when capped: cached-TB2 residual
   double emptyBoardValue = MISSING_BOARD_VALUE;
   double maxValue = 0.0;
   double elapsedSeconds = 0.0;
   size_t warmStartMatched = 0;
-  bool converged = false;
+  bool converged = false;        // True only on full tolerance / tb2Tolerance convergence
+  bool tb2RefreshCapped = false; // Mutually exclusive with converged; stopped at maxTb2Refreshes
+  bool interrupted = false;      // Mutually exclusive with converged; stopped via stopRequested
   bool usedDiskPolicyCache = false;
 };
 
@@ -1499,6 +1585,26 @@ inline SolveResult20 solve20MPI(const std::vector<BoardKey> &sortedKeys, const S
     res.error = "Invalid iteration limits";
     return res;
   }
+  if (!std::isfinite(cfg.tb2Tolerance) || cfg.tb2Tolerance < 0.0) {
+    res.error = "Invalid tb2Tolerance (must be finite and >= 0)";
+    return res;
+  }
+  if (cfg.tb2Tolerance > 0.0 && cfg.tb2Tolerance < cfg.tolerance) {
+    res.error = "Invalid tb2Tolerance (when > 0, must be >= tolerance)";
+    return res;
+  }
+  if (cfg.maxTb2Refreshes < 0) {
+    res.error = "Invalid maxTb2Refreshes (must be >= 0)";
+    return res;
+  }
+  if (cfg.checkpointEvery < 0) {
+    res.error = "Invalid checkpointEvery (must be >= 0)";
+    return res;
+  }
+  if (!cfg.enableOutTb2 && (cfg.tb2Tolerance > 0.0 || cfg.maxTb2Refreshes > 0)) {
+    res.error = "tb2Tolerance and maxTb2Refreshes require enableOutTb2=true";
+    return res;
+  }
   const size_t n = sortedKeys.size();
   if (n >= static_cast<size_t>(ACTION_OUT_CHILD)) {
     res.error = "Board count exceeds 28-bit packed childId capacity (268,435,454)";
@@ -1577,11 +1683,40 @@ inline SolveResult20 solve20MPI(const std::vector<BoardKey> &sortedKeys, const S
   }
   std::vector<detail::OutTb2Cache20> tb2Caches;
 
+  auto computeEmptyV0 = [&]() -> double {
+    return (emptyBoardId != INVALID_BOARD_ID)
+               ? expectedValueFromRow(&vCur[static_cast<size_t>(emptyBoardId) * STATES_PER_BOARD],
+                                      cfg.rngMode)
+               : MISSING_BOARD_VALUE;
+  };
+
+  auto invokeCheckpoint = [&](int outer, double outerDiff) -> bool {
+    if (!cfg.onCheckpoint) {
+      return true;
+    }
+    const double v0 = computeEmptyV0();
+    // Temporarily drop trailing sentinel row so callback receives exact n * 7 layout without copy.
+    vCur.resize(n * STATES_PER_BOARD);
+    std::string ckptErr;
+    const bool ok = cfg.onCheckpoint(vCur, outer, res.tb2Refreshes, v0, outerDiff, ckptErr);
+    vCur.resize((n + 1) * STATES_PER_BOARD, 0.0);
+    if (!ok) {
+      res.error = ckptErr.empty() ? "Checkpoint callback failed" : ckptErr;
+      return false;
+    }
+    return true;
+  };
+
   // Cold starts (vCur == 0) converge ply-1 first before paying for the first exact TB2 refresh;
   // warm starts run an exact TB2 refresh immediately on outer 1.
+  const double tb2Tol = (cfg.tb2Tolerance > 0.0) ? cfg.tb2Tolerance : cfg.tolerance;
   bool needTb2Refresh = cfg.enableOutTb2 && (res.warmStartMatched > 0);
   bool tb2StorePopulated = false;
   for (int outer = 1; outer <= cfg.maxOuterIterations; ++outer) {
+    if (detail::isStopRequested(cfg.stopRequested)) {
+      res.interrupted = true;
+      break;
+    }
     const auto iterStart = std::chrono::steady_clock::now();
     const bool writeBestOut = (outer == 1);
     const bool refreshTb2 = cfg.enableOutTb2 && needTb2Refresh;
@@ -1597,12 +1732,18 @@ inline SolveResult20 solve20MPI(const std::vector<BoardKey> &sortedKeys, const S
 
     double outerDiff = 0.0;
     double outerMaxV = 0.0;
+    bool sweepStopped = false;
     if (!detail::runPolicyImprovementSweep20(
             sortedKeys, gravity, cfg.inputSpeed, index, transProb, disc, boundaryFn,
             BoundaryFn::enabled && writeBestOut ? &threadCaches : nullptr,
             BoundaryFn::enabled ? &bestOutStore : nullptr, writeBestOut, tb2Sweep, pool,
-            cfg.minParallelBoards, vCur, vNext, policyStore, outerDiff, outerMaxV, res.error)) {
+            cfg.minParallelBoards, vCur, vNext, policyStore, cfg.stopRequested,
+            refreshTb2 && cfg.verbose, sweepStopped, outerDiff, outerMaxV, res.error)) {
       return res;
+    }
+    if (sweepStopped) {
+      res.interrupted = true;
+      break;
     }
     if (writeBestOut && !threadCaches.empty()) {
       // Free per-worker boundary caches once bestOutStore is populated.
@@ -1627,13 +1768,20 @@ inline SolveResult20 solve20MPI(const std::vector<BoardKey> &sortedKeys, const S
     }
 
     // Adaptive inner early-stop: stop early on throwaway early policies, tighten near convergence.
+    // Skip inner sweeps when an exact TB2 refresh already converged within tb2Tol so vCur stays
+    // at T_exact(vPrev) with guaranteed non-expansion residual <= tb2Tol.
+    const double innerRunTol = refreshTb2 ? tb2Tol : cfg.tolerance;
     const double innerTol =
         std::max(cfg.tolerance * cfg.innerStopRatio, outerDiff * cfg.innerStopRatio);
     int innerDone = 0;
     double innerDiff = 0.0;
     double innerMaxV = outerMaxV;
-    if (outerDiff > cfg.tolerance && cfg.innerEvalSweeps > 0) {
+    if (outerDiff > innerRunTol && cfg.innerEvalSweeps > 0) {
       for (int k = 0; k < cfg.innerEvalSweeps; ++k) {
+        if (detail::isStopRequested(cfg.stopRequested)) {
+          res.interrupted = true;
+          break;
+        }
         const bool evalOk =
             cfg.enableOutTb2
                 ? detail::runPolicyEvalSweep20<true>(n, transProb, disc, pool,
@@ -1658,30 +1806,49 @@ inline SolveResult20 solve20MPI(const std::vector<BoardKey> &sortedKeys, const S
         }
       }
     }
+    if (res.interrupted || detail::isStopRequested(cfg.stopRequested)) {
+      res.interrupted = true;
+      break;
+    }
 
     if (cfg.verbose) {
       const double iterSec =
           std::chrono::duration<double>(std::chrono::steady_clock::now() - iterStart).count();
-      const double v0 =
-          (emptyBoardId != INVALID_BOARD_ID)
-              ? expectedValueFromRow(&vCur[static_cast<size_t>(emptyBoardId) * STATES_PER_BOARD],
-                                     cfg.rngMode)
-              : MISSING_BOARD_VALUE;
       printf("  [MPI outer=%2d]%s outerDiff=%.3e inner=%d(%.2e) E[V(0)]=%.5f maxV=%.3f (%.2fs)\n",
-             outer, refreshTb2 ? " [tb2]" : "", outerDiff, innerDone, innerDiff, v0, res.maxValue,
-             iterSec);
+             outer, refreshTb2 ? " [tb2]" : "", outerDiff, innerDone, innerDiff, computeEmptyV0(),
+             res.maxValue, iterSec);
       fflush(stdout);
     }
 
+    bool plateauCheckpointDue = false;
+    if (refreshTb2 && outerDiff <= tb2Tol) {
+      res.converged = true;
+      break;
+    }
     if (outerDiff <= cfg.tolerance) {
-      if (!cfg.enableOutTb2 || refreshTb2) {
+      if (!cfg.enableOutTb2) {
         res.converged = true;
         break;
       }
-      // Fast cached-TB2 sweeps converged; schedule a full exact TB2 refresh sweep on next outer.
+      if (cfg.maxTb2Refreshes > 0 && res.tb2Refreshes >= cfg.maxTb2Refreshes) {
+        res.tb2RefreshCapped = true;
+        break;
+      }
+      // Fast cached-TB2 sweeps converged; checkpoint before starting the next exact TB2 refresh.
+      plateauCheckpointDue = true;
       needTb2Refresh = true;
     } else if (refreshTb2) {
       needTb2Refresh = false;
+    }
+
+    const bool periodicCheckpointDue =
+        (cfg.checkpointEvery > 0) && (outer % cfg.checkpointEvery == 0);
+    if ((plateauCheckpointDue || periodicCheckpointDue)
+        && outer < cfg.maxOuterIterations
+        && !detail::isStopRequested(cfg.stopRequested)) {
+      if (!invokeCheckpoint(outer, outerDiff)) {
+        return res;
+      }
     }
   }
 
@@ -1689,39 +1856,59 @@ inline SolveResult20 solve20MPI(const std::vector<BoardKey> &sortedKeys, const S
   std::vector<double>().swap(vNext);
   policyStore.close();
 
-  // Exact Bellman residual check on converged vCur.
-  // When enableOutTb2 converged on an exact refreshTb2 sweep, bestTb2Store was just computed on
-  // vPrev (within tolerance of vCur), so cached residual evaluation avoids a redundant full scan
-  // while non-converged exits run an uncached exact scan.
-  const bool residualRefreshTb2 = cfg.enableOutTb2 && !res.converged;
-  if (residualRefreshTb2) {
-    bestTb2Store.close();
-    if (tb2Caches.empty()) {
-      tb2Caches.resize(static_cast<size_t>(threads));
+  if (detail::isStopRequested(cfg.stopRequested)) {
+    res.interrupted = true;
+    res.converged = false;
+    res.tb2RefreshCapped = false;
+  }
+  if (res.interrupted) {
+    if (!tb2Caches.empty()) {
+      std::vector<detail::OutTb2Cache20>().swap(tb2Caches);
     }
-  } else if (!tb2Caches.empty()) {
-    std::vector<detail::OutTb2Cache20>().swap(tb2Caches);
-  }
-  detail::OutTb2SweepCtx20 resTb2Sweep{};
-  resTb2Sweep.enabled = cfg.enableOutTb2;
-  resTb2Sweep.refresh = residualRefreshTb2;
-  resTb2Sweep.caches = residualRefreshTb2 ? &tb2Caches : nullptr;
-  resTb2Sweep.bestStore =
-      (cfg.enableOutTb2 && !residualRefreshTb2 && tb2StorePopulated) ? &bestTb2Store : nullptr;
-  if (!detail::computeBellmanResidual20(sortedKeys, gravity, cfg.inputSpeed, index, transProb, disc,
-                                        boundaryFn, BoundaryFn::enabled ? &bestOutStore : nullptr,
-                                        resTb2Sweep, pool, cfg.minParallelBoards, vCur,
-                                        res.bellmanResidual, res.error)) {
-    return res;
-  }
-  if (!tb2Caches.empty()) {
-    std::vector<detail::OutTb2Cache20>().swap(tb2Caches);
+    res.bellmanResidual = res.finalOuterDiff;
+  } else {
+    // Exact Bellman residual check on vCur.
+    // When enableOutTb2 converged on an exact refreshTb2 sweep, or already exhausted its
+    // maxTb2Refreshes budget with a populated bestTb2Store, cached residual evaluation avoids
+    // triggering an unbudgeted full scan; unconstrained non-converged exits run an uncached scan.
+    const bool atRefreshCap =
+        (cfg.maxTb2Refreshes > 0 && res.tb2Refreshes >= cfg.maxTb2Refreshes && tb2StorePopulated);
+    const bool residualRefreshTb2 =
+        cfg.enableOutTb2 && !res.converged && !res.tb2RefreshCapped && !atRefreshCap;
+    if (residualRefreshTb2) {
+      bestTb2Store.close();
+      if (tb2Caches.empty()) {
+        tb2Caches.resize(static_cast<size_t>(threads));
+      }
+    } else if (!tb2Caches.empty()) {
+      std::vector<detail::OutTb2Cache20>().swap(tb2Caches);
+    }
+    detail::OutTb2SweepCtx20 resTb2Sweep{};
+    resTb2Sweep.enabled = cfg.enableOutTb2;
+    resTb2Sweep.refresh = residualRefreshTb2;
+    resTb2Sweep.caches = residualRefreshTb2 ? &tb2Caches : nullptr;
+    resTb2Sweep.bestStore =
+        (cfg.enableOutTb2 && !residualRefreshTb2 && tb2StorePopulated) ? &bestTb2Store : nullptr;
+    bool residualStopped = false;
+    if (!detail::computeBellmanResidual20(
+            sortedKeys, gravity, cfg.inputSpeed, index, transProb, disc, boundaryFn,
+            BoundaryFn::enabled ? &bestOutStore : nullptr, resTb2Sweep, pool, cfg.minParallelBoards,
+            vCur, cfg.stopRequested, residualRefreshTb2 && cfg.verbose, residualStopped,
+            res.bellmanResidual, res.error)) {
+      return res;
+    }
+    if (residualStopped) {
+      res.interrupted = true;
+      res.converged = false;
+      res.tb2RefreshCapped = false;
+      res.bellmanResidual = res.finalOuterDiff;
+    }
+    if (!tb2Caches.empty()) {
+      std::vector<detail::OutTb2Cache20>().swap(tb2Caches);
+    }
   }
 
-  if (emptyBoardId != INVALID_BOARD_ID) {
-    res.emptyBoardValue = expectedValueFromRow(
-        &vCur[static_cast<size_t>(emptyBoardId) * STATES_PER_BOARD], cfg.rngMode);
-  }
+  res.emptyBoardValue = computeEmptyV0();
   vCur.resize(n * STATES_PER_BOARD);
   res.values = std::move(vCur);
   res.elapsedSeconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();

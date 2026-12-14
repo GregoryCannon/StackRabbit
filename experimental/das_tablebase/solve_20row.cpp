@@ -11,6 +11,8 @@
 #include "tablebase_io_20row.hpp"
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -21,7 +23,78 @@
 #include <unordered_set>
 #include <vector>
 
+#ifndef _WIN32
+#include <signal.h>
+#endif
+
 namespace {
+
+std::atomic<bool> gStopRequested{false};
+static_assert(std::atomic<bool>::is_always_lock_free,
+              "std::atomic<bool> must be lock-free for async-signal-safe interruption");
+
+} // namespace
+
+#ifndef _WIN32
+extern "C" void dasSolveHandleStopSignal(int /*signum*/) {
+  gStopRequested.store(true, std::memory_order_relaxed);
+}
+#endif
+
+namespace {
+
+#ifndef _WIN32
+class ScopedStopSignalHandler {
+public:
+  ScopedStopSignalHandler() {
+    gStopRequested.store(false, std::memory_order_relaxed);
+    struct sigaction sa{};
+    sa.sa_handler = dasSolveHandleStopSignal;
+    sigemptyset(&sa.sa_mask);
+    sa.sa_flags = SA_RESTART;
+    if (sigaction(SIGINT, nullptr, &prevInt_) == 0 && prevInt_.sa_handler != SIG_IGN) {
+      if (sigaction(SIGINT, &sa, &prevInt_) == 0) {
+        installedInt_ = true;
+      }
+    }
+    if (sigaction(SIGTERM, nullptr, &prevTerm_) == 0 && prevTerm_.sa_handler != SIG_IGN) {
+      if (sigaction(SIGTERM, &sa, &prevTerm_) == 0) {
+        installedTerm_ = true;
+      }
+    }
+  }
+
+  ~ScopedStopSignalHandler() { restore(); }
+
+  void restore() {
+    if (installedInt_) {
+      sigaction(SIGINT, &prevInt_, nullptr);
+      installedInt_ = false;
+    }
+    if (installedTerm_) {
+      sigaction(SIGTERM, &prevTerm_, nullptr);
+      installedTerm_ = false;
+    }
+  }
+
+  ScopedStopSignalHandler(const ScopedStopSignalHandler &) = delete;
+  ScopedStopSignalHandler &operator=(const ScopedStopSignalHandler &) = delete;
+
+private:
+  struct sigaction prevInt_{};
+  struct sigaction prevTerm_{};
+  bool installedInt_ = false;
+  bool installedTerm_ = false;
+};
+#else
+class ScopedStopSignalHandler {
+public:
+  ScopedStopSignalHandler() { gStopRequested.store(false, std::memory_order_relaxed); }
+  void restore() {}
+  ScopedStopSignalHandler(const ScopedStopSignalHandler &) = delete;
+  ScopedStopSignalHandler &operator=(const ScopedStopSignalHandler &) = delete;
+};
+#endif
 
 void printUsage(FILE *stream, const char *prog) {
   fprintf(
@@ -47,6 +120,13 @@ void printUsage(FILE *stream, const char *prog) {
       "                                needs --boundary-nn; incompatible with --out-tb2=1)\n"
       "  --out-tb2=0|1                 (nb only) Enable exact ply-2 OUT->TB2 re-entry inside\n"
       "                                solver (default 0; incompatible with --boundary-ply=2)\n"
+      "  --tb2-tol=F                   (nb + --out-tb2=1) Relaxed exact TB2 refresh tolerance\n"
+      "                                (>= --tol; omit to use --tol)\n"
+      "  --max-tb2-refreshes=N         (nb + --out-tb2=1) Cap exact TB2 refresh sweeps (> 0;\n"
+      "                                omit for unlimited)\n"
+      "  --checkpoint-every=N          (nb only) Also checkpoint to --out every N outer iters\n"
+      "                                (>= 0; default 0 = auto-checkpoint on [tb2] plateaus\n"
+      "                                when --out-tb2=1, disabled otherwise)\n"
       "  --boundary-allow-cross-level  (nnb only) Allow level mismatch instead of erroring;\n"
       "                                boundary keeps its trained gravity; needs\n"
       "                                --boundary-nn\n"
@@ -102,6 +182,9 @@ int main(int argc, char **argv) {
   bool hasBoundaryScale = false;
   bool hasBoundaryPly = false;
   bool hasOutTb2 = false;
+  bool hasTb2Tol = false;
+  bool hasMaxTb2Refreshes = false;
+  bool hasCheckpointEvery = false;
   bool allowCrossLevelBoundary = false;
   int mcGames = 10000;
   uint64_t mcSeed = 90000000ULL;
@@ -271,6 +354,39 @@ int main(int argc, char **argv) {
       }
       cfg.enableOutTb2 = (outTb2Int == 1);
       hasOutTb2 = true;
+      continue;
+    }
+    if (tryPrefix(arg, "--tb2-tol=", val)) {
+      if (!markUniqueFlag(seenFlags, "--tb2-tol")) {
+        return 1;
+      }
+      if (!parseStrictDouble(val, cfg.tb2Tolerance) || cfg.tb2Tolerance <= 0.0) {
+        fprintf(stderr, "Error: invalid --tb2-tol (expected > 0)\n");
+        return 1;
+      }
+      hasTb2Tol = true;
+      continue;
+    }
+    if (tryPrefix(arg, "--max-tb2-refreshes=", val)) {
+      if (!markUniqueFlag(seenFlags, "--max-tb2-refreshes")) {
+        return 1;
+      }
+      if (!parseStrictInt(val, cfg.maxTb2Refreshes) || cfg.maxTb2Refreshes <= 0) {
+        fprintf(stderr, "Error: invalid --max-tb2-refreshes (expected > 0)\n");
+        return 1;
+      }
+      hasMaxTb2Refreshes = true;
+      continue;
+    }
+    if (tryPrefix(arg, "--checkpoint-every=", val)) {
+      if (!markUniqueFlag(seenFlags, "--checkpoint-every")) {
+        return 1;
+      }
+      if (!parseStrictInt(val, cfg.checkpointEvery) || cfg.checkpointEvery < 0) {
+        fprintf(stderr, "Error: invalid --checkpoint-every (expected >= 0)\n");
+        return 1;
+      }
+      hasCheckpointEvery = true;
       continue;
     }
     if (arg == "--boundary-allow-cross-level") {
@@ -489,6 +605,25 @@ int main(int argc, char **argv) {
   }
   if (playMode == das::PlayMode::NoNextBox && hasOutTb2) {
     fprintf(stderr, "Error: --out-tb2 is only supported in Next-Box mode (--play-mode=nb)\n");
+    return 1;
+  }
+  if (playMode == das::PlayMode::NoNextBox && (hasTb2Tol || hasMaxTb2Refreshes)) {
+    fprintf(stderr, "Error: --tb2-tol/--max-tb2-refreshes are only supported in Next-Box mode "
+                    "(--play-mode=nb)\n");
+    return 1;
+  }
+  if (playMode == das::PlayMode::NoNextBox && hasCheckpointEvery) {
+    fprintf(stderr,
+            "Error: --checkpoint-every is only supported in Next-Box mode (--play-mode=nb)\n");
+    return 1;
+  }
+  if ((hasTb2Tol || hasMaxTb2Refreshes) && !cfg.enableOutTb2) {
+    fprintf(stderr, "Error: --tb2-tol and --max-tb2-refreshes require --out-tb2=1\n");
+    return 1;
+  }
+  if (hasTb2Tol && cfg.tb2Tolerance < cfg.tolerance) {
+    fprintf(stderr, "Error: --tb2-tol (%.3e) must be >= --tol (%.3e)\n", cfg.tb2Tolerance,
+            cfg.tolerance);
     return 1;
   }
   if (playMode == das::PlayMode::NextBox && cfg.enableOutTb2 && boundaryPly == 2) {
@@ -764,15 +899,61 @@ int main(int argc, char **argv) {
            das::inputSpeedName(boundaryNn.inputSpeed), boundaryMargin, boundaryScale, boundaryPly);
   }
 
+  auto makeTbHeaderV3 = [&](double emptyVal, double residual) {
+    das::TablebaseHeaderV3 h{};
+    h.rngMode = static_cast<uint32_t>(cfg.rngMode);
+    h.rewardMode = das::REWARD_MODE_NORM_TETRIS;
+    h.level = static_cast<uint32_t>(cfg.level);
+    h.lineCount = 0U;
+    h.reactionTimeFrames = 0U;
+    h.flags =
+        ((cfg.discountMode == das::DiscountMode::PerLine) ? das::TB_FLAG_DISCOUNT_PER_LINE : 0U)
+        | ((cfg.inputSpeed == das::InputSpeed::Hz30) ? das::TB_FLAG_INPUT_30HZ : 0U);
+    h.gamma = cfg.gamma;
+    h.emptyBoardValue = emptyVal;
+    h.bellmanResidual = residual;
+    return h;
+  };
+
+  int lastCheckpointedOuter = 0;
+  cfg.stopRequested = &gStopRequested;
+  cfg.onCheckpoint = [&](const std::vector<double> &vSnap, int outerIter, int tb2Refreshes,
+                         double emptyV0, double outerDiff, std::string &ckptErr) -> bool {
+    const auto ckptStart = std::chrono::steady_clock::now();
+    const das::TablebaseHeaderV3 ckptHdr = makeTbHeaderV3(emptyV0, outerDiff);
+    if (!das::writeTablebaseV3(outPath, keys, vSnap, ckptHdr, &ckptErr)) {
+      return false;
+    }
+    lastCheckpointedOuter = outerIter;
+    const double ckptSec =
+        std::chrono::duration<double>(std::chrono::steady_clock::now() - ckptStart).count();
+    printf("  [checkpoint] saved outer=%d (tb2Refreshes=%d, E[V(0)]=%.5f, diff=%.3e, %.2fs) -> "
+           "%s\n",
+           outerIter, tb2Refreshes, emptyV0, outerDiff, ckptSec, outPath.c_str());
+    fflush(stdout);
+    return true;
+  };
+
   printf("Solving NB SRTBV003 L%d (%s, %s, gamma=%.5f [%s], outTb2=%s, tol=%.1e, cache=%s, "
-         "threads=%d)...\n",
+         "threads=%d",
          cfg.level, das::inputSpeedName(cfg.inputSpeed), das::rngModeName(cfg.rngMode), cfg.gamma,
          das::discountModeName(cfg.discountMode), cfg.enableOutTb2 ? "on" : "off", cfg.tolerance,
          das::policyCacheModeName(cfg.policyCacheMode), cfg.numThreads);
+  if (cfg.tb2Tolerance > 0.0) {
+    printf(", tb2Tol=%.1e", cfg.tb2Tolerance);
+  }
+  if (cfg.maxTb2Refreshes > 0) {
+    printf(", maxTb2Refreshes=%d", cfg.maxTb2Refreshes);
+  }
+  if (cfg.checkpointEvery > 0) {
+    printf(", ckptEvery=%d", cfg.checkpointEvery);
+  }
+  printf(")...\n");
   fflush(stdout);
 
   das::SolveResult20 res;
   das::NnSoftBoundaryEval20 softBound{};
+  ScopedStopSignalHandler stopGuard;
   if (useSoft) {
     softBound.net = &boundaryNn;
     softBound.margin = boundaryMargin;
@@ -793,25 +974,39 @@ int main(int argc, char **argv) {
     return 1;
   }
 
-  // Release initTb before writing output.
+  // Release warm-start mapping before final output write and Soft-MC.
   initTb.close();
 
-  das::TablebaseHeaderV3 hdr{};
-  hdr.rngMode = static_cast<uint32_t>(cfg.rngMode);
-  hdr.rewardMode = das::REWARD_MODE_NORM_TETRIS;
-  hdr.level = static_cast<uint32_t>(cfg.level);
-  hdr.lineCount = 0U;
-  hdr.reactionTimeFrames = 0U;
-  hdr.flags =
-      ((cfg.discountMode == das::DiscountMode::PerLine) ? das::TB_FLAG_DISCOUNT_PER_LINE : 0U)
-      | ((cfg.inputSpeed == das::InputSpeed::Hz30) ? das::TB_FLAG_INPUT_30HZ : 0U);
-  hdr.gamma = cfg.gamma;
-  hdr.emptyBoardValue = res.emptyBoardValue;
-  hdr.bellmanResidual = res.bellmanResidual;
+  if (res.interrupted && res.outerIterations == 0) {
+    fprintf(stderr,
+            "INTERRUPTED before completing outer 1 -- no partial tablebase written (exit 130)\n");
+    return 130;
+  }
 
-  if (!das::writeTablebaseV3(outPath, keys, res.values, hdr, &err)) {
+  const das::TablebaseHeaderV3 hdr = makeTbHeaderV3(res.emptyBoardValue, res.bellmanResidual);
+
+  const bool alreadyCheckpointed =
+      res.interrupted && (lastCheckpointedOuter == res.outerIterations);
+  if (!alreadyCheckpointed && !das::writeTablebaseV3(outPath, keys, res.values, hdr, &err)) {
     fprintf(stderr, "Error writing %s: %s\n", outPath.c_str(), err.c_str());
     return 1;
+  }
+  // Restore default signal handling now that the tablebase is safely persisted on disk.
+  stopGuard.restore();
+
+  const std::string tb2Tag =
+      cfg.enableOutTb2 ? (" | tb2Refreshes=" + std::to_string(res.tb2Refreshes)) : "";
+
+  if (res.interrupted) {
+    fprintf(stderr,
+            "INTERRUPTED solve_20row (nb) -> %s\n"
+            "  %s after outer=%d inner=%d%s\n"
+            "  E[V(0)]: %.6f | maxV: %.4f | lastOuterDiff: %.3e | %.2fs (skipping Soft-MC)\n",
+            outPath.c_str(),
+            alreadyCheckpointed ? "Kept checkpointed tablebase" : "Saved partial tablebase",
+            res.outerIterations, res.totalInnerSweeps, tb2Tag.c_str(), res.emptyBoardValue,
+            res.maxValue, res.finalOuterDiff, res.elapsedSeconds);
+    return 130;
   }
 
   const das::MaxValueBoardSummary20 maxVSummary =
@@ -822,12 +1017,11 @@ int main(int argc, char **argv) {
   std::vector<double>().swap(res.values);
   std::vector<das::BoardKey>().swap(keys);
 
-  const std::string tb2Tag =
-      cfg.enableOutTb2 ? (" | tb2Refreshes=" + std::to_string(res.tb2Refreshes)) : "";
+  const char *convStatus = res.converged ? "YES" : (res.tb2RefreshCapped ? "CAPPED" : "NO");
   printf("DONE solve_20row (nb) -> %s\n"
          "  Converged: %s | outer=%d inner=%d | warmMatched=%zu | cache=%s%s\n"
          "  E[V(0)]: %.6f | maxV: %.4f | residual: %.3e | %.2fs\n",
-         outPath.c_str(), res.converged ? "YES" : "NO", res.outerIterations, res.totalInnerSweeps,
+         outPath.c_str(), convStatus, res.outerIterations, res.totalInnerSweeps,
          res.warmStartMatched, res.usedDiskPolicyCache ? "disk" : "ram", tb2Tag.c_str(),
          res.emptyBoardValue, res.maxValue, res.bellmanResidual, res.elapsedSeconds);
   das::printMaxValueBoardSummary20(maxVSummary, 1);

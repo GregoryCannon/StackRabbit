@@ -18669,6 +18669,21 @@ TEST_CASE("SRTBV003 0-frame 10Hz/30Hz Out-of-TB Bellman teacher, relabeling, dig
   std::filesystem::remove_all(tmpDir, ec);
 }
 
+struct StopMidSweepBoundary {
+  static constexpr bool enabled = true;
+  const das::NnSoftBoundaryEval20 *inner = nullptr;
+  std::atomic<bool> *stopFlag = nullptr;
+  mutable std::atomic<int> calls{0};
+
+  void evalRow(const uint16_t afterRows[das::BOARD_ROWS],
+               double outCont[das::NUM_PIECES]) const noexcept {
+    if (calls.fetch_add(1, std::memory_order_relaxed) == 10) {
+      stopFlag->store(true, std::memory_order_relaxed);
+    }
+    inner->evalRow(afterRows, outCont);
+  }
+};
+
 TEST_CASE("Stationary NB solve20MPI --out-tb2=1: bit-packing, brute-force 2-step Bellman parity, "
           "1T==4T==Disk, warm==cold, and Soft-MC") {
   namespace fs = std::filesystem;
@@ -19083,6 +19098,211 @@ TEST_CASE("Stationary NB solve20MPI --out-tb2=1: bit-packing, brute-force 2-step
     const auto res10_4T = das::solve20MPI(keys, cfg10, nullptr, soft10);
     REQUIRE(res10_4T.ok);
     CHECK(res10_4T.values == res10_1T.values);
+
+    // 5. Validation, maxTb2Refreshes cap, tb2Tolerance, checkpointing, and graceful interruption.
+    {
+      // Config validation rejects invalid/mismatched TB2 and checkpoint knobs.
+      {
+        das::SolveConfig20 bad = cfg;
+        bad.enableOutTb2 = false;
+        bad.maxTb2Refreshes = 1;
+        CHECK(!das::solve20MPI(keys, bad, nullptr, soft).ok);
+
+        bad = cfg;
+        bad.enableOutTb2 = false;
+        bad.tb2Tolerance = 1e-2;
+        CHECK(!das::solve20MPI(keys, bad, nullptr, soft).ok);
+
+        bad = cfg;
+        bad.tb2Tolerance = -1e-3;
+        CHECK(!das::solve20MPI(keys, bad, nullptr, soft).ok);
+
+        bad = cfg;
+        bad.tb2Tolerance = std::numeric_limits<double>::quiet_NaN();
+        CHECK(!das::solve20MPI(keys, bad, nullptr, soft).ok);
+
+        bad = cfg;
+        bad.tb2Tolerance = std::numeric_limits<double>::infinity();
+        CHECK(!das::solve20MPI(keys, bad, nullptr, soft).ok);
+
+        bad = cfg;
+        bad.tb2Tolerance = cfg.tolerance * 0.5;
+        CHECK(!das::solve20MPI(keys, bad, nullptr, soft).ok);
+
+        bad = cfg;
+        bad.maxTb2Refreshes = -1;
+        CHECK(!das::solve20MPI(keys, bad, nullptr, soft).ok);
+
+        bad = cfg;
+        bad.checkpointEvery = -1;
+        CHECK(!das::solve20MPI(keys, bad, nullptr, soft).ok);
+      }
+
+      // Verify fixture genuinely requires >= 2 refreshes so cap/tol tests are non-vacuous.
+      REQUIRE(resCold1T.tb2Refreshes >= 2);
+
+      // maxTb2Refreshes = 1 stops cleanly at refresh cap (mutually exclusive with converged).
+      {
+        das::SolveConfig20 capCfg = cfg;
+        capCfg.maxTb2Refreshes = 1;
+        const auto resCap = das::solve20MPI(keys, capCfg, nullptr, soft);
+        REQUIRE(resCap.ok);
+        CHECK(!resCap.interrupted);
+        CHECK(resCap.tb2Refreshes == 1);
+        CHECK(resCap.tb2RefreshCapped);
+        CHECK(!resCap.converged);
+        CHECK(resCap.emptyBoardValue > resSoftOff.emptyBoardValue + 1e-4);
+        CHECK(resCap.bellmanResidual <= 1e-4);
+
+        // Hitting maxOuterIterations after exhausting maxTb2Refreshes does not trigger an
+        // unbudgeted uncached residual scan.
+        das::SolveConfig20 capOuterCfg = capCfg;
+        capOuterCfg.maxOuterIterations = 2;
+        const auto resCapOuter = das::solve20MPI(keys, capOuterCfg, &warmTb, soft);
+        REQUIRE(resCapOuter.ok);
+        CHECK(!resCapOuter.interrupted);
+        CHECK(resCapOuter.tb2Refreshes == 1);
+      }
+
+      // Relaxed tb2Tolerance skips inner sweeps on convergence and satisfies contraction residual
+      // bound <= tb2Tolerance against brute-force oracle.
+      {
+        das::SolveConfig20 tolCfg = cfg;
+        tolCfg.tb2Tolerance = 0.05;
+        const auto resTol = das::solve20MPI(keys, tolCfg, nullptr, soft);
+        REQUIRE(resTol.ok);
+        CHECK(resTol.converged);
+        CHECK(!resTol.tb2RefreshCapped);
+        CHECK(resTol.tb2Refreshes >= 1);
+        CHECK(resTol.tb2Refreshes <= resCold1T.tb2Refreshes);
+        CHECK(resTol.bellmanResidual <= tolCfg.tb2Tolerance);
+        CHECK(verifyBruteForceResidual(resTol.values, tolCfg, soft) <= tolCfg.tb2Tolerance + 1e-6);
+      }
+
+      // Plateau-only auto-checkpoint (checkpointEvery == 0) fires before subsequent outer iters,
+      // writes valid SRTBV003, and preserves bit-exact convergence after sentinel restoration.
+      {
+        const std::string ckptPath = (tmpDir / "ckpt_plateau_tb2.tb.bin").string();
+        int ckptCalls = 0;
+        int lastCkptOuter = 0;
+        das::SolveConfig20 ckptCfg = cfg;
+        ckptCfg.checkpointEvery = 0;
+        ckptCfg.onCheckpoint = [&](const std::vector<double> &vSnap, int outerIter,
+                                   int /*refreshes*/, double emptyV0, double outerDiff,
+                                   std::string &ckptErr) {
+          ckptCalls++;
+          lastCkptOuter = outerIter;
+          if (vSnap.size() != keys.size() * das::STATES_PER_BOARD) {
+            ckptErr = "bad snapshot size";
+            return false;
+          }
+          if (outerIter <= 0 || !std::isfinite(emptyV0) || outerDiff < 0.0) {
+            ckptErr = "bad checkpoint metadata";
+            return false;
+          }
+          das::TablebaseHeaderV3 cHdr = hdr;
+          cHdr.emptyBoardValue = emptyV0;
+          cHdr.bellmanResidual = outerDiff;
+          return das::writeTablebaseV3(ckptPath, keys, vSnap, cHdr, &ckptErr);
+        };
+        const auto resCkpt = das::solve20MPI(keys, ckptCfg, nullptr, soft);
+        REQUIRE(resCkpt.ok);
+        REQUIRE(resCkpt.converged);
+        CHECK(ckptCalls >= 1);
+        CHECK(lastCkptOuter > 0);
+        CHECK(lastCkptOuter < resCkpt.outerIterations);
+        CHECK(resCkpt.values == resCold1T.values);
+        das::MappedDasTablebase ckptTb;
+        REQUIRE(ckptTb.open(ckptPath));
+        CHECK(ckptTb.size() == keys.size());
+      }
+
+      // Periodic checkpointing (checkpointEvery == 2) fires multiple times with bit-exact parity.
+      {
+        int periodicCalls = 0;
+        das::SolveConfig20 perCfg = cfg;
+        perCfg.checkpointEvery = 2;
+        perCfg.onCheckpoint = [&](const std::vector<double> &vSnap, int, int, double, double,
+                                  std::string &) {
+          periodicCalls++;
+          return vSnap.size() == keys.size() * das::STATES_PER_BOARD;
+        };
+        const auto resPer = das::solve20MPI(keys, perCfg, nullptr, soft);
+        REQUIRE(resPer.ok);
+        REQUIRE(resPer.converged);
+        CHECK(periodicCalls >= 2);
+        CHECK(resPer.values == resCold1T.values);
+      }
+
+      // Failing onCheckpoint callback aborts solve and propagates error string.
+      {
+        das::SolveConfig20 failCkpt = cfg;
+        failCkpt.checkpointEvery = 1;
+        failCkpt.onCheckpoint = [&](const std::vector<double> &, int, int, double, double,
+                                    std::string &ckptErr) {
+          ckptErr = "injected checkpoint write failure";
+          return false;
+        };
+        const auto resFail = das::solve20MPI(keys, failCkpt, nullptr, soft);
+        CHECK(!resFail.ok);
+        CHECK(resFail.error.find("injected checkpoint write failure") != std::string::npos);
+      }
+
+      // Pre-set stopRequested exits before outer 1 with intact warm-start values.
+      {
+        std::atomic<bool> stopNow{true};
+        das::SolveConfig20 stopCfg = cfg;
+        stopCfg.stopRequested = &stopNow;
+        const auto resPreStop = das::solve20MPI(keys, stopCfg, &warmTb, soft);
+        REQUIRE(resPreStop.ok);
+        CHECK(resPreStop.interrupted);
+        CHECK(resPreStop.outerIterations == 0);
+        CHECK(resPreStop.values.size() == keys.size() * das::STATES_PER_BOARD);
+        CHECK(std::abs(resPreStop.emptyBoardValue - 1.5) < 1e-5);
+      }
+
+      // Mid-improvement-sweep stopRequested discards partial vNext and leaves warm vCur intact.
+      {
+        std::atomic<bool> stopMidSweep{false};
+        StopMidSweepBoundary intrSoft{&soft, &stopMidSweep, {0}};
+        das::SolveConfig20 midSweepCfg = cfg;
+        midSweepCfg.numThreads = 1;
+        midSweepCfg.stopRequested = &stopMidSweep;
+        const auto resMidSweep = das::solve20MPI(keys, midSweepCfg, &warmTb, intrSoft);
+        REQUIRE(resMidSweep.ok);
+        CHECK(resMidSweep.interrupted);
+        CHECK(resMidSweep.outerIterations == 0);
+        REQUIRE(resMidSweep.values.size() == keys.size() * das::STATES_PER_BOARD);
+        for (double v : resMidSweep.values) {
+          CHECK(std::abs(v - 1.5) < 1e-5);
+        }
+      }
+
+      // Post-outer-1 stopRequested preserves intact vCur snapshot from outer 1.
+      {
+        std::atomic<bool> stopMid{false};
+        std::vector<double> snapAtStop;
+        das::SolveConfig20 midCfg = cfg;
+        midCfg.checkpointEvery = 1;
+        midCfg.stopRequested = &stopMid;
+        midCfg.onCheckpoint = [&](const std::vector<double> &vSnap, int outerIter, int, double,
+                                  double, std::string &) {
+          if (outerIter >= 1) {
+            snapAtStop = vSnap;
+            stopMid.store(true, std::memory_order_relaxed);
+          }
+          return true;
+        };
+        const auto resMid = das::solve20MPI(keys, midCfg, nullptr, soft);
+        REQUIRE(resMid.ok);
+        CHECK(resMid.interrupted);
+        CHECK(resMid.outerIterations == 1);
+        CHECK(!snapAtStop.empty());
+        CHECK(resMid.values == snapAtStop);
+        CHECK(std::isfinite(resMid.bellmanResidual));
+        CHECK(resMid.bellmanResidual >= 0.0);
+      }
+    }
   }
 
   std::filesystem::remove_all(tmpDir, ec);
