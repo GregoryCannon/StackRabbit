@@ -2720,6 +2720,8 @@ struct HybridMoveChoice20 {
   bool chosenInTb = false;
   bool usedAllOutFallback = false;
   bool usedPly3 = false;
+  bool anyPly1InTb = false;
+  uint16_t numLegalMoves = 0;
   double score = 0.0;
 };
 
@@ -2943,6 +2945,8 @@ chooseHybridMove20(const Board20 &board, int curPiece, int nextPiece, int gravit
     out.chosenInTb = (cm.inTb != 0);
     out.usedAllOutFallback = !anyTbGrounded;
     out.usedPly3 = usedPly3;
+    out.anyPly1InTb = anyInTb;
+    out.numLegalMoves = static_cast<uint16_t>(pl.count);
     out.score = bestQ;
     return out;
   }
@@ -2970,6 +2974,8 @@ chooseHybridMove20(const Board20 &board, int curPiece, int nextPiece, int gravit
     out.chosenInTb = false;
     out.usedAllOutFallback = true;
     out.usedPly3 = (hasNn && outCfg.ply >= 3);
+    out.anyPly1InTb = false;
+    out.numLegalMoves = static_cast<uint16_t>(pl.count);
     out.score = bestSc;
     return out;
   }
@@ -3031,6 +3037,8 @@ chooseHybridMove20(const Board20 &board, int curPiece, int nextPiece, int gravit
   out.chosenInTb = bestInTb;
   out.usedAllOutFallback = false;
   out.usedPly3 = usedPly3;
+  out.anyPly1InTb = true;
+  out.numLegalMoves = static_cast<uint16_t>(pl.count);
   out.score = bestQ;
   return out;
 }

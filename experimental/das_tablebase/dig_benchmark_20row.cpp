@@ -1,5 +1,5 @@
-// Unified Isolated "Dig" Crisis Benchmark for 20-row NES Tetris (stationary NB RT SRTBV004
-// and stationary NNB SRTBN002).
+// Unified Isolated "Dig" Crisis Benchmark for 20-row NES Tetris (stationary 0-frame NB SRTBV003
+// [10 Hz / 30 Hz], stationary NB RT SRTBV004, and stationary NNB SRTBN002).
 //
 // Two modes:
 //   --mode=harvest: Runs the baseline hybrid engine on a disjoint seed and saves the first
@@ -101,7 +101,8 @@ inline int stationaryEvalStartLines(int level) noexcept {
 void printUsage(FILE *stream, const char *prog) {
   fprintf(
       stream,
-      "Usage (auto-detects NB RT SRTBV004 vs NNB SRTBN002 from --tb; rejects SRTBS001/SRTBV003):\n"
+      "Usage (auto-detects NB 0f SRTBV003, NB RT SRTBV004, or NNB SRTBN002 from --tb; rejects "
+      "SRTBS001):\n"
       "  Harvest: %s --mode=harvest --tb=TB_PATH --nn=NN_PATH --out=OUT_DIG [options]\n"
       "  Eval:    %s --mode=eval --dig=DIG_PATH --tb=TB_PATH [--nn=NN_PATH] [options]\n"
       "Common options:\n"
@@ -112,14 +113,14 @@ void printUsage(FILE *stream, const char *prog) {
       "  --allout-ply2-top-k=K|all  Stage-1 2-ply on allOut (default: all in harvest, 0 in eval)\n"
       "  --allout-ply3-beam=K1xK2   Stage-2 3-ply beam (default: 4x4 in harvest, 0x0 in eval; "
       "1<=K1<=%d, 1<=K2<=%d)\n"
-      "NB RT search options (SRTBV004):\n"
+      "NB search options (SRTBV004 & SRTBV003):\n"
       "  --out-ply=1|2|3            Out-of-TB search ply (default 2; harvest requires >= 2;\n"
       "                             --out-ply=3 in harvest requires --out-ply3-mode=allout|risk)\n"
       "  --out-topk=N               3-ply Top-K width (default %d; requires --out-ply=3)\n"
       "  --out-ply3-mode=always|allout|risk (default always)\n"
       "  --out-ply3-min-h=0..21     Risk-gated ply-3 min stack height\n"
       "  --out-ply3-min-holes=0..200 Risk-gated ply-3 min holes\n"
-      "  --allout-ply3-beam=K1xK2   Harvest-only ply-3 RT TB-re-entry beam (default 4x4; "
+      "  --allout-ply3-beam=K1xK2   Harvest-only ply-3 TB-re-entry beam (default 4x4; "
       "1<=K1,K2<=%d)\n"
       "Harvest options:\n"
       "  --num-positions=N          Target independent triple-miss dig states (default 500, max "
@@ -179,7 +180,7 @@ void printEvalSummary(const char *agentLabel, const char *modeTag, int level, da
                       size_t nStates, size_t tbBoards, double tbGamma, das::DiscountMode tbDiscMode,
                       const das::TinyDasNet *nn, const EvalCommonConfig &cfg,
                       const std::string &extraTag, const std::vector<DigEpisodeResult> &results,
-                      double sec, bool showNnbPlyStats, bool showRtDoubleMiss = false) {
+                      double sec, bool showNnbPlyStats, bool showNbDoubleMiss = false) {
   const size_t totalEpisodes = results.size();
   double sumVal = 0.0;
   double sumRec = 0.0;
@@ -287,7 +288,7 @@ void printEvalSummary(const char *agentLabel, const char *modeTag, int level, da
     } else {
       printf("  Search: allOut=%.2f%%\n", 100.0 * static_cast<double>(totAllOut) / dMv);
     }
-  } else if (showRtDoubleMiss) {
+  } else if (showNbDoubleMiss) {
     printf("  Search: allOut=%.2f%% | doubleMiss=%.2f%% | ply3=%.2f%%\n",
            100.0 * static_cast<double>(totAllOut) / dMv, 100.0 * static_cast<double>(totPly2) / dMv,
            100.0 * static_cast<double>(totPly3) / dMv);
@@ -832,7 +833,250 @@ int runEvalRt(const das::DigDatasetHeaderV2 &hdr, const std::vector<das::DigStat
   }
   printEvalSummary(agentLabel, "nb-rt", level, rngMode, nStates, static_cast<size_t>(tb.size()),
                    tb.gamma(), tb.discountMode(), nn, cfg, tag, results, sec,
-                   /*showNnbPlyStats=*/false, /*showRtDoubleMiss=*/trackDoubleMiss);
+                   /*showNnbPlyStats=*/false, /*showNbDoubleMiss=*/trackDoubleMiss);
+  return 0;
+}
+
+int runHarvestV3(const das::IndexedDasTablebase &tb, const das::TinyDasNet &nn,
+                 const das::NnSearchConfig20 &outCfg, int ply3BeamK1, int ply3BeamK2,
+                 const HarvestCommonConfig &cfg) {
+  const auto t0 = std::chrono::steady_clock::now();
+  const int level = tb.level();
+  const int gravity = das::getGravity20(level);
+  const das::InputSpeed inputSpeed = tb.inputSpeed();
+  const das::RngMode rngMode = tb.rngMode();
+  const double gamma = tb.gamma();
+  const das::DiscountMode discMode = tb.discountMode();
+
+  std::vector<das::DigState20> harvested;
+  harvested.reserve(static_cast<size_t>(std::min(cfg.numPositions, cfg.maxGames)));
+
+  std::vector<uint8_t> batchFound(HARVEST_BATCH_GAMES, 0U);
+  std::vector<das::DigState20> batchStates(HARVEST_BATCH_GAMES);
+
+  const int poolThreads = std::max(1, std::min(cfg.threads, cfg.maxGames));
+  das::detail::PersistentWorkerPool pool(poolThreads);
+  std::vector<das::Ply3ReentryScratchV3_20> workerScratch(static_cast<size_t>(poolThreads));
+  int64_t gamesRun = 0;
+
+  for (int64_t batchStart = 0; batchStart < static_cast<int64_t>(cfg.maxGames)
+                               && static_cast<int>(harvested.size()) < cfg.numPositions;) {
+    const int remainingTargets = cfg.numPositions - static_cast<int>(harvested.size());
+    const int64_t remainingGames = static_cast<int64_t>(cfg.maxGames) - batchStart;
+    int desiredBatch = HARVEST_BATCH_GAMES;
+    if (remainingTargets < 32) {
+      desiredBatch = std::clamp(remainingTargets * 4, 16, HARVEST_BATCH_GAMES);
+    }
+    const int batchCount =
+        static_cast<int>(std::min<int64_t>(static_cast<int64_t>(desiredBatch), remainingGames));
+    std::fill(batchFound.begin(), batchFound.begin() + batchCount, 0U);
+
+    std::atomic<int> nextBi{0};
+    pool.run([&](int tid) {
+      das::Ply3ReentryScratchV3_20 &ply3Scratch = workerScratch[static_cast<size_t>(tid)];
+      for (;;) {
+        const int bi = nextBi.fetch_add(1, std::memory_order_relaxed);
+        if (bi >= batchCount) {
+          break;
+        }
+        const int64_t g = batchStart + static_cast<int64_t>(bi);
+        das::Rng rng(cfg.seed + static_cast<uint64_t>(g) * 1009ULL);
+        das::Board20 board = das::Board20::empty();
+        int curPiece = rng.sampleOpeningPiece(rngMode);
+        int nextPiece = rng.sampleNextPiece(rngMode, curPiece);
+        int lines = 0;
+
+        for (int step = 0; step < 2000 && (cfg.maxLines <= 0 || lines < cfg.maxLines); ++step) {
+          const auto ch =
+              das::chooseHybridMove20(board, curPiece, nextPiece, gravity, gamma, &tb, &nn,
+                                      cfg.outMargin, rngMode, outCfg, discMode, inputSpeed);
+          if (!ch.found) {
+            break;
+          }
+          // Capture mid-game (step >= 1) triple-miss crises: allOut on ply 1, no ply-2 TB2
+          // re-entry for nextPiece, objectively playable (>= 2 legal moves + surviving nextPiece),
+          // and no bounded ply-3 TB3 re-entry. Gate cheap playability before ply-3 beam.
+          if (step >= 1
+              && !ch.anyPly1InTb
+              && ch.usedAllOutFallback
+              && ch.numLegalMoves >= 2U
+              && das::isPlayableDigStateV3_20(board, curPiece, nextPiece, gravity, inputSpeed)) {
+            const bool ply3Tb = das::hasPly3TbReentryV3_20(
+                board, curPiece, nextPiece, tb, &nn, gravity, inputSpeed, gamma, discMode, rngMode,
+                ply3BeamK1, ply3BeamK2, ply3Scratch);
+            if (!ply3Tb) {
+              das::DigState20 rec{};
+              std::memcpy(rec.rows, board.rows(), sizeof(rec.rows));
+              rec.curPiece = static_cast<int8_t>(curPiece);
+              rec.prevPiece = -1;
+              rec.nextPiece = static_cast<int8_t>(nextPiece);
+              rec.dasCharge = static_cast<int8_t>(das::DAS_MAX_CHARGE);
+              rec.lines = 0U;
+              rec.maxHeight = das::boardMaxHeight20(rec.rows);
+              rec.numHoles = das::countBoardHoles20(rec.rows);
+              rec.sourceGame = static_cast<uint32_t>(g);
+              batchStates[static_cast<size_t>(bi)] = rec;
+              batchFound[static_cast<size_t>(bi)] = 1U;
+              break;
+            }
+          }
+          lines += static_cast<int>(ch.linesCleared);
+          board = das::Board20::fromRows(ch.afterRows);
+          curPiece = nextPiece;
+          nextPiece = rng.sampleNextPiece(rngMode, curPiece);
+        }
+      }
+    });
+
+    for (int bi = 0; bi < batchCount && static_cast<int>(harvested.size()) < cfg.numPositions;
+         ++bi) {
+      ++gamesRun;
+      if (batchFound[static_cast<size_t>(bi)] != 0U) {
+        harvested.push_back(batchStates[static_cast<size_t>(bi)]);
+      }
+    }
+    batchStart += static_cast<int64_t>(batchCount);
+  }
+
+  if (harvested.empty()) {
+    fprintf(stderr, "Error: harvested 0 NB 0f dig states across %lld games\n",
+            static_cast<long long>(gamesRun));
+    return 1;
+  }
+
+  const das::DigDatasetHeaderV2 hdr =
+      das::makeDigDatasetHeaderV3(static_cast<uint32_t>(harvested.size()), tb.header(), cfg.seed);
+  std::string err;
+  if (!das::writeDigDataset(cfg.outPath, hdr, harvested, &err)) {
+    fprintf(stderr, "Error saving dig dataset: %s\n", err.c_str());
+    return 1;
+  }
+
+  const double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+  const std::string modeLabel = std::string("NB 0f ") + das::inputSpeedName(inputSpeed);
+  printHarvestSummary(modeLabel.c_str(), harvested, cfg.outPath, sec, gamesRun, cfg.seed);
+  if (static_cast<int>(harvested.size()) < cfg.numPositions) {
+    fprintf(stderr, "Warning: reached --max-games=%d with %zu/%d dig states (saved anyway)\n",
+            cfg.maxGames, harvested.size(), cfg.numPositions);
+    return 2;
+  }
+  return 0;
+}
+
+int runEvalV3(const das::DigDatasetHeaderV2 &hdr, const std::vector<das::DigState20> &states,
+              const das::IndexedDasTablebase &tb, const das::TinyDasNet *nn,
+              const das::NnSearchConfig20 &outCfg, const EvalCommonConfig &cfg) {
+  const auto t0 = std::chrono::steady_clock::now();
+  const int level = static_cast<int>(hdr.level);
+  const int gravity = das::getGravity20(level);
+  const das::InputSpeed inputSpeed = tb.inputSpeed();
+  const das::RngMode rngMode = static_cast<das::RngMode>(hdr.rngMode);
+  const double gamma = tb.gamma();
+  const das::DiscountMode discMode = tb.discountMode();
+  const auto disc = das::StepDiscountTable20::make(gamma, discMode);
+
+  const size_t nStates = states.size();
+  const size_t totalEpisodes = nStates * static_cast<size_t>(cfg.rolloutsPerState);
+
+  std::vector<DigEpisodeResult> results(totalEpisodes);
+  const int poolThreads = static_cast<int>(
+      std::max<size_t>(1, std::min<size_t>(static_cast<size_t>(cfg.threads), totalEpisodes)));
+  das::detail::PersistentWorkerPool pool(poolThreads);
+
+  const bool trackDoubleMiss = !cfg.nnOnly && outCfg.usesPly2HybridPath(/*hasTb=*/true);
+
+  std::atomic<size_t> nextEp{0};
+  pool.run([&](int /*tid*/) {
+    for (;;) {
+      const size_t ep = nextEp.fetch_add(1, std::memory_order_relaxed);
+      if (ep >= totalEpisodes) {
+        break;
+      }
+      const size_t si = ep / static_cast<size_t>(cfg.rolloutsPerState);
+      const size_t ri = ep % static_cast<size_t>(cfg.rolloutsPerState);
+      const auto &st = states[si];
+
+      const uint64_t epSeed = mixSeed64((cfg.evalSeed ^ EVAL_SEED_DOMAIN_XOR)
+                                        + static_cast<uint64_t>(si) * 1009ULL
+                                        + static_cast<uint64_t>(ri) * 1000003ULL);
+      das::Rng rng(epSeed);
+      das::Board20 board = das::Board20::fromRows(st.rows);
+      int curPiece = static_cast<int>(st.curPiece);
+      int nextPiece = static_cast<int>(st.nextPiece);
+
+      DigEpisodeResult res{};
+      double earnedNorm = 0.0;
+      double discSoFar = 1.0;
+
+      for (int step = 0; step < cfg.maxPieces; ++step) {
+        const auto ch = das::chooseHybridMove20(board, curPiece, nextPiece, gravity, gamma,
+                                                cfg.nnOnly ? nullptr : &tb, nn, cfg.outMargin,
+                                                rngMode, outCfg, discMode, inputSpeed);
+        if (!ch.found) {
+          res.status = DigOutcomeStatus::TopOut;
+          res.recoveryValue = earnedNorm;
+          break;
+        }
+        ++res.piecesPlayed;
+        if (!ch.anyPly1InTb) {
+          ++res.allOutMoves;
+          if (trackDoubleMiss && ch.usedAllOutFallback) {
+            ++res.ply2Moves;
+          }
+        }
+        if (ch.usedPly3) {
+          ++res.ply3Moves;
+        }
+
+        if (ch.linesCleared > 0) {
+          earnedNorm += discSoFar * das::REWARD_NORM_TETRIS[ch.linesCleared];
+          res.linesCleared += static_cast<int>(ch.linesCleared);
+        }
+        discSoFar *= disc.f[ch.linesCleared];
+        board = das::Board20::fromRows(ch.afterRows);
+
+        // Ground-truth recovery check strictly via authoritative V(b', nextPiece), reusing
+        // ch.afterKey (and skipping TB lookup when hybrid mode already proved !ch.chosenInTb).
+        float vAfterF = 0.0f;
+        bool inTbAfter = false;
+        if (ch.afterFitsKey && (cfg.nnOnly || ch.chosenInTb)) {
+          inTbAfter = tb.lookupPiece(ch.afterKey, nextPiece, vAfterF);
+        }
+
+        if (inTbAfter) {
+          res.anyTbHit = true;
+          const double vAfter = static_cast<double>(vAfterF);
+          if (vAfter >= cfg.recoveryThreshold) {
+            res.status = DigOutcomeStatus::Recovered;
+            res.recoveryValue = earnedNorm + discSoFar * vAfter;
+            break;
+          }
+        }
+
+        if (step + 1 == cfg.maxPieces) {
+          res.status = DigOutcomeStatus::Timeout;
+          const double cont = inTbAfter ? static_cast<double>(vAfterF) : 0.0;
+          res.recoveryValue = earnedNorm + discSoFar * cont;
+          break;
+        }
+
+        curPiece = nextPiece;
+        nextPiece = rng.sampleNextPiece(rngMode, curPiece);
+      }
+      results[ep] = res;
+    }
+  });
+
+  const double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+  const char *agentLabel = cfg.nnOnly ? "nn-only" : (nn != nullptr ? "tbnn-0f" : "tb-only");
+  std::string tag =
+      std::string(das::inputSpeedName(inputSpeed)) + ", ply=" + std::to_string(outCfg.ply);
+  if (outCfg.ply >= 3) {
+    tag += ", topK=" + std::to_string(outCfg.topK);
+  }
+  printEvalSummary(agentLabel, "nb-0f", level, rngMode, nStates, static_cast<size_t>(tb.size()),
+                   tb.gamma(), tb.discountMode(), nn, cfg, tag, results, sec,
+                   /*showNnbPlyStats=*/false, /*showNbDoubleMiss=*/trackDoubleMiss);
   return 0;
 }
 
@@ -1191,7 +1435,8 @@ int main(int argc, char **argv) {
     }
   }
 
-  // Detect stationary tablebase regime from --tb magic and explicitly reject SRTBS001 & SRTBV003.
+  // Detect stationary tablebase regime from --tb magic (SRTBV003, SRTBV004, or SRTBN002; rejects
+  // finite-horizon SRTBS001).
   const std::string tbMagic = das::peekFileMagic(tbPath);
   if (tbMagic.size() != 8U) {
     fprintf(stderr, "Error: cannot read 8-byte magic from --tb '%s'\n", tbPath.c_str());
@@ -1200,20 +1445,17 @@ int main(int argc, char **argv) {
   if (std::memcmp(tbMagic.data(), das::TABLEBASE_FH_MAGIC, 8) == 0) {
     fprintf(stderr,
             "Error: finite-horizon SRTBS001 tablebase is not supported by dig_benchmark_20row "
-            "(stationary SRTBV004 and SRTBN002 only)\n");
-    return 1;
-  }
-  if (std::memcmp(tbMagic.data(), das::TABLEBASE_V3_MAGIC, 8) == 0) {
-    fprintf(stderr, "Error: 0-frame SRTBV003 tablebase is not supported by dig_benchmark_20row "
-                    "(stationary SRTBV004 and SRTBN002 only)\n");
+            "(stationary SRTBV003, SRTBV004, and SRTBN002 only)\n");
     return 1;
   }
 
   const bool isNnbTb = (std::memcmp(tbMagic.data(), das::NNB_TB_MAGIC, 8) == 0);
   const bool isRtTb = (std::memcmp(tbMagic.data(), das::TABLEBASE_V4_MAGIC, 8) == 0);
-  if (!isNnbTb && !isRtTb) {
+  const bool isV3Tb = (std::memcmp(tbMagic.data(), das::TABLEBASE_V3_MAGIC, 8) == 0);
+  if (!isNnbTb && !isRtTb && !isV3Tb) {
     fprintf(stderr,
-            "Error: unsupported --tb magic in '%s' (expected stationary SRTBV004 or SRTBN002)\n",
+            "Error: unsupported --tb magic in '%s' (expected stationary SRTBV003, SRTBV004, or "
+            "SRTBN002)\n",
             tbPath.c_str());
     return 1;
   }
@@ -1357,7 +1599,11 @@ int main(int argc, char **argv) {
     return runEvalNnb(hdr, states, tb, nnPath.empty() ? nullptr : &nn, nnbOpts, ecfg);
   }
 
-  // Next-Box stationary RT mode (SRTBV004).
+  // Next-Box stationary modes (0-frame SRTBV003 or RT SRTBV004).
+  if (nnAgnostic) {
+    fprintf(stderr, "Error: --nn-agnostic is only supported with NNB SRTBN002\n");
+    return 1;
+  }
   if (hasPly2TopK) {
     fprintf(stderr, "Error: --allout-ply2-top-k is only supported with NNB SRTBN002\n");
     return 1;
@@ -1375,7 +1621,7 @@ int main(int argc, char **argv) {
   }
   if (mode == DigCliMode::Harvest) {
     if (!outCfg.usesPly2HybridPath(/*hasTb=*/true)) {
-      fprintf(stderr, "Error: NB RT --mode=harvest requires a ply-2 hybrid path (--out-ply=2, or "
+      fprintf(stderr, "Error: NB --mode=harvest requires a ply-2 hybrid path (--out-ply=2, or "
                       "--out-ply=3 with --out-ply3-mode=allout|risk)\n");
       return 1;
     }
@@ -1384,15 +1630,91 @@ int main(int argc, char **argv) {
       ply3K2 = 4;
     }
     if (ply3K1 <= 0 || ply3K2 <= 0) {
-      fprintf(stderr, "Error: NB RT --mode=harvest requires --allout-ply3-beam > 0x0\n");
+      fprintf(stderr, "Error: NB --mode=harvest requires --allout-ply3-beam > 0x0\n");
       return 1;
     }
   } else if (hasPly3Beam) {
-    fprintf(stderr, "Error: --allout-ply3-beam is only supported for NB RT in --mode=harvest\n");
+    fprintf(stderr, "Error: --allout-ply3-beam is only supported for NB in --mode=harvest\n");
     return 1;
   }
 
   std::string err;
+  if (isV3Tb) {
+    das::IndexedDasTablebase tb;
+    if (!tb.open(tbPath, &err)) {
+      fprintf(stderr, "Error loading --tb: %s\n", err.c_str());
+      return 1;
+    }
+    das::TinyDasNet nn;
+    if (!nnPath.empty()) {
+      if (!nn.loadForMode(nnPath, das::PlayMode::NextBox, &err)) {
+        fprintf(stderr, "Error loading --nn: %s\n", err.c_str());
+        return 1;
+      }
+      if (nn.isFiniteHorizon()) {
+        fprintf(stderr, "Error: --nn must be a stationary SRNNV001 net (got %s)\n",
+                nn.formatMagicTag());
+        return 1;
+      }
+      if (nn.rngMode != tb.rngMode()) {
+        fprintf(stderr, "Error: --nn rngMode (%s) does not match --tb rngMode (%s)\n",
+                das::rngModeName(nn.rngMode), das::rngModeName(tb.rngMode()));
+        return 1;
+      }
+      if (!das::nnLevelMatches(nn, tb.level())) {
+        fprintf(stderr, "Error: --nn trainedLevel (%u, fv=%u) does not match --tb level (%d)\n",
+                static_cast<unsigned>(nn.trainedLevel), nn.featureVersion, tb.level());
+        return 1;
+      }
+      if (nn.inputSpeed != tb.inputSpeed()) {
+        fprintf(stderr, "Error: --nn inputSpeed (%s) does not match --tb inputSpeed (%s)\n",
+                das::inputSpeedName(nn.inputSpeed), das::inputSpeedName(tb.inputSpeed()));
+        return 1;
+      }
+      if (nn.outDim != das::NUM_PIECES) {
+        fprintf(stderr, "Error: --nn outDim (%d) must be %d for SRTBV003 --tb\n", nn.outDim,
+                das::NUM_PIECES);
+        return 1;
+      }
+    }
+
+    if (mode == DigCliMode::Harvest) {
+      if (!hasMaxLines) {
+        maxLines = (tb.level() == 18) ? 130 : 100;
+      }
+      HarvestCommonConfig hcfg{};
+      hcfg.outPath = outPath;
+      hcfg.outMargin = outMargin;
+      hcfg.numPositions = numPositions;
+      hcfg.maxGames = maxGames;
+      hcfg.maxLines = maxLines;
+      hcfg.seed = seed;
+      hcfg.threads = threads;
+      return runHarvestV3(tb, nn, outCfg, ply3K1, ply3K2, hcfg);
+    }
+
+    das::DigDatasetHeaderV2 hdr{};
+    std::vector<das::DigState20> states;
+    if (!das::loadDigDataset(digPath, hdr, states, &err)) {
+      fprintf(stderr, "Error loading --dig: %s\n", err.c_str());
+      return 1;
+    }
+    if (!das::digDatasetHeaderMatchesV3Tb(hdr, tb.header(), &err)) {
+      fprintf(stderr, "Error: %s\n", err.c_str());
+      return 1;
+    }
+
+    EvalCommonConfig ecfg{};
+    ecfg.nnOnly = nnOnly;
+    ecfg.outMargin = outMargin;
+    ecfg.rolloutsPerState = rolloutsPerState;
+    ecfg.maxPieces = maxPieces;
+    ecfg.recoveryThreshold = recoveryThreshold;
+    ecfg.evalSeed = seed;
+    ecfg.threads = threads;
+    return runEvalV3(hdr, states, tb, nnPath.empty() ? nullptr : &nn, outCfg, ecfg);
+  }
+
   das::IndexedDasRtTablebase tb;
   if (!tb.open(tbPath, &err)) {
     fprintf(stderr, "Error loading --tb: %s\n", err.c_str());
@@ -1407,6 +1729,11 @@ int main(int argc, char **argv) {
     if (nn.isFiniteHorizon()) {
       fprintf(stderr, "Error: --nn must be a stationary SRNNV001 net (got %s)\n",
               nn.formatMagicTag());
+      return 1;
+    }
+    if (nn.inputSpeed != das::InputSpeed::Hz10) {
+      fprintf(stderr, "Error: --nn inputSpeed (%s) must be 10hz for SRTBV004 --tb\n",
+              das::inputSpeedName(nn.inputSpeed));
       return 1;
     }
     if (nn.rngMode != tb.rngMode()) {

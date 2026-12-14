@@ -1191,6 +1191,9 @@ inline bool validateFhPrefixInputs(const FhTbType &fhTb, const PrefixTbType *pre
     if (prefixNn->rngMode != fhTb.rngMode()) {
       return fail("prefixNn rngMode does not match FH tablebase");
     }
+    if (prefixNn->inputSpeed != InputSpeed::Hz10) {
+      return fail("prefixNn inputSpeed must be 10hz for FH RT tablebase");
+    }
     if (!nnSupportsDasBuckets(*prefixNn, fhTb.numDasBuckets())) {
       return fail("prefixNn outDim is incompatible with FH tablebase DAS buckets");
     }

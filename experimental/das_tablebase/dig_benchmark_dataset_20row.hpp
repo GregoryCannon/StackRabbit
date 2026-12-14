@@ -2,9 +2,10 @@
 #define DAS_TABLEBASE_DIG_BENCHMARK_DATASET_20ROW_HPP
 
 // Unified binary format (SRDIG002, with transparent read compatibility for legacy SRDIG001) and
-// shared crisis helpers for isolated 20-row "dig" crisis benchmark datasets covering both
-// stationary Next-Box reaction-time (SRTBV004) and No-Next-Box (SRTBN002) regimes. Stores raw 20x10
-// row bitmasks so arbitrary >=10-hole (!fitsKey) boards are preserved cleanly.
+// shared crisis helpers for isolated 20-row "dig" crisis benchmark datasets covering stationary
+// 0-frame Next-Box (SRTBV003, 10 Hz / 30 Hz), Next-Box reaction-time (SRTBV004), and No-Next-Box
+// (SRTBN002) regimes. Stores raw 20x10 row bitmasks so arbitrary >=10-hole (!fitsKey) boards are
+// preserved cleanly.
 
 #include "core_20row.hpp"
 #include "das_rt_move_gen.hpp"
@@ -30,6 +31,11 @@ inline constexpr uint32_t DIG_DATASET_V1_VERSION = 1U;
 inline constexpr uint32_t DIG_DATASET_V2_VERSION = 2U;
 inline constexpr uint64_t DIG_DATASET_MAX_STATES = 1000000ULL;
 inline constexpr int MAX_RT_PLY3_BEAM = 32;
+// Bit stored in DigDatasetHeaderV2::moveFlags when playMode == NextBox && numDasBuckets == 1
+// (0-frame SRTBV003) to tag 30 Hz input speed; strictly disjoint from TB_V4_MOVE_FLAGS_MASK.
+inline constexpr uint32_t DIG_V3_MOVE_FLAG_INPUT_30HZ = 1U << 4;
+static_assert((DIG_V3_MOVE_FLAG_INPUT_30HZ & TB_V4_MOVE_FLAGS_MASK) == 0U,
+              "DIG_V3_MOVE_FLAG_INPUT_30HZ must not overlap TB_V4_MOVE_FLAGS_MASK");
 
 // Legacy NNB-only header (SRDIG001, 48 bytes) retained for read compatibility.
 struct DigDatasetHeaderV1 {
@@ -57,8 +63,11 @@ struct DigState20V1 {
 static_assert(sizeof(DigState20V1) == 48, "DigState20V1 must be 48 bytes");
 
 // Unified stationary Dig Crisis Dataset header (SRDIG002, exact 72 bytes, zero padding).
-// NB RT move-search fields are zeroed for PlayMode::NoNextBox and validated against SRTBV004 for
-// PlayMode::NextBox.
+// Regime encoding by (playMode, numDasBuckets):
+//   - NoNextBox, numDasBuckets == 0: SRTBN002 (all RT move-search fields 0).
+//   - NextBox, numDasBuckets == 1: 0-frame SRTBV003 (timing fields 0; moveFlags holds only
+//     DIG_V3_MOVE_FLAG_INPUT_30HZ for 30 Hz or 0 for 10 Hz).
+//   - NextBox, numDasBuckets in {2, 3}: RT SRTBV004 (validated against TablebaseHeaderV4).
 struct DigDatasetHeaderV2 {
   char magic[8];                // "SRDIG002"
   uint32_t version;             // 2
@@ -67,12 +76,12 @@ struct DigDatasetHeaderV2 {
   uint32_t level;               // 18, 19, or 29
   uint32_t rngMode;             // RngMode (0 = Uniform, 1 = Nes)
   uint32_t discountMode;        // DiscountMode (0 = PerPiece, 1 = PerLine)
-  uint32_t reactionTimeFrames;  // 0 for NNB; 0..63 for NB RT
-  uint32_t numDasBuckets;       // 0 for NNB; 2 or 3 for NB RT
-  uint32_t moveFlags;           // 0 for NNB; TB_V4_MOVE_* mask for NB RT
-  uint32_t dpadGapFrames;       // 0 for NNB; 0..7 for NB RT
-  uint32_t rotGapFrames;        // 0 for NNB; 0..7 for NB RT
-  uint32_t quicktapDelayFrames; // 0 for NNB; 2..5 for NB RT
+  uint32_t reactionTimeFrames;  // 0 for NNB / 0f NB; 0..63 for NB RT
+  uint32_t numDasBuckets;       // 0 for NNB; 1 for 0f NB; 2 or 3 for NB RT
+  uint32_t moveFlags;           // 0 for NNB; DIG_V3_MOVE_FLAG_* for 0f NB; TB_V4_MOVE_* for NB RT
+  uint32_t dpadGapFrames;       // 0 for NNB / 0f NB; 0..7 for NB RT
+  uint32_t rotGapFrames;        // 0 for NNB / 0f NB; 0..7 for NB RT
+  uint32_t quicktapDelayFrames; // 0 for NNB / 0f NB; 2..5 for NB RT
   double gamma;                 // Discount factor in (0, 1]
   uint64_t harvestSeed;
 };
@@ -132,6 +141,39 @@ inline DigDatasetHeaderV2 makeDigDatasetHeaderNnb(uint32_t count, int level, Rng
   hdr.rngMode = static_cast<uint32_t>(rngMode);
   hdr.discountMode = static_cast<uint32_t>(discountMode);
   hdr.gamma = gamma;
+  hdr.harvestSeed = harvestSeed;
+  return hdr;
+}
+
+inline bool isDigDatasetV3Nb0f(const DigDatasetHeaderV2 &hdr) noexcept {
+  return static_cast<PlayMode>(hdr.playMode) == PlayMode::NextBox && hdr.numDasBuckets == 1U;
+}
+
+inline InputSpeed digDatasetInputSpeed(const DigDatasetHeaderV2 &hdr) noexcept {
+  return (isDigDatasetV3Nb0f(hdr) && (hdr.moveFlags & DIG_V3_MOVE_FLAG_INPUT_30HZ) != 0U)
+             ? InputSpeed::Hz30
+             : InputSpeed::Hz10;
+}
+
+inline DigDatasetHeaderV2 makeDigDatasetHeaderV3(uint32_t count, const TablebaseHeaderV3 &tbHdr,
+                                                 uint64_t harvestSeed) noexcept {
+  DigDatasetHeaderV2 hdr{};
+  std::memcpy(hdr.magic, DIG_DATASET_V2_MAGIC, sizeof(DIG_DATASET_V2_MAGIC));
+  hdr.version = DIG_DATASET_V2_VERSION;
+  hdr.count = count;
+  hdr.playMode = static_cast<uint32_t>(PlayMode::NextBox);
+  hdr.level = tbHdr.level;
+  hdr.rngMode = tbHdr.rngMode;
+  hdr.discountMode = static_cast<uint32_t>(((tbHdr.flags & TB_FLAG_DISCOUNT_PER_LINE) != 0U)
+                                               ? DiscountMode::PerLine
+                                               : DiscountMode::PerPiece);
+  hdr.reactionTimeFrames = 0U;
+  hdr.numDasBuckets = 1U;
+  hdr.moveFlags = ((tbHdr.flags & TB_FLAG_INPUT_30HZ) != 0U) ? DIG_V3_MOVE_FLAG_INPUT_30HZ : 0U;
+  hdr.dpadGapFrames = 0U;
+  hdr.rotGapFrames = 0U;
+  hdr.quicktapDelayFrames = 0U;
+  hdr.gamma = tbHdr.gamma;
   hdr.harvestSeed = harvestSeed;
   return hdr;
 }
@@ -236,9 +278,20 @@ inline bool validateDigDatasetHeaderV2(const DigDatasetHeaderV2 &hdr, uint64_t f
       && hdr.discountMode != static_cast<uint32_t>(DiscountMode::PerLine)) {
     return fail("Invalid SRDIG002 discountMode " + std::to_string(hdr.discountMode));
   }
-  if (!validateRtMoveHeaderFields(static_cast<PlayMode>(hdr.playMode), hdr.reactionTimeFrames,
-                                  hdr.numDasBuckets, hdr.moveFlags, hdr.dpadGapFrames,
-                                  hdr.rotGapFrames, hdr.quicktapDelayFrames, "SRDIG002", errOut)) {
+  if (isDigDatasetV3Nb0f(hdr)) {
+    if (hdr.reactionTimeFrames != 0U
+        || hdr.dpadGapFrames != 0U
+        || hdr.rotGapFrames != 0U
+        || hdr.quicktapDelayFrames != 0U) {
+      return fail("Non-zero RT timing fields in 0-frame NextBox SRDIG002 header");
+    }
+    if ((hdr.moveFlags & ~DIG_V3_MOVE_FLAG_INPUT_30HZ) != 0U) {
+      return fail("Unsupported moveFlags in 0-frame NextBox SRDIG002 header");
+    }
+  } else if (!validateRtMoveHeaderFields(static_cast<PlayMode>(hdr.playMode),
+                                         hdr.reactionTimeFrames, hdr.numDasBuckets, hdr.moveFlags,
+                                         hdr.dpadGapFrames, hdr.rotGapFrames,
+                                         hdr.quicktapDelayFrames, "SRDIG002", errOut)) {
     return false;
   }
   if (!std::isfinite(hdr.gamma) || !(hdr.gamma > 0.0 && hdr.gamma <= 1.0)) {
@@ -303,7 +356,7 @@ inline bool validateDigDatasetHeaderV1(const DigDatasetHeaderV1 &hdr, uint64_t f
 }
 
 inline bool validateDigState20(const DigState20 &s, PlayMode playMode, size_t idx,
-                               std::string *errOut = nullptr) {
+                               std::string *errOut = nullptr, uint32_t numDasBuckets = 0U) {
   auto fail = [&](const std::string &msg) {
     if (errOut != nullptr) {
       *errOut = msg;
@@ -340,7 +393,13 @@ inline bool validateDigState20(const DigState20 &s, PlayMode playMode, size_t id
     if (s.nextPiece < 0 || s.nextPiece >= NUM_PIECES) {
       return fail("Invalid nextPiece in NextBox SRDIG record " + std::to_string(idx));
     }
-    if (s.dasCharge < 0 || s.dasCharge > static_cast<int8_t>(DAS_MAX_CHARGE)) {
+    if (numDasBuckets == 1U) {
+      if (s.dasCharge != static_cast<int8_t>(DAS_MAX_CHARGE)) {
+        return fail("Invalid dasCharge in 0-frame NextBox SRDIG record "
+                    + std::to_string(idx)
+                    + " (expected 16)");
+      }
+    } else if (s.dasCharge < 0 || s.dasCharge > static_cast<int8_t>(DAS_MAX_CHARGE)) {
       return fail("Invalid dasCharge in NextBox SRDIG record " + std::to_string(idx));
     }
   }
@@ -357,6 +416,54 @@ inline bool validateDigState20(const DigState20 &s, PlayMode playMode, size_t id
                   + " row "
                   + std::to_string(r));
     }
+  }
+  return true;
+}
+
+// Validates that an SRDIG002 header matches an authoritative 0-frame SRTBV003 tablebase's
+// physical evaluation regime (playMode, numDasBuckets==1, level, rngMode, and inputSpeed).
+inline bool digDatasetHeaderMatchesV3Tb(const DigDatasetHeaderV2 &hdr,
+                                        const TablebaseHeaderV3 &tbHdr,
+                                        std::string *errOut = nullptr) {
+  auto fail = [&](const std::string &msg) {
+    if (errOut != nullptr) {
+      *errOut = msg;
+    }
+    return false;
+  };
+  if (static_cast<PlayMode>(hdr.playMode) != PlayMode::NextBox) {
+    return fail("Dig dataset playMode is NoNextBox, but --tb is NextBox SRTBV003");
+  }
+  if (hdr.numDasBuckets != 1U) {
+    return fail("Dig dataset numDasBuckets ("
+                + std::to_string(hdr.numDasBuckets)
+                + ") is not 0-frame SRTBV003 (expected 1)");
+  }
+  if (hdr.reactionTimeFrames != 0U
+      || hdr.dpadGapFrames != 0U
+      || hdr.rotGapFrames != 0U
+      || hdr.quicktapDelayFrames != 0U
+      || (hdr.moveFlags & ~DIG_V3_MOVE_FLAG_INPUT_30HZ) != 0U) {
+    return fail("Dig dataset has non-0-frame move-search fields incompatible with SRTBV003");
+  }
+  if (hdr.level != tbHdr.level) {
+    return fail("Dig dataset level ("
+                + std::to_string(hdr.level)
+                + ") does not match --tb level ("
+                + std::to_string(tbHdr.level)
+                + ")");
+  }
+  if (hdr.rngMode != tbHdr.rngMode) {
+    return fail("Dig dataset rngMode does not match --tb rngMode");
+  }
+  const InputSpeed tbSpeed =
+      ((tbHdr.flags & TB_FLAG_INPUT_30HZ) != 0U) ? InputSpeed::Hz30 : InputSpeed::Hz10;
+  if (digDatasetInputSpeed(hdr) != tbSpeed) {
+    return fail(std::string("Dig dataset inputSpeed (")
+                + inputSpeedName(digDatasetInputSpeed(hdr))
+                + ") does not match --tb inputSpeed ("
+                + inputSpeedName(tbSpeed)
+                + ")");
   }
   return true;
 }
@@ -417,7 +524,7 @@ inline bool writeDigDataset(const std::string &path, const DigDatasetHeaderV2 &h
   }
   const PlayMode mode = static_cast<PlayMode>(hdr.playMode);
   for (size_t i = 0; i < states.size(); ++i) {
-    if (!validateDigState20(states[i], mode, i, errOut)) {
+    if (!validateDigState20(states[i], mode, i, errOut, hdr.numDasBuckets)) {
       return false;
     }
   }
@@ -488,7 +595,7 @@ inline bool loadDigDataset(const std::string &path, DigDatasetHeaderV2 &hdrOut,
     const PlayMode mode = static_cast<PlayMode>(hdr.playMode);
     for (size_t i = 0; i < states.size(); ++i) {
       std::string recErr;
-      if (!validateDigState20(states[i], mode, i, &recErr)) {
+      if (!validateDigState20(states[i], mode, i, &recErr, hdr.numDasBuckets)) {
         return fail(recErr + " (" + path + ")");
       }
     }
@@ -896,6 +1003,198 @@ inline bool hasPly3TbReentryRt20(const Board20 &board, int curPiece, int nextPie
     }
   }
   return false;
+}
+
+// Objective 0-frame Next-Box (SRTBV003) non-instant-death filter:
+//   - current piece has >= 2 legal placements under (gravity, inputSpeed), AND
+//   - at least one legal ply-1 placement leaves `nextPiece` with >= 1 legal move.
+inline bool isPlayableDigStateV3_20(const Board20 &board, int curPiece, int nextPiece, int gravity,
+                                    InputSpeed inputSpeed = InputSpeed::Hz10) noexcept {
+  if (curPiece < 0 || curPiece >= NUM_PIECES || nextPiece < 0 || nextPiece >= NUM_PIECES) {
+    return false;
+  }
+  PlacementList pl;
+  findPlacements(board, curPiece, gravity, pl, inputSpeed);
+  if (pl.count < 2) {
+    return false;
+  }
+  uint16_t afterRows[BOARD_ROWS];
+  for (int i = 0; i < pl.count; ++i) {
+    applyPlacement20(board, curPiece, pl.data[i].rot, pl.data[i].x, pl.data[i].y, afterRows);
+    if (((afterRows[0] | afterRows[1] | afterRows[2]) & FULL_ROW_MASK) == 0U) {
+      return true;
+    }
+    const Board20 nextBoard = Board20::fromRows(afterRows);
+    if (hasAnyLegalMove(nextBoard, nextPiece, gravity, inputSpeed)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+// Heap-allocatable, cache-line-aligned per-thread scratch for bounded beam ply-3 0-frame
+// SRTBV003 TB-re-entry checks (eliminates cross-thread false sharing and keeps worker stack
+// frames well below 4 KB on macOS).
+struct alignas(128) Ply3ReentryScratchV3_20 {
+  struct BeamCand {
+    double score = 0.0;
+    int idx = 0;
+  };
+  BeamCand cands1[MAX_PLACEMENTS] = {};
+  BeamCand cands2[MAX_PLACEMENTS] = {};
+  PlacementList pl1{};
+  PlacementList pl2{};
+  PlacementList pl3{};
+  std::array<uint16_t, BOARD_ROWS> afterRows1[MAX_PLACEMENTS] = {};
+  uint8_t lc1[MAX_PLACEMENTS] = {};
+};
+
+// Pre-searched ply-3 TB-re-entry checker for 0-frame SRTBV003 reusing cached ply-1 post-lock
+// boards (`afterRows1`, `lc1Arr`). Short-circuits on the first ply-3 TB hit, distinguishing Tier 2
+// (double-miss with ply-3 TB3 re-entry) from Tier 3 (triple-miss).
+template <typename V3TbType>
+inline bool
+hasPly3TbReentryV3_20Presearched(int nextPiece, const V3TbType &tb, const TinyDasNet *nn,
+                                 int gravity, InputSpeed inputSpeed, double gamma,
+                                 DiscountMode discMode, RngMode rngMode, int k1, int k2,
+                                 int nMoves1, const std::array<uint16_t, BOARD_ROWS> *afterRows1,
+                                 const uint8_t *lc1Arr, Ply3ReentryScratchV3_20 &scratch) noexcept {
+  if (!tb.isLoaded()
+      || nextPiece < 0
+      || nextPiece >= NUM_PIECES
+      || k1 <= 0
+      || k2 <= 0
+      || nMoves1 <= 0
+      || nMoves1 > MAX_PLACEMENTS
+      || afterRows1 == nullptr
+      || lc1Arr == nullptr) {
+    return false;
+  }
+  const bool hasNn = (nn != nullptr
+                      && nn->isLoaded()
+                      && !nn->isFiniteHorizon()
+                      && nn->playMode == PlayMode::NextBox
+                      && nn->outDim == NUM_PIECES
+                      && nn->inputSpeed == inputSpeed);
+  const StepDiscountTable20 disc = StepDiscountTable20::make(gamma, discMode);
+
+  for (int i = 0; i < nMoves1; ++i) {
+    const uint8_t lc1 = lc1Arr[i];
+    double sc1 = REWARD_NORM_TETRIS[lc1];
+    if (hasNn && disc.f[lc1] != 0.0) {
+      const float v1 = nn->evalPiece(afterRows1[i].data(), nextPiece);
+      if (std::isfinite(v1) && v1 > 0.0f) {
+        sc1 += disc.f[lc1] * static_cast<double>(v1);
+      }
+    }
+    scratch.cands1[i] = {sc1, i};
+  }
+
+  const int keep1 = std::min(nMoves1, std::min(k1, MAX_RT_PLY3_BEAM));
+  auto cmpCand = [](const Ply3ReentryScratchV3_20::BeamCand &a,
+                    const Ply3ReentryScratchV3_20::BeamCand &b) noexcept {
+    return (a.score != b.score) ? (a.score > b.score) : (a.idx < b.idx);
+  };
+  if (keep1 < nMoves1) {
+    std::partial_sort(scratch.cands1, scratch.cands1 + keep1, scratch.cands1 + nMoves1, cmpCand);
+  } else {
+    std::sort(scratch.cands1, scratch.cands1 + nMoves1, cmpCand);
+  }
+
+  uint16_t after2[BOARD_ROWS];
+  uint16_t after3[BOARD_ROWS];
+  float nnRow[NUM_PIECES];
+  float tbVal = 0.0f;
+
+  for (int ci1 = 0; ci1 < keep1; ++ci1) {
+    const int idx1 = scratch.cands1[ci1].idx;
+    const Board20 b1 = Board20::fromRows(afterRows1[idx1].data());
+    findPlacements(b1, nextPiece, gravity, scratch.pl2, inputSpeed);
+    if (scratch.pl2.count <= 0) {
+      continue;
+    }
+
+    for (int j = 0; j < scratch.pl2.count; ++j) {
+      const CompactPlacement &m2 = scratch.pl2.data[j];
+      const uint8_t lc2 = applyPlacement20(b1, nextPiece, m2.rot, m2.x, m2.y, after2);
+      double sc2 = REWARD_NORM_TETRIS[lc2];
+      if (hasNn && disc.f[lc2] != 0.0) {
+        nn->evalAll(after2, nnRow);
+        double ev = 0.0;
+        for (int p3 = 0; p3 < NUM_PIECES; ++p3) {
+          const double prob = pieceTransitionProb(rngMode, nextPiece, p3);
+          if (prob > 0.0 && std::isfinite(nnRow[p3]) && nnRow[p3] > 0.0f) {
+            ev += prob * static_cast<double>(nnRow[p3]);
+          }
+        }
+        sc2 += disc.f[lc2] * ev;
+      }
+      scratch.cands2[j] = {sc2, j};
+    }
+
+    const int keep2 = std::min(scratch.pl2.count, std::min(k2, MAX_RT_PLY3_BEAM));
+    if (keep2 < scratch.pl2.count) {
+      std::partial_sort(scratch.cands2, scratch.cands2 + keep2, scratch.cands2 + scratch.pl2.count,
+                        cmpCand);
+    } else {
+      std::sort(scratch.cands2, scratch.cands2 + scratch.pl2.count, cmpCand);
+    }
+
+    for (int ci2 = 0; ci2 < keep2; ++ci2) {
+      const CompactPlacement &m2 = scratch.pl2.data[scratch.cands2[ci2].idx];
+      applyPlacement20(b1, nextPiece, m2.rot, m2.x, m2.y, after2);
+      const Board20 b2 = Board20::fromRows(after2);
+      const TuckSetupInfo tucks2 = computeTuckSetupInfo(b2);
+
+      for (int p3 = 0; p3 < NUM_PIECES; ++p3) {
+        if (pieceTransitionProb(rngMode, nextPiece, p3) <= 0.0) {
+          continue;
+        }
+        findPlacements(b2, tucks2, p3, gravity, scratch.pl3, inputSpeed);
+        for (int m = 0; m < scratch.pl3.count; ++m) {
+          const CompactPlacement &m3 = scratch.pl3.data[m];
+          const uint8_t lc3 = applyPlacement20(b2, p3, m3.rot, m3.x, m3.y, after3);
+          const int sr3 = (lc3 == 0) ? std::max(0, std::min(static_cast<int>(b2.topNonEmptyRow),
+                                                            static_cast<int>(m3.y)))
+                                     : 0;
+          BoardKey key3{};
+          if (encodeBoardKey(after3, key3, sr3) && tb.lookupPiece(key3, 0, tbVal)) {
+            return true;
+          }
+        }
+      }
+    }
+  }
+  return false;
+}
+
+template <typename V3TbType>
+inline bool hasPly3TbReentryV3_20(const Board20 &board, int curPiece, int nextPiece,
+                                  const V3TbType &tb, const TinyDasNet *nn, int gravity,
+                                  InputSpeed inputSpeed, double gamma, DiscountMode discMode,
+                                  RngMode rngMode, int k1, int k2,
+                                  Ply3ReentryScratchV3_20 &scratch) noexcept {
+  if (!tb.isLoaded()
+      || curPiece < 0
+      || curPiece >= NUM_PIECES
+      || nextPiece < 0
+      || nextPiece >= NUM_PIECES
+      || k1 <= 0
+      || k2 <= 0) {
+    return false;
+  }
+  findPlacements(board, curPiece, gravity, scratch.pl1, inputSpeed);
+  if (scratch.pl1.count <= 0 || scratch.pl1.count > MAX_PLACEMENTS) {
+    return false;
+  }
+  for (int i = 0; i < scratch.pl1.count; ++i) {
+    const CompactPlacement &p = scratch.pl1.data[i];
+    scratch.lc1[i] =
+        applyPlacement20(board, curPiece, p.rot, p.x, p.y, scratch.afterRows1[i].data());
+  }
+  return hasPly3TbReentryV3_20Presearched(nextPiece, tb, nn, gravity, inputSpeed, gamma, discMode,
+                                          rngMode, k1, k2, scratch.pl1.count, scratch.afterRows1,
+                                          scratch.lc1, scratch);
 }
 
 } // namespace das

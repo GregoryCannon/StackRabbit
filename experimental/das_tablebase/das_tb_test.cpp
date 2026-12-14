@@ -13390,7 +13390,13 @@ TEST_CASE("NNB Dig suite playability, SRDIG002/SRDIGT02 hostile guards, rollout 
     }
     {
       auto x = ds;
-      x.header.reserved0 = 1U;
+      x.header.reserved0[0] = 1U;
+      writeRawT(x);
+      checkHostilePreservesT();
+    }
+    {
+      auto x = ds;
+      x.header.inputSpeed = static_cast<uint8_t>(das::InputSpeed::Hz30);
       writeRawT(x);
       checkHostilePreservesT();
     }
@@ -15406,8 +15412,11 @@ TEST_CASE("SRDIGT03 finite-horizon Out-of-TB Bellman teacher: IO, labeling, term
 
     expectCorruptRejected("reserved1",
                           mutateHdr([](das::OutOfTbTeacherHeaderV3 &h) { h.reserved1 = 1U; }));
-    expectCorruptRejected("reserved0",
-                          mutateHdr([](das::OutOfTbTeacherHeaderV3 &h) { h.base.reserved0 = 1U; }));
+    expectCorruptRejected(
+        "reserved0", mutateHdr([](das::OutOfTbTeacherHeaderV3 &h) { h.base.reserved0[0] = 1U; }));
+    expectCorruptRejected("inputSpeed30Hz", mutateHdr([](das::OutOfTbTeacherHeaderV3 &h) {
+                            h.base.inputSpeed = static_cast<uint8_t>(das::InputSpeed::Hz30);
+                          }));
     expectCorruptRejected("gamma",
                           mutateHdr([](das::OutOfTbTeacherHeaderV3 &h) { h.base.gamma = 0.975; }));
     expectCorruptRejected("discountMode", mutateHdr([](das::OutOfTbTeacherHeaderV3 &h) {
@@ -17847,4 +17856,815 @@ TEST_CASE(
     CHECK(das::getLevelAfterLineClears20(28, 226, 4) == 29);
     CHECK(das::getLevelAfterLineClears20(28, 229, 1) == 29);
   }
+}
+
+TEST_CASE("SRTBV003 0-frame 10Hz/30Hz Out-of-TB Bellman teacher, relabeling, dig suite, and "
+          "training mix") {
+  const std::filesystem::path tmpDir =
+      std::filesystem::temp_directory_path() / "das_tb_test_v3_dig_teacher";
+  std::error_code ec;
+  std::filesystem::remove_all(tmpDir, ec);
+  std::filesystem::create_directories(tmpDir, ec);
+  std::string err;
+
+  // Build a tiny deterministic 30 Hz L19 SRTBV003 tablebase (only empty board + 1 clean board so
+  // most messy boards are out-of-TB, giving clean control over Tier 1/2/3 & Bellman exactness).
+  das::TablebaseHeaderV3 hdr30{};
+  std::memcpy(hdr30.magic, das::TABLEBASE_V3_MAGIC, 8);
+  hdr30.keyEncoding = das::KEY_ENCODING_K16_OPT2C;
+  hdr30.keyBytes = 16U;
+  hdr30.maxRows = das::BOARD_ROWS;
+  hdr30.maxHoles = das::KEY_MAX_HOLES;
+  hdr30.rngMode = static_cast<uint32_t>(das::RngMode::Nes);
+  hdr30.rewardMode = das::REWARD_MODE_NORM_TETRIS;
+  hdr30.level = 19U;
+  hdr30.lineCount = 0U;
+  hdr30.reactionTimeFrames = 0U;
+  hdr30.flags = das::TB_FLAG_DISCOUNT_PER_LINE | das::TB_FLAG_INPUT_30HZ;
+  hdr30.gamma = 0.975;
+
+  das::TablebaseHeaderV3 hdr10 = hdr30;
+  hdr10.flags = das::TB_FLAG_DISCOUNT_PER_LINE; // 10 Hz
+
+  das::TablebaseHeaderV4 hdrRt{};
+  std::memcpy(hdrRt.magic, das::TABLEBASE_V4_MAGIC, 8);
+  hdrRt.level = 19U;
+  hdrRt.rngMode = static_cast<uint32_t>(das::RngMode::Nes);
+  hdrRt.flags = das::TB_FLAG_DISCOUNT_PER_LINE;
+  hdrRt.gamma = 0.975;
+  hdrRt.reactionTimeFrames = 14U;
+  hdrRt.numDasBuckets = 2U;
+  hdrRt.moveFlags = das::TB_V4_MOVE_FLAGS_MASK;
+  hdrRt.dpadGapFrames = 1U;
+  hdrRt.rotGapFrames = 1U;
+  hdrRt.quicktapDelayFrames = 3U;
+
+  das::NnbTablebaseHeader hdrNnb{};
+  std::memcpy(hdrNnb.magic, das::NNB_TB_MAGIC, 8);
+  hdrNnb.level = 19U;
+  hdrNnb.rngMode = static_cast<uint32_t>(das::RngMode::Nes);
+  hdrNnb.flags = das::TB_FLAG_DISCOUNT_PER_LINE;
+  hdrNnb.gamma = 0.975;
+
+  // Construct two valid boards for the tiny TB: empty board + a flat 1-row-high-minus-well board.
+  uint16_t cleanRows[das::BOARD_ROWS] = {};
+  cleanRows[19] = 0x3FEU; // Row 19 filled except col 9
+  das::BoardKey kEmpty{};
+  REQUIRE(das::encodeBoardKey(das::Board20::empty().rows(), kEmpty));
+  das::BoardKey kClean{};
+  REQUIRE(das::encodeBoardKey(cleanRows, kClean));
+
+  std::vector<das::BoardKey> tbKeys = {kEmpty, kClean};
+  std::sort(tbKeys.begin(), tbKeys.end());
+  std::vector<double> tbVals(tbKeys.size() * das::NUM_PIECES, 0.0);
+  for (size_t i = 0; i < tbKeys.size(); ++i) {
+    const double baseV = (tbKeys[i] == kEmpty) ? 5.0 : 4.2;
+    for (int p = 0; p < das::NUM_PIECES; ++p) {
+      tbVals[i * das::NUM_PIECES + static_cast<size_t>(p)] = baseV + 0.1 * static_cast<double>(p);
+    }
+  }
+  hdr30.numBoards = tbKeys.size();
+  hdr30.emptyBoardValue = 5.3;
+  hdr10.numBoards = tbKeys.size();
+  hdr10.emptyBoardValue = 5.3;
+
+  const std::string tb30Path = (tmpDir / "tiny_l19_30hz.tb.bin").string();
+  REQUIRE(das::writeTablebaseV3(tb30Path, tbKeys, tbVals, hdr30, &err));
+  das::IndexedDasTablebase tb30;
+  REQUIRE(tb30.open(tb30Path, &err));
+  CHECK(tb30.inputSpeed() == das::InputSpeed::Hz30);
+
+  // Also write a second 30 Hz TB with gamma = 0.990 for cross-gamma relabel testing.
+  das::TablebaseHeaderV3 hdr30g990 = hdr30;
+  hdr30g990.gamma = 0.990;
+  std::vector<double> tbVals990(tbVals.size());
+  for (size_t i = 0; i < tbVals.size(); ++i) {
+    tbVals990[i] = tbVals[i] * 2.0;
+  }
+  const std::string tb30g990Path = (tmpDir / "tiny_l19_30hz_g990.tb.bin").string();
+  REQUIRE(das::writeTablebaseV3(tb30g990Path, tbKeys, tbVals990, hdr30g990, &err));
+  das::IndexedDasTablebase tb30g990;
+  REQUIRE(tb30g990.open(tb30g990Path, &err));
+
+  // Build deterministic constant-bias TinyDasNet (30 Hz and 10 Hz copies) so NN outputs are exact
+  // and analytically verifiable: output[p] = 2.0 + 0.15 * p.
+  auto makeConstNet = [&](das::InputSpeed speed) {
+    das::TinyDasNet net;
+    net.inDim = das::nnInputDimForFeatureVersion(das::NN_FEATURE_VERSION_V3);
+    net.h1 = 16;
+    net.h2 = 8;
+    net.outDim = das::NUM_PIECES;
+    net.featureVersion = das::NN_FEATURE_VERSION_V3;
+    net.trainedLevel = 19U;
+    net.playMode = das::PlayMode::NextBox;
+    net.rngMode = das::RngMode::Nes;
+    net.inputSpeed = speed;
+    net.params.assign(das::TinyDasNet::totalParams(net.inDim, net.h1, net.h2, net.outDim), 0.0f);
+    const size_t b3Off = static_cast<size_t>(net.inDim) * static_cast<size_t>(net.h1)
+                         + static_cast<size_t>(net.h1)
+                         + static_cast<size_t>(net.h1) * static_cast<size_t>(net.h2)
+                         + static_cast<size_t>(net.h2)
+                         + static_cast<size_t>(net.h2) * static_cast<size_t>(net.outDim);
+    for (int p = 0; p < das::NUM_PIECES; ++p) {
+      net.params[b3Off + static_cast<size_t>(p)] = 2.0f + 0.15f * static_cast<float>(p);
+    }
+    return net;
+  };
+  const das::TinyDasNet nn30 = makeConstNet(das::InputSpeed::Hz30);
+  const das::TinyDasNet nn10 = makeConstNet(das::InputSpeed::Hz10);
+
+  // 1. SRDIGT02 0-frame SRTBV003 header/payload round-trip + hostile & cross-speed/format guards.
+  {
+    CHECK(sizeof(das::OutOfTbTeacherHeaderV2) == 88U);
+    CHECK(offsetof(das::OutOfTbTeacherHeaderV2, inputSpeed) == 60U);
+
+    das::OutOfTbTeacherDataset ds{};
+    ds.header = das::makeOutOfTbTeacherHeaderV3(1U, 2U, hdr30, 60000123ULL);
+    CHECK(das::isOutOfTbTeacherV3Nb0f(ds.header));
+    CHECK(das::outOfTbTeacherInputSpeed(ds.header) == das::InputSpeed::Hz30);
+
+    das::OutOfTbTeacherDecisionRec d{};
+    d.rows[19] = 0x155U;
+    d.moveOffset = 0U;
+    d.moveCount = 2U;
+    d.curPiece = 0;
+    d.nextPiece = 3;
+    d.dasCharge = static_cast<int8_t>(das::DAS_MAX_CHARGE);
+    d.crisisTier = 2U;
+    d.sourceGame = 7U;
+    d.vParentBellman = 2.5f;
+    ds.decisions.push_back(d);
+
+    for (int k = 0; k < 2; ++k) {
+      das::OutOfTbTeacherMoveRec m{};
+      m.afterRows[19] = static_cast<uint16_t>(0x155U | (1U << k));
+      m.linesCleared = 0U;
+      m.flags = das::OUT_OF_TB_MOVE_FLAG_SUPERVISED;
+      m.endingDasBucket = 0U;
+      m.contBellman = 2.0f + 0.2f * static_cast<float>(k);
+      m.qBellman = m.contBellman;
+      ds.moves.push_back(m);
+    }
+
+    const std::string tPath = (tmpDir / "v3_30hz.teacher.bin").string();
+    REQUIRE(das::writeOutOfTbTeacherDataset(tPath, ds, &err));
+
+    das::OutOfTbTeacherDataset loaded{};
+    REQUIRE(das::loadOutOfTbTeacherDataset(tPath, loaded, &err));
+    CHECK(das::isOutOfTbTeacherV3Nb0f(loaded.header));
+    CHECK(das::outOfTbTeacherInputSpeed(loaded.header) == das::InputSpeed::Hz30);
+    CHECK(das::outOfTbTeacherHeaderMatchesV3Tb(loaded.header, hdr30, &err));
+    CHECK(das::outOfTbTeacherHeaderMatchesV3TbForRelabel(loaded.header, hdr30g990, &err));
+
+    // Cross-speed, cross-gamma, and cross-format rejections (including FH SRDIGT03 <-> SRTBV003).
+    CHECK(!das::outOfTbTeacherHeaderMatchesV3Tb(loaded.header, hdr10, &err));
+    CHECK(!das::outOfTbTeacherHeaderMatchesV3TbForRelabel(loaded.header, hdr10, &err));
+    CHECK(!das::outOfTbTeacherHeaderMatchesV3Tb(loaded.header, hdr30g990, &err));
+    CHECK(!das::outOfTbTeacherHeaderMatchesRtTb(loaded.header, hdrRt, &err));
+    CHECK(!das::outOfTbTeacherHeaderMatchesRtTbForRelabel(loaded.header, hdrRt, &err));
+    CHECK(!das::outOfTbTeacherHeaderMatchesNnbTb(loaded.header, hdrNnb, &err));
+    das::TablebaseHeaderFh hdrFh{};
+    std::memcpy(hdrFh.magic, das::TABLEBASE_FH_MAGIC, 8);
+    hdrFh.levelBand = 19U;
+    hdrFh.rngMode = static_cast<uint32_t>(das::RngMode::Nes);
+    hdrFh.numDasBuckets = 2U;
+    hdrFh.reactionTimeFrames = 14U;
+    hdrFh.moveFlags = das::TB_V4_MOVE_FLAGS_MASK;
+    hdrFh.dpadGapFrames = 1U;
+    hdrFh.rotGapFrames = 1U;
+    hdrFh.quicktapDelayFrames = 3U;
+    hdrFh.minLines = 210U;
+    hdrFh.maxLines = 229U;
+    hdrFh.terminalLines = 230U;
+    CHECK(!das::outOfTbTeacherHeaderMatchesFhTb(loaded, hdrFh, &err));
+    const das::OutOfTbTeacherHeaderV3 fhTeacherHdr =
+        das::makeOutOfTbTeacherHeaderFh(1U, 2U, hdrFh, 60000125ULL);
+    CHECK(!das::outOfTbTeacherHeaderMatchesV3Tb(fhTeacherHdr.base, hdr30, &err));
+    CHECK(!das::outOfTbTeacherHeaderMatchesV3TbForRelabel(fhTeacherHdr.base, hdr30, &err));
+
+    // 10 Hz SRTBV003 teacher round-trip & cross-speed rejection against 30 Hz TB.
+    das::OutOfTbTeacherDataset ds10 = ds;
+    ds10.header = das::makeOutOfTbTeacherHeaderV3(1U, 2U, hdr10, 60000124ULL);
+    const std::string t10Path = (tmpDir / "v3_10hz.teacher.bin").string();
+    REQUIRE(das::writeOutOfTbTeacherDataset(t10Path, ds10, &err));
+    das::OutOfTbTeacherDataset loaded10{};
+    REQUIRE(das::loadOutOfTbTeacherDataset(t10Path, loaded10, &err));
+    CHECK(das::outOfTbTeacherInputSpeed(loaded10.header) == das::InputSpeed::Hz10);
+    CHECK(das::outOfTbTeacherHeaderMatchesV3Tb(loaded10.header, hdr10, &err));
+    CHECK(!das::outOfTbTeacherHeaderMatchesV3Tb(loaded10.header, hdr30, &err));
+
+    // Hostile header / payload mutations must be rejected transactionally.
+    const std::string badPath = (tmpDir / "v3_bad.teacher.bin").string();
+    auto checkBadTeacher = [&](auto mutator) {
+      das::OutOfTbTeacherDataset bad = ds;
+      mutator(bad);
+      std::ofstream out(badPath, std::ios::binary | std::ios::trunc);
+      out.write(reinterpret_cast<const char *>(&bad.header), sizeof(bad.header));
+      out.write(reinterpret_cast<const char *>(bad.decisions.data()),
+                static_cast<std::streamsize>(bad.decisions.size() * sizeof(bad.decisions[0])));
+      out.write(reinterpret_cast<const char *>(bad.moves.data()),
+                static_cast<std::streamsize>(bad.moves.size() * sizeof(bad.moves[0])));
+      out.close();
+      das::OutOfTbTeacherDataset keep = loaded;
+      CHECK(!das::loadOutOfTbTeacherDataset(badPath, keep, &err));
+      CHECK(keep.decisions.size() == 1U);
+    };
+    checkBadTeacher([](auto &b) { b.header.inputSpeed = 2U; });
+    checkBadTeacher([](auto &b) { b.header.reserved0[1] = 1U; });
+    checkBadTeacher([](auto &b) { b.header.reactionTimeFrames = 1U; });
+    checkBadTeacher([](auto &b) { b.header.moveFlags = das::TB_V4_MOVE_TUCKS; });
+    checkBadTeacher([](auto &b) { b.header.rolloutCount = 8U; });
+    checkBadTeacher([](auto &b) { b.decisions[0].dasCharge = 10; });
+    checkBadTeacher([](auto &b) { b.moves[0].endingDasBucket = 1U; });
+  }
+
+  // 2. SRDIG002 0-frame SRTBV003 header/payload round-trip + hostile & cross-speed/format guards.
+  {
+    CHECK(sizeof(das::DigDatasetHeaderV2) == 72U);
+    das::DigState20 st{};
+    st.rows[19] = 0x2AAU;
+    st.curPiece = 1;
+    st.prevPiece = -1;
+    st.nextPiece = 4;
+    st.dasCharge = static_cast<int8_t>(das::DAS_MAX_CHARGE);
+    st.lines = 0U;
+    st.maxHeight = das::boardMaxHeight20(st.rows);
+    st.numHoles = das::countBoardHoles20(st.rows);
+    st.sourceGame = 12U;
+
+    const das::DigDatasetHeaderV2 dHdr30 = das::makeDigDatasetHeaderV3(1U, hdr30, 50000001ULL);
+    CHECK(das::isDigDatasetV3Nb0f(dHdr30));
+    CHECK(das::digDatasetInputSpeed(dHdr30) == das::InputSpeed::Hz30);
+    const std::string dig30Path = (tmpDir / "v3_30hz.dig.bin").string();
+    REQUIRE(das::writeDigDataset(dig30Path, dHdr30, {st}, &err));
+
+    das::DigDatasetHeaderV2 loadedHdr{};
+    std::vector<das::DigState20> loadedStates;
+    REQUIRE(das::loadDigDataset(dig30Path, loadedHdr, loadedStates, &err));
+    CHECK(das::digDatasetInputSpeed(loadedHdr) == das::InputSpeed::Hz30);
+    CHECK(das::digDatasetHeaderMatchesV3Tb(loadedHdr, hdr30, &err));
+    CHECK(!das::digDatasetHeaderMatchesV3Tb(loadedHdr, hdr10, &err));
+    CHECK(!das::digDatasetHeaderMatchesRtTb(loadedHdr, hdrRt, &err));
+
+    const std::string badDigPath = (tmpDir / "v3_bad.dig.bin").string();
+    auto checkBadDig = [&](das::DigDatasetHeaderV2 bh, das::DigState20 bs) {
+      std::ofstream out(badDigPath, std::ios::binary | std::ios::trunc);
+      out.write(reinterpret_cast<const char *>(&bh), sizeof(bh));
+      out.write(reinterpret_cast<const char *>(&bs), sizeof(bs));
+      out.close();
+      das::DigDatasetHeaderV2 tmpH{};
+      std::vector<das::DigState20> tmpS;
+      CHECK(!das::loadDigDataset(badDigPath, tmpH, tmpS, &err));
+    };
+    {
+      auto bh = dHdr30;
+      bh.moveFlags |= das::TB_V4_MOVE_SLOW_TAPS; // RT bit forbidden on 0f V3
+      checkBadDig(bh, st);
+    }
+    {
+      auto bh = dHdr30;
+      bh.reactionTimeFrames = 14U;
+      checkBadDig(bh, st);
+    }
+    {
+      auto bh = das::makeDigDatasetHeaderRt(1U, hdrRt, 50000002ULL);
+      bh.moveFlags |= das::DIG_V3_MOVE_FLAG_INPUT_30HZ; // 30 Hz bit forbidden on RT
+      checkBadDig(bh, st);
+    }
+    {
+      auto bs = st;
+      bs.dasCharge = 8; // Must be 16 for 0-frame SRTBV003
+      checkBadDig(dHdr30, bs);
+    }
+  }
+
+  // 3. Exact labelDecisionV3Bellman20 parity vs independent brute-force 2-ply & 3-ply Bellman,
+  //    plus cross-speed NN rejection, allOutMargin vs outMargin, and HybridMoveChoice20 metadata.
+  {
+    // Board with 1 hole at bottom (not in TB; 2-ply can clear/stay out-of-TB or re-enter).
+    uint16_t messyRows[das::BOARD_ROWS] = {};
+    messyRows[19] = 0x1FBU; // row 19 with 2 gaps (not in TB)
+    messyRows[18] = 0x1F0U; // cover one gap -> hole (out of TB)
+    const das::Board20 messyBoard = das::Board20::fromRows(messyRows);
+    const int curPiece = 2;  // L
+    const int nextPiece = 0; // I
+
+    CHECK(das::isPlayableDigStateV3_20(messyBoard, curPiece, nextPiece, das::GRAVITY_L19,
+                                       das::InputSpeed::Hz30));
+
+    const auto hyb = das::chooseHybridMove20(messyBoard, curPiece, nextPiece, das::GRAVITY_L19,
+                                             tb30.gamma(), &tb30, &nn30, 0.15, das::RngMode::Nes,
+                                             das::NnSearchConfig20::ply2(), tb30.discountMode(),
+                                             das::InputSpeed::Hz30);
+    CHECK(hyb.found);
+    CHECK(!hyb.anyPly1InTb);
+    CHECK(hyb.numLegalMoves >= 2U);
+
+    das::V3BellmanLabelScratch sc;
+    das::OutOfTbTeacherDecisionRec rec1{};
+    std::vector<das::OutOfTbTeacherMoveRec> moves1;
+
+    // Cross-speed NN (10 Hz net with 30 Hz TB) must fail cleanly.
+    CHECK(!das::labelDecisionV3Bellman20(messyBoard, curPiece, nextPiece, /*crisisTier=*/1U, 42U,
+                                         tb30, nn10, /*outMargin=*/0.10, /*tier2Ply3K2=*/0, sc,
+                                         rec1, moves1, /*allOutMargin=*/0.25));
+
+    // Exact 1-step Bellman (Tier 1, outMargin=0.10, allOutMargin=0.25) vs brute-force reference.
+    REQUIRE(das::labelDecisionV3Bellman20(messyBoard, curPiece, nextPiece, /*crisisTier=*/1U, 42U,
+                                          tb30, nn30, /*outMargin=*/0.10, /*tier2Ply3K2=*/0, sc,
+                                          rec1, moves1, /*allOutMargin=*/0.25));
+    CHECK(rec1.moveCount == static_cast<uint16_t>(moves1.size()));
+    CHECK(rec1.dasCharge == static_cast<int8_t>(das::DAS_MAX_CHARGE));
+
+    das::PlacementList pl1;
+    das::findPlacements(messyBoard, curPiece, das::GRAVITY_L19, pl1, das::InputSpeed::Hz30);
+    REQUIRE(static_cast<int>(moves1.size()) == pl1.count);
+
+    const das::StepDiscountTable20 disc =
+        das::StepDiscountTable20::make(tb30.gamma(), tb30.discountMode());
+    bool refAnyHit = false;
+    std::vector<double> refContG(static_cast<size_t>(pl1.count), 0.0);
+    std::vector<double> refContU(static_cast<size_t>(pl1.count), 0.0);
+    for (int i = 0; i < pl1.count; ++i) {
+      uint16_t a1[das::BOARD_ROWS];
+      const uint8_t lc1 = das::applyPlacement20(messyBoard, curPiece, pl1.data[i].rot,
+                                                pl1.data[i].x, pl1.data[i].y, a1);
+      (void)lc1;
+      const das::Board20 b1 = das::Board20::fromRows(a1);
+      das::PlacementList pl2;
+      das::findPlacements(b1, nextPiece, das::GRAVITY_L19, pl2, das::InputSpeed::Hz30);
+      double bestG = 0.0, bestU = 0.0;
+      for (int j = 0; j < pl2.count; ++j) {
+        uint16_t a2[das::BOARD_ROWS];
+        const uint8_t lc2 =
+            das::applyPlacement20(b1, nextPiece, pl2.data[j].rot, pl2.data[j].x, pl2.data[j].y, a2);
+        das::BoardKey k2{};
+        float tbRow2[das::NUM_PIECES];
+        double qG = das::REWARD_NORM_TETRIS[lc2];
+        double qU = das::REWARD_NORM_TETRIS[lc2];
+        if (das::encodeBoardKey(a2, k2) && tb30.lookup(k2, tbRow2)) {
+          refAnyHit = true;
+          double ev = 0.0;
+          for (int p3 = 0; p3 < das::NUM_PIECES; ++p3) {
+            ev += das::pieceTransitionProb(das::RngMode::Nes, nextPiece, p3)
+                  * std::max(0.0, static_cast<double>(tbRow2[p3]));
+          }
+          qG += disc.f[lc2] * ev;
+          qU = qG;
+        } else {
+          float nnRow[das::NUM_PIECES];
+          nn30.evalAll(a2, nnRow);
+          double evG = 0.0, evU = 0.0;
+          const das::Board20 b2 = das::Board20::fromRows(a2);
+          for (int p3 = 0; p3 < das::NUM_PIECES; ++p3) {
+            if (!das::hasAnyLegalMove(b2, p3, das::GRAVITY_L19, das::InputSpeed::Hz30)) {
+              continue;
+            }
+            const double pr = das::pieceTransitionProb(das::RngMode::Nes, nextPiece, p3);
+            evG += pr * std::max(0.0, static_cast<double>(nnRow[p3]) - 0.10);
+            evU += pr * std::max(0.0, static_cast<double>(nnRow[p3]) - 0.25);
+          }
+          qG += disc.f[lc2] * evG;
+          qU += disc.f[lc2] * evU;
+        }
+        bestG = std::max(bestG, qG);
+        bestU = std::max(bestU, qU);
+      }
+      refContG[static_cast<size_t>(i)] = bestG;
+      refContU[static_cast<size_t>(i)] = bestU;
+    }
+    CHECK(!refAnyHit); // Verify this test exercises the allOutMargin channel!
+    for (int i = 0; i < pl1.count; ++i) {
+      const double expectedCont =
+          refAnyHit ? refContG[static_cast<size_t>(i)] : refContU[static_cast<size_t>(i)];
+      CHECK(std::abs(static_cast<double>(moves1[static_cast<size_t>(i)].contBellman) - expectedCont)
+            < 1e-4);
+    }
+
+    // 2-step beam Bellman (Tier 3, k2=2) exact brute-force parity check.
+    das::OutOfTbTeacherDecisionRec rec3{};
+    std::vector<das::OutOfTbTeacherMoveRec> moves3;
+    REQUIRE(das::labelDecisionV3Bellman20(messyBoard, curPiece, nextPiece, /*crisisTier=*/3U, 43U,
+                                          tb30, nn30, /*outMargin=*/0.10, /*tier2Ply3K2=*/2, sc,
+                                          rec3, moves3, /*allOutMargin=*/0.20));
+    REQUIRE(moves3.size() == moves1.size());
+    CHECK(rec3.vParentBellman > 0.0f);
+    {
+      // Independent brute-force 2-step beam (k2=2) verification on all ply-1 moves.
+      bool ref2AnyHit = false;
+      std::vector<double> ref2G(static_cast<size_t>(pl1.count), 0.0);
+      std::vector<double> ref2U(static_cast<size_t>(pl1.count), 0.0);
+      for (int i = 0; i < pl1.count; ++i) {
+        uint16_t a1[das::BOARD_ROWS];
+        das::applyPlacement20(messyBoard, curPiece, pl1.data[i].rot, pl1.data[i].x, pl1.data[i].y,
+                              a1);
+        const das::Board20 b1 = das::Board20::fromRows(a1);
+        das::PlacementList pl2;
+        das::findPlacements(b1, nextPiece, das::GRAVITY_L19, pl2, das::InputSpeed::Hz30);
+        struct Cand {
+          double sc;
+          int j;
+          uint8_t lc2;
+          std::array<uint16_t, das::BOARD_ROWS> a2;
+        };
+        std::vector<Cand> outCands;
+        double bestG = 0.0, bestU = 0.0;
+        for (int j = 0; j < pl2.count; ++j) {
+          std::array<uint16_t, das::BOARD_ROWS> a2{};
+          const uint8_t lc2 = das::applyPlacement20(b1, nextPiece, pl2.data[j].rot, pl2.data[j].x,
+                                                    pl2.data[j].y, a2.data());
+          float nnRow[das::NUM_PIECES];
+          nn30.evalAll(a2.data(), nnRow);
+          double ev = 0.0;
+          const das::Board20 b2 = das::Board20::fromRows(a2.data());
+          for (int p3 = 0; p3 < das::NUM_PIECES; ++p3) {
+            if (das::hasAnyLegalMove(b2, p3, das::GRAVITY_L19, das::InputSpeed::Hz30)) {
+              ev += das::pieceTransitionProb(das::RngMode::Nes, nextPiece, p3)
+                    * std::max(0.0, static_cast<double>(nnRow[p3]));
+            }
+          }
+          outCands.push_back({das::REWARD_NORM_TETRIS[lc2] + disc.f[lc2] * ev, j, lc2, a2});
+        }
+        std::sort(outCands.begin(), outCands.end(), [](const Cand &x, const Cand &y) {
+          return (x.sc != y.sc) ? (x.sc > y.sc) : (x.j < y.j);
+        });
+        const size_t keep = std::min<size_t>(2U, outCands.size());
+        for (size_t cj = 0; cj < keep; ++cj) {
+          const auto &c2 = outCands[cj];
+          const das::Board20 b2 = das::Board20::fromRows(c2.a2.data());
+          double exp3G = 0.0, exp3U = 0.0;
+          for (int p3 = 0; p3 < das::NUM_PIECES; ++p3) {
+            const double pr = das::pieceTransitionProb(das::RngMode::Nes, nextPiece, p3);
+            if (pr <= 0.0) {
+              continue;
+            }
+            das::PlacementList pl3;
+            das::findPlacements(b2, p3, das::GRAVITY_L19, pl3, das::InputSpeed::Hz30);
+            double b3G = 0.0, b3U = 0.0;
+            for (int m = 0; m < pl3.count; ++m) {
+              uint16_t a3[das::BOARD_ROWS];
+              const uint8_t lc3 =
+                  das::applyPlacement20(b2, p3, pl3.data[m].rot, pl3.data[m].x, pl3.data[m].y, a3);
+              das::BoardKey k3{};
+              float tbRow3[das::NUM_PIECES];
+              double q3G = das::REWARD_NORM_TETRIS[lc3];
+              double q3U = das::REWARD_NORM_TETRIS[lc3];
+              if (das::encodeBoardKey(a3, k3) && tb30.lookup(k3, tbRow3)) {
+                ref2AnyHit = true;
+                double ev3 = 0.0;
+                for (int p4 = 0; p4 < das::NUM_PIECES; ++p4) {
+                  ev3 += das::pieceTransitionProb(das::RngMode::Nes, p3, p4)
+                         * std::max(0.0, static_cast<double>(tbRow3[p4]));
+                }
+                q3G += disc.f[lc3] * ev3;
+                q3U = q3G;
+              } else {
+                float nnRow3[das::NUM_PIECES];
+                nn30.evalAll(a3, nnRow3);
+                const das::Board20 b3 = das::Board20::fromRows(a3);
+                double ev3G = 0.0, ev3U = 0.0;
+                for (int p4 = 0; p4 < das::NUM_PIECES; ++p4) {
+                  if (!das::hasAnyLegalMove(b3, p4, das::GRAVITY_L19, das::InputSpeed::Hz30)) {
+                    continue;
+                  }
+                  const double pr4 = das::pieceTransitionProb(das::RngMode::Nes, p3, p4);
+                  ev3G += pr4 * std::max(0.0, static_cast<double>(nnRow3[p4]) - 0.10);
+                  ev3U += pr4 * std::max(0.0, static_cast<double>(nnRow3[p4]) - 0.20);
+                }
+                q3G += disc.f[lc3] * ev3G;
+                q3U += disc.f[lc3] * ev3U;
+              }
+              b3G = std::max(b3G, q3G);
+              b3U = std::max(b3U, q3U);
+            }
+            exp3G += pr * b3G;
+            exp3U += pr * b3U;
+          }
+          bestG = std::max(bestG, das::REWARD_NORM_TETRIS[c2.lc2] + disc.f[c2.lc2] * exp3G);
+          bestU = std::max(bestU, das::REWARD_NORM_TETRIS[c2.lc2] + disc.f[c2.lc2] * exp3U);
+        }
+        ref2G[static_cast<size_t>(i)] = bestG;
+        ref2U[static_cast<size_t>(i)] = bestU;
+      }
+      for (int i = 0; i < pl1.count; ++i) {
+        const double expC =
+            ref2AnyHit ? ref2G[static_cast<size_t>(i)] : ref2U[static_cast<size_t>(i)];
+        CHECK(std::abs(static_cast<double>(moves3[static_cast<size_t>(i)].contBellman) - expC)
+              < 1e-4);
+      }
+    }
+
+    // 3b. Mixed IN/OUT decision-wide uniform margin flip (anyDecisionHitTb == true):
+    //     Row 19 has 4-cell gap [0..3], so placing I-piece horizontally clears row 19 -> kEmpty
+    //     (in-TB!), while placing I vertically stays out-of-TB. ALL out-of-TB siblings must use
+    //     `outMargin` (0.10), NOT `allOutMargin` (0.80).
+    {
+      uint16_t gap4Rows[das::BOARD_ROWS] = {};
+      gap4Rows[19] = 0x3F0U; // bits 4..9 filled, bits 0..3 open -> I-piece clears to kEmpty
+      const das::Board20 gap4Board = das::Board20::fromRows(gap4Rows);
+      das::OutOfTbTeacherDecisionRec recMixA{}, recMixB{};
+      std::vector<das::OutOfTbTeacherMoveRec> movesMixA, movesMixB;
+      REQUIRE(das::labelDecisionV3Bellman20(gap4Board, /*cur=I*/ 0, /*next=O*/ 1, /*tier=*/1U, 10U,
+                                            tb30, nn30, /*outMargin=*/0.10, /*k2=*/0, sc, recMixA,
+                                            movesMixA, /*allOutMargin=*/0.80));
+      REQUIRE(das::labelDecisionV3Bellman20(gap4Board, /*cur=I*/ 0, /*next=O*/ 1, /*tier=*/1U, 10U,
+                                            tb30, nn30, /*outMargin=*/0.10, /*k2=*/0, sc, recMixB,
+                                            movesMixB, /*allOutMargin=*/0.10));
+      REQUIRE(movesMixA.size() == movesMixB.size());
+      bool sawInTb = false;
+      bool sawOutTb = false;
+      for (size_t i = 0; i < movesMixA.size(); ++i) {
+        if ((movesMixA[i].flags & das::OUT_OF_TB_MOVE_FLAG_IN_TB) != 0U) {
+          sawInTb = true;
+        } else {
+          sawOutTb = true;
+        }
+        // Because at least one sibling hit TB, changing allOutMargin (0.80 vs 0.10) must not
+        // change ANY sibling move's contBellman.
+        CHECK(std::abs(movesMixA[i].contBellman - movesMixB[i].contBellman) < 1e-6f);
+      }
+      CHECK(sawInTb);
+      CHECK(sawOutTb);
+
+      // Classify on gap4Board must report tier=0 with outSkippedInTb=true.
+      bool skippedInTb = false;
+      CHECK(das::classifyOutOfTbCrisisTierV3_20(gap4Board, 0, 1, tb30, nn30, 4, 4, sc, skippedInTb)
+            == 0U);
+      CHECK(skippedInTb);
+    }
+
+    // 3c. All 5 classifyOutOfTbCrisisTierV3_20 outcomes + incompatible NN fail-closed +
+    //     isPlayableDigStateV3_20 negative cases + OUT_OF_TB_MOVE_FLAG_TERMINAL ply-1 child.
+    {
+      // Build a custom TB whose keys are explicitly chosen at exact ply-2 and ply-3 distances
+      // from `messyBoard` (cur=2 J, next=0 T) so we cleanly exercise Tier 1, Tier 2, and Tier 3!
+      uint16_t a1[das::BOARD_ROWS], a2[das::BOARD_ROWS], a3[das::BOARD_ROWS];
+      das::applyPlacement20(messyBoard, curPiece, pl1.data[0].rot, pl1.data[0].x, pl1.data[0].y,
+                            a1);
+      const das::Board20 b1 = das::Board20::fromRows(a1);
+      das::PlacementList pl2;
+      das::findPlacements(b1, nextPiece, das::GRAVITY_L19, pl2, das::InputSpeed::Hz30);
+      REQUIRE(pl2.count > 0);
+      das::applyPlacement20(b1, nextPiece, pl2.data[0].rot, pl2.data[0].x, pl2.data[0].y, a2);
+      das::BoardKey kPly2{};
+      REQUIRE(das::encodeBoardKey(a2, kPly2));
+
+      const das::Board20 b2 = das::Board20::fromRows(a2);
+      das::PlacementList pl3;
+      const int p3Piece = 3; // J (reachable after I under NES RNG)
+      das::findPlacements(b2, p3Piece, das::GRAVITY_L19, pl3, das::InputSpeed::Hz30);
+      REQUIRE(pl3.count > 0);
+      das::applyPlacement20(b2, p3Piece, pl3.data[0].rot, pl3.data[0].x, pl3.data[0].y, a3);
+      das::BoardKey kPly3{};
+      REQUIRE(das::encodeBoardKey(a3, kPly3));
+
+      auto makeSingleKeyTb = [&](das::BoardKey key, const std::string &name) {
+        std::vector<das::BoardKey> ks = {key};
+        std::vector<double> vs(das::NUM_PIECES, 3.0);
+        das::TablebaseHeaderV3 h = hdr30;
+        h.numBoards = 1U;
+        h.emptyBoardValue = das::MISSING_BOARD_VALUE;
+        const std::string p = (tmpDir / name).string();
+        REQUIRE(das::writeTablebaseV3(p, ks, vs, h, &err));
+        das::IndexedDasTablebase t;
+        REQUIRE(t.open(p, &err));
+        return t;
+      };
+      const das::IndexedDasTablebase tbPly2 = makeSingleKeyTb(kPly2, "tb_tier1.tb.bin");
+      const das::IndexedDasTablebase tbPly3 = makeSingleKeyTb(kPly3, "tb_tier2.tb.bin");
+
+      bool skipTb = false;
+      // Tier 1: ply-2 re-entry.
+      CHECK(das::classifyOutOfTbCrisisTierV3_20(messyBoard, curPiece, nextPiece, tbPly2, nn30, 4, 4,
+                                                sc, skipTb)
+            == 1U);
+      CHECK(!skipTb);
+      // Tier 2: double-miss with ply-3 re-entry (use wide beam k1=k2=32 to guarantee reaching a3).
+      CHECK(das::classifyOutOfTbCrisisTierV3_20(messyBoard, curPiece, nextPiece, tbPly3, nn30, 32,
+                                                32, sc, skipTb)
+            == 2U);
+      CHECK(!skipTb);
+      // Tier 3: triple-miss against tb30.
+      CHECK(das::classifyOutOfTbCrisisTierV3_20(messyBoard, curPiece, nextPiece, tb30, nn30, 4, 4,
+                                                sc, skipTb)
+            == 3U);
+      CHECK(!skipTb);
+      // Standalone classify with incompatible 10 Hz NN must fail closed (return 0U, !skipTb).
+      CHECK(das::classifyOutOfTbCrisisTierV3_20(messyBoard, curPiece, nextPiece, tbPly2, nn10, 4, 4,
+                                                sc, skipTb)
+            == 0U);
+      CHECK(!skipTb);
+
+      // Near-top-out board: < 2 legal moves -> unplayable & classify returns 0U with !skipTb.
+      uint16_t deadRows[das::BOARD_ROWS] = {};
+      for (int r = 0; r < das::BOARD_ROWS; ++r) {
+        deadRows[r] = 0x3FEU; // Only col 0 open across entire height -> O/T/I spawn-blocked!
+      }
+      const das::Board20 deadBoard = das::Board20::fromRows(deadRows);
+      CHECK(!das::isPlayableDigStateV3_20(deadBoard, /*cur=J*/ 3, /*next=Z*/ 6, das::GRAVITY_L19,
+                                          das::InputSpeed::Hz30));
+      CHECK(das::classifyOutOfTbCrisisTierV3_20(deadBoard, 3, 6, tb30, nn30, 4, 4, sc, skipTb)
+            == 0U);
+      CHECK(!skipTb);
+
+      // Instant-death ply-2 board: leave cols 0, 4, 5 open in rows 0..1 (0x3CE -> locking O in
+      // cols 4..5 does not clear rows 0..1 and plugs the spawn columns, killing nextPiece=O!).
+      uint16_t topTrapRows[das::BOARD_ROWS] = {};
+      for (int r = 0; r < das::BOARD_ROWS; ++r) {
+        topTrapRows[r] = (r <= 1) ? 0x3CEU : 0x3FEU;
+      }
+      const das::Board20 topTrapBoard = das::Board20::fromRows(topTrapRows);
+      // Check terminal ply-1 move labeling + partial legalMask on high-stack board.
+      das::OutOfTbTeacherDecisionRec recTerm{};
+      std::vector<das::OutOfTbTeacherMoveRec> movesTerm;
+      REQUIRE(das::labelDecisionV3Bellman20(topTrapBoard, /*cur=O*/ 1, /*next=O*/ 1, /*tier=*/1U,
+                                            11U, tb30, nn30, 0.10, 0, sc, recTerm, movesTerm,
+                                            0.10));
+      REQUIRE(!movesTerm.empty());
+      CHECK((movesTerm[0].flags & das::OUT_OF_TB_MOVE_FLAG_TERMINAL) != 0U);
+      CHECK(movesTerm[0].contBellman == 0.0f);
+      CHECK(!das::isPlayableDigStateV3_20(topTrapBoard, 1, 1, das::GRAVITY_L19,
+                                          das::InputSpeed::Hz30));
+    }
+
+    // 3d. HybridMoveChoice20::anyPly1InTb & numLegalMoves across ply=1/2/3, nn-only, and tb-only.
+    {
+      uint16_t gap4Rows[das::BOARD_ROWS] = {};
+      gap4Rows[19] = 0x3F0U;
+      const das::Board20 gap4Board = das::Board20::fromRows(gap4Rows);
+      das::PlacementList plGap;
+      das::findPlacements(gap4Board, 0, das::GRAVITY_L19, plGap, das::InputSpeed::Hz30);
+
+      // ply=1 in-TB
+      const auto h1In = das::chooseHybridMove20(
+          gap4Board, 0, 1, das::GRAVITY_L19, tb30.gamma(), &tb30, &nn30, 0.15, das::RngMode::Nes,
+          das::NnSearchConfig20::ply1(), tb30.discountMode(), das::InputSpeed::Hz30);
+      CHECK(h1In.found);
+      CHECK(h1In.anyPly1InTb);
+      CHECK(h1In.numLegalMoves == static_cast<uint16_t>(plGap.count));
+
+      // ply=1 all-out
+      const auto h1Out = das::chooseHybridMove20(messyBoard, curPiece, nextPiece, das::GRAVITY_L19,
+                                                 tb30.gamma(), &tb30, &nn30, 0.15,
+                                                 das::RngMode::Nes, das::NnSearchConfig20::ply1(),
+                                                 tb30.discountMode(), das::InputSpeed::Hz30);
+      CHECK(h1Out.found);
+      CHECK(!h1Out.anyPly1InTb);
+      CHECK(h1Out.numLegalMoves == static_cast<uint16_t>(pl1.count));
+
+      // ply=2 in-TB & TB-only (nn=nullptr)
+      const auto h2TbOnly = das::chooseHybridMove20(
+          gap4Board, 0, 1, das::GRAVITY_L19, tb30.gamma(), &tb30, nullptr, 0.15, das::RngMode::Nes,
+          das::NnSearchConfig20::ply2(), tb30.discountMode(), das::InputSpeed::Hz30);
+      CHECK(h2TbOnly.found);
+      CHECK(h2TbOnly.anyPly1InTb);
+      CHECK(h2TbOnly.numLegalMoves == static_cast<uint16_t>(plGap.count));
+
+      // nn-only (tb=nullptr)
+      const auto hNnOnly = das::chooseHybridMove20<das::IndexedDasTablebase>(
+          gap4Board, 0, 1, das::GRAVITY_L19, tb30.gamma(), nullptr, &nn30, 0.15, das::RngMode::Nes,
+          das::NnSearchConfig20::ply2(), tb30.discountMode(), das::InputSpeed::Hz30);
+      CHECK(hNnOnly.found);
+      CHECK(!hNnOnly.anyPly1InTb);
+      CHECK(hNnOnly.numLegalMoves == static_cast<uint16_t>(plGap.count));
+
+      // ply=3 Always, AllOut & Risk
+      const auto h3Always = das::chooseHybridMove20(
+          gap4Board, 0, 1, das::GRAVITY_L19, tb30.gamma(), &tb30, &nn30, 0.15, das::RngMode::Nes,
+          das::NnSearchConfig20::ply3(2, das::OutPly3Trigger::Always), tb30.discountMode(),
+          das::InputSpeed::Hz30);
+      CHECK(h3Always.found);
+      CHECK(h3Always.anyPly1InTb);
+      CHECK(h3Always.numLegalMoves == static_cast<uint16_t>(plGap.count));
+
+      const auto h3AllOut = das::chooseHybridMove20(
+          messyBoard, curPiece, nextPiece, das::GRAVITY_L19, tb30.gamma(), &tb30, &nn30, 0.15,
+          das::RngMode::Nes, das::NnSearchConfig20::ply3(2, das::OutPly3Trigger::AllOut),
+          tb30.discountMode(), das::InputSpeed::Hz30);
+      CHECK(h3AllOut.found);
+      CHECK(!h3AllOut.anyPly1InTb);
+      CHECK(h3AllOut.numLegalMoves == static_cast<uint16_t>(pl1.count));
+
+      const auto h3Risk = das::chooseHybridMove20(
+          gap4Board, 0, 1, das::GRAVITY_L19, tb30.gamma(), &tb30, &nn30, 0.15, das::RngMode::Nes,
+          das::NnSearchConfig20::ply3(2, das::OutPly3Trigger::Risk, 0, 0), tb30.discountMode(),
+          das::InputSpeed::Hz30);
+      CHECK(h3Risk.found);
+      CHECK(h3Risk.anyPly1InTb);
+      CHECK(h3Risk.numLegalMoves == static_cast<uint16_t>(plGap.count));
+    }
+
+    // 3e. 10 Hz vs 30 Hz physical move-gen divergence through labelDecisionV3Bellman20:
+    //     High tower (height 15) blocks 10 Hz lateral reach to the outer walls at L19 (g=2),
+    //     while 30 Hz reaches strictly more placements on the exact same board.
+    {
+      const std::string tb10Path = (tmpDir / "tiny_l19_10hz.tb.bin").string();
+      REQUIRE(das::writeTablebaseV3(tb10Path, tbKeys, tbVals, hdr10, &err));
+      das::IndexedDasTablebase tb10;
+      REQUIRE(tb10.open(tb10Path, &err));
+
+      uint16_t highRows[das::BOARD_ROWS] = {};
+      for (int r = 5; r < das::BOARD_ROWS; ++r) {
+        highRows[r] = 0x1F8U; // Center spire (height 15) forcing wide lateral clears to walls
+      }
+      const das::Board20 highBoard = das::Board20::fromRows(highRows);
+      das::OutOfTbTeacherDecisionRec r10{}, r30{};
+      std::vector<das::OutOfTbTeacherMoveRec> m10, m30;
+      REQUIRE(das::labelDecisionV3Bellman20(highBoard, /*cur=J*/ 3, /*next=Z*/ 6, 1U, 20U, tb10,
+                                            nn10, 0.10, 0, sc, r10, m10, 0.10));
+      REQUIRE(das::labelDecisionV3Bellman20(highBoard, /*cur=J*/ 3, /*next=Z*/ 6, 1U, 20U, tb30,
+                                            nn30, 0.10, 0, sc, r30, m30, 0.10));
+      CHECK(m30.size() > m10.size());
+    }
+
+    // 4. Relabel 1T == 4T bit-identical parity + cross-gamma relabeling + excludeKeys.
+    das::OutOfTbTeacherDataset srcDs{};
+    for (uint32_t g = 0; g < 6U; ++g) {
+      das::OutOfTbTeacherDecisionRec dr = rec1;
+      dr.rows[17] = static_cast<uint16_t>((g & 1U) ? 0x003U : 0x000U);
+      dr.rows[16] = static_cast<uint16_t>((g & 2U) ? 0x00CU : 0x000U);
+      dr.curPiece = static_cast<int8_t>(g % 7U);
+      dr.nextPiece = static_cast<int8_t>((g + 2U) % 7U);
+      dr.sourceGame = g;
+      dr.moveOffset = static_cast<uint32_t>(srcDs.moves.size());
+      dr.moveCount = static_cast<uint16_t>(moves1.size());
+      srcDs.decisions.push_back(dr);
+      srcDs.moves.insert(srcDs.moves.end(), moves1.begin(), moves1.end());
+    }
+    srcDs.header = das::makeOutOfTbTeacherHeaderV3(static_cast<uint32_t>(srcDs.decisions.size()),
+                                                   static_cast<uint32_t>(srcDs.moves.size()), hdr30,
+                                                   60000999ULL);
+
+    das::RelabelOutOfTbTeacherV3Config relCfg{};
+    relCfg.outMargin = 0.10;
+    relCfg.allOutMargin = 0.05;
+    relCfg.tier2Ply3K2 = 2;
+    relCfg.ply3BeamK1 = 3;
+    relCfg.ply3BeamK2 = 3;
+    relCfg.threads = 1;
+    const auto rel1 = das::relabelOutOfTbTeacherV3_20(srcDs, tb30g990, nn30, relCfg);
+    REQUIRE(rel1.ok);
+    CHECK(rel1.dataset.decisions.size() == srcDs.decisions.size());
+    CHECK(std::abs(rel1.dataset.header.gamma - 0.990) < 1e-12);
+    CHECK(das::outOfTbTeacherInputSpeed(rel1.dataset.header) == das::InputSpeed::Hz30);
+
+    relCfg.threads = 4;
+    const auto rel4 = das::relabelOutOfTbTeacherV3_20(srcDs, tb30g990, nn30, relCfg);
+    REQUIRE(rel4.ok);
+    REQUIRE(rel1.dataset.decisions.size() == rel4.dataset.decisions.size());
+    REQUIRE(rel1.dataset.moves.size() == rel4.dataset.moves.size());
+    CHECK(std::memcmp(rel1.dataset.decisions.data(), rel4.dataset.decisions.data(),
+                      rel1.dataset.decisions.size() * sizeof(das::OutOfTbTeacherDecisionRec))
+          == 0);
+    CHECK(std::memcmp(rel1.dataset.moves.data(), rel4.dataset.moves.data(),
+                      rel1.dataset.moves.size() * sizeof(das::OutOfTbTeacherMoveRec))
+          == 0);
+
+    // Exclude root 0 -> must reduce kept count by number of matching roots.
+    das::OutOfTbBoardKeySet exSet;
+    exSet.insertRows(srcDs.decisions[0].rows);
+    const auto relEx = das::relabelOutOfTbTeacherV3_20(srcDs, tb30g990, nn30, relCfg, &exSet);
+    REQUIRE(relEx.ok);
+    CHECK(relEx.skippedExcluded >= 1U);
+    CHECK(relEx.dataset.decisions.size() + relEx.skippedExcluded == srcDs.decisions.size());
+
+    // 5. splitOutOfTbTeacherToLabeled + evaluateOutOfTbTeacherSplit + trainTinyDasNet smoke on
+    //    30 Hz SRTBV003 teacher data.
+    std::vector<das::LabeledDecision20> trDec, vaDec;
+    std::vector<uint8_t> vaTiers;
+    das::OutOfTbTeacherSplitStats spStats{};
+    das::splitOutOfTbTeacherToLabeled(rel1.dataset, das::OutOfTbRankSource::Bellman, /*valMod=*/3U,
+                                      trDec, vaDec, &vaTiers, &spStats);
+    CHECK(trDec.size() == 4U);
+    CHECK(vaDec.size() == 2U);
+    CHECK(trDec[0].vStarDim == static_cast<uint8_t>(das::NUM_PIECES));
+    CHECK(trDec[0].moves[0].outIdx == static_cast<uint8_t>(trDec[0].nextPiece));
+
+    const auto valRep = das::evaluateOutOfTbTeacherSplit(nn30, vaDec, vaTiers, tb30g990.gamma(),
+                                                         tb30g990.discountMode(), 2);
+    CHECK(std::isfinite(valRep.all.childMae));
+    CHECK(valRep.all.children > 0U);
+
+    das::NnTrainConfig20 tcfg{};
+    tcfg.playMode = das::PlayMode::NextBox;
+    tcfg.inputSpeed = das::InputSpeed::Hz30;
+    tcfg.featureVersion = das::NN_FEATURE_VERSION_V3;
+    tcfg.level = 19U;
+    tcfg.h1 = 16;
+    tcfg.h2 = 8;
+    tcfg.outDim = das::NUM_PIECES;
+    tcfg.gamma = tb30g990.gamma();
+    tcfg.discountMode = tb30g990.discountMode();
+    tcfg.epochs = 2;
+    tcfg.batchSize = 2;
+    tcfg.selectBestOnVal = false;
+    tcfg.numThreads = 2;
+    const das::TinyDasNet trained =
+        das::trainTinyDasNet(trDec, vaDec, das::RngMode::Nes, tcfg, &nn30);
+    CHECK(trained.isLoaded());
+    CHECK(trained.inputSpeed == das::InputSpeed::Hz30);
+    CHECK(trained.outDim == das::NUM_PIECES);
+  }
+
+  std::filesystem::remove_all(tmpDir, ec);
 }

@@ -204,11 +204,10 @@ Directly test whether scaling TB capacity (5M → 10M, and optionally 15M) impro
 ### Phase EZ-4 (Conditional): Tier-B `SRTBV003` Out-of-TB Dig Curriculum (`EZ-4:`)
 *Execute only if triggered by the Phase EZ-3 gate.*
 
-- [ ] **Step 4.1 — Wire `SRTBV003` + `InputSpeed` into U2 teacher tooling:**
-  - `out_of_tb_teacher_20row.hpp`: add `inputSpeed` field to `OutOfTbTeacherHeader` (strictly matched against `SRTBV003` TB) and add 0-frame `SRTBV003` exact 2-ply / 3-ply beam Bellman labeler (simpler than `SRTBV004` — no RT phantom collapse).
-  - `harvest_out_of_tb_teacher_20row.cpp` & `dig_benchmark_20row.cpp`: lift `SRTBV003` rejection, add `SRTBV003` 0-frame harvest + 500-board held-out 30 Hz Dig Suite (seed 50,000,000).
-  - `train_nn_20row.cpp`: enable `--out-of-tb-teacher` mixing for `SRTBV003` with strict `inputSpeed` validation.
-  - Add unit tests (1T == MT harvest parity, `SRTBV003` teacher round-trip, cross-speed rejection) and pass parallel **3-reviewer sign-off** (Logic, Perf & Scale, Readability).
+- [x] **Step 4.1 — Wire `SRTBV003` + `InputSpeed` into U2 teacher tooling:**
+  - `out_of_tb_teacher_20row.hpp` & `dig_benchmark_dataset_20row.hpp`: carved `inputSpeed` (byte 60) from `OutOfTbTeacherHeaderV2::reserved0`, added disjoint `DIG_V3_MOVE_FLAG_INPUT_30HZ` bit for 0-frame `SRDIG002`, and implemented exact 0-frame `SRTBV003` 1-step / depth-consistent 2-step beam pure-Bellman labeler (`labelDecisionV3Bellman20`), crisis classifier (`classifyOutOfTbCrisisTierV3_20`), and 1T == MT relabeler (`relabelOutOfTbTeacherV3_20`).
+  - `harvest_out_of_tb_teacher_20row.cpp`, `dig_benchmark_20row.cpp`, `train_nn_20row.cpp`, `nnue_20row.hpp`, `rt_nn_boundary_20row.hpp`: lifted `SRTBV003` rejection, added 0-frame 10 Hz / 30 Hz harvesting, relabeling, dig suite harvesting/eval, and `--out-of-tb-teacher` / `--out-of-tb-val-teacher` mixing with strict `inputSpeed` validation (including `--prefix-nn` 10 Hz guard).
+  - Verified with full 58-test `das_tb_test` suite (including brute-force 2-ply/3-ply parity, mixed-margin flip, 5-outcome tier classification, 10 Hz vs. 30 Hz divergence, and 1T == 4T live 30 Hz CLI smoke), `cpp_test_unit`, `precompute_static_lint`, `-Wall -Wextra -Werror` + `-DNDEBUG` across all 12 `das_tablebase` binaries, and **3-reviewer sign-off** (Readability, Perf & Scale, plus fresh post-fix Logic sign-off with zero HIGH/MEDIUM/LOW findings).
 - [ ] **Step 4.2 — Run full Universal Out-of-TB Curriculum (U2, Steps 1–8):**
   - Execute all 8 steps end-to-end from [universal_tb_training_strategy.md](universal_tb_training_strategy.md#L110-L125) on the converged 10M/15M `SRTBV003` TB (R1 12k seed 60M cold 40 ep `--out-of-tb-frac=0.30` → R2 12k seed 61M warm 25 ep `--out-of-tb-frac=0.30` → R3 16k seed 62M warm 25 ep `--out-of-tb-frac=0.25` → calibration polish 30–35 ep `--out-of-tb-frac=0.05–0.10` → final TB re-solve + matched 20 ep polish).
   - Check 30 Hz Dig Suite + OOD monotonicity after every training step; refresh states via `--merge-mode=compete` if hit rate drops below 96%.

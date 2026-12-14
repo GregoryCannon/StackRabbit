@@ -7,7 +7,7 @@
 // Trains TinyDasNet with 4-part multi-task Adam loss (parent Huber + child Huber + terminal 0.0 +
 // Boltzmann ranking CE), defaulting to featureVersion=3 (335 inputs, level-tagged gravity caps),
 // with optional frozen SRDIGT03 / SRDIGT02 / SRDIGT01 out-of-TB teacher mixing for SRTBS001,
-// SRTBV004, and SRTBN002.
+// SRTBV004, SRTBV003, and SRTBN002.
 
 #include "cli_utils_20row.hpp"
 #include "out_of_tb_teacher_20row.hpp"
@@ -91,8 +91,8 @@ void printUsage(FILE *stream, const char *prog) {
       "                           SRNNF002, 44.0 SRNNF001)\n"
       "  --rank-weight=F          Boltzmann move-ranking CE weight (default 1.5 SRNNF002,\n"
       "                           4.0 otherwise)\n"
-      "  --out-of-tb-teacher=PATH (SRTBS001/SRTBV004/SRTBN002) Frozen SRDIGT03/02/01 out-of-TB\n"
-      "                           teacher dataset (automatically sets selectBestOnVal=false)\n"
+      "  --out-of-tb-teacher=PATH (SRTBS001/SRTBV004/SRTBV003/SRTBN002) Frozen SRDIGT03/02/01\n"
+      "                           out-of-TB teacher dataset (sets selectBestOnVal=false)\n"
       "  --out-of-tb-frac=F       Gradient weight fraction for out-of-TB data in (0, 0.95]\n"
       "                           (default 0.50; requires --out-of-tb-teacher)\n"
       "  --out-of-tb-rank-source=SRC Ranking target source: bellman|rollout (default bellman;\n"
@@ -726,14 +726,6 @@ int main(int argc, char **argv) {
             "SRTBS001 --tb\n");
     return 1;
   }
-  if ((!outOfTbTeacherPath.empty() || !outOfTbValTeacherPath.empty())
-      && !isRtTb
-      && !isNnbTb
-      && !isFhTb) {
-    fprintf(stderr, "Error: --out-of-tb-teacher and --out-of-tb-val-teacher are supported for "
-                    "SRTBV004, SRTBN002, and SRTBS001 --tb only\n");
-    return 1;
-  }
   if (sampleCfg.recoverFrac + sampleCfg.dangerFrac > 1.0 + 1e-9) {
     fprintf(stderr, "Error: --recover-frac + --danger-frac (%.3f) must be <= 1.0\n",
             sampleCfg.recoverFrac + sampleCfg.dangerFrac);
@@ -1168,8 +1160,9 @@ int main(int argc, char **argv) {
       }
     } else {
       const bool hdrOk =
-          isRtTb ? das::outOfTbTeacherHeaderMatchesRtTb(outOfTbDs.header, rtTb.header(), &err)
-                 : das::outOfTbTeacherHeaderMatchesNnbTb(outOfTbDs.header, nnbTb.header(), &err);
+          isRtTb    ? das::outOfTbTeacherHeaderMatchesRtTb(outOfTbDs.header, rtTb.header(), &err)
+          : isNnbTb ? das::outOfTbTeacherHeaderMatchesNnbTb(outOfTbDs.header, nnbTb.header(), &err)
+                    : das::outOfTbTeacherHeaderMatchesV3Tb(outOfTbDs.header, tb.header(), &err);
       if (!hdrOk) {
         fprintf(stderr, "Error: %s\n", err.c_str());
         return 1;
@@ -1207,7 +1200,9 @@ int main(int argc, char **argv) {
     } else {
       const bool hdrOk =
           isRtTb ? das::outOfTbTeacherHeaderMatchesRtTb(outOfTbValDs.header, rtTb.header(), &err)
-                 : das::outOfTbTeacherHeaderMatchesNnbTb(outOfTbValDs.header, nnbTb.header(), &err);
+          : isNnbTb
+              ? das::outOfTbTeacherHeaderMatchesNnbTb(outOfTbValDs.header, nnbTb.header(), &err)
+              : das::outOfTbTeacherHeaderMatchesV3Tb(outOfTbValDs.header, tb.header(), &err);
       if (!hdrOk) {
         fprintf(stderr, "Error validating --out-of-tb-val-teacher: %s\n", err.c_str());
         return 1;
