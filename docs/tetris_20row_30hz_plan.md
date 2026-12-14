@@ -221,9 +221,19 @@ Directly test whether scaling TB capacity (5M → 10M, and optionally 15M) impro
     - `NN_final`: `valMAE = 0.1741`, `Messy p95 = +0.8111`, `p99 = +2.4216`, clean monotonic OOD (`empty=15.39 > H12=10.97 > H14=7.31 > H16=2.40 > H18=0.09`, `3h12=+1.08`, `spire=+0.50`).
     - **200g `full19` (`seed = 30,000,000`):** 2-ply **1,182,173 ± 6,367** (99.5% goal, 73.0% TRT, +63.7k vs `r3`); 3-ply `allOut` **1,185,584** (99.5% goal, 73.0% TRT, +51.2k); NN-only **1,133,634** (97.5% goal, 69.8% TRT, +75.0k).
   - **Decision:** `γ = 0.975` dominates `γ = 0.990` on every metric (+72.6k 2-ply, +90.3k NN-only, +5.2 pp TRT, 100.0% vs 99.5% goal, 98.9% vs 93.3% dig recovery). **Retire `γ = 0.990`.**
-- [ ] **Step 4.3 — State-set refresh + lower-γ (`0.960`) bracket at 5M:**
-  - Regenerate the 5M state set from `pl975_5m_u2_r4` + `pl975_5m_u2_final` (`--merge-mode=compete` vs `pl990_5m.states.bin`) to replace stale Round-0 69%-TRT boards with 78%+ TRT high-stack & dig recovery boards.
-  - Re-solve `γ = 0.975` on the refreshed 5M states (`M = 0.37`) and start a clean Step B0 **`γ = 0.960`** bracket on the same refreshed 5M states (no cross-γ boundary reuse) to push TRT into the 80s–90s while monitoring survival.
+- [x] **Step 4.3 — State-set refresh + lower-γ (`0.960`) bracket at 5M (101.7m actual vs 99.4m est, +2.3% Merit):**
+  - **Stage 1 (`pl975_ref_5m.states.bin`, 17.2m):** Refreshed 5M states from `pl975_5m_u2_r4` + `pl975_5m_u2_final` via `--merge-mode=compete --sibling-min-visits=0` (450k games / 97.2M moves, `in-K16 = 99.07%`, evicted **1,658,182 stale Round-0 boards [33.2%]**, `sibFill = 0`, `H ≥ 10`: 25.5% → 28.6%, `H ≥ 12`: 8.1% → 9.7%).
+  - **Stage 2 — Refreshed `γ = 0.975` (`pl975_ref_r5_5m`, 25.5m — 600/600 survival!):**
+    - Soft MPI (`M = 0.37`): `E[V(0)] = 7.4836` (+0.278 over `7.206`), `maxV = 8.013` (`H = 12, holes = 0`), Soft-MC `z = 0.67`, `steps = 195.9` (+11.2%).
+    - Fresh `T5` (16k, 7.4m) + 20-ep polish (`NN975_R5`): `valMAE = 0.0973` (first sub-0.10!), `RMSE = 0.1867`, `Messy p95 = +0.3314` (`M_next = 0.34`), `DigVal MAE = 0.2563`, `clean_H18 = -0.14`, `W1 rms = 0.046`.
+    - **500-State Dig Suite (2,000 ep):** Hybrid **99.65% rec / 0.10% TopOut** (2 deaths in 2,000!), NN-only **99.65% rec / 0.10% TopOut**!
+    - **200g `full19` (`seed = 30,000,000`):** 3-ply `allOut` **1,272,577 ± 3,413** (**100.0% goal**, **79.7% TRT**, max **1,402,840**, 96.38% hit); 2-ply **1,271,477 ± 3,499** (**100.0% goal**, **79.6% TRT**, 96.34% hit); **Standalone 402 KB NN-only** **1,243,157 ± 3,581** (**100.0% goal [200/200!]**, **77.5% TRT**).
+  - **Stage 3 — Clean U1 `γ = 0.960` climb on refreshed 5M (`pl960_r0..r2_5m`, 59.0m — pre-dig already ~1.263M!):**
+    - `r0` (Hard `V_out=0`, `wd=5e-4`): `E = 4.149`, `steps = 293.6`, `valMAE = 0.1469`, `M_r1 = 0.58`, `rawOodClean = 1`.
+    - `r1` (Soft `M = 0.58`): `E = 4.538` (+0.389), `z = 0.20`, `steps = 227.7`, `valMAE = 0.0947`, `M_r2 = 0.35`, 200g 3-ply = 1,193,169 (92.5% goal, 77.6% TRT).
+    - `r2` (Soft `M = 0.35`, **pre-dig!**): `E = 4.763` (+0.225), `z = 1.21`, `steps = 184.5`, **`valMAE = 0.0864`, `RMSE = 0.1678`, `Messy p95 = +0.2419`, `M_r3 = 0.26`**, `rawOodClean = 1`.
+    - **200g `full19` (`pl960_r2`, pre-dig!):** 3-ply `allOut` **1,262,761 ± 6,876** (**99.5% goal [199/200]**, **79.3% TRT**, p90 **1,334,228**); 2-ply 1,222,310 (93.5% goal, 79.2% TRT, p90 **1,337,326**); NN-only 1,199,204 (95.0% goal, 77.3% TRT — +93.4k vs pre-dig `pl975_r3` NN-only!).
+- [ ] **Step 4.4 — Finish `γ = 0.960` base convergence (`r3`, `M = 0.26`, `|ΔE| ≤ 0.15`) + full U2 dig curriculum at 5M** (and test even lower `γ = 0.950` if `0.960` post-dig stays at ~99.5–100% survival).
 
 ---
 
