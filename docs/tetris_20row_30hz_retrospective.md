@@ -239,3 +239,72 @@ That first unoptimized 5M `--out-tb2=1` solve took **137.5 minutes** (5 × ~24m 
 | Fast ply-1 outer sweep (5M, applies to `--out-tb2=0` & `1`) | `15.26s` | **`3.95s`** | **3.86×** |
 | Full 5M `--out-tb2=1` solve (`--max-tb2-refreshes=2`) | 137.5m (5 refreshes) | **~20m** | **~6.9×** |
 | Projected 10M `--out-tb2=1` solve (`--max-tb2-refreshes=2`, RAM) | ~2.2h | **~35–40m** | **~3.5×** |
+
+---
+
+## 8. Phase EZ-6: Grounded NB PPI Boundary Calibration, 8.77M Scale-Up & Final Held-Out Shootout
+
+### Glossary
+- **Frontier Alignment Audit:** A stratified rollout diagnostic (`nb_frontier_audit`) comparing TB and NN predicted values against long-horizon realized playout returns across clean in-TB boards (stratum A), 1-step-out boards with ply-2 TB re-entry (B_tb2), double-miss solver exits (B_dm), and deep crisis boards (C).
+- **Anchor Depression:** The gap between what a policy actually earns from an empty board in long unbootstrapped playouts and what the tablebase stores for that board (`Oracle − TB`).
+- **Playout Policy Iteration (PPI):** A value-grounding pass (`nb_playout_labeler` + `nb_label_trainer`) that trains a calibrated solver boundary NN on deep realized playout returns (~92% unbootstrapped reward at 100 lines) rather than short 2–3 ply Bellman targets that echo a depressed tablebase.
+- **Imitation-Rank PPI:** Pairing long-horizon playout value supervision with shift-invariant Boltzmann ranking contrasts imitating the strong walker's move orderings, so noisy Monte Carlo targets lift value levels without breaking move ordering or flipping bias positive.
+- **Mixed Clean Distillation:** Cold-training the deployed NN on 1.0M on-policy TB decisions (~85% gradient weight) mixed with a fixed pool of out-of-TB fringe boards (~15% weight) labeled by the calibrated PPI net's plain 7-head reads, preserving frontier calibration through distillation.
+- **Strict-Popularity State Selection (`--priority-mode=visits`):** Filling the tablebase strictly with the most frequently visited boards rather than prioritizing boards with high NN error (`nn-error`), dedicating TB capacity to clean high-stack Tetris setups once the NN already digs reliably.
+
+### Why We Audited Before Scaling (And What We Found)
+Even after `--out-tb2=1` jumped `pl975_tb2_r6` by +53.8k to 1,325.3k (83.7% TRT), it still trailed C++ `precompute 49×2`'s 88.6% TRT by nearly 5 percentage points. Before committing to a larger state set, we ran the **Frontier Alignment Audit** on `pl975_tb2_r6` and found a massive hidden distortion that every standard solver gate (`Soft-MC` z = 1.24, 0-hole `maxV`, monotonic OOD) had passed silently:
+
+- On clean in-TB empty boards (stratum A), `pl975_tb2_r6` stored `E[V(0)] = 8.258` while its own unbootstrapped 200-line playouts actually earned **8.903** — an **anchor depression of −0.645 Teq**.
+- On the exact double-miss frontier boards where the `--out-tb2=1` solver calls the boundary NN (stratum B_dm), the `r6` NN predicted **4.858** while realized playouts earned **8.002** (Hybrid) / **7.853** (NN-only) — a **−3.145 Teq exit cliff**!
+
+Every time a high-stack wait-for-I move risked a double-miss exit, the solver thought leaving the TB cost **3.15 Tetrises** (~16× the cost of a single burn) — so it burned safely to stay inside the 5M tablebase!
+
+### Building & Validating NB PPI + Mixed Clean Distillation (5M Isolated Lift)
+We built a dedicated Next-Box PPI suite (`nb_ppi_common.hpp`, `nb_playout_labeler.cpp`, `nb_label_trainer.cpp`, `nb_frontier_audit.cpp`), audited by three independent code reviewers plus a fresh post-fix verification pass (0 HIGH / 0 MEDIUM), and ran an isolated grounding pass on the exact same 5M boards (`pl975_ref_5m.states.bin`):
+
+1. **Per-piece NB labeling + low/tall OOD supplement (`pl975_ppi_g1b_5m.nn.bin`):** Because Next-Box values vary by 1.0–1.5 Teq depending on the current piece (`I` vs. `S/Z`), we labeled 56,000 individual `(board, curPiece)` pairs at 100 lines (γ^100 = 0.080, 92% pure realized reward) across A, B_tb2, B_dm, C, and 4 height-stratified `D_danger` bands (`H = 12..20`), paired with 40,000 scale-consistent walker imitation rank groups (ranking strictly within grounded or `allOut` sibling sets).
+   - **Key discovery:** High-ε rollout danger boards generate jagged holed spires (`spire_H18 = −0.15`) but virtually zero flat 0-hole `H = 15..19` slabs, causing the first 56k net to fail OOD monotonicity (`clean_H18 = +1.88` vs. 30 Hz truth 0.00) while uniform 5M sampling starved `H = 0..6`. Adding a 6,028-row low-clean (`H = 0..6` + empty) and diverse tall-slab/well (`H = 13..19`, canonical OOD probes strictly excluded) supplement fixed both ends immediately: `pl975_ppi_g1b_5m.nn.bin` passed **every** Frontier Audit gate (`AUDIT_PASS = 1`), collapsing B_dm bias **25×** from **−3.145 → −0.126** (`p95 = +0.293` Hybrid / `+0.493` NN-only, `OOD_MONOTONIC = 1`: 8.904 > 8.651 > 7.701 > 0.438 > 0.003).
+2. **Grounded 5M `--out-tb2=1` solve + Mixed Clean Distill (`pl975_tb2_g1_5m`):** Re-solving the exact same 5M boards on `pl975_ppi_g1b_5m.nn.bin` (`m = 0.50`, 21.9m) jumped `E[V(0)]` another **+0.577 Teq** (`8.25800 → 8.83499`, `maxV = 9.0895` 0-hole, `Soft-MC` z = 1.36). Cold 45-epoch Mixed Clean Distillation (1.0M TB decisions + 52k 7-head fringe reads from `ppi_g1b` at 15% weight) dropped `valMAE` another **−41%** (`0.0701 → 0.0413`, `valRMSE = 0.0648`, −53%), passed the full Frontier Audit (`AUDIT_PASS = 1`, `RECOMMENDED_SOLVER_MARGIN = 0.15`), and lifted 5M validation score by **+52.4k** (`1,324.1k → 1,376.5k`, 87.6% TRT, 200/200 survival) — while the standalone 402 KB NN jumped **+65.0k** to **1,354.1k** (200/200 survival), already beating C++ `precompute 49×2` without any tablebase!
+
+### Scaling to 8.77M Strict-Popularity States (`pl975_tb2_g1_9m`)
+Next, we replaced `nn-error` state selection (which spent 47% of 5M slots on holed boards) with pure on-policy **strict popularity** (`--priority-mode=visits --sibling-min-visits=0`) driven by `pl975_tb2_g1_5m`, producing **8,772,552** pure visits ≥ 2 boards (`pl975_pop10m.states.bin`, `sibFill = 0`, `H ≥ 10`: 41.1%, `H ≥ 12`: 18.6%, `H ≥ 14`: 6.0%, in-K16: 99.33%).
+
+- **RAM-safe disk-streamed `--out-tb2=1` solve (`42.2m`, ~2.5 GB RAM):** Solving 8.77M with `--policy-cache=disk --max-tb2-refreshes=2` on the audit-passing `pl975_tb2_g1_mixed_5m.nn.bin` boundary (`m = 0.15`) lifted `E[V(0)]` to **9.12948** (+0.295 over 5M, +0.872 over `r6`, +1.646 over `r5`!), with `maxV = 9.3349` (0-hole `H = 11`), `Soft-MC` **z = 0.18 PASS**, `steps = 314.4`, and `tb2 = 10.83/g`. Apple Silicon NVMe streamed disk-cached policy sweeps in just ~8.9s/outer.
+- **Mixed Clean Distill (`pl975_tb2_g1_mixed_9m.nn.bin`, 9.0m):** Achieved `valMAE = 0.0435`, `valRMSE = 0.0670`, `top1 = 79.00%`, `regret = 0.0102`, clean OOD (`9.113 > 8.862 > 7.648 > 0.398 > 0.026`, `spire = −0.021`), Dig Suite **98.60% recovery / 0.10% TopOut (2/2,000)** (`RecVal = 8.077` Hybrid / `8.084` NN-only), and post-solve audit `AnchorDepr = +0.224` (nearly 3× below `r6`'s +0.645) with `Fid = −0.0006`.
+- **Validation margin sweep (`seed = 30,000,000`, 200g `full19`):** Performance was flat and clean across `m ∈ [0.05, 0.15]` (1,404.8k / 1,402.2k / 1,403.9k — all 200/200 survival, 89.5–89.6% TRT). We locked **`m = 0.15`** (peak-tied within 0.2 SE, highest TB hit at 94.84%, lowest `allOut` at 1.01% = **98.99% ply-1+2 TB coverage**, fastest at 0.441 ms/mv).
+
+### Final Untouched Held-Out Shootout (`seed = 700,000`, Locked `m = 0.15`)
+With every hyperparameter locked on validation, we ran an official 500-game paired `full19` shootout plus 50-game uncapped Level 19 survival (`--max-pieces=20000`) on untouched `seed = 700,000`:
+
+| Agent (`seed = 700,000`, `full19` 0 → 230 lines) | Games | Mean ± SE | Median | Max | 230l Goal % | TRT % | TB Hit / `allOut` | Latency |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| **`pl975_tb2_g1_9m` 3-ply `allOut` (8.77M, `m = 0.15`)** | 500 | **1,398,439 ± 3,099** | **1,404,840** | **1,519,300** | **99.8%** (499/500) | **89.5%** | 94.45% / 1.26% | **0.445 ms/mv** |
+| **`pl975_tb2_g1_9m` 2-ply Hybrid (8.77M, `m = 0.15`)** | 500 | **1,397,201 ± 2,499** | **1,402,550** | **1,519,300** | **100.0%** (500/500) | **89.2%** | 94.11% / 1.61% | **0.282 ms/mv** |
+| **`pl975_tb2_g1_5m` 3-ply `allOut` (5M, `m = 0.15`)** | 500 | **1,376,164 ± 2,338** | 1,378,800 | 1,500,240 | **100.0%** (500/500) | 87.5% | 91.96% / 2.18% | 0.611 ms/mv |
+| **`pl975_tb2_g1_mixed_9m` Standalone 402 KB NN (2-ply)** | 500 | **1,365,113 ± 4,546** | **1,377,400** | **1,498,720** | **99.2%** (496/500) | **87.3%** | 0% / 100% | **0.343 ms/mv** |
+| C++ `precompute 49×2 b=20 hyper` *(production baseline)* | 100 | 1,337,530 ± 22,202 | 1,401,660 | — | 91.0% | 88.6% | — | 5.958 ms/mv |
+| `pl975_tb2_r6_5m` 3-ply `allOut` *(pre-PPI 5M baseline)* | 500 | 1,321,122 ± 2,298 | 1,323,690 | 1,450,140 | 100.0% (500/500) | 83.4% | 94.70% / 0.59% | 0.309 ms/mv |
+| `pl990_r2_5m` 3-ply `allOut` *(EZ-5 5M pilot)* | 1,000 | 1,134,833 ± 2,069 | 1,139,580 | — | 99.6% | 69.2% | 96.67% / 0.56% | 0.281 ms/mv |
+| `eval2ply safe` *(production 2-ply baseline)* | 2,000 | 1,091,356 ± 6,053 | — | — | 85.5% | 72.4% | — | — |
+
+**Exact 500-game paired decomposition (`seed = 700,000`):**
+- **Total EZ-6 lift (`g1_9m_ply3` − `r6_5m_ply3`):** **+77,317 ± 3,029** (`z = +25.52`, W/L = **481 / 19**)
+  - *From NB PPI + Mixed Clean Distill at fixed 5M (`g1_5m_ply3` − `r6_5m_ply3`):* **+55,042 ± 2,279** (`z = +24.15`, W/L = 433 / 67, +4.1 pp TRT)
+  - *From 5M → 8.77M strict-popularity scale-up (`g1_9m_ply3` − `g1_5m_ply3`):* **+22,274 ± 3,067** (`z = +7.26`, W/L = 348 / 152, +2.0 pp TRT)
+- **2-ply vs. 3-ply gap at 8.77M (`g1_9m_ply3` − `g1_9m_ply2`):** **+1,238 ± 2,584** (`z = +0.48`, essentially tied — 2-ply Hybrid runs **21.1× faster** than `precompute 49×2` with **500/500 zero deaths**!)
+- **Standalone 402 KB NN vs. pre-PPI 5M TB+NN (`g1_9m_nnonly` − `r6_5m_ply3`):** **+43,991 ± 4,349** (`z = +10.11`, W/L = 418 / 82) — and **+27.6k / +8.2 pp survival** over C++ `precompute 49×2` with zero tablebase!
+
+**Uncapped Level 19 endurance (`seed = 700,000`, 50 games, 20,000-piece cap):**
+- **8.77M 3-ply `allOut` (`m = 0.15`):** **40,893,176 ± 1,412,006** (med **43,622,600**, max **44,122,800**), **7,490.8 lines / 18,743.5 pieces**, **89.1% TRT**.
+- **Standalone 402 KB NN-only (2-ply):** **40,985,584 ± 911,376** (med **42,604,200**, max **43,185,600**), **7,685.8 lines / 19,231.6 pieces**, **100.0% maxout (50/50)**, **86.7% TRT**!
+
+### High-Level Takeaways & Optional Future Follow-Ups
+1. **The original 30 Hz conjecture is decisively confirmed:** In a high-mobility regime where boards stay clean and reachable, a 368 MB 8.77M tablebase + 402 KB NN beats production StackRabbit `precompute 49×2` across **every** axis simultaneously — **+60.9k mean score**, **+8.8 pp survival** (99.8–100.0% vs. 91.0%), **+0.9 pp TRT** (89.5% vs. 88.6%), and **13–21× lower latency** — while a standalone 402 KB NN alone scores **1,365.1k** (99.2% goal, 87.3% TRT) and averages **7,686 lines** uncapped!
+2. **Three mechanisms unlocked the +264k jump from the EZ-5 pilot (1,134.8k → 1,398.4k):**
+   - **U2 Dig Curriculum** eliminated crisis deaths (+137k from EZ-5 pilot → `r5` at 1,272.6k, 100% survival),
+   - **Exact ply-2 `--out-tb2=1`** removed the 1-move boundary-exit tax (+53k → `r6` at 1,325.3k, cutting `valMAE` −28%), and
+   - **NB Grounded PPI + Mixed Clean Distillation + 8.77M Strict-Popularity Scaling** removed the hidden −3.15 Teq double-miss exit cliff and shifted TB slots to high-stack clean play (+77.3k held-out → **1,398.4k**, cutting `valMAE` another −41% to 0.041–0.044).
+3. **Optional next steps if pushing past 1.40M+:**
+   - **Re-label the 52k fringe pool from the 8.77M walker:** Because `mixed_9m` read its 52k fringe labels from `mixed_5m` (whose equilibrium was 8.83 vs. 9M's 9.13), `B_dm` still carries a conservative −0.65 underestimation (`AnchorDepr = +0.224`). One ~45m re-label + re-solve could close the final ~0.22 Teq gap.
+   - **15M strict-popularity scaling / Full-game Finite-Horizon (L = 0..229):** With ply-1+2 TB coverage already at **98.7–99.0%** (`allOut = 1.01–1.26%`) and `valMAE = 0.041–0.044`, 30 Hz Level 19 is the first regime where full-game exact-multiplier finite-horizon solving (optimizing the Level 19 → 28 multiplier ramp directly) looks genuinely viable.
