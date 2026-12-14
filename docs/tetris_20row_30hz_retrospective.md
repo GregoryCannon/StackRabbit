@@ -1,7 +1,7 @@
 # 30 Hz 0-Frame Level 19 Hybrid Tablebase + Neural Network Retrospective
 
-**Date:** December 13, 2026  
-**Scope:** Phases EZ-0 through EZ-2 + Phase EZ-5 Held-Out Pilot Evaluation (5M 30 Hz Next-Box stationary Level 19 Hybrid Tablebase + Neural Network)  
+**Date:** December 14, 2026  
+**Scope:** Phases EZ-0 through EZ-2, Phase EZ-4 (Out-of-TB Dig Curriculum, State Refresh, Exact Ply-2 `--out-tb2=1` Solver Breakthrough, and 4.7× Lossless Solver Optimization), and Phase EZ-5 5M Pilot Held-Out Evaluation  
 **Companion Plan:** [docs/tetris_20row_30hz_plan.md](tetris_20row_30hz_plan.md)
 
 ---
@@ -26,14 +26,16 @@ This 30 Hz 0-frame Level 19 project tested the opposite regime — a **high-mobi
 2. How high TB hit rate and 230-line survival climb at just 5M states, and how close the standalone 404 KB distilled NN gets to the full TB + NN hybrid.
 3. What new training pathologies emerge when moving from low-mobility 10 Hz physics to high-mobility 30 Hz physics.
 
-### Headline Takeaways (5M Pilot Milestone)
-- **Complete 30 Hz Engine & Tooling Delivered Cleanly (`EZ-0`, `EZ-1`):** Exact bit-for-bit move-generation parity with `src/backend/move_search.cpp::fastMoveSearch(..., "X.")` (basic placements + depth-1 tucks/spins), speed-tagged binary formats (`TB_FLAG_INPUT_30HZ` in `SRTBV003`, `TinyNnHeader::inputSpeed` in `SRNNV001`), exact 30 Hz v2/v3 reachability caps, `--mode=full19` benchmarking, and inspector support — with zero edits to `src/`, 57/57 unit tests passing (11.82M assertions), and parallel 3-reviewer sign-off.
-- **Near-Immortal 230-Line Survival at Just 5M States (`pl990_r2_5m`):** Even on a 5M state tablebase after just two matched PerLine rounds, 3-ply `allOut` TB + NN reached **99.5% 230-line goal rate** and **99.5% maxout rate** on validation (`seed = 30,000,000`, 200g: 1,132,618 ± 6,322, 96.76% TB hit rate, 0.47% `allOut`), beating `eval2ply safe` (1,100,821, 87.0% goal) with only 6.8k separating 2-ply from 3-ply.
-- **Standalone Distilled NN Tracks Remarkably Close to Full TB + NN:** Without any tablebase lookup at runtime, the 404 KB `pl990_r2_5m.nn.bin` scored 1,062,828 (95.5% 230-line goal) on validation — within ~63k of 2-ply TB + NN, confirming the hypothesis that clean 30 Hz patterns distill strongly into a compact NN.
-- **Three Major 30 Hz Training Discoveries:**
-  1. **Round-0 weight explosion under `--weight-decay=1e-5`:** Training 50 epochs cold on a noisy Hard V_out = 0 TB caused weights to grow 2.5×–3× above healthy norms, producing `+26` single-piece OOD spikes on unseen 6-hole overhang boards. Raising `--weight-decay=3e-4..5e-4` (relaxing to `1.5e-4` on smooth 5M TBs) completely eliminated the spikes and lifted Round-0 ply-1 NN-only score 6.5×.
-  2. **Boundary margin drag caps Tetris Rate until convergence:** Because `pl990_r2_5m` had `E[V(0)] = 13.56` (still below true γ = 0.990 equilibrium ~20–23 due to `m = 1.10` exit drag), the effective burn penalty was only 59% of equilibrium, capping TRT at ~69% while production `precompute 49×2 b=20 --aggro=hyper` reached ~91% TRT (1.30M+ score). Lowering γ to 0.975 (`pl975_r1_5m`) cut boundary drag sharply and immediately lifted TRT to 72.7% and median score to 1,183k (max 1.36M), proving the remaining headroom to surpass `precompute` is pure TRT convergence (additional matched rounds + 10M capacity).
-  3. **Holed-stack OOD (`3hole_H12`) matters alongside clean-stack monotonicity:** At 30 Hz, `H = 12..14` boards trigger none of the 10 Hz reachability-blockage features; a single positive `3hole_H12 = +1.71` error on `pl985_r1_5m` caused premature TB exits (`allOut = 3.84%`) and dropped survival to 34.5%, whereas `pl975_r1_5m` (`−0.13`) and `pl990_r2_5m` (`−1.63`) stayed rock-solid.
+### Headline Takeaways (Through Phase EZ-4 at 5M States)
+- **Complete 30 Hz Engine & Tooling Delivered Cleanly (`EZ-0`, `EZ-1`):** Exact bit-for-bit move-generation parity with `src/backend/move_search.cpp::fastMoveSearch(..., "X.")` (basic placements + depth-1 tucks/spins), speed-tagged binary formats (`TB_FLAG_INPUT_30HZ` in `SRTBV003`, `TinyNnHeader::inputSpeed` in `SRNNV001`), exact 30 Hz v2/v3 reachability caps, `--mode=full19` benchmarking, and inspector support — with zero edits to `src/`, 60/60 unit tests passing, and parallel 3-reviewer sign-offs.
+- **600/600 Survival and 1,325.3k Mean Score at Just 5M States (`pl975_tb2_r6`):** Starting from the 5M pilot (`pl990_r2_5m` at 1,132.6k / 69.3% TRT), adding the out-of-TB dig curriculum (Section 6) and exact ply-2 `OUT → TB2` re-entry inside `solve_20row` (Section 7) lifted validation (`seed = 30,000,000`, 200g) to **1,325,307 ± 3,464** (**83.7% TRT**, max **1,438,480**, **200/200 survival**, 3,171 moves/s) — a **+192.7k** leap on the exact same 5M capacity.
+- **Standalone 402 KB NN Beats Our Prior 5M TB + NN Hybrid:** Without any tablebase lookup at runtime, the 402 KB `pl975_tb2_r6_5m.nn.bin` scored **1,289,067 ± 3,731** (**200/200 [100.0%] 230-line survival**, 80.9% TRT, max 1,430,680) and **99.55% dig recovery** on 2,000 held-out crisis episodes — beating our prior 5M TB + NN hybrid (`pl975_ref_r5`, 1,272.6k) by +16.5k and validating the core distillation hypothesis for 30 Hz play.
+- **Five Major 30 Hz Discoveries:**
+  1. **Round-0 weight explosion under `--weight-decay=1e-5`:** Training 50 epochs cold on a noisy Hard V_out = 0 TB caused weights to grow 2.5×–3× above healthy norms, producing +26 single-piece OOD spikes on unseen 6-hole overhang boards. Raising `--weight-decay=3e-4..5e-4` (relaxing to `1.5e-4` on smooth 5M TBs) completely eliminated the spikes and lifted Round-0 ply-1 NN-only score 6.5×.
+  2. **Dig curriculum makes γ = 0.975 immortal and retires γ = 0.990:** Running the 3-round pure-Bellman out-of-TB dig curriculum cut crisis topouts **51×** (33.5% → 0.65%, then 0.10% after state refresh), lifting γ = 0.975 to **100.0% 230-line survival** and dominating γ = 0.990 on every metric (+72.6k 2-ply, +90.3k NN-only, +5.2 pp TRT).
+  3. **Exact ply-2 `--out-tb2=1` inside the solver eliminates the high-stack boundary-exit tax AND cuts NN error by 28%:** With a 1-ply boundary, any high-stack move stepping briefly out of the 5M TB paid `−0.34` even when ply 2 returned cleanly to the TB. Allowing exact ply-2 `OUT → TB2` re-entry inside `solve_20row` jumped `E[V(0)]` by **+0.774 Teq** (`7.48 → 8.26`) in a single solve, lifted 2-ply score **+53.8k** (TRT 79.6% → 83.7% at 100% survival), and smoothed boundary cliffs so strongly that `valMAE` plummeted **28%** (`0.0973 → 0.0701`) and `Messy p95` nearly halved (`+0.3314 → +0.1795`) on the exact same 5M boards.
+  4. **Holed-stack OOD (`3hole_H12`) matters alongside clean-stack monotonicity:** At 30 Hz, H = 12..14 boards trigger none of the 10 Hz reachability-blockage features; a single positive `3hole_H12 = +1.71` error on `pl985_r1_5m` caused premature TB exits (`allOut = 3.84%`) and dropped survival to 34.5%.
+  5. **4.73× lossless solver speedup via `(surface, numHoles)` Bloom filter + `lc == 0` fast path:** Profiling a 1% slice revealed 99.72% of ply-2 moves miss the TB and 97.9% clear zero lines (`lc == 0`). An opt-in L1-prefetched 8 MB `(surface, numHoles)` blocked Bloom filter in `FlatBoardIndex` plus a 10-instruction `lc == 0` column-span update cut 5M `[tb2]` refresh time from **23.5m → 4.98m (4.73×)** and regular ply-1 outer sweeps from **15.26s → 3.95s (3.86×)** with 100% bit-exact parity.
 
 ---
 
@@ -160,7 +162,80 @@ Why was TRT still only 69.3%–72.7% when `precompute 49×2 b=20 --aggro=hyper` 
 | Standalone NN vs. TB+NN gap | Larger survival gap on messy digs | Compact 404 KB NN already hits **95.5% goal** (~63k behind 2-ply TB+NN) |
 | Primary bottleneck | Out-of-TB messy recovery / survival | **TRT convergence** (closing `m` drag so `E[V(0)]` reaches equilibrium and TRT climbs from ~70% → 88–92%) |
 
-### Highest-Payoff Next Steps (Queued After the 6-Hour Window)
-1. **Finish `E[V(0)]` convergence at 5M (`pl975_r2..r3` and `pl990_r3..r5`):** Now that `pl975_r1_5m` has `Messy p95 = +0.595` (allowing `m = 0.60`, nearly half of `r1`'s `1.03`), 2 more rounds (~38 min total) should drop `valMAE` below 0.08, push `E[V(0)]` near equilibrium (~8.0–8.8), and lift TRT into the 82–90% range (~1.28M–1.40M+ average score) while testing whether `pl975` or `pl990` wins once fully converged.
-2. **Execute Phase EZ-3 (5M → 10M scaling, ~75–90 min):** Grow the winning converged γ* state set from 5M → 10M (`--merge-mode=pin`, `--policy-cache=disk` on 16 GB Mac), verify whether 10M pushes TB hit rate past 98%+ and eliminates the remaining 2-ply vs. 3-ply gap, and evaluate the EZ-3 → EZ-4 decision gate.
-3. **Evaluate Phase EZ-4 only if needed:** At 96.76% hit rate and 99.5% goal already at 5M, Phase EZ-4 (wiring `SRTBV003` into U2 teacher harvest) will likely be unnecessary once 10M + full TRT convergence completes — unless `γ = 0.975` still shows a > 5k 2-ply vs. 3-ply gap on out-of-TB rescues.
+### Highest-Payoff Next Steps (Queued Next)
+1. **Scale to 10M strict-popularity states (`--priority-mode=visits`, `--epsilon=0.02`) + `--out-tb2=1` (`M = 0.21`):** Now that the 402 KB NN already achieves 99.55% dig recovery, switching state selection from `nn-error` (which spent 47% of TB slots on holed boards) to strict popularity puts clean high-stack Tetris-ready boards into the 10M tablebase, while `ab9e9cb` cuts the 10M 2-refresh RAM solve (`~7.5 GiB`) to ~35–40 minutes. This will also measure how close ply-1 hit rate + ply-2 re-entry gets to 100% for evaluating full-game finite-horizon solving.
+2. **Re-run untouched held-out `seed = 700,000` gate:** Compare the 5M `--out-tb2=1` champion (`pl975_tb2_r6`) and 10M strict-popularity successor head-to-head against production `precompute 49×2 b=20 --aggro=hyper` (1,337.5k, 91.0% goal, 88.6% TRT).
+
+---
+
+## 6. Phase EZ-4 (Steps 4.1–4.3): Dig Curriculum, Retiring γ = 0.990, and State Refresh
+
+### Glossary
+- **Out-of-TB Crisis Tiers (`T1`, `T2`, `T3`):** Categories of hard out-of-TB positions harvested by `harvest_out_of_tb_teacher_20row` — `T1` (`allOut` moves that re-enter TB on ply 2), `T2` (double-miss boards that re-enter on ply 3), and `T3` (triple-miss deep digs requiring multi-piece recovery).
+- **Dig Suite (`dig_benchmark_20row`):** 500 fixed triple-miss crisis boards × 4 paired future piece streams (2,000 episodes total), measuring the fraction of crises that recover back into a healthy in-TB state (`V ≥ 2.0`) within 60 pieces versus topping out.
+- **Compete Merge (`--merge-mode=compete`):** State-set refresh mode at a fixed 5M board cap where newly visited high-priority boards evict stale unvisited boards from earlier rounds without shrinking the tablebase.
+
+### Why We Wired the Dig Curriculum Early
+After finishing base convergence at 5M (`pl975_r3`: 1,161k 2-ply, 92.0% goal; `pl990_r3`: 1,118k 2-ply), both models still suffered occasional crisis topouts whenever a sequence of awkward pieces pushed them out of the tablebase (64.9% recovery / 33.5% topout on the 500-board 30 Hz Dig Suite). We wired `SRTBV003` 0-frame 30 Hz support directly into `harvest_out_of_tb_teacher_20row`, `dig_benchmark_20row`, and `train_nn_20row`, then ran the full 8-step Universal Out-of-TB Curriculum (3 teacher rounds + calibration polish + Soft-MPI re-solve + matched `T4` polish) on both γ = 0.975 and γ = 0.990.
+
+### Results: γ = 0.975 Dominates Everywhere & Hits 600/600 Survival
+
+| Milestone (`seed = 30,000,000`, 200g `full19`) | `E[V(0)]` | `valMAE` / `Messy p95` | 2-ply TB+NN | 3-ply `allOut` | NN-Only 2-ply | 230l Goal % (2p / 3p / NN) | TRT % | Dig Suite Rec / TopOut |
+|---|---:|---:|---:|---:|---:|---|---:|---:|
+| `pl975_r3` (pre-dig baseline) | 6.993 | — | 1,161.1k | — | 1,105.8k | 92.0% / — / — | 76.2% | 64.90% / 33.50% |
+| `pl990_5m_u2_final` (post-dig γ = 0.990) | 15.387 | 0.1741 / +0.811 | 1,182.2k | 1,185.6k | 1,133.6k | 99.5% / 99.5% / 97.5% | 73.0% | 93.30% / 4.95% |
+| **`pl975_5m_u2_final` (post-dig γ = 0.975)** | 7.206 | 0.1036 / +0.365 | **1,254.8k** | 1,250.2k | **1,223.9k** | **100.0% / 99.5% / 99.5%** | 78.2% | 98.90% / 0.65% |
+| **`pl975_ref_r5` (+ 5M `compete` refresh)** | **7.484** | **0.0973 / +0.331** | **1,271.5k** | **1,272.6k** | **1,243.2k** | **100% / 100% / 100%** | **79.7%** | **99.65% / 0.10%** |
+| `pl960_r2` (clean γ = 0.960, pre-dig) | 4.763 | 0.0864 / +0.242 | 1,222.3k | 1,262.8k | 1,199.2k | 93.5% / 99.5% / 95.0% | 79.3% | — |
+
+Three clear conclusions came out of Steps 4.2–4.3:
+1. **γ = 0.990 is retired:** Once the dig curriculum eliminated γ = 0.975's crisis deaths (cutting Dig Suite topouts **51×** from 33.5% → 0.65%), γ = 0.975 beat γ = 0.990 on every single axis (+72.6k 2-ply, +90.3k NN-only, +5.2 pp TRT, 100.0% vs. 99.5% goal, 98.9% vs. 93.3% dig recovery).
+2. **State refresh pays off cleanly:** Evicting 1.66M stale Round-0 boards (33.2% of the 5M set) via `--merge-mode=compete` raised `H ≥ 10` share from 25.5% → 28.6%, lifted `E[V(0)]` +0.278, achieved **600/600 survival** across all three 200-game arms (including standalone 402 KB NN-only at 1,243.2k!), and pushed Dig Suite recovery to **99.65%** (just 2 topouts in 2,000 crisis episodes).
+3. **Lowering γ alone wasn't the root fix for TRT:** Even with 99.65% dig recovery and 100% survival, `pl975_ref_r5` still sat at 79.7% TRT (vs. `precompute 49×2`'s 88.6%), and pre-dig `pl960_r2` only reached 79.3% TRT. That forced us to ask *why* an agent with 96.4% TB hit rate and 100% survival was still burning ~9% more lines than `precompute`.
+
+---
+
+## 7. Phase EZ-4 (Step 4.4): The `--out-tb2=1` Breakthrough & 4.73× Lossless Speedup
+
+### Glossary
+- **Boundary-Exit Tax:** The conservative safety margin `m` subtracted whenever the solver's Bellman backup evaluates a move that steps outside the tablebase (`max(0, V_NN − m)`).
+- **Exact Ply-2 `OUT → TB2` (`--out-tb2=1`):** Allowing `solve_20row` to look one piece further ahead on out-of-TB moves: if the known next piece can land straight back inside the tablebase, the solver prices that move using the exact discounted in-TB value rather than paying the soft-boundary penalty `m`.
+- **Blocked Bloom Filter:** A compact cache-resident bit array (8–16 bits per board; 8 MB at 5M boards) where each board sets 4 bits inside a single 64-bit word. Checking a candidate takes one fast L1/L2 read (~2–5 ns) and rejects >99% of missing boards with **zero false negatives** (100% bit-exact).
+
+### Why TRT Had Been Capped at 79.7% (And Why `valMAE` Had Stalled at 0.097)
+Under PerLine discounting at γ = 0.975, the opportunity cost of burning one single line instead of waiting for a Tetris is `(1 − γ) · E[V(0)] ≈ 0.025 × 7.5 = 0.19` Teq. Meanwhile, the solver's soft-boundary margin was `m = 0.34` Teq — nearly **twice the cost of a single burn**! Whenever stacking high (H = 8..11) to wait for an I-piece meant taking a clean move that stepped briefly outside the 5M tablebase for one piece before returning on ply 2, the 1-ply solver charged the full `−0.34` tax — making a low-stack single burn look cheaper than staying patient for a Tetris!
+
+Even worse, those 1-move exits created artificial `−0.34` cliffs in the tablebase's own value function between nearly identical clean boards (depending on whether one specific child board happened to be in or out of the 5M table), injecting irreducible label noise that kept `valMAE` stuck near `~0.097`.
+
+### Isolated 5M A/B & Matched `r6` NN Re-Distill (`pl975_tb2_r6`)
+We implemented exact ply-2 `--out-tb2=1` inside `solve_20row` (packing `(childId2, lc1, lc2)` into the unused `[0x50000000, 0x7FFFFFFF]` range of existing 32-bit policy words — zero extra bytes per policy store, supporting up to 32.2M boards) and ran a completely isolated A/B on the exact same 5M boards (`pl975_ref_5m.states.bin`) and frozen `r5` NN (`m = 0.34`), followed by a 14.7-minute matched re-distill (`pl975_tb2_r6_5m.nn.bin`):
+
+| Metric (`full19`, 200g, `seed = 30,000,000`) | Baseline `pl975_ref_r5` (`--out-tb2=0`) | `pl975_tb2_r6` TB + old `r5` NN | **`pl975_tb2_r6` TB + new `r6` NN** | Total Delta vs. `r5` |
+|---|---:|---:|---:|---:|
+| **`E[V(0)]`** | 7.48363 | **8.25800** | **8.25800** | **+0.77437 Teq** |
+| **`valMAE` / `valRMSE`** | 0.0973 / 0.1867 | — | **0.0701 / 0.1368** | **−28% / −27%** |
+| **`Messy p95` / `M_next`** | +0.3314 / 0.34 | — | **+0.1795 / 0.21** | **−46% / −38%** |
+| **2-ply Hybrid (`m = 0.15`)** | 1,271,477 (79.6% TRT) | 1,320,418 (83.4% TRT) | **1,325,307 ± 3,464 (83.7% TRT)** | **+53,830 (+4.1 pp)** |
+| **3-ply `allOut` (`m = 0.15`)** | 1,272,577 (79.7% TRT) | 1,319,596 (83.4% TRT) | **1,324,106 ± 3,531 (83.6% TRT)** | **+51,529 (+3.9 pp)** |
+| **Standalone 402 KB NN-only** | 1,243,157 (77.5% TRT) | — | **1,289,067 ± 3,731 (80.9% TRT)** | **+45,910 (+3.4 pp)** |
+| **230-Line Survival** | 600/600 (100.0%) | 400/400 (100.0%) | **600/600 (100.0%)** | Zero deaths |
+| **Dig Suite (500×4)** | 99.65% rec / 0.10% TO | — | **99.55% rec / 0.25% TO** (`RecVal 7.114`) | Held rock-solid |
+
+- **Soft-MC verification:** `8.23659 ± 0.01730` vs. `E[V(0)] = 8.25800` (`z = 1.24` PASS, `steps = 471.3`, `18.28` TB2 re-entries/game), with `maxV = 8.6273` on a completely clean 0-hole stack `[11,10,10,10,10,10,9,9,9,0]`.
+- **Smoothness breakthrough:** Removing 1-move boundary cliffs inside the TB immediately dropped `valMAE` by **28%** (`0.0973 → 0.0701`) and nearly halved `Messy p95` (`+0.3314 → +0.1795`), cutting our next solver margin from `0.34` down to `0.21`.
+
+### Making `--out-tb2=1` Fast & Usable (137.5m → ~20m, 100% Bit-Exact)
+That first unoptimized 5M `--out-tb2=1` solve took **137.5 minutes** (5 × ~24m exact `[tb2]` refresh sweeps chasing `1e-5` tolerance even though Refresh #2 had already captured 99.99% of the `+0.774` jump). We fixed both the ergonomics and the underlying kernel speed — **without any lossy pruning** (keeping every wild overhang/tuck setup intact):
+
+1. **Ergonomics & refresh caps (`3e5f480`):** Added `--max-tb2-refreshes=N`, `--tb2-tol=F` (skipping inner sweeps on convergence so the non-expansion bound holds), automatic atomic plateau checkpoints + `--checkpoint-every=N`, graceful `SIGINT`/`SIGTERM` save-and-exit (code 130, zero double-write), and 10% `[tb2-refresh]` ETA prints.
+2. **Profile-driven 4.73× bit-exact speedup (`ab9e9cb`):** Profiling a 1% slice (50,000 boards) revealed two surprises:
+   - **99.72%** of the ~120 billion ply-2 placements miss the tablebase, so `FlatBoardIndex::find` (156 MB DRAM misses) took **42.3%** of runtime while `applyPlacement20 + encodeBoardKey` took **48.9%**.
+   - Even after adding a full-key Bloom filter and incremental hole-packing encoder (2.22× faster), a post-optimization ablation showed **71.6%** of remaining time was spent sorting/packing hole coordinates on the 61.7% of moves that added holes — only to discard 99.7% of them on the Bloom check one nanosecond later!
+   - **The simpler, faster solution:** Build an opt-in L1-prefetched **8 MB `(surface, numHoles)` blocked Bloom filter** (keyed on the 54-bit `surface[0..9] + numHoles` prefix of `BoardKey::lo`) inside `FlatBoardIndex`. On the **97.9%** of placements that clear zero lines (`lc == 0`), a 10-instruction column-span update using a compile-time `constexpr` 16-byte `PIECE_COL_SPANS_20` table computes `(surface, numHoles)` with zero row copies and zero hole sorting, rejecting **99.2%** of misses before ever calling `applyPlacement20`, `encodeBoardKey`, or `FlatBoardIndex::find`.
+
+| Production 10-Thread Benchmark (5M 30 Hz `pl975_tb2_r6`, 100% bit-exact) | Pre-`ab9e9cb` | Post-`ab9e9cb` | Speedup |
+|---|---:|---:|---:|
+| Exact `[tb2]` refresh sweep (5M) | 23.5m (`14.12s` / 1%) | **4.98m** (`2.99s` / 1%) | **4.73×** |
+| Fast ply-1 outer sweep (5M, applies to `--out-tb2=0` & `1`) | `15.26s` | **`3.95s`** | **3.86×** |
+| Full 5M `--out-tb2=1` solve (`--max-tb2-refreshes=2`) | 137.5m (5 refreshes) | **~20m** | **~6.9×** |
+| Projected 10M `--out-tb2=1` solve (`--max-tb2-refreshes=2`, RAM) | ~2.2h | **~35–40m** | **~3.5×** |

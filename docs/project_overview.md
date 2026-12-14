@@ -13,7 +13,7 @@ This living document tracks the **current best model**, **training data**, **mea
 
 ## 1. Quick-Scan Project Overview
 
-*Last updated: 2026-12-08*
+*Last updated: 2026-12-14*
 
 ### Next-Box (NB)
 
@@ -23,7 +23,7 @@ This living document tracks the **current best model**, **training data**, **mea
 | **Level 19** *(Lines 130–209)* | ✅ 15M RT Tablebase (pre-v3) + v3 256×64 NN | 15M live 18-frame Level 19 boards (γ = 0.975, pre-v3 boundary); NN trained on 1.0M clean decisions + 3-round out-of-TB Bellman digout teacher | **430.1k** avg (96.5% survival, 66.4% TRT; +91.8k vs. prod 200 ms) | ⚠️ **Partially Compliant** *(pre-v3 TB; γ not re-bracketed)* | ⏸️ Decide whether to re-bracket γ at 5M (paused) | ⚫ **Small** in full games (≤ 7/296 midgame deaths) |
 | **Endgame** *(Lines 200–229; legacy 210–229)* | ⚠️ Step 5.3f Final 15M FH TB (30 slices) + teachered v3 256×64 NN — scoring champion, but carries a 200→220 regression | 15M on-policy endgame boards (L = 200–229, exact points, L = 230 terminal) solved via same-regime SRNNF001 climb + 3-round Bellman teacher + LCB re-solve; NN on the teacher curriculum | **196.3k** on L = 200→230 (+14.2k over stationary; full-game records 1,183.6k 300g) — **but −784 to −1,789 on 200→220** | ⚠️ **Revision-1 compliant; Revision 2 supersedes its FH prescriptions** (Cause-1 warp diagnosed) | 🟠 **Gated:** from-scratch FH work paused until strategy §6.4 experiments (playout teacher / warm-start / solve-at-end) pick a validated loop | 🟡 **Unproven** — v2 retrain discontinued while trailing (193.5k interim) |
 | **Full Game** *(18 → 29)* | ✅ 3-TB Compact Pipeline (~10 GB mmap) — now riding the Step 5.3f Final endgame TB (fhMin = 210, mFh = 0.150) | Stitched from the 3 NB models above with a linear transition blend on lines 124–129 | **1,183.6k** avg 300g (med 1,202.1k — first 1.2M+ median; +111.8k vs. prod 200 ms); 500g 1,179.6k | ⚠️ **Mixed** (Endgame Revision-1 compliant with a known 200→220 regression; Revision 2 governs future FH work) | ⚠️ Step 5.4 500g summary + Phase 6 held-out ship gate; decide endgame deployment per decade; FH rework per strategy §6.4 | 🟡 **~+2k to +10k** (needs the FH rework to land reliably) |
-| **30 Hz Level 19** *(Lines 0–229, 0f RT, `"X."`)* | ✅ 5M Refreshed Post-Dig TB (`pl975_ref_r5_5m.tb.bin`) + v3 256×64 NN (402 KB) | Refreshed 5M pure visits ≥ 2 30 Hz Level 19 boards (`γ = 0.975`, U2 dig + `compete` state refresh + `T5` polish; `wd = 1.5e-4`); clean `γ = 0.960` U1 `r2` climbing in parallel | **1,272.6k** avg 3-ply / **1,271.5k** 2-ply val 200g (**100.0% goal [200/200]**, 79.7% TRT, 96.4% TB hit, max 1,402.8k; standalone NN **1,243.2k / 100.0% goal [200/200]**; Dig Suite **99.65% rec / 0.10% TO**); pre-dig `pl960_r2` already 1,262.8k (99.5% goal, 79.3% TRT, p90 1,334k) | ✅ **Compliant** (full U1 + U2 dig + `compete` refresh, v3 256×64, all health/OOD gates, `γ = 0.990` retired) | 🟡 Step 4.4 `γ = 0.960` `r3` + U2 dig (and `0.950` probe if survival holds ~100%), then EZ-3 10M if needed + EZ-5 held-out gate | 🟢 **High (~+65k–130k+)** via `γ = 0.960` (+ U2 dig) / lower γ to lift TRT 80% → 88–92% (vs. `precompute` 1.338M / 91.0% goal) |
+| **30 Hz Level 19** *(Lines 0–229, 0f RT, `"X."`)* | ✅ 5M `--out-tb2=1` Post-Dig TB (`pl975_tb2_r6_5m.tb.bin`) + v3 256×64 NN (402 KB) | Refreshed 5M pure visits ≥ 2 30 Hz Level 19 boards (`γ = 0.975`, exact ply-2 `--out-tb2=1` solve + U2 `T6` 16k polish, `wd = 1.5e-4`, **`valMAE = 0.0701`, `Messy p95 = +0.1795`, `M_next = 0.21`**) | **1,325.3k** avg 2-ply / **1,324.1k** 3-ply val 200g (**100.0% goal [600/600]**, **83.7% TRT**, max **1,438.5k**, 3,171 mv/s; **Standalone 402 KB NN-only 1,289.1k / 100.0% goal [200/200] / 80.9% TRT**; Dig Suite **99.55% rec / 0.25% TO**) | ✅ **Compliant** (U1 + U2 dig + `compete` refresh + exact `--out-tb2=1`, v3 256×64, all health/OOD gates, `γ = 0.990` retired) | 🟡 EZ-3 10M strict-popularity (`--priority-mode=visits`, `--epsilon=0.02`) + `--out-tb2=1 --max-tb2-refreshes=2` (`M = 0.21`, ~35–40m post-4.7× speedup) + EZ-5 held-out gate | 🟢 **Medium–High (~+30k–70k)** via 10M strict-popularity + halved `M = 0.21` margin lifting TRT 83.7% → ~88%+ (closing on `precompute` 1.338M / 91% goal) |
 
 ---
 
@@ -61,7 +61,7 @@ This living document tracks the **current best model**, **training data**, **mea
 
 ## 3. Detailed Project Overview Chart
 
-*Last updated: 2026-12-08*
+*Last updated: 2026-12-14*
 
 ### Next-Box (NB)
 
@@ -87,7 +87,7 @@ This living document tracks the **current best model**, **training data**, **mea
 
 ## 4. Universal Strategy Compliance Matrix (Active Models)
 
-*Last updated: 2026-12-08*
+*Last updated: 2026-12-14*
 
 Quick audit of the four currently trained models against every pillar of [universal_tb_training_strategy.md](universal_tb_training_strategy.md):
 
@@ -108,7 +108,7 @@ Quick audit of the four currently trained models against every pillar of [univer
 
 ## 5. Prioritized Remaining Work Roadmap
 
-*Last updated: 2026-12-08*
+*Last updated: 2026-12-14*
 
 ### Tier 1 — Highest Immediate Payoff (Core Project Milestones)
 1. **Finite-horizon rework experiments (strategy §6.4):** the prerequisite for any from-scratch FH run (NB or NNB). Cheap, local-first: (a) playout-based deep teacher oracle A/B (label accuracy vs. deep ground truth, then a 5M healing-rate round); (b) safe warm-start protocol 5M pilot (prior-seeded scaffolding + matched rounds vs. from-below); (c) solve-at-end loop A/B. *(The Endgame v2 retrain was discontinued at Phase E6 while trailing the champion — artifacts preserved; see [endgame_tb_investigation.md](endgame_tb_investigation.md) §9.7–9.8.)*
@@ -129,7 +129,7 @@ Quick audit of the four currently trained models against every pillar of [univer
 
 ## 6. Current Best Artifact Reference
 
-*Last updated: 2026-12-08*
+*Last updated: 2026-12-14*
 
 All paths relative to `experimental/das_tablebase/data/`:
 
