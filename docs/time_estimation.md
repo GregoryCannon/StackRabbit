@@ -66,6 +66,7 @@
 | 2026-12-13 | Local Mac (10T) | EZ-4 Step 4.2 `pl975_5m` U2 Dig Curriculum (Steps 0–8c: 500 dig + T1..T4 56k + 5 NNs + 5M re-solve + 200g probes) | 87.2m | 73.4m | −15.8% | Steady-state 12k/16k harvests ran ~25–26s/1k (vs 32.5s/1k 1k slice) and dig evals ran ~18s/step (vs 66s est); solve 11.0m, NNs 12.0s/ep. |
 | 2026-12-13 | Local Mac (10T) | EZ-4 Step 4.2 `pl990_5m` U2 Dig Curriculum (Steps 0–8c: 500 dig + T1..T4 56k + 5 NNs + 5M re-solve + 200g probes) | 90.5m | 75.6m | −16.5% | Same steady-state harvest + dig-eval speedups; Step 8a solve 11.7m (`outer=15`, `E=15.387`), `NN_final` 4.3m, `bench200` 1.8m. |
 | 2026-12-13 | Local Mac (10T) | EZ-4 Step 4.3 (5M `compete` state refresh 450k g + refreshed `0.975` r5 + clean `0.960` r0/r1/r2 climb + probes) | 99.4m | 101.7m | +2.3% | Stage 1 gen 17.2m (est 17.9m), Stage 2 `0.975` r5 25.5m (est 24.7m), Stage 3 `0.960` r0–r2 59.0m (est 56.8m). |
+| 2026-12-14 | Local Mac (10T) | `pl975_tb2_r6` NN re-distill (16k `t6` teacher + 25-ep U2 polish + 200g probes + 500×4 dig) | 14.9m | 14.7m (7.1m + 5.5m + 2.1m) | −1.3% | Anchored on same-host `s2b_pl975_r5` harvest (`442s` vs `423s`) and `12.6s/ep` NN rates; dropped `valMAE` `0.0973 → 0.0701`. |
 
 ---
 
