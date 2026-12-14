@@ -479,14 +479,20 @@ Rows 9, 11, and 12 are the level-mismatch margin sweeps: gen1's grounded levels 
 
 10. **State selection and size are not binding constraints at γ=0.975.** A 2M-game census shows the popular-board head is already saturated at 5M (≥10-visit capture 99.79%), while ≥2-visit generation admission is ~46% noise that mostly resolves into real-but-rare boards at scale (dead slots 37.9% at 200k games → 5.4% at 2M). Strict popularity, visit-mass stratification, and nn-error selection at 5M all tie the incumbent within noise despite only 43–64% set overlap, and 10M/15M popularity solves raise hit rate (85.5% → 90.1% → 91.4%) and E without moving bench score/Goal at 1-ply or 2-ply. Runtime/solver margin probes are likewise flat (runtime [0, 0.1]; solver m=0 tied). The residual gap is exit-pricing quality on allOut decisions (2-ply buys +3.7pp Goal at identical TRT), pointing at dig-teacher scale rather than more coverage.
 
+## Human Takeaways
+
+1. The limiting factor is **dig strength**. Clean play has already converged: all of the attempts to expand the state set, improve the NNUE distillation, etc. have all flatlined. There's clearly a frontier of dig performance that is not yet stored in the 1-ply NNUE, evidenced by the huge jump in performance with 2-ply NNUE!
+2. The NN is clearly too small/simplistic to fully encode the strength of complex dig positions.
+
+    a. Hypothesis: the fv3 encoding is to blame by being lossy and discarding nuance about the holes
+
+Where to go from here:
+
+- Try a CNN for out-of-TB play
+- Or scale up the features to fv3 significantly
+
 ## Artifacts
 
 - Solver flag `--boundary-allow-cross-level` (NNB-only, loud warning) in `experimental/das_tablebase/solve_20row.cpp`; L18 parametrization of `nnb_oracle_prober.cpp` and `nnb_playout_labeler.cpp`; level derivation + mixed TB-distill mode in `nnb_label_trainer.cpp`.
 - Runbook: `experimental/das_tablebase/run_dec10_l19bound_nnb_l18_pilot.sh`.
 - All TBs/nets/teachers/labels/logs under `experimental/das_tablebase/data/l18_nnb/dec10_*`; stick logs in `logs/stick_*.log`; linear fit, feature dump, stratify, read-dump, and subset-selection scripts were run from scratch space (not committed).
-
-## Open follow-ups (not done here)
-
-- PPI from a strong walker via high-M′ (≥500) CRN rank contrasts with policy-metric checkpointing, or policy imitation at larger scale — the untested variants from Phase 7 (imitation at 5.6k boards fixed calibration, bias −0.171, but standalone policy still fell 493k → 449k; plain value/rank regression at h=8/h=80 is measured-negative from dig-trained walkers).
-- Fringe-frac sweep for mixed distillation (0.15 tested at three γs; try 0.30 and a rotating-supplement variant), plus a control dig stage for full attribution of the Phase 5 dig gain.
-- γ decision between 0.965 (score-optimal at pass 1) and 0.975 (Goal-optimal; pass-2 recovery now leads both metrics at unequal depth; lower-margin probe done, plateau confirmed at 5M) needs a matched-depth 0.965 pass 2 and/or a 0.98 fresh lineage (γ=0.985 pass 1 done and rejected on adjusted metric ≈922k < 953k despite Goal 94.4%; 15M deferred until γ settles), with every boundary change frontier-audit-gated per the Phase 7 specification. Phase 8 tested 10M/15M popularity solves: hit rate rose to 90–91% but bench was flat, so coverage is no longer the open lever at γ=0.975; dig-teacher scale-up (existing search-labelled teacher at larger scale), capacity-at-convergence, and feature-representation tests are the untested candidates.
