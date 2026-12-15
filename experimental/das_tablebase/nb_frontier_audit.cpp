@@ -12,8 +12,9 @@
 //      NN-bootstrapped tail; defaults to B_dm gate stratum only unless --nnonly-all-strata=1)
 //      oracles using exact 7-piece stratified opening-piece sampling.
 //   3. Canonical right-well OOD high-stack monotonicity probes (matching printOodProbes).
-//   4. Machine-readable gate summary (RECOMMENDED_SOLVER_MARGIN, AUDIT_PASS) with optional
-//      --fail-on-gate=1 (exit code 2 when AUDIT_PASS=0).
+//   4. Machine-readable gate summary (RECOMMENDED_SOLVER_MARGIN, RECOMMENDED_CLEAN_MARGIN,
+//      AUDIT_PASS) with optional --fail-on-gate=1 (exit code 2 when AUDIT_PASS=0) and
+//      --eval-gamma / --walker-nn for cross-gamma unbootstrapped auditing.
 //
 // Build (repo root):
 //   clang++ -O3 -march=native -std=c++17 -pthread -Wall -Wextra -Werror -I. -Isrc \
@@ -64,6 +65,10 @@ struct StratumSummary {
   double bias = 0.0;       // NN - Oracle
   double mae = 0.0;
   double p95pos = 0.0;
+  int cleanN = 0;
+  double cleanBias = 0.0;
+  double cleanMae = 0.0;
+  double cleanP95pos = 0.0;
   double survPct = 0.0;
   double tbTermPct = 0.0;
 };
@@ -71,9 +76,12 @@ struct StratumSummary {
 struct Config {
   std::string tbPath;
   std::string nnPath;
+  std::string walkerNnPath;
   std::string digSuitePath;
   double margin = 0.15;
+  double evalGamma = -1.0; // <=0 means use tb.gamma()
   double maxBdmBias = 0.60;
+  int cleanMaxH = 12;
   int perStratum = 200;
   int playsHybrid = 28;
   int playsNnOnly = 28;
@@ -81,6 +89,8 @@ struct Config {
   int emptyGamesNnOnly = 100;
   int targetLines = 100;
   int maxPieces = 550;
+  bool hasTargetLinesFlag = false;
+  bool hasMaxPiecesFlag = false;
   bool skipNnOnly = false;
   bool nnOnlyAllStrata = false;
   bool failOnGate = false;
@@ -95,6 +105,12 @@ void printUsage(FILE *f, const char *prog) {
       "Usage: %s --tb=TB --nn=NN [--dig-suite=DIG] [options]\n"
       "  --tb=PATH                SRTBV003 tablebase\n"
       "  --nn=PATH                SRNNV001 candidate boundary NNUE\n"
+      "  --walker-nn=PATH         Optional walker NNUE for Hybrid W2 when --eval-gamma differs "
+      "from --tb (default: --nn)\n"
+      "  --eval-gamma=F           Optional target gamma in (0,1] (default: tb.gamma(); cross-gamma "
+      "runs Hybrid unbootstrapped with deeper 160L/700p default horizon)\n"
+      "  --clean-max-h=N          Max stack height for clean B_dm margin split (0..20, default "
+      "12)\n"
       "  --dig-suite=PATH         Optional SRDIG002 held-out Dig Suite (for Stratum C)\n"
       "  --margin=F               Hybrid walker margin (default 0.15)\n"
       "  --max-bdm-bias=F         Max |bias| on B_dm for AUDIT_PASS (default 0.60)\n"
@@ -121,8 +137,10 @@ inline int playsPerPiece(int totalPlays) noexcept {
 }
 
 StratumSummary auditStratum(const std::vector<AuditBoard> &boards,
-                            const das::nb_ppi::BloomNbTablebase *playTb, const das::TinyDasNet &nn,
-                            double margin, const das::nb_ppi::BloomNbTablebase &refTb, int plays,
+                            const das::nb_ppi::BloomNbTablebase *playTb,
+                            const das::TinyDasNet &evalNn, const das::TinyDasNet &playNn,
+                            double margin, const das::nb_ppi::BloomNbTablebase &refTb,
+                            double evalGamma, bool allowHybBoot, int cleanMaxH, int plays,
                             int targetLines, int maxPieces, uint64_t baseSeed,
                             das::detail::PersistentWorkerPool &pool) {
   const size_t nb = boards.size();
@@ -138,8 +156,12 @@ StratumSummary auditStratum(const std::vector<AuditBoard> &boards,
   std::atomic<uint64_t> tbBoots{0}, survCnt{0}, totEps{0};
   std::atomic<size_t> nextB{0};
 
-  // Own-policy oracle (playTb == nullptr) is strictly TB-independent (bootTb = nullptr).
-  const das::nb_ppi::BloomNbTablebase *bootTb = (playTb != nullptr) ? &refTb : nullptr;
+  // Own-policy oracle (playTb == nullptr) is strictly TB-independent (bootTb = nullptr, bootNn =
+  // &evalNn at evalGamma). Hybrid oracle only bootstraps when allowHybBoot == true (same gamma).
+  const das::nb_ppi::BloomNbTablebase *bootTb =
+      (playTb != nullptr && allowHybBoot) ? &refTb : nullptr;
+  const das::TinyDasNet *bootNn =
+      (playTb == nullptr) ? &evalNn : (allowHybBoot ? &playNn : nullptr);
 
   pool.run([&](int) {
     das::nb_ppi::W2EvalScratch sc;
@@ -148,7 +170,7 @@ StratumSummary auditStratum(const std::vector<AuditBoard> &boards,
       if (i >= nb)
         break;
       const AuditBoard &ab = boards[i];
-      nnReads[i] = das::nb_ppi::evalNnExpected(nn, ab.rows, refTb.gravity(), refTb.rngMode());
+      nnReads[i] = das::nb_ppi::evalNnExpected(evalNn, ab.rows, refTb.gravity(), refTb.rngMode());
       if (ab.inTb) {
         double e = 0.0;
         if (refTb.lookupExpected(ab.key, e))
@@ -166,9 +188,9 @@ StratumSummary auditStratum(const std::vector<AuditBoard> &boards,
           das::Rng r0(epSeed ^ 0xA5A5A5A5ULL);
           const int n0 = r0.sampleNextPiece(refTb.rngMode(), c0);
           const auto st = das::nb_ppi::runNbPlayoutEpisode(
-              ab.rows, c0, n0, epSeed, targetLines, maxPieces, refTb.gamma(), refTb.discountMode(),
-              refTb.gravity(), refTb.rngMode(), refTb.inputSpeed(), playTb, &nn, margin, bootTb,
-              &nn, sc, /*scoreUngroundedPly1Nn=*/false);
+              ab.rows, c0, n0, epSeed, targetLines, maxPieces, evalGamma, refTb.discountMode(),
+              refTb.gravity(), refTb.rngMode(), refTb.inputSpeed(), playTb, &playNn, margin, bootTb,
+              bootNn, sc, /*scoreUngroundedPly1Nn=*/false);
           sumP += st.discountedReturn;
           if (st.tbBootstrapped)
             ++localBoot;
@@ -187,6 +209,7 @@ StratumSummary auditStratum(const std::vector<AuditBoard> &boards,
 
   s.n = static_cast<int>(nb);
   std::vector<double> errs;
+  std::vector<double> cleanErrs;
   errs.reserve(nb);
   for (size_t i = 0; i < nb; ++i) {
     s.meanTb += tbReads[i];
@@ -195,6 +218,11 @@ StratumSummary auditStratum(const std::vector<AuditBoard> &boards,
     const double err = nnReads[i] - oracles[i];
     errs.push_back(err);
     s.mae += std::abs(err);
+    if (das::isCleanLowBoard20(boards[i].rows, cleanMaxH)) {
+      cleanErrs.push_back(err);
+      s.cleanBias += err;
+      s.cleanMae += std::abs(err);
+    }
   }
   s.meanTb /= static_cast<double>(nb);
   s.meanNn /= static_cast<double>(nb);
@@ -205,6 +233,14 @@ StratumSummary auditStratum(const std::vector<AuditBoard> &boards,
   s.mae /= static_cast<double>(nb);
   std::sort(errs.begin(), errs.end());
   s.p95pos = errs[std::min(nb - 1, static_cast<size_t>(0.95 * static_cast<double>(nb)))];
+  s.cleanN = static_cast<int>(cleanErrs.size());
+  if (!cleanErrs.empty()) {
+    s.cleanBias /= static_cast<double>(cleanErrs.size());
+    s.cleanMae /= static_cast<double>(cleanErrs.size());
+    std::sort(cleanErrs.begin(), cleanErrs.end());
+    s.cleanP95pos = cleanErrs[std::min(
+        cleanErrs.size() - 1, static_cast<size_t>(0.95 * static_cast<double>(cleanErrs.size())))];
+  }
   s.survPct = 100.0 * static_cast<double>(survCnt.load()) / static_cast<double>(totEps.load());
   s.tbTermPct = 100.0 * static_cast<double>(tbBoots.load()) / static_cast<double>(totEps.load());
   return s;
@@ -226,10 +262,10 @@ void printSummary(const char *label, const StratumSummary &s, bool showTb) {
 
 // Truly unbootstrapped (bootTb = nullptr, bootNn = nullptr) 200-line episodes from EMPTY.
 double runEmptyUnbootstrapped(int games, const das::nb_ppi::BloomNbTablebase *playTb,
-                              const das::TinyDasNet &nn, double margin,
-                              const das::nb_ppi::BloomNbTablebase &refTb, uint64_t baseSeed,
-                              das::detail::PersistentWorkerPool &pool, double &outSe,
-                              int &outSurv) {
+                              const das::TinyDasNet &playNn, double margin,
+                              const das::nb_ppi::BloomNbTablebase &refTb, double evalGamma,
+                              uint64_t baseSeed, das::detail::PersistentWorkerPool &pool,
+                              double &outSe, int &outSurv) {
   if (games <= 0) {
     outSe = 0.0;
     outSurv = 0;
@@ -249,9 +285,10 @@ double runEmptyUnbootstrapped(int games, const das::nb_ppi::BloomNbTablebase *pl
       const int c0 = r0.sampleOpeningPiece(refTb.rngMode());
       const int n0 = r0.sampleNextPiece(refTb.rngMode(), c0);
       const auto st = das::nb_ppi::runNbPlayoutEpisode(
-          emptyRows, c0, n0, epSeed, /*targetLines=*/200, /*maxPieces=*/800, refTb.gamma(),
-          refTb.discountMode(), refTb.gravity(), refTb.rngMode(), refTb.inputSpeed(), playTb, &nn,
-          margin, /*bootTb=*/nullptr, /*bootNn=*/nullptr, sc, /*scoreUngroundedPly1Nn=*/false);
+          emptyRows, c0, n0, epSeed, /*targetLines=*/200, /*maxPieces=*/800, evalGamma,
+          refTb.discountMode(), refTb.gravity(), refTb.rngMode(), refTb.inputSpeed(), playTb,
+          &playNn, margin, /*bootTb=*/nullptr, /*bootNn=*/nullptr, sc,
+          /*scoreUngroundedPly1Nn=*/false);
       rets[static_cast<size_t>(g)] = st.discountedReturn;
       if (st.survived && !st.pieceCapped)
         surv.fetch_add(1, std::memory_order_relaxed);
@@ -295,6 +332,14 @@ int main(int argc, char **argv) {
     } else if (tryPrefix(arg, "--nn=", val)) {
       if (!markUniqueFlag(seen, "--nn") || !parseNonEmptyPath(val, "--nn", cfg.nnPath))
         return 1;
+    } else if (tryPrefix(arg, "--walker-nn=", val)) {
+      if (!markUniqueFlag(seen, "--walker-nn")
+          || !parseNonEmptyPath(val, "--walker-nn", cfg.walkerNnPath))
+        return 1;
+    } else if (tryPrefix(arg, "--eval-gamma=", val)) {
+      if (!markUniqueFlag(seen, "--eval-gamma")
+          || !parseFlagDouble(val, "--eval-gamma", 0.0, 1.0, /*strictMin=*/true, cfg.evalGamma))
+        return 1;
     } else if (tryPrefix(arg, "--dig-suite=", val)) {
       if (!markUniqueFlag(seen, "--dig-suite")
           || !parseNonEmptyPath(val, "--dig-suite", cfg.digSuitePath))
@@ -329,14 +374,20 @@ int main(int argc, char **argv) {
           || !parseFlagInt(val, "--empty-nnonly", 0, 100000, cfg.emptyGamesNnOnly))
         return 1;
       cfg.hasNnOnlyFlags = true;
+    } else if (tryPrefix(arg, "--clean-max-h=", val)) {
+      if (!markUniqueFlag(seen, "--clean-max-h")
+          || !parseFlagInt(val, "--clean-max-h", 0, das::BOARD_ROWS, cfg.cleanMaxH))
+        return 1;
     } else if (tryPrefix(arg, "--target-lines=", val)) {
       if (!markUniqueFlag(seen, "--target-lines")
           || !parseFlagInt(val, "--target-lines", 1, 10000, cfg.targetLines))
         return 1;
+      cfg.hasTargetLinesFlag = true;
     } else if (tryPrefix(arg, "--max-pieces=", val)) {
       if (!markUniqueFlag(seen, "--max-pieces")
           || !parseFlagInt(val, "--max-pieces", 1, 100000, cfg.maxPieces))
         return 1;
+      cfg.hasMaxPiecesFlag = true;
     } else if (tryPrefix(arg, "--skip-nnonly=", val)) {
       if (!markUniqueFlag(seen, "--skip-nnonly") || !parseFlagInt(val, "--skip-nnonly", 0, 1, iv))
         return 1;
@@ -387,13 +438,42 @@ int main(int argc, char **argv) {
     fprintf(stderr, "Error loading --nn: %s\n", err.c_str());
     return 1;
   }
-  if (!das::nnLevelMatches(nn, tb.level())
-      || nn.rngMode != tb.rngMode()
-      || nn.inputSpeed != tb.inputSpeed()
-      || nn.isFiniteHorizon()
-      || nn.outDim != das::NUM_PIECES) {
+  auto nnCompatibleWithTb = [&](const das::TinyDasNet &net) noexcept {
+    return das::nnLevelMatches(net, tb.level())
+           && net.rngMode == tb.rngMode()
+           && net.inputSpeed == tb.inputSpeed()
+           && !net.isFiniteHorizon()
+           && net.outDim == das::NUM_PIECES;
+  };
+  if (!nnCompatibleWithTb(nn)) {
     fprintf(stderr, "Error: --nn incompatible with --tb\n");
     return 1;
+  }
+
+  const double evalGamma = (cfg.evalGamma > 0.0) ? cfg.evalGamma : tb.gamma();
+  const bool crossGamma = (std::abs(evalGamma - tb.gamma()) > 1e-12);
+  if (crossGamma) {
+    if (!cfg.hasTargetLinesFlag)
+      cfg.targetLines = 160;
+    if (!cfg.hasMaxPiecesFlag)
+      cfg.maxPieces = 700;
+  }
+  if (!cfg.walkerNnPath.empty() && !crossGamma) {
+    fprintf(stderr, "Error: --walker-nn requires --eval-gamma differing from --tb gamma\n");
+    return 1;
+  }
+  das::TinyDasNet walkerNnStorage;
+  const das::TinyDasNet *hybWalkerNn = &nn;
+  if (!cfg.walkerNnPath.empty()) {
+    if (!walkerNnStorage.loadForMode(cfg.walkerNnPath, das::PlayMode::NextBox, &err)) {
+      fprintf(stderr, "Error loading --walker-nn: %s\n", err.c_str());
+      return 1;
+    }
+    if (!nnCompatibleWithTb(walkerNnStorage)) {
+      fprintf(stderr, "Error: --walker-nn incompatible with --tb\n");
+      return 1;
+    }
+    hybWalkerNn = &walkerNnStorage;
   }
 
   printf("## NB Stratified Frontier Alignment Audit\n");
@@ -402,6 +482,10 @@ int main(int argc, char **argv) {
          tb.discountMode() == das::DiscountMode::PerLine ? "line" : "piece", tb.level(),
          tb.inputSpeed() == das::InputSpeed::Hz30 ? "30hz" : "10hz");
   printf("  NN: %s\n", cfg.nnPath.c_str());
+  if (crossGamma) {
+    printf("  Cross-gamma audit: evalGamma=%.5f (Hybrid W2 runs unbootstrapped; walkerNN=%s)\n",
+           evalGamma, cfg.walkerNnPath.empty() ? "<same as --nn>" : cfg.walkerNnPath.c_str());
+  }
   das::printOodProbes(nn);
   fflush(stdout);
 
@@ -518,18 +602,19 @@ int main(int argc, char **argv) {
 
   das::detail::PersistentWorkerPool pool(cfg.threads);
 
-  // Part 1: Truly unbootstrapped V(0) from EMPTY (200 lines, residual tail <= gamma^200).
+  // Part 1: Truly unbootstrapped V(0) from EMPTY (200 lines, residual tail <= evalGamma^200).
   const double tbE0 = tb.emptyExpectedValue();
   const uint16_t emptyRows[das::BOARD_ROWS] = {};
   const double nnE0 = evalNnExpected(nn, emptyRows, tb.gravity(), tb.rngMode());
   const double tailFactor200 = (tb.discountMode() == das::DiscountMode::PerLine)
-                                   ? std::pow(tb.gamma(), 200)
-                                   : std::pow(tb.gamma(), 500);
+                                   ? std::pow(evalGamma, 200)
+                                   : std::pow(evalGamma, 500);
   double hybE0Se = 0.0, nnE0Se = 0.0;
   int hybSurv = 0, nnSurv = 0;
-  const double hybE0Raw = runEmptyUnbootstrapped(cfg.emptyGamesHybrid, &tb, nn, cfg.margin, tb,
-                                                 cfg.seed + 100000ULL, pool, hybE0Se, hybSurv);
-  // Adjust for exact stationary tail (1 / (1 - gamma^200)) when 100% survive to 200 lines:
+  const double hybE0Raw =
+      runEmptyUnbootstrapped(cfg.emptyGamesHybrid, &tb, *hybWalkerNn, cfg.margin, tb, evalGamma,
+                             cfg.seed + 100000ULL, pool, hybE0Se, hybSurv);
+  // Adjust for exact stationary tail (1 / (1 - evalGamma^200)) when 100% survive to 200 lines:
   // report raw unbootstrapped directly AND tail-adjusted estimate clearly.
   const double hybSurvFrac =
       static_cast<double>(hybSurv) / static_cast<double>(cfg.emptyGamesHybrid);
@@ -537,14 +622,22 @@ int main(int argc, char **argv) {
   const double nnOnlyE0Raw =
       (cfg.skipNnOnly || cfg.emptyGamesNnOnly == 0)
           ? 0.0
-          : runEmptyUnbootstrapped(cfg.emptyGamesNnOnly, nullptr, nn, cfg.margin, tb,
+          : runEmptyUnbootstrapped(cfg.emptyGamesNnOnly, nullptr, nn, cfg.margin, tb, evalGamma,
                                    cfg.seed + 200000ULL, pool, nnE0Se, nnSurv);
-  printf("\nPart 1 — Unbootstrapped EMPTY V(0) (200 lines, residual tail=%.4f):\n", tailFactor200);
-  printf("  TB E[V(0)] = %.4f | NN E[V(0)] = %.4f\n", tbE0, nnE0);
-  printf("  Hybrid W2  (%dg): raw=%.4f +/- %.4f (infEst=%.4f, surv=%d/%d) | AnchorDepr(Or-TB) = "
-         "%+.4f\n",
-         cfg.emptyGamesHybrid, hybE0Raw, hybE0Se, hybE0Est, hybSurv, cfg.emptyGamesHybrid,
-         hybE0Est - tbE0);
+  printf("\nPart 1 — Unbootstrapped EMPTY V(0) (200 lines, evalGamma=%.5f, residual tail=%.4f):\n",
+         evalGamma, tailFactor200);
+  printf("  TB E[V(0)] = %.4f%s | NN E[V(0)] = %.4f\n", tbE0, crossGamma ? " [walker gamma]" : "",
+         nnE0);
+  if (crossGamma) {
+    printf("  Hybrid W2  (%dg): raw=%.4f +/- %.4f (infEst=%.4f, surv=%d/%d) | NN-Or = %+.4f\n",
+           cfg.emptyGamesHybrid, hybE0Raw, hybE0Se, hybE0Est, hybSurv, cfg.emptyGamesHybrid,
+           nnE0 - hybE0Est);
+  } else {
+    printf("  Hybrid W2  (%dg): raw=%.4f +/- %.4f (infEst=%.4f, surv=%d/%d) | AnchorDepr(Or-TB) = "
+           "%+.4f\n",
+           cfg.emptyGamesHybrid, hybE0Raw, hybE0Se, hybE0Est, hybSurv, cfg.emptyGamesHybrid,
+           hybE0Est - tbE0);
+  }
   if (!cfg.skipNnOnly && cfg.emptyGamesNnOnly > 0) {
     printf("  NN-only 2p (%dg): raw=%.4f +/- %.4f (surv=%d/%d) | OwnBias(NN-Or)    = %+.4f\n",
            cfg.emptyGamesNnOnly, nnOnlyE0Raw, nnE0Se, nnSurv, cfg.emptyGamesNnOnly,
@@ -553,25 +646,31 @@ int main(int argc, char **argv) {
   fflush(stdout);
 
   // Part 2: Stratified audit under Hybrid W2 oracle.
+  const bool allowHybBoot = !crossGamma;
   const int hybPerPiece = playsPerPiece(cfg.playsHybrid);
-  printf(
-      "\nPart 2 — Stratified Audit (Hybrid W2 oracle, M=%d [%dx7 stratified], targetLines=%d):\n",
-      hybPerPiece * das::NUM_PIECES, hybPerPiece, cfg.targetLines);
-  const StratumSummary hybA =
-      auditStratum(stratA, &tb, nn, cfg.margin, tb, cfg.playsHybrid, cfg.targetLines, cfg.maxPieces,
-                   cfg.seed + 1000000ULL, pool);
-  const StratumSummary hybBtb2 =
-      auditStratum(stratBtb2, &tb, nn, cfg.margin, tb, cfg.playsHybrid, cfg.targetLines,
-                   cfg.maxPieces, cfg.seed + 2000000ULL, pool);
-  const StratumSummary hybBdm =
-      auditStratum(stratBdm, &tb, nn, cfg.margin, tb, cfg.playsHybrid, cfg.targetLines,
-                   cfg.maxPieces, cfg.seed + 3000000ULL, pool);
-  const StratumSummary hybC =
-      auditStratum(stratC, &tb, nn, cfg.margin, tb, cfg.playsHybrid, cfg.targetLines, cfg.maxPieces,
-                   cfg.seed + 4000000ULL, pool);
-  printSummary("A_intb", hybA, true);
+  printf("\nPart 2 — Stratified Audit (Hybrid W2 oracle, M=%d [%dx7 stratified], targetLines=%d, "
+         "boot=%s):\n",
+         hybPerPiece * das::NUM_PIECES, hybPerPiece, cfg.targetLines,
+         allowHybBoot ? "tb" : "unboot");
+  const StratumSummary hybA = auditStratum(
+      stratA, &tb, nn, *hybWalkerNn, cfg.margin, tb, evalGamma, allowHybBoot, cfg.cleanMaxH,
+      cfg.playsHybrid, cfg.targetLines, cfg.maxPieces, cfg.seed + 1000000ULL, pool);
+  const StratumSummary hybBtb2 = auditStratum(
+      stratBtb2, &tb, nn, *hybWalkerNn, cfg.margin, tb, evalGamma, allowHybBoot, cfg.cleanMaxH,
+      cfg.playsHybrid, cfg.targetLines, cfg.maxPieces, cfg.seed + 2000000ULL, pool);
+  const StratumSummary hybBdm = auditStratum(
+      stratBdm, &tb, nn, *hybWalkerNn, cfg.margin, tb, evalGamma, allowHybBoot, cfg.cleanMaxH,
+      cfg.playsHybrid, cfg.targetLines, cfg.maxPieces, cfg.seed + 3000000ULL, pool);
+  const StratumSummary hybC = auditStratum(
+      stratC, &tb, nn, *hybWalkerNn, cfg.margin, tb, evalGamma, allowHybBoot, cfg.cleanMaxH,
+      cfg.playsHybrid, cfg.targetLines, cfg.maxPieces, cfg.seed + 4000000ULL, pool);
+  printSummary("A_intb", hybA, !crossGamma);
   printSummary("B_tb2", hybBtb2, false);
   printSummary("B_dm (boundary)", hybBdm, false);
+  if (hybBdm.cleanN > 0) {
+    printf("    B_dm clean (0h, H<=%d, n=%d): Bias=%+.4f MAE=%.4f p95=%+.4f\n", cfg.cleanMaxH,
+           hybBdm.cleanN, hybBdm.cleanBias, hybBdm.cleanMae, hybBdm.cleanP95pos);
+  }
   if (!stratC.empty())
     printSummary("C_crisis", hybC, false);
 
@@ -583,17 +682,23 @@ int main(int argc, char **argv) {
            nnPerPiece * das::NUM_PIECES, nnPerPiece, cfg.targetLines);
     if (cfg.nnOnlyAllStrata) {
       const StratumSummary nnBtb2 =
-          auditStratum(stratBtb2, nullptr, nn, cfg.margin, tb, cfg.playsNnOnly, cfg.targetLines,
+          auditStratum(stratBtb2, nullptr, nn, nn, cfg.margin, tb, evalGamma,
+                       /*allowHybBoot=*/false, cfg.cleanMaxH, cfg.playsNnOnly, cfg.targetLines,
                        cfg.maxPieces, cfg.seed + 5000000ULL, pool);
       printSummary("B_tb2 [NN-only]", nnBtb2, false);
     }
-    nnBdm = auditStratum(stratBdm, nullptr, nn, cfg.margin, tb, cfg.playsNnOnly, cfg.targetLines,
+    nnBdm = auditStratum(stratBdm, nullptr, nn, nn, cfg.margin, tb, evalGamma,
+                         /*allowHybBoot=*/false, cfg.cleanMaxH, cfg.playsNnOnly, cfg.targetLines,
                          cfg.maxPieces, cfg.seed + 6000000ULL, pool);
     printSummary("B_dm  [NN-only]", nnBdm, false);
+    if (nnBdm.cleanN > 0) {
+      printf("    B_dm clean [NN-only] (0h, H<=%d, n=%d): Bias=%+.4f MAE=%.4f p95=%+.4f\n",
+             cfg.cleanMaxH, nnBdm.cleanN, nnBdm.cleanBias, nnBdm.cleanMae, nnBdm.cleanP95pos);
+    }
     if (cfg.nnOnlyAllStrata && !stratC.empty()) {
-      const StratumSummary nnC =
-          auditStratum(stratC, nullptr, nn, cfg.margin, tb, cfg.playsNnOnly, cfg.targetLines,
-                       cfg.maxPieces, cfg.seed + 7000000ULL, pool);
+      const StratumSummary nnC = auditStratum(
+          stratC, nullptr, nn, nn, cfg.margin, tb, evalGamma, /*allowHybBoot=*/false, cfg.cleanMaxH,
+          cfg.playsNnOnly, cfg.targetLines, cfg.maxPieces, cfg.seed + 7000000ULL, pool);
       printSummary("C_cri [NN-only]", nnC, false);
     }
   }
@@ -609,13 +714,19 @@ int main(int argc, char **argv) {
   const double vH14 = probeCleanRightWell(14);
   const double vH16 = probeCleanRightWell(16);
   const double vH18 = probeCleanRightWell(18);
+  const double deadStackCap = std::min(0.50, std::max(0.10, 0.10 * nnE0));
   const bool oodMonotonic =
-      (nnE0 > vH12 && vH12 > vH14 && vH14 > vH16 && vH16 > vH18 && vH18 <= 0.50);
+      (nnE0 > vH12 && vH12 > vH14 && vH14 > vH16 && vH16 > vH18 && vH18 <= deadStackCap);
 
   const double maxP95Bdm = cfg.skipNnOnly ? hybBdm.p95pos : std::max(hybBdm.p95pos, nnBdm.p95pos);
-  const double recMargin = std::clamp(ceilTo005(maxP95Bdm), 0.15, 0.80);
-  // Strict two-sided ceiling (no slack): E_bound - m <= E_target (hybE0Est).
-  const bool ceilingOk = (nnE0 - recMargin <= hybE0Est);
+  const double recMargin = std::clamp(ceilTo005(maxP95Bdm), 0.05, 0.80);
+  const double maxCleanP95 =
+      cfg.skipNnOnly ? hybBdm.cleanP95pos : std::max(hybBdm.cleanP95pos, nnBdm.cleanP95pos);
+  const double recCleanMargin =
+      (hybBdm.cleanN > 0) ? std::clamp(ceilTo005(maxCleanP95), 0.05, recMargin) : recMargin;
+  // Strict two-sided ceiling (no slack) on the tighter clean tier (which applies to 0-hole H<=12
+  // boards near EMPTY and strictly implies nnE0 - recMargin <= hybE0Est).
+  const bool ceilingOk = (nnE0 - recCleanMargin <= hybE0Est);
   const bool bdmStable = (maxP95Bdm <= 0.80);
   const bool bdmAccurate = (std::abs(hybBdm.bias) <= cfg.maxBdmBias);
   // Explicit positive sign-flip guards preventing overvaluing boundaries.
@@ -624,20 +735,25 @@ int main(int argc, char **argv) {
   const bool auditPass = oodMonotonic && ceilingOk && bdmStable && bdmAccurate && noSignFlip;
 
   printf("\n## Gate Summary (elapsed %.1fs)\n", secSince(tStart));
-  printf("  OOD_MONOTONIC=%d (empty=%.3f > H12=%.3f > H14=%.3f > H16=%.3f > H18=%.3f <= 0.50)\n",
-         oodMonotonic ? 1 : 0, nnE0, vH12, vH14, vH16, vH18);
-  printf("  ANCHOR_DEPR_EMPTY(Or-TB)=%+.4f  (AnchorGate >= 0.60 fires=%d)\n", hybE0Est - tbE0,
-         (hybE0Est - tbE0 >= 0.60) ? 1 : 0);
+  printf("  OOD_MONOTONIC=%d (empty=%.3f > H12=%.3f > H14=%.3f > H16=%.3f > H18=%.3f <= %.3f)\n",
+         oodMonotonic ? 1 : 0, nnE0, vH12, vH14, vH16, vH18, deadStackCap);
+  if (crossGamma) {
+    printf("  ANCHOR_DEPR_EMPTY(Or-TB)=N/A (cross-gamma walker TB)\n");
+  } else {
+    printf("  ANCHOR_DEPR_EMPTY(Or-TB)=%+.4f  (AnchorGate >= 0.60 fires=%d)\n", hybE0Est - tbE0,
+           (hybE0Est - tbE0 >= 0.60) ? 1 : 0);
+  }
   printf("  A_BIAS_HYB=%+.4f  BDM_BIAS_HYB=%+.4f  BDM_P95_HYB=%+.4f\n", hybA.bias, hybBdm.bias,
          hybBdm.p95pos);
   if (!cfg.skipNnOnly) {
     printf("  BDM_BIAS_NNONLY=%+.4f  BDM_P95_NNONLY=%+.4f\n", nnBdm.bias, nnBdm.p95pos);
   }
-  printf("  CEILING_OK=%d (nnE0 - recMargin = %.4f <= hybE0Est = %.4f)\n", ceilingOk ? 1 : 0,
-         nnE0 - recMargin, hybE0Est);
+  printf("  CEILING_OK=%d (nnE0 - recCleanMargin = %.4f <= hybE0Est = %.4f; messy=%.4f)\n",
+         ceilingOk ? 1 : 0, nnE0 - recCleanMargin, hybE0Est, nnE0 - recMargin);
   printf("  NO_SIGN_FLIP=%d  BDM_STABLE=%d  BDM_ACCURATE=%d\n", noSignFlip ? 1 : 0,
          bdmStable ? 1 : 0, bdmAccurate ? 1 : 0);
   printf("  RECOMMENDED_SOLVER_MARGIN=%.2f\n", recMargin);
+  printf("  RECOMMENDED_CLEAN_MARGIN=%.2f\n", recCleanMargin);
   printf("  AUDIT_PASS=%d\n", auditPass ? 1 : 0);
   fflush(stdout);
 

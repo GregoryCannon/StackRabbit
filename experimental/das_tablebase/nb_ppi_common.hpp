@@ -822,32 +822,49 @@ struct PlayoutEpisodeStats {
   bool tbBootstrapped = false;
 };
 
-// Runs one discounted NB episode from (startRows, curPiece, nextPiece) until lines >= targetLines,
-// step >= maxPieces, or topout.
-// - playNn must be non-null.
-// - If playTb != nullptr: uses Bloom-accelerated W2 Hybrid policy.
-// - If playTb == nullptr: uses 2-ply NN-only policy (chooseHybridMove20 with ply=2).
-// - When !toppedOut: tail-bootstraps using bootTb (if non-null and in TB) else bootNn (if
-// non-null),
-//   clamping !fitsKey continuation to 0.0.
-inline PlayoutEpisodeStats
-runNbPlayoutEpisode(const uint16_t startRows[BOARD_ROWS], int curPiece, int nextPiece,
-                    uint64_t seed, int targetLines, int maxPieces, double gamma,
-                    DiscountMode discMode, int gravity, RngMode rngMode, InputSpeed inputSpeed,
-                    const BloomNbTablebase *playTb, const TinyDasNet *playNn, double margin,
-                    const BloomNbTablebase *bootTb, const TinyDasNet *bootNn, W2EvalScratch &sc,
-                    bool scoreUngroundedPly1Nn = false) noexcept {
-  PlayoutEpisodeStats st{};
-  if (playNn == nullptr) {
+constexpr int MAX_EVAL_GAMMAS = 8;
+
+struct MultiGammaPlayoutStats {
+  double discountedReturns[MAX_EVAL_GAMMAS] = {};
+  int linesCleared = 0;
+  int piecesPlayed = 0;
+  bool survived = false;
+  bool pieceCapped = false;
+  uint8_t tbBootstrappedMask = 0;
+};
+
+// Runs one NB episode using (playTb, playNn, walkerGamma) and evaluates discounted returns
+// simultaneously across numEvalGammas target gammas in (0, 1].
+// Tail bootstrapping via (bootTb, bootNn) is applied ONLY to slot g when allowBoot[g] == true
+// (callers must leave allowBoot[g] == false whenever evalGammas[g] differs from the bootstrap
+// model's gamma so cross-gamma tail values never contaminate labels).
+inline MultiGammaPlayoutStats runNbPlayoutEpisodeMultiGamma(
+    const uint16_t startRows[BOARD_ROWS], int curPiece, int nextPiece, uint64_t seed,
+    int targetLines, int maxPieces, double walkerGamma, const double *evalGammas,
+    const bool *allowBoot, int numEvalGammas, DiscountMode discMode, int gravity, RngMode rngMode,
+    InputSpeed inputSpeed, const BloomNbTablebase *playTb, const TinyDasNet *playNn, double margin,
+    const BloomNbTablebase *bootTb, const TinyDasNet *bootNn, W2EvalScratch &sc,
+    bool scoreUngroundedPly1Nn = false) noexcept {
+  MultiGammaPlayoutStats st{};
+  if (playNn == nullptr
+      || evalGammas == nullptr
+      || allowBoot == nullptr
+      || numEvalGammas <= 0
+      || numEvalGammas > MAX_EVAL_GAMMAS) {
     return st;
   }
   Board20 b = Board20::fromRows(startRows);
   Rng rng(seed);
   NnSearchConfig20 nnCfg{};
   nnCfg.ply = 2;
-  const StepDiscountTable20 disc = StepDiscountTable20::make(gamma, discMode);
 
-  double discPow = 1.0;
+  StepDiscountTable20 discs[MAX_EVAL_GAMMAS];
+  double discPow[MAX_EVAL_GAMMAS];
+  for (int g = 0; g < numEvalGammas; ++g) {
+    discs[g] = StepDiscountTable20::make(evalGammas[g], discMode);
+    discPow[g] = 1.0;
+  }
+
   bool toppedOut = false;
   for (int step = 0; step < maxPieces && st.linesCleared < targetLines; ++step) {
     HybridMoveChoice20 ch{};
@@ -855,7 +872,7 @@ runNbPlayoutEpisode(const uint16_t startRows[BOARD_ROWS], int curPiece, int next
       ch = chooseW2HybridMove(b, curPiece, nextPiece, *playTb, *playNn, margin, sc,
                               scoreUngroundedPly1Nn);
     } else {
-      ch = chooseHybridMove20(b, curPiece, nextPiece, gravity, gamma,
+      ch = chooseHybridMove20(b, curPiece, nextPiece, gravity, walkerGamma,
                               static_cast<const IndexedDasTablebase *>(nullptr), playNn, margin,
                               rngMode, nnCfg, discMode, inputSpeed);
     }
@@ -864,8 +881,11 @@ runNbPlayoutEpisode(const uint16_t startRows[BOARD_ROWS], int curPiece, int next
       toppedOut = true;
       break;
     }
-    st.discountedReturn += discPow * REWARD_NORM_TETRIS[ch.linesCleared];
-    discPow *= disc.f[ch.linesCleared];
+    const double rew = REWARD_NORM_TETRIS[ch.linesCleared];
+    for (int g = 0; g < numEvalGammas; ++g) {
+      st.discountedReturns[g] += discPow[g] * rew;
+      discPow[g] *= discs[g].f[ch.linesCleared];
+    }
     st.linesCleared += ch.linesCleared;
     b = Board20::fromRows(ch.afterRows);
     curPiece = nextPiece;
@@ -875,22 +895,72 @@ runNbPlayoutEpisode(const uint16_t startRows[BOARD_ROWS], int curPiece, int next
   if (!toppedOut) {
     st.survived = true;
     st.pieceCapped = (st.linesCleared < targetLines);
-    BoardKey k{};
-    if (encodeBoardKey(b.rows(), k)) {
-      if (bootTb != nullptr) {
-        float v = 0.0f;
-        if (bootTb->lookupPiece(k, curPiece, v)) {
-          st.tbBootstrapped = true;
-          st.discountedReturn += discPow * static_cast<double>(v);
-          return st;
-        }
+    bool anyBoot = false;
+    for (int g = 0; g < numEvalGammas; ++g) {
+      if (allowBoot[g]) {
+        anyBoot = true;
+        break;
       }
-      if (bootNn != nullptr) {
-        const double v = std::max(0.0, evalNnPiece(*bootNn, b.rows(), curPiece, gravity));
-        st.discountedReturn += discPow * v;
+    }
+    if (anyBoot && (bootTb != nullptr || bootNn != nullptr)) {
+      BoardKey k{};
+      if (encodeBoardKey(b.rows(), k)) {
+        bool haveTbVal = false;
+        double bootVal = 0.0;
+        if (bootTb != nullptr) {
+          float v = 0.0f;
+          if (bootTb->lookupPiece(k, curPiece, v)) {
+            haveTbVal = true;
+            bootVal = static_cast<double>(v);
+          }
+        }
+        bool haveBoot = haveTbVal;
+        if (!haveBoot && bootNn != nullptr) {
+          bootVal = std::max(0.0, evalNnPiece(*bootNn, b.rows(), curPiece, gravity));
+          haveBoot = true;
+        }
+        if (haveBoot) {
+          for (int g = 0; g < numEvalGammas; ++g) {
+            if (allowBoot[g]) {
+              st.discountedReturns[g] += discPow[g] * bootVal;
+              if (haveTbVal) {
+                st.tbBootstrappedMask |= static_cast<uint8_t>(1U << g);
+              }
+            }
+          }
+        }
       }
     }
   }
+  return st;
+}
+
+// Runs one discounted NB episode from (startRows, curPiece, nextPiece) until lines >= targetLines,
+// step >= maxPieces, or topout.
+// - playNn must be non-null.
+// - If playTb != nullptr: uses Bloom-accelerated W2 Hybrid policy.
+// - If playTb == nullptr: uses 2-ply NN-only policy (chooseHybridMove20 with ply=2).
+// - When !toppedOut: tail-bootstraps using bootTb (if non-null and in TB) else bootNn (if
+//   non-null), clamping !fitsKey continuation to 0.0.
+inline PlayoutEpisodeStats
+runNbPlayoutEpisode(const uint16_t startRows[BOARD_ROWS], int curPiece, int nextPiece,
+                    uint64_t seed, int targetLines, int maxPieces, double gamma,
+                    DiscountMode discMode, int gravity, RngMode rngMode, InputSpeed inputSpeed,
+                    const BloomNbTablebase *playTb, const TinyDasNet *playNn, double margin,
+                    const BloomNbTablebase *bootTb, const TinyDasNet *bootNn, W2EvalScratch &sc,
+                    bool scoreUngroundedPly1Nn = false) noexcept {
+  const bool allowBoot = true;
+  const MultiGammaPlayoutStats m = runNbPlayoutEpisodeMultiGamma(
+      startRows, curPiece, nextPiece, seed, targetLines, maxPieces, gamma, &gamma, &allowBoot, 1,
+      discMode, gravity, rngMode, inputSpeed, playTb, playNn, margin, bootTb, bootNn, sc,
+      scoreUngroundedPly1Nn);
+  PlayoutEpisodeStats st{};
+  st.discountedReturn = m.discountedReturns[0];
+  st.linesCleared = m.linesCleared;
+  st.piecesPlayed = m.piecesPlayed;
+  st.survived = m.survived;
+  st.pieceCapped = m.pieceCapped;
+  st.tbBootstrapped = ((m.tbBootstrappedMask & 1U) != 0U);
   return st;
 }
 

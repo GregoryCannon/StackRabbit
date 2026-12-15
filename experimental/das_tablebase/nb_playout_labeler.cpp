@@ -26,6 +26,7 @@
 #include <cstring>
 #include <fstream>
 #include <random>
+#include <sstream>
 #include <string>
 #include <string_view>
 #include <unordered_set>
@@ -67,6 +68,24 @@ const char *stratumName(int s) noexcept {
   return (s >= 0 && s < ST_COUNT) ? kNames[s] : "unknown";
 }
 
+bool parseStratumName(std::string_view name, int &outStratum) noexcept {
+  for (int s = 0; s < ST_COUNT; ++s) {
+    if (name == stratumName(s)) {
+      outStratum = s;
+      return true;
+    }
+  }
+  return false;
+}
+
+std::string formatGammaTag(double g) {
+  // Format gamma in (0, 1] as 5-digit fixed integer (e.g. 0.950 -> "09500", 0.9625 -> "09625").
+  const long long scaled = std::llround(g * 10000.0);
+  char buf[32];
+  std::snprintf(buf, sizeof(buf), "%05lld", scaled);
+  return std::string(buf);
+}
+
 constexpr int NUM_DANGER_BANDS = 4; // H12-14, H15-16, H17-18, H19-20
 
 int dangerBandOfHeight(int h) noexcept {
@@ -88,6 +107,10 @@ struct Config {
   std::string outPath;
   std::string valOutPath;
   std::string rankOutPath;
+  std::string outDir;
+  std::string relabelTrainPath;
+  std::string relabelValPath;
+  std::vector<double> evalGammas;
   int nA = 10000;
   int nBtb2 = 10000;
   int nBdm = 25000;
@@ -106,7 +129,12 @@ struct Config {
   uint64_t seed = 81000000ULL;
   int threads = 10;
   bool hasValFlag = false;
+  bool hasValPerStratumFlag = false;
+  bool hasMMainFlag = false;
+  bool hasMDangerFlag = false;
+  bool hasMValFlag = false;
   bool hasRankFlag = false;
+  bool hasSampleCountFlag = false;
 };
 
 struct BoardKeyHash {
@@ -133,10 +161,10 @@ struct TrainSample {
 };
 
 struct TrainResult {
-  double meanRet = 0.0;
-  double se = 0.0;
+  double meanRet[das::nb_ppi::MAX_EVAL_GAMMAS] = {};
+  double se[das::nb_ppi::MAX_EVAL_GAMMAS] = {};
   double survPct = 0.0;
-  double tbBootPct = 0.0;
+  double tbBootPct[das::nb_ppi::MAX_EVAL_GAMMAS] = {};
 };
 
 struct ValSample {
@@ -145,8 +173,7 @@ struct ValSample {
 };
 
 struct ValResult {
-  double meanRet[das::NUM_PIECES] = {};
-  double se[das::NUM_PIECES] = {};
+  double meanRet[das::nb_ppi::MAX_EVAL_GAMMAS][das::NUM_PIECES] = {};
   double survPct = 0.0;
 };
 
@@ -163,28 +190,38 @@ struct RankGroupOut {
 };
 
 void printUsage(FILE *f, const char *prog) {
-  fprintf(f,
-          "Usage: %s --tb=TB --nn=NN --out=TRAIN.tsv [options]\n"
-          "  --tb=PATH              SRTBV003 tablebase\n"
-          "  --nn=PATH              SRNNV001 NNUE\n"
-          "  --exclude-dig=PATH     Optional SRDIG002 held-out Dig Suite to exclude\n"
-          "  --out=PATH             Train labels TSV (board_key, stratum, curPiece, meanRet, ...)\n"
-          "  --val-out=PATH         Optional disjoint 7-piece val labels TSV\n"
-          "  --rank-out=PATH        Optional walker imitation rank groups TSV\n"
-          "  --n-a=N --n-btb2=N --n-bdm=N --n-c=N --n-d=N  Train counts (10k/10k/25k/15k/10k)\n"
-          "  --val-per-stratum=N    Disjoint 7-piece val boards per stratum A/B_tb2/B_dm/C (200)\n"
-          "  --m-main=N             Playouts per (board,piece) for A/B/C (default 6)\n"
-          "  --m-danger=N           Playouts per (board,piece) for D danger (default 10)\n"
-          "  --m-val=N              Playouts per piece for 7-piece val boards (default 12)\n"
-          "  --target-lines=N       Lines per episode before tail bootstrap (default 100)\n"
-          "  --max-pieces=N         Piece cap per episode (default 550)\n"
-          "  --rank-groups=N        Number of walker imitation rank groups (default 40000)\n"
-          "  --rank-topk=N          Top-K candidates (+1 random) per rank group (default 8)\n"
-          "  --margin=F             Hybrid walker margin (default 0.15)\n"
-          "  --check-ply1-nn=0|1    Also check ply-1 NN when TB-grounded (default 0)\n"
-          "  --seed=U64             Base RNG seed (default 81000000)\n"
-          "  --threads=N            Worker threads (default 10)\n",
-          prog);
+  fprintf(
+      f,
+      "Usage: %s --tb=TB --nn=NN (--out=TRAIN.tsv | --eval-gammas=G1,.. --out-dir=DIR) [options]\n"
+      "  --tb=PATH              SRTBV003 tablebase\n"
+      "  --nn=PATH              SRNNV001 NNUE\n"
+      "  --exclude-dig=PATH     Optional SRDIG002 held-out Dig Suite to exclude\n"
+      "  --out=PATH             Train labels TSV (single-gamma mode)\n"
+      "  --val-out=PATH         Optional disjoint 7-piece val labels TSV (single-gamma mode)\n"
+      "  --rank-out=PATH        Optional walker imitation rank groups TSV (single-gamma mode)\n"
+      "  --eval-gammas=G1,G2..  Multi-gamma list in (0,1] (max 8); requires --out-dir, mutually\n"
+      "                         exclusive with --out/--val-out/--rank-out; cross-gamma slots\n"
+      "                         automatically run strictly unbootstrapped; in fresh mode emits\n"
+      "                         val_g*.tsv whenever --val-per-stratum > 0 (default 200)\n"
+      "  --out-dir=DIR          Output directory for multi-gamma train_g*.tsv / val_g*.tsv\n"
+      "  --relabel-train=PATH   Relabel curated (stratum,key,curPiece,plays) from prior train TSV\n"
+      "                         (preserves per-row plays; rejects --m-main/--m-danger/--rank-out)\n"
+      "  --relabel-val=PATH     Relabel curated 7-piece val boards from prior val7 TSV (uses "
+      "--m-val)\n"
+      "  --n-a=N --n-btb2=N --n-bdm=N --n-c=N --n-d=N  Train counts (10k/10k/25k/15k/10k)\n"
+      "  --val-per-stratum=N    Disjoint 7-piece val boards per stratum A/B_tb2/B_dm/C (200)\n"
+      "  --m-main=N             Playouts per (board,piece) for A/B/C (default 6)\n"
+      "  --m-danger=N           Playouts per (board,piece) for D danger (default 10)\n"
+      "  --m-val=N              Playouts per piece for 7-piece val boards (default 12)\n"
+      "  --target-lines=N       Lines per episode before tail bootstrap (default 100)\n"
+      "  --max-pieces=N         Piece cap per episode (default 550)\n"
+      "  --rank-groups=N        Number of walker imitation rank groups (default 40000)\n"
+      "  --rank-topk=N          Top-K candidates (+1 random) per rank group (default 8)\n"
+      "  --margin=F             Hybrid walker margin (default 0.15)\n"
+      "  --check-ply1-nn=0|1    Also check ply-1 NN when TB-grounded (default 0)\n"
+      "  --seed=U64             Base RNG seed (default 81000000)\n"
+      "  --threads=N            Worker threads (default 10)\n",
+      prog);
 }
 
 // Collects crisis (C) and height-stratified danger (D) boards from rollouts using independent
@@ -399,38 +436,89 @@ int main(int argc, char **argv) {
       if (!markUniqueFlag(seen, "--rank-out")
           || !parseNonEmptyPath(val, "--rank-out", cfg.rankOutPath))
         return 1;
+    } else if (tryPrefix(arg, "--out-dir=", val)) {
+      if (!markUniqueFlag(seen, "--out-dir") || !parseNonEmptyPath(val, "--out-dir", cfg.outDir))
+        return 1;
+    } else if (tryPrefix(arg, "--relabel-train=", val)) {
+      if (!markUniqueFlag(seen, "--relabel-train")
+          || !parseNonEmptyPath(val, "--relabel-train", cfg.relabelTrainPath))
+        return 1;
+    } else if (tryPrefix(arg, "--relabel-val=", val)) {
+      if (!markUniqueFlag(seen, "--relabel-val")
+          || !parseNonEmptyPath(val, "--relabel-val", cfg.relabelValPath))
+        return 1;
+    } else if (tryPrefix(arg, "--eval-gammas=", val)) {
+      if (!markUniqueFlag(seen, "--eval-gammas"))
+        return 1;
+      if (val.empty()) {
+        fprintf(stderr, "Error: invalid --eval-gammas (empty)\n");
+        return 1;
+      }
+      size_t pos = 0;
+      while (pos <= val.size()) {
+        const size_t comma = val.find(',', pos);
+        const std::string_view tok =
+            (comma == std::string_view::npos) ? val.substr(pos) : val.substr(pos, comma - pos);
+        double gv = 0.0;
+        if (!parseFlagDouble(tok, "--eval-gammas", 0.0, 1.0, /*strictMin=*/true, gv))
+          return 1;
+        for (double prev : cfg.evalGammas) {
+          if (std::abs(prev - gv) <= 1e-9) {
+            fprintf(stderr, "Error: duplicate gamma %.6f in --eval-gammas\n", gv);
+            return 1;
+          }
+        }
+        if (static_cast<int>(cfg.evalGammas.size()) >= das::nb_ppi::MAX_EVAL_GAMMAS) {
+          fprintf(stderr, "Error: at most %d gammas allowed in --eval-gammas\n",
+                  das::nb_ppi::MAX_EVAL_GAMMAS);
+          return 1;
+        }
+        cfg.evalGammas.push_back(gv);
+        if (comma == std::string_view::npos)
+          break;
+        pos = comma + 1;
+      }
     } else if (tryPrefix(arg, "--n-a=", val)) {
       if (!markUniqueFlag(seen, "--n-a") || !parseFlagInt(val, "--n-a", 0, 10000000, cfg.nA))
         return 1;
+      cfg.hasSampleCountFlag = true;
     } else if (tryPrefix(arg, "--n-btb2=", val)) {
       if (!markUniqueFlag(seen, "--n-btb2")
           || !parseFlagInt(val, "--n-btb2", 0, 10000000, cfg.nBtb2))
         return 1;
+      cfg.hasSampleCountFlag = true;
     } else if (tryPrefix(arg, "--n-bdm=", val)) {
       if (!markUniqueFlag(seen, "--n-bdm") || !parseFlagInt(val, "--n-bdm", 0, 10000000, cfg.nBdm))
         return 1;
+      cfg.hasSampleCountFlag = true;
     } else if (tryPrefix(arg, "--n-c=", val)) {
       if (!markUniqueFlag(seen, "--n-c") || !parseFlagInt(val, "--n-c", 0, 10000000, cfg.nC))
         return 1;
+      cfg.hasSampleCountFlag = true;
     } else if (tryPrefix(arg, "--n-d=", val)) {
       if (!markUniqueFlag(seen, "--n-d") || !parseFlagInt(val, "--n-d", 0, 10000000, cfg.nD))
         return 1;
+      cfg.hasSampleCountFlag = true;
     } else if (tryPrefix(arg, "--val-per-stratum=", val)) {
       if (!markUniqueFlag(seen, "--val-per-stratum")
           || !parseFlagInt(val, "--val-per-stratum", 0, 1000000, cfg.valPerStratum))
         return 1;
       cfg.hasValFlag = true;
+      cfg.hasValPerStratumFlag = true;
     } else if (tryPrefix(arg, "--m-main=", val)) {
       if (!markUniqueFlag(seen, "--m-main") || !parseFlagInt(val, "--m-main", 1, 10000, cfg.mMain))
         return 1;
+      cfg.hasMMainFlag = true;
     } else if (tryPrefix(arg, "--m-danger=", val)) {
       if (!markUniqueFlag(seen, "--m-danger")
           || !parseFlagInt(val, "--m-danger", 1, 10000, cfg.mDanger))
         return 1;
+      cfg.hasMDangerFlag = true;
     } else if (tryPrefix(arg, "--m-val=", val)) {
       if (!markUniqueFlag(seen, "--m-val") || !parseFlagInt(val, "--m-val", 1, 10000, cfg.mVal))
         return 1;
       cfg.hasValFlag = true;
+      cfg.hasMValFlag = true;
     } else if (tryPrefix(arg, "--target-lines=", val)) {
       if (!markUniqueFlag(seen, "--target-lines")
           || !parseFlagInt(val, "--target-lines", 1, 10000, cfg.targetLines))
@@ -473,21 +561,71 @@ int main(int argc, char **argv) {
     }
   }
 
-  if (cfg.tbPath.empty() || cfg.nnPath.empty() || cfg.outPath.empty()) {
-    fprintf(stderr, "Error: --tb, --nn, and --out are required\n");
+  const bool multiGammaMode = !cfg.evalGammas.empty() || !cfg.outDir.empty();
+  const bool relabelMode = !cfg.relabelTrainPath.empty() || !cfg.relabelValPath.empty();
+
+  if (cfg.tbPath.empty() || cfg.nnPath.empty()) {
+    fprintf(stderr, "Error: --tb and --nn are required\n");
     return 1;
   }
-  if (cfg.nA + cfg.nBtb2 + cfg.nBdm + cfg.nC + cfg.nD == 0) {
-    fprintf(stderr, "Error: at least one train stratum count (--n-a..--n-d) must be > 0\n");
-    return 1;
+  if (multiGammaMode) {
+    if (cfg.evalGammas.empty() || cfg.outDir.empty()) {
+      fprintf(stderr, "Error: --eval-gammas and --out-dir must be provided together\n");
+      return 1;
+    }
+    if (!cfg.outPath.empty()
+        || !cfg.valOutPath.empty()
+        || !cfg.rankOutPath.empty()
+        || cfg.hasRankFlag) {
+      fprintf(stderr, "Error: --eval-gammas/--out-dir cannot be combined with "
+                      "--out/--val-out/--rank-out/--rank-*\n");
+      return 1;
+    }
+  } else {
+    if (cfg.outPath.empty()) {
+      fprintf(stderr, "Error: --out is required (or pass --eval-gammas and --out-dir)\n");
+      return 1;
+    }
   }
-  if (cfg.hasValFlag && cfg.valOutPath.empty()) {
-    fprintf(stderr, "Error: --val-per-stratum / --m-val require --val-out\n");
-    return 1;
-  }
-  if (!cfg.valOutPath.empty() && cfg.valPerStratum <= 0) {
-    fprintf(stderr, "Error: --val-out requires --val-per-stratum > 0\n");
-    return 1;
+  if (relabelMode) {
+    if (cfg.relabelTrainPath.empty()) {
+      fprintf(stderr, "Error: --relabel-val requires --relabel-train\n");
+      return 1;
+    }
+    if (cfg.hasSampleCountFlag
+        || cfg.hasValPerStratumFlag
+        || cfg.hasMMainFlag
+        || cfg.hasMDangerFlag
+        || !cfg.excludeDigPath.empty()
+        || !cfg.rankOutPath.empty()
+        || cfg.hasRankFlag) {
+      fprintf(stderr, "Error: --relabel-train cannot be combined with --n-*, --val-per-stratum, "
+                      "--m-main, --m-danger, --exclude-dig, or --rank-*\n");
+      return 1;
+    }
+    if (!multiGammaMode && !cfg.relabelValPath.empty() && cfg.valOutPath.empty()) {
+      fprintf(stderr, "Error: --relabel-val in single-gamma mode requires --val-out\n");
+      return 1;
+    }
+    if (!multiGammaMode && cfg.relabelValPath.empty() && !cfg.valOutPath.empty()) {
+      fprintf(stderr, "Error: --val-out with --relabel-train requires --relabel-val\n");
+      return 1;
+    }
+  } else {
+    if (cfg.nA + cfg.nBtb2 + cfg.nBdm + cfg.nC + cfg.nD == 0) {
+      fprintf(stderr, "Error: at least one train stratum count (--n-a..--n-d) must be > 0\n");
+      return 1;
+    }
+    if (!multiGammaMode) {
+      if (cfg.hasValFlag && cfg.valOutPath.empty()) {
+        fprintf(stderr, "Error: --val-per-stratum / --m-val require --val-out\n");
+        return 1;
+      }
+      if (!cfg.valOutPath.empty() && cfg.valPerStratum <= 0) {
+        fprintf(stderr, "Error: --val-out requires --val-per-stratum > 0\n");
+        return 1;
+      }
+    }
   }
   if (cfg.hasRankFlag && cfg.rankOutPath.empty()) {
     fprintf(stderr, "Error: --rank-groups / --rank-topk require --rank-out\n");
@@ -497,22 +635,85 @@ int main(int argc, char **argv) {
     fprintf(stderr, "Error: --rank-out requires --rank-groups > 0\n");
     return 1;
   }
-  if ((!cfg.valOutPath.empty() && cfg.valOutPath == cfg.outPath)
-      || (!cfg.rankOutPath.empty() && cfg.rankOutPath == cfg.outPath)
-      || (!cfg.valOutPath.empty()
-          && !cfg.rankOutPath.empty()
-          && cfg.valOutPath == cfg.rankOutPath)) {
-    fprintf(stderr, "Error: --out, --val-out, and --rank-out must be distinct paths\n");
+
+  // Resolve per-gamma output paths and verify uniqueness + writability up front.
+  std::vector<std::string> trainOutPaths;
+  std::vector<std::string> valOutPaths;
+  const bool wantValOut =
+      multiGammaMode ? (!cfg.relabelValPath.empty() || (!relabelMode && cfg.valPerStratum > 0))
+                     : !cfg.valOutPath.empty();
+  if (cfg.hasMValFlag && !wantValOut) {
+    fprintf(stderr, "Error: --m-val was passed but no validation output is active\n");
     return 1;
   }
-
-  // Verify output paths are writable up front before any compute runs.
+  auto sameCanonicalPath = [](const std::string &a, const std::string &b) {
+    if (a.empty() || b.empty())
+      return false;
+    std::error_code ec1, ec2;
+    const auto pa = std::filesystem::weakly_canonical(a, ec1);
+    const auto pb = std::filesystem::weakly_canonical(b, ec2);
+    return (!ec1 && !ec2) ? (pa == pb) : (a == b);
+  };
+  auto checkNoRelabelOverwrite = [&](const std::string &outP) -> bool {
+    if (sameCanonicalPath(outP, cfg.relabelTrainPath)
+        || sameCanonicalPath(outP, cfg.relabelValPath)) {
+      fprintf(stderr, "Error: output path '%s' collides with --relabel-train/--relabel-val input\n",
+              outP.c_str());
+      return false;
+    }
+    return true;
+  };
   std::string err;
-  if (!ensureParentDirAndWritable(cfg.outPath, &err)
-      || (!cfg.valOutPath.empty() && !ensureParentDirAndWritable(cfg.valOutPath, &err))
-      || (!cfg.rankOutPath.empty() && !ensureParentDirAndWritable(cfg.rankOutPath, &err))) {
-    fprintf(stderr, "Error: %s\n", err.c_str());
-    return 1;
+  if (multiGammaMode) {
+    std::unordered_set<std::string> usedTags;
+    for (double gv : cfg.evalGammas) {
+      const std::string tag = formatGammaTag(gv);
+      if (!usedTags.insert(tag).second) {
+        fprintf(stderr, "Error: --eval-gammas tag collision '%s' for gamma=%.6f\n", tag.c_str(),
+                gv);
+        return 1;
+      }
+      const std::string tPath = cfg.outDir + "/train_g" + tag + ".tsv";
+      if (!checkNoRelabelOverwrite(tPath) || !ensureParentDirAndWritable(tPath, &err)) {
+        if (!err.empty())
+          fprintf(stderr, "Error: %s\n", err.c_str());
+        return 1;
+      }
+      trainOutPaths.push_back(tPath);
+      if (wantValOut) {
+        const std::string vPath = cfg.outDir + "/val_g" + tag + ".tsv";
+        if (!checkNoRelabelOverwrite(vPath) || !ensureParentDirAndWritable(vPath, &err)) {
+          if (!err.empty())
+            fprintf(stderr, "Error: %s\n", err.c_str());
+          return 1;
+        }
+        valOutPaths.push_back(vPath);
+      }
+    }
+  } else {
+    if ((!cfg.valOutPath.empty() && sameCanonicalPath(cfg.valOutPath, cfg.outPath))
+        || (!cfg.rankOutPath.empty() && sameCanonicalPath(cfg.rankOutPath, cfg.outPath))
+        || (!cfg.valOutPath.empty()
+            && !cfg.rankOutPath.empty()
+            && sameCanonicalPath(cfg.valOutPath, cfg.rankOutPath))) {
+      fprintf(stderr, "Error: --out, --val-out, and --rank-out must be distinct paths\n");
+      return 1;
+    }
+    if (!checkNoRelabelOverwrite(cfg.outPath)
+        || (!cfg.valOutPath.empty() && !checkNoRelabelOverwrite(cfg.valOutPath))
+        || (!cfg.rankOutPath.empty() && !checkNoRelabelOverwrite(cfg.rankOutPath))) {
+      return 1;
+    }
+    if (!ensureParentDirAndWritable(cfg.outPath, &err)
+        || (!cfg.valOutPath.empty() && !ensureParentDirAndWritable(cfg.valOutPath, &err))
+        || (!cfg.rankOutPath.empty() && !ensureParentDirAndWritable(cfg.rankOutPath, &err))) {
+      fprintf(stderr, "Error: %s\n", err.c_str());
+      return 1;
+    }
+    trainOutPaths.push_back(cfg.outPath);
+    if (!cfg.valOutPath.empty()) {
+      valOutPaths.push_back(cfg.valOutPath);
+    }
   }
 
   ScopedStopHandler stopGuard;
@@ -568,175 +769,333 @@ int main(int argc, char **argv) {
 
   das::detail::PersistentWorkerPool pool(cfg.threads);
 
-  // ---------- Stage 1: Stratified board collection ----------
+  // Resolve active eval gamma list & per-gamma bootstrap gates (strictly unbootstrapped whenever
+  // evalGamma != tb.gamma() so walker TB/NN values from another gamma never contaminate labels).
+  double activeGammas[MAX_EVAL_GAMMAS] = {};
+  bool allowBoot[MAX_EVAL_GAMMAS] = {};
+  int numGammas = 0;
+  if (multiGammaMode) {
+    numGammas = static_cast<int>(cfg.evalGammas.size());
+    for (int g = 0; g < numGammas; ++g) {
+      activeGammas[g] = cfg.evalGammas[static_cast<size_t>(g)];
+      allowBoot[g] = (std::abs(activeGammas[g] - tb.gamma()) <= 1e-12);
+    }
+  } else {
+    numGammas = 1;
+    activeGammas[0] = tb.gamma();
+    allowBoot[0] = true;
+  }
+  fprintf(stderr, "Eval gammas (%d):", numGammas);
+  for (int g = 0; g < numGammas; ++g) {
+    fprintf(stderr, " %.5f[%s]", activeGammas[g], allowBoot[g] ? "boot" : "unboot");
+  }
+  fprintf(stderr, " (targetLines=%d, maxPieces=%d)\n", cfg.targetLines, cfg.maxPieces);
+
+  // ---------- Stage 1: Stratified board collection (or curated TSV relabel load) ----------
   const auto tCollect = Clock::now();
-  const int needVal = cfg.valOutPath.empty() ? 0 : cfg.valPerStratum;
-  std::vector<RawBoardPick> picks[ST_COUNT];
+  std::vector<TrainSample> trainSamples;
   std::vector<ValSample> valSamples;
-  std::unordered_set<das::BoardKey, BoardKeyHash> usedKeys = excludedKeys;
-  usedKeys.reserve(
-      static_cast<size_t>(cfg.nA + cfg.nBtb2 + cfg.nBdm + cfg.nC + cfg.nD + needVal * 4 + 16384));
 
-  auto tryAdd = [&](int stratum, das::BoardKey k, int curPiece) -> bool {
-    if (!usedKeys.insert(k).second)
-      return false;
-    picks[stratum].push_back({k, curPiece});
-    return true;
-  };
-
-  // 1a. Collect A, B_tb2, B_dm (independent uniform TB parents).
-  {
-    const int wantA = cfg.nA + needVal;
-    const int wantBtb2 = cfg.nBtb2 + needVal;
-    const int wantBdm = cfg.nBdm + needVal;
-    std::mt19937_64 rng(cfg.seed ^ 0x1111111111111111ULL);
-    das::Rng pieceRng(cfg.seed ^ 0x2222222222222222ULL);
-    std::uniform_int_distribution<size_t> tbDist(0, tb.size() - 1);
-    das::PlacementList pl1, pl2;
-    uint16_t rows0[das::BOARD_ROWS], rows1[das::BOARD_ROWS], rows2[das::BOARD_ROWS],
-        scratch2[das::BOARD_ROWS];
-
-    int attempts = 0;
-    const int maxAttemptsA = std::max(100000, wantA * 20);
-    while (static_cast<int>(picks[ST_A].size()) < wantA && attempts < maxAttemptsA) {
-      ++attempts;
-      tryAdd(ST_A, tb.keys()[tbDist(rng)], pieceRng.sampleOpeningPiece(tb.rngMode()));
+  if (relabelMode) {
+    // Load curated train pool from prior nb_ppi_train TSV, validating regime metadata.
+    std::ifstream tin(cfg.relabelTrainPath);
+    if (!tin.is_open()) {
+      fprintf(stderr, "Error: cannot open --relabel-train %s\n", cfg.relabelTrainPath.c_str());
+      return 1;
+    }
+    std::string line;
+    if (!std::getline(tin, line)) {
+      fprintf(stderr, "Error: empty --relabel-train %s\n", cfg.relabelTrainPath.c_str());
+      return 1;
+    }
+    stripTrailingCR(line);
+    if (line.find("key_hex") == std::string::npos || line.find("cur_piece") == std::string::npos) {
+      fprintf(stderr, "Error: %s does not look like an nb_ppi_train TSV\n",
+              cfg.relabelTrainPath.c_str());
+      return 1;
+    }
+    Provenance tprov{};
+    while (tin.peek() == '#') {
+      std::getline(tin, line);
+      parseProvenanceLine(line, "nb_ppi_train", tprov);
+    }
+    if (!tprov.valid
+        || tprov.level != tb.level()
+        || tprov.speed != tb.inputSpeed()
+        || tprov.rng != tb.rngMode()
+        || tprov.disc != tb.discountMode()) {
+      fprintf(stderr, "Error: --relabel-train provenance mismatch vs --tb\n");
+      return 1;
+    }
+    long lineNum = 0;
+    while (std::getline(tin, line)) {
+      ++lineNum;
+      stripTrailingCR(line);
+      if (line.empty())
+        continue;
+      std::istringstream ss(line);
+      std::string tokStratum, tokHex, tokPiece, tokRet, tokSe, tokSurv, tokBoot, tokPlays;
+      if (!std::getline(ss, tokStratum, '\t')
+          || !std::getline(ss, tokHex, '\t')
+          || !std::getline(ss, tokPiece, '\t')
+          || !std::getline(ss, tokRet, '\t')
+          || !std::getline(ss, tokSe, '\t')
+          || !std::getline(ss, tokSurv, '\t')
+          || !std::getline(ss, tokBoot, '\t')
+          || !std::getline(ss, tokPlays, '\t')) {
+        fprintf(stderr, "Error: malformed row %ld in %s\n", lineNum, cfg.relabelTrainPath.c_str());
+        return 1;
+      }
+      int stIdx = -1, curP = -1, plays = 0;
+      das::BoardKey bk{};
+      if (!parseStratumName(tokStratum, stIdx)
+          || !parseHexBoardKey(tokHex, bk)
+          || !das::isValidBoardKey(bk)
+          || !parseStrictInt(tokPiece, curP)
+          || curP < 0
+          || curP >= das::NUM_PIECES
+          || !parseStrictInt(tokPlays, plays)
+          || plays < 1
+          || plays > 10000) {
+        fprintf(stderr, "Error: invalid field at row %ld in %s\n", lineNum,
+                cfg.relabelTrainPath.c_str());
+        return 1;
+      }
+      trainSamples.push_back({bk, stIdx, curP, plays});
+    }
+    if (trainSamples.empty()) {
+      fprintf(stderr, "Error: zero rows loaded from --relabel-train %s\n",
+              cfg.relabelTrainPath.c_str());
+      return 1;
     }
 
-    int attemptsB = 0;
-    const int maxAttemptsB = std::max(500000, (wantBtb2 + wantBdm) * 40);
-    while ((static_cast<int>(picks[ST_BTB2].size()) < wantBtb2
-            || static_cast<int>(picks[ST_BDM].size()) < wantBdm)
-           && attemptsB < maxAttemptsB) {
-      ++attemptsB;
-      const das::BoardKey k0 = tb.keys()[tbDist(rng)];
-      if (!das::decodeAndValidateBoardKey(k0, rows0))
-        continue;
-      const das::Board20 b0 = das::Board20::fromRows(rows0);
-      const int c0 = pieceRng.sampleOpeningPiece(tb.rngMode());
-      const int n0 = pieceRng.sampleNextPiece(tb.rngMode(), c0);
-      das::findPlacements(b0, c0, tb.gravity(), pl1, tb.inputSpeed());
-      if (pl1.count == 0)
-        continue;
-      int addedFromParent = 0;
-      const int startM = static_cast<int>(rng() % static_cast<uint64_t>(pl1.count));
-      for (int off = 0; off < pl1.count && addedFromParent < 3; ++off) {
-        const das::CompactPlacement &p1 = pl1.data[(startM + off) % pl1.count];
-        const uint8_t lc1 = das::applyPlacement20(b0, c0, p1.rot, p1.x, p1.y, rows1);
-        const int sr1 = (lc1 == 0) ? std::max(0, std::min<int>(b0.topNonEmptyRow, p1.y)) : 0;
-        das::BoardKey k1{};
-        if (!das::encodeBoardKey(rows1, k1, sr1) || tb.findId(k1) != das::INVALID_BOARD_ID)
+    if (!cfg.relabelValPath.empty()) {
+      std::ifstream vin(cfg.relabelValPath);
+      if (!vin.is_open()) {
+        fprintf(stderr, "Error: cannot open --relabel-val %s\n", cfg.relabelValPath.c_str());
+        return 1;
+      }
+      if (!std::getline(vin, line)) {
+        fprintf(stderr, "Error: empty --relabel-val %s\n", cfg.relabelValPath.c_str());
+        return 1;
+      }
+      stripTrailingCR(line);
+      if (line.find("key_hex") == std::string::npos || line.find("v0") == std::string::npos) {
+        fprintf(stderr, "Error: %s does not look like an nb_ppi_val7 TSV\n",
+                cfg.relabelValPath.c_str());
+        return 1;
+      }
+      Provenance vprov{};
+      while (vin.peek() == '#') {
+        std::getline(vin, line);
+        parseProvenanceLine(line, "nb_ppi_val7", vprov);
+      }
+      if (!vprov.valid
+          || vprov.level != tb.level()
+          || vprov.speed != tb.inputSpeed()
+          || vprov.rng != tb.rngMode()
+          || vprov.disc != tb.discountMode()) {
+        fprintf(stderr, "Error: --relabel-val provenance mismatch vs --tb\n");
+        return 1;
+      }
+      long vLineNum = 0;
+      while (std::getline(vin, line)) {
+        ++vLineNum;
+        stripTrailingCR(line);
+        if (line.empty())
           continue;
-        const das::Board20 b1 = das::Board20::fromRows(rows1);
-        const bool hasTb2 = hasAnyPly2TbHit(b1, k1, n0, tb, pl2, scratch2);
-        if (hasTb2) {
-          if (static_cast<int>(picks[ST_BTB2].size()) < wantBtb2 && tryAdd(ST_BTB2, k1, n0)) {
+        std::istringstream ss(line);
+        std::string tokStratum, tokHex;
+        if (!std::getline(ss, tokStratum, '\t') || !std::getline(ss, tokHex, '\t')) {
+          fprintf(stderr, "Error: malformed row %ld in %s\n", vLineNum, cfg.relabelValPath.c_str());
+          return 1;
+        }
+        int stIdx = -1;
+        das::BoardKey bk{};
+        if (!parseStratumName(tokStratum, stIdx)
+            || !parseHexBoardKey(tokHex, bk)
+            || !das::isValidBoardKey(bk)) {
+          fprintf(stderr, "Error: invalid field at row %ld in %s\n", vLineNum,
+                  cfg.relabelValPath.c_str());
+          return 1;
+        }
+        valSamples.push_back({bk, stIdx});
+      }
+      if (valSamples.empty()) {
+        fprintf(stderr, "Error: zero rows loaded from --relabel-val %s\n",
+                cfg.relabelValPath.c_str());
+        return 1;
+      }
+    }
+    fprintf(stderr, "Loaded curated relabel pools in %.2fs: train=%zu, val=%zu boards\n",
+            secSince(tCollect), trainSamples.size(), valSamples.size());
+  } else {
+    const int needVal = wantValOut ? cfg.valPerStratum : 0;
+    std::vector<RawBoardPick> picks[ST_COUNT];
+    std::unordered_set<das::BoardKey, BoardKeyHash> usedKeys = excludedKeys;
+    usedKeys.reserve(
+        static_cast<size_t>(cfg.nA + cfg.nBtb2 + cfg.nBdm + cfg.nC + cfg.nD + needVal * 4 + 16384));
+
+    auto tryAdd = [&](int stratum, das::BoardKey k, int curPiece) -> bool {
+      if (!usedKeys.insert(k).second)
+        return false;
+      picks[stratum].push_back({k, curPiece});
+      return true;
+    };
+
+    // 1a. Collect A, B_tb2, B_dm (independent uniform TB parents).
+    {
+      const int wantA = cfg.nA + needVal;
+      const int wantBtb2 = cfg.nBtb2 + needVal;
+      const int wantBdm = cfg.nBdm + needVal;
+      std::mt19937_64 rng(cfg.seed ^ 0x1111111111111111ULL);
+      das::Rng pieceRng(cfg.seed ^ 0x2222222222222222ULL);
+      std::uniform_int_distribution<size_t> tbDist(0, tb.size() - 1);
+      das::PlacementList pl1, pl2;
+      uint16_t rows0[das::BOARD_ROWS], rows1[das::BOARD_ROWS], rows2[das::BOARD_ROWS],
+          scratch2[das::BOARD_ROWS];
+
+      int attempts = 0;
+      const int maxAttemptsA = std::max(100000, wantA * 20);
+      while (static_cast<int>(picks[ST_A].size()) < wantA && attempts < maxAttemptsA) {
+        ++attempts;
+        tryAdd(ST_A, tb.keys()[tbDist(rng)], pieceRng.sampleOpeningPiece(tb.rngMode()));
+      }
+
+      int attemptsB = 0;
+      const int maxAttemptsB = std::max(500000, (wantBtb2 + wantBdm) * 40);
+      while ((static_cast<int>(picks[ST_BTB2].size()) < wantBtb2
+              || static_cast<int>(picks[ST_BDM].size()) < wantBdm)
+             && attemptsB < maxAttemptsB) {
+        ++attemptsB;
+        const das::BoardKey k0 = tb.keys()[tbDist(rng)];
+        if (!das::decodeAndValidateBoardKey(k0, rows0))
+          continue;
+        const das::Board20 b0 = das::Board20::fromRows(rows0);
+        const int c0 = pieceRng.sampleOpeningPiece(tb.rngMode());
+        const int n0 = pieceRng.sampleNextPiece(tb.rngMode(), c0);
+        das::findPlacements(b0, c0, tb.gravity(), pl1, tb.inputSpeed());
+        if (pl1.count == 0)
+          continue;
+        int addedFromParent = 0;
+        const int startM = static_cast<int>(rng() % static_cast<uint64_t>(pl1.count));
+        for (int off = 0; off < pl1.count && addedFromParent < 3; ++off) {
+          const das::CompactPlacement &p1 = pl1.data[(startM + off) % pl1.count];
+          const uint8_t lc1 = das::applyPlacement20(b0, c0, p1.rot, p1.x, p1.y, rows1);
+          const int sr1 = (lc1 == 0) ? std::max(0, std::min<int>(b0.topNonEmptyRow, p1.y)) : 0;
+          das::BoardKey k1{};
+          if (!das::encodeBoardKey(rows1, k1, sr1) || tb.findId(k1) != das::INVALID_BOARD_ID)
+            continue;
+          const das::Board20 b1 = das::Board20::fromRows(rows1);
+          const bool hasTb2 = hasAnyPly2TbHit(b1, k1, n0, tb, pl2, scratch2);
+          if (hasTb2) {
+            if (static_cast<int>(picks[ST_BTB2].size()) < wantBtb2 && tryAdd(ST_BTB2, k1, n0)) {
+              ++addedFromParent;
+            }
+            if (static_cast<int>(picks[ST_BDM].size()) < wantBdm && pl2.count > 0) {
+              const int m2 = static_cast<int>(rng() % static_cast<uint64_t>(pl2.count));
+              const das::CompactPlacement &p2 = pl2.data[m2];
+              const uint8_t lc2 = das::applyPlacement20(b1, n0, p2.rot, p2.x, p2.y, rows2);
+              const int sr2 = (lc2 == 0) ? std::max(0, std::min<int>(b1.topNonEmptyRow, p2.y)) : 0;
+              das::BoardKey k2{};
+              if (das::encodeBoardKey(rows2, k2, sr2) && tb.findId(k2) == das::INVALID_BOARD_ID) {
+                const int n2 = pieceRng.sampleNextPiece(tb.rngMode(), n0);
+                if (tryAdd(ST_BDM, k2, n2))
+                  ++addedFromParent;
+              }
+            }
+          } else if (static_cast<int>(picks[ST_BDM].size()) < wantBdm && tryAdd(ST_BDM, k1, n0)) {
             ++addedFromParent;
           }
-          if (static_cast<int>(picks[ST_BDM].size()) < wantBdm && pl2.count > 0) {
-            const int m2 = static_cast<int>(rng() % static_cast<uint64_t>(pl2.count));
-            const das::CompactPlacement &p2 = pl2.data[m2];
-            const uint8_t lc2 = das::applyPlacement20(b1, n0, p2.rot, p2.x, p2.y, rows2);
-            const int sr2 = (lc2 == 0) ? std::max(0, std::min<int>(b1.topNonEmptyRow, p2.y)) : 0;
-            das::BoardKey k2{};
-            if (das::encodeBoardKey(rows2, k2, sr2) && tb.findId(k2) == das::INVALID_BOARD_ID) {
-              const int n2 = pieceRng.sampleNextPiece(tb.rngMode(), n0);
-              if (tryAdd(ST_BDM, k2, n2))
-                ++addedFromParent;
-            }
-          }
-        } else if (static_cast<int>(picks[ST_BDM].size()) < wantBdm && tryAdd(ST_BDM, k1, n0)) {
-          ++addedFromParent;
         }
       }
     }
-  }
-  fprintf(stderr, "Collected A=%zu B_tb2=%zu B_dm=%zu in %.2fs\n", picks[ST_A].size(),
-          picks[ST_BTB2].size(), picks[ST_BDM].size(), secSince(tCollect));
+    fprintf(stderr, "Collected A=%zu B_tb2=%zu B_dm=%zu in %.2fs\n", picks[ST_A].size(),
+            picks[ST_BTB2].size(), picks[ST_BDM].size(), secSince(tCollect));
 
-  // 1b. Collect C validation from strictly disjoint rollout seeds FIRST (zero game-trajectory
-  // overlap with C train), then collect C train + height-stratified D train.
-  if (needVal > 0) {
-    std::vector<RawBoardPick> valCRaw, unusedD;
-    collectCrisisAndDanger(tb, nn, cfg, /*seedSalt=*/0x9E3779B97F4A7C15ULL, needVal, 0, pool,
-                           valCRaw, unusedD);
-    int addedValC = 0;
-    for (const auto &p : valCRaw) {
-      if (addedValC >= needVal)
-        break;
-      if (usedKeys.insert(p.key).second) {
-        valSamples.push_back({p.key, ST_C});
-        ++addedValC;
+    // 1b. Collect C validation from strictly disjoint rollout seeds FIRST (zero game-trajectory
+    // overlap with C train), then collect C train + height-stratified D train.
+    if (needVal > 0) {
+      std::vector<RawBoardPick> valCRaw, unusedD;
+      collectCrisisAndDanger(tb, nn, cfg, /*seedSalt=*/0x9E3779B97F4A7C15ULL, needVal, 0, pool,
+                             valCRaw, unusedD);
+      int addedValC = 0;
+      for (const auto &p : valCRaw) {
+        if (addedValC >= needVal)
+          break;
+        if (usedKeys.insert(p.key).second) {
+          valSamples.push_back({p.key, ST_C});
+          ++addedValC;
+        }
       }
     }
-  }
-  if (cfg.nC > 0 || cfg.nD > 0) {
-    const auto tCD = Clock::now();
-    std::vector<RawBoardPick> rawC, rawD;
-    collectCrisisAndDanger(tb, nn, cfg, /*seedSalt=*/0x3333333333333333ULL, cfg.nC, cfg.nD, pool,
-                           rawC, rawD);
-    for (const auto &p : rawC) {
-      if (static_cast<int>(picks[ST_C].size()) >= cfg.nC)
-        break;
-      tryAdd(ST_C, p.key, p.curPiece);
-    }
-    int bandCounts[NUM_DANGER_BANDS] = {};
-    const int bandCap = (cfg.nD + NUM_DANGER_BANDS - 1) / NUM_DANGER_BANDS;
-    uint16_t dRows[das::BOARD_ROWS];
-    std::vector<RawBoardPick> overflowD;
-    // Pass 1: enforce balanced 25% quota per height band (H12-14, H15-16, H17-18, H19-20).
-    for (const auto &p : rawD) {
-      if (static_cast<int>(picks[ST_D].size()) >= cfg.nD)
-        break;
-      if (!das::decodeAndValidateBoardKey(p.key, dRows))
-        continue;
-      const int db = dangerBandOfHeight(boardHeight(das::Board20::fromRows(dRows)));
-      if (db < 0)
-        continue;
-      if (bandCounts[db] >= bandCap) {
-        overflowD.push_back(p);
-        continue;
+    if (cfg.nC > 0 || cfg.nD > 0) {
+      const auto tCD = Clock::now();
+      std::vector<RawBoardPick> rawC, rawD;
+      collectCrisisAndDanger(tb, nn, cfg, /*seedSalt=*/0x3333333333333333ULL, cfg.nC, cfg.nD, pool,
+                             rawC, rawD);
+      for (const auto &p : rawC) {
+        if (static_cast<int>(picks[ST_C].size()) >= cfg.nC)
+          break;
+        tryAdd(ST_C, p.key, p.curPiece);
       }
-      if (tryAdd(ST_D, p.key, p.curPiece)) {
-        ++bandCounts[db];
-      }
-    }
-    // Pass 2: backfill any remaining slots if a band underfilled.
-    for (const auto &p : overflowD) {
-      if (static_cast<int>(picks[ST_D].size()) >= cfg.nD)
-        break;
-      if (tryAdd(ST_D, p.key, p.curPiece) && das::decodeAndValidateBoardKey(p.key, dRows)) {
+      int bandCounts[NUM_DANGER_BANDS] = {};
+      const int bandCap = (cfg.nD + NUM_DANGER_BANDS - 1) / NUM_DANGER_BANDS;
+      uint16_t dRows[das::BOARD_ROWS];
+      std::vector<RawBoardPick> overflowD;
+      // Pass 1: enforce balanced 25% quota per height band (H12-14, H15-16, H17-18, H19-20).
+      for (const auto &p : rawD) {
+        if (static_cast<int>(picks[ST_D].size()) >= cfg.nD)
+          break;
+        if (!das::decodeAndValidateBoardKey(p.key, dRows))
+          continue;
         const int db = dangerBandOfHeight(boardHeight(das::Board20::fromRows(dRows)));
-        if (db >= 0)
+        if (db < 0)
+          continue;
+        if (bandCounts[db] >= bandCap) {
+          overflowD.push_back(p);
+          continue;
+        }
+        if (tryAdd(ST_D, p.key, p.curPiece)) {
           ++bandCounts[db];
+        }
+      }
+      // Pass 2: backfill any remaining slots if a band underfilled.
+      for (const auto &p : overflowD) {
+        if (static_cast<int>(picks[ST_D].size()) >= cfg.nD)
+          break;
+        if (tryAdd(ST_D, p.key, p.curPiece) && das::decodeAndValidateBoardKey(p.key, dRows)) {
+          const int db = dangerBandOfHeight(boardHeight(das::Board20::fromRows(dRows)));
+          if (db >= 0)
+            ++bandCounts[db];
+        }
+      }
+      fprintf(stderr,
+              "Collected C=%zu/%d D=%zu/%d (H12-14:%d H15-16:%d H17-18:%d H19-20:%d) in %.2fs\n",
+              picks[ST_C].size(), cfg.nC, picks[ST_D].size(), cfg.nD, bandCounts[0], bandCounts[1],
+              bandCounts[2], bandCounts[3], secSince(tCD));
+    }
+
+    // Split A, B_tb2, B_dm into val + train (C val already came from disjoint seeds above).
+    const int trainTargets[ST_COUNT] = {cfg.nA, cfg.nBtb2, cfg.nBdm, cfg.nC, cfg.nD};
+    for (int s = 0; s < ST_COUNT; ++s) {
+      const int vCount = (s < ST_C) ? std::min(needVal, static_cast<int>(picks[s].size())) : 0;
+      for (int i = 0; i < vCount; ++i) {
+        valSamples.push_back({picks[s][static_cast<size_t>(i)].key, s});
+      }
+      const int tEnd = std::min(static_cast<int>(picks[s].size()), vCount + trainTargets[s]);
+      const int mForS = (s == ST_D) ? cfg.mDanger : cfg.mMain;
+      for (int i = vCount; i < tEnd; ++i) {
+        trainSamples.push_back({picks[s][static_cast<size_t>(i)].key, s,
+                                picks[s][static_cast<size_t>(i)].curPiece, mForS});
       }
     }
-    fprintf(stderr,
-            "Collected C=%zu/%d D=%zu/%d (H12-14:%d H15-16:%d H17-18:%d H19-20:%d) in %.2fs\n",
-            picks[ST_C].size(), cfg.nC, picks[ST_D].size(), cfg.nD, bandCounts[0], bandCounts[1],
-            bandCounts[2], bandCounts[3], secSince(tCD));
-  }
-
-  // Split A, B_tb2, B_dm into val + train (C val already came from disjoint seeds above).
-  std::vector<TrainSample> trainSamples;
-  const int trainTargets[ST_COUNT] = {cfg.nA, cfg.nBtb2, cfg.nBdm, cfg.nC, cfg.nD};
-  for (int s = 0; s < ST_COUNT; ++s) {
-    const int vCount = (s < ST_C) ? std::min(needVal, static_cast<int>(picks[s].size())) : 0;
-    for (int i = 0; i < vCount; ++i) {
-      valSamples.push_back({picks[s][static_cast<size_t>(i)].key, s});
+    {
+      std::mt19937_64 shufRng(cfg.seed ^ 0x5555555555555555ULL);
+      std::shuffle(trainSamples.begin(), trainSamples.end(), shufRng);
+      std::shuffle(valSamples.begin(), valSamples.end(), shufRng);
     }
-    const int tEnd = std::min(static_cast<int>(picks[s].size()), vCount + trainTargets[s]);
-    const int mForS = (s == ST_D) ? cfg.mDanger : cfg.mMain;
-    for (int i = vCount; i < tEnd; ++i) {
-      trainSamples.push_back({picks[s][static_cast<size_t>(i)].key, s,
-                              picks[s][static_cast<size_t>(i)].curPiece, mForS});
-    }
-  }
-  {
-    std::mt19937_64 shufRng(cfg.seed ^ 0x5555555555555555ULL);
-    std::shuffle(trainSamples.begin(), trainSamples.end(), shufRng);
-    std::shuffle(valSamples.begin(), valSamples.end(), shufRng);
-  }
+  } // end !relabelMode
   fprintf(stderr,
           "Final pools: train=%zu single-piece samples, val=%zu 7-piece boards (%zu pairs)\n",
           trainSamples.size(), valSamples.size(), valSamples.size() * das::NUM_PIECES);
@@ -764,36 +1123,42 @@ int main(int argc, char **argv) {
         if (!das::decodeAndValidateBoardKey(ts.key, rows))
           continue;
 
-        double sum = 0.0, sumSq = 0.0;
-        int surv = 0, tbBoot = 0, capped = 0;
+        double sum[MAX_EVAL_GAMMAS] = {};
+        double sumSq[MAX_EVAL_GAMMAS] = {};
+        int tbBoot[MAX_EVAL_GAMMAS] = {};
+        int surv = 0, capped = 0;
         for (int e = 0; e < ts.plays; ++e) {
           const uint64_t epSeed =
               cfg.seed + idx * 1315423911ULL + static_cast<uint64_t>(e) * 2654435761ULL;
           das::Rng r0(epSeed ^ 0xA5A5A5A5ULL);
           const int nextPiece = r0.sampleNextPiece(tb.rngMode(), ts.curPiece);
-          const auto st = runNbPlayoutEpisode(rows, ts.curPiece, nextPiece, epSeed, cfg.targetLines,
-                                              cfg.maxPieces, tb.gamma(), tb.discountMode(),
-                                              tb.gravity(), tb.rngMode(), tb.inputSpeed(), &tb, &nn,
-                                              cfg.margin, &tb, &nn, sc, cfg.checkPly1Nn);
-          sum += st.discountedReturn;
-          sumSq += st.discountedReturn * st.discountedReturn;
+          const auto st = runNbPlayoutEpisodeMultiGamma(
+              rows, ts.curPiece, nextPiece, epSeed, cfg.targetLines, cfg.maxPieces, tb.gamma(),
+              activeGammas, allowBoot, numGammas, tb.discountMode(), tb.gravity(), tb.rngMode(),
+              tb.inputSpeed(), &tb, &nn, cfg.margin, &tb, &nn, sc, cfg.checkPly1Nn);
+          for (int g = 0; g < numGammas; ++g) {
+            const double r = st.discountedReturns[g];
+            sum[g] += r;
+            sumSq[g] += r * r;
+            if ((st.tbBootstrappedMask & static_cast<uint8_t>(1U << g)) != 0U)
+              ++tbBoot[g];
+          }
           if (st.survived)
             ++surv;
-          if (st.tbBootstrapped)
-            ++tbBoot;
           if (st.pieceCapped)
             ++capped;
         }
-        const double mean = sum / static_cast<double>(ts.plays);
-        const double var = (ts.plays > 1)
-                               ? std::max(0.0, (sumSq - static_cast<double>(ts.plays) * mean * mean)
-                                                   / static_cast<double>(ts.plays - 1))
-                               : 0.0;
-        trainRes[idx].meanRet = mean;
-        trainRes[idx].se = std::sqrt(var / static_cast<double>(ts.plays));
-        trainRes[idx].survPct = 100.0 * static_cast<double>(surv) / static_cast<double>(ts.plays);
-        trainRes[idx].tbBootPct =
-            100.0 * static_cast<double>(tbBoot) / static_cast<double>(ts.plays);
+        const double playsD = static_cast<double>(ts.plays);
+        for (int g = 0; g < numGammas; ++g) {
+          const double mean = sum[g] / playsD;
+          const double var = (ts.plays > 1) ? std::max(0.0, (sumSq[g] - playsD * mean * mean)
+                                                                / static_cast<double>(ts.plays - 1))
+                                            : 0.0;
+          trainRes[idx].meanRet[g] = mean;
+          trainRes[idx].se[g] = std::sqrt(var / playsD);
+          trainRes[idx].tbBootPct[g] = 100.0 * static_cast<double>(tbBoot[g]) / playsD;
+        }
+        trainRes[idx].survPct = 100.0 * static_cast<double>(surv) / playsD;
         trainDone[idx] = 1;
         if (capped > 0)
           pieceCapEps.fetch_add(static_cast<size_t>(capped), std::memory_order_relaxed);
@@ -811,39 +1176,43 @@ int main(int argc, char **argv) {
     });
     interrupted = (gStopRequested != 0);
 
-    double sumRet[ST_COUNT] = {}, sumSe[ST_COUNT] = {}, sumSurv[ST_COUNT] = {},
-           sumBoot[ST_COUNT] = {};
-    int cnt[ST_COUNT] = {};
-    for (size_t i = 0; i < total; ++i) {
-      if (!trainDone[i])
-        continue;
-      const int s = trainSamples[i].stratum;
-      sumRet[s] += trainRes[i].meanRet;
-      sumSe[s] += trainRes[i].se;
-      sumSurv[s] += trainRes[i].survPct;
-      sumBoot[s] += trainRes[i].tbBootPct;
-      ++cnt[s];
-    }
     fprintf(stderr, "Train labeling %s in %.1fs (pieceCappedEps=%zu):\n",
             interrupted ? "INTERRUPTED (saving completed rows)" : "done", secSince(tLab),
             pieceCapEps.load());
-    for (int s = 0; s < ST_COUNT; ++s) {
-      if (cnt[s] == 0)
-        continue;
-      fprintf(stderr, "  %-10s n=%6d meanRet=%.4f avgSE=%.4f surv=%.1f%% tbBoot=%.1f%%\n",
-              stratumName(s), cnt[s], sumRet[s] / cnt[s], sumSe[s] / cnt[s], sumSurv[s] / cnt[s],
-              sumBoot[s] / cnt[s]);
+    for (int g = 0; g < numGammas; ++g) {
+      double sumRet[ST_COUNT] = {}, sumSe[ST_COUNT] = {}, sumSurv[ST_COUNT] = {},
+             sumBoot[ST_COUNT] = {};
+      int cnt[ST_COUNT] = {};
+      for (size_t i = 0; i < total; ++i) {
+        if (!trainDone[i])
+          continue;
+        const int s = trainSamples[i].stratum;
+        sumRet[s] += trainRes[i].meanRet[g];
+        sumSe[s] += trainRes[i].se[g];
+        sumSurv[s] += trainRes[i].survPct;
+        sumBoot[s] += trainRes[i].tbBootPct[g];
+        ++cnt[s];
+      }
+      fprintf(stderr, "  [gamma=%.5f %s]\n", activeGammas[g], allowBoot[g] ? "boot" : "unboot");
+      for (int s = 0; s < ST_COUNT; ++s) {
+        if (cnt[s] == 0)
+          continue;
+        fprintf(stderr, "    %-10s n=%6d meanRet=%.4f avgSE=%.4f surv=%.1f%% tbBoot=%.1f%%\n",
+                stratumName(s), cnt[s], sumRet[s] / cnt[s], sumSe[s] / cnt[s], sumSurv[s] / cnt[s],
+                sumBoot[s] / cnt[s]);
+      }
     }
   }
 
-  // Persist train labels atomically (including partial results on SIGINT/SIGTERM).
-  size_t savedTrainRows = 0;
-  {
-    const bool ok = atomicWriteFile(cfg.outPath, [&](std::ofstream &out) {
+  // Persist train labels atomically for every gamma (including partial results on SIGINT/SIGTERM).
+  for (int g = 0; g < numGammas; ++g) {
+    size_t savedTrainRows = 0;
+    const std::string &outPathG = trainOutPaths[static_cast<size_t>(g)];
+    const bool ok = atomicWriteFile(outPathG, [&](std::ofstream &out) {
       out << "stratum\tkey_hex\tcur_piece\tmean_return_teq\tse\tsurv_pct\ttb_boot_pct\tplays\n";
       if (!writeProvenanceLine(out, "nb_ppi_train", tb.level(), tb.inputSpeed(), tb.rngMode(),
-                               tb.gamma(), tb.discountMode(), cfg.targetLines, cfg.margin, cfg.seed,
-                               cfg.tbPath, cfg.nnPath)) {
+                               activeGammas[g], tb.discountMode(), cfg.targetLines, cfg.margin,
+                               cfg.seed, cfg.tbPath, cfg.nnPath)) {
         return false;
       }
       char line[256];
@@ -854,24 +1223,29 @@ int main(int argc, char **argv) {
         const auto &tr = trainRes[i];
         std::snprintf(line, sizeof(line), "%s\t%s\t%d\t%.6f\t%.6f\t%.2f\t%.2f\t%d\n",
                       stratumName(ts.stratum), formatHexBoardKey(ts.key).c_str(), ts.curPiece,
-                      tr.meanRet, tr.se, tr.survPct, tr.tbBootPct, ts.plays);
+                      tr.meanRet[g], tr.se[g], tr.survPct, tr.tbBootPct[g], ts.plays);
         out << line;
         ++savedTrainRows;
       }
       return out.good();
     });
     if (!ok) {
-      fprintf(stderr, "Error writing train labels to %s\n", cfg.outPath.c_str());
+      fprintf(stderr, "Error writing train labels to %s\n", outPathG.c_str());
       return 1;
     }
-    fprintf(stderr, "Saved train labels -> %s (%zu rows)\n", cfg.outPath.c_str(), savedTrainRows);
+    fprintf(stderr, "Saved train labels (gamma=%.5f) -> %s (%zu rows)\n", activeGammas[g],
+            outPathG.c_str(), savedTrainRows);
   }
   if (interrupted) {
     return 130;
   }
+  trainRes.clear();
+  trainRes.shrink_to_fit();
+  trainDone.clear();
+  trainDone.shrink_to_fit();
 
   // ---------- Stage 3: Disjoint 7-piece validation labeling ----------
-  if (!cfg.valOutPath.empty() && !valSamples.empty()) {
+  if (!valOutPaths.empty() && !valSamples.empty()) {
     const auto tVal = Clock::now();
     std::vector<ValResult> valRes(valSamples.size());
     std::vector<uint8_t> valDone(valSamples.size(), 0);
@@ -892,7 +1266,7 @@ int main(int argc, char **argv) {
           continue;
         int survAll = 0;
         for (int c = 0; c < das::NUM_PIECES; ++c) {
-          double sum = 0.0, sumSq = 0.0;
+          double sum[MAX_EVAL_GAMMAS] = {};
           for (int e = 0; e < cfg.mVal; ++e) {
             const uint64_t epSeed = (cfg.seed ^ 0x6666666666666666ULL)
                                     + idx * 1000003ULL
@@ -900,22 +1274,20 @@ int main(int argc, char **argv) {
                                     + static_cast<uint64_t>(e) * 2654435761ULL;
             das::Rng r0(epSeed ^ 0xA5A5A5A5ULL);
             const int nextPiece = r0.sampleNextPiece(tb.rngMode(), c);
-            const auto st = runNbPlayoutEpisode(rows, c, nextPiece, epSeed, cfg.targetLines,
-                                                cfg.maxPieces, tb.gamma(), tb.discountMode(),
-                                                tb.gravity(), tb.rngMode(), tb.inputSpeed(), &tb,
-                                                &nn, cfg.margin, &tb, &nn, sc, cfg.checkPly1Nn);
-            sum += st.discountedReturn;
-            sumSq += st.discountedReturn * st.discountedReturn;
+            const auto st = runNbPlayoutEpisodeMultiGamma(
+                rows, c, nextPiece, epSeed, cfg.targetLines, cfg.maxPieces, tb.gamma(),
+                activeGammas, allowBoot, numGammas, tb.discountMode(), tb.gravity(), tb.rngMode(),
+                tb.inputSpeed(), &tb, &nn, cfg.margin, &tb, &nn, sc, cfg.checkPly1Nn);
+            for (int g = 0; g < numGammas; ++g) {
+              sum[g] += st.discountedReturns[g];
+            }
             if (st.survived)
               ++survAll;
           }
-          const double mean = sum / static_cast<double>(cfg.mVal);
-          const double var =
-              (cfg.mVal > 1) ? std::max(0.0, (sumSq - static_cast<double>(cfg.mVal) * mean * mean)
-                                                 / static_cast<double>(cfg.mVal - 1))
-                             : 0.0;
-          valRes[idx].meanRet[c] = mean;
-          valRes[idx].se[c] = std::sqrt(var / static_cast<double>(cfg.mVal));
+          const double mValD = static_cast<double>(cfg.mVal);
+          for (int g = 0; g < numGammas; ++g) {
+            valRes[idx].meanRet[g][c] = sum[g] / mValD;
+          }
         }
         valRes[idx].survPct =
             100.0 * static_cast<double>(survAll) / static_cast<double>(das::NUM_PIECES * cfg.mVal);
@@ -932,36 +1304,39 @@ int main(int argc, char **argv) {
       }
     });
 
-    size_t savedVal = 0;
-    const bool ok = atomicWriteFile(cfg.valOutPath, [&](std::ofstream &out) {
-      out << "stratum\tkey_hex\tv0\tv1\tv2\tv3\tv4\tv5\tv6\tsurv_pct\tplays_per_piece\n";
-      if (!writeProvenanceLine(out, "nb_ppi_val7", tb.level(), tb.inputSpeed(), tb.rngMode(),
-                               tb.gamma(), tb.discountMode(), cfg.targetLines, cfg.margin, cfg.seed,
-                               cfg.tbPath, cfg.nnPath)) {
-        return false;
+    for (int g = 0; g < numGammas; ++g) {
+      size_t savedVal = 0;
+      const std::string &vOutG = valOutPaths[static_cast<size_t>(g)];
+      const bool ok = atomicWriteFile(vOutG, [&](std::ofstream &out) {
+        out << "stratum\tkey_hex\tv0\tv1\tv2\tv3\tv4\tv5\tv6\tsurv_pct\tplays_per_piece\n";
+        if (!writeProvenanceLine(out, "nb_ppi_val7", tb.level(), tb.inputSpeed(), tb.rngMode(),
+                                 activeGammas[g], tb.discountMode(), cfg.targetLines, cfg.margin,
+                                 cfg.seed, cfg.tbPath, cfg.nnPath)) {
+          return false;
+        }
+        char line[384];
+        for (size_t i = 0; i < valSamples.size(); ++i) {
+          if (!valDone[i])
+            continue;
+          const auto &vs = valSamples[i];
+          const auto &vr = valRes[i];
+          std::snprintf(line, sizeof(line),
+                        "%s\t%s\t%.6f\t%.6f\t%.6f\t%.6f\t%.6f\t%.6f\t%.6f\t%.2f\t%d\n",
+                        stratumName(vs.stratum), formatHexBoardKey(vs.key).c_str(),
+                        vr.meanRet[g][0], vr.meanRet[g][1], vr.meanRet[g][2], vr.meanRet[g][3],
+                        vr.meanRet[g][4], vr.meanRet[g][5], vr.meanRet[g][6], vr.survPct, cfg.mVal);
+          out << line;
+          ++savedVal;
+        }
+        return out.good();
+      });
+      if (!ok) {
+        fprintf(stderr, "Error writing val labels to %s\n", vOutG.c_str());
+        return 1;
       }
-      char line[384];
-      for (size_t i = 0; i < valSamples.size(); ++i) {
-        if (!valDone[i])
-          continue;
-        const auto &vs = valSamples[i];
-        const auto &vr = valRes[i];
-        std::snprintf(line, sizeof(line),
-                      "%s\t%s\t%.6f\t%.6f\t%.6f\t%.6f\t%.6f\t%.6f\t%.6f\t%.2f\t%d\n",
-                      stratumName(vs.stratum), formatHexBoardKey(vs.key).c_str(), vr.meanRet[0],
-                      vr.meanRet[1], vr.meanRet[2], vr.meanRet[3], vr.meanRet[4], vr.meanRet[5],
-                      vr.meanRet[6], vr.survPct, cfg.mVal);
-        out << line;
-        ++savedVal;
-      }
-      return out.good();
-    });
-    if (!ok) {
-      fprintf(stderr, "Error writing val labels to %s\n", cfg.valOutPath.c_str());
-      return 1;
+      fprintf(stderr, "Saved 7-piece val labels (gamma=%.5f) -> %s (%zu boards in %.1fs)\n",
+              activeGammas[g], vOutG.c_str(), savedVal, secSince(tVal));
     }
-    fprintf(stderr, "Saved 7-piece val labels -> %s (%zu boards in %.1fs)\n",
-            cfg.valOutPath.c_str(), savedVal, secSince(tVal));
     if (gStopRequested)
       return 130;
   }

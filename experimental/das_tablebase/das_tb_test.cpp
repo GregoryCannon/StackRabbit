@@ -10,6 +10,7 @@
 #include "eval_adapter.hpp"
 #include "fh_teacher_harvest_20row.hpp"
 #include "inspector_routes.hpp"
+#include "nb_ppi_common.hpp"
 #include "nnb_search_20row.hpp"
 #include "nnue_20row.hpp"
 #include "out_of_tb_teacher_20row.hpp"
@@ -19705,4 +19706,135 @@ TEST_CASE("NnSoftBoundaryEval20 clean/messy 2-tier margin respects holes and con
     b.cleanMargin = std::numeric_limits<double>::infinity();
     checkFailsClosed(b);
   }
+}
+
+TEST_CASE("runNbPlayoutEpisodeMultiGamma matches single-gamma bit-accurately and blocks "
+          "cross-gamma tail bootstrap") {
+  das::TinyDasNet nn{};
+  nn.initRandom(16, 8, das::RngMode::Nes, 777ULL, das::NUM_PIECES, false,
+                das::NN_FEATURE_VERSION_V3, das::PlayMode::NextBox, 19U, false,
+                das::InputSpeed::Hz30);
+  // Constant +4.0 net: every placement ties on continuation value, so 2-ply prefers immediate
+  // line clears deterministically and tail bootstrap adds a clear +4.0 * discPow.
+  std::fill(nn.params.begin(), nn.params.end(), 0.0f);
+  for (int p = 0; p < das::NUM_PIECES; ++p) {
+    nn.params[nn.offB3() + static_cast<size_t>(p)] = 4.0f;
+  }
+
+  // Construct a clean 8-row right-well board where piece 0 (I) clears 4 lines on step 0,
+  // and piece 0 (I) clears 4 more lines on step 1 -> guaranteed survival & 2 Tetris clears!
+  uint16_t wellRows[das::BOARD_ROWS] = {};
+  for (int r = das::BOARD_ROWS - 8; r < das::BOARD_ROWS; ++r) {
+    wellRows[r] = 0x3FEU; // cols 0..8 filled, col 9 empty well
+  }
+  const double gammas[4] = {0.975, 0.9625, 0.950, 0.900};
+  const bool allowBoot[4] = {true, false, false, false};
+
+  das::nb_ppi::W2EvalScratch scMulti, scSingle;
+  const auto multi = das::nb_ppi::runNbPlayoutEpisodeMultiGamma(
+      wellRows, /*curPiece=*/0, /*nextPiece=*/0, /*seed=*/123456ULL, /*targetLines=*/8,
+      /*maxPieces=*/4, /*walkerGamma=*/0.975, gammas, allowBoot, 4, das::DiscountMode::PerLine,
+      das::GRAVITY_L19, das::RngMode::Nes, das::InputSpeed::Hz30, nullptr, &nn, 0.15, nullptr, &nn,
+      scMulti);
+  REQUIRE(multi.survived);
+  REQUIRE(multi.piecesPlayed == 2);
+  REQUIRE(multi.linesCleared == 8);
+  REQUIRE(!multi.pieceCapped);
+
+  // Exact hand-verified PerLine returns: Tetris on step 0 (1.0) + Tetris on step 1 (f4),
+  // plus +4.0 * f4^2 ONLY on slot 0 (allowBoot=true), where f4 = PER_LINE_STEP_TIEBREAK * gamma^4.
+  for (int g = 0; g < 4; ++g) {
+    const double f4 = das::PER_LINE_STEP_TIEBREAK * std::pow(gammas[g], 4);
+    const double expected = 1.0 + f4 + (allowBoot[g] ? 4.0 * f4 * f4 : 0.0);
+    CHECK(multi.discountedReturns[g] == doctest::Approx(expected).epsilon(1e-12));
+  }
+
+  // Strict IEEE-754 bit-parity against runNbPlayoutEpisode for slot 0 (bootstrapped).
+  const auto singleBoot = das::nb_ppi::runNbPlayoutEpisode(
+      wellRows, 0, 0, 123456ULL, 8, 4, 0.975, das::DiscountMode::PerLine, das::GRAVITY_L19,
+      das::RngMode::Nes, das::InputSpeed::Hz30, nullptr, &nn, 0.15, nullptr, &nn, scSingle);
+  CHECK(multi.linesCleared == singleBoot.linesCleared);
+  CHECK(multi.piecesPlayed == singleBoot.piecesPlayed);
+  CHECK(multi.survived == singleBoot.survived);
+  CHECK(multi.discountedReturns[0] == singleBoot.discountedReturn);
+
+  // PerPiece discount mode: 2 pieces -> 1.0 + gamma + (boot ? 4.0 * gamma^2 : 0).
+  const auto multiPp = das::nb_ppi::runNbPlayoutEpisodeMultiGamma(
+      wellRows, 0, 0, 123456ULL, 8, 4, 0.975, gammas, allowBoot, 4, das::DiscountMode::PerPiece,
+      das::GRAVITY_L19, das::RngMode::Nes, das::InputSpeed::Hz30, nullptr, &nn, 0.15, nullptr, &nn,
+      scMulti);
+  REQUIRE(multiPp.survived);
+  REQUIRE(multiPp.linesCleared == 8);
+  for (int g = 0; g < 4; ++g) {
+    const double expectedPp = 1.0 + gammas[g] + (allowBoot[g] ? 4.0 * gammas[g] * gammas[g] : 0.0);
+    CHECK(multiPp.discountedReturns[g] == doctest::Approx(expectedPp).epsilon(1e-12));
+  }
+
+  // Non-zero slot bootTb + tbBootstrappedMask test (slot 1 allowed, slot 0 blocked).
+  {
+    const auto tmpDir = std::filesystem::temp_directory_path() / "das_tb_test_multigamma";
+    std::filesystem::create_directories(tmpDir);
+    const std::string tbFile = (tmpDir / "empty_only.tb.bin").string();
+    das::TablebaseHeaderV3 hdr{};
+    hdr.rngMode = static_cast<uint32_t>(das::RngMode::Nes);
+    hdr.flags = das::TB_FLAG_DISCOUNT_PER_LINE | das::TB_FLAG_INPUT_30HZ;
+    hdr.level = 19;
+    hdr.gamma = 0.950;
+    hdr.emptyBoardValue = 7.5;
+    std::vector<das::BoardKey> keys = {das::EMPTY_BOARD_KEY};
+    std::vector<double> vals(das::NUM_PIECES, 7.5);
+    std::string err;
+    REQUIRE(das::writeTablebaseV3(tbFile, keys, vals, hdr, &err));
+    das::nb_ppi::BloomNbTablebase bootTb;
+    REQUIRE(bootTb.open(tbFile, &err));
+
+    const bool bootSlot1[2] = {false, true};
+    const double gPair[2] = {0.975, 0.950};
+    const auto tbRes = das::nb_ppi::runNbPlayoutEpisodeMultiGamma(
+        wellRows, 0, 0, 123456ULL, 8, 4, 0.975, gPair, bootSlot1, 2, das::DiscountMode::PerLine,
+        das::GRAVITY_L19, das::RngMode::Nes, das::InputSpeed::Hz30, nullptr, &nn, 0.15, &bootTb,
+        &nn, scMulti);
+    REQUIRE(tbRes.survived);
+    REQUIRE(tbRes.linesCleared == 8);
+    CHECK(tbRes.tbBootstrappedMask == static_cast<uint8_t>(1U << 1));
+    const double f4_975 = das::PER_LINE_STEP_TIEBREAK * std::pow(0.975, 4);
+    const double f4_950 = das::PER_LINE_STEP_TIEBREAK * std::pow(0.950, 4);
+    CHECK(tbRes.discountedReturns[0] == doctest::Approx(1.0 + f4_975).epsilon(1e-12));
+    CHECK(tbRes.discountedReturns[1]
+          == doctest::Approx(1.0 + f4_950 + 7.5 * f4_950 * f4_950).epsilon(1e-12));
+    std::error_code ec;
+    std::filesystem::remove_all(tmpDir, ec);
+  }
+
+  // Invalid / null argument guards fail safely with zeroed stats.
+  CHECK(das::nb_ppi::runNbPlayoutEpisodeMultiGamma(
+            wellRows, 0, 0, 123456ULL, 8, 4, 0.975, gammas, allowBoot, 0,
+            das::DiscountMode::PerLine, das::GRAVITY_L19, das::RngMode::Nes, das::InputSpeed::Hz30,
+            nullptr, &nn, 0.15, nullptr, &nn, scMulti)
+            .piecesPlayed
+        == 0);
+  CHECK(das::nb_ppi::runNbPlayoutEpisodeMultiGamma(
+            wellRows, 0, 0, 123456ULL, 8, 4, 0.975, gammas, allowBoot,
+            das::nb_ppi::MAX_EVAL_GAMMAS + 1, das::DiscountMode::PerLine, das::GRAVITY_L19,
+            das::RngMode::Nes, das::InputSpeed::Hz30, nullptr, &nn, 0.15, nullptr, &nn, scMulti)
+            .piecesPlayed
+        == 0);
+  CHECK(das::nb_ppi::runNbPlayoutEpisodeMultiGamma(
+            wellRows, 0, 0, 123456ULL, 8, 4, 0.975, nullptr, allowBoot, 1,
+            das::DiscountMode::PerLine, das::GRAVITY_L19, das::RngMode::Nes, das::InputSpeed::Hz30,
+            nullptr, &nn, 0.15, nullptr, &nn, scMulti)
+            .piecesPlayed
+        == 0);
+  CHECK(das::nb_ppi::runNbPlayoutEpisodeMultiGamma(
+            wellRows, 0, 0, 123456ULL, 8, 4, 0.975, gammas, nullptr, 1, das::DiscountMode::PerLine,
+            das::GRAVITY_L19, das::RngMode::Nes, das::InputSpeed::Hz30, nullptr, &nn, 0.15, nullptr,
+            &nn, scMulti)
+            .piecesPlayed
+        == 0);
+  CHECK(das::nb_ppi::runNbPlayoutEpisodeMultiGamma(
+            wellRows, 0, 0, 123456ULL, 8, 4, 0.975, gammas, allowBoot, 1,
+            das::DiscountMode::PerLine, das::GRAVITY_L19, das::RngMode::Nes, das::InputSpeed::Hz30,
+            nullptr, nullptr, 0.15, nullptr, &nn, scMulti)
+            .piecesPlayed
+        == 0);
 }
