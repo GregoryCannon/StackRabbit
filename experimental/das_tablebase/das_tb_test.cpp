@@ -19564,3 +19564,145 @@ TEST_CASE("FlatBoardIndex SurfHoles Bloom filter and computeSurfHolesLc0 exactne
   CHECK(idx.bloomBytes() == 0);
   CHECK(!idx.mayContainSurfHoles(das::EMPTY_BOARD_KEY));
 }
+
+TEST_CASE("NnSoftBoundaryEval20 clean/messy 2-tier margin respects holes and configurable maxH") {
+  uint16_t emptyRows[das::BOARD_ROWS] = {};
+  uint16_t cleanH10[das::BOARD_ROWS] = {};
+  uint16_t cleanH12[das::BOARD_ROWS] = {};
+  uint16_t cleanH13[das::BOARD_ROWS] = {};
+  uint16_t holedH6[das::BOARD_ROWS] = {};
+  for (int r = das::BOARD_ROWS - 10; r < das::BOARD_ROWS; ++r)
+    cleanH10[r] = 0x3FEU;
+  for (int r = das::BOARD_ROWS - 12; r < das::BOARD_ROWS; ++r)
+    cleanH12[r] = 0x3FEU;
+  for (int r = das::BOARD_ROWS - 13; r < das::BOARD_ROWS; ++r)
+    cleanH13[r] = 0x3FEU;
+  for (int r = das::BOARD_ROWS - 6; r < das::BOARD_ROWS; ++r)
+    holedH6[r] = 0x3FEU;
+  holedH6[das::BOARD_ROWS - 1] &= static_cast<uint16_t>(~(1U << 5)); // 1 buried hole
+
+  CHECK(das::isCleanLowBoard20(emptyRows, 0));
+  CHECK(!das::isCleanLowBoard20(emptyRows, -1));
+  CHECK(das::isCleanLowBoard20(cleanH10, 10));
+  CHECK(!das::isCleanLowBoard20(cleanH10, 9));
+  CHECK(das::isCleanLowBoard20(cleanH12, 12));
+  CHECK(!das::isCleanLowBoard20(cleanH13, 12));
+  CHECK(das::isCleanLowBoard20(cleanH13, 13));
+  CHECK(!das::isCleanLowBoard20(holedH6, 20));
+
+  // Constant-output Next-Box net predicting 5.0 across all 7 piece heads.
+  das::TinyDasNet net;
+  net.initRandom(4, 4, das::RngMode::Nes, 42ULL, das::NUM_PIECES, false, das::NN_FEATURE_VERSION_V3,
+                 das::PlayMode::NextBox, 19U, false, das::InputSpeed::Hz30);
+  std::fill(net.params.begin(), net.params.end(), 0.0f);
+  for (int p = 0; p < das::NUM_PIECES; ++p) {
+    net.params[net.offB3() + static_cast<size_t>(p)] = 5.0f;
+  }
+  REQUIRE(net.isLoaded());
+
+  das::NnSoftBoundaryEval20 flat{};
+  flat.net = &net;
+  flat.margin = 0.50;
+  flat.inputSpeed = das::InputSpeed::Hz30;
+
+  das::NnSoftBoundaryEval20 split = flat;
+  split.cleanMargin = 0.20;
+  split.cleanMaxH = 12;
+
+  double outFlat[das::NUM_PIECES] = {}, outSplit[das::NUM_PIECES] = {};
+  auto checkAll = [](const double arr[das::NUM_PIECES], double expected) {
+    for (int p = 0; p < das::NUM_PIECES; ++p) {
+      CHECK(arr[p] == doctest::Approx(expected));
+    }
+  };
+
+  // Clean H=12 gets cleanMargin (5.0 - 0.20 = 4.80) while flat gets 4.50 across all 7 slots.
+  flat.evalRow(cleanH12, outFlat);
+  split.evalRow(cleanH12, outSplit);
+  checkAll(outFlat, 4.50);
+  checkAll(outSplit, 4.80);
+
+  // Clean H=13 exceeds cleanMaxH=12 -> falls back to full margin (4.50).
+  split.evalRow(cleanH13, outSplit);
+  checkAll(outSplit, 4.50);
+
+  // Raising cleanMaxH to 13 makes clean H=13 eligible (4.80), while holed H=6 still gets 4.50.
+  split.cleanMaxH = 13;
+  split.evalRow(cleanH13, outSplit);
+  checkAll(outSplit, 4.80);
+  split.evalRow(holedH6, outSplit);
+  checkAll(outSplit, 4.50);
+
+  // Boundary values: cleanMargin == 0.0 (zero deduction on clean) and cleanMargin == margin.
+  split.cleanMargin = 0.0;
+  split.evalRow(cleanH10, outSplit);
+  checkAll(outSplit, 5.0);
+  split.cleanMargin = split.margin;
+  split.evalRow(cleanH10, outSplit);
+  checkAll(outSplit, 4.50);
+
+  // Threshold crossing: cleanMargin < pred <= margin -> clean returns > 0 while holed clamps to 0.
+  das::NnSoftBoundaryEval20 thresh = flat;
+  thresh.margin = 5.20;
+  thresh.cleanMargin = 4.50;
+  thresh.cleanMaxH = 12;
+  thresh.evalRow(cleanH10, outSplit);
+  checkAll(outSplit, 0.50);
+  thresh.evalRow(holedH6, outSplit);
+  checkAll(outSplit, 0.0);
+
+  // 2-ply mode applies cleanMargin vs margin cleanly.
+  das::NnSoftBoundaryEval20 ply2 = flat;
+  ply2.use2Ply = true;
+  ply2.gamma = 0.975;
+  ply2.discountMode = das::DiscountMode::PerLine;
+  ply2.cleanMargin = 0.20;
+  ply2.cleanMaxH = 12;
+  double outPly2Flat[das::NUM_PIECES] = {}, outPly2Split[das::NUM_PIECES] = {};
+  das::NnSoftBoundaryEval20 ply2Flat = ply2;
+  ply2Flat.cleanMargin = -1.0;
+  ply2Flat.evalRow(cleanH10, outPly2Flat);
+  ply2.evalRow(cleanH10, outPly2Split);
+  for (int p = 0; p < das::NUM_PIECES; ++p) {
+    CHECK(outPly2Split[p] - outPly2Flat[p] == doctest::Approx(0.30));
+  }
+  ply2Flat.evalRow(holedH6, outPly2Flat);
+  ply2.evalRow(holedH6, outPly2Split);
+  for (int p = 0; p < das::NUM_PIECES; ++p) {
+    CHECK(outPly2Split[p] == doctest::Approx(outPly2Flat[p]));
+  }
+
+  // Fail-closed checks: cleanMargin > margin, negative margin, out-of-range cleanMaxH, NaN/+-Inf.
+  auto checkFailsClosed = [&](das::NnSoftBoundaryEval20 bad) {
+    double outBad[das::NUM_PIECES] = {1, 1, 1, 1, 1, 1, 1};
+    bad.evalRow(cleanH10, outBad);
+    checkAll(outBad, 0.0);
+  };
+  {
+    auto b = split;
+    b.cleanMargin = 0.60;
+    checkFailsClosed(b);
+  }
+  {
+    auto b = flat;
+    b.margin = -0.10;
+    checkFailsClosed(b);
+  }
+  {
+    auto b = split;
+    b.cleanMargin = 0.20;
+    b.cleanMaxH = -1;
+    checkFailsClosed(b);
+    b.cleanMaxH = das::BOARD_ROWS + 1;
+    checkFailsClosed(b);
+  }
+  {
+    auto b = split;
+    b.cleanMargin = std::numeric_limits<double>::quiet_NaN();
+    checkFailsClosed(b);
+    b.cleanMargin = -std::numeric_limits<double>::infinity();
+    checkFailsClosed(b);
+    b.cleanMargin = std::numeric_limits<double>::infinity();
+    checkFailsClosed(b);
+  }
+}

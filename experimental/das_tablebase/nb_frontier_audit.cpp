@@ -9,7 +9,8 @@
 //        - B_dm:     ply-2 double-miss leaves + 1-out double-miss exits (actual solver boundary)
 //        - C_crisis: held-out Dig Suite crisis boards
 //      under BOTH Hybrid (W2, TB-bootstrapped tail) and TB-independent Own-Policy (2-ply NN-only,
-//      NN-bootstrapped tail) oracles.
+//      NN-bootstrapped tail; defaults to B_dm gate stratum only unless --nnonly-all-strata=1)
+//      oracles using exact 7-piece stratified opening-piece sampling.
 //   3. Canonical right-well OOD high-stack monotonicity probes (matching printOodProbes).
 //   4. Machine-readable gate summary (RECOMMENDED_SOLVER_MARGIN, AUDIT_PASS) with optional
 //      --fail-on-gate=1 (exit code 2 when AUDIT_PASS=0).
@@ -63,6 +64,7 @@ struct StratumSummary {
   double bias = 0.0;       // NN - Oracle
   double mae = 0.0;
   double p95pos = 0.0;
+  double survPct = 0.0;
   double tbTermPct = 0.0;
 };
 
@@ -73,13 +75,14 @@ struct Config {
   double margin = 0.15;
   double maxBdmBias = 0.60;
   int perStratum = 200;
-  int playsHybrid = 24;
-  int playsNnOnly = 6;
+  int playsHybrid = 28;
+  int playsNnOnly = 28;
   int emptyGamesHybrid = 400;
   int emptyGamesNnOnly = 100;
   int targetLines = 100;
   int maxPieces = 550;
   bool skipNnOnly = false;
+  bool nnOnlyAllStrata = false;
   bool failOnGate = false;
   bool hasNnOnlyFlags = false;
   uint64_t seed = 95000000ULL;
@@ -87,25 +90,34 @@ struct Config {
 };
 
 void printUsage(FILE *f, const char *prog) {
-  fprintf(f,
-          "Usage: %s --tb=TB --nn=NN [--dig-suite=DIG] [options]\n"
-          "  --tb=PATH              SRTBV003 tablebase\n"
-          "  --nn=PATH              SRNNV001 candidate boundary NNUE\n"
-          "  --dig-suite=PATH       Optional SRDIG002 held-out Dig Suite (for Stratum C)\n"
-          "  --margin=F             Hybrid walker margin (default 0.15)\n"
-          "  --max-bdm-bias=F       Max |bias| on B_dm for AUDIT_PASS (default 0.60)\n"
-          "  --per-stratum=N        Boards per stratum (default 200)\n"
-          "  --plays-hybrid=N       Hybrid W2 episodes per board (default 24)\n"
-          "  --plays-nnonly=N       2-ply NN-only episodes per board (default 6)\n"
-          "  --empty-hybrid=N       Unbootstrapped EMPTY games for Hybrid (>=1, default 400)\n"
-          "  --empty-nnonly=N       Unbootstrapped EMPTY games for NN-only (default 100)\n"
-          "  --target-lines=N       Lines per stratum episode before tail bootstrap (default 100)\n"
-          "  --max-pieces=N         Piece cap per stratum episode (default 550)\n"
-          "  --skip-nnonly=0|1      Skip 2-ply NN-only oracle (default 0)\n"
-          "  --fail-on-gate=0|1     Exit with code 2 if AUDIT_PASS=0 (default 0)\n"
-          "  --seed=U64             Audit seed (default 95000000)\n"
-          "  --threads=N            Worker threads (default 10)\n",
-          prog);
+  fprintf(
+      f,
+      "Usage: %s --tb=TB --nn=NN [--dig-suite=DIG] [options]\n"
+      "  --tb=PATH                SRTBV003 tablebase\n"
+      "  --nn=PATH                SRNNV001 candidate boundary NNUE\n"
+      "  --dig-suite=PATH         Optional SRDIG002 held-out Dig Suite (for Stratum C)\n"
+      "  --margin=F               Hybrid walker margin (default 0.15)\n"
+      "  --max-bdm-bias=F         Max |bias| on B_dm for AUDIT_PASS (default 0.60)\n"
+      "  --per-stratum=N          Boards per stratum (default 200)\n"
+      "  --plays-hybrid=N         Hybrid W2 plays/board, rounded up to 7-piece multiple (default "
+      "28 = 4x7)\n"
+      "  --plays-nnonly=N         2-ply NN-only plays/board, rounded up to 7-piece multiple "
+      "(default 28 = 4x7)\n"
+      "  --empty-hybrid=N         Unbootstrapped EMPTY games for Hybrid (>=1, default 400)\n"
+      "  --empty-nnonly=N         Unbootstrapped EMPTY games for NN-only (default 100)\n"
+      "  --target-lines=N         Lines per stratum episode before tail bootstrap (default 100)\n"
+      "  --max-pieces=N           Piece cap per stratum episode (default 550)\n"
+      "  --skip-nnonly=0|1        Skip 2-ply NN-only oracle (default 0)\n"
+      "  --nnonly-all-strata=0|1  Also run NN-only on B_tb2 and C_crisis (default 0: B_dm gate "
+      "stratum only)\n"
+      "  --fail-on-gate=0|1       Exit with code 2 if AUDIT_PASS=0 (default 0)\n"
+      "  --seed=U64               Audit seed (default 95000000)\n"
+      "  --threads=N              Worker threads (default 10)\n",
+      prog);
+}
+
+inline int playsPerPiece(int totalPlays) noexcept {
+  return std::max(1, (totalPlays + das::NUM_PIECES - 1) / das::NUM_PIECES);
 }
 
 StratumSummary auditStratum(const std::vector<AuditBoard> &boards,
@@ -118,8 +130,12 @@ StratumSummary auditStratum(const std::vector<AuditBoard> &boards,
   if (nb == 0 || plays <= 0)
     return s;
 
+  // Exact 7-piece stratified opening-piece sampling weighted by expectedStationaryRow, matching
+  // evalNnExpected with zero opening-piece sampling variance.
+  const int perPiece = playsPerPiece(plays);
+
   std::vector<double> nnReads(nb, 0.0), tbReads(nb, 0.0), oracles(nb, 0.0);
-  std::atomic<uint64_t> tbBoots{0}, totEps{0};
+  std::atomic<uint64_t> tbBoots{0}, survCnt{0}, totEps{0};
   std::atomic<size_t> nextB{0};
 
   // Own-policy oracle (playTb == nullptr) is strictly TB-independent (bootTb = nullptr).
@@ -138,25 +154,34 @@ StratumSummary auditStratum(const std::vector<AuditBoard> &boards,
         if (refTb.lookupExpected(ab.key, e))
           tbReads[i] = e;
       }
-      double sumRet = 0.0;
-      uint64_t localBoot = 0;
-      for (int e = 0; e < plays; ++e) {
-        const uint64_t epSeed =
-            baseSeed + static_cast<uint64_t>(i) * 1009ULL + static_cast<uint64_t>(e) * 9176ULL;
-        das::Rng r0(epSeed ^ 0xA5A5A5A5ULL);
-        const int c0 = r0.sampleOpeningPiece(refTb.rngMode());
-        const int n0 = r0.sampleNextPiece(refTb.rngMode(), c0);
-        const auto st = das::nb_ppi::runNbPlayoutEpisode(
-            ab.rows, c0, n0, epSeed, targetLines, maxPieces, refTb.gamma(), refTb.discountMode(),
-            refTb.gravity(), refTb.rngMode(), refTb.inputSpeed(), playTb, &nn, margin, bootTb, &nn,
-            sc, /*scoreUngroundedPly1Nn=*/false);
-        sumRet += st.discountedReturn;
-        if (st.tbBootstrapped)
-          ++localBoot;
+      double pieceMeans[das::NUM_PIECES] = {};
+      uint64_t localBoot = 0, localSurv = 0;
+      for (int c0 = 0; c0 < das::NUM_PIECES; ++c0) {
+        double sumP = 0.0;
+        for (int e = 0; e < perPiece; ++e) {
+          const uint64_t epSeed = baseSeed
+                                  + static_cast<uint64_t>(i) * 1009ULL
+                                  + static_cast<uint64_t>(c0) * 65537ULL
+                                  + static_cast<uint64_t>(e) * 9176ULL;
+          das::Rng r0(epSeed ^ 0xA5A5A5A5ULL);
+          const int n0 = r0.sampleNextPiece(refTb.rngMode(), c0);
+          const auto st = das::nb_ppi::runNbPlayoutEpisode(
+              ab.rows, c0, n0, epSeed, targetLines, maxPieces, refTb.gamma(), refTb.discountMode(),
+              refTb.gravity(), refTb.rngMode(), refTb.inputSpeed(), playTb, &nn, margin, bootTb,
+              &nn, sc, /*scoreUngroundedPly1Nn=*/false);
+          sumP += st.discountedReturn;
+          if (st.tbBootstrapped)
+            ++localBoot;
+          if (st.survived)
+            ++localSurv;
+        }
+        pieceMeans[c0] = sumP / static_cast<double>(perPiece);
       }
-      oracles[i] = sumRet / static_cast<double>(plays);
+      oracles[i] = das::nb_ppi::expectedStationaryRow(pieceMeans, refTb.rngMode());
       tbBoots.fetch_add(localBoot, std::memory_order_relaxed);
-      totEps.fetch_add(static_cast<uint64_t>(plays), std::memory_order_relaxed);
+      survCnt.fetch_add(localSurv, std::memory_order_relaxed);
+      totEps.fetch_add(static_cast<uint64_t>(das::NUM_PIECES * perPiece),
+                       std::memory_order_relaxed);
     }
   });
 
@@ -180,6 +205,7 @@ StratumSummary auditStratum(const std::vector<AuditBoard> &boards,
   s.mae /= static_cast<double>(nb);
   std::sort(errs.begin(), errs.end());
   s.p95pos = errs[std::min(nb - 1, static_cast<size_t>(0.95 * static_cast<double>(nb)))];
+  s.survPct = 100.0 * static_cast<double>(survCnt.load()) / static_cast<double>(totEps.load());
   s.tbTermPct = 100.0 * static_cast<double>(tbBoots.load()) / static_cast<double>(totEps.load());
   return s;
 }
@@ -187,13 +213,13 @@ StratumSummary auditStratum(const std::vector<AuditBoard> &boards,
 void printSummary(const char *label, const StratumSummary &s, bool showTb) {
   if (showTb) {
     printf("  %-18s (n=%3d): TB=%.4f NN=%.4f Or=%.4f | Fid=%+.4f Depr(Or-TB)=%+.4f | Bias=%+.4f "
-           "MAE=%.4f p95=%+.4f | tbBoot=%.1f%%\n",
+           "MAE=%.4f p95=%+.4f | surv=%.1f%% tbBoot=%.1f%%\n",
            label, s.n, s.meanTb, s.meanNn, s.meanOracle, s.fidelity, s.anchorDepr, s.bias, s.mae,
-           s.p95pos, s.tbTermPct);
+           s.p95pos, s.survPct, s.tbTermPct);
   } else {
     printf("  %-18s (n=%3d):          NN=%.4f Or=%.4f |                             | Bias=%+.4f "
-           "MAE=%.4f p95=%+.4f | tbBoot=%.1f%%\n",
-           label, s.n, s.meanNn, s.meanOracle, s.bias, s.mae, s.p95pos, s.tbTermPct);
+           "MAE=%.4f p95=%+.4f | surv=%.1f%% tbBoot=%.1f%%\n",
+           label, s.n, s.meanNn, s.meanOracle, s.bias, s.mae, s.p95pos, s.survPct, s.tbTermPct);
   }
   fflush(stdout);
 }
@@ -315,6 +341,12 @@ int main(int argc, char **argv) {
       if (!markUniqueFlag(seen, "--skip-nnonly") || !parseFlagInt(val, "--skip-nnonly", 0, 1, iv))
         return 1;
       cfg.skipNnOnly = (iv != 0);
+    } else if (tryPrefix(arg, "--nnonly-all-strata=", val)) {
+      if (!markUniqueFlag(seen, "--nnonly-all-strata")
+          || !parseFlagInt(val, "--nnonly-all-strata", 0, 1, iv))
+        return 1;
+      cfg.nnOnlyAllStrata = (iv != 0);
+      cfg.hasNnOnlyFlags = true;
     } else if (tryPrefix(arg, "--fail-on-gate=", val)) {
       if (!markUniqueFlag(seen, "--fail-on-gate") || !parseFlagInt(val, "--fail-on-gate", 0, 1, iv))
         return 1;
@@ -338,8 +370,8 @@ int main(int argc, char **argv) {
     return 1;
   }
   if (cfg.skipNnOnly && cfg.hasNnOnlyFlags) {
-    fprintf(stderr,
-            "Error: --skip-nnonly=1 cannot be combined with --plays-nnonly / --empty-nnonly\n");
+    fprintf(stderr, "Error: --skip-nnonly=1 cannot be combined with --plays-nnonly / "
+                    "--empty-nnonly / --nnonly-all-strata\n");
     return 1;
   }
 
@@ -521,8 +553,10 @@ int main(int argc, char **argv) {
   fflush(stdout);
 
   // Part 2: Stratified audit under Hybrid W2 oracle.
-  printf("\nPart 2 — Stratified Audit (Hybrid W2 oracle, M=%d, targetLines=%d):\n", cfg.playsHybrid,
-         cfg.targetLines);
+  const int hybPerPiece = playsPerPiece(cfg.playsHybrid);
+  printf(
+      "\nPart 2 — Stratified Audit (Hybrid W2 oracle, M=%d [%dx7 stratified], targetLines=%d):\n",
+      hybPerPiece * das::NUM_PIECES, hybPerPiece, cfg.targetLines);
   const StratumSummary hybA =
       auditStratum(stratA, &tb, nn, cfg.margin, tb, cfg.playsHybrid, cfg.targetLines, cfg.maxPieces,
                    cfg.seed + 1000000ULL, pool);
@@ -543,21 +577,25 @@ int main(int argc, char **argv) {
 
   StratumSummary nnBdm{};
   if (!cfg.skipNnOnly) {
-    printf("\nPart 3 — Conservative TB-Independent Own-Policy Bound (2-ply NN-only, M=%d, "
-           "targetLines=%d):\n",
-           cfg.playsNnOnly, cfg.targetLines);
-    const StratumSummary nnBtb2 =
-        auditStratum(stratBtb2, nullptr, nn, cfg.margin, tb, cfg.playsNnOnly, cfg.targetLines,
-                     cfg.maxPieces, cfg.seed + 5000000ULL, pool);
+    const int nnPerPiece = playsPerPiece(cfg.playsNnOnly);
+    printf("\nPart 3 — Conservative TB-Independent Own-Policy Bound (2-ply NN-only, M=%d [%dx7 "
+           "stratified], targetLines=%d):\n",
+           nnPerPiece * das::NUM_PIECES, nnPerPiece, cfg.targetLines);
+    if (cfg.nnOnlyAllStrata) {
+      const StratumSummary nnBtb2 =
+          auditStratum(stratBtb2, nullptr, nn, cfg.margin, tb, cfg.playsNnOnly, cfg.targetLines,
+                       cfg.maxPieces, cfg.seed + 5000000ULL, pool);
+      printSummary("B_tb2 [NN-only]", nnBtb2, false);
+    }
     nnBdm = auditStratum(stratBdm, nullptr, nn, cfg.margin, tb, cfg.playsNnOnly, cfg.targetLines,
                          cfg.maxPieces, cfg.seed + 6000000ULL, pool);
-    const StratumSummary nnC =
-        auditStratum(stratC, nullptr, nn, cfg.margin, tb, cfg.playsNnOnly, cfg.targetLines,
-                     cfg.maxPieces, cfg.seed + 7000000ULL, pool);
-    printSummary("B_tb2 [NN-only]", nnBtb2, false);
     printSummary("B_dm  [NN-only]", nnBdm, false);
-    if (!stratC.empty())
+    if (cfg.nnOnlyAllStrata && !stratC.empty()) {
+      const StratumSummary nnC =
+          auditStratum(stratC, nullptr, nn, cfg.margin, tb, cfg.playsNnOnly, cfg.targetLines,
+                       cfg.maxPieces, cfg.seed + 7000000ULL, pool);
       printSummary("C_cri [NN-only]", nnC, false);
+    }
   }
 
   // Canonical right-well OOD monotonicity check (cols 0..8 filled, col 9 well — matches

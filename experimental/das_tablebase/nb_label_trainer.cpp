@@ -58,6 +58,7 @@ struct Args {
   double childValWeight = 3.0;
   double rankWeight = 1.5;
   double huberDelta = 1.5;
+  double overestWeight = 1.0;
   double temperature = 0.35;
   bool selectBestOnVal = false;
   bool hasHuberDelta = false;
@@ -103,8 +104,8 @@ void printUsage(FILE *f, const char *prog) {
       "  --h1=N (256) --h2=N (64) --batch-size=N|--bs=N (256) --weight-decay=F (1.5e-4)\n"
       "  --epochs=N (50 PPI / 45 mixed) --lr=F (5e-4 PPI / 2e-3 mixed) --min-lr=F (3e-5 / 5e-5)\n"
       "  --val-weight=F (3.0) --child-val-weight=F (3.0) --rank-weight=F (1.5)\n"
-      "  --huber-delta=F (1.5 PPI / 0.25 mixed) --temp=F (0.35) --select-best=0|1 (0)\n"
-      "  --seed=U64 (82000000) --threads=N (10)\n",
+      "  --huber-delta=F (1.5 PPI / 0.25 mixed) --overest-weight=F (1.0, [1,100]) --temp=F (0.35)\n"
+      "  --select-best=0|1 (0) --seed=U64 (82000000) --threads=N (10)\n",
       prog);
 }
 
@@ -296,6 +297,10 @@ int main(int argc, char **argv) {
           || !parseFlagDouble(val, "--huber-delta", 0.0, 1000.0, true, a.huberDelta))
         return 1;
       a.hasHuberDelta = true;
+    } else if (tryPrefix(arg, "--overest-weight=", val)) {
+      if (!markUniqueFlag(seen, "--overest-weight")
+          || !parseFlagDouble(val, "--overest-weight", 1.0, 100.0, false, a.overestWeight))
+        return 1;
     } else if (tryPrefix(arg, "--temp=", val)) {
       if (!markUniqueFlag(seen, "--temp")
           || !parseFlagDouble(val, "--temp", 0.0, 100.0, true, a.temperature))
@@ -836,10 +841,10 @@ int main(int argc, char **argv) {
          das::nnInputDimForFeatureVersion(a.featureVersion), a.h1, a.h2, prov.level,
          prov.speed == das::InputSpeed::Hz30 ? "30hz" : "10hz", prov.gamma,
          prov.disc == das::DiscountMode::PerLine ? "line" : "piece", warmStart ? "yes" : "no");
-  printf(
-      "  epochs=%d bs=%d lr=%.3g->%.3g wd=%.3g delta=%.2f vw=%.2f cvw=%.2f rw=%.2f selectBest=%d\n",
-      a.epochs, a.batchSize, a.lr, a.minLr, a.weightDecay, a.huberDelta, a.valWeight,
-      a.childValWeight, a.rankWeight, a.selectBestOnVal ? 1 : 0);
+  printf("  epochs=%d bs=%d lr=%.3g->%.3g wd=%.3g delta=%.2f ow=%.2f vw=%.2f cvw=%.2f rw=%.2f "
+         "selectBest=%d\n",
+         a.epochs, a.batchSize, a.lr, a.minLr, a.weightDecay, a.huberDelta, a.overestWeight,
+         a.valWeight, a.childValWeight, a.rankWeight, a.selectBestOnVal ? 1 : 0);
   fflush(stdout);
 
   das::NnTrainConfig20 cfg{};
@@ -854,7 +859,7 @@ int main(int argc, char **argv) {
   cfg.childValWeight = a.childValWeight;
   cfg.rankWeight = (mixedMode || rankGroupsLoaded > 0) ? a.rankWeight : 0.0;
   cfg.huberDelta = a.huberDelta;
-  cfg.overestWeight = 1.0;
+  cfg.overestWeight = a.overestWeight;
   cfg.temperature = a.temperature;
   cfg.gamma = prov.gamma;
   cfg.discountMode = prov.disc;

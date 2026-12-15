@@ -114,6 +114,14 @@ void printUsage(FILE *stream, const char *prog) {
       "  --boundary-nn=PATH            Frozen SRNNV001 (nb) or SRNNN002 (nnb) soft-boundary NNUE\n"
       "  --boundary-margin=F           Conservative soft-boundary subtraction (default 0.6;\n"
       "                                needs --boundary-nn)\n"
+      "  --boundary-margin-clean=F     (nb only) Optional tighter margin in [0, "
+      "--boundary-margin]\n"
+      "                                for 0-hole boards with height <= "
+      "--boundary-margin-clean-max-h\n"
+      "                                (needs --boundary-nn)\n"
+      "  --boundary-margin-clean-max-h=N (nb only) Max stack height in [0, 20] eligible for\n"
+      "                                --boundary-margin-clean (default 12; needs\n"
+      "                                --boundary-margin-clean)\n"
       "  --boundary-scale=F            Boundary NNUE multiplier in (0, 1.0] (default 1.0; needs\n"
       "                                --boundary-nn; incompatible with --boundary-ply=2)\n"
       "  --boundary-ply=1|2            (nb only) Soft-boundary eval depth (default 1;\n"
@@ -175,10 +183,14 @@ int main(int argc, char **argv) {
   bool hasInputSpeed = false;
   das::InputSpeed cliInputSpeed = das::InputSpeed::Hz10;
   double boundaryMargin = 0.6;
+  double boundaryMarginClean = -1.0;
+  int boundaryMarginCleanMaxH = 12;
   double boundaryScale = 1.0;
   int boundaryPly = 1;
   bool hasInitScale = false;
   bool hasBoundaryMargin = false;
+  bool hasBoundaryMarginClean = false;
+  bool hasBoundaryMarginCleanMaxH = false;
   bool hasBoundaryScale = false;
   bool hasBoundaryPly = false;
   bool hasOutTb2 = false;
@@ -319,6 +331,31 @@ int main(int argc, char **argv) {
         return 1;
       }
       hasBoundaryMargin = true;
+      continue;
+    }
+    if (tryPrefix(arg, "--boundary-margin-clean=", val)) {
+      if (!markUniqueFlag(seenFlags, "--boundary-margin-clean")) {
+        return 1;
+      }
+      if (!parseStrictDouble(val, boundaryMarginClean) || boundaryMarginClean < 0.0) {
+        fprintf(stderr, "Error: invalid --boundary-margin-clean (expected finite >= 0)\n");
+        return 1;
+      }
+      hasBoundaryMarginClean = true;
+      continue;
+    }
+    if (tryPrefix(arg, "--boundary-margin-clean-max-h=", val)) {
+      if (!markUniqueFlag(seenFlags, "--boundary-margin-clean-max-h")) {
+        return 1;
+      }
+      if (!parseStrictInt(val, boundaryMarginCleanMaxH)
+          || boundaryMarginCleanMaxH < 0
+          || boundaryMarginCleanMaxH > das::BOARD_ROWS) {
+        fprintf(stderr, "Error: invalid --boundary-margin-clean-max-h (expected 0..%d)\n",
+                das::BOARD_ROWS);
+        return 1;
+      }
+      hasBoundaryMarginCleanMaxH = true;
       continue;
     }
     if (tryPrefix(arg, "--boundary-scale=", val)) {
@@ -479,9 +516,24 @@ int main(int argc, char **argv) {
     fprintf(stderr, "Error: --init-scale requires --init\n");
     return 1;
   }
-  if ((hasBoundaryMargin || hasBoundaryScale || hasBoundaryPly) && boundaryNnPath.empty()) {
+  if ((hasBoundaryMargin
+       || hasBoundaryMarginClean
+       || hasBoundaryMarginCleanMaxH
+       || hasBoundaryScale
+       || hasBoundaryPly)
+      && boundaryNnPath.empty()) {
     fprintf(stderr,
-            "Error: --boundary-margin/--boundary-scale/--boundary-ply require --boundary-nn\n");
+            "Error: --boundary-margin/--boundary-margin-clean/--boundary-margin-clean-max-h/"
+            "--boundary-scale/--boundary-ply require --boundary-nn\n");
+    return 1;
+  }
+  if (hasBoundaryMarginCleanMaxH && !hasBoundaryMarginClean) {
+    fprintf(stderr, "Error: --boundary-margin-clean-max-h requires --boundary-margin-clean\n");
+    return 1;
+  }
+  if (hasBoundaryMarginClean && boundaryMarginClean > boundaryMargin) {
+    fprintf(stderr, "Error: --boundary-margin-clean (%.4f) must be <= --boundary-margin (%.4f)\n",
+            boundaryMarginClean, boundaryMargin);
     return 1;
   }
   if (allowCrossLevelBoundary && boundaryNnPath.empty()) {
@@ -601,6 +653,12 @@ int main(int argc, char **argv) {
   playMode = hasResolvedMode ? resolvedMode : das::PlayMode::NextBox;
   if (playMode == das::PlayMode::NoNextBox && hasBoundaryPly) {
     fprintf(stderr, "Error: --boundary-ply is only supported in Next-Box mode (--play-mode=nb)\n");
+    return 1;
+  }
+  if (playMode == das::PlayMode::NoNextBox
+      && (hasBoundaryMarginClean || hasBoundaryMarginCleanMaxH)) {
+    fprintf(stderr, "Error: --boundary-margin-clean/--boundary-margin-clean-max-h are only "
+                    "supported in Next-Box mode (--play-mode=nb)\n");
     return 1;
   }
   if (playMode == das::PlayMode::NoNextBox && hasOutTb2) {
@@ -894,9 +952,13 @@ int main(int argc, char **argv) {
   cfg.inputSpeed = speedResolver.resolvedOrDefault();
 
   if (useSoft) {
-    printf("Soft-Boundary NNUE: %s (v%u, %dx%d, %s, margin=%.3f, scale=%.4f, ply=%d)\n",
-           boundaryNnPath.c_str(), boundaryNn.featureVersion, boundaryNn.h1, boundaryNn.h2,
-           das::inputSpeedName(boundaryNn.inputSpeed), boundaryMargin, boundaryScale, boundaryPly);
+    printf("Soft-Boundary NNUE: %s (v%u, %dx%d, %s, margin=%.3f", boundaryNnPath.c_str(),
+           boundaryNn.featureVersion, boundaryNn.h1, boundaryNn.h2,
+           das::inputSpeedName(boundaryNn.inputSpeed), boundaryMargin);
+    if (hasBoundaryMarginClean) {
+      printf(" [clean=%.3f for holes==0,H<=%d]", boundaryMarginClean, boundaryMarginCleanMaxH);
+    }
+    printf(", scale=%.4f, ply=%d)\n", boundaryScale, boundaryPly);
   }
 
   auto makeTbHeaderV3 = [&](double emptyVal, double residual) {
@@ -957,6 +1019,8 @@ int main(int argc, char **argv) {
   if (useSoft) {
     softBound.net = &boundaryNn;
     softBound.margin = boundaryMargin;
+    softBound.cleanMargin = hasBoundaryMarginClean ? boundaryMarginClean : -1.0;
+    softBound.cleanMaxH = boundaryMarginCleanMaxH;
     softBound.scale = boundaryScale;
     softBound.gravity = das::getGravity20(cfg.level);
     softBound.inputSpeed = cfg.inputSpeed;

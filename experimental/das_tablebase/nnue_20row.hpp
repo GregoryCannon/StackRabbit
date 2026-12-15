@@ -3043,30 +3043,54 @@ chooseHybridMove20(const Board20 &board, int curPiece, int nextPiece, int gravit
   return out;
 }
 
-// Frozen neural soft-boundary evaluator for solve20MPI:
-// Returns conservative B(b', n) = max(0, scale * estCont(b', n) - margin) across all 7 next pieces
-// in 1-ply mode, or max(0, estCont(b', n) - margin) in 2-ply mode (`scale` must be 1.0 when
-// `use2Ply` is true).
+// Returns true iff `rows` has 0 holes and max stack height <= `maxH` (in [0, BOARD_ROWS]).
+inline bool isCleanLowBoard20(const uint16_t rows[BOARD_ROWS], int maxH) noexcept {
+  if (maxH < 0)
+    return false;
+  const int minAllowedRow = BOARD_ROWS - std::min(BOARD_ROWS, maxH);
+  uint16_t seenFilled = 0U;
+  for (int r = 0; r < BOARD_ROWS; ++r) {
+    const uint16_t mask = static_cast<uint16_t>(rows[r] & FULL_ROW_MASK);
+    if (r < minAllowedRow && mask != 0U)
+      return false;
+    if ((seenFilled & static_cast<uint16_t>(~mask)) != 0U)
+      return false;
+    seenFilled = static_cast<uint16_t>(seenFilled | mask);
+  }
+  return true;
+}
+
+// Frozen neural soft-boundary evaluator for solve20MPI and evaluateSoftBoundaryMC20:
+// Returns conservative B(b', n) = max(0, scale * estCont(b', n) - m) across all 7 next pieces
+// in 1-ply mode, or max(0, estCont(b', n) - m) in 2-ply mode (`scale` must be 1.0 when `use2Ply`
+// is true). When `cleanMargin >= 0`, 0-hole boards with height <= `cleanMaxH` use `cleanMargin`;
+// all other boards (or when `cleanMargin < 0`) use `margin`.
 struct NnSoftBoundaryEval20 {
   static constexpr bool enabled = true;
   const TinyDasNet *net = nullptr;
   double margin = 0.6;
+  double cleanMargin = -1.0; // Finite < 0 disables clean tier; otherwise must satisfy [0, margin]
   double scale =
       1.0; // Multiplier in (0, 1.0] applied to 1-ply continuations; must be 1.0 if use2Ply
+  double gamma = 0.995;
+  int cleanMaxH = 12; // Max stack height in [0, BOARD_ROWS] eligible for `cleanMargin`
   int gravity = GRAVITY_L19;
   InputSpeed inputSpeed = InputSpeed::Hz10;
-  double gamma = 0.995;
   DiscountMode discountMode = DiscountMode::PerPiece;
   RngMode rngMode = RngMode::Nes;
   bool use2Ply = false;
 
   void evalRow(const uint16_t afterRows[BOARD_ROWS], double outCont[NUM_PIECES]) const noexcept {
     assert(!use2Ply || scale == 1.0);
+    const bool cleanEnabled = (cleanMargin >= 0.0);
     if (net == nullptr
         || !net->isLoaded()
         || net->playMode != PlayMode::NextBox
         || net->isFiniteHorizon()
         || !std::isfinite(margin)
+        || margin < 0.0
+        || !std::isfinite(cleanMargin)
+        || (cleanEnabled && (cleanMargin > margin || cleanMaxH < 0 || cleanMaxH > BOARD_ROWS))
         || !std::isfinite(scale)
         || scale <= 0.0
         || scale > 1.0
@@ -3075,7 +3099,10 @@ struct NnSoftBoundaryEval20 {
         outCont[n] = 0.0;
       return;
     }
-    const double m = std::max(0.0, margin);
+    const double m =
+        (cleanEnabled && cleanMargin < margin && isCleanLowBoard20(afterRows, cleanMaxH))
+            ? cleanMargin
+            : margin;
     if (use2Ply) {
       PlacementList pl2;
       for (int n = 0; n < NUM_PIECES; ++n) {
