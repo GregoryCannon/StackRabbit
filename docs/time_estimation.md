@@ -85,6 +85,9 @@
 | 2026-12-15 | Local Mac (10T) | EZ-6.7 `pl950_ppi_g1` val_800x7 relabel + cold PPI train + stratified M = 28 cross-γ audit (`task-3024` & rank re-audit `task-3039`) | 19.0m / 12.0m | 20.7m / 14.3m | +8.8% / +19.3% | Val 7.4m + train 0.2m/0.8m + 110L M = 28 audit 13.0m/13.6m (slightly higher than 11.3m est due to 110L NN-only Part 3). |
 | 2026-12-15 | Local Mac (10T) | EZ-6.7 Stage 2 `γ = 0.950` 8.77M solve + Mixed Clean Distill + post-audit + 9×200g val sweep (`task-3059`) | 61.1m | 69.4m | +13.5% | Solve 44.2m (cold ply-1 17.8m + 2× TB2 refresh), Mixed Distill 9.0m, post-audit 2.2m, val sweep 13.7m (`allOut` 2× higher on `pl975` states). |
 | 2026-12-15 | Local Mac (10T) | EZ-6.7 `γ = 0.950` held-out `seed = 700,000` 500g paired confirmation (3-ply + 2-ply + NN-only, `task-3079`) | 9.5m | 8.6m | −9.5% | 3-ply 325s + 2-ply 85s + NN-only 104s; confirmed `γ = 0.950` trails `0.975 g2` (−11.0k 3-ply, −57.9k NN-only). |
+| 2026-12-15 | Local Mac (10T) | EZ-6.8 `γ = 0.9625` Stage 1 cold PPI train + stratified M = 28 140L cross-γ audit (`task-3128`) | 17.8m | 15.7m | −11.6% | Reused cached 62k + 800×7 labels from multi-γ pass; train 42s + audit 15.0m (`AUDIT_PASS = 1`). |
+| 2026-12-15 | Local Mac (10T) | EZ-6.8 `γ = 0.9625` Stage 2 8.77M solve + Mixed Clean Distill + post-audit + 9×200g val sweep (`task-3137`) | 67.3m | 66.3m | −1.6% | Solve 44.9m (`E = 6.334`, `z = 1.03`), Mixed Distill 9.3m (`valMAE = 0.0340`), post-audit 1.7m, val sweep 10.1m (800/800 3-ply). |
+| 2026-12-15 | Local Mac (10T) | EZ-6.8 `γ = 0.9625` held-out `seed = 700,000` 500g paired confirmation (`task-3151`) | 7.8m | 7.3m | −6.4% | 3-ply 245s + 2-ply 87s + NN-only 105s; completed monotonic 3-point bracket confirming `γ = 0.975 g2`. |
 
 ---
 
