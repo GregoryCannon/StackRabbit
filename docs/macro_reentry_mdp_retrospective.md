@@ -1,7 +1,7 @@
 # Policy-Closed MDP via Rollout-to-TB-Reentry Macro-Transitions Retrospective
 
 **Date:** December 16, 2026  
-**Scope:** State-Space Census (`nb_state_census`), Policy-Closed MDP Prototype (Phases MAC-1 & MAC-2), `!fitsKey` Blindfolding Fix, Guide NN Hardening & Lossless `SRMAC002`/`SRMRO002` (Phase MAC-2b), Double-Q Selection-Bias Audit, and 500k Apples-to-Apples Benchmarks vs. Soft-Boundary Solving  
+**Scope:** State-Space Census (`nb_state_census`), Policy-Closed MDP Prototype (Phases MAC-1 & MAC-2), `!fitsKey` Blindfolding Fix, Guide NN Hardening & Lossless `SRMAC002`/`SRMRO002` (Phase MAC-2b), Double-Q Selection-Bias Audit, 500k Apples-to-Apples Benchmarks vs. Soft-Boundary Solving, and Exact Full-Game Finite-Horizon & Stitched Endgame (Phase MAC-3)  
 **Companion Plan:** [docs/macro_reentry_mdp_plan.md](macro_reentry_mdp_plan.md)  
 **Prior 30 Hz Retrospective:** [docs/tetris_20row_30hz_retrospective.md](tetris_20row_30hz_retrospective.md)
 
@@ -36,6 +36,7 @@ Testing on a compact **500,000-board clean core** (`clean_500k.states.bin`, vali
   - **3-ply `allOut` (`benchmark_20row`, 600/600 zero deaths):** Closed-MDP M = 14 Opt 2 (m = 0.05) reached **1,417,162 ± 3,388** (**med 1,419,250**, **p90 1,475,142**, **200/200 = 100.0% goal**, **90.7% TRT**, 2.39 ms/mv), beating the paired 500k Soft-NN anchor (**1,408,006**, med 1,408.6k, 90.1% TRT, 2.70 ms/mv) by **+9.2k mean, +10.7k median, +0.6 pp TRT, and faster speed** — and coming within **5.7k** of our 17.5× larger 8.77M Soft-NN champion (**1,422.8k**, 91.0% TRT) using zero NN values during solving!
 - **Pure NN-value-free live executable play (fixed beam = 3, 0.011–0.012 ms/mv):** Reached **1,385,670 ± 4,922** (Pass 0 M = 7, **199/200 = 99.5% goal**, 88.5% TRT) and **1,384,109 ± 8,651** (M = 14, med **1,398.6k**, **89.1% TRT**) — beating standalone 2-ply NN (1,383.1k) at ~30× the speed with zero NN value reads.
 - **Verified strict lower bound matching 8.77M equilibrium:** Opt 2 (m = 0.05) solved to E[V(0)] = **9.1886** while realizing **9.2686 ± 0.0272** in live play (+0.080 above its solved value) and **9.3007** in exact split-sample Double-Q evaluation — essentially matching the 8.77M Soft-NN champion's stationary value (9.2991) on 17.5× fewer boards.
+- **Exact Full-Game Finite-Horizon & Stitched Endgame (Phase MAC-3, zero new rollouts):** Reusing the exact same 500k `SRMAC002` + `pass0+1` rollouts (`SRMFH001`, 51–56s solve, z = 0.59 Graph-Exact MC parity) added **+9.1k to +11.2k** in the final 10 lines (`dScore(220→230)` up from +82.2k to +91.3k / +93.4k, `avgKsEndLines` 232.60) and lifted pure NN-value-free live beam = 3 to **1,391,625 ± 4,120 (200/200)**. Stitching Stationary Closed-MDP (L < 210) + Exact FH Closed-MDP (L ≥ 210) under 3-ply `allOut` set a **new all-time record of 1,423,325 ± 3,358** (**200/200 survival**, median **1,427,620**) — beating both the 500k Stationary winner (+6.2k) and the 17.5× larger 8.77M Soft-NN champion (1,422.8k) with zero NN values in either tablebase solve!
 - **Three high-leverage engineering discoveries along the way:** (1) catching and fixing a silent `!fitsKey` blindfolding bug that zeroed out 36.8% of moves in the rollout walker, (2) empirically proving why Soft-Boundary solvers must keep `!fitsKey` zeroing on NN payouts while hardening our guide NN on ≥ 10-hole boards via real playouts, and (3) identifying the two-regime split needed for full-game FH (L = 0..223 stationary re-entry vs. L = 224..229 killscreen sell-out).
 
 ---
@@ -159,7 +160,7 @@ To pick the best offline rollout walker before committing multi-hour compute, we
 - **Scale-Matched Runtime Margin:** Setting the hybrid runtime margin m so E_NN(0) − m sits near the tablebase's E_TB(0) (for Soft-NN E_TB = 9.00 vs. E_NN = 9.30, peak is m = 0.25; for Closed-MDP E_TB = 9.19–9.21 vs. E_NN = 9.30, the matched margin is m = 0.10).
 
 ### Rollout Reliability & Exact Double-Q Selection-Bias Audit
-Running two independent M = 7 fixed beam = 3 rollout passes (`pass0`: 110.8m @ 2,745 ro/s, `pass1`: 108.7m @ 2,798 ro/s; 18.24M rollouts each) cut deaths **4.1×** and timeouts **2×** relative to pre-fix MAC-2:
+Running two independent M = 7 rollout passes using a fixed beam width of 3 (`pass0`: 110.8m @ 2,745 ro/s, `pass1`: 108.7m @ 2,798 ro/s; 18.24M rollouts each — stopped at 2 passes / M = 14 to fit the overnight window, already inside the M = 14–21 saturation zone) cut deaths **4.1×** and timeouts **2×** relative to pre-fix MAC-2:
 - **Pre-fix (MAC-2):** 99.00% re-entry | 0.70% died | 0.31% timeout | 7.09 mean pieces
 - **Post-fix (MAC-2b, Pass 0 & Pass 1 identical):** **99.68% re-entry | 0.17% died | 0.15–0.16% timeout | 6.72 mean pieces**
 
