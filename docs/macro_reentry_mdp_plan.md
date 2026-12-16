@@ -166,8 +166,47 @@ For every core board `b ∈ S` and piece pair `(p, n)`:
       - **With `FH mTeq = 0.00` (NEW ALL-TIME CHAMPION):** **`1,423,325 ± 3,358`** (**+6,163** above 500k Stationary `1,417.2k`, **+499** above 8.77M Soft-NN champion `1,422.8k` on a 17.5× smaller zero-NN-value TB!, med **1,427,620**, p90 **1,478,520**, **200/200 = 100.0% survival**, `scoreAt140 = 785,978`, `dScore(220→230) = +90,430`, `avgKsEndLines = 232.53`, 2.35 ms/mv).
 - [x] **Step 3.3 — Write retrospective (`docs/macro_reentry_mdp_retrospective.md`) & update living docs.**
 
+---
+
+### Phase MAC-4 (Planned — Not Yet Launched): Scaled Closed-MDP (2M–4M Clean Core, `adapt(3/8)` + `hMax = 100`, & Optional Two-Regime Endgame) (`MAC-4:`)
+
+**Motivation:** Phase MAC-3 proved that even a 500k zero-NN-value Closed-MDP beats the 8.77M Soft-NN champion when stitching Stationary (`L < 210`) + Exact FH (`L >= 210`) (**1,423.3k**, 200/200), while exposing the two exact bottlenecks holding back pure full-game FH and live NN-value-free play:
+1. **Walker failure bias** (`beam = 3`, `hMax = 80` had 0.87% failure on visited exits → priced at ~11.5k pts/exit at L = 0). Our `dig500` probe proved **`adapt(3/8, H >= 12)` + `hMax = 100`** cuts crisis failures **4.1×** (3.45% → 0.85%) and top-outs **2.5×** (0.25% → 0.10%) at only ~1.3×–1.6× full-pass cost, and `sel-3ply (H >= 13 | holes >= 3)` matches full 3-ply (0.00% top-outs).
+2. **Core coverage (500k = ~73% hit, ~18 exits/game):** Scaling to **2M–4M clean core** (already ranked in our 100k-game census `clean_census_100k`) lifts core hit rate to **86%–92%+**, cuts macro exits **~3×** (~5–6/game), shrinks rollout length (~4.5–5.5 pieces), and simultaneously tightens both the pure NN-value-free executable lower bound and the 3-ply hybrid ceiling.
+
+#### Step 4.0 — Quick Pre-Run Check (Zero Rollout Compute, ~15m on Local Mac)
+- [ ] **Held-out confirmation (`seed = 700,000`, 500 games):** Confirm our existing 500k Stitched `Stat(L < 210) + FH_m00(L >= 210)` (`1,423.3k` on `seed = 30M`) on untouched `seed = 700,000` directly against the 8.77M Soft-NN champion (`1,420.6k`, 500/500) before committing cloud compute.
+
+#### Step 4.1 — Engineering Prep Before Scaling to 2M–4M (`MAC-4:`)
+- [ ] **Extract 2M (and 4M) top-popularity clean cores** from the existing 100k-game census (`nb_state_census` clean rings 1–5; verify visits threshold & 0-hole purity).
+- [ ] **Optional `build_macro_graph_20row` upgrades (keep `SRMRO002` format compatible):**
+  1. Lock rollout defaults for fresh passes to **`--crisis-beam=8 --crisis-min-h=12 --hmax=100`** (already implemented and tested in `SRMRO002`, zero format change!).
+  2. *(Optional, for pure early-game FH)* Add `--crisis-ply3-k=6 --crisis-ply3-min-h=13 --crisis-ply3-min-holes=3` (or selective 3-ply only on deep crisis states) and time a 1% slice to verify real full-pass trigger rate (< 2–5% of moves).
+  3. *(Optional, cheap variance killer)* Add an **adaptive failure-resampling** mode (`--resample-failed-from=pass0.mro.bin --extra-layers=K`) or run M = 21–28 (3–4 independent `M = 7` passes) on a cloud VM so single-sample failure variance at L = 0 drops 2×–4×.
+- [ ] **Scale-hardening `solve_macro_fh_20row` for 2M–4M:**
+  - At **2M** on 16 GB Mac, `buildCoreTransitionGraph20` + `solveMacroFh20` (~8.5–11 GB peak) fits in RAM, while at **4M** a 64+ GB cloud VM (`CCX63`, 48 vCPU / 192 GB RAM) keeps everything resident with zero disk spill (or add optional temp-file chunk spill in `buildCoreTransitionGraph20` if running 4M locally).
+  - Verify `macroValRing` stays within RAM budget (auto-falls back to inline gather above `MACRO_FH_VAL_RING_BUDGET_BYTES`; make budget configurable via `--macro-val-ring-mb` for 192 GB cloud hosts).
+
+#### Step 4.2 — Two Compute Track Options (Time a 1% Slice First per `docs/time_estimation.md` Rule 5!)
+- **Track A — 2M Clean Core, `adapt(3/8, H >= 12)`, `hMax = 100`, `M = 14` (or `M = 21`) on Hetzner CCX63 (48 vCPU / 192 GB RAM, ~€1.20/hr):**
+  1. `build_macro_graph_20row --mode=discover` (2M dual `Opt 1 + Opt 2`): ~5–8 min on 48 vCPU (~8–10M unique `b''` est; verify on 1% slice!).
+  2. Rollout passes `pass0, pass1` (and optional `pass2` for M = 21) with `--beam=3 --crisis-beam=8 --crisis-min-h=12 --hmax=100`: ~2.5–4.5 hr total on 48 vCPU (**~€3–€5.50**; always measure a 1% slice with `coreIndex` loaded before quoting!).
+  3. Exact Double-Q check (`pass0` vs. `pass1`) + Stationary `M = 14/21` `Opt 2` solves (`m = 0.0, 0.05`) + Full-Game 230-slice Exact FH solves (`solve_macro_fh_20row`, ~2–4 min each on 48 vCPU!).
+  4. Pull solved `.tb.bin` (~88 MB) + `.fh.bin` (~6.4 GB, or slices `L = 190..229` only = ~1.1 GB if deploying stitched!).
+- **Track B — 4M Clean Core (`CCX63`, 48 vCPU / 192 GB RAM):**
+  - ~2× Track A (~5–9 hr total, **~€6–€11**), targeting **90%–92%+** core hit rate, **~1,410k+ pure NN-value-free live executable lower bound**, and **~1,430k+ 3-ply `allOut`** (both pure FH and stitched).
+
+#### Step 4.3 — Evaluation & Decision Gates
+- [ ] **Exact Bellman & Double-Q gates:** Stationary Live Closed-MC lower bound (`m = 0.05`), Graph-Exact FH MC `z <= 3.5` on `mTeq = 0.0`, zero-residual 1-pass cell-DAG DP (`res = 0.0`).
+- [ ] **Paired `seed = 30,000,000` (200g) & untouched held-out `seed = 700,000` (500g) comparisons:**
+  - Compare **Live NN-value-free** (`--mode=verify`, pure executable lower bound), **Pure Full-Game FH** (`L = 0 → 230`, testing whether 2M–4M + `adapt(3/8)` + `hMax = 100` eliminates the early-game gap outright!), and **Stitched `Stat(L < 210) + FH(L >= 210)`** on 2-ply and 3-ply `allOut`.
+- [ ] **Decision gate for Two-Regime FH Endgame Rollouts (`L = 224..229`):** Inspect `hit220-229`, `dScore(220→230)`, and `avgKsEndLines` at 2M–4M before investing in line-aware sell-out rollouts (higher core hit rate at 2M–4M may already capture most of the remaining endgame gap; if `allOut` at L = 224..229 still leaves points on the table, run the 6-slice Two-Regime closure below).
+- [ ] **Transfer to 10 Hz 18f RT (primary StackRabbit target):** Once 2M–4M 30 Hz confirms the full-game FH recipe, port `SRMAC002`/`SRMRO002`/`SRMFH001` to 10 Hz 18f RT (`V_RT`, K = 2 DAS buckets), where genuine midgame top-out risk (~5%–15%) gives full-game FH a much steeper risk-reward advantage across the entire `L = 130 → 230` band.
+
+---
+
 ### Future Work (Deferred): Two-Regime FH Endgame Rollouts (L = 224..229)
-- **Why stationary rollouts are suboptimal near killscreen:** Fixed stationary `SRMRO002` re-entry paths are line-count-blind (e.g., at L = 228 a stationary walker may burn 2 singles to dig back to the clean core and end the game at L = 230 instead of selling out for a killscreen Tetris), and a clean 0-hole core misses high/messy killscreen sell-out boards. Reusing stationary `SRMRO002` across L = 0 → 229 still produces a valid, executable, NN-value-free lower bound and handles midgame L = 0..223 well (where returning to clean is near-optimal and in-core backward induction still captures exact 20× → 28× multiplier steps and L mod 4 parity), but leaves endgame points on the table in the final ~6 lines.
+- **Why stationary rollouts are suboptimal near killscreen:** Fixed stationary `SRMRO002` re-entry paths are line-count-blind (e.g., at L = 228 a stationary walker may burn 2 singles to dig back to the clean core and end the game at L = 230 instead of selling out for a killscreen Tetris), and a clean 0-hole core misses high/messy killscreen sell-out boards. Reusing stationary `SRMRO002` across L = 0 → 229 already captured **+9k–11k** in `L = 220 → 230` (pushing `avgKsEndLines` to 232.60), while leaving residual upside on out-of-core boards in the final ~6 lines.
 - **Two-regime closure design (still 100% NN-value-free):**
   1. Reuse the single stationary `SRMRO002` layer across L = 0..223 (0× extra rollout work).
-  2. For the short killscreen sell-out window (empirically scoped from Step 3.2, likely L = 224..229 = ~6 slices, optionally on a dedicated endgame sell-out core), run short **line-aware terminal rollouts** guided by an `SRNNF001` policy that terminate at L >= 230 (or core hit / top-out) and score only exact realized NES points (zero NN values in the Bellman equation). Because average remaining horizon at L = 224..229 is only 3.5 lines (~3–5 pieces/rollout vs. ~7.1 pieces stationary), 6 slices cost ~2.5–3× of a single stationary pass (~4.5–5h on local Mac, ~1.5h on CCX43).
+  2. For the short killscreen sell-out window (L = 224..229 = ~6 slices, optionally on a dedicated endgame sell-out core), run short **line-aware terminal rollouts** guided by an `SRNNF001` policy that terminate at L >= 230 (or core hit / top-out) and score only exact realized NES points (zero NN values in the Bellman equation). Because average remaining horizon at L = 224..229 is only 3.5 lines (~3–5 pieces/rollout vs. ~6.7 pieces stationary), 6 slices cost ~2.5–3× of a single stationary pass (~4.5–5h on local Mac, ~1.5h on CCX43/CCX63).

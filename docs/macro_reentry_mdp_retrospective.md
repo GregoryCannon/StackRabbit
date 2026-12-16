@@ -218,16 +218,37 @@ Doubling from **M = 7 → M = 14** (`pass0 + pass1`) cut Opt 2 (m = 0.0)'s live 
 ### Glossary
 - **Exact Cell-Count DAG Dynamic Programming:** Because every zero-line-clear move strictly increases the number of filled cells on the board (by +4 for standard placements, or +2/+3 for clipped row-0 locks), sweeping all boards within a line slice in descending order of filled cell count solves every slice to **0.0 exact residual in one pass** instead of 25–35 Value Iteration sweeps.
 - **Two-Piece FH-to-Stationary Scale Mapping:** Converts a stationary NN value (measured in discounted Tetrises) into remaining finite-horizon NES points using two physical regimes: local Tetris slope 1,200 × (level + 1) above the −0.70 kink (where survival is ~100%) and proportional survival scaling below the kink toward 0.0 (where top-out risk dominates).
-- **Stitched Stationary + FH Policy:** Uses the stationary γ = 0.975 tablebase in early/midgame (L < 210) and switches cleanly to the exact finite-horizon tablebase for the final 20 lines (L ≥ 210).
+- **Stitched Stationary + FH Policy:** Uses the stationary γ = 0.975 Closed-MDP tablebase in early/midgame (L < 210) and switches cleanly to the exact finite-horizon Closed-MDP tablebase for the final 20 lines (L ≥ 210). Both tablebases are solved with zero NN values; at runtime, both share the same 3-ply `allOut` hybrid evaluator for out-of-TB moves.
+- **Walker Bias vs. Rollout Variance:** Raising the rollout count M reduces *variance* (finite-sample noise and winner's curse), whereas improving the rollout policy (adaptive crisis beam, higher `hMax`, selective 3-ply crisis) and enlarging the clean core reduces *systematic bias* (the gap between the offline walker's failure rate and the stronger runtime player's failure rate).
 
-### Three Key Findings From Phase MAC-3
+### Key Findings From Phase MAC-3
+
 1. **Naive proportional NN scaling fails catastrophically on full-game FH (6.4× MAE fix):** Scaling a stationary NN by E_FH(0, L) / E_stat(0) multiplies local stack-quality differences (V_stat − V_stat(0)) by **6.0×** at L = 0 (143.7k instead of 24.0k per Tetris) and overestimates weak boards at L = 220..229 by +18k–22k, collapsing 2-ply hybrid to 1,367.6k (26.3% `hit220-229`). Measuring the empirical 500k V_FH vs. V_stat curve revealed the exact two-piece physical mapping (1,200 × (lvl + 1) above the −0.70 kink, proportional below it), cutting mapping MAE **6.4×** (11.8k → 1.9k at L = 0, 4.1k → 640 at L = 140) and jumping 2-ply hybrid by **+25.2k** immediately.
-2. **Exact FH unlocks +9.1k to +11.2k in the final 10 lines (L = 220 → 230), while undiscounted γ = 1.0 over-fears beam = 3 deaths in L = 0 → 140:**
-   - Pure NN-value-free live beam = 3 (`--mode=verify`) jumped from stationary **1,384.1k** → FH **1,391.6k ± 4.1k** (**+7.5k**, 200/200 = 100% survival, `dScore(220→230)` = +85.7k).
-   - On 3-ply `allOut`, pure full-game FH (L = 0 → 230) achieved **+9.1k to +11.2k higher `dScore(220→230)`** (+91,262 at margin 0.05 and **+93,360** at margin 0.00, pushing `avgKsEndLines` from 231.37 → **232.60** = +1.23 extra overshoot lines at 30×!), even with simple line-agnostic stationary rollouts.
-   - However, in L = 0 → 140, undiscounted γ = 1.0 priced beam = 3's 0.87% rollout death rate **6× harsher** (~11.5k pts per exit at L = 0 vs. ~2.0k under γ = 0.975), scaring the solver into extra midgame burning (`scoreAt140` 772.4k vs. 786.0k = **−13.6k**, TRT 89.4% vs. 90.7%) even though live 3-ply `allOut` has **0.0% deaths**. That left pure full-game FH at **1,409.8k–1,413.0k** vs. stationary **1,417.2k**.
-3. **Stitching Stationary midgame (L < 210) + Exact FH endgame (L ≥ 210) sets a new all-time record — beating the 8.77M Soft-NN champion on a 17.5× smaller zero-NN-value TB:**
-   - Combining Stationary Opt 2 (m = 0.05) for L < 210 (`scoreAt140` = 785,978) with Exact FH Opt 2 (margin 0.00) for L ≥ 210 (`dScore(220→230)` = +90,430, `avgKsEndLines` = 232.53) achieved **1,423,325 ± 3,358** (median **1,427,620**, **200/200 = 100.0% survival**, 90.5% TRT) — **+6,163** above 500k Stationary 1,417.2k and **+499** above the 8.77M Soft-NN champion 1,422.8k!
+
+2. **Why Stationary Closed-MDP beats Pure FH before L ≈ 200 (exact same states, exact same rollouts):**
+   Even though both solves use the exact same 500k core and exact same `pass0+1` rollouts, undiscounted γ = 1.0 puts **6.0× more Tetrises at stake** on every move at L = 0 than stationary γ = 0.975:
+
+   | Line L | Remaining FH Value (E_FH / TetrisPts) | Stationary Value (γ = 0.975) | FH Death Penalty vs. Stationary |
+   |---|---:|---:|---:|
+   | L = 0 | **55.0 Tetrises** (1.32M / 24k) | 9.19 Tetrises | **6.0× harsher** |
+   | L = 140 | **24.4 Tetrises** (615k / 25.2k) | 9.19 Tetrises | **2.7× harsher** |
+   | L = 192 | **~9.2 Tetrises** | 9.19 Tetrises | **1.0× (crossover)** |
+   | L = 210 | **5.0 Tetrises** (166k / 33.6k) | 9.19 Tetrises | **0.5×** |
+
+   - Across visited macro exits in Graph-Exact FH MC, our beam = 3 (`hMax` = 80) walker had a **0.87% failure rate** (roughly half true top-outs, half `hMax` timeouts priced as 0.0). At L = 0, that costs 0.0087 × 55.0 = **0.48 Tetrises (~11.5k pts) per macro exit** (vs. only 0.08 Tetrises = ~1.9k pts in stationary), and a single unlucky failure in M = 14 drops a macro edge by **−94k pts** (−3.9 Tetrises).
+   - When the runtime player *actually is* beam = 3 (`--mode=verify`), that conservatism pays off: FH beat stationary live beam = 3 (**1,391.6k, 200/200 survival** vs. 1,384.1k, 197/200).
+   - Under **3-ply `allOut`** runtime (which survives 200/200 with 0% deaths), beam = 3's 0.87% offline failure rate is overly pessimistic—causing pure FH to burn extra early singles/doubles (`scoreAt140` 772.4k vs. 786.0k = **−13.6k**, TRT 89.4% vs. 90.7%). Around the L ≈ 192–210 crossover, FH's stakes drop below stationary's, eliminating the over-conservatism and unlocking exact endgame overshoot.
+
+3. **Bias vs. variance — why high M alone cannot fix early-game FH:**
+   - Raising M from 14 → 100+ crushes *variance* (single-sample cliffs shrink ~7× and winner's curse disappears), **but** even at M = ∞ a beam = 3 (`hMax` = 80) walker still has a true mean ~0.87% failure rate baked into every exit at L = 0.
+   - Making pure early-game FH beat stationary under 3-ply runtime requires fixing the **walker bias** first (larger 2M–4M core, `hMax` = 100, and a stronger crisis walker), then raising M (or adaptively resampling only the < 0.5% of nodes that fail in Pass 0).
+
+4. **Exact FH unlocks +9.1k to +11.2k in the final 10 lines (L = 220 → 230) — and why early-game FH upside is small in 30 Hz 0f:**
+   - On 3-ply `allOut`, pure FH jumped `dScore(220→230)` from stationary **+82,153** (`avgKsEndLines` 231.37) to **+91,262 / +93,360** (`avgKsEndLines` **232.54–232.60**, +1.23 extra overshoot lines at 30×) by deliberately burning singles/doubles/triples at L = 225..229 to set up a 229 → 233 30× Tetris—even with line-agnostic stationary rollouts.
+   - By contrast, early-game FH timing in 30 Hz 0f has modest upside (~a few hundred to ~1–2k pts total): 30 Hz 0f is already pinned at ~99.5–100% survival and ~91% TRT (compressing the risk-reward ramp that will matter much more in 10 Hz 18f RT), and midgame L = x5 level-up timing (+1,100–1,160 pts for burning *before* a boundary-crossing Tetris) only triggers on surface/overhang skims above the well or mild droughts without an I-piece.
+
+5. **Stitching Stationary Closed-MDP (L < 210) + Exact FH Closed-MDP (L ≥ 210) sets a new all-time record:**
+   - Combining Stationary Opt 2 (m = 0.05) for L < 210 (`scoreAt140` = 785,978) with Exact FH Opt 2 (margin 0.00) for L ≥ 210 (`dScore(220→230)` = +90,430, `avgKsEndLines` = 232.53) achieved **1,423,325 ± 3,358** (median **1,427,620**, **200/200 = 100.0% survival**, 90.5% TRT) — **+6,163** above 500k Stationary 1,417.2k and **+499** above the 8.77M Soft-NN champion 1,422.8k on a **17.5× smaller zero-NN-value TB**!
 
 ### Phase MAC-3 `full19` Results Table (seed 30,000,000, 200 Paired Games)
 
@@ -247,6 +268,29 @@ Doubling from **M = 7 → M = 14** (`pass0 + pass1`) cut Opt 2 (m = 0.0)'s live 
 | **Stitched Stat (L < 210) + FH m00 (L ≥ 210)** | **0.10 / 0.05** | **1,423,325 ± 3,358** | **1,427,620** | **200/200 (100%)** | **785,978** | **+90,430** | **232.53** | **90.5%** |
 | *Ref: 8.77M Soft-NN Champion (`pl975_tb2_g2_9m`)* | *0.05* | *1,422,826 ± 3,037* | *1,427,300* | *200/200 (100%)* | — | — | — | *91.0%* |
 
-### Remaining Upside (Next Steps)
-- **Scaling the clean core (500k → 2M–4M):** Cuts the midgame out-of-core share ~3× and eliminates the beam = 3 death-aversion penalty in pure full-game FH while lifting `scoreAt140` and `scoreAt220` further.
-- **Two-Regime FH Endgame Rollouts (L = 224..229):** Replacing line-agnostic stationary rollouts in just the final 6 sell-out slices with short line-aware terminal rollouts remains 100% NN-value-free and unlocks exact killscreen sell-out planning even on out-of-core boards.
+### Follow-Up Probe: 500k-Core Crisis Walker & `hMax` Sensitivity (`dig500`)
+To design the next rollout pass rigorously, we ran a paired probe directly into the 500k clean core measuring 500k core re-entry (CoreRe%), top-outs, timeouts, average pieces (AvgP), average lines cleared (AvgL), and discounted 500k core return (CoreRet):
+
+| Walker (500k Core Target, Hardened NN) | Episodes | CoreRe% | TopOut% | Tout% | AvgP | AvgL | CoreRet ± SE | Ply-3% | Speed (10T) |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| beam = 3 (`hMax` = 60) | 2,000 | 96.55% | 0.25% | 3.20% | 15.14 | 6.04 | 8.1645 ± 0.0324 | 0.0% | 0.040 ms/mv |
+| beam = 3 (`hMax` = 100) | 2,000 | 98.45% | 0.25% | 1.30% | 16.34 | 6.53 | 8.2555 ± 0.0246 | 0.0% | 0.040 ms/mv |
+| adapt(3/8, H ≥ 12) (`hMax` = 60) | 2,000 | 97.40% | **0.10%** | 2.50% | **15.00** | **5.99** | 8.2275 ± 0.0289 | 0.0% | 0.095 ms/mv |
+| **adapt(3/8, H ≥ 12) (`hMax` = 100)** | 2,000 | **99.15%** | **0.10%** | **0.75%** | 16.06 | 6.40 | **8.3117 ± 0.0207** | 0.0% | **0.096 ms/mv** |
+| adapt(3/full, H ≥ 12) (`hMax` = 60) | 2,000 | 97.50% | **0.05%** | 2.45% | **15.00** | **5.99** | 8.2405 ± 0.0281 | 0.0% | 0.266 ms/mv |
+| *Paired 3-ply subset (`hMax` = 60):* | | | | | | | | | |
+| beam = 3 | 300 | 97.33% | 0.33% | 2.33% | 15.77 | 6.32 | 8.1963 ± 0.0767 | 0.0% | 0.043 ms/mv |
+| adapt(3/8, H ≥ 12) | 300 | 96.33% | **0.00%** | 3.67% | **14.91** | **6.01** | 8.1560 ± 0.0851 | 0.0% | 0.107 ms/mv |
+| **sel-3ply (H ≥ 13 or holes ≥ 3)** | 300 | **99.33%** | **0.00%** | **0.67%** | 15.25 | 6.07 | **8.3807 ± 0.0486** | 61.4% | 9.950 ms/mv |
+| full-3ply (k = 6) | 300 | 98.67% | **0.00%** | 1.33% | 15.15 | 6.09 | **8.3991 ± 0.0546** | 100.0% | 16.448 ms/mv |
+
+**Walker takeaways for the next run:**
+1. **AvgP and AvgL are nearly flat across walkers** (~15.0–15.8 pieces / ~6.0–6.3 lines on recovered crisis digs); the real separation is in **not dying or timing out** and in CoreRet quality.
+2. **adapt(3/8, H ≥ 12) + `hMax` = 100 is the clear default rollout walker:** Cuts crisis failure rate **4.1×** (3.45% → 0.85%), cuts true top-outs **2.5×** (0.25% → 0.10%), and captures over half the gap to full 3-ply on CoreRet (8.165 → 8.312 vs. 3-ply 8.399)—while `hMax` = 100 already fits natively in `SRMRO002` (`MACRO_MAX_HMAX` = 100) at < 0.5% extra compute, and H ≥ 12 fires far less often on full rollout passes (~1.3×–1.6× wall time vs. 2.4× on `dig500`).
+3. **Selective 3-ply (H ≥ 13 or holes ≥ 3) matches full 3-ply completely** (0.00% top-outs, CoreRet 8.38 vs. 8.40) and is a viable optional upgrade if we later want pure FH to match 3-ply runtime even at L = 0.
+
+### Remaining Upside (Planned in Phase MAC-4)
+See Phase MAC-4 in [docs/macro_reentry_mdp_plan.md](macro_reentry_mdp_plan.md) for the full staged blueprint covering:
+- **Core scaling (500k → 2M–4M clean core) + adapt(3/8, H ≥ 12) + `hMax` = 100** (and optional adaptive failure resampling on the < 0.5% of nodes with Pass-0 failures).
+- **Held-out seed = 700,000 500-game confirmation** of our new Closed-MDP champion against the 8.77M Soft-NN champion.
+- **Two-Regime FH Endgame Rollouts (L = 224..229)** for line-aware killscreen sell-out closure, and **porting Closed-MDP FH to 10 Hz 18f RT** (where the early-game risk-reward ramp is far steeper than 30 Hz 0f).
