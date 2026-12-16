@@ -90,6 +90,7 @@
 | 2026-12-15 | Local Mac (10T) | EZ-6.8 `γ = 0.9625` held-out `seed = 700,000` 500g paired confirmation (`task-3151`) | 7.8m | 7.3m | −6.4% | 3-ply 245s + 2-ply 87s + NN-only 105s; completed monotonic 3-point bracket confirming `γ = 0.975 g2`. |
 | 2026-12-15 | Local Mac (10T) | EZ-6.8b `γ = 0.9625 g2` Stage 2 warm 8.77M solve + Mixed Clean Distill + post-audit + dig + 9×200g val sweep (`task-3256`) | 63.4m | 58.9m | −7.1% | Warm solve 37.0m (`E = 6.339`, `z = 0.04`), Mixed Distill 9.0m (`valMAE = 0.0326`), post-audit 1.9m, dig 0.3m, val sweep 10.4m. |
 | 2026-12-15 | Local Mac (10T) | EZ-6.8b `γ = 0.9625 g2` Stage 3 held-out `seed = 700,000` 500g paired confirmation (`task-3265`) | 7.7m | 7.4m | −3.9% | 3-ply 251s + 2-ply 87s + NN-only 104s; confirmed `γ = 0.975 g2` beats warm-started native-rank `0.9625 g2` across every arm. |
+| 2026-12-15 | Local Mac (10T) | `nb_state_census` 100k-game (`2 × 50k`, `ε = 0.02 topK = 4`) 30Hz L19 census + 2k `ε = 0` ring analysis (`task-3387` + `task-3450`) | 26.8m (2×12.4m + 2.0m) | 27.1m (14.0m + 12.9m + 0.3m) | +1.2% | Anchored on 1k-game Rule-5 slice (`47.3k mv/s`) discounted for DRAM hash growth (`34.3–37.2k mv/s` actual); analyze + 2k eval ran in 18s. |
 
 ---
 
