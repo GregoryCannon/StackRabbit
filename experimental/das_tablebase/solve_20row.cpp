@@ -135,6 +135,17 @@ void printUsage(FILE *stream, const char *prog) {
       "  --checkpoint-every=N          (nb only) Also checkpoint to --out every N outer iters\n"
       "                                (>= 0; default 0 = auto-checkpoint on [tb2] plateaus\n"
       "                                when --out-tb2=1, disabled otherwise)\n"
+      "  --macro-graph=PATH            (nb only) Closed-MDP SRMAC001 macro-transition graph\n"
+      "                                (strictly mutually exclusive with --boundary-nn;\n"
+      "                                auto-enables --out-tb2=1)\n"
+      "  --macro-rollouts=P0[,P1,...]  (nb + --macro-graph) 1..32 additive SRMRO001 rollout "
+      "layers\n"
+      "  --macro-allout-only=0|1       (nb + --macro-graph) 1 = Opt 1 allOut-only (default),\n"
+      "                                0 = Opt 2 TB-competitive\n"
+      "  --macro-margin=F              (nb + --macro-graph) Non-negative margin on E[V_macro]\n"
+      "                                (default 0.0)\n"
+      "  --eval-macro-rollouts=P[,...] (nb + --macro-graph) Optional independent SRMRO001 layers\n"
+      "                                for Double-Q split-sample fixed-policy evaluation\n"
       "  --boundary-allow-cross-level  (nnb only) Allow level mismatch instead of erroring;\n"
       "                                boundary keeps its trained gravity; needs\n"
       "                                --boundary-nn\n"
@@ -178,6 +189,13 @@ int main(int argc, char **argv) {
   std::string outPath;
   std::string initPath;
   std::string boundaryNnPath;
+  std::string macroGraphPath;
+  std::vector<std::string> macroRolloutPaths;
+  std::vector<std::string> evalMacroRolloutPaths;
+  bool macroAllOutOnly = true;
+  double macroMargin = 0.0;
+  bool hasMacroAllOutOnly = false;
+  bool hasMacroMargin = false;
   bool hasPlayMode = false;
   das::PlayMode playMode = das::PlayMode::NextBox;
   bool hasInputSpeed = false;
@@ -257,6 +275,51 @@ int main(int argc, char **argv) {
     if (tryPrefix(arg, "--boundary-nn=", val)) {
       if (!markUniqueFlag(seenFlags, "--boundary-nn")
           || !parseNonEmptyPath(val, "--boundary-nn", boundaryNnPath)) {
+        return 1;
+      }
+      continue;
+    }
+    if (tryPrefix(arg, "--macro-graph=", val)) {
+      if (!markUniqueFlag(seenFlags, "--macro-graph")
+          || !parseNonEmptyPath(val, "--macro-graph", macroGraphPath)) {
+        return 1;
+      }
+      continue;
+    }
+    if (tryPrefix(arg, "--macro-rollouts=", val)) {
+      if (!markUniqueFlag(seenFlags, "--macro-rollouts")
+          || !parseCommaPathList(val, "--macro-rollouts", das::macro::MACRO_MAX_ROLLOUT_LAYERS,
+                                 macroRolloutPaths)) {
+        return 1;
+      }
+      continue;
+    }
+    if (tryPrefix(arg, "--macro-allout-only=", val)) {
+      if (!markUniqueFlag(seenFlags, "--macro-allout-only")) {
+        return 1;
+      }
+      if (!parseStrictBool01(val, macroAllOutOnly)) {
+        fprintf(stderr, "Error: invalid --macro-allout-only (expected 0 or 1)\n");
+        return 1;
+      }
+      hasMacroAllOutOnly = true;
+      continue;
+    }
+    if (tryPrefix(arg, "--macro-margin=", val)) {
+      if (!markUniqueFlag(seenFlags, "--macro-margin")) {
+        return 1;
+      }
+      if (!parseStrictDouble(val, macroMargin) || macroMargin < 0.0) {
+        fprintf(stderr, "Error: invalid --macro-margin (expected finite >= 0)\n");
+        return 1;
+      }
+      hasMacroMargin = true;
+      continue;
+    }
+    if (tryPrefix(arg, "--eval-macro-rollouts=", val)) {
+      if (!markUniqueFlag(seenFlags, "--eval-macro-rollouts")
+          || !parseCommaPathList(val, "--eval-macro-rollouts", das::macro::MACRO_MAX_ROLLOUT_LAYERS,
+                                 evalMacroRolloutPaths)) {
         return 1;
       }
       continue;
@@ -540,11 +603,50 @@ int main(int argc, char **argv) {
     fprintf(stderr, "Error: --boundary-allow-cross-level requires --boundary-nn\n");
     return 1;
   }
+  const bool useMacro = !macroGraphPath.empty();
+  if (useMacro && !boundaryNnPath.empty()) {
+    fprintf(stderr, "Error: --macro-graph is strictly mutually exclusive with --boundary-nn\n");
+    return 1;
+  }
+  if (!useMacro
+      && (!macroRolloutPaths.empty()
+          || !evalMacroRolloutPaths.empty()
+          || hasMacroAllOutOnly
+          || hasMacroMargin)) {
+    fprintf(stderr,
+            "Error: --macro-rollouts/--macro-allout-only/--macro-margin/--eval-macro-rollouts "
+            "require --macro-graph\n");
+    return 1;
+  }
+  if (useMacro && macroRolloutPaths.empty()) {
+    fprintf(stderr, "Error: --macro-graph requires --macro-rollouts\n");
+    return 1;
+  }
+  if (useMacro) {
+    if (hasOutTb2 && !cfg.enableOutTb2) {
+      fprintf(stderr, "Error: --macro-graph requires --out-tb2=1 (cannot set --out-tb2=0)\n");
+      return 1;
+    }
+    cfg.enableOutTb2 = true;
+  }
   if (das::detail::isSameFilePath(inPath, outPath)
       || das::detail::isSameFilePath(initPath, outPath)
-      || das::detail::isSameFilePath(boundaryNnPath, outPath)) {
-    fprintf(stderr, "Error: --out must not alias --in, --init, or --boundary-nn\n");
+      || das::detail::isSameFilePath(boundaryNnPath, outPath)
+      || das::detail::isSameFilePath(macroGraphPath, outPath)) {
+    fprintf(stderr, "Error: --out must not alias --in, --init, --boundary-nn, or --macro-graph\n");
     return 1;
+  }
+  for (const std::string &p : macroRolloutPaths) {
+    if (das::detail::isSameFilePath(p, outPath)) {
+      fprintf(stderr, "Error: --out must not alias --macro-rollouts\n");
+      return 1;
+    }
+  }
+  for (const std::string &p : evalMacroRolloutPaths) {
+    if (das::detail::isSameFilePath(p, outPath)) {
+      fprintf(stderr, "Error: --out must not alias --eval-macro-rollouts\n");
+      return 1;
+    }
   }
 
   // Fail-fast 8-byte magic inspection & orthogonal play-mode / input-speed resolution across
@@ -673,6 +775,10 @@ int main(int argc, char **argv) {
   if (playMode == das::PlayMode::NoNextBox && hasCheckpointEvery) {
     fprintf(stderr,
             "Error: --checkpoint-every is only supported in Next-Box mode (--play-mode=nb)\n");
+    return 1;
+  }
+  if (playMode == das::PlayMode::NoNextBox && useMacro) {
+    fprintf(stderr, "Error: --macro-graph is only supported in Next-Box mode (--play-mode=nb)\n");
     return 1;
   }
   if ((hasTb2Tol || hasMaxTb2Refreshes) && !cfg.enableOutTb2) {
@@ -949,7 +1055,104 @@ int main(int argc, char **argv) {
     }
   }
 
+  das::macro::MacroGraph macroGraph;
+  std::vector<das::macro::MacroRolloutLayer> macroRolloutLayers;
+  std::vector<das::macro::MacroRolloutLayer> evalMacroRolloutLayers;
+  das::MacroClosedMdpCtx20 macroCtx{};
+  if (useMacro) {
+    if (!das::macro::loadMacroGraph(macroGraphPath, macroGraph, &err)) {
+      fprintf(stderr, "Error loading --macro-graph: %s\n", err.c_str());
+      return 1;
+    }
+    // solve_20row only needs CSR edges (never macroKeys); release immediately to save RAM.
+    macroGraph.releaseMacroKeys();
+    if (!speedResolver.checkOrAdopt(static_cast<das::InputSpeed>(macroGraph.header.inputSpeed),
+                                    "--macro-graph (SRMAC001)")) {
+      return 1;
+    }
+  }
   cfg.inputSpeed = speedResolver.resolvedOrDefault();
+  if (useMacro) {
+    if (static_cast<int>(macroGraph.header.level) != cfg.level
+        || static_cast<das::RngMode>(macroGraph.header.rngMode) != cfg.rngMode) {
+      fprintf(stderr, "Error: --macro-graph level/rng (%u/%s) does not match CLI (%d/%s)\n",
+              macroGraph.header.level,
+              das::rngModeName(static_cast<das::RngMode>(macroGraph.header.rngMode)), cfg.level,
+              das::rngModeName(cfg.rngMode));
+      return 1;
+    }
+    macroRolloutLayers.resize(macroRolloutPaths.size());
+    std::unordered_set<uint64_t> trainPassSeeds;
+    for (size_t k = 0; k < macroRolloutPaths.size(); ++k) {
+      if (!das::macro::loadMacroRollout(macroRolloutPaths[k], macroRolloutLayers[k], &err)) {
+        fprintf(stderr, "Error loading --macro-rollouts[%zu] (%s): %s\n", k,
+                macroRolloutPaths[k].c_str(), err.c_str());
+        return 1;
+      }
+      if (!das::macro::validateRolloutMatchesGraph(macroGraph, macroRolloutLayers[k], cfg.level,
+                                                   cfg.inputSpeed, cfg.rngMode, cfg.gamma,
+                                                   cfg.discountMode, &err)) {
+        fprintf(stderr, "Error validating --macro-rollouts[%zu] (%s): %s\n", k,
+                macroRolloutPaths[k].c_str(), err.c_str());
+        return 1;
+      }
+      if (k > 0
+          && !das::macro::validateRolloutLayerConsistency(macroRolloutLayers[0],
+                                                          macroRolloutLayers[k], &err)) {
+        fprintf(stderr, "Error validating --macro-rollouts[%zu] (%s): %s\n", k,
+                macroRolloutPaths[k].c_str(), err.c_str());
+        return 1;
+      }
+      if (!trainPassSeeds.insert(macroRolloutLayers[k].header.passSeed).second) {
+        fprintf(stderr, "Error: duplicate passSeed (%llu) across --macro-rollouts\n",
+                static_cast<unsigned long long>(macroRolloutLayers[k].header.passSeed));
+        return 1;
+      }
+      macroCtx.layers.push_back(&macroRolloutLayers[k]);
+    }
+    evalMacroRolloutLayers.resize(evalMacroRolloutPaths.size());
+    std::unordered_set<uint64_t> evalPassSeeds;
+    for (size_t k = 0; k < evalMacroRolloutPaths.size(); ++k) {
+      if (!das::macro::loadMacroRollout(evalMacroRolloutPaths[k], evalMacroRolloutLayers[k],
+                                        &err)) {
+        fprintf(stderr, "Error loading --eval-macro-rollouts[%zu] (%s): %s\n", k,
+                evalMacroRolloutPaths[k].c_str(), err.c_str());
+        return 1;
+      }
+      if (!das::macro::validateRolloutMatchesGraph(macroGraph, evalMacroRolloutLayers[k], cfg.level,
+                                                   cfg.inputSpeed, cfg.rngMode, cfg.gamma,
+                                                   cfg.discountMode, &err)
+          || !das::macro::validateRolloutLayerConsistency(macroRolloutLayers[0],
+                                                          evalMacroRolloutLayers[k], &err)) {
+        fprintf(stderr, "Error validating --eval-macro-rollouts[%zu] (%s): %s\n", k,
+                evalMacroRolloutPaths[k].c_str(), err.c_str());
+        return 1;
+      }
+      const uint64_t es = evalMacroRolloutLayers[k].header.passSeed;
+      if (trainPassSeeds.count(es) != 0 || !evalPassSeeds.insert(es).second) {
+        fprintf(stderr,
+                "Error: --eval-macro-rollouts[%zu] passSeed (%llu) duplicates a train/eval layer\n",
+                k, static_cast<unsigned long long>(es));
+        return 1;
+      }
+      macroCtx.evalLayers.push_back(&evalMacroRolloutLayers[k]);
+    }
+    macroCtx.graph = &macroGraph;
+    macroCtx.allOutOnly = macroAllOutOnly;
+    macroCtx.macroMargin = macroMargin;
+    printf("Closed-MDP Macro Graph: %s (edges=%llu [allOut=%llu], nodes=%llu, mode=%s, "
+           "margin=%.4f, trainLayers=%zu [M=%zu]",
+           macroGraphPath.c_str(), static_cast<unsigned long long>(macroGraph.header.numEdges),
+           static_cast<unsigned long long>(macroGraph.header.numAllOutEdges),
+           static_cast<unsigned long long>(macroGraph.header.numMacroNodes),
+           macroAllOutOnly ? "Opt1(allOut-only)" : "Opt2(TB-competitive)", macroMargin,
+           macroCtx.layers.size(), macroCtx.layers.size() * das::NUM_PIECES);
+    if (!macroCtx.evalLayers.empty()) {
+      printf(", evalLayers=%zu [M=%zu]", macroCtx.evalLayers.size(),
+             macroCtx.evalLayers.size() * das::NUM_PIECES);
+    }
+    printf(")\n");
+  }
 
   if (useSoft) {
     printf("Soft-Boundary NNUE: %s (v%u, %dx%d, %s, margin=%.3f", boundaryNnPath.c_str(),
@@ -1029,6 +1232,9 @@ int main(int argc, char **argv) {
     softBound.rngMode = cfg.rngMode;
     softBound.use2Ply = (boundaryPly == 2);
     res = das::solve20MPI(keys, cfg, initTb.isLoaded() ? &initTb : nullptr, softBound);
+  } else if (useMacro) {
+    res = das::solve20MPI(keys, cfg, initTb.isLoaded() ? &initTb : nullptr,
+                          das::NoOpBoundaryEval20{}, &macroCtx);
   } else {
     res = das::solve20MPI(keys, cfg, initTb.isLoaded() ? &initTb : nullptr);
   }
@@ -1077,9 +1283,11 @@ int main(int argc, char **argv) {
       das::summarizeMaxValueBoard20(keys, res.values, 1, cfg.gamma, cfg.discountMode);
   const double solvedEmptyVal = res.emptyBoardValue;
 
-  // Free large solver buffers before optional Soft-MC verification so RAM never overlaps.
+  // Free large solver buffers and Double-Q eval layers before optional MC verification.
   std::vector<double>().swap(res.values);
   std::vector<das::BoardKey>().swap(keys);
+  macroCtx.evalLayers.clear();
+  std::vector<das::macro::MacroRolloutLayer>().swap(evalMacroRolloutLayers);
 
   const char *convStatus = res.converged ? "YES" : (res.tb2RefreshCapped ? "CAPPED" : "NO");
   printf("DONE solve_20row (nb) -> %s\n"
@@ -1088,6 +1296,13 @@ int main(int argc, char **argv) {
          outPath.c_str(), convStatus, res.outerIterations, res.totalInnerSweeps,
          res.warmStartMatched, res.usedDiskPolicyCache ? "disk" : "ram", tb2Tag.c_str(),
          res.emptyBoardValue, res.maxValue, res.bellmanResidual, res.elapsedSeconds);
+  if (res.hasDoubleQEval) {
+    printf("  Double-Q Split-Sample Eval (m=0.0 true policy value): E_eval[V(0)]=%.6f vs "
+           "E_solve[V(0)]=%.6f (selection_bias=%+.6f, sweeps=%d, diff=%.3e)\n",
+           res.doubleQEmptyBoardValue, res.emptyBoardValue,
+           res.emptyBoardValue - res.doubleQEmptyBoardValue, res.doubleQSweeps,
+           res.doubleQResidual);
+  }
   das::printMaxValueBoardSummary20(maxVSummary, 1);
   fflush(stdout);
 
@@ -1100,23 +1315,47 @@ int main(int argc, char **argv) {
       return 1;
     }
     writtenTb.adviseRandom();
-    const das::SoftMcResult20 mc =
-        useSoft
-            ? das::evaluateSoftBoundaryMC20(writtenTb, mcGames, mcSeed, cfg.numThreads, softBound,
-                                            das::DEFAULT_SOFT_MC_MAX_STEPS, cfg.enableOutTb2)
-            : das::evaluateSoftBoundaryMC20(writtenTb, mcGames, mcSeed, cfg.numThreads,
-                                            das::NoOpBoundaryEval20{},
-                                            das::DEFAULT_SOFT_MC_MAX_STEPS, cfg.enableOutTb2);
-    printf("  Soft-MC (%d games): mean=%.5f +/- %.5f | E[V(0)]=%.5f | z=%.2f | steps=%.1f | "
-           "exit=%.1f%%",
-           mc.numGames, mc.meanReturn, mc.stdError, writtenTb.emptyBoardValue(), mc.zScore,
-           mc.meanSteps, mc.exitRate);
-    if (cfg.enableOutTb2) {
-      printf(" | tb2=%.2f/g", mc.meanTb2Reentries);
-    }
-    printf("\n");
-    if (solvedEmptyVal >= 0.0 && (!std::isfinite(mc.zScore) || mc.zScore > 3.5)) {
-      mcFailed = true;
+    if (useMacro) {
+      const das::MacroGraphMcResult20 mc =
+          das::evaluateMacroGraphMC20(writtenTb, macroGraph, macroCtx.layers, macroAllOutOnly,
+                                      macroMargin, mcGames, mcSeed, cfg.numThreads);
+      printf("  Macro-Graph-MC (%d games): mean=%.5f +/- %.5f | E[V(0)]=%.5f | z=%.2f | "
+             "steps=%.1f | tb2=%.2f/g | macroExits=%.2f/g (re=%.2f%%)\n",
+             mc.numGames, mc.meanReturn, mc.stdError, writtenTb.emptyBoardValue(), mc.zScore,
+             mc.meanSteps, mc.meanTb2Reentries, mc.meanMacroExits, mc.macroReentryRate);
+      if (solvedEmptyVal >= 0.0) {
+        if (macroMargin == 0.0) {
+          if (!std::isfinite(mc.zScore) || mc.zScore > 3.5) {
+            mcFailed = true;
+          }
+        } else {
+          // With macroMargin > 0, unpenalized realized graph return is a lower-bound check:
+          // realized mean must not fall more than 3.5 SE below E_solved[V(0)].
+          if (!std::isfinite(mc.meanReturn)
+              || (mc.meanReturn + 3.5 * mc.stdError < writtenTb.emptyBoardValue())) {
+            mcFailed = true;
+          }
+        }
+      }
+    } else {
+      const das::SoftMcResult20 mc =
+          useSoft
+              ? das::evaluateSoftBoundaryMC20(writtenTb, mcGames, mcSeed, cfg.numThreads, softBound,
+                                              das::DEFAULT_SOFT_MC_MAX_STEPS, cfg.enableOutTb2)
+              : das::evaluateSoftBoundaryMC20(writtenTb, mcGames, mcSeed, cfg.numThreads,
+                                              das::NoOpBoundaryEval20{},
+                                              das::DEFAULT_SOFT_MC_MAX_STEPS, cfg.enableOutTb2);
+      printf("  Soft-MC (%d games): mean=%.5f +/- %.5f | E[V(0)]=%.5f | z=%.2f | steps=%.1f | "
+             "exit=%.1f%%",
+             mc.numGames, mc.meanReturn, mc.stdError, writtenTb.emptyBoardValue(), mc.zScore,
+             mc.meanSteps, mc.exitRate);
+      if (cfg.enableOutTb2) {
+        printf(" | tb2=%.2f/g", mc.meanTb2Reentries);
+      }
+      printf("\n");
+      if (solvedEmptyVal >= 0.0 && (!std::isfinite(mc.zScore) || mc.zScore > 3.5)) {
+        mcFailed = true;
+      }
     }
   }
   if (maxVSummary.exceedsTheoreticalMax) {

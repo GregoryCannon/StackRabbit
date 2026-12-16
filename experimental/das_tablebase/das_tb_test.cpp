@@ -10,6 +10,7 @@
 #include "eval_adapter.hpp"
 #include "fh_teacher_harvest_20row.hpp"
 #include "inspector_routes.hpp"
+#include "nb_macro_rollout.hpp"
 #include "nb_ppi_common.hpp"
 #include "nnb_search_20row.hpp"
 #include "nnue_20row.hpp"
@@ -19837,4 +19838,484 @@ TEST_CASE("runNbPlayoutEpisodeMultiGamma matches single-gamma bit-accurately and
             nullptr, nullptr, 0.15, nullptr, &nn, scMulti)
             .piecesPlayed
         == 0);
+}
+
+TEST_CASE("MacroGraph: SRMAC001/SRMRO001 round-trip, corruption, 1T==4T, Closed-MDP MPI & MC") {
+  struct ScopedTempDir {
+    std::filesystem::path dir;
+    explicit ScopedTempDir(std::filesystem::path p) : dir(std::move(p)) {
+      std::filesystem::create_directories(dir);
+    }
+    ~ScopedTempDir() {
+      std::error_code ec;
+      std::filesystem::remove_all(dir, ec);
+    }
+  };
+  ScopedTempDir tmp(std::filesystem::temp_directory_path() / "das_tb_test_macro_mdp");
+  const auto &tmpDir = tmp.dir;
+
+  // Default-constructed structs must report isLoaded() == false.
+  CHECK(!das::macro::MacroGraph{}.isLoaded());
+  CHECK(!das::macro::MacroRolloutLayer{}.isLoaded());
+  CHECK(!das::macro::MacroRolloutLayer{}.isComplete());
+
+  // Build a tiny deterministic clean core starting from EMPTY_BOARD_KEY + 1-ply reachable clean
+  // boards so ply-1, OUT->TB2, and allOut/Opt2 macro exits all trigger in a fast test.
+  std::vector<das::BoardKey> coreKeys;
+  coreKeys.push_back(das::EMPTY_BOARD_KEY);
+  {
+    const das::Board20 emptyB{};
+    const das::TuckSetupInfo emptyT = das::computeTuckSetupInfo(emptyB);
+    das::PlacementList pl;
+    uint16_t afterRows[das::BOARD_ROWS];
+    for (int p = 0; p < das::NUM_PIECES; ++p) {
+      das::findPlacements(emptyB, emptyT, p, das::GRAVITY_L19, pl, das::InputSpeed::Hz30);
+      for (int i = 0; i < pl.count; ++i) {
+        const auto &m = pl.data[i];
+        das::applyPlacement20(emptyB, p, m.rot, m.x, m.y, afterRows);
+        das::BoardKey k{};
+        if (das::encodeBoardKey(afterRows, k) && das::boardKeyNumHoles(k) == 0) {
+          coreKeys.push_back(k);
+        }
+      }
+    }
+    std::sort(coreKeys.begin(), coreKeys.end());
+    coreKeys.erase(std::unique(coreKeys.begin(), coreKeys.end()), coreKeys.end());
+  }
+  REQUIRE(coreKeys.size() > 30);
+
+  // Small deterministic v3 guide NNUE with positive non-trivial weights.
+  das::TinyDasNet guideNn;
+  guideNn.initRandom(/*hid1=*/16, /*hid2=*/8, das::RngMode::Nes, /*seed=*/424242ULL,
+                     das::NUM_PIECES, /*horizonNormalized=*/false, das::NN_FEATURE_VERSION_V3,
+                     das::PlayMode::NextBox, /*level=*/19U, /*fhRawPoints=*/false,
+                     das::InputSpeed::Hz30);
+  for (int p = 0; p < das::NUM_PIECES; ++p) {
+    guideNn.params[guideNn.offB3() + static_cast<size_t>(p)] = 3.0f;
+  }
+  constexpr uint64_t GUIDE_NN_HASH = 0x123456789ABCDEF0ULL;
+
+  // Analytical check of MacroDiscountPowers and runBeam3Rollout (dPieces=1 Tetris clear,
+  // timeout at hMax=1, forceSnap, PerLine & PerPiece).
+  {
+    const auto pLine = das::macro::MacroDiscountPowers::make(0.95, das::DiscountMode::PerLine);
+    const auto pPiece = das::macro::MacroDiscountPowers::make(0.95, das::DiscountMode::PerPiece);
+    CHECK(pLine.stepDisc(4, 1)
+          == doctest::Approx(das::PER_LINE_STEP_TIEBREAK * std::pow(0.95, 4)).epsilon(1e-12));
+    CHECK(pPiece.stepDisc(4, 3) == doctest::Approx(std::pow(0.95, 3)).epsilon(1e-12));
+
+    // Construct a 4-row right-well board where dropping an I-piece (piece 0) clears a Tetris to
+    // EMPTY_BOARD_KEY in 1 step!
+    uint16_t wellRows[das::BOARD_ROWS] = {};
+    for (int r = das::BOARD_ROWS - 4; r < das::BOARD_ROWS; ++r) {
+      wellRows[r] = 0x3FEU; // columns 0..8 filled, col 9 empty
+    }
+    das::FlatBoardIndex emptyOnlyIndex;
+    std::vector<das::BoardKey> emptyOnlyKeys = {das::EMPTY_BOARD_KEY};
+    std::string idxErr;
+    REQUIRE(emptyOnlyIndex.build(emptyOnlyKeys, &idxErr, /*buildBloom=*/true));
+    das::macro::Beam3RolloutScratch rsc{};
+    das::Rng rng1(777ULL);
+    const auto discL = das::StepDiscountTable20::make(0.95, das::DiscountMode::PerLine);
+    const auto roSnap = das::macro::runBeam3Rollout(
+        wellRows, /*startCurP=*/0, /*startNextP=*/3, emptyOnlyIndex, guideNn, das::GRAVITY_L19,
+        das::InputSpeed::Hz30, das::RngMode::Nes, discL, rng1, /*hMax=*/5, /*beamWidth=*/3,
+        /*forceSnap=*/true, rsc);
+    REQUIRE(roSnap.reentered);
+    CHECK(roSnap.endpoint.reentryBoardId == 0U);
+    CHECK(roSnap.endpoint.reentryCurPiece() == 3);
+    CHECK(roSnap.endpoint.dPieces() == 1U);
+    CHECK(roSnap.endpoint.dLines() == 4U);
+    CHECK(roSnap.endpoint.rawNormReward60 == 60U);
+    CHECK(roSnap.endpoint.statDiscReward == doctest::Approx(1.0f).epsilon(1e-6));
+
+    // Timeout check: hMax=1 on EMPTY board with an empty-only core cannot re-enter in 1 piece.
+    das::Rng rng2(888ULL);
+    const das::Board20 eb{};
+    const auto roTout = das::macro::runBeam3Rollout(
+        eb.rows(), /*startCurP=*/1, /*startNextP=*/2, emptyOnlyIndex, guideNn, das::GRAVITY_L19,
+        das::InputSpeed::Hz30, das::RngMode::Nes, discL, rng2, /*hMax=*/1, /*beamWidth=*/3,
+        /*forceSnap=*/false, rsc);
+    CHECK(roTout.timedOut);
+    CHECK(!roTout.reentered);
+    CHECK(roTout.endpoint.reentryBoardId == das::macro::MACRO_DEAD_ID);
+    CHECK(roTout.endpoint.dPieces() == 1U);
+  }
+
+  const double gamma = 0.95;
+  const das::DiscountMode discMode = das::DiscountMode::PerLine;
+  const das::InputSpeed speed = das::InputSpeed::Hz30;
+  const das::RngMode rngMode = das::RngMode::Nes;
+
+  // 1. Discover SRMAC001 in 1T and 4T and verify bit-for-bit equality (both Opt 1 and Opt 2 edges).
+  das::macro::MacroGraph graph1T;
+  das::macro::MacroGraph graph4T;
+  bool stopped = false;
+  std::string err;
+  REQUIRE(das::macro::discoverMacroGraph(coreKeys, guideNn, GUIDE_NN_HASH, 19, speed, rngMode,
+                                         gamma, discMode, /*beamWidth=*/3, /*includeOpt2=*/true,
+                                         /*opt2MinGain=*/0.0, /*numThreads=*/1, /*verbose=*/false,
+                                         nullptr, stopped, graph1T, &err));
+  CHECK(!stopped);
+  REQUIRE(das::macro::discoverMacroGraph(coreKeys, guideNn, GUIDE_NN_HASH, 19, speed, rngMode,
+                                         gamma, discMode, /*beamWidth=*/3, /*includeOpt2=*/true,
+                                         /*opt2MinGain=*/0.0, /*numThreads=*/4, /*verbose=*/false,
+                                         nullptr, stopped, graph4T, &err));
+  CHECK(!stopped);
+  CHECK(graph1T.header.graphHash64 == graph4T.header.graphHash64);
+  CHECK(graph1T.rowPtr == graph4T.rowPtr);
+  CHECK(graph1T.macroKeys == graph4T.macroKeys);
+  REQUIRE(graph1T.edges.size() == graph4T.edges.size());
+  CHECK(std::memcmp(graph1T.edges.data(), graph4T.edges.data(),
+                    graph1T.edges.size() * sizeof(das::macro::MacroEdge))
+        == 0);
+  CHECK(graph1T.header.numAllOutEdges > 0);
+  CHECK(graph1T.header.numEdges > graph1T.header.numAllOutEdges);
+  CHECK(graph1T.header.numMacroNodes > 0);
+
+  // 2. SRMAC001 round-trip & hash corruption rejection.
+  const std::string graphPath = (tmpDir / "tiny.mac.bin").string();
+  REQUIRE(das::macro::saveMacroGraph(graphPath, graph1T, &err));
+  das::macro::MacroGraph loadedGraph;
+  REQUIRE(das::macro::loadMacroGraph(graphPath, loadedGraph, &err));
+  CHECK(loadedGraph.isLoaded());
+  CHECK(loadedGraph.header.graphHash64 == graph1T.header.graphHash64);
+  CHECK(loadedGraph.edges.size() == graph1T.edges.size());
+
+  // Flip one byte in the payload and verify graphHash64 rejects it.
+  {
+    const std::string badGraphPath = (tmpDir / "bad.mac.bin").string();
+    std::filesystem::copy_file(graphPath, badGraphPath,
+                               std::filesystem::copy_options::overwrite_existing);
+    std::fstream f(badGraphPath, std::ios::binary | std::ios::in | std::ios::out);
+    REQUIRE(f.is_open());
+    f.seekg(static_cast<std::streamoff>(sizeof(das::macro::MacroGraphHeader) + 4));
+    char ch = 0;
+    f.read(&ch, 1);
+    ch ^= 0x5A;
+    f.seekp(static_cast<std::streamoff>(sizeof(das::macro::MacroGraphHeader) + 4));
+    f.write(&ch, 1);
+    f.close();
+    das::macro::MacroGraph badGraph;
+    CHECK(!das::macro::loadMacroGraph(badGraphPath, badGraph, &err));
+    CHECK(!badGraph.isLoaded());
+  }
+
+  // 3. Build 3 independent M = 7 SRMRO001 rollout layers (pass0, pass1 for train; pass2 for
+  // Double-Q eval) using runBeam3Rollout.
+  das::FlatBoardIndex coreIndex;
+  REQUIRE(coreIndex.build(coreKeys, &err, /*buildBloom=*/true));
+
+  auto buildPassFor = [&](const das::macro::MacroGraph &g, uint64_t passSeed, double gVal,
+                          das::DiscountMode dMode) {
+    const auto dTab = das::StepDiscountTable20::make(gVal, dMode);
+    das::macro::MacroRolloutLayer layer;
+    std::memcpy(layer.header.magic, das::macro::MACRO_ROLLOUT_MAGIC,
+                sizeof(das::macro::MACRO_ROLLOUT_MAGIC));
+    layer.header.level = 19U;
+    layer.header.inputSpeed = static_cast<uint32_t>(speed);
+    layer.header.rngMode = static_cast<uint32_t>(rngMode);
+    layer.header.discountMode = static_cast<uint32_t>(dMode);
+    layer.header.gamma = gVal;
+    layer.header.hMax = 20U;
+    layer.header.beamWidth = 3U;
+    layer.header.flags = das::macro::MACRO_ROLLOUT_FLAG_COMPLETE;
+    layer.header.graphHash64 = g.header.graphHash64;
+    layer.header.guideNnHash64 = GUIDE_NN_HASH;
+    layer.header.numCoreBoards = g.header.numCoreBoards;
+    layer.header.numMacroNodes = g.header.numMacroNodes;
+    layer.header.completedNodes = g.header.numMacroNodes;
+    layer.header.passSeed = passSeed;
+    layer.endpoints.resize(g.numMacroNodes() * das::NUM_PIECES);
+
+    das::macro::Beam3RolloutScratch sc{};
+    for (size_t mid = 0; mid < g.numMacroNodes(); ++mid) {
+      const das::Board20 bStart = das::Board20::fromKey(g.macroKeys[mid]);
+      for (int n2 = 0; n2 < das::NUM_PIECES; ++n2) {
+        das::Rng rng(das::macro::macroRolloutEpisodeSeed(passSeed, mid, n2));
+        const int nextP = rng.sampleNextPiece(rngMode, n2);
+        const auto ro = das::macro::runBeam3Rollout(bStart.rows(), n2, nextP, coreIndex, guideNn,
+                                                    das::GRAVITY_L19, speed, rngMode, dTab, rng,
+                                                    /*hMax=*/20, /*beamWidth=*/3,
+                                                    /*forceSnap=*/false, sc);
+        layer.endpoints[mid * das::NUM_PIECES + static_cast<size_t>(n2)] = ro.endpoint;
+        if (ro.reentered) {
+          ++layer.header.reenteredCount;
+        } else if (ro.died) {
+          ++layer.header.diedCount;
+        } else {
+          ++layer.header.timeoutCount;
+        }
+      }
+    }
+    return layer;
+  };
+
+  das::macro::MacroRolloutLayer pass0 = buildPassFor(loadedGraph, 1001ULL, gamma, discMode);
+  das::macro::MacroRolloutLayer pass1 = buildPassFor(loadedGraph, 1002ULL, gamma, discMode);
+  das::macro::MacroRolloutLayer pass2 = buildPassFor(loadedGraph, 1003ULL, gamma, discMode);
+
+  // SRMRO001 round-trip, partial rejection, and endpoint corruption checks.
+  {
+    const std::string partialPath = (tmpDir / "partial.mro.bin").string();
+    das::macro::MacroRolloutLayer partial = pass0;
+    partial.header.flags &= ~das::macro::MACRO_ROLLOUT_FLAG_COMPLETE;
+    partial.header.completedNodes = loadedGraph.header.numMacroNodes / 2;
+    partial.header.reenteredCount = 0;
+    partial.header.diedCount = 0;
+    partial.header.timeoutCount = 0;
+    const size_t halfEp = static_cast<size_t>(partial.header.completedNodes) * das::NUM_PIECES;
+    for (size_t i = 0; i < halfEp; ++i) {
+      if (partial.endpoints[i].isReentered()) {
+        ++partial.header.reenteredCount;
+      } else {
+        ++partial.header.diedCount;
+      }
+    }
+    REQUIRE(das::macro::saveMacroRollout(partialPath, partial, &err));
+    das::macro::MacroRolloutLayer tmpLayer;
+    CHECK(!das::macro::loadMacroRollout(partialPath, tmpLayer, &err, /*allowPartial=*/false));
+    REQUIRE(das::macro::loadMacroRollout(partialPath, tmpLayer, &err, /*allowPartial=*/true));
+    CHECK(tmpLayer.isLoaded());
+    CHECK(!tmpLayer.isComplete());
+    CHECK(tmpLayer.header.completedNodes == partial.header.completedNodes);
+
+    const std::string fullPath = (tmpDir / "pass0.mro.bin").string();
+    REQUIRE(das::macro::saveMacroRollout(fullPath, pass0, &err));
+    REQUIRE(das::macro::loadMacroRollout(fullPath, tmpLayer, &err, /*allowPartial=*/false));
+    CHECK(tmpLayer.isComplete());
+
+    // Corrupt endpoint cases: OOB boardId, negative reward, dPieces == 0 on re-entry, dPieces >
+    // hMax.
+    auto checkBadLayer = [&](const std::string &name, auto mutateFn) {
+      das::macro::MacroRolloutLayer bad = pass0;
+      mutateFn(bad);
+      const std::string p = (tmpDir / name).string();
+      REQUIRE(das::macro::saveMacroRollout(p, bad, &err));
+      das::macro::MacroRolloutLayer out;
+      CHECK(!das::macro::loadMacroRollout(p, out, &err, /*allowPartial=*/false));
+    };
+    checkBadLayer("bad_oob_id.mro.bin", [&](das::macro::MacroRolloutLayer &b) {
+      b.endpoints[0].reentryBoardId = static_cast<uint32_t>(coreKeys.size() + 5);
+    });
+    checkBadLayer("bad_neg_rew.mro.bin",
+                  [&](das::macro::MacroRolloutLayer &b) { b.endpoints[0].statDiscReward = -0.1f; });
+    checkBadLayer("bad_dpieces0.mro.bin", [&](das::macro::MacroRolloutLayer &b) {
+      b.endpoints[0].reentryBoardId = 0U;
+      b.endpoints[0].metaPacked = das::macro::MacroEndpoint12::packMeta(0, 0, 0);
+    });
+    checkBadLayer("bad_dpieces_hmax.mro.bin", [&](das::macro::MacroRolloutLayer &b) {
+      b.endpoints[0].metaPacked = das::macro::MacroEndpoint12::packMeta(0, 0, 25);
+    });
+  }
+
+  // 4. Hard V_out = 0 baseline on same tiny core.
+  das::SolveConfig20 cfg;
+  cfg.level = 19;
+  cfg.inputSpeed = speed;
+  cfg.rngMode = rngMode;
+  cfg.gamma = gamma;
+  cfg.discountMode = discMode;
+  cfg.enableOutTb2 = true;
+  cfg.tolerance = 1e-6;
+  cfg.numThreads = 1;
+  cfg.minParallelBoards = 8;
+
+  const das::SolveResult20 resHard = das::solve20MPI(coreKeys, cfg);
+  REQUIRE(resHard.ok);
+  CHECK(resHard.converged);
+
+  // 5. Closed-MDP Opt 1 solve: 1T == 4T, RAM == Disk, exact Double-Q identity, warm == cold parity,
+  // and Graph-Exact MC parity.
+  das::MacroClosedMdpCtx20 macroOpt1{};
+  macroOpt1.graph = &loadedGraph;
+  macroOpt1.layers = {&pass0, &pass1};
+  macroOpt1.evalLayers = {&pass2};
+  macroOpt1.allOutOnly = true;
+  macroOpt1.macroMargin = 0.0;
+
+  const das::SolveResult20 resOpt1_1T =
+      das::solve20MPI(coreKeys, cfg, nullptr, das::NoOpBoundaryEval20{}, &macroOpt1);
+  REQUIRE(resOpt1_1T.ok);
+  CHECK(resOpt1_1T.converged);
+  CHECK(resOpt1_1T.bellmanResidual < 1e-5);
+  CHECK(resOpt1_1T.maxValue <= das::theoreticalMaxStationaryValue20(gamma, discMode) + 1e-6);
+  CHECK(resOpt1_1T.emptyBoardValue >= resHard.emptyBoardValue - 1e-9);
+  CHECK(resOpt1_1T.hasDoubleQEval);
+  CHECK(resOpt1_1T.doubleQResidual <= cfg.tolerance);
+  CHECK(resOpt1_1T.doubleQEmptyBoardValue >= 0.0);
+
+  // Exact Double-Q identity check: evalLayers == train layers at m = 0 -> E_eval == E_solve.
+  {
+    das::MacroClosedMdpCtx20 sameEvalCtx = macroOpt1;
+    sameEvalCtx.evalLayers = {&pass0, &pass1};
+    const auto resSame =
+        das::solve20MPI(coreKeys, cfg, nullptr, das::NoOpBoundaryEval20{}, &sameEvalCtx);
+    REQUIRE(resSame.ok);
+    CHECK(resSame.hasDoubleQEval);
+    CHECK(resSame.doubleQEmptyBoardValue == doctest::Approx(resSame.emptyBoardValue).epsilon(1e-5));
+  }
+
+  // 4T + disk cache parity check.
+  das::SolveConfig20 cfg4TDisk = cfg;
+  cfg4TDisk.numThreads = 4;
+  cfg4TDisk.policyCacheMode = das::PolicyCacheMode::Disk;
+  const das::SolveResult20 resOpt1_4T =
+      das::solve20MPI(coreKeys, cfg4TDisk, nullptr, das::NoOpBoundaryEval20{}, &macroOpt1);
+  REQUIRE(resOpt1_4T.ok);
+  CHECK(resOpt1_4T.usedDiskPolicyCache);
+  CHECK(resOpt1_4T.emptyBoardValue == doctest::Approx(resOpt1_1T.emptyBoardValue).epsilon(1e-12));
+  CHECK(resOpt1_4T.doubleQEmptyBoardValue
+        == doctest::Approx(resOpt1_1T.doubleQEmptyBoardValue).epsilon(1e-12));
+  REQUIRE(resOpt1_4T.values.size() == resOpt1_1T.values.size());
+  for (size_t i = 0; i < resOpt1_1T.values.size(); ++i) {
+    CHECK(resOpt1_4T.values[i] == doctest::Approx(resOpt1_1T.values[i]).epsilon(1e-10));
+  }
+
+  // Write solved Opt 1 TB, check warm-start == cold-start parity, and run Graph-Exact MC parity.
+  {
+    const std::string tbPath = (tmpDir / "opt1.tb.bin").string();
+    das::TablebaseHeaderV3 hdr{};
+    hdr.rngMode = static_cast<uint32_t>(rngMode);
+    hdr.rewardMode = das::REWARD_MODE_NORM_TETRIS;
+    hdr.level = 19U;
+    hdr.flags = das::TB_FLAG_DISCOUNT_PER_LINE | das::TB_FLAG_INPUT_30HZ;
+    hdr.gamma = gamma;
+    hdr.emptyBoardValue = resOpt1_1T.emptyBoardValue;
+    hdr.bellmanResidual = resOpt1_1T.bellmanResidual;
+    REQUIRE(das::writeTablebaseV3(tbPath, coreKeys, resOpt1_1T.values, hdr, &err));
+
+    das::MappedDasTablebase writtenTb;
+    REQUIRE(writtenTb.open(tbPath, &err));
+
+    // Warm-start parity (exercises immediate refreshTb2 on outer 1).
+    const auto resWarm =
+        das::solve20MPI(coreKeys, cfg, &writtenTb, das::NoOpBoundaryEval20{}, &macroOpt1);
+    REQUIRE(resWarm.ok);
+    CHECK(resWarm.converged);
+    CHECK(resWarm.emptyBoardValue == doctest::Approx(resOpt1_1T.emptyBoardValue).epsilon(1e-6));
+
+    const auto mc = das::evaluateMacroGraphMC20(writtenTb, loadedGraph, macroOpt1.layers,
+                                                /*allOutOnly=*/true, /*macroMargin=*/0.0,
+                                                /*numGames=*/2000, /*seed=*/777000ULL,
+                                                /*numThreads=*/4);
+    CHECK(mc.numGames == 2000);
+    CHECK(mc.meanMacroExits > 0.0);
+    CHECK(std::isfinite(mc.zScore));
+    CHECK(mc.zScore < 3.5);
+  }
+
+  // 6. Closed-MDP Opt 2 solve at m = 0.0 and m = 0.05 (monotonicity, Double-Q, and Graph-MC).
+  das::MacroClosedMdpCtx20 macroOpt2 = macroOpt1;
+  macroOpt2.allOutOnly = false;
+  macroOpt2.macroMargin = 0.0;
+  const das::SolveResult20 resOpt2_m0 =
+      das::solve20MPI(coreKeys, cfg, nullptr, das::NoOpBoundaryEval20{}, &macroOpt2);
+  REQUIRE(resOpt2_m0.ok);
+  CHECK(resOpt2_m0.converged);
+  CHECK(resOpt2_m0.bellmanResidual < 1e-5);
+  CHECK(resOpt2_m0.emptyBoardValue >= resOpt1_1T.emptyBoardValue - 1e-9);
+  CHECK(resOpt2_m0.hasDoubleQEval);
+
+  macroOpt2.macroMargin = 0.05;
+  macroOpt2.evalLayers = {&pass0, &pass1}; // Same layers at m=0 must be >= penalized E_solve
+  const das::SolveResult20 resOpt2_m05 =
+      das::solve20MPI(coreKeys, cfg, nullptr, das::NoOpBoundaryEval20{}, &macroOpt2);
+  REQUIRE(resOpt2_m05.ok);
+  CHECK(resOpt2_m05.converged);
+  CHECK(resOpt2_m05.emptyBoardValue <= resOpt2_m0.emptyBoardValue + 1e-9);
+  CHECK(resOpt2_m05.hasDoubleQEval);
+  CHECK(resOpt2_m05.doubleQEmptyBoardValue >= resOpt2_m05.emptyBoardValue - 1e-5);
+
+  {
+    const std::string tbPath2 = (tmpDir / "opt2_m05.tb.bin").string();
+    das::TablebaseHeaderV3 hdr{};
+    hdr.rngMode = static_cast<uint32_t>(rngMode);
+    hdr.rewardMode = das::REWARD_MODE_NORM_TETRIS;
+    hdr.level = 19U;
+    hdr.flags = das::TB_FLAG_DISCOUNT_PER_LINE | das::TB_FLAG_INPUT_30HZ;
+    hdr.gamma = gamma;
+    hdr.emptyBoardValue = resOpt2_m05.emptyBoardValue;
+    hdr.bellmanResidual = resOpt2_m05.bellmanResidual;
+    REQUIRE(das::writeTablebaseV3(tbPath2, coreKeys, resOpt2_m05.values, hdr, &err));
+    das::MappedDasTablebase tb2;
+    REQUIRE(tb2.open(tbPath2, &err));
+    const auto mc2 = das::evaluateMacroGraphMC20(tb2, loadedGraph, macroOpt2.layers,
+                                                 /*allOutOnly=*/false, /*macroMargin=*/0.05,
+                                                 /*numGames=*/2000, /*seed=*/888000ULL,
+                                                 /*numThreads=*/4);
+    CHECK(mc2.numGames == 2000);
+    CHECK(mc2.meanReturn + 3.5 * mc2.stdError >= resOpt2_m05.emptyBoardValue);
+  }
+
+  // 7. DiscountMode::PerPiece end-to-end Closed-MDP MPI + Graph-MC check.
+  {
+    das::macro::MacroGraph gPiece;
+    REQUIRE(das::macro::discoverMacroGraph(coreKeys, guideNn, GUIDE_NN_HASH, 19, speed, rngMode,
+                                           0.95, das::DiscountMode::PerPiece, 3, true, 0.0, 2,
+                                           false, nullptr, stopped, gPiece, &err));
+    auto pPiece0 = buildPassFor(gPiece, 2001ULL, 0.95, das::DiscountMode::PerPiece);
+    das::SolveConfig20 cfgP = cfg;
+    cfgP.discountMode = das::DiscountMode::PerPiece;
+    das::MacroClosedMdpCtx20 ctxP{};
+    ctxP.graph = &gPiece;
+    ctxP.layers = {&pPiece0};
+    ctxP.allOutOnly = true;
+    const auto resP = das::solve20MPI(coreKeys, cfgP, nullptr, das::NoOpBoundaryEval20{}, &ctxP);
+    REQUIRE(resP.ok);
+    CHECK(resP.converged);
+    CHECK(resP.bellmanResidual < 1e-5);
+    const std::string tbPathP = (tmpDir / "opt1_piece.tb.bin").string();
+    das::TablebaseHeaderV3 hdr{};
+    hdr.rngMode = static_cast<uint32_t>(rngMode);
+    hdr.rewardMode = das::REWARD_MODE_NORM_TETRIS;
+    hdr.level = 19U;
+    hdr.flags = das::TB_FLAG_INPUT_30HZ;
+    hdr.gamma = 0.95;
+    hdr.emptyBoardValue = resP.emptyBoardValue;
+    hdr.bellmanResidual = resP.bellmanResidual;
+    REQUIRE(das::writeTablebaseV3(tbPathP, coreKeys, resP.values, hdr, &err));
+    das::MappedDasTablebase tbP;
+    REQUIRE(tbP.open(tbPathP, &err));
+    const auto mcP =
+        das::evaluateMacroGraphMC20(tbP, gPiece, ctxP.layers, true, 0.0, 2000, 999000ULL, 4);
+    CHECK(mcP.numGames == 2000);
+    CHECK(std::isfinite(mcP.zScore));
+    CHECK(mcP.zScore < 3.5);
+  }
+
+  // 8. Mutual-exclusion & strict validation guards.
+  {
+    das::MacroClosedMdpCtx20 nullGraphCtx{};
+    CHECK(!das::solve20MPI(coreKeys, cfg, nullptr, das::NoOpBoundaryEval20{}, &nullGraphCtx).ok);
+
+    das::NnSoftBoundaryEval20 softBound{};
+    softBound.net = &guideNn;
+    softBound.margin = 0.5;
+    softBound.gravity = das::GRAVITY_L19;
+    softBound.inputSpeed = speed;
+    softBound.gamma = gamma;
+    softBound.discountMode = discMode;
+    softBound.rngMode = rngMode;
+    CHECK(!das::solve20MPI(coreKeys, cfg, nullptr, softBound, &macroOpt1).ok);
+
+    das::SolveConfig20 noTb2Cfg = cfg;
+    noTb2Cfg.enableOutTb2 = false;
+    CHECK(!das::solve20MPI(coreKeys, noTb2Cfg, nullptr, das::NoOpBoundaryEval20{}, &macroOpt1).ok);
+
+    das::macro::MacroGraph opt1OnlyGraph;
+    REQUIRE(das::macro::discoverMacroGraph(coreKeys, guideNn, GUIDE_NN_HASH, 19, speed, rngMode,
+                                           gamma, discMode, 3, /*includeOpt2=*/false, 0.0, 1, false,
+                                           nullptr, stopped, opt1OnlyGraph, &err));
+    das::MacroClosedMdpCtx20 badOpt2Ctx = macroOpt2;
+    badOpt2Ctx.graph = &opt1OnlyGraph;
+    CHECK(!das::solve20MPI(coreKeys, cfg, nullptr, das::NoOpBoundaryEval20{}, &badOpt2Ctx).ok);
+
+    // Mismatched guideNnHash64 across train layers must be rejected.
+    das::macro::MacroRolloutLayer mismatchPass = pass1;
+    mismatchPass.header.guideNnHash64 = GUIDE_NN_HASH ^ 1ULL;
+    das::MacroClosedMdpCtx20 badConsistency = macroOpt1;
+    badConsistency.layers = {&pass0, &mismatchPass};
+    CHECK(!das::solve20MPI(coreKeys, cfg, nullptr, das::NoOpBoundaryEval20{}, &badConsistency).ok);
+  }
 }

@@ -2,6 +2,7 @@
 #define DAS_TABLEBASE_SOLVER_20ROW_HPP
 
 #include "core_20row.hpp"
+#include "nb_macro_graph.hpp"
 #include "tablebase_io_20row.hpp"
 
 #include <algorithm>
@@ -40,9 +41,10 @@ namespace das {
 //       bits 28..30 : linesCleared in [0 .. 4] (mapped through REWARD_NORM_TETRIS[lc])
 //   - Bit 31 == 0, bits 28..30 in [5 .. 7] (ply-2 OUT->TB2 re-entry transition):
 //       word = ACTION_TB2_BASE + childId2 * 25 + (lc1 * 5 + lc2), childId2 < MAX_OUT_TB2_BOARDS
-//   - Bit 31 == 1 (terminal fixed-point soft-boundary payoff qFixed >= 0.0):
-//       bits  0..30 : round(clamp(qFixed, 0.0, TERMINAL_MAX_PAYOFF) * TERMINAL_PAYOFF_SCALE)
-//                     scale = 2^20 (9.54e-7 resolution, range [0, 2047.0])
+//   - Bit 31 == 1:
+//       * Soft-boundary NNUE mode: terminal fixed-point payoff qFixed >= 0.0 in bits 0..30
+//         (round(clamp(qFixed, 0.0, TERMINAL_MAX_PAYOFF) * TERMINAL_PAYOFF_SCALE), scale = 2^20)
+//       * Closed-MDP Macro mode (mutually exclusive): ACTION_MACRO_FLAG | edgeIdx in bits 0..30
 inline constexpr uint32_t ACTION_TERMINAL_FLAG = 0x80000000U;
 inline constexpr uint32_t ACTION_TB2_BASE = 0x50000000U;
 inline constexpr uint32_t ACTION_TB2_SLOTS = ACTION_TERMINAL_FLAG - ACTION_TB2_BASE; // 805,306,368
@@ -131,6 +133,35 @@ constexpr uint8_t unpackPolicyLines(uint32_t packed) noexcept {
   assert(!isTb2PolicyAction(packed));
   return static_cast<uint8_t>((packed >> ACTION_REWARD_SHIFT) & ACTION_REWARD_MASK);
 }
+
+// Closed-MDP Macro policy action encoding (mutually exclusive with soft-boundary NNUE):
+// Bit 31 (ACTION_MACRO_FLAG == ACTION_TERMINAL_FLAG) encodes a MacroGraph edge index in
+// [0 .. ACTION_MACRO_EDGE_MASK].
+inline constexpr uint32_t ACTION_MACRO_FLAG = ACTION_TERMINAL_FLAG;
+inline constexpr uint32_t ACTION_MACRO_EDGE_MASK = ~ACTION_MACRO_FLAG;
+
+constexpr bool isMacroPolicyAction(uint32_t packed) noexcept {
+  return (packed & ACTION_MACRO_FLAG) != 0U;
+}
+
+constexpr uint32_t packMacroPolicyAction(uint32_t edgeIdx) noexcept {
+  assert(edgeIdx <= ACTION_MACRO_EDGE_MASK);
+  return ACTION_MACRO_FLAG | (edgeIdx & ACTION_MACRO_EDGE_MASK);
+}
+
+constexpr uint32_t unpackMacroEdgeIdx(uint32_t packed) noexcept {
+  assert(isMacroPolicyAction(packed));
+  return packed & ACTION_MACRO_EDGE_MASK;
+}
+
+// Closed-MDP macro-transition inputs for solve20MPI (mutually exclusive with soft-boundary NNUE).
+struct MacroClosedMdpCtx20 {
+  const macro::MacroGraph *graph = nullptr;
+  std::vector<const macro::MacroRolloutLayer *> layers;
+  std::vector<const macro::MacroRolloutLayer *> evalLayers; // Optional independent Double-Q layers
+  bool allOutOnly = true;   // true = Opt 1 (allOut only), false = Opt 2 (TB-competitive)
+  double macroMargin = 0.0; // Non-negative margin subtracted from E[V_macro(b'')]
+};
 
 // Default hard-boundary evaluator (zero continuation outside the tablebase).
 struct NoOpBoundaryEval20 {
@@ -835,6 +866,13 @@ struct OutTb2SweepCtx20 {
   PolicyActionStore20 *bestStore = nullptr; // Null if not yet populated on non-refresh sweeps
 };
 
+struct MacroBackupCtx20 {
+  const macro::MacroGraph *graph = nullptr;
+  const double *vMacroEp = nullptr;
+  bool allOutOnly = true;
+  double macroMargin = 0.0;
+};
+
 struct BestPerNextPiece20 {
   double q[NUM_PIECES];
   uint32_t act[NUM_PIECES];
@@ -862,15 +900,14 @@ struct BestPerNextPiece20 {
 // When `bestOutRead` is non-null (outer iterations >= 2 and residual check), skips all out-of-TB
 // NN calls completely and initializes bestOut from the precomputed iter-1 packed terminal payoff.
 template <bool RecordActions, typename BoundaryFn>
-inline double
-computeBellmanBackup20(const Board20 &board, const BoardSurfHoles20 &boardSurf,
-                       const TuckSetupInfo &tucks, int curPiece, int gravity, InputSpeed inputSpeed,
-                       const FlatBoardIndex &index, const std::vector<double> &vCur,
-                       const TransitionProbMatrix &transProb, const StepDiscountTable20 &disc,
-                       const BoundaryFn &boundaryFn, SoftBoundaryCache20 *cache,
-                       const uint32_t *bestOutRead, const OutTb2BackupCtx20 &tb2, PlacementList &pl,
-                       uint32_t *outActions = nullptr, uint32_t *bestOutWrite = nullptr,
-                       bool *sawOverflow = nullptr) noexcept {
+inline double computeBellmanBackup20(
+    const Board20 &board, const BoardSurfHoles20 &boardSurf, const TuckSetupInfo &tucks,
+    int curPiece, int gravity, InputSpeed inputSpeed, const FlatBoardIndex &index,
+    const std::vector<double> &vCur, const TransitionProbMatrix &transProb,
+    const StepDiscountTable20 &disc, const BoundaryFn &boundaryFn, SoftBoundaryCache20 *cache,
+    const uint32_t *bestOutRead, const OutTb2BackupCtx20 &tb2, PlacementList &pl,
+    uint32_t *outActions = nullptr, uint32_t *bestOutWrite = nullptr, bool *sawOverflow = nullptr,
+    uint32_t boardId = INVALID_BOARD_ID, const MacroBackupCtx20 *macroCtx = nullptr) noexcept {
   const uint32_t emptyAct = packPolicyAction(INVALID_BOARD_ID, 0);
   findPlacements(board, tucks, curPiece, gravity, pl, inputSpeed);
   if (pl.count == 0) {
@@ -1063,8 +1100,35 @@ computeBellmanBackup20(const Board20 &board, const BoardSurfHoles20 &boardSurf,
     }
   }
 
-  // Combine bestOut, bestTb2, and bestIn in fixed deterministic priority (bestOut > bestTb2 >
-  // bestIn on exact ties) so refreshTb2=true and refreshTb2=false agree bit-for-bit.
+  BestPerNextPiece20 bestMacro;
+  const bool hasMacro =
+      (macroCtx != nullptr && macroCtx->graph != nullptr && boardId != INVALID_BOARD_ID);
+  if (hasMacro) {
+    bestMacro.reset(emptyAct);
+    const macro::MacroGraph &g = *macroCtx->graph;
+    const uint32_t eBegin = g.rowPtr[boardId];
+    const uint32_t eEnd = g.rowPtr[boardId + 1];
+    for (uint32_t eIdx = eBegin; eIdx < eEnd; ++eIdx) {
+      const macro::MacroEdge &e = g.edges[eIdx];
+      const int eCur = e.curPiece();
+      if (eCur < curPiece) {
+        continue;
+      }
+      if (eCur > curPiece) {
+        break;
+      }
+      const int n = e.nextPiece();
+      if (macroCtx->allOutOnly && (!e.isAllOut() || bestIn.have[n] || bestTb2.have[n])) {
+        continue;
+      }
+      const double qMacro = macro::evalMacroEdgeFromTable(e, n, macroCtx->vMacroEp, transProb, disc,
+                                                          macroCtx->macroMargin);
+      bestMacro.update(n, qMacro, packMacroPolicyAction(eIdx));
+    }
+  }
+
+  // Combine bestOut, bestMacro, bestTb2, and bestIn in fixed deterministic priority
+  // (bestOut > bestMacro > bestTb2 > bestIn on exact ties) so refreshTb2=true and false agree.
   double expectedV = 0.0;
   const auto &probs = transProb[static_cast<size_t>(curPiece)];
   for (int n = 0; n < NUM_PIECES; ++n) {
@@ -1074,6 +1138,11 @@ computeBellmanBackup20(const Board20 &board, const BoardSurfHoles20 &boardSurf,
     if (bestOut.have[n]) {
       bestQ = bestOut.q[n];
       bestAct = bestOut.act[n];
+      haveBest = true;
+    }
+    if (hasMacro && bestMacro.have[n] && (!haveBest || bestMacro.q[n] > bestQ)) {
+      bestQ = bestMacro.q[n];
+      bestAct = bestMacro.act[n];
       haveBest = true;
     }
     if (tb2.enabled && bestTb2.have[n] && (!haveBest || bestTb2.q[n] > bestQ)) {
@@ -1232,7 +1301,8 @@ inline bool runPolicyImprovementSweep20(
     bool writeBestOut, const OutTb2SweepCtx20 &tb2Sweep, PersistentWorkerPool &pool,
     size_t minParallelBoards, const std::vector<double> &vCur, std::vector<double> &vNext,
     PolicyActionStore20 &policyStore, const std::atomic<bool> *stopRequested, bool reportProgress,
-    bool &outStopped, double &outMaxDiff, double &outMaxVal, std::string &errOut) {
+    bool &outStopped, double &outMaxDiff, double &outMaxVal, std::string &errOut,
+    const MacroBackupCtx20 *macroCtx = nullptr) {
   outStopped = false;
   const size_t n = sortedKeys.size();
   const int threads = pool.numThreads();
@@ -1344,8 +1414,8 @@ inline bool runPolicyImprovementSweep20(
                 boundaryFn, cache,
                 (boardBestOutRead != nullptr) ? &boardBestOutRead[cOff] : nullptr, tb2Ctx, pl,
                 &boardActions[cOff],
-                (boardBestOutWrite != nullptr) ? &boardBestOutWrite[cOff] : nullptr,
-                &localOverflow);
+                (boardBestOutWrite != nullptr) ? &boardBestOutWrite[cOff] : nullptr, &localOverflow,
+                static_cast<uint32_t>(i), macroCtx);
             newRow[c] = updatedV;
             if (!std::isfinite(updatedV)) {
               sawNonFinite.store(true, std::memory_order_relaxed);
@@ -1409,12 +1479,13 @@ inline bool runPolicyImprovementSweep20(
   return true;
 }
 
-template <bool EnableOutTb2>
+template <bool EnableOutTb2, bool EnableMacro = false>
 inline bool runPolicyEvalSweep20(size_t numBoards, const TransitionProbMatrix &transProb,
                                  const StepDiscountTable20 &disc, PersistentWorkerPool &pool,
                                  size_t minParallelBoards, const std::vector<double> &vCur,
                                  std::vector<double> &vNext, PolicyActionStore20 &policyStore,
-                                 double &outMaxDiff, double &outMaxVal, std::string &errOut) {
+                                 double &outMaxDiff, double &outMaxVal, std::string &errOut,
+                                 const MacroBackupCtx20 *macroCtx = nullptr) {
   const int threads = pool.numThreads();
   const size_t chunkStride =
       policyStore.isDisk() ? PolicyActionStore20::CHUNK_BOARDS : std::max<size_t>(1, numBoards);
@@ -1462,8 +1533,15 @@ inline bool runPolicyEvalSweep20(size_t numBoards, const TransitionProbMatrix &t
                                              ? zeroRowBase
                                              : (static_cast<size_t>(rawChild) * STATES_PER_BOARD);
                   q += localDisc.f[lc] * vCurPtr[rowBase + static_cast<size_t>(n)];
-                } else if (isTerminalPayoff(packed)) {
-                  q = unpackTerminalPayoff(packed);
+                } else if (EnableMacro ? isMacroPolicyAction(packed) : isTerminalPayoff(packed)) {
+                  if constexpr (EnableMacro) {
+                    const uint32_t eIdx = unpackMacroEdgeIdx(packed);
+                    q = macro::evalMacroEdgeFromTable(macroCtx->graph->edges[eIdx], n,
+                                                      macroCtx->vMacroEp, transProb, localDisc,
+                                                      macroCtx->macroMargin);
+                  } else {
+                    q = unpackTerminalPayoff(packed);
+                  }
                 } else if constexpr (EnableOutTb2) {
                   q = evalPackedTb2Action20(packed, n, vCurPtr, transProb, localDisc);
                 }
@@ -1508,7 +1586,8 @@ inline bool computeBellmanResidual20(const std::vector<BoardKey> &sortedKeys, in
                                      const OutTb2SweepCtx20 &tb2Sweep, PersistentWorkerPool &pool,
                                      size_t minParallelBoards, const std::vector<double> &vCur,
                                      const std::atomic<bool> *stopRequested, bool reportProgress,
-                                     bool &outStopped, double &outResidual, std::string &errOut) {
+                                     bool &outStopped, double &outResidual, std::string &errOut,
+                                     const MacroBackupCtx20 *macroCtx = nullptr) {
   outStopped = false;
   const size_t n = sortedKeys.size();
   const int threads = pool.numThreads();
@@ -1591,7 +1670,8 @@ inline bool computeBellmanResidual20(const std::vector<BoardKey> &sortedKeys, in
             tb2Ctx.pl2 = &pl2;
             const double backup = computeBellmanBackup20</*RecordActions=*/false>(
                 board, boardSurf, tucks, c, gravity, inputSpeed, index, vCur, transProb, disc,
-                boundaryFn, nullptr, cBestOut, tb2Ctx, pl);
+                boundaryFn, nullptr, cBestOut, tb2Ctx, pl, nullptr, nullptr, nullptr,
+                static_cast<uint32_t>(i), macroCtx);
             const double diff = std::abs(backup - curRow[c]);
             if (diff > localMax)
               localMax = diff;
@@ -1664,6 +1744,10 @@ struct SolveResult20 {
   bool tb2RefreshCapped = false; // Mutually exclusive with converged; stopped at maxTb2Refreshes
   bool interrupted = false;      // Mutually exclusive with converged; stopped via stopRequested
   bool usedDiskPolicyCache = false;
+  bool hasDoubleQEval = false;
+  double doubleQEmptyBoardValue = MISSING_BOARD_VALUE;
+  double doubleQResidual = 0.0;
+  int doubleQSweeps = 0;
 };
 
 // Mathematical upper bound on stationary normalized-Tetris value (100% Tetrises forever).
@@ -1779,7 +1863,8 @@ inline void printMaxValueBoardSummary20(const MaxValueBoardSummary20 &s, int num
 template <typename BoundaryFn = NoOpBoundaryEval20>
 inline SolveResult20 solve20MPI(const std::vector<BoardKey> &sortedKeys, const SolveConfig20 &cfg,
                                 const MappedDasTablebase *initTb = nullptr,
-                                const BoundaryFn &boundaryFn = BoundaryFn{}) {
+                                const BoundaryFn &boundaryFn = BoundaryFn{},
+                                const MacroClosedMdpCtx20 *macroCtx = nullptr) {
   SolveResult20 res{};
   const auto t0 = std::chrono::steady_clock::now();
 
@@ -1852,6 +1937,81 @@ inline SolveResult20 solve20MPI(const std::vector<BoardKey> &sortedKeys, const S
   if (!detail::validateSortedKeys(sortedKeys, &res.error)) {
     return res;
   }
+  if (macroCtx != nullptr && macroCtx->graph == nullptr) {
+    res.error = "MacroClosedMdpCtx20 passed with null MacroGraph";
+    return res;
+  }
+  const bool macroEnabled = (macroCtx != nullptr);
+  if (macroEnabled) {
+    if constexpr (BoundaryFn::enabled) {
+      res.error = "Closed-MDP macro mode is mutually exclusive with soft-boundary NNUE";
+      return res;
+    }
+    if (!cfg.enableOutTb2) {
+      res.error = "Closed-MDP macro mode requires enableOutTb2=true";
+      return res;
+    }
+    if (!std::isfinite(macroCtx->macroMargin) || macroCtx->macroMargin < 0.0) {
+      res.error = "Invalid macroMargin (must be finite and >= 0)";
+      return res;
+    }
+    if (macroCtx->layers.empty() || macroCtx->layers.size() > macro::MACRO_MAX_ROLLOUT_LAYERS) {
+      res.error = "Closed-MDP macro mode requires 1..32 SRMRO001 rollout layers";
+      return res;
+    }
+    if (macroCtx->evalLayers.size() > macro::MACRO_MAX_ROLLOUT_LAYERS) {
+      res.error = "Closed-MDP macro mode accepts at most 32 eval SRMRO001 rollout layers";
+      return res;
+    }
+    if (macroCtx->graph->numCoreBoards() != n) {
+      res.error = "SRMAC001 numCoreBoards does not match input state count";
+      return res;
+    }
+    if (macro::computeCoreKeysHash64(sortedKeys) != macroCtx->graph->header.coreStateHash64) {
+      res.error = "SRMAC001 coreStateHash64 does not match input sorted keys";
+      return res;
+    }
+    if (macroCtx->graph->numEdges() > static_cast<size_t>(ACTION_MACRO_EDGE_MASK)) {
+      res.error = "SRMAC001 edge count exceeds 31-bit packed policy action capacity";
+      return res;
+    }
+    if (!macroCtx->allOutOnly
+        && (macroCtx->graph->header.flags & macro::MACRO_GRAPH_FLAG_DUAL_OPT2) == 0U) {
+      res.error = "Opt 2 (--macro-allout-only=0) requires an SRMAC001 built with --include-opt2=1";
+      return res;
+    }
+    const macro::MacroRolloutLayer *refLayer = nullptr;
+    for (const macro::MacroRolloutLayer *layer : macroCtx->layers) {
+      if (layer == nullptr
+          || !layer->isComplete()
+          || !macro::validateRolloutMatchesGraph(*macroCtx->graph, *layer, cfg.level,
+                                                 cfg.inputSpeed, cfg.rngMode, cfg.gamma,
+                                                 cfg.discountMode, &res.error)) {
+        if (res.error.empty()) {
+          res.error = "Null or incomplete SRMRO001 rollout layer";
+        }
+        return res;
+      }
+      if (refLayer == nullptr) {
+        refLayer = layer;
+      } else if (!macro::validateRolloutLayerConsistency(*refLayer, *layer, &res.error)) {
+        return res;
+      }
+    }
+    for (const macro::MacroRolloutLayer *layer : macroCtx->evalLayers) {
+      if (layer == nullptr
+          || !layer->isComplete()
+          || !macro::validateRolloutMatchesGraph(*macroCtx->graph, *layer, cfg.level,
+                                                 cfg.inputSpeed, cfg.rngMode, cfg.gamma,
+                                                 cfg.discountMode, &res.error)
+          || !macro::validateRolloutLayerConsistency(*refLayer, *layer, &res.error)) {
+        if (res.error.empty()) {
+          res.error = "Null or incomplete eval SRMRO001 rollout layer";
+        }
+        return res;
+      }
+    }
+  }
   if (n == 0) {
     res.ok = true;
     res.converged = true;
@@ -1880,9 +2040,11 @@ inline SolveResult20 solve20MPI(const std::vector<BoardKey> &sortedKeys, const S
   const size_t diskThreshold = (cfg.autoDiskThresholdBoards > 0)
                                    ? cfg.autoDiskThresholdBoards
                                    : NB_DEFAULT_AUTO_DISK_THRESHOLD_BOARDS;
-  const bool useDisk =
-      (cfg.policyCacheMode == PolicyCacheMode::Disk)
-      || (cfg.policyCacheMode == PolicyCacheMode::Auto && n > diskThreshold / storeCount);
+  const size_t effectiveAutoLimit = macroEnabled
+                                        ? std::min<size_t>(diskThreshold / storeCount, 1000000U)
+                                        : (diskThreshold / storeCount);
+  const bool useDisk = (cfg.policyCacheMode == PolicyCacheMode::Disk)
+                       || (cfg.policyCacheMode == PolicyCacheMode::Auto && n > effectiveAutoLimit);
   res.usedDiskPolicyCache = useDisk;
 
   detail::PolicyActionStore20 policyStore;
@@ -1909,6 +2071,76 @@ inline SolveResult20 solve20MPI(const std::vector<BoardKey> &sortedKeys, const S
   const int gravity = getGravity20(cfg.level);
   const auto transProb = detail::buildTransitionProbMatrix(cfg.rngMode);
   const StepDiscountTable20 disc = StepDiscountTable20::make(cfg.gamma, cfg.discountMode);
+  const macro::MacroDiscountPowers macroDiscPow =
+      macro::MacroDiscountPowers::make(cfg.gamma, cfg.discountMode);
+  std::vector<double> vMacroEp;
+  std::vector<uint32_t> allOutMacroIds;
+  std::vector<uint32_t> policyActiveMacroIds;
+  std::vector<uint8_t> macroSeenScratch;
+  detail::MacroBackupCtx20 macroBackup{};
+  if (macroEnabled) {
+    macroBackup.graph = macroCtx->graph;
+    macroBackup.allOutOnly = macroCtx->allOutOnly;
+    macroBackup.macroMargin = macroCtx->macroMargin;
+    const size_t numNodes = macroCtx->graph->numMacroNodes();
+    macroSeenScratch.assign(numNodes, 0U);
+    if (macroCtx->allOutOnly && numNodes > 0) {
+      for (const macro::MacroEdge &e : macroCtx->graph->edges) {
+        if (e.isAllOut() && macroSeenScratch[e.macroId] == 0U) {
+          macroSeenScratch[e.macroId] = 1U;
+          allOutMacroIds.push_back(e.macroId);
+        }
+      }
+      std::sort(allOutMacroIds.begin(), allOutMacroIds.end());
+    }
+  }
+  const std::vector<uint32_t> *outerMacroFilter =
+      (macroEnabled && macroCtx->allOutOnly) ? &allOutMacroIds : nullptr;
+  auto refreshMacroMeans = [&](const std::vector<const macro::MacroRolloutLayer *> &layers,
+                               const std::vector<double> &vSrc,
+                               const std::vector<uint32_t> *activeIds) {
+    if (!macroEnabled) {
+      return;
+    }
+    macro::computeMacroEndpointMeans(layers, macroCtx->graph->numMacroNodes(), vSrc.data(),
+                                     macroDiscPow, pool, cfg.minParallelBoards, vMacroEp,
+                                     activeIds);
+    macroBackup.vMacroEp = vMacroEp.data();
+  };
+  auto collectPolicyActiveMacroIds = [&]() -> bool {
+    if (!macroEnabled) {
+      return true;
+    }
+    policyActiveMacroIds.clear();
+    if (macroSeenScratch.empty()) {
+      return true;
+    }
+    std::fill(macroSeenScratch.begin(), macroSeenScratch.end(), 0U);
+    const size_t chunkStride =
+        policyStore.isDisk() ? detail::PolicyActionStore20::CHUNK_BOARDS : std::max<size_t>(1, n);
+    const auto &edges = macroCtx->graph->edges;
+    for (size_t cBegin = 0; cBegin < n; cBegin += chunkStride) {
+      const size_t cEnd = std::min(n, cBegin + chunkStride);
+      const size_t cCount = cEnd - cBegin;
+      const uint32_t *chunkAct = policyStore.readChunk(cBegin, cCount, &res.error);
+      if (chunkAct == nullptr) {
+        return false;
+      }
+      const size_t totalWords = cCount * ACTIONS_PER_BOARD;
+      for (size_t w = 0; w < totalWords; ++w) {
+        const uint32_t packed = chunkAct[w];
+        if (isMacroPolicyAction(packed)) {
+          const uint32_t mid = edges[unpackMacroEdgeIdx(packed)].macroId;
+          if (macroSeenScratch[mid] == 0U) {
+            macroSeenScratch[mid] = 1U;
+            policyActiveMacroIds.push_back(mid);
+          }
+        }
+      }
+    }
+    std::sort(policyActiveMacroIds.begin(), policyActiveMacroIds.end());
+    return true;
+  };
   const uint32_t emptyBoardId = index.find(EMPTY_BOARD_KEY);
 
   std::vector<detail::SoftBoundaryCache20> threadCaches;
@@ -1967,12 +2199,16 @@ inline SolveResult20 solve20MPI(const std::vector<BoardKey> &sortedKeys, const S
     double outerDiff = 0.0;
     double outerMaxV = 0.0;
     bool sweepStopped = false;
+    if (macroEnabled) {
+      refreshMacroMeans(macroCtx->layers, vCur, outerMacroFilter);
+    }
     if (!detail::runPolicyImprovementSweep20(
             sortedKeys, gravity, cfg.inputSpeed, index, transProb, disc, boundaryFn,
             BoundaryFn::enabled && writeBestOut ? &threadCaches : nullptr,
             BoundaryFn::enabled ? &bestOutStore : nullptr, writeBestOut, tb2Sweep, pool,
             cfg.minParallelBoards, vCur, vNext, policyStore, cfg.stopRequested,
-            refreshTb2 && cfg.verbose, sweepStopped, outerDiff, outerMaxV, res.error)) {
+            refreshTb2 && cfg.verbose, sweepStopped, outerDiff, outerMaxV, res.error,
+            macroEnabled ? &macroBackup : nullptr)) {
       return res;
     }
     if (sweepStopped) {
@@ -2011,19 +2247,28 @@ inline SolveResult20 solve20MPI(const std::vector<BoardKey> &sortedKeys, const S
     double innerDiff = 0.0;
     double innerMaxV = outerMaxV;
     if (outerDiff > innerRunTol && cfg.innerEvalSweeps > 0) {
+      if (macroEnabled && !collectPolicyActiveMacroIds()) {
+        return res;
+      }
       for (int k = 0; k < cfg.innerEvalSweeps; ++k) {
         if (detail::isStopRequested(cfg.stopRequested)) {
           res.interrupted = true;
           break;
         }
+        if (macroEnabled) {
+          refreshMacroMeans(macroCtx->layers, vCur, &policyActiveMacroIds);
+        }
         const bool evalOk =
-            cfg.enableOutTb2
-                ? detail::runPolicyEvalSweep20<true>(n, transProb, disc, pool,
-                                                     cfg.minParallelBoards, vCur, vNext,
-                                                     policyStore, innerDiff, innerMaxV, res.error)
-                : detail::runPolicyEvalSweep20<false>(n, transProb, disc, pool,
-                                                      cfg.minParallelBoards, vCur, vNext,
-                                                      policyStore, innerDiff, innerMaxV, res.error);
+            macroEnabled
+                ? detail::runPolicyEvalSweep20<true, true>(
+                      n, transProb, disc, pool, cfg.minParallelBoards, vCur, vNext, policyStore,
+                      innerDiff, innerMaxV, res.error, &macroBackup)
+                : (cfg.enableOutTb2 ? detail::runPolicyEvalSweep20<true, false>(
+                                          n, transProb, disc, pool, cfg.minParallelBoards, vCur,
+                                          vNext, policyStore, innerDiff, innerMaxV, res.error)
+                                    : detail::runPolicyEvalSweep20<false, false>(
+                                          n, transProb, disc, pool, cfg.minParallelBoards, vCur,
+                                          vNext, policyStore, innerDiff, innerMaxV, res.error));
         if (!evalOk) {
           return res;
         }
@@ -2086,14 +2331,71 @@ inline SolveResult20 solve20MPI(const std::vector<BoardKey> &sortedKeys, const S
     }
   }
 
-  // Release vNext and policyStore before exact residual check to lower peak RAM at 20M-50M scale.
+  // Optional Double-Q split-sample fixed-policy evaluation on independent evalLayers (m = 0.0
+  // unpenalized true realized value of the frozen greedy policy pi* before closing policyStore).
+  if (!res.interrupted
+      && !detail::isStopRequested(cfg.stopRequested)
+      && macroEnabled
+      && !macroCtx->evalLayers.empty()) {
+    // Release TB2 worker caches before allocating vEvalCur to keep peak RAM low.
+    if (!tb2Caches.empty()) {
+      std::vector<detail::OutTb2Cache20>().swap(tb2Caches);
+    }
+    if (!collectPolicyActiveMacroIds()) {
+      return res;
+    }
+    std::vector<double> vEvalCur = vCur;
+    detail::MacroBackupCtx20 evalMacroBackup = macroBackup;
+    evalMacroBackup.macroMargin = 0.0;
+    const int maxEvalSweeps = std::max(2000, cfg.innerEvalSweeps * 10);
+    double evalDiff = 0.0;
+    double evalMaxV = 0.0;
+    int evalSweepsDone = 0;
+    bool evalStopped = false;
+    for (int k = 0; k < maxEvalSweeps; ++k) {
+      if (detail::isStopRequested(cfg.stopRequested)) {
+        evalStopped = true;
+        break;
+      }
+      macro::computeMacroEndpointMeans(macroCtx->evalLayers, macroCtx->graph->numMacroNodes(),
+                                       vEvalCur.data(), macroDiscPow, pool, cfg.minParallelBoards,
+                                       vMacroEp, &policyActiveMacroIds);
+      evalMacroBackup.vMacroEp = vMacroEp.data();
+      if (!detail::runPolicyEvalSweep20<true, true>(n, transProb, disc, pool, cfg.minParallelBoards,
+                                                    vEvalCur, vNext, policyStore, evalDiff,
+                                                    evalMaxV, res.error, &evalMacroBackup)) {
+        return res;
+      }
+      if (evalMaxV > cfg.maxValueDivergenceGuard) {
+        res.error = "Double-Q eval diverged: maxV=" + std::to_string(evalMaxV);
+        return res;
+      }
+      vEvalCur.swap(vNext);
+      ++evalSweepsDone;
+      if (evalDiff <= cfg.tolerance) {
+        break;
+      }
+    }
+    if (!evalStopped) {
+      res.hasDoubleQEval = true;
+      res.doubleQResidual = evalDiff;
+      res.doubleQSweeps = evalSweepsDone;
+      res.doubleQEmptyBoardValue =
+          (emptyBoardId != INVALID_BOARD_ID)
+              ? expectedValueFromRow(
+                    &vEvalCur[static_cast<size_t>(emptyBoardId) * STATES_PER_BOARD], cfg.rngMode)
+              : MISSING_BOARD_VALUE;
+    }
+  }
+
+  // Release vNext, policyStore, and active-ID scratch before exact residual check.
   std::vector<double>().swap(vNext);
+  std::vector<uint32_t>().swap(policyActiveMacroIds);
+  std::vector<uint8_t>().swap(macroSeenScratch);
   policyStore.close();
 
-  if (detail::isStopRequested(cfg.stopRequested)) {
+  if (!res.converged && !res.tb2RefreshCapped && detail::isStopRequested(cfg.stopRequested)) {
     res.interrupted = true;
-    res.converged = false;
-    res.tb2RefreshCapped = false;
   }
   if (res.interrupted) {
     if (!tb2Caches.empty()) {
@@ -2124,11 +2426,14 @@ inline SolveResult20 solve20MPI(const std::vector<BoardKey> &sortedKeys, const S
     resTb2Sweep.bestStore =
         (cfg.enableOutTb2 && !residualRefreshTb2 && tb2StorePopulated) ? &bestTb2Store : nullptr;
     bool residualStopped = false;
+    if (macroEnabled) {
+      refreshMacroMeans(macroCtx->layers, vCur, outerMacroFilter);
+    }
     if (!detail::computeBellmanResidual20(
             sortedKeys, gravity, cfg.inputSpeed, index, transProb, disc, boundaryFn,
             BoundaryFn::enabled ? &bestOutStore : nullptr, resTb2Sweep, pool, cfg.minParallelBoards,
             vCur, cfg.stopRequested, residualRefreshTb2 && cfg.verbose, residualStopped,
-            res.bellmanResidual, res.error)) {
+            res.bellmanResidual, res.error, macroEnabled ? &macroBackup : nullptr)) {
       return res;
     }
     if (residualStopped) {
@@ -2469,6 +2774,375 @@ evaluateSoftBoundaryMC20(const TbType &tb, int numGames, uint64_t seed, int numT
   out.meanSteps = static_cast<double>(sumSteps) / n;
   out.meanTb2Reentries = static_cast<double>(sumTb2) / n;
   out.exitRate = 100.0 * static_cast<double>(exits) / n;
+  out.zScore = (se > 1e-12 && tb.emptyBoardValue() >= 0.0)
+                   ? std::abs(mean - tb.emptyBoardValue()) / se
+                   : 0.0;
+  return out;
+}
+
+struct ClosedMdpCoreChoice20 {
+  enum class Kind { None, InCore, Tb2, MacroExit, HardOut };
+  Kind kind = Kind::None;
+  uint8_t lc1 = 0;
+  uint8_t lc2 = 0;
+  uint32_t targetBoardId = INVALID_BOARD_ID;
+  uint32_t macroEdgeIdx = INVALID_BOARD_ID;
+  uint16_t afterRows[BOARD_ROWS] = {};
+  double bestQ = 0.0;
+};
+
+// Shared exact greedy core-board action selector matching solve20MPI's Closed-MDP Bellman operator
+// (fixed deterministic tie-break priority: HardOut > MacroExit > Tb2 > InCore).
+// Used identically by evaluateMacroGraphMC20 and build_macro_graph_20row (--mode=verify).
+template <typename GetRowFn, typename EvalMacroEdgeFn>
+inline ClosedMdpCoreChoice20 chooseClosedMdpCoreAction20(
+    uint32_t boardId, const Board20 &board, int curP, int nextP, int gravity, InputSpeed inputSpeed,
+    const FlatBoardIndex &coreIndex, const macro::MacroGraph &graph,
+    const detail::TransitionProbMatrix &transProb, const StepDiscountTable20 &disc, bool allOutOnly,
+    GetRowFn &&getRow, EvalMacroEdgeFn &&evalMacroEdge, PlacementList &pl1,
+    PlacementList &pl2) noexcept {
+  ClosedMdpCoreChoice20 choice{};
+  const TuckSetupInfo tucks = computeTuckSetupInfo(board);
+  findPlacements(board, tucks, curP, gravity, pl1, inputSpeed);
+  if (pl1.count == 0) {
+    return choice;
+  }
+
+  bool haveIn = false;
+  double bestInQ = -1.0;
+  uint32_t bestInCid = INVALID_BOARD_ID;
+  uint8_t bestInLc = 0;
+  uint16_t bestInRows[BOARD_ROWS] = {};
+
+  bool haveTb2 = false;
+  double bestTb2Q = -1.0;
+  uint32_t bestTb2Cid2 = INVALID_BOARD_ID;
+  uint8_t bestTb2Lc1 = 0;
+  uint8_t bestTb2Lc2 = 0;
+
+  bool haveOut = false;
+  double bestOutQ = -1.0;
+  uint8_t bestOutLc = 0;
+  uint16_t bestOutRows[BOARD_ROWS] = {};
+
+  uint16_t afterRows[BOARD_ROWS];
+  uint16_t afterRows2[BOARD_ROWS];
+  double tbRow[NUM_PIECES];
+  const auto &probs2 = transProb[static_cast<size_t>(nextP)];
+
+  for (int m = 0; m < pl1.count; ++m) {
+    const CompactPlacement &p = pl1.data[m];
+    const uint8_t lc1 = applyPlacement20(board, curP, p.rot, p.x, p.y, afterRows);
+    const double rew1 = REWARD_NORM_TETRIS[lc1];
+    const int sr1 =
+        (lc1 == 0)
+            ? std::max(0, std::min(static_cast<int>(board.topNonEmptyRow), static_cast<int>(p.y)))
+            : 0;
+    BoardKey k1{};
+    const bool fits1 = encodeBoardKey(afterRows, k1, sr1);
+    const uint32_t cid1 = fits1 ? coreIndex.findFiltered(k1) : INVALID_BOARD_ID;
+    if (cid1 != INVALID_BOARD_ID) {
+      getRow(cid1, tbRow);
+      const double q = rew1 + disc.f[lc1] * tbRow[nextP];
+      if (!haveIn || q > bestInQ) {
+        haveIn = true;
+        bestInQ = q;
+        bestInCid = cid1;
+        bestInLc = lc1;
+        std::memcpy(bestInRows, afterRows, sizeof(afterRows));
+      }
+    } else {
+      if (!haveOut || rew1 > bestOutQ) {
+        haveOut = true;
+        bestOutQ = rew1;
+        bestOutLc = lc1;
+        std::memcpy(bestOutRows, afterRows, sizeof(afterRows));
+      }
+      if (fits1) {
+        const Board20 b1 = Board20::fromRows(afterRows);
+        const TuckSetupInfo t2 = computeTuckSetupInfo(b1);
+        findPlacements(b1, t2, nextP, gravity, pl2, inputSpeed);
+        detail::BoardSurfHoles20 surf1{};
+        surf1.init(k1);
+        for (int j = 0; j < pl2.count; ++j) {
+          const CompactPlacement &p2 = pl2.data[j];
+          uint64_t sh54 = 0;
+          const detail::SurfHolesLc0Status st =
+              detail::computeSurfHolesLc0(b1, surf1, nextP, p2.rot, p2.x, p2.y, sh54);
+          if (st == detail::SurfHolesLc0Status::OverflowHoles) {
+            continue;
+          }
+          if (st == detail::SurfHolesLc0Status::FastLc0
+              && !coreIndex.mayContainSurfHolesHash(FlatBoardIndex::hashSurfHoles54(sh54))) {
+            continue;
+          }
+          const uint8_t lc2 = applyPlacement20(b1, nextP, p2.rot, p2.x, p2.y, afterRows2);
+          const int sr2 = (lc2 == 0) ? std::max(0, std::min(static_cast<int>(b1.topNonEmptyRow),
+                                                            static_cast<int>(p2.y)))
+                                     : 0;
+          BoardKey k2{};
+          if (!encodeBoardKey(afterRows2, k2, sr2)) {
+            continue;
+          }
+          const uint32_t cid2 = coreIndex.findFiltered(k2);
+          if (cid2 == INVALID_BOARD_ID) {
+            continue;
+          }
+          getRow(cid2, tbRow);
+          double expV2 = 0.0;
+          for (int n2 = 0; n2 < NUM_PIECES; ++n2) {
+            expV2 += probs2[static_cast<size_t>(n2)] * tbRow[n2];
+          }
+          const double qTot = rew1 + disc.f[lc1] * (REWARD_NORM_TETRIS[lc2] + disc.f[lc2] * expV2);
+          if (!haveTb2 || qTot > bestTb2Q) {
+            haveTb2 = true;
+            bestTb2Q = qTot;
+            bestTb2Cid2 = cid2;
+            bestTb2Lc1 = lc1;
+            bestTb2Lc2 = lc2;
+          }
+        }
+      }
+    }
+  }
+
+  bool haveMacro = false;
+  double bestMacroQ = -1.0;
+  uint32_t bestMacroIdx = INVALID_BOARD_ID;
+  const uint8_t pn = static_cast<uint8_t>(curP * NUM_PIECES + nextP);
+  const uint32_t eIdx = graph.findEdgeIndex(boardId, pn);
+  if (eIdx != INVALID_BOARD_ID) {
+    const macro::MacroEdge &e = graph.edges[eIdx];
+    if (!allOutOnly || (e.isAllOut() && !haveIn && !haveTb2)) {
+      haveMacro = true;
+      bestMacroIdx = eIdx;
+      bestMacroQ = evalMacroEdge(e, nextP);
+    }
+  }
+
+  double bestQ = -1.0;
+  if (haveOut) {
+    choice.kind = ClosedMdpCoreChoice20::Kind::HardOut;
+    choice.lc1 = bestOutLc;
+    std::memcpy(choice.afterRows, bestOutRows, sizeof(bestOutRows));
+    bestQ = bestOutQ;
+  }
+  if (haveMacro && (choice.kind == ClosedMdpCoreChoice20::Kind::None || bestMacroQ > bestQ)) {
+    choice.kind = ClosedMdpCoreChoice20::Kind::MacroExit;
+    choice.macroEdgeIdx = bestMacroIdx;
+    choice.lc1 = graph.edges[bestMacroIdx].lc1;
+    choice.lc2 = graph.edges[bestMacroIdx].lc2;
+    bestQ = bestMacroQ;
+  }
+  if (haveTb2 && (choice.kind == ClosedMdpCoreChoice20::Kind::None || bestTb2Q > bestQ)) {
+    choice.kind = ClosedMdpCoreChoice20::Kind::Tb2;
+    choice.targetBoardId = bestTb2Cid2;
+    choice.lc1 = bestTb2Lc1;
+    choice.lc2 = bestTb2Lc2;
+    bestQ = bestTb2Q;
+  }
+  if (haveIn && (choice.kind == ClosedMdpCoreChoice20::Kind::None || bestInQ > bestQ)) {
+    choice.kind = ClosedMdpCoreChoice20::Kind::InCore;
+    choice.targetBoardId = bestInCid;
+    choice.lc1 = bestInLc;
+    std::memcpy(choice.afterRows, bestInRows, sizeof(bestInRows));
+    bestQ = bestInQ;
+  }
+  choice.bestQ = bestQ;
+  return choice;
+}
+
+struct MacroGraphMcResult20 {
+  int numGames = 0;
+  double meanReturn = 0.0;
+  double stdError = 0.0;
+  double meanSteps = 0.0;
+  double meanTb2Reentries = 0.0;
+  double meanMacroExits = 0.0;
+  double macroReentryRate = 0.0;
+  double zScore = 0.0;
+};
+
+// Graph-exact Closed-MDP Monte Carlo verifier: plays the solved TB's greedy policy on core boards
+// (ply-1 in-core, ply-2 OUT->TB2, and MacroEdges), sampling one of the loaded SRMRO001 layers
+// uniformly at random on each MacroEdge transition and continuing inside the TB upon re-entry.
+// Evaluates macro edges on-the-fly directly from mmap-backed tb + layers (zero vCur/vMacroEp RAM).
+// When macroMargin == 0.0, E[meanReturn] == E[V_closed(0)] identically.
+inline MacroGraphMcResult20
+evaluateMacroGraphMC20(const MappedDasTablebase &tb, const macro::MacroGraph &graph,
+                       const std::vector<const macro::MacroRolloutLayer *> &layers, bool allOutOnly,
+                       double macroMargin, int numGames, uint64_t seed, int numThreads,
+                       int maxSteps = DEFAULT_SOFT_MC_MAX_STEPS) {
+  MacroGraphMcResult20 out{};
+  if (!tb.isLoaded()
+      || !graph.isLoaded()
+      || layers.empty()
+      || layers.size() > macro::MACRO_MAX_ROLLOUT_LAYERS
+      || numGames <= 0
+      || !std::isfinite(macroMargin)
+      || macroMargin < 0.0
+      || tb.size() != graph.header.numCoreBoards) {
+    return out;
+  }
+  if (!allOutOnly && (graph.header.flags & macro::MACRO_GRAPH_FLAG_DUAL_OPT2) == 0U) {
+    return out;
+  }
+  for (const macro::MacroRolloutLayer *layer : layers) {
+    if (layer == nullptr
+        || !layer->isComplete()
+        || !macro::validateRolloutMatchesGraph(graph, *layer, tb.level(), tb.inputSpeed(),
+                                               tb.rngMode(), tb.gamma(), tb.discountMode(),
+                                               nullptr)) {
+      return out;
+    }
+  }
+
+  FlatBoardIndex coreIndex;
+  if (!coreIndex.buildFromAccessor(
+          static_cast<size_t>(tb.size()), [&](size_t i) noexcept { return tb.keyAt(i); }, nullptr,
+          /*buildBloom=*/true)) {
+    return out;
+  }
+  const uint32_t emptyBoardId = coreIndex.find(EMPTY_BOARD_KEY);
+  if (emptyBoardId == INVALID_BOARD_ID) {
+    return out;
+  }
+
+  const int threads = std::max(1, std::min(numThreads, numGames));
+  detail::PersistentWorkerPool pool(threads);
+  const auto discPow = macro::MacroDiscountPowers::make(tb.gamma(), tb.discountMode());
+  const int gravity = tb.gravity();
+  const InputSpeed inputSpeed = tb.inputSpeed();
+  const RngMode rngMode = tb.rngMode();
+  const StepDiscountTable20 disc = StepDiscountTable20::make(tb.gamma(), tb.discountMode());
+  const auto transProb = detail::buildTransitionProbMatrix(rngMode);
+  const uint64_t maxStepsU64 = (maxSteps > 0) ? static_cast<uint64_t>(maxSteps) : 0ULL;
+  const size_t numLayers = layers.size();
+
+  std::vector<double> gameReturns(static_cast<size_t>(numGames), 0.0);
+  std::vector<uint64_t> gameSteps(static_cast<size_t>(numGames), 0);
+  std::vector<uint64_t> gameTb2(static_cast<size_t>(numGames), 0);
+  std::vector<uint64_t> gameMacroExits(static_cast<size_t>(numGames), 0);
+  std::vector<uint64_t> gameMacroRe(static_cast<size_t>(numGames), 0);
+  std::atomic<int> nextG{0};
+
+  pool.run([&](int /*tid*/) {
+    PlacementList pl1;
+    PlacementList pl2;
+    auto getRow = [&](uint32_t cid, double outRow[NUM_PIECES]) noexcept {
+      float rowF[NUM_PIECES];
+      tb.copyValuesAt(cid, rowF);
+      for (int c = 0; c < NUM_PIECES; ++c) {
+        outRow[c] = static_cast<double>(rowF[c]);
+      }
+    };
+    auto evalMacro = [&](const macro::MacroEdge &e, int nextP) noexcept {
+      return macro::evalMacroEdgeOnTheFly(e, nextP, layers, tb, discPow, transProb, disc,
+                                          macroMargin);
+    };
+    while (true) {
+      const int g = nextG.fetch_add(1, std::memory_order_relaxed);
+      if (g >= numGames) {
+        break;
+      }
+      Rng rng(seed + static_cast<uint64_t>(g) * 1009ULL);
+      int curP = rng.sampleOpeningPiece(rngMode);
+      int nextP = rng.sampleNextPiece(rngMode, curP);
+      uint32_t curCid = emptyBoardId;
+      double total = 0.0;
+      double curDisc = 1.0;
+      uint64_t steps = 0;
+      uint64_t tb2Count = 0;
+      uint64_t mExits = 0;
+      uint64_t mRe = 0;
+
+      while (steps < maxStepsU64 && curDisc >= 1e-12) {
+        const Board20 board = Board20::fromKey(tb.keyAt(curCid));
+        const ClosedMdpCoreChoice20 ch = chooseClosedMdpCoreAction20(
+            curCid, board, curP, nextP, gravity, inputSpeed, coreIndex, graph, transProb, disc,
+            allOutOnly, getRow, evalMacro, pl1, pl2);
+        if (ch.kind == ClosedMdpCoreChoice20::Kind::None) {
+          break;
+        }
+        if (ch.kind == ClosedMdpCoreChoice20::Kind::InCore) {
+          ++steps;
+          total += curDisc * REWARD_NORM_TETRIS[ch.lc1];
+          curDisc *= disc.f[ch.lc1];
+          curCid = ch.targetBoardId;
+          curP = nextP;
+          nextP = rng.sampleNextPiece(rngMode, curP);
+        } else if (ch.kind == ClosedMdpCoreChoice20::Kind::Tb2) {
+          steps += 2;
+          ++tb2Count;
+          total +=
+              curDisc * (REWARD_NORM_TETRIS[ch.lc1] + disc.f[ch.lc1] * REWARD_NORM_TETRIS[ch.lc2]);
+          curDisc *= disc.f[ch.lc1] * disc.f[ch.lc2];
+          curCid = ch.targetBoardId;
+          curP = rng.sampleNextPiece(rngMode, nextP);
+          nextP = rng.sampleNextPiece(rngMode, curP);
+        } else if (ch.kind == ClosedMdpCoreChoice20::Kind::MacroExit) {
+          const macro::MacroEdge &e = graph.edges[ch.macroEdgeIdx];
+          steps += 2;
+          ++mExits;
+          total +=
+              curDisc * (REWARD_NORM_TETRIS[e.lc1] + disc.f[e.lc1] * REWARD_NORM_TETRIS[e.lc2]);
+          curDisc *= disc.f[e.lc1] * disc.f[e.lc2];
+          const int n2 = rng.sampleNextPiece(rngMode, nextP);
+          const size_t layerIdx =
+              (numLayers == 1) ? 0 : static_cast<size_t>(rng.nextU64() % numLayers);
+          const macro::MacroEndpoint12 &ep = layers[layerIdx]->at(e.macroId, n2);
+          total += curDisc * static_cast<double>(ep.statDiscReward);
+          steps += ep.dPieces();
+          if (!ep.isReentered()) {
+            break;
+          }
+          ++mRe;
+          curDisc *= discPow.stepDisc(ep.dLines(), ep.dPieces());
+          curCid = ep.reentryBoardId;
+          curP = ep.reentryCurPiece();
+          nextP = rng.sampleNextPiece(rngMode, curP);
+        } else {
+          ++steps;
+          total += curDisc * ch.bestQ;
+          break;
+        }
+      }
+
+      gameReturns[static_cast<size_t>(g)] = total;
+      gameSteps[static_cast<size_t>(g)] = steps;
+      gameTb2[static_cast<size_t>(g)] = tb2Count;
+      gameMacroExits[static_cast<size_t>(g)] = mExits;
+      gameMacroRe[static_cast<size_t>(g)] = mRe;
+    }
+  });
+
+  double sum = 0.0;
+  uint64_t sumSteps = 0;
+  uint64_t sumTb2 = 0;
+  uint64_t sumExits = 0;
+  uint64_t sumRe = 0;
+  for (int g = 0; g < numGames; ++g) {
+    sum += gameReturns[static_cast<size_t>(g)];
+    sumSteps += gameSteps[static_cast<size_t>(g)];
+    sumTb2 += gameTb2[static_cast<size_t>(g)];
+    sumExits += gameMacroExits[static_cast<size_t>(g)];
+    sumRe += gameMacroRe[static_cast<size_t>(g)];
+  }
+  const double dn = static_cast<double>(numGames);
+  const double mean = sum / dn;
+  double varAcc = 0.0;
+  for (double r : gameReturns) {
+    const double d = r - mean;
+    varAcc += d * d;
+  }
+  const double se = (numGames > 1) ? std::sqrt((varAcc / (dn - 1.0)) / dn) : 0.0;
+  out.numGames = numGames;
+  out.meanReturn = mean;
+  out.stdError = se;
+  out.meanSteps = static_cast<double>(sumSteps) / dn;
+  out.meanTb2Reentries = static_cast<double>(sumTb2) / dn;
+  out.meanMacroExits = static_cast<double>(sumExits) / dn;
+  out.macroReentryRate = (sumExits > 0) ? (100.0 * static_cast<double>(sumRe) / sumExits) : 100.0;
   out.zScore = (se > 1e-12 && tb.emptyBoardValue() >= 0.0)
                    ? std::abs(mean - tb.emptyBoardValue()) / se
                    : 0.0;
