@@ -36,38 +36,42 @@
 namespace {
 
 void printUsage(FILE *stream, const char *prog) {
-  fprintf(stream,
-          "Usage: %s --mode=solve|verify|bench [options]\n"
-          "Solve options (--mode=solve):\n"
-          "  --states=PATH               Sorted core state set (SRSTV002 or SRTBV003)\n"
-          "  --macro-graph=PATH          SRMAC002 macro-graph topology\n"
-          "  --macro-rollouts=P0[,P1,..] 1..32 additive SRMRO002 rollout layers\n"
-          "  --out=PATH                  Output SRMFH001 finite-horizon tablebase path\n"
-          "  --macro-allout-only=0|1     1 = Opt 1 allOut-only, 0 = Opt 2 TB-competitive (def 0)\n"
-          "  --macro-margin-teq=F        Horizon-scaled macro margin in Tetrises (default 0.05)\n"
-          "  --terminal-lines=N          Killscreen line cap (default 230, range 1..230)\n"
-          "  --slice-tol=F               VI-fallback convergence tolerance in pts (def 1e-2)\n"
-          "  --mc-games=N                Graph-Exact FH MC verification games (def 4000, 0=skip)\n"
-          "  --threads=N                 Worker threads (default auto)\n"
-          "Verify options (--mode=verify):\n"
-          "  --fh-tb=PATH                Solved SRMFH001 finite-horizon tablebase\n"
-          "  --macro-graph=PATH          Matching SRMAC002 macro-graph\n"
-          "  --macro-rollouts=P0[,P1,..] Matching SRMRO002 rollout layers\n"
-          "  --guide-nn=PATH             Stationary SRNNV001 rollout walker NN\n"
-          "  --games=N                   Live full19 games (default 200)\n"
-          "  --seed=U64                  Base RNG seed (default 30000000)\n"
-          "  --threads=N                 Worker threads (default auto)\n"
-          "Bench options (--mode=bench):\n"
-          "  --fh-tb=PATH                Solved SRMFH001 finite-horizon tablebase\n"
-          "  --nn=PATH                   Stationary SRNNV001 NN for horizon-scaled out-of-TB\n"
-          "  --out-ply=2|3               Out-of-TB search ply (default 2; 3 = selective allOut)\n"
-          "  --out-topk=N                3-ply allOut Top-K width (default 6)\n"
-          "  --out-margin=F              Mixed IN/OUT stationary-unit margin (default 0.10)\n"
-          "  --games=N                   Paired full19 games (default 200)\n"
-          "  --seed=U64                  Base RNG seed (default 30000000)\n"
-          "  --dump-games=PATH           Optional per-game TSV dump for paired A/B comparison\n"
-          "  --threads=N                 Worker threads (default auto)\n",
-          prog);
+  fprintf(
+      stream,
+      "Usage: %s --mode=solve|verify|bench [options]\n"
+      "Solve options (--mode=solve):\n"
+      "  --states=PATH               Sorted core state set (SRSTV002 or SRTBV003)\n"
+      "  --macro-graph=PATH          SRMAC002 macro-graph topology\n"
+      "  --macro-rollouts=P0[,P1,..] 1..32 additive SRMRO002 rollout layers\n"
+      "  --out=PATH                  Output SRMFH001 finite-horizon tablebase path\n"
+      "  --macro-allout-only=0|1     1 = Opt 1 allOut-only, 0 = Opt 2 TB-competitive (def 0)\n"
+      "  --macro-margin-teq=F        Horizon-scaled macro margin in Tetrises (default 0.05)\n"
+      "  --terminal-lines=N          Killscreen line cap (default 230, range 1..230)\n"
+      "  --slice-tol=F               VI-fallback convergence tolerance in pts (def 1e-2)\n"
+      "  --mc-games=N                Graph-Exact FH MC verification games (def 4000, 0=skip)\n"
+      "  --threads=N                 Worker threads (default auto)\n"
+      "Verify options (--mode=verify):\n"
+      "  --fh-tb=PATH                Solved SRMFH001 finite-horizon tablebase\n"
+      "  --macro-graph=PATH          Matching SRMAC002 macro-graph\n"
+      "  --macro-rollouts=P0[,P1,..] Matching SRMRO002 rollout layers\n"
+      "  --guide-nn=PATH             Stationary SRNNV001 rollout walker NN\n"
+      "  --games=N                   Live full19 games (default 200)\n"
+      "  --seed=U64                  Base RNG seed (default 30000000)\n"
+      "  --threads=N                 Worker threads (default auto)\n"
+      "Bench options (--mode=bench):\n"
+      "  --fh-tb=PATH                Solved SRMFH001 finite-horizon tablebase\n"
+      "  --nn=PATH                   Stationary SRNNV001 NN for horizon-scaled out-of-TB\n"
+      "  --out-ply=2|3               Out-of-TB search ply (default 2; 3 = selective allOut)\n"
+      "  --out-topk=N                3-ply allOut Top-K width (default 6)\n"
+      "  --out-margin=F              Mixed IN/OUT stationary-unit margin (default 0.10)\n"
+      "  --stat-tb=PATH              Optional stationary SRTBV003 TB for L < --fh-switch-lines\n"
+      "  --fh-switch-lines=N         Switch line count from --stat-tb to --fh-tb (default 0)\n"
+      "  --stat-out-margin=F         Runtime --out-margin for --stat-tb phase (default 0.10)\n"
+      "  --games=N                   Paired full19 games (default 200)\n"
+      "  --seed=U64                  Base RNG seed (default 30000000)\n"
+      "  --dump-games=PATH           Optional per-game TSV dump for paired A/B comparison\n"
+      "  --threads=N                 Worker threads (default auto)\n",
+      prog);
 }
 
 struct CliArgs {
@@ -79,6 +83,7 @@ struct CliArgs {
   std::string fhTbPath;
   std::string guideNnPath;
   std::string nnPath;
+  std::string statTbPath;
   std::string dumpGamesPath;
 
   bool allOutOnly = false;
@@ -91,6 +96,8 @@ struct CliArgs {
   int outPly = 2;
   int outTopK = das::NN_DEFAULT_3PLY_TOPK;
   double outMargin = 0.10;
+  int fhSwitchLines = 0;
+  double statOutMargin = 0.10;
   int numThreads = 0;
   std::unordered_set<std::string> seenFlags;
 };
@@ -937,11 +944,20 @@ int runVerifyMode(const CliArgs &args) {
 int runBenchMode(const CliArgs &args) {
   if (!requireAllowedFlags(args,
                            {"--mode", "--fh-tb", "--nn", "--out-ply", "--out-topk", "--out-margin",
-                            "--games", "--seed", "--dump-games", "--threads"})) {
+                            "--stat-tb", "--fh-switch-lines", "--stat-out-margin", "--games",
+                            "--seed", "--dump-games", "--threads"})) {
     return 1;
   }
   if (args.fhTbPath.empty() || args.nnPath.empty()) {
     fprintf(stderr, "Error: --fh-tb and --nn are required for --mode=bench\n");
+    return 1;
+  }
+  if ((args.fhSwitchLines > 0) != !args.statTbPath.empty()) {
+    fprintf(stderr, "Error: --stat-tb and --fh-switch-lines (> 0) must be provided together\n");
+    return 1;
+  }
+  if (args.seenFlags.count("--stat-out-margin") != 0U && args.statTbPath.empty()) {
+    fprintf(stderr, "Error: --stat-out-margin requires --stat-tb and --fh-switch-lines\n");
     return 1;
   }
 
@@ -949,6 +965,11 @@ int runBenchMode(const CliArgs &args) {
   das::macro::IndexedMacroFhTablebase fhTb;
   if (!fhTb.open(args.fhTbPath, &err, /*buildBloom=*/true)) {
     fprintf(stderr, "Error loading --fh-tb: %s\n", err.c_str());
+    return 1;
+  }
+  if (args.fhSwitchLines >= fhTb.terminalLines()) {
+    fprintf(stderr, "Error: --fh-switch-lines (%d) must be < terminalLines (%d)\n",
+            args.fhSwitchLines, fhTb.terminalLines());
     return 1;
   }
   das::TinyDasNet nn;
@@ -960,6 +981,35 @@ int runBenchMode(const CliArgs &args) {
     fprintf(stderr, "Error: %s\n", err.c_str());
     return 1;
   }
+
+  das::IndexedDasTablebase statTb;
+  double statGamma = 0.975;
+  das::DiscountMode statDiscMode = das::DiscountMode::PerLine;
+  const bool useStatPrefix = !args.statTbPath.empty();
+  if (useStatPrefix) {
+    das::MappedDasTablebase mapped;
+    if (!mapped.open(args.statTbPath, &err)) {
+      fprintf(stderr, "Error loading --stat-tb: %s\n", err.c_str());
+      return 1;
+    }
+    if (mapped.level() != 19
+        || mapped.inputSpeed() != fhTb.inputSpeed()
+        || mapped.rngMode() != fhTb.rngMode()) {
+      fprintf(stderr, "Error: --stat-tb regime mismatch with SRMFH001\n");
+      return 1;
+    }
+    statGamma = mapped.gamma();
+    statDiscMode = mapped.discountMode();
+    mapped.adviseSequential();
+    if (!statTb.buildFromMapped(mapped, &err)) {
+      fprintf(stderr, "Error indexing --stat-tb: %s\n", err.c_str());
+      return 1;
+    }
+    mapped.adviseDontNeed();
+  }
+  const das::NnSearchConfig20 statOutCfg =
+      (args.outPly >= 3) ? das::NnSearchConfig20::ply3(args.outTopK, das::OutPly3Trigger::AllOut)
+                         : das::NnSearchConfig20::ply2();
 
   const auto scales = das::macro::FhHybridScaleTable::build(fhTb, nn);
   const int gravity = das::GRAVITY_L19;
@@ -988,14 +1038,7 @@ int runBenchMode(const CliArgs &args) {
         int nextP = rng.sampleNextPiece(rngMode, curP);
         Full19Stats st{};
 
-        for (int step = 0; step < 4000 && st.lines < terminalLines; ++step) {
-          const int preH = boardMaxHeight(board);
-          const auto ch = das::macro::chooseHybridFhMove20(
-              board, curP, nextP, st.lines, gravity, fhTb, nn, scales, args.outMargin, rngMode,
-              args.outPly, args.outTopK, speed, &nnCache);
-          if (!ch.found) {
-            break;
-          }
+        auto applyChoice = [&](const auto &ch, int preH) {
           if (ch.chosenInTb) {
             ++st.benchDirectTbMoves;
           } else if (ch.usedAllOutFallback) {
@@ -1008,6 +1051,27 @@ int runBenchMode(const CliArgs &args) {
           }
           st.recordMove(ch.linesCleared, preH, ch.chosenInTb, terminalLines);
           board = das::Board20::fromRows(ch.afterRows);
+        };
+
+        for (int step = 0; step < 4000 && st.lines < terminalLines; ++step) {
+          const int preH = boardMaxHeight(board);
+          if (useStatPrefix && st.lines < args.fhSwitchLines) {
+            const auto ch = das::chooseHybridMove20(board, curP, nextP, gravity, statGamma, &statTb,
+                                                    &nn, args.statOutMargin, rngMode, statOutCfg,
+                                                    statDiscMode, speed);
+            if (!ch.found) {
+              break;
+            }
+            applyChoice(ch, preH);
+          } else {
+            const auto ch = das::macro::chooseHybridFhMove20(
+                board, curP, nextP, st.lines, gravity, fhTb, nn, scales, args.outMargin, rngMode,
+                args.outPly, args.outTopK, speed, &nnCache);
+            if (!ch.found) {
+              break;
+            }
+            applyChoice(ch, preH);
+          }
           if (st.lines >= terminalLines) {
             break;
           }
@@ -1024,8 +1088,26 @@ int runBenchMode(const CliArgs &args) {
   const double wallSec =
       std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
 
-  char tag[256];
-  if (args.outPly >= 3) {
+  char tag[320];
+  if (useStatPrefix) {
+    if (args.outPly >= 3) {
+      std::snprintf(tag, sizeof(tag),
+                    "BENCH_STITCHED mode=full19 speed=%s games=%d seed=%llu rng=%s goal=%d sw=%d "
+                    "statM=%.2f fhM=%.2f ply=3[allout,k=%d] threads=%d",
+                    das::inputSpeedName(speed), args.games,
+                    static_cast<unsigned long long>(args.seed), das::rngModeName(rngMode),
+                    terminalLines, args.fhSwitchLines, args.statOutMargin, args.outMargin,
+                    args.outTopK, args.numThreads);
+    } else {
+      std::snprintf(tag, sizeof(tag),
+                    "BENCH_STITCHED mode=full19 speed=%s games=%d seed=%llu rng=%s goal=%d sw=%d "
+                    "statM=%.2f fhM=%.2f ply=2 threads=%d",
+                    das::inputSpeedName(speed), args.games,
+                    static_cast<unsigned long long>(args.seed), das::rngModeName(rngMode),
+                    terminalLines, args.fhSwitchLines, args.statOutMargin, args.outMargin,
+                    args.numThreads);
+    }
+  } else if (args.outPly >= 3) {
     std::snprintf(tag, sizeof(tag),
                   "BENCH_FH mode=full19 speed=%s games=%d seed=%llu rng=%s goal=%d m=%.2f "
                   "ply=3[allout,k=%d] fh_tb=SRMFH001 threads=%d",
@@ -1157,6 +1239,32 @@ int main(int argc, char **argv) {
     if (das::cli::tryPrefix(arg, "--nn=", val)) {
       if (!das::cli::markUniqueFlag(args.seenFlags, "--nn")
           || !das::cli::parseNonEmptyPath(val, "--nn", args.nnPath)) {
+        return 1;
+      }
+      continue;
+    }
+    if (das::cli::tryPrefix(arg, "--stat-tb=", val)) {
+      if (!das::cli::markUniqueFlag(args.seenFlags, "--stat-tb")
+          || !das::cli::parseNonEmptyPath(val, "--stat-tb", args.statTbPath)) {
+        return 1;
+      }
+      continue;
+    }
+    if (das::cli::tryPrefix(arg, "--fh-switch-lines=", val)) {
+      if (!das::cli::markUniqueFlag(args.seenFlags, "--fh-switch-lines")
+          || !das::cli::parseStrictInt(val, args.fhSwitchLines)
+          || args.fhSwitchLines < 0
+          || args.fhSwitchLines >= das::macro::MACRO_FH_MAX_TERMINAL_LINES) {
+        fprintf(stderr, "Error: invalid --fh-switch-lines (expected 0..%d)\n",
+                das::macro::MACRO_FH_MAX_TERMINAL_LINES - 1);
+        return 1;
+      }
+      continue;
+    }
+    if (das::cli::tryPrefix(arg, "--stat-out-margin=", val)) {
+      if (!das::cli::markUniqueFlag(args.seenFlags, "--stat-out-margin")
+          || !das::cli::parseStrictNonNegDoubleOrInf(val, args.statOutMargin)) {
+        fprintf(stderr, "Error: invalid --stat-out-margin (expected >= 0 or inf)\n");
         return 1;
       }
       continue;

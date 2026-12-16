@@ -2280,9 +2280,15 @@ inline ClosedMdpFhCoreChoice chooseClosedMdpFhCoreAction20(
 // ============================================================================
 
 struct FhHybridScaleTable {
+  static constexpr double KINK_DEFICIT_TEQ = 0.70;
+  static constexpr double KINK_MIN_FH_FRAC = 0.25;
+
   int terminalLines = MACRO_FH_FULL19_TERMINAL_LINES;
   double statEmptyVal = 1.0;
-  std::array<double, MACRO_FH_MAX_TERMINAL_LINES> scalePts{};
+  double kinkStatVal = 0.75;
+  std::array<double, MACRO_FH_MAX_TERMINAL_LINES> emptyFhPts{};
+  std::array<double, MACRO_FH_MAX_TERMINAL_LINES> localSlopePts{};
+  std::array<double, MACRO_FH_MAX_TERMINAL_LINES> crisisSlopePts{};
   std::array<double, MACRO_FH_MAX_TERMINAL_LINES> capPts{};
 
   static FhHybridScaleTable build(const IndexedMacroFhTablebase &fhTb,
@@ -2301,8 +2307,24 @@ struct FhHybridScaleTable {
     if (!(t.statEmptyVal > 0.0)) {
       t.statEmptyVal = 1.0;
     }
+    // Two-regime physical conversion from stationary Tetris units (V_stat) to remaining FH NES
+    // points (V_FH(b, L)):
+    //   1. Healthy/burn band (V_stat >= kinkStatVal): survival ~ 1, so differences from EMPTY are
+    //      local Tetris points scaled by 1200 * (lvl(L) + 1) (never multiplied by the full 230L
+    //      horizon ratio!).
+    //   2. Crisis/survival band (0 <= V_stat < kinkStatVal): scales proportionally to 0.0 as
+    //      topout risk dominates.
+    const double kinkDelta = std::min(KINK_DEFICIT_TEQ, 0.25 * t.statEmptyVal);
+    t.kinkStatVal = t.statEmptyVal - kinkDelta;
     for (int l = 0; l < t.terminalLines; ++l) {
-      t.scalePts[static_cast<size_t>(l)] = fhTb.emptyBoardValue(l) / t.statEmptyVal;
+      const double emp = fhTb.emptyBoardValue(l);
+      const double ptsTeq = 1200.0 * static_cast<double>(full19LevelAtLines(l) + 1);
+      const double kinkFh = std::max(KINK_MIN_FH_FRAC * emp, emp - kinkDelta * ptsTeq);
+      t.emptyFhPts[static_cast<size_t>(l)] = emp;
+      t.localSlopePts[static_cast<size_t>(l)] =
+          (kinkDelta > 0.0) ? ((emp - kinkFh) / kinkDelta) : 0.0;
+      t.crisisSlopePts[static_cast<size_t>(l)] =
+          (t.kinkStatVal > 0.0) ? (kinkFh / t.kinkStatVal) : 0.0;
       t.capPts[static_cast<size_t>(l)] = full19TheoreticalMaxScore(l, t.terminalLines);
     }
     return t;
@@ -2315,8 +2337,11 @@ struct FhHybridScaleTable {
     }
     const double clampedRaw = std::max(0.0, rawStatNnVal);
     const double u = applyMargin ? std::max(0.0, clampedRaw - margin) : clampedRaw;
-    const double pts = u * scalePts[static_cast<size_t>(lines)];
-    return std::min(capPts[static_cast<size_t>(lines)], pts);
+    const size_t idx = static_cast<size_t>(lines);
+    const double pts = (u >= kinkStatVal)
+                           ? (emptyFhPts[idx] + (u - statEmptyVal) * localSlopePts[idx])
+                           : (u * crisisSlopePts[idx]);
+    return std::clamp(pts, 0.0, capPts[idx]);
   }
 };
 
@@ -2695,7 +2720,9 @@ chooseHybridFhMove20(const Board20 &board, int curPiece, int nextPiece, int line
   bool usedPly3 = false;
   if (outPly >= 3 && !anyTbGrounded && lines >= 0 && lines < scales.terminalLines) {
     const double bestPly2Q = bestQ;
-    const double slackPts = NN_3PLY_PRESCREEN_SLACK * scales.scalePts[static_cast<size_t>(lines)];
+    const size_t lIdx = static_cast<size_t>(lines);
+    const double slackPts =
+        NN_3PLY_PRESCREEN_SLACK * std::max(scales.localSlopePts[lIdx], scales.crisisSlopePts[lIdx]);
     int best3Idx = -1;
     double best3Q = -std::numeric_limits<double>::infinity();
     for (int i = 0; i < pl.count; ++i) {

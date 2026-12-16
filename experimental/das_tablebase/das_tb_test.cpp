@@ -21145,11 +21145,24 @@ TEST_CASE("MacroFh SRMFH001 solver, transitions, I/O, and hybrid move selection"
     }
   }
 
-  // 6. Hybrid 2-ply & TRUE 3-ply allOut move selector checks (including negative NN clamping,
-  //    safetyMargin = +inf, and MacroNnCache bit-exact parity).
+  // 6. Hybrid 2-ply & TRUE 3-ply allOut move selector checks (including 2-piece FH scale table
+  //    continuity/monotonicity, negative NN clamping, safetyMargin = +inf, and MacroNnCache
+  //    parity).
   const auto scales = das::macro::FhHybridScaleTable::build(loadedFh, guideNn);
   CHECK(scales.scaleOutCont(-5.0, 0, 0.0, false) == 0.0);
   CHECK(scales.scaleOutCont(std::numeric_limits<double>::quiet_NaN(), 0, 0.0, false) == 0.0);
+  CHECK(scales.scaleOutCont(scales.statEmptyVal, 0, 0.0, false)
+        == doctest::Approx(loadedFh.emptyBoardValue(0)));
+  // Continuity across the kink boundary (tight absolute check) and strict monotonicity.
+  const double vKink = scales.scaleOutCont(scales.kinkStatVal, 0, 0.0, false);
+  const double vKinkLo = scales.scaleOutCont(scales.kinkStatVal - 1e-6, 0, 0.0, false);
+  const double vKinkHi = scales.scaleOutCont(scales.kinkStatVal + 1e-6, 0, 0.0, false);
+  const double maxJump = 1e-6 * (scales.localSlopePts[0] + scales.crisisSlopePts[0]) + 1e-6;
+  CHECK(std::abs(vKinkLo - vKink) <= maxJump);
+  CHECK(std::abs(vKinkHi - vKink) <= maxJump);
+  CHECK(scales.scaleOutCont(0.5 * scales.kinkStatVal, 0, 0.0, false) < vKinkLo);
+  CHECK(scales.scaleOutCont(scales.statEmptyVal + 0.1, 0, 0.0, false)
+        >= scales.scaleOutCont(scales.statEmptyVal, 0, 0.0, false));
 
   // Build an all-out board (2 holes on row 19) whose ply-1 & ply-2 moves cannot hit our 5-board TB.
   uint16_t rowsAllOut[das::BOARD_ROWS] = {};

@@ -208,6 +208,45 @@ Doubling from **M = 7 → M = 14** (`pass0 + pass1`) cut Opt 2 (m = 0.0)'s live 
 1. **Closed-MDP beats Soft-NN at matched scale — and does so with zero NN values in the solver:** On the exact same 500k clean core, Opt 2 (m = 0.05) beat Soft-NN by **+8.9k** on 2-ply and **+9.2k mean / +10.7k median / +0.6 pp TRT** on 3-ply `allOut` (**1,417.2k**, 200/200, 90.7% TRT) — getting within **5.7k** of a 17.5× larger 8.77M Soft-NN TB! Removing Soft-NN's m = 0.30/0.45 boundary penalty eliminated boundary-tax distortion and produced strictly cleaner in-TB relative values without any OOD blowup risk.
 2. **The 500k runtime-search irony (why core size still matters for pure solving):** While the 500k Closed-MDP TB values are strong enough to drive **1,417.2k** with 3-ply `allOut`, the pure executable beam = 3 lower bound at 500k sits at **1,384.1k** — a ~33k gap caused by 500k only covering ~73% of moves (delegating ~27% of play to beam = 3). Scaling the clean core from **500k → 2M–4M** raises core hit rate from 73% → **86%–92%+**, cutting the out-of-core share ~3× and shrinking rollout lengths (~4.5–5.5 pieces). On a 48-vCPU cloud virtual machine (Hetzner CCX63, ~€1.20/hr), a full **2M–4M M = 14 solve costs only ~€3–€6 (2.5–5 hours)** — a very practical path to beating the 8.77M Soft-NN champion outright!
 3. **Lower bound vs. upper bound:** Closed-MDP strictly pushes the realizable *lower bound* upward (9.27–9.30 stationary vs. the impossible drought-free ceiling of 10.383). If we later want a formal *upper bound* bracketing optimal play from both sides, we can reuse the exact same `SRMAC002` core with an admissible optimistic exit relaxation (tightening as core size grows from 500k → 4M+).
-4. **Immediate Next Step (Phase MAC-3 — Full-Game FH L = 0 → 229 on our 500k Opt 2 Winner):**
-   - Because `SRMRO002` already stores exact undiscounted NES rewards (`rawNormReward60`) and line counts (`dLines`), we can run exact backward induction (L = 229 → 0) on our existing 500k `SRMAC002` + `pass0+1` (~15 minutes, zero new rollouts!) to measure how much exact full-game FH improves on our **1,417.2k** stationary Opt 2 (m = 0.05) winner.
-   - **Important theoretical caveat to measure in Phase MAC-3:** Fixed stationary rollouts work well across L = 0..223 (where returning to a clean stack is near-optimal and in-core backward induction captures exact 20× → 28× multiplier timing and L mod 4 parity), but are line-count-blind in the final killscreen sell-out window (L = 224..229 — for example, burning 2 singles at L = 228 instead of selling out for a killscreen Tetris). Measuring `scoreAt220` and `dScore(220→230)` in Phase MAC-3 will quantify that exact endgame gap — and if it is sizable, closing just those ~6 short sell-out slices with line-aware terminal rollouts (Two-Regime FH Closure, ~2.5–3× a stationary pass) remains completely NN-value-free.
+4. **Phase MAC-3 — Full-Game Finite-Horizon (L = 0 → 229) & Stitched Endgame Results (Completed):**
+   - Reusing the exact same 500k `SRMAC002` + `pass0+1` rollouts (M = 14) with **zero new rollouts** and **zero NN values in the Bellman equation**, `solve_macro_fh_20row` (`SRMFH001`) solved all 230 slices backward in **51–56 seconds** (exact 1-pass 201-bucket cell-count DAG dynamic programming, residual 0.0, streaming 1.61 GB to disk at ~2.3 GB peak RAM) with Graph-Exact 4,000-game FH Monte Carlo parity of **z = 0.59** (1,343,735 ± 1,682 vs. E[V_FH(0, 0)] = 1,342,736 at margin 0.0).
+
+---
+
+## 7. Phase MAC-3: Exact Full-Game Finite-Horizon (L = 0 → 229) & Stitched Endgame
+
+### Glossary
+- **Exact Cell-Count DAG Dynamic Programming:** Because every zero-line-clear move strictly increases the number of filled cells on the board (by +4 for standard placements, or +2/+3 for clipped row-0 locks), sweeping all boards within a line slice in descending order of filled cell count solves every slice to **0.0 exact residual in one pass** instead of 25–35 Value Iteration sweeps.
+- **Two-Piece FH-to-Stationary Scale Mapping:** Converts a stationary NN value (measured in discounted Tetrises) into remaining finite-horizon NES points using two physical regimes: local Tetris slope 1,200 × (level + 1) above the −0.70 kink (where survival is ~100%) and proportional survival scaling below the kink toward 0.0 (where top-out risk dominates).
+- **Stitched Stationary + FH Policy:** Uses the stationary γ = 0.975 tablebase in early/midgame (L < 210) and switches cleanly to the exact finite-horizon tablebase for the final 20 lines (L ≥ 210).
+
+### Three Key Findings From Phase MAC-3
+1. **Naive proportional NN scaling fails catastrophically on full-game FH (6.4× MAE fix):** Scaling a stationary NN by E_FH(0, L) / E_stat(0) multiplies local stack-quality differences (V_stat − V_stat(0)) by **6.0×** at L = 0 (143.7k instead of 24.0k per Tetris) and overestimates weak boards at L = 220..229 by +18k–22k, collapsing 2-ply hybrid to 1,367.6k (26.3% `hit220-229`). Measuring the empirical 500k V_FH vs. V_stat curve revealed the exact two-piece physical mapping (1,200 × (lvl + 1) above the −0.70 kink, proportional below it), cutting mapping MAE **6.4×** (11.8k → 1.9k at L = 0, 4.1k → 640 at L = 140) and jumping 2-ply hybrid by **+25.2k** immediately.
+2. **Exact FH unlocks +9.1k to +11.2k in the final 10 lines (L = 220 → 230), while undiscounted γ = 1.0 over-fears beam = 3 deaths in L = 0 → 140:**
+   - Pure NN-value-free live beam = 3 (`--mode=verify`) jumped from stationary **1,384.1k** → FH **1,391.6k ± 4.1k** (**+7.5k**, 200/200 = 100% survival, `dScore(220→230)` = +85.7k).
+   - On 3-ply `allOut`, pure full-game FH (L = 0 → 230) achieved **+9.1k to +11.2k higher `dScore(220→230)`** (+91,262 at margin 0.05 and **+93,360** at margin 0.00, pushing `avgKsEndLines` from 231.37 → **232.60** = +1.23 extra overshoot lines at 30×!), even with simple line-agnostic stationary rollouts.
+   - However, in L = 0 → 140, undiscounted γ = 1.0 priced beam = 3's 0.87% rollout death rate **6× harsher** (~11.5k pts per exit at L = 0 vs. ~2.0k under γ = 0.975), scaring the solver into extra midgame burning (`scoreAt140` 772.4k vs. 786.0k = **−13.6k**, TRT 89.4% vs. 90.7%) even though live 3-ply `allOut` has **0.0% deaths**. That left pure full-game FH at **1,409.8k–1,413.0k** vs. stationary **1,417.2k**.
+3. **Stitching Stationary midgame (L < 210) + Exact FH endgame (L ≥ 210) sets a new all-time record — beating the 8.77M Soft-NN champion on a 17.5× smaller zero-NN-value TB:**
+   - Combining Stationary Opt 2 (m = 0.05) for L < 210 (`scoreAt140` = 785,978) with Exact FH Opt 2 (margin 0.00) for L ≥ 210 (`dScore(220→230)` = +90,430, `avgKsEndLines` = 232.53) achieved **1,423,325 ± 3,358** (median **1,427,620**, **200/200 = 100.0% survival**, 90.5% TRT) — **+6,163** above 500k Stationary 1,417.2k and **+499** above the 8.77M Soft-NN champion 1,422.8k!
+
+### Phase MAC-3 `full19` Results Table (seed 30,000,000, 200 Paired Games)
+
+| Evaluator & Agent (500k Clean Core, M = 14) | Runtime m | Mean ± Std. Err. | Median | Goal (230L) | `scoreAt140` | `dScore(220→230)` | `avgKsEndLines` | TRT |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| **Live NN-Value-Free (beam = 3):** | | | | | | | | |
+| Stationary Opt 2 (m = 0.05 / m = 0.00) | — | 1,373.3k / 1,384.1k | 1,402.0k / 1,398.6k | 98.0% / 98.5% | — | — | — | 88.4% / 89.1% |
+| **Exact FH Opt 2 (mTeq = 0.05)** | — | **1,391,625 ± 4,120** | 1,396,250 | **200/200 (100%)** | 769,970 | **+85,655** | 232.21 | 88.3% |
+| Exact FH Opt 2 (mTeq = 0.00) | — | 1,389,690 ± 6,175 | **1,403,870** | 199/200 (99.5%) | 767,995 | **+86,681** | 232.34 | 88.4% |
+| **Paired 3-Ply `allOut` (k = 6, hardened NN):** | | | | | | | | |
+| Stationary Opt 2 (m = 0.05) baseline | 0.10 | 1,417,162 ± 3,388 | 1,419,250 | 200/200 (100%) | **785,978** | +82,153 | 231.37 | 90.7% |
+| Pure FH Opt 2 (mTeq = 0.05) | 0.05 | 1,409,843 ± 3,307 | 1,412,460 | 200/200 (100%) | 772,408 | +91,262 | 232.54 | 89.4% |
+| Pure FH Opt 2 (mTeq = 0.05) | 0.00 | 1,412,978 ± 3,349 | 1,413,460 | 198/200 (99.0%) | 777,729 | +91,134 | 232.52 | 89.7% |
+| Pure FH Opt 2 (mTeq = 0.00) | 0.10 | 1,401,832 ± 3,191 | 1,401,460 | 199/200 (99.5%) | 765,883 | **+93,360** | **232.60** | 88.7% |
+| Stitched Stat (L < 200) + FH m05 (L ≥ 200) | 0.10 / 0.05 | 1,421,649 ± 3,464 | 1,424,550 | 199/200 (99.5%) | 785,978 | +89,014 | 232.41 | 90.5% |
+| Stitched Stat (L < 210) + FH m05 (L ≥ 210) | 0.10 / 0.05 | 1,422,734 ± 3,382 | 1,426,940 | 199/200 (99.5%) | 785,978 | +90,124 | 232.52 | 90.5% |
+| **Stitched Stat (L < 210) + FH m00 (L ≥ 210)** | **0.10 / 0.05** | **1,423,325 ± 3,358** | **1,427,620** | **200/200 (100%)** | **785,978** | **+90,430** | **232.53** | **90.5%** |
+| *Ref: 8.77M Soft-NN Champion (`pl975_tb2_g2_9m`)* | *0.05* | *1,422,826 ± 3,037* | *1,427,300* | *200/200 (100%)* | — | — | — | *91.0%* |
+
+### Remaining Upside (Next Steps)
+- **Scaling the clean core (500k → 2M–4M):** Cuts the midgame out-of-core share ~3× and eliminates the beam = 3 death-aversion penalty in pure full-game FH while lifting `scoreAt140` and `scoreAt220` further.
+- **Two-Regime FH Endgame Rollouts (L = 224..229):** Replacing line-agnostic stationary rollouts in just the final 6 sell-out slices with short line-aware terminal rollouts remains 100% NN-value-free and unlocks exact killscreen sell-out planning even on out-of-core boards.
