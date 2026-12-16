@@ -135,16 +135,16 @@ void printUsage(FILE *stream, const char *prog) {
       "  --checkpoint-every=N          (nb only) Also checkpoint to --out every N outer iters\n"
       "                                (>= 0; default 0 = auto-checkpoint on [tb2] plateaus\n"
       "                                when --out-tb2=1, disabled otherwise)\n"
-      "  --macro-graph=PATH            (nb only) Closed-MDP SRMAC001 macro-transition graph\n"
+      "  --macro-graph=PATH            (nb only) Closed-MDP SRMAC002 macro-transition graph\n"
       "                                (strictly mutually exclusive with --boundary-nn;\n"
       "                                auto-enables --out-tb2=1)\n"
-      "  --macro-rollouts=P0[,P1,...]  (nb + --macro-graph) 1..32 additive SRMRO001 rollout "
+      "  --macro-rollouts=P0[,P1,...]  (nb + --macro-graph) 1..32 additive SRMRO002 rollout "
       "layers\n"
       "  --macro-allout-only=0|1       (nb + --macro-graph) 1 = Opt 1 allOut-only (default),\n"
       "                                0 = Opt 2 TB-competitive\n"
       "  --macro-margin=F              (nb + --macro-graph) Non-negative margin on E[V_macro]\n"
       "                                (default 0.0)\n"
-      "  --eval-macro-rollouts=P[,...] (nb + --macro-graph) Optional independent SRMRO001 layers\n"
+      "  --eval-macro-rollouts=P[,...] (nb + --macro-graph) Optional independent SRMRO002 layers\n"
       "                                for Double-Q split-sample fixed-policy evaluation\n"
       "  --boundary-allow-cross-level  (nnb only) Allow level mismatch instead of erroring;\n"
       "                                boundary keeps its trained gravity; needs\n"
@@ -1064,10 +1064,10 @@ int main(int argc, char **argv) {
       fprintf(stderr, "Error loading --macro-graph: %s\n", err.c_str());
       return 1;
     }
-    // solve_20row only needs CSR edges (never macroKeys); release immediately to save RAM.
-    macroGraph.releaseMacroKeys();
+    // solve_20row only needs CSR edges (never macroBoards); release immediately to save RAM.
+    macroGraph.releaseMacroBoards();
     if (!speedResolver.checkOrAdopt(static_cast<das::InputSpeed>(macroGraph.header.inputSpeed),
-                                    "--macro-graph (SRMAC001)")) {
+                                    "--macro-graph (SRMAC002)")) {
       return 1;
     }
   }

@@ -19,6 +19,7 @@
 #include <functional>
 #include <limits>
 #include <memory>
+#include <new>
 #include <string>
 #include <string_view>
 #include <type_traits>
@@ -304,8 +305,12 @@ class OutTb2Cache20 {
 public:
   static constexpr size_t NUM_SLOTS = 262144; // 28 MiB/worker
   static constexpr size_t MASK = NUM_SLOTS - 1;
+  static constexpr size_t RAW_SLOTS = 16384; // ~2 MiB/worker, lazily allocated on first !fitsKey
+  static constexpr size_t RAW_MASK = RAW_SLOTS - 1;
   static_assert(NUM_SLOTS > 0 && (NUM_SLOTS & (NUM_SLOTS - 1)) == 0,
                 "OutTb2Cache20::NUM_SLOTS must be a power of two");
+  static_assert(RAW_SLOTS > 0 && (RAW_SLOTS & (RAW_SLOTS - 1)) == 0,
+                "OutTb2Cache20::RAW_SLOTS must be a power of two");
 
   struct Result {
     double bestQ2[NUM_PIECES] = {};
@@ -318,11 +323,22 @@ public:
     Result res{};
   };
 
+  struct RawEntry {
+    RawBoard25 board{};
+    uint8_t occupied = 0U;
+    Result res{};
+  };
+
   OutTb2Cache20() : slots_(NUM_SLOTS) {}
 
   void clear() noexcept {
     for (auto &e : slots_) {
       e.key = EMPTY_KEY;
+    }
+    if (rawSlots_) {
+      for (size_t i = 0; i < RAW_SLOTS; ++i) {
+        rawSlots_[i].occupied = 0U;
+      }
     }
   }
 
@@ -341,8 +357,39 @@ public:
     e.res = res;
   }
 
+  bool lookupRaw(const RawBoard25 &board, Result &out) const noexcept {
+    if (!rawSlots_) {
+      return false;
+    }
+    const RawEntry &e = rawSlots_[static_cast<size_t>(hashRawBoard25(board)) & RAW_MASK];
+    if (e.occupied == 0U || e.board != board) {
+      return false;
+    }
+    out = e.res;
+    return true;
+  }
+
+  void storeRaw(const RawBoard25 &board, const Result &res) noexcept {
+    if (!rawSlots_) {
+      if (rawAllocFailed_) {
+        return;
+      }
+      rawSlots_.reset(new (std::nothrow) RawEntry[RAW_SLOTS]());
+      if (!rawSlots_) {
+        rawAllocFailed_ = true;
+        return;
+      }
+    }
+    RawEntry &e = rawSlots_[static_cast<size_t>(hashRawBoard25(board)) & RAW_MASK];
+    e.board = board;
+    e.occupied = 1U;
+    e.res = res;
+  }
+
 private:
   std::vector<Entry> slots_;
+  std::unique_ptr<RawEntry[]> rawSlots_;
+  bool rawAllocFailed_ = false;
 };
 
 // Precomputed 16-byte-aligned vertical column spans for each (piece, rotation) used by
@@ -425,6 +472,17 @@ struct BoardSurfHoles20 {
       s >>= 5;
     }
     numHoles = static_cast<int>((k.lo >> 50) & 0xFULL);
+  }
+
+  void initFromBoard(const Board20 &b) noexcept {
+    uint64_t surf = 0;
+    for (int c = 0; c < BOARD_WIDTH; ++c) {
+      const uint64_t h = static_cast<uint64_t>(b.surface[c]);
+      surf |= h << (c * 5);
+      topRow[c] = static_cast<uint8_t>(BOARD_ROWS - b.surface[c]);
+    }
+    surfBits50 = surf;
+    numHoles = static_cast<int>(b.numHoles);
   }
 };
 
@@ -569,13 +627,29 @@ forEachBloomFilteredPlacement20(const Board20 &board, const BoardSurfHoles20 &ba
   }
 }
 
+// Exact necessary condition for a single tetromino placement on `b` to reach a BoardKey-encodable
+// (<= 9 holes) board: either numHoles <= 13 (tucking up to 4 cells with lc == 0 can reach <= 9),
+// or at least one row has >= 6 filled cells so a 4-cell tetromino can complete a line clear.
+inline bool canPly2ReachFitsKey(const Board20 &b) noexcept {
+  if (static_cast<int>(b.numHoles) <= KEY_MAX_HOLES + 4) {
+    return true;
+  }
+  const uint16_t *rows = b.rows();
+  for (int r = static_cast<int>(b.topNonEmptyRow); r < BOARD_ROWS; ++r) {
+    if (__builtin_popcount(static_cast<uint32_t>(rows[r]) & FULL_ROW_MASK) >= 6) {
+      return true;
+    }
+  }
+  return false;
+}
+
 // Computes exact best ply-2 in-TB re-entry for every nextPiece n in [0..6] from an out-of-TB
-// board `afterRows` (with pre-encoded `afterKey`). Pure deterministic function of
-// (afterRows, index, vCur). Uses a 6-deep prefetch ring buffer over the cache-resident
-// (surface, numHoles) Bloom filter to reject ~99% of misses before encoding full keys or probing
-// FlatBoardIndex, preserving exact placement order for bit-identical tie breaking across threads.
-inline void evalOutTb2ForBoard20(const uint16_t afterRows[BOARD_ROWS], BoardKey afterKey,
-                                 int gravity, InputSpeed inputSpeed, const FlatBoardIndex &index,
+// board `afterRows`. Pure deterministic function of (afterRows, index, vCur). Uses a 6-deep
+// prefetch ring buffer over the cache-resident (surface, numHoles) Bloom filter to reject ~99% of
+// misses before encoding full keys or probing FlatBoardIndex, preserving exact placement order for
+// bit-identical tie breaking across threads.
+inline void evalOutTb2ForBoard20(const uint16_t afterRows[BOARD_ROWS], int gravity,
+                                 InputSpeed inputSpeed, const FlatBoardIndex &index,
                                  const double *vCurPtr, const TransitionProbMatrix &transProb,
                                  const StepDiscountTable20 &disc, PlacementList &pl2,
                                  OutTb2Cache20::Result &out) noexcept {
@@ -585,9 +659,12 @@ inline void evalOutTb2ForBoard20(const uint16_t afterRows[BOARD_ROWS], BoardKey 
     out.bestLc2[n] = 0;
   }
   const Board20 bAfter = Board20::fromRows(afterRows);
+  if (!canPly2ReachFitsKey(bAfter)) {
+    return;
+  }
   const TuckSetupInfo tucksAfter = computeTuckSetupInfo(bAfter);
   BoardSurfHoles20 baseAfter{};
-  baseAfter.init(afterKey);
+  baseAfter.initFromBoard(bAfter);
   uint16_t after2[BOARD_ROWS];
 
   for (int n = 0; n < NUM_PIECES; ++n) {
@@ -1058,18 +1135,29 @@ inline double computeBellmanBackup20(
           }
         }
 
-        // 2. Exact ply-2 OUT->TB2 re-entry when enabled and refreshing.
-        if (tb2.enabled && tb2.refresh && fitsKey) {
+        // 2. Exact ply-2 OUT->TB2 re-entry when enabled and refreshing (including !fitsKey ply-1
+        // overhangs that re-enter the TB after nextPiece clears or tucks under the overhang).
+        if (tb2.enabled && tb2.refresh) {
           assert(tb2.pl2 != nullptr);
           bool tb2Hit = false;
+          RawBoard25 afterRaw{};
           if (tb2.cache != nullptr) {
-            tb2Hit = tb2.cache->lookup(afterKey, tb2Res);
+            if (fitsKey) {
+              tb2Hit = tb2.cache->lookup(afterKey, tb2Res);
+            } else {
+              afterRaw = encodeRawBoard25(afterRows);
+              tb2Hit = tb2.cache->lookupRaw(afterRaw, tb2Res);
+            }
           }
           if (!tb2Hit) {
-            evalOutTb2ForBoard20(afterRows, afterKey, gravity, inputSpeed, index, vCurPtr,
-                                 transProb, disc, *tb2.pl2, tb2Res);
+            evalOutTb2ForBoard20(afterRows, gravity, inputSpeed, index, vCurPtr, transProb, disc,
+                                 *tb2.pl2, tb2Res);
             if (tb2.cache != nullptr) {
-              tb2.cache->store(afterKey, tb2Res);
+              if (fitsKey) {
+                tb2.cache->store(afterKey, tb2Res);
+              } else {
+                tb2.cache->storeRaw(afterRaw, tb2Res);
+              }
             }
           }
           const double dFac = disc.f[lc];
@@ -1956,28 +2044,28 @@ inline SolveResult20 solve20MPI(const std::vector<BoardKey> &sortedKeys, const S
       return res;
     }
     if (macroCtx->layers.empty() || macroCtx->layers.size() > macro::MACRO_MAX_ROLLOUT_LAYERS) {
-      res.error = "Closed-MDP macro mode requires 1..32 SRMRO001 rollout layers";
+      res.error = "Closed-MDP macro mode requires 1..32 SRMRO002 rollout layers";
       return res;
     }
     if (macroCtx->evalLayers.size() > macro::MACRO_MAX_ROLLOUT_LAYERS) {
-      res.error = "Closed-MDP macro mode accepts at most 32 eval SRMRO001 rollout layers";
+      res.error = "Closed-MDP macro mode accepts at most 32 eval SRMRO002 rollout layers";
       return res;
     }
     if (macroCtx->graph->numCoreBoards() != n) {
-      res.error = "SRMAC001 numCoreBoards does not match input state count";
+      res.error = "SRMAC002 numCoreBoards does not match input state count";
       return res;
     }
     if (macro::computeCoreKeysHash64(sortedKeys) != macroCtx->graph->header.coreStateHash64) {
-      res.error = "SRMAC001 coreStateHash64 does not match input sorted keys";
+      res.error = "SRMAC002 coreStateHash64 does not match input sorted keys";
       return res;
     }
     if (macroCtx->graph->numEdges() > static_cast<size_t>(ACTION_MACRO_EDGE_MASK)) {
-      res.error = "SRMAC001 edge count exceeds 31-bit packed policy action capacity";
+      res.error = "SRMAC002 edge count exceeds 31-bit packed policy action capacity";
       return res;
     }
     if (!macroCtx->allOutOnly
         && (macroCtx->graph->header.flags & macro::MACRO_GRAPH_FLAG_DUAL_OPT2) == 0U) {
-      res.error = "Opt 2 (--macro-allout-only=0) requires an SRMAC001 built with --include-opt2=1";
+      res.error = "Opt 2 (--macro-allout-only=0) requires an SRMAC002 built with --include-opt2=1";
       return res;
     }
     const macro::MacroRolloutLayer *refLayer = nullptr;
@@ -1988,7 +2076,7 @@ inline SolveResult20 solve20MPI(const std::vector<BoardKey> &sortedKeys, const S
                                                  cfg.inputSpeed, cfg.rngMode, cfg.gamma,
                                                  cfg.discountMode, &res.error)) {
         if (res.error.empty()) {
-          res.error = "Null or incomplete SRMRO001 rollout layer";
+          res.error = "Null or incomplete SRMRO002 rollout layer";
         }
         return res;
       }
@@ -2006,7 +2094,7 @@ inline SolveResult20 solve20MPI(const std::vector<BoardKey> &sortedKeys, const S
                                                  cfg.discountMode, &res.error)
           || !macro::validateRolloutLayerConsistency(*refLayer, *layer, &res.error)) {
         if (res.error.empty()) {
-          res.error = "Null or incomplete eval SRMRO001 rollout layer";
+          res.error = "Null or incomplete eval SRMRO002 rollout layer";
         }
         return res;
       }
@@ -2525,6 +2613,9 @@ evalSoftMcOutTb2ForPiece20(const uint16_t afterRows[BOARD_ROWS], BoardKey afterK
     return res;
   }
   const Board20 bAfter = Board20::fromRows(afterRows);
+  if (!canPly2ReachFitsKey(bAfter)) {
+    return res;
+  }
   const TuckSetupInfo tucksAfter = computeTuckSetupInfo(bAfter);
   findPlacements(bAfter, tucksAfter, nextP, gravity, pl2, inputSpeed);
   const auto &probs2 = transProb[static_cast<size_t>(nextP)];
@@ -2642,7 +2733,7 @@ evaluateSoftBoundaryMC20(const TbType &tb, int numGames, uint64_t seed, int numT
                                    ? std::max(0, std::min(static_cast<int>(board.topNonEmptyRow),
                                                           static_cast<int>(p.y)))
                                    : 0;
-          BoardKey afterKey;
+          BoardKey afterKey{};
           const bool fitsKey = encodeBoardKey(afterRows, afterKey, startRow);
           float vNextPiece = 0.0f;
           const bool inTb = fitsKey && tb.lookupPiece(afterKey, nextP, vNextPiece);
@@ -2678,10 +2769,10 @@ evaluateSoftBoundaryMC20(const TbType &tb, int numGames, uint64_t seed, int numT
               }
             }
 
-            if (enableOutTb2 && fitsKey) {
+            if (enableOutTb2) {
               const detail::SoftMcTb2Result20 tb2Res = detail::evalSoftMcOutTb2ForPiece20(
                   afterRows, afterKey, nextP, gravity, inputSpeed, tb, transProb, disc, pl2,
-                  mcTb2Cache.get());
+                  fitsKey ? mcTb2Cache.get() : nullptr);
               if (tb2Res.found) {
                 const double qTotal = rew + disc.f[lc] * tb2Res.bestQ2;
                 if (!haveBestTb2 || qTotal > bestTb2Q) {
@@ -2858,12 +2949,12 @@ inline ClosedMdpCoreChoice20 chooseClosedMdpCoreAction20(
         bestOutLc = lc1;
         std::memcpy(bestOutRows, afterRows, sizeof(afterRows));
       }
-      if (fits1) {
-        const Board20 b1 = Board20::fromRows(afterRows);
+      const Board20 b1 = Board20::fromRows(afterRows);
+      if (detail::canPly2ReachFitsKey(b1)) {
         const TuckSetupInfo t2 = computeTuckSetupInfo(b1);
         findPlacements(b1, t2, nextP, gravity, pl2, inputSpeed);
         detail::BoardSurfHoles20 surf1{};
-        surf1.init(k1);
+        surf1.initFromBoard(b1);
         for (int j = 0; j < pl2.count; ++j) {
           const CompactPlacement &p2 = pl2.data[j];
           uint64_t sh54 = 0;
@@ -2964,7 +3055,7 @@ struct MacroGraphMcResult20 {
 };
 
 // Graph-exact Closed-MDP Monte Carlo verifier: plays the solved TB's greedy policy on core boards
-// (ply-1 in-core, ply-2 OUT->TB2, and MacroEdges), sampling one of the loaded SRMRO001 layers
+// (ply-1 in-core, ply-2 OUT->TB2, and MacroEdges), sampling one of the loaded SRMRO002 layers
 // uniformly at random on each MacroEdge transition and continuing inside the TB upon re-entry.
 // Evaluates macro edges on-the-fly directly from mmap-backed tb + layers (zero vCur/vMacroEp RAM).
 // When macroMargin == 0.0, E[meanReturn] == E[V_closed(0)] identically.

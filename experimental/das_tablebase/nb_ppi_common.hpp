@@ -78,6 +78,20 @@ inline std::string formatHexBoardKey(BoardKey k) {
   return std::string(buf, 32);
 }
 
+// Parses either a 32-char hex BoardKey (<= 9 holes) or a 50-char hex RawBoard25 (any board)
+// into validated 20-row bitmasks.
+inline bool parseHexBoardToRows(const std::string &hex, uint16_t outRows[BOARD_ROWS]) noexcept {
+  if (hex.size() == 32) {
+    BoardKey k{};
+    return parseHexBoardKey(hex, k) && decodeAndValidateBoardKey(k, outRows);
+  }
+  if (hex.size() == 50) {
+    RawBoard25 rb{};
+    return parseHexRawBoard25(hex, rb) && decodeAndValidateRawBoard25(rb, outRows);
+  }
+  return false;
+}
+
 // Percent-escapes control/tab/space/% characters so file paths safely round-trip inside
 // tab-delimited provenance headers.
 inline std::string escapeProvenanceValue(const std::string &s) {

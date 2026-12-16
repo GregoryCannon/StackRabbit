@@ -3,6 +3,10 @@
 
 #include <cassert>
 #include <cstdint>
+#include <cstring>
+#include <string>
+#include <string_view>
+#include <type_traits>
 
 namespace das {
 
@@ -281,6 +285,138 @@ inline bool decodeAndValidateBoardKey(BoardKey key, uint16_t outRows[BOARD_ROWS]
 inline bool isValidBoardKey(BoardKey key) noexcept {
   uint16_t rows[BOARD_ROWS];
   return decodeAndValidateBoardKey(key, rows);
+}
+
+// Lossless 25-byte (200-bit) packed representation of ANY 20x10 Tetris board (0..190 holes).
+// Layout: 5 little-endian 40-bit groups, each packing 4 consecutive 10-bit rows
+// (rows[4*g + 0] in bits 0..9, ..., rows[4*g + 3] in bits 30..39).
+struct RawBoard25 {
+  uint8_t bytes[25] = {};
+
+  bool operator==(const RawBoard25 &o) const noexcept {
+    return std::memcmp(bytes, o.bytes, sizeof(bytes)) == 0;
+  }
+  bool operator!=(const RawBoard25 &o) const noexcept { return !(*this == o); }
+  bool operator<(const RawBoard25 &o) const noexcept {
+    return std::memcmp(bytes, o.bytes, sizeof(bytes)) < 0;
+  }
+};
+static_assert(sizeof(RawBoard25) == 25, "RawBoard25 must be exactly 25 bytes");
+static_assert(std::is_trivially_copyable_v<RawBoard25>);
+
+template <typename RowT> inline RawBoard25 encodeRawBoard25(const RowT rows[BOARD_ROWS]) noexcept {
+  RawBoard25 out{};
+  for (int g = 0; g < 5; ++g) {
+    const int r0 = g * 4;
+    const uint64_t v = (static_cast<uint64_t>(rows[r0]) & FULL_ROW_MASK)
+                       | ((static_cast<uint64_t>(rows[r0 + 1]) & FULL_ROW_MASK) << 10)
+                       | ((static_cast<uint64_t>(rows[r0 + 2]) & FULL_ROW_MASK) << 20)
+                       | ((static_cast<uint64_t>(rows[r0 + 3]) & FULL_ROW_MASK) << 30);
+    for (int k = 0; k < 5; ++k) {
+      out.bytes[g * 5 + k] = static_cast<uint8_t>((v >> (k * 8)) & 0xFFULL);
+    }
+  }
+  return out;
+}
+
+template <typename RowT>
+inline void decodeRawBoard25(const RawBoard25 &rb, RowT outRows[BOARD_ROWS]) noexcept {
+  for (int g = 0; g < 5; ++g) {
+    uint64_t v = 0;
+    for (int k = 0; k < 5; ++k) {
+      v |= static_cast<uint64_t>(rb.bytes[g * 5 + k]) << (k * 8);
+    }
+    const int r0 = g * 4;
+    outRows[r0 + 0] = static_cast<RowT>(v & FULL_ROW_MASK);
+    outRows[r0 + 1] = static_cast<RowT>((v >> 10) & FULL_ROW_MASK);
+    outRows[r0 + 2] = static_cast<RowT>((v >> 20) & FULL_ROW_MASK);
+    outRows[r0 + 3] = static_cast<RowT>((v >> 30) & FULL_ROW_MASK);
+  }
+}
+
+inline bool decodeAndValidateRawBoard25(const RawBoard25 &rb,
+                                        uint16_t outRows[BOARD_ROWS]) noexcept {
+  decodeRawBoard25(rb, outRows);
+  for (int r = 0; r < BOARD_ROWS; ++r) {
+    if (outRows[r] == FULL_ROW_MASK) {
+      return false;
+    }
+  }
+  return true;
+}
+
+inline bool isValidRawBoard25(const RawBoard25 &rb) noexcept {
+  uint16_t rows[BOARD_ROWS];
+  return decodeAndValidateRawBoard25(rb, rows);
+}
+
+inline uint64_t hashRawBoard25(const RawBoard25 &rb) noexcept {
+  uint64_t w0 = 0, w1 = 0, w2 = 0;
+  std::memcpy(&w0, rb.bytes + 0, 8);
+  std::memcpy(&w1, rb.bytes + 8, 8);
+  std::memcpy(&w2, rb.bytes + 16, 8);
+  const uint64_t tail = static_cast<uint64_t>(rb.bytes[24]);
+  uint64_t h = detail::wymix(w0 ^ 0xA0761D6478BD642FULL, w1 ^ 0xE7037ED1A0B428DBULL);
+  h = detail::wymix(h ^ w2, (tail + 0x8EBC6AF09C88C6E3ULL) ^ 0x589965CC75374CC3ULL);
+  return h;
+}
+
+inline std::string formatHexRawBoard25(const RawBoard25 &rb) {
+  static constexpr char kHex[] = "0123456789abcdef";
+  std::string s(50, '0');
+  for (size_t i = 0; i < 25; ++i) {
+    s[i * 2 + 0] = kHex[(rb.bytes[i] >> 4) & 0xFU];
+    s[i * 2 + 1] = kHex[rb.bytes[i] & 0xFU];
+  }
+  return s;
+}
+
+inline bool parseHexRawBoard25(std::string_view hex, RawBoard25 &out) noexcept {
+  if (hex.size() != 50) {
+    return false;
+  }
+  auto nib = [](char ch) noexcept -> int {
+    if (ch >= '0' && ch <= '9')
+      return ch - '0';
+    if (ch >= 'a' && ch <= 'f')
+      return 10 + (ch - 'a');
+    if (ch >= 'A' && ch <= 'F')
+      return 10 + (ch - 'A');
+    return -1;
+  };
+  for (size_t i = 0; i < 25; ++i) {
+    const int hi = nib(hex[i * 2 + 0]);
+    const int lo = nib(hex[i * 2 + 1]);
+    if (hi < 0 || lo < 0) {
+      return false;
+    }
+    out.bytes[i] = static_cast<uint8_t>((hi << 4) | lo);
+  }
+  return true;
+}
+
+// Counts total holes (empty cells under a filled cell) and contiguous vertical hole runs.
+inline int countVerticalHoleRuns(const uint16_t rows[BOARD_ROWS], int &outTotalHoles,
+                                 int &outMaxH) noexcept {
+  int totalHoles = 0;
+  int holeRuns = 0;
+  int maxH = 0;
+  uint32_t covered = 0U;
+  uint32_t prevHoles = 0U;
+  for (int r = 0; r < BOARD_ROWS; ++r) {
+    const uint32_t row = static_cast<uint32_t>(rows[r]) & FULL_ROW_MASK;
+    if (row != 0U && maxH == 0) {
+      maxH = BOARD_ROWS - r;
+    }
+    const uint32_t holes = (~row) & covered;
+    totalHoles += __builtin_popcount(holes);
+    holeRuns += __builtin_popcount(holes & ~prevHoles);
+    prevHoles = holes;
+    covered |= row;
+  }
+  outTotalHoles = totalHoles;
+  outMaxH = maxH;
+  return holeRuns;
 }
 
 } // namespace das

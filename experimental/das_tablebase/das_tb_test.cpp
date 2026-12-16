@@ -19840,7 +19840,7 @@ TEST_CASE("runNbPlayoutEpisodeMultiGamma matches single-gamma bit-accurately and
         == 0);
 }
 
-TEST_CASE("MacroGraph: SRMAC001/SRMRO001 round-trip, corruption, 1T==4T, Closed-MDP MPI & MC") {
+TEST_CASE("MacroGraph: SRMAC002/SRMRO002 round-trip, corruption, 1T==4T, Closed-MDP MPI & MC") {
   struct ScopedTempDir {
     std::filesystem::path dir;
     explicit ScopedTempDir(std::filesystem::path p) : dir(std::move(p)) {
@@ -19947,7 +19947,7 @@ TEST_CASE("MacroGraph: SRMAC001/SRMRO001 round-trip, corruption, 1T==4T, Closed-
   const das::InputSpeed speed = das::InputSpeed::Hz30;
   const das::RngMode rngMode = das::RngMode::Nes;
 
-  // 1. Discover SRMAC001 in 1T and 4T and verify bit-for-bit equality (both Opt 1 and Opt 2 edges).
+  // 1. Discover SRMAC002 in 1T and 4T and verify bit-for-bit equality (both Opt 1 and Opt 2 edges).
   das::macro::MacroGraph graph1T;
   das::macro::MacroGraph graph4T;
   bool stopped = false;
@@ -19964,7 +19964,7 @@ TEST_CASE("MacroGraph: SRMAC001/SRMRO001 round-trip, corruption, 1T==4T, Closed-
   CHECK(!stopped);
   CHECK(graph1T.header.graphHash64 == graph4T.header.graphHash64);
   CHECK(graph1T.rowPtr == graph4T.rowPtr);
-  CHECK(graph1T.macroKeys == graph4T.macroKeys);
+  CHECK(graph1T.macroBoards == graph4T.macroBoards);
   REQUIRE(graph1T.edges.size() == graph4T.edges.size());
   CHECK(std::memcmp(graph1T.edges.data(), graph4T.edges.data(),
                     graph1T.edges.size() * sizeof(das::macro::MacroEdge))
@@ -19973,7 +19973,7 @@ TEST_CASE("MacroGraph: SRMAC001/SRMRO001 round-trip, corruption, 1T==4T, Closed-
   CHECK(graph1T.header.numEdges > graph1T.header.numAllOutEdges);
   CHECK(graph1T.header.numMacroNodes > 0);
 
-  // 2. SRMAC001 round-trip & hash corruption rejection.
+  // 2. SRMAC002 round-trip & hash corruption rejection.
   const std::string graphPath = (tmpDir / "tiny.mac.bin").string();
   REQUIRE(das::macro::saveMacroGraph(graphPath, graph1T, &err));
   das::macro::MacroGraph loadedGraph;
@@ -20001,8 +20001,8 @@ TEST_CASE("MacroGraph: SRMAC001/SRMRO001 round-trip, corruption, 1T==4T, Closed-
     CHECK(!badGraph.isLoaded());
   }
 
-  // 3. Build 3 independent M = 7 SRMRO001 rollout layers (pass0, pass1 for train; pass2 for
-  // Double-Q eval) using runBeam3Rollout.
+  // 3. Build 3 independent M = 7 SRMRO002 rollout layers (pass0, pass1 for train; pass2 for
+  // Double-Q eval) using runMacroRollout.
   das::FlatBoardIndex coreIndex;
   REQUIRE(coreIndex.build(coreKeys, &err, /*buildBloom=*/true));
 
@@ -20030,11 +20030,12 @@ TEST_CASE("MacroGraph: SRMAC001/SRMRO001 round-trip, corruption, 1T==4T, Closed-
 
     das::macro::Beam3RolloutScratch sc{};
     for (size_t mid = 0; mid < g.numMacroNodes(); ++mid) {
-      const das::Board20 bStart = das::Board20::fromKey(g.macroKeys[mid]);
+      uint16_t startRows[das::BOARD_ROWS];
+      das::decodeRawBoard25(g.macroBoards[mid], startRows);
       for (int n2 = 0; n2 < das::NUM_PIECES; ++n2) {
         das::Rng rng(das::macro::macroRolloutEpisodeSeed(passSeed, mid, n2));
         const int nextP = rng.sampleNextPiece(rngMode, n2);
-        const auto ro = das::macro::runBeam3Rollout(bStart.rows(), n2, nextP, coreIndex, guideNn,
+        const auto ro = das::macro::runBeam3Rollout(startRows, n2, nextP, coreIndex, guideNn,
                                                     das::GRAVITY_L19, speed, rngMode, dTab, rng,
                                                     /*hMax=*/20, /*beamWidth=*/3,
                                                     /*forceSnap=*/false, sc);
@@ -20055,7 +20056,7 @@ TEST_CASE("MacroGraph: SRMAC001/SRMRO001 round-trip, corruption, 1T==4T, Closed-
   das::macro::MacroRolloutLayer pass1 = buildPassFor(loadedGraph, 1002ULL, gamma, discMode);
   das::macro::MacroRolloutLayer pass2 = buildPassFor(loadedGraph, 1003ULL, gamma, discMode);
 
-  // SRMRO001 round-trip, partial rejection, and endpoint corruption checks.
+  // SRMRO002 round-trip, partial rejection, and endpoint corruption checks.
   {
     const std::string partialPath = (tmpDir / "partial.mro.bin").string();
     das::macro::MacroRolloutLayer partial = pass0;
@@ -20311,11 +20312,371 @@ TEST_CASE("MacroGraph: SRMAC001/SRMRO001 round-trip, corruption, 1T==4T, Closed-
     badOpt2Ctx.graph = &opt1OnlyGraph;
     CHECK(!das::solve20MPI(coreKeys, cfg, nullptr, das::NoOpBoundaryEval20{}, &badOpt2Ctx).ok);
 
-    // Mismatched guideNnHash64 across train layers must be rejected.
+    // Mismatched guideNnHash64 or crisisBeam across train layers must be rejected.
     das::macro::MacroRolloutLayer mismatchPass = pass1;
     mismatchPass.header.guideNnHash64 = GUIDE_NN_HASH ^ 1ULL;
     das::MacroClosedMdpCtx20 badConsistency = macroOpt1;
     badConsistency.layers = {&pass0, &mismatchPass};
     CHECK(!das::solve20MPI(coreKeys, cfg, nullptr, das::NoOpBoundaryEval20{}, &badConsistency).ok);
+
+    das::macro::MacroRolloutLayer mismatchCrisis = pass1;
+    mismatchCrisis.header.crisisBeam = 8U;
+    mismatchCrisis.header.crisisMinH = 12U;
+    das::MacroClosedMdpCtx20 badCrisis = macroOpt1;
+    badCrisis.layers = {&pass0, &mismatchCrisis};
+    CHECK(!das::solve20MPI(coreKeys, cfg, nullptr, das::NoOpBoundaryEval20{}, &badCrisis).ok);
+
+    // Adaptive crisisBeam/crisisMinH round-trip & invalid header rejections.
+    const std::string adaptPath = (tmpDir / "adapt.mro.bin").string();
+    REQUIRE(das::macro::saveMacroRollout(adaptPath, mismatchCrisis, &err));
+    das::macro::MacroRolloutLayer loadedAdapt;
+    REQUIRE(das::macro::loadMacroRollout(adaptPath, loadedAdapt, &err));
+    CHECK(loadedAdapt.header.crisisBeam == 8U);
+    CHECK(loadedAdapt.header.crisisMinH == 12U);
+    CHECK(loadedAdapt.policy().isAdaptive());
+
+    // Helper to patch header crisisBeam/crisisMinH directly on disk and verify load rejects it.
+    auto checkBadCrisisHdr = [&](uint16_t cBeam, uint16_t cMinH) {
+      const std::string badPath = (tmpDir / "bad_crisis.mro.bin").string();
+      std::filesystem::copy_file(adaptPath, badPath,
+                                 std::filesystem::copy_options::overwrite_existing);
+      das::macro::MacroRolloutHeader badHdr = loadedAdapt.header;
+      badHdr.crisisBeam = cBeam;
+      badHdr.crisisMinH = cMinH;
+      std::fstream f(badPath, std::ios::binary | std::ios::in | std::ios::out);
+      REQUIRE(f.is_open());
+      f.seekp(0);
+      f.write(reinterpret_cast<const char *>(&badHdr), sizeof(badHdr));
+      f.close();
+      das::macro::MacroRolloutLayer badLayer;
+      CHECK(!das::macro::loadMacroRollout(badPath, badLayer, &err));
+    };
+    checkBadCrisisHdr(0U, 12U);    // crisisBeam == 0 requires crisisMinH == 0
+    checkBadCrisisHdr(3U, 12U);    // crisisBeam <= beamWidth (3)
+    checkBadCrisisHdr(1000U, 12U); // crisisBeam > MACRO_MAX_CRISIS_BEAM
+    checkBadCrisisHdr(8U, 21U);    // crisisMinH > BOARD_ROWS
+  }
+}
+
+namespace {
+struct AfterOExitBoundary {
+  static constexpr bool enabled = true;
+  void evalRow(const uint16_t afterRows[das::BOARD_ROWS],
+               double outCont[das::NUM_PIECES]) const noexcept {
+    const bool isAfterOIExit =
+        (afterRows[12] == 0U && afterRows[13] == 0x300U && afterRows[14] == 0x3FEU);
+    const double v = isAfterOIExit ? 8.0 : 0.0;
+    for (int p = 0; p < das::NUM_PIECES; ++p) {
+      outCont[p] = v;
+    }
+  }
+};
+} // namespace
+
+TEST_CASE("RawBoard25 & non-fitsKey OUT->TB2 re-entry and macro rollout") {
+  // 1. Lossless 25-byte packing, hex parsing, hole-run counting, and validation on !fitsKey boards.
+  uint16_t bOver[das::BOARD_ROWS] = {};
+  for (int r = 10; r < das::BOARD_ROWS; ++r) {
+    bOver[r] = 0x3FEU; // cols 0..8 filled, col 9 empty
+  }
+  bOver[9] = 0x156U;
+  bOver[8] = 0x003U; // O overhanging 11-deep col 9 well
+  bOver[7] = 0x003U;
+  das::BoardKey kOver{};
+  REQUIRE(!das::encodeBoardKey(bOver, kOver));
+  int totalHoles = 0, maxH = 0;
+  CHECK(das::countVerticalHoleRuns(bOver, totalHoles, maxH) == 1);
+  CHECK(totalHoles == 11);
+  CHECK(maxH == 13);
+
+  // Multi-run board: 2 vertical runs in col 0 + 2 runs in col 5 (row 17 splits col 5) = 4 runs.
+  uint16_t bMultiRun[das::BOARD_ROWS] = {};
+  bMultiRun[19] = 0x1FFU; // col 0 empty (run 4)
+  bMultiRun[18] = 0x3EFU; // col 5 empty (run 3), col 0 filled
+  bMultiRun[17] = 0x1FFU; // col 0 empty (run 2), col 5 filled
+  bMultiRun[16] = 0x3EFU; // col 5 empty (run 1), col 0 filled
+  bMultiRun[15] = 0x210U; // covers cols 0 and 5
+  int mrHoles = 0, mrH = 0;
+  CHECK(das::countVerticalHoleRuns(bMultiRun, mrHoles, mrH) == 4);
+  CHECK(mrHoles == 4);
+  CHECK(mrH == 5);
+
+  const das::RawBoard25 rb = das::encodeRawBoard25(bOver);
+  uint16_t decRows[das::BOARD_ROWS] = {};
+  REQUIRE(das::decodeAndValidateRawBoard25(rb, decRows));
+  CHECK(std::memcmp(bOver, decRows, sizeof(bOver)) == 0);
+  const std::string hex = das::formatHexRawBoard25(rb);
+  CHECK(hex.size() == 50);
+  das::RawBoard25 parsed{};
+  REQUIRE(das::parseHexRawBoard25(hex, parsed));
+  CHECK(parsed == rb);
+  CHECK(das::hashRawBoard25(parsed) == das::hashRawBoard25(rb));
+
+  // Uppercase hex accepted; wrong length & non-hex rejected.
+  std::string upperHex = hex;
+  for (char &ch : upperHex) {
+    if (ch >= 'a' && ch <= 'f') {
+      ch = static_cast<char>(ch - 'a' + 'A');
+    }
+  }
+  REQUIRE(das::parseHexRawBoard25(upperHex, parsed));
+  CHECK(parsed == rb);
+  CHECK(!das::parseHexRawBoard25(hex.substr(0, 49), parsed));
+  std::string badHex = hex;
+  badHex[0] = 'g';
+  CHECK(!das::parseHexRawBoard25(badHex, parsed));
+
+  // Full uncleared row rejected by decodeAndValidateRawBoard25 and validateSortedRawBoards25.
+  uint16_t badFull[das::BOARD_ROWS] = {};
+  badFull[19] = das::FULL_ROW_MASK;
+  const das::RawBoard25 rbFull = das::encodeRawBoard25(badFull);
+  CHECK(!das::isValidRawBoard25(rbFull));
+  std::string err;
+  CHECK(!das::macro::validateSortedRawBoards25({rbFull}, &err));
+  CHECK(!das::macro::validateSortedRawBoards25({rb, rb}, &err));
+
+  // 2. Ply-2 OUT->TB2 re-entry through !fitsKey (>= 10-hole) ply-1 overhangs:
+  //    (a) lc2 == 1 line clear uncovering a 10-deep right well,
+  //    (b) lc2 == 0 O-piece tuck reducing 10 holes -> 8 holes (FastLc0 path),
+  //    (c) impossible >= 14-hole board with no >= 6-cell row short-circuit,
+  //    (d) OutTb2Cache20 raw-board cache hit/miss parity,
+  //    (e) end-to-end solve20MPI + chooseClosedMdpCoreAction20 where the ONLY 2-ply path to the
+  //        core target forces a !fitsKey ply-1 overhang.
+  uint16_t rowsClean10[das::BOARD_ROWS] = {};
+  for (int r = 10; r < das::BOARD_ROWS; ++r) {
+    rowsClean10[r] = 0x3FEU;
+  }
+  uint16_t rowsTuckPly1[das::BOARD_ROWS] = {};
+  rowsTuckPly1[17] = 0x3E0U; // cols 0..4 filled -> 10 empty cells on rows 18..19 (!fitsKey)
+  das::BoardKey kTmp{};
+  REQUIRE(!das::encodeBoardKey(rowsTuckPly1, kTmp));
+
+  uint16_t rowsTucked8[das::BOARD_ROWS] = {};
+  std::memcpy(rowsTucked8, rowsTuckPly1, sizeof(rowsTucked8));
+  rowsTucked8[18] = 0x030U; // O piece tucked 1 col left into cols 4..5 -> 8 holes (fitsKey!)
+  rowsTucked8[19] = 0x030U;
+  das::BoardKey kTucked8{}, kClean10{};
+  REQUIRE(das::encodeBoardKey(rowsTucked8, kTucked8));
+  REQUIRE(das::encodeBoardKey(rowsClean10, kClean10));
+
+  // Forced !fitsKey ply-1 parent: cols 2..5 filled on row 9 (0 holes, fitsKey), target board
+  // kAfterO has cols 0..1 filled on row 9 (0 holes, fitsKey). For (curP = I [0], nextP = O [1]),
+  // horizontal I cannot fit in cols 0..1 and MUST land on cols 6..9 covering col 9 (10 holes,
+  // !fitsKey), then O drops into cols 0..1 clearing row 9 to reach kAfterO!
+  uint16_t rowsParent[das::BOARD_ROWS] = {};
+  std::memcpy(rowsParent, rowsClean10, sizeof(rowsParent));
+  rowsParent[9] = 0x0F0U; // cols 2..5 filled -> 0 holes (fitsKey!)
+  uint16_t rowsAfterO[das::BOARD_ROWS] = {};
+  std::memcpy(rowsAfterO, rowsClean10, sizeof(rowsAfterO));
+  rowsAfterO[9] = 0x300U; // cols 0..1 filled (top half of O after row 9 clears) -> 0 holes
+  das::BoardKey kParent{}, kAfterO{};
+  REQUIRE(das::encodeBoardKey(rowsParent, kParent));
+  REQUIRE(das::encodeBoardKey(rowsAfterO, kAfterO));
+
+  std::vector<das::BoardKey> tinyKeys = {das::EMPTY_BOARD_KEY, kClean10, kTucked8, kParent,
+                                         kAfterO};
+  std::sort(tinyKeys.begin(), tinyKeys.end());
+  tinyKeys.erase(std::unique(tinyKeys.begin(), tinyKeys.end()), tinyKeys.end());
+  das::FlatBoardIndex idx;
+  REQUIRE(idx.build(tinyKeys, &err, /*buildBloom=*/true));
+
+  uint16_t rowsNonFitsI[das::BOARD_ROWS] = {};
+  std::memcpy(rowsNonFitsI, rowsClean10, sizeof(rowsNonFitsI));
+  rowsNonFitsI[9] = 0x03FU; // cols 0..3 empty, cols 4..9 filled -> 10 holes in col 9 (!fitsKey)
+  REQUIRE(!das::encodeBoardKey(rowsNonFitsI, kTmp));
+
+  std::vector<double> vCur(tinyKeys.size() * das::STATES_PER_BOARD, 5.0);
+  const auto transProb = das::detail::buildTransitionProbMatrix(das::RngMode::Nes);
+  const auto disc = das::StepDiscountTable20::make(0.975, das::DiscountMode::PerLine);
+  das::PlacementList pl2;
+  das::detail::OutTb2Cache20::Result tb2Res{};
+  das::detail::evalOutTb2ForBoard20(rowsNonFitsI, das::GRAVITY_L19, das::InputSpeed::Hz30, idx,
+                                    vCur.data(), transProb, disc, pl2, tb2Res);
+  const uint32_t clean10Id = idx.find(kClean10);
+  const uint32_t tucked8Id = idx.find(kTucked8);
+  const uint32_t afterOId = idx.find(kAfterO);
+  REQUIRE(clean10Id != das::INVALID_BOARD_ID);
+  REQUIRE(tucked8Id != das::INVALID_BOARD_ID);
+  REQUIRE(afterOId != das::INVALID_BOARD_ID);
+  CHECK(tb2Res.bestChild2[0] == clean10Id);
+  CHECK(tb2Res.bestLc2[0] == 1);
+  CHECK(tb2Res.bestQ2[0] > 4.0);
+
+  // lc2 == 0 tuck path: O piece (piece 1) tucked 1 col left under 10-hole overhang -> 8 holes.
+  das::detail::OutTb2Cache20::Result tb2Tuck{};
+  das::detail::evalOutTb2ForBoard20(rowsTuckPly1, das::GRAVITY_L19, das::InputSpeed::Hz30, idx,
+                                    vCur.data(), transProb, disc, pl2, tb2Tuck);
+  CHECK(tb2Tuck.bestChild2[1] == tucked8Id);
+  CHECK(tb2Tuck.bestLc2[1] == 0);
+  CHECK(tb2Tuck.bestQ2[1] > 4.0);
+
+  // Impossibility short-circuit: 15 holes with max row popcount 5 (< 6) cannot reach fitsKey in 1.
+  uint16_t rowsImpossible[das::BOARD_ROWS] = {};
+  rowsImpossible[16] = 0x3E0U; // 5 filled cells, 15 empty cells on rows 17..19 -> 15 holes
+  CHECK(!das::detail::canPly2ReachFitsKey(das::Board20::fromRows(rowsImpossible)));
+  das::detail::OutTb2Cache20::Result tb2Imp{};
+  das::detail::evalOutTb2ForBoard20(rowsImpossible, das::GRAVITY_L19, das::InputSpeed::Hz30, idx,
+                                    vCur.data(), transProb, disc, pl2, tb2Imp);
+  for (int n = 0; n < das::NUM_PIECES; ++n) {
+    CHECK(tb2Imp.bestChild2[n] == das::INVALID_BOARD_ID);
+  }
+
+  // OutTb2Cache20 raw-board cache hit/miss parity.
+  das::detail::OutTb2Cache20 tb2Cache;
+  const das::RawBoard25 rawNonFitsI = das::encodeRawBoard25(rowsNonFitsI);
+  das::detail::OutTb2Cache20::Result cachedOut{};
+  CHECK(!tb2Cache.lookupRaw(rawNonFitsI, cachedOut));
+  tb2Cache.storeRaw(rawNonFitsI, tb2Res);
+  REQUIRE(tb2Cache.lookupRaw(rawNonFitsI, cachedOut));
+  CHECK(cachedOut.bestChild2[0] == clean10Id);
+  CHECK(cachedOut.bestLc2[0] == 1);
+  CHECK(cachedOut.bestQ2[0] == doctest::Approx(tb2Res.bestQ2[0]));
+  tb2Cache.clear();
+  CHECK(!tb2Cache.lookupRaw(rawNonFitsI, cachedOut));
+
+  // End-to-end solve20MPI (--out-tb2=1 vs 0) + chooseClosedMdpCoreAction20 on kParent with (I, O):
+  // ONLY a !fitsKey ply-1 overhang (I at cols 6..9 covering col 9 -> 10 holes) lets O clear row 9
+  // and reach kAfterO. A targeted soft boundary pays 8.0 only on kAfterO's 4-line I exit (leaving
+  // rows[13] == 0x300, rows[14] == 0x3FE, unreachable from kParent on ply-1), so kAfterO's value
+  // exceeds kParent's 1.0 hard-out Tetris and forces the !fitsKey OUT->TB2 backup to win in
+  // solve20MPI.
+  {
+    AfterOExitBoundary afterOBoundary{};
+
+    das::SolveConfig20 scfg{};
+    scfg.level = 19;
+    scfg.inputSpeed = das::InputSpeed::Hz30;
+    scfg.rngMode = das::RngMode::Nes;
+    scfg.gamma = 0.975;
+    scfg.discountMode = das::DiscountMode::PerLine;
+    scfg.tolerance = 1e-6;
+    scfg.maxOuterIterations = 25;
+    scfg.numThreads = 2;
+
+    scfg.enableOutTb2 = false;
+    const auto sResOff = das::solve20MPI(tinyKeys, scfg, nullptr, afterOBoundary);
+    REQUIRE(sResOff.ok);
+    CHECK(sResOff.tb2Refreshes == 0);
+
+    scfg.enableOutTb2 = true;
+    const auto sResOn = das::solve20MPI(tinyKeys, scfg, nullptr, afterOBoundary);
+    REQUIRE(sResOn.ok);
+    CHECK(sResOn.tb2Refreshes >= 1);
+
+    const uint32_t parentId = idx.find(kParent);
+    REQUIRE(parentId != das::INVALID_BOARD_ID);
+
+    // Exact expected Q of the forced !fitsKey OUT->TB2 path (kParent, I, O) -> kAfterO using the
+    // solved sResOn values, and exact Bellman lift over enableOutTb2 = false.
+    double expAfterO = 0.0;
+    for (int n2 = 0; n2 < das::NUM_PIECES; ++n2) {
+      expAfterO += transProb[1][static_cast<size_t>(n2)]
+                   * sResOn.values[static_cast<size_t>(afterOId) * das::STATES_PER_BOARD
+                                   + static_cast<size_t>(n2)];
+    }
+    const double expectedQ_IO = das::REWARD_NORM_TETRIS[0]
+                                + disc.f[0] * (das::REWARD_NORM_TETRIS[1] + disc.f[1] * expAfterO);
+    REQUIRE(expectedQ_IO > das::REWARD_NORM_TETRIS[4] + 0.2);
+
+    const double vParentI_off =
+        sResOff.values[static_cast<size_t>(parentId) * das::STATES_PER_BOARD + 0];
+    const double vParentI_on =
+        sResOn.values[static_cast<size_t>(parentId) * das::STATES_PER_BOARD + 0];
+    CHECK(vParentI_off == doctest::Approx(das::REWARD_NORM_TETRIS[4]).epsilon(1e-5));
+    const double minExpectedLift = transProb[0][1] * (expectedQ_IO - das::REWARD_NORM_TETRIS[4]);
+    CHECK(vParentI_on >= vParentI_off + minExpectedLift - 1e-4);
+
+    // Feed sResOn.values (same gamma/disc) directly into chooseClosedMdpCoreAction20.
+    das::macro::MacroGraph emptyGraph{};
+    emptyGraph.rowPtr.assign(tinyKeys.size() + 1, 0U);
+    auto getRowSolved = [&](uint32_t cid, double outRow[das::NUM_PIECES]) noexcept {
+      for (int p = 0; p < das::NUM_PIECES; ++p) {
+        outRow[p] =
+            sResOn
+                .values[static_cast<size_t>(cid) * das::STATES_PER_BOARD + static_cast<size_t>(p)];
+      }
+    };
+    das::PlacementList pl1;
+    const auto ch = das::chooseClosedMdpCoreAction20(
+        parentId, das::Board20::fromKey(kParent), /*curP=*/0, /*nextP=*/1, das::GRAVITY_L19,
+        das::InputSpeed::Hz30, idx, emptyGraph, transProb, disc, /*allOutOnly=*/true, getRowSolved,
+        [](const das::macro::MacroEdge &, int) noexcept { return 0.0; }, pl1, pl2);
+    CHECK(ch.kind == das::ClosedMdpCoreChoice20::Kind::Tb2);
+    CHECK(ch.targetBoardId == afterOId);
+    CHECK(ch.lc1 == 0);
+    CHECK(ch.lc2 == 1);
+    CHECK(ch.bestQ == doctest::Approx(expectedQ_IO).epsilon(1e-5));
+  }
+
+  // 3. Macro rollout on !fitsKey board: direct NN evaluation (MacroNnCache raw-board parity),
+  //    adaptive crisis beam (partial & full 2-ply), and SRMAC002 discovery storing !fitsKey b''.
+  {
+    das::TinyDasNet guideNn;
+    guideNn.initRandom(/*hid1=*/32, /*hid2=*/16, das::RngMode::Nes, /*seed=*/55555ULL,
+                       das::NUM_PIECES, /*horizonNormalized=*/false, das::NN_FEATURE_VERSION_V3,
+                       das::PlayMode::NextBox, /*level=*/19U, /*fhRawPoints=*/false,
+                       das::InputSpeed::Hz30);
+    for (int p = 0; p < das::NUM_PIECES; ++p) {
+      guideNn.params[guideNn.offB3() + static_cast<size_t>(p)] = 3.0f;
+    }
+
+    // MacroNnCache::evalCachedRaw bit-identical parity against uncached forward pass.
+    das::macro::Beam3RolloutScratch sc{};
+    float directVals[das::NUM_PIECES] = {};
+    float cachedVals1[das::NUM_PIECES] = {};
+    float cachedVals2[das::NUM_PIECES] = {};
+    guideNn.evalAll(bOver, directVals);
+    sc.nnCache.evalCachedRaw(guideNn, bOver, das::GRAVITY_L19, sc.feat, cachedVals1);
+    sc.nnCache.evalCachedRaw(guideNn, bOver, das::GRAVITY_L19, sc.feat, cachedVals2);
+    for (int p = 0; p < das::NUM_PIECES; ++p) {
+      CHECK(cachedVals1[p] == directVals[p]);
+      CHECK(cachedVals2[p] == directVals[p]);
+    }
+
+    // pickMacroRolloutStep & runMacroRollout on !fitsKey board with fixed, partial crisis, and
+    // full 2-ply adaptive crisis policies.
+    const das::Board20 bOver20 = das::Board20::fromRows(bOver);
+    const auto pFixed = das::macro::MacroRolloutPolicy::fixed(3, false);
+    const auto pAdaptPart = das::macro::MacroRolloutPolicy::adaptive(3, 6, 12, false);
+    const auto pAdaptFull = das::macro::MacroRolloutPolicy::adaptive(3, 999, 12, false);
+    const auto s1 = das::macro::pickMacroRolloutStep(bOver20, 0, 1, idx, guideNn, das::GRAVITY_L19,
+                                                     das::InputSpeed::Hz30, das::RngMode::Nes, disc,
+                                                     pFixed, sc);
+    const auto s2 = das::macro::pickMacroRolloutStep(bOver20, 0, 1, idx, guideNn, das::GRAVITY_L19,
+                                                     das::InputSpeed::Hz30, das::RngMode::Nes, disc,
+                                                     pAdaptPart, sc);
+    const auto s3 = das::macro::pickMacroRolloutStep(bOver20, 0, 1, idx, guideNn, das::GRAVITY_L19,
+                                                     das::InputSpeed::Hz30, das::RngMode::Nes, disc,
+                                                     pAdaptFull, sc);
+    CHECK(s1.chosenIdx >= 0);
+    CHECK(s2.chosenIdx >= 0);
+    CHECK(s3.chosenIdx >= 0);
+
+    // On clean low board (EMPTY), adaptive crisis policy stays on beamWidth and matches fixed!
+    const das::Board20 bEmpty = das::Board20::empty();
+    const auto eFixed = das::macro::pickMacroRolloutStep(bEmpty, 0, 1, idx, guideNn,
+                                                         das::GRAVITY_L19, das::InputSpeed::Hz30,
+                                                         das::RngMode::Nes, disc, pFixed, sc);
+    const auto eAdapt = das::macro::pickMacroRolloutStep(bEmpty, 0, 1, idx, guideNn,
+                                                         das::GRAVITY_L19, das::InputSpeed::Hz30,
+                                                         das::RngMode::Nes, disc, pAdaptFull, sc);
+    CHECK(eAdapt.chosenIdx == eFixed.chosenIdx);
+
+    das::Rng roRng(7777ULL);
+    const auto ro = das::macro::runMacroRollout(bOver, 0, 1, idx, guideNn, das::GRAVITY_L19,
+                                                das::InputSpeed::Hz30, das::RngMode::Nes, disc,
+                                                roRng, /*hMax=*/10, pAdaptFull, sc);
+    CHECK((ro.reentered || ro.died || ro.timedOut));
+
+    // Discover SRMAC002 on tinyKeys (includes kClean10 + kParent where 2-piece exits can create
+    // >= 10-hole covered wells) and verify lossless round-trip.
+    das::macro::MacroGraph gNf;
+    bool stopped = false;
+    REQUIRE(das::macro::discoverMacroGraph(tinyKeys, guideNn, 0xABCDULL, 19, das::InputSpeed::Hz30,
+                                           das::RngMode::Nes, 0.975, das::DiscountMode::PerLine, 3,
+                                           true, 0.0, 2, false, nullptr, stopped, gNf, &err));
+    CHECK(!stopped);
+    CHECK(gNf.isLoaded());
+    CHECK(gNf.header.numMacroNodes > 0);
   }
 }

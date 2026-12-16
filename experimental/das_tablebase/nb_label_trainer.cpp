@@ -83,8 +83,8 @@ struct Args {
 void printUsage(FILE *f, const char *prog) {
   fprintf(
       f,
-      "Usage: %s --labels=TRAIN.tsv --out=NN.bin [options]\n"
-      "  --labels=PATH          Single-slot (board,curPiece) playout labels TSV\n"
+      "Usage: %s --labels=TRAIN.tsv[,TRAIN2.tsv,...] --out=NN.bin [options]\n"
+      "  --labels=PATH[,...]    One or more single-slot (board,curPiece) playout labels TSVs\n"
       "  --val-labels=PATH      Disjoint 7-piece val TSV (required w/o --tb; optional w/ --tb)\n"
       "  --rank=PATH            Optional walker imitation rank TSV (mutually exclusive w/ --tb)\n"
       "  --init-nn=PATH         Optional warm-start SRNNV001 net\n"
@@ -416,110 +416,144 @@ int main(int argc, char **argv) {
   std::vector<das::LabeledDecision20> train;
   long skippedA = 0;
   {
-    std::ifstream in(a.labelsPath);
-    if (!in.is_open()) {
-      fprintf(stderr, "Error: cannot open --labels %s\n", a.labelsPath.c_str());
-      return 1;
-    }
-    std::string line;
-    if (!std::getline(in, line)) {
-      fprintf(stderr, "Error: empty --labels file %s\n", a.labelsPath.c_str());
-      return 1;
-    }
-    stripTrailingCR(line);
-    if (line.find("mean_return_teq") == std::string::npos) {
-      fprintf(stderr, "Error: %s does not look like an nb_playout_labeler train TSV\n",
-              a.labelsPath.c_str());
-      return 1;
-    }
-    while (in.peek() == '#') {
-      std::getline(in, line);
-      parseProvenanceLine(line, "nb_ppi_train", prov);
-    }
-    if (!prov.valid) {
-      fprintf(stderr, "Error: missing or invalid nb_ppi_train provenance stamp in %s\n",
-              a.labelsPath.c_str());
-      return 1;
-    }
-    if (warmStart
-        && (!das::nnLevelMatches(warm, prov.level)
-            || warm.rngMode != prov.rng
-            || warm.inputSpeed != prov.speed)) {
-      fprintf(stderr, "Error: --init-nn metadata mismatches labels provenance\n");
-      return 1;
-    }
-    if (useFringeNn
-        && (!das::nnLevelMatches(fringeNn, prov.level)
-            || fringeNn.rngMode != prov.rng
-            || fringeNn.inputSpeed != prov.speed)) {
-      fprintf(stderr, "Error: --fringe-nn metadata mismatches labels provenance\n");
-      return 1;
+    std::vector<std::string> labelPaths;
+    size_t pos = 0;
+    while (pos <= a.labelsPath.size()) {
+      const size_t comma = a.labelsPath.find(',', pos);
+      const std::string tok = (comma == std::string::npos) ? a.labelsPath.substr(pos)
+                                                           : a.labelsPath.substr(pos, comma - pos);
+      if (tok.empty()) {
+        fprintf(stderr, "Error: empty path token in --labels=%s\n", a.labelsPath.c_str());
+        return 1;
+      }
+      labelPaths.push_back(tok);
+      if (comma == std::string::npos)
+        break;
+      pos = comma + 1;
     }
 
-    const int grav = (prov.level == 18) ? das::GRAVITY_L18 : das::GRAVITY_L19;
-    long lineNum = 0;
-    while (std::getline(in, line)) {
-      ++lineNum;
+    for (size_t fi = 0; fi < labelPaths.size(); ++fi) {
+      const std::string &curLabelPath = labelPaths[fi];
+      std::ifstream in(curLabelPath);
+      if (!in.is_open()) {
+        fprintf(stderr, "Error: cannot open --labels %s\n", curLabelPath.c_str());
+        return 1;
+      }
+      std::string line;
+      if (!std::getline(in, line)) {
+        fprintf(stderr, "Error: empty --labels file %s\n", curLabelPath.c_str());
+        return 1;
+      }
       stripTrailingCR(line);
-      if (line.empty())
-        continue;
-      std::istringstream ss(line);
-      std::string stratum, keyHex, tokP, tokRet;
-      if (!std::getline(ss, stratum, '\t')
-          || !std::getline(ss, keyHex, '\t')
-          || !std::getline(ss, tokP, '\t')
-          || !std::getline(ss, tokRet, '\t')) {
-        fprintf(stderr, "Error: malformed row %ld in %s\n", lineNum, a.labelsPath.c_str());
+      if (line.find("mean_return_teq") == std::string::npos) {
+        fprintf(stderr, "Error: %s does not look like an nb_playout_labeler train TSV\n",
+                curLabelPath.c_str());
         return 1;
       }
-      if (mixedMode && a.fringeExcludeA && stratum == "A_intb") {
-        ++skippedA;
-        continue;
+      Provenance fprov{};
+      while (in.peek() == '#') {
+        std::getline(in, line);
+        parseProvenanceLine(line, "nb_ppi_train", fprov);
       }
-      das::BoardKey k{};
-      int curP = 0;
-      double ret = 0.0;
-      uint16_t rows[das::BOARD_ROWS];
-      if (!parseHexBoardKey(keyHex, k)
-          || !parseStrictInt(tokP, curP)
-          || curP < 0
-          || curP >= das::NUM_PIECES
-          || !parseStrictDouble(tokRet, ret)
-          || !std::isfinite(ret)
-          || !das::decodeAndValidateBoardKey(k, rows)) {
-        fprintf(stderr, "Error: invalid key/piece/value at row %ld in %s\n", lineNum,
-                a.labelsPath.c_str());
+      if (!fprov.valid) {
+        fprintf(stderr, "Error: missing or invalid nb_ppi_train provenance stamp in %s\n",
+                curLabelPath.c_str());
+        return 1;
+      }
+      if (fi == 0) {
+        prov = fprov;
+        if (warmStart
+            && (!das::nnLevelMatches(warm, prov.level)
+                || warm.rngMode != prov.rng
+                || warm.inputSpeed != prov.speed)) {
+          fprintf(stderr, "Error: --init-nn metadata mismatches labels provenance\n");
+          return 1;
+        }
+        if (useFringeNn
+            && (!das::nnLevelMatches(fringeNn, prov.level)
+                || fringeNn.rngMode != prov.rng
+                || fringeNn.inputSpeed != prov.speed)) {
+          fprintf(stderr, "Error: --fringe-nn metadata mismatches labels provenance\n");
+          return 1;
+        }
+      } else if (fprov.level != prov.level
+                 || fprov.speed != prov.speed
+                 || fprov.rng != prov.rng
+                 || fprov.disc != prov.disc
+                 || std::abs(fprov.gamma - prov.gamma) > 1e-12) {
+        fprintf(stderr,
+                "Error: provenance mismatch between %s (L%d %s %s %s g=%.5f) and %s "
+                "(L%d %s %s %s g=%.5f)\n",
+                curLabelPath.c_str(), fprov.level, das::inputSpeedName(fprov.speed),
+                das::rngModeName(fprov.rng), das::discountModeName(fprov.disc), fprov.gamma,
+                labelPaths[0].c_str(), prov.level, das::inputSpeedName(prov.speed),
+                das::rngModeName(prov.rng), das::discountModeName(prov.disc), prov.gamma);
         return 1;
       }
 
-      das::LabeledDecision20 d{};
-      std::memcpy(d.rows.data(), rows, sizeof(uint16_t) * das::BOARD_ROWS);
-      d.curPiece = curP;
-      d.nextPiece = curP;
-      d.lineCount = -1;
-      d.hasRankingSignal = false;
-      d.vStarDim = das::NUM_PIECES;
-      d.sampleWeight = 1.0f;
-      if (useFringeNn) {
-        // 7-head plain reads of the audit-passing PPI net (smooth fringe persistence).
-        float nnRow[das::NUM_PIECES];
-        evalNnRow(fringeNn, rows, grav, nnRow);
-        d.boardInTb = true;
-        for (int p = 0; p < das::NUM_PIECES; ++p) {
-          d.vStar[static_cast<size_t>(p)] = nnRow[p];
+      const int grav = (prov.level == 18) ? das::GRAVITY_L18 : das::GRAVITY_L19;
+      long lineNum = 0;
+      while (std::getline(in, line)) {
+        ++lineNum;
+        stripTrailingCR(line);
+        if (line.empty())
+          continue;
+        std::istringstream ss(line);
+        std::string stratum, keyHex, tokP, tokRet;
+        if (!std::getline(ss, stratum, '\t')
+            || !std::getline(ss, keyHex, '\t')
+            || !std::getline(ss, tokP, '\t')
+            || !std::getline(ss, tokRet, '\t')) {
+          fprintf(stderr, "Error: malformed row %ld in %s\n", lineNum, curLabelPath.c_str());
+          return 1;
         }
-      } else {
-        // Direct single-slot playout target on output head curP.
-        d.boardInTb = false;
-        das::LabeledMoveCand20 mv{};
-        std::memcpy(mv.afterRows.data(), rows, sizeof(uint16_t) * das::BOARD_ROWS);
-        mv.linesCleared = 0;
-        mv.outIdx = static_cast<uint8_t>(curP);
-        mv.superviseChildVal = true;
-        mv.childValTarget = ret;
-        d.moves.push_back(mv);
+        if (mixedMode && a.fringeExcludeA && stratum == "A_intb") {
+          ++skippedA;
+          continue;
+        }
+        int curP = 0;
+        double ret = 0.0;
+        uint16_t rows[das::BOARD_ROWS];
+        if (!parseHexBoardToRows(keyHex, rows)
+            || !parseStrictInt(tokP, curP)
+            || curP < 0
+            || curP >= das::NUM_PIECES
+            || !parseStrictDouble(tokRet, ret)
+            || !std::isfinite(ret)) {
+          fprintf(stderr, "Error: invalid key/piece/value at row %ld in %s\n", lineNum,
+                  curLabelPath.c_str());
+          return 1;
+        }
+
+        das::LabeledDecision20 d{};
+        std::memcpy(d.rows.data(), rows, sizeof(uint16_t) * das::BOARD_ROWS);
+        d.curPiece = curP;
+        d.nextPiece = curP;
+        d.lineCount = -1;
+        d.hasRankingSignal = false;
+        d.vStarDim = das::NUM_PIECES;
+        d.sampleWeight = 1.0f;
+        if (useFringeNn) {
+          // 7-head plain reads of the audit-passing PPI net (smooth fringe persistence).
+          float nnRow[das::NUM_PIECES];
+          evalNnRow(fringeNn, rows, grav, nnRow);
+          d.boardInTb = true;
+          for (int p = 0; p < das::NUM_PIECES; ++p) {
+            d.vStar[static_cast<size_t>(p)] = nnRow[p];
+          }
+        } else {
+          // Direct single-slot playout target on output head curP.
+          d.boardInTb = false;
+          das::LabeledMoveCand20 mv{};
+          std::memcpy(mv.afterRows.data(), rows, sizeof(uint16_t) * das::BOARD_ROWS);
+          mv.linesCleared = 0;
+          mv.outIdx = static_cast<uint8_t>(curP);
+          mv.superviseChildVal = true;
+          mv.childValTarget = ret;
+          d.moves.push_back(mv);
+        }
+        train.push_back(std::move(d));
       }
-      train.push_back(std::move(d));
     }
   }
   const size_t labelTrainCount = train.size();
@@ -574,9 +608,8 @@ int main(int argc, char **argv) {
         fprintf(stderr, "Error: malformed row %ld in %s\n", lineNum, a.valLabelsPath.c_str());
         return 1;
       }
-      das::BoardKey k{};
       uint16_t rows[das::BOARD_ROWS];
-      if (!parseHexBoardKey(keyHex, k) || !das::decodeAndValidateBoardKey(k, rows)) {
+      if (!parseHexBoardToRows(keyHex, rows)) {
         fprintf(stderr, "Error: invalid key at row %ld in %s\n", lineNum, a.valLabelsPath.c_str());
         return 1;
       }
@@ -640,10 +673,10 @@ int main(int argc, char **argv) {
       return 1;
     }
     struct RawRankRow {
-      das::BoardKey rootKey{};
+      das::RawBoard25 rootBoard{};
       int curPiece = 0;
       int nextPiece = 0;
-      das::BoardKey childKey{};
+      das::RawBoard25 childBoard{};
       int lc = 0;
       double trueQ = 0.0;
     };
@@ -667,14 +700,15 @@ int main(int argc, char **argv) {
         fprintf(stderr, "Error: malformed rank row %ld in %s\n", lineNum, a.rankPath.c_str());
         return 1;
       }
-      if (!parseHexBoardKey(tokRoot, r.rootKey)
+      uint16_t tmpRoot[das::BOARD_ROWS], tmpChild[das::BOARD_ROWS];
+      if (!parseHexBoardToRows(tokRoot, tmpRoot)
           || !parseStrictInt(tokCur, r.curPiece)
           || r.curPiece < 0
           || r.curPiece >= das::NUM_PIECES
           || !parseStrictInt(tokNext, r.nextPiece)
           || r.nextPiece < 0
           || r.nextPiece >= das::NUM_PIECES
-          || !parseHexBoardKey(tokChild, r.childKey)
+          || !parseHexBoardToRows(tokChild, tmpChild)
           || !parseStrictInt(tokLc, r.lc)
           || r.lc < 0
           || r.lc > 4
@@ -684,23 +718,22 @@ int main(int argc, char **argv) {
                 a.rankPath.c_str());
         return 1;
       }
+      r.rootBoard = das::encodeRawBoard25(tmpRoot);
+      r.childBoard = das::encodeRawBoard25(tmpChild);
       rrows.push_back(r);
     }
     size_t i = 0;
     while (i < rrows.size()) {
       size_t j = i + 1;
       while (j < rrows.size()
-             && rrows[j].rootKey == rrows[i].rootKey
+             && rrows[j].rootBoard == rrows[i].rootBoard
              && rrows[j].curPiece == rrows[i].curPiece
              && rrows[j].nextPiece == rrows[i].nextPiece) {
         ++j;
       }
       if (j - i >= 2) {
         uint16_t rootRows[das::BOARD_ROWS];
-        if (!das::decodeAndValidateBoardKey(rrows[i].rootKey, rootRows)) {
-          fprintf(stderr, "Error: invalid root key in %s\n", a.rankPath.c_str());
-          return 1;
-        }
+        das::decodeRawBoard25(rrows[i].rootBoard, rootRows);
         das::LabeledDecision20 d{};
         std::memcpy(d.rows.data(), rootRows, sizeof(uint16_t) * das::BOARD_ROWS);
         d.curPiece = rrows[i].curPiece;
@@ -712,10 +745,7 @@ int main(int argc, char **argv) {
         d.sampleWeight = 1.0f;
         for (size_t k = i; k < j; ++k) {
           uint16_t cRows[das::BOARD_ROWS];
-          if (!das::decodeAndValidateBoardKey(rrows[k].childKey, cRows)) {
-            fprintf(stderr, "Error: invalid child key in %s\n", a.rankPath.c_str());
-            return 1;
-          }
+          das::decodeRawBoard25(rrows[k].childBoard, cRows);
           das::LabeledMoveCand20 mv{};
           std::memcpy(mv.afterRows.data(), cRows, sizeof(uint16_t) * das::BOARD_ROWS);
           mv.linesCleared = static_cast<uint8_t>(rrows[k].lc);

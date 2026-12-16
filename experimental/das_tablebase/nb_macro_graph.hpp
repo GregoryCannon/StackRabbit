@@ -1,11 +1,11 @@
 #ifndef DAS_TABLEBASE_NB_MACRO_GRAPH_HPP
 #define DAS_TABLEBASE_NB_MACRO_GRAPH_HPP
 
-// Policy-Closed MDP Macro-Transition Graph (SRMAC001) & Additive Rollout Layers (SRMRO001)
+// Policy-Closed MDP Macro-Transition Graph (SRMAC002) & Additive Rollout Layers (SRMRO002)
 // for 20-row Next-Box tablebases.
 //
 // Strictly NN-free: solver_20row.hpp includes only this header, physically isolating Closed-MDP
-// value iteration from NNUE headers. NN-guided discovery and live R3_beam3 rollouts live in
+// value iteration from NNUE headers. NN-guided discovery and live rollout execution live in
 // nb_macro_rollout.hpp.
 
 #include "board_key.hpp"
@@ -25,8 +25,8 @@
 
 namespace das::macro {
 
-inline constexpr char MACRO_GRAPH_MAGIC[8] = {'S', 'R', 'M', 'A', 'C', '0', '0', '1'};
-inline constexpr char MACRO_ROLLOUT_MAGIC[8] = {'S', 'R', 'M', 'R', 'O', '0', '0', '1'};
+inline constexpr char MACRO_GRAPH_MAGIC[8] = {'S', 'R', 'M', 'A', 'C', '0', '0', '2'};
+inline constexpr char MACRO_ROLLOUT_MAGIC[8] = {'S', 'R', 'M', 'R', 'O', '0', '0', '2'};
 
 inline constexpr uint32_t MACRO_DEAD_ID = UINT32_MAX;
 inline constexpr uint32_t MACRO_GRAPH_FLAG_DUAL_OPT2 = 1U << 0;
@@ -43,6 +43,7 @@ inline constexpr uint32_t MACRO_ROLLOUT_FLAGS_MASK =
 inline constexpr int MACRO_MAX_HMAX =
     100; // Guarantees dLines <= 60 <= 63 and dPieces <= 100 <= 127
 inline constexpr int MACRO_MAX_BEAM_WIDTH = 16;
+inline constexpr int MACRO_MAX_CRISIS_BEAM = 999; // >= MAX_PLACEMENTS expands full 2-ply on crisis
 inline constexpr size_t MACRO_MAX_ROLLOUT_LAYERS = 32;
 inline constexpr uint8_t MACRO_MAX_PACKED_LINES = 63U;
 inline constexpr uint8_t MACRO_MAX_PACKED_PIECES = 127U;
@@ -94,7 +95,8 @@ struct MacroRolloutHeader {
   uint32_t hMax;
   uint32_t beamWidth;
   uint32_t flags;
-  uint32_t reserved;
+  uint16_t crisisBeam; // 0 = disabled (fixed beamWidth); > beamWidth = adaptive crisis beam
+  uint16_t crisisMinH; // active when crisisBeam > beamWidth (0..20); 0 when disabled
   uint64_t graphHash64;
   uint64_t guideNnHash64;
   uint64_t numCoreBoards;
@@ -107,6 +109,24 @@ struct MacroRolloutHeader {
 };
 static_assert(sizeof(MacroRolloutHeader) == 120, "MacroRolloutHeader must be 120 bytes");
 static_assert(std::is_trivially_copyable_v<MacroRolloutHeader>);
+
+struct MacroRolloutPolicy {
+  int beamWidth = 3;
+  int crisisBeam = 0; // 0 = fixed beamWidth; > beamWidth (>= MAX_PLACEMENTS = full 2-ply)
+  int crisisMinH = 0; // active when crisisBeam > beamWidth (holes > 0 || maxH >= crisisMinH)
+  bool forceSnap = false;
+
+  constexpr bool isAdaptive() const noexcept { return crisisBeam > beamWidth; }
+
+  static constexpr MacroRolloutPolicy fixed(int beam, bool snap = false) noexcept {
+    return MacroRolloutPolicy{beam, 0, 0, snap};
+  }
+  static constexpr MacroRolloutPolicy adaptive(int cleanBeam, int cBeam, int minH,
+                                               bool snap = false) noexcept {
+    return (cBeam > cleanBeam) ? MacroRolloutPolicy{cleanBeam, cBeam, minH, snap}
+                               : MacroRolloutPolicy{cleanBeam, 0, 0, snap};
+  }
+};
 
 struct MacroEndpoint12 {
   uint32_t reentryBoardId;
@@ -204,7 +224,7 @@ struct MacroGraph {
   MacroGraphHeader header{};
   std::vector<uint32_t> rowPtr;
   std::vector<MacroEdge> edges;
-  std::vector<BoardKey> macroKeys; // May be released by callers that only need CSR edges
+  std::vector<RawBoard25> macroBoards; // Lossless 200-bit boards; may be released when unused
 
   bool isLoaded() const noexcept {
     return std::memcmp(header.magic, MACRO_GRAPH_MAGIC, sizeof(MACRO_GRAPH_MAGIC)) == 0
@@ -215,7 +235,7 @@ struct MacroGraph {
   size_t numEdges() const noexcept { return edges.size(); }
   size_t numMacroNodes() const noexcept { return static_cast<size_t>(header.numMacroNodes); }
 
-  void releaseMacroKeys() noexcept { std::vector<BoardKey>().swap(macroKeys); }
+  void releaseMacroBoards() noexcept { std::vector<RawBoard25>().swap(macroBoards); }
   void releaseEdges() noexcept {
     std::vector<uint32_t>().swap(rowPtr);
     std::vector<MacroEdge>().swap(edges);
@@ -254,6 +274,11 @@ struct MacroRolloutLayer {
            && header.completedNodes == header.numMacroNodes;
   }
   bool forceSnap() const noexcept { return (header.flags & MACRO_ROLLOUT_FLAG_FORCE_SNAP) != 0U; }
+  MacroRolloutPolicy policy() const noexcept {
+    return MacroRolloutPolicy::adaptive(static_cast<int>(header.beamWidth),
+                                        static_cast<int>(header.crisisBeam),
+                                        static_cast<int>(header.crisisMinH), forceSnap());
+  }
   const MacroEndpoint12 &at(uint32_t macroId, int n2) const noexcept {
     assert(static_cast<uint64_t>(macroId) < header.numMacroNodes);
     assert(n2 >= 0 && n2 < NUM_PIECES);
@@ -261,10 +286,28 @@ struct MacroRolloutLayer {
   }
 };
 
+inline bool validateSortedRawBoards25(const std::vector<RawBoard25> &boards, std::string *errOut) {
+  for (size_t i = 0; i < boards.size(); ++i) {
+    if (!isValidRawBoard25(boards[i])) {
+      if (errOut) {
+        *errOut = "Invalid RawBoard25 (full uncleared row) at index " + std::to_string(i);
+      }
+      return false;
+    }
+    if (i > 0 && !(boards[i - 1] < boards[i])) {
+      if (errOut) {
+        *errOut = "SRMAC002 macroBoards are not strictly sorted ascending";
+      }
+      return false;
+    }
+  }
+  return true;
+}
+
 inline uint64_t computeMacroGraphHash64(const MacroGraphHeader &hdr,
                                         const std::vector<uint32_t> &rowPtr,
                                         const std::vector<MacroEdge> &edges,
-                                        const std::vector<BoardKey> &macroKeys) noexcept {
+                                        const std::vector<RawBoard25> &macroBoards) noexcept {
   uint64_t gammaBits = 0;
   std::memcpy(&gammaBits, &hdr.gamma, sizeof(gammaBits));
   uint64_t h = 0xCBF29CE484222325ULL;
@@ -287,8 +330,8 @@ inline uint64_t computeMacroGraphHash64(const MacroGraphHeader &hdr,
   if (!edges.empty()) {
     h = hashBytes64(edges.data(), edges.size() * sizeof(MacroEdge), h);
   }
-  if (!macroKeys.empty()) {
-    h = hashBytes64(macroKeys.data(), macroKeys.size() * sizeof(BoardKey), h);
+  if (!macroBoards.empty()) {
+    h = hashBytes64(macroBoards.data(), macroBoards.size() * sizeof(RawBoard25), h);
   }
   return detail::splitmix64Mix(h);
 }
@@ -337,7 +380,7 @@ inline bool saveMacroGraph(const std::string &path, const MacroGraph &graph, std
     return false;
   }
   if (graph.edges.size() != graph.header.numEdges
-      || graph.macroKeys.size() != graph.header.numMacroNodes) {
+      || graph.macroBoards.size() != graph.header.numMacroNodes) {
     if (errOut) {
       *errOut = "MacroGraph vector sizes do not match header counts";
     }
@@ -345,7 +388,7 @@ inline bool saveMacroGraph(const std::string &path, const MacroGraph &graph, std
   }
   MacroGraphHeader hdr = graph.header;
   std::memcpy(hdr.magic, MACRO_GRAPH_MAGIC, sizeof(MACRO_GRAPH_MAGIC));
-  hdr.graphHash64 = computeMacroGraphHash64(hdr, graph.rowPtr, graph.edges, graph.macroKeys);
+  hdr.graphHash64 = computeMacroGraphHash64(hdr, graph.rowPtr, graph.edges, graph.macroBoards);
 
   return detail::writeFileAtomically(
       path,
@@ -354,14 +397,14 @@ inline bool saveMacroGraph(const std::string &path, const MacroGraph &graph, std
             writeAllBinary(out, &hdr, sizeof(hdr))
             && writeAllBinary(out, graph.rowPtr.data(), graph.rowPtr.size() * sizeof(uint32_t))
             && writeAllBinary(out, graph.edges.data(), graph.edges.size() * sizeof(MacroEdge))
-            && writeAllBinary(out, graph.macroKeys.data(),
-                              graph.macroKeys.size() * sizeof(BoardKey));
+            && writeAllBinary(out, graph.macroBoards.data(),
+                              graph.macroBoards.size() * sizeof(RawBoard25));
         if (!ok && writeErr) {
-          *writeErr = "Failed writing SRMAC001 payload to " + tmpPath;
+          *writeErr = "Failed writing SRMAC002 payload to " + tmpPath;
         }
         return ok;
       },
-      "SRMAC001", errOut);
+      "SRMAC002", errOut);
 }
 
 inline bool loadMacroGraph(const std::string &path, MacroGraph &out, std::string *errOut) {
@@ -369,14 +412,14 @@ inline bool loadMacroGraph(const std::string &path, MacroGraph &out, std::string
   std::ifstream in(path, std::ios::binary | std::ios::ate);
   if (!in.is_open()) {
     if (errOut) {
-      *errOut = "Cannot open SRMAC001 file: " + path;
+      *errOut = "Cannot open SRMAC002 file: " + path;
     }
     return false;
   }
   const std::streamoff fileSizeOff = in.tellg();
   if (fileSizeOff < static_cast<std::streamoff>(sizeof(MacroGraphHeader))) {
     if (errOut) {
-      *errOut = "SRMAC001 file is truncated (< header size): " + path;
+      *errOut = "SRMAC002 file is truncated (< header size): " + path;
     }
     return false;
   }
@@ -386,43 +429,43 @@ inline bool loadMacroGraph(const std::string &path, MacroGraph &out, std::string
   MacroGraphHeader hdr{};
   if (!readAllBinary(in, &hdr, sizeof(hdr))) {
     if (errOut) {
-      *errOut = "Failed reading SRMAC001 header: " + path;
+      *errOut = "Failed reading SRMAC002 header: " + path;
     }
     return false;
   }
   if (std::memcmp(hdr.magic, MACRO_GRAPH_MAGIC, sizeof(MACRO_GRAPH_MAGIC)) != 0) {
     if (errOut) {
-      *errOut = "Invalid SRMAC001 magic in " + path;
+      *errOut = "Invalid SRMAC002 magic in " + path;
     }
     return false;
   }
   if (hdr.level != 18U && hdr.level != 19U && hdr.level != 29U) {
     if (errOut) {
-      *errOut = "Unsupported level in SRMAC001 header";
+      *errOut = "Unsupported level in SRMAC002 header";
     }
     return false;
   }
   if (hdr.inputSpeed > 1U || hdr.rngMode > 1U || hdr.discountMode > 1U) {
     if (errOut) {
-      *errOut = "Invalid inputSpeed/rngMode/discountMode in SRMAC001 header";
+      *errOut = "Invalid inputSpeed/rngMode/discountMode in SRMAC002 header";
     }
     return false;
   }
   if (!std::isfinite(hdr.gamma) || hdr.gamma <= 0.0 || hdr.gamma > 1.0) {
     if (errOut) {
-      *errOut = "Invalid gamma in SRMAC001 header";
+      *errOut = "Invalid gamma in SRMAC002 header";
     }
     return false;
   }
   if (hdr.beamWidth == 0U || hdr.beamWidth > static_cast<uint32_t>(MACRO_MAX_BEAM_WIDTH)) {
     if (errOut) {
-      *errOut = "Invalid beamWidth in SRMAC001 header";
+      *errOut = "Invalid beamWidth in SRMAC002 header";
     }
     return false;
   }
   if ((hdr.flags & ~MACRO_GRAPH_FLAGS_MASK) != 0U) {
     if (errOut) {
-      *errOut = "Unknown flags in SRMAC001 header";
+      *errOut = "Unknown flags in SRMAC002 header";
     }
     return false;
   }
@@ -431,7 +474,7 @@ inline bool loadMacroGraph(const std::string &path, MacroGraph &out, std::string
       || hdr.numMacroNodes > static_cast<uint64_t>(UINT32_MAX)
       || hdr.numCoreBoards >= static_cast<uint64_t>(UINT32_MAX)) {
     if (errOut) {
-      *errOut = "SRMAC001 counts exceed 32-bit index bounds";
+      *errOut = "SRMAC002 counts exceed 32-bit index bounds";
     }
     return false;
   }
@@ -439,30 +482,30 @@ inline bool loadMacroGraph(const std::string &path, MacroGraph &out, std::string
   const uint64_t rowPtrCount = hdr.numCoreBoards + 1ULL;
   if (rowPtrCount > (UINT64_MAX - sizeof(MacroGraphHeader)) / sizeof(uint32_t)) {
     if (errOut) {
-      *errOut = "SRMAC001 rowPtr size overflow";
+      *errOut = "SRMAC002 rowPtr size overflow";
     }
     return false;
   }
   const uint64_t rowPtrBytes = rowPtrCount * sizeof(uint32_t);
   if (hdr.numEdges > (UINT64_MAX - sizeof(MacroGraphHeader) - rowPtrBytes) / sizeof(MacroEdge)) {
     if (errOut) {
-      *errOut = "SRMAC001 edges size overflow";
+      *errOut = "SRMAC002 edges size overflow";
     }
     return false;
   }
   const uint64_t edgesBytes = hdr.numEdges * sizeof(MacroEdge);
   if (hdr.numMacroNodes
-      > (UINT64_MAX - sizeof(MacroGraphHeader) - rowPtrBytes - edgesBytes) / sizeof(BoardKey)) {
+      > (UINT64_MAX - sizeof(MacroGraphHeader) - rowPtrBytes - edgesBytes) / sizeof(RawBoard25)) {
     if (errOut) {
-      *errOut = "SRMAC001 macroKeys size overflow";
+      *errOut = "SRMAC002 macroBoards size overflow";
     }
     return false;
   }
-  const uint64_t keysBytes = hdr.numMacroNodes * sizeof(BoardKey);
-  const uint64_t expectedSize = sizeof(MacroGraphHeader) + rowPtrBytes + edgesBytes + keysBytes;
+  const uint64_t boardsBytes = hdr.numMacroNodes * sizeof(RawBoard25);
+  const uint64_t expectedSize = sizeof(MacroGraphHeader) + rowPtrBytes + edgesBytes + boardsBytes;
   if (fileSize != expectedSize) {
     if (errOut) {
-      *errOut = "SRMAC001 file size mismatch (expected "
+      *errOut = "SRMAC002 file size mismatch (expected "
                 + std::to_string(expectedSize)
                 + ", got "
                 + std::to_string(fileSize)
@@ -475,13 +518,13 @@ inline bool loadMacroGraph(const std::string &path, MacroGraph &out, std::string
   out.header = hdr;
   out.rowPtr.resize(static_cast<size_t>(rowPtrCount));
   out.edges.resize(static_cast<size_t>(hdr.numEdges));
-  out.macroKeys.resize(static_cast<size_t>(hdr.numMacroNodes));
+  out.macroBoards.resize(static_cast<size_t>(hdr.numMacroNodes));
   if (!readAllBinary(in, out.rowPtr.data(), static_cast<size_t>(rowPtrBytes))
       || !readAllBinary(in, out.edges.data(), static_cast<size_t>(edgesBytes))
-      || !readAllBinary(in, out.macroKeys.data(), static_cast<size_t>(keysBytes))) {
+      || !readAllBinary(in, out.macroBoards.data(), static_cast<size_t>(boardsBytes))) {
     out = MacroGraph{};
     if (errOut) {
-      *errOut = "Failed reading SRMAC001 payload: " + path;
+      *errOut = "Failed reading SRMAC002 payload: " + path;
     }
     return false;
   }
@@ -489,7 +532,7 @@ inline bool loadMacroGraph(const std::string &path, MacroGraph &out, std::string
   if (out.rowPtr.front() != 0U || out.rowPtr.back() != static_cast<uint32_t>(hdr.numEdges)) {
     out = MacroGraph{};
     if (errOut) {
-      *errOut = "Corrupted SRMAC001 CSR rowPtr endpoints";
+      *errOut = "Corrupted SRMAC002 CSR rowPtr endpoints";
     }
     return false;
   }
@@ -500,7 +543,7 @@ inline bool loadMacroGraph(const std::string &path, MacroGraph &out, std::string
     if (lo > hi || hi > static_cast<uint32_t>(hdr.numEdges)) {
       out = MacroGraph{};
       if (errOut) {
-        *errOut = "Non-monotonic SRMAC001 CSR rowPtr";
+        *errOut = "Non-monotonic SRMAC002 CSR rowPtr";
       }
       return false;
     }
@@ -515,7 +558,7 @@ inline bool loadMacroGraph(const std::string &path, MacroGraph &out, std::string
           || (e.flags & ~MACRO_EDGE_FLAGS_MASK) != 0U) {
         out = MacroGraph{};
         if (errOut) {
-          *errOut = "Invalid or unsorted MacroEdge in SRMAC001";
+          *errOut = "Invalid or unsorted MacroEdge in SRMAC002";
         }
         return false;
       }
@@ -528,20 +571,20 @@ inline bool loadMacroGraph(const std::string &path, MacroGraph &out, std::string
   if (allOutCount != hdr.numAllOutEdges) {
     out = MacroGraph{};
     if (errOut) {
-      *errOut = "SRMAC001 numAllOutEdges header mismatch";
+      *errOut = "SRMAC002 numAllOutEdges header mismatch";
     }
     return false;
   }
-  if (!detail::validateSortedKeys(out.macroKeys, errOut)) {
+  if (!validateSortedRawBoards25(out.macroBoards, errOut)) {
     out = MacroGraph{};
     return false;
   }
   const uint64_t computedHash =
-      computeMacroGraphHash64(out.header, out.rowPtr, out.edges, out.macroKeys);
+      computeMacroGraphHash64(out.header, out.rowPtr, out.edges, out.macroBoards);
   if (computedHash != hdr.graphHash64) {
     out = MacroGraph{};
     if (errOut) {
-      *errOut = "SRMAC001 graphHash64 integrity mismatch";
+      *errOut = "SRMAC002 graphHash64 integrity mismatch";
     }
     return false;
   }
@@ -558,7 +601,10 @@ inline bool saveMacroRollout(const std::string &path, const MacroRolloutLayer &l
   }
   MacroRolloutHeader hdr = layer.header;
   std::memcpy(hdr.magic, MACRO_ROLLOUT_MAGIC, sizeof(MACRO_ROLLOUT_MAGIC));
-  hdr.reserved = 0U;
+  if (hdr.crisisBeam <= hdr.beamWidth) {
+    hdr.crisisBeam = 0U;
+    hdr.crisisMinH = 0U;
+  }
 
   return detail::writeFileAtomically(
       path,
@@ -567,11 +613,11 @@ inline bool saveMacroRollout(const std::string &path, const MacroRolloutLayer &l
                         && writeAllBinary(out, layer.endpoints.data(),
                                           layer.endpoints.size() * sizeof(MacroEndpoint12));
         if (!ok && writeErr) {
-          *writeErr = "Failed writing SRMRO001 payload to " + tmpPath;
+          *writeErr = "Failed writing SRMRO002 payload to " + tmpPath;
         }
         return ok;
       },
-      "SRMRO001", errOut);
+      "SRMRO002", errOut);
 }
 
 inline bool loadMacroRollout(const std::string &path, MacroRolloutLayer &out, std::string *errOut,
@@ -580,14 +626,14 @@ inline bool loadMacroRollout(const std::string &path, MacroRolloutLayer &out, st
   std::ifstream in(path, std::ios::binary | std::ios::ate);
   if (!in.is_open()) {
     if (errOut) {
-      *errOut = "Cannot open SRMRO001 file: " + path;
+      *errOut = "Cannot open SRMRO002 file: " + path;
     }
     return false;
   }
   const std::streamoff fileSizeOff = in.tellg();
   if (fileSizeOff < static_cast<std::streamoff>(sizeof(MacroRolloutHeader))) {
     if (errOut) {
-      *errOut = "SRMRO001 file is truncated (< header size): " + path;
+      *errOut = "SRMRO002 file is truncated (< header size): " + path;
     }
     return false;
   }
@@ -597,31 +643,31 @@ inline bool loadMacroRollout(const std::string &path, MacroRolloutLayer &out, st
   MacroRolloutHeader hdr{};
   if (!readAllBinary(in, &hdr, sizeof(hdr))) {
     if (errOut) {
-      *errOut = "Failed reading SRMRO001 header: " + path;
+      *errOut = "Failed reading SRMRO002 header: " + path;
     }
     return false;
   }
   if (std::memcmp(hdr.magic, MACRO_ROLLOUT_MAGIC, sizeof(MACRO_ROLLOUT_MAGIC)) != 0) {
     if (errOut) {
-      *errOut = "Invalid SRMRO001 magic in " + path;
+      *errOut = "Invalid SRMRO002 magic in " + path;
     }
     return false;
   }
   if (hdr.level != 18U && hdr.level != 19U && hdr.level != 29U) {
     if (errOut) {
-      *errOut = "Unsupported level in SRMRO001 header";
+      *errOut = "Unsupported level in SRMRO002 header";
     }
     return false;
   }
   if (hdr.inputSpeed > 1U || hdr.rngMode > 1U || hdr.discountMode > 1U) {
     if (errOut) {
-      *errOut = "Invalid inputSpeed/rngMode/discountMode in SRMRO001 header";
+      *errOut = "Invalid inputSpeed/rngMode/discountMode in SRMRO002 header";
     }
     return false;
   }
   if (!std::isfinite(hdr.gamma) || hdr.gamma <= 0.0 || hdr.gamma > 1.0) {
     if (errOut) {
-      *errOut = "Invalid gamma in SRMRO001 header";
+      *errOut = "Invalid gamma in SRMRO002 header";
     }
     return false;
   }
@@ -630,19 +676,29 @@ inline bool loadMacroRollout(const std::string &path, MacroRolloutLayer &out, st
       || hdr.beamWidth == 0U
       || hdr.beamWidth > static_cast<uint32_t>(MACRO_MAX_BEAM_WIDTH)) {
     if (errOut) {
-      *errOut = "Invalid hMax or beamWidth in SRMRO001 header";
+      *errOut = "Invalid hMax or beamWidth in SRMRO002 header";
     }
     return false;
   }
-  if ((hdr.flags & ~MACRO_ROLLOUT_FLAGS_MASK) != 0U || hdr.reserved != 0U) {
+  if ((hdr.flags & ~MACRO_ROLLOUT_FLAGS_MASK) != 0U) {
     if (errOut) {
-      *errOut = "Unknown flags or non-zero reserved field in SRMRO001 header";
+      *errOut = "Unknown flags in SRMRO002 header";
+    }
+    return false;
+  }
+  const bool validCrisis = (hdr.crisisBeam == 0U && hdr.crisisMinH == 0U)
+                           || (hdr.crisisBeam > hdr.beamWidth
+                               && hdr.crisisBeam <= static_cast<uint32_t>(MACRO_MAX_CRISIS_BEAM)
+                               && hdr.crisisMinH <= static_cast<uint32_t>(BOARD_ROWS));
+  if (!validCrisis) {
+    if (errOut) {
+      *errOut = "Invalid crisisBeam/crisisMinH in SRMRO002 header";
     }
     return false;
   }
   if (hdr.completedNodes > hdr.numMacroNodes) {
     if (errOut) {
-      *errOut = "Invalid completedNodes > numMacroNodes in SRMRO001 header";
+      *errOut = "Invalid completedNodes > numMacroNodes in SRMRO002 header";
     }
     return false;
   }
@@ -650,7 +706,7 @@ inline bool loadMacroRollout(const std::string &path, MacroRolloutLayer &out, st
     if ((hdr.flags & MACRO_ROLLOUT_FLAG_COMPLETE) == 0U
         || hdr.completedNodes != hdr.numMacroNodes) {
       if (errOut) {
-        *errOut = "SRMRO001 file is incomplete (partial checkpoint): " + path;
+        *errOut = "SRMRO002 file is incomplete (partial checkpoint): " + path;
       }
       return false;
     }
@@ -658,7 +714,7 @@ inline bool loadMacroRollout(const std::string &path, MacroRolloutLayer &out, st
   if (hdr.numMacroNodes > (UINT64_MAX - sizeof(MacroRolloutHeader))
                               / (static_cast<uint64_t>(NUM_PIECES) * sizeof(MacroEndpoint12))) {
     if (errOut) {
-      *errOut = "SRMRO001 endpoints size overflow";
+      *errOut = "SRMRO002 endpoints size overflow";
     }
     return false;
   }
@@ -667,7 +723,7 @@ inline bool loadMacroRollout(const std::string &path, MacroRolloutLayer &out, st
       || hdr.diedCount > expectedCompletedEp - hdr.reenteredCount
       || hdr.timeoutCount != expectedCompletedEp - hdr.reenteredCount - hdr.diedCount) {
     if (errOut) {
-      *errOut = "SRMRO001 outcome counts do not sum to completedNodes * 7";
+      *errOut = "SRMRO002 outcome counts do not sum to completedNodes * 7";
     }
     return false;
   }
@@ -676,7 +732,7 @@ inline bool loadMacroRollout(const std::string &path, MacroRolloutLayer &out, st
   const uint64_t payloadBytes = numEndpoints * sizeof(MacroEndpoint12);
   if (fileSize != sizeof(MacroRolloutHeader) + payloadBytes) {
     if (errOut) {
-      *errOut = "SRMRO001 file size mismatch: " + path;
+      *errOut = "SRMRO002 file size mismatch: " + path;
     }
     return false;
   }
@@ -686,7 +742,7 @@ inline bool loadMacroRollout(const std::string &path, MacroRolloutLayer &out, st
   if (!readAllBinary(in, out.endpoints.data(), static_cast<size_t>(payloadBytes))) {
     out = MacroRolloutLayer{};
     if (errOut) {
-      *errOut = "Failed reading SRMRO001 payload: " + path;
+      *errOut = "Failed reading SRMRO002 payload: " + path;
     }
     return false;
   }
@@ -698,21 +754,21 @@ inline bool loadMacroRollout(const std::string &path, MacroRolloutLayer &out, st
     if (ep.reentryBoardId != MACRO_DEAD_ID && ep.reentryBoardId >= hdr.numCoreBoards) {
       out = MacroRolloutLayer{};
       if (errOut) {
-        *errOut = "SRMRO001 reentryBoardId out of core board range";
+        *errOut = "SRMRO002 reentryBoardId out of core board range";
       }
       return false;
     }
     if (!std::isfinite(ep.statDiscReward) || ep.statDiscReward < 0.0f) {
       out = MacroRolloutLayer{};
       if (errOut) {
-        *errOut = "SRMRO001 contains negative or non-finite statDiscReward";
+        *errOut = "SRMRO002 contains negative or non-finite statDiscReward";
       }
       return false;
     }
     if (ep.dPieces() > hdr.hMax) {
       out = MacroRolloutLayer{};
       if (errOut) {
-        *errOut = "SRMRO001 endpoint dPieces exceeds header hMax";
+        *errOut = "SRMRO002 endpoint dPieces exceeds header hMax";
       }
       return false;
     }
@@ -720,7 +776,7 @@ inline bool loadMacroRollout(const std::string &path, MacroRolloutLayer &out, st
       if (ep.reentryCurPiece() >= NUM_PIECES || ep.dPieces() == 0U) {
         out = MacroRolloutLayer{};
         if (errOut) {
-          *errOut = "SRMRO001 re-entered endpoint has invalid reentryCurPiece or dPieces == 0";
+          *errOut = "SRMRO002 re-entered endpoint has invalid reentryCurPiece or dPieces == 0";
         }
         return false;
       }
@@ -730,7 +786,7 @@ inline bool loadMacroRollout(const std::string &path, MacroRolloutLayer &out, st
   if (actualReentered != hdr.reenteredCount) {
     out = MacroRolloutLayer{};
     if (errOut) {
-      *errOut = "SRMRO001 reenteredCount does not match endpoint records";
+      *errOut = "SRMRO002 reenteredCount does not match endpoint records";
     }
     return false;
   }
@@ -753,7 +809,7 @@ inline bool validateRolloutMatchesGraph(const MacroGraph &graph, const MacroRoll
       || static_cast<InputSpeed>(gh.inputSpeed) != expectedSpeed
       || static_cast<RngMode>(gh.rngMode) != expectedRng) {
     if (errOut) {
-      *errOut = "SRMAC001 level/inputSpeed/rngMode do not match expected parameters";
+      *errOut = "SRMAC002 level/inputSpeed/rngMode do not match expected parameters";
     }
     return false;
   }
@@ -761,7 +817,7 @@ inline bool validateRolloutMatchesGraph(const MacroGraph &graph, const MacroRoll
       || rh.numCoreBoards != gh.numCoreBoards
       || rh.numMacroNodes != gh.numMacroNodes) {
     if (errOut) {
-      *errOut = "SRMRO001 graphHash64/counts do not match SRMAC001";
+      *errOut = "SRMRO002 graphHash64/counts do not match SRMAC002";
     }
     return false;
   }
@@ -769,14 +825,14 @@ inline bool validateRolloutMatchesGraph(const MacroGraph &graph, const MacroRoll
       || static_cast<InputSpeed>(rh.inputSpeed) != expectedSpeed
       || static_cast<RngMode>(rh.rngMode) != expectedRng) {
     if (errOut) {
-      *errOut = "SRMRO001 level/inputSpeed/rngMode do not match expected parameters";
+      *errOut = "SRMRO002 level/inputSpeed/rngMode do not match expected parameters";
     }
     return false;
   }
   if (static_cast<DiscountMode>(rh.discountMode) != expectedDiscMode
       || std::abs(rh.gamma - expectedGamma) > 1e-9) {
     if (errOut) {
-      *errOut = "SRMRO001 gamma/discountMode do not match expected parameters";
+      *errOut = "SRMRO002 gamma/discountMode do not match expected parameters";
     }
     return false;
   }
@@ -789,11 +845,13 @@ inline bool validateRolloutLayerConsistency(const MacroRolloutLayer &ref,
   const auto &b = cand.header;
   if (a.hMax != b.hMax
       || a.beamWidth != b.beamWidth
+      || a.crisisBeam != b.crisisBeam
+      || a.crisisMinH != b.crisisMinH
       || ((a.flags & MACRO_ROLLOUT_FLAG_FORCE_SNAP) != (b.flags & MACRO_ROLLOUT_FLAG_FORCE_SNAP))
       || a.guideNnHash64 != b.guideNnHash64) {
     if (errOut) {
-      *errOut = "SRMRO001 layers have mismatched rollout policy parameters "
-                "(hMax/beamWidth/forceSnap/guideNnHash64)";
+      *errOut = "SRMRO002 layers have mismatched rollout policy parameters "
+                "(hMax/beamWidth/crisisBeam/crisisMinH/forceSnap/guideNnHash64)";
     }
     return false;
   }

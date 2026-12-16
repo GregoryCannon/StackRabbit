@@ -1,8 +1,8 @@
 #ifndef DAS_TABLEBASE_NB_MACRO_ROLLOUT_HPP
 #define DAS_TABLEBASE_NB_MACRO_ROLLOUT_HPP
 
-// NN-guided discovery & shared executable R3_beam3 rollout engine for Policy-Closed MDP
-// macro-transitions (SRMAC001 / SRMRO001). Separated from nb_macro_graph.hpp so solver_20row.hpp
+// NN-guided discovery & shared executable rollout engine for Policy-Closed MDP
+// macro-transitions (SRMAC002 / SRMRO002). Separated from nb_macro_graph.hpp so solver_20row.hpp
 // remains strictly independent of NNUE headers in Closed-MDP mode.
 
 #include "nb_macro_graph.hpp"
@@ -21,19 +21,29 @@
 
 namespace das::macro {
 
-// Per-thread direct-mapped BoardKey -> float[7] cache for frozen guide NNUE evaluations.
-// Stores exact bit-identical outputs from TinyDasNet::forwardFeatures so 1T == MT parity holds
-// strictly while avoiding ~25-60% redundant NN forward passes across adjacent rollout steps,
-// beam branches, and commuting (curP, nextP) discovery pairs (~3 MiB/thread).
+// Per-thread direct-mapped cache for frozen guide NNUE evaluations (BoardKey primary table +
+// lazily allocated RawBoard25 companion table for >= 10-hole boards). Stores exact bit-identical
+// outputs from TinyDasNet::forwardFeatures so 1T == MT parity holds strictly while avoiding
+// redundant NN forward passes across adjacent rollout steps, beam branches, and commuting pairs.
 class MacroNnCache {
 public:
   static constexpr size_t NUM_SLOTS = 65536;
   static constexpr size_t MASK = NUM_SLOTS - 1;
+  static constexpr size_t RAW_SLOTS = 16384; // ~0.9 MiB/thread, lazily allocated on first !fitsKey
+  static constexpr size_t RAW_MASK = RAW_SLOTS - 1;
   static_assert(NUM_SLOTS > 0 && (NUM_SLOTS & (NUM_SLOTS - 1)) == 0,
                 "MacroNnCache::NUM_SLOTS must be a power of two");
+  static_assert(RAW_SLOTS > 0 && (RAW_SLOTS & (RAW_SLOTS - 1)) == 0,
+                "MacroNnCache::RAW_SLOTS must be a power of two");
 
   struct Entry {
     BoardKey key = EMPTY_KEY;
+    float vals[NUM_PIECES] = {};
+  };
+
+  struct RawEntry {
+    RawBoard25 board{};
+    uint8_t occupied = 0U;
     float vals[NUM_PIECES] = {};
   };
 
@@ -42,6 +52,9 @@ public:
   void clear() noexcept {
     for (auto &e : slots_) {
       e.key = EMPTY_KEY;
+    }
+    for (auto &re : rawSlots_) {
+      re.occupied = 0U;
     }
   }
 
@@ -58,26 +71,52 @@ public:
     std::memcpy(outVals, e.vals, sizeof(e.vals));
   }
 
+  void evalCachedRaw(const TinyDasNet &nn, const uint16_t rows[BOARD_ROWS], int gravity,
+                     float featBuf[NN_MAX_INPUT_DIM], float outVals[NUM_PIECES]) {
+    if (rawSlots_.empty()) {
+      rawSlots_.resize(RAW_SLOTS);
+    }
+    const RawBoard25 rb = encodeRawBoard25(rows);
+    RawEntry &e = rawSlots_[static_cast<size_t>(hashRawBoard25(rb)) & RAW_MASK];
+    if (e.occupied != 0U && e.board == rb) {
+      std::memcpy(outVals, e.vals, sizeof(e.vals));
+      return;
+    }
+    extractNnFeatures20(rows, nn.featureVersion, featBuf, gravity, nullptr, nn.inputSpeed);
+    nn.forwardFeatures(featBuf, e.vals);
+    e.board = rb;
+    e.occupied = 1U;
+    std::memcpy(outVals, e.vals, sizeof(e.vals));
+  }
+
 private:
   std::vector<Entry> slots_;
+  std::vector<RawEntry> rawSlots_;
 };
 
-inline void insertTopBeam(int beamWidth, int candidateIdx, double candidateVal,
-                          int topIdx[MACRO_MAX_BEAM_WIDTH],
-                          double topVal[MACRO_MAX_BEAM_WIDTH]) noexcept {
-  if (candidateVal > topVal[beamWidth - 1]) {
-    int pos = beamWidth - 1;
-    while (pos > 0 && candidateVal > topVal[pos - 1]) {
-      topVal[pos] = topVal[pos - 1];
-      topIdx[pos] = topIdx[pos - 1];
-      --pos;
-    }
-    topVal[pos] = candidateVal;
-    topIdx[pos] = candidateIdx;
+inline void insertTopBeam(int maxKeep, int candidateIdx, double candidateVal, int &count,
+                          int *topIdx, double *topVal) noexcept {
+  if (maxKeep <= 0) {
+    return;
   }
+  int pos = 0;
+  if (count < maxKeep) {
+    pos = count++;
+  } else if (candidateVal > topVal[maxKeep - 1]) {
+    pos = maxKeep - 1;
+  } else {
+    return;
+  }
+  while (pos > 0 && candidateVal > topVal[pos - 1]) {
+    topVal[pos] = topVal[pos - 1];
+    topIdx[pos] = topIdx[pos - 1];
+    --pos;
+  }
+  topVal[pos] = candidateVal;
+  topIdx[pos] = candidateIdx;
 }
 
-// Reusable per-thread scratch for shared R3_beam3 rollout execution.
+// Reusable per-thread scratch for shared macro rollout execution.
 struct Beam3RolloutScratch {
   PlacementList pl1;
   PlacementList pl2;
@@ -90,23 +129,35 @@ struct Beam3RolloutScratch {
   MacroNnCache nnCache;
 };
 
-inline double evalNnPieceCached(const TinyDasNet &nn, const uint16_t rows[BOARD_ROWS], BoardKey key,
-                                int piece, int gravity, float featBuf[NN_MAX_INPUT_DIM],
-                                MacroNnCache &cache) noexcept {
-  float vals[NUM_PIECES];
-  cache.evalCached(nn, rows, key, gravity, featBuf, vals);
-  return static_cast<double>(vals[piece]);
+inline void evalNnAllFlexible(const TinyDasNet &nn, const uint16_t rows[BOARD_ROWS], bool fits,
+                              BoardKey key, int gravity, float featBuf[NN_MAX_INPUT_DIM],
+                              MacroNnCache &cache, float outVals[NUM_PIECES]) {
+  if (fits) {
+    cache.evalCached(nn, rows, key, gravity, featBuf, outVals);
+    return;
+  }
+  cache.evalCachedRaw(nn, rows, gravity, featBuf, outVals);
 }
 
-inline double evalNnExpectedCondCached(const TinyDasNet &nn, const uint16_t rows[BOARD_ROWS],
-                                       BoardKey key, int prevPiece, int gravity, RngMode rngMode,
-                                       float featBuf[NN_MAX_INPUT_DIM],
-                                       MacroNnCache &cache) noexcept {
+inline double evalNnPieceFlexible(const TinyDasNet &nn, const uint16_t rows[BOARD_ROWS], bool fits,
+                                  BoardKey key, int piece, int gravity,
+                                  float featBuf[NN_MAX_INPUT_DIM], MacroNnCache &cache) {
   float vals[NUM_PIECES];
-  cache.evalCached(nn, rows, key, gravity, featBuf, vals);
+  evalNnAllFlexible(nn, rows, fits, key, gravity, featBuf, cache, vals);
+  const double v = static_cast<double>(vals[piece]);
+  return std::isfinite(v) ? std::max(0.0, v) : 0.0;
+}
+
+inline double evalNnExpectedCondFlexible(const TinyDasNet &nn, const uint16_t rows[BOARD_ROWS],
+                                         bool fits, BoardKey key, int prevPiece, int gravity,
+                                         RngMode rngMode, float featBuf[NN_MAX_INPUT_DIM],
+                                         MacroNnCache &cache) {
+  float vals[NUM_PIECES];
+  evalNnAllFlexible(nn, rows, fits, key, gravity, featBuf, cache, vals);
   double ev = 0.0;
   for (int n = 0; n < NUM_PIECES; ++n) {
-    ev += pieceTransitionProb(rngMode, prevPiece, n) * static_cast<double>(vals[n]);
+    const double vn = std::isfinite(vals[n]) ? std::max(0.0, static_cast<double>(vals[n])) : 0.0;
+    ev += pieceTransitionProb(rngMode, prevPiece, n) * vn;
   }
   return ev;
 }
@@ -124,14 +175,16 @@ struct Beam3StepResult {
   uint32_t coreChildId = INVALID_BOARD_ID;
 };
 
-// Shared single-step R3_beam3 selector (NoSnap by default; optional forceSnap).
+// Shared single-step rollout selector supporting fixed beam-K and adaptive crisis beam
+// (NoSnap by default; optional forceSnap). Evaluates !fitsKey (>= 10-hole) boards directly via
+// guideNn rather than clamping to 0.0, matching runtime 2-ply NN move selection.
 // Populates sc.rows1[chosenIdx] on success and returns chosenIdx < 0 on top-out.
-inline Beam3StepResult pickBeam3Step(const Board20 &b, int curP, int nextP,
-                                     const FlatBoardIndex &coreIndex, const TinyDasNet &guideNn,
-                                     int gravity, InputSpeed inputSpeed, RngMode rngMode,
-                                     const StepDiscountTable20 &disc, int beamWidth, bool forceSnap,
-                                     Beam3RolloutScratch &sc) noexcept {
-  assert(beamWidth >= 1 && beamWidth <= MACRO_MAX_BEAM_WIDTH);
+inline Beam3StepResult
+pickMacroRolloutStep(const Board20 &b, int curP, int nextP, const FlatBoardIndex &coreIndex,
+                     const TinyDasNet &guideNn, int gravity, InputSpeed inputSpeed, RngMode rngMode,
+                     const StepDiscountTable20 &disc, const MacroRolloutPolicy &policy,
+                     Beam3RolloutScratch &sc) {
+  assert(policy.beamWidth >= 1 && policy.beamWidth <= MACRO_MAX_BEAM_WIDTH);
   Beam3StepResult res{};
   const TuckSetupInfo t1 = computeTuckSetupInfo(b);
   findPlacements(b, t1, curP, gravity, sc.pl1, inputSpeed);
@@ -139,14 +192,16 @@ inline Beam3StepResult pickBeam3Step(const Board20 &b, int curP, int nextP,
     return res;
   }
 
+  const int maxH = (b.topNonEmptyRow < BOARD_ROWS) ? (BOARD_ROWS - b.topNonEmptyRow) : 0;
+  const bool isCrisis = policy.isAdaptive() && ((b.numHoles > 0U) || (maxH >= policy.crisisMinH));
+  const int effBeam = std::min(sc.pl1.count, isCrisis ? policy.crisisBeam : policy.beamWidth);
+  const bool full2Ply = (!policy.forceSnap) && (effBeam >= sc.pl1.count);
+
   int snapIdx = -1;
   double snapBestQ = -1e30;
-  int topIdx[MACRO_MAX_BEAM_WIDTH];
-  double topVal[MACRO_MAX_BEAM_WIDTH];
-  for (int bi = 0; bi < beamWidth; ++bi) {
-    topIdx[bi] = -1;
-    topVal[bi] = -1e30;
-  }
+  int topIdx[MAX_PLACEMENTS];
+  double topVal[MAX_PLACEMENTS];
+  int beamCount = 0;
 
   for (int i = 0; i < sc.pl1.count; ++i) {
     const CompactPlacement &p = sc.pl1.data[i];
@@ -156,31 +211,29 @@ inline Beam3StepResult pickBeam3Step(const Board20 &b, int curP, int nextP,
             ? std::max(0, std::min(static_cast<int>(b.topNonEmptyRow), static_cast<int>(p.y)))
             : 0;
     sc.fits1[i] = encodeBoardKey(sc.rows1[i], sc.k1[i], sr) ? 1U : 0U;
-    const double v1 = sc.fits1[i]
-                          ? std::max(0.0, evalNnPieceCached(guideNn, sc.rows1[i], sc.k1[i], nextP,
-                                                            gravity, sc.feat, sc.nnCache))
-                          : 0.0;
-    const double q1 = REWARD_NORM_TETRIS[sc.lc1[i]] + disc.f[sc.lc1[i]] * v1;
-
-    if (forceSnap && sc.fits1[i] && coreIndex.findFiltered(sc.k1[i]) != INVALID_BOARD_ID) {
-      if (q1 > snapBestQ) {
-        snapBestQ = q1;
-        snapIdx = i;
+    if (full2Ply) {
+      topIdx[beamCount++] = i;
+    } else {
+      const double v1 = evalNnPieceFlexible(guideNn, sc.rows1[i], sc.fits1[i] != 0U, sc.k1[i],
+                                            nextP, gravity, sc.feat, sc.nnCache);
+      const double q1 = REWARD_NORM_TETRIS[sc.lc1[i]] + disc.f[sc.lc1[i]] * v1;
+      if (policy.forceSnap && sc.fits1[i] && coreIndex.findFiltered(sc.k1[i]) != INVALID_BOARD_ID) {
+        if (q1 > snapBestQ) {
+          snapBestQ = q1;
+          snapIdx = i;
+        }
       }
+      insertTopBeam(effBeam, i, q1, beamCount, topIdx, topVal);
     }
-    insertTopBeam(beamWidth, i, q1, topIdx, topVal);
   }
 
   int chosen = -1;
-  if (forceSnap && snapIdx >= 0) {
+  if (policy.forceSnap && snapIdx >= 0) {
     chosen = snapIdx;
   } else {
     double best2Q = -1e30;
-    for (int bi = 0; bi < beamWidth; ++bi) {
+    for (int bi = 0; bi < beamCount; ++bi) {
       const int i = topIdx[bi];
-      if (i < 0) {
-        break;
-      }
       const Board20 b1 = Board20::fromRows(sc.rows1[i]);
       const TuckSetupInfo t2 = computeTuckSetupInfo(b1);
       findPlacements(b1, t2, nextP, gravity, sc.pl2, inputSpeed);
@@ -201,11 +254,9 @@ inline Beam3StepResult pickBeam3Step(const Board20 &b, int curP, int nextP,
                 ? std::max(0, std::min(static_cast<int>(b1.topNonEmptyRow), static_cast<int>(p2.y)))
                 : 0;
         BoardKey k2{};
-        const double v2 =
-            encodeBoardKey(sc.rows2, k2, sr2)
-                ? std::max(0.0, evalNnExpectedCondCached(guideNn, sc.rows2, k2, nextP, gravity,
-                                                         rngMode, sc.feat, sc.nnCache))
-                : 0.0;
+        const bool fits2 = encodeBoardKey(sc.rows2, k2, sr2);
+        const double v2 = evalNnExpectedCondFlexible(guideNn, sc.rows2, fits2, k2, nextP, gravity,
+                                                     rngMode, sc.feat, sc.nnCache);
         const double q2 = REWARD_NORM_TETRIS[lc2] + disc.f[lc2] * v2;
         if (q2 > bestChild2) {
           bestChild2 = q2;
@@ -228,16 +279,16 @@ inline Beam3StepResult pickBeam3Step(const Board20 &b, int curP, int nextP,
   return res;
 }
 
-// Shared executable R3_beam3 rollout policy (NoSnap by default; optional forceSnap).
-// Used identically by build_macro_graph_20row (--mode=rollout and --mode=verify) and unit tests.
-inline RolloutOutcome runBeam3Rollout(const uint16_t startRows[BOARD_ROWS], int startCurP,
+// Shared executable rollout policy (NoSnap by default; supports fixed beam-K and adaptive crisis
+// beam). Used identically by build_macro_graph_20row (--mode=rollout and --mode=verify) and tests.
+inline RolloutOutcome runMacroRollout(const uint16_t startRows[BOARD_ROWS], int startCurP,
                                       int startNextP, const FlatBoardIndex &coreIndex,
                                       const TinyDasNet &guideNn, int gravity, InputSpeed inputSpeed,
                                       RngMode rngMode, const StepDiscountTable20 &disc, Rng &rng,
-                                      int hMax, int beamWidth, bool forceSnap,
-                                      Beam3RolloutScratch &sc) noexcept {
+                                      int hMax, const MacroRolloutPolicy &policy,
+                                      Beam3RolloutScratch &sc) {
   assert(hMax >= 1 && hMax <= MACRO_MAX_HMAX);
-  assert(beamWidth >= 1 && beamWidth <= MACRO_MAX_BEAM_WIDTH);
+  assert(policy.beamWidth >= 1 && policy.beamWidth <= MACRO_MAX_BEAM_WIDTH);
 
   RolloutOutcome out{};
   out.endpoint.reentryBoardId = MACRO_DEAD_ID;
@@ -257,8 +308,8 @@ inline RolloutOutcome runBeam3Rollout(const uint16_t startRows[BOARD_ROWS], int 
 
   for (int step = 0; step < hMax; ++step) {
     const Board20 b = Board20::fromRows(curRows);
-    const Beam3StepResult sr = pickBeam3Step(b, curP, nextP, coreIndex, guideNn, gravity,
-                                             inputSpeed, rngMode, disc, beamWidth, forceSnap, sc);
+    const Beam3StepResult sr = pickMacroRolloutStep(b, curP, nextP, coreIndex, guideNn, gravity,
+                                                    inputSpeed, rngMode, disc, policy, sc);
     if (sr.chosenIdx < 0) {
       out.died = true;
       out.endpoint.reentryBoardId = MACRO_DEAD_ID;
@@ -301,10 +352,21 @@ inline RolloutOutcome runBeam3Rollout(const uint16_t startRows[BOARD_ROWS], int 
   return out;
 }
 
+inline RolloutOutcome runBeam3Rollout(const uint16_t startRows[BOARD_ROWS], int startCurP,
+                                      int startNextP, const FlatBoardIndex &coreIndex,
+                                      const TinyDasNet &guideNn, int gravity, InputSpeed inputSpeed,
+                                      RngMode rngMode, const StepDiscountTable20 &disc, Rng &rng,
+                                      int hMax, int beamWidth, bool forceSnap,
+                                      Beam3RolloutScratch &sc) {
+  return runMacroRollout(startRows, startCurP, startNextP, coreIndex, guideNn, gravity, inputSpeed,
+                         rngMode, disc, rng, hMax, MacroRolloutPolicy::fixed(beamWidth, forceSnap),
+                         sc);
+}
+
 // Exact discovery helper for one core board: discovers all Opt 1 allOut and (optionally)
 // Opt 2 competitive double-miss exits for all (curP, nextP) in 0..48.
 struct DiscoveredRawEdge {
-  BoardKey macroKey;
+  RawBoard25 macroBoard;
   uint8_t pn;
   uint8_t lc1;
   uint8_t lc2;
@@ -329,7 +391,7 @@ inline void discoverBoardMacroEdges(BoardKey boardKey, const FlatBoardIndex &cor
                                     const TinyDasNet &guideNn, int gravity, InputSpeed inputSpeed,
                                     RngMode rngMode, const StepDiscountTable20 &disc, int beamWidth,
                                     bool includeOpt2, double opt2MinGain, DiscoverScratch &sc,
-                                    std::vector<DiscoveredRawEdge> &outEdges) noexcept {
+                                    std::vector<DiscoveredRawEdge> &outEdges) {
   assert(beamWidth >= 1 && beamWidth <= MACRO_MAX_BEAM_WIDTH);
   const Board20 board = Board20::fromKey(boardKey);
   const TuckSetupInfo tucks = computeTuckSetupInfo(board);
@@ -359,13 +421,10 @@ inline void discoverBoardMacroEdges(BoardKey boardKey, const FlatBoardIndex &cor
 
     if (!anyInCore1) {
       for (int i = 0; i < sc.pl1.count; ++i) {
-        if (!sc.fits1[i]) {
-          continue;
-        }
         const Board20 b1 = Board20::fromRows(sc.rows1[i]);
         const TuckSetupInfo t1 = computeTuckSetupInfo(b1);
         detail::BoardSurfHoles20 surf1{};
-        surf1.init(sc.k1[i]);
+        surf1.initFromBoard(b1);
         for (int nextP = 0; nextP < NUM_PIECES; ++nextP) {
           if ((anyTb2Mask & (1U << nextP)) != 0U) {
             continue;
@@ -411,13 +470,8 @@ inline void discoverBoardMacroEdges(BoardKey boardKey, const FlatBoardIndex &cor
     }
 
     for (int i = 0; i < sc.pl1.count; ++i) {
-      if (sc.fits1[i]) {
-        sc.nnCache.evalCached(guideNn, sc.rows1[i], sc.k1[i], gravity, sc.feat, sc.nnRow1[i]);
-      } else {
-        for (int n = 0; n < NUM_PIECES; ++n) {
-          sc.nnRow1[i][n] = 0.0f;
-        }
-      }
+      evalNnAllFlexible(guideNn, sc.rows1[i], sc.fits1[i] != 0U, sc.k1[i], gravity, sc.feat,
+                        sc.nnCache, sc.nnRow1[i]);
     }
 
     for (int nextP = 0; nextP < NUM_PIECES; ++nextP) {
@@ -428,35 +482,29 @@ inline void discoverBoardMacroEdges(BoardKey boardKey, const FlatBoardIndex &cor
 
       int topIdx[MACRO_MAX_BEAM_WIDTH];
       double topVal[MACRO_MAX_BEAM_WIDTH];
-      for (int bi = 0; bi < beamWidth; ++bi) {
-        topIdx[bi] = -1;
-        topVal[bi] = -1e30;
-      }
+      int beamCount = 0;
       for (int i = 0; i < sc.pl1.count; ++i) {
-        const double v1 =
-            sc.fits1[i] ? std::max(0.0, static_cast<double>(sc.nnRow1[i][nextP])) : 0.0;
+        const double rawV1 = static_cast<double>(sc.nnRow1[i][nextP]);
+        const double v1 = std::isfinite(rawV1) ? std::max(0.0, rawV1) : 0.0;
         const double q1 = REWARD_NORM_TETRIS[sc.lc1[i]] + disc.f[sc.lc1[i]] * v1;
-        insertTopBeam(beamWidth, i, q1, topIdx, topVal);
+        insertTopBeam(beamWidth, i, q1, beamCount, topIdx, topVal);
       }
 
-      if (!isAllOut && (topIdx[0] < 0 || sc.inCore1[topIdx[0]] != 0U)) {
+      if (!isAllOut && (beamCount == 0 || sc.inCore1[topIdx[0]] != 0U)) {
         continue;
       }
 
       bool haveBestMiss = false;
       double bestMissQ = -1e30;
-      BoardKey bestMissKey = EMPTY_KEY;
+      RawBoard25 bestMissBoard{};
       uint8_t bestMissLc1 = 0U;
       uint8_t bestMissLc2 = 0U;
 
       bool haveBestCore = false;
       double bestCoreQ = -1e30;
 
-      for (int bi = 0; bi < beamWidth; ++bi) {
+      for (int bi = 0; bi < beamCount; ++bi) {
         const int i = topIdx[bi];
-        if (i < 0) {
-          break;
-        }
         const Board20 b1 = Board20::fromRows(sc.rows1[i]);
         const TuckSetupInfo t2 = computeTuckSetupInfo(b1);
         findPlacements(b1, t2, nextP, gravity, sc.pl2, inputSpeed);
@@ -475,7 +523,7 @@ inline void discoverBoardMacroEdges(BoardKey boardKey, const FlatBoardIndex &cor
         bool hasChildCore2 = false;
         double bestChildMiss2 = -1e30;
         bool hasChildMiss2 = false;
-        BoardKey bestChildMissKey = EMPTY_KEY;
+        RawBoard25 bestChildMissBoard{};
         uint8_t bestChildMissLc2 = 0U;
 
         for (int j = 0; j < sc.pl2.count; ++j) {
@@ -488,10 +536,8 @@ inline void discoverBoardMacroEdges(BoardKey boardKey, const FlatBoardIndex &cor
           const bool fits2 = encodeBoardKey(sc.rows2, k2, sr2);
           const bool inCore2 = (!isAllOut && !sc.inCore1[i] && fits2)
                                && (coreIndex.findFiltered(k2) != INVALID_BOARD_ID);
-          const double v2 =
-              fits2 ? std::max(0.0, evalNnExpectedCondCached(guideNn, sc.rows2, k2, nextP, gravity,
-                                                             rngMode, sc.feat, sc.nnCache))
-                    : 0.0;
+          const double v2 = evalNnExpectedCondFlexible(guideNn, sc.rows2, fits2, k2, nextP, gravity,
+                                                       rngMode, sc.feat, sc.nnCache);
           const double q2 = REWARD_NORM_TETRIS[lc2] + disc.f[lc2] * v2;
 
           if (sc.inCore1[i] || inCore2) {
@@ -499,10 +545,10 @@ inline void discoverBoardMacroEdges(BoardKey boardKey, const FlatBoardIndex &cor
               bestChildCore2 = q2;
               hasChildCore2 = true;
             }
-          } else if (fits2) {
+          } else {
             if (!hasChildMiss2 || q2 > bestChildMiss2) {
               bestChildMiss2 = q2;
-              bestChildMissKey = k2;
+              bestChildMissBoard = encodeRawBoard25(sc.rows2);
               bestChildMissLc2 = lc2;
               hasChildMiss2 = true;
             }
@@ -520,7 +566,7 @@ inline void discoverBoardMacroEdges(BoardKey boardKey, const FlatBoardIndex &cor
           const double totQ = REWARD_NORM_TETRIS[sc.lc1[i]] + disc.f[sc.lc1[i]] * bestChildMiss2;
           if (!haveBestMiss || totQ > bestMissQ) {
             bestMissQ = totQ;
-            bestMissKey = bestChildMissKey;
+            bestMissBoard = bestChildMissBoard;
             bestMissLc1 = sc.lc1[i];
             bestMissLc2 = bestChildMissLc2;
             haveBestMiss = true;
@@ -536,7 +582,7 @@ inline void discoverBoardMacroEdges(BoardKey boardKey, const FlatBoardIndex &cor
       }
 
       DiscoveredRawEdge raw{};
-      raw.macroKey = bestMissKey;
+      raw.macroBoard = bestMissBoard;
       raw.pn = static_cast<uint8_t>(curP * NUM_PIECES + nextP);
       raw.lc1 = bestMissLc1;
       raw.lc2 = bestMissLc2;
@@ -546,7 +592,7 @@ inline void discoverBoardMacroEdges(BoardKey boardKey, const FlatBoardIndex &cor
   }
 }
 
-// Builds a deterministic SRMAC001 MacroGraph over sortedCoreKeys (1T == MT bit-identical).
+// Builds a deterministic SRMAC002 MacroGraph over sortedCoreKeys (1T == MT bit-identical).
 // When `maxBoardsToProcess > 0`, builds coreIndex over the FULL sortedCoreKeys (so core-hit
 // rates are exact during timing probes) while scanning only boards [0, maxBoardsToProcess).
 inline bool discoverMacroGraph(const std::vector<BoardKey> &sortedCoreKeys,
@@ -654,7 +700,7 @@ inline bool discoverMacroGraph(const std::vector<BoardKey> &sortedCoreKeys,
       auto &ce = chunkEdges[cIdx];
       auto &cc = chunkCounts[cIdx];
       cc.resize(b1 - b0);
-      ce.reserve((b1 - b0) * 8);
+      ce.reserve((b1 - b0) * (includeOpt2 ? 4U : 1U));
 
       for (size_t b = b0; b < b1; ++b) {
         localBoardEdges.clear();
@@ -663,6 +709,7 @@ inline bool discoverMacroGraph(const std::vector<BoardKey> &sortedCoreKeys,
         cc[b - b0] = static_cast<uint32_t>(localBoardEdges.size());
         ce.insert(ce.end(), localBoardEdges.begin(), localBoardEdges.end());
       }
+      ce.shrink_to_fit();
 
       if (verbose && scanBoards > 0) {
         const size_t done = boardsDone.fetch_add(b1 - b0, std::memory_order_relaxed) + (b1 - b0);
@@ -704,58 +751,95 @@ inline bool discoverMacroGraph(const std::vector<BoardKey> &sortedCoreKeys,
     return false;
   }
 
-  std::vector<BoardKey> macroKeys;
-  macroKeys.reserve(static_cast<size_t>(totalEdges));
+  std::vector<RawBoard25> macroBoards;
+  macroBoards.reserve(static_cast<size_t>(totalEdges));
   for (size_t c = 0; c < numChunks; ++c) {
     for (const auto &e : chunkEdges[c]) {
-      macroKeys.push_back(e.macroKey);
+      macroBoards.push_back(e.macroBoard);
     }
   }
-  std::sort(macroKeys.begin(), macroKeys.end());
-  macroKeys.erase(std::unique(macroKeys.begin(), macroKeys.end()), macroKeys.end());
-  macroKeys.shrink_to_fit();
-  if (macroKeys.size() > static_cast<size_t>(UINT32_MAX)) {
+  std::sort(macroBoards.begin(), macroBoards.end());
+  macroBoards.erase(std::unique(macroBoards.begin(), macroBoards.end()), macroBoards.end());
+  macroBoards.shrink_to_fit();
+  if (macroBoards.size() > static_cast<size_t>(UINT32_MAX)) {
     if (errOut) {
       *errOut = "Unique macro node count exceeds 32-bit limit";
     }
     return false;
   }
 
-  FlatBoardIndex macroIndex;
-  if (!macroKeys.empty() && !macroIndex.build(macroKeys, errOut, /*buildBloom=*/false)) {
-    return false;
+  // Build compact open-addressed hash table over sorted macroBoards for O(1) parallel CSR remap.
+  size_t hashCap = 1024;
+  while (hashCap < macroBoards.size() * 2U) {
+    hashCap <<= 1;
+  }
+  const size_t hashMask = hashCap - 1;
+  std::vector<uint32_t> boardHashTable(hashCap, INVALID_BOARD_ID);
+  for (uint32_t mid = 0; mid < static_cast<uint32_t>(macroBoards.size()); ++mid) {
+    size_t slot = static_cast<size_t>(hashRawBoard25(macroBoards[mid])) & hashMask;
+    while (boardHashTable[slot] != INVALID_BOARD_ID) {
+      slot = (slot + 1) & hashMask;
+    }
+    boardHashTable[slot] = mid;
+  }
+
+  std::vector<uint32_t> chunkEdgeOff(numChunks + 1, 0U);
+  for (size_t c = 0; c < numChunks; ++c) {
+    chunkEdgeOff[c + 1] = chunkEdgeOff[c] + static_cast<uint32_t>(chunkEdges[c].size());
   }
 
   outGraph.rowPtr.assign(numCore + 1, 0U);
   outGraph.edges.resize(static_cast<size_t>(totalEdges));
-  uint32_t cursor = 0;
-  for (size_t c = 0; c < numChunks; ++c) {
-    const size_t b0 = c * CHUNK_BOARDS;
-    const auto &cc = chunkCounts[c];
-    const auto &ce = chunkEdges[c];
-    size_t localOff = 0;
-    for (size_t j = 0; j < cc.size(); ++j) {
-      outGraph.rowPtr[b0 + j] = cursor;
-      const uint32_t cnt = cc[j];
-      for (uint32_t k = 0; k < cnt; ++k) {
-        const DiscoveredRawEdge &raw = ce[localOff + k];
-        const uint32_t mid = macroIndex.find(raw.macroKey);
-        assert(mid != INVALID_BOARD_ID);
-        outGraph.edges[cursor] = MacroEdge{mid, raw.pn, raw.lc1, raw.lc2, raw.flags};
-        if ((raw.flags & MACRO_EDGE_FLAG_ALLOUT) != 0U) {
-          ++totalAllOut;
-        }
-        ++cursor;
+  std::atomic<size_t> nextRemapChunk{0};
+  std::atomic<uint64_t> allOutAtomic{0};
+  pool.run([&](int /*tid*/) {
+    uint64_t localAllOut = 0;
+    while (true) {
+      const size_t c = nextRemapChunk.fetch_add(1, std::memory_order_relaxed);
+      if (c >= numChunks) {
+        break;
       }
-      localOff += cnt;
+      const size_t b0 = c * CHUNK_BOARDS;
+      const auto &cc = chunkCounts[c];
+      const auto &ce = chunkEdges[c];
+      uint32_t cursor = chunkEdgeOff[c];
+      size_t localOff = 0;
+      for (size_t j = 0; j < cc.size(); ++j) {
+        outGraph.rowPtr[b0 + j] = cursor;
+        const uint32_t cnt = cc[j];
+        for (uint32_t k = 0; k < cnt; ++k) {
+          const DiscoveredRawEdge &raw = ce[localOff + k];
+          size_t slot = static_cast<size_t>(hashRawBoard25(raw.macroBoard)) & hashMask;
+          uint32_t mid = INVALID_BOARD_ID;
+          while (true) {
+            const uint32_t cand = boardHashTable[slot];
+            assert(cand != INVALID_BOARD_ID);
+            if (macroBoards[cand] == raw.macroBoard) {
+              mid = cand;
+              break;
+            }
+            slot = (slot + 1) & hashMask;
+          }
+          outGraph.edges[cursor] = MacroEdge{mid, raw.pn, raw.lc1, raw.lc2, raw.flags};
+          if ((raw.flags & MACRO_EDGE_FLAG_ALLOUT) != 0U) {
+            ++localAllOut;
+          }
+          ++cursor;
+        }
+        localOff += cnt;
+      }
+      std::vector<DiscoveredRawEdge>().swap(chunkEdges[c]);
+      std::vector<uint32_t>().swap(chunkCounts[c]);
     }
-    std::vector<DiscoveredRawEdge>().swap(chunkEdges[c]);
-    std::vector<uint32_t>().swap(chunkCounts[c]);
-  }
+    allOutAtomic.fetch_add(localAllOut, std::memory_order_relaxed);
+  });
+  totalAllOut = allOutAtomic.load(std::memory_order_relaxed);
+  std::vector<uint32_t>().swap(boardHashTable);
+  const uint32_t endCursor = chunkEdgeOff[numChunks];
   for (size_t b = scanBoards; b <= numCore; ++b) {
-    outGraph.rowPtr[b] = cursor;
+    outGraph.rowPtr[b] = endCursor;
   }
-  outGraph.macroKeys = std::move(macroKeys);
+  outGraph.macroBoards = std::move(macroBoards);
 
   MacroGraphHeader &hdr = outGraph.header;
   std::memcpy(hdr.magic, MACRO_GRAPH_MAGIC, sizeof(MACRO_GRAPH_MAGIC));
@@ -769,11 +853,11 @@ inline bool discoverMacroGraph(const std::vector<BoardKey> &sortedCoreKeys,
   hdr.numCoreBoards = static_cast<uint64_t>(numCore);
   hdr.numEdges = totalEdges;
   hdr.numAllOutEdges = totalAllOut;
-  hdr.numMacroNodes = static_cast<uint64_t>(outGraph.macroKeys.size());
+  hdr.numMacroNodes = static_cast<uint64_t>(outGraph.macroBoards.size());
   hdr.coreStateHash64 = computeCoreKeysHash64(sortedCoreKeys);
   hdr.guideNnHash64 = guideNnHash64;
   hdr.graphHash64 =
-      computeMacroGraphHash64(hdr, outGraph.rowPtr, outGraph.edges, outGraph.macroKeys);
+      computeMacroGraphHash64(hdr, outGraph.rowPtr, outGraph.edges, outGraph.macroBoards);
   return true;
 }
 

@@ -2,13 +2,13 @@
 //
 // Modes:
 //   --mode=discover  Discover dual Opt 1 (allOut) + Opt 2 (competitive double-miss) macro edges
-//                    over a sorted core state set, deduplicating post-2-piece b'' into SRMAC001.
-//   --mode=rollout   Run one additive M = 7 (1 x 7 stratified over n2) R3_beam3 rollout pass
-//                    for all macro nodes in SRMAC001 -> SRMRO001, with time-based resumable
+//                    over a sorted core state set, deduplicating post-2-piece b'' into SRMAC002.
+//   --mode=rollout   Run one additive M = 7 (1 x 7 stratified over n2) rollout pass
+//                    for all macro nodes in SRMAC002 -> SRMRO002, with time-based resumable
 //                    checkpointing and graceful SIGINT/SIGTERM partial persistence.
 //   --mode=verify    Run live executable Closed-MDP verification (stationary discounted EMPTY
 //                    return vs E[V_closed(0)] + paired full19 230-line NES gameplay) using the
-//                    exact solved TB policy on core moves and live R3_beam3 on exits.
+//                    exact solved TB policy on core moves and live rollout policy on exits.
 
 #include "cli_utils_20row.hpp"
 #include "nb_macro_rollout.hpp"
@@ -104,7 +104,7 @@ void printUsage(FILE *stream, const char *prog) {
       "  --guide-nn=PATH          Stationary NB guide NNUE (SRNNV001)\n"
       "  --threads=N              Worker threads (default auto)\n"
       "Discover options (--mode=discover):\n"
-      "  --out=PATH               Output SRMAC001 macro-graph path\n"
+      "  --out=PATH               Output SRMAC002 macro-graph path\n"
       "  --level=19|18            Stationary level (default 19)\n"
       "  --input-speed=10hz|30hz  Input speed (default inherited from --guide-nn)\n"
       "  --rng=nes|uniform        RNG mode (default nes)\n"
@@ -115,11 +115,15 @@ void printUsage(FILE *stream, const char *prog) {
       "  --opt2-min-gain=F        Min 2-ply NN gain over core to emit Opt 2 edge (default 0.0)\n"
       "  --max-boards=N           Optional prefix cap for 1%% timing probes (0 = all; skips save)\n"
       "Rollout options (--mode=rollout):\n"
-      "  --graph=PATH             Input SRMAC001 macro-graph path\n"
-      "  --out=PATH               Output SRMRO001 additive M = 7 rollout layer path\n"
+      "  --graph=PATH             Input SRMAC002 macro-graph path\n"
+      "  --out=PATH               Output SRMRO002 additive M = 7 rollout layer path\n"
       "  --pass-seed=U64          Unique seed for this M = 7 pass (default 1000001)\n"
       "  --h-max=N                Max rollout pieces before timeout (1..100, default 80)\n"
-      "  --beam=N                 R3_beam width (1..16, default 3)\n"
+      "  --beam=N                 Clean-board beam width (1..16, default 3)\n"
+      "  --crisis-beam=N          Optional crisis beam width (0 = disabled; > --beam up to 999,\n"
+      "                           >= MAX_PLACEMENTS expands full 2-ply on holes>0 or "
+      "H>=crisis-min-h)\n"
+      "  --crisis-min-h=N         Height threshold for adaptive crisis beam (0..20, default 12)\n"
       "  --force-snap=0|1         Force immediate ply-1 snap into core (default 0 = NoSnap)\n"
       "  --gamma=F                Discount factor (default inherited from --graph)\n"
       "  --discount-mode=line|piece (default inherited from --graph)\n"
@@ -128,12 +132,14 @@ void printUsage(FILE *stream, const char *prog) {
       "  --max-nodes=N            Optional prefix cap for 1%% timing probes (0 = all; skips save)\n"
       "Verify options (--mode=verify):\n"
       "  --tb=PATH                Solved Closed-MDP SRTBV003 tablebase\n"
-      "  --graph=PATH             SRMAC001 macro-graph\n"
-      "  --rollouts=P0[,P1,...]   SRMRO001 rollout layers used by the solved TB\n"
+      "  --graph=PATH             SRMAC002 macro-graph\n"
+      "  --rollouts=P0[,P1,...]   SRMRO002 rollout layers used by the solved TB\n"
       "  --macro-allout-only=0|1  Match solver Opt 1 (1) vs Opt 2 (0) mode (default 1)\n"
       "  --macro-margin=F         Match solver --macro-margin (default 0.0)\n"
       "  --h-max=N                Override check (default inherited from --rollouts)\n"
       "  --beam=N                 Override check (default inherited from --rollouts)\n"
+      "  --crisis-beam=N          Override check (default inherited from --rollouts)\n"
+      "  --crisis-min-h=N         Override check (default inherited from --rollouts)\n"
       "  --force-snap=0|1         Override check (default inherited from --rollouts)\n"
       "  --games=N                Live stationary EMPTY MC games (default 1000, 0 = skip)\n"
       "  --full19-games=N         Live 230-line full19 games (default 200 on L19, 0 = skip)\n"
@@ -175,6 +181,10 @@ int main(int argc, char **argv) {
   das::DiscountMode discountMode = das::DiscountMode::PerLine;
   bool hasBeam = false;
   int beamWidth = 3;
+  bool hasCrisisBeam = false;
+  int crisisBeam = 0;
+  bool hasCrisisMinH = false;
+  int crisisMinH = 12;
   bool includeOpt2 = true;
   double opt2MinGain = 0.0;
   uint64_t maxBoards = 0;
@@ -298,6 +308,29 @@ int main(int argc, char **argv) {
         return 1;
       }
       hasBeam = true;
+      continue;
+    }
+    if (tryPrefix(arg, "--crisis-beam=", val)) {
+      if (!markUniqueFlag(seenFlags, "--crisis-beam")
+          || !parseStrictInt(val, crisisBeam)
+          || crisisBeam < 0
+          || crisisBeam > das::macro::MACRO_MAX_CRISIS_BEAM) {
+        fprintf(stderr, "Error: invalid --crisis-beam (expected 0 or > --beam up to %d)\n",
+                das::macro::MACRO_MAX_CRISIS_BEAM);
+        return 1;
+      }
+      hasCrisisBeam = true;
+      continue;
+    }
+    if (tryPrefix(arg, "--crisis-min-h=", val)) {
+      if (!markUniqueFlag(seenFlags, "--crisis-min-h")
+          || !parseStrictInt(val, crisisMinH)
+          || crisisMinH < 0
+          || crisisMinH > das::BOARD_ROWS) {
+        fprintf(stderr, "Error: invalid --crisis-min-h (expected 0..%d)\n", das::BOARD_ROWS);
+        return 1;
+      }
+      hasCrisisMinH = true;
       continue;
     }
     if (tryPrefix(arg, "--include-opt2=", val)) {
@@ -438,18 +471,19 @@ int main(int argc, char **argv) {
     }
   } else if (mode == "rollout") {
     const std::unordered_set<std::string> allowed = {
-        "--mode",  "--states",        "--guide-nn",        "--threads", "--graph",
-        "--out",   "--pass-seed",     "--h-max",           "--beam",    "--force-snap",
-        "--gamma", "--discount-mode", "--checkpoint-secs", "--resume",  "--max-nodes"};
+        "--mode",         "--states",     "--guide-nn", "--threads",       "--graph",
+        "--out",          "--pass-seed",  "--h-max",    "--beam",          "--crisis-beam",
+        "--crisis-min-h", "--force-snap", "--gamma",    "--discount-mode", "--checkpoint-secs",
+        "--resume",       "--max-nodes"};
     if (!validateModeFlags(mode, seenFlags, allowed)) {
       return 1;
     }
   } else if (mode == "verify") {
     const std::unordered_set<std::string> allowed = {
-        "--mode",         "--states",       "--guide-nn", "--threads",
-        "--tb",           "--graph",        "--rollouts", "--macro-allout-only",
-        "--macro-margin", "--h-max",        "--beam",     "--force-snap",
-        "--games",        "--full19-games", "--seed"};
+        "--mode",         "--states",      "--guide-nn",          "--threads",      "--tb",
+        "--graph",        "--rollouts",    "--macro-allout-only", "--macro-margin", "--h-max",
+        "--beam",         "--crisis-beam", "--crisis-min-h",      "--force-snap",   "--games",
+        "--full19-games", "--seed"};
     if (!validateModeFlags(mode, seenFlags, allowed)) {
       return 1;
     }
@@ -458,6 +492,17 @@ int main(int argc, char **argv) {
     return 1;
   }
 
+  if (mode == "rollout") {
+    if (hasCrisisBeam && crisisBeam > 0 && crisisBeam <= beamWidth) {
+      fprintf(stderr, "Error: --crisis-beam=%d must be 0 (disabled) or > --beam=%d\n", crisisBeam,
+              beamWidth);
+      return 1;
+    }
+    if (hasCrisisMinH && crisisBeam <= beamWidth) {
+      fprintf(stderr, "Error: --crisis-min-h requires --crisis-beam > --beam\n");
+      return 1;
+    }
+  }
   if (statesPath.empty() || guideNnPath.empty()) {
     fprintf(stderr, "Error: --states and --guide-nn are required\n");
     return 1;
@@ -491,7 +536,7 @@ int main(int argc, char **argv) {
   ScopedStopSignalHandler stopGuard;
 
   // =========================================================================
-  // MODE 1: DISCOVER (SRMAC001)
+  // MODE 1: DISCOVER (SRMAC002)
   // =========================================================================
   if (mode == "discover") {
     if (outPath.empty()) {
@@ -523,7 +568,7 @@ int main(int argc, char **argv) {
     const size_t scanCount = (maxBoards > 0 && maxBoards < coreKeys.size())
                                  ? static_cast<size_t>(maxBoards)
                                  : coreKeys.size();
-    printf("Discovering SRMAC001: core=%zu (scan=%zu) level=%d speed=%s rng=%s gamma=%.5f [%s] "
+    printf("Discovering SRMAC002: core=%zu (scan=%zu) level=%d speed=%s rng=%s gamma=%.5f [%s] "
            "beam=%d opt2=%s(minGain=%.4f) threads=%d\n",
            coreKeys.size(), scanCount, level, das::inputSpeedName(speed), das::rngModeName(rngMode),
            gamma, das::discountModeName(discountMode), beamWidth, includeOpt2 ? "on" : "off",
@@ -554,7 +599,7 @@ int main(int argc, char **argv) {
 
     if (maxBoards == 0) {
       if (!das::macro::saveMacroGraph(outPath, graph, &err)) {
-        fprintf(stderr, "Error saving SRMAC001: %s\n", err.c_str());
+        fprintf(stderr, "Error saving SRMAC002: %s\n", err.c_str());
         return 1;
       }
       stopGuard.restore();
@@ -579,7 +624,7 @@ int main(int argc, char **argv) {
   }
 
   // =========================================================================
-  // MODE 2: ROLLOUT (SRMRO001 additive M = 7 pass)
+  // MODE 2: ROLLOUT (SRMRO002 additive M = 7 pass)
   // =========================================================================
   if (mode == "rollout") {
     if (graphPath.empty() || outPath.empty()) {
@@ -600,7 +645,7 @@ int main(int argc, char **argv) {
     }
     const uint64_t coreHash = das::macro::computeCoreKeysHash64(coreKeys);
     if (coreKeys.size() != graph.header.numCoreBoards || coreHash != graph.header.coreStateHash64) {
-      fprintf(stderr, "Error: --states does not match SRMAC001 coreStateHash64/numCoreBoards\n");
+      fprintf(stderr, "Error: --states does not match SRMAC002 coreStateHash64/numCoreBoards\n");
       return 1;
     }
 
@@ -615,7 +660,7 @@ int main(int argc, char **argv) {
         || guideNn.rngMode != gRng
         || !das::nnLevelMatches(guideNn, gLevel)) {
       fprintf(stderr,
-              "Error: --guide-nn (level=%u, speed=%s, rng=%s) does not match SRMAC001 "
+              "Error: --guide-nn (level=%u, speed=%s, rng=%s) does not match SRMAC002 "
               "(level=%d, speed=%s, rng=%s)\n",
               static_cast<unsigned>(guideNn.trainedLevel), das::inputSpeedName(guideNn.inputSpeed),
               das::rngModeName(guideNn.rngMode), gLevel, das::inputSpeedName(gSpeed),
@@ -636,6 +681,13 @@ int main(int argc, char **argv) {
     const uint64_t targetNodes = (maxNodes > 0 && maxNodes < totalNodes) ? maxNodes : totalNodes;
     const std::string partialPath = outPath + ".partial";
 
+    const das::macro::MacroRolloutPolicy rolloutPolicy =
+        das::macro::MacroRolloutPolicy::adaptive(beamWidth, crisisBeam, crisisMinH, forceSnap);
+    const uint16_t hdrCrisisBeam =
+        rolloutPolicy.isAdaptive() ? static_cast<uint16_t>(rolloutPolicy.crisisBeam) : 0U;
+    const uint16_t hdrCrisisMinH =
+        rolloutPolicy.isAdaptive() ? static_cast<uint16_t>(rolloutPolicy.crisisMinH) : 0U;
+
     // Probe partial checkpoint BEFORE allocating full endpoints to avoid a 2x RAM spike on resume.
     das::macro::MacroRolloutLayer layer;
     uint64_t startNode = 0ULL;
@@ -653,6 +705,8 @@ int main(int argc, char **argv) {
             && ph.passSeed == passSeed
             && ph.hMax == static_cast<uint32_t>(hMax)
             && ph.beamWidth == static_cast<uint32_t>(beamWidth)
+            && ph.crisisBeam == hdrCrisisBeam
+            && ph.crisisMinH == hdrCrisisMinH
             && ph.discountMode == static_cast<uint32_t>(useDiscMode)
             && std::abs(ph.gamma - useGamma) <= 1e-12
             && snapMatch) {
@@ -692,6 +746,8 @@ int main(int argc, char **argv) {
       layer.header.hMax = static_cast<uint32_t>(hMax);
       layer.header.beamWidth = static_cast<uint32_t>(beamWidth);
       layer.header.flags = forceSnap ? das::macro::MACRO_ROLLOUT_FLAG_FORCE_SNAP : 0U;
+      layer.header.crisisBeam = hdrCrisisBeam;
+      layer.header.crisisMinH = hdrCrisisMinH;
       layer.header.graphHash64 = graph.header.graphHash64;
       layer.header.guideNnHash64 = guideNnHash;
       layer.header.numCoreBoards = graph.header.numCoreBoards;
@@ -705,19 +761,22 @@ int main(int argc, char **argv) {
     const das::StepDiscountTable20 disc = das::StepDiscountTable20::make(useGamma, useDiscMode);
     das::detail::PersistentWorkerPool pool(numThreads);
 
-    printf("Running SRMRO001 rollout pass: nodes=%llu..%llu/%llu (x7 = %llu rollouts) "
-           "seed=%llu hMax=%d beam=%d snap=%s gamma=%.5f [%s] ckptSecs=%d threads=%d\n",
+    printf("Running SRMRO002 rollout pass: nodes=%llu..%llu/%llu (x7 = %llu rollouts) "
+           "seed=%llu hMax=%d beam=%d crisis=%u(H>=%u) snap=%s gamma=%.5f [%s] ckptSecs=%d "
+           "threads=%d\n",
            static_cast<unsigned long long>(startNode), static_cast<unsigned long long>(targetNodes),
            static_cast<unsigned long long>(totalNodes),
            static_cast<unsigned long long>((targetNodes - startNode) * das::NUM_PIECES),
            static_cast<unsigned long long>(passSeed), hMax, beamWidth,
+           static_cast<unsigned>(hdrCrisisBeam), static_cast<unsigned>(hdrCrisisMinH),
            forceSnap ? "on" : "off(NoSnap)", useGamma, das::discountModeName(useDiscMode),
            checkpointSecs, numThreads);
     fflush(stdout);
 
-    // Small sub-chunks keep SIGINT/SIGTERM persistence responsive (~10-20s) while time-based
-    // checkpointing avoids SSD write amplification.
-    constexpr uint64_t SUB_CHUNK_NODES = 16384ULL;
+    // Scale sub-chunk and dynamic batch size down when adaptive crisis beam is active so
+    // SIGINT/SIGTERM persistence stays responsive (~15-30s) and tail threads do not straggle.
+    const uint64_t subChunkNodes = rolloutPolicy.isAdaptive() ? 2048ULL : 16384ULL;
+    const uint64_t batchNodes = rolloutPolicy.isAdaptive() ? 32ULL : 256ULL;
     const auto t0 = std::chrono::steady_clock::now();
     auto lastCkptTime = t0;
     int nextProgressPct = (targetNodes > 0)
@@ -731,7 +790,7 @@ int main(int argc, char **argv) {
         interrupted = true;
         break;
       }
-      const uint64_t curEnd = std::min<uint64_t>(targetNodes, curBegin + SUB_CHUNK_NODES);
+      const uint64_t curEnd = std::min<uint64_t>(targetNodes, curBegin + subChunkNodes);
 
       std::atomic<uint64_t> nextIdx{curBegin};
       std::atomic<uint64_t> cRe{0}, cDied{0}, cTout{0}, cPieces{0}, cLines{0};
@@ -740,20 +799,20 @@ int main(int argc, char **argv) {
         das::macro::Beam3RolloutScratch sc{};
         uint64_t lRe = 0, lDied = 0, lTout = 0, lPieces = 0, lLines = 0;
         while (true) {
-          const uint64_t b0 = nextIdx.fetch_add(256ULL, std::memory_order_relaxed);
+          const uint64_t b0 = nextIdx.fetch_add(batchNodes, std::memory_order_relaxed);
           if (b0 >= curEnd) {
             break;
           }
-          const uint64_t b1 = std::min<uint64_t>(curEnd, b0 + 256ULL);
+          const uint64_t b1 = std::min<uint64_t>(curEnd, b0 + batchNodes);
           for (uint64_t mid = b0; mid < b1; ++mid) {
-            const das::Board20 bStart = das::Board20::fromKey(graph.macroKeys[mid]);
-            const uint16_t *startRows = bStart.rows();
+            uint16_t startRows[das::BOARD_ROWS];
+            das::decodeRawBoard25(graph.macroBoards[mid], startRows);
             for (int n2 = 0; n2 < das::NUM_PIECES; ++n2) {
               das::Rng rng(das::macro::macroRolloutEpisodeSeed(passSeed, mid, n2));
               const int nextP = rng.sampleNextPiece(gRng, n2);
-              const das::macro::RolloutOutcome ro = das::macro::runBeam3Rollout(
-                  startRows, n2, nextP, coreIndex, guideNn, gravity, gSpeed, gRng, disc, rng, hMax,
-                  beamWidth, forceSnap, sc);
+              const das::macro::RolloutOutcome ro =
+                  das::macro::runMacroRollout(startRows, n2, nextP, coreIndex, guideNn, gravity,
+                                              gSpeed, gRng, disc, rng, hMax, rolloutPolicy, sc);
               layer
                   .endpoints[static_cast<size_t>(mid) * das::NUM_PIECES + static_cast<size_t>(n2)] =
                   ro.endpoint;
@@ -867,7 +926,7 @@ int main(int argc, char **argv) {
 
     layer.header.flags |= das::macro::MACRO_ROLLOUT_FLAG_COMPLETE;
     if (!das::macro::saveMacroRollout(outPath, layer, &err)) {
-      fprintf(stderr, "Error saving SRMRO001: %s\n", err.c_str());
+      fprintf(stderr, "Error saving SRMRO002: %s\n", err.c_str());
       return 1;
     }
     std::error_code ec;
@@ -923,16 +982,16 @@ int main(int argc, char **argv) {
   }
   if (coreKeys.size() != graph.header.numCoreBoards
       || das::macro::computeCoreKeysHash64(coreKeys) != graph.header.coreStateHash64) {
-    fprintf(stderr, "Error: --states does not match SRMAC001 coreStateHash64\n");
+    fprintf(stderr, "Error: --states does not match SRMAC002 coreStateHash64\n");
     return 1;
   }
   if (!macroAllOutOnly && (graph.header.flags & das::macro::MACRO_GRAPH_FLAG_DUAL_OPT2) == 0U) {
     fprintf(stderr,
-            "Error: --macro-allout-only=0 requires an SRMAC001 built with --include-opt2=1\n");
+            "Error: --macro-allout-only=0 requires an SRMAC002 built with --include-opt2=1\n");
     return 1;
   }
   if (tb.size() != graph.header.numCoreBoards) {
-    fprintf(stderr, "Error: --tb board count (%llu) != SRMAC001 (%llu)\n",
+    fprintf(stderr, "Error: --tb board count (%llu) != SRMAC002 (%llu)\n",
             static_cast<unsigned long long>(tb.size()),
             static_cast<unsigned long long>(graph.header.numCoreBoards));
     return 1;
@@ -977,28 +1036,43 @@ int main(int argc, char **argv) {
   // NN.
   const int layerHMax = static_cast<int>(layers[0].header.hMax);
   const int layerBeam = static_cast<int>(layers[0].header.beamWidth);
+  const int layerCrisisBeam = static_cast<int>(layers[0].header.crisisBeam);
+  const int layerCrisisMinH = static_cast<int>(layers[0].header.crisisMinH);
   const bool layerForceSnap = layers[0].forceSnap();
   if (hasHMax && hMax != layerHMax) {
-    fprintf(stderr, "Error: --h-max=%d conflicts with SRMRO001 hMax=%d\n", hMax, layerHMax);
+    fprintf(stderr, "Error: --h-max=%d conflicts with SRMRO002 hMax=%d\n", hMax, layerHMax);
     return 1;
   }
   if (hasBeam && beamWidth != layerBeam) {
-    fprintf(stderr, "Error: --beam=%d conflicts with SRMRO001 beamWidth=%d\n", beamWidth,
+    fprintf(stderr, "Error: --beam=%d conflicts with SRMRO002 beamWidth=%d\n", beamWidth,
             layerBeam);
     return 1;
   }
+  if (hasCrisisBeam && crisisBeam != layerCrisisBeam) {
+    fprintf(stderr, "Error: --crisis-beam=%d conflicts with SRMRO002 crisisBeam=%d\n", crisisBeam,
+            layerCrisisBeam);
+    return 1;
+  }
+  if (hasCrisisMinH && crisisMinH != layerCrisisMinH) {
+    fprintf(stderr, "Error: --crisis-min-h=%d conflicts with SRMRO002 crisisMinH=%d\n", crisisMinH,
+            layerCrisisMinH);
+    return 1;
+  }
   if (hasForceSnap && forceSnap != layerForceSnap) {
-    fprintf(stderr, "Error: --force-snap=%d conflicts with SRMRO001 forceSnap=%d\n",
+    fprintf(stderr, "Error: --force-snap=%d conflicts with SRMRO002 forceSnap=%d\n",
             forceSnap ? 1 : 0, layerForceSnap ? 1 : 0);
     return 1;
   }
   hMax = layerHMax;
   beamWidth = layerBeam;
+  crisisBeam = layerCrisisBeam;
+  crisisMinH = layerCrisisMinH;
   forceSnap = layerForceSnap;
+  const das::macro::MacroRolloutPolicy verifyPolicy = layers[0].policy();
 
   if (layers[0].header.guideNnHash64 != guideNnHash) {
     fprintf(stderr,
-            "Error: --guide-nn hash (%016llx) does not match SRMRO001 guideNnHash64 (%016llx)\n",
+            "Error: --guide-nn hash (%016llx) does not match SRMRO002 guideNnHash64 (%016llx)\n",
             static_cast<unsigned long long>(guideNnHash),
             static_cast<unsigned long long>(layers[0].header.guideNnHash64));
     return 1;
@@ -1104,10 +1178,11 @@ int main(int argc, char **argv) {
             ++mExits;
             const int n2 = rng.sampleNextPiece(rngM, nextP);
             const int n3 = rng.sampleNextPiece(rngM, n2);
-            const das::Board20 b2 = das::Board20::fromKey(graph.macroKeys[e.macroId]);
+            uint16_t b2Rows[das::BOARD_ROWS];
+            das::decodeRawBoard25(graph.macroBoards[e.macroId], b2Rows);
             const das::macro::RolloutOutcome ro =
-                das::macro::runBeam3Rollout(b2.rows(), n2, n3, coreIndex, guideNn, gravity, speed,
-                                            rngM, disc, rng, hMax, beamWidth, forceSnap, rsc);
+                das::macro::runMacroRollout(b2Rows, n2, n3, coreIndex, guideNn, gravity, speed,
+                                            rngM, disc, rng, hMax, verifyPolicy, rsc);
             total += curDisc * static_cast<double>(ro.endpoint.statDiscReward);
             steps += ro.endpoint.dPieces();
             if (!ro.reentered) {
@@ -1124,9 +1199,9 @@ int main(int argc, char **argv) {
             ++steps;
             ++mExits;
             const int n2 = rng.sampleNextPiece(rngM, nextP);
-            const das::macro::RolloutOutcome ro = das::macro::runBeam3Rollout(
-                ch.afterRows, nextP, n2, coreIndex, guideNn, gravity, speed, rngM, disc, rng, hMax,
-                beamWidth, forceSnap, rsc);
+            const das::macro::RolloutOutcome ro =
+                das::macro::runMacroRollout(ch.afterRows, nextP, n2, coreIndex, guideNn, gravity,
+                                            speed, rngM, disc, rng, hMax, verifyPolicy, rsc);
             total += curDisc * static_cast<double>(ro.endpoint.statDiscReward);
             steps += ro.endpoint.dPieces();
             if (!ro.reentered) {
@@ -1168,18 +1243,19 @@ int main(int argc, char **argv) {
     const double z = (se > 1e-12) ? (std::abs(diff) / se) : 0.0;
     const double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     printf("LIVE_CLOSED_MC (%dg, seed=%llu, opt=%s, m=%.3f, layers=%zu, hMax=%d, beam=%d, "
-           "snap=%d):\n"
+           "crisis=%d(H>=%d), snap=%d):\n"
            "  realized=%.5f +/- %.5f vs E[V_closed(0)]=%.5f (diff=%+.5f, z=%.2f)\n"
            "  meanSteps=%.1f | macroExits=%.2f/g | liveReentry=%.2f%% | %.1fs\n",
            verifyMcGames, static_cast<unsigned long long>(verifySeed),
            macroAllOutOnly ? "Opt1" : "Opt2", macroMargin, layers.size(), hMax, beamWidth,
-           forceSnap ? 1 : 0, mean, se, ev0, diff, z, static_cast<double>(totSteps) / verifyMcGames,
+           crisisBeam, crisisMinH, forceSnap ? 1 : 0, mean, se, ev0, diff, z,
+           static_cast<double>(totSteps) / verifyMcGames,
            static_cast<double>(totExits) / verifyMcGames,
            totExits > 0 ? (100.0 * static_cast<double>(totRe) / totExits) : 100.0, sec);
     fflush(stdout);
   }
 
-  // 3B. Live Executable 230-line full19 NES Gameplay (100% NN-value-free TB + live R3_beam3 exits)
+  // 3B. Live Executable 230-line full19 NES Gameplay (100% NN-value-free TB + live rollout exits)
   if (verifyFull19Games > 0) {
     const auto t0 = std::chrono::steady_clock::now();
     std::vector<uint64_t> scores(static_cast<size_t>(verifyFull19Games), 0);
@@ -1277,8 +1353,7 @@ int main(int argc, char **argv) {
               if (lines >= 230) {
                 break;
               }
-              const das::Board20 b2 = das::Board20::fromKey(graph.macroKeys[e.macroId]);
-              std::memcpy(curRows, b2.rows(), sizeof(curRows));
+              das::decodeRawBoard25(graph.macroBoards[e.macroId], curRows);
               inCore = false;
               curP = rng.sampleNextPiece(rngM, nextP);
               nextP = rng.sampleNextPiece(rngM, curP);
@@ -1292,9 +1367,8 @@ int main(int argc, char **argv) {
               nextP = rng.sampleNextPiece(rngM, curP);
             }
           } else {
-            const das::macro::Beam3StepResult sr =
-                das::macro::pickBeam3Step(b, curP, nextP, coreIndex, guideNn, gravity, speed, rngM,
-                                          disc, beamWidth, forceSnap, rsc);
+            const das::macro::Beam3StepResult sr = das::macro::pickMacroRolloutStep(
+                b, curP, nextP, coreIndex, guideNn, gravity, speed, rngM, disc, verifyPolicy, rsc);
             if (sr.chosenIdx < 0) {
               break;
             }

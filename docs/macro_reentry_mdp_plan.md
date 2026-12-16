@@ -111,9 +111,22 @@ For every core board `b ∈ S` and piece pair `(p, n)`:
         3. **Closed-MDP Tier B upgrade (`SRMAC002` / `SRMRO002`):** Store exact **25 B lossless 200-bit raw boards** for `macroNodes` (+24 MB at 2.66M nodes, zero change to core `SRSTV002` / `SRTBV003`), drop `fits1` skips in `OUT -> TB2` discovery & `chooseClosedMdpCoreAction20`, fix `pickBeam3Step` (no `!fitsKey -> 0.0`, per-piece `E[max(0, V)]`), and add optional adaptive crisis beam (timed via 1% slice before launching full passes).
 
 ### Phase MAC-2b: `!fitsKey` Hardening, Lossless 200-bit `SRMAC002` & Clean 500k Pass 0/1 (`MAC-2b:`)
-- [ ] **Step 2b.1 — Add 50-char raw 200-bit board support + `--nonfits-supp` to `nb_playout_labeler` & `nb_label_trainer`; label ~6k `!fitsKey` boards (~10–12m), cold-distill `pl975_tb2_g2_mixed_nonfits_9m.nn.bin` (~9m), and re-audit `S1–S5` extrapolation + 200g `full19`.**
-- [ ] **Step 2b.2 — Implement A1 (`--out-tb2=1` `!fitsKey` ply-1 fix in `solver_20row.hpp`) + Closed-MDP Tier B (25 B 200-bit `macroNodes`, fixed `pickBeam3Step` + adaptive crisis beam option, unit tests, 3-way code review).**
-- [ ] **Step 2b.3 — Time 1% rollout slice (`beam = 3` vs. `adapt(3/8)` vs. `adapt(3/full)`), rebuild 500k `SRMAC` + Pass 0 & Pass 1 (`M = 14` + exact Double-Q check), and verify stationary Closed-MDP lower bound + 200g `full19`.**
+- [x] **Step 2b.1 — Add 50-char raw 200-bit board support + `--n-nonfits` to `nb_playout_labeler` & `nb_label_trainer`; label 6k `!fitsKey` boards, cold-distill `pl975_tb2_g2_mixed_nonfits_9m.nn.bin`, and re-audit S0–S5 extrapolation + 200g `full19`:**
+  - Labeled 6,000 `!fitsKey` boards (`supp_nonfits_6k.tsv`, M = 10, 13.2m w/ build contention): 1,200 `1run_low`, 1,200 `1run_tall`, 1,200 `2-3run`, 1,500 `4-8run`, 900 `garbage` (meanRet 6.8216, surv 88.3%, tbBoot 85.0%).
+  - Distilled `pl975_tb2_g2_mixed_nonfits_9m.nn.bin` (10.8m total: 31s PPI stage 1 on 52k labels + 45-ep cold Mixed Clean Distill on 1.0M TB + 58k fringe): valMAE = 0.0332, top1 = 78.54%, regret = 0.0087, strictly monotonic OOD (9.299 > 9.058 > 7.742 > 0.369 > 0.035), `B_dm` p95(+) improved +0.4105 → **+0.3430** (−16.4%).
+  - **`!fitsKey` extrapolation re-audit (OLD `pl975_tb2_g2_mixed_9m` → NEW `pl975_tb2_g2_mixed_nonfits_9m`, 50 boards/stratum × M = 14):**
+    - S0 (7–9h, fitsKey anchor): Bias +0.45 → **+0.37**, MAE 0.57 → **0.50**, p95(+) +1.75 → **+1.42**.
+    - S1 (10–15h, 1 run — covered well): Bias +0.27 → **+0.08**, MAE 0.47 → **0.30**, p95(+) +1.51 → **+0.57** (−62%), max(+) +2.94 → **+1.41**.
+    - S2 (10–15h, 2–3 runs): Bias +0.31 → **+0.08**, MAE 0.52 → **0.33**, p95(+) +1.38 → **+0.63** (−54%), max(+) +2.00 → **+1.37**.
+    - S3 (10–15h, 4–5 runs): Bias +0.20 → +0.24, MAE 0.40 → 0.40, p95(+) +1.04 → **+0.92**.
+    - S4 (10–16h, 6–8 runs — messy): Bias +0.51 → **+0.30**, MAE 0.58 → **0.47**, max(+) +4.36 → **+1.24** (−72%).
+    - S5 (16+h or 9+ runs — garbage): Bias +1.50 → **−0.09**, MAE 1.50 → **0.60** (−60%), p95(+) +4.16 → **+0.96** (−77%), E_Real **3.73 → 4.20** (+0.47 Teq stronger digging!).
+  - **200g `full19` standalone 2-ply (`seed = 30,000,000`):** 1,375,271 ± 7,877 (197/200 = 98.5%, 88.2% TRT) → **1,383,098 ± 7,780** (+7,827 pts, med 1,398,520, **198/200 = 99.0% goal**, **88.7% TRT**, 198/198 surv220→230).
+- [x] **Step 2b.2 — Implement A1 (`--out-tb2=1` `!fitsKey` ply-1 fix in `solver_20row.hpp`) + Closed-MDP Tier B (`SRMAC002`/`SRMRO002` lossless 25-byte `RawBoard25` macro nodes, fixed `pickMacroRolloutStep` + adaptive crisis beam `--crisis-beam`/`--crisis-min-h`, unit tests, 3-way + fresh verification review SIGN-OFF):**
+  - Soft-Boundary keeps `!fitsKey -> 0.0` on NN terminal payouts while allowing `--out-tb2=1` ply-2 TB re-entry through `!fitsKey` ply-1 overhangs (`BoardSurfHoles20::initFromBoard`, `canPly2ReachFitsKey`, `noexcept` `OutTb2Cache20::storeRaw` raw cache).
+  - Closed-MDP upgraded to lossless 25-byte `RawBoard25` `SRMAC002` / `SRMRO002`, removed `!fitsKey -> 0.0` blindfolding from `pickMacroRolloutStep` & `discoverBoardMacroEdges`, added optional adaptive crisis beam (`--crisis-beam`, `--crisis-min-h`), open-addressed `RawBoard25` discovery dedup + parallel CSR remap.
+  - Full 3-way review (**Logic**, **Perf & Scale**, **Readability**) + Fresh Verification Reviewers (**0 HIGH, 0 MEDIUM — SIGN-OFF**).
+- [ ] **Step 2b.3 — Time 1% rollout slice (`beam = 3` vs. `adapt(3/8)` vs. `adapt(3/full)`), rebuild 500k `SRMAC002` + Pass 0 & Pass 1 (M = 14 + exact Double-Q check), and verify stationary Closed-MDP lower bound + 200g `full19`.**
 - [ ] **Step 2.3 — Decision Gate for Phase MAC-3 (Full-Game FH L = 0 → 229) & Scaling (1M / 2M clean):**
   - If `clean_500k_macro` valuations are well-calibrated (`|E[V_closed(0)] − realized| < 0.10`, healthy `full19` survival & TRT, clean lower-bound proof), proceed immediately to **Phase MAC-3** (NN-value-free full-game L = 0 → 229 FH backward induction on the exact same 500k macro-graph, ~15m!) and/or scale to 1.0M–2.0M clean.
 

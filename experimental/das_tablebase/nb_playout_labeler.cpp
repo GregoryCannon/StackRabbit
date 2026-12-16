@@ -61,10 +61,19 @@ struct ScopedStopHandler {
   }
 };
 
-enum Stratum { ST_A = 0, ST_BTB2 = 1, ST_BDM = 2, ST_C = 3, ST_D = 4, ST_COUNT = 5 };
+enum Stratum {
+  ST_A = 0,
+  ST_BTB2 = 1,
+  ST_BDM = 2,
+  ST_C = 3,
+  ST_D = 4,
+  ST_NONFITS = 5,
+  ST_COUNT = 6,
+};
 
 const char *stratumName(int s) noexcept {
-  static const char *kNames[ST_COUNT] = {"A_intb", "B_tb2", "B_dm", "C_crisis", "D_danger"};
+  static const char *kNames[ST_COUNT] = {"A_intb",   "B_tb2",    "B_dm",
+                                         "C_crisis", "D_danger", "E_nonfits"};
   return (s >= 0 && s < ST_COUNT) ? kNames[s] : "unknown";
 }
 
@@ -116,6 +125,7 @@ struct Config {
   int nBdm = 25000;
   int nC = 15000;
   int nD = 10000;
+  int nNonFits = 0;
   int valPerStratum = 200; // across A, B_tb2, B_dm, C -> 800 val boards x 7 pieces
   int mMain = 6;
   int mDanger = 10;
@@ -148,17 +158,61 @@ struct BoardKeyHash {
   }
 };
 
+struct RawBoard25Hash {
+  size_t operator()(const das::RawBoard25 &rb) const noexcept {
+    return static_cast<size_t>(das::hashRawBoard25(rb));
+  }
+};
+
 struct RawBoardPick {
   das::BoardKey key{};
   int curPiece = 0;
 };
 
+struct RawNonFitsPick {
+  das::RawBoard25 board{};
+  int curPiece = 0;
+  int bucket = 0;
+};
+
 struct TrainSample {
   das::BoardKey key{};
+  das::RawBoard25 rawBoard{};
+  bool useRawKey = false;
   int stratum = ST_A;
   int curPiece = 0;
   int plays = 6;
 };
+
+inline bool decodeTrainSampleRows(const TrainSample &ts,
+                                  uint16_t outRows[das::BOARD_ROWS]) noexcept {
+  if (ts.useRawKey) {
+    return das::decodeAndValidateRawBoard25(ts.rawBoard, outRows);
+  }
+  return das::decodeAndValidateBoardKey(ts.key, outRows);
+}
+
+inline std::string formatTrainSampleHex(const TrainSample &ts) {
+  if (ts.useRawKey) {
+    return das::formatHexRawBoard25(ts.rawBoard);
+  }
+  return das::nb_ppi::formatHexBoardKey(ts.key);
+}
+
+inline bool parseTrainSampleHex(const std::string &hex, das::BoardKey &outKey,
+                                das::RawBoard25 &outRaw, bool &outUseRaw) noexcept {
+  outKey = das::EMPTY_KEY;
+  outRaw = das::RawBoard25{};
+  if (hex.size() == 32) {
+    outUseRaw = false;
+    return das::nb_ppi::parseHexBoardKey(hex, outKey) && das::isValidBoardKey(outKey);
+  }
+  if (hex.size() == 50) {
+    outUseRaw = true;
+    return das::parseHexRawBoard25(hex, outRaw) && das::isValidRawBoard25(outRaw);
+  }
+  return false;
+}
 
 struct TrainResult {
   double meanRet[das::nb_ppi::MAX_EVAL_GAMMAS] = {};
@@ -209,9 +263,11 @@ void printUsage(FILE *f, const char *prog) {
       "  --relabel-val=PATH     Relabel curated 7-piece val boards from prior val7 TSV (uses "
       "--m-val)\n"
       "  --n-a=N --n-btb2=N --n-bdm=N --n-c=N --n-d=N  Train counts (10k/10k/25k/15k/10k)\n"
+      "  --n-nonfits=N          Optional !fitsKey (>=10-hole) train supplement count (default 0;\n"
+      "                         emits 50-char RawBoard25 hex, labeled with --m-danger plays)\n"
       "  --val-per-stratum=N    Disjoint 7-piece val boards per stratum A/B_tb2/B_dm/C (200)\n"
       "  --m-main=N             Playouts per (board,piece) for A/B/C (default 6)\n"
-      "  --m-danger=N           Playouts per (board,piece) for D danger (default 10)\n"
+      "  --m-danger=N           Playouts per (board,piece) for D danger & E_nonfits (default 10)\n"
       "  --m-val=N              Playouts per piece for 7-piece val boards (default 12)\n"
       "  --target-lines=N       Lines per episode before tail bootstrap (default 100)\n"
       "  --max-pieces=N         Piece cap per episode (default 550)\n"
@@ -222,6 +278,194 @@ void printUsage(FILE *f, const char *prog) {
       "  --seed=U64             Base RNG seed (default 81000000)\n"
       "  --threads=N            Worker threads (default 10)\n",
       prog);
+}
+
+// Collects realistic !fitsKey (>= 10-hole) boards balanced across 5 sub-buckets:
+//   B0: 1 vertical hole run, 10..15 holes, maxH <= 13 (playable covered wells)
+//   B1: 1 vertical hole run, 10..15 holes, maxH in 14..20 (tall/dangerous covered wells)
+//   B2: 2..3 vertical hole runs, 10..15 holes
+//   B3: 4..8 vertical hole runs, 10..16 holes (messy multi-run digouts)
+//   B4: remaining !fitsKey boards (9+ vertical hole runs, 16+ holes w/ 1-3 runs, or 17+ holes)
+constexpr int NUM_NONFITS_BUCKETS = 5;
+
+int classifyNonFitsBucket(int totalHoles, int holeRuns, int maxH) noexcept {
+  if (totalHoles <= das::KEY_MAX_HOLES || maxH < 4 || maxH > 20) {
+    return -1;
+  }
+  if (holeRuns == 1 && totalHoles <= 15) {
+    return (maxH <= 13) ? 0 : 1;
+  }
+  if (holeRuns >= 2 && holeRuns <= 3 && totalHoles <= 15) {
+    return 2;
+  }
+  if (holeRuns >= 4 && holeRuns <= 8 && totalHoles <= 16) {
+    return 3;
+  }
+  return 4;
+}
+
+void collectNonFitsBoards(const das::nb_ppi::BloomNbTablebase &tb, const das::TinyDasNet &nn,
+                          const Config &cfg, uint64_t seedSalt, int wantTotal,
+                          const std::unordered_set<das::RawBoard25, RawBoard25Hash> &excludedRaw,
+                          das::detail::PersistentWorkerPool &pool,
+                          std::vector<RawNonFitsPick> &outPicks,
+                          int outBucketCounts[NUM_NONFITS_BUCKETS]) {
+  for (int b = 0; b < NUM_NONFITS_BUCKETS; ++b) {
+    outBucketCounts[b] = 0;
+  }
+  if (wantTotal <= 0) {
+    return;
+  }
+  // Target mix: 20% B0 (playable covered wells), 20% B1 (tall covered wells),
+  // 20% B2 (2-3 runs), 25% B3 (4-8 runs), 15% B4 (severe garbage).
+  const int bucketTarget[NUM_NONFITS_BUCKETS] = {
+      (wantTotal * 20) / 100,
+      (wantTotal * 20) / 100,
+      (wantTotal * 20) / 100,
+      (wantTotal * 25) / 100,
+      wantTotal - ((wantTotal * 20) / 100) * 3 - (wantTotal * 25) / 100,
+  };
+  const int nT = cfg.threads;
+  std::vector<std::vector<RawNonFitsPick>> localBuckets[NUM_NONFITS_BUCKETS];
+  int perThreadCap[NUM_NONFITS_BUCKETS];
+  int perThreadTotalCap = 0;
+  for (int b = 0; b < NUM_NONFITS_BUCKETS; ++b) {
+    localBuckets[b].resize(static_cast<size_t>(nT));
+    perThreadCap[b] = std::max(8, (bucketTarget[b] * 3 / 2 + nT - 1) / nT);
+    perThreadTotalCap += perThreadCap[b];
+  }
+
+  std::atomic<int> gamesDoneAtomic{0};
+  const int maxGamesPerThread = std::max(800, wantTotal / std::max(1, nT) * 4);
+  const int totalGameBudget = maxGamesPerThread * std::max(1, nT);
+  const int logStep = std::max(100, totalGameBudget / 10);
+
+  pool.run([&](int tid) {
+    std::mt19937_64 rng(
+        cfg.seed ^ seedSalt ^ (static_cast<uint64_t>(tid + 1) * 0x517CC1B727220A95ULL));
+    das::Rng pieceRng(
+        cfg.seed ^ (seedSalt * 3ULL) ^ (static_cast<uint64_t>(tid + 1) * 0x9E3779B97F4A7C15ULL));
+    std::uniform_real_distribution<double> u01(0.0, 1.0);
+    std::unordered_set<das::RawBoard25, RawBoard25Hash> seenLocal;
+    seenLocal.reserve(static_cast<size_t>(perThreadTotalCap) * 2U + 256U);
+    das::PlacementList pl1;
+    uint16_t afterRows[das::MAX_PLACEMENTS][das::BOARD_ROWS];
+    uint8_t lc1[das::MAX_PLACEMENTS];
+    const auto disc = das::StepDiscountTable20::make(tb.gamma(), tb.discountMode());
+
+    auto threadFull = [&]() {
+      for (int b = 0; b < NUM_NONFITS_BUCKETS; ++b) {
+        if (static_cast<int>(localBuckets[b][static_cast<size_t>(tid)].size()) < perThreadCap[b]) {
+          return false;
+        }
+      }
+      return true;
+    };
+
+    for (int game = 0; game < maxGamesPerThread && !gStopRequested && !threadFull(); ++game) {
+      // Mix clean-stack games (harvesting 1-run covered-well children!) with med/high-eps games.
+      const int mode = game % 4; // 0: low-eps clean, 1: med-eps, 2: high-eps, 3: tall-stack builder
+      const double eps = (mode == 0) ? 0.06 : (mode == 1 ? 0.22 : (mode == 2 ? 0.45 : 0.28));
+      const bool highStackBuilder = (mode == 3);
+
+      das::Board20 b = das::Board20::empty();
+      int c = pieceRng.sampleOpeningPiece(tb.rngMode());
+      int n = pieceRng.sampleNextPiece(tb.rngMode(), c);
+      int lines = 0;
+      int pickedInGame = 0;
+      int lastPickStep = -10;
+
+      for (int step = 0; step < 240 && lines < 120; ++step) {
+        das::findPlacements(b, das::computeTuckSetupInfo(b), c, tb.gravity(), pl1, tb.inputSpeed());
+        if (pl1.count == 0) {
+          break;
+        }
+        // Scan all legal child placements to catch both naturally-played messy boards and
+        // 1-piece covered-well overhangs (B0/B1) that rarely get picked greedily.
+        for (int m = 0; m < pl1.count; ++m) {
+          const auto &p = pl1.data[m];
+          lc1[m] = das::applyPlacement20(b, c, p.rot, p.x, p.y, afterRows[m]);
+          if (step >= 16 && pickedInGame < 6 && (step - lastPickStep) >= 3) {
+            int totalHoles = 0, maxH = 0;
+            const int runs = das::countVerticalHoleRuns(afterRows[m], totalHoles, maxH);
+            const int bIdx = classifyNonFitsBucket(totalHoles, runs, maxH);
+            if (bIdx >= 0
+                && static_cast<int>(localBuckets[bIdx][static_cast<size_t>(tid)].size())
+                       < perThreadCap[bIdx]) {
+              const das::RawBoard25 rb = das::encodeRawBoard25(afterRows[m]);
+              assert(das::isValidRawBoard25(rb));
+              if (excludedRaw.count(rb) == 0 && seenLocal.insert(rb).second) {
+                localBuckets[bIdx][static_cast<size_t>(tid)].push_back({rb, n, bIdx});
+                ++pickedInGame;
+                lastPickStep = step;
+              }
+            }
+          }
+        }
+
+        int chosen = 0;
+        if (highStackBuilder && u01(rng) < 0.72) {
+          int bestSc = -1000000;
+          for (int m = 0; m < pl1.count; ++m) {
+            const das::Board20 nxt = das::Board20::fromRows(afterRows[m]);
+            const int scVal = das::nb_ppi::boardHeight(nxt) * 4 - nxt.numHoles * 2 - lc1[m] * 8;
+            if (scVal > bestSc) {
+              bestSc = scVal;
+              chosen = m;
+            }
+          }
+        } else if (u01(rng) < eps) {
+          chosen = static_cast<int>(rng() % static_cast<uint64_t>(pl1.count));
+        } else {
+          // Fast 1-ply NN step during harvest (exact W2 playout walker labels later).
+          double bestQ = -1e30;
+          for (int m = 0; m < pl1.count; ++m) {
+            const double v = std::max(0.0, static_cast<double>(nn.evalPiece(afterRows[m], n)));
+            const double q = das::REWARD_NORM_TETRIS[lc1[m]] + disc.f[lc1[m]] * v;
+            if (q > bestQ) {
+              bestQ = q;
+              chosen = m;
+            }
+          }
+        }
+        lines += lc1[chosen];
+        b = das::Board20::fromRows(afterRows[chosen]);
+        c = n;
+        n = pieceRng.sampleNextPiece(tb.rngMode(), c);
+      }
+
+      const int gd = gamesDoneAtomic.fetch_add(1, std::memory_order_relaxed) + 1;
+      if (gd % logStep == 0) {
+        fprintf(stderr, "  [nonfits-harvest] %d/%d games...\n", gd, totalGameBudget);
+      }
+    }
+  });
+
+  std::unordered_set<das::RawBoard25, RawBoard25Hash> seenGlobal;
+  seenGlobal.reserve(static_cast<size_t>(wantTotal) * 2U + 1024U);
+  std::vector<RawNonFitsPick> overflow;
+  for (int bIdx = 0; bIdx < NUM_NONFITS_BUCKETS; ++bIdx) {
+    for (int tid = 0; tid < nT; ++tid) {
+      for (const auto &p : localBuckets[bIdx][static_cast<size_t>(tid)]) {
+        if (!seenGlobal.insert(p.board).second) {
+          continue;
+        }
+        if (outBucketCounts[bIdx] < bucketTarget[bIdx]) {
+          outPicks.push_back(p);
+          ++outBucketCounts[bIdx];
+        } else {
+          overflow.push_back(p);
+        }
+      }
+    }
+  }
+  for (const auto &p : overflow) {
+    if (static_cast<int>(outPicks.size()) >= wantTotal) {
+      break;
+    }
+    outPicks.push_back(p);
+    ++outBucketCounts[p.bucket];
+  }
 }
 
 // Collects crisis (C) and height-stratified danger (D) boards from rollouts using independent
@@ -499,6 +743,11 @@ int main(int argc, char **argv) {
       if (!markUniqueFlag(seen, "--n-d") || !parseFlagInt(val, "--n-d", 0, 10000000, cfg.nD))
         return 1;
       cfg.hasSampleCountFlag = true;
+    } else if (tryPrefix(arg, "--n-nonfits=", val)) {
+      if (!markUniqueFlag(seen, "--n-nonfits")
+          || !parseFlagInt(val, "--n-nonfits", 0, 10000000, cfg.nNonFits))
+        return 1;
+      cfg.hasSampleCountFlag = true;
     } else if (tryPrefix(arg, "--val-per-stratum=", val)) {
       if (!markUniqueFlag(seen, "--val-per-stratum")
           || !parseFlagInt(val, "--val-per-stratum", 0, 1000000, cfg.valPerStratum))
@@ -612,8 +861,9 @@ int main(int argc, char **argv) {
       return 1;
     }
   } else {
-    if (cfg.nA + cfg.nBtb2 + cfg.nBdm + cfg.nC + cfg.nD == 0) {
-      fprintf(stderr, "Error: at least one train stratum count (--n-a..--n-d) must be > 0\n");
+    if (cfg.nA + cfg.nBtb2 + cfg.nBdm + cfg.nC + cfg.nD + cfg.nNonFits == 0) {
+      fprintf(stderr,
+              "Error: at least one train stratum count (--n-a..--n-d, --n-nonfits) must be > 0\n");
       return 1;
     }
     if (!multiGammaMode) {
@@ -741,6 +991,7 @@ int main(int argc, char **argv) {
   }
 
   std::unordered_set<das::BoardKey, BoardKeyHash> excludedKeys;
+  std::unordered_set<das::RawBoard25, RawBoard25Hash> excludedRawBoards;
   if (!cfg.excludeDigPath.empty()) {
     das::DigDatasetHeaderV2 digHdr{};
     std::vector<das::DigState20> digStates;
@@ -753,13 +1004,14 @@ int main(int argc, char **argv) {
       return 1;
     }
     for (const auto &ds : digStates) {
+      excludedRawBoards.insert(das::encodeRawBoard25(ds.rows));
       das::BoardKey dk{};
       if (das::encodeBoardKey(ds.rows, dk)) {
         excludedKeys.insert(dk);
       }
     }
-    fprintf(stderr, "Loaded %zu excluded Dig Suite keys from %s\n", excludedKeys.size(),
-            cfg.excludeDigPath.c_str());
+    fprintf(stderr, "Loaded %zu excluded Dig Suite boards (%zu K16 keys) from %s\n",
+            excludedRawBoards.size(), excludedKeys.size(), cfg.excludeDigPath.c_str());
   }
 
   fprintf(stderr, "Loaded TB (%zu boards, L%d, %s, gamma=%.5f [%s], E[V(0)]=%.5f) + NN in %.2fs\n",
@@ -848,9 +1100,10 @@ int main(int argc, char **argv) {
       }
       int stIdx = -1, curP = -1, plays = 0;
       das::BoardKey bk{};
+      das::RawBoard25 rb{};
+      bool useRaw = false;
       if (!parseStratumName(tokStratum, stIdx)
-          || !parseHexBoardKey(tokHex, bk)
-          || !das::isValidBoardKey(bk)
+          || !parseTrainSampleHex(tokHex, bk, rb, useRaw)
           || !parseStrictInt(tokPiece, curP)
           || curP < 0
           || curP >= das::NUM_PIECES
@@ -861,7 +1114,7 @@ int main(int argc, char **argv) {
                 cfg.relabelTrainPath.c_str());
         return 1;
       }
-      trainSamples.push_back({bk, stIdx, curP, plays});
+      trainSamples.push_back({bk, rb, useRaw, stIdx, curP, plays});
     }
     if (trainSamples.empty()) {
       fprintf(stderr, "Error: zero rows loaded from --relabel-train %s\n",
@@ -1076,9 +1329,23 @@ int main(int argc, char **argv) {
               bandCounts[2], bandCounts[3], secSince(tCD));
     }
 
+    // 1c. Collect optional !fitsKey (>= 10-hole) train supplement using lossless RawBoard25.
+    std::vector<RawNonFitsPick> nonFitsPicks;
+    if (cfg.nNonFits > 0) {
+      const auto tNf = Clock::now();
+      int nfBuckets[NUM_NONFITS_BUCKETS] = {};
+      collectNonFitsBoards(tb, nn, cfg, 0x7777777777777777ULL, cfg.nNonFits, excludedRawBoards,
+                           pool, nonFitsPicks, nfBuckets);
+      fprintf(stderr,
+              "Collected E_nonfits=%zu/%d (1run_low:%d 1run_tall:%d 2-3run:%d 4-8run:%d "
+              "garbage:%d) in %.2fs\n",
+              nonFitsPicks.size(), cfg.nNonFits, nfBuckets[0], nfBuckets[1], nfBuckets[2],
+              nfBuckets[3], nfBuckets[4], secSince(tNf));
+    }
+
     // Split A, B_tb2, B_dm into val + train (C val already came from disjoint seeds above).
-    const int trainTargets[ST_COUNT] = {cfg.nA, cfg.nBtb2, cfg.nBdm, cfg.nC, cfg.nD};
-    for (int s = 0; s < ST_COUNT; ++s) {
+    const int trainTargets[ST_COUNT] = {cfg.nA, cfg.nBtb2, cfg.nBdm, cfg.nC, cfg.nD, 0};
+    for (int s = 0; s < ST_NONFITS; ++s) {
       const int vCount = (s < ST_C) ? std::min(needVal, static_cast<int>(picks[s].size())) : 0;
       for (int i = 0; i < vCount; ++i) {
         valSamples.push_back({picks[s][static_cast<size_t>(i)].key, s});
@@ -1086,9 +1353,12 @@ int main(int argc, char **argv) {
       const int tEnd = std::min(static_cast<int>(picks[s].size()), vCount + trainTargets[s]);
       const int mForS = (s == ST_D) ? cfg.mDanger : cfg.mMain;
       for (int i = vCount; i < tEnd; ++i) {
-        trainSamples.push_back({picks[s][static_cast<size_t>(i)].key, s,
+        trainSamples.push_back({picks[s][static_cast<size_t>(i)].key, das::RawBoard25{}, false, s,
                                 picks[s][static_cast<size_t>(i)].curPiece, mForS});
       }
+    }
+    for (const auto &p : nonFitsPicks) {
+      trainSamples.push_back({das::EMPTY_KEY, p.board, true, ST_NONFITS, p.curPiece, cfg.mDanger});
     }
     {
       std::mt19937_64 shufRng(cfg.seed ^ 0x5555555555555555ULL);
@@ -1120,7 +1390,7 @@ int main(int argc, char **argv) {
         if (idx >= total)
           break;
         const TrainSample &ts = trainSamples[idx];
-        if (!das::decodeAndValidateBoardKey(ts.key, rows))
+        if (!decodeTrainSampleRows(ts, rows))
           continue;
 
         double sum[MAX_EVAL_GAMMAS] = {};
@@ -1222,7 +1492,7 @@ int main(int argc, char **argv) {
         const auto &ts = trainSamples[i];
         const auto &tr = trainRes[i];
         std::snprintf(line, sizeof(line), "%s\t%s\t%d\t%.6f\t%.6f\t%.2f\t%.2f\t%d\n",
-                      stratumName(ts.stratum), formatHexBoardKey(ts.key).c_str(), ts.curPiece,
+                      stratumName(ts.stratum), formatTrainSampleHex(ts).c_str(), ts.curPiece,
                       tr.meanRet[g], tr.se[g], tr.survPct, tr.tbBootPct[g], ts.plays);
         out << line;
         ++savedTrainRows;
@@ -1367,7 +1637,7 @@ int main(int argc, char **argv) {
         if (idx >= nScan)
           break;
         const TrainSample &ts = trainSamples[idx];
-        if (!das::decodeAndValidateBoardKey(ts.key, rows))
+        if (ts.useRawKey || !das::decodeAndValidateBoardKey(ts.key, rows))
           continue;
 
         const uint64_t rSeed = (cfg.seed ^ 0x7777777777777777ULL) + idx * 1000003ULL;
