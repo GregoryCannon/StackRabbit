@@ -101,6 +101,7 @@
 | 2026-12-16 | Local Mac (10T) | MAC-3 fixed 2-piece FH scale rebuild + 8× 200g 2-ply bench sweep (`task-4756`) | 5.5m (5–6m) | 6.1m | +10.3% | Anchored directly on Stage 1 40s/run 2-ply rate + ~40s `das_tb_test` compile/run. |
 | 2026-12-16 | Local Mac (10T) | MAC-3 Stage 2 4× 200g 3-ply `allOut` (`k = 6`) pure FH bench (`task-4764`) | 10.0m (8–12m) | 11.1m (2.7–2.9m ea) | +11.2% | Bloom + `MacroNnCache` ran 3-ply `allOut` at 1.37–1.46 ms/mv (1.75× faster than `benchmark_20row`). |
 | 2026-12-16 | Local Mac (10T) | MAC-3 Stage 3 pure FH m = 0.00 + 3× stitched `Stat(L<200/210)+FH` 3-ply `allOut` (`task-4796`) | 15.0m (14–16m) | 17.1m (2.9m + 3×4.7m) | +14.2% | Stitched prefix uses `chooseHybridMove20` (~4.7m/200g) matching MAC-2b 3-ply anchor exactly. |
+| 2026-12-16 | Local Mac (10T) | MAC-3 Step 4.0 untouched held-out `seed = 700,000` 500g stitched Closed-MDP confirmation (`task-4968`) | 11.6m | 11.7m (701.5s) | +0.8% | Scaled directly from Stage 3 `2.35 ms/mv` (279s/200g × 2.5 = 698s vs. 701.5s actual); confirmed 1,424.3k vs. 8.77M Soft-NN 1,420.6k. |
 
 ---
 
