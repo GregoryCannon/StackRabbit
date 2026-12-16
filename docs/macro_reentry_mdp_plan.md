@@ -143,8 +143,12 @@ For every core board `b ∈ S` and piece pair `(p, n)`:
     - **`clean_500k_v2_opt1_m14.tb.bin` (scale-matched `m = 0.10`):** **1,402,279 ± 4,022** (**+9.3k vs. paired Soft-NN!**, med **1,411.0k**, p90 **1,470.8k**, **200/200 = 100.0% goal**, **89.6% TRT**; `m = 0.25`: 1,394,908 [99.5%]).
     - **`clean_500k_v2_opt2_m14_m05.tb.bin` (scale-matched `m = 0.10`):** **1,401,845 ± 4,648** (**+8.9k vs. paired Soft-NN!**, med **1,414.2k**, p90 **1,472.8k**, max **1,522.4k**, **200/200 = 100.0% goal**, **89.5% TRT**; `m = 0.25`: 1,388,482 [99.0%]).
     - `clean_500k_v2_opt2_m14_m00.tb.bin`: `m = 0.00` 1,390,749 (98.5%, 89.3% TRT), `m = 0.05` 1,388,636 (99.0%), `m = 0.25` 1,374,926 (98.5%).
-- [ ] **Step 2.3 — Decision Gate for Phase MAC-3 (Full-Game FH L = 0 → 229) & Scaling (1M / 2M clean):**
-  - If `clean_500k_macro` valuations are well-calibrated (`|E[V_closed(0)] − realized| < 0.10`, healthy `full19` survival & TRT, clean lower-bound proof), proceed immediately to **Phase MAC-3** (NN-value-free full-game L = 0 → 229 FH backward induction on the exact same 500k macro-graph, ~15m!) and/or scale to 1.0M–2.0M clean.
+  - **Paired 200g 3-ply `allOut` (`k = 6`) ceiling check (`seed = 30,000,000`, ALL paired with `pl975_tb2_g2_mixed_nonfits_9m.nn.bin`, 600/600 zero deaths, 14.9m):**
+    - Anchor `clean_500k_soft_g2_clean.tb.bin` (`m = 0.25`): 1,408,006 ± 3,547 (med 1,408.6k, p90 1,467.2k, 200/200 = 100.0% goal, 90.1% TRT, 70.89% hit, 14.22% `allOut`, 2.70 ms/mv).
+    - **`clean_500k_v2_opt1_m14.tb.bin` (`m = 0.10`):** **1,411,975 ± 3,347** (+4.0k vs. Soft-NN, med **1,416.8k**, p90 1,470.9k, 200/200, **90.3% TRT**, 72.07% hit, 2.52 ms/mv).
+    - **`clean_500k_v2_opt2_m14_m05.tb.bin` (`m = 0.10`):** **1,417,162 ± 3,388** (**+9.2k vs. Soft-NN!**, med **1,419.3k** [+10.7k], p90 **1,475.1k**, **200/200 = 100.0% goal**, **90.7% TRT [+0.6 pp]**, 72.46% hit, 13.49% `allOut`, **2.39 ms/mv** — within 5.7k of 8.77M Soft-NN 3-ply champion 1,422.8k on a 17.5× smaller TB solved with ZERO NN values!).
+- [x] **Step 2.3 — Decision Gate for Phase MAC-3 (Full-Game FH L = 0 → 229) & Scaling (1M / 2M clean):**
+  - Passed decisively: `M = 14` Closed-MDP `Opt 2 (m = 0.05)` beat paired 500k Soft-NN on both 2-ply and 3-ply `allOut`, held a verified strict lower bound, and retrospective written at [docs/macro_reentry_mdp_retrospective.md](macro_reentry_mdp_retrospective.md). Proceeding next to **Phase MAC-3** (NN-value-free full-game L = 0 → 229 FH backward induction on the exact same 500k `SRMAC002` + `pass0+1`!).
 
 ### Phase MAC-3 (Gated): NN-Value-Free Full-Game 30 Hz Finite-Horizon (L = 0 → 229) (`MAC-3:`)
 - [ ] **Step 3.1 — Implement exact backward-induction FH solver reusing `SRMAC002` + `SRMRO002`** (L = 229 → 0, undiscounted exact NES points, 5-slice sliding RAM window = 70 MB at 500k).

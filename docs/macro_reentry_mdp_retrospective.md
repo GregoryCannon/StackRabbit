@@ -1,0 +1,213 @@
+# Policy-Closed MDP via Rollout-to-TB-Reentry Macro-Transitions Retrospective
+
+**Date:** December 16, 2026  
+**Scope:** State-Space Census (`nb_state_census`), Policy-Closed MDP Prototype (Phases MAC-1 & MAC-2), `!fitsKey` Blindfolding Fix, Guide NN Hardening & Lossless `SRMAC002`/`SRMRO002` (Phase MAC-2b), Double-Q Selection-Bias Audit, and 500k Apples-to-Apples Benchmarks vs. Soft-Boundary Solving  
+**Companion Plan:** [docs/macro_reentry_mdp_plan.md](macro_reentry_mdp_plan.md)  
+**Prior 30 Hz Retrospective:** [docs/tetris_20row_30hz_retrospective.md](tetris_20row_30hz_retrospective.md)
+
+---
+
+## 1. Executive Summary & Motivation
+
+### Glossary
+- **Markov Decision Process (MDP):** A formal model of sequential decision-making where each board state and piece pair transitions to a next state with known probabilities and line-clear rewards.
+- **Tablebase (TB):** A lookup table storing solved optimal continuation values for millions of common 20-row board states (`SRTBV003`).
+- **Neural Network (NN):** A compact 0.4 MB multilayer perceptron (`SRNNV001`, 335 input features → 256 → 64 → 7 piece outputs) used to evaluate or rank boards outside the TB.
+- **Soft-Boundary Solving:** Our traditional solver approach, where any move that leaves the TB receives a frozen NN value minus a pessimistic safety margin (max(0, V_NN − m)).
+- **Policy-Closed MDP:** The new approach evaluated in this project: out-of-TB moves are closed by pre-recorded, executable rollout trajectories back into the TB core rather than NN value reads. The NN is used only to pick moves during rollouts, never to supply terminal values to the Bellman equation.
+- **Tetris Rate (TRT):** Percentage of cleared lines scored via 4-line Tetrises.
+- **Full Level 19 Game (`full19`):** Official NES Level 19 start from 0 lines through the Level 29 killscreen transition at 230 lines (20× multiplier through line 139, ramping 21× through 29× across lines 140–229).
+- **Finite-Horizon (FH):** Exact undiscounted backward induction over explicit line counts (L = 229 → 0) optimizing total expected NES points rather than a stationary discounted objective.
+- **Out-of-Distribution (OOD):** Board configurations rarely or never seen during NN training, where an ungrounded NN can produce wildly optimistic value hallucinations.
+
+### Why We Built This Project
+In [docs/tetris_20row_30hz_retrospective.md](tetris_20row_30hz_retrospective.md), our 8.77M-state Soft-Boundary 30 Hz Level 19 champion (`pl975_tb2_g2_9m`) reached **1,420.6k** on held-out seed 700,000 (500/500 survival, 90.9% TRT; **1,422.8k** on validation seed 30,000,000). However, Soft-Boundary solving has two fundamental drawbacks when aiming to genuinely *solve* a Tetris regime:
+
+1. **Pessimistic boundary-exit tax:** Because any NN has positive overestimation tails on messy out-of-TB boards, Soft-Boundary solvers must subtract a large safety margin (m = 0.20–0.50) on every boundary exit to prevent OOD value blowups. That penalty scares the solver away from risky-looking moves near the boundary, distorting in-TB relative values toward extra line burning.
+2. **No self-contained guarantee:** Because NN values sit directly inside the Bellman backup, the solved value E[V(0)] depends on the NN's calibration rather than representing a standalone, mathematically realizable policy. This becomes even harder in full-game FH (L = 0 → 229), where stationary boundary margins do not transfer cleanly across changing line multipliers and killscreen horizons.
+
+**Core hypothesis:** Instead of asking an NN *"how much is this out-of-TB board worth?"*, we ask an NN *"play out from this out-of-TB board until you naturally re-enter the TB core (or top out), and record the exact points earned and re-entry state."* Every out-of-TB exit becomes an ordinary MDP transition back into the core. Solving the resulting **Policy-Closed MDP** reads **zero NN values** and produces a mathematically valid, executable **lower bound** on optimal play.
+
+### Headline Results (500k Clean Core — 17.5× Smaller Than 8.77M Champion)
+Testing on a compact **500,000-board clean core** (`clean_500k.states.bin`, validation seed 30,000,000, 200 paired `full19` games, stationary PerLine γ = 0.975):
+
+- **Beats Soft-NN apples-to-apples on the exact same 500k core on both 2-ply and 3-ply `allOut`:**
+  - **2-ply hybrid (`benchmark_20row`):** Closed-MDP M = 14 Opt 1 (m = 0.0) scored **1,402,279 ± 4,022** (**200/200 = 100.0% goal**, **89.6% TRT**, med **1,411.0k**) and Opt 2 (m = 0.05) scored **1,401,845 ± 4,648** (**200/200**, **89.5% TRT**, med **1,414.2k**) — beating the paired 500k Soft-NN baseline (**1,392,986**, 199/200, med 1,403.3k, 89.4% TRT; earlier old-NN peak 1,401,179) on every metric.
+  - **3-ply `allOut` (`benchmark_20row`, 600/600 zero deaths):** Closed-MDP M = 14 Opt 2 (m = 0.05) reached **1,417,162 ± 3,388** (**med 1,419,250**, **p90 1,475,142**, **200/200 = 100.0% goal**, **90.7% TRT**, 2.39 ms/mv), beating the paired 500k Soft-NN anchor (**1,408,006**, med 1,408.6k, 90.1% TRT, 2.70 ms/mv) by **+9.2k mean, +10.7k median, +0.6 pp TRT, and faster speed** — and coming within **5.7k** of our 17.5× larger 8.77M Soft-NN champion (**1,422.8k**, 91.0% TRT) using zero NN values during solving!
+- **Pure NN-value-free live executable play (fixed beam = 3, 0.011–0.012 ms/mv):** Reached **1,385,670 ± 4,922** (Pass 0 M = 7, **199/200 = 99.5% goal**, 88.5% TRT) and **1,384,109 ± 8,651** (M = 14, med **1,398.6k**, **89.1% TRT**) — beating standalone 2-ply NN (1,383.1k) at ~30× the speed with zero NN value reads.
+- **Verified strict lower bound matching 8.77M equilibrium:** Opt 2 (m = 0.05) solved to E[V(0)] = **9.1886** while realizing **9.2686 ± 0.0272** in live play (+0.080 above its solved value) and **9.3007** in exact split-sample Double-Q evaluation — essentially matching the 8.77M Soft-NN champion's stationary value (9.2991) on 17.5× fewer boards.
+- **Three high-leverage engineering discoveries along the way:** (1) catching and fixing a silent `!fitsKey` blindfolding bug that zeroed out 36.8% of moves in the rollout walker, (2) empirically proving why Soft-Boundary solvers must keep `!fitsKey` zeroing on NN payouts while hardening our guide NN on ≥ 10-hole boards via real playouts, and (3) identifying the two-regime split needed for full-game FH (L = 0..223 stationary re-entry vs. L = 224..229 killscreen sell-out).
+
+---
+
+## 2. Mapping the State Space: The 100k-Game Census & Baseline Audit
+
+### Glossary
+- **State-Space Census (`nb_state_census`):** A large-scale visit-frequency survey measuring how often distinct board states actually appear in real gameplay, sorted from most common to rarest.
+- **Clean Board (0-Hole Board):** A board state with zero empty cells trapped beneath filled blocks.
+- **Incremental Ring:** A slice of board states ranked by visit popularity (for example, ranks 0–100k vs. 250k–500k).
+- **`allOut` Move:** A turn where no legal 1-piece or 2-piece placement lands inside the TB core.
+- **Playout Policy Iteration (PPI):** Estimating board values directly from real simulated playouts rather than bootstrapping from a potentially biased NN.
+
+### What the 100k-Game Census Revealed
+Before choosing a core size for Closed-MDP, we ran `nb_state_census` for 100,000 games (57.44M moves, ε = 0.02 top-4 exploration, 27.1m on a 10-core Mac) using our 8.77M `g2` champion. Split-half visit correlation across two independent 50k-game chunks was **0.9959**, confirming that the popularity ranking of common boards is rock-solid.
+
+Two striking findings immediately shaped our design:
+1. **54.8% of our existing 8.77M TB was dead weight:** 4.81M of the 8.77M boards were never visited even once in 100,000 games — including **69.4%** of 1-hole boards and **80.4%** of 2+-hole boards.
+2. **Clean boards dominate real play:** Across 2,000 pure ε = 0 validation games (1.17M moves), a tiny set of the most popular 0-hole boards already captured most of gameplay:
+
+| Core Size (0-Hole Only) | Min Visits (100k g) | Pure ε = 0 State Hit | Any Ply-1 Hit | Ply-1+2 (`!allOut`) Coverage |
+|---|---:|---:|---:|---:|
+| **100k clean** | 85 | 49.02% | 57.81% | 71.05% |
+| **250k clean** | 33 | 63.33% | 71.70% | 81.77% |
+| **500k clean** *(chosen pilot)* | **15** | **72.96%** | **80.26%** | **87.66%** |
+| **1.0M clean** | 6 | 80.61% | 86.66% | 91.66% |
+| **2.0M clean** | 2 | 85.81% | 90.76% | 94.06% |
+| *Ref: 8.77M all-boards TB* | — | *92.35%* | — | *97.09%* |
+
+A qualitative ring audit confirmed that even rings 4–5 (up to ~2M–4M clean) remain realistic high-level boards, making **500k clean** (`clean_500k.states.bin`, visits ≥ 15, 99.9% open right well) the ideal fast proving ground on a laptop before scaling to 2M–4M on a cloud virtual machine.
+
+### Pre-Implementation Valuation Audit (`probe_macro_vs_ppi_vs_nn`)
+Before writing the full solver, we audited 1,500 real out-of-TB exits against an unbiased M = 28 stratified PPI oracle to settle three design questions upfront:
+- **`NoSnap` beat forced ply-1 `Snap` on every suite:** Letting the rollout walker play naturally until it lands in the core (`NoSnap`) achieved **99.0% re-entry** (mean 6.84 pieces) with **Bias = −0.086 Teq** (−0.94% of 9.12 — actually *smaller* than raw NN bias of −0.097 before solver margins!). Forcing an immediate snap back into the core created suboptimal moves that hurt both bias and mean absolute error.
+- **Rollout count saturates around M = 14–21:** Mean absolute error against the PPI oracle dropped cleanly through M = 14–21 (0.186 at M = 21 vs. pure Monte Carlo standard error 0.174) and barely budged at M = 70 (0.176). That proved we do *not* need M = 100+ rollouts per exit.
+- **Exact frontier size is manageable:** Across all 500k clean boards × 49 piece pairs, raw `allOut` exits deduplicated ~1.64×–1.95× into ~2.05M–2.61M unique post-2-piece macro-nodes (`b''`), computable in ~1.6–1.8 hours per M = 7 pass on a 10-core laptop.
+
+---
+
+## 3. Architecture: Dual Opt 1 + Opt 2 Closed-MDP & Lossless `SRMAC002`
+
+### Glossary
+- **Bellman Backup:** Computing a state's value by taking the maximum over all legal moves of immediate reward plus discounted continuation value.
+- **Opt 1 (`allOut`-only) vs. Opt 2 (TB-competitive):** Under Opt 1, a macro-transition is only offered when a `(board, curPiece, nextPiece)` tuple has zero ply-1 and zero ply-2 moves into the core. Under Opt 2, even when an in-core move exists, the solver also offers the guide NN's top double-miss exit whenever the NN prefers leaving the core over staying inside it.
+- **Macro-Node (`b''`):** The board state resulting after placing both `curPiece` and `nextPiece` on an out-of-core exit, from which M = 7 piece-stratified rollouts are simulated back into the core.
+- **Winner's Curse (Selection Bias):** Upward value bias created when a Bellman `max` chooses among noisy Monte Carlo estimates — preferring options whose finite sample happened to roll lucky.
+- **Double-Q Split-Sample Evaluation:** Solving for a greedy policy on Pass 0 (M = 7), freezing that exact policy, and evaluating it with *no `max`* on an independent Pass 1 (M = 7) to measure exact selection bias (E_solve − E_eval).
+- **`K16-Opt2c` vs. `RawBoard25`:** `K16-Opt2c` is our 16-byte board key supporting 0–9 holes (used for core TB states); `RawBoard25` is our new lossless 25-byte (200-bit) raw board encoding that represents arbitrary 20×10 boards with 0–200 holes.
+
+### Why One Shared Graph Serves Both Opt 1, Opt 2, and Future FH
+We separated the closed-MDP code into strictly NN-free graph/solver headers ([nb_macro_graph.hpp](file:///Users/gregcannon/Documents/StackRabbit/experimental/das_tablebase/nb_macro_graph.hpp)) and NN-guided rollout builders ([nb_macro_rollout.hpp](file:///Users/gregcannon/Documents/StackRabbit/experimental/das_tablebase/nb_macro_rollout.hpp), [build_macro_graph_20row.cpp](file:///Users/gregcannon/Documents/StackRabbit/experimental/das_tablebase/build_macro_graph_20row.cpp)):
+
+1. **Dual-tagged topology (`SRMAC002`, 103 MB at 500k):** A single 7.1-minute discovery pass emits both `isAllOut = 1` (Opt 1) and `isAllOut = 0` (Opt 2) edges and deduplicates their resulting `b''` boards into one shared `RawBoard25` array (**5,087,365 edges → 2,606,163 unique `b''`**, 1.95× dedup).
+2. **Additive, reusable rollout layers (`SRMRO002`, 219 MB per M = 7 pass):** Each rollout pass records 12 bytes per `(macroId, n2)` endpoint — re-entry core index (or dead/timeout sentinel), exact discounted stationary reward, exact undiscounted NES base reward (`rawNormReward60`), re-entry piece, lines cleared, and pieces elapsed. Multiple independent passes (`pass0`, `pass1`, …) stack additively (M = 7 → 14 → 21) and power exact Double-Q auditing (`--eval-macro-rollouts`) plus future FH backward induction without re-running rollouts.
+3. **Hard architectural isolation:** In `solve_20row`, `--macro-graph` and `--boundary-nn` are strictly mutually exclusive (enforced at both the command-line parser and C++ template level via `NoOpBoundaryEval20`), making NN value leakage physically impossible. Both `SRMAC002` and `SRMRO002` use atomic writes and 600-second resumable `.partial` checkpoints.
+4. **Why lossless 25-byte `RawBoard25` replaced 16-byte `BoardKey` for macro-nodes:** Upgrading `SRMAC001` → `SRMAC002` added only 9 bytes per macro-node (+24 MB on disk at 2.6M nodes) while keeping core `SRSTV002`/`SRTBV003` untouched — eliminating any loss of ≥ 10-hole (`!fitsKey`) exit states in the macro-graph.
+
+---
+
+## 4. The Big Bug & Three Major Discoveries (MAC-2 → MAC-2b)
+
+### Glossary
+- **`!fitsKey` Board:** Any 20×10 board with 10 or more empty cells below the column surface, which cannot be encoded in our 16-byte `K16-Opt2c` TB key. Importantly, a clean 10-row-deep right well covered by a single temporary piece overhang counts as 10+ empty cells under the surface — making it `!fitsKey`!
+- **Extrapolation Tail (p95(+)):** The 95th percentile of positive signed error (V_NN − V_real), measuring worst-case overestimation that a Bellman `max` could exploit.
+- **Vertical Hole Run:** A contiguous vertical column of empty cells beneath a roof (for example, an overhang covering a 10-deep right well is 10 holes, but only **1 vertical hole run** — easily uncovered in one clear, unlike 10 scattered garbage holes).
+- **Adaptive Crisis Beam:** Expanding the rollout walker's ply-1 candidate width from 3 on clean low boards to a wider beam (for example, 8 or full 2-ply) whenever holes > 0 or stack height H ≥ 12.
+
+### Discovery 1: The `!fitsKey` Blindfolding Bug (100% of Pass 0's Early Deaths)
+Our first Pass 0 run (Phase MAC-2, pre-fix) proved the Closed-MDP math worked (Live Closed-MDP Monte Carlo z = 1.24–1.39, strict lower bound on Opt 2 m = 0.05), yet live `full19` survival stalled at **91.0%–93.5%** (**1,310.5k** Opt 1, **1,361.5k** Opt 2 m = 0.0, 13–18 deaths in 200 games).
+
+A live walker death autopsy uncovered the exact culprit: `pickBeam3Step` in `nb_macro_rollout.hpp` had copied Soft-Boundary's `!fitsKey` zeroing gate — assigning value **0.0** to any move whose resulting board had ≥ 10 holes. Because placing a temporary overhang over a 10-deep right well creates 10 empty cells under the surface, **36.8% of all moves** had a `!fitsKey` candidate that the walker was blindfolded from considering!
+
+Controlled ablation (seed 30,000,000, 200g `full19`) proved **100%** of the survival gap came from this single bug:
+- **Standalone guide NN (beam = 3):** Removing `!fitsKey` zeroing jumped **1,306.9k (90.5% goal) → 1,377.0k ± 4.9k (98.5% goal)** — a **+70,034-point (+8.0 pp survival)** leap!
+- **Live Closed-MDP Opt 2 (even on the old buggy Pass-0 TB!):** Swapping only the live walker jumped fixed beam = 3 from 1,361.5k (93.5%, 13 deaths) → **1,370.7k (97.0%, 6 deaths)**, and widening crisis moves to full 2-ply (adapt(3 / full, H ≥ 12)) hit **1,392.7k (200/200 = 100.0% goal, 0.050 ms/mv)**!
+
+### Discovery 2: Why Soft-Boundary Must Keep `!fitsKey` Zeroing — and How PPI Hardening Fixed the Guide NN
+That bug raised an obvious question: should we also remove `!fitsKey` zeroing from our Soft-Boundary solvers (`solve_20row`, `solve_rt_20row`, `solve_fh_20row`)? Before changing anything, we ran an empirical extrapolation audit (`audit_nonfits_extrap`, 50 boards/stratum × M = 14 playouts) across our 30 Hz L19, 10 Hz L18, and 10 Hz L19 champion nets.
+
+The audit answered decisively **no for Soft-Boundary NN payouts**: even on clean 1-run covered wells (S1, 10–15 holes), all three nets exhibited **+1.89 to +3.04 Teq p95(+)** overestimation tails (and **+2.70 to +4.34 p95(+) / +5.21 max(+)** on messy 6–8+ run garbage S4–S5). Because ≥ 10-hole boards can never enter `K16-Opt2c`, relaxing the NN payout gate in Soft-Boundary would recreate permanent OOD reward-hacking sinks.
+
+Instead, we executed a surgical two-part fix (Phase MAC-2b, committed in `8082af4`, verified with 64/64 `das_tb_test` / 11.9M assertions, 85/85 `cpp_test_unit`, and 3-way plus fresh verification review sign-off):
+1. **A1 ([solver_20row.hpp](file:///Users/gregcannon/Documents/StackRabbit/experimental/das_tablebase/solver_20row.hpp)):** Keep `!fitsKey` zeroing strictly enforced on Soft-Boundary NN terminal payouts, while enabling exact ply-2 `--out-tb2=1` TB re-entry *through* temporary `!fitsKey` ply-1 overhangs (zero NN values read; guarded by O(20) `canPly2ReachFitsKey` and a `noexcept` `RawBoard25` cache).
+2. **PPI `!fitsKey` Supplement (`supp_nonfits_6k.tsv` → `pl975_tb2_g2_mixed_nonfits_9m.nn.bin`):** Added 50-char raw 200-bit hex support and `--n-nonfits=6000` to `nb_playout_labeler` and `nb_label_trainer`, labeled 6,000 `!fitsKey` boards across 1-run covered wells through multi-run garbage using real M = 10 playouts (13.2m), and cold-distilled a hardened guide NN (10.8m; valMAE = **0.0332**, top1 = 78.54%, strictly monotonic OOD probes, `B_dm` p95(+) improved +0.4105 → **+0.3430** [−16.4%]).
+
+**`!fitsKey` Extrapolation Re-Audit (old `pl975_tb2_g2_mixed_9m` → hardened `pl975_tb2_g2_mixed_nonfits_9m`, 50 boards/stratum × M = 14):**
+
+| Stratum | avgH | Holes / Runs | Bias (Old → New) | Mean Abs. Error (Old → New) | p95(+) (Old → New) | max(+) (Old → New) | Realized Return (Old → New) |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| **S0:** 7–9h, 1–3 runs (`fitsKey` anchor) | 10.5 | 8.1 / 2.6 | +0.45 → **+0.37** | 0.57 → **0.50** | +1.75 → **+1.42** | +2.00 → +2.10 | 7.54 → **7.62** |
+| **S1:** 10–15h, 1 run (covered well) | 13.5 | 10.3 / 1.0 | +0.27 → **+0.08** | 0.47 → **0.30** | +1.51 → **+0.57 (−62%)** | +2.94 → **+1.41** | 8.08 → **8.16** |
+| **S2:** 10–15h, 2–3 runs | 11.2 | 11.2 / 2.7 | +0.31 → **+0.08** | 0.52 → **0.33** | +1.38 → **+0.63 (−54%)** | +2.00 → **+1.37** | 7.31 → **7.50** |
+| **S3:** 10–15h, 4–5 runs | 12.0 | 11.4 / 4.6 | +0.20 → +0.24 | 0.40 → 0.40 | +1.04 → **+0.92** | +1.52 → +2.00 | 6.77 → 6.73 |
+| **S4:** 10–16h, 6–8 runs (messy) | 11.0 | 12.1 / 7.1 | +0.51 → **+0.30** | 0.58 → **0.47** | +1.06 → **+1.04** | +4.36 → **+1.24 (−72%)** | 5.94 → **5.99** |
+| **S5:** 16+h or 9+ runs (garbage) | 13.0 | 19.8 / 10.9 | +1.50 → **−0.09** | 1.50 → **0.60 (−60%)** | +4.16 → **+0.96 (−77%)** | +5.04 → **+2.20** | 3.73 → **4.20 (+0.47!)** |
+
+Standalone 2-ply `full19` (seed 30,000,000, 200g) simultaneously jumped **+7,827 points** (1,375,271 [98.5%, 88.2% TRT] → **1,383,098 ± 7,780 [99.0% goal, 88.7% TRT]**).
+
+### Discovery 3: Paired Dig-Suite Walker Shootout (`pl975_5m_dig500.dig.bin`)
+To pick the best offline rollout walker before committing multi-hour compute, we ran a paired shootout across **500 real triple-miss crisis dig states × 4 piece streams = 2,000 episodes** on our hardened NN (scoring both authoritative `DigVal` recovery against 8.77M `g2` and `clean_500k` core re-entry):
+
+| Rollout Walker (Hardened NN) | DigVal ± Std. Err. | Recov% | TopOut% | Tout% | 500k Core Re% | Core AvgP | ms/mv (10T) | Projected Pass (M = 7) |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| *Ref: old NN, full 2-ply* | 8.2488 ± 0.0370 | 97.90% | 0.25% | 1.85% | — | — | 0.303 | — |
+| **Fixed beam = 3** *(selected offline)* | 8.2467 ± 0.0312 | 98.45% | **0.10%** | 1.45% | 98.45% | 16.0 | **0.096** | **~1.8h** |
+| **Fixed beam = 6** | 8.2744 ± 0.0320 | 98.30% | 0.15% | 1.55% | 98.35% | 15.0 | 0.218 | — |
+| **adapt(3 / 8, H ≥ 12)** | **8.2915 ± 0.0304** | **98.65%** | **0.10%** | 1.25% | **98.50%** | 15.1 | 0.246 | ~2.6–3.0h |
+| **adapt(3 / 12, H ≥ 12)** | 8.2842 ± 0.0312 | 98.55% | 0.10% | 1.35% | 98.45% | 15.0 | 0.351 | — |
+| **adapt(3 / full, H ≥ 12)** | 8.2857 ± 0.0315 | **98.65%** | 0.20% | 1.15% | 98.45% | 15.1 | 0.682 | ~5.5–6.5h |
+| **Full 2-ply (all)** *(exact `dig_benchmark_20row` match)* | 8.2837 ± 0.0318 | 98.60% | 0.20% | 1.20% | 98.55% | 15.1 | 0.776 | — |
+| *Ref: Full 3-ply (topK = 10)* | *8.4402 ± 0.0198* | *99.75%* | *0.10%* | *0.15%* | — | — | *30.44* | *(~100h+ — runtime only)* |
+
+**Takeaway:** Once `!fitsKey` blindfolding was removed and the NN hardened, **adapt(3 / 8) completely saturated full 2-ply** at 2.8× the speed of adapt(3 / full), and even **fixed beam = 3** matched the old NN's full 2-ply (98.45% recovery, 0.10% top-out) while running ~1.6× faster per rollout pass — making fixed beam = 3 the clear throughput choice for Pass 0 + Pass 1 (M = 14).
+
+---
+
+## 5. Full MAC-2b Results: Rollouts, Double-Q, M = 14, and Beating Soft-NN
+
+### Glossary
+- **Realized Return:** Empirical discounted Tetris-equivalents achieved when running the actual executable policy in Monte Carlo gameplay from an empty board (1,000 games).
+- **Scale-Matched Runtime Margin:** Setting the hybrid runtime margin m so E_NN(0) − m sits near the tablebase's E_TB(0) (for Soft-NN E_TB = 9.00 vs. E_NN = 9.30, peak is m = 0.25; for Closed-MDP E_TB = 9.19–9.21 vs. E_NN = 9.30, the matched margin is m = 0.10).
+
+### Rollout Reliability & Exact Double-Q Selection-Bias Audit
+Running two independent M = 7 fixed beam = 3 rollout passes (`pass0`: 110.8m @ 2,745 ro/s, `pass1`: 108.7m @ 2,798 ro/s; 18.24M rollouts each) cut deaths **4.1×** and timeouts **2×** relative to pre-fix MAC-2:
+- **Pre-fix (MAC-2):** 99.00% re-entry | 0.70% died | 0.31% timeout | 7.09 mean pieces
+- **Post-fix (MAC-2b, Pass 0 & Pass 1 identical):** **99.68% re-entry | 0.17% died | 0.15–0.16% timeout | 6.72 mean pieces**
+
+Evaluating each Pass-0 (M = 7) frozen greedy policy with zero `max` on independent Pass 1 quantified exact selection bias to 4 decimal places:
+
+| Arm (M = 7 Pass 0 Policy) | E_solve (Pass 0) | E_eval (Pass 1, true m = 0) | Selection Bias (solve − eval) | Interpretation |
+|---|---:|---:|---:|---|
+| **Opt 1 (m = 0.0)** | 9.22573 | **9.17786** | +0.0479 | Mild routing selection bias (in-core moves still steer toward lucky `allOut` exits); matches Live Closed-MDP Monte Carlo (9.1816) within 0.004! |
+| **Opt 2 (m = 0.0)** | 9.39514 | **9.29618** | +0.0990 | Textbook M = 7 winner's curse from `max` competition against in-core moves. |
+| **Opt 2 (m = 0.05)** | 9.20734 | **9.30069** | **−0.0934** | **Strict verified lower bound** and highest true unpenalized policy value (9.301 > 9.296)! |
+
+Doubling from **M = 7 → M = 14** (`pass0 + pass1`) cut Opt 2 (m = 0.0)'s live overestimation gap nearly in half (**−0.1255 → −0.0747**, z: 4.51 → 2.92) and lifted its live realized stationary return to **9.2978 ± 0.0256** (while Opt 2 m = 0.05 held a strict +0.0801 lower bound: E[V(0)] = **9.1886** vs. live realized **9.2686 ± 0.0272**).
+
+### Complete `full19` Progression Table (seed 30,000,000, 200 Paired Games)
+
+| Evaluator & Agent (500k Clean Core unless noted) | Runtime m | Mean ± Std. Err. | Median | p90 | Goal (230L) | TRT | Speed |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| **Live Closed-MDP (beam = 3, zero NN values):** | | | | | | | |
+| Pre-fix MAC-2 Pass 0 Opt 1 (m = 0.0) | — | 1,310,519 ± 16,873 | 1,378,340 | 1,446,920 | 182/200 (91.0%) | 87.1% | 0.009 ms/mv |
+| Pre-fix MAC-2 Pass 0 Opt 2 (m = 0.0) | — | 1,361,500 ± 13,090 | 1,400,600 | 1,461,020 | 187/200 (93.5%) | 89.4% | 0.011 ms/mv |
+| Post-fix MAC-2b Pass 0 Opt 1 (m = 0.0, M = 7) | — | 1,368,990 ± 5,985 | 1,382,500 | 1,441,120 | **199/200 (99.5%)** | 87.3% | 0.010 ms/mv |
+| Post-fix MAC-2b Pass 0 Opt 2 (m = 0.0, M = 7) | — | **1,385,670 ± 4,922** | 1,389,760 | 1,456,380 | **199/200 (99.5%)** | 88.5% | 0.012 ms/mv |
+| Post-fix MAC-2b M = 14 Opt 2 (m = 0.0) | — | 1,384,109 ± 8,651 | 1,398,620 | 1,463,200 | 197/200 (98.5%) | 89.1% | 0.012 ms/mv |
+| Post-fix MAC-2b M = 14 Opt 2 (m = 0.05) | — | 1,373,348 ± 9,969 | 1,401,960 | 1,458,880 | 196/200 (98.0%) | 88.4% | 0.011 ms/mv |
+| **Paired 2-Ply Hybrid (`benchmark_20row`, hardened NN):** | | | | | | | |
+| Anchor: 500k Soft-NN (`clean_500k_soft_g2_clean`) | 0.25 | 1,392,986 ± 7,685 | 1,403,320 | 1,466,752 | 199/200 (99.5%) | 89.4% | 0.341 ms/mv |
+| *Ref: 500k Soft-NN peak on old NN* | *0.25* | *1,401,179 ± 4,499* | *1,405,200* | *1,472,760* | *199/200 (99.5%)* | *89.5%* | *0.345 ms/mv* |
+| **Closed-MDP M = 14 Opt 1 (m = 0.0)** | **0.10** | **1,402,279 ± 4,022** | **1,411,020** | **1,470,770** | **200/200 (100.0%)** | **89.6%** | 0.343 ms/mv |
+| **Closed-MDP M = 14 Opt 2 (m = 0.05)** | **0.10** | **1,401,845 ± 4,648** | **1,414,230** | **1,472,750** | **200/200 (100.0%)** | **89.5%** | 0.343 ms/mv |
+| **Paired 3-Ply `allOut` (k = 6, hardened NN — 600/600):** | | | | | | | |
+| Anchor: 500k Soft-NN (`clean_500k_soft_g2_clean`) | 0.25 | 1,408,006 ± 3,547 | 1,408,560 | 1,467,236 | 200/200 (100.0%) | 90.1% | 2.695 ms/mv |
+| **Closed-MDP M = 14 Opt 1 (m = 0.0)** | **0.10** | **1,411,975 ± 3,347** | **1,416,810** | **1,470,890** | **200/200 (100.0%)** | **90.3%** | 2.517 ms/mv |
+| **Closed-MDP M = 14 Opt 2 (m = 0.05)** | **0.10** | **1,417,162 ± 3,388** | **1,419,250** | **1,475,142** | **200/200 (100.0%)** | **90.7%** | **2.387 ms/mv** |
+| *Ref: 8.77M Soft-NN Champion (`pl975_tb2_g2_9m`)* | *0.05* | *1,422,826 ± 3,037* | *1,427,300* | — | *200/200 (100.0%)* | *91.0%* | *0.725 ms/mv* |
+
+---
+
+## 6. Strategic Takeaways, Honest Limitations & Next Steps
+
+### Glossary
+- **Lower Bound vs. Upper Bound:** Any executable policy (including a Policy-Closed MDP) proves optimal play is *at least* as good as its realized score (a lower bound). Proving optimal play is *at most* some score (an upper bound) requires replacing out-of-core exits with a provably optimistic relaxation.
+- **Killscreen Sell-Out:** Deliberately stacking high or creating holes in the final ~6 lines before Level 29 (L = 224..229) to squeeze out one last 29× Tetris instead of keeping a clean stack.
+- **Two-Regime FH Closure:** Reusing a single stationary rollout layer across midgame lines (L = 0..223, where returning to a clean stack is near-optimal) while switching to short line-aware terminal rollouts for the final sell-out window (L = 224..229).
+
+### Four High-Level Takeaways
+1. **Closed-MDP beats Soft-NN at matched scale — and does so with zero NN values in the solver:** On the exact same 500k clean core, Opt 2 (m = 0.05) beat Soft-NN by **+8.9k** on 2-ply and **+9.2k mean / +10.7k median / +0.6 pp TRT** on 3-ply `allOut` (**1,417.2k**, 200/200, 90.7% TRT) — getting within **5.7k** of a 17.5× larger 8.77M Soft-NN TB! Removing Soft-NN's m = 0.30/0.45 boundary penalty eliminated boundary-tax distortion and produced strictly cleaner in-TB relative values without any OOD blowup risk.
+2. **The 500k runtime-search irony (why core size still matters for pure solving):** While the 500k Closed-MDP TB values are strong enough to drive **1,417.2k** with 3-ply `allOut`, the pure executable beam = 3 lower bound at 500k sits at **1,384.1k** — a ~33k gap caused by 500k only covering ~73% of moves (delegating ~27% of play to beam = 3). Scaling the clean core from **500k → 2M–4M** raises core hit rate from 73% → **86%–92%+**, cutting the out-of-core share ~3× and shrinking rollout lengths (~4.5–5.5 pieces). On a 48-vCPU cloud virtual machine (Hetzner CCX63, ~€1.20/hr), a full **2M–4M M = 14 solve costs only ~€3–€6 (2.5–5 hours)** — a very practical path to beating the 8.77M Soft-NN champion outright!
+3. **Lower bound vs. upper bound:** Closed-MDP strictly pushes the realizable *lower bound* upward (9.27–9.30 stationary vs. the impossible drought-free ceiling of 10.383). If we later want a formal *upper bound* bracketing optimal play from both sides, we can reuse the exact same `SRMAC002` core with an admissible optimistic exit relaxation (tightening as core size grows from 500k → 4M+).
+4. **Immediate Next Step (Phase MAC-3 — Full-Game FH L = 0 → 229 on our 500k Opt 2 Winner):**
+   - Because `SRMRO002` already stores exact undiscounted NES rewards (`rawNormReward60`) and line counts (`dLines`), we can run exact backward induction (L = 229 → 0) on our existing 500k `SRMAC002` + `pass0+1` (~15 minutes, zero new rollouts!) to measure how much exact full-game FH improves on our **1,417.2k** stationary Opt 2 (m = 0.05) winner.
+   - **Important theoretical caveat to measure in Phase MAC-3:** Fixed stationary rollouts work well across L = 0..223 (where returning to a clean stack is near-optimal and in-core backward induction captures exact 20× → 28× multiplier timing and L mod 4 parity), but are line-count-blind in the final killscreen sell-out window (L = 224..229 — for example, burning 2 singles at L = 228 instead of selling out for a killscreen Tetris). Measuring `scoreAt220` and `dScore(220→230)` in Phase MAC-3 will quantify that exact endgame gap — and if it is sizable, closing just those ~6 short sell-out slices with line-aware terminal rollouts (Two-Regime FH Closure, ~2.5–3× a stationary pass) remains completely NN-value-free.

@@ -96,6 +96,7 @@
 | 2026-12-16 | Local Mac (10T) | MAC-2b Step 2b.1 `nb_label_trainer` 2-stage distill (`pl975_tb2_g2_mixed_nonfits_9m.nn.bin`, 52k PPI + 45-ep Mixed Clean Distill, `task-4172`) | 9.9m (0.6m + 9.3m) | 10.8m (0.5m + 10.2m) | +8.8% | Anchored on EZ-6.6 Mixed Clean Distill rate; 58k 7-head fringe (+6k `!fitsKey` supplement) ran 13.7s/ep cleanly. |
 | 2026-12-16 | Local Mac (10T) | MAC-2b Step 2b.3 `build_macro_graph_20row --mode=discover` 500k `SRMAC002` (`clean_500k_dual_v2.mac.bin`, `task-4332`) | 7.0m | 7.1m (425.3s) | +1.3% | Anchored on MAC-2 `SRMAC001` rate (6.3m) + Tier B `RawBoard25` / `!fitsKey` `OUT->TB2` overhead (`1,175.6 boards/s`, 5.09M edges, 2.61M unique `b''`). |
 | 2026-12-16 | Local Mac (10T) | MAC-2b Step 2b.3 fixed `beam = 3` Pass 0 + Pass 1 (`M = 14`) + Double-Q + 6× solves/verify + 8× 200g bench (`task-4415` + `task-4461`) | 221.0m (3h 41m) | 252.6m (4h 13m) | +14.3% | Pass 0/1 `SRMRO002` averaged 2,745–2,798 ro/s (110.8m / 108.7m vs. 97.2m est) due to evaluating `!fitsKey` candidates with NN instead of blindfolding; Stage 2 (14.2m), Double-Q (2.5m), M = 14 solves/verify (10.9m), and 8× bench (5.4m) matched tightly. |
+| 2026-12-16 | Local Mac (10T) | MAC-2b 3-arm 200g 3-ply `allOut` (`k = 6`) ceiling check (`Opt 1`, `Opt 2 m = 0.05`, Soft-NN anchor, `task-4517`) | 16.0m (3×5.33m) | 14.9m (4.9m + 4.7m + 5.3m) | −6.7% | Scaled directly from `baseline_500k_soft_clean.log` (`446s` @ 20.4% `allOut`) to 13.5–14.5% `allOut`. |
 
 ---
 
