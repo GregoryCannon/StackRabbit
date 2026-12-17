@@ -92,7 +92,7 @@ rebuilding on disk does not update it. Rebuild and restart `live_game_server`
   behavior caused by an in-progress refactor may carry a `TODO` naming the
   follow-up.
 - **Commit messages describe qualitative changes only and carry `<Project>-<Phase>:` tags when scoped to a project phase.**
-  - Never put benchmark scores, speedups, or metric improvement numbers in commit messages — record quantitative results in retrospective/plan docs (`docs/*.md`) instead.
+  - Never put benchmark scores, speedups, or metric improvement numbers in commit messages — record quantitative results in the project's plan doc (`docs/plans/*.md`) instead.
   - Prefix project-specific commits with their project and phase/step tag (e.g., `T-5.3f: ...` for Next-Box 20-row tablebase work, `NNB-6: ...` for No-Next-Box work).
   - Commits about process, `AGENTS.md` or rule docs, or general changes that apply cross-project do **not** need a project/phase tag.
 
@@ -101,38 +101,23 @@ rebuilding on disk does not update it. Rebuild and restart `live_game_server`
 ### Documentation Layout & Naming
 
 See [docs/README.md](docs/README.md) for the full directory index:
-- `docs/` (top level): Living reference guides, runbooks, and cross-project indices (`DAS_explainer.md`, `engine_endpoints.md`, `project_overview.md`, `tablebase_hard_rules.md`, `universal_tb_training_strategy.md`, `mistakes_and_learnings.md`, `time_estimation.md`, `gamma_transfer_guide.md`, `remote_vm_compute.md`).
-- `docs/plans/`: All active and completed 20-row project plans, retrospectives, and postmortems. Name them `[completed_]YYYY-MM-DD_<description>_plan.md` and `[completed_]YYYY-MM-DD_<description>_retrospective.md` (pair a plan and its retrospective under the project's start date). When closing out a plan, add the `completed_` prefix and update any internal links via `git grep`.
-- `docs/low-lineout/`: Archived 4-row "Very Low Lineout" tablebase plans, retrospectives, and the 4-row → 20-row handoff.
+- `docs/` (top level): Living reference guides, runbooks, and cross-project indices (`shared_glossary.md`, `DAS_explainer.md`, `engine_endpoints.md`, `project_overview.md`, `tablebase_hard_rules.md`, `universal_tb_training_strategy.md`, `mistakes_and_learnings.md`, `time_estimation.md`, `gamma_transfer_guide.md`, `remote_vm_compute.md`).
+- `docs/plans/`: All active and completed 20-row project plans (plus standalone postmortems). Each project uses a **single consolidated doc** named `[completed_]YYYY-MM-DD_<description>_plan.md` (do not create a separate `_retrospective.md` file for new projects). When closing out a plan, add the `completed_` prefix and update any internal links via `git grep`.
+- `docs/low-lineout/`: Archived 4-row "Very Low Lineout" tablebase plans, retrospectives, and the 4-row → 20-row handoff (retains its historical plan/retrospective split).
 - `docs/obsolete/`: Retired pre-tablebase docs kept for historical reference.
 
-When taking on big code changes, you should make the following docs in `docs/plans/`:
-
-#### A plan doc 
-
-The purpose of this doc is to pin down all major technical design decisions and scopes the project into distinct phases. Agents will check off the TODO items within each phase as they are completed.
-
-#### A retrospective doc 
-
-The purpose of this doc is to share any quantitative or qualitative results, as well as high-level takeaways from the project.
+When taking on big code changes, create **one living plan doc** in `docs/plans/` (`YYYY-MM-DD_<description>_plan.md`):
+- Pin down all major technical design decisions and scope the project into distinct phases with TODO checklists that agents check off as work completes.
+- Record quantitative results, negative results, root-cause diagnoses, and high-level takeaways directly alongside each phase in the same doc so metrics and "why" context live in one canonical place without duplication.
 
 ### Doc Style
 
+- **Optimize for human comprehensibility throughout.** Explain both *what* was done and *why* certain decisions were made — those insights are often the most important part of the doc. Avoid clipped agent shorthand (`ms/mv`, `ep`, `med`, `TO`, `200g`, bare `m` for minutes) in prose and tables.
 - **Avoid excessive inline code formatting (backticks).** Reserve backticks strictly for actual code identifiers, file names/paths, binary/tool names, CLI flags, and binary format IDs (e.g., `l18_rt2_15m_v3.tb.bin`, `--merge-mode=compete`, `SRTBS001`). Write numbers, percentages, scores, sizes, metrics, parameters, and plain abbreviations (e.g., 15M, 99.2%, 643,496 ± 1,729, 1.03 GB, NB, TB, γ = 0.975, 2-ply) as plain text (or **bold** for emphasis) — wrapping them in backticks clutters rendered Markdown prose and tables with highlighted code pills.
-
-The writing style of docs also varies by what the intended audience is:
-
-#### Planning docs
-The target audience is agents, so make sure the doc is as clear and specific as possible, without being verbose. Human-readability, while important, is not as much of a priority.
-
-#### Retrospective docs
-The target audience is humans, so comprehensibility is the #1 priority.
-
-- Explain both *what* was done and *why* certain decisions were made. These insights are often the most important part of the doc.
-- Using established technical language is totally fine, but include a glossary in every major section to define (in simple language) any technical terms you use.
-- Too many abbreviations can make docs unreadable, especially to those not familiar with the technical language. The following guidelines should be followed for abbreviations:
-  - Only use very common abbreviations (e.g. NN for neural net), and make sure each one is defined in a glossary before use.
-  - Abbreviations must be used at least 3 times in the doc to be worth shortening. You should scan the doc for abbreviation counts after the first draft and after major edits. The exception to this rule is for technical terms like ReLU where the abbreviated form is more used/recognizable than the expanded version.
+- **Link the shared glossary instead of repeating common jargon.** Common repo-wide terms and abbreviations are defined in [docs/shared_glossary.md](docs/shared_glossary.md) — link to `shared_glossary.md` at the top of the doc and only include local glossaries for **project-specific** technical terms not covered there.
+- **Abbreviation discipline:**
+  - Only use common abbreviations (e.g., NN for neural net), and make sure each one is defined either in [docs/shared_glossary.md](docs/shared_glossary.md) or in a local glossary before use.
+  - Project-specific abbreviations not in `shared_glossary.md` must be used at least 3 times in the doc to be worth shortening. Scan the doc for abbreviation counts after the first draft and after major edits. The exception is technical terms like ReLU or SIMD where the abbreviated form is more recognizable than the expanded version.
 
 
 ## Performance landmines

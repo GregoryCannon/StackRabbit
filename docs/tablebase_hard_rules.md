@@ -3,7 +3,7 @@
 **Audience:** Agents (and humans) proposing or launching any tablebase generation, solve, NNUE training, teacher harvesting, or benchmark run.
 **Mandatory gate (enforced via [AGENTS.md](../AGENTS.md)):** Check **every** applicable item below before proposing or launching any `generate_20row`, `solve_20row`, `solve_rt_20row`, `solve_fh_20row`, `train_nn_20row`, `harvest_out_of_tb_teacher_20row`, `fh_shootout_20row`, or `benchmark_20row` run — never verify from memory.
 
-*(Historical citations labeled "Retro Sec. X" refer to [completed_2026-11-25_tetris_20row_tablebase_retrospective.md](plans/completed_2026-11-25_tetris_20row_tablebase_retrospective.md). See also [mistakes_and_learnings.md](mistakes_and_learnings.md) for the full incident index.)*
+*(Historical citations labeled "Retro Sec. X" refer directly to Section X of [completed_2026-11-25_tetris_20row_tablebase_plan.md](plans/completed_2026-11-25_tetris_20row_tablebase_plan.md). See also [mistakes_and_learnings.md](mistakes_and_learnings.md) for the full incident index.)*
 
 ---
 

@@ -3,7 +3,7 @@
 - **Date:** December 4–5, 2026
 - **Outcome:** Aborted and discarded after two consecutive solver failures; Hetzner CCX43 virtual machine deleted cleanly.
 - **Cost & Time Spent:** ~3 hours 25 minutes of CCX43 uptime (~€1.20), zero usable tablebase artifacts kept, all verbatim logs preserved in [l19_g980_aborted_ccx43_logs.txt](file:///Users/gregcannon/Documents/StackRabbit/experimental/das_tablebase/data/l19/l19_g980_aborted_ccx43_logs.txt).
-- **Silver Lining:** Uncovered four systemic technical and process weaknesses — all four now have permanent guardrails in [AGENTS.md](file:///Users/gregcannon/Documents/StackRabbit/AGENTS.md) and Section 0 of [completed_2026-11-25_tetris_20row_tablebase_plan.md](file:///Users/gregcannon/Documents/StackRabbit/docs/plans/completed_2026-11-25_tetris_20row_tablebase_plan.md).
+- **Silver Lining:** Uncovered four systemic technical and process weaknesses — all four now have permanent guardrails in [AGENTS.md](../../AGENTS.md) and [tablebase_hard_rules.md](../tablebase_hard_rules.md) (extracted from Section 0 of [completed_2026-11-25_tetris_20row_tablebase_plan.md](completed_2026-11-25_tetris_20row_tablebase_plan.md)).
 
 ---
 
@@ -114,9 +114,9 @@ Because `~80%` of `solve_rt_20row`'s `improve` phase is spent in `RT` move gener
 ## 6. Corrective Actions
 
 ### Already Completed & Committed
-1. **Two-sided boundary scale ceiling & `steps` collapse gate** ([completed_2026-11-25_tetris_20row_tablebase_plan.md](file:///Users/gregcannon/Documents/StackRabbit/docs/plans/completed_2026-11-25_tetris_20row_tablebase_plan.md#L22-L30), commit `ea57f09`): Explicitly bans leaving any boundary `NN` with `E_bound − m > E_target`, and requires gating every solve on `Soft-MC` `steps` alongside `z`.
-2. **Fresh independent reviewer after redesigns** ([AGENTS.md](file:///Users/gregcannon/Documents/StackRabbit/AGENTS.md#L60-L63), commit `c48400a`): Never ask the reviewer that proposed a major redesign to sign off on its own work.
-3. **Mandatory 3 parallel read-only reviewers before long/compute-heavy autonomous runs** ([AGENTS.md](file:///Users/gregcannon/Documents/StackRabbit/AGENTS.md#L142), commit `7c2f77c`): Every multi-step cloud or autonomous pipeline must pass parallel review for (1) Logic & compliance, (2) Efficiency, and (3) Script & command-line correctness before launch.
+1. **Two-sided boundary scale ceiling & `steps` collapse gate** ([tablebase_hard_rules.md](../tablebase_hard_rules.md), originally Section 0 of [completed_2026-11-25_tetris_20row_tablebase_plan.md](completed_2026-11-25_tetris_20row_tablebase_plan.md), commit `ea57f09`): Explicitly bans leaving any boundary `NN` with `E_bound − m > E_target`, and requires gating every solve on `Soft-MC` `steps` alongside `z`.
+2. **Fresh independent reviewer after redesigns** ([AGENTS.md](../../AGENTS.md), commit `c48400a`): Never ask the reviewer that proposed a major redesign to sign off on its own work.
+3. **Mandatory 3 parallel read-only reviewers before long/compute-heavy autonomous runs** ([AGENTS.md](../../AGENTS.md), commit `7c2f77c`): Every multi-step cloud or autonomous pipeline must pass parallel review for (1) Logic & compliance, (2) Efficiency, and (3) Script & command-line correctness before launch.
 4. **Dedicated Universal Training Strategy (`NB` & `NNB`)** ([universal_tb_training_strategy.md](../universal_tb_training_strategy.md), linked from both plan docs and the retrospective): Enforces strict `(mode, level, γ)` isolation (zero cross-`γ`, `0-frame → RT`, or `--init-scale` mixing; only `.states.bin` may be reused), standardizes `v3 256×64` with `vw=3, cvw=3, rw=1.5, delta=0.25` and the unified `--danger-frac=0.15` default (commit `f7d7f17`), and locks one universal pipeline (**Universal Base Convergence** monotonic convergence from `V_out = 0` → **Universal Out-of-TB Curriculum** full end-to-end 3-round pure-Bellman digout curriculum + final re-solve).
 
 ### Open Follow-Ups Before Our Next Cloud Run

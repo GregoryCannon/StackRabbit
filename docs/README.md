@@ -3,13 +3,14 @@
 ## Directory Layout
 
 - **`docs/` (top level)** — Living reference docs, operational runbooks, and cross-project indices.
-- **`docs/plans/`** — Project plans, retrospectives, and postmortems for the main 20-row NES Tetris engine & tablebase work. Named `[completed_]YYYY-MM-DD_<description>_{plan,retrospective,postmortem}.md`.
+- **`docs/plans/`** — Consolidated project plans (design decisions, phase checklists, quantitative results, and takeaways) plus standalone postmortems for the main 20-row NES Tetris engine & tablebase work. New projects use a single `[completed_]YYYY-MM-DD_<description>_plan.md` doc (no separate `_retrospective.md` split).
 - **`docs/low-lineout/`** — Archived 4-row "Very Low Lineout" tablebase plans, retrospectives, and the 4-row → 20-row handoff.
 - **`docs/obsolete/`** — Retired pre-tablebase documentation kept for historical context.
 
 ## Living Reference Docs (Top Level)
 
 ### Core Engine
+- [shared_glossary.md](shared_glossary.md) — Shared glossary of NES Tetris, tablebase, neural network, and evaluation terminology (plan docs link here instead of repeating common terms).
 - [DAS_explainer.md](DAS_explainer.md) — Frame-exact NES DAS charge model and movement mechanics.
 - [engine_endpoints.md](engine_endpoints.md) — C++ engine pipe wire format, standalone HTTP server routes, and DAS search costs.
 

@@ -4,9 +4,9 @@ This living document tracks the **current best model**, **training data**, **mea
 
 **Source Documents:**
 - [universal_tb_training_strategy.md](universal_tb_training_strategy.md) — Standard training strategy (**Revision 4**, evidence-tiered: Universal Base Convergence, Frontier Alignment Audit + PPI Value Grounding + Mixed Clean Distillation [validated for both NB and NNB], Universal Out-of-TB Curriculum, Health Gates, γ bracketing, and Section 6 Finite-Horizon ruleset)
-- [completed_2026-11-25_tetris_20row_tablebase_plan.md](plans/completed_2026-11-25_tetris_20row_tablebase_plan.md) & [completed_2026-11-25_tetris_20row_tablebase_retrospective.md](plans/completed_2026-11-25_tetris_20row_tablebase_retrospective.md) — Next-Box (NB) plan and retrospective
-- [completed_2026-11-30_tetris_20row_nnb_plan.md](plans/completed_2026-11-30_tetris_20row_nnb_plan.md) & [completed_2026-11-30_tetris_20row_nnb_retrospective.md](plans/completed_2026-11-30_tetris_20row_nnb_retrospective.md) — No-Next-Box (NNB) plan and retrospective
-- [completed_2026-12-13_tetris_20row_30hz_plan.md](plans/completed_2026-12-13_tetris_20row_30hz_plan.md) & [completed_2026-12-13_tetris_20row_30hz_retrospective.md](plans/completed_2026-12-13_tetris_20row_30hz_retrospective.md) — 30 Hz 0-frame Level 19 Next-Box plan and 5M pilot retrospective
+- [completed_2026-11-25_tetris_20row_tablebase_plan.md](plans/completed_2026-11-25_tetris_20row_tablebase_plan.md) — Next-Box (NB) plan, discoveries & results
+- [completed_2026-11-30_tetris_20row_nnb_plan.md](plans/completed_2026-11-30_tetris_20row_nnb_plan.md) — No-Next-Box (NNB) plan, discoveries & results
+- [completed_2026-12-13_tetris_20row_30hz_plan.md](plans/completed_2026-12-13_tetris_20row_30hz_plan.md) — 30 Hz 0-frame Level 19 Next-Box plan, discoveries & results (EZ-0 through EZ-6)
 - [completed_2026-12-05_step_5_3e_g980_postmortem.md](plans/completed_2026-12-05_step_5_3e_g980_postmortem.md) — Lessons that motivated the Universal Training Strategy
 
 ---

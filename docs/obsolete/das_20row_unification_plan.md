@@ -6,7 +6,7 @@
 
 Companion references:
 - [docs/plans/completed_2026-11-25_tetris_20row_tablebase_plan.md](../plans/completed_2026-11-25_tetris_20row_tablebase_plan.md) — Section 0 Non-Negotiable Tablebase Invariants & Pre-Flight Checklist (mandatory before any tablebase CLI run).
-- [docs/plans/completed_2026-11-30_tetris_20row_nnb_plan.md](../plans/completed_2026-11-30_tetris_20row_nnb_plan.md) & [docs/plans/completed_2026-11-30_tetris_20row_nnb_retrospective.md](../plans/completed_2026-11-30_tetris_20row_nnb_retrospective.md) — NNB `V(b, prev)`, `featureVersion = 3`, `SRDIG001`/`SRDIGT01`, and Phase 5B results.
+- [docs/plans/completed_2026-11-30_tetris_20row_nnb_plan.md](../plans/completed_2026-11-30_tetris_20row_nnb_plan.md) — NNB `V(b, prev)`, `featureVersion = 3`, `SRDIG001`/`SRDIGT01`, and Phase 5B results.
 - [docs/remote_vm_compute.md](../remote_vm_compute.md) — Hetzner CCX ephemeral cloud workflow.
 - [AGENTS.md](../../AGENTS.md) — verification matrix, change discipline, mandatory 3-reviewer gate.
 

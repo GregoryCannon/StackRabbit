@@ -1,7 +1,7 @@
 # Investigation & Remediation Plan: Lines 200–220 Endgame Tablebase Regression (Step 5.3f)
 
 - **Date:** December 7, 2026
-- **Context:** Step 5.3f of [completed_2026-11-25_tetris_20row_tablebase_plan.md](completed_2026-11-25_tetris_20row_tablebase_plan.md#L661-L720), Section 0 of [completed_2026-11-25_tetris_20row_tablebase_plan.md](completed_2026-11-25_tetris_20row_tablebase_plan.md#L13-L69), Section 6 of [universal_tb_training_strategy.md](../universal_tb_training_strategy.md#L121-L138), and [time_estimation.md](../time_estimation.md)
+- **Context:** Step 5.3f of [completed_2026-11-25_tetris_20row_tablebase_plan.md](completed_2026-11-25_tetris_20row_tablebase_plan.md#L1225-L1308), [tablebase_hard_rules.md](../tablebase_hard_rules.md) (extracted from Section 0), Section 6 of [universal_tb_training_strategy.md](../universal_tb_training_strategy.md#L121-L138), and [time_estimation.md](../time_estimation.md)
 - **Artifacts Analyzed:** Old 210–229 endgame tablebase (`fh_l19_eg_15m_r3.tbs.bin`), New 200–229 Round 1 & Final tablebases (`fh_l19_eg200_r1.tbs.bin`, `fh_l19_eg200_final.tbs.bin`), all 13 intermediate and final neural network checkpoints, and the Round 3 Bellman teacher dataset (`eg200_teacher_r3.srdigt03.bin`).
 - **Status (updated December 8, 2026):** Sections 1–5 (diagnosis) and Section 8 (engineering Phases E1–E4) complete; cloud Phases E5–E6 executed on CCX43 with all artifacts pulled (Sections 9.2.1, 9.3, 10); **Phases E7–E9 discontinued** at the pre-E7 human review gate (Section 9.8) — outcomes carried into the Universal Strategy rewrite (Section 9.7 and [universal_tb_training_strategy.md](../universal_tb_training_strategy.md) §6).
 
@@ -153,7 +153,7 @@ To keep future solution design focused, several initial candidates were tested a
 
 ## 6. Remediation Architecture Summary
 
-Every design change in this plan maps directly to one of the four confirmed root causes in Section 4 (read alongside Section 0 of [completed_2026-11-25_tetris_20row_tablebase_plan.md](completed_2026-11-25_tetris_20row_tablebase_plan.md#L13-L69), [time_estimation.md](../time_estimation.md), and [AGENTS.md](../../AGENTS.md)):
+Every design change in this plan maps directly to one of the four confirmed root causes in Section 4 (read alongside [tablebase_hard_rules.md](../tablebase_hard_rules.md), [time_estimation.md](../time_estimation.md), and [AGENTS.md](../../AGENTS.md)):
 
 | Root Cause | Retired Mechanism | Replacement Architecture |
 |---|---|---|
@@ -377,7 +377,7 @@ The E9 margin sweep (constant-point `m` > 0.030), the `r4_solve` TB that propaga
 
 ### 9.6 What Worked Before: The Finite-Horizon Training History, Generation by Generation
 
-*(Sources: [completed_2026-11-25_tetris_20row_tablebase_retrospective.md](completed_2026-11-25_tetris_20row_tablebase_retrospective.md) Sections 10–11, Step 5.3f F1–F6 of [completed_2026-11-25_tetris_20row_tablebase_plan.md](completed_2026-11-25_tetris_20row_tablebase_plan.md), and the renamed per-run logs under `data/fh/` (prefix dates `nov28` → `nov29` → `dec2` → `dec5` → `dec7` match generation order). Motivation: Problems 1–3 above are confusing precisely because the earlier FH generations got strong results with tiny compute and no 5-hour solves — this section reconstructs what they actually did.)*
+*(Sources: [completed_2026-11-25_tetris_20row_tablebase_plan.md](completed_2026-11-25_tetris_20row_tablebase_plan.md) Sections 10–11 and Step 5.3f F1–F6, and the renamed per-run logs under `data/fh/` (prefix dates `nov28` → `nov29` → `dec2` → `dec5` → `dec7` match generation order). Motivation: Problems 1–3 above are confusing precisely because the earlier FH generations got strong results with tiny compute and no 5-hour solves — this section reconstructs what they actually did.)*
 
 #### 9.6.1 The Six Generations
 
@@ -446,13 +446,13 @@ The solutions discussion (December 8, 2026) ended not in a fix-up plan for this 
   - Run 3-TB head-to-head + cross-swap against Old 210–229 (`fh_l19_eg_15m_r3`) and Step 5.3f (`fh_l19_eg200_final`) on the exact same 985 games, checking both 200 → 220 and 220 → 230 unconditional point splits, Mod-4 Alignment preservation at lines 213 and 217, and 1-hole / tall-well board probes. *(Diagnostic Shootouts #1 and #2 already ran during E6 on these exact 985 games at `m = 0.030` with `stat_only` base scores cached to `r2_diag_base_scores.bin` for 0-second reuse — see Section 9.4.2 for results.)*
 - [ ] **Paired Full 18 → 29 Benchmark (`benchmark_20row`, seed 30,000,000, 500 games):** Confirm new unconditional full-game record over 1,179,570 ± 4,863 (500g) / 1,183,598 ± 5,837 (300g).
 - [ ] Pull final `.tbs.bin`, `.states.bin`, `.nn.bin`, `.srdigt03.bin`, and logs to local Mac, verify checksums, tear down CCX43 virtual machine, and record all ≥ 5m jobs on the [time_estimation.md](../time_estimation.md) scoreboard. *(Partial: the E5/E6 artifacts (TB_R2, r1–r3 NNs, t2/t3 teachers, all logs) are already pulled to `data/fh/` + `data/fh/dec7_19fh_nb_endgame200_229_ccx43_v2_logs/` with `.done` stamps preserved; the VM has since been deleted.)*
-- [ ] Update Section 6 of [universal_tb_training_strategy.md](../universal_tb_training_strategy.md), Step 5.3f F7 of [completed_2026-11-25_tetris_20row_tablebase_plan.md](completed_2026-11-25_tetris_20row_tablebase_plan.md), and append quantitative before/after results to this document. *(Partial: the plan doc F7 and [completed_2026-11-25_tetris_20row_tablebase_retrospective.md](completed_2026-11-25_tetris_20row_tablebase_retrospective.md) Section 12 were updated with the session record; the universal strategy Section 6 update remains open until E9 results land.)*
+- [ ] Update Section 6 of [universal_tb_training_strategy.md](../universal_tb_training_strategy.md), Step 5.3f F7 of [completed_2026-11-25_tetris_20row_tablebase_plan.md](completed_2026-11-25_tetris_20row_tablebase_plan.md), and append quantitative before/after results to this document. *(Partial: [completed_2026-11-25_tetris_20row_tablebase_plan.md](completed_2026-11-25_tetris_20row_tablebase_plan.md) Section 12 was updated with the session record; the universal strategy Section 6 update remains open until E9 results land.)*
 
 ---
 
 ## 10. Execution Record: December 7–8, 2026 Session (Phases E1–E6 Complete; E7–E9 Discontinued)
 
-Full narrative, incidents, and lessons live in [completed_2026-11-25_tetris_20row_tablebase_retrospective.md](completed_2026-11-25_tetris_20row_tablebase_retrospective.md) Section 12 and Step 5.3f F7 of [completed_2026-11-25_tetris_20row_tablebase_plan.md](completed_2026-11-25_tetris_20row_tablebase_plan.md); the quantitative results snapshot is Section 9.4 above. This section is the timeline and state quick reference.
+Full narrative, incidents, and lessons live in [completed_2026-11-25_tetris_20row_tablebase_plan.md](completed_2026-11-25_tetris_20row_tablebase_plan.md) Section 12; the quantitative results snapshot is Section 9.4 above. This section is the timeline and state quick reference.
 
 **Timeline (PST, Dec 7):** ~12:50 CCX43 provisioned (5.222.75.15), code synced, 12 binaries built, inputs pushed, `eg200_v2` launched in tmux · 13:13 E5 `r1_solve` done (21.8m) · 13:41 `r1_nn_{a,b,c}` trained, per-member OOD pause → E5 accepted at `eps=0.35` (14:11 stamp) · 14:38–15:15 t2 harvests + `r2_nn` ensembles · ~15:16 E6 `r2_solve` starts · ~18:00 the +526% solve-time miss is diagnosed → demerit + Levers 1–3 (`b6e0441`) · 22:34 `r2_solve` done (426m solve + 12.4m graph) · 22:34–22:50 post-solve Part A p99 gate failure → threshold made configurable + recalibrated (`1f592f4`, `4cef3e8`) · ~23:00 hot-swap relaunch with `SKIP_R3_SOLVE=1` (zero work lost via `.done` stamps) · 23:02 Shootout #1 · 23:33–00:19 t3 harvests + `r3_nn` ensembles (cold-OOD dead-floor false positive at 23:54 → tolerance relax `67aa8fd`) · 00:20 `r3_probe_presolve` PASS · 00:29 Shootout #2 + `phase_r2_complete.done` → pre-E7 `[HUMAN REVIEW REQUIRED]` pause (`rc=3`) · 00:31–01:00 all E5/E6 artifacts pulled (`PULL_DONE`); session ended, VM halted (deleted the next day — see Final state).
 
