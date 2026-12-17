@@ -3,8 +3,8 @@
 Goal: Use our solved `19.54M`-board Next-Box tablebase (`nb_final_nes.tb.bin` — **`136.8 million`** exact `(board, piece) → V*(b, c)` ground-truth values) to improve both **standalone heuristic play** and **out-of-tablebase fallback play**, directly prototyping techniques we will need for real 20-row StackRabbit (`src/backend/eval.cpp` and future DAS 18/19 tablebases).
 
 Companion docs:
-- [tablebase_nextbox_plan.md](tablebase_nextbox_plan.md) — completed Next-Box tablebase (`89.90` NES lines, `670.9 MB`).
-- [tablebase_retrospective.md](tablebase_retrospective.md) — scaling & architecture lessons for DAS 18/19.
+- [completed_2026-11-23_tablebase_nextbox_plan.md](completed_2026-11-23_tablebase_nextbox_plan.md) — completed Next-Box tablebase (`89.90` NES lines, `670.9 MB`).
+- [completed_2026-11-23_tablebase_retrospective.md](completed_2026-11-23_tablebase_retrospective.md) — scaling & architecture lessons for DAS 18/19.
 
 ---
 
@@ -28,7 +28,7 @@ On a full 20-row DAS 18/19 board, no tablebase will ever cover `99.8%` of messy 
 ## 2. Dataset, Weighting & Evaluation Discipline
 
 ### Why Uniform Sampling Over `.tb.bin` Would Fail
-From [tablebase_retrospective.md](tablebase_retrospective.md#L156-L168), `85.7%` of boards stored in `nb_final.states.bin` have sealed holes, while **`86.0%` of live moves** occur on `0`-hole boards. Training uniformly over every row of `.tb.bin` would spend `85%` of model capacity on rare scramble states and underfit the clean core that decides most games.
+From [completed_2026-11-23_tablebase_retrospective.md](completed_2026-11-23_tablebase_retrospective.md#L156-L168), `85.7%` of boards stored in `nb_final.states.bin` have sealed holes, while **`86.0%` of live moves** occur on `0`-hole boards. Training uniformly over every row of `.tb.bin` would spend `85%` of model capacity on rare scramble states and underfit the clean core that decides most games.
 
 ### On-Policy Trajectory Sampling with Controlled Recovery Mixing
 Instead of iterating rows of `.tb.bin` uniformly, we sample `(b, c, n)` positions directly from fast self-play rollouts of `nb_final_nes.tb.bin` (`~2.4M mv/s` on 10 cores — `1M` labeled positions take `< 0.5s`!):
@@ -118,19 +118,19 @@ Directly test the **incomplete-tablebase regime** that real 20-row DAS 18/19 Tet
 
 ---
 
-### Phase D-4: Interactive Visual Inspector & Retrospective Update (`server_routes.hpp`, `server.cpp`, `index.html`, `docs/tablebase_distillation_retrospective.md`)
+### Phase D-4: Interactive Visual Inspector & Retrospective Update (`server_routes.hpp`, `server.cpp`, `index.html`, `docs/low-lineout/completed_2026-11-24_tablebase_distillation_retrospective.md`)
 Make the distilled evaluator inspectable side-by-side with the tablebase in the browser and persist all learnings for StackRabbit.
 
 - [x] Extended `tablebase_server` (`server.cpp`, `server_routes.hpp`) with optional `--nn=PATH` (preserving `[port] [tb.bin]` compatibility, supporting NN-only mode, transactional TB+NN `/reload`, and exposing `nnLoaded`, `nnHidden`, `nnRngMode`, `nnBoardValue`/`nnBoardValues`, `nnValue`, `nnError = V_hat - V*`, `nnQ1`, `nnQ2`, `bestNnQ1`/`bestNnQ2`, and `nnDisagree`).
 - [x] Updated `index.html` to play `Tiny NN (2-ply)`, `Tiny NN (1-ply)`, and `TB + NN Partial-OUT (m=2.0)` live, display `NN V̂(b, c) / E[V̂]` and color-coded `V̂ − V*` error in the stats card & per-piece strip, show `NN Q (2p / 1p)` and pick badges in the moves table, and step directly to **TB ≠ NN (2p)** or **TB ≠ Heur** disagreements.
 - [x] Verification: `tablebase_test.cpp` (`24/24`, `381,951` assertions covering NN-only, TB+NN, NNB+NN, `effectiveNnRngMode()` override, top-out/all-OUT guards, and both failure halves of transactional `/reload`), JS syntax check, live HTTP smoke tests, plus Logic & Simplicity code reviews passed.
-- [x] Recorded the complete distillation benchmark table, discovered Tetris eval features (actionable for `src/backend/eval.cpp`), calibrated partial-OUT findings, and DAS 18/19 flywheel blueprint in [docs/tablebase_distillation_retrospective.md](tablebase_distillation_retrospective.md) (linked from [docs/tablebase_retrospective.md](tablebase_retrospective.md)).
+- [x] Recorded the complete distillation benchmark table, discovered Tetris eval features (actionable for `src/backend/eval.cpp`), calibrated partial-OUT findings, and DAS 18/19 flywheel blueprint in [docs/low-lineout/completed_2026-11-24_tablebase_distillation_retrospective.md](completed_2026-11-24_tablebase_distillation_retrospective.md) (linked from [docs/low-lineout/completed_2026-11-23_tablebase_retrospective.md](completed_2026-11-23_tablebase_retrospective.md)).
 
 ---
 
 ## 4. Quality Gates & Review Protocol
 
-Follow the upgraded workflow from [tablebase_retrospective.md](tablebase_retrospective.md#L237-L251):
+Follow the upgraded workflow from [completed_2026-11-23_tablebase_retrospective.md](completed_2026-11-23_tablebase_retrospective.md#L237-L251):
 - Keep all code isolated under `experimental/four_row_tablebase/` (`src/` untouched) with zero external build dependencies.
 - After every phase:
   1. `npm run format_cpp`

@@ -3,8 +3,8 @@
 Goal: Maximize real NES Very Low Lineout survival under a **hard `2,500,000`-board tablebase ceiling** (`~12.7%` of the full `19.54M` TB) without ever using the `19.54M` TB during training — directly prototyping the algorithms needed for a partial-coverage 20-row DAS 18/19 Tetris engine.
 
 Companion docs:
-- [docs/tablebase_distillation_plan.md](tablebase_distillation_plan.md) — completed Phases D-1–D-4.
-- [docs/tablebase_distillation_retrospective.md](tablebase_distillation_retrospective.md) — Discovery 4 motivation (`2.49M` Medium TB `67.59` vs `19.54M` Full TB `104.02`).
+- [docs/low-lineout/completed_2026-11-24_tablebase_distillation_plan.md](completed_2026-11-24_tablebase_distillation_plan.md) — completed Phases D-1–D-4.
+- [docs/low-lineout/completed_2026-11-24_tablebase_distillation_retrospective.md](completed_2026-11-24_tablebase_distillation_retrospective.md) — Discovery 4 motivation (`2.49M` Medium TB `67.59` vs `19.54M` Full TB `104.02`).
 
 ---
 
@@ -141,7 +141,7 @@ Test how much better a **`2,500,000`-board** state set becomes when we choose *w
 
 ---
 
-### Phase S-5: Combined Multi-Round `<= 2.5M` Flywheel, Final Ablation & Retrospective (`docs/small_tablebase_improvement_retrospective.md`)
+### Phase S-5: Combined Multi-Round `<= 2.5M` Flywheel, Final Ablation & Retrospective (`docs/low-lineout/completed_2026-11-24_small_tablebase_improvement_retrospective.md`)
 Combine every lever that won in Phases S-1–S-4 into a clean, reproducible end-to-end `<= 2.5M` pipeline and measure how close we get to the `19.54M` full tablebase!
 
 - [x] **Ran End-to-End Combined `<= 2.5M` Flywheel (strictly `<= 2,500,000` boards, zero leakage from `> 2.5M` TBs)**:
@@ -158,9 +158,9 @@ Combine every lever that won in Phases S-1–S-4 into a clean, reproducible end-
   - **Read-Only Oracle Audit (`20,000` held-out decisions from `19.54M nb_final_nes.tb.bin`, `seed=91000000`)**:
     - `s5_final.tb.bin`: `MAE = 16.44` (down from `43.29`), `Bias = -16.44` (zero inflation across `0h/1h/2h/3+h`), `Top1 = 93.75%`.
     - Hybrid `s5_final` + `128×64` (`m=1.0`): `MAE = 16.63`, `Bias = -16.58`, **`Top1 = 94.62%`** (`0h=94.9%, 1h=92.3%, 2h=91.8%, 3+h=95.7%`); `+ 256×64` (`m=0.5`): **`Top1 = 94.82%`**.
-- [x] **Wrote Retrospective Doc ([docs/small_tablebase_improvement_retrospective.md](small_tablebase_improvement_retrospective.md))**:
+- [x] **Wrote Retrospective Doc ([docs/low-lineout/completed_2026-11-24_small_tablebase_improvement_retrospective.md](completed_2026-11-24_small_tablebase_improvement_retrospective.md))**:
   - Followed `AGENTS.md` human-readable retrospective style guide: Core Glossary + per-section Glossaries before use, verified `>= 3` body-use abbreviation counts, full "what & why" narrative, full individual-vs-combined ablation table, and concrete 20-row DAS 18/19 architectural blueprint.
-  - Linked from [docs/tablebase_retrospective.md](tablebase_retrospective.md) and [docs/tablebase_distillation_retrospective.md](tablebase_distillation_retrospective.md).
+  - Linked from [docs/low-lineout/completed_2026-11-23_tablebase_retrospective.md](completed_2026-11-23_tablebase_retrospective.md) and [docs/low-lineout/completed_2026-11-24_tablebase_distillation_retrospective.md](completed_2026-11-24_tablebase_distillation_retrospective.md).
 
 ---
 

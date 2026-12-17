@@ -4,11 +4,11 @@
 **Goal:** Eliminate neural-network **value** reads from the Bellman equation completely by closing out-of-TB exits with pre-recorded, executable R3_beam3 (NoSnap) rollout macro-transitions back into a compact clean core tablebase — producing a **100% NN-value-free, realizable lower bound** for both stationary γ = 0.975 and exact undiscounted full-game Finite-Horizon (L = 0 → 229) 30 Hz Level 19 Next-Box play.
 
 Companion references:
-- [docs/tetris_20row_tablebase_plan.md](tetris_20row_tablebase_plan.md) (Section 0 non-negotiable invariants)
-- [docs/tetris_20row_30hz_retrospective.md](tetris_20row_30hz_retrospective.md) (EZ-6 30 Hz g2 champion: 1,420.6k, 500/500, 90.9% TRT)
-- [docs/macro_reentry_mdp_retrospective.md](macro_reentry_mdp_retrospective.md) (MAC-1 through MAC-3 results & takeaways)
-- [docs/time_estimation.md](time_estimation.md) (same-host Mac 10-thread rates & scoreboard)
-- [AGENTS.md](../AGENTS.md)
+- [docs/plans/completed_2026-11-25_tetris_20row_tablebase_plan.md](completed_2026-11-25_tetris_20row_tablebase_plan.md) (Section 0 non-negotiable invariants)
+- [docs/plans/completed_2026-12-13_tetris_20row_30hz_retrospective.md](completed_2026-12-13_tetris_20row_30hz_retrospective.md) (EZ-6 30 Hz g2 champion: 1,420.6k, 500/500, 90.9% TRT)
+- [docs/plans/completed_2026-12-15_macro_reentry_mdp_retrospective.md](completed_2026-12-15_macro_reentry_mdp_retrospective.md) (MAC-1 through MAC-3 results & takeaways)
+- [docs/time_estimation.md](../time_estimation.md) (same-host Mac 10-thread rates & scoreboard)
+- [AGENTS.md](../../AGENTS.md)
 
 ---
 
@@ -64,7 +64,7 @@ For every core board b ∈ S and piece pair (p, n):
   3. Repeat up to `hMax` pieces (80 in MAC-2b; up to `MACRO_MAX_HMAX = 100` supported natively in `SRMRO002`; `MACRO_DEAD_ID` on top-out or timeout).
 
 ### Non-Negotiable Constraints
-- Zero edits to `src/`, `experimental/four_row_tablebase/`, `tablebase_fh_20row.hpp`, `solve_fh_20row.cpp`, `benchmark_20row.cpp`, or pre-existing dirty `docs/playout_policy_iteration_plan.md`.
+- Zero edits to `src/`, `experimental/four_row_tablebase/`, `tablebase_fh_20row.hpp`, `solve_fh_20row.cpp`, `benchmark_20row.cpp`, or pre-existing dirty `docs/plans/completed_2026-12-08_playout_policy_iteration_plan.md`.
 - `--macro-graph` and `--boundary-nn` are **strictly mutually exclusive** in `solve_20row` (physically preventing NN values from leaking into a Closed-MDP solve via `NoOpBoundaryEval20`).
 - All rollout builders support atomic saves (`writeFileAtomically`) and graceful `SIGINT`/`SIGTERM` partial-progress persistence (never discard completed compute).
 - Mandatory 3-reviewer gate (Logic, Perf & Scale, Readability) + unit tests + full verification matrix before launching compute.
@@ -152,7 +152,7 @@ For every core board b ∈ S and piece pair (p, n):
     - **`clean_500k_v2_opt1_m14.tb.bin` (m = 0.10):** **1,411,975 ± 3,347** (+4.0k vs. Soft-NN, med **1,416.8k**, p90 1,470.9k, 200/200, **90.3% TRT**, 72.07% hit, 2.52 ms/mv).
     - **`clean_500k_v2_opt2_m14_m05.tb.bin` (m = 0.10):** **1,417,162 ± 3,388** (**+9.2k vs. Soft-NN**, med **1,419.3k** [+10.7k], p90 **1,475.1k**, **200/200 = 100.0% goal**, **90.7% TRT [+0.6 pp]**, 72.46% hit, 13.49% `allOut`, **2.39 ms/mv** — within 5.7k of 8.77M Soft-NN 3-ply champion 1,422.8k on a 17.5× smaller TB solved with ZERO NN values).
 - [x] **Step 2.3 — Decision Gate for Phase MAC-3 (Full-Game FH L = 0 → 229) & Scaling (2M / 4M clean):**
-  - Passed decisively: M = 14 Closed-MDP Opt 2 (m = 0.05) beat paired 500k Soft-NN on both 2-ply and 3-ply `allOut`, held a verified strict lower bound, and retrospective written at [docs/macro_reentry_mdp_retrospective.md](macro_reentry_mdp_retrospective.md).
+  - Passed decisively: M = 14 Closed-MDP Opt 2 (m = 0.05) beat paired 500k Soft-NN on both 2-ply and 3-ply `allOut`, held a verified strict lower bound, and retrospective written at [docs/plans/completed_2026-12-15_macro_reentry_mdp_retrospective.md](completed_2026-12-15_macro_reentry_mdp_retrospective.md).
 
 ### Phase MAC-3 (Completed): NN-Value-Free Full-Game 30 Hz Finite-Horizon (L = 0 → 229) (MAC-3)
 - [x] **Step 3.1 — Implement exact backward-induction FH solver reusing `SRMAC002` + `SRMRO002`** (`nb_macro_fh.hpp`, `solve_macro_fh_20row.cpp`, 562 `MacroFh` unit-test assertions, 3-way + fresh verification review SIGN-OFF):
@@ -168,7 +168,7 @@ For every core board b ∈ S and piece pair (p, n):
     - **Stitched 500k Stationary (L < 210, m = 0.10) + 500k Exact FH (L ≥ 210, m = 0.05):**
       - With FH mTeq = 0.05: **1,422,734 ± 3,382** (med 1,426.9k, 199/200, dScore(220→230) = +90,124, avgKsEndLines = 232.52).
       - **With FH mTeq = 0.00 (NEW ALL-TIME CHAMPION on seed 30M):** **1,423,325 ± 3,358** (**+6,163** above 500k Stationary 1,417.2k, **+499** above 8.77M Soft-NN champion 1,422.8k on a 17.5× smaller zero-NN-value TB, med **1,427,620**, p90 **1,478,520**, **200/200 = 100.0% survival**, scoreAt140 = 785,978, dScore(220→230) = +90,430, avgKsEndLines = 232.53, 2.35 ms/mv).
-- [x] **Step 3.3 — Write retrospective (`docs/macro_reentry_mdp_retrospective.md`) & update living docs.**
+- [x] **Step 3.3 — Write retrospective (`docs/plans/completed_2026-12-15_macro_reentry_mdp_retrospective.md`) & update living docs.**
 
 ---
 

@@ -9,7 +9,7 @@ The last section catalogs the recurring diagnostic views used across investigati
 ## Quick Reference: Coordinates & Inputs
 
 - **HTTP / query format (`p=...`)**: comma-separated (`board,level,lines,curPiece,nextPiece,timeline,playoutCount,playoutLength,pruningBreadth,aggression,dasCharge,reactionTime,`).
-- **C++ CLI / `mainProcess` pipe format**: `|`-separated for legacy CLI helpers or `,`-separated in `live_game_server` (see [engine_endpoints.md](engine_endpoints.md)).
+- **C++ CLI / `mainProcess` pipe format**: `|`-separated for legacy CLI helpers or `,`-separated in `live_game_server` (see [engine_endpoints.md](../engine_endpoints.md)).
 - **Placement coordinate systems** (easy to mix up when translating `Default:` output into internal lookup map keys):
   - **Response format** (`Default:relRot,relX,relY` and `[rot, xOff, yOff]`): relative to piece spawn (`INITIAL_X = 3`, `initialY = -2` for `I` and `-1` for all other pieces).
   - **Lookup map key** (`encodeLockPosition` / `encodeLockCell`): `"rot|x|y"` in board coordinates, where `x = 3 + relX` and `y = initialY + relY`.

@@ -95,7 +95,7 @@ Environment overrides (optional; legacy `NNB_REMOTE_*` variables also honored as
 **Notes:**
 
 - `remote_tb.sh` is verified against macOS stock **bash 3.2** and **openrsync (protocol 29)**; excluded directories (`/build/`, `/experimental/das_tablebase/data/`, `/experimental/four_row_tablebase/data/`, `/.git/`, `/node_modules/`) are protected from `--delete` on the VM.
-- Remember all Section 0 tablebase invariants in [tetris_20row_tablebase_plan.md](tetris_20row_tablebase_plan.md#L13-L52) still apply on remote runs (disjoint seeds, `α <= 1.0`, `m >= 3× valMAE`, `maxVBoard` / Soft-MC `z` / OOD monotonicity gates); `caffeinate` is not needed on Linux.
+- Remember all tablebase invariants in [tablebase_hard_rules.md](tablebase_hard_rules.md) still apply on remote runs (disjoint seeds, `α <= 1.0`, `m >= 3× valMAE`, `maxVBoard` / Soft-MC `z` / OOD monotonicity gates); `caffeinate` is not needed on Linux.
 
 ---
 

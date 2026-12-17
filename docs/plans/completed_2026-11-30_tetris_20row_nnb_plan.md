@@ -5,18 +5,18 @@
 **Current Status (`5M` Champion):** **`bp5m_pl95_r2.nnb.tb.bin + bp5m_pl95_r1.nn.bin`** (`V(b, prev)`, `SRTBN002`/`SRNNN002`, `PerLine γ = 0.950`) reaches **`338,178 ± 2,419`** (`med 375.2k`, `p90 436.4k`, `76.8%` Goal, `55.9%` TRT, `0.154 ms/mv`) on `2,000` paired NES `100l` games — matching production StackRabbit `200 ms b=-2` *with* next box (`338.3k`, `55.1%` TRT) at `1,270×` faster speed and zero next box. *(Originally scoped as a `1M` `V(b)` vs. `V(b, cur)` PoC; pivoted to `5M` after `1M` proved horizon-limited, migrated `V(b, cur) → V(b, prev)` for a `10.7×` target-spread / `-51%` MAE win, and retired the 4-arm randomizer comparison by user decision.)*
 
 Companion references:
-- [docs/universal_tb_training_strategy.md](universal_tb_training_strategy.md) — **Universal Tablebase & NNUE Training Strategy (`NB` & `NNB`)** (single authoritative workflow: strict `(mode, level, γ)` isolation, `v3 256×64` standard loss, **Universal Base Convergence** + **Universal Out-of-TB Curriculum**).
-- [docs/tetris_20row_tablebase_plan.md](tetris_20row_tablebase_plan.md) — **Section 0 Non-Negotiable Invariants & Pre-Flight Checklist** (mandatory before every CLI run), `K16-Opt2c`, `SRTBV003`, `SRNNV001`, Phase 2A/2B & Phase 4.1b recipes.
-- [docs/tetris_20row_tablebase_retrospective.md](tetris_20row_tablebase_retrospective.md) — PerPiece → PerLine (`γ = 0.975`) mechanics, `!fitsKey -> 0.0` guard, danger-zone NNUE distillation, runtime budgets.
-- [docs/tablebase_retrospective.md](tablebase_retrospective.md) — 4×10 NES vs. Uniform 2×2 cross-evaluation & NNB/NB findings.
-- [docs/remote_vm_compute.md](remote_vm_compute.md) — Hetzner CCX ephemeral-VM provisioning, one-command bootstrap, `tmux` orchestration, and checkpoint sync workflow.
-- [AGENTS.md](../AGENTS.md) — verification matrix, boundary validation, mandatory 3-reviewer gate.
+- [docs/universal_tb_training_strategy.md](../universal_tb_training_strategy.md) — **Universal Tablebase & NNUE Training Strategy (`NB` & `NNB`)** (single authoritative workflow: strict `(mode, level, γ)` isolation, `v3 256×64` standard loss, **Universal Base Convergence** + **Universal Out-of-TB Curriculum**).
+- [docs/plans/completed_2026-11-25_tetris_20row_tablebase_plan.md](completed_2026-11-25_tetris_20row_tablebase_plan.md) — **Section 0 Non-Negotiable Invariants & Pre-Flight Checklist** (mandatory before every CLI run), `K16-Opt2c`, `SRTBV003`, `SRNNV001`, Phase 2A/2B & Phase 4.1b recipes.
+- [docs/plans/completed_2026-11-25_tetris_20row_tablebase_retrospective.md](completed_2026-11-25_tetris_20row_tablebase_retrospective.md) — PerPiece → PerLine (`γ = 0.975`) mechanics, `!fitsKey -> 0.0` guard, danger-zone NNUE distillation, runtime budgets.
+- [docs/low-lineout/completed_2026-11-23_tablebase_retrospective.md](../low-lineout/completed_2026-11-23_tablebase_retrospective.md) — 4×10 NES vs. Uniform 2×2 cross-evaluation & NNB/NB findings.
+- [docs/remote_vm_compute.md](../remote_vm_compute.md) — Hetzner CCX ephemeral-VM provisioning, one-command bootstrap, `tmux` orchestration, and checkpoint sync workflow.
+- [AGENTS.md](../../AGENTS.md) — verification matrix, boundary validation, mandatory 3-reviewer gate.
 
 ---
 
 ## 0. Mandatory Pre-Flight Checklist
 
-Every `generate_nnb_20row`, `solve_nnb_20row`, `train_nn_nnb_20row`, and `benchmark_nnb_20row` (and unified `*_20row`) invocation in this project MUST obey **Section 0 of [docs/tetris_20row_tablebase_plan.md](tetris_20row_tablebase_plan.md#L13-L65)** and follow **[docs/universal_tb_training_strategy.md](universal_tb_training_strategy.md)** for all new training runs. Key NNB-specific enforcement points:
+Every `generate_nnb_20row`, `solve_nnb_20row`, `train_nn_nnb_20row`, and `benchmark_nnb_20row` (and unified `*_20row`) invocation in this project MUST obey **Section 0 of [docs/plans/completed_2026-11-25_tetris_20row_tablebase_plan.md](completed_2026-11-25_tetris_20row_tablebase_plan.md#L13-L65)** and follow **[docs/universal_tb_training_strategy.md](../universal_tb_training_strategy.md)** for all new training runs. Key NNB-specific enforcement points:
 1. **Boundary margin & downward-only scaling (`α <= 1.0`)**: Solver `--boundary-margin >= 3×` boundary NNUE `valMAE` (start at `0.50–0.60` while `valMAE >= 0.15`; tighten to `0.09–0.18` once `valMAE <= 0.06`). **Never use `--boundary-scale > 1.0`**: scaling a frozen boundary NNUE upward structurally incentivizes the Bellman `max` to leap out of the TB onto inflated frontier/OOD states (`bp5m_pl_lift` at `α = 1.40` cut `steps` `3.2×` and lost `-7.8k` / `-2.0%` TRT). Only bridge **downward** (`α <= 1.0`, from a higher-equilibrium model).
 2. **No cold `PerLine` from `V = 0`**: Always warm up `PerPiece γ = 0.995` first (`r0` Hard MPI → `r1..r2` Soft MPI) until `E[V_pp(0)]` is near/above the target `PerLine` equilibrium (so bridging uses `α <= 1.0`), then run unscaled `PerLine` rounds; lift depressed fixed points honestly via TB capacity, never via `α > 1.0`.
 3. **`!fitsKey -> 0.0` & no silent clamping**: Keep `>= 10`-hole continuation strictly `0.0` in solver & state gen; inspect unmasked `maxVBoard` (`holes == 0`, `maxV < theoreticalMax`) and NNB Soft-MC (`z <= 3.5`, healthy `<= 1.7`) after **every** round before chaining.
@@ -302,7 +302,7 @@ All forensic probes ran via temporary scratch harnesses (zero repo edits) on `bp
 *(Note: The 4-arm randomizer comparison was retired by user decision — `V(b, prev)` with true NES RNG is clearly the right model.)*
 
 #### Remote Compute & Transfer Workflow
-- Full Hetzner CCX provisioning, sizing (`CCX43`/`CCX53`), one-command bootstrap (`~90s`), `tmux` job orchestration, and teardown runbook live in **[docs/remote_vm_compute.md](remote_vm_compute.md)** (backed by [`hetzner_cloud_init.yaml`](../experimental/das_tablebase/nnb/hetzner_cloud_init.yaml) and [`remote_nnb.sh`](../experimental/das_tablebase/nnb/remote_nnb.sh)).
+- Full Hetzner CCX provisioning, sizing (`CCX43`/`CCX53`), one-command bootstrap (`~90s`), `tmux` job orchestration, and teardown runbook live in **[docs/remote_vm_compute.md](../remote_vm_compute.md)** (backed by [`hetzner_cloud_init.yaml`](../experimental/das_tablebase/nnb/hetzner_cloud_init.yaml) and [`remote_nnb.sh`](../experimental/das_tablebase/nnb/remote_nnb.sh)).
 - **Minimal Phase NNB-4 seed bundle (`~287 MB`, pushed automatically by `remote_nnb.sh push-seed` / `bootstrap`):**
   - `bp5m_pl95_r2.states.bin` (`76 MB`), `bp5m_pl95_r2.nnb.tb.bin` (`210 MB`), `bp5m_pl95_r2.nn.bin` (`171 KB`), and `bp5m_pl95_r1.nn.bin` (`171 KB`).
   - *(Optional baseline reference: `bp5m_pl_r3.{states,nnb.tb,nn}.bin`, `286 MB`, if also probing `γ = 0.955–0.960` at `15M`.)*
@@ -342,7 +342,7 @@ All forensic probes ran via temporary scratch harnesses (zero repo edits) on `bp
      - **`bp15m_pl94_r1` (`γ = 0.940`, downward `bp15m_pl95_r2 × 0.83`, `m = 0.10`):** `731.8s` solve (`9` outer / `159` inner, `residual=7.10e-6`, `warmMatched=15,000,000`, `E[V(0)] = 2.393125`, `maxV = 2.7606 < 4.5610` `H=6 0h`, Soft-MC `2.3906 ± 0.0076`, `z = 0.33 PASS`, `steps = 68.61`), NNUE (`128.8s`, `595.5k` dec, `valMAE = 0.0279`, `RMSE = 0.0428`, `top1 = 91.13%`, `regret = 0.0033`, `Cal ALL bias=+0.0021 p90=+0.0432 p95=+0.0643`, `MESSY p95=+0.0899`, OOD `empty=2.394 H12=+0.217`, `H14=-0.176`, `H16=-0.099`, `3hole=-0.110`, `spire=-0.718`).
      - **Conclusion:** **`PerLine γ = 0.950` (`bp15m_pl95_r2`) is cleanly bracketed as the `100l` peak at `15M` too** (`0.940: 344.1k` → **`0.950: 351.1k`** → `0.960: 347.1k`; `0.960` wins Uncapped `1.35M` + Standalone `277.1k`). Both `bp15m_pl96_r1.nn.bin` and `bp15m_pl94_r1.nn.bin` pulled locally (`0.94`/`0.96` TBs discarded per user decision).
 3. **[x] Final Untouched Held-Out Gate (`seed = 700,000`, `2,000g` paired, `16T`):** PASSED with zero overfitting (`15M` `bp15m_pl95_r2` `3-ply 4×4` hit **`351,817 ± 2,320`**, `3.42×` / `+249.0k` over `eval1ply`'s `102,811`, `1.64×` faster than `5M` `3-ply 6×3` at `349,119`; Uncapped 2-ply `all` hit **`1,213,090`** / `316.9` lines; Standalone 171 KB NNUE hit **`277,316`**). Hetzner `CCX43` VM deleted cleanly.
-4. **[x] Human-Readable Retrospective Doc:** Written in [docs/tetris_20row_nnb_retrospective.md](tetris_20row_nnb_retrospective.md).
+4. **[x] Human-Readable Retrospective Doc:** Written in [docs/plans/completed_2026-11-30_tetris_20row_nnb_retrospective.md](completed_2026-11-30_tetris_20row_nnb_retrospective.md).
 
 ---
 

@@ -2,8 +2,8 @@
 
 **Date:** December 16, 2026  
 **Scope:** State-Space Census (`nb_state_census`), Policy-Closed MDP Prototype (Phases MAC-1 & MAC-2), `!fitsKey` Blindfolding Fix, Guide NN Hardening & Lossless `SRMAC002`/`SRMRO002` (Phase MAC-2b), Double-Q Selection-Bias Audit, 500k Apples-to-Apples Benchmarks vs. Soft-Boundary Solving, and Exact Full-Game Finite-Horizon & Stitched Endgame (Phase MAC-3)  
-**Companion Plan:** [docs/macro_reentry_mdp_plan.md](macro_reentry_mdp_plan.md)  
-**Prior 30 Hz Retrospective:** [docs/tetris_20row_30hz_retrospective.md](tetris_20row_30hz_retrospective.md)
+**Companion Plan:** [docs/plans/completed_2026-12-15_macro_reentry_mdp_plan.md](completed_2026-12-15_macro_reentry_mdp_plan.md)  
+**Prior 30 Hz Retrospective:** [docs/plans/completed_2026-12-13_tetris_20row_30hz_retrospective.md](completed_2026-12-13_tetris_20row_30hz_retrospective.md)
 
 ---
 
@@ -29,7 +29,7 @@
 - **z-Score:** How many standard errors an observed Monte Carlo mean lies away from a solved value (|z| ≤ 2–3 indicates close agreement within sampling noise).
 
 ### Why We Built This Project
-In [docs/tetris_20row_30hz_retrospective.md](tetris_20row_30hz_retrospective.md), our 8.77M-state Soft-Boundary 30 Hz Level 19 generation-2 champion (`pl975_tb2_g2_9m`) reached **1,420.6k** on held-out seed 700,000 (500/500 survival, 90.9% TRT; **1,422.8k** on validation seed 30,000,000). However, Soft-Boundary solving has two fundamental drawbacks when aiming to genuinely *solve* a Tetris regime:
+In [docs/plans/completed_2026-12-13_tetris_20row_30hz_retrospective.md](completed_2026-12-13_tetris_20row_30hz_retrospective.md), our 8.77M-state Soft-Boundary 30 Hz Level 19 generation-2 champion (`pl975_tb2_g2_9m`) reached **1,420.6k** on held-out seed 700,000 (500/500 survival, 90.9% TRT; **1,422.8k** on validation seed 30,000,000). However, Soft-Boundary solving has two fundamental drawbacks when aiming to genuinely *solve* a Tetris regime:
 
 1. **Pessimistic boundary-exit tax:** Because any NN has positive overestimation tails on messy out-of-TB boards, Soft-Boundary solvers must subtract a large safety margin (m = 0.20–0.50) on every boundary exit to prevent OOD value blowups. That penalty scares the solver away from risky-looking moves near the boundary, distorting in-TB relative values toward extra line burning.
 2. **No self-contained guarantee:** Because NN values sit directly inside the Bellman backup, the solved value E[V(0)] depends on the NN's calibration rather than representing a standalone, mathematically realizable policy. This becomes even harder in full-game FH (L = 0 → 229), where stationary boundary margins do not transfer cleanly across changing line multipliers and killscreen horizons.
@@ -305,6 +305,6 @@ To design the next rollout pass rigorously, we ran a paired probe directly into 
 3. **Selective 3-ply (H ≥ 13 or holes ≥ 3) matches full 3-ply completely** (0.00% top-outs, core return 8.38 vs. 8.40) and is a viable optional upgrade if we later want pure FH to match 3-ply runtime even at L = 0.
 
 ### Remaining Upside (Planned in Phase MAC-4)
-See Phase MAC-4 in [docs/macro_reentry_mdp_plan.md](macro_reentry_mdp_plan.md) for the full staged blueprint covering:
+See Phase MAC-4 in [docs/plans/completed_2026-12-15_macro_reentry_mdp_plan.md](completed_2026-12-15_macro_reentry_mdp_plan.md) for the full staged blueprint covering:
 - **Core scaling (500k → 2M–4M clean core) + adapt(3/8, H ≥ 12) + `hMax` = 100** (and optional adaptive failure resampling on the < 0.5% of nodes with Pass-0 failures) to eliminate both early-game pure-FH over-conservatism and late-game 500k endgame core misses.
 - **Two-Regime FH Endgame Rollouts (L = 224..229)** for line-aware killscreen sell-out closure, and **porting Closed-MDP FH to 10 Hz 18-frame DAS-aware real-time play** (where the early-game risk-reward ramp is far steeper than 30 Hz 0-frame).

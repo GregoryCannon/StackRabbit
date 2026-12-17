@@ -5,10 +5,10 @@
 **Goal:** Collapse the two parallel codebases into **one shared infrastructure, one unified backend router (`das_engine_20row.hpp`), unified CLIs, and one remote VM script (`remote_tb.sh`)** — with **full NB ↔ NNB architectural parity**, **zero behavioral regressions** on existing NB and NNB checkpoints, and **Next-Box support for `featureVersion = 3` + iterative Bellman digout teacher distillation** ready to run immediately after Phase U-6.
 
 Companion references:
-- [docs/tetris_20row_tablebase_plan.md](tetris_20row_tablebase_plan.md) — Section 0 Non-Negotiable Tablebase Invariants & Pre-Flight Checklist (mandatory before any tablebase CLI run).
-- [docs/tetris_20row_nnb_plan.md](tetris_20row_nnb_plan.md) & [docs/tetris_20row_nnb_retrospective.md](tetris_20row_nnb_retrospective.md) — NNB `V(b, prev)`, `featureVersion = 3`, `SRDIG001`/`SRDIGT01`, and Phase 5B results.
-- [docs/remote_vm_compute.md](remote_vm_compute.md) — Hetzner CCX ephemeral cloud workflow.
-- [AGENTS.md](../AGENTS.md) — verification matrix, change discipline, mandatory 3-reviewer gate.
+- [docs/plans/completed_2026-11-25_tetris_20row_tablebase_plan.md](../plans/completed_2026-11-25_tetris_20row_tablebase_plan.md) — Section 0 Non-Negotiable Tablebase Invariants & Pre-Flight Checklist (mandatory before any tablebase CLI run).
+- [docs/plans/completed_2026-11-30_tetris_20row_nnb_plan.md](../plans/completed_2026-11-30_tetris_20row_nnb_plan.md) & [docs/plans/completed_2026-11-30_tetris_20row_nnb_retrospective.md](../plans/completed_2026-11-30_tetris_20row_nnb_retrospective.md) — NNB `V(b, prev)`, `featureVersion = 3`, `SRDIG001`/`SRDIGT01`, and Phase 5B results.
+- [docs/remote_vm_compute.md](../remote_vm_compute.md) — Hetzner CCX ephemeral cloud workflow.
+- [AGENTS.md](../../AGENTS.md) — verification matrix, change discipline, mandatory 3-reviewer gate.
 
 ---
 
@@ -120,7 +120,7 @@ Zero risk to existing NB/NNB behavior; clears dead code before merging core head
 - [x] **U-0.4 — Unify Remote VM Compute (`remote_tb.sh` + `hetzner_cloud_init.yaml` + `docs/remote_vm_compute.md`):**
   - Move & generalize `nnb/remote_nnb.sh` → `experimental/das_tablebase/remote_tb.sh` (updating `REPO_ROOT` depth from `../../..` to `../..`!) and `nnb/hetzner_cloud_init.yaml` → `experimental/das_tablebase/hetzner_cloud_init.yaml` (leaving 14 files in `nnb/` for U-6.2).
   - Support `--scope=all|nb|nnb` in `build`, generalize `push`/`pull`/`ls-data` to `<subdir>/<file>`, migrate `TB_REMOTE_*` (honoring legacy `NNB_REMOTE_*` fallback) and `# >>> stackrabbit-tb:...` SSH config block cleanup (replacing any existing `# >>> stackrabbit-nnb:...` block cleanly so `~/.ssh/config` never duplicates), generic `tb-<job>` tmux sessions & `.tb_cloud_init_done` sentinel, and include all binaries (including `dig_benchmark_*` and `harvest_dig_teacher_*`).
-  - Update [docs/remote_vm_compute.md](remote_vm_compute.md).
+  - Update [docs/remote_vm_compute.md](../remote_vm_compute.md).
 - [x] **U-0.5 — Phase U-0 Verification & 3-Reviewer Sign-Off:**
   - `npm run format_cpp`, rebuild all NB & NNB binaries (`-Wall -Wextra -Werror`), `./build/das_tb_test`, `./build/nnb_tb_test`, `npm run cpp_test_unit`, `npm run precompute_static_lint`, `bash -n experimental/das_tablebase/remote_tb.sh`, parallel Logic / Perf / Readability review (0 HIGH; all MEDIUM & LOW fixed: `nproc`-capped parallel builds & batched `cmd_push` in `remote_tb.sh`, anchored `tmux -t =` targets & legacy `nnb-` collision guard, `lookupContinuation` bounds check, `nnbMode=1` hostile test, stale comment/label cleanups), commit `T-U0: ...`.
 

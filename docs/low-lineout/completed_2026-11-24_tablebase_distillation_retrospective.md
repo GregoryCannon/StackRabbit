@@ -2,9 +2,9 @@
 
 This retrospective explains what we learned from using our solved 4×10 **Very Low Lineout** tablebase (19.54 million boards, 136.8 million exact board-and-piece values) to train stronger standalone heuristics and smarter out-of-tablebase fallbacks.
 
-Everything here was built in pure C++17 inside `experimental/four_row_tablebase/` (leaving StackRabbit's production `src/` engine untouched) and measured on the exact same **10,000 held-out NES Tetris games** (`seed=700000`) used in [docs/tablebase_retrospective.md](tablebase_retrospective.md).
+Everything here was built in pure C++17 inside `experimental/four_row_tablebase/` (leaving StackRabbit's production `src/` engine untouched) and measured on the exact same **10,000 held-out NES Tetris games** (`seed=700000`) used in [docs/low-lineout/completed_2026-11-23_tablebase_retrospective.md](completed_2026-11-23_tablebase_retrospective.md).
 
-For the follow-up project pushing a strictly capped `<= 2.5M`-board tablebase (zero leakage from the `19.54M` TB) from `67.59` to **`102.17` lines**, see [docs/small_tablebase_improvement_retrospective.md](small_tablebase_improvement_retrospective.md).
+For the follow-up project pushing a strictly capped `<= 2.5M`-board tablebase (zero leakage from the `19.54M` TB) from `67.59` to **`102.17` lines**, see [docs/low-lineout/completed_2026-11-24_small_tablebase_improvement_retrospective.md](completed_2026-11-24_small_tablebase_improvement_retrospective.md).
 
 ---
 
@@ -71,7 +71,7 @@ That motivated four concrete questions:
 ### Why We Sampled Gameplay Trajectories Instead of Uniform TB Rows
 Before building NNs, we wanted to know how far a simple, interpretable **linear heuristic** (just a dot product of hand-crafted board features and weights — the exact same structure as StackRabbit's production `src/backend/eval.cpp`) could go when trained directly from exact TB ground truth.
 
-A tempting shortcut would be to train on every board stored in the TB file with equal weight. We intentionally did **not** do that. From our earlier TB analysis ([docs/tablebase_retrospective.md](tablebase_retrospective.md)), **85.7%** of boards stored on disk have sealed holes, yet **86.0%** of moves in real strong games happen on 0-hole boards. Training uniformly over disk rows would waste 85% of the model's capacity on rare scramble boards and underfit the clean core that decides most games.
+A tempting shortcut would be to train on every board stored in the TB file with equal weight. We intentionally did **not** do that. From our earlier TB analysis ([docs/low-lineout/completed_2026-11-23_tablebase_retrospective.md](completed_2026-11-23_tablebase_retrospective.md)), **85.7%** of boards stored on disk have sealed holes, yet **86.0%** of moves in real strong games happen on 0-hole boards. Training uniformly over disk rows would waste 85% of the model's capacity on rare scramble boards and underfit the clean core that decides most games.
 
 Instead, we generated training positions from fast self-play games of the solved TB:
 - **70% greedy TB play** so the dataset automatically reflects real strong-play board frequencies.
@@ -344,7 +344,7 @@ In the browser (`http://127.0.0.1:3030/`), you can:
 - **Seam Bug**: A defect that occurs not inside a single isolated algorithm, but at the boundary between two components (for example, C++ tie-breaking vs. JavaScript table sorting, or file loading vs. live server state).
 
 ### Why Adding a 3rd Performance & Scale Reviewer on the NN Hot Path Paid Off
-Following the workflow guidelines from [docs/tablebase_retrospective.md](tablebase_retrospective.md), we used 2 code reviewers (**Logic Reviewer** with the 4-point seam checklist + **Simplicity Reviewer**) on every phase, and added a **3rd Performance & Scale Reviewer** specifically for the NN training and inference engine.
+Following the workflow guidelines from [docs/low-lineout/completed_2026-11-23_tablebase_retrospective.md](completed_2026-11-23_tablebase_retrospective.md), we used 2 code reviewers (**Logic Reviewer** with the 4-point seam checklist + **Simplicity Reviewer**) on every phase, and added a **3rd Performance & Scale Reviewer** specifically for the NN training and inference engine.
 
 By inspecting the actual compiled Apple Silicon (ARM64) assembly output (`clang++ -O3 -S`), that 3rd reviewer caught five subtle low-level bottlenecks that looked completely harmless in C++ source code:
 1. **Branching ReLU prevented SIMD vectorization**: Writing `if (v > 0) a = v` generated conditional-store branches instead of single-instruction ARM NEON `fmax` vector ops.

@@ -2,7 +2,7 @@
 # run_endgame_v2_pipeline.sh — Resumable, gate-asserted CCX43 runbook for Endgame TB v2
 # (Next-Box Level 19-29 finite-horizon L=200..229, term=230, K=2, 18f RT, SRNNF002 K=3 ensemble).
 #
-# Implements Section 9 of docs/endgame_tb_investigation.md with Section 0 pre-flight invariants.
+# Implements Section 9 of docs/plans/completed_2026-12-07_endgame_tb_investigation_plan.md with Section 0 pre-flight invariants.
 # Intended to run inside a remote tmux session on CCX43 (16T, 61 GB RAM, 338 GB NVMe) after
 # binaries are built via `./experimental/das_tablebase/remote_tb.sh build`.
 # Note: keep optional Phase E9 baseline TBs (OLD_210_TB, STEP53F_TB, STAT_L18_TB) off the VM

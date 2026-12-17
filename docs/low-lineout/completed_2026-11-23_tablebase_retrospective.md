@@ -5,10 +5,10 @@ This document captures the empirical findings, engineering lessons, and cost mod
 Everything here is written from one perspective: **what directly transfers — and what changes — when we port this exact pipeline onto real NES Tetris stacking (Level 18 / Level 19 DAS).**
 
 Companion docs:
-- [docs/tablebase_plan.md](tablebase_plan.md) — v0 No-Next-Box ruleset, oracle checks, and Phases 1–6.
-- [docs/tablebase_nextbox_plan.md](tablebase_nextbox_plan.md) — v1 1-Piece Next-Box format, disk-streamed solver, and Phases NB-1–NB-5.
-- [docs/tablebase_distillation_plan.md](tablebase_distillation_plan.md) & [docs/tablebase_distillation_retrospective.md](tablebase_distillation_retrospective.md) — distilling the `670.9 MB` tablebase into V2 linear heuristics (`48.94` lines), a `78.6 KB` Tiny NN (`71.79` lines), and calibrated partial-OUT fallbacks (`104.02` lines on full TB; `+11–17` lines on partial TBs).
-- [docs/small_tablebase_improvement_plan.md](small_tablebase_improvement_plan.md) & [docs/small_tablebase_improvement_retrospective.md](small_tablebase_improvement_retrospective.md) — pushing a strictly capped `<= 2.5M`-board tablebase (`12.8%` of full size, zero leakage) from `67.59` to **`102.17` lines** (pure supervised, beating the `19.54M` full TB `89.90` by `+12.3` lines) via Soft-Boundary MPI, `nn-error` state selection, and calibrated 3-ply Top-6 fallback.
+- [docs/low-lineout/completed_2026-11-23_tablebase_plan.md](completed_2026-11-23_tablebase_plan.md) — v0 No-Next-Box ruleset, oracle checks, and Phases 1–6.
+- [docs/low-lineout/completed_2026-11-23_tablebase_nextbox_plan.md](completed_2026-11-23_tablebase_nextbox_plan.md) — v1 1-Piece Next-Box format, disk-streamed solver, and Phases NB-1–NB-5.
+- [docs/low-lineout/completed_2026-11-24_tablebase_distillation_plan.md](completed_2026-11-24_tablebase_distillation_plan.md) & [docs/low-lineout/completed_2026-11-24_tablebase_distillation_retrospective.md](completed_2026-11-24_tablebase_distillation_retrospective.md) — distilling the `670.9 MB` tablebase into V2 linear heuristics (`48.94` lines), a `78.6 KB` Tiny NN (`71.79` lines), and calibrated partial-OUT fallbacks (`104.02` lines on full TB; `+11–17` lines on partial TBs).
+- [docs/low-lineout/completed_2026-11-24_small_tablebase_improvement_plan.md](completed_2026-11-24_small_tablebase_improvement_plan.md) & [docs/low-lineout/completed_2026-11-24_small_tablebase_improvement_retrospective.md](completed_2026-11-24_small_tablebase_improvement_retrospective.md) — pushing a strictly capped `<= 2.5M`-board tablebase (`12.8%` of full size, zero leakage) from `67.59` to **`102.17` lines** (pure supervised, beating the `19.54M` full TB `89.90` by `+12.3` lines) via Soft-Boundary MPI, `nn-error` state selection, and calibrated 3-ply Top-6 fallback.
 
 ---
 
@@ -54,13 +54,13 @@ For a fixed `(board, curPiece)`, the legal move list `Moves(b, c)` does **not** 
 So widening the table from `V(b)` to `V(b, c)` multiplies the state count by `7×` at **~1× the move-generation and hash-lookup cost**.
 
 ### Porting to DAS 18 / DAS 19: Full-DAS Tablebase + 2-Ply Exact DAS Inference
-In Level 18/19 DAS stacking, legality and placement cost depend on `dasCharge` entering the turn. Rather than adding `dasCharge` into the tablebase state, the **recommended design** mirrors StackRabbit's existing `precompute` / `dasPenaltyMaps` split ([engine_endpoints.md](engine_endpoints.md#L133-L180)):
+In Level 18/19 DAS stacking, legality and placement cost depend on `dasCharge` entering the turn. Rather than adding `dasCharge` into the tablebase state, the **recommended design** mirrors StackRabbit's existing `precompute` / `dasPenaltyMaps` split ([engine_endpoints.md](../engine_endpoints.md#L133-L180)):
 
 - **Offline tablebase (`V_full(b, c)`)**: Solve **`V_full(b, c)` at full DAS charge** (or using StackRabbit's fast DAS-equivalent tapper timeline, ~50–100× faster than `fullMoveSearch`). This keeps the tablebase compact (`7` floats/board), keeps the policy cache at `49` actions/board, and keeps outer policy-improvement sweeps fast.
 - **Online harness (2-ply exact DAS search over `(c, n)`)**:
   1. **Ply 1 (`c`)**: Run exact `fullMoveSearch(b, c, currentDasCharge)` from the real spawn charge (handling low-DAS reachability and mid-air `reactionTime` adjustments exactly) → yields each reachable `(b', d')`.
   2. **Ply 2 (`n`)**: Run exact `fullMoveSearch(b', n, d')` using the **actual post-lock charge `d'`** → yields each reachable `(b'', d'')`.
-  3. **Leaf evaluation**: Look up `b''` in `V_full` (one `O(1)` lookup, averaging its 7 floats weighted by `NES_TRANSITION[n][p_3]`), plus a small `thirdPieceDasPenalty(d'')` when `d'' < 15` (matching [high_level_search.cpp:687](../src/backend/high_level_search.cpp#L687)).
+  3. **Leaf evaluation**: Look up `b''` in `V_full` (one `O(1)` lookup, averaging its 7 floats weighted by `NES_TRANSITION[n][p_3]`), plus a small `thirdPieceDasPenalty(d'')` when `d'' < 15` (matching [high_level_search.cpp:687](../../src/backend/high_level_search.cpp#L687)).
 - **Why 2-ply instead of 1-ply `argmax V_full(b', n)`**: Pure 1-ply `fullMoveSearch` handles *entering* low DAS, but is blind to *killing* your DAS charge on piece 1 (`dasChargeAfter`), because `V_full(b', n)` assumes piece `n` enters with full charge. Running exact Ply 2 from `d'` catches every DAS-killing move that would strand piece 2 — solving the exact problem `dasPenaltyMaps` solves today without bloating the tablebase.
 
 ---

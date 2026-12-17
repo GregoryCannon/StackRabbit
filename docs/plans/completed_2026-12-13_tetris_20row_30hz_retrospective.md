@@ -2,7 +2,7 @@
 
 **Date:** December 14, 2026  
 **Scope:** Phases EZ-0 through EZ-2, Phase EZ-4 (Out-of-TB Dig Curriculum, State Refresh, Exact Ply-2 `--out-tb2=1` Solver Breakthrough, and 4.7× Lossless Solver Optimization), and Phase EZ-5 5M Pilot Held-Out Evaluation  
-**Companion Plan:** [docs/tetris_20row_30hz_plan.md](tetris_20row_30hz_plan.md)
+**Companion Plan:** [docs/plans/completed_2026-12-13_tetris_20row_30hz_plan.md](completed_2026-12-13_tetris_20row_30hz_plan.md)
 
 ---
 

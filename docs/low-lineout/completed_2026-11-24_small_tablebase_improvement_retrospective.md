@@ -4,12 +4,12 @@ This retrospective explains how we took a small partial **Very Low Lineout** tab
 
 Why did we impose this artificial 2.5M-board cap when we already had a 19.54M-board tablebase on 4×10? Because on a real **20-row Nintendo Entertainment System Tetris** board (Level 18 / Level 19 Delayed Auto Shift stacking), an exhaustive tablebase is impossible — any practical tablebase will always be a small partial slice of the full game. Testing every improvement under strict small-tablebase rules on our fast 4×10 testbed let us find out *which* ideas genuinely carry a partial tablebase, *why* they interact, and *which* complex ideas (like self-play reinforcement learning) are **not** worth bringing into the 20-row engine.
 
-Everything was built in pure C++17 inside `experimental/four_row_tablebase/` (leaving StackRabbit's production `src/` engine completely untouched) and evaluated on the exact same **10,000 held-out games** (`seed=700000`) used in [docs/tablebase_retrospective.md](tablebase_retrospective.md) and [docs/tablebase_distillation_retrospective.md](tablebase_distillation_retrospective.md).
+Everything was built in pure C++17 inside `experimental/four_row_tablebase/` (leaving StackRabbit's production `src/` engine completely untouched) and evaluated on the exact same **10,000 held-out games** (`seed=700000`) used in [docs/low-lineout/completed_2026-11-23_tablebase_retrospective.md](completed_2026-11-23_tablebase_retrospective.md) and [docs/low-lineout/completed_2026-11-24_tablebase_distillation_retrospective.md](completed_2026-11-24_tablebase_distillation_retrospective.md).
 
 Companion docs:
-- [docs/small_tablebase_improvement_plan.md](small_tablebase_improvement_plan.md) — technical design, phase checklists, and raw run logs for Phases S-1 through S-5.
-- [docs/tablebase_distillation_retrospective.md](tablebase_distillation_retrospective.md) — prior work on linear heuristics, compact neural networks, and calibrated out-of-tablebase fallbacks.
-- [docs/tablebase_retrospective.md](tablebase_retrospective.md) — original 4×10 Very Low Lineout tablebase pipeline and lessons for Level 18 / Level 19 Delayed Auto Shift stacking.
+- [docs/low-lineout/completed_2026-11-24_small_tablebase_improvement_plan.md](completed_2026-11-24_small_tablebase_improvement_plan.md) — technical design, phase checklists, and raw run logs for Phases S-1 through S-5.
+- [docs/low-lineout/completed_2026-11-24_tablebase_distillation_retrospective.md](completed_2026-11-24_tablebase_distillation_retrospective.md) — prior work on linear heuristics, compact neural networks, and calibrated out-of-tablebase fallbacks.
+- [docs/low-lineout/completed_2026-11-23_tablebase_retrospective.md](completed_2026-11-23_tablebase_retrospective.md) — original 4×10 Very Low Lineout tablebase pipeline and lessons for Level 18 / Level 19 Delayed Auto Shift stacking.
 
 ---
 

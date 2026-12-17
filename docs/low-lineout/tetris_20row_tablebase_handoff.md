@@ -9,11 +9,11 @@
 
 Do **not** repeat the experiments already settled on 4×10. Read these three retrospectives and repository guides for the full empirical evidence and reasoning:
 
-1. [docs/tablebase_retrospective.md](tablebase_retrospective.md) — 4×10 No-Next-Box (`V(b)`) → exact 1-piece Next-Box (`V(b, c)`) with true 7×7 NES RNG, disk-streamed Modified Policy Iteration (MPI), warm-starting, Pareto state-space skew, timing formulas, and recurring review lessons.
-2. [docs/tablebase_distillation_retrospective.md](tablebase_distillation_retrospective.md) — Linear residual error mining (`30.05 → 48.94` lines), compact Stockfish-style NNUE (`31–79 KB`, `71.79` lines standalone), calibrated partial-OUT hybrid fallback (`89.90 → 104.02` lines), and ARM NEON / cache optimization lessons.
-3. [docs/small_tablebase_improvement_retrospective.md](small_tablebase_improvement_retrospective.md) — Pushing a strictly capped `<= 2.50M`-board partial tablebase (`12.8%` of full size, zero oracle leakage) from `67.59` to **`102.17` lines** (pure supervised, `98.2%` of the `19.54M` oracle+NN ceiling) via Soft-Boundary MPI, `nn-error` state selection, wider NNUE, and 3-ply Top-K — plus why self-play RL was cut.
-4. [AGENTS.md](../AGENTS.md) — Working agreements, change-scoped C++ verification matrix, performance landmines, and doc style rules (agent-targeted plans vs. human-targeted retrospectives).
-5. [docs/DAS_explainer.md](DAS_explainer.md) & [docs/engine_endpoints.md](engine_endpoints.md) — Frame-exact NES DAS charge model (`0..16`), move-search costs, and production engine contracts.
+1. [docs/low-lineout/completed_2026-11-23_tablebase_retrospective.md](completed_2026-11-23_tablebase_retrospective.md) — 4×10 No-Next-Box (`V(b)`) → exact 1-piece Next-Box (`V(b, c)`) with true 7×7 NES RNG, disk-streamed Modified Policy Iteration (MPI), warm-starting, Pareto state-space skew, timing formulas, and recurring review lessons.
+2. [docs/low-lineout/completed_2026-11-24_tablebase_distillation_retrospective.md](completed_2026-11-24_tablebase_distillation_retrospective.md) — Linear residual error mining (`30.05 → 48.94` lines), compact Stockfish-style NNUE (`31–79 KB`, `71.79` lines standalone), calibrated partial-OUT hybrid fallback (`89.90 → 104.02` lines), and ARM NEON / cache optimization lessons.
+3. [docs/low-lineout/completed_2026-11-24_small_tablebase_improvement_retrospective.md](completed_2026-11-24_small_tablebase_improvement_retrospective.md) — Pushing a strictly capped `<= 2.50M`-board partial tablebase (`12.8%` of full size, zero oracle leakage) from `67.59` to **`102.17` lines** (pure supervised, `98.2%` of the `19.54M` oracle+NN ceiling) via Soft-Boundary MPI, `nn-error` state selection, wider NNUE, and 3-ply Top-K — plus why self-play RL was cut.
+4. [AGENTS.md](../../AGENTS.md) — Working agreements, change-scoped C++ verification matrix, performance landmines, and doc style rules (agent-targeted plans vs. human-targeted retrospectives).
+5. [docs/DAS_explainer.md](../DAS_explainer.md) & [docs/engine_endpoints.md](../engine_endpoints.md) — Frame-exact NES DAS charge model (`0..16`), move-search costs, and production engine contracts.
 
 ---
 
@@ -165,7 +165,7 @@ In DAS NES Tetris, the game effectively ends at Level 29 killscreen (`230` lines
   4. **Level 18 → 19 transition (Phase 5)** *(backward induction from `L = 129` down into Stationary Level 18, terminating cleanly into Phase 2's Stationary Level 19 values at `L >= 130`)*
 
 ### Decision 6: Offline Move-Gen Throughput & Adaptive MPI
-From [docs/tablebase_retrospective.md](tablebase_retrospective.md), total MPI solve time is:
+From [docs/low-lineout/completed_2026-11-23_tablebase_retrospective.md](completed_2026-11-23_tablebase_retrospective.md), total MPI solve time is:
 $$T_{\text{solve}} \approx I_{\text{outer}} \cdot \Big( T_{\text{outer}} + K_{\text{inner}} \cdot T_{\text{inner}} \Big)$$
 - $T_{\text{inner}}$ is independent of move-gen complexity (`~1–3s` per sweep at `10M–20M` boards on 10 cores); $T_{\text{outer}}$ scales linearly with `C_move_gen` (`~5–10s` at `10M` boards with fast `~0.5–1 µs` DAS-equivalent move gen).
 - **Actionable optimizations**:
@@ -176,7 +176,7 @@ $$T_{\text{solve}} \approx I_{\text{outer}} \cdot \Big( T_{\text{outer}} + K_{\t
 ### Decision 7: 20-Row NNUE Feature Vector & Production Integration Path
 - **NNUE (`featureVersion = 2`)**: `200` raw binary cells (or `180` bottom rows, `~70%–85%` zeros skipped by sparse `[inDim × h1]` layout) + `10` col heights + `10` col holes + `20` row fills + `~25–30` structural summaries (all residual-mined V2 hole/burial/cover-row/transition features + `col9WellDepth`, `tetrisReadyRows`, `inaccessibleLeft/Right`, `avgHeight`, `maxHeight`, `builtOutLeft`) + (in Phases 4–5) `3` line-count horizon floats (`level`, `linesToTransition`, `linesToKillscreen`). Total `~270` floats; **`128×64`** (`~175 KB`) for iteration, **`256×64`** (`~345 KB`) for final 2-ply play (still `< 4 KB` stack buffer on Apple Silicon, avoiding `___chkstk_darwin`).
 - **Do NOT use horizontal board-mirroring data augmentation**: NES Tetris is **not** left-right symmetric — piece spawn offsets (`INITIAL_X = 3`), rotation pivot/kick geometry, and right-well DAS wall-charge mechanics differ between left and right, so mirroring injects subtly invalid/mispriced training labels.
-- **Integration into `src/backend/`** (only after beating production StackRabbit on held-out games and `docs/benchmark_hard_positions.md`):
+- **Integration into `src/backend/`** (only after beating production StackRabbit on held-out games and `docs/obsolete/benchmark_hard_positions.md`):
   - **Path A (Standalone NNUE in `src/backend/eval.cpp`)**: Drop the `~175–345 KB` NNUE directly into StackRabbit's existing `precompute` / `dasPenaltyLookupMap` / `tournament_search` / `playout` / WASM pipeline (zero large TB asset to ship, works seamlessly with `fullMoveSearch` and reaction-time adjustments).
   - **Path B (Hybrid TB + NNUE)**: Memory-map a compact `SRTBV003` Soft-Boundary TB alongside the NNUE for desktop / `live_game_server` play while using Path A for WASM.
 
@@ -204,7 +204,7 @@ Follow this exact sequence (writing a concise agent-targeted plan doc first, per
   - Run backward induction from `L = 129` down into Stationary Level 18 (terminating cleanly into Phase 2's Stationary Level 19 values at `L >= 130`).
   - Distill all four regimes (Phases 2–5) into a single line-count-aware NNUE `V_nn(b, c, L)` (`~200–350 KB`) and benchmark full 230-line Level 18→19→29 games.
 - **Phase 6 — Final Held-Out Evaluation, Integration Proposal & Human Retrospective**:
-  - Head-to-head full-game evaluation against production StackRabbit (`run_agent`, `precompute` with reaction time, `docs/benchmark_hard_positions.md`) and write a human-readable retrospective following `AGENTS.md`'s doc style guide.
+  - Head-to-head full-game evaluation against production StackRabbit (`run_agent`, `precompute` with reaction time, `docs/obsolete/benchmark_hard_positions.md`) and write a human-readable retrospective following `AGENTS.md`'s doc style guide.
 
 ---
 
@@ -212,7 +212,7 @@ Follow this exact sequence (writing a concise agent-targeted plan doc first, per
 
 Carry over the exact discipline that kept 15+ consecutive phases bug-free on 4×10:
 
-1. **Strict isolation**: Keep `src/` untouched (`git diff --stat -- src/` empty) throughout R&D. Only touch `src/` in a dedicated, user-approved integration phase, and when touching `src/` run the full change-scoped verification matrix in [AGENTS.md](../AGENTS.md) (`cpp_test_unit`, `precompute_static_lint`, `precompute_tsan`, `fuzz_verify_sequences`, `precompute_verify`, `wasm_build`).
+1. **Strict isolation**: Keep `src/` untouched (`git diff --stat -- src/` empty) throughout R&D. Only touch `src/` in a dedicated, user-approved integration phase, and when touching `src/` run the full change-scoped verification matrix in [AGENTS.md](../../AGENTS.md) (`cpp_test_unit`, `precompute_static_lint`, `precompute_tsan`, `fuzz_verify_sequences`, `precompute_verify`, `wasm_build`).
 2. **Per-phase compile & test gates**:
    - `npm run format_cpp` (always check `git status -s` before committing and revert any clang-format drift on untouched files).
    - Compile all new binaries with **`-Wall -Wextra -Werror`** AND **`-DNDEBUG -fsyntax-only`**.
@@ -229,14 +229,14 @@ Carry over the exact discipline that kept 15+ consecutive phases bug-free on 4×
      - **`logic_reviewer`** with the **4-point seam checklist**: (1) cross-component tie-breaking/fallback parity, (2) scale & peak-RAM audit (`N = 10M–20M`), (3) adversarial/non-tautological unit-test audit, (4) `-DNDEBUG` & hostile-input audit.
      - **`readability_reviewer`** checking duplication, single-meaning API parameters, and end-state-only comments.
    - Add a **3rd Performance & Scale Reviewer** on every hot-path phase (20-row move gen, state sampler, Soft-Boundary MPI loop, NNUE training/inference — checking struct packing, ARM64 assembly/SIMD, stack probes, cache-line false sharing, and disk streaming bandwidth).
-   - Watch for the **6 recurring seam-bug classes** documented in [docs/tablebase_retrospective.md](tablebase_retrospective.md#L239-L250) (tie-break drift, copy-paste duplication, overflow/sentinel/mmap truncation traps, hash-bit correlation / peak-RAM spikes, tautological unit tests, and `-DNDEBUG` / async UI races).
+   - Watch for the **6 recurring seam-bug classes** documented in [docs/low-lineout/completed_2026-11-23_tablebase_retrospective.md](completed_2026-11-23_tablebase_retrospective.md#L239-L250) (tie-break drift, copy-paste duplication, overflow/sentinel/mmap truncation traps, hash-bit correlation / peak-RAM spikes, tautological unit tests, and `-DNDEBUG` / async UI races).
 
 ---
 
 ## 8. First-Turn Quick-Start Checklist
 
 When you start the 20-row session:
-1. Read the three retrospectives listed in Section 1 + [AGENTS.md](../AGENTS.md) + [docs/DAS_explainer.md](DAS_explainer.md).
+1. Read the three retrospectives listed in Section 1 + [AGENTS.md](../../AGENTS.md) + [docs/DAS_explainer.md](../DAS_explainer.md).
 2. Confirm the remaining Phase 0 parameters with the user (Stationary Level 19 is already locked in as the first solve target with DAS charge handled online via `dasPenaltyLookupMap`: confirm discount $\gamma$, target `reactionTime` frames for evaluation, and exact `inputFrameTimeline` / DAS-equivalent offline move rules).
 3. Run the **Phase 0 revisit-rate & move-gen throughput spike** on `5,000–10,000` StackRabbit `eval.cpp` Level 19 games *before* designing the file format or solver — let real 20-row collision numbers decide `H_cap`, board budget, and Hybrid TB+NNUE vs. Standalone NNUE emphasis.
-4. Write a concise, agent-targeted plan doc (`docs/tetris_20row_tablebase_plan.md`) pinning down the Phase 0 findings and Phases 1–6 (`Core → Stationary 19 → Stationary 18 → 28→29 transition → 18→19 transition + Unified NNUE → Final Eval & Retrospective`), then execute phase by phase with full quality gates and reviews.
+4. Write a concise, agent-targeted plan doc (`docs/plans/completed_2026-11-25_tetris_20row_tablebase_plan.md`) pinning down the Phase 0 findings and Phases 1–6 (`Core → Stationary 19 → Stationary 18 → 28→29 transition → 18→19 transition + Unified NNUE → Final Eval & Retrospective`), then execute phase by phase with full quality gates and reviews.

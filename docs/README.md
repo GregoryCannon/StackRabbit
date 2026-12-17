@@ -1,0 +1,23 @@
+# StackRabbit Documentation
+
+## Directory Layout
+
+- **`docs/` (top level)** — Living reference docs, operational runbooks, and cross-project indices.
+- **`docs/plans/`** — Project plans, retrospectives, and postmortems for the main 20-row NES Tetris engine & tablebase work. Named `[completed_]YYYY-MM-DD_<description>_{plan,retrospective,postmortem}.md`.
+- **`docs/low-lineout/`** — Archived 4-row "Very Low Lineout" tablebase plans, retrospectives, and the 4-row → 20-row handoff.
+- **`docs/obsolete/`** — Retired pre-tablebase documentation kept for historical context.
+
+## Living Reference Docs (Top Level)
+
+### Core Engine
+- [DAS_explainer.md](DAS_explainer.md) — Frame-exact NES DAS charge model and movement mechanics.
+- [engine_endpoints.md](engine_endpoints.md) — C++ engine pipe wire format, standalone HTTP server routes, and DAS search costs.
+
+### 20-Row Tablebase & Neural Network Operations
+- [project_overview.md](project_overview.md) — Current best models, training datasets, benchmark scores, and active priorities across NB, NNB, and 30 Hz regimes.
+- [tablebase_hard_rules.md](tablebase_hard_rules.md) — **Mandatory pre-flight invariants** checked before proposing or launching any tablebase generation, solve, NNUE training, or benchmark run.
+- [universal_tb_training_strategy.md](universal_tb_training_strategy.md) — Authoritative end-to-end training playbook for stationary and finite-horizon tablebases & NNUEs.
+- [mistakes_and_learnings.md](mistakes_and_learnings.md) — Scannable index of past training/solver failures, bugs, and measurement traps (read before proposing new mechanisms).
+- [time_estimation.md](time_estimation.md) — Same-host throughput reference (Mac vs. Hetzner CCX) and ±25% ETA accountability scoreboard.
+- [gamma_transfer_guide.md](gamma_transfer_guide.md) — History, theory, and approval gates for reusing a prior NNUE across a γ change.
+- [remote_vm_compute.md](remote_vm_compute.md) — Runbook for driving ephemeral Hetzner Cloud CCX Linux VMs from macOS.

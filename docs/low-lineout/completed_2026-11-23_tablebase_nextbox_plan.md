@@ -6,7 +6,7 @@ Goal: Upgrade the isolated `experimental/four_row_tablebase/` testbed from No-Ne
 - **Hash-table rollouts** (building `FlatBoardIndex` in RAM for `~1` memory read per move instead of `~24` binary-search jumps), and
 - **Free exact 7×7 NES RNG** (using the real NES piece transition table at zero extra state cost).
 
-Companion doc: [tablebase_plan.md](file:///Users/gregcannon/Documents/StackRabbit/docs/tablebase_plan.md) (v0 No-Next-Box ruleset and completed Phases 1–6).
+Companion doc: [completed_2026-11-23_tablebase_plan.md](file:///Users/gregcannon/Documents/StackRabbit/docs/low-lineout/completed_2026-11-23_tablebase_plan.md) (v0 No-Next-Box ruleset and completed Phases 1–6).
 
 ---
 
@@ -28,7 +28,7 @@ Before building a full Level 19 DAS tablebase, solving this toy problem with a N
 ## 2. Rules, Math, and File Format (v1 — Next Box)
 
 ### Gameplay & Value Equation
-All 4×10 pre-clear ceiling rules, 1-input NES tucks/spins (`L, R, A, B, E, I, F, G`), reward ($r = \text{linesCleared} \in \{0..4\}$), and undiscounted scoring ($\gamma = 1$) stay identical to [tablebase_plan.md](file:///Users/gregcannon/Documents/StackRabbit/docs/tablebase_plan.md).
+All 4×10 pre-clear ceiling rules, 1-input NES tucks/spins (`L, R, A, B, E, I, F, G`), reward ($r = \text{linesCleared} \in \{0..4\}$), and undiscounted scoring ($\gamma = 1$) stay identical to [completed_2026-11-23_tablebase_plan.md](file:///Users/gregcannon/Documents/StackRabbit/docs/low-lineout/completed_2026-11-23_tablebase_plan.md).
 
 - **What the player sees on each turn**: `(b, c, n)` — board `b`, current active piece `c ∈ {0..6}`, and visible Next Box piece `n ∈ {0..6}`.
 - **What the tablebase stores for each board**: **`7` floats — `V(b, c)`**, the expected total lines starting from board `b` with active piece `c` *before* seeing what spawns in the Next Box.

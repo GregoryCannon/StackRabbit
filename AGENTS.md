@@ -72,13 +72,13 @@ rebuilding on disk does not update it. Rebuild and restart `live_game_server`
   Before proposing any mechanism that touches solver boundaries, warm-starts or transfers, teacher/training-data construction, health gates, or cloud compute costs, scan
   [docs/mistakes_and_learnings.md](docs/mistakes_and_learnings.md) — most ideas in those areas have already been tried and paid for, and the index lists each incident, the lesson it bought, and where the full story lives.
   When a new incident produces a durable rule, add a row to the index alongside whatever postmortem/investigation doc records the full story.
-- **Mandatory Section 0 pre-flight check before any tablebase run (interactive or autonomous).**
+- **Mandatory pre-flight check before any tablebase run (interactive or autonomous).**
   Before proposing or launching any `generate_20row`, `solve_20row`, `solve_rt_20row`,
   `solve_fh_20row`, `train_nn_20row`, `harvest_out_of_tb_teacher_20row`, `fh_shootout_20row`,
-  or `benchmark_20row` command, re-read Section 0
-  (**Non-Negotiable Tablebase Training Invariants & Pre-Flight Checklist**) of
-  `docs/tetris_20row_tablebase_plan.md` — never verify from memory — and include a concise
-  pre-flight check against every applicable invariant alongside the proposed command.
+  or `benchmark_20row` command, re-read
+  [docs/tablebase_hard_rules.md](docs/tablebase_hard_rules.md) — never verify from memory —
+  and include a concise pre-flight check against every applicable invariant alongside the
+  proposed command.
 - **Same-host time estimates & scoreboard (`docs/time_estimation.md`).**
   Before quoting any ETA or cloud cost, check [docs/time_estimation.md](docs/time_estimation.md)
   and compute from a same-host, same-RAM-mode rate (never extrapolate CCX43 timings to the 16 GB
@@ -98,7 +98,15 @@ rebuilding on disk does not update it. Rebuild and restart `live_game_server`
 
 ## Writing Docs
 
-When taking on big code changes, you should make the following docs:
+### Documentation Layout & Naming
+
+See [docs/README.md](docs/README.md) for the full directory index:
+- `docs/` (top level): Living reference guides, runbooks, and cross-project indices (`DAS_explainer.md`, `engine_endpoints.md`, `project_overview.md`, `tablebase_hard_rules.md`, `universal_tb_training_strategy.md`, `mistakes_and_learnings.md`, `time_estimation.md`, `gamma_transfer_guide.md`, `remote_vm_compute.md`).
+- `docs/plans/`: All active and completed 20-row project plans, retrospectives, and postmortems. Name them `[completed_]YYYY-MM-DD_<description>_plan.md` and `[completed_]YYYY-MM-DD_<description>_retrospective.md` (pair a plan and its retrospective under the project's start date). When closing out a plan, add the `completed_` prefix and update any internal links via `git grep`.
+- `docs/low-lineout/`: Archived 4-row "Very Low Lineout" tablebase plans, retrospectives, and the 4-row → 20-row handoff.
+- `docs/obsolete/`: Retired pre-tablebase docs kept for historical reference.
+
+When taking on big code changes, you should make the following docs in `docs/plans/`:
 
 #### A plan doc 
 
@@ -165,7 +173,7 @@ You will often to be asked to work autonomously. When doing so, you should alway
 
 - **First tool call on macOS (before any file edits, code reviews, or builds):** start a bounded session-level `caffeinate -ims -t <secs>` daemon (`IsDaemon: true`) covering the full autonomous window so macOS cannot sleep during the pre-launch edit/review/compile phase or between rounds, and kill it when pausing or ending the session.
 - Always run code review agents after every major code change
-- Before launching any long-running or compute-heavy multi-step run (e.g., multi-stage training/solve pipelines or remote cloud jobs, whether interactive or autonomous), launch **3 independent read-only review subagents in parallel** to verify: (1) **Logic & compliance** — the plan and script satisfy all documented invariants (including Section 0), without treating the plan doc's stage list as untouchable spec if a stage is redundant, (2) **Efficiency & DAG audit** — trace the end-to-end artifact dependency DAG (`TB_X → NN_X → States_Y`) to flag any expensive stage that neither advances model weights nor survives into final kept artifacts, and independently verify wall-time/cost estimates from raw operation/FLOP counts and [docs/time_estimation.md](docs/time_estimation.md) rather than inheriting unmeasured numbers or assumed cache hit rates from the plan doc, and (3) **Script & CLI correctness** — any chained scripts or remote `tmux` commands are verified against actual binary flags, quoting, exit-code propagation, and gate assertions. Fix HIGH/MEDIUM findings before launching (and if findings trigger a substantial redesign, audit the revised plan with a fresh reviewer).
+- Before launching any long-running or compute-heavy multi-step run (e.g., multi-stage training/solve pipelines or remote cloud jobs, whether interactive or autonomous), launch **3 independent read-only review subagents in parallel** to verify: (1) **Logic & compliance** — the plan and script satisfy all documented invariants (including [docs/tablebase_hard_rules.md](docs/tablebase_hard_rules.md)), without treating the plan doc's stage list as untouchable spec if a stage is redundant, (2) **Efficiency & DAG audit** — trace the end-to-end artifact dependency DAG (`TB_X → NN_X → States_Y`) to flag any expensive stage that neither advances model weights nor survives into final kept artifacts, and independently verify wall-time/cost estimates from raw operation/FLOP counts and [docs/time_estimation.md](docs/time_estimation.md) rather than inheriting unmeasured numbers or assumed cache hit rates from the plan doc, and (3) **Script & CLI correctness** — any chained scripts or remote `tmux` commands are verified against actual binary flags, quoting, exit-code propagation, and gate assertions. Fix HIGH/MEDIUM findings before launching (and if findings trigger a substantial redesign, audit the revised plan with a fresh reviewer).
 - Run a 60 minute timer and provide text updates on the current in-progress work, as well as an updated ETA for the current step and the overall project. Each time you give an update (and before ending the session), check `manage_task(list)` and `manage_subagents(list)` to kill any stale background processes or finished one-shot subagents.
 - If a job fails or produces unexpected results, pause and brainstorm why it failed; don't simply retry it and brute force through the step. Fix any related tooling and make sure the system is resilient against the root cause of the mistake.
 - Never discard expensive computation results. Any stage that takes more than a few minutes and produces resumable/additive outputs (state sets, checkpoints, training datasets) must persist its output before exiting non-zero to halt downstream stages — never throw away completed work just to fail fast.
