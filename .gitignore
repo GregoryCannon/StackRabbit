@@ -15,6 +15,7 @@ compiledWasmRabbit.wasm
 src/benchmark/agent_results
 experimental/four_row_tablebase/data/
 experimental/das_tablebase/data/
+.venv_dig/
 
 # Media
 *.avi
