@@ -81,6 +81,7 @@ class SrDigT02Dataset:
     dec_move_count: np.ndarray  # (N,) int64
     dec_cur_piece: np.ndarray  # (N,) int64
     dec_crisis_tier: np.ndarray  # (N,) uint8
+    dec_reserved0: np.ndarray  # (N,) uint8 (1 = value-only, skip rank loss)
     dec_source_game: np.ndarray  # (N,) uint32
     dec_v_parent: np.ndarray  # (N,) float32
     # Move arrays
@@ -169,6 +170,7 @@ def load_srdigt02(path: str | Path) -> SrDigT02Dataset:
         dec_move_count=dec_move_count,
         dec_cur_piece=dec_cur_piece,
         dec_crisis_tier=decs["crisisTier"].copy(),
+        dec_reserved0=decs["reserved0"].copy(),
         dec_source_game=decs["sourceGame"].copy(),
         dec_v_parent=decs["vParentBellman"].copy(),
         mv_after_rows=moves["afterRows"].copy(),
@@ -180,6 +182,97 @@ def load_srdigt02(path: str | Path) -> SrDigT02Dataset:
         mv_cur_piece=mv_cur_piece,
         mv_reward=rew_lut[lc],
         mv_disc=disc_lut[lc],
+    )
+
+
+def concat_srdigt02(datasets: list[SrDigT02Dataset]) -> SrDigT02Dataset:
+    """Concatenates multiple regime-matched SRDIGT02 datasets in memory."""
+    if len(datasets) == 1:
+        return datasets[0]
+    base = datasets[0]
+    for ds in datasets[1:]:
+        if (ds.play_mode, ds.level, ds.rng_mode, ds.discount_mode, ds.input_speed) != (
+            base.play_mode,
+            base.level,
+            base.rng_mode,
+            base.discount_mode,
+            base.input_speed,
+        ) or abs(ds.gamma - base.gamma) > 1e-9:
+            raise ValueError(f"Regime mismatch concatenating {ds.path} with {base.path}")
+    dec_counts = np.concatenate([d.dec_move_count for d in datasets])
+    dec_offsets = np.cumsum(np.concatenate(([0], dec_counts[:-1])))
+    return SrDigT02Dataset(
+        path=",".join(d.path for d in datasets),
+        num_decisions=int(sum(d.num_decisions for d in datasets)),
+        total_moves=int(sum(d.total_moves for d in datasets)),
+        play_mode=base.play_mode,
+        level=base.level,
+        rng_mode=base.rng_mode,
+        discount_mode=base.discount_mode,
+        input_speed=base.input_speed,
+        gamma=base.gamma,
+        harvest_seed=base.harvest_seed,
+        dec_move_offset=dec_offsets,
+        dec_move_count=dec_counts,
+        dec_cur_piece=np.concatenate([d.dec_cur_piece for d in datasets]),
+        dec_crisis_tier=np.concatenate([d.dec_crisis_tier for d in datasets]),
+        dec_reserved0=np.concatenate([d.dec_reserved0 for d in datasets]),
+        dec_source_game=np.concatenate([d.dec_source_game for d in datasets]),
+        dec_v_parent=np.concatenate([d.dec_v_parent for d in datasets]),
+        mv_after_rows=np.concatenate([d.mv_after_rows for d in datasets], axis=0),
+        mv_lines_cleared=np.concatenate([d.mv_lines_cleared for d in datasets]),
+        mv_flags=np.concatenate([d.mv_flags for d in datasets]),
+        mv_cont_bellman=np.concatenate([d.mv_cont_bellman for d in datasets]),
+        mv_q_bellman=np.concatenate([d.mv_q_bellman for d in datasets]),
+        mv_q_rollout=np.concatenate([d.mv_q_rollout for d in datasets]),
+        mv_cur_piece=np.concatenate([d.mv_cur_piece for d in datasets]),
+        mv_reward=np.concatenate([d.mv_reward for d in datasets]),
+        mv_disc=np.concatenate([d.mv_disc for d in datasets]),
+    )
+
+
+@dataclass
+class SrCtb001Dataset:
+    num_boards: int
+    level: int
+    max_holes: int
+    rows: np.ndarray       # (N, 20) uint16
+    vals: np.ndarray       # (N, 7) float32
+    max_h: np.ndarray      # (N,) uint8
+    num_holes: np.ndarray  # (N,) uint8
+
+
+_CLEAN_TB_DTYPE = np.dtype(
+    [
+        ("rows", "<u2", (20,)),
+        ("vals", "<f4", (7,)),
+        ("max_h", "u1"),
+        ("num_holes", "u1"),
+        ("reserved", "<u2"),
+    ],
+    align=False,
+)
+assert _CLEAN_TB_DTYPE.itemsize == 72
+
+
+def load_srctb001(path: str | Path) -> SrCtb001Dataset:
+    p = Path(path)
+    raw = p.read_bytes()
+    if len(raw) < 24 or raw[:8] != b"SRCTB001":
+        raise ValueError(f"Invalid SRCTB001 header in {p}")
+    num_boards, level, max_holes = struct.unpack_from("<QII", raw, 8)
+    expected = 24 + num_boards * 72
+    if len(raw) != expected:
+        raise ValueError(f"Size mismatch in {p}: got {len(raw)}, expected {expected}")
+    arr = np.frombuffer(raw, dtype=_CLEAN_TB_DTYPE, count=num_boards, offset=24)
+    return SrCtb001Dataset(
+        num_boards=int(num_boards),
+        level=int(level),
+        max_holes=int(max_holes),
+        rows=arr["rows"].copy(),
+        vals=arr["vals"].copy(),
+        max_h=arr["max_h"].copy(),
+        num_holes=arr["num_holes"].copy(),
     )
 
 
@@ -273,6 +366,9 @@ class BoardFeatureExtractor(torch.nn.Module):
         self.register_buffer("l19_left_cap", torch.tensor(L19_LEFT_CAP_10HZ, dtype=torch.float32).view(1, 5))
         self.register_buffer("l19_right_cap", torch.tensor(L19_RIGHT_CAP_10HZ, dtype=torch.float32).view(1, 4))
         self.register_buffer("win_offsets", torch.arange(-3, 5, dtype=torch.long).view(1, 8))
+        r_idx = torch.arange(20, dtype=torch.int32).view(1, 20, 1)
+        c_idx = torch.arange(10, dtype=torch.int32).view(1, 1, 10)
+        self.register_buffer("checker", ((r_idx + c_idx) & 1).to(torch.float32))
 
     @torch.no_grad()
     def _base_masks(self, rows_i32: torch.Tensor) -> dict[str, torch.Tensor]:
@@ -312,9 +408,12 @@ class BoardFeatureExtractor(torch.nn.Module):
         }
 
     @torch.no_grad()
-    def extract_spatial_planes(self, rows_i32: torch.Tensor) -> torch.Tensor:
+    def extract_spatial_planes(
+        self, rows_i32: torch.Tensor, m: dict[str, torch.Tensor] | None = None
+    ) -> torch.Tensor:
         """Returns (B, 12, 20, 10) float32 tensor."""
-        m = self._base_masks(rows_i32)
+        if m is None:
+            m = self._base_masks(rows_i32)
         filled = m["filled"]
         empty = m["empty"]
         B = filled.shape[0]
@@ -346,14 +445,15 @@ class BoardFeatureExtractor(torch.nn.Module):
         return planes
 
     @torch.no_grad()
-    def extract_spatial_planes_v2(self, rows_i32: torch.Tensor) -> torch.Tensor:
+    def extract_spatial_planes_v2(
+        self, rows_i32: torch.Tensor, m: dict[str, torch.Tensor] | None = None
+    ) -> torch.Tensor:
         """Returns (B, 16, 20, 10) float32 tensor: 12 base planes + 4 Tetris dig geometry planes."""
-        base12 = self.extract_spatial_planes(rows_i32)
-        m = self._base_masks(rows_i32)
+        if m is None:
+            m = self._base_masks(rows_i32)
+        base12 = self.extract_spatial_planes(rows_i32, m=m)
         filled = m["filled"]
         empty = m["empty"]
-        B = filled.shape[0]
-        device = filled.device
 
         # Plane 12: continuous burial depth on true_hole cells (filled cells above each hole / 10)
         filled_above = F.pad(torch.cumsum(filled, dim=1)[:, :-1, :], (0, 0, 1, 0))
@@ -365,10 +465,7 @@ class BoardFeatureExtractor(torch.nn.Module):
         well_cell = m["sky_open"] * walled_both
 
         # Plane 14: parity checkerboard on filled cells ((r + c) % 2)
-        r_idx = torch.arange(20, device=device).view(1, 20, 1)
-        c_idx = torch.arange(10, device=device).view(1, 1, 10)
-        checker = ((r_idx + c_idx) & 1).to(torch.float32)
-        parity_filled = filled * checker
+        parity_filled = filled * self.checker
 
         # Plane 15: tuck_corridor (empty cells horizontally adjacent to open_overhang or sky-open corridor)
         oh = m["open_overhang"]
@@ -379,11 +476,19 @@ class BoardFeatureExtractor(torch.nn.Module):
         return torch.cat([base12, extra4], dim=1)
 
     @torch.no_grad()
-    def extract_global_vec(self, rows_i32: torch.Tensor) -> torch.Tensor:
+    def extract_global_vec(
+        self, rows_i32: torch.Tensor, m: dict[str, torch.Tensor] | None = None
+    ) -> torch.Tensor:
         """Extracts 43 compact global structural/dig/L18-reachability scalars from fv3."""
-        fv3 = self.extract_fv3(rows_i32)
+        fv3 = self.extract_fv3(rows_i32, m=m)
         # [240..268] (29 v2 globals) + [272] (holeWeight) + [303..308] (6 v3 hole/diag) + [328..334] (7 flat/L18 reach)
         return torch.cat([fv3[:, 240:269], fv3[:, 272:273], fv3[:, 303:309], fv3[:, 328:335]], dim=1)
+
+    @torch.no_grad()
+    def extract_planes16_and_glob(self, rows_i32: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """Fused single-_base_masks extractor for planes16 + 43-dim global vector."""
+        m = self._base_masks(rows_i32)
+        return self.extract_spatial_planes_v2(rows_i32, m=m), self.extract_global_vec(rows_i32, m=m)
 
     @torch.no_grad()
     def extract_anchored_window(self, rows_i32: torch.Tensor) -> torch.Tensor:
@@ -408,9 +513,12 @@ class BoardFeatureExtractor(torch.nn.Module):
         return torch.gather(four_ch, dim=2, index=idx_exp)
 
     @torch.no_grad()
-    def extract_fv3(self, rows_i32: torch.Tensor) -> torch.Tensor:
+    def extract_fv3(
+        self, rows_i32: torch.Tensor, m: dict[str, torch.Tensor] | None = None
+    ) -> torch.Tensor:
         """Exact vectorized PyTorch port of extractNnFeatures20 + extractV3Suffix20 (L18 10 Hz)."""
-        m = self._base_masks(rows_i32)
+        if m is None:
+            m = self._base_masks(rows_i32)
         filled = m["filled"]
         empty = m["empty"]
         covered = m["covered"]

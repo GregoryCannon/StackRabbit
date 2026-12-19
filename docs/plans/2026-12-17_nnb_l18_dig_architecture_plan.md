@@ -203,7 +203,236 @@ Harvested disjoint Shard 1 (`train_crn12k_p1_m64_h40.bin`, `phase = 1`, `seed = 
 **Key Diagnostic Finding — The Third Ceiling Identified:**
 Doubling `bigfracB`-walked CRN data from 12k → 24k cut offline `val_crn1k` Q-regret by another −10% (`0.0361 → 0.0325`, Top-1 past 70.5%, MAE `0.228 → 0.204`), yet 1-ply gameplay held **dead flat at 552.3k–552.4k** (`emp975` 7.335 vs 7.337, identical median 562,780). This cleanly proves `conv_row_tx` has now saturated the **`bigfracB` rollout walker** (`538k` / 79.5% Dig Rec) — fitting `bigfracB`'s rollouts even tighter cannot teach moves stronger than `bigfracB` itself can execute.
 
-**Clear Path Beyond 552.4k → 560k+ (Next Session):**
-1. **Round-2 Bootstrapping (stronger teacher/walker):** Use `conv_row_tx_crn_warm` itself (whose 2-ply already reaches **558.7k / 574.2k median / 71.12% TRT / 995.2k Adj**) to generate Round-2 teacher labels (either 2-ply `conv_row_tx` Bellman targets or MPS-batched CRN rollouts walked by `conv_row_tx`).
-2. **Unify clean + dig & re-solve the TB:** Mix clean in-TB boards with deep dig labels so a single spatial net can serve as a grounded `solve_20row` boundary (eliminating `tb_g975r5`'s −0.85 Teq depression and fixing the ply-2 mixed IN/OUT cash-out drag).
-3. **Speed / C++ deployment:** Once the accuracy ceiling settles, map the size-vs-accuracy Pareto curve for `conv_row_tx` (currently 12.5M MACs / 43k boards/s batched on M5 MPS) for live play and `solve_20row`.
+**Clear Path Beyond 552.4k → 560k+ (Executed Overnight in Phase 5):**
+1. **Round-2 Bootstrapping (stronger teacher/walker):** Use `conv_row_tx_crn_warm` / unified spatial model to generate Round-2 exact 2-ply teacher labels.
+2. **Unify clean + dig & prep TB re-solve:** Mix clean in-TB boards, danger rollouts, and probe-disjoint tall-slab OOD boards alongside deep dig labels, measure standalone zero-TB play, and run a 1% unique-exit probe on `tb_g975r5`.
+3. **Speed / C++ deployment:** Once the accuracy ceiling settles, map the size-vs-accuracy Pareto curve for `conv_row_tx` for live play and `solve_20row`.
+
+---
+
+### Phase 5 — Overnight Option A: Unified Full-Board Calibration, Round-2 Exact 2-Ply Self-Distillation, & Scale Ceiling (2026-12-18)
+
+**Pre-launch 3-Reviewer Audit Sign-Off:** Before launching compute, 3 independent read-only subagents (**Logic & Compliance**, **Perf/Scale & DAG**, **Code Quality**) audited all new/modified files (`extract_clean_ood_srdigt02.cpp`, `nnb_r2_2ply_harvester.cpp`, `audit_spatial_net.py`, `data.py`, `models.py`, `train_eval.py`, `eval_server.py`) and caught & fixed 7 HIGH/MEDIUM issues:
+- Fixed right-well column-bit orientation (`1 << (9 - col)` → `0x3FE` matching `board_key.hpp` and `nnue_20row.hpp::printOodProbes`) plus exact C++ `3hole_H12` and `spire_H18` (`0x070`) probes and `afterRows` probe exclusion.
+- Enforced strict 20-row board-only disjointness (`RowsOnlyKey`, matching `OutOfTbBoardKeySet`) across all train/val sets and `--exclude-keys-from`.
+- Padded `HlGaussNnbHead` (`conv_row_tx_hlgauss_v2`) to `[-0.5, 9.5]` across 60 bins, eliminating the +0.115 Teq truncation floor at 0.0.
+- Fused `BoardFeatureExtractor.extract_planes16_and_glob` to share a single `_base_masks` pass (+41% inference throughput on `conv_row_tx_p16_glob`: 27.9k → 39.5k boards/s on M5 MPS).
+- Added `SIGPIPE` ignore, `proc.stdout.close()`, `deadSpawn` play-step penalty (`SPAWN_DEATH_RAW_PENALTY`), stationary `SRDIGT02` schema validity (`lines = 0`, `hasRolloutQ = 0`, `crisisTier` in 1..3), allowlisted partial warm-init expansion, and explicit `--batch-decisions=64` for 2.04M models.
+
+#### Stage 1 — Unified Full-Board Calibration (`train_clean_ood.bin` + `train_crn24k` = 38k dec / 832k moves)
+
+Extracted strictly board-disjoint clean/danger/OOD calibration datasets anchored on `tb_g975r5` + `bigfracB` (`build/extract_clean_ood_srdigt02`, M = 16 ply-1 stratified, H = 36, 5.2% horizon caps):
+- `train_clean_ood.bin`: 14,000 decisions / 309,607 moves (10,000 height-stratified clean across H = 0..3, 4..6, 7..9, 10+; 2,500 high-ε danger; 1,500 probe-disjoint synthetic tall slabs H = 12..18; meanCont 4.4131, maxCont 7.0164).
+- `val_clean_ood.bin`: 2,500 strictly board-disjoint decisions / 58,615 moves (meanCont 4.6534, maxCont 6.8743).
+
+| Model (Stage 1 Unified, 38k dec / 832k moves) | `val_crn1k` Qreg / Top-1 / b>0.5 | `val_crn1k` MAE / bias / p95 | `val_clean` inTB MAE / term MAE | OOD Clean (`empty` / H12 / H14 / H16 / H18) & `spire_H18` | OOD Gate | 2,000g Full-Hybrid (m = 0.05) | 500g **Standalone NN-Only (0% TB)** | Dig Suite (Hyb / NN-Only) |
+|---|---|---|---|---|---|---:|---:|---|
+| `cpp:bigfracB` (ref) | 0.0551 / 65.56% / 1.61% | 0.994 / −0.899 / +0.207 | 0.0463 / 0.0838 | 6.52 / 4.74 / 1.91 / 1.61 / −0.01 & 0.70 | FAIL | 538,196 (two-tier) | — | 5.01 / — |
+| `conv_row_tx_crn24k_warm` (ref) | 0.0325 / 69.78% / 0.60% | 0.218 / +0.035 / +0.556 | 0.1132 / 0.0196 | 6.48 / 4.85 / 0.35 / −0.14 / −0.21 & 0.28 | PASS | 552,314 (two-tier) | — | — |
+| **`conv_row_tx_unified`** (671k, warm from `crn24k`) | **0.0303 / 71.29% / 0.40%** | **0.201 / +0.009 / +0.513** | **0.0731 / 0.0086** | 6.45 / 4.75 / 0.11 / −0.02 / −0.03 & 0.15 | **PASS** | **549,863 ± 1,823** (96.35% Goal) | **542,366 ± 3,630** (96.20% Goal, Adj 975,266) | **5.133 (80.3%)** / 4.814 (76.1%) |
+| `conv_row_tx_hlgauss_v2_unified` (732k, 60-bin cold) | 0.0345 / 69.98% / 0.50% | 0.227 / +0.075 / +0.698 | 0.0762 / **0.0035** | 6.51 / 5.31 / 0.01 / −0.01 / −0.12 & 0.03 | **PASS** | 547,000 ± 1,876 (95.80% Goal) | 539,116 ± 3,186 (**97.40% Goal**, Adj 977,416) | 4.989 (78.3%) / 4.816 (76.0%) |
+
+**Stage 1 Breakthrough:** First pure standalone spatial neural networks (zero tablebase!) beat the 5M-TB + `bigfracB` hybrid (538,196 / 94.15% Goal) by +4.2k score and +2.0 to +3.25pp Goal. `conv_row_tx_unified` set all-time offline records across every `val_crn1k` and calibration metric (`Qreg = 0.0303`, `bias = +0.0093`, `OOD_PASS = 1`) and was selected as the Stage 2 leaf evaluator.
+
+#### Stage 2 — Round-2 Exact 2-Ply Spatial Teacher Harvest (`conv_row_tx_unified` Leaves)
+
+A 200-decision `ply2OutMargin` sweep on `val_crn1k` (`build/nnb_r2_2ply_harvester --relabel-in`) confirmed **`ply2OutMargin = 0.05`** as the unbiased optimum (`m = 0.00`: bias +0.0742, MAE 0.1542; **`m = 0.05`**: bias +0.0266, lowest MAE 0.1539, maxCont 6.617 vs `val_crn1k` 6.636; `m = 0.10`: bias −0.0205, MAE 0.1673).
+
+Harvested 144M exact 2-ply boards at 38.9k boards/s on M5 MPS (62.8m total):
+- `train_r2_rel8k.bin`: 8,000 hard crisis decisions relabeled from `train_crn24k` (173,473 moves; T1 3,603 / T2 1,204 / T3 3,193; meanCont 4.2491, maxCont 6.6932).
+- `train_r2_live22k.bin`: 22,000 strictly board-disjoint live on-policy crisis decisions (501,716 moves; T1 9,892 / T2 5,644 / T3 6,464, zero dropped T1; meanCont 4.7076, maxCont 6.6585).
+- Merged into `train_r2_2ply_30k.bin` (30,000 decisions / 675,189 moves; 45.0% T1, 22.8% T2, 32.2% T3).
+- `val_r2_2ply_2k.bin`: 2,000 strictly board-disjoint live validation decisions (46,413 moves; 70,441 prior train/val boards excluded; meanCont 4.7199, maxCont 6.5940).
+
+#### Stage 3 — Four Round-2 Spatial Champions Shootout (2,000 Paired Games + Standalone NN-Only)
+
+| Model (Round-2 Champions, seed 30,000,000) | Params / Data | `val_r2_2k` Qreg / Top-1 / b>0.5 | `val_clean` inTB / term MAE | OOD | 2,000g Two-Tier 1-Ply (m = 0.05) | 2,000g Full-Hybrid 1-Ply (m = 0.05) | 500g **Standalone NN-Only (0% TB)** | Dig Suite (Hyb / NN-Only) |
+|---|---|---|---|---|---:|---:|---:|---|
+| *Ref: `conv_row_tx_crn_warm`* | 671k / R1 12k | — | — | PASS | 552,447 ± 1,619 (97.20%, Adj 989,847) | — | — | — |
+| 3A. `conv_row_tx_r2_dig` (warm `crn24k`) | 671k / R2 30k | 0.0033 / 89.70% / **0.00%** | 0.0841 / 0.0339 | PASS | 552,595 ± 1,634 (**97.40%**, Adj 990,895) | — | — | — |
+| 3B. **`conv_row_tx_p16_glob_r2_dig`** (cold) | 698k / R2 30k | 0.0063 / 86.75% / 0.05% | 0.0943 / 0.0196 | PASS | **554,264 ± 1,566** (97.30%, **Adj 992,114**) | — | — | — |
+| 3C. `conv_row_tx_r2_unified` (warm `unified`) | 671k / R2 30k + Cln 14k | **0.0031 / 89.80% / 0.00%** | 0.0748 / 0.0149 | PASS | 552,026 ± 1,723 (96.45%, Adj 986,051) | 553,052 ± 1,773 (70.55% TRT) | 544,586 ± 3,370 (96.40%, Adj 978,386) | 5.187 (81.4%, **98.05% Surv**) / 4.916 (77.1%) |
+| 3D. **`conv_row_tx_large_p16_r2_unified`** (cold, b=64) | 2.04M / R2 30k + Cln 14k | 0.0048 / 87.30% / **0.00%** | **0.0717 / 0.0065** | PASS | 551,989 ± 1,706 (96.95%, Adj 988,264) | **553,059 ± 1,789** (**70.58% TRT**) | **550,523 ± 2,774 (97.20%, Adj 987,923)** | **5.212 (81.7%)** / **5.006 (79.0%)** |
+
+#### Stage 4 — 5,000-Game Paired 1-Ply Confirmation, Round-2 Exact 2-Ply Ceiling, & 5M TB Exit Probe
+
+| Arm (seed 30,000,000, two-tier m = 0.05) | Games | Search | Score ± SE | Median | Goal% | TRT | TB Hit | emp975 | Adjusted |
+|---|---:|---|---:|---:|---:|---:|---:|---:|---:|
+| `conv_row_tx_crn_warm` (Round-1 champion) | 5,000 | 1-ply | 550,750 ± 1,036 | 561,640 | 97.14% | 69.79% | 84.00% | 7.3243 | 987,880 |
+| **`conv_row_tx_r2_dig`** (Round-2 671k) | 5,000 | 1-ply | **552,463 ± 1,018** | **562,020** | **97.36%** | 70.02% | 84.22% | 7.3368 | **990,583** |
+| **`conv_row_tx_p16_glob_r2_dig`** (Round-2 698k) | 5,000 | 1-ply | 552,268 ± 1,043 | **562,020** | 97.16% | **70.05%** | 83.98% | **7.3386** | 989,488 |
+| *Ref: `cpp:final975d` (old 2-ply ceiling)* | *500* | *2-ply ALL* | *551,613 ± 3,102* | *560,120* | *97.20%* | *69.94%* | *86.74%* | *7.2856* | *989,013* |
+| *Ref: `conv_row_tx_crn_warm` (Round-1 2-ply)* | *500* | *2-ply ALL* | *558,650 ± 3,117* | *574,180* | *97.00%* | *71.12%* | *84.99%* | *7.4075* | *995,150* |
+| **`conv_row_tx_p16_glob_r2_dig` (Round-2 2-ply)** | **500** | **2-ply ALL** | **565,701 ± 2,514** | **574,560** | **98.40%** | **71.48%** | **85.39%** | **7.4600** | **1,008,501** |
+
+- **1% Unique Exit Probe on 5M `tb_g975r5` (`build/probe_tb_exits`, 50,000 strided boards in 2.68s):** 412,411 raw in-TB moves, 7,393,454 raw `fitsKey` out-of-TB exits, 295,000 `!fitsKey` exits; **7,374,478 unique `fitsKey` out-of-TB boards (147.49/board → 737.4M linear upper bound on 5M TB)**. Even after ~3× global deduplication across all 5M boards (~200–300M unique boards), scoring all 5M exits once via MPS takes ~1.5–2h with a 40k/s net, or ~20–30m after distilling a compact ~3M-MAC spatial student.
+
+**Phase 5 Key Takeaways:**
+1. **558k was NOT the ceiling — the AlphaZero self-distillation flywheel is still climbing steeply:** Exact 2-ply jumped another **+7,051 points and +1.40pp Goal** from Round-1 (558,650 / 97.00% Goal / 995,150 Adj) to Round-2 (**565,701 / 98.40% Goal / 71.48% TRT / 1,008,501 Adj** — smashing 1,000,000 Adjusted and cutting topouts nearly in half from 3.00% → 1.60%!) on the *exact same* depressed 5M `tb_g975r5`.
+2. **Confirmed 1-ply gain on 5,000 paired games:** Round-2 1-ply (`conv_row_tx_r2_dig` **552,463 ± 1,018**, 97.36% Goal, 990,583 Adj) beat Round-1 (`550,750 ± 1,036`, 97.14% Goal, 987,880 Adj) by **+1,713 score / +2,703 Adjusted**, with 0.00% severe blunders on 2,000 held-out Round-2 crisis decisions.
+3. **Standalone zero-TB neural network matches the old 5M-TB + 2-ply ceiling:** Scaling to 2.04M params (`conv_row_tx_large_p16_r2_unified`) added +5,937 pts over 671k in standalone play, hitting **550,523 ± 2,774 / 97.20% Goal / 987,923 Adj with ZERO tablebase** — matching the pre-project 5M-TB + 2-ply `final975d` ceiling (551.6k / 97.20% Goal / 989.0k Adj) in pure 1-ply inference, plus all-time record Dig Suite (**5.212 / 81.70% hybrid**, **5.006 / 78.95% NN-only**) and clean `OOD_PASS = 1` (`inTB MAE = 0.0717`, `term MAE = 0.0065`).
+
+**Next Steps (Phase 6 — Executed 2026-12-18):**
+1. **Round-3 Exact 2-Ply Self-Distillation** (completed below).
+2. **Re-solve 5M `tb_g975r5`** with a grounded spatial boundary (closing the ~0.94 Teq TB depression and testing γ re-bracketing at 98.6% Goal).
+3. **Speed / C++ deployment:** Map the size-vs-accuracy Pareto curve (`d = 64–96`, 2–3 layers, ~2–4M MACs) and build a zero-dependency C++ Accelerate/NEON inference engine for live play and fast `solve_20row`.
+
+---
+
+### Phase 6 — Round-3 Exact 2-Ply Self-Distillation & 2-Ply Convergence on `tb_g975r5` (2026-12-18)
+
+**Pre-launch 3-Reviewer Audit Sign-Off:** Three independent read-only reviewers (**Logic & Compliance**, **Perf/Scale & DAG**, **Script & CLI**) audited the Round-3 plan and caught 3 high-value improvements before launching:
+- Switched the Round-3 leaf teacher from `conv_row_tx_p16_glob_r2_dig` to **`conv_row_tx_r2_unified`** (half the positive tail `p95 = +0.183` vs +0.284, lower bias, anchored full-hybrid `inTB MAE = 0.0748`, `spire_H18 = 0.169`, and 18% faster at 37.9k–39.1k boards/s).
+- Kept `ply2OutMargin = 0.05` (matching runtime and avoiding near-death survival clamping at `m >= 0.15`), added `--relabel-offset=8000` so Round-3 relabels fresh hard crisis roots (`8000..15999` of `train_crn24k`), and excluded `teacherBig` (118,281 total excluded boards) from `val_r3_2ply_2k.bin`.
+- Mixed **`train_danger_ood_4k.bin`** (2,500 danger + 1,500 synthetic tall-slab OOD sliced from `train_clean_ood.bin`, zero clean-board dilution) alongside `train_r3_2ply_30k.bin` (34,000 dec / 756,618 moves) and lowered `conv_row_tx_large_p16_r3_dig` to 10 ep @ `lr = 2.5e-4, batch = 64`.
+
+**Harvest Summary (`task-653`, 63.4m vs 63.0m est, +0.6%):**
+- `train_r3_rel8k.bin` (8,000 fresh `train_crn24k` relabels, offset 8000; 173,551 moves; T1 3,314 / T2 1,272 / T3 3,414; maxCont 6.7478) + `train_r3_live22k.bin` (22,000 live on-policy, seed 91,000,000; 505,892 moves; T1 9,900 / T2 5,488 / T3 6,612; maxCont 6.6785) → merged into `train_r3_2ply_30k.bin` (30,000 dec / 679,443 moves; 44.0% T1, 22.5% T2, 33.4% T3).
+- `val_r3_2ply_2k.bin` (2,000 strictly board-disjoint live val, seed 92,000,000; 45,505 moves; 118,281 boards excluded; maxCont 6.6166).
+
+#### Round-3 Results Across Generations (Paired Seed 30,000,000, Two-Tier m = 0.05 on `tb_g975r5`)
+
+| Model | Params | Games | Search | `val_r3_2k` Qreg / Top-1 / b>0.5 | `term MAE` / `spire_H18` / OOD | Score ± SE | Median | Goal% | TRT | emp975 | Adjusted |
+|---|---:|---:|---|---|---|---:|---:|---:|---:|---:|---:|
+| *R1 `conv_row_tx_crn_warm`* | 671k | 5,000 | 1-ply | — | PASS | 550,750 ± 1,036 | 561,640 | 97.14% | 69.79% | 7.3243 | 987,880 |
+| *R2 `conv_row_tx_r2_dig`* | 671k | 5,000 | 1-ply | — | 0.0339 / 0.242 / PASS | 552,463 ± 1,018 | 562,020 | 97.36% | 70.02% | 7.3368 | 990,583 |
+| *R2 `conv_row_tx_p16_glob_r2_dig`* | 698k | 5,000 | 1-ply | — | 0.0196 / 0.237 / PASS | 552,268 ± 1,043 | 562,020 | 97.16% | 70.05% | 7.3386 | 989,488 |
+| **R3 `conv_row_tx_r3_dig`** | 671k | 5,000 | 1-ply | **0.0035 / 89.60% / 0.00%** | 0.0076 / 0.065 / **PASS** | **553,542 ± 998** | **562,400** | 97.08% | **70.16%** | 7.3520 | 990,402 |
+| **R3 `conv_row_tx_large_p16_r3_dig`** | **2.04M** | 5,000 | 1-ply | 0.0043 / 88.55% / **0.00%** | **0.0063 / 0.010** / **PASS** | 553,084 ± 1,009 | 562,020 | **97.48%** | 70.09% | **7.3535** | **991,744** |
+| R3 `conv_row_tx_p16_glob_r3_dig` | 698k | 5,000 | 1-ply | 0.0051 / 87.60% / **0.00%** | 0.0116 / 0.038 / **PASS** | 551,394 ± 1,054 | 561,640 | 96.92% | 70.00% | 7.3394 | 987,534 |
+| *Ref: `cpp:final975d` (old ceiling)* | *77k* | *500* | *2-ply ALL* | — | — | *551,613 ± 3,102* | *560,120* | *97.20%* | *69.94%* | *7.2856* | *989,013* |
+| *R1 `conv_row_tx_crn_warm`* | *671k* | *500* | *2-ply ALL* | — | — | *558,650 ± 3,117* | *574,180* | *97.00%* | *71.12%* | *7.4075* | *995,150* |
+| *R2 `conv_row_tx_p16_glob_r2_dig`* | *698k* | *500* | *2-ply ALL* | — | — | **565,701 ± 2,514** | 574,560 | 98.40% | **71.48%** | **7.4600** | 1,008,501 |
+| **R3 `conv_row_tx_r3_dig`** | **671k** | **500** | **2-ply ALL** | **0.0035 / 89.60% / 0.00%** | **0.0076 / 0.065 / PASS** | 565,408 ± 2,775 | **576,840** | **98.60%** | **71.48%** | 7.4509 | **1,009,108** |
+
+**Phase 6 Key Takeaways:**
+1. **1-ply set new all-time 5,000-game records across every metric:** `conv_row_tx_r3_dig` (671k) reached **553,542 ± 998** (+2,792 over R1, +1,079 over R2) with 70.16% TRT, and `conv_row_tx_large_p16_r3_dig` (2.04M) reached **553,084 ± 1,009 / 97.48% Goal / 7.3535 emp975 / 991,744 Adjusted** (+3,864 Adj over R1, +1,161 Adj over R2), while `train_danger_ood_4k.bin` eliminated all OOD drift (`spire_H18` down 3.7×–24× to 0.010–0.065, `term MAE` down to 0.0063–0.0116, `OOD_PASS = 1` on all 3 models, 0.00% severe blunders).
+2. **Exact 2-ply converged at ~565.5k / 98.60% Goal / 1,009.1k Adjusted on frozen `tb_g975r5`:** Round-1 → Round-2 2-ply jumped +7,051 pts / +1.40pp Goal, while Round-2 → Round-3 2-ply settled at **565,408 / 98.60% Goal (only 7 topouts in 500 games!) / 576,840 median (+2,280) / 1,009,108 Adjusted**. Because `tb_g975r5` still controls 85.3% of all moves and sits ~0.94 Teq below empirical play (`E = 6.519` vs `emp975 = 7.46`), out-of-TB 2-ply self-distillation alone has reached its ceiling on the frozen TB.
+3. **Clear Next Phase (Phase 7):**
+   - **Re-solve 5M `tb_g975r5`** using a grounded spatial boundary (executed below).
+   - **Speed / C++ deployment:** Map the compact `conv_row_tx` Pareto curve (~2–4M MACs) and build a zero-dependency C++ Accelerate/NEON inference engine for both fast `solve_20row` and live play.
+
+---
+
+### Phase 7 — First Full 5M Spatial-Boundary Tablebase Re-Solve on `r5core` (2026-12-18)
+
+**Goal:** Replace the `bigfracB` (`fv3`) boundary on the 5M NNB Level 18 tablebase (`tb_g975r5`, 5,000,000 `r5core` boards) with a grounded Round-3 spatial boundary while keeping `r5core` fixed for a clean apples-to-apples A/B.
+
+#### 7.1 Exit Census, Architecture Design, & Mandatory 4-Reviewer Audit
+- **Full 5M exit census (`build/probe_tb_exits_full`, 22.3s on 10 threads):** 41.1M raw in-TB moves, 739.2M raw `fitsKey` out-of-TB moves, 29.6M `!fitsKey` moves; exact global unique `fitsKey` out-of-TB boards (±0.1%) = **653.60M** (only 1.13× global dedup; 64k-chunk streaming = 693.80M, 1.07× dedup).
+- **Pre-filter + `bf16` + `--all7` double-buffered pipeline:** Because global dedup is only 1.13×, exhaustive 653.6M scoring at 38k/s `fp32` would take ~5h. Three lossless/near-lossless engineering wins cut this to **46.2 minutes**:
+  1. **`bigfracB` top-5 pre-filter (`prescore_nnb_bestout.cpp`):** Offline recall audit against exact ALL `conv_row_tx_r3_dig` showed top-5 keeps ~22–24% of OUT moves with 99.05% exact-max / 0.00088 Teq mean loss (p99 = 0.0000) on `val_r3_2ply_2k` and 88.72% exact-max / 0.00324 Teq mean loss (p95 = 0.0065) on `val_clean_ood`, and is strictly conservative (underestimate-only, zero spire risk).
+  2. **Board-only `--all7` protocol + flat open-addressed `BoardKey` dedup + double-buffered CPU/MPS overlap:** Because `conv_row_tx` computes all 7 piece heads in a single forward pass, returning (B, 7) over `--all7` and overlapping 10-thread CPU move-gen/pre-filtering with MPS inference hid 100% of CPU time (~7–8 minutes saved).
+  3. **MPS `bf16` autocast (`eval_server.py --bf16`):** 1.53× speedup (37.9k → 58.7k boards/s on 1% slice); 16,384 × 7 slot parity check vs `fp32` showed 100% `is_term` agreement, mean diff +0.0036 Teq, MAE 0.0105 Teq, p99 0.0314 Teq, max 0.0438 Teq, zero NaNs, zero overflows.
+- **Reviewer Sign-Off (3 parallel reviewers + 1 fresh redesign reviewer):** Audited `prescore_nnb_bestout.cpp`, `solve_nnb_from_bestout.cpp`, and `eval_server.py` against [tablebase_hard_rules.md](../tablebase_hard_rules.md). Key fixes landed prior to launch: guaranteed immediate line-clear lower bound (`bestZeroContQ >= REWARD_NORM_TETRIS[lc]`) across all OUT moves, `proxyRaw` tie-breaking for zero-clamped tall stacks, `write_all` loop on unbuffered `proc.stdin`, hard abort on `NaN`/`Inf` or `TERMINAL_MAX_PAYOFF` overflow, 56-byte `SRNBO001` header including `discountMode`, reloaded `float32` Soft-MC verification with two-pass variance and `NaN`/`+inf` `z`-score guards, and a HIGH dangling-reference fix (`nextCnt` capture-by-value in `prepThread`) caught by the fresh redesign reviewer.
+
+#### 7.2 Spatial Boundary Model Calibration (`conv_row_tx_r3_unified`)
+- Warm-polished `conv_row_tx_r3_dig_best.pt` (671k) for 8 epochs on `train_r3_2ply_30k.bin` + `train_clean_ood.bin` (44,000 decisions / 989,050 moves, value-focused `vw = 4.0, rw = 1.0, huber = 0.20, lr = 4e-4`, 14.0m in `task-729`).
+- **Audit results (`conv_row_tx_r3_unified_best.pt`, `OOD_PASS = 1`):**
+  - `val_r3_2ply_2k`: Qreg 0.0037 (T1 0.0028, T2 0.0036, T3 0.0051), Top-1 89.10%, severe blunders 0.00%, MAE 0.0642, bias −0.0059, Messy p95 +0.1276, p99 +0.2796.
+  - `val_clean_ood`: inTB (n = 7,949) MAE 0.0755, bias +0.0111, p95 +0.2239; term (n = 51) MAE 0.0054, p95 +0.0107; **outAlive (n = 50,615) MAE 0.1516, bias +0.0104, p95 +0.4300**.
+  - OOD probes: empty = 6.397 (< E_target = 6.519, strictly satisfying E_bound − m ≤ E_target for all m ≥ 0), H14 = 0.041, H16 = −0.025, H18 = −0.024, spire_H18 = 0.071 (`mono_clean = 1, dead_cap = 1, messy_ok = 1`).
+
+#### 7.3 Full 5M Pre-Score & Multi-Margin Stationary MPI Solves (`task-823`, 55.65m total)
+- **Stage 1 (`prescore_nnb_bestout` + `eval_server.py --all7 --bf16 --chunk=32768 --top-k=5`):** Scored all 5,000,000 boards (154,378,560 unique OUT boards, 30.9/TB, 1.13× chunk dedup) in **46.2 minutes** (1,804 TB/s, 56,248 MPS boards/s, zero NaNs, zero overflows), simultaneously writing 6 `SRNBO001` files (m = 0.15, 0.20, 0.25, 0.30, 0.40, 0.50) in one pass.
+- **Stage 2 (`solve_nnb_from_bestout`, warm-started from `tb_g975r5`, 10 threads, 4,000-game Soft-MC):** Every margin converged in 6–8 outer iterations (96–126s each) and passed **all** hard-rule health gates with clean 0-hole right-well `maxVBoard` and **higher Soft-MC steps than `tb_g975r5` (40.4)**:
+
+| Tablebase | Margin m | Outer / Inner | Time | E[V(0)] | maxV | `maxVBoard` | Residual | Soft-MC (4,000g) | Soft-MC Steps |
+|---|---:|---|---:|---:|---:|---|---:|---|---:|
+| *Ref: `tb_g975r5`* | *`bigfracB`* | — | — | *6.519* | — | *0 holes* | — | *PASS* | *40.4* |
+| `tb_spatial_r1_m400` | 0.400 | 7 / 232 | 112.7s | 6.386587 | 6.7787 | H=8, 0 holes, [8,7,7,7,7,6,6,6,6,0] | 8.57e-7 | 6.374 ± 0.011 (z = 1.15 PASS) | 44.03 |
+| **`tb_spatial_r1_m300`** | **0.300** | 7 / 217 | 112.5s | **6.463891** | 6.8451 | H=8, 0 holes, [8,7,7,7,7,6,6,6,6,0] | 5.19e-7 | 6.450 ± 0.010 (z = 1.31 PASS) | **43.12** |
+| **`tb_spatial_r1_m250`** | **0.250** | 6 / 118 | 96.3s | **6.502702** | 6.8785 | H=8, 0 holes, [8,7,7,7,7,6,6,6,6,0] | 5.68e-7 | 6.495 ± 0.010 (z = 0.77 PASS) | **43.23** |
+| `tb_spatial_r1_m200` | 0.200 | 7 / 210 | 112.2s | 6.541599 | 6.9120 | H=8, 0 holes, [8,7,7,7,7,6,6,6,6,0] | 1.09e-6 | 6.535 ± 0.010 (z = 0.62 PASS) | 42.87 |
+| `tb_spatial_r1_m150` | 0.150 | 8 / 252 | 126.4s | 6.580635 | 6.9457 | H=8, 0 holes, [8,7,7,7,7,6,6,6,6,0] | 3.45e-7 | 6.576 ± 0.010 (z = 0.42 PASS) | 42.64 |
+
+#### 7.4 Paired 2,000-Game Margin Sweep & 5,000-Game Confirmation (Seed 30,000,000, `fp32`)
+
+| Tablebase | Runtime Mode & Model | Games | Score ± SE | Median | Goal% | TRT | TB Hit | avgMaxH | emp975 | Adjusted |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| *`tb_g975r5` (baseline)* | *2-tier `r3_dig` (m = 0.05)* | *2,000* | *554,915 ± 1,575* | *562,780* | ***97.15%*** | *70.37%* | *84.23%* | *7.93* | *7.3673* | ***992,090*** |
+| `tb_spatial_r1_m400` | 2-tier `r3_dig` (m = 0.05) | 2,000 | 552,321 ± 1,607 | 561,640 | 96.75% | 70.15% | 77.90% | 8.11 | 7.3420 | 987,696 |
+| `tb_spatial_r1_m300` | 2-tier `r3_dig` (m = 0.05) | 2,000 | **556,156 ± 1,674** | 564,680 | 96.50% | **70.88%** | 82.99% | 7.99 | **7.3983** | 990,406 |
+| `tb_spatial_r1_m250` | 2-tier `r3_dig` (m = 0.05) | 2,000 | 555,524 ± 1,692 | **565,440** | 96.80% | 70.79% | 84.04% | 7.96 | 7.3854 | 991,124 |
+| `tb_spatial_r1_m200` | 2-tier `r3_dig` (m = 0.05) | 2,000 | 554,882 ± 1,701 | 563,920 | 96.70% | 70.68% | 84.34% | 7.97 | 7.3711 | 990,032 |
+| `tb_spatial_r1_m150` | 2-tier `r3_dig` (m = 0.05) | 2,000 | 553,406 ± 1,718 | 562,400 | 96.80% | 70.43% | 84.54% | 7.96 | 7.3475 | 989,006 |
+| `tb_spatial_r1_m250` | full-hybrid `r3_unified` (m = 0.05) | 2,000 | 554,923 ± 1,836 | **566,580** | 96.15% | **70.95%** | 79.87% | 8.11 | **7.3983** | 987,598 |
+| `tb_spatial_r1_m250` | full-hybrid `r3_unified` (m = 0.15) | 2,000 | 553,143 ± 1,867 | 565,060 | 95.95% | 70.69% | 83.46% | 8.00 | 7.3523 | 984,918 |
+| `tb_spatial_r1_m250` | 2-tier `r3_dig` (m = 0.10) | 2,000 | 554,257 ± 1,666 | 563,540 | 96.65% | 70.53% | 84.65% | 7.95 | 7.3627 | 989,182 |
+| `tb_spatial_r1_m250` | 2-tier `r3_dig` (m = 0.15) | 2,000 | 553,096 ± 1,687 | 562,780 | 96.95% | 70.34% | 84.81% | 7.94 | 7.3359 | 989,371 |
+| *`tb_g975r5` (baseline)* | *2-tier `r3_dig` (m = 0.05)* | ***5,000*** | *553,542 ± 998* | *562,400* | *97.08%* | *70.16%* | *84.2%* | *7.93* | *7.3520* | *990,402* |
+| *`tb_g975r5` (baseline)* | *2-tier `large_p16_r3_dig` (m = 0.05)* | ***5,000*** | *553,084 ± 1,009* | *562,020* | ***97.48%*** | *70.09%* | *84.2%* | *7.93* | *7.3535* | ***991,744*** |
+| **`tb_spatial_r1_m300`** | **2-tier `r3_dig` (m = 0.05)** | **5,000** | **554,131 ± 1,086** | **563,540** | 96.56% | **70.62%** | 82.69% | 8.01 | **7.3799** | 988,651 |
+| **`tb_spatial_r1_m250`** | **2-tier `r3_dig` (m = 0.05)** | **5,000** | 554,038 ± 1,082 | **563,540** | 96.70% | 70.55% | 83.75% | 7.99 | 7.3679 | 989,188 |
+| **`tb_spatial_r1_m250`** | **2-tier `large_p16_r3_dig` (m = 0.05)** | **5,000** | **554,279 ± 1,096** | **563,540** | 96.48% | **70.66%** | 83.87% | 7.99 | **7.3729** | 988,439 |
+
+**Phase 7 Key Takeaways & Root-Cause Diagnosis:**
+1. **The spatial-boundary TB pipeline works end-to-end and set new all-time 5,000-game 1-ply Mean Score, Median, TRT%, and emp975 records:** All 5 margins converged cleanly in under 2 minutes each with 0-hole `maxVBoard` and healthy Soft-MC (steps = 42.6–44.0 vs 40.4 baseline). On 5,000 paired games, `tb_spatial_r1_m300` / `m250` beat `tb_g975r5` on **exact Bellman return (emp975: 7.3799 vs 7.3520, +0.0279 Teq)**, **Mean Score (554,279 / 554,131 vs 553,084 / 553,542, +589 to +1,195)**, **Median (563,540 vs 562,400, +1,140)**, and **TRT% (70.66% vs 70.09%, +0.57pp)**.
+2. **Why Goal% dipped −0.38 to −1.00pp (pulling Adjusted down by −1.2k to −3.3k):** Two clear, separable mechanisms:
+   - **Clean-OUT boundary noise in `conv_row_tx_r3_unified`:** Because `r3_unified` only trained on 10,000 clean boards (`val_clean` outAlive MAE = 0.1516, p95 = +0.4300) vs `mixedpolish` (5,000,000 TB boards, MAE ~0.04), scoring clean 0-hole OUT boards with `r3_unified` added noise on tall right-well transitions — directly confirmed by full-hybrid losing −0.65pp Goal / −3,526 Adjusted vs two-tier on the exact same `tb_spatial_r1_m250`.
+   - **γ = 0.975 horizon mismatch once the `bigfracB` blindfold comes off:** Under `tb_g975r5`, `bigfracB`'s −0.90 Teq pessimism on messy boards acted as an accidental risk-aversion penalty (keeping avgMaxH = 7.93 and boosting Goal%). Once the 5M TB knows its spatial agent can actually dig, γ = 0.975 PerLine (effective horizon ~40 lines, far shorter than the 130-line Level 18→19 goal) rationally stacks higher (avgMaxH = 7.99–8.01) to harvest **+0.57pp TRT and +0.028 emp975** at the cost of −0.5pp survival.
+3. **Outcome & Follow-Up:** Replaced by the architectural simplification and direct 0-hole TB clean stream in Phase 8 below.
+
+---
+
+### Phase 8 — Direct Clean-TB Joint Training, Master → Student Architecture, & Naming Convention (2026-12-18)
+
+#### 8.1 Direct 0-Hole TB Clean Stream & `conv_row_M_universal_v0-2` Pilot
+To eliminate the clean-OUT noise seen in Phase 7 without relying on `mixedpolish`, we built `extract_clean_tb_boards.cpp` (format `SRCTB001`, 72 bytes/board) and wired a height-stratified direct clean-TB stream into `train_eval.py`:
+- **Clean pool (`clean_tb_r5_0h.bin`, 223 MB):** Extracted **3,250,994 strictly 0-hole boards** from `tb_g975r5` (excluding all 175,560 root + child board shapes from `val_clean_ood.bin`, `val_r3_2ply_2k.bin`, `val_r2_2ply_2k.bin`, `val_crn1k_m128_h40.bin`, and canonical OOD probes). Strictly filtering to 0 holes avoids re-injecting `bigfracB`'s −0.90 Teq pessimism on holed TB boards, while capturing over **1.04M tall clean stacks at H = 10–15** (H10 = 410k, H11 = 290k, H12 = 210k, H13 = 97k, H14 = 29k, H15 = 3k).
+- **Code review catch (HIGH):** Independent review caught that `ConvRowTransformer.stem` uses two `BatchNorm2d` layers, so running dig and clean boards in two separate gradient-accumulation passes would corrupt running statistics across domains. Fixed by concatenating dig and clean TB rows into a **single mixed forward pass** per optimizer step.
+- **Pilot run (`conv_row_M_universal_v0-2`, 671k, `task-936`, 23.3 min):** Trained 10 epochs (300k/ep fresh 0-hole TB boards with clean TB weight 3.0, height alpha 0.5 + 30k R3 digs + 14k `train_clean_ood.bin`, `OOD_PASS = 1`).
+- **Diagnostic & paired gameplay results (seed 30,000,000, `task-946`, 9.3 min):**
+  - **Clean calibration jump (`val_clean_ood` breakdown):** Unseen 0-hole in-TB (n = 5,876) MAE dropped **0.0606 → 0.0480** (−21%) and p95 dropped **+0.1317 → +0.0874** (−34%, virtually matching `mixedpolish`'s +0.0841). Unseen 0-hole out-of-TB alive (n = 3,496) positive tail p95 dropped **+0.2532 → +0.1686** (−33%).
+  - **`mixedpolish` no longer needed on the same net (2,000g on `tb_g975r5`):** Full-hybrid (no `mixedpolish`) scored **552,582 ± 1,641 / 97.00% Goal / 989,082 Adjusted**, beating two-tier (with `mixedpolish`) on the exact same net (551,897 ± 1,605 / 97.10% Goal / 988,847 Adjusted).
+  - **Standalone zero-TB survival jump (500g, 0% TB):** **544,411 ± 2,853 / 97.60% Goal / 983,611 Adjusted** (+1.20pp Goal and +5,225 Adjusted over 671k `r2_unified`'s 96.40% / 978,386).
+  - **Capacity / weight trade-off at 671k:** Heavy clean value weight (clean TB weight 3.0, child value weight 4.0) vs light rank weight 1.0 softened 671k messy dig Q-regret from **0.0035 → 0.0050** (Top-1 89.60% → 87.45%), so `conv_row_M_universal_v0-2` still trailed pure `conv_row_M_digonly_v0` + `mixedpolish` on `tb_g975r5` (552.6k / 989.1k Adj vs 554.9k / 992.1k Adj on 2,000g).
+
+#### 8.2 Architectural Decisions Going Forward
+To avoid the operational complexity and cross-model scale seams of a 3-specialist system (TB + C++ `mixedpolish` + Spatial dig), we are standardizing on a **2-model Master → Distilled Student architecture** and retiring `mixedpolish`:
+1. **Standard architecture (`conv_row` = `ConvRowTransformer` with 16 spatial planes):** Works strongly on both messy digs and clean boards — the 2D conv stem + column-preserving row projection capture horizontal surface shape, while row-wise self-attention across rows 0..19 captures vertical stack height, well depth, spawn-ceiling distance, and 4-row Tetris drops in one hop. It beat `tetris_resnet`, `conv_axial`, `resnet_row_tx`, and `p16_glob` on both accuracy and throughput, and already reaches 97.6% Goal standalone with zero TB.
+2. **Master unified net (`L`, 2.04M params):** One single unified spatial network handles both clean and messy play, trained jointly on direct 0-hole TB boards (from the 3.25M pool) + exact 2-ply messy dig decisions + 4k danger/tall-slab OOD (dropping the noisy 10k clean CRN decisions) with balanced value/rank weights (clean TB weight 1.5, child value weight 3.0, rank weight 1.5). Using 2.04M eliminates the 671k capacity pinch while keeping one clean training loop whenever iterating γ or TB rounds.
+3. **Fast distilled student (`S`, ~200–350k params / ~3–3.6M MACs):** Distilled directly from the Master's noise-free 7-head outputs (~5–10 min) across clean TB + messy dig + OOD boards. Runs ~2× faster than 671k on M5 MPS `bf16` (107k–130k boards/s → **~19–23 min** for a full 5M TB pre-score) and serves as the eventual target for zero-dependency C++ Accelerate/NEON deployment. *(The legacy `bigfracB` C++ net remains only as a frozen top-5 pre-filter inside `prescore_nnb_bestout`, never needing retraining.)*
+4. **Test γ = 0.975 first with a clean-calibrated spatial boundary:** Before testing higher γ, re-solve the 5M TB at γ = 0.975 using the clean-calibrated distilled student to test directly whether eliminating Phase 7's clean-OUT noise lets γ = 0.975 sustain both higher TRT% and 97.5%+ Goal%.
+
+#### 8.3 Model Naming Convention
+All new spatial checkpoints use a single flat, readable convention:
+
+**`conv_row_<S|M|L>_<digonly|universal>_v<N[-sub]>.pt`**
+
+- **Stem:** `conv_row` (16-plane `ConvRowTransformer` is the default; only add an architecture suffix if testing a brand-new architecture family).
+- **Size:** `S` = distilled compact student (~200–350k), `M` = 671k (d = 128, 4 layers), `L` = 2.04M (d = 192, 6 layers).
+- **Dataset mix:** `digonly` (messy digs + 4k danger/OOD) or `universal` (clean TB + messy digs + OOD).
+- **Version:** `v0`, `v1`, `v2`, ... with optional sub-versions `v1-1`, `v1-2` for variants/sub-rounds.
+- **No training-artifact suffixes:** Promoted model filenames never carry `warm`, `cold`, `best`, or `last`.
+
+**Mapping of Active Historical Champions to New Names:**
+
+| Canonical Name | Historical Filename | Role / Best Result (seed 30,000,000) |
+|---|---|---|
+| `conv_row_L_digonly_v0` | `conv_row_tx_large_p16_r3_dig_best.pt` | Current 1-ply hybrid champion (553,084 / 97.48% Goal / 991,744 Adj on `tb_g975r5`, 5,000g) |
+| `conv_row_M_digonly_v0` | `conv_row_tx_r3_dig_best.pt` | Current 2-ply champion (565,408 / 98.60% Goal / 1,009,108 Adj on `tb_g975r5`, 500g) |
+| `conv_row_L_universal_v0` | `conv_row_tx_large_p16_r2_unified_best.pt` | Current standalone zero-TB champion (550,523 / 97.20% Goal / 987,923 Adj, 500g; 10k clean) |
+| `conv_row_M_universal_v0-1` | `conv_row_tx_r3_unified_best.pt` | Phase 7 5M TB boundary net (10k clean) |
+| `conv_row_M_universal_v0-2` | `conv_row_tx_r3_unified_v2_last.pt` | Phase 8 3.25M clean-pool pilot (97.60% standalone Goal; beat `mixedpolish` in full-hybrid) |
+
+#### 8.4 `conv_row_L_universal_v1` Master Results (`task-987`, 64.1 min)
+Trained `conv_row_L_universal_v1.pt` (2.04M params, warm-started from `conv_row_L_digonly_v0`, 10 epochs on 30k Round-3 messy digs + 4k danger/OOD + 250k/ep fresh 0-hole TB boards from `clean_tb_r5_0h.bin`, balanced weights: clean TB 1.5, child value 3.0, rank 1.5, single mixed BN pass):
+- **Offline calibration & OOD (`OOD_PASS = 1`):**
+  - Unseen 0-hole in-TB (n = 5,876): **MAE 0.0408, bias +0.0008, p95 +0.0948** (essentially matching `mixedpolish`'s 0.0361 / +0.0841 with a single spatial net).
+  - Unseen 0-hole out-of-TB (n = 3,496): **p95 +0.1603** (−37% vs Phase 7's +0.2532).
+  - Terminal (n = 51): **MAE 0.0046, p95 +0.0093**; OOD probes: empty 6.461 (< E_target 6.519), **spire_H18 = 0.011** (`mono_clean = 1, dead_cap = 1, messy_ok = 1`).
+  - Messy dig (`val_r3_2ply_2k`): Q-regret **0.0047** (improving monotonically to epoch 10), Top-1 **87.85%**, severe blunders **0.00%**, MAE 0.0757, bias −0.0123, Messy p95 +0.1681.
+- **Paired Gameplay on `tb_g975r5` (seed 30,000,000, `fp32`, 1-ply):**
+  - **2,000g full-hybrid (NO `mixedpolish`):** **556,355 ± 1,526 | med 562,780 | 97.60% Goal | 70.46% TRT | emp975 7.3691 | 995,555 Adjusted** — beating our prior two-tier `conv_row_M_digonly_v0` + `mixedpolish` baseline (554,915 / 97.15% Goal / 992,090 Adjusted) by **+1,440 score, +0.45pp Goal, +0.09pp TRT, and +3,465 Adjusted** on the exact same 2,000 games, officially retiring `mixedpolish`!
+  - **500g standalone zero-TB (0% TB):** 547,091 ± 3,145 | med 559,360 | 96.80% Goal | 69.22% TRT | 982,691 Adjusted (within ~1 SE of `conv_row_L_universal_v0`'s 550.5k / 97.20% Goal).
+
+#### 8.5 Phase 8 Checklist
+- [x] Build `extract_clean_tb_boards.cpp` (`SRCTB001`) and extract 3.25M strictly val-disjoint 0-hole boards from `tb_g975r5`.
+- [x] Wire single-mixed-BN direct clean-TB stream into `train_eval.py` and validate on `conv_row_M_universal_v0-2` (code-reviewed).
+- [x] Add `--save-name` / `--save-policy` support to `train_eval.py` so promoted checkpoints write directly to `conv_row_<S|M|L>_<digonly|universal>_v<N>.pt`.
+- [x] Train and audit **`conv_row_L_universal_v1`** (2.04M Master, `OOD_PASS = 1`, unseen 0-hole in-TB MAE 0.0408 / bias +0.0008, `spire_H18 = 0.011`).
+- [x] Benchmark **`conv_row_L_universal_v1`** in paired full-hybrid (**556,355 / 97.60% Goal / 995,555 Adjusted — retires `mixedpolish`!**) and standalone zero-TB play.
+- [ ] Build 7-head Master → Student distillation harness and distill **`conv_row_S_universal_v1`** (~3–3.6M MACs, ~107k–130k/s `bf16`).
+- [ ] Re-solve 5M `r5core` TB at γ = 0.975 using **`conv_row_S_universal_v1`** (~20–23 min) and run paired 5,000g 1-ply + 500g 2-ply confirmation against `tb_g975r5`.
+- [ ] Port **`conv_row_S_universal_v1`** to zero-dependency C++ Accelerate/NEON for live play and fast native `solve_20row`.

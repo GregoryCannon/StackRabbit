@@ -14,10 +14,14 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from data import (
+    OUT_OF_TB_MOVE_FLAG_IN_TB,
     OUT_OF_TB_MOVE_FLAG_SUPERVISED,
     OUT_OF_TB_MOVE_FLAG_TERMINAL,
     BoardFeatureExtractor,
+    SrCtb001Dataset,
     SrDigT02Dataset,
+    concat_srdigt02,
+    load_srctb001,
     load_srdigt02,
     load_tinydasnet,
 )
@@ -38,7 +42,7 @@ def extract_model_inputs(
     if input_kind == "planes16":
         return fe.extract_spatial_planes_v2(rows_i32)
     if input_kind == "planes16_glob":
-        return (fe.extract_spatial_planes_v2(rows_i32), fe.extract_global_vec(rows_i32))
+        return fe.extract_planes16_and_glob(rows_i32)
     raise ValueError(f"Unknown input_kind: {input_kind}")
 
 
@@ -94,12 +98,12 @@ def evaluate_model(
     err = pred_v - val_ds.mv_cont_bellman
     sup_err = err[sup]
     messy_sup_err = err[sup & messy_mask]
-    cont_mae = float(np.mean(np.abs(sup_err)))
-    cont_bias = float(np.mean(sup_err))
-    messy_mae = float(np.mean(np.abs(messy_sup_err)))
-    messy_bias = float(np.mean(messy_sup_err))
-    messy_p95 = float(np.percentile(messy_sup_err, 95))
-    messy_p99 = float(np.percentile(messy_sup_err, 99))
+    cont_mae = float(np.mean(np.abs(sup_err))) if sup_err.size > 0 else 0.0
+    cont_bias = float(np.mean(sup_err)) if sup_err.size > 0 else 0.0
+    messy_mae = float(np.mean(np.abs(messy_sup_err))) if messy_sup_err.size > 0 else 0.0
+    messy_bias = float(np.mean(messy_sup_err)) if messy_sup_err.size > 0 else 0.0
+    messy_p95 = float(np.percentile(messy_sup_err, 95)) if messy_sup_err.size > 0 else 0.0
+    messy_p99 = float(np.percentile(messy_sup_err, 99)) if messy_sup_err.size > 0 else 0.0
 
     # Runtime-exact Q (terminal moves clamped to 0.0) & Raw Q
     is_term = (val_ds.mv_flags & OUT_OF_TB_MOVE_FLAG_TERMINAL) != 0
@@ -163,6 +167,60 @@ def evaluate_model(
     return metrics
 
 
+@torch.no_grad()
+def evaluate_clean_srdigt02(
+    model: nn.Module,
+    fe: BoardFeatureExtractor,
+    clean_val_ds: SrDigT02Dataset,
+    device: torch.device,
+    batch_moves: int = 4096,
+    use_bf16: bool = False,
+) -> dict:
+    model.eval()
+    M = clean_val_ds.total_moves
+    pred_v = np.empty(M, dtype=np.float32)
+    for start in range(0, M, batch_moves):
+        end = min(M, start + batch_moves)
+        rows = torch.from_numpy(clean_val_ds.mv_after_rows[start:end].astype(np.int32)).to(device)
+        cur_p = torch.from_numpy(clean_val_ds.mv_cur_piece[start:end]).to(device)
+        inp = extract_model_inputs(fe, rows, model.input_kind)
+        if use_bf16 and device.type == "mps":
+            with torch.autocast("mps", dtype=torch.bfloat16):
+                out = model(inp)
+        else:
+            out = model(inp)
+        pred_v[start:end] = out.float().gather(1, cur_p.unsqueeze(1)).squeeze(1).cpu().numpy()
+    if device.type == "mps":
+        torch.mps.synchronize()
+    sup = (clean_val_ds.mv_flags & OUT_OF_TB_MOVE_FLAG_SUPERVISED) != 0
+    in_tb = sup & ((clean_val_ds.mv_flags & OUT_OF_TB_MOVE_FLAG_IN_TB) != 0)
+    is_term = sup & ((clean_val_ds.mv_flags & OUT_OF_TB_MOVE_FLAG_TERMINAL) != 0)
+    out_alive = sup & (~in_tb) & (~is_term)
+    err = pred_v - clean_val_ds.mv_cont_bellman
+    return {
+        "clean_intb_mae": float(np.mean(np.abs(err[in_tb]))) if in_tb.any() else 0.0,
+        "clean_out_mae": float(np.mean(np.abs(err[out_alive]))) if out_alive.any() else 0.0,
+        "clean_out_p95": float(np.percentile(err[out_alive], 95)) if out_alive.any() else 0.0,
+        "clean_term_mae": float(np.mean(np.abs(err[is_term]))) if is_term.any() else 0.0,
+    }
+
+
+def build_height_stratified_probs(max_h: np.ndarray, alpha: float, min_bucket_floor: float = 1000.0) -> np.ndarray:
+    """Computes per-board sampling probabilities proportional to max(count(h), floor)^(-alpha)."""
+    N = len(max_h)
+    if N == 0:
+        return np.empty(0, dtype=np.float64)
+    if alpha <= 0.0:
+        return np.full(N, 1.0 / N, dtype=np.float64)
+    counts = np.bincount(max_h, minlength=21).astype(np.float64)
+    bucket_w = np.where(counts > 0, np.maximum(counts, min_bucket_floor) ** (-alpha), 0.0)
+    w = bucket_w[max_h]
+    w_sum = float(w.sum())
+    if w_sum <= 0.0:
+        return np.full(N, 1.0 / N, dtype=np.float64)
+    return w / w_sum
+
+
 def make_decision_batches(
     ds: SrDigT02Dataset, batch_decisions: int, rng: np.random.Generator
 ) -> list[tuple[np.ndarray, np.ndarray, np.ndarray]]:
@@ -187,7 +245,7 @@ def make_decision_batches(
             dec_pos[pos : pos + c] = b
             slot_pos[pos : pos + c] = np.arange(c, dtype=np.int64)
             pos += c
-        batches.append((mv_idx, dec_pos, slot_pos, d_cnt))
+        batches.append((mv_idx, dec_pos, slot_pos, d_cnt, d_idx))
     return batches
 
 
@@ -210,6 +268,13 @@ def train_model(
     save_dir: Path,
     init_ckpt: str = "",
     run_tag: str = "",
+    save_name: str = "",
+    save_policy: str = "best_qreg",
+    clean_tb_ds: SrCtb001Dataset | None = None,
+    clean_tb_per_epoch: int = 0,
+    clean_tb_weight: float = 2.5,
+    clean_tb_height_alpha: float = 0.5,
+    val_clean_ds: SrDigT02Dataset | None = None,
 ) -> dict:
     torch.manual_seed(seed)
     np.random.seed(seed)
@@ -222,6 +287,7 @@ def train_model(
         src_sd = ckpt["state_dict"]
         dst_sd = model.state_dict()
         loaded_exact, loaded_partial, skipped = 0, 0, 0
+        partial_allowlist = {"stem.0.weight", "row_pos", "fc.weight"}
         for k, v in src_sd.items():
             if k not in dst_sd:
                 skipped += 1
@@ -229,8 +295,12 @@ def train_model(
             if dst_sd[k].shape == v.shape:
                 dst_sd[k].copy_(v)
                 loaded_exact += 1
-            elif dst_sd[k].ndim == v.ndim and all(d >= s for d, s in zip(dst_sd[k].shape, v.shape)):
-                # Zero-padded channel/token expansion (e.g., 12 -> 16 input planes, 20 -> 21 tokens)
+            elif (
+                k in partial_allowlist
+                and dst_sd[k].ndim == v.ndim
+                and all(d >= s for d, s in zip(dst_sd[k].shape, v.shape))
+            ):
+                # Safe zero-padded expansion for 12 -> 16 input planes and 20 -> 21 tokens only
                 dst_sd[k].zero_()
                 slices = tuple(slice(0, s) for s in v.shape)
                 dst_sd[k][slices].copy_(v)
@@ -242,7 +312,8 @@ def train_model(
             f"Loaded warm init from {init_ckpt} (exact={loaded_exact}, partial={loaded_partial}, skipped={skipped})",
             flush=True,
         )
-    save_stem = f"{model_name}_{run_tag}" if run_tag else model_name
+    save_stem = save_name if save_name else (f"{model_name}_{run_tag}" if run_tag else model_name)
+    single_ckpt_path = (save_dir / f"{save_name}.pt") if save_name else None
 
     # Profile params & MACs
     sample_rows = torch.from_numpy(val_ds.mv_after_rows[:16].astype(np.int32)).to(device)
@@ -271,6 +342,31 @@ def train_model(
     all_cont = train_ds.mv_cont_bellman
     all_q = train_ds.mv_q_bellman
     all_sup = ((train_ds.mv_flags & OUT_OF_TB_MOVE_FLAG_SUPERVISED) != 0).astype(np.float32)
+    all_dec_rank_en = (train_ds.dec_reserved0 == 0).astype(np.float32)
+
+    tb_probs = None
+    tb_batch_size = 0
+    if (
+        clean_tb_ds is not None
+        and clean_tb_per_epoch > 0
+        and clean_tb_weight > 0.0
+        and clean_tb_ds.num_boards > 0
+    ):
+        assert clean_tb_ds.level == train_ds.level, (
+            f"Clean TB level mismatch: {clean_tb_ds.level} vs train_ds {train_ds.level}"
+        )
+        tb_probs = (
+            build_height_stratified_probs(clean_tb_ds.max_h, clean_tb_height_alpha)
+            if clean_tb_height_alpha > 0.0
+            else None
+        )
+        tb_batch_size = max(1, int(round(clean_tb_per_epoch / max(1, steps_per_epoch))))
+        print(
+            f"Clean TB stream: pool={clean_tb_ds.num_boards:,} boards (maxHoles={clean_tb_ds.max_holes}) | "
+            f"draws/ep={tb_batch_size * steps_per_epoch:,} ({tb_batch_size}/step) | "
+            f"weight={clean_tb_weight} | height_alpha={clean_tb_height_alpha} (single mixed BN pass)",
+            flush=True,
+        )
 
     inv_t = 1.0 / temperature
     best_regret = float("inf")
@@ -289,11 +385,25 @@ def train_model(
         model.train()
         t_ep = time.time()
         batches = make_decision_batches(train_ds, batch_decisions, rng)
+        tb_epoch_idx = None
+        if clean_tb_ds is not None and tb_batch_size > 0:
+            if tb_probs is not None:
+                tb_epoch_idx = rng.choice(
+                    clean_tb_ds.num_boards,
+                    size=len(batches) * tb_batch_size,
+                    replace=True,
+                    p=tb_probs,
+                )
+            else:
+                tb_epoch_idx = rng.integers(
+                    0, clean_tb_ds.num_boards, size=len(batches) * tb_batch_size
+                )
         ep_val_loss = 0.0
         ep_rank_loss = 0.0
+        ep_tb_loss = 0.0
         n_steps = 0
 
-        for mv_idx, dec_pos, slot_pos, d_cnt in batches:
+        for step_i, (mv_idx, dec_pos, slot_pos, d_cnt, d_idx) in enumerate(batches):
             B_dec = len(d_cnt)
             max_m = int(d_cnt.max())
 
@@ -304,19 +414,38 @@ def train_model(
             cont_b = torch.from_numpy(all_cont[mv_idx]).to(device)
             q_true_b = torch.from_numpy(all_q[mv_idx]).to(device)
             sup_b = torch.from_numpy(all_sup[mv_idx]).to(device)
+            dec_rank_en_t = torch.from_numpy(all_dec_rank_en[d_idx]).to(device)
             dec_pos_t = torch.from_numpy(dec_pos).to(device)
             slot_pos_t = torch.from_numpy(slot_pos).to(device)
 
-            inp = extract_model_inputs(fe, rows_b, model.input_kind)
+            m_dig = rows_b.shape[0]
+            tb_vals_b = None
+            if tb_epoch_idx is not None and clean_tb_ds is not None:
+                tb_idx = tb_epoch_idx[step_i * tb_batch_size : (step_i + 1) * tb_batch_size]
+                tb_rows_b = torch.from_numpy(clean_tb_ds.rows[tb_idx].astype(np.int32)).to(device)
+                tb_vals_b = torch.from_numpy(clean_tb_ds.vals[tb_idx]).to(device)
+                # Concatenate dig + clean TB rows into ONE mixed forward pass so BatchNorm2d
+                # sees true mixed clean+dig stats matching eval-time running statistics.
+                comb_rows = torch.cat([rows_b, tb_rows_b], dim=0)
+            else:
+                comb_rows = rows_b
+
+            inp = extract_model_inputs(fe, comb_rows, model.input_kind)
             optimizer.zero_grad(set_to_none=True)
 
             use_hlgauss = hasattr(model, "use_hlgauss") and model.use_hlgauss
             if use_bf16 and device.type == "mps":
                 with torch.autocast("mps", dtype=torch.bfloat16):
-                    out, logits = model.forward_with_logits(inp) if use_hlgauss else (model(inp), None)
+                    comb_out, comb_logits = (
+                        model.forward_with_logits(inp) if use_hlgauss else (model(inp), None)
+                    )
             else:
-                out, logits = model.forward_with_logits(inp) if use_hlgauss else (model(inp), None)
-            out = out.float()
+                comb_out, comb_logits = (
+                    model.forward_with_logits(inp) if use_hlgauss else (model(inp), None)
+                )
+            comb_out = comb_out.float()
+            out = comb_out[:m_dig]
+            logits = comb_logits[:m_dig] if comb_logits is not None else None
             pred_v = out.gather(1, cur_p_b.unsqueeze(1)).squeeze(1)
 
             # 1. Per-decision mean child value loss (HL-Gauss CE or Huber)
@@ -344,7 +473,7 @@ def train_model(
             valid_mask = true_q_pad > -1e8
             t_max = true_q_pad.max(dim=1).values
             t_min = torch.where(valid_mask, true_q_pad, torch.full_like(true_q_pad, 1e9)).min(dim=1).values
-            has_sig = (t_max > t_min + 1e-9).float()
+            has_sig = (t_max > t_min + 1e-9).float() * dec_rank_en_t
 
             p_true = F.softmax(true_q_pad * inv_t, dim=1)
             log_q = F.log_softmax(pred_q_pad * inv_t, dim=1)
@@ -353,6 +482,17 @@ def train_model(
             rank_loss = (ce_per_dec * has_sig).sum() / has_sig.sum().clamp(min=1.0)
 
             loss = child_val_weight * val_loss + rank_weight * rank_loss
+            if tb_vals_b is not None:
+                tb_out = comb_out[m_dig:]
+                if use_hlgauss:
+                    tb_logits_f = comb_logits[m_dig:].float().reshape(-1, comb_logits.shape[-1])
+                    tb_tgt = model.head.target_probs(tb_vals_b.reshape(-1))
+                    tb_loss = -(tb_tgt * F.log_softmax(tb_logits_f, dim=-1)).sum(dim=-1).mean()
+                else:
+                    tb_loss = F.huber_loss(tb_out, tb_vals_b, delta=huber_delta)
+                loss = loss + clean_tb_weight * tb_loss
+                ep_tb_loss += float(tb_loss.item())
+
             loss.backward()
             torch.nn.utils.clip_grad_norm_(model.parameters(), 2.0)
             optimizer.step()
@@ -368,12 +508,19 @@ def train_model(
 
         # Evaluate every epoch (or on final)
         val_m = evaluate_model(model, fe, val_ds, messy_mask, device, use_bf16=use_bf16)
+        clean_m = (
+            evaluate_clean_srdigt02(model, fe, val_clean_ds, device, use_bf16=use_bf16)
+            if val_clean_ds is not None
+            else {}
+        )
         row = {
             "epoch": ep,
             "ep_sec": round(ep_sec, 1),
             "train_val_loss": round(ep_val_loss / n_steps, 5),
             "train_rank_loss": round(ep_rank_loss / n_steps, 5),
+            "train_tb_loss": round(ep_tb_loss / n_steps, 5),
             **val_m,
+            **clean_m,
         }
         history.append(row)
 
@@ -381,21 +528,53 @@ def train_model(
         if val_m["mean_q_regret"] < best_regret:
             best_regret = val_m["mean_q_regret"]
             best_metrics = dict(val_m)
+            best_metrics.update(clean_m)
             best_epoch = ep
             improved = " *BEST*"
-            torch.save(
-                {"model_name": model_name, "state_dict": model.state_dict(), "metrics": best_metrics, "epoch": ep},
-                save_dir / f"{save_stem}_best.pt",
-            )
+            if single_ckpt_path is None:
+                tmp_ckpt = save_dir / f"{save_stem}_best.pt.tmp"
+                torch.save(
+                    {"model_name": model_name, "state_dict": model.state_dict(), "metrics": best_metrics, "epoch": ep},
+                    tmp_ckpt,
+                )
+                tmp_ckpt.replace(save_dir / f"{save_stem}_best.pt")
+            elif save_policy == "best_qreg":
+                tmp_ckpt = save_dir / f"{save_name}.pt.tmp"
+                torch.save(
+                    {"model_name": model_name, "state_dict": model.state_dict(), "metrics": best_metrics, "epoch": ep},
+                    tmp_ckpt,
+                )
+                tmp_ckpt.replace(single_ckpt_path)
 
+        clean_str = (
+            f" | inTB={clean_m['clean_intb_mae']:.4f} outCln={clean_m['clean_out_mae']:.4f}"
+            if clean_m
+            else ""
+        )
         print(
             f"  ep {ep:2d}/{epochs} ({ep_sec:5.1f}s) | "
-            f"Qreg={val_m['mean_q_regret']:.4f} (T1={val_m['t1_q_regret']:.4f} "
-            f"T2={val_m['t2_q_regret']:.4f} T3={val_m['t3_q_regret']:.4f}) | "
+            f"Qreg={val_m['mean_q_regret']:.4f} (T1={val_m.get('t1_q_regret', 0.0):.4f} "
+            f"T2={val_m.get('t2_q_regret', 0.0):.4f} T3={val_m.get('t3_q_regret', 0.0):.4f}) | "
             f"top1={val_m['top1_acc']*100:5.2f}% | b>0.5={val_m['blunder_050']*100:5.2f}% | "
-            f"MAE={val_m['cont_mae']:.4f} p95={val_m['messy_p95']:+.4f}{improved}",
+            f"MAE={val_m['cont_mae']:.4f} p95={val_m['messy_p95']:+.4f}{clean_str}{improved}",
             flush=True,
         )
+
+    last_metrics = {**val_m, **clean_m} if epochs > 0 else {}
+    if single_ckpt_path is None:
+        tmp_last = save_dir / f"{save_stem}_last.pt.tmp"
+        torch.save(
+            {"model_name": model_name, "state_dict": model.state_dict(), "metrics": last_metrics, "epoch": epochs},
+            tmp_last,
+        )
+        tmp_last.replace(save_dir / f"{save_stem}_last.pt")
+    elif save_policy == "last":
+        tmp_ckpt = save_dir / f"{save_name}.pt.tmp"
+        torch.save(
+            {"model_name": model_name, "state_dict": model.state_dict(), "metrics": last_metrics, "epoch": epochs},
+            tmp_ckpt,
+        )
+        tmp_ckpt.replace(single_ckpt_path)
 
     total_sec = time.time() - t_train_start
     result = {
@@ -431,6 +610,22 @@ def main() -> None:
     parser.add_argument("--bf16", action="store_true")
     parser.add_argument("--init-ckpt", default="")
     parser.add_argument("--run-tag", default="")
+    parser.add_argument(
+        "--save-name",
+        default="",
+        help="Exact promoted checkpoint stem (writes <out-dir>/<save-name>.pt without _best/_last suffix)",
+    )
+    parser.add_argument(
+        "--save-policy",
+        choices=["best_qreg", "last"],
+        default="best_qreg",
+        help="Which epoch to promote to <save-name>.pt when --save-name is set",
+    )
+    parser.add_argument("--clean-tb-file", default="", help="Optional SRCTB001 clean TB board dataset")
+    parser.add_argument("--clean-tb-per-epoch", type=int, default=250000)
+    parser.add_argument("--clean-tb-weight", type=float, default=2.5)
+    parser.add_argument("--clean-tb-height-alpha", type=float, default=0.5)
+    parser.add_argument("--val-clean", default="", help="Optional SRDIGT02 clean val set for per-epoch logging")
     parser.add_argument("--out-dir", default="experimental/das_tablebase/data/l18_nnb/dig_arch_lab")
     args = parser.parse_args()
 
@@ -442,6 +637,8 @@ def main() -> None:
     val_ds = load_srdigt02(args.val)
     messy_mask = precompute_messy_mask(val_ds)
     print(f"Val: {val_ds.num_decisions} dec, {val_ds.total_moves} moves (messy={messy_mask.mean()*100:.1f}%)", flush=True)
+    val_clean_ds = load_srdigt02(args.val_clean) if args.val_clean else None
+    clean_tb_ds = load_srctb001(args.clean_tb_file) if args.clean_tb_file else None
 
     fe = BoardFeatureExtractor().to(device)
     summary = []
@@ -456,7 +653,7 @@ def main() -> None:
             met = evaluate_model(m, fe, val_ds, messy_mask, device, use_bf16=False)
             print(
                 f"[C++ Baseline] {label:16s} | Qreg={met['mean_q_regret']:.4f} "
-                f"(T1={met['t1_q_regret']:.4f} T2={met['t2_q_regret']:.4f} T3={met['t3_q_regret']:.4f}) | "
+                f"(T1={met.get('t1_q_regret', 0.0):.4f} T2={met.get('t2_q_regret', 0.0):.4f} T3={met.get('t3_q_regret', 0.0):.4f}) | "
                 f"top1={met['top1_acc']*100:5.2f}% | b>0.5={met['blunder_050']*100:5.2f}% | "
                 f"MAE={met['cont_mae']:.4f} bias={met['cont_bias']:+.4f} p95={met['messy_p95']:+.4f}",
                 flush=True,
@@ -473,9 +670,12 @@ def main() -> None:
             )
 
     model_list = [x.strip() for x in args.models.split(",") if x.strip()]
+    if args.save_name and len(model_list) != 1:
+        raise SystemExit(f"--save-name requires exactly 1 model in --models, got {len(model_list)}")
     if model_list:
-        train_ds = load_srdigt02(args.train)
-        print(f"Train: {train_ds.num_decisions} dec, {train_ds.total_moves} moves", flush=True)
+        train_paths = [p.strip() for p in args.train.split(",") if p.strip()]
+        train_ds = concat_srdigt02([load_srdigt02(p) for p in train_paths])
+        print(f"Train ({len(train_paths)} file(s)): {train_ds.num_decisions} dec, {train_ds.total_moves} moves", flush=True)
         for name in model_list:
             # Tiny MLP benefits from slightly higher LR; deeper models use args.lr
             use_lr = args.lr if name != "fv3_mlp" else max(args.lr, 2e-3)
@@ -498,6 +698,13 @@ def main() -> None:
                 save_dir=save_dir,
                 init_ckpt=args.init_ckpt,
                 run_tag=args.run_tag,
+                save_name=args.save_name,
+                save_policy=args.save_policy,
+                clean_tb_ds=clean_tb_ds,
+                clean_tb_per_epoch=args.clean_tb_per_epoch,
+                clean_tb_weight=args.clean_tb_weight,
+                clean_tb_height_alpha=args.clean_tb_height_alpha,
+                val_clean_ds=val_clean_ds,
             )
             summary.append(res)
 
@@ -513,8 +720,8 @@ def main() -> None:
         bm = row["best_metrics"]
         print(
             f"{row['model']:18s} | {row['params']:9,d} | {row['macs_per_board']:10,d} | "
-            f"{bm['mean_q_regret']:7.4f} | {bm['t1_q_regret']:6.4f} | {bm['t2_q_regret']:6.4f} | "
-            f"{bm['t3_q_regret']:6.4f} | {bm['top1_acc']*100:5.2f}% | {bm['blunder_050']*100:5.2f}% | "
+            f"{bm['mean_q_regret']:7.4f} | {bm.get('t1_q_regret', 0.0):6.4f} | {bm.get('t2_q_regret', 0.0):6.4f} | "
+            f"{bm.get('t3_q_regret', 0.0):6.4f} | {bm['top1_acc']*100:5.2f}% | {bm['blunder_050']*100:5.2f}% | "
             f"{bm['cont_mae']:6.4f} | {bm['messy_p95']:+7.4f}",
             flush=True,
         )

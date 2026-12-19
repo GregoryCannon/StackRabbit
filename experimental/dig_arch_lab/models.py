@@ -302,6 +302,9 @@ class ConvRowTransformer(nn.Module):
         num_layers: int = 4,
         use_hlgauss: bool = False,
         global_dim: int = 0,
+        hl_num_bins: int = 51,
+        hl_v_min: float = 0.0,
+        hl_v_max: float = 8.5,
     ) -> None:
         super().__init__()
         self.use_hlgauss = use_hlgauss
@@ -336,7 +339,11 @@ class ConvRowTransformer(nn.Module):
         self.out_norm = nn.LayerNorm(d_model)
         self.row_down = nn.Linear(d_model, 32)
         self.fc = nn.Linear(n_tokens * 32, 128)
-        self.head = HlGaussNnbHead(128) if use_hlgauss else FactoredNnbHead(128)
+        self.head = (
+            HlGaussNnbHead(128, num_bins=hl_num_bins, v_min=hl_v_min, v_max=hl_v_max)
+            if use_hlgauss
+            else FactoredNnbHead(128)
+        )
 
     def _encode_features(self, x) -> torch.Tensor:
         if self.global_dim > 0:
@@ -467,10 +474,35 @@ def build_model(name: str) -> nn.Module:
         return ConvRowTransformer(in_channels=12, stem_channels=32, d_model=128, nhead=4, ffn_dim=256, num_layers=4)
     if name == "conv_row_tx_hlgauss":
         return ConvRowTransformer(in_channels=12, stem_channels=32, d_model=128, nhead=4, ffn_dim=256, num_layers=4, use_hlgauss=True)
+    if name == "conv_row_tx_hlgauss_v2":
+        return ConvRowTransformer(
+            in_channels=12, stem_channels=32, d_model=128, nhead=4, ffn_dim=256, num_layers=4,
+            use_hlgauss=True, hl_num_bins=60, hl_v_min=-0.5, hl_v_max=9.5,
+        )
     if name == "conv_row_tx_p16_glob":
         return ConvRowTransformer(in_channels=16, stem_channels=32, d_model=128, nhead=4, ffn_dim=256, num_layers=4, global_dim=43)
+    if name == "conv_row_tx_p16_hlgauss":
+        return ConvRowTransformer(
+            in_channels=16, stem_channels=32, d_model=128, nhead=4, ffn_dim=256, num_layers=4,
+            use_hlgauss=True, global_dim=43, hl_num_bins=60, hl_v_min=-0.5, hl_v_max=9.5,
+        )
     if name == "conv_row_tx_large":
         return ConvRowTransformer(in_channels=12, stem_channels=48, d_model=192, nhead=6, ffn_dim=384, num_layers=6)
+    if name == "conv_row_tx_large_p16":
+        return ConvRowTransformer(in_channels=16, stem_channels=48, d_model=192, nhead=6, ffn_dim=384, num_layers=6, global_dim=43)
+    if name == "conv_row_tx_large_p16_hlgauss":
+        return ConvRowTransformer(
+            in_channels=16, stem_channels=48, d_model=192, nhead=6, ffn_dim=384, num_layers=6,
+            use_hlgauss=True, global_dim=43, hl_num_bins=60, hl_v_min=-0.5, hl_v_max=9.5,
+        )
+    if name == "conv_row_s":
+        return ConvRowTransformer(
+            in_channels=16, stem_channels=24, d_model=80, nhead=4, ffn_dim=160, num_layers=3, global_dim=0,
+        )
+    if name == "conv_row_xs":
+        return ConvRowTransformer(
+            in_channels=16, stem_channels=24, d_model=64, nhead=4, ffn_dim=128, num_layers=3, global_dim=0,
+        )
     if name == "recurrent_axial":
         return RecurrentAxialNet(in_channels=12, channels=32, channel_mlp_dim=96, num_steps=5)
     if name == "resnet_row_tx":

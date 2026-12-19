@@ -38,9 +38,9 @@ struct Config {
   std::string nnPath;
   std::string outPath;
   std::string survOutPath; // Optional: float32[M, 2] = (tb_reentry_frac, topout_frac) per move
-  int maxDecisions = 0; // 0 = all
-  int stridePhase = 0;  // Phase offset for disjoint strided shards (0..stride-1)
-  int numStreams = 64;  // Exact NES denominator when 64 (or multiple of 64)
+  int maxDecisions = 0;    // 0 = all
+  int stridePhase = 0;     // Phase offset for disjoint strided shards (0..stride-1)
+  int numStreams = 64;     // Exact NES denominator when 64 (or multiple of 64)
   int horizon = 40;
   double outMargin = 0.05;
   int threads = 10;
@@ -59,12 +59,11 @@ struct RelabelStats {
   std::atomic<uint64_t> horizonCaps{0};
 };
 
-double runOneCrnContinuation(const das::Board20 &startBoard, int startPrev,
-                             const int8_t *pieceSeq, int horizon, int gravity,
-                             const das::StepDiscountTable20 &disc,
+double runOneCrnContinuation(const das::Board20 &startBoard, int startPrev, const int8_t *pieceSeq,
+                             int horizon, int gravity, const das::StepDiscountTable20 &disc,
                              const das::IndexedNnbTablebase &tb, const das::TinyDasNet &nn,
-                             double outMargin, das::PlacementList &pl,
-                             uint64_t &stepsOut, uint8_t &endReasonOut) noexcept {
+                             double outMargin, das::PlacementList &pl, uint64_t &stepsOut,
+                             uint8_t &endReasonOut) noexcept {
   // Fast spawn-death check on startBoard before first step
   const uint16_t *sr = startBoard.rows();
   if ((((sr[0] | sr[1] | sr[2]) & das::FULL_ROW_MASK) != 0U)
@@ -115,9 +114,9 @@ bool writeSrDigT02(const std::string &path, const das::OutOfTbTeacherDataset &ds
   }
   ofs.write(reinterpret_cast<const char *>(&ds.header), sizeof(ds.header));
   if (!ds.decisions.empty()) {
-    ofs.write(reinterpret_cast<const char *>(ds.decisions.data()),
-              static_cast<std::streamsize>(ds.decisions.size()
-                                           * sizeof(das::OutOfTbTeacherDecisionRec)));
+    ofs.write(
+        reinterpret_cast<const char *>(ds.decisions.data()),
+        static_cast<std::streamsize>(ds.decisions.size() * sizeof(das::OutOfTbTeacherDecisionRec)));
   }
   if (!ds.moves.empty()) {
     ofs.write(reinterpret_cast<const char *>(ds.moves.data()),
@@ -189,7 +188,8 @@ int main(int argc, char **argv) {
     src.decisions.resize(src.header.numDecisions);
     src.moves.resize(src.header.totalMoves);
     ifs.read(reinterpret_cast<char *>(src.decisions.data()),
-             static_cast<std::streamsize>(src.decisions.size() * sizeof(das::OutOfTbTeacherDecisionRec)));
+             static_cast<std::streamsize>(src.decisions.size()
+                                          * sizeof(das::OutOfTbTeacherDecisionRec)));
     ifs.read(reinterpret_cast<char *>(src.moves.data()),
              static_cast<std::streamsize>(src.moves.size() * sizeof(das::OutOfTbTeacherMoveRec)));
     if (!ifs) {
@@ -213,9 +213,10 @@ int main(int argc, char **argv) {
       }
     }
   } else {
-    const size_t n = (cfg.maxDecisions > 0)
-                         ? std::min<size_t>(static_cast<size_t>(cfg.maxDecisions), src.decisions.size())
-                         : src.decisions.size();
+    const size_t n =
+        (cfg.maxDecisions > 0)
+            ? std::min<size_t>(static_cast<size_t>(cfg.maxDecisions), src.decisions.size())
+            : src.decisions.size();
     selectedIdx.reserve(n);
     // Evenly stride across input with phase offset so multiple 12k shards are strictly disjoint
     for (size_t k = 0; k < n; ++k) {
@@ -284,7 +285,8 @@ int main(int argc, char **argv) {
 
   auto worker = [&](int /*tid*/) {
     das::PlacementList pl;
-    std::vector<int8_t> seqBuf(static_cast<size_t>(cfg.numStreams) * static_cast<size_t>(cfg.horizon));
+    std::vector<int8_t> seqBuf(static_cast<size_t>(cfg.numStreams)
+                               * static_cast<size_t>(cfg.horizon));
     while (true) {
       const size_t di = nextDec.fetch_add(1, std::memory_order_relaxed);
       if (di >= totalDec) {
@@ -294,7 +296,8 @@ int main(int argc, char **argv) {
       const int curP = static_cast<int>(d.curPiece);
       das::Rng rng(cfg.seed + static_cast<uint64_t>(di) * 1000003ULL + 17ULL);
 
-      // Build CRN piece sequences: stratify ply-0 exactly by NES_TRANSITION_NUM/64 when divisible by 64
+      // Build CRN piece sequences: stratify ply-0 exactly by NES_TRANSITION_NUM/64 when divisible
+      // by 64
       const bool exactStrat64 = (cfg.numStreams % das::NES_TRANSITION_DENOM) == 0;
       if (exactStrat64) {
         const int reps = cfg.numStreams / das::NES_TRANSITION_DENOM;
@@ -378,7 +381,8 @@ int main(int argc, char **argv) {
         }
       }
       d.vParentBellman = bestQ;
-      stats.totalRollouts.fetch_add(static_cast<uint64_t>(d.moveCount) * static_cast<uint64_t>(cfg.numStreams),
+      stats.totalRollouts.fetch_add(static_cast<uint64_t>(d.moveCount)
+                                        * static_cast<uint64_t>(cfg.numStreams),
                                     std::memory_order_relaxed);
       stats.totalSteps.fetch_add(locSteps, std::memory_order_relaxed);
       stats.tbReentries.fetch_add(locTb, std::memory_order_relaxed);
@@ -391,15 +395,17 @@ int main(int argc, char **argv) {
             std::chrono::duration<double>(std::chrono::steady_clock::now() - tStart).count();
         const double rate = static_cast<double>(done) / std::max(elapsed, 1e-6);
         const double eta = static_cast<double>(totalDec - done) / std::max(rate, 1e-6);
-        const uint64_t rTot = std::max<uint64_t>(1, stats.tbReentries + stats.topouts + stats.horizonCaps);
-        std::fprintf(stderr,
-                     "[progress] %zu/%zu dec (%.1f dec/s) | elapsed %.1fs ETA %.1fs | "
-                     "avgSteps=%.2f | TB=%.1f%% top=%.1f%% cap=%.1f%%\n",
-                     done, totalDec, rate, elapsed, eta,
-                     static_cast<double>(stats.totalSteps.load()) / static_cast<double>(rTot),
-                     100.0 * static_cast<double>(stats.tbReentries.load()) / static_cast<double>(rTot),
-                     100.0 * static_cast<double>(stats.topouts.load()) / static_cast<double>(rTot),
-                     100.0 * static_cast<double>(stats.horizonCaps.load()) / static_cast<double>(rTot));
+        const uint64_t rTot =
+            std::max<uint64_t>(1, stats.tbReentries + stats.topouts + stats.horizonCaps);
+        std::fprintf(
+            stderr,
+            "[progress] %zu/%zu dec (%.1f dec/s) | elapsed %.1fs ETA %.1fs | "
+            "avgSteps=%.2f | TB=%.1f%% top=%.1f%% cap=%.1f%%\n",
+            done, totalDec, rate, elapsed, eta,
+            static_cast<double>(stats.totalSteps.load()) / static_cast<double>(rTot),
+            100.0 * static_cast<double>(stats.tbReentries.load()) / static_cast<double>(rTot),
+            100.0 * static_cast<double>(stats.topouts.load()) / static_cast<double>(rTot),
+            100.0 * static_cast<double>(stats.horizonCaps.load()) / static_cast<double>(rTot));
         std::fflush(stderr);
       }
     }
@@ -420,8 +426,9 @@ int main(int argc, char **argv) {
   }
   if (!cfg.survOutPath.empty()) {
     std::ofstream sfs(cfg.survOutPath, std::ios::binary | std::ios::trunc);
-    if (!sfs || !sfs.write(reinterpret_cast<const char *>(survOut.data()),
-                           static_cast<std::streamsize>(survOut.size() * sizeof(float)))) {
+    if (!sfs
+        || !sfs.write(reinterpret_cast<const char *>(survOut.data()),
+                      static_cast<std::streamsize>(survOut.size() * sizeof(float)))) {
       std::fprintf(stderr, "Failed writing %s\n", cfg.survOutPath.c_str());
       return 1;
     }

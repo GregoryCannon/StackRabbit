@@ -1,4 +1,4 @@
-"""Batched Apple Silicon MPS inference server driving C++ nnb_batched_bench over stdin/stdout."""
+"""Batched Apple Silicon MPS inference server driving C++ harnesses/prescorers over stdin/stdout."""
 
 from __future__ import annotations
 
@@ -16,7 +16,7 @@ from data import BoardFeatureExtractor, load_tinydasnet
 from models import TinyDasNetModel, build_model
 
 
-def read_exact(stream, n: int) -> bytes:
+def read_exact(stream, n: int) -> bytearray:
     buf = bytearray(n)
     mv = memoryview(buf)
     got = 0
@@ -26,7 +26,18 @@ def read_exact(stream, n: int) -> bytes:
             raise EOFError(f"Unexpected EOF after {got}/{n} bytes")
         mv[got : got + len(chunk)] = chunk
         got += len(chunk)
-    return bytes(buf)
+    return buf
+
+
+def write_all(stream, data) -> None:
+    mv = memoryview(data).cast("B")
+    total = len(mv)
+    sent = 0
+    while sent < total:
+        written = stream.write(mv[sent:])
+        if written is None or written <= 0:
+            raise BrokenPipeError(f"Short/closed pipe write after {sent}/{total} bytes")
+        sent += written
 
 
 def extract_inputs(fe: BoardFeatureExtractor, rows_i32: torch.Tensor, kind: str) -> torch.Tensor:
@@ -39,7 +50,7 @@ def extract_inputs(fe: BoardFeatureExtractor, rows_i32: torch.Tensor, kind: str)
     if kind == "planes16":
         return fe.extract_spatial_planes_v2(rows_i32)
     if kind == "planes16_glob":
-        return (fe.extract_spatial_planes_v2(rows_i32), fe.extract_global_vec(rows_i32))
+        return fe.extract_planes16_and_glob(rows_i32)
     raise ValueError(f"Unknown input_kind: {kind}")
 
 
@@ -49,8 +60,19 @@ def main() -> None:
     parser.add_argument("--checkpoint", default="", help="PyTorch .pt checkpoint from train_eval.py")
     parser.add_argument("--cpp-net", default="", help="C++ SRNNN002 .nn.bin for exact parity check")
     parser.add_argument("--max-batch", type=int, default=4096)
+    parser.add_argument("--bf16", action="store_true", help="Use bfloat16 autocast on MPS")
+    parser.add_argument(
+        "--all7",
+        action="store_true",
+        help="Board-only protocol: read k*20*u16 rows (no pieces) and return k*7*f32 values",
+    )
     parser.add_argument("bench_args", nargs=argparse.REMAINDER)
     args = parser.parse_args()
+
+    if args.max_batch <= 0:
+        raise SystemExit(f"--max-batch must be >= 1, got {args.max_batch}")
+    if args.cpp_net and args.checkpoint:
+        raise SystemExit("Pass only one of --checkpoint or --cpp-net, not both")
 
     device = torch.device("mps" if torch.backends.mps.is_available() else "cpu")
     fe = BoardFeatureExtractor().to(device)
@@ -68,10 +90,17 @@ def main() -> None:
         raise SystemExit("Must pass --checkpoint or --cpp-net")
 
     model.eval()
-    # Warm up MPS shaders once before launching C++
-    with torch.no_grad():
+    # Warm up MPS shaders once before launching C++ (matching main loop: extract_inputs in fp32)
+    with torch.inference_mode():
         dummy = torch.zeros((64, 20), dtype=torch.int32, device=device)
-        _ = model(extract_inputs(fe, dummy, model.input_kind))
+        dummy_inp = extract_inputs(fe, dummy, model.input_kind)
+        if args.bf16 and device.type == "mps":
+            with torch.autocast("mps", dtype=torch.bfloat16):
+                dummy_out = model(dummy_inp).float()
+        else:
+            dummy_out = model(dummy_inp).float()
+        if args.all7 and (dummy_out.ndim != 2 or dummy_out.shape[1] != 7):
+            raise SystemExit(f"--all7 requires model output shape (B, 7), got {tuple(dummy_out.shape)}")
         if device.type == "mps":
             torch.mps.synchronize()
 
@@ -80,7 +109,14 @@ def main() -> None:
         extra_args = extra_args[1:]
 
     cmd = [args.bin] + extra_args
-    print(f"[eval_server] model={label} device={device} launching: {' '.join(cmd)}", file=sys.stderr, flush=True)
+    mode_tag = "all7" if args.all7 else "single"
+    prec_tag = "bf16" if (args.bf16 and device.type == "mps") else "fp32"
+    print(
+        f"[eval_server] model={label} device={device} prec={prec_tag} proto={mode_tag} "
+        f"max_batch={args.max_batch} launching: {' '.join(cmd)}",
+        file=sys.stderr,
+        flush=True,
+    )
 
     proc = subprocess.Popen(
         cmd,
@@ -95,41 +131,73 @@ def main() -> None:
     total_boards = 0
     infer_sec = 0.0
     t_wall = time.time()
+    abnormal_exit = False
 
     try:
-        with torch.no_grad():
+        with torch.inference_mode():
             while True:
                 hdr = read_exact(proc.stdout, 4)
                 (k,) = struct.unpack("<I", hdr)
                 if k == 0:
                     break
                 rows_bytes = read_exact(proc.stdout, k * 40)
-                piece_bytes = read_exact(proc.stdout, k)
+                rows_u16 = np.frombuffer(rows_bytes, dtype="<u2").reshape(k, 20)
 
-                rows_np = np.frombuffer(rows_bytes, dtype="<u2").reshape(k, 20).astype(np.int32)
-                pieces_np = np.frombuffer(piece_bytes, dtype=np.uint8).astype(np.int64)
+                pieces_u8 = None
+                if not args.all7:
+                    piece_bytes = read_exact(proc.stdout, k)
+                    pieces_u8 = np.frombuffer(piece_bytes, dtype=np.uint8)
 
                 t0 = time.time()
-                out_np = np.empty(k, dtype=np.float32)
+                out_np = np.empty((k, 7), dtype=np.float32) if args.all7 else np.empty(k, dtype=np.float32)
                 for s in range(0, k, args.max_batch):
                     e = min(k, s + args.max_batch)
-                    r_t = torch.from_numpy(rows_np[s:e]).to(device)
-                    p_t = torch.from_numpy(pieces_np[s:e]).to(device)
+                    r_t = torch.from_numpy(rows_u16[s:e].astype(np.int32, copy=False)).to(device)
                     inp = extract_inputs(fe, r_t, model.input_kind)
-                    preds = model(inp).float()
-                    vals = preds.gather(1, p_t.unsqueeze(1)).squeeze(1)
-                    out_np[s:e] = vals.cpu().numpy()
+                    if args.bf16 and device.type == "mps":
+                        with torch.autocast("mps", dtype=torch.bfloat16):
+                            preds = model(inp).float()
+                    else:
+                        preds = model(inp).float()
+                    if args.all7:
+                        out_np[s:e] = preds.cpu().numpy()
+                    else:
+                        assert pieces_u8 is not None
+                        p_t = torch.from_numpy(pieces_u8[s:e].astype(np.int64, copy=False)).to(device)
+                        vals = preds.gather(1, p_t.unsqueeze(1)).squeeze(1)
+                        out_np[s:e] = vals.cpu().numpy()
                 if device.type == "mps":
                     torch.mps.synchronize()
                 infer_sec += time.time() - t0
+
+                if not np.isfinite(out_np).all():
+                    bad = int((~np.isfinite(out_np)).sum())
+                    raise RuntimeError(f"Non-finite MPS output detected ({bad} values in batch of {k})")
+
                 total_batches += 1
                 total_boards += k
-
-                proc.stdin.write(out_np.tobytes())
-                proc.stdin.flush()
+                write_all(proc.stdin, out_np)
+    except BaseException:
+        abnormal_exit = True
+        raise
     finally:
-        proc.stdin.close()
-        rc = proc.wait()
+        try:
+            proc.stdin.close()
+        except OSError:
+            pass
+        try:
+            proc.stdout.close()
+        except OSError:
+            pass
+        if abnormal_exit and proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
+        else:
+            rc = proc.wait()
 
     wall = time.time() - t_wall
     print(
