@@ -24,6 +24,7 @@
 #include "../backend/debug_playout_compare.hpp"
 
 #include "helpers.hpp"
+#include "bfs_move_search_tests.hpp"
 #include "board_format_tests.hpp"
 #include "input_validation_tests.hpp"
 #include "move_search_fuzz_tests.hpp"

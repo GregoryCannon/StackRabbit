@@ -51,6 +51,12 @@ std::string wasmPrecomputeJson(std::string inputStr) {
   return result;
 }
 
+std::string wasmBfsMoveSearch(std::string boardStr, int level, int pieceIndex, int dpadCooldown,
+                              int rotCooldown, bool returnInputSequences) {
+  return bfsMoveSearchJson(boardStr, level, pieceIndex, dpadCooldown, rotCooldown,
+                           returnInputSequences);
+}
+
 EMSCRIPTEN_BINDINGS(my_module) {
   emscripten::function("getLockValueLookup", &wasmGetLockValueLookup);
   emscripten::function("getMove", &wasmGetMove);
@@ -58,4 +64,5 @@ EMSCRIPTEN_BINDINGS(my_module) {
   emscripten::function("getTopMovesHybrid", &wasmGetTopMovesHybrid);
   emscripten::function("rateMove", &wasmRateMove);
   emscripten::function("precomputeJson", &wasmPrecomputeJson);
+  emscripten::function("bfsMoveSearch", &wasmBfsMoveSearch);
 }

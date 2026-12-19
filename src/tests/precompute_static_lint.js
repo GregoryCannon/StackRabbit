@@ -32,6 +32,7 @@ const AUDITED_FILES = [
   "piece_rng.cpp",
   "move_result.cpp",
   "move_search.cpp",
+  "bfs_move_search.cpp",
   "full_move_search.cpp",
   "piece_ranges.cpp",
 ];

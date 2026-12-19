@@ -19,6 +19,27 @@ const SR_PIECES_INDEXES = {
 
 const DELIM = "|";
 
+function parseBackendJson(rawRes, methodName) {
+  if (typeof rawRes !== "string") {
+    return rawRes;
+  }
+  const trimmed = rawRes.trim();
+  if (trimmed.startsWith("{") || trimmed.startsWith("[")) {
+    return JSON.parse(trimmed);
+  }
+  throw new Error(
+    trimmed.startsWith("Error:")
+      ? trimmed
+      : `Backend method ${methodName} returned non-JSON output: ${trimmed}`
+  );
+}
+
+function toValidatedInt32(value) {
+  return Number.isInteger(value) && value >= -0x80000000 && value <= 0x7fffffff
+    ? value
+    : -1;
+}
+
 function getStackRabbitArgString(args) {
   // Make playouts exhaustive for small lengths (fixed-breadth legacy mode only)
   const pruningBreadth =
@@ -67,27 +88,54 @@ function getStackRabbitArgString(args) {
 const API = {
   getLockValueLookup: (args) => {
     const rawRes = Module.getLockValueLookup(getStackRabbitArgString(args));
-    return JSON.parse(rawRes);
+    return parseBackendJson(rawRes, "getLockValueLookup");
   },
   getMove: (args) => {
     const rawRes = Module.getMove(getStackRabbitArgString(args));
-    return JSON.parse(rawRes);
+    return parseBackendJson(rawRes, "getMove");
   },
   getTopMoves: (args) => {
     const rawRes = Module.getTopMoves(getStackRabbitArgString(args));
-    return JSON.parse(rawRes);
+    return parseBackendJson(rawRes, "getTopMoves");
   },
   getTopMovesHybrid: (args) => {
     const rawRes = Module.getTopMovesHybrid(getStackRabbitArgString(args));
-    return JSON.parse(rawRes);
+    return parseBackendJson(rawRes, "getTopMovesHybrid");
   },
   rateMove: (args) => {
     const rawRes = Module.rateMove(getStackRabbitArgString(args));
-    return JSON.parse(rawRes);
+    return parseBackendJson(rawRes, "rateMove");
   },
   precomputeJson: (args) => {
     const rawRes = Module.precomputeJson(getStackRabbitArgString(args));
-    return JSON.parse(rawRes);
+    return parseBackendJson(rawRes, "precomputeJson");
+  },
+  // Optional rotCooldown defaults to dpadCooldown only when omitted (null/undefined);
+  // any non-integer value is forwarded as -1 so C++ rejects it cleanly.
+  bfsMoveSearch: (args) => {
+    const safeArgs = args && typeof args === "object" ? args : {};
+    const pieceIndex =
+      typeof safeArgs.currentPiece === "number"
+        ? toValidatedInt32(safeArgs.currentPiece)
+        : typeof safeArgs.currentPiece === "string" &&
+            SR_PIECES_INDEXES.hasOwnProperty(safeArgs.currentPiece)
+          ? SR_PIECES_INDEXES[safeArgs.currentPiece]
+          : -1;
+    const dpadCooldown = toValidatedInt32(safeArgs.dpadCooldown);
+    const rotCooldown =
+      safeArgs.rotCooldown == null
+        ? dpadCooldown
+        : toValidatedInt32(safeArgs.rotCooldown);
+    const returnInputSequences = Boolean(safeArgs.returnInputSequences);
+    const rawRes = Module.bfsMoveSearch(
+      typeof safeArgs.board === "string" ? safeArgs.board : "",
+      toValidatedInt32(safeArgs.level),
+      pieceIndex,
+      dpadCooldown,
+      rotCooldown,
+      returnInputSequences
+    );
+    return parseBackendJson(rawRes, "bfsMoveSearch");
   },
 };
 
@@ -100,7 +148,9 @@ function handle_message(e) {
     reply_channel.postMessage({ result });
   } catch (err) {
     console.error(err);
-    reply_channel.postMessage({ error: err.message });
+    reply_channel.postMessage({
+      error: err && err.message ? err.message : String(err),
+    });
   }
 }
 
