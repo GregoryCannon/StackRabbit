@@ -42,24 +42,31 @@ struct LabelRow {
   std::string stratum;
   BoardKey key;
   int prevPiece = 0;
-  double meanReturn = 0;   // Teq
-  bool keyOk = false;      // hex+prev range valid (prev may be -1 = opening)
+  double meanReturn = 0; // Teq
+  bool keyOk = false;    // hex+prev range valid (prev may be -1 = opening)
 };
 
 bool parseHexKey(const std::string &hex, BoardKey &out) {
-  if (hex.size() != 32) return false;
+  if (hex.size() != 32)
+    return false;
   uint64_t lo = 0, hi = 0;
   for (int i = 0; i < 16; ++i) {
     const char c = hex[i];
-    if (!std::isxdigit(static_cast<unsigned char>(c))) return false;
-    lo = (lo << 4) | static_cast<uint64_t>(std::isdigit(static_cast<unsigned char>(c))
-                                               ? (c - '0') : (std::tolower(static_cast<unsigned char>(c)) - 'a' + 10));
+    if (!std::isxdigit(static_cast<unsigned char>(c)))
+      return false;
+    lo = (lo << 4)
+         | static_cast<uint64_t>(std::isdigit(static_cast<unsigned char>(c))
+                                     ? (c - '0')
+                                     : (std::tolower(static_cast<unsigned char>(c)) - 'a' + 10));
   }
   for (int i = 16; i < 32; ++i) {
     const char c = hex[i];
-    if (!std::isxdigit(static_cast<unsigned char>(c))) return false;
-    hi = (hi << 4) | static_cast<uint64_t>(std::isdigit(static_cast<unsigned char>(c))
-                                               ? (c - '0') : (std::tolower(static_cast<unsigned char>(c)) - 'a' + 10));
+    if (!std::isxdigit(static_cast<unsigned char>(c)))
+      return false;
+    hi = (hi << 4)
+         | static_cast<uint64_t>(std::isdigit(static_cast<unsigned char>(c))
+                                     ? (c - '0')
+                                     : (std::tolower(static_cast<unsigned char>(c)) - 'a' + 10));
   }
   out.lo = lo;
   out.hi = hi;
@@ -77,9 +84,12 @@ int main(int argc, char **argv) {
       return (a.rfind(pfx, 0) == 0) ? a.substr(pfx.size()) : std::string();
     };
     std::string v;
-    if ((v = val("labels")).size() > 0) labelsPath = v;
-    else if ((v = val("tb")).size() > 0) tbPath = v;
-    else if ((v = val("nn")).size() > 0) nnPath = v;
+    if ((v = val("labels")).size() > 0)
+      labelsPath = v;
+    else if ((v = val("tb")).size() > 0)
+      tbPath = v;
+    else if ((v = val("nn")).size() > 0)
+      nnPath = v;
     else {
       fprintf(stderr, "Unknown arg: %s\nUsage: --labels=TSV --tb=SRTBN002 [--nn=NN]\n", a.c_str());
       return 1;
@@ -98,13 +108,15 @@ int main(int argc, char **argv) {
       return 1;
     }
     if (nn.isFiniteHorizon()) {
-      fprintf(stderr, "Error: --nn must be a stationary NNB net (got %s — horizon-normalized"
-                      " outputs are not Teq)\n", nn.formatMagicTag());
+      fprintf(stderr,
+              "Error: --nn must be a stationary NNB net (got %s — horizon-normalized"
+              " outputs are not Teq)\n",
+              nn.formatMagicTag());
       return 1;
     }
     if (nn.outDim != das::NUM_PIECES) {
-      fprintf(stderr, "Error: --nn must have %d outputs (got outDim %d)\n",
-              das::NUM_PIECES, nn.outDim);
+      fprintf(stderr, "Error: --nn must have %d outputs (got outDim %d)\n", das::NUM_PIECES,
+              nn.outDim);
       return 1;
     }
     haveNn = true;
@@ -138,15 +150,18 @@ int main(int argc, char **argv) {
   double labelGamma = -1.0;
   while (true) {
     const auto peek = in.peek();
-    if (peek != '#') break;
+    if (peek != '#')
+      break;
     std::string prov;
     std::getline(in, prov);
     const std::size_t g = prov.find("gamma=");
-    if (g != std::string::npos) labelGamma = std::atof(prov.c_str() + g + 6);
+    if (g != std::string::npos)
+      labelGamma = std::atof(prov.c_str() + g + 6);
   }
   if (labelGamma >= 0.0 && labelGamma != tb.gamma()) {
-    fprintf(stderr, "ERROR: labels γ (%.5f) ≠ TB γ (%.5f) — residuals would be biased by the"
-                    " discount mismatch; regenerate the labels with --gamma=%.5f\n",
+    fprintf(stderr,
+            "ERROR: labels γ (%.5f) ≠ TB γ (%.5f) — residuals would be biased by the"
+            " discount mismatch; regenerate the labels with --gamma=%.5f\n",
             labelGamma, tb.gamma(), tb.gamma());
     return 1;
   }
@@ -159,29 +174,34 @@ int main(int argc, char **argv) {
   std::string line;
   long badRows = 0;
   auto parseLong = [](const std::string &t, long &out) {
-    if (t.empty()) return false;
+    if (t.empty())
+      return false;
     char *end = nullptr;
     out = std::strtol(t.c_str(), &end, 10);
     return end == t.c_str() + t.size();
   };
   auto parseDouble = [](const std::string &t, double &out) {
-    if (t.empty()) return false;
+    if (t.empty())
+      return false;
     char *end = nullptr;
     out = std::strtod(t.c_str(), &end);
     return end == t.c_str() + t.size();
   };
   while (std::getline(in, line)) {
-    if (line.empty()) continue;
+    if (line.empty())
+      continue;
     std::istringstream ss(line);
     LabelRow r;
     std::string keyHex, tok;
     long prev = 0;
     double ret = 0;
     // Truncated rows (fewer than the 4 columns this tool reads) count as bad rows too.
-    if (!std::getline(ss, r.stratum, '\t') ||
-        !std::getline(ss, keyHex, '\t') ||
-        !std::getline(ss, tok, '\t') || !parseLong(tok, prev) ||
-        !std::getline(ss, tok, '\t') || !parseDouble(tok, ret)) {
+    if (!std::getline(ss, r.stratum, '\t')
+        || !std::getline(ss, keyHex, '\t')
+        || !std::getline(ss, tok, '\t')
+        || !parseLong(tok, prev)
+        || !std::getline(ss, tok, '\t')
+        || !parseDouble(tok, ret)) {
       ++badRows;
       continue;
     }
@@ -189,7 +209,8 @@ int main(int argc, char **argv) {
     r.meanReturn = ret; // col 4 = mean_return_teq
     // mean_lines, mean_raw_score, survival_pct, count — not needed by this tool.
     r.keyOk = r.prevPiece >= -1 && r.prevPiece < das::NUM_PIECES && parseHexKey(keyHex, r.key);
-    if (!r.keyOk) ++badRows;
+    if (!r.keyOk)
+      ++badRows;
     rows.push_back(r);
   }
   if (rows.empty()) {
@@ -211,7 +232,8 @@ int main(int argc, char **argv) {
   std::vector<std::pair<std::string, Agg>> aggs;
   auto aggOf = [&](const std::string &s) -> Agg & {
     for (auto &p : aggs) {
-      if (p.first == s) return p.second;
+      if (p.first == s)
+        return p.second;
     }
     aggs.push_back({s, Agg{}});
     aggs.back().second.order = static_cast<long>(aggs.size());
@@ -220,7 +242,8 @@ int main(int argc, char **argv) {
 
   long misses = 0, openingRows = 0;
   for (const LabelRow &r : rows) {
-    if (!r.keyOk) continue;
+    if (!r.keyOk)
+      continue;
     double tbVal = 0;
     if (r.prevPiece < 0) {
       ++openingRows; // opening state: no prev conditioning → no TB row to compare
@@ -258,27 +281,25 @@ int main(int argc, char **argv) {
          " conditioning exists for them; the rest are out-of-TB/unkeyable boards)\n\n",
          misses, rows.size(), openingRows);
   if (haveNn) {
-    printf("  %-22s %6s %10s %10s %12s %12s\n",
-           "stratum", "hits", "mean_tb", "mean_nn", "nn-tb gap", "label-tb res");
+    printf("  %-22s %6s %10s %10s %12s %12s\n", "stratum", "hits", "mean_tb", "mean_nn",
+           "nn-tb gap", "label-tb res");
     printf("  %s\n", std::string(78, '-').c_str());
     for (const auto &p : aggs) {
       const Agg &ag = p.second;
-      if (ag.nTbHits == 0) continue;
+      if (ag.nTbHits == 0)
+        continue;
       const double n = static_cast<double>(ag.nTbHits);
-      printf("  %-22s %6ld %10.4f %10.4f %12.4f %12.4f\n",
-             p.first.c_str(), ag.nTbHits, ag.sumTb / n,
-             ag.nNn > 0 ? ag.sumNn / static_cast<double>(ag.nNn) : 0.0,
-             ag.nNn > 0 ? ag.sumNnTbGap / static_cast<double>(ag.nNn) : 0.0,
-             ag.sumResidual / n);
+      printf("  %-22s %6ld %10.4f %10.4f %12.4f %12.4f\n", p.first.c_str(), ag.nTbHits,
+             ag.sumTb / n, ag.nNn > 0 ? ag.sumNn / static_cast<double>(ag.nNn) : 0.0,
+             ag.nNn > 0 ? ag.sumNnTbGap / static_cast<double>(ag.nNn) : 0.0, ag.sumResidual / n);
     }
     printf("\n");
   }
-  printf("  %-22s %6s %10s %10s %10s %10s %10s\n",
-         "stratum", "hits", "mean_ret", "mean_tb", "mean_res", "abs_res", "se_res");
+  printf("  %-22s %6s %10s %10s %10s %10s %10s\n", "stratum", "hits", "mean_ret", "mean_tb",
+         "mean_res", "abs_res", "se_res");
   printf("  %s\n", std::string(84, '-').c_str());
-  std::sort(aggs.begin(), aggs.end(), [](const auto &a, const auto &b) {
-    return a.second.order < b.second.order;
-  });
+  std::sort(aggs.begin(), aggs.end(),
+            [](const auto &a, const auto &b) { return a.second.order < b.second.order; });
   for (const auto &p : aggs) {
     const Agg &ag = p.second;
     if (ag.nTbHits == 0) {
@@ -288,12 +309,11 @@ int main(int argc, char **argv) {
     const double n = static_cast<double>(ag.nTbHits);
     const double meanRes = ag.sumResidual / n;
     const double var = (ag.nTbHits > 1)
-        ? std::max(0.0, (ag.sumResidualSq - n * meanRes * meanRes) / (n - 1.0))
-        : 0.0;
+                           ? std::max(0.0, (ag.sumResidualSq - n * meanRes * meanRes) / (n - 1.0))
+                           : 0.0;
     const double seRes = std::sqrt(var / n); // cluster SE over boards (sample variance)
-    printf("  %-22s %6ld %10.4f %10.4f %10.4f %10.4f %10.4f\n",
-           p.first.c_str(), ag.nTbHits, ag.sumReturn / n, ag.sumTb / n,
-           meanRes, ag.sumAbsResidual / n, seRes);
+    printf("  %-22s %6ld %10.4f %10.4f %10.4f %10.4f %10.4f\n", p.first.c_str(), ag.nTbHits,
+           ag.sumReturn / n, ag.sumTb / n, meanRes, ag.sumAbsResidual / n, seRes);
   }
 
   printf("\n  Residual = playout-measured γ-discounted return − V_TB(b, prev), both in Teq\n"

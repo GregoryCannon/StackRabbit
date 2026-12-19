@@ -30,7 +30,7 @@ using das::Board20;
 using das::BoardKey;
 
 struct SlotStats {
-  double sumGap = 0;       // nn − tb
+  double sumGap = 0; // nn − tb
   double sumAbsGap = 0;
   double sumGapSq = 0;
   double maxAbsGap = 0;
@@ -59,10 +59,14 @@ int main(int argc, char **argv) {
       return (a.rfind(pfx, 0) == 0) ? a.substr(pfx.size()) : std::string();
     };
     std::string v;
-    if ((v = val("tb")).size() > 0) tbPath = v;
-    else if ((v = val("nn")).size() > 0) nnPath = v;
-    else if ((v = val("n")).size() > 0) nSample = std::atol(v.c_str());
-    else if ((v = val("seed")).size() > 0) seed = std::strtoull(v.c_str(), nullptr, 10);
+    if ((v = val("tb")).size() > 0)
+      tbPath = v;
+    else if ((v = val("nn")).size() > 0)
+      nnPath = v;
+    else if ((v = val("n")).size() > 0)
+      nSample = std::atol(v.c_str());
+    else if ((v = val("seed")).size() > 0)
+      seed = std::strtoull(v.c_str(), nullptr, 10);
     else {
       fprintf(stderr, "Unknown arg: %s\nUsage: --tb=TB --nn=NN [--n=N] [--seed=N]\n", a.c_str());
       return 1;
@@ -89,13 +93,15 @@ int main(int argc, char **argv) {
     return 1;
   }
   if (nn.isFiniteHorizon()) {
-    fprintf(stderr, "Error: --nn must be a stationary NNB net (got %s — horizon-normalized"
-                    " outputs are not Teq)\n", nn.formatMagicTag());
+    fprintf(stderr,
+            "Error: --nn must be a stationary NNB net (got %s — horizon-normalized"
+            " outputs are not Teq)\n",
+            nn.formatMagicTag());
     return 1;
   }
   if (nn.outDim != das::NUM_PIECES) {
-    fprintf(stderr, "Error: --nn must have %d outputs (got outDim %d)\n",
-            das::NUM_PIECES, nn.outDim);
+    fprintf(stderr, "Error: --nn must have %d outputs (got outDim %d)\n", das::NUM_PIECES,
+            nn.outDim);
     return 1;
   }
   if (nn.trainedLevel != 0 && nn.trainedLevel != tb.level()) {
@@ -121,11 +127,14 @@ int main(int argc, char **argv) {
 
   long taken = 0;
   for (const BoardKey &k : keys) {
-    if (taken >= nSample) break;
+    if (taken >= nSample)
+      break;
     uint16_t rows[das::BOARD_ROWS];
-    if (!das::decodeAndValidateBoardKey(k, rows)) continue;
+    if (!das::decodeAndValidateBoardKey(k, rows))
+      continue;
     float tbRow[das::NUM_PIECES];
-    if (!tb.lookupPiece(k, tbRow)) continue;
+    if (!tb.lookupPiece(k, tbRow))
+      continue;
     float preds[das::NN_MAX_OUT_DIM];
     nn.evalAllOutputs(rows, preds, nullptr);
 
@@ -146,26 +155,28 @@ int main(int argc, char **argv) {
   }
 
   printf("## Raw NN-vs-TB agreement (no playouts)\n");
-  printf("  TB: %s (%zu boards, γ=%.4f, level=%d)\n", tbPath.c_str(), tb.size(),
-         tb.gamma(), tb.level());
+  printf("  TB: %s (%zu boards, γ=%.4f, level=%d)\n", tbPath.c_str(), tb.size(), tb.gamma(),
+         tb.level());
   printf("  NN: %s (fv=%u, arch=%dx%dx%dx%d, rng=%s)\n", nnPath.c_str(), nn.featureVersion,
          nn.inDim, nn.h1, nn.h2, nn.outDim, das::rngModeName(nn.rngMode));
   printf("  sampled %ld boards (seed %llu)\n\n", taken, static_cast<unsigned long long>(seed));
 
   printf("  per-prev-slot gap (nn − tb), Teq:\n");
   for (int p = 0; p < das::NUM_PIECES; ++p) {
-    printf("    slot p%d: mean=%+7.4f  rmse=%7.4f  max|gap|=%7.4f  (n=%ld)\n",
-           p, slot[p].mean(), slot[p].rmse(), slot[p].maxAbsGap, slot[p].n);
+    printf("    slot p%d: mean=%+7.4f  rmse=%7.4f  max|gap|=%7.4f  (n=%ld)\n", p, slot[p].mean(),
+           slot[p].rmse(), slot[p].maxAbsGap, slot[p].n);
   }
   printf("\n  π-mean value gap:   mean=%+7.4f  rmse=%7.4f  max|gap|=%7.4f  (n=%ld)\n",
          piMean.mean(), piMean.rmse(), piMean.maxAbsGap, piMean.n);
-  printf("  per-board max|gap|: mean=%7.4f\n", perBoardMax.sumAbsGap / static_cast<double>(perBoardMax.n));
+  printf("  per-board max|gap|: mean=%7.4f\n",
+         perBoardMax.sumAbsGap / static_cast<double>(perBoardMax.n));
   const char *hsName[4] = {"clean(0h)", "one_hole", "multi_hole(2-3)", "wreck(4+)"};
   printf("\n  π-mean gap by hole stratum:\n");
   for (int hs = 0; hs < 4; ++hs) {
-    if (holeGap[hs].n == 0) continue;
-    printf("    %-16s n=%4ld  mean=%+7.4f  rmse=%7.4f\n",
-           hsName[hs], holeGap[hs].n, holeGap[hs].mean(), holeGap[hs].rmse());
+    if (holeGap[hs].n == 0)
+      continue;
+    printf("    %-16s n=%4ld  mean=%+7.4f  rmse=%7.4f\n", hsName[hs], holeGap[hs].n,
+           holeGap[hs].mean(), holeGap[hs].rmse());
   }
   return 0;
 }

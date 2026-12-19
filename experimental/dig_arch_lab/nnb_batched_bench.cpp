@@ -45,9 +45,7 @@ struct Config {
 struct DedupKey {
   std::array<uint16_t, das::BOARD_ROWS> rows;
   uint8_t piece;
-  bool operator==(const DedupKey &o) const noexcept {
-    return piece == o.piece && rows == o.rows;
-  }
+  bool operator==(const DedupKey &o) const noexcept { return piece == o.piece && rows == o.rows; }
 };
 
 struct DedupKeyHash {
@@ -102,9 +100,7 @@ bool writeExact(FILE *f, const void *buf, size_t n) {
   return n == 0 || std::fwrite(buf, 1, n, f) == n;
 }
 
-bool readExact(FILE *f, void *buf, size_t n) {
-  return n == 0 || std::fread(buf, 1, n, f) == n;
-}
+bool readExact(FILE *f, void *buf, size_t n) { return n == 0 || std::fread(buf, 1, n, f) == n; }
 
 bool queryExternalBatch(const BatchRequest &req, std::vector<float> &outVals) {
   const uint32_t k = static_cast<uint32_t>(req.pieces.size());
@@ -214,10 +210,9 @@ bool evalWaveStep(std::vector<ActiveGame> &wave, const das::IndexedNnbTablebase 
       const das::CompactPlacement &p = pl.data[i];
       CandMove &cm = g.cands[static_cast<size_t>(i)];
       cm.lc = das::applyPlacement20(g.board, g.curPiece, p.rot, p.x, p.y, cm.afterRows);
-      const int sr = (cm.lc == 0)
-                         ? std::max(0, std::min(static_cast<int>(g.board.topNonEmptyRow),
-                                                static_cast<int>(p.y)))
-                         : 0;
+      const int sr = (cm.lc == 0) ? std::max(0, std::min(static_cast<int>(g.board.topNonEmptyRow),
+                                                         static_cast<int>(p.y)))
+                                  : 0;
       das::BoardKey ak{};
       const bool fits = hasTb ? das::encodeBoardKey(cm.afterRows, ak, sr) : false;
       cm.hitTb = hasTb && fits && tb->lookupContinuation(ak, g.curPiece, cm.tbCont);
@@ -343,9 +338,7 @@ bool evalWaveStep(std::vector<ActiveGame> &wave, const das::IndexedNnbTablebase 
         q1[static_cast<size_t>(i)] = das::REWARD_NORM_TETRIS[cm.lc] + disc.f[cm.lc] * raw;
       }
       std::partial_sort(order.begin(), order.begin() + evalCount, order.end(),
-                        [&](int a, int b) {
-                          return (q1[a] != q1[b]) ? (q1[a] > q1[b]) : (a < b);
-                        });
+                        [&](int a, int b) { return (q1[a] != q1[b]) ? (q1[a] > q1[b]) : (a < b); });
     }
 
     g.ply2Branches.clear();
@@ -372,13 +365,12 @@ bool evalWaveStep(std::vector<ActiveGame> &wave, const das::IndexedNnbTablebase 
           const das::CompactPlacement &pNext = plNext.data[j];
           Ply2Move pm{};
           pm.lc = das::applyPlacement20(b1, n, pNext.rot, pNext.x, pNext.y, afterNextRows);
-          const int sr2 = (pm.lc == 0)
-                              ? std::max(0, std::min(static_cast<int>(b1.topNonEmptyRow),
-                                                     static_cast<int>(pNext.y)))
-                              : 0;
+          const int sr2 = (pm.lc == 0) ? std::max(0, std::min(static_cast<int>(b1.topNonEmptyRow),
+                                                              static_cast<int>(pNext.y)))
+                                       : 0;
           das::BoardKey key2{};
-          const bool skipKey = (pm.lc == 0 && b1.numHoles > das::KEY_MAX_HOLES
-                                && pNext.tuckInput == '.');
+          const bool skipKey =
+              (pm.lc == 0 && b1.numHoles > das::KEY_MAX_HOLES && pNext.tuckInput == '.');
           const bool fits2 =
               (!skipKey && hasTb) ? das::encodeBoardKey(afterNextRows, key2, sr2) : false;
           pm.hitTb = hasTb && fits2 && tb->lookupContinuation(key2, n, pm.tbCont);
@@ -470,8 +462,11 @@ bool evalWaveStep(std::vector<ActiveGame> &wave, const das::IndexedNnbTablebase 
           expR += wn * bR;
         }
 
-        const das::detail::PlyCandWinner20 cand{rew1 + dFac1 * expG, rew1 + dFac1 * expNN,
-                                                rew1 + dFac1 * expR, br.cand1Idx, br.rank,
+        const das::detail::PlyCandWinner20 cand{rew1 + dFac1 * expG,
+                                                rew1 + dFac1 * expNN,
+                                                rew1 + dFac1 * expR,
+                                                br.cand1Idx,
+                                                br.rank,
                                                 anyBestTb};
         if (anyBestTb) {
           anyCandHitTb2 = true;
@@ -567,8 +562,8 @@ int runFullGames(const Config &cfg, const das::IndexedNnbTablebase *tb,
   }
 
   double sumScore = 0.0, sumScoreSq = 0.0, sumEmp = 0.0;
-  uint64_t totalPieces = 0, totalLines = 0, totalTetrisLines = 0, totalTbHits = 0,
-           totalAllOut = 0, totalMaxH = 0;
+  uint64_t totalPieces = 0, totalLines = 0, totalTetrisLines = 0, totalTbHits = 0, totalAllOut = 0,
+           totalMaxH = 0;
   int goalCount = 0;
   std::vector<int64_t> scores;
   scores.reserve(results.size());
@@ -594,10 +589,18 @@ int runFullGames(const Config &cfg, const das::IndexedNnbTablebase *tb,
   const double varScore = std::max(0.0, sumScoreSq / n - meanScore * meanScore);
   const double seScore = std::sqrt(varScore / n);
   const double goalRate = 100.0 * static_cast<double>(goalCount) / n;
-  const double trt = totalLines > 0 ? 100.0 * static_cast<double>(totalTetrisLines) / static_cast<double>(totalLines) : 0.0;
-  const double tbHitPct = totalPieces > 0 ? 100.0 * static_cast<double>(totalTbHits) / static_cast<double>(totalPieces) : 0.0;
-  const double allOutPct = totalPieces > 0 ? 100.0 * static_cast<double>(totalAllOut) / static_cast<double>(totalPieces) : 0.0;
-  const double avgH = totalPieces > 0 ? static_cast<double>(totalMaxH) / static_cast<double>(totalPieces) : 0.0;
+  const double trt =
+      totalLines > 0
+          ? 100.0 * static_cast<double>(totalTetrisLines) / static_cast<double>(totalLines)
+          : 0.0;
+  const double tbHitPct =
+      totalPieces > 0 ? 100.0 * static_cast<double>(totalTbHits) / static_cast<double>(totalPieces)
+                      : 0.0;
+  const double allOutPct =
+      totalPieces > 0 ? 100.0 * static_cast<double>(totalAllOut) / static_cast<double>(totalPieces)
+                      : 0.0;
+  const double avgH =
+      totalPieces > 0 ? static_cast<double>(totalMaxH) / static_cast<double>(totalPieces) : 0.0;
   const double adj = meanScore + 450000.0 * (static_cast<double>(goalCount) / n);
 
   std::fprintf(stderr,
@@ -605,7 +608,8 @@ int runFullGames(const Config &cfg, const das::IndexedNnbTablebase *tb,
                "Goal=%.2f%% | TRT=%.2f%% | Hit=%.2f%% | allOut=%.2f%% | avgMaxH=%.2f | "
                "emp975=%.4f | Adj=%.1f\n",
                cfg.games,
-               cfg.standalone ? "standalone" : (mixedNn && mixedNn->isLoaded() ? "two-tier" : "full-hybrid"),
+               cfg.standalone ? "standalone"
+                              : (mixedNn && mixedNn->isLoaded() ? "two-tier" : "full-hybrid"),
                cfg.allOutPly2TopK, cfg.outMargin, meanScore, seScore,
                static_cast<long long>(scores[scores.size() / 2]), goalRate, trt, tbHitPct,
                allOutPct, avgH, sumEmp / n, adj);
@@ -636,7 +640,8 @@ int runDigSuite(const Config &cfg, const das::IndexedNnbTablebase *tb,
       g.gameIdx = static_cast<int>(idx);
       g.board = das::Board20::fromRows(st.rows);
       g.curPiece = st.curPiece;
-      g.rng = das::Rng(cfg.digSeed + static_cast<uint64_t>(si) * 1009ULL
+      g.rng = das::Rng(cfg.digSeed
+                       + static_cast<uint64_t>(si) * 1009ULL
                        + static_cast<uint64_t>(t) * 1000003ULL);
     }
   }
@@ -651,8 +656,7 @@ int runDigSuite(const Config &cfg, const das::IndexedNnbTablebase *tb,
     if (alive == 0) {
       break;
     }
-    if (!evalWaveStep(wave, tb, mixedNn, gravity, disc, cfg.outMargin, useTb,
-                      cfg.allOutPly2TopK)) {
+    if (!evalWaveStep(wave, tb, mixedNn, gravity, disc, cfg.outMargin, useTb, cfg.allOutPly2TopK)) {
       std::fprintf(stderr, "RPC failure during dig suite\n");
       return 1;
     }
@@ -695,7 +699,8 @@ int runDigSuite(const Config &cfg, const das::IndexedNnbTablebase *tb,
                "DIG_SUITE states=%zu trials=%d horizon=%d mode=%s | RecVal=%.4f | "
                "Recovered(>=%.1f)=%.2f%% | Survived=%.2f%%\n",
                digStates.size(), cfg.digTrialsPerState, cfg.digHorizon,
-               cfg.standalone ? "nn-only" : (mixedNn && mixedNn->isLoaded() ? "two-tier" : "hybrid"),
+               cfg.standalone ? "nn-only"
+                              : (mixedNn && mixedNn->isLoaded() ? "two-tier" : "hybrid"),
                sumRecVal / n, cfg.digThreshold, 100.0 * static_cast<double>(recovered) / n,
                100.0 * static_cast<double>(survived) / n);
   return 0;

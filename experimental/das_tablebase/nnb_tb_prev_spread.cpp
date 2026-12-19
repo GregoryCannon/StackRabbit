@@ -31,19 +31,22 @@ using das::BoardKey;
 
 struct Sample {
   double vals[das::NUM_PIECES];
-  double piMean;     // Σ π(p)·V(p) — the TB's piece-agnostic value
-  double maxSpread;  // max_p − min_p
-  double condGap;    // sqrt(Σ π(p)·(V(p) − πMean)²) — per-prev deviation from the mean
-  double maxDev;     // max_p |V(p) − πMean|
+  double piMean;    // Σ π(p)·V(p) — the TB's piece-agnostic value
+  double maxSpread; // max_p − min_p
+  double condGap;   // sqrt(Σ π(p)·(V(p) − πMean)²) — per-prev deviation from the mean
+  double maxDev;    // max_p |V(p) − πMean|
   int holes;
   int height;
-  int stratum;       // 0 = clean, 1 = 1 hole, 2 = 2-3 holes, 3 = 4+ holes
+  int stratum; // 0 = clean, 1 = 1 hole, 2 = 2-3 holes, 3 = 4+ holes
 };
 
 int holeStratum(int holes) {
-  if (holes == 0) return 0;
-  if (holes == 1) return 1;
-  if (holes <= 3) return 2;
+  if (holes == 0)
+    return 0;
+  if (holes == 1)
+    return 1;
+  if (holes <= 3)
+    return 2;
   return 3;
 }
 
@@ -53,7 +56,8 @@ const char *holeStratumName(int s) {
 }
 
 void report(const char *label, const std::vector<Sample> &samples) {
-  if (samples.empty()) return;
+  if (samples.empty())
+    return;
   std::vector<double> spreads, gaps, devs, rels;
   spreads.reserve(samples.size());
   gaps.reserve(samples.size());
@@ -66,9 +70,10 @@ void report(const char *label, const std::vector<Sample> &samples) {
     rels.push_back(s.piMean > 1e-9 ? s.condGap / s.piMean : 0.0);
   }
   auto pct = [](std::vector<double> v, double p) {
-    if (v.empty()) return 0.0;
-    const size_t idx = std::min(v.size() - 1,
-                                static_cast<size_t>(p * static_cast<double>(v.size() - 1)));
+    if (v.empty())
+      return 0.0;
+    const size_t idx =
+        std::min(v.size() - 1, static_cast<size_t>(p * static_cast<double>(v.size() - 1)));
     std::nth_element(v.begin(), v.begin() + static_cast<long>(idx), v.end());
     return v[idx];
   };
@@ -82,11 +87,9 @@ void report(const char *label, const std::vector<Sample> &samples) {
   printf("  %-16s n=%3zu | maxSpread p50=%6.3f p90=%6.3f max=%6.3f"
          " | condGap(π-rms) p50=%6.3f p90=%6.3f max=%6.3f rms=%6.3f"
          " | rel gap p50=%5.2f%% p90=%5.2f%% max=%5.2f%% | mean val=%6.2f Teq\n",
-         label, samples.size(),
-         pct(spreads, 0.5), pct(spreads, 0.9), pct(spreads, 1.0),
-         pct(gaps, 0.5), pct(gaps, 0.9), pct(gaps, 1.0), rmsGap,
-         100.0 * pct(rels, 0.5), 100.0 * pct(rels, 0.9), 100.0 * pct(rels, 1.0),
-         meanVal);
+         label, samples.size(), pct(spreads, 0.5), pct(spreads, 0.9), pct(spreads, 1.0),
+         pct(gaps, 0.5), pct(gaps, 0.9), pct(gaps, 1.0), rmsGap, 100.0 * pct(rels, 0.5),
+         100.0 * pct(rels, 0.9), 100.0 * pct(rels, 1.0), meanVal);
 }
 
 } // namespace
@@ -97,9 +100,12 @@ int main(int argc, char **argv) {
   uint64_t seed = 7;
   for (int i = 1; i < argc; ++i) {
     const std::string a = argv[i];
-    if (a.rfind("--tb=", 0) == 0) tbPath = a.substr(5);
-    else if (a.rfind("--n=", 0) == 0) nSample = std::atol(a.c_str() + 4);
-    else if (a.rfind("--seed=", 0) == 0) seed = std::strtoull(a.c_str() + 7, nullptr, 10);
+    if (a.rfind("--tb=", 0) == 0)
+      tbPath = a.substr(5);
+    else if (a.rfind("--n=", 0) == 0)
+      nSample = std::atol(a.c_str() + 4);
+    else if (a.rfind("--seed=", 0) == 0)
+      seed = std::strtoull(a.c_str() + 7, nullptr, 10);
     else {
       fprintf(stderr, "Unknown arg: %s\nUsage: --tb=PATH [--n=N] [--seed=N]\n", a.c_str());
       return 1;
@@ -117,8 +123,8 @@ int main(int argc, char **argv) {
     return 1;
   }
   printf("## NNB TB per-prev value spread (anti-repeat conditioning effect)\n");
-  printf("  TB: %s (%zu boards, γ=%.4f, level=%d)\n", tbPath.c_str(), tb.size(),
-         tb.gamma(), tb.level());
+  printf("  TB: %s (%zu boards, γ=%.4f, level=%d)\n", tbPath.c_str(), tb.size(), tb.gamma(),
+         tb.level());
 
   std::vector<BoardKey> keys;
   if (!das::loadInputBoardKeysAnyFormat(tbPath, keys, &err) || keys.empty()) {
@@ -129,7 +135,8 @@ int main(int argc, char **argv) {
   std::shuffle(keys.begin(), keys.end(), shuffler);
 
   const long wantUniform = nSample;
-  const long wantHoley = nSample / 2; // targeted holey sample (the anti-repeat effect matters most there)
+  const long wantHoley =
+      nSample / 2; // targeted holey sample (the anti-repeat effect matters most there)
   long gotUniform = 0, gotHoley = 0;
   std::vector<Sample> uniform, holey;
   std::vector<long> perStratum(4, 0);
@@ -137,16 +144,20 @@ int main(int argc, char **argv) {
   long slotDevN = 0;
 
   for (const BoardKey &k : keys) {
-    if (gotUniform >= wantUniform && gotHoley >= wantHoley) break;
+    if (gotUniform >= wantUniform && gotHoley >= wantHoley)
+      break;
     uint16_t rows[das::BOARD_ROWS];
-    if (!das::decodeAndValidateBoardKey(k, rows)) continue;
+    if (!das::decodeAndValidateBoardKey(k, rows))
+      continue;
     Board20 b = Board20::fromRows(rows);
     const int hs = holeStratum(b.numHoles);
     const bool want = (hs == 0) ? (gotUniform < wantUniform) : (gotHoley < wantHoley);
-    if (!want) continue;
+    if (!want)
+      continue;
 
     float vals[das::NUM_PIECES];
-    if (!tb.lookupPiece(k, vals)) continue;
+    if (!tb.lookupPiece(k, vals))
+      continue;
     Sample s;
     double piMean = 0;
     for (int p = 0; p < das::NUM_PIECES; ++p) {
@@ -160,7 +171,8 @@ int main(int argc, char **argv) {
       mx = std::max(mx, s.vals[p]);
       const double d = s.vals[p] - piMean;
       sumSq += das::openingPieceProb(tb.rngMode(), p) * d * d;
-      if (hs != 0 || gotUniform < wantUniform) slotDevSum[p] += d; // slot pattern over the uniform sample
+      if (hs != 0 || gotUniform < wantUniform)
+        slotDevSum[p] += d; // slot pattern over the uniform sample
     }
     s.maxSpread = mx - mn;
     s.condGap = std::sqrt(sumSq);
@@ -168,19 +180,28 @@ int main(int argc, char **argv) {
     s.holes = b.numHoles;
     s.height = (b.topNonEmptyRow < das::BOARD_ROWS) ? (das::BOARD_ROWS - b.topNonEmptyRow) : 0;
     s.stratum = hs;
-    if (hs == 0) { uniform.push_back(s); ++gotUniform; ++perStratum[0]; }
-    else { holey.push_back(s); ++gotHoley; ++perStratum[hs]; }
+    if (hs == 0) {
+      uniform.push_back(s);
+      ++gotUniform;
+      ++perStratum[0];
+    } else {
+      holey.push_back(s);
+      ++gotHoley;
+      ++perStratum[hs];
+    }
     ++slotDevN;
   }
 
-  printf("  sampled: %ld clean + %ld holey (1h=%ld 2-3h=%ld 4+h=%ld) from %zu keys\n\n",
-         gotUniform, gotHoley, perStratum[1], perStratum[2], perStratum[3], keys.size());
+  printf("  sampled: %ld clean + %ld holey (1h=%ld 2-3h=%ld 4+h=%ld) from %zu keys\n\n", gotUniform,
+         gotHoley, perStratum[1], perStratum[2], perStratum[3], keys.size());
 
   report("uniform(clean)", uniform);
   report("holey(all)", holey);
   for (int hs = 1; hs < 4; ++hs) {
     std::vector<Sample> grp;
-    for (const Sample &s : holey) if (s.stratum == hs) grp.push_back(s);
+    for (const Sample &s : holey)
+      if (s.stratum == hs)
+        grp.push_back(s);
     report(holeStratumName(hs), grp);
   }
 

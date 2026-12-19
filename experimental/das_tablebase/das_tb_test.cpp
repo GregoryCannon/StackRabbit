@@ -16905,7 +16905,8 @@ TEST_CASE("Pre-solve FH frontier gate: canonical reference boards and 3-line OOD
   CHECK(das::fhProbeStratumForBoard(refBoards[0].rows.data()) == 0); // Empty: H=0, 0 holes
   CHECK(das::fhProbeStratumForBoard(refBoards[4].rows.data()) == 4); // Low 1-Hole H=5: hBand=1, 1h
 
-  // Verify exact sloped Tetris well column profiles (docs/plans/completed_2026-12-07_endgame_tb_investigation_plan.md):
+  // Verify exact sloped Tetris well column profiles
+  // (docs/plans/completed_2026-12-07_endgame_tb_investigation_plan.md):
   //   4-Well H=5: [5,5,4,4,4,4,4,4,4,0], 8-Well H=9: [9,9,8..8,0], 10-Well H=11: [11,11,10..10,0].
   auto checkSlopedProfile = [](const std::array<uint16_t, das::BOARD_ROWS> &rows, int wellDepth) {
     das::BoardKey bk{};

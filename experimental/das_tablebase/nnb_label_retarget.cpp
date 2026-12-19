@@ -33,14 +33,21 @@ namespace {
 using das::BoardKey;
 
 bool parseHexKey(const std::string &hex, BoardKey &out) {
-  if (hex.size() != 32) return false;
+  if (hex.size() != 32)
+    return false;
   uint64_t lo = 0, hi = 0;
   for (int i = 0; i < 32; ++i) {
     const char c = hex[i];
-    if (!std::isxdigit(static_cast<unsigned char>(c))) return false;
-    const uint64_t v = static_cast<uint64_t>(std::isdigit(static_cast<unsigned char>(c))
-        ? (c - '0') : (std::tolower(static_cast<unsigned char>(c)) - 'a' + 10));
-    if (i < 16) lo = (lo << 4) | v; else hi = (hi << 4) | v;
+    if (!std::isxdigit(static_cast<unsigned char>(c)))
+      return false;
+    const uint64_t v =
+        static_cast<uint64_t>(std::isdigit(static_cast<unsigned char>(c))
+                                  ? (c - '0')
+                                  : (std::tolower(static_cast<unsigned char>(c)) - 'a' + 10));
+    if (i < 16)
+      lo = (lo << 4) | v;
+    else
+      hi = (hi << 4) | v;
   }
   out.lo = lo;
   out.hi = hi;
@@ -63,9 +70,12 @@ int main(int argc, char **argv) {
       return (a.rfind(pfx, 0) == 0) ? a.substr(pfx.size()) : std::string();
     };
     std::string v;
-    if ((v = val("labels")).size() > 0) labelsPath = v;
-    else if ((v = val("out")).size() > 0) outPath = v;
-    else if ((v = val("nn")).size() > 0) nnPath = v;
+    if ((v = val("labels")).size() > 0)
+      labelsPath = v;
+    else if ((v = val("out")).size() > 0)
+      outPath = v;
+    else if ((v = val("nn")).size() > 0)
+      nnPath = v;
     else {
       fprintf(stderr, "Unknown arg: %s\nUsage: --labels=TSV --nn=NN --out=TSV\n", a.c_str());
       return 1;
@@ -101,7 +111,8 @@ int main(int argc, char **argv) {
   std::getline(in, line); // header — copied verbatim
   out << line << "\n";
   while (true) {
-    if (in.peek() != '#') break;
+    if (in.peek() != '#')
+      break;
     std::getline(in, line);
     out << line << "\n"; // provenance copied (the trainer only reads gamma from it)
   }
@@ -109,18 +120,28 @@ int main(int argc, char **argv) {
   std::unordered_map<std::string, Agg> aggs;
   long badRows = 0, rows = 0;
   while (std::getline(in, line)) {
-    if (line.empty()) continue;
+    if (line.empty())
+      continue;
     std::istringstream ss(line);
     std::string stratum, keyHex, tok;
-    if (!std::getline(ss, stratum, '\t') ||
-        !std::getline(ss, keyHex, '\t') ||
-        !std::getline(ss, tok, '\t')) { ++badRows; continue; }
+    if (!std::getline(ss, stratum, '\t')
+        || !std::getline(ss, keyHex, '\t')
+        || !std::getline(ss, tok, '\t')) {
+      ++badRows;
+      continue;
+    }
     std::string rest;
     std::getline(ss, rest); // columns 4..9 verbatim
     BoardKey k;
-    if (!parseHexKey(keyHex, k)) { ++badRows; continue; }
+    if (!parseHexKey(keyHex, k)) {
+      ++badRows;
+      continue;
+    }
     uint16_t boardRows[das::BOARD_ROWS];
-    if (!das::decodeAndValidateBoardKey(k, boardRows)) { ++badRows; continue; }
+    if (!das::decodeAndValidateBoardKey(k, boardRows)) {
+      ++badRows;
+      continue;
+    }
 
     float preds[das::NN_MAX_OUT_DIM];
     nn.evalAllOutputs(boardRows, preds, nullptr);
@@ -141,23 +162,31 @@ int main(int argc, char **argv) {
     ag.sumLabel += orig;
 
     char keyHexOut[37];
-    snprintf(keyHexOut, sizeof(keyHexOut), "%016lx%016lx",
-             static_cast<unsigned long>(k.lo), static_cast<unsigned long>(k.hi));
+    snprintf(keyHexOut, sizeof(keyHexOut), "%016lx%016lx", static_cast<unsigned long>(k.lo),
+             static_cast<unsigned long>(k.hi));
     char readBuf[32];
     snprintf(readBuf, sizeof(readBuf), "%.10g", read);
-    out << stratum << "\t" << keyHexOut << "\t" << tok << "\t" << readBuf
-        << (tab == std::string::npos ? std::string() : rest.substr(tab)) << "\n";
+    out
+        << stratum
+        << "\t"
+        << keyHexOut
+        << "\t"
+        << tok
+        << "\t"
+        << readBuf
+        << (tab == std::string::npos ? std::string() : rest.substr(tab))
+        << "\n";
     ++rows;
   }
   out.close();
 
   printf("## Retarget report: net-vs-label fidelity per stratum\n");
-  printf("  net: %s (fv=%u, arch=%dx%dx%dx%d)\n", nnPath.c_str(), nn.featureVersion,
-         nn.inDim, nn.h1, nn.h2, nn.outDim);
-  printf("  labels: %s -> retargeted to %s (%ld rows, %ld bad)\n\n",
-         labelsPath.c_str(), outPath.c_str(), rows, badRows);
-  printf("  %-22s %7s %10s %10s %10s %10s %10s\n",
-         "stratum", "n", "mean_label", "mean_read", "bias", "MAE", "RMSE");
+  printf("  net: %s (fv=%u, arch=%dx%dx%dx%d)\n", nnPath.c_str(), nn.featureVersion, nn.inDim,
+         nn.h1, nn.h2, nn.outDim);
+  printf("  labels: %s -> retargeted to %s (%ld rows, %ld bad)\n\n", labelsPath.c_str(),
+         outPath.c_str(), rows, badRows);
+  printf("  %-22s %7s %10s %10s %10s %10s %10s\n", "stratum", "n", "mean_label", "mean_read",
+         "bias", "MAE", "RMSE");
   double gSumAbs = 0, gSumSq = 0, gN = 0, gSumErr = 0;
   for (const auto &p : aggs) {
     const Agg &ag = p.second;
@@ -167,14 +196,16 @@ int main(int argc, char **argv) {
     const double bias = ag.sumErr / n;
     const double mae = ag.sumAbsErr / n;
     const double rmse = std::sqrt(ag.sumErrSq / n);
-    printf("  %-22s %7ld %10.4f %10.4f %10.4f %10.4f %10.4f\n",
-           p.first.c_str(), ag.n, meanLabel, meanRead, bias, mae, rmse);
-    gSumAbs += ag.sumAbsErr; gSumSq += ag.sumErrSq; gN += n; gSumErr += ag.sumErr;
+    printf("  %-22s %7ld %10.4f %10.4f %10.4f %10.4f %10.4f\n", p.first.c_str(), ag.n, meanLabel,
+           meanRead, bias, mae, rmse);
+    gSumAbs += ag.sumAbsErr;
+    gSumSq += ag.sumErrSq;
+    gN += n;
+    gSumErr += ag.sumErr;
   }
   if (gN > 0) {
-    printf("  %-22s %7ld %10s %10s %10.4f %10.4f %10.4f\n",
-         "ALL", static_cast<long>(gN), "-", "-", gSumErr / gN,
-         gSumAbs / gN, std::sqrt(gSumSq / gN));
+    printf("  %-22s %7ld %10s %10s %10.4f %10.4f %10.4f\n", "ALL", static_cast<long>(gN), "-", "-",
+           gSumErr / gN, gSumAbs / gN, std::sqrt(gSumSq / gN));
   }
   return 0;
 }

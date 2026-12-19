@@ -6,8 +6,8 @@
 // empirical Monte Carlo game rollouts.
 //
 // Build:
-//   g++ -O3 -std=c++17 -pthread -Wall -Wextra -Werror experimental/four_row_tablebase/solve_oracle.cpp -o
-//   build/tablebase_oracle
+//   g++ -O3 -std=c++17 -pthread -Wall -Wextra -Werror
+//   experimental/four_row_tablebase/solve_oracle.cpp -o build/tablebase_oracle
 //
 // Usage:
 //   ./build/tablebase_oracle [output.tb.bin] [--pure-surface] [--mc-games=50000]

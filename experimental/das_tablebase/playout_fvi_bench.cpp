@@ -64,12 +64,12 @@ struct BenchConfig {
   std::string statesPath; // empty = sample keys from the TB itself
   std::string sub = "movegen";
   int threads = 1;
-  long perStratum = 60;     // boards per stratum (micro-benchmarks)
-  long iters = 2000;        // timed iterations per micro-benchmark cell
-  int h = 8;                // trajectory horizon in moves
-  long m = 200;             // sequences per root
-  long roots = 32;          // BM-5 roots
-  long miniBoards = 100;    // BM-7 boards
+  long perStratum = 60;  // boards per stratum (micro-benchmarks)
+  long iters = 2000;     // timed iterations per micro-benchmark cell
+  int h = 8;             // trajectory horizon in moves
+  long m = 200;          // sequences per root
+  long roots = 32;       // BM-5 roots
+  long miniBoards = 100; // BM-7 boards
   int rtFrames = 18;
   double outMargin = 0.10;
   uint64_t seed = 12345;
@@ -88,9 +88,9 @@ enum Stratum {
 };
 
 const char *stratumName(int s) {
-  static const char *kNames[S_COUNT] = {
-      "clean_low(0h,H<=8)", "clean_mid(0h,H9-11)", "clean_tall(0h,H>=12)",
-      "one_hole", "multi_hole(2-3)", "wreck(4+)"};
+  static const char *kNames[S_COUNT] = {"clean_low(0h,H<=8)",   "clean_mid(0h,H9-11)",
+                                        "clean_tall(0h,H>=12)", "one_hole",
+                                        "multi_hole(2-3)",      "wreck(4+)"};
   return kNames[s];
 }
 
@@ -117,8 +117,7 @@ int stratumOf(const Board20 &b) {
 }
 
 inline double nowSec() {
-  return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch())
-      .count();
+  return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
 }
 
 // Matches production `stationaryEvalStartLines` (harvest_out_of_tb_teacher_20row.cpp).
@@ -143,8 +142,7 @@ struct BoardSample {
 
 // Loads boards from --states (SRSTV002/SRTBV003/SRTBV004/SRTBN002) or the TB itself,
 // decodes + classifies them, and fills per-stratum vectors up to perStratum each.
-static bool loadStratifiedBoards(const BenchConfig &cfg,
-                                 std::vector<BoardSample> boards[S_COUNT],
+static bool loadStratifiedBoards(const BenchConfig &cfg, std::vector<BoardSample> boards[S_COUNT],
                                  std::string &err) {
   std::vector<BoardKey> keys;
   const std::string &source = cfg.statesPath.empty() ? cfg.tbPath : cfg.statesPath;
@@ -195,8 +193,8 @@ static bool loadStratifiedBoards(const BenchConfig &cfg,
 
 // Round-robin root selection across strata: one board per stratum per pass, so hole/wreck
 // classes are represented in BM-5/BM-7 even with small root counts.
-static std::vector<const BoardSample *> pickRootsRoundRobin(
-    const std::vector<BoardSample> boards[S_COUNT], long count) {
+static std::vector<const BoardSample *>
+pickRootsRoundRobin(const std::vector<BoardSample> boards[S_COUNT], long count) {
   std::vector<const BoardSample *> roots;
   size_t idx[S_COUNT] = {};
   while (static_cast<long>(roots.size()) < count) {
@@ -242,7 +240,8 @@ static int benchMovegen(const BenchConfig &cfg, const das::IndexedDasRtTablebase
     double avgMoves10hz = 0;
     const int tierCount = 4;
     for (int tier = 0; tier < tierCount; ++tier) {
-      const int itersTier = std::max(1, (tier == 0) ? iters / 4 : iters); // 10 Hz pays tuck+placement work
+      const int itersTier =
+          std::max(1, (tier == 0) ? iters / 4 : iters); // 10 Hz pays tuck+placement work
       // Warmup.
       for (int i = 0; i < 16; ++i) {
         const BoardSample &bs = boards[s][i % static_cast<int>(boards[s].size())];
@@ -251,8 +250,7 @@ static int benchMovegen(const BenchConfig &cfg, const das::IndexedDasRtTablebase
           das::findPlacements10Hz(bs.board, bs.tucks, piece, gravity, placeList);
         } else {
           const int charge = (tier == 1) ? das::DAS_MAX_CHARGE : (tier == 2 ? 8 : 0);
-          tables.searchMoves(bs.board, piece, das::DasStartState::spawn(piece, charge),
-                             moveList);
+          tables.searchMoves(bs.board, piece, das::DasStartState::spawn(piece, charge), moveList);
         }
       }
       long movesAccum = 0;
@@ -266,8 +264,7 @@ static int benchMovegen(const BenchConfig &cfg, const das::IndexedDasRtTablebase
           sink += placeList.count;
         } else {
           const int charge = (tier == 1) ? das::DAS_MAX_CHARGE : (tier == 2 ? 8 : 0);
-          tables.searchMoves(bs.board, piece, das::DasStartState::spawn(piece, charge),
-                             moveList);
+          tables.searchMoves(bs.board, piece, das::DasStartState::spawn(piece, charge), moveList);
           movesAccum += moveList.count;
           sink += moveList.count;
         }
@@ -303,8 +300,8 @@ static int benchNnEval(const BenchConfig &cfg, const das::TinyDasNet &nn,
   const int outDim = nn.outDim;
   const int iters = static_cast<int>(std::min<long>(cfg.iters, 50000));
 
-  printf("## BM-2 NN eval (inDim=%d outDim=%d fv=%u, iters=%d)\n", inDim, outDim,
-         nn.featureVersion, iters);
+  printf("## BM-2 NN eval (inDim=%d outDim=%d fv=%u, iters=%d)\n", inDim, outDim, nn.featureVersion,
+         iters);
   uint64_t sink = 0; // consumes results (DCE guard)
 
   // Single evalAllOutputs (includes feature extraction — the production per-eval cost).
@@ -342,8 +339,9 @@ static int benchNnEval(const BenchConfig &cfg, const das::TinyDasNet &nn,
       std::vector<float> singleOut(static_cast<size_t>(das::NN_MAX_OUT_DIM), 0.0f);
       nn.evalAllOutputs(all[0].board.rows(), singleOut.data(), nullptr);
       for (int o = 0; o < outDim; ++o) {
-        if (std::fabs(static_cast<double>(outBatch[static_cast<size_t>(o)]) -
-                      static_cast<double>(singleOut[static_cast<size_t>(o)])) > 1e-3) {
+        if (std::fabs(static_cast<double>(outBatch[static_cast<size_t>(o)])
+                      - static_cast<double>(singleOut[static_cast<size_t>(o)]))
+            > 1e-3) {
           printf("  WARNING: batched vs single mismatch at out[%d] (%f vs %f) — treat "
                  "batched numbers as suspect\n",
                  o, static_cast<double>(outBatch[static_cast<size_t>(o)]),
@@ -425,8 +423,8 @@ static int benchMove(const BenchConfig &cfg, const das::IndexedDasRtTablebase &t
   const int iters = static_cast<int>(std::min<long>(cfg.iters, 20000));
   printf("## BM-3 composed per-move cost via chooseTbNnRtMove (iters=%d, rt=%d)\n", iters,
          cfg.rtFrames);
-  printf("  %-22s %12s %12s %12s %10s\n", stratumName(0), "ply1_align", "ply1_agn",
-         "ply2_align", "deaths%");
+  printf("  %-22s %12s %12s %12s %10s\n", stratumName(0), "ply1_align", "ply1_agn", "ply2_align",
+         "deaths%");
   // Per-iteration: 1 root move (full charge) + 3 charge-threaded moves. The denominator is
   // ATTEMPTED chooser calls (deaths dilute nothing); deaths are reported separately.
   const int movesPerIter = 4;
@@ -447,8 +445,7 @@ static int benchMove(const BenchConfig &cfg, const das::IndexedDasRtTablebase &t
       long warmAttempts = 0;
       for (int i = 0; i < 8; ++i) { // warmup
         const BoardSample &bs = boards[s][i % static_cast<int>(boards[s].size())];
-        GameState state =
-            das::board20ToGameState(bs.board, tb.level(), evalStartLines, bc, AGGRO);
+        GameState state = das::board20ToGameState(bs.board, tb.level(), evalStartLines, bc, AGGRO);
         int cur = static_cast<int>(warmRng.sampleOpeningPiece(tb.rngMode()));
         int charge = DAS_CHARGE_MAX;
         for (int t = 0; t < movesPerIter; ++t) {
@@ -475,8 +472,7 @@ static int benchMove(const BenchConfig &cfg, const das::IndexedDasRtTablebase &t
       const double t0 = nowSec();
       for (int i = 0; i < iters; ++i) {
         const BoardSample &bs = boards[s][i % static_cast<int>(boards[s].size())];
-        GameState state =
-            das::board20ToGameState(bs.board, tb.level(), evalStartLines, bc, AGGRO);
+        GameState state = das::board20ToGameState(bs.board, tb.level(), evalStartLines, bc, AGGRO);
         int cur = static_cast<int>(rng.sampleOpeningPiece(tb.rngMode()));
         int charge = DAS_CHARGE_MAX; // root move starts at full charge
         for (int t = 0; t < movesPerIter; ++t) {
@@ -495,12 +491,11 @@ static int benchMove(const BenchConfig &cfg, const das::IndexedDasRtTablebase &t
       }
       const double sec = nowSec() - t0;
       us[v] = attempts > 0 ? sec * 1e6 / static_cast<double>(attempts) : 0.0;
-      deathsPct[v] = attempts > 0
-                         ? 100.0 * static_cast<double>(deaths) / static_cast<double>(attempts)
-                         : 0.0;
+      deathsPct[v] =
+          attempts > 0 ? 100.0 * static_cast<double>(deaths) / static_cast<double>(attempts) : 0.0;
       if (sink == 0) {
-        printf("    WARNING: no successful moves in %s %s — stratum unplayable\n",
-               stratumName(s), variants[v].name);
+        printf("    WARNING: no successful moves in %s %s — stratum unplayable\n", stratumName(s),
+               variants[v].name);
       }
     }
     printf("  %-22s %12.1f %12.1f %12.1f %10.1f\n", stratumName(s), us[0], us[1], us[2],
@@ -523,8 +518,8 @@ static int benchTraj(const BenchConfig &cfg, const das::IndexedDasRtTablebase &t
   das::RtDecisionWorkspace ws;
 
   printf("## BM-4 truncated trajectories (h=%d, rt=%d)\n", cfg.h, cfg.rtFrames);
-  printf("  %-22s %12s %12s %10s %10s\n", stratumName(0), "ms/traj_al", "ms/traj_agn",
-         "deaths%", "avg_moves");
+  printf("  %-22s %12s %12s %10s %10s\n", stratumName(0), "ms/traj_al", "ms/traj_agn", "deaths%",
+         "avg_moves");
   for (int s = 0; s < S_COUNT; ++s) {
     if (boards[s].empty()) {
       printf("  %-22s %12s %12s %10s %10s\n", stratumName(s), "-", "-", "-", "-");
@@ -544,8 +539,8 @@ static int benchTraj(const BenchConfig &cfg, const das::IndexedDasRtTablebase &t
         int charge = DAS_CHARGE_MAX;
         das::TbNnPrecomputeResult res;
         for (int t = 0; t < cfg.h; ++t) {
-          if (!playoutStep(state, cur, next, charge, aligned, tb, nn, tables, ws, 1,
-                           cfg.outMargin, cfg.rtFrames, bc, res)) {
+          if (!playoutStep(state, cur, next, charge, aligned, tb, nn, tables, ws, 1, cfg.outMargin,
+                           cfg.rtFrames, bc, res)) {
             break;
           }
           state = res.afterState;
@@ -559,10 +554,9 @@ static int benchTraj(const BenchConfig &cfg, const das::IndexedDasRtTablebase &t
       const double t0 = nowSec();
       for (size_t i = 0; i < boards[s].size(); ++i) {
         const BoardSample &bs = boards[s][i];
-        GameState state =
-            das::board20ToGameState(bs.board, tb.level(), evalStartLines, bc, AGGRO);
-        das::Rng rng(cfg.seed + static_cast<uint64_t>(i) * 7919ULL +
-                     static_cast<uint64_t>(variant) * 31ULL);
+        GameState state = das::board20ToGameState(bs.board, tb.level(), evalStartLines, bc, AGGRO);
+        das::Rng rng(
+            cfg.seed + static_cast<uint64_t>(i) * 7919ULL + static_cast<uint64_t>(variant) * 31ULL);
         int cur = static_cast<int>(rng.sampleOpeningPiece(tb.rngMode()));
         int next = static_cast<int>(rng.sampleNextPiece(tb.rngMode(), cur));
         int charge = DAS_CHARGE_MAX;
@@ -570,8 +564,8 @@ static int benchTraj(const BenchConfig &cfg, const das::IndexedDasRtTablebase &t
         das::TbNnPrecomputeResult res;
         ++st.trajs;
         for (int t = 0; t < cfg.h; ++t) {
-          if (!playoutStep(state, cur, next, charge, aligned, tb, nn, tables, ws, 1,
-                           cfg.outMargin, cfg.rtFrames, bc, res)) {
+          if (!playoutStep(state, cur, next, charge, aligned, tb, nn, tables, ws, 1, cfg.outMargin,
+                           cfg.rtFrames, bc, res)) {
             ++st.deaths;
             break;
           }
@@ -584,8 +578,7 @@ static int benchTraj(const BenchConfig &cfg, const das::IndexedDasRtTablebase &t
         st.moves += moves;
       }
       const double ms = (nowSec() - t0) * 1e3 / static_cast<double>(st.trajs);
-      const double deaths =
-          100.0 * static_cast<double>(st.deaths) / static_cast<double>(st.trajs);
+      const double deaths = 100.0 * static_cast<double>(st.deaths) / static_cast<double>(st.trajs);
       const double avg = static_cast<double>(st.moves) / static_cast<double>(st.trajs);
       if (aligned) {
         msAl = ms;
@@ -617,9 +610,9 @@ struct NodeKey {
 struct NodeKeyHash {
   std::size_t operator()(const NodeKey &n) const noexcept {
     return static_cast<std::size_t>(
-        das::hashBoardKeyShard(n.k) ^
-        (0x9E3779B97F4A7C15ULL * (static_cast<uint64_t>(n.piece) + 1ULL)) ^
-        (0xBF58476D1CE4E5BULL * (static_cast<uint64_t>(n.charge) + 1ULL)));
+        das::hashBoardKeyShard(n.k)
+        ^ (0x9E3779B97F4A7C15ULL * (static_cast<uint64_t>(n.piece) + 1ULL))
+        ^ (0xBF58476D1CE4E5BULL * (static_cast<uint64_t>(n.charge) + 1ULL)));
   }
 };
 
@@ -730,10 +723,10 @@ static int benchMini(const BenchConfig &cfg, const das::IndexedDasRtTablebase &t
     for (size_t ri = begin; ri < end; ++ri) {
       const BoardSample *bs = roots[ri];
       for (long seq = 0; seq < seqsPerBoard && seq < maxSeqs; ++seq) {
-        GameState state =
-            das::board20ToGameState(bs->board, tb.level(), evalStartLines, bc, AGGRO);
-        das::Rng rng(cfg.seed + static_cast<uint64_t>(ri) * 104729ULL +
-                     static_cast<uint64_t>(seq) * 7919ULL);
+        GameState state = das::board20ToGameState(bs->board, tb.level(), evalStartLines, bc, AGGRO);
+        das::Rng rng(cfg.seed
+                     + static_cast<uint64_t>(ri) * 104729ULL
+                     + static_cast<uint64_t>(seq) * 7919ULL);
         int cur = static_cast<int>(rng.sampleOpeningPiece(tb.rngMode()));
         int next = static_cast<int>(rng.sampleNextPiece(tb.rngMode(), cur));
         int charge = DAS_CHARGE_MAX;
@@ -760,8 +753,8 @@ static int benchMini(const BenchConfig &cfg, const das::IndexedDasRtTablebase &t
   {
     const size_t warmEnd = std::min(roots.size(), static_cast<size_t>(poolThreads));
     pool.run([&](int tid) {
-      const size_t span = warmEnd > 0 ? (warmEnd + static_cast<size_t>(poolThreads) - 1) /
-                                            static_cast<size_t>(poolThreads)
+      const size_t span = warmEnd > 0 ? (warmEnd + static_cast<size_t>(poolThreads) - 1)
+                                            / static_cast<size_t>(poolThreads)
                                       : 0;
       const size_t begin = std::min(warmEnd, static_cast<size_t>(tid) * span);
       const size_t end = std::min(warmEnd, begin + span);
@@ -776,8 +769,8 @@ static int benchMini(const BenchConfig &cfg, const das::IndexedDasRtTablebase &t
   const double t0 = nowSec();
   {
     // Static contiguous split (balanced: every root has identical work).
-    const size_t per = (roots.size() + static_cast<size_t>(poolThreads) - 1) /
-                       static_cast<size_t>(poolThreads);
+    const size_t per =
+        (roots.size() + static_cast<size_t>(poolThreads) - 1) / static_cast<size_t>(poolThreads);
     pool.run([&](int tid) {
       const size_t begin = std::min(roots.size(), static_cast<size_t>(tid) * per);
       const size_t end = std::min(roots.size(), begin + per);
@@ -788,24 +781,22 @@ static int benchMini(const BenchConfig &cfg, const das::IndexedDasRtTablebase &t
 
   const long trajs = trajCount.load();
   const long moves = moveCount.load();
-  const double avgMoves =
-      trajs > 0 ? static_cast<double>(moves) / static_cast<double>(trajs) : 0.0;
+  const double avgMoves = trajs > 0 ? static_cast<double>(moves) / static_cast<double>(trajs) : 0.0;
   printf("  wall=%.2fs | trajectories=%ld | moves=%ld | %.0f moves/s wall | %.0f moves/s·core\n",
          wall, trajs, moves, static_cast<double>(moves) / std::max(0.001, wall),
          static_cast<double>(moves) / std::max(0.001, wall * static_cast<double>(poolThreads)));
-  printf("  deaths=%ld (%.1f%% of trajectories) | avg moves/traj=%.1f (h=%d cap)\n",
-         deathCount.load(),
-         trajs > 0 ? 100.0 * static_cast<double>(deathCount.load()) / static_cast<double>(trajs)
-                   : 0.0,
-         avgMoves, cfg.h);
+  printf(
+      "  deaths=%ld (%.1f%% of trajectories) | avg moves/traj=%.1f (h=%d cap)\n", deathCount.load(),
+      trajs > 0 ? 100.0 * static_cast<double>(deathCount.load()) / static_cast<double>(trajs) : 0.0,
+      avgMoves, cfg.h);
   printf("  model feed: per-move = %.2f ms·core; per-traj at measured avg (%.1f moves) = "
          "%.2f ms·core\n",
          moves > 0 ? wall * static_cast<double>(poolThreads) * 1e3 / static_cast<double>(moves)
                    : 0.0,
          avgMoves,
-         moves > 0 ? wall * static_cast<double>(poolThreads) * 1e3 * avgMoves /
-                         static_cast<double>(moves)
-                   : 0.0);
+         moves > 0
+             ? wall * static_cast<double>(poolThreads) * 1e3 * avgMoves / static_cast<double>(moves)
+             : 0.0);
   return 0;
 }
 
@@ -857,7 +848,8 @@ int main(int argc, char **argv) {
               "Unknown arg: %s\n"
               "Usage: playout_fvi_bench --sub=movegen|nneval|move|traj|nodes|mini\n"
               "  --tb=PATH        stationary SRTBV004 tablebase (e.g. data/l19/rt2_15m.tb.bin)\n"
-              "  --nn=PATH        stationary SRNNV001 net (e.g. data/l19/l19_dig_r3_v3_256_d05.nn.bin)\n"
+              "  --nn=PATH        stationary SRNNV001 net (e.g. "
+              "data/l19/l19_dig_r3_v3_256_d05.nn.bin)\n"
               "  --states=PATH    optional SRSTV002 state set (default: sample keys from the TB)\n"
               "  --per-stratum=N  boards per stratum (default 60)\n"
               "  --iters=N        timed iterations per micro cell (default 2000)\n"
@@ -881,8 +873,12 @@ int main(int argc, char **argv) {
     fprintf(stderr, "Error: --h must be in [1, 60]\n");
     return 1;
   }
-  if (cfg.iters < 1 || cfg.perStratum < 1 || cfg.m < 1 || cfg.roots < 1 || cfg.miniBoards < 1 ||
-      cfg.threads < 1) {
+  if (cfg.iters < 1
+      || cfg.perStratum < 1
+      || cfg.m < 1
+      || cfg.roots < 1
+      || cfg.miniBoards < 1
+      || cfg.threads < 1) {
     fprintf(stderr, "Error: --iters/--per-stratum/--m/--roots/--boards/--threads must be >= 1\n");
     return 1;
   }
