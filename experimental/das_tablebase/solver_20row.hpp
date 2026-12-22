@@ -160,8 +160,9 @@ struct MacroClosedMdpCtx20 {
   const macro::MacroGraph *graph = nullptr;
   std::vector<const macro::MacroRolloutLayer *> layers;
   std::vector<const macro::MacroRolloutLayer *> evalLayers; // Optional independent Double-Q layers
-  bool allOutOnly = true;   // true = Opt 1 (allOut only), false = Opt 2 (TB-competitive)
-  double macroMargin = 0.0; // Non-negative margin subtracted from E[V_macro(b'')]
+  bool allOutOnly = true;          // true = Opt 1 (allOut only), false = Opt 2 (TB-competitive)
+  double macroMargin = 0.0;        // Non-negative margin subtracted from E[V_macro(b'')]
+  bool allowGammaOverride = false; // Opt-in PerLine re-discount of SRMRO002 to solve gamma
 };
 
 // Default hard-boundary evaluator (zero continuation outside the tablebase).
@@ -2072,9 +2073,9 @@ inline SolveResult20 solve20MPI(const std::vector<BoardKey> &sortedKeys, const S
     for (const macro::MacroRolloutLayer *layer : macroCtx->layers) {
       if (layer == nullptr
           || !layer->isComplete()
-          || !macro::validateRolloutMatchesGraph(*macroCtx->graph, *layer, cfg.level,
-                                                 cfg.inputSpeed, cfg.rngMode, cfg.gamma,
-                                                 cfg.discountMode, &res.error)) {
+          || !macro::validateRolloutMatchesGraph(
+              *macroCtx->graph, *layer, cfg.level, cfg.inputSpeed, cfg.rngMode, cfg.gamma,
+              cfg.discountMode, &res.error, macroCtx->allowGammaOverride)) {
         if (res.error.empty()) {
           res.error = "Null or incomplete SRMRO002 rollout layer";
         }
@@ -2089,9 +2090,9 @@ inline SolveResult20 solve20MPI(const std::vector<BoardKey> &sortedKeys, const S
     for (const macro::MacroRolloutLayer *layer : macroCtx->evalLayers) {
       if (layer == nullptr
           || !layer->isComplete()
-          || !macro::validateRolloutMatchesGraph(*macroCtx->graph, *layer, cfg.level,
-                                                 cfg.inputSpeed, cfg.rngMode, cfg.gamma,
-                                                 cfg.discountMode, &res.error)
+          || !macro::validateRolloutMatchesGraph(
+              *macroCtx->graph, *layer, cfg.level, cfg.inputSpeed, cfg.rngMode, cfg.gamma,
+              cfg.discountMode, &res.error, macroCtx->allowGammaOverride)
           || !macro::validateRolloutLayerConsistency(*refLayer, *layer, &res.error)) {
         if (res.error.empty()) {
           res.error = "Null or incomplete eval SRMRO002 rollout layer";
@@ -2160,7 +2161,10 @@ inline SolveResult20 solve20MPI(const std::vector<BoardKey> &sortedKeys, const S
   const auto transProb = detail::buildTransitionProbMatrix(cfg.rngMode);
   const StepDiscountTable20 disc = StepDiscountTable20::make(cfg.gamma, cfg.discountMode);
   const macro::MacroDiscountPowers macroDiscPow =
-      macro::MacroDiscountPowers::make(cfg.gamma, cfg.discountMode);
+      (macroEnabled && macroCtx->allowGammaOverride)
+          ? macro::MacroDiscountPowers::makeWithRolloutGamma(
+                cfg.gamma, macroCtx->layers[0]->header.gamma, cfg.discountMode)
+          : macro::MacroDiscountPowers::make(cfg.gamma, cfg.discountMode);
   std::vector<double> vMacroEp;
   std::vector<uint32_t> allOutMacroIds;
   std::vector<uint32_t> policyActiveMacroIds;
@@ -3063,7 +3067,7 @@ inline MacroGraphMcResult20
 evaluateMacroGraphMC20(const MappedDasTablebase &tb, const macro::MacroGraph &graph,
                        const std::vector<const macro::MacroRolloutLayer *> &layers, bool allOutOnly,
                        double macroMargin, int numGames, uint64_t seed, int numThreads,
-                       int maxSteps = DEFAULT_SOFT_MC_MAX_STEPS) {
+                       int maxSteps = DEFAULT_SOFT_MC_MAX_STEPS, bool allowGammaOverride = false) {
   MacroGraphMcResult20 out{};
   if (!tb.isLoaded()
       || !graph.isLoaded()
@@ -3078,12 +3082,18 @@ evaluateMacroGraphMC20(const MappedDasTablebase &tb, const macro::MacroGraph &gr
   if (!allOutOnly && (graph.header.flags & macro::MACRO_GRAPH_FLAG_DUAL_OPT2) == 0U) {
     return out;
   }
+  const macro::MacroRolloutLayer *refLayer = nullptr;
   for (const macro::MacroRolloutLayer *layer : layers) {
     if (layer == nullptr
         || !layer->isComplete()
         || !macro::validateRolloutMatchesGraph(graph, *layer, tb.level(), tb.inputSpeed(),
-                                               tb.rngMode(), tb.gamma(), tb.discountMode(),
-                                               nullptr)) {
+                                               tb.rngMode(), tb.gamma(), tb.discountMode(), nullptr,
+                                               allowGammaOverride)) {
+      return out;
+    }
+    if (refLayer == nullptr) {
+      refLayer = layer;
+    } else if (!macro::validateRolloutLayerConsistency(*refLayer, *layer, nullptr)) {
       return out;
     }
   }
@@ -3101,7 +3111,10 @@ evaluateMacroGraphMC20(const MappedDasTablebase &tb, const macro::MacroGraph &gr
 
   const int threads = std::max(1, std::min(numThreads, numGames));
   detail::PersistentWorkerPool pool(threads);
-  const auto discPow = macro::MacroDiscountPowers::make(tb.gamma(), tb.discountMode());
+  const auto discPow = allowGammaOverride
+                           ? macro::MacroDiscountPowers::makeWithRolloutGamma(
+                                 tb.gamma(), refLayer->header.gamma, tb.discountMode())
+                           : macro::MacroDiscountPowers::make(tb.gamma(), tb.discountMode());
   const int gravity = tb.gravity();
   const InputSpeed inputSpeed = tb.inputSpeed();
   const RngMode rngMode = tb.rngMode();
@@ -3182,7 +3195,7 @@ evaluateMacroGraphMC20(const MappedDasTablebase &tb, const macro::MacroGraph &gr
           const size_t layerIdx =
               (numLayers == 1) ? 0 : static_cast<size_t>(rng.nextU64() % numLayers);
           const macro::MacroEndpoint12 &ep = layers[layerIdx]->at(e.macroId, n2);
-          total += curDisc * static_cast<double>(ep.statDiscReward);
+          total += curDisc * discPow.evalEndpointReward(ep);
           steps += ep.dPieces();
           if (!ep.isReentered()) {
             break;

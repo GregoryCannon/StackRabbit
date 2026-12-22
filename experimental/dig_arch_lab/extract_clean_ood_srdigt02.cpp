@@ -155,6 +155,9 @@ bool loadExcludeBoardKeys(const std::string &csvPaths,
     std::vector<das::OutOfTbTeacherDecisionRec> decs(hdr.numDecisions);
     ifs.read(reinterpret_cast<char *>(decs.data()),
              static_cast<std::streamsize>(decs.size() * sizeof(das::OutOfTbTeacherDecisionRec)));
+    std::vector<das::OutOfTbTeacherMoveRec> moves(hdr.totalMoves);
+    ifs.read(reinterpret_cast<char *>(moves.data()),
+             static_cast<std::streamsize>(moves.size() * sizeof(das::OutOfTbTeacherMoveRec)));
     if (!ifs) {
       std::fprintf(stderr, "Short read on exclude file: %s\n", p.c_str());
       return false;
@@ -166,14 +169,22 @@ bool loadExcludeBoardKeys(const std::string &csvPaths,
       }
       seenBoards.insert(k);
     }
+    for (const auto &m : moves) {
+      RowsOnlyKey k{};
+      for (int r = 0; r < das::BOARD_ROWS; ++r) {
+        k.rows[static_cast<size_t>(r)] = static_cast<uint16_t>(m.afterRows[r] & das::FULL_ROW_MASK);
+      }
+      seenBoards.insert(k);
+    }
   }
   return true;
 }
 
 double runCrnShort(const das::Board20 &startBoard, int startPrev, const int8_t *pieceSeq,
-                   int horizon, int gravity, const das::StepDiscountTable20 &disc,
-                   const das::IndexedNnbTablebase &tb, const das::TinyDasNet &nn, double outMargin,
-                   das::PlacementList &pl, uint8_t &endReasonOut) noexcept {
+                   int horizon, int gravity, double gamma, das::DiscountMode discMode,
+                   const das::StepDiscountTable20 &disc, const das::IndexedNnbTablebase &tb,
+                   const das::TinyDasNet &nn, double outMargin, das::PlacementList &pl,
+                   uint8_t &endReasonOut) noexcept {
   const uint16_t *sr = startBoard.rows();
   if ((((sr[0] | sr[1] | sr[2]) & das::FULL_ROW_MASK) != 0U)
       && !das::anyPieceHasLegalMove10Hz(sr, gravity)) {
@@ -186,8 +197,8 @@ double runCrnShort(const das::Board20 &startBoard, int startPrev, const int8_t *
   double discPow = 1.0;
   for (int t = 0; t < horizon; ++t) {
     const int curP = static_cast<int>(pieceSeq[t]);
-    const das::HybridNnbChoice20 ch = das::chooseHybridNnbMove20(
-        b, curP, gravity, 0.975, das::DiscountMode::PerLine, &tb, &nn, outMargin, pl);
+    const das::HybridNnbChoice20 ch =
+        das::chooseHybridNnbMove20(b, curP, gravity, gamma, discMode, &tb, &nn, outMargin, pl);
     if (!ch.hasMove) {
       endReasonOut = 1; // topout
       return accRew;
@@ -212,12 +223,11 @@ double runCrnShort(const das::Board20 &startBoard, int startPrev, const int8_t *
 
 bool collectCleanAndDanger(const das::IndexedNnbTablebase &tb, const das::TinyDasNet &nn,
                            int targetClean, int targetDanger, uint64_t seed, double outMargin,
+                           double gamma, das::DiscountMode discMode, int gravity,
                            std::unordered_set<RowsOnlyKey, RowsOnlyKeyHash> &seenBoards,
                            const std::unordered_set<RowsOnlyKey, RowsOnlyKeyHash> &canonicalProbes,
                            std::vector<CandidateDec> &outDecs) {
-  const int gravity = das::GRAVITY_L18;
-  const das::StepDiscountTable20 disc =
-      das::StepDiscountTable20::make(0.975, das::DiscountMode::PerLine);
+  const das::StepDiscountTable20 disc = das::StepDiscountTable20::make(gamma, discMode);
   const double clampedMargin = std::max(0.0, outMargin);
   das::PlacementList pl;
 
@@ -282,7 +292,18 @@ bool collectCleanAndDanger(const das::IndexedNnbTablebase &tb, const das::TinyDa
           rk.rows[static_cast<size_t>(r)] =
               static_cast<uint16_t>(board.rows()[r] & das::FULL_ROW_MASK);
         }
-        if (canonicalProbes.find(rk) == canonicalProbes.end() && seenBoards.insert(rk).second) {
+        bool touchesProbe = (canonicalProbes.find(rk) != canonicalProbes.end());
+        for (int i = 0; !touchesProbe && i < pl.count; ++i) {
+          RowsOnlyKey ark{};
+          for (int r = 0; r < das::BOARD_ROWS; ++r) {
+            ark.rows[static_cast<size_t>(r)] =
+                static_cast<uint16_t>(afterBuf[i][r] & das::FULL_ROW_MASK);
+          }
+          if (canonicalProbes.find(ark) != canonicalProbes.end()) {
+            touchesProbe = true;
+          }
+        }
+        if (!touchesProbe && seenBoards.insert(rk).second) {
           CandidateDec cd{};
           cd.rows = rk.rows;
           cd.curPiece = static_cast<int8_t>(curPiece);
@@ -360,7 +381,21 @@ bool collectCleanAndDanger(const das::IndexedNnbTablebase &tb, const das::TinyDa
           rk.rows[static_cast<size_t>(r)] =
               static_cast<uint16_t>(board.rows()[r] & das::FULL_ROW_MASK);
         }
-        if (canonicalProbes.find(rk) == canonicalProbes.end() && seenBoards.insert(rk).second) {
+        bool touchesProbe = (canonicalProbes.find(rk) != canonicalProbes.end());
+        uint16_t probeTmp[das::BOARD_ROWS];
+        for (int i = 0; !touchesProbe && i < pl.count; ++i) {
+          const auto &p = pl.data[i];
+          (void)das::applyPlacement20(board, curPiece, p.rot, p.x, p.y, probeTmp);
+          RowsOnlyKey ark{};
+          for (int r = 0; r < das::BOARD_ROWS; ++r) {
+            ark.rows[static_cast<size_t>(r)] =
+                static_cast<uint16_t>(probeTmp[r] & das::FULL_ROW_MASK);
+          }
+          if (canonicalProbes.find(ark) != canonicalProbes.end()) {
+            touchesProbe = true;
+          }
+        }
+        if (!touchesProbe && seenBoards.insert(rk).second) {
           CandidateDec cd{};
           cd.rows = rk.rows;
           cd.curPiece = static_cast<int8_t>(curPiece);
@@ -377,8 +412,8 @@ bool collectCleanAndDanger(const das::IndexedNnbTablebase &tb, const das::TinyDa
         (void)das::applyPlacement20(board, curPiece, p.rot, p.x, p.y, tmpRows);
         board = das::Board20::fromRows(tmpRows);
       } else {
-        const auto ch = das::chooseHybridNnbMove20(
-            board, curPiece, gravity, 0.975, das::DiscountMode::PerLine, &tb, &nn, outMargin, pl);
+        const auto ch = das::chooseHybridNnbMove20(board, curPiece, gravity, gamma, discMode, &tb,
+                                                   &nn, outMargin, pl);
         if (!ch.hasMove) {
           break;
         }
@@ -397,10 +432,10 @@ bool collectCleanAndDanger(const das::IndexedNnbTablebase &tb, const das::TinyDa
 }
 
 void collectSyntheticTallOod(
-    int targetTall, uint64_t seed, std::unordered_set<RowsOnlyKey, RowsOnlyKeyHash> &seenBoards,
+    int targetTall, uint64_t seed, int gravity,
+    std::unordered_set<RowsOnlyKey, RowsOnlyKeyHash> &seenBoards,
     const std::unordered_set<RowsOnlyKey, RowsOnlyKeyHash> &canonicalProbes,
     std::vector<CandidateDec> &outDecs) {
-  const int gravity = das::GRAVITY_L18;
   das::Rng rng(seed + 900000000ULL);
   das::PlacementList pl;
   int got = 0;
@@ -516,11 +551,10 @@ void collectSyntheticTallOod(
 }
 
 bool labelAndWrite(const std::vector<CandidateDec> &cands, const das::IndexedNnbTablebase &tb,
-                   const das::TinyDasNet &nn, const Config &cfg, uint64_t labelSeed,
-                   const std::string &outPath) {
-  const das::StepDiscountTable20 disc =
-      das::StepDiscountTable20::make(0.975, das::DiscountMode::PerLine);
-  const int gravity = das::GRAVITY_L18;
+                   const das::TinyDasNet &nn, const Config &cfg, uint64_t labelSeed, double gamma,
+                   das::DiscountMode discMode, int level, int gravity, das::RngMode rngMode,
+                   das::InputSpeed inputSpeed, const std::string &outPath) {
+  const das::StepDiscountTable20 disc = das::StepDiscountTable20::make(gamma, discMode);
   const size_t N = cands.size();
 
   struct Labeled {
@@ -655,8 +689,8 @@ bool labelAndWrite(const std::vector<CandidateDec> &cands, const das::IndexedNnb
               const int8_t *seqPtr =
                   &seqBuf[static_cast<size_t>(sIdx) * static_cast<size_t>(cfg.crnHorizon)];
               uint8_t reason = 0;
-              sumC += runCrnShort(b1, cd.curPiece, seqPtr, cfg.crnHorizon, gravity, disc, tb, nn,
-                                  cfg.outMargin, plRoll, reason);
+              sumC += runCrnShort(b1, cd.curPiece, seqPtr, cfg.crnHorizon, gravity, gamma, discMode,
+                                  disc, tb, nn, cfg.outMargin, plRoll, reason);
               if (reason == 0) {
                 ++lCrnTb;
               } else if (reason == 1) {
@@ -718,10 +752,11 @@ bool labelAndWrite(const std::vector<CandidateDec> &cands, const das::IndexedNnb
   std::memcpy(ds.header.magic, "SRDIGT02", 8);
   ds.header.version = 2U;
   ds.header.playMode = static_cast<uint32_t>(das::PlayMode::NoNextBox);
-  ds.header.level = 18U;
-  ds.header.rngMode = static_cast<uint32_t>(das::RngMode::Nes);
-  ds.header.discountMode = static_cast<uint32_t>(das::DiscountMode::PerLine);
-  ds.header.gamma = 0.975;
+  ds.header.level = static_cast<uint32_t>(level);
+  ds.header.rngMode = static_cast<uint32_t>(rngMode);
+  ds.header.discountMode = static_cast<uint32_t>(discMode);
+  ds.header.inputSpeed = static_cast<uint8_t>(inputSpeed);
+  ds.header.gamma = gamma;
   ds.header.harvestSeed = labelSeed;
   ds.header.rolloutHorizon = static_cast<uint32_t>(cfg.crnHorizon);
   ds.header.rolloutCount = static_cast<uint32_t>(cfg.crnStreams);
@@ -830,6 +865,12 @@ int main(int argc, char **argv) {
   }
 
   das::IndexedNnbTablebase tb;
+  double tbGamma = 0.975;
+  das::DiscountMode tbDiscMode = das::DiscountMode::PerLine;
+  int tbLevel = 18;
+  int tbGravity = das::GRAVITY_L18;
+  das::RngMode tbRng = das::RngMode::Nes;
+  das::InputSpeed tbInputSpeed = das::InputSpeed::Hz10;
   {
     das::MappedNnbTablebase mtb;
     std::string err;
@@ -837,13 +878,33 @@ int main(int argc, char **argv) {
       std::fprintf(stderr, "Failed loading TB: %s\n", err.c_str());
       return 1;
     }
+    tbGamma = mtb.gamma();
+    tbDiscMode = mtb.discountMode();
+    tbLevel = mtb.level();
+    tbGravity = mtb.gravity();
+    tbRng = mtb.rngMode();
+    tbInputSpeed = mtb.inputSpeed();
     mtb.close();
   }
+  if (tbRng != das::RngMode::Nes || tbInputSpeed != das::InputSpeed::Hz10) {
+    std::fprintf(stderr, "Unsupported TB rngMode=%u inputSpeed=%u (requires NES 10Hz)\n",
+                 static_cast<unsigned>(tbRng), static_cast<unsigned>(tbInputSpeed));
+    return 1;
+  }
+  std::fprintf(stderr, "[extract] TB metadata: level=%d gamma=%.5f discMode=%u\n", tbLevel, tbGamma,
+               static_cast<unsigned>(tbDiscMode));
   das::TinyDasNet nn;
   {
     std::string err;
     if (!nn.loadForMode(cfg.nnPath, das::PlayMode::NoNextBox, &err)) {
       std::fprintf(stderr, "Failed loading NN: %s\n", err.c_str());
+      return 1;
+    }
+    if (nn.isFiniteHorizon()
+        || nn.rngMode != tbRng
+        || nn.inputSpeed != tbInputSpeed
+        || (nn.trainedLevel != 0U && static_cast<int>(nn.trainedLevel) != tbLevel)) {
+      std::fprintf(stderr, "Walker NN metadata mismatch with TB\n");
       return 1;
     }
   }
@@ -861,21 +922,26 @@ int main(int argc, char **argv) {
 
   std::vector<CandidateDec> trainCands;
   if (!collectCleanAndDanger(tb, nn, cfg.trainClean, cfg.trainDanger, cfg.seed, cfg.outMargin,
-                             seenBoards, canonicalProbes, trainCands)) {
+                             tbGamma, tbDiscMode, tbGravity, seenBoards, canonicalProbes,
+                             trainCands)) {
     return 1;
   }
-  collectSyntheticTallOod(cfg.trainTallOod, cfg.seed, seenBoards, canonicalProbes, trainCands);
-  if (!labelAndWrite(trainCands, tb, nn, cfg, cfg.seed + 100ULL, cfg.outTrainPath)) {
+  collectSyntheticTallOod(cfg.trainTallOod, cfg.seed, tbGravity, seenBoards, canonicalProbes,
+                          trainCands);
+  if (!labelAndWrite(trainCands, tb, nn, cfg, cfg.seed + 100ULL, tbGamma, tbDiscMode, tbLevel,
+                     tbGravity, tbRng, tbInputSpeed, cfg.outTrainPath)) {
     return 1;
   }
 
   if (!cfg.outValPath.empty() && (cfg.valClean > 0 || cfg.valDanger > 0)) {
     std::vector<CandidateDec> valCands;
     if (!collectCleanAndDanger(tb, nn, cfg.valClean, cfg.valDanger, cfg.seed + 300000000ULL,
-                               cfg.outMargin, seenBoards, canonicalProbes, valCands)) {
+                               cfg.outMargin, tbGamma, tbDiscMode, tbGravity, seenBoards,
+                               canonicalProbes, valCands)) {
       return 1;
     }
-    if (!labelAndWrite(valCands, tb, nn, cfg, cfg.seed + 200ULL, cfg.outValPath)) {
+    if (!labelAndWrite(valCands, tb, nn, cfg, cfg.seed + 200ULL, tbGamma, tbDiscMode, tbLevel,
+                       tbGravity, tbRng, tbInputSpeed, cfg.outValPath)) {
       return 1;
     }
   }

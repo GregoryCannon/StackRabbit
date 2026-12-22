@@ -33,8 +33,9 @@ namespace das {
 
 // Compact cache-resident 20-row NNUE predicting Next-Box (SRNNV001 / SRNNF001) or No-Next-Box
 // (SRNNN002 / SRNNNF01) values in normalized Tetris-equivalents.
-// Supports featureVersion = 2 (272 floats) and featureVersion = 3 (335 floats = 272 base + 63
-// dig/surface/gravity-aware reachability features).
+// Supports featureVersion = 2 (272 floats), featureVersion = 3 (335 floats = 272 base + 63
+// dig/surface/gravity-aware reachability features), featureVersion = 4 (336 floats, FH raw-point
+// theoMax), and featureVersion = 5 (339 floats = v3 + 4 mirrored left-well globals).
 //
 // Next-Box nets have outDim = 7 * K outputs for K in {1, 2, 3}: output o = c * K + k predicts
 // V_hat(b, c, k) for piece c and starting DAS bucket k (k = K - 1 is full DAS charge).
@@ -71,6 +72,7 @@ inline constexpr char NN_NNB_FH_FILE_MAGIC[8] = {'S', 'R', 'N', 'N', 'N', 'F', '
 inline constexpr uint32_t NN_FEATURE_VERSION_V2 = 2U;
 inline constexpr uint32_t NN_FEATURE_VERSION_V3 = 3U;
 inline constexpr uint32_t NN_FEATURE_VERSION_V4 = 4U;
+inline constexpr uint32_t NN_FEATURE_VERSION_V5 = 5U;
 inline constexpr uint32_t NN_FEATURE_VERSION_20 = NN_FEATURE_VERSION_V2; // Legacy v2 alias
 inline constexpr int NN_FEAT_CELLS_OFF = 0;
 inline constexpr int NN_FEAT_HEIGHTS_OFF = 200;
@@ -81,7 +83,9 @@ inline constexpr int NN_FEAT_HORIZON_OFF = 269;
 inline constexpr int NN_INPUT_DIM_V2 = 272;
 inline constexpr int NN_INPUT_DIM_V3 = 335;
 inline constexpr int NN_INPUT_DIM_V4 = 336;
-inline constexpr int NN_MAX_INPUT_DIM = NN_INPUT_DIM_V4;
+inline constexpr int NN_INPUT_DIM_V5 = 339;
+inline constexpr int NN_MAX_INPUT_DIM = NN_INPUT_DIM_V5;
+inline constexpr int NN_BATCH_X_STRIDE = ((NN_MAX_INPUT_DIM + 15) / 16) * 16; // 64-byte aligned
 inline constexpr int NN_EVAL_MAX_BATCH = 64;
 inline constexpr int NN_INPUT_DIM = NN_INPUT_DIM_V2; // Legacy v2 alias
 
@@ -110,6 +114,13 @@ static_assert(NN_V3_RIGHT4_BLOCKED_OFF + 1 == NN_INPUT_DIM_V3, "V3 feature layou
 // FeatureVersion 4 appended feature offset (index 335; [0..334] identical to v3).
 inline constexpr int NN_V4_FH_THEO_MAX_OFF = 335; // 1: fhTheoreticalMaxScore(L, term) / 360000
 static_assert(NN_V4_FH_THEO_MAX_OFF + 1 == NN_INPUT_DIM_V4, "V4 feature layout mismatch");
+// FeatureVersion 5 appended feature offsets (indices 335..338; [0..334] identical to v3).
+// Exact horizontal mirrors of globals g[21..24] so left-well and right-well features are symmetric.
+inline constexpr int NN_V5_COL0_WELL_OFF = 335;         // 1: max(0, h[1] - h[0]) / 10
+inline constexpr int NN_V5_COL0_TETRIS_READY_OFF = 336; // 1: clean col-0 Tetris-ready rows / 10
+inline constexpr int NN_V5_COL0_HEIGHT_OFF = 337;       // 1: h[0] / 20
+inline constexpr int NN_V5_RIGHT2_HEIGHT_OFF = 338;     // 1: (h[8] + h[9]) / 40
+static_assert(NN_V5_RIGHT2_HEIGHT_OFF + 1 == NN_INPUT_DIM_V5, "V5 feature layout mismatch");
 
 inline constexpr int NN_MAX_HIDDEN_DIM = 512;
 inline constexpr int NN_MAX_OUT_DIM = NUM_PIECES * MAX_DAS_BUCKETS;
@@ -148,7 +159,10 @@ static_assert(offsetof(TinyNnHeader, inputSpeed) == 30, "TinyNnHeader::inputSpee
 static_assert(offsetof(TinyNnHeader, reserved) == 31, "TinyNnHeader::reserved offset mismatch");
 
 constexpr bool isValidNnFeatureVersion(uint32_t fv) noexcept {
-  return fv == NN_FEATURE_VERSION_V2 || fv == NN_FEATURE_VERSION_V3 || fv == NN_FEATURE_VERSION_V4;
+  return fv == NN_FEATURE_VERSION_V2
+         || fv == NN_FEATURE_VERSION_V3
+         || fv == NN_FEATURE_VERSION_V4
+         || fv == NN_FEATURE_VERSION_V5;
 }
 
 constexpr int nnInputDimForFeatureVersion(uint32_t fv) noexcept {
@@ -160,6 +174,9 @@ constexpr int nnInputDimForFeatureVersion(uint32_t fv) noexcept {
   }
   if (fv == NN_FEATURE_VERSION_V4) {
     return NN_INPUT_DIM_V4;
+  }
+  if (fv == NN_FEATURE_VERSION_V5) {
+    return NN_INPUT_DIM_V5;
   }
   return 0;
 }
@@ -422,6 +439,33 @@ DAS_NN_NOINLINE inline void extractV3Suffix20(const uint16_t rows[BOARD_ROWS], f
   out[NN_V3_RIGHT4_BLOCKED_OFF] = (right4Excess > 0) ? 1.0f : 0.0f;
 }
 
+// Appends the 4 mirrored left-well globals at [335..338] matching g[21..24] bit-for-bit under
+// horizontal reflection (col c <-> 9 - c). Recovers exact integer column heights from the already
+// populated [NN_FEAT_HEIGHTS_OFF..+9] slice so only uncovered col-0 rows [0, BOARD_ROWS - h0) need
+// scanning.
+inline void extractV5Suffix20(const uint16_t rows[BOARD_ROWS], float *out) noexcept {
+  const int h0 = static_cast<int>(out[NN_FEAT_HEIGHTS_OFF + 0] * 20.0f + 0.5f);
+  const int h1 = static_cast<int>(out[NN_FEAT_HEIGHTS_OFF + 1] * 20.0f + 0.5f);
+  const int h8 = static_cast<int>(out[NN_FEAT_HEIGHTS_OFF + 8] * 20.0f + 0.5f);
+  const int h9 = static_cast<int>(out[NN_FEAT_HEIGHTS_OFF + 9] * 20.0f + 0.5f);
+
+  // Clean left-well Tetris-ready rows (cols 1..9 filled, col 0 empty and uncovered).
+  // Col 0 is uncovered on row r iff r < BOARD_ROWS - h0.
+  int col0TetrisReady = 0;
+  const int col0TopRow = BOARD_ROWS - h0;
+  for (int r = 0; r < col0TopRow; ++r) {
+    if ((static_cast<uint32_t>(rows[r]) & FULL_ROW_MASK) == 0x1FFU) {
+      ++col0TetrisReady;
+    }
+  }
+
+  const int col0WellDepth = std::max(0, h1 - h0);
+  out[NN_V5_COL0_WELL_OFF] = static_cast<float>(col0WellDepth) * (1.0f / 10.0f);
+  out[NN_V5_COL0_TETRIS_READY_OFF] = static_cast<float>(col0TetrisReady) * (1.0f / 10.0f);
+  out[NN_V5_COL0_HEIGHT_OFF] = static_cast<float>(h0) * (1.0f / 20.0f);
+  out[NN_V5_RIGHT2_HEIGHT_OFF] = static_cast<float>(h8 + h9) * (1.0f / 40.0f);
+}
+
 } // namespace detail
 
 // Valid output widths for Next-Box nets: 7 or 7 * K for a valid DAS bucket count K.
@@ -673,11 +717,11 @@ inline void extractNnFeatures20(const uint16_t rows[BOARD_ROWS], float out[NN_IN
   }
 }
 
-// Extracts 272 (v2), 335 (v3), or 336 (v4) normalized floats from any 20x10 row bitmask array.
-// Caller must provide `out` with capacity >= nnInputDimForFeatureVersion(featureVersion).
+// Extracts 272 (v2), 335 (v3), 336 (v4), or 339 (v5) normalized floats from any 20x10 row bitmask
+// array. Caller must provide `out` with capacity >= nnInputDimForFeatureVersion(featureVersion).
 // V3 preserves [0..271] bit-identically to v2 and appends 63 digout, surface-geometry, and
-// gravity-aware 10 Hz ("X.....") reachability features. V4 preserves [0..334] bit-identically to
-// v3 and appends slot 335 = horizon[3] (fhTheoreticalMaxScore / 360000, or 0.0 when stationary).
+// gravity-aware reachability features. V4 appends slot 335 = horizon[3] (fhTheoreticalMaxScore /
+// 360000, or 0.0 when stationary). V5 appends [335..338] mirroring right-well globals g[21..24].
 inline void extractNnFeatures20(const uint16_t rows[BOARD_ROWS], uint32_t featureVersion,
                                 float *out, int gravity = GRAVITY_L19,
                                 const float horizon[NN_HORIZON_DIM] = nullptr,
@@ -688,8 +732,10 @@ inline void extractNnFeatures20(const uint16_t rows[BOARD_ROWS], uint32_t featur
     return;
   }
   detail::extractV3Suffix20(rows, out, gravity, inputSpeed);
-  if (featureVersion >= NN_FEATURE_VERSION_V4) {
+  if (featureVersion == NN_FEATURE_VERSION_V4) {
     out[NN_V4_FH_THEO_MAX_OFF] = (horizon != nullptr) ? horizon[3] : 0.0f;
+  } else if (featureVersion == NN_FEATURE_VERSION_V5) {
+    detail::extractV5Suffix20(rows, out);
   }
 }
 
@@ -1077,7 +1123,7 @@ public:
     assert(x[NN_FEAT_HORIZON_OFF + 0] == 0.0f
            && x[NN_FEAT_HORIZON_OFF + 1] == 0.0f
            && x[NN_FEAT_HORIZON_OFF + 2] == 0.0f);
-    assert(featureVersion < NN_FEATURE_VERSION_V4 || x[NN_V4_FH_THEO_MAX_OFF] == 0.0f);
+    assert(featureVersion != NN_FEATURE_VERSION_V4 || x[NN_V4_FH_THEO_MAX_OFF] == 0.0f);
     if (h1 == 128 && h2 == 64) {
       evalMultiHorizonImpl<128, 64>(x, horizons, numHorizons, outRows);
       return;
@@ -1122,7 +1168,7 @@ public:
       assert(xb[NN_FEAT_HORIZON_OFF + 0] == 0.0f
              && xb[NN_FEAT_HORIZON_OFF + 1] == 0.0f
              && xb[NN_FEAT_HORIZON_OFF + 2] == 0.0f);
-      assert(featureVersion < NN_FEATURE_VERSION_V4 || xb[NN_V4_FH_THEO_MAX_OFF] == 0.0f);
+      assert(featureVersion != NN_FEATURE_VERSION_V4 || xb[NN_V4_FH_THEO_MAX_OFF] == 0.0f);
     }
 #endif
     const bool w2AllFinite = isW2AllFinite();
@@ -1749,7 +1795,7 @@ private:
     const float *__restrict__ wH0 = w1 + static_cast<size_t>(NN_FEAT_HORIZON_OFF + 0) * h1Sz;
     const float *__restrict__ wH1 = w1 + static_cast<size_t>(NN_FEAT_HORIZON_OFF + 1) * h1Sz;
     const float *__restrict__ wH2 = w1 + static_cast<size_t>(NN_FEAT_HORIZON_OFF + 2) * h1Sz;
-    const bool hasV4Horizon = (featureVersion >= NN_FEATURE_VERSION_V4);
+    const bool hasV4Horizon = (featureVersion == NN_FEATURE_VERSION_V4);
     const float *__restrict__ wH3 =
         hasV4Horizon ? (w1 + static_cast<size_t>(NN_V4_FH_THEO_MAX_OFF) * h1Sz) : nullptr;
 
@@ -1993,7 +2039,7 @@ private:
     const float *__restrict__ wH0 = w1 + static_cast<size_t>(NN_FEAT_HORIZON_OFF + 0) * h1Sz;
     const float *__restrict__ wH1 = w1 + static_cast<size_t>(NN_FEAT_HORIZON_OFF + 1) * h1Sz;
     const float *__restrict__ wH2 = w1 + static_cast<size_t>(NN_FEAT_HORIZON_OFF + 2) * h1Sz;
-    const bool hasV4Horizon = (featureVersion >= NN_FEATURE_VERSION_V4);
+    const bool hasV4Horizon = (featureVersion == NN_FEATURE_VERSION_V4);
     const float *__restrict__ wH3 =
         hasV4Horizon ? (w1 + static_cast<size_t>(NN_V4_FH_THEO_MAX_OFF) * h1Sz) : nullptr;
 
@@ -2346,6 +2392,34 @@ inline void printOodProbes(const TinyDasNet &net, const float horizon[NN_HORIZON
     printf(" %s=%.4f", p.name, raw);
   }
   printf("\n");
+
+  if (net.featureVersion == NN_FEATURE_VERSION_V5) {
+    auto mirrorRows = [](const std::array<uint16_t, BOARD_ROWS> &src) {
+      std::array<uint16_t, BOARD_ROWS> dst{};
+      mirrorBoardRows(src.data(), dst.data());
+      return dst;
+    };
+    const std::array<Probe, 5> lwProbes = {{
+        {"lw_H12", mirrorRows(makeClean(12))},
+        {"lw_H14", mirrorRows(makeClean(14))},
+        {"lw_H16", mirrorRows(makeClean(16))},
+        {"lw_H18", mirrorRows(makeClean(18))},
+        {"lw_3hole_H12", mirrorRows(makeHoled(12, 3))},
+    }};
+    if (labelSuffix != nullptr && labelSuffix[0] != '\0') {
+      printf("OOD probes LW (E[V_nn], %s):", labelSuffix);
+    } else {
+      printf("OOD probes LW (E[V_nn]):");
+    }
+    for (const auto &p : lwProbes) {
+      if (std::strcmp(p.name, "lw_H18") == 0 && net.inputSpeed != InputSpeed::Hz30) {
+        continue;
+      }
+      const double raw = net.evalExpectedRaw(p.rows.data(), net.rngMode, horizon);
+      printf(" %s=%.4f", p.name, raw);
+    }
+    printf("\n");
+  }
 }
 
 // ---------------- Neural Search & Calibrated Partial-OUT Selector ----------------

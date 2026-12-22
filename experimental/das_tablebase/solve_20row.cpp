@@ -144,6 +144,9 @@ void printUsage(FILE *stream, const char *prog) {
       "                                0 = Opt 2 TB-competitive\n"
       "  --macro-margin=F              (nb + --macro-graph) Non-negative margin on E[V_macro]\n"
       "                                (default 0.0)\n"
+      "  --macro-allow-gamma-override=0|1 (nb + --macro-graph) Allow PerLine solve gamma to\n"
+      "                                differ from SRMRO002 rollout gamma (re-discounts\n"
+      "                                intermediate rewards from raw+disc; default: 0)\n"
       "  --eval-macro-rollouts=P[,...] (nb + --macro-graph) Optional independent SRMRO002 layers\n"
       "                                for Double-Q split-sample fixed-policy evaluation\n"
       "  --boundary-allow-cross-level  (nnb only) Allow level mismatch instead of erroring;\n"
@@ -194,8 +197,10 @@ int main(int argc, char **argv) {
   std::vector<std::string> evalMacroRolloutPaths;
   bool macroAllOutOnly = true;
   double macroMargin = 0.0;
+  bool macroAllowGammaOverride = false;
   bool hasMacroAllOutOnly = false;
   bool hasMacroMargin = false;
+  bool hasMacroAllowGammaOverride = false;
   bool hasPlayMode = false;
   das::PlayMode playMode = das::PlayMode::NextBox;
   bool hasInputSpeed = false;
@@ -314,6 +319,17 @@ int main(int argc, char **argv) {
         return 1;
       }
       hasMacroMargin = true;
+      continue;
+    }
+    if (tryPrefix(arg, "--macro-allow-gamma-override=", val)) {
+      if (!markUniqueFlag(seenFlags, "--macro-allow-gamma-override")) {
+        return 1;
+      }
+      if (!parseStrictBool01(val, macroAllowGammaOverride)) {
+        fprintf(stderr, "Error: invalid --macro-allow-gamma-override (expected 0 or 1)\n");
+        return 1;
+      }
+      hasMacroAllowGammaOverride = true;
       continue;
     }
     if (tryPrefix(arg, "--eval-macro-rollouts=", val)) {
@@ -612,10 +628,10 @@ int main(int argc, char **argv) {
       && (!macroRolloutPaths.empty()
           || !evalMacroRolloutPaths.empty()
           || hasMacroAllOutOnly
-          || hasMacroMargin)) {
-    fprintf(stderr,
-            "Error: --macro-rollouts/--macro-allout-only/--macro-margin/--eval-macro-rollouts "
-            "require --macro-graph\n");
+          || hasMacroMargin
+          || hasMacroAllowGammaOverride)) {
+    fprintf(stderr, "Error: --macro-rollouts/--macro-allout-only/--macro-margin/"
+                    "--macro-allow-gamma-override/--eval-macro-rollouts require --macro-graph\n");
     return 1;
   }
   if (useMacro && macroRolloutPaths.empty()) {
@@ -1089,9 +1105,9 @@ int main(int argc, char **argv) {
                 macroRolloutPaths[k].c_str(), err.c_str());
         return 1;
       }
-      if (!das::macro::validateRolloutMatchesGraph(macroGraph, macroRolloutLayers[k], cfg.level,
-                                                   cfg.inputSpeed, cfg.rngMode, cfg.gamma,
-                                                   cfg.discountMode, &err)) {
+      if (!das::macro::validateRolloutMatchesGraph(
+              macroGraph, macroRolloutLayers[k], cfg.level, cfg.inputSpeed, cfg.rngMode, cfg.gamma,
+              cfg.discountMode, &err, macroAllowGammaOverride)) {
         fprintf(stderr, "Error validating --macro-rollouts[%zu] (%s): %s\n", k,
                 macroRolloutPaths[k].c_str(), err.c_str());
         return 1;
@@ -1121,7 +1137,7 @@ int main(int argc, char **argv) {
       }
       if (!das::macro::validateRolloutMatchesGraph(macroGraph, evalMacroRolloutLayers[k], cfg.level,
                                                    cfg.inputSpeed, cfg.rngMode, cfg.gamma,
-                                                   cfg.discountMode, &err)
+                                                   cfg.discountMode, &err, macroAllowGammaOverride)
           || !das::macro::validateRolloutLayerConsistency(macroRolloutLayers[0],
                                                           evalMacroRolloutLayers[k], &err)) {
         fprintf(stderr, "Error validating --eval-macro-rollouts[%zu] (%s): %s\n", k,
@@ -1140,6 +1156,7 @@ int main(int argc, char **argv) {
     macroCtx.graph = &macroGraph;
     macroCtx.allOutOnly = macroAllOutOnly;
     macroCtx.macroMargin = macroMargin;
+    macroCtx.allowGammaOverride = macroAllowGammaOverride;
     printf("Closed-MDP Macro Graph: %s (edges=%llu [allOut=%llu], nodes=%llu, mode=%s, "
            "margin=%.4f, trainLayers=%zu [M=%zu]",
            macroGraphPath.c_str(), static_cast<unsigned long long>(macroGraph.header.numEdges),
@@ -1147,6 +1164,9 @@ int main(int argc, char **argv) {
            static_cast<unsigned long long>(macroGraph.header.numMacroNodes),
            macroAllOutOnly ? "Opt1(allOut-only)" : "Opt2(TB-competitive)", macroMargin,
            macroCtx.layers.size(), macroCtx.layers.size() * das::NUM_PIECES);
+    if (macroAllowGammaOverride) {
+      printf(", gammaOverride=%.6f->%.6f", macroRolloutLayers[0].header.gamma, cfg.gamma);
+    }
     if (!macroCtx.evalLayers.empty()) {
       printf(", evalLayers=%zu [M=%zu]", macroCtx.evalLayers.size(),
              macroCtx.evalLayers.size() * das::NUM_PIECES);
@@ -1316,9 +1336,9 @@ int main(int argc, char **argv) {
     }
     writtenTb.adviseRandom();
     if (useMacro) {
-      const das::MacroGraphMcResult20 mc =
-          das::evaluateMacroGraphMC20(writtenTb, macroGraph, macroCtx.layers, macroAllOutOnly,
-                                      macroMargin, mcGames, mcSeed, cfg.numThreads);
+      const das::MacroGraphMcResult20 mc = das::evaluateMacroGraphMC20(
+          writtenTb, macroGraph, macroCtx.layers, macroAllOutOnly, macroMargin, mcGames, mcSeed,
+          cfg.numThreads, das::DEFAULT_SOFT_MC_MAX_STEPS, macroAllowGammaOverride);
       printf("  Macro-Graph-MC (%d games): mean=%.5f +/- %.5f | E[V(0)]=%.5f | z=%.2f | "
              "steps=%.1f | tb2=%.2f/g | macroExits=%.2f/g (re=%.2f%%)\n",
              mc.numGames, mc.meanReturn, mc.stdError, writtenTb.emptyBoardValue(), mc.zScore,

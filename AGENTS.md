@@ -55,12 +55,33 @@ rebuilding on disk does not update it. Rebuild and restart `live_game_server`
   new or modified solver, sampler, NNUE, or adapter logic for multi-round training or
   benchmarks — and before closing out any phase or iteration — launch independent
   read-only reviewer subagents (**Logic**, **Perf & Scale**, **Readability**) against
-  the diff. Launch them *in parallel* while smoke tests or long training/solve jobs run
-  so review adds zero wall-clock delay, fix HIGH/MEDIUM findings before launching the
-  next iteration, and record review sign-off explicitly in the plan doc checklist.
-  Whenever a review (code or plan) leads to a substantial redesign, audit the revised
-  design with a **fresh** independent reviewer subagent rather than asking the reviewer
-  that proposed the redesign to sign off on its own work.
+  the diff. This gate covers **any** code or script that produces training data, labels,
+  fringe datasets, or model weights — including helper tools written in `scratch/` and
+  ad-hoc recovery stages.
+  - **Compile before review:** Code edits must compile cleanly (`-Wall -Wextra -Werror`)
+    and pass targeted unit tests *before* spawning code reviewers so reviewers spend their
+    audit on logic, performance, and design rather than trivial compile errors.
+  - **Launch & sign-off:** Launch reviewers *in parallel* while smoke tests or long
+    training/solve jobs run so review adds zero wall-clock delay, fix **all** HIGH/MEDIUM
+    findings before launching the next iteration, and record review sign-off explicitly in
+    the plan doc checklist.
+  - **Concrete trigger for fresh independent review:** Whenever a review (code or plan)
+    leads to a substantial redesign — specifically any change that adds or removes a
+    pipeline stage, retrains or swaps an input boundary model, alters loss/regularization/margin
+    settings, or resolves a reviewer **HOLD** or design/parameter/compliance **HIGH** finding
+    (as opposed to a trivial one-line CLI/quoting typo) — audit the revised design with a
+    **fresh** independent reviewer rather than asking the reviewer that proposed the redesign
+    to sign off on its own work. If the redesign changes the pipeline DAG or training
+    strategy, re-run the full **3-reviewer panel**, not a single reviewer.
+  - **Anti-poisoning reviewer prompt hygiene:** Never assert unverified prior results,
+    flags, or justifications as settled "Context" in a reviewer prompt. Pass paths to the
+    actual scripts and logs on disk, and instruct reviewers to verify claimed prior runs
+    and (for tablebase/training work) audit full compliance against
+    [docs/tablebase_hard_rules.md](docs/tablebase_hard_rules.md) and
+    [docs/universal_tb_training_strategy.md](docs/universal_tb_training_strategy.md)
+    from scratch (never narrow a fresh reviewer's scope to "confirm my fixes landed").
+    Reviewers must **never** offer an agent-selectable waiver option on a **HIGH**
+    compliance violation.
 - **Subagent search & lifecycle hygiene.** Never run recursive `grep`/`find` over
   `experimental/das_tablebase/` without excluding `data/` (use `git grep`, `rg`, or
   explicit globs like `experimental/das_tablebase/*.{hpp,cpp,sh}` — `data/` holds
@@ -79,13 +100,37 @@ rebuilding on disk does not update it. Rebuild and restart `live_game_server`
   [docs/tablebase_hard_rules.md](docs/tablebase_hard_rules.md) — never verify from memory —
   and include a concise pre-flight check against every applicable invariant alongside the
   proposed command.
+- **No self-granted waivers & gate-trigger freeze.**
+  An agent may **never** unilaterally waive a [docs/tablebase_hard_rules.md](docs/tablebase_hard_rules.md)
+  invariant, an Anchor Gate, or a reviewer **HIGH** finding — any waiver requires explicit
+  user approval. Once a runtime health, OOD, or oracle gate fires, an agent may **not**
+  weaken, delete, or route around that gate (for example, by launching downstream steps
+  inline) to keep going: either fix the underlying model/input or pause and ask the user to
+  approve reclassifying the gate (with evidence that the threshold itself is miscalibrated
+  for the regime).
+- **Experimental rigor & diagnose-before-retrain.**
+  - **Known-baseline ceiling check:** Never declare an A/B winner or publish a mechanistic
+    explanation when the control arm sits drastically below a known converged baseline on the
+    same `(mode, level, TB size)` (e.g., > 5–10% or > 30k score gap) — report it strictly as
+    an under-converged diagnostic until the control arm matches the known baseline tier.
+  - **Upfront counterfactual controls:** Any symmetry or architecture A/B must define its
+    falsification control upfront in the plan doc (e.g., 2×2 TB × NN cross-swap plus
+    horizontal mirror-evaluation control) and run it automatically before reporting a verdict.
+  - **Diff against the working baseline before retraining:** Whenever a run fails a gate or
+    underperforms in a regime with a working reference artifact, launch **zero** new training
+    jobs until running cheap (< 2 min) causal diffs against that reference: TB/state height,
+    hole, and V < 1.0 distributions, 2×2 TB × NN cross-swaps, and exact CLI/provenance logs
+    (reading the full relevant sections of the originating plan doc, not just opening lines).
+  - **Hypothesis vs. verified cause:** State *"Leading hypothesis — running a falsification
+    test"* rather than claiming root cause is found before empirically confirming the fix.
 - **Same-host time estimates & scoreboard (`docs/time_estimation.md`).**
   Before quoting any ETA or cloud cost, check [docs/time_estimation.md](docs/time_estimation.md)
   and compute from a same-host, same-RAM-mode rate (never extrapolate CCX43 timings to the 16 GB
   Mac). Whenever a change multiplies per-board or per-step work (e.g., ensemble members × windows
   × horizons), compute raw FLOPs against measured host throughput **and/or** time a ~30s 1% batch
   slice before quoting — never guess cache hit rates or batching speedups. After any job ≥ 5 min
-  finishes, log it on the Merits (±25%) or Demerits scoreboard there.
+  finishes — including **aborted, failed, and ad-hoc recovery runs** — log it on the Merits
+  (±25%) or Demerits scoreboard there.
 - **Code comments describe end-state behavior, not process.** Never reference
   migration phases/steps or retired implementations in code comments — that
   context belongs in the docs (`TESTING.md`, `docs/*.md`). Unintuitive temporary
@@ -138,7 +183,9 @@ When taking on big code changes, create **one living plan doc** in `docs/plans/`
 ## Verification lessons
 
 - **Verify on the FULL set, not a sample** — a 40-fixture sample once hid mislabeled
-  results that only surfaced on the full run.
+  results that only surfaced on the full run. Never check off "full test suite" in a plan
+  doc or summary after running a filtered subset (e.g., `./build/das_tb_test -tc="..."`);
+  re-run the full suite after final edits or report the exact filter run.
 - **Never assume fixture ordering** when diffing generated JSON — derive indexes from
   the file itself.
 - Pin new behavior with tests as you go (see TESTING.md's sections for the pattern);
@@ -157,8 +204,14 @@ When taking on big code changes, create **one living plan doc** in `docs/plans/`
 You will often to be asked to work autonomously. When doing so, you should always be following an existing plan doc, and your goal should be to make as much progress as you can through the stated plan while working autonomously. Other guidelines:
 
 - **First tool call on macOS (before any file edits, code reviews, or builds):** start a bounded session-level `caffeinate -ims -t <secs>` daemon (`IsDaemon: true`) covering the full autonomous window so macOS cannot sleep during the pre-launch edit/review/compile phase or between rounds, and kill it when pausing or ending the session.
-- Always run code review agents after every major code change
-- Before launching any long-running or compute-heavy multi-step run (e.g., multi-stage training/solve pipelines or remote cloud jobs, whether interactive or autonomous), launch **3 independent read-only review subagents in parallel** to verify: (1) **Logic & compliance** — the plan and script satisfy all documented invariants (including [docs/tablebase_hard_rules.md](docs/tablebase_hard_rules.md)), without treating the plan doc's stage list as untouchable spec if a stage is redundant, (2) **Efficiency & DAG audit** — trace the end-to-end artifact dependency DAG (`TB_X → NN_X → States_Y`) to flag any expensive stage that neither advances model weights nor survives into final kept artifacts, and independently verify wall-time/cost estimates from raw operation/FLOP counts and [docs/time_estimation.md](docs/time_estimation.md) rather than inheriting unmeasured numbers or assumed cache hit rates from the plan doc, and (3) **Script & CLI correctness** — any chained scripts or remote `tmux` commands are verified against actual binary flags, quoting, exit-code propagation, and gate assertions. Fix HIGH/MEDIUM findings before launching (and if findings trigger a substantial redesign, audit the revised plan with a fresh reviewer).
-- Run a 60 minute timer and provide text updates on the current in-progress work, as well as an updated ETA for the current step and the overall project. Each time you give an update (and before ending the session), check `manage_task(list)` and `manage_subagents(list)` to kill any stale background processes or finished one-shot subagents.
+- Always run code review agents after every major code change (after clean compilation and unit tests, including `scratch/` tools that generate training data or models).
+- Before launching any long-running or compute-heavy multi-step run (e.g., multi-stage training/solve pipelines, recovery stages, or remote cloud jobs, whether interactive or autonomous), launch **3 independent read-only review subagents in parallel** to verify: (1) **Logic & compliance** — the plan and script satisfy all documented invariants (including [docs/tablebase_hard_rules.md](docs/tablebase_hard_rules.md)), without treating the plan doc's stage list as untouchable spec if a stage is redundant and without offering agent-selectable waivers on **HIGH** compliance violations, (2) **Efficiency & DAG audit** — trace the end-to-end artifact dependency DAG (`TB_X → NN_X → States_Y`) to flag any expensive stage that neither advances model weights nor survives into final kept artifacts, and independently verify wall-time/cost estimates from raw operation/FLOP counts and [docs/time_estimation.md](docs/time_estimation.md) rather than inheriting unmeasured numbers or assumed cache hit rates from the plan doc, and (3) **Script & CLI correctness** — any chained scripts, `scratch/` helpers, or remote `tmux` commands are verified against actual binary flags, quoting, exit-code propagation, and gate assertions. Follow the anti-poisoning prompt rule above (pass log/script paths instead of unverified claims). Fix all HIGH/MEDIUM findings before launching, and if findings trigger a substantial redesign, audit the revised design with a fresh reviewer (or full 3-reviewer panel if the DAG or strategy changed).
+- **Hard stop-loss, plan-drift, & budget-escalation circuit breaker:**
+  - **2-failure / off-plan stop-loss:** If a pipeline hits **2 consecutive stage failures or regressions** — or any single failure that requires deviating from the approved plan doc (adding/removing stages, changing state-gen merge modes, dropping a convergence gate) — **halt all new training compute immediately**, kill `caffeinate`, run cheap (< 2 min) read-only diagnostics against the working baseline (when one exists), and report root cause + options to the user before launching anything else.
+  - **1.5× budget escalation gate:** Never exceed **1.5×** the user's stated wall-clock budget (or the plan's milestone quote when no explicit user budget was given), or add a new unapproved multi-stage phase, without stopping for explicit user re-approval on a single-point revised ETA. If projected total time (cumulative elapsed + revised remaining) crosses a 1.0× milestone commitment, surface an explicit notice immediately; when measured throughput shows a valid answer cannot fit the user's "quick answer" budget, say so plainly upfront instead of launching a shortcut that yields an invalid result.
+  - **No silent plan drift:** Update the plan doc before executing any structural change to the pipeline, and get user sign-off whenever that change alters the time budget or scientific design.
+- **Timers, status footer, & compaction recovery:**
+  - Run a 60 minute timer bound to the specific compute task ID (`TimerCondition: "<task-id>"`, or `"never"` when multiple compute tasks run in parallel — never `"any"`, so unrelated subagent or tool completions do not cancel the check-in timer). Provide text updates on in-progress work plus an updated ETA for the current step and overall project, ending with a compact **session-status footer** reporting: `caffeinate` task ID + exact expiry timestamp, active timer ID, cumulative elapsed time vs. user budget, and `manage_task(list)` / `manage_subagents(list)` counts (killing any stale background processes or finished one-shot subagents).
+  - **Post-compaction recovery protocol:** Immediately after any `# Resuming from a compaction` event, re-read (a) the user's latest scope and wall-clock budget, (b) [docs/tablebase_hard_rules.md](docs/tablebase_hard_rules.md), and (c) the actual command/log of the most recently completed run on disk before citing any flags, metrics, or premises to reviewers or the user.
 - If a job fails or produces unexpected results, pause and brainstorm why it failed; don't simply retry it and brute force through the step. Fix any related tooling and make sure the system is resilient against the root cause of the mistake.
 - Never discard expensive computation results. Any stage that takes more than a few minutes and produces resumable/additive outputs (state sets, checkpoints, training datasets) must persist its output before exiting non-zero to halt downstream stages — never throw away completed work just to fail fast.

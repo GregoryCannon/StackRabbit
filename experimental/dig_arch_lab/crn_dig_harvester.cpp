@@ -39,6 +39,7 @@ struct Config {
   std::string outPath;
   std::string survOutPath; // Optional: float32[M, 2] = (tb_reentry_frac, topout_frac) per move
   int maxDecisions = 0;    // 0 = all
+  int offset = -1;         // >= 0 selects contiguous slice [offset .. offset + maxDecisions)
   int stridePhase = 0;     // Phase offset for disjoint strided shards (0..stride-1)
   int numStreams = 64;     // Exact NES denominator when 64 (or multiple of 64)
   int horizon = 40;
@@ -60,7 +61,8 @@ struct RelabelStats {
 };
 
 double runOneCrnContinuation(const das::Board20 &startBoard, int startPrev, const int8_t *pieceSeq,
-                             int horizon, int gravity, const das::StepDiscountTable20 &disc,
+                             int horizon, int gravity, double gamma, das::DiscountMode discMode,
+                             const das::StepDiscountTable20 &disc,
                              const das::IndexedNnbTablebase &tb, const das::TinyDasNet &nn,
                              double outMargin, das::PlacementList &pl, uint64_t &stepsOut,
                              uint8_t &endReasonOut) noexcept {
@@ -79,8 +81,8 @@ double runOneCrnContinuation(const das::Board20 &startBoard, int startPrev, cons
 
   for (int t = 0; t < horizon; ++t) {
     const int curP = static_cast<int>(pieceSeq[t]);
-    const das::HybridNnbChoice20 ch = das::chooseHybridNnbMove20(
-        b, curP, gravity, 0.975, das::DiscountMode::PerLine, &tb, &nn, outMargin, pl);
+    const das::HybridNnbChoice20 ch =
+        das::chooseHybridNnbMove20(b, curP, gravity, gamma, discMode, &tb, &nn, outMargin, pl);
     ++stepsOut;
     if (!ch.hasMove) {
       endReasonOut = 1; // topout
@@ -108,21 +110,27 @@ double runOneCrnContinuation(const das::Board20 &startBoard, int startPrev, cons
 }
 
 bool writeSrDigT02(const std::string &path, const das::OutOfTbTeacherDataset &ds) {
-  std::ofstream ofs(path, std::ios::binary | std::ios::trunc);
-  if (!ofs) {
-    return false;
+  const std::string tmpPath = path + ".tmp";
+  {
+    std::ofstream ofs(tmpPath, std::ios::binary | std::ios::trunc);
+    if (!ofs) {
+      return false;
+    }
+    ofs.write(reinterpret_cast<const char *>(&ds.header), sizeof(ds.header));
+    if (!ds.decisions.empty()) {
+      ofs.write(reinterpret_cast<const char *>(ds.decisions.data()),
+                static_cast<std::streamsize>(ds.decisions.size()
+                                             * sizeof(das::OutOfTbTeacherDecisionRec)));
+    }
+    if (!ds.moves.empty()) {
+      ofs.write(reinterpret_cast<const char *>(ds.moves.data()),
+                static_cast<std::streamsize>(ds.moves.size() * sizeof(das::OutOfTbTeacherMoveRec)));
+    }
+    if (!ofs.good()) {
+      return false;
+    }
   }
-  ofs.write(reinterpret_cast<const char *>(&ds.header), sizeof(ds.header));
-  if (!ds.decisions.empty()) {
-    ofs.write(
-        reinterpret_cast<const char *>(ds.decisions.data()),
-        static_cast<std::streamsize>(ds.decisions.size() * sizeof(das::OutOfTbTeacherDecisionRec)));
-  }
-  if (!ds.moves.empty()) {
-    ofs.write(reinterpret_cast<const char *>(ds.moves.data()),
-              static_cast<std::streamsize>(ds.moves.size() * sizeof(das::OutOfTbTeacherMoveRec)));
-  }
-  return ofs.good();
+  return std::rename(tmpPath.c_str(), path.c_str()) == 0;
 }
 
 } // namespace
@@ -144,6 +152,8 @@ int main(int argc, char **argv) {
       cfg.survOutPath = std::string(getVal("--surv-out="));
     } else if (arg.rfind("--max-decisions=", 0) == 0) {
       cfg.maxDecisions = std::atoi(std::string(getVal("--max-decisions=")).c_str());
+    } else if (arg.rfind("--offset=", 0) == 0) {
+      cfg.offset = std::atoi(std::string(getVal("--offset=")).c_str());
     } else if (arg.rfind("--stride-phase=", 0) == 0) {
       cfg.stridePhase = std::atoi(std::string(getVal("--stride-phase=")).c_str());
     } else if (arg.rfind("--streams=", 0) == 0) {
@@ -212,6 +222,16 @@ int main(int argc, char **argv) {
         }
       }
     }
+  } else if (cfg.offset >= 0) {
+    const size_t start = std::min<size_t>(static_cast<size_t>(cfg.offset), src.decisions.size());
+    const size_t avail = src.decisions.size() - start;
+    const size_t n = (cfg.maxDecisions > 0)
+                         ? std::min<size_t>(static_cast<size_t>(cfg.maxDecisions), avail)
+                         : avail;
+    selectedIdx.reserve(n);
+    for (size_t k = 0; k < n; ++k) {
+      selectedIdx.push_back(start + k);
+    }
   } else {
     const size_t n =
         (cfg.maxDecisions > 0)
@@ -247,6 +267,12 @@ int main(int argc, char **argv) {
 
   // Load TB and walker NN
   das::IndexedNnbTablebase tb;
+  double tbGamma = 0.975;
+  das::DiscountMode tbDiscMode = das::DiscountMode::PerLine;
+  int tbLevel = 18;
+  int gravity = das::GRAVITY_L18;
+  das::RngMode tbRng = das::RngMode::Nes;
+  das::InputSpeed tbInputSpeed = das::InputSpeed::Hz10;
   {
     das::MappedNnbTablebase mtb;
     std::string err;
@@ -254,7 +280,18 @@ int main(int argc, char **argv) {
       std::fprintf(stderr, "Failed loading TB: %s\n", err.c_str());
       return 1;
     }
+    tbGamma = mtb.gamma();
+    tbDiscMode = mtb.discountMode();
+    tbLevel = mtb.level();
+    gravity = mtb.gravity();
+    tbRng = mtb.rngMode();
+    tbInputSpeed = mtb.inputSpeed();
     mtb.close();
+  }
+  if (tbRng != das::RngMode::Nes || tbInputSpeed != das::InputSpeed::Hz10) {
+    std::fprintf(stderr, "Unsupported TB rngMode=%u inputSpeed=%u (requires NES 10Hz)\n",
+                 static_cast<unsigned>(tbRng), static_cast<unsigned>(tbInputSpeed));
+    return 1;
   }
   das::TinyDasNet nn;
   {
@@ -263,18 +300,30 @@ int main(int argc, char **argv) {
       std::fprintf(stderr, "Failed loading NN: %s\n", err.c_str());
       return 1;
     }
+    if (nn.isFiniteHorizon()
+        || nn.rngMode != tbRng
+        || nn.inputSpeed != tbInputSpeed
+        || (nn.trainedLevel != 0U && static_cast<int>(nn.trainedLevel) != tbLevel)) {
+      std::fprintf(stderr, "Walker NN metadata mismatch with TB\n");
+      return 1;
+    }
   }
 
-  const das::StepDiscountTable20 disc =
-      das::StepDiscountTable20::make(0.975, das::DiscountMode::PerLine);
-  const int gravity = das::GRAVITY_L18;
+  outDs.header.level = static_cast<uint32_t>(tbLevel);
+  outDs.header.rngMode = static_cast<uint32_t>(tbRng);
+  outDs.header.discountMode = static_cast<uint32_t>(tbDiscMode);
+  outDs.header.inputSpeed = static_cast<uint8_t>(tbInputSpeed);
+  outDs.header.gamma = tbGamma;
+
+  const das::StepDiscountTable20 disc = das::StepDiscountTable20::make(tbGamma, tbDiscMode);
   const size_t totalDec = outDs.decisions.size();
   const int nThreads = std::max(1, std::min(cfg.threads, static_cast<int>(totalDec)));
 
   std::fprintf(stderr,
-               "[crn_harvester] Starting %zu decisions (%zu moves) | streams=%d horizon=%d "
-               "threads=%d outMargin=%.3f\n",
-               totalDec, outDs.moves.size(), cfg.numStreams, cfg.horizon, nThreads, cfg.outMargin);
+               "[crn_harvester] Starting %zu decisions (%zu moves) | level=%d gamma=%.5f "
+               "discMode=%u | streams=%d horizon=%d threads=%d outMargin=%.3f\n",
+               totalDec, outDs.moves.size(), tbLevel, tbGamma, static_cast<unsigned>(tbDiscMode),
+               cfg.numStreams, cfg.horizon, nThreads, cfg.outMargin);
   std::fflush(stderr);
 
   const auto tStart = std::chrono::steady_clock::now();
@@ -316,12 +365,27 @@ int main(int argc, char **argv) {
           }
         }
       } else {
-        for (int sIdx = 0; sIdx < cfg.numStreams; ++sIdx) {
-          int8_t *row = &seqBuf[static_cast<size_t>(sIdx) * static_cast<size_t>(cfg.horizon)];
-          int p = curP;
-          for (int t = 0; t < cfg.horizon; ++t) {
-            p = rng.sampleNextPiece(das::RngMode::Nes, p);
-            row[t] = static_cast<int8_t>(p);
+        // Rounded proportional NES ply-1 counts summing exactly to cfg.numStreams
+        int sIdx = 0;
+        double cumExact = 0.0;
+        int cumAssigned = 0;
+        for (int n = 0; n < das::NUM_PIECES; ++n) {
+          cumExact += das::pieceTransitionProb(das::RngMode::Nes, curP, n)
+                      * static_cast<double>(cfg.numStreams);
+          const int targetCum = (n == das::NUM_PIECES - 1)
+                                    ? cfg.numStreams
+                                    : static_cast<int>(std::llround(cumExact));
+          const int cnt = std::max(0, targetCum - cumAssigned);
+          cumAssigned += cnt;
+          for (int c = 0; c < cnt; ++c) {
+            int8_t *row = &seqBuf[static_cast<size_t>(sIdx) * static_cast<size_t>(cfg.horizon)];
+            int p = n;
+            row[0] = static_cast<int8_t>(p);
+            for (int t = 1; t < cfg.horizon; ++t) {
+              p = rng.sampleNextPiece(das::RngMode::Nes, p);
+              row[t] = static_cast<int8_t>(p);
+            }
+            ++sIdx;
           }
         }
       }
@@ -346,6 +410,24 @@ int main(int argc, char **argv) {
           }
           continue;
         }
+        das::BoardKey ak{};
+        double tbCont = 0.0;
+        if (das::encodeBoardKey(mr.afterRows, ak, 0) && tb.lookupContinuation(ak, curP, tbCont)) {
+          mr.flags = das::OUT_OF_TB_MOVE_FLAG_IN_TB | das::OUT_OF_TB_MOVE_FLAG_SUPERVISED;
+          mr.contBellman = static_cast<float>(std::max(0.0, tbCont));
+          mr.qBellman =
+              static_cast<float>(std::max(0.0, rew1 + dFac1 * static_cast<double>(mr.contBellman)));
+          mr.qRollout = mr.qBellman;
+          if (!survOut.empty()) {
+            const size_t mi = static_cast<size_t>(d.moveOffset + m);
+            survOut[2U * mi + 0U] = 1.0f;
+            survOut[2U * mi + 1U] = 0.0f;
+          }
+          if (m == 0 || mr.qBellman > bestQ) {
+            bestQ = mr.qBellman;
+          }
+          continue;
+        }
         const das::Board20 b1 = das::Board20::fromRows(mr.afterRows);
         double sumCont = 0.0;
         int mvTb = 0, mvTop = 0;
@@ -353,8 +435,9 @@ int main(int argc, char **argv) {
           const int8_t *seqPtr =
               &seqBuf[static_cast<size_t>(sIdx) * static_cast<size_t>(cfg.horizon)];
           uint8_t reason = 0;
-          sumCont += runOneCrnContinuation(b1, curP, seqPtr, cfg.horizon, gravity, disc, tb, nn,
-                                           cfg.outMargin, pl, locSteps, reason);
+          sumCont +=
+              runOneCrnContinuation(b1, curP, seqPtr, cfg.horizon, gravity, tbGamma, tbDiscMode,
+                                    disc, tb, nn, cfg.outMargin, pl, locSteps, reason);
           if (reason == 0) {
             ++locTb;
             ++mvTb;
@@ -375,7 +458,7 @@ int main(int argc, char **argv) {
         mr.contBellman = static_cast<float>(meanCont);
         mr.qBellman = static_cast<float>(meanQ);
         mr.qRollout = mr.qBellman;
-        mr.flags |= das::OUT_OF_TB_MOVE_FLAG_SUPERVISED;
+        mr.flags = das::OUT_OF_TB_MOVE_FLAG_SUPERVISED;
         if (m == 0 || mr.qBellman > bestQ) {
           bestQ = mr.qBellman;
         }

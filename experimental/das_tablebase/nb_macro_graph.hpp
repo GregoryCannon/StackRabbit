@@ -796,7 +796,8 @@ inline bool loadMacroRollout(const std::string &path, MacroRolloutLayer &out, st
 inline bool validateRolloutMatchesGraph(const MacroGraph &graph, const MacroRolloutLayer &layer,
                                         int expectedLevel, InputSpeed expectedSpeed,
                                         RngMode expectedRng, double expectedGamma,
-                                        DiscountMode expectedDiscMode, std::string *errOut) {
+                                        DiscountMode expectedDiscMode, std::string *errOut,
+                                        bool allowGammaOverride = false) {
   const auto &gh = graph.header;
   const auto &rh = layer.header;
   if (!graph.isLoaded() || !layer.isLoaded()) {
@@ -829,8 +830,31 @@ inline bool validateRolloutMatchesGraph(const MacroGraph &graph, const MacroRoll
     }
     return false;
   }
-  if (static_cast<DiscountMode>(rh.discountMode) != expectedDiscMode
-      || std::abs(rh.gamma - expectedGamma) > 1e-9) {
+  if (static_cast<DiscountMode>(rh.discountMode) != expectedDiscMode) {
+    if (errOut) {
+      *errOut = "SRMRO002 discountMode does not match expected parameters";
+    }
+    return false;
+  }
+  if (allowGammaOverride) {
+    if (expectedDiscMode != DiscountMode::PerLine) {
+      if (errOut) {
+        *errOut = "SRMRO002 gamma override is only supported in PerLine discount mode";
+      }
+      return false;
+    }
+    if (!std::isfinite(rh.gamma)
+        || rh.gamma <= 0.0
+        || rh.gamma >= 1.0
+        || !std::isfinite(expectedGamma)
+        || expectedGamma <= 0.0
+        || expectedGamma >= 1.0) {
+      if (errOut) {
+        *errOut = "SRMRO002 gamma override requires both rollout and target gamma in (0, 1)";
+      }
+      return false;
+    }
+  } else if (std::abs(rh.gamma - expectedGamma) > 1e-9) {
     if (errOut) {
       *errOut = "SRMRO002 gamma/discountMode do not match expected parameters";
     }
@@ -843,15 +867,17 @@ inline bool validateRolloutLayerConsistency(const MacroRolloutLayer &ref,
                                             const MacroRolloutLayer &cand, std::string *errOut) {
   const auto &a = ref.header;
   const auto &b = cand.header;
-  if (a.hMax != b.hMax
+  if (a.discountMode != b.discountMode
+      || std::abs(a.gamma - b.gamma) > 1e-9
+      || a.hMax != b.hMax
       || a.beamWidth != b.beamWidth
       || a.crisisBeam != b.crisisBeam
       || a.crisisMinH != b.crisisMinH
       || ((a.flags & MACRO_ROLLOUT_FLAG_FORCE_SNAP) != (b.flags & MACRO_ROLLOUT_FLAG_FORCE_SNAP))
       || a.guideNnHash64 != b.guideNnHash64) {
     if (errOut) {
-      *errOut = "SRMRO002 layers have mismatched rollout policy parameters "
-                "(hMax/beamWidth/crisisBeam/crisisMinH/forceSnap/guideNnHash64)";
+      *errOut = "SRMRO002 layers have mismatched rollout policy/gamma parameters "
+                "(gamma/discountMode/hMax/beamWidth/crisisBeam/crisisMinH/forceSnap/guideNnHash64)";
     }
     return false;
   }
@@ -862,11 +888,13 @@ inline bool validateRolloutLayerConsistency(const MacroRolloutLayer &ref,
 struct MacroDiscountPowers {
   double powPiece[MACRO_MAX_PACKED_PIECES + 1] = {};
   double powLine[MACRO_MAX_PACKED_LINES + 1] = {};
+  double rewardLogGammaRatio = 1.0;
 
   static MacroDiscountPowers make(double gamma, DiscountMode mode) noexcept {
     MacroDiscountPowers p{};
     p.powPiece[0] = 1.0;
     p.powLine[0] = 1.0;
+    p.rewardLogGammaRatio = 1.0;
     const double pieceBase = (mode == DiscountMode::PerLine) ? PER_LINE_STEP_TIEBREAK : gamma;
     const double lineBase = (mode == DiscountMode::PerLine) ? gamma : 1.0;
     for (int i = 1; i <= MACRO_MAX_PACKED_PIECES; ++i) {
@@ -878,8 +906,40 @@ struct MacroDiscountPowers {
     return p;
   }
 
+  static MacroDiscountPowers makeWithRolloutGamma(double solveGamma, double rolloutGamma,
+                                                  DiscountMode mode) noexcept {
+    MacroDiscountPowers p = make(solveGamma, mode);
+    if (mode == DiscountMode::PerLine
+        && std::abs(solveGamma - rolloutGamma) > 1e-12
+        && solveGamma > 0.0
+        && solveGamma < 1.0
+        && rolloutGamma > 0.0
+        && rolloutGamma < 1.0) {
+      p.rewardLogGammaRatio = std::log(solveGamma) / std::log(rolloutGamma);
+    }
+    return p;
+  }
+
   double stepDisc(uint8_t dLines, uint8_t dPieces) const noexcept {
     return powPiece[dPieces] * powLine[dLines];
+  }
+
+  // Returns the rollout's intermediate discounted reward under the target gamma.
+  // Bit-identical to statDiscReward when rewardLogGammaRatio == 1.0; otherwise re-discounts
+  // from (rawNormReward60 / 60, statDiscReward) by matching the reward-weighted clear depth.
+  double evalEndpointReward(const MacroEndpoint12 &ep) const noexcept {
+    const double disc = static_cast<double>(ep.statDiscReward);
+    if (rewardLogGammaRatio == 1.0 || disc <= 0.0) {
+      return disc;
+    }
+    const double raw = static_cast<double>(ep.rawNormReward60) / 60.0;
+    if (raw <= 0.0) {
+      return disc;
+    }
+    if (disc >= raw) {
+      return raw;
+    }
+    return raw * std::pow(disc / raw, rewardLogGammaRatio);
   }
 };
 
@@ -925,7 +985,7 @@ evalMacroEdgeOnTheFly(const MacroEdge &e, int nextPiece,
     double sum = 0.0;
     for (size_t k = 0; k < numLayers; ++k) {
       const MacroEndpoint12 &ep = layers[k]->endpoints[epIdx];
-      double val = static_cast<double>(ep.statDiscReward);
+      double val = discPow.evalEndpointReward(ep);
       if (ep.isReentered()) {
         tb.copyValuesAt(ep.reentryBoardId, rowF);
         val += discPow.stepDisc(ep.dLines(), ep.dPieces())
@@ -990,7 +1050,7 @@ inline void computeMacroEndpointMeans(const std::vector<const MacroRolloutLayer 
         double sum = 0.0;
         for (size_t k = 0; k < numLayers; ++k) {
           const MacroEndpoint12 &ep = epPtrs[k][epIdx];
-          double val = static_cast<double>(ep.statDiscReward);
+          double val = discPow.evalEndpointReward(ep);
           if (ep.isReentered()) {
             const double vRe =
                 vCurPtr[static_cast<size_t>(ep.reentryBoardId) * static_cast<size_t>(NUM_PIECES)

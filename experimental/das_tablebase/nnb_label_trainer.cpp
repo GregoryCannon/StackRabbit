@@ -60,7 +60,7 @@ struct Args {
   int threads = 8;
   int h1 = 128;
   int h2 = 64;
-  int featureVersion = 0;  // 0 = inherit from --init-nn (or v2 for cold starts); 3 = fv3
+  int featureVersion = 0;  // 0 = inherit from --init-nn (or v2 for cold starts); 3 = fv3, 5 = fv5
   std::string rankPath;    // rank-group TSV from the labeler's --rank-out
   double rankWeight = 4.0; // Boltzmann CE weight (the old pipeline's 4.0)
   // Mixed distillation mode (--tb): sample TB decisions and merge with the label
@@ -137,9 +137,20 @@ int main(int argc, char **argv) {
       a.h1 = std::atoi(v.c_str());
     else if ((v = val("h2")).size() > 0)
       a.h2 = std::atoi(v.c_str());
-    else if ((v = val("feature-version")).size() > 0)
-      a.featureVersion = std::atoi(v.c_str());
-    else if ((v = val("rank")).size() > 0)
+    else if (arg.rfind("--feature-version=", 0) == 0) {
+      const std::string fvStr = arg.substr(18);
+      char *endPtr = nullptr;
+      const long parsed = std::strtol(fvStr.c_str(), &endPtr, 10);
+      if (fvStr.empty()
+          || endPtr == nullptr
+          || *endPtr != '\0'
+          || (parsed != 2 && parsed != 3 && parsed != 5)) {
+        fprintf(stderr, "Error: invalid --feature-version='%s' (expected 2, 3, or 5)\n",
+                fvStr.c_str());
+        return 1;
+      }
+      a.featureVersion = static_cast<int>(parsed);
+    } else if ((v = val("rank")).size() > 0)
       a.rankPath = v;
     else if ((v = val("rank-weight")).size() > 0)
       a.rankWeight = std::atof(v.c_str());
@@ -180,7 +191,7 @@ int main(int argc, char **argv) {
               "Unknown arg: %s\n"
               "Usage: nnb_label_trainer --labels=TSV --out=NN [--init-nn=NN]\n"
               "  [--epochs=40] [--lr=2e-3] [--bs=256] [--val-every=20] [--seed=N]\n"
-              "  [--threads=8] [--h1=128] [--h2=64] [--feature-version=2|3]\n"
+              "  [--threads=8] [--h1=128] [--h2=64] [--feature-version=2|3|5]\n"
               "  [--rank=TSV] [--rank-weight=4.0]  rank groups (Boltzmann CE over sibling trueQ)\n"
               "  [--tb=TB] [--guide-nn=NN] [--games=12000] [--max-decisions=600000]\n"
               "  [--val-decisions=15000] [--fringe-frac=0.15] [--danger-frac=0.15]\n"
@@ -250,8 +261,10 @@ int main(int argc, char **argv) {
           ? static_cast<uint32_t>(a.featureVersion)
           : (warmStart ? warm.featureVersion
                        : (mixedMode ? das::NN_FEATURE_VERSION_V3 : das::NN_FEATURE_VERSION_V2));
-  if (featVer != das::NN_FEATURE_VERSION_V2 && featVer != das::NN_FEATURE_VERSION_V3) {
-    fprintf(stderr, "Error: --feature-version must be 2 or 3\n");
+  if (featVer != das::NN_FEATURE_VERSION_V2
+      && featVer != das::NN_FEATURE_VERSION_V3
+      && featVer != das::NN_FEATURE_VERSION_V5) {
+    fprintf(stderr, "Error: --feature-version must be 2, 3, or 5\n");
     return 1;
   }
 

@@ -638,6 +638,16 @@ def main() -> None:
     messy_mask = precompute_messy_mask(val_ds)
     print(f"Val: {val_ds.num_decisions} dec, {val_ds.total_moves} moves (messy={messy_mask.mean()*100:.1f}%)", flush=True)
     val_clean_ds = load_srdigt02(args.val_clean) if args.val_clean else None
+    if val_clean_ds is not None and (
+        abs(val_clean_ds.gamma - val_ds.gamma) > 1e-9
+        or val_clean_ds.level != val_ds.level
+        or val_clean_ds.discount_mode != val_ds.discount_mode
+        or val_clean_ds.rng_mode != val_ds.rng_mode
+    ):
+        raise ValueError(
+            f"Regime mismatch between --val ({val_ds.gamma}, L{val_ds.level}) and "
+            f"--val-clean ({val_clean_ds.gamma}, L{val_clean_ds.level})"
+        )
     clean_tb_ds = load_srctb001(args.clean_tb_file) if args.clean_tb_file else None
 
     fe = BoardFeatureExtractor().to(device)
@@ -675,6 +685,16 @@ def main() -> None:
     if model_list:
         train_paths = [p.strip() for p in args.train.split(",") if p.strip()]
         train_ds = concat_srdigt02([load_srdigt02(p) for p in train_paths])
+        if (
+            abs(train_ds.gamma - val_ds.gamma) > 1e-9
+            or train_ds.level != val_ds.level
+            or train_ds.discount_mode != val_ds.discount_mode
+            or train_ds.rng_mode != val_ds.rng_mode
+        ):
+            raise ValueError(
+                f"Regime mismatch between --train ({train_ds.gamma}, L{train_ds.level}) and "
+                f"--val ({val_ds.gamma}, L{val_ds.level})"
+            )
         print(f"Train ({len(train_paths)} file(s)): {train_ds.num_decisions} dec, {train_ds.total_moves} moves", flush=True)
         for name in model_list:
             # Tiny MLP benefits from slightly higher LR; deeper models use args.lr

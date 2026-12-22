@@ -427,12 +427,164 @@ Trained `conv_row_L_universal_v1.pt` (2.04M params, warm-started from `conv_row_
   - **2,000g full-hybrid (NO `mixedpolish`):** **556,355 ± 1,526 | med 562,780 | 97.60% Goal | 70.46% TRT | emp975 7.3691 | 995,555 Adjusted** — beating our prior two-tier `conv_row_M_digonly_v0` + `mixedpolish` baseline (554,915 / 97.15% Goal / 992,090 Adjusted) by **+1,440 score, +0.45pp Goal, +0.09pp TRT, and +3,465 Adjusted** on the exact same 2,000 games, officially retiring `mixedpolish`!
   - **500g standalone zero-TB (0% TB):** 547,091 ± 3,145 | med 559,360 | 96.80% Goal | 69.22% TRT | 982,691 Adjusted (within ~1 SE of `conv_row_L_universal_v0`'s 550.5k / 97.20% Goal).
 
-#### 8.5 Phase 8 Checklist
+#### 8.5 Master → Student Distillation (`conv_row_S_universal_v1` & `conv_row_M_universal_v1`)
+Built `distill_student.py` (audited by an independent read-only reviewer; fixes applied for deduplicating + height-stratifying `aux_train` boards and exact TB handling on `IN_TB` moves). Pre-scored all 7 heads of `conv_row_L_universal_v1` in `fp32` (~72s for 988k dig + clean-fringe/OOD boards) and distilled two student sizes in a single mixed `BatchNorm2d` pass:
+- **`conv_row_S_universal_v1` (`conv_row_s`, 272k params, 5.13M MACs, 15 ep cold, `task-1037`, 24.6 min):** Very fast (67,606 boards/s `fp32`), clean OOD (`OOD_PASS = 1`, `spire_H18 = 0.006`, `out_0h` p95 +0.1565), **but capacity-limited for the full universal task** — plateaued across epochs 12–15 at `val_r3_2ply_2k` Q-regret 0.0083 / MAE 0.1213 / vsMaster 0.100, scoring 551,496 / 96.95% Goal / 987,771 Adjusted (2,000g full-hybrid) and 531,719 / 96.40% Goal (500g standalone). Rejected as the 5M TB boundary because `3 × valMAE = 0.364` would force overly conservative margins.
+- **`conv_row_M_universal_v1` (`conv_row_tx`, 671k params, 12.5M MACs, warm from `conv_row_M_digonly_v0`, 10 ep distilled from `conv_row_L_universal_v1`, `task-1048`, 31.9 min):**
+  - **Audits (`OOD_PASS = 1`):** `val_r3_2ply_2k` Q-regret **0.0041**, Top-1 **88.75%**, severe blunders **0.00%**, MAE **0.0632**, Messy p95 **+0.1215**, vsMaster **0.0586**; `val_crn1k` Q-regret **0.0305** / Top-1 **71.59%** / blunders > 0.5 **0.30%**; unseen 0-hole in-TB MAE **0.0458** (p95 +0.1012), `out_0h` p95 **+0.1609**, `term` MAE **0.0071**, `empty = 6.426` (< E_target 6.519), **`spire_H18 = 0.017`**.
+  - **2,000g full-hybrid on `tb_g975r5` (no `mixedpolish`, seed 30,000,000):** **555,184 ± 1,490 | med 561,260 | 97.85% Goal | 70.15% TRT | emp975 7.3664 | 995,509 Adjusted** — effectively matching 2.04M Master (995,555 Adjusted) at ~3× higher throughput (37.6k vs 13.8k boards/s `fp32`).
+  - **500g standalone zero-TB (0% TB, seed 30,000,000):** **543,323 ± 2,839 | 98.00% Goal (10 topouts/500g) | 984,323 Adjusted**.
+
+#### 8.6 Clean-Calibrated 5M Spatial TB Re-Solve (`tb_spatial_v1`, `task-1060`, 76.8 min)
+Pre-scored all 5,000,000 `r5core` boards with `conv_row_M_universal_v1` (`--all7 --bf16 --top-k=5 --chunk=32768`, 50.8 min at 1,639 TB/s / 51.1k MPS boards/s, zero NaNs/overflows), solved 4 margins (`m300, m250, m200, m150`, 114.6–115.6s each, all 7 outers, residual ≤ 1.29e-6, clean 0-hole `maxVBoard`, Soft-MC `z = 0.44–1.02 PASS`, steps 42.91–43.73 vs `tb_g975r5`'s 40.4), and ran paired 2,000-game full-hybrid benchmarks (seed 30,000,000, `conv_row_M_universal_v1`, no `mixedpolish`, `out-margin = 0.05`):
+
+| Tablebase (2,000g Paired Full-Hybrid) | TB E[V(0)] | Soft-MC (z / steps) | Score ± SE | Median | Goal% | TRT | TB Hit | avgMaxH | emp975 | Adjusted |
+|---|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| `tb_g975r5` (baseline) | 6.519 | PASS / 40.4 | 555,184 ± 1,490 | 561,260 | **97.85%** | 70.15% | 82.57% | 7.95 | 7.3664 | **995,509** |
+| `tb_spatial_v1_m300` | 6.425 | 0.99 / 43.73 | 554,227 ± 1,597 | 562,020 | 97.15% | 70.18% | 77.32% | 8.11 | 7.3642 | 991,402 |
+| **`tb_spatial_v1_m250`** | 6.464 | 1.02 / 43.38 | **556,773 ± 1,631** | **564,680** | 97.40% | **70.72%** | 80.67% | 8.03 | 7.3829 | 995,073 |
+| **`tb_spatial_v1_m200`** | 6.502 | 0.44 / 43.31 | 556,484 ± 1,587 | 563,920 | 97.35% | 70.68% | **82.57%** | 7.99 | **7.3890** | 994,559 |
+| *Ref: Phase 7 `tb_spatial_r1_m250` + `v0-1`* | *6.503* | *0.77 / 43.23* | *554,923 ± 1,836* | *566,580* | *96.15%* | *70.95%* | *79.87%* | *8.11* | *7.3983* | *987,598* |
+
+**Key Takeaways:**
+1. **Clean-OUT calibration worked:** Compared to Phase 7's `tb_spatial_r1_m250` full-hybrid (554,923 / 96.15% Goal / 987,598 Adjusted), `tb_spatial_v1_m250` + `conv_row_M_universal_v1` jumped **+1,850 score, +1.25pp Goal (97.40%), and +7,475 Adjusted (995,073)** — bringing Adjusted to a statistical tie with `tb_g975r5` (995,509) while beating `tb_g975r5` on Mean Score (+1,589), Median (+3,420), TRT (+0.57pp), and emp975 (+0.017 to +0.023).
+2. **Remaining −0.45 to −0.50pp Goal difference is genuine γ = 0.975 behavior:** Even at identical TB Hit% (82.57% on `tb_spatial_v1_m200`) and 0.0458 unseen 0-hole in-TB MAE, removing `bigfracB`'s artificial −0.90 Teq pessimism causes the γ = 0.975 Bellman optimum to stack slightly higher (`avgMaxH` 7.99–8.03 vs 7.95) to farm +0.53–0.57pp TRT and +0.023 emp975 at a ~0.45pp survival trade-off. Raising γ slightly (e.g. γ = 0.980–0.985) is now the clean next lever if we want both the +0.57pp TRT lift and ≥ 97.85% Goal%.
+
+#### 8.7 Paired 500-Game Exact 2-Ply ALL Confirmation (`fp32`, `task-1107`, 94.0 min)
+Evaluated the retired-`mixedpolish` 2-model stack at exact 2-ply `allOut` (`allout-ply2-topk = 99`, `out-margin = 0.05`, `fp32`, seed 30,000,000, 500 games):
+
+| Arm (500g Exact 2-Ply ALL, `fp32`, seed 30,000,000) | Score ± SE | Median | Goal% | TRT | TB Hit | `allOut` | avgMaxH | emp975 | Adjusted |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| *Ref: Phase 6 3-specialist (`tb_g975r5` + `mixedpolish` + `M_digonly_v0`)* | *565,408 ± 2,775* | *576,840* | ***98.60%*** | *71.48%* | — | — | — | *7.4509* | *1,009,108* |
+| **`tb_g975r5` + `conv_row_M_universal_v1`** (no `mixedpolish`) | 565,505 ± 2,467 | **575,320** | **98.60%** | 71.35% | **83.88%** | 14.39% | 7.88 | 7.4491 | **1,009,205** |
+| **`tb_spatial_v1_m250` + `conv_row_M_universal_v1`** (no `mixedpolish`) | **566,062 ± 2,798** | 574,940 | 98.00% | **71.83%** | 81.76% | 15.31% | 7.96 | **7.4948** | 1,007,062 |
+
+- Removing `mixedpolish` is completely lossless at exact 2-ply (`+97` Score / `+97` Adjusted, identical 493/500 Goal).
+- `tb_spatial_v1_m250` reproduces the exact same 1-ply pattern at 2-ply: higher `emp975` (+0.0457), TRT (+0.48pp), and Score (+557), paired with 3 extra topouts (−0.60pp Goal) — confirming the boundary-upgrade γ re-bracketing trigger (`tablebase_hard_rules.md`) to test γ = 0.980.
+
+#### 8.8 Phase 8 Checklist
 - [x] Build `extract_clean_tb_boards.cpp` (`SRCTB001`) and extract 3.25M strictly val-disjoint 0-hole boards from `tb_g975r5`.
 - [x] Wire single-mixed-BN direct clean-TB stream into `train_eval.py` and validate on `conv_row_M_universal_v0-2` (code-reviewed).
 - [x] Add `--save-name` / `--save-policy` support to `train_eval.py` so promoted checkpoints write directly to `conv_row_<S|M|L>_<digonly|universal>_v<N>.pt`.
 - [x] Train and audit **`conv_row_L_universal_v1`** (2.04M Master, `OOD_PASS = 1`, unseen 0-hole in-TB MAE 0.0408 / bias +0.0008, `spire_H18 = 0.011`).
-- [x] Benchmark **`conv_row_L_universal_v1`** in paired full-hybrid (**556,355 / 97.60% Goal / 995,555 Adjusted — retires `mixedpolish`!**) and standalone zero-TB play.
-- [ ] Build 7-head Master → Student distillation harness and distill **`conv_row_S_universal_v1`** (~3–3.6M MACs, ~107k–130k/s `bf16`).
-- [ ] Re-solve 5M `r5core` TB at γ = 0.975 using **`conv_row_S_universal_v1`** (~20–23 min) and run paired 5,000g 1-ply + 500g 2-ply confirmation against `tb_g975r5`.
-- [ ] Port **`conv_row_S_universal_v1`** to zero-dependency C++ Accelerate/NEON for live play and fast native `solve_20row`.
+- [x] Benchmark **`conv_row_L_universal_v1`** in paired full-hybrid (556,355 / 97.60% Goal / 995,555 Adjusted — retires `mixedpolish`) and standalone zero-TB play.
+- [x] Build 7-head Master → Student distillation harness (`distill_student.py`, code-reviewed) and test both **`conv_row_S_universal_v1`** (272k, capacity-limited) and **`conv_row_M_universal_v1`** (671k, matched Master at 97.85% Goal / 995,509 Adjusted in full-hybrid, 98.00% Goal standalone).
+- [x] Re-solve 5M `r5core` TB at γ = 0.975 using **`conv_row_M_universal_v1`** (`tb_spatial_v1_m{300,250,200,150}`, all Soft-MC PASS) and run paired 2,000g 1-ply + 500g exact 2-ply ALL (`fp32`) comparisons against `tb_g975r5`.
+
+---
+
+### Phase 9: Exploratory γ = 0.980 Spatial Re-Bracket (Complete)
+
+**Goal:** Test whether shifting from γ = 0.975 → γ = 0.980 with a clean-calibrated spatial universal boundary recovers the ~0.45–0.60pp Goal trade-off while preserving the spatial TB's TRT and score advantage.
+
+**Approved Bridge & Native Pipeline (`experimental/dig_arch_lab/run_g980_spatial.sh`, ~3.7 hours):**
+- **Human-approved `α = 1.0` upward bridge (`docs/gamma_transfer_guide.md §6`):** Stage 0 seeds a native γ = 0.980 `SRTBN002` header on `dec10_r5core.states.bin` (1-outer fast solve, ~20 s); Stage 10–11 solves Pass-1 (`tb_g980_r1_m250.nnb.tb.bin`) from below using unscaled `conv_row_M_universal_v1.pt` (`empty = 6.426`, `m = 0.25`, `E_bound − m = 6.176 << E_target`) gated on 4,000g Soft-MC (`z ≤ 3.5`, `steps ≥ 35`, 0-hole `maxVBoard`).
+- **100% Native γ = 0.980 Dataset Bootstrap (Stage 20–26):** Trains a universal-loss native γ = 0.980 C++ walker (`256×64`, 600k dec, 25 ep) → extracts native danger/OOD (4k) + clean/danger val (2.5k) + native H = 40 CRN val (`val_crn1k_g980`, M = 64) + CRN seed train (`train_crn3k_g980`, M = 32) → calibrates an interim native leaf net (`conv_row_M_g980_seed_tmp.pt`, gated on `OOD_PASS` and `|bias| ≤ 0.25`) → harvests 20k native 2-ply messy decisions + 2k disjoint 2-ply val with zero cross-γ ply-2 cliff → extracts 3.25M 0-hole native clean TB pool excluding all validation roots and child `afterRows`.
+- **Cold Universal Spatial Training & Dynamic-Margin Pass-2 Solve (Stage 30–50):** Trains `conv_row_M_universal_g980_v1.pt` **cold** (14 ep, 27k messy/danger/OOD + 300k/ep clean TB), runs dual CRN + 2-ply + clean/OOD audits with pre-Stage-40 margin feasibility check (`min_safe = max(3 × inTB_MAE, 2ply_Messy_p95, out0h_p95, 0.15) ≤ 0.50`), runs Pass-2 5M prescore (`m = 0.15..0.50`) + safe-margin solves enforcing `E_r2 ≥ E_bound − m` and logging `E(r2) − E(r1)` convergence lag, and runs paired 2,000g full-hybrid + 500g standalone (`fp32`, seed 30,000,000).
+- **Review Sign-Off:** Audited by 3 parallel independent read-only reviewers (Logic & Compliance, Perf/Scale & DAG, Script & CLI) + 1 fresh redesign audit reviewer (`7907be1d`); all HIGH/MEDIUM findings fixed prior to launch (`task-1293`).
+
+#### 9.1 Exploratory γ = 0.980 Pass-1 & Pass-2 Results (`task-1293` + `task-1338`)
+
+1. **Pass-1 (`tb_g980_r1_m250`, `α = 1.0` bridge with `conv_row_M_universal_v1`, 54.6 min):**
+   - Stage 0 1-outer header seed: 28.1 s. Stage 10 5M prescore (`--all7 --bf16`): 50.7 min (1,642 TB/s, 51.2k boards/s, 0 overflows).
+   - Stage 11 solve (`m = 0.25`): converged in 13 outers (202 s, residual 9.95e-7), **E[V(0)] = 6.7922**, clean 0-hole `maxV = 7.3313`, **Soft-MC (4,000g): 6.7658 ± 0.0152 (z = 1.74 PASS), steps = 50.31** (up +16% from γ = 0.975's 43.4).
+2. **Lesson from aborted CRN seed (`task-1293`, Stages 20–24):**
+   - Training a clean-only C++ walker (`train_nn_20row`, 600k / 25 ep, zero digout data) failed OOD (`clean_H16 = +2.07`, `spire_H18 = +3.00`, `3hole_H12 = 0.021`). Rolling out CRN dig/clean datasets with that walker caused 55% topouts and 14–20% horizon caps, collapsing `conv_row_M_g980_seed_tmp` (`3h_H10 = 0.341`, `b > 0.5 = 10.22%`, `out0h_p95 = +0.8582`).
+   - Halted `task-1293` 3 minutes into Stage 25a (preserving `tb_g980_r1_m250`), added a dig-collapse lower bound (`3hole_H10 ≥ 0.70`) and `--max-blunder-050=0.02` gate to `audit_spatial_net.py`, and replaced the walker CRN path with exact 2-ply relabeling on `tb_g980_r1_m250` + `conv_row_M_universal_v1` (measuring `17.42 dec/s` / `58.4k boards/s` at `--bf16 --max-batch 8192`).
+3. **Pass-2 Cold Net & Dynamic-Margin Solve (`task-1338`, 115.2 min):**
+   - `conv_row_M_universal_g980_v1` (671k, **cold 14 epochs = 1,316 steps** on 24k 2-ply + 300k/ep 0-hole `TB_R1`): passed all OOD/bias/blunder gates (`OOD_PASS = 1`, `empty = 6.806`, `3h_H10 = 2.192`, `spire_H18 = 0.005`, `b > 0.5 = 0.00%`), **but was clearly under-converged** relative to Master-distilled `conv_row_M_universal_v1`: `inTB` MAE **0.1083** (vs. 0.0458), `val_dig` Q-regret **0.0133** / Top-1 **80.75%** (vs. 0.0041 / 88.75%), and **500g standalone zero-TB = 491,285 / 60.86% TRT / 96.40% Goal** (vs. 543,323 / 69.2% TRT / 98.00% Goal — a −52k net-quality deficit).
+   - Because `3 × inTB_MAE = 0.3250`, the dynamic safety gate properly excluded `m300`/`m250`/`m200` and solved `m500` and `m400` (both Soft-MC PASS, 0-hole `maxV`, `steps = 51.39 / 50.19`):
+
+| Arm (γ = 0.980 Pass-2, `fp32`, seed 30,000,000) | TB E[V(0)] | Lag (r2−r1) | Soft-MC (z / steps) | Score ± SE | Median | Goal% | TRT | TB Hit | empG (0.980) | Adjusted |
+|---|---:|---:|---|---:|---:|---:|---:|---:|---:|---:|
+| `tb_g980_r2_m500` + `M_universal_g980_v1` (2,000g) | 6.646 | −0.147 | 0.75 / 51.39 | 522,979 ± 1,731 | 538,080 | 96.30% | 65.77% | 82.16% | 8.2802 | 956,329 |
+| `tb_g980_r2_m400` + `M_universal_g980_v1` (2,000g) | 6.723 | −0.070 | 1.56 / 50.19 | 527,345 ± 1,680 | 539,980 | 96.25% | 66.44% | 85.19% | 8.3438 | 960,470 |
+| `M_universal_g980_v1` standalone (500g, 0% TB) | — | — | — | 491,285 ± 3,489 | 503,500 | 96.40% | 60.86% | 0.00% | 7.7540 | 925,085 |
+| *Ref: γ = 0.975 `tb_spatial_v1_m250` + `M_universal_v1`* | *6.464* | — | *1.02 / 43.38* | *556,773 ± 1,631* | *564,680* | *97.40%* | *70.72%* | *80.67%* | *(7.3829)* | *995,073* |
+
+**Root-Cause Diagnosis (Confounded Pass-2 — Does NOT Falsify γ = 0.980):**
+1. **Under-trained cold student (−52k standalone, 2.4× higher `inTB` MAE):** Cold 14 epochs (1,316 optimizer steps) on 24k decisions + 300k/ep clean boards severely under-trained `conv_row_M_universal_g980_v1` (`inTB` MAE 0.1083 vs. 0.0458; standalone 491k vs. 543k), forcing `m = 0.40–0.50`.
+2. **Compounded Margin Drag & `V(0)` Coupling Collapse (Discovery 3):** True empirical γ = 0.980 return is **8.34**, yet `m = 0.40–0.50` pulled Pass-2 **downward** (`6.792 → 6.723` / `6.646`, negative lag), leaving `E[V(0)]` ~1.6 Teq below equilibrium. At `E = 6.723`, the per-line single-burn cost `c = 0.02 × 6.723 − 0.0333 = 0.101` is 22% below γ = 0.975's `0.128`, while the `m = 0.40` exit cliff (+3.1 single burns) induced chronic burning (TRT 66.4%, Hit 85.2%). Tightening margin just 0.10 (`0.50 → 0.40`) immediately recovered +4,366 score and +0.67pp TRT.
+3. **What an unconfounded γ = 0.980 test requires:** Train `conv_row_M_universal_g980_v1` to `inTB` MAE ≤ 0.055 and standalone ≥ 540k (warm-starting from `conv_row_M_universal_v1` for 15–20 epochs on the already-harvested 24k 2-ply + 3.24M clean pool, ~25 min, so `m = 0.20–0.25` is safe), then run matched solves until `|E_k − E_{k−1}| ≤ 0.10` (`E` climbing cleanly toward ~7.5–7.9 at `m = 0.20–0.25`).
+
+4. **Stage A Warm-Start Re-Train & Frontier-Alignment Gate (`task-1370` + `task-1375`, 20.5 min total — Halted Before Pass-2 Prescore):**
+   - Trained `conv_row_M_universal_g980_v2` warm from `conv_row_M_universal_v1` (14 ep, `bs=128`, `lr=5e-4`, 350k/ep 0-hole `TB_R1` at weight 2.0 + 24k 2-ply).
+   - **Dig accuracy matched γ = 0.975 champion:** `val_dig` Q-regret **0.0042**, Top-1 **88.15%**, **0.00% blunders**, MAE **0.0581**, `Messy_p95 = +0.1014`, `OOD_PASS = 1` (`spire_H18 = 0.053`).
+   - **Frontier-alignment gates halted before Pass-2 prescore (saving 50 min):**
+     - `inTB` MAE = **0.0873** (`inTB_0h` MAE 0.0752 / bias −0.0392; `inTB_holed` MAE 0.1096 / bias +0.0450; `out0h` bias **−0.0715**).
+     - `empty` probe = **6.629** vs. `TB_R1 = 6.792` (**−0.163** tug-of-war from `SRC_CKPT` 6.426 ply-2 leaves pulling against `TB_R1` clean boards).
+     - 1% (50k-board) frontier probe: `meanBestOut(m = 0.25) = 6.0055` vs. Pass-1 `5.8926` (+0.113 only — under `0.980^20 ≈ 0.67` contraction, Pass-2 would only crawl from `6.792 → ~6.87`, still ~1.5 Teq below equilibrium).
+     - **500g standalone (`seed = 30,000,000`):** 516,108 ± 3,106 | **97.60% Goal** | 64.22% TRT | `empG = 8.1299` | 955,308 Adjusted.
+     - **500g full-hybrid `tb_g980_r1_m250` + `conv_row_M_universal_g980_v2`:** **544,317 ± 2,077** | **98.80% Goal (494/500 — highest 1-ply Goal recorded)** | 67.80% TRT | **87.89% Hit** | `allOut = 11.13%` | `avgMaxH = 7.68` | **`empG = 8.5669`** | 988,917 Adjusted.
+   - **Core Takeaway:** Even with an 88.15% Top-1 / 0.0042 Q-regret net, `TB_R1` (`E = 6.792`) sits **1.77 Teq below true γ = 0.980 `empG = 8.57`**, depressing its burn cost to `c = 0.1025` (vs. true ~0.130) and making it play overly safe (98.80% Goal, 67.80% TRT). Climbing 1.5+ Teq via 50-min spatial prescore rounds would take 3–4 more rounds (~5–7 hours); instead, running fast C++ Universal Base Convergence (`solve_20row` + `train_nn_20row`, ~6–8 min/round × 4–5 rounds = **~35 min**) brings `E[V(0)]` all the way to native γ = 0.980 equilibrium (~7.7–8.0) before spending **one** spatial harvest + re-solve pass.
+
+5. **Native γ = 0.980 Imitation-Rank PPI Grounding & Equilibrium TB (`task-1404` + `task-1411`):**
+   - Clean-only C++ walker (`clean_g980_r1_192`, `task-1404`, 14.1 min) failed OOD (`3hole_H12 = 4.78`, `clean_H16 = 3.57`) and value-only PPI tripped the pre-solve stick gate (`mean_bias = +3.28`, halted cleanly before `solve_20row`).
+   - Switched to the validated **Imitation-Rank PPI (`gen975g`)** protocol (`task-1411`, 36.5 min):
+     - Trained OOD-clean dig walker `dig_g980_r1_192.nn.bin` (`train_nn_20row` on `tb_g980_r1_m250` + 24k native γ = 0.980 2-ply/danger teacher at `out-of-tb-frac = 0.20`, 35 ep, `valMAE = 0.0409`, `clean_H16 = −0.063`, `3hole_H12 = 0.285`).
+     - Ran `nnb_playout_labeler` (`12,000` stratified boards, dig suite excluded, M = 48, h = 100, `--gamma=0.980 --rank-source=net`: **97.2% survival** on clean_low, `mean_ret = 7.64–7.70`) + `nnb_label_trainer --rank-weight=4.0` → `gen980_ppi_imit.nn.bin`.
+     - **Pre-solve stick gate (M = 1,000, 17 core boards):** **`mean_bias = −0.2271`**, **`maxpos = −0.0640`** (strictly conservative on all 17 boards; `clean_H0 read = 7.977` vs. own-policy `oracle = 8.391`, ~1,264 pieces; `3hole_H12 read = 4.467` vs. `oracle = 4.601`, ~1,103 pieces).
+     - **Grounded 5M solve (`tb_g980_grounded_r1.nnb.tb.bin`, `m = 0.15`, 15 outers, 10.2 min, residual 1.89e-6):** **`E[V(0)] = 7.847058`** (**+1.055 Teq** jump in one solve; single-burn cost `c = 0.1236`), clean 0-hole `maxV = 8.2465` (`H = 8`), **Soft-MC (10,000g): 7.8443 ± 0.0072 (`z = 0.39 PASS`, `steps = 41.10`)**.
+     - **Post-solve stick verification:** `oracle − TB` anchor depression collapsed from +1.60 down to **+0.31 to +0.54** across H0–H12 (`H0: 7.847 vs. 8.391`, `H8: 8.106 vs. 8.420`, `H12: 7.846 vs. 8.278`, `f7_10well_H11: 7.661 vs. 8.053`).
+
+#### 9.2 Grounded Spatial γ = 0.980 Pass (`conv_row_M_universal_g980_v3` + `tb_spatial_g980_v3`, `task-1485`..`task-1572`)
+
+With `tb_g980_grounded_r1.nnb.tb.bin` at native equilibrium (E[V(0)] = 7.8471, uniformly 1.204× above `tb_g975r5` across all quantiles), we ran a single gated, step-by-step spatial pass (inspecting every stage's output before launching the next):
+
+1. **Scale-aligned leaf init & proof-of-health (`task-1485`, 1.5 min):** Scaled all four `PieceValueHead` tensors (`head.v_base.{weight,bias}` and `head.v_delta.{weight,bias}`) of `conv_row_M_universal_v1.pt` by 7.847058 / 6.518839 = 1.20375 into `conv_row_M_g980g1_leaf_init_tmp.pt` (verified empty = 7.7349, spire_H18 = 0.020, 0.00% blunders). Before any native γ = 0.980 training, a 500-game `fp32` probe with `tb_g980_grounded_r1` immediately jumped to **550,036 ± 3,266 | 97.00% Goal | 69.94% TRT | 986,536 Adjusted**, confirming `tb_g980_grounded_r1` was healthy and previously masked only by `mixedclean_g980_g1`'s spire (clean_H16 = +2.93, spire_H18 = +2.49 from unguarded noisy playout TSV rows).
+2. **Native 7.85-scale exact 2-ply harvest + 0-hole clean pool (`task-1491`, 29.7 min):** Harvested 100% native `tb_g980_grounded_r1` datasets (`bf16`, 55.9–56.7k boards/s across 97.7M boards): `val_clean_2ply_g980g1.bin` (2.5k dec, meanCont = 5.6507, maxCont = 8.2344), `train_danger_2ply_g980g1_4k.bin` (4k dec, meanCont = 0.2032), `train_g980g1_2ply_16k.bin` (6k relabel + 10k live = 16k dec, 360,108 moves, meanCont = 5.7606 live, maxCont = 8.0152), `val_g980g1_2ply_2k.bin` (2k disjoint live val, meanCont = 5.7295), and `clean_tb_g980g1_0h.bin` (3,244,386 strictly val-disjoint 0-hole boards from `tb_g980_grounded_r1`).
+3. **Training, audit, and frontier alignment of `conv_row_M_universal_g980_v3.pt` (`task-1511` + `task-1527`, 23.4 min):**
+   - Trained 14 epochs warm from `conv_row_M_g980g1_leaf_init_tmp.pt` (batch 128, lr 5e-4, 350k/epoch 0-hole TB at weight 2.0, `bf16`, 15.2 min).
+   - **Audit (`fp32`, all gates PASS):**
+     - `val_dig` (2k exact 2-ply): Q-regret **0.0048** (T1 0.0032 / T2 0.0026 / T3 0.0086), **Top-1 = 89.75%**, **0.00% blunders > 0.5**, MAE 0.0659, bias −0.0173, Messy p95 +0.1311.
+     - `val_clean`: 0-hole in-TB (n = 6,313) **MAE = 0.0504** (bias −0.0171, p95 +0.0957); 0-hole out-of-TB (n = 3,132) MAE = 0.0610 (bias −0.0479, p95 +0.0448); terminal MAE = 0.0071.
+     - OOD (`OOD_PASS = 1`): empty = 7.729 (−0.118 below `tb_g980_grounded_r1` 7.8471), H14 = 0.107, H16 = −0.004, H18 = −0.007, 3-hole H10 = 1.620, 3-hole H12 = 0.456, **spire_H18 = 0.066**.
+     - Safe margin floor: min_safe = max(3 × 0.0504, 0.1311, 0.0448, 0.15) = 0.1512.
+   - **1% (50k-board) frontier probe:** 1,884 TB/s (59.2k boards/s), maxBestOut = 7.7867 < 7.8471 even at margin 0.150, zero overflows — cleared the gate for a single 5M spatial re-solve.
+   - **500-game standalone zero-TB (`fp32`, seed 30,000,000):** **540,005 ± 2,858** (median 544,160) | **97.40% Goal** | 67.85% TRT | empG 8.5030 | 978,305 Adjusted (compared to Master-distilled Round-3 `conv_row_M_universal_v1` at 543,323 / 98.00% Goal / 984,323 Adjusted).
+4. **5M Spatial Re-Solve & Paired 2,000-Game 1-Ply + 500-Game Exact 2-Ply ALL Shootout (`task-1534` + `task-1550` + `task-1555` + `task-1572`, 108.9 min total):**
+   - Full 5M `prescore_nnb_bestout` (`--all7 --bf16 --top-k=5 --chunk=32768`, 47.9 min, 1,740 TB/s, 154.41M boards, zero overflows across margins 0.15–0.40).
+   - Four safe-margin solves (`tb_spatial_g980_v3_m{400,300,250,200}`, 8.6 min total): all 4 converged cleanly (residual ≤ 1.01e-6), **0-hole `maxVBoard`** (H = 8–9), **Soft-MC (4,000 games) z = 0.67–1.17 PASS**, and healthy steps = 43.85–45.11 (up from `tb_g980_grounded_r1`'s 41.10):
+     - `m400`: E[V(0)] = 7.6621, maxV = 8.0868, Soft-MC z = 0.67, steps = 45.11
+     - `m300`: E[V(0)] = 7.7422, maxV = 8.1574, Soft-MC z = 1.17, steps = 44.29
+     - `m250`: E[V(0)] = 7.7823, maxV = 8.1929, Soft-MC z = 1.15, steps = 44.18
+     - `m200`: E[V(0)] = 7.8225, maxV = 8.2284, Soft-MC z = 0.95, steps = 43.85
+
+| Arm (1-Ply Full-Hybrid `fp32`, 2,000 games, seed 30,000,000, margin 0.05, no `mixedpolish`) | TB E[V(0)] | Score ± SE | Median | Goal% | TRT | TB Hit | `allOut` | avgMaxH | Adjusted |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| *Ref: γ = 0.975 `tb_g975r5` + `conv_row_M_universal_v1`* | *6.519* | *555,184 ± 1,490* | *561,260* | *97.85%* | *70.15%* | *82.57%* | — | *7.95* | *995,509* |
+| *Ref: γ = 0.975 `tb_spatial_v1_m250` + `conv_row_M_universal_v1`* | *6.464* | ***556,773 ± 1,631*** | ***564,680*** | *97.40%* | ***70.72%*** | *80.67%* | — | *8.03* | *995,073* |
+| γ = 0.980 `tb_g980_grounded_r1` + `conv_row_M_universal_g980_v3` | 7.847 | 552,937 ± 1,512 | 560,880 | 97.60% | 69.98% | 85.46% | 13.29% | 7.88 | 992,137 |
+| γ = 0.980 `tb_spatial_g980_v3_m300` + `conv_row_M_universal_g980_v3` | 7.742 | 552,894 ± 1,425 | 559,740 | 98.20% | 69.70% | 81.84% | 14.75% | 7.95 | 994,794 |
+| **γ = 0.980 `tb_spatial_g980_v3_m250` + `conv_row_M_universal_g980_v3`** | **7.782** | **556,555 ± 1,410** | **562,400** | **98.35%** | **70.29%** | **84.49%** | **13.30%** | **7.89** | **999,130** |
+| γ = 0.980 `tb_spatial_g980_v3_m200` + `conv_row_M_universal_g980_v3` | 7.823 | 553,038 ± 1,550 | 561,260 | 97.80% | 70.00% | **85.58%** | 12.97% | 7.89 | 993,138 |
+
+| Arm (500-Game Exact 2-Ply ALL `fp32`, seed 30,000,000, `ply2k = 99`, margin 0.05, no `mixedpolish`) | Score ± SE | Median | Goal% (Topouts) | TRT | TB Hit | `allOut` | avgMaxH | Adjusted |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| *Ref: γ = 0.975 `tb_g975r5` + `conv_row_M_universal_v1`* | *565,505 ± 2,467* | *575,320* | *98.60% (7)* | *71.35%* | *83.88%* | *14.39%* | *7.88* | *1,009,205* |
+| *Ref: γ = 0.975 `tb_spatial_v1_m250` + `conv_row_M_universal_v1`* | ***566,062 ± 2,798*** | *574,940* | *98.00% (10)* | ***71.83%*** | *81.76%* | *15.31%* | *7.96* | *1,007,062* |
+| **γ = 0.980 `tb_spatial_g980_v3_m250` + `conv_row_M_universal_g980_v3`** | **564,092 ± 2,434** | **576,460** | **99.20% (4)** | **71.11%** | **85.25%** | **12.50%** | **7.86** | **1,010,492** |
+
+**Key Takeaways from Phase 9:**
+1. **γ = 0.980 resolved the spatial TB survival trade-off cleanly:** Compared to γ = 0.975 `tb_spatial_v1_m250`, `tb_spatial_g980_v3_m250` lifted 1-ply Goal by **+0.95pp (97.40% → 98.35%, cutting topouts from 52 → 33 in 2,000 games)** while keeping 1-ply mean score statistically tied (**556,555** vs. 556,773) and lifting 1-ply Adjusted by **+4,057** (**999,130** vs. 995,073; +3,621 over `tb_g975r5`).
+2. **Exact 2-ply ALL confirmed the same trade-off:** `tb_spatial_g980_v3_m250` hit **99.20% Goal (only 4 topouts in 500 games)**, **576,460 Median**, **85.25% TB Hit** (12.50% `allOut`, making 2-ply ~23% faster than γ = 0.975 `tb_spatial_v1_m250`), and **1,010,492 Adjusted** (+1,287 over `tb_g975r5`, +3,430 over `tb_spatial_v1_m250`), trading ~0.72pp TRT (~1.97k raw score, ~0.5 SE) for 60% fewer topouts.
+3. **Still has unharvested headroom:** `conv_row_M_universal_g980_v3` is only a Round-1 2-ply (16k decisions) 671k net — it has not yet received a 2.04M Master distillation (`conv_row_L`) or a Round-2 2-ply self-distillation pass (which lifted γ = 0.975 standalone from ~536k → 543k), nor has the 5M state set been refreshed on-policy for γ = 0.980.
+4. **Durable process lesson:** Never climb > 0.5 Teq upward across γ regimes via 50-minute spatial prescores — ground the target γ's base TB to equilibrium first in fast C++ Imitation-Rank PPI (~35 min), then run one clean spatial harvest + train + re-solve pass.
+
+#### Phase 9 Checklist
+- [x] Patch dynamic `gamma`, `discountMode`, `level`, `gravity`, and root+child `afterRows` exclusion across `crn_dig_harvester.cpp`, `extract_clean_ood_srdigt02.cpp`, `nnb_r2_2ply_harvester.cpp`, `nnb_batched_bench.cpp`, `merge_srdigt02.py`, `train_eval.py`, and `audit_spatial_net.py`.
+- [x] Complete 3 parallel pre-launch reviews + 1 fresh redesign audit and resolve all HIGH/MEDIUM findings.
+- [x] Run `run_g980_spatial.sh` Pass-1 + Pass-2 (`task-1293` + `task-1338`), diagnose cold-net undertraining + `m = 0.40` margin-drag confound, and harden `audit_spatial_net.py` with dig-collapse + blunder gates.
+- [x] Run Stage A warm-start re-train (`conv_row_M_universal_g980_v2`, `task-1370` + `task-1375`) and halt cleanly before Pass-2 prescore on frontier-alignment gates; confirm `tb_g980_r1_m250` hits 98.80% 1-ply Goal (`empG = 8.57`) but is held at 67.8% TRT by depressed `E = 6.792`.
+- [x] Converge native γ = 0.980 base TB to equilibrium via Imitation-Rank PPI grounding (`tb_g980_grounded_r1.nnb.tb.bin`: E[V(0)] = 7.8471, z = 0.39 PASS, steps = 41.10, post-solve stick gap +0.31 to +0.54 across H0–H12).
+- [x] Run a single matched spatial pass on grounded `tb_g980_grounded_r1.nnb.tb.bin`: harvested native 7.85-scale 2-ply + 3.24M 0-hole pool, trained/audited `conv_row_M_universal_g980_v3.pt` (Top-1 = 89.75%, 0-hole in-TB MAE = 0.0504, `OOD_PASS = 1`), re-solved `tb_spatial_g980_v3_m{400,300,250,200}`, and benchmarked paired 2,000-game 1-ply (**556,555 / 98.35% Goal / 999,130 Adj**) + 500-game exact 2-ply ALL (**564,092 / 99.20% Goal / 1,010,492 Adj**) vs. γ = 0.975.
+- [x] **Section 9.3 — Round-2 30k Polish + 2.04M Master → 671k Student Distillation (`task-1604`..`task-1641`, 121.9 min total):**
+  - Harvested 30k Round-2 native 2-ply decisions (`train_g980r2_2ply_30k.bin`, 8k relabel + 22k live) + 4k danger + 2.5k clean val + 2k dig val + 3.24M 0-hole clean TB (`clean_tb_g980r2_0h.bin`) on `tb_spatial_g980_v3_m250` using `conv_row_M_universal_g980_v3` as leaf (58.7 min).
+  - Trained 2.04M Master `conv_row_L_universal_g980_v1.pt` (10 ep warm from 1.1938× head-scaled `L_universal_v1`, 29.5 min): Round-2 val T3 Q-regret 0.0064, 0-hole in-TB MAE **0.0441**, `out_0h` p95 +0.0116, `spire_H18 = 0.020`, `OOD_PASS = 1`.
+  - Distilled 7-head `fp32` into 671k `conv_row_M_universal_g980_v4.pt` (10 ep warm from `g980_v3`, 25.8 min): Round-2 val Q-regret **0.0047** (T3 **0.0049** vs. `v3`'s 0.0061), **0.00% blunders**, MAE **0.0606** (bias −0.0025), 0-hole in-TB MAE **0.0460** (bias −0.0022), `out_0h` bias **−0.0595** (p95 +0.0200), `empty = 7.667`, `spire_H18 = 0.035`, `OOD_PASS = 1`.
+  - **Benchmarks (`fp32`, seed 30,000,000):**
+    - **500-game standalone zero-TB:** **540,117 ± 2,847 (med 546,060) | 98.40% Goal (only 8 topouts/500g — highest standalone Goal recorded, +1.00pp over `v3` and +0.40pp over γ = 0.975 `v1`) | 67.79% TRT | empG 8.5289 (+0.026) | 982,917 Adjusted (+4,612 over `v3`)**.
+    - **2,000-game 1-ply full-hybrid (`tb_spatial_g980_v3_m250`, `out-margin = 0.05`):** 552,755 ± 1,384 (med 559,360) | 97.90% Goal | 69.73% TRT | 85.52% Hit | 12.88% `allOut` | 993,305 Adjusted (−3,800 score / −5,825 Adjusted vs. `v3` at `m = 0.05`).
+  - **Root-Cause Diagnosis (Double-Pessimism & Margin-Drift Ratchet):** `v4` is clearly stronger standalone (+1.00pp Goal, +4,612 Adjusted), but training on `tb_spatial_g980_v3_m250` (whose E[V(0)] = 7.782 sits −0.065 below `tb_g980_grounded_r1` = 7.847) pulled `v4`'s 1% frontier down by −0.066 (`meanBestOut(m = 0.25) = 7.1841` vs. `v3`'s 7.2502) and left `out_0h` bias = −0.060. Pairing `out_0h` bias −0.060 with runtime `--out-margin = 0.05` created a −0.11 Teq exit cliff (pushing Hit up 84.49% → 85.52% and dropping TRT 70.29% → 69.73%), whereas `v3`'s +0.051 clean offset canceled the 0.05 runtime margin cleanly. **Actionable takeaway:** Do NOT re-solve the 5M TB at `m = 0.25` from `v4` (that would ratchet E[V(0)] down another ~0.06); instead test `v4` at runtime `--out-margin = 0.00` (and 500-game exact 2-ply ALL) against `v3`, and keep `tb_spatial_g980_v3_m250 + conv_row_M_universal_g980_v3` as current 1-ply full-hybrid champion pending that check.
+- [ ] Optional next: test `conv_row_M_universal_g980_v4` at `--out-margin = 0.00` (6 min 1-ply + 34 min 2-ply), and/or untouched `seed = 700,000` holdout confirmation between γ = 0.975 and γ = 0.980.
+- [ ] Port winning universal spatial student to zero-dependency C++ Accelerate/NEON for live play and fast native `solve_20row`.

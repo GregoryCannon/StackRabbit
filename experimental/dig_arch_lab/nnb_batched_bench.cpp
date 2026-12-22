@@ -37,6 +37,10 @@ struct Config {
   int allOutPly2TopK = 0; // 0 = 1-ply; >0 = 2-ply allOut top-K (256 = ALL)
   double digThreshold = 2.0;
   double outMargin = 0.05;
+  double gamma = 0.975;
+  bool gammaExplicit = false;
+  das::DiscountMode discountMode = das::DiscountMode::PerLine;
+  int gravity = das::GRAVITY_L18;
   uint64_t seed = 30000000ULL;
   uint64_t digSeed = 50000000ULL;
   bool standalone = false;
@@ -161,8 +165,8 @@ struct ActiveGame {
   uint64_t tbHits = 0;
   uint64_t allOutMoves = 0;
   uint64_t sumMaxH = 0;
-  double empPerLine975 = 0.0;
-  double pow975 = 1.0;
+  double empReturn = 0.0;
+  double discPow = 1.0;
   bool done = false;
   bool toppedOut = false;
 
@@ -500,8 +504,8 @@ bool evalWaveStep(std::vector<ActiveGame> &wave, const das::IndexedNnbTablebase 
     g.board = das::Board20::fromRows(win.afterRows);
     static constexpr int64_t LINE_CLEAR_BASE[5] = {0, 40, 100, 300, 1200};
     g.score += LINE_CLEAR_BASE[win.lc] * 19LL;
-    g.empPerLine975 += g.pow975 * das::REWARD_NORM_TETRIS[win.lc];
-    g.pow975 *= disc.f[win.lc];
+    g.empReturn += g.discPow * das::REWARD_NORM_TETRIS[win.lc];
+    g.discPow *= disc.f[win.lc];
     g.lines += win.lc;
     if (win.lc == 4) {
       g.tetrisLines += 4;
@@ -515,9 +519,8 @@ bool evalWaveStep(std::vector<ActiveGame> &wave, const das::IndexedNnbTablebase 
 
 int runFullGames(const Config &cfg, const das::IndexedNnbTablebase *tb,
                  const das::TinyDasNet *mixedNn) {
-  const das::StepDiscountTable20 disc =
-      das::StepDiscountTable20::make(0.975, das::DiscountMode::PerLine);
-  const int gravity = das::GRAVITY_L18;
+  const das::StepDiscountTable20 disc = das::StepDiscountTable20::make(cfg.gamma, cfg.discountMode);
+  const int gravity = cfg.gravity;
   const bool useTb = !cfg.standalone && (tb != nullptr && tb->isLoaded());
 
   std::vector<ActiveGame> results(static_cast<size_t>(cfg.games));
@@ -571,7 +574,7 @@ int runFullGames(const Config &cfg, const das::IndexedNnbTablebase *tb,
     const double s = static_cast<double>(g.score);
     sumScore += s;
     sumScoreSq += s * s;
-    sumEmp += g.empPerLine975;
+    sumEmp += g.empReturn;
     scores.push_back(g.score);
     totalPieces += static_cast<uint64_t>(g.pieces);
     totalLines += static_cast<uint64_t>(g.lines);
@@ -604,13 +607,13 @@ int runFullGames(const Config &cfg, const das::IndexedNnbTablebase *tb,
   const double adj = meanScore + 450000.0 * (static_cast<double>(goalCount) / n);
 
   std::fprintf(stderr,
-               "NNB_BENCH games=%d mode=%s ply2k=%d margin=%.3f | Score=%.1f +/- %.1f (med=%lld) | "
-               "Goal=%.2f%% | TRT=%.2f%% | Hit=%.2f%% | allOut=%.2f%% | avgMaxH=%.2f | "
-               "emp975=%.4f | Adj=%.1f\n",
+               "NNB_BENCH games=%d mode=%s ply2k=%d margin=%.3f gamma=%.4f | Score=%.1f +/- %.1f "
+               "(med=%lld) | Goal=%.2f%% | TRT=%.2f%% | Hit=%.2f%% | allOut=%.2f%% | "
+               "avgMaxH=%.2f | empG=%.4f | Adj=%.1f\n",
                cfg.games,
                cfg.standalone ? "standalone"
                               : (mixedNn && mixedNn->isLoaded() ? "two-tier" : "full-hybrid"),
-               cfg.allOutPly2TopK, cfg.outMargin, meanScore, seScore,
+               cfg.allOutPly2TopK, cfg.outMargin, cfg.gamma, meanScore, seScore,
                static_cast<long long>(scores[scores.size() / 2]), goalRate, trt, tbHitPct,
                allOutPct, avgH, sumEmp / n, adj);
   return 0;
@@ -625,9 +628,8 @@ int runDigSuite(const Config &cfg, const das::IndexedNnbTablebase *tb,
     std::fprintf(stderr, "Error loading dig suite: %s\n", err.c_str());
     return 1;
   }
-  const das::StepDiscountTable20 disc =
-      das::StepDiscountTable20::make(0.975, das::DiscountMode::PerLine);
-  const int gravity = das::GRAVITY_L18;
+  const das::StepDiscountTable20 disc = das::StepDiscountTable20::make(cfg.gamma, cfg.discountMode);
+  const int gravity = cfg.gravity;
   const bool useTb = !cfg.standalone && (tb != nullptr && tb->isLoaded());
   const int totalEpisodes = static_cast<int>(digStates.size()) * cfg.digTrialsPerState;
 
@@ -688,7 +690,7 @@ int runDigSuite(const Config &cfg, const das::IndexedNnbTablebase *tb,
         }
       }
     }
-    const double recVal = g.empPerLine975 + g.pow975 * termVal;
+    const double recVal = g.empReturn + g.discPow * termVal;
     sumRecVal += recVal;
     if (recVal >= cfg.digThreshold) {
       ++recovered;
@@ -727,6 +729,22 @@ int main(int argc, char **argv) {
       cfg.allOutPly2TopK = std::atoi(std::string(getVal("--allout-ply2-topk=")).c_str());
     } else if (arg.rfind("--out-margin=", 0) == 0) {
       cfg.outMargin = std::atof(std::string(getVal("--out-margin=")).c_str());
+    } else if (arg.rfind("--gamma=", 0) == 0) {
+      const std::string s(getVal("--gamma="));
+      char *endPtr = nullptr;
+      const double g = std::strtod(s.c_str(), &endPtr);
+      if (s.empty()
+          || endPtr == nullptr
+          || *endPtr != '\0'
+          || !std::isfinite(g)
+          || g <= 0.0
+          || g > 1.0) {
+        std::fprintf(stderr, "Invalid --gamma (must be in (0, 1]): %s\n", argv[i]);
+        sendShutdown();
+        return 1;
+      }
+      cfg.gamma = g;
+      cfg.gammaExplicit = true;
     } else if (arg.rfind("--seed=", 0) == 0) {
       cfg.seed = std::strtoull(std::string(getVal("--seed=")).c_str(), nullptr, 10);
     } else if (arg == "--standalone") {
@@ -736,6 +754,17 @@ int main(int argc, char **argv) {
       sendShutdown();
       return 1;
     }
+  }
+  if (cfg.games <= 0 || cfg.waveSize <= 0) {
+    std::fprintf(stderr, "Invalid --games=%d or --wave=%d (must be > 0)\n", cfg.games,
+                 cfg.waveSize);
+    sendShutdown();
+    return 1;
+  }
+  if (!cfg.standalone && cfg.tbPath.empty()) {
+    std::fprintf(stderr, "Error: must specify --tb=PATH or --standalone\n");
+    sendShutdown();
+    return 1;
   }
 
   das::IndexedNnbTablebase tb;
@@ -747,6 +776,23 @@ int main(int argc, char **argv) {
       sendShutdown();
       return 1;
     }
+    if (cfg.gammaExplicit && std::abs(cfg.gamma - mtb.gamma()) > 1e-9) {
+      std::fprintf(stderr, "Explicit --gamma=%.5f conflicts with TB gamma=%.5f\n", cfg.gamma,
+                   mtb.gamma());
+      mtb.close();
+      sendShutdown();
+      return 1;
+    }
+    if (mtb.rngMode() != das::RngMode::Nes) {
+      std::fprintf(stderr, "Unsupported TB rngMode=%u (only NES RNG supported)\n",
+                   static_cast<unsigned>(mtb.rngMode()));
+      mtb.close();
+      sendShutdown();
+      return 1;
+    }
+    cfg.gamma = mtb.gamma();
+    cfg.discountMode = mtb.discountMode();
+    cfg.gravity = mtb.gravity();
     mtb.close();
   }
 

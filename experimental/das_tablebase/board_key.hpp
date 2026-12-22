@@ -21,6 +21,25 @@ inline constexpr uint16_t colBitMask(int col) noexcept {
   return static_cast<uint16_t>(1U << ((BOARD_WIDTH - 1) - col));
 }
 
+// Horizontally mirrors a 10-bit row bitmask (col c <-> col 9 - c).
+inline constexpr uint16_t mirrorRowBits(uint16_t row) noexcept {
+  uint16_t out = 0U;
+  for (int c = 0; c < BOARD_WIDTH; ++c) {
+    if ((row & colBitMask(c)) != 0U) {
+      out = static_cast<uint16_t>(out | colBitMask((BOARD_WIDTH - 1) - c));
+    }
+  }
+  return out;
+}
+
+// Horizontally mirrors all 20 rows of a board (col c <-> col 9 - c). Supports src == dst.
+template <typename RowT>
+inline void mirrorBoardRows(const RowT src[BOARD_ROWS], RowT dst[BOARD_ROWS]) noexcept {
+  for (int r = 0; r < BOARD_ROWS; ++r) {
+    dst[r] = static_cast<RowT>(mirrorRowBits(static_cast<uint16_t>(src[r])));
+  }
+}
+
 // Lossless 16-byte canonical board key for any 20x10 board with <= 9 empty cells under the
 // surface (sealed holes + overhangs).
 // Bit layout (126 bits used of 128):

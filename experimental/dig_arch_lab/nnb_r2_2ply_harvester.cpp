@@ -208,6 +208,9 @@ bool loadExcludeBoardKeys(const std::string &csvPaths,
     std::vector<das::OutOfTbTeacherDecisionRec> decs(hdr.numDecisions);
     ifs.read(reinterpret_cast<char *>(decs.data()),
              static_cast<std::streamsize>(decs.size() * sizeof(das::OutOfTbTeacherDecisionRec)));
+    std::vector<das::OutOfTbTeacherMoveRec> moves(hdr.totalMoves);
+    ifs.read(reinterpret_cast<char *>(moves.data()),
+             static_cast<std::streamsize>(moves.size() * sizeof(das::OutOfTbTeacherMoveRec)));
     if (!ifs) {
       std::fprintf(stderr, "Short read on exclude file: %s\n", p.c_str());
       return false;
@@ -216,6 +219,13 @@ bool loadExcludeBoardKeys(const std::string &csvPaths,
       RowsOnlyKey k{};
       for (int r = 0; r < das::BOARD_ROWS; ++r) {
         k.rows[static_cast<size_t>(r)] = static_cast<uint16_t>(d.rows[r] & das::FULL_ROW_MASK);
+      }
+      seenBoards.insert(k);
+    }
+    for (const auto &m : moves) {
+      RowsOnlyKey k{};
+      for (int r = 0; r < das::BOARD_ROWS; ++r) {
+        k.rows[static_cast<size_t>(r)] = static_cast<uint16_t>(m.afterRows[r] & das::FULL_ROW_MASK);
       }
       seenBoards.insert(k);
     }
@@ -578,8 +588,19 @@ int main(int argc, char **argv) {
     sendShutdown();
     return 1;
   }
+  if (!cfg.relabelInPath.empty() && !cfg.excludePaths.empty()) {
+    std::fprintf(stderr, "Error: --relabel-in and --exclude-keys-from are mutually exclusive\n");
+    sendShutdown();
+    return 1;
+  }
 
   das::IndexedNnbTablebase tb;
+  double tbGamma = 0.975;
+  das::DiscountMode tbDiscMode = das::DiscountMode::PerLine;
+  int tbLevel = 18;
+  int gravity = das::GRAVITY_L18;
+  das::RngMode tbRng = das::RngMode::Nes;
+  das::InputSpeed tbInputSpeed = das::InputSpeed::Hz10;
   {
     das::MappedNnbTablebase mtb;
     std::string err;
@@ -588,25 +609,38 @@ int main(int argc, char **argv) {
       sendShutdown();
       return 1;
     }
+    tbGamma = mtb.gamma();
+    tbDiscMode = mtb.discountMode();
+    tbLevel = mtb.level();
+    gravity = mtb.gravity();
+    tbRng = mtb.rngMode();
+    tbInputSpeed = mtb.inputSpeed();
     mtb.close();
   }
+  if (tbRng != das::RngMode::Nes || tbInputSpeed != das::InputSpeed::Hz10) {
+    std::fprintf(stderr, "Unsupported TB rngMode=%u inputSpeed=%u (requires NES 10Hz)\n",
+                 static_cast<unsigned>(tbRng), static_cast<unsigned>(tbInputSpeed));
+    sendShutdown();
+    return 1;
+  }
 
-  const das::StepDiscountTable20 disc =
-      das::StepDiscountTable20::make(0.975, das::DiscountMode::PerLine);
-  const int gravity = das::GRAVITY_L18;
+  const das::StepDiscountTable20 disc = das::StepDiscountTable20::make(tbGamma, tbDiscMode);
 
   das::OutOfTbTeacherDataset outDs;
   std::memset(&outDs.header, 0, sizeof(outDs.header));
   std::memcpy(outDs.header.magic, "SRDIGT02", 8);
   outDs.header.version = 2U;
   outDs.header.playMode = static_cast<uint32_t>(das::PlayMode::NoNextBox);
-  outDs.header.level = 18U;
-  outDs.header.rngMode = static_cast<uint32_t>(das::RngMode::Nes);
-  outDs.header.discountMode = static_cast<uint32_t>(das::DiscountMode::PerLine);
-  outDs.header.gamma = 0.975;
+  outDs.header.level = static_cast<uint32_t>(tbLevel);
+  outDs.header.rngMode = static_cast<uint32_t>(tbRng);
+  outDs.header.discountMode = static_cast<uint32_t>(tbDiscMode);
+  outDs.header.inputSpeed = static_cast<uint8_t>(tbInputSpeed);
+  outDs.header.gamma = tbGamma;
   outDs.header.harvestSeed = cfg.seed;
   outDs.header.rolloutHorizon = 0U;
   outDs.header.rolloutCount = 0U;
+  std::fprintf(stderr, "[r2_2ply_harvester] TB metadata: level=%d gamma=%.5f discMode=%u\n",
+               tbLevel, tbGamma, static_cast<unsigned>(tbDiscMode));
   outDs.decisions.reserve(static_cast<size_t>(cfg.targetDecisions));
   outDs.moves.reserve(static_cast<size_t>(cfg.targetDecisions) * 24U);
 
@@ -634,6 +668,11 @@ int main(int argc, char **argv) {
       return 1;
     }
     ifs.read(reinterpret_cast<char *>(&src.header), sizeof(src.header));
+    if (!ifs || std::memcmp(src.header.magic, "SRDIGT02", 8) != 0 || src.header.version != 2U) {
+      std::fprintf(stderr, "Invalid SRDIGT02 --relabel-in: %s\n", cfg.relabelInPath.c_str());
+      sendShutdown();
+      return 1;
+    }
     src.decisions.resize(src.header.numDecisions);
     src.moves.resize(src.header.totalMoves);
     ifs.read(reinterpret_cast<char *>(src.decisions.data()),
@@ -641,12 +680,24 @@ int main(int argc, char **argv) {
                                           * sizeof(das::OutOfTbTeacherDecisionRec)));
     ifs.read(reinterpret_cast<char *>(src.moves.data()),
              static_cast<std::streamsize>(src.moves.size() * sizeof(das::OutOfTbTeacherMoveRec)));
+    if (!ifs) {
+      std::fprintf(stderr, "Short read on --relabel-in: %s\n", cfg.relabelInPath.c_str());
+      sendShutdown();
+      return 1;
+    }
     const int startIdx =
         std::max(0, std::min<int>(cfg.relabelOffset, static_cast<int>(src.decisions.size())));
     const int nRel =
         std::min<int>(cfg.targetDecisions, static_cast<int>(src.decisions.size()) - startIdx);
+    if (nRel <= 0) {
+      std::fprintf(stderr, "No decisions available at --relabel-offset=%d (src=%zu)\n",
+                   cfg.relabelOffset, src.decisions.size());
+      sendShutdown();
+      return 1;
+    }
     std::vector<PendingDec> pending;
     pending.reserve(static_cast<size_t>(cfg.labelBatchSize));
+    bool relabelFailed = false;
     for (int i = 0; i < nRel && !gStopRequested.load(); ++i) {
       const auto &d = src.decisions[static_cast<size_t>(startIdx + i)];
       PendingDec pd{};
@@ -680,6 +731,7 @@ int main(int argc, char **argv) {
                                    outDs, uniquePly2OutBoards, ply2TbHits, ply2TotalMoves,
                                    tierCounts, droppedT1Cap, sumCont, maxCont, cntCont, sumRefDiff,
                                    sumRefAbsDiff, cntRef)) {
+          relabelFailed = true;
           break;
         }
         pending.clear();
@@ -688,10 +740,10 @@ int main(int argc, char **argv) {
     const double el =
         std::chrono::duration<double>(std::chrono::steady_clock::now() - tStart).count();
     std::fprintf(stderr,
-                 "[r2_relabel] n=%zu margin=%.3f (%.1fs, %.2f dec/s) | uniqPly2/dec=%.0f | "
+                 "[r2_relabel] n=%zu/%d margin=%.3f (%.1fs, %.2f dec/s) | uniqPly2/dec=%.0f | "
                  "ply2TB=%.1f%% | meanCont=%.4f maxCont=%.4f | bias_vs_ref=%+.4f mae_vs_ref=%.4f | "
                  "T1=%llu T2=%llu T3=%llu\n",
-                 outDs.decisions.size(), cfg.ply2OutMargin, el,
+                 outDs.decisions.size(), nRel, cfg.ply2OutMargin, el,
                  static_cast<double>(outDs.decisions.size()) / std::max(el, 1e-6),
                  static_cast<double>(uniquePly2OutBoards)
                      / std::max(1.0, static_cast<double>(outDs.decisions.size())),
@@ -704,10 +756,22 @@ int main(int argc, char **argv) {
                  static_cast<unsigned long long>(tierCounts[1]),
                  static_cast<unsigned long long>(tierCounts[2]),
                  static_cast<unsigned long long>(tierCounts[3]));
+    bool writeOk = true;
     if (!cfg.outPath.empty() && !outDs.decisions.empty()) {
-      (void)writeSrDigT02Atomic(cfg.outPath, outDs);
+      writeOk = writeSrDigT02Atomic(cfg.outPath, outDs);
+      if (!writeOk) {
+        std::fprintf(stderr, "Failed writing %s\n", cfg.outPath.c_str());
+      }
     }
     sendShutdown();
+    if (gStopRequested.load()) {
+      return 130;
+    }
+    if (!writeOk || relabelFailed || static_cast<int>(outDs.decisions.size()) < nRel) {
+      std::fprintf(stderr, "Relabel incomplete/failed (got %zu/%d, rpcFailed=%d)\n",
+                   outDs.decisions.size(), nRel, relabelFailed ? 1 : 0);
+      return 1;
+    }
     return 0;
   }
 
@@ -741,6 +805,7 @@ int main(int argc, char **argv) {
   pending.reserve(static_cast<size_t>(cfg.labelBatchSize) + 32U);
   das::PlacementList pl;
   int nextCheckpoint = cfg.checkpointEvery;
+  bool rpcFailed = false;
 
   while (!gStopRequested.load(std::memory_order_relaxed)
          && static_cast<int>(outDs.decisions.size()) < cfg.targetDecisions) {
@@ -810,6 +875,7 @@ int main(int argc, char **argv) {
       if (!gStopRequested.load()) {
         std::fprintf(stderr, "RPC failure during play step\n");
       }
+      rpcFailed = true;
       break;
     }
 
@@ -866,6 +932,7 @@ int main(int argc, char **argv) {
         if (!gStopRequested.load()) {
           std::fprintf(stderr, "RPC failure during 2-ply label step\n");
         }
+        rpcFailed = true;
         break;
       }
       pending.clear();
@@ -924,5 +991,13 @@ int main(int argc, char **argv) {
                  cntCont > 0 ? sumCont / static_cast<double>(cntCont) : 0.0, maxCont);
   }
   sendShutdown();
-  return gStopRequested.load() ? 130 : 0;
+  if (gStopRequested.load()) {
+    return 130;
+  }
+  if (rpcFailed || static_cast<int>(outDs.decisions.size()) < cfg.targetDecisions) {
+    std::fprintf(stderr, "Harvest incomplete/failed (got %zu/%d, rpcFailed=%d)\n",
+                 outDs.decisions.size(), cfg.targetDecisions, rpcFailed ? 1 : 0);
+    return 1;
+  }
+  return 0;
 }

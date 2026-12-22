@@ -61,8 +61,9 @@ void printUsage(FILE *stream, const char *prog) {
       "                           SRNNV001 auto-scales to SRNNF001 when --nn-format=srnnf001)\n"
       "  --init-scale=F           Optional W3+b3 scale > 0 for --init-nn (default 1.0;\n"
       "                           composes with FH normalization when warm-starting SRNNF001)\n"
-      "  --feature-version=2|3|4  Input features: 2=272 base, 3=335 dig+surface+reach,\n"
-      "                           4=336 + fhTheoreticalMaxScore (default 4 for SRNNF002, 3 else)\n"
+      "  --feature-version=2|3|4|5 Input features: 2=272 base, 3=335 dig+surface+reach,\n"
+      "                           4=336 + fhTheoreticalMaxScore, 5=339 symmetric left/right well\n"
+      "                           (default 4 for SRNNF002, 3 else)\n"
       "  --h1=N                   Hidden layer 1 width (default 128)\n"
       "  --h2=N                   Hidden layer 2 width (default 64)\n"
       "  --games=N                Rollout games for training dataset (default 4000)\n"
@@ -214,7 +215,7 @@ int main(int argc, char **argv) {
       if (!parseStrictInt(val, fvInt)
           || fvInt < 0
           || !das::isValidNnFeatureVersion(static_cast<uint32_t>(fvInt))) {
-        fprintf(stderr, "Error: invalid --feature-version (expected 2, 3, or 4)\n");
+        fprintf(stderr, "Error: invalid --feature-version (expected 2, 3, 4, or 5)\n");
         return 1;
       }
       featureVersion = static_cast<uint32_t>(fvInt);
@@ -1077,7 +1078,7 @@ int main(int argc, char **argv) {
     } else if (initNn.featureVersion != featureVersion) {
       fprintf(stderr,
               "Error: --init-nn featureVersion (%u) cannot be converted to --feature-version=%u "
-              "(v3 -> v2 downgrade is unsupported)\n",
+              "(only v2 -> v3 expansion is supported)\n",
               initNn.featureVersion, featureVersion);
       return 1;
     }

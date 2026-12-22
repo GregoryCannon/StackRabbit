@@ -469,7 +469,7 @@ buildFhBoundaryBands(int minLines, int maxLines, int terminalLines, int numBands
 // Reusable heap-allocated scratch for `evalFhEnsembleBatchMultiHorizonQuant8` (keeps worker
 // threads well below macOS's 512 KB secondary-thread stack limit).
 struct FhEnsembleBatchScratch {
-  alignas(64) float xBatch[NN_EVAL_MAX_BATCH][NN_MAX_INPUT_DIM];
+  alignas(64) float xBatch[NN_EVAL_MAX_BATCH][NN_BATCH_X_STRIDE];
   alignas(64) float minRaw[NN_EVAL_MAX_BATCH * FH_EXACT_SIDECAR_MAX_HORIZONS * NN_MAX_OUT_DIM];
   alignas(64) float curRaw[NN_EVAL_MAX_BATCH * FH_EXACT_SIDECAR_MAX_HORIZONS * NN_MAX_OUT_DIM];
 };
@@ -575,10 +575,10 @@ inline void evalFhEnsembleBatchMultiHorizonQuant8(
                                * static_cast<size_t>(outDim);
 
   ensemble.nets[0]->evalBatchMultiHorizonFromFeatures(
-      &scratch->xBatch[0][0], liveCount, NN_MAX_INPUT_DIM, horizons, numHorizons, scratch->minRaw);
+      &scratch->xBatch[0][0], liveCount, NN_BATCH_X_STRIDE, horizons, numHorizons, scratch->minRaw);
   for (int e = 1; e < ensemble.count; ++e) {
     ensemble.nets[static_cast<size_t>(e)]->evalBatchMultiHorizonFromFeatures(
-        &scratch->xBatch[0][0], liveCount, NN_MAX_INPUT_DIM, horizons, numHorizons,
+        &scratch->xBatch[0][0], liveCount, NN_BATCH_X_STRIDE, horizons, numHorizons,
         scratch->curRaw);
     for (size_t idx = 0; idx < totalRawElems; ++idx) {
       const float a = scratch->minRaw[idx];

@@ -7,6 +7,7 @@ exact nnue_20row.hpp printOodProbes shapes, and exact core_20row.hpp NES_STATION
 from __future__ import annotations
 
 import argparse
+import json
 import sys
 from pathlib import Path
 
@@ -94,10 +95,21 @@ def eval_clean_breakdown(
     sup = (ds.mv_flags & OUT_OF_TB_MOVE_FLAG_SUPERVISED) != 0
     in_tb = (ds.mv_flags & OUT_OF_TB_MOVE_FLAG_IN_TB) != 0
     term = (ds.mv_flags & OUT_OF_TB_MOVE_FLAG_TERMINAL) != 0
+    # Detect strictly 0-hole after-boards using exact bitboard column-occupancy mask
+    rows_u32 = ds.mv_after_rows.astype(np.uint32)
+    occupied_above = np.zeros_like(rows_u32)
+    occupied_above[:, 1:] = np.bitwise_or.accumulate(rows_u32[:, :-1], axis=1)
+    has_hole = ((occupied_above & (~rows_u32) & 0x3FF) != 0).any(axis=1)
     err = pred_v - ds.mv_cont_bellman
 
     res = {}
-    for name, mask in [("in_tb", sup & in_tb), ("term", sup & term), ("out_alive", sup & (~in_tb) & (~term))]:
+    for name, mask in [
+        ("in_tb", sup & in_tb),
+        ("in_tb_0h", sup & in_tb & (~has_hole)),
+        ("term", sup & term),
+        ("out_alive", sup & (~in_tb) & (~term)),
+        ("out_0h", sup & (~in_tb) & (~term) & (~has_hole)),
+    ]:
         if mask.any():
             e_m = err[mask]
             res[f"{name}_n"] = int(mask.sum())
@@ -116,12 +128,12 @@ def audit_one(
     val_crn_messy: np.ndarray,
     val_clean_ds: SrDigT02Dataset | None,
     device: torch.device,
-) -> bool:
+) -> tuple[bool, dict]:
     model.eval()
     crn_m = evaluate_model(model, fe, val_crn_ds, val_crn_messy, device)
     print(f"\n=== AUDIT: {label} ===", flush=True)
     print(
-        f"  [val_crn1k] Qreg={crn_m['mean_q_regret']:.4f} "
+        f"  [val_dig]   Qreg={crn_m['mean_q_regret']:.4f} "
         f"(T1={crn_m.get('t1_q_regret', 0.0):.4f} T2={crn_m.get('t2_q_regret', 0.0):.4f} "
         f"T3={crn_m.get('t3_q_regret', 0.0):.4f}) | Top1={crn_m['top1_acc']*100:.2f}% | "
         f"b>0.5={crn_m['blunder_050']*100:.2f}% | MAE={crn_m['cont_mae']:.4f} "
@@ -129,14 +141,17 @@ def audit_one(
         flush=True,
     )
 
+    cb: dict = {}
     if val_clean_ds is not None:
         cb = eval_clean_breakdown(model, fe, val_clean_ds, device)
         print(
             f"  [val_clean] inTB(n={cb.get('in_tb_n',0)}) MAE={cb.get('in_tb_mae',0):.4f} "
-            f"bias={cb.get('in_tb_bias',0):+.4f} p95={cb.get('in_tb_p95',0):+.4f} | "
-            f"term(n={cb.get('term_n',0)}) MAE={cb.get('term_mae',0):.4f} p95={cb.get('term_p95',0):+.4f} | "
-            f"outAlive(n={cb.get('out_alive_n',0)}) MAE={cb.get('out_alive_mae',0):.4f} "
-            f"bias={cb.get('out_alive_bias',0):+.4f} p95={cb.get('out_alive_p95',0):+.4f}",
+            f"bias={cb.get('in_tb_bias',0):+.4f} | "
+            f"inTB0h(n={cb.get('in_tb_0h_n',0)}) MAE={cb.get('in_tb_0h_mae',0):.4f} "
+            f"bias={cb.get('in_tb_0h_bias',0):+.4f} p95={cb.get('in_tb_0h_p95',0):+.4f} | "
+            f"out0h(n={cb.get('out_0h_n',0)}) MAE={cb.get('out_0h_mae',0):.4f} "
+            f"bias={cb.get('out_0h_bias',0):+.4f} p95={cb.get('out_0h_p95',0):+.4f} | "
+            f"term(n={cb.get('term_n',0)}) MAE={cb.get('term_mae',0):.4f}",
             flush=True,
         )
 
@@ -159,22 +174,42 @@ def audit_one(
         flush=True,
     )
 
+    # Scale only recoverable near-topout thresholds by horizon 1/(1-gamma) for gamma > 0.975.
+    # Instant-death H=18 probes (clean_H18, spire_H18) have true value 0.0 at every gamma.
+    gamma = float(val_crn_ds.gamma)
+    scale = max(1.0, (1.0 - 0.975) / max(1e-6, 1.0 - gamma))
     mono_clean = (
         vals["empty"] > vals["clean_H10"]
         and vals["clean_H10"] > vals["clean_H12"]
         and vals["clean_H12"] > vals["clean_H14"]
-        and vals["clean_H14"] >= vals["clean_H16"] - 0.05
+        and vals["clean_H14"] >= vals["clean_H16"] - 0.05 * scale
         and vals["clean_H16"] >= vals["clean_H18"] - 0.05
     )
-    dead_cap = vals["clean_H16"] <= 0.50 and vals["clean_H18"] <= 0.25 and vals["spire_H18"] <= 0.35
-    messy_ok = vals["3hole_H12"] < vals["clean_H10"] and vals["3hole_H14"] <= 1.25
+    dead_cap = (
+        vals["clean_H16"] <= 0.50 * scale
+        and vals["clean_H18"] <= 0.25
+        and vals["spire_H18"] <= 0.35
+    )
+    messy_ok = (
+        vals["3hole_H10"] >= 0.70
+        and vals["3hole_H12"] < vals["clean_H10"]
+        and vals["3hole_H14"] <= 1.25 * scale
+    )
     passed = mono_clean and dead_cap and messy_ok
     print(
-        f"  [GATE] mono_clean={int(mono_clean)} dead_cap={int(dead_cap)} "
-        f"messy_ok={int(messy_ok)} => OOD_PASS={int(passed)}",
+        f"  [GATE gamma={gamma:.4f} scale={scale:.2f}] mono_clean={int(mono_clean)} "
+        f"dead_cap={int(dead_cap)} messy_ok={int(messy_ok)} => OOD_PASS={int(passed)}",
         flush=True,
     )
-    return passed
+    rec = {
+        "label": label,
+        "gamma": gamma,
+        "val_dig": {k: float(v) for k, v in crn_m.items()},
+        "val_clean": cb,
+        "ood_probes": vals,
+        "ood_pass": bool(passed),
+    }
+    return passed, rec
 
 
 def main() -> None:
@@ -184,6 +219,19 @@ def main() -> None:
     parser.add_argument("--checkpoints", default="", help="Comma-separated .pt paths")
     parser.add_argument("--cpp-nets", default="", help="Comma-separated label:path C++ SRNNN002 nets")
     parser.add_argument("--fail-on-ood", action="store_true", help="Exit 1 if any .pt fails OOD_PASS")
+    parser.add_argument(
+        "--max-abs-bias",
+        type=float,
+        default=0.0,
+        help="Optional gate (>0): exit 1 if |val_dig cont_bias| exceeds threshold",
+    )
+    parser.add_argument(
+        "--max-blunder-050",
+        type=float,
+        default=0.0,
+        help="Optional gate (>0): exit 1 if val_dig blunder_050 fraction exceeds threshold",
+    )
+    parser.add_argument("--out-json", default="", help="Optional path to write JSON audit summary")
     args = parser.parse_args()
 
     device = torch.device("mps" if torch.backends.mps.is_available() else "cpu")
@@ -191,28 +239,68 @@ def main() -> None:
     val_crn = load_srdigt02(args.val_crn)
     val_crn_messy = precompute_messy_mask(val_crn)
     val_clean = load_srdigt02(args.val_clean) if args.val_clean else None
+    if val_clean is not None and (
+        abs(val_clean.gamma - val_crn.gamma) > 1e-9
+        or val_clean.level != val_crn.level
+        or val_clean.discount_mode != val_crn.discount_mode
+        or val_clean.rng_mode != val_crn.rng_mode
+    ):
+        raise ValueError(
+            f"Regime mismatch between --val-crn ({val_crn.gamma}, L{val_crn.level}) and "
+            f"--val-clean ({val_clean.gamma}, L{val_clean.level})"
+        )
 
+    records = []
     if args.cpp_nets:
         for spec in args.cpp_nets.split(","):
             if not spec.strip():
                 continue
             label, p = spec.split(":", 1)
             m = TinyDasNetModel.from_cpp(load_tinydasnet(p)).to(device)
-            audit_one(f"cpp:{label}", m, fe, val_crn, val_crn_messy, val_clean, device)
+            _, rec = audit_one(f"cpp:{label}", m, fe, val_crn, val_crn_messy, val_clean, device)
+            records.append(rec)
 
     all_pt_passed = True
+    n_pt = 0
     if args.checkpoints:
         for p in args.checkpoints.split(","):
             p = p.strip()
             if not p:
                 continue
+            n_pt += 1
             ckpt = torch.load(p, map_location="cpu", weights_only=False)
             m = build_model(ckpt["model_name"]).to(device)
             m.load_state_dict(ckpt["state_dict"])
-            ok = audit_one(Path(p).name, m, fe, val_crn, val_crn_messy, val_clean, device)
-            all_pt_passed = all_pt_passed and ok
+            ok, rec = audit_one(Path(p).name, m, fe, val_crn, val_crn_messy, val_clean, device)
+            bias_ok = (args.max_abs_bias <= 0.0) or (
+                abs(rec["val_dig"]["cont_bias"]) <= args.max_abs_bias
+            )
+            if not bias_ok:
+                print(
+                    f"  [BIAS GATE FAIL] |cont_bias|={abs(rec['val_dig']['cont_bias']):.4f} > "
+                    f"{args.max_abs_bias:.4f}",
+                    flush=True,
+                )
+            blunder_ok = (args.max_blunder_050 <= 0.0) or (
+                rec["val_dig"]["blunder_050"] <= args.max_blunder_050
+            )
+            if not blunder_ok:
+                print(
+                    f"  [BLUNDER GATE FAIL] blunder_050={rec['val_dig']['blunder_050']*100:.2f}% > "
+                    f"{args.max_blunder_050*100:.2f}%",
+                    flush=True,
+                )
+            rec["bias_pass"] = bool(bias_ok)
+            rec["blunder_pass"] = bool(blunder_ok)
+            records.append(rec)
+            all_pt_passed = all_pt_passed and ok and bias_ok and blunder_ok
 
-    if args.fail_on_ood and not all_pt_passed:
+    if args.out_json:
+        Path(args.out_json).write_text(json.dumps(records, indent=2))
+
+    if (args.fail_on_ood or args.max_abs_bias > 0.0 or args.max_blunder_050 > 0.0) and (
+        n_pt == 0 or not all_pt_passed
+    ):
         sys.exit(1)
 
 

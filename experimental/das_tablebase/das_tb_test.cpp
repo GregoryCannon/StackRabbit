@@ -20358,6 +20358,77 @@ TEST_CASE("MacroGraph: SRMAC002/SRMRO002 round-trip, corruption, 1T==4T, Closed-
     checkBadCrisisHdr(1000U, 12U); // crisisBeam > MACRO_MAX_CRISIS_BEAM
     checkBadCrisisHdr(8U, 21U);    // crisisMinH > BOARD_ROWS
   }
+
+  // 9. Opt-in PerLine gamma override: validation, reward re-discount, and Graph-MC parity.
+  {
+    const auto dpSame =
+        das::macro::MacroDiscountPowers::makeWithRolloutGamma(0.975, 0.975, discMode);
+    CHECK(dpSame.rewardLogGammaRatio == 1.0);
+    const auto dpHi = das::macro::MacroDiscountPowers::makeWithRolloutGamma(0.990, 0.975, discMode);
+    const auto dpLo = das::macro::MacroDiscountPowers::makeWithRolloutGamma(0.940, 0.975, discMode);
+
+    das::macro::MacroEndpoint12 epZero{};
+    epZero.rawNormReward60 = 0U;
+    epZero.statDiscReward = 0.0f;
+    CHECK(dpHi.evalEndpointReward(epZero) == 0.0);
+    CHECK(dpLo.evalEndpointReward(epZero) == 0.0);
+
+    das::macro::MacroEndpoint12 epSingle{};
+    epSingle.rawNormReward60 = 60U;
+    epSingle.statDiscReward = 1.0f;
+    CHECK(dpHi.evalEndpointReward(epSingle) == doctest::Approx(1.0).epsilon(1e-6));
+    CHECK(dpLo.evalEndpointReward(epSingle) == doctest::Approx(1.0).epsilon(1e-6));
+
+    // Two clears: single at l=0 (2/60) + tetris at l=1 (60/60).
+    das::macro::MacroEndpoint12 epTwo{};
+    epTwo.rawNormReward60 = 62U;
+    epTwo.statDiscReward = static_cast<float>(2.0 / 60.0 + 0.975 * 1.0);
+    const double exactHi = 2.0 / 60.0 + 0.990 * 1.0;
+    const double exactLo = 2.0 / 60.0 + 0.940 * 1.0;
+    CHECK(dpSame.evalEndpointReward(epTwo) == static_cast<double>(epTwo.statDiscReward));
+    CHECK(dpHi.evalEndpointReward(epTwo) == doctest::Approx(exactHi).epsilon(1e-4));
+    CHECK(dpLo.evalEndpointReward(epTwo) == doctest::Approx(exactLo).epsilon(1e-4));
+
+    // Default rejects gamma mismatch; opt-in allows PerLine and still rejects PerPiece.
+    das::SolveConfig20 cfgHi = cfg;
+    cfgHi.gamma = 0.965;
+    cfgHi.numThreads = 4;
+    CHECK(!das::solve20MPI(coreKeys, cfgHi, nullptr, das::NoOpBoundaryEval20{}, &macroOpt1).ok);
+
+    das::MacroClosedMdpCtx20 macroHi = macroOpt1;
+    macroHi.allowGammaOverride = true;
+    const das::SolveResult20 resHi =
+        das::solve20MPI(coreKeys, cfgHi, nullptr, das::NoOpBoundaryEval20{}, &macroHi);
+    REQUIRE(resHi.ok);
+    REQUIRE(resHi.converged);
+    CHECK(resHi.emptyBoardValue > resOpt1_1T.emptyBoardValue);
+
+    das::SolveConfig20 cfgPp = cfgHi;
+    cfgPp.discountMode = das::DiscountMode::PerPiece;
+    CHECK(!das::solve20MPI(coreKeys, cfgPp, nullptr, das::NoOpBoundaryEval20{}, &macroHi).ok);
+
+    const std::string tbHiPath = (tmpDir / "macro_opt1_g965.tb.bin").string();
+    das::TablebaseHeaderV3 hdrHi{};
+    hdrHi.rngMode = static_cast<uint32_t>(rngMode);
+    hdrHi.rewardMode = das::REWARD_MODE_NORM_TETRIS;
+    hdrHi.level = 19U;
+    hdrHi.flags = das::TB_FLAG_DISCOUNT_PER_LINE | das::TB_FLAG_INPUT_30HZ;
+    hdrHi.gamma = cfgHi.gamma;
+    hdrHi.emptyBoardValue = resHi.emptyBoardValue;
+    hdrHi.bellmanResidual = resHi.bellmanResidual;
+    REQUIRE(das::writeTablebaseV3(tbHiPath, coreKeys, resHi.values, hdrHi, &err));
+    das::MappedDasTablebase tbHi;
+    REQUIRE(tbHi.open(tbHiPath, &err));
+    CHECK(das::evaluateMacroGraphMC20(tbHi, loadedGraph, macroHi.layers, true, 0.0, 100, 1234ULL, 4)
+              .numGames
+          == 0);
+    const das::MacroGraphMcResult20 mcHi =
+        das::evaluateMacroGraphMC20(tbHi, loadedGraph, macroHi.layers, true, 0.0, 2000, 1234ULL, 4,
+                                    das::DEFAULT_SOFT_MC_MAX_STEPS, /*allowGammaOverride=*/true);
+    CHECK(mcHi.numGames == 2000);
+    CHECK(std::isfinite(mcHi.zScore));
+    CHECK(mcHi.zScore < 3.5);
+  }
 }
 
 namespace {
@@ -21237,4 +21308,132 @@ TEST_CASE("MacroFh SRMFH001 solver, transitions, I/O, and hybrid move selection"
     f.seekp(sizeof(das::macro::MacroFhHeader) + offsetof(das::macro::MacroFhSliceMeta, scale));
     f.write(reinterpret_cast<const char *>(&badScale), sizeof(badScale));
   });
+}
+
+TEST_CASE("NNUE v5 symmetric features: mirror invariance, v3 prefix identity, save/load & train") {
+  // 1. Clean right-well vs. mirrored clean left-well exact feature swap + v3 prefix identity.
+  uint16_t rwRows[das::BOARD_ROWS] = {};
+  for (int r = 14; r < das::BOARD_ROWS; ++r) {
+    rwRows[r] = 0x3FEU; // cols 0..8 filled, col 9 open (6 Tetris-ready rows)
+  }
+  rwRows[13] = 0x300U; // cols 0..1 at height 7
+  uint16_t lwRows[das::BOARD_ROWS] = {};
+  das::mirrorBoardRows(rwRows, lwRows);
+
+  float x3[das::NN_MAX_INPUT_DIM] = {};
+  float x5R[das::NN_MAX_INPUT_DIM] = {};
+  float x5L[das::NN_MAX_INPUT_DIM] = {};
+  das::extractNnFeatures20(rwRows, das::NN_FEATURE_VERSION_V3, x3, das::GRAVITY_L18);
+  das::extractNnFeatures20(rwRows, das::NN_FEATURE_VERSION_V5, x5R, das::GRAVITY_L18);
+  das::extractNnFeatures20(lwRows, das::NN_FEATURE_VERSION_V5, x5L, das::GRAVITY_L18);
+
+  for (int i = 0; i < das::NN_INPUT_DIM_V3; ++i) {
+    CHECK(x5R[i] == x3[i]);
+  }
+  // Right-well board: col9 ready = 0.6, col0 ready = 0.0; mirrored board swaps them bit-exactly.
+  CHECK(x5R[das::NN_FEAT_GLOBALS_OFF + 21] == doctest::Approx(0.6f));
+  CHECK(x5R[das::NN_FEAT_GLOBALS_OFF + 22] == doctest::Approx(0.6f));
+  CHECK(x5R[das::NN_V5_COL0_WELL_OFF] == doctest::Approx(0.0f));
+  CHECK(x5R[das::NN_V5_COL0_TETRIS_READY_OFF] == doctest::Approx(0.0f));
+  CHECK(x5R[das::NN_FEAT_GLOBALS_OFF + 21] == x5L[das::NN_V5_COL0_WELL_OFF]);
+  CHECK(x5R[das::NN_FEAT_GLOBALS_OFF + 22] == x5L[das::NN_V5_COL0_TETRIS_READY_OFF]);
+  CHECK(x5R[das::NN_FEAT_GLOBALS_OFF + 23] == x5L[das::NN_V5_COL0_HEIGHT_OFF]);
+  CHECK(x5R[das::NN_FEAT_GLOBALS_OFF + 24] == x5L[das::NN_V5_RIGHT2_HEIGHT_OFF]);
+  CHECK(x5L[das::NN_FEAT_GLOBALS_OFF + 21] == x5R[das::NN_V5_COL0_WELL_OFF]);
+  CHECK(x5L[das::NN_FEAT_GLOBALS_OFF + 22] == x5R[das::NN_V5_COL0_TETRIS_READY_OFF]);
+  CHECK(x5L[das::NN_FEAT_GLOBALS_OFF + 23] == x5R[das::NN_V5_COL0_HEIGHT_OFF]);
+  CHECK(x5L[das::NN_FEAT_GLOBALS_OFF + 24] == x5R[das::NN_V5_RIGHT2_HEIGHT_OFF]);
+
+  // 2. Randomized holed boards: verify covered col-0 does not count as Tetris-ready and all
+  // g[21..24] <-> v5[335..338] swap bit-exactly under horizontal reflection.
+  das::Rng rng(20261221ULL);
+  for (int t = 0; t < 100; ++t) {
+    uint16_t a[das::BOARD_ROWS] = {};
+    uint16_t b[das::BOARD_ROWS] = {};
+    for (int r = 10; r < das::BOARD_ROWS; ++r) {
+      uint16_t row = static_cast<uint16_t>(rng.nextU64() & das::FULL_ROW_MASK);
+      if (row == das::FULL_ROW_MASK) {
+        row = (t & 1) ? 0x3FEU : 0x1FFU;
+      }
+      a[r] = row;
+    }
+    das::mirrorBoardRows(a, b);
+    float fa[das::NN_MAX_INPUT_DIM] = {};
+    float fb[das::NN_MAX_INPUT_DIM] = {};
+    das::extractNnFeatures20(a, das::NN_FEATURE_VERSION_V5, fa, das::GRAVITY_L18);
+    das::extractNnFeatures20(b, das::NN_FEATURE_VERSION_V5, fb, das::GRAVITY_L18);
+    CHECK(fa[das::NN_FEAT_GLOBALS_OFF + 21] == fb[das::NN_V5_COL0_WELL_OFF]);
+    CHECK(fa[das::NN_FEAT_GLOBALS_OFF + 22] == fb[das::NN_V5_COL0_TETRIS_READY_OFF]);
+    CHECK(fa[das::NN_FEAT_GLOBALS_OFF + 23] == fb[das::NN_V5_COL0_HEIGHT_OFF]);
+    CHECK(fa[das::NN_FEAT_GLOBALS_OFF + 24] == fb[das::NN_V5_RIGHT2_HEIGHT_OFF]);
+    CHECK(fb[das::NN_FEAT_GLOBALS_OFF + 21] == fa[das::NN_V5_COL0_WELL_OFF]);
+    CHECK(fb[das::NN_FEAT_GLOBALS_OFF + 22] == fa[das::NN_V5_COL0_TETRIS_READY_OFF]);
+    CHECK(fb[das::NN_FEAT_GLOBALS_OFF + 23] == fa[das::NN_V5_COL0_HEIGHT_OFF]);
+    CHECK(fb[das::NN_FEAT_GLOBALS_OFF + 24] == fa[das::NN_V5_RIGHT2_HEIGHT_OFF]);
+  }
+
+  // 3. Save/load round-trip, NNB training smoke test, and multi-horizon non-collision with v4.
+  const ScopedNnbTestTempDir tmp("das_fv5_test");
+  das::TinyDasNet net;
+  net.initRandom(32, 16, das::RngMode::Nes, 777ULL, das::NUM_PIECES, /*horizonNormalized=*/false,
+                 das::NN_FEATURE_VERSION_V5, das::PlayMode::NoNextBox, 18U, /*fhRawPoints=*/false,
+                 das::InputSpeed::Hz10);
+  REQUIRE(net.isLoaded());
+  CHECK(net.inDim == das::NN_INPUT_DIM_V5);
+
+  const std::string nnPath = (tmp.path / "fv5_nnb.nn.bin").string();
+  std::string err;
+  REQUIRE(net.save(nnPath, &err));
+  das::TinyDasNet loaded;
+  REQUIRE(loaded.loadForMode(nnPath, das::PlayMode::NoNextBox, &err));
+  CHECK(loaded.featureVersion == das::NN_FEATURE_VERSION_V5);
+  CHECK(loaded.inDim == das::NN_INPUT_DIM_V5);
+  CHECK(loaded.trainedLevel == 18U);
+  float outA[das::NUM_PIECES] = {};
+  float outB[das::NUM_PIECES] = {};
+  net.evalNnbAll(lwRows, outA);
+  loaded.evalNnbAll(lwRows, outB);
+  for (int p = 0; p < das::NUM_PIECES; ++p) {
+    CHECK(outA[p] == outB[p]);
+  }
+
+  // Verify evalMultiHorizonFromFeatures works cleanly on fv5 without asserting slot 335 == 0.
+  const float zeroHorizons[1][das::NN_HORIZON_DIM] = {{0.0f, 0.0f, 0.0f, 0.0f}};
+  float outMh[das::NUM_PIECES] = {};
+  loaded.evalMultiHorizonFromFeatures(x5L, zeroHorizons, 1, outMh);
+  for (int p = 0; p < das::NUM_PIECES; ++p) {
+    CHECK(outMh[p] == doctest::Approx(outB[p]).epsilon(1e-5f));
+  }
+
+  // Verify trainTinyDasNet accepts fv5 NNB decisions and moves predictions toward target 5.0.
+  std::vector<das::LabeledDecision20> ds(4);
+  for (size_t i = 0; i < ds.size(); ++i) {
+    ds[i].boardInTb = true;
+    ds[i].vStarDim = das::NUM_PIECES;
+    for (int r = 0; r < das::BOARD_ROWS; ++r) {
+      ds[i].rows[static_cast<size_t>(r)] = (i & 1U) ? lwRows[r] : rwRows[r];
+    }
+    for (int p = 0; p < das::NUM_PIECES; ++p) {
+      ds[i].vStar[p] = 5.0f;
+    }
+  }
+  das::NnTrainConfig20 tcfg{};
+  tcfg.playMode = das::PlayMode::NoNextBox;
+  tcfg.featureVersion = das::NN_FEATURE_VERSION_V5;
+  tcfg.level = 18U;
+  tcfg.h1 = 32;
+  tcfg.h2 = 16;
+  tcfg.outDim = das::NUM_PIECES;
+  tcfg.epochs = 10;
+  tcfg.lr = 1e-2;
+  tcfg.batchSize = 2;
+  tcfg.numThreads = 2;
+  tcfg.verbose = false;
+  const das::TinyDasNet trained = das::trainTinyDasNet(ds, ds, das::RngMode::Nes, tcfg);
+  CHECK(trained.isLoaded());
+  CHECK(trained.featureVersion == das::NN_FEATURE_VERSION_V5);
+  CHECK(trained.inDim == das::NN_INPUT_DIM_V5);
+  const double predAfter = trained.evalExpectedRaw(lwRows, das::RngMode::Nes);
+  CHECK(std::isfinite(predAfter));
+  CHECK(predAfter > 1.0);
 }

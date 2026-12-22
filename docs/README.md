@@ -18,6 +18,7 @@
 - [project_overview.md](project_overview.md) — Current best models, training datasets, benchmark scores, and active priorities across NB, NNB, and 30 Hz regimes.
 - [tablebase_hard_rules.md](tablebase_hard_rules.md) — **Mandatory pre-flight invariants** checked before proposing or launching any tablebase generation, solve, NNUE training, or benchmark run.
 - [universal_tb_training_strategy.md](universal_tb_training_strategy.md) — Authoritative end-to-end training playbook for stationary and finite-horizon tablebases & NNUEs.
+- [strategic_reassessment.md](strategic_reassessment.md) — Strategic reassessment of training complexity, Bitter Lesson / unknown-unknown risks, and candidate routes forward (Option A Tabula Rasa vs. Option B TB-based).
 - [mistakes_and_learnings.md](mistakes_and_learnings.md) — Scannable index of past training/solver failures, bugs, and measurement traps (read before proposing new mechanisms).
 - [time_estimation.md](time_estimation.md) — Same-host throughput reference (Mac vs. Hetzner CCX) and ±25% ETA accountability scoreboard.
 - [gamma_transfer_guide.md](gamma_transfer_guide.md) — History, theory, and approval gates for reusing a prior NNUE across a γ change.

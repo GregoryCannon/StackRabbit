@@ -1,7 +1,7 @@
 // nnb_oracle_prober.cpp — clean-board value stick: TB vs nets vs realized oracle play.
 //
-// For each canonical board (makeClean(h) for h=0..20 with a col-9 well, plus the
-// trainer's 3hole_H12 and spire_H18 probes), reports:
+// For each canonical board (makeClean(h) for h=0..20 with a col-9 well — or col-0 when
+// --well-side=left — plus the trainer's 3hole_H12 and spire_H18 probes), reports:
 //   - V_TB per-prev row + π-mean (the frozen TB's claim)
 //   - each supplied net's π-mean read (gen-0, gen-4, ...)
 //   - ORACLE: M full episodes with an oracle policy (default: production hybrid
@@ -99,6 +99,8 @@ std::array<uint16_t, das::BOARD_ROWS> makeSpire() {
 int main(int argc, char **argv) {
   std::string tbPath, oracleNnPath;
   bool oracleNnOnly = false;
+  bool mirrorLeftWell = false;
+  bool hasWellSide = false;
   std::vector<std::pair<std::string, std::string>> nets;
   long plays = 2000;
   int threads = 9;
@@ -131,12 +133,27 @@ int main(int argc, char **argv) {
       plays = std::atol(v.c_str());
     else if ((v = val("threads")).size() > 0)
       threads = std::atoi(v.c_str());
-    else if ((v = val("seed")).size() > 0)
+    else if (a.rfind("--well-side=", 0) == 0) {
+      if (hasWellSide) {
+        fprintf(stderr, "Error: duplicate flag --well-side\n");
+        return 1;
+      }
+      hasWellSide = true;
+      const std::string ws = a.substr(12);
+      if (ws == "left") {
+        mirrorLeftWell = true;
+      } else if (ws == "right") {
+        mirrorLeftWell = false;
+      } else {
+        fprintf(stderr, "Error: --well-side expects right or left (got '%s')\n", ws.c_str());
+        return 1;
+      }
+    } else if ((v = val("seed")).size() > 0)
       seed = std::strtoull(v.c_str(), nullptr, 10);
     else {
       fprintf(stderr,
               "Unknown arg: %s\nUsage: --tb=TB --oracle-nn=NN [--oracle-nn-only] "
-              "[--nn=NAME:PATH]... [--plays=M] "
+              "[--well-side=right|left] [--nn=NAME:PATH]... [--plays=M] "
               "[--threads=N] [--seed=N]\n",
               a.c_str());
       return 1;
@@ -252,6 +269,9 @@ int main(int argc, char **argv) {
   }
 
   for (auto &pr : probes) {
+    if (mirrorLeftWell) {
+      das::mirrorBoardRows(pr.rows.data(), pr.rows.data());
+    }
     das::BoardKey k;
     double v0 = 0;
     pr.tbPi = pr.tbMin = pr.tbMax = std::numeric_limits<double>::quiet_NaN();
@@ -329,8 +349,8 @@ int main(int argc, char **argv) {
     });
   }
 
-  printf("## Clean-board value stick (TB vs nets vs %s oracle, M=%ld episodes/board)\n\n",
-         oracleNnOnly ? "nn-only" : "hybrid-play", plays);
+  printf("## Clean-board value stick (TB vs nets vs %s oracle, well=%s, M=%ld episodes/board)\n\n",
+         oracleNnOnly ? "nn-only" : "hybrid-play", mirrorLeftWell ? "left" : "right", plays);
   printf("  %-12s %9s %9s %10s %9s %9s %8s\n", "board", "TB(pi)", "TBrange", "", "", "oracle",
          "pieces");
   for (size_t i = 0; i < nets.size(); ++i) {
