@@ -2,6 +2,11 @@
 
 from __future__ import annotations
 
+import math
+import os
+import struct
+from pathlib import Path
+import numpy as np
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -305,14 +310,33 @@ class ConvRowTransformer(nn.Module):
         hl_num_bins: int = 51,
         hl_v_min: float = 0.0,
         hl_v_max: float = 8.5,
+        num_heads: int = 7,
     ) -> None:
         super().__init__()
+        self.in_channels = in_channels
+        self.stem_channels = stem_channels
+        self.mid_channels = max(24, stem_channels * 3 // 4)
+        self.d_model = d_model
+        self.nhead = nhead
+        self.ffn_dim = ffn_dim
+        self.num_layers = num_layers
         self.use_hlgauss = use_hlgauss
         self.global_dim = global_dim
-        self.input_kind = "planes16_glob" if (in_channels == 16 and global_dim > 0) else (
-            "planes16" if in_channels == 16 else "planes"
-        )
-        mid_c = max(24, stem_channels * 3 // 4)
+        self.hl_num_bins = hl_num_bins
+        self.hl_v_min = hl_v_min
+        self.hl_v_max = hl_v_max
+        self.num_heads = num_heads
+        if in_channels == 3 and global_dim == 5:
+            self.input_kind = "planes3_line"
+        elif in_channels == 3 and global_dim == 0:
+            self.input_kind = "planes3"
+        elif in_channels == 16 and global_dim > 0:
+            self.input_kind = "planes16_glob"
+        elif in_channels == 16:
+            self.input_kind = "planes16"
+        else:
+            self.input_kind = "planes"
+        mid_c = self.mid_channels
         self.stem = nn.Sequential(
             nn.Conv2d(in_channels, mid_c, kernel_size=3, padding=1, bias=False),
             nn.BatchNorm2d(mid_c),
@@ -340,9 +364,15 @@ class ConvRowTransformer(nn.Module):
         self.row_down = nn.Linear(d_model, 32)
         self.fc = nn.Linear(n_tokens * 32, 128)
         self.head = (
-            HlGaussNnbHead(128, num_bins=hl_num_bins, v_min=hl_v_min, v_max=hl_v_max)
+            HlGaussNnbHead(
+                128,
+                num_pieces=num_heads,
+                num_bins=hl_num_bins,
+                v_min=hl_v_min,
+                v_max=hl_v_max,
+            )
             if use_hlgauss
-            else FactoredNnbHead(128)
+            else FactoredNnbHead(128, num_pieces=num_heads)
         )
 
     def _encode_features(self, x) -> torch.Tensor:
@@ -503,6 +533,36 @@ def build_model(name: str) -> nn.Module:
         return ConvRowTransformer(
             in_channels=16, stem_channels=24, d_model=64, nhead=4, ffn_dim=128, num_layers=3, global_dim=0,
         )
+    if name == "conv_row_tx_rt_eg":
+        return ConvRowTransformer(
+            in_channels=3,
+            stem_channels=32,
+            d_model=128,
+            nhead=4,
+            ffn_dim=256,
+            num_layers=4,
+            use_hlgauss=True,
+            global_dim=5,
+            hl_num_bins=60,
+            hl_v_min=-0.5,
+            hl_v_max=8.5,
+            num_heads=14,
+        )
+    if name == "conv_row_tx_rt_stat":
+        return ConvRowTransformer(
+            in_channels=3,
+            stem_channels=32,
+            d_model=128,
+            nhead=4,
+            ffn_dim=256,
+            num_layers=4,
+            use_hlgauss=True,
+            global_dim=0,
+            hl_num_bins=60,
+            hl_v_min=-0.5,
+            hl_v_max=9.5,
+            num_heads=14,
+        )
     if name == "recurrent_axial":
         return RecurrentAxialNet(in_channels=12, channels=32, channel_mlp_dim=96, num_steps=5)
     if name == "resnet_row_tx":
@@ -562,3 +622,189 @@ def estimate_macs_per_board(model: nn.Module, sample_input: torch.Tensor) -> int
     for h in handles:
         h.remove()
     return int(total_macs)
+
+
+def _fuse_conv_bn_nhwc(conv: nn.Conv2d, bn: nn.BatchNorm2d) -> tuple[np.ndarray, np.ndarray]:
+    """Fuses Conv2d(bias=False) + BatchNorm2d and permutes weight to (C_out, 3, 3, C_in) float32."""
+    w = conv.weight.detach().float().cpu()  # (C_out, C_in, 3, 3)
+    gamma = bn.weight.detach().float().cpu()
+    beta = bn.bias.detach().float().cpu()
+    mean = bn.running_mean.detach().float().cpu()
+    var = bn.running_var.detach().float().cpu()
+    scale = gamma / torch.sqrt(var + bn.eps)
+    w_fused = w * scale.view(-1, 1, 1, 1)
+    b_fused = beta - mean * scale
+    if conv.bias is not None:
+        b_fused = b_fused + conv.bias.detach().float().cpu() * scale
+    w_nhwc = w_fused.permute(0, 2, 3, 1).contiguous().numpy().astype("<f4")
+    return w_nhwc, b_fused.contiguous().numpy().astype("<f4")
+
+
+def export_conv_row_tx_srspn001(
+    model: ConvRowTransformer,
+    out_path: str | Path,
+    *,
+    value_scale: float = 36000.0,
+    finite_horizon: bool = True,
+    das_k2: bool = True,
+    min_lines: int | None = None,
+    terminal_lines: int | None = None,
+) -> Path:
+    """Exports a ConvRowTransformer to native C++ SRSPN001 binary format with BN & head fusion."""
+    if not isinstance(model, ConvRowTransformer):
+        raise TypeError(f"Expected ConvRowTransformer, got {type(model).__name__}")
+    if min_lines is None:
+        min_lines = 200 if finite_horizon else 0
+    if terminal_lines is None:
+        terminal_lines = 230 if finite_horizon else 0
+    if not math.isfinite(value_scale) or value_scale <= 0.0:
+        raise ValueError(f"Invalid value_scale={value_scale}")
+    if finite_horizon:
+        if model.global_dim != 5:
+            raise ValueError(f"finite_horizon=True requires model.global_dim==5, got {model.global_dim}")
+        if not (0 <= min_lines < terminal_lines):
+            raise ValueError(f"Invalid FH line range min_lines={min_lines}, terminal_lines={terminal_lines}")
+    else:
+        if model.global_dim != 0 or min_lines != 0 or terminal_lines != 0:
+            raise ValueError(
+                f"finite_horizon=False requires global_dim=0, min_lines=0, terminal_lines=0 "
+                f"(got {model.global_dim}, {min_lines}, {terminal_lines})"
+            )
+    was_training = model.training
+    model.eval()
+    try:
+        out = Path(out_path)
+        out.parent.mkdir(parents=True, exist_ok=True)
+        tmp = out.with_name(f"{out.name}.tmp.{os.getpid()}")
+
+        c1_w, c1_b = _fuse_conv_bn_nhwc(model.stem[0], model.stem[1])
+        c2_w, c2_b = _fuse_conv_bn_nhwc(model.stem[3], model.stem[4])
+
+        # Permute row_proj.weight from PyTorch (D, stem_channels, 10) -> NHWC (D, 10, stem_channels)
+        rp_w = (
+            model.row_proj.weight.detach()
+            .float()
+            .cpu()
+            .view(model.d_model, model.stem_channels, 10)
+            .permute(0, 2, 1)
+            .contiguous()
+            .numpy()
+            .astype("<f4")
+        )
+        rp_b = model.row_proj.bias.detach().float().cpu().numpy().astype("<f4")
+        row_pos = model.row_pos.detach().float().cpu().squeeze(0).contiguous().numpy().astype("<f4")
+
+        def f32(t: torch.Tensor) -> np.ndarray:
+            return t.detach().float().cpu().contiguous().numpy().astype("<f4")
+
+        # Fuse factored head: base(K) + delta(H, K) - mean_H(delta(H, K)) -> single (H*K, fc_dim) linear
+        if model.use_hlgauss:
+            assert isinstance(model.head, HlGaussNnbHead)
+            H = model.head.num_pieces
+            K = model.head.num_bins
+            wb = model.head.base_logits.weight.detach().float().cpu()  # (K, 128)
+            bb = model.head.base_logits.bias.detach().float().cpu()  # (K,)
+            wd = model.head.delta_logits.weight.detach().float().cpu().view(H, K, -1)
+            bd = model.head.delta_logits.bias.detach().float().cpu().view(H, K)
+            w_head = (wb.unsqueeze(0) + wd - wd.mean(dim=0, keepdim=True)).reshape(H * K, -1)
+            b_head = (bb.unsqueeze(0) + bd - bd.mean(dim=0, keepdim=True)).reshape(H * K)
+            num_bins = K
+            v_min = float(model.head.v_min)
+            v_max = float(model.head.v_max)
+        else:
+            assert isinstance(model.head, FactoredNnbHead)
+            H = model.head.v_delta.out_features
+            wb = model.head.v_base.weight.detach().float().cpu()  # (1, 128)
+            bb = model.head.v_base.bias.detach().float().cpu()  # (1,)
+            wd = model.head.v_delta.weight.detach().float().cpu()  # (H, 128)
+            bd = model.head.v_delta.bias.detach().float().cpu()  # (H,)
+            w_head = wb + wd - wd.mean(dim=0, keepdim=True)
+            b_head = bb + bd - bd.mean(dim=0, keepdim=True)
+            num_bins = 1
+            v_min = 0.0
+            v_max = 0.0
+
+        if das_k2 and int(H) != 14:
+            raise ValueError(f"das_k2=True requires 14 output heads, got {H}")
+        flags = (1 if finite_horizon else 0) | (2 if das_k2 else 0)
+        hdr = struct.pack(
+            "<8s13I3f4I",
+            b"SRSPN001",
+            1,
+            int(model.in_channels),
+            int(model.mid_channels),
+            int(model.stem_channels),
+            int(model.d_model),
+            int(model.nhead),
+            int(model.ffn_dim),
+            int(model.num_layers),
+            int(model.global_dim),
+            int(model.row_down.out_features),
+            int(model.fc.out_features),
+            int(H),
+            int(num_bins),
+            float(v_min),
+            float(v_max),
+            float(value_scale),
+            int(flags),
+            int(min_lines),
+            int(terminal_lines),
+            0,
+        )
+        assert len(hdr) == 88
+
+        arrays: list[np.ndarray] = [c1_w, c1_b, c2_w, c2_b, rp_w, rp_b, row_pos]
+        if model.global_dim > 0:
+            arrays.extend(
+                [
+                    f32(model.glob_proj[0].weight),
+                    f32(model.glob_proj[0].bias),
+                    f32(model.glob_proj[2].weight),
+                    f32(model.glob_proj[2].bias),
+                ]
+            )
+        for layer in model.encoder.layers:
+            arrays.extend(
+                [
+                    f32(layer.norm1.weight),
+                    f32(layer.norm1.bias),
+                    f32(layer.self_attn.in_proj_weight),
+                    f32(layer.self_attn.in_proj_bias),
+                    f32(layer.self_attn.out_proj.weight),
+                    f32(layer.self_attn.out_proj.bias),
+                    f32(layer.norm2.weight),
+                    f32(layer.norm2.bias),
+                    f32(layer.linear1.weight),
+                    f32(layer.linear1.bias),
+                    f32(layer.linear2.weight),
+                    f32(layer.linear2.bias),
+                ]
+            )
+        arrays.extend(
+            [
+                f32(model.out_norm.weight),
+                f32(model.out_norm.bias),
+                f32(model.row_down.weight),
+                f32(model.row_down.bias),
+                f32(model.fc.weight),
+                f32(model.fc.bias),
+                f32(w_head),
+                f32(b_head),
+            ]
+        )
+
+        try:
+            with tmp.open("wb") as f:
+                f.write(hdr)
+                for arr in arrays:
+                    if not np.all(np.isfinite(arr)):
+                        raise ValueError("Non-finite weight detected during SRSPN001 export")
+                    f.write(arr.tobytes())
+            tmp.replace(out)
+        except Exception:
+            tmp.unlink(missing_ok=True)
+            raise
+        return out
+    finally:
+        if was_training:
+            model.train()

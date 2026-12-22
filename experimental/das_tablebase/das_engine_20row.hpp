@@ -54,6 +54,7 @@ template <typename V3TbType, typename RtTbType, typename FhTbType> struct Unifie
   const FhTbType *fhTb = nullptr;
   const TinyDasNet *nn = nullptr;
   const TinyDasNet *nnFh = nullptr;
+  const SpatialNet20 *spatialFh = nullptr;
   double gamma = 0.995;
   DiscountMode discountMode = DiscountMode::PerPiece;
   double statEmptyVal = 0.0;
@@ -153,6 +154,8 @@ struct UnifiedEngineConfig {
   int reactionTime = 18;
   double outMargin = 0.25;
   double outMarginFh = 0.04; // Applied when FiniteHorizon uses a horizon-normalized SRNNF001 net
+  double spatialMarginFh = 0.0; // Separate margin (in FH_POINT_UNIT = 36k units) for triggered spatial FH turns
+  int spatialK1 = 0;            // 0 = 1-ply spatial, >0 = k1-pruned 2-ply spatial, -1 = unpruned 2-ply spatial
   NnSearchConfig20 outCfg = NnSearchConfig20::ply2();
   RngMode rngMode = RngMode::Nes;
   AggressionLevel aggro = AGGRO;
@@ -437,6 +440,8 @@ chooseUnifiedDasMove(const GameState &state, int curPieceIdx, int nextPieceIdx,
   opts.gamma = route.nbActive->gamma;
   opts.discountMode = route.nbActive->discountMode;
   opts.outMargin = route.effectiveMargin;
+  opts.spatialMarginFh = cfg.spatialMarginFh;
+  opts.spatialK1 = cfg.spatialK1;
   opts.outCfg = cfg.outCfg;
   opts.outCfg.ply = route.effectivePly;
   opts.rngMode = cfg.rngMode;
@@ -468,7 +473,8 @@ chooseUnifiedDasMove(const GameState &state, int curPieceIdx, int nextPieceIdx,
   if (route.kind == UnifiedRouteKind::FiniteHorizon) {
     out.move = chooseTbNnFhRtMove(state, curPieceIdx, nextPieceIdx, route.nbActive->fhTb,
                                   route.nbActive->effectiveFhNn(), route.nbActive->statEmptyVal,
-                                  *route.moveTables, *ws, opts, bc, route.terminalFhTb);
+                                  *route.moveTables, *ws, opts, bc, route.terminalFhTb,
+                                  route.nbActive->spatialFh);
     return out;
   }
 

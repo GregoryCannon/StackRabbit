@@ -15,6 +15,7 @@
 #include "experimental/das_tablebase/eval_adapter.hpp"
 #include "experimental/das_tablebase/nnue_20row.hpp"
 #include "experimental/das_tablebase/rt_nn_boundary_20row.hpp"
+#include "experimental/das_tablebase/spatial_net_20row.hpp"
 #include "experimental/das_tablebase/tablebase_fh_20row.hpp"
 #include "experimental/das_tablebase/tablebase_io_20row.hpp"
 #include "experimental/das_tablebase/tbnn_precompute_adapter.hpp"
@@ -90,10 +91,12 @@ static_assert(sizeof(BaseScoresHeader) == 144, "BaseScoresHeader must be 144 byt
 
 struct ArmSpec {
   std::string label;
-  std::string fhTbPath; // "none" for stationary-only baseline
-  std::string fhNnPath; // "none" when fhTbPath == "none" or TB-only
+  std::string fhTbPath;      // "none" for stationary-only baseline
+  std::string fhNnPath;      // "none" when fhTbPath == "none" or TB-only
+  std::string spatialNnPath; // Optional SRSPN001 triggered on whole-turn !anyTbGroundedForPiece[n]
   int fhMinLine = 200;
   double outMarginFh = 0.015;
+  double spatialMarginFh = 0.0;
 };
 
 struct Snap {
@@ -129,10 +132,12 @@ void printUsage(FILE *stream, const char *prog) {
   fprintf(stream,
           "Usage:\n"
           "  %s --stat-tb=SRTBV004 --stat-nn=SRNNV001 --arm=SPEC [--arm=SPEC ...] [options]\n"
-          "  --arm=LABEL|FH_TB|FH_NN|FH_MIN_LINE|OUT_MARGIN_FH\n"
-          "                          Repeatable arm spec (use FH_TB=none for stationary-only,\n"
-          "                          in which case FH_MIN_LINE and OUT_MARGIN_FH are ignored;\n"
-          "                          OUT_MARGIN_FH supports finite >=0 or 'inf')\n"
+          "  --arm=LABEL|FH_TB|FH_NN|FH_MIN_LINE|OUT_MARGIN_FH[|SPATIAL_NN|SPATIAL_MARGIN_FH]\n"
+          "                          Repeatable arm spec (use FH_TB=none for stationary-only;\n"
+          "                          optional 6th/7th fields bind an SRSPN001 spatial evaluator\n"
+          "                          and its separate margin in FH_POINT_UNIT=36k units)\n"
+          "  --spatial-k1=N          Spatial search tier: 0=1-ply, >0=k1-pruned 2-ply, -1=full 2-ply "
+          "(default 0)\n"
           "  --stat-margin=F         Stationary out-margin (default 0.10)\n"
           "  --prefix-lines=N        Stationary warm-up lines before startLine (default 20)\n"
           "  --start-line=N          Nominal FH entry line after prefix (130..229, default 200)\n"
@@ -149,22 +154,22 @@ void printUsage(FILE *stream, const char *prog) {
 }
 
 bool parseArmSpec(std::string_view raw, ArmSpec &out, std::string &errOut) {
-  std::array<std::string_view, 5> parts{};
+  std::vector<std::string_view> parts;
   size_t pos = 0;
-  for (int i = 0; i < 4; ++i) {
+  while (true) {
     const size_t sep = raw.find('|', pos);
     if (sep == std::string_view::npos) {
-      errOut = "expected 5 '|'-separated fields: LABEL|FH_TB|FH_NN|FH_MIN_LINE|OUT_MARGIN_FH";
-      return false;
+      parts.push_back(raw.substr(pos));
+      break;
     }
-    parts[static_cast<size_t>(i)] = raw.substr(pos, sep - pos);
+    parts.push_back(raw.substr(pos, sep - pos));
     pos = sep + 1;
   }
-  if (raw.find('|', pos) != std::string_view::npos) {
-    errOut = "too many '|' fields in --arm (expected 5)";
+  if (parts.size() != 5U && parts.size() != 7U) {
+    errOut = "expected 5 or 7 '|'-separated fields: "
+             "LABEL|FH_TB|FH_NN|FH_MIN_LINE|OUT_MARGIN_FH[|SPATIAL_NN|SPATIAL_MARGIN_FH]";
     return false;
   }
-  parts[4] = raw.substr(pos);
 
   if (parts[0].empty() || parts[1].empty() || parts[2].empty()) {
     errOut = "LABEL, FH_TB, and FH_NN must be non-empty in --arm";
@@ -182,6 +187,23 @@ bool parseArmSpec(std::string_view raw, ArmSpec &out, std::string &errOut) {
   if (!das::cli::parseStrictNonNegDoubleOrInf(parts[4], out.outMarginFh)) {
     errOut = "invalid OUT_MARGIN_FH in --arm (expected finite >= 0 or 'inf')";
     return false;
+  }
+  out.spatialNnPath = "none";
+  out.spatialMarginFh = 0.0;
+  if (parts.size() == 7U) {
+    if (parts[5].empty()) {
+      errOut = "SPATIAL_NN must be non-empty (or 'none') in 7-field --arm";
+      return false;
+    }
+    out.spatialNnPath = std::string(parts[5]);
+    if (!das::cli::parseStrictDouble(parts[6], out.spatialMarginFh) || out.spatialMarginFh < 0.0) {
+      errOut = "invalid SPATIAL_MARGIN_FH in --arm (expected finite >= 0)";
+      return false;
+    }
+    if (out.spatialNnPath == "none" && out.spatialMarginFh != 0.0) {
+      errOut = "SPATIAL_MARGIN_FH must be 0 when SPATIAL_NN is 'none'";
+      return false;
+    }
   }
   return true;
 }
@@ -327,6 +349,7 @@ bool loadBaseScoresFile(const std::string &path, const BaseScoresHeader &expecte
 } // namespace
 
 int main(int argc, char **argv) {
+  das::pinAccelerateSingleThread();
   using namespace das::cli;
 
   std::string statTbPath;
@@ -342,6 +365,7 @@ int main(int argc, char **argv) {
   uint64_t seed = 31000000ULL;
   int outPly = 3;
   int outTopK = 6;
+  int spatialK1 = 0;
   das::OutPly3Trigger ply3Trigger = das::OutPly3Trigger::AllOut;
   int threads = 0;
   std::unordered_set<std::string> seenFlags;
@@ -482,6 +506,16 @@ int main(int argc, char **argv) {
       }
       continue;
     }
+    if (tryPrefix(arg, "--spatial-k1=", val)) {
+      if (!markUniqueFlag(seenFlags, "--spatial-k1")) {
+        return 1;
+      }
+      if (!parseStrictInt(val, spatialK1) || spatialK1 < -1 || spatialK1 > 64) {
+        fprintf(stderr, "Error: invalid --spatial-k1 (expected -1..64)\n");
+        return 1;
+      }
+      continue;
+    }
     if (tryPrefix(arg, "--threads=", val)) {
       if (!markUniqueFlag(seenFlags, "--threads")) {
         return 1;
@@ -554,13 +588,15 @@ int main(int argc, char **argv) {
     return 1;
   }
 
-  // Pre-validate every arm's FH TB header + NNUE compatibility upfront before spending compute.
+  // Pre-validate every arm's FH TB header + NNUE + optional SpatialNet20 compatibility upfront.
   std::vector<das::TinyDasNet> armNns(arms.size());
+  std::vector<das::SpatialNet20> armSpatials(arms.size());
+  bool anySpatialArm = false;
   for (size_t ai = 0; ai < arms.size(); ++ai) {
     const ArmSpec &spec = arms[ai];
     if (spec.fhTbPath == "none") {
-      if (spec.fhNnPath != "none") {
-        fprintf(stderr, "Error: arm '%s' has FH_TB=none so FH_NN must also be 'none'\n",
+      if (spec.fhNnPath != "none" || spec.spatialNnPath != "none") {
+        fprintf(stderr, "Error: arm '%s' has FH_TB=none so FH_NN and SPATIAL_NN must be 'none'\n",
                 spec.label.c_str());
         return 1;
       }
@@ -605,6 +641,26 @@ int main(int argc, char **argv) {
         return 1;
       }
     }
+    if (spec.spatialNnPath != "none") {
+      anySpatialArm = true;
+      if (!armSpatials[ai].load(spec.spatialNnPath, &err)) {
+        fprintf(stderr, "Error loading arm '%s' SPATIAL NN: %s\n", spec.label.c_str(), err.c_str());
+        return 1;
+      }
+      if (!armSpatials[ai].isFiniteHorizon()
+          || !armSpatials[ai].supportsDasK2()
+          || K != 2
+          || armSpatials[ai].minLines() > probeTb.minLines()
+          || armSpatials[ai].terminalLines() != terminalLines) {
+        fprintf(stderr, "Error: arm '%s' SPATIAL NN metadata incompatible with FH TB\n",
+                spec.label.c_str());
+        return 1;
+      }
+    }
+  }
+  if (seenFlags.count("--spatial-k1") != 0U && !anySpatialArm) {
+    fprintf(stderr, "Error: --spatial-k1 requires at least one --arm with SPATIAL_NN != 'none'\n");
+    return 1;
   }
 
   // Generate shared stationary-prefix entry snapshots deterministically (1T == MT).
@@ -694,10 +750,15 @@ int main(int argc, char **argv) {
   }
 
   printf("Paired L=%d->%d Shootout (seed=%llu, attempts=%d, valid=%d [%.1f%%], warmup=%.1fs, "
-         "ply=%d[k=%d], rt=%d, K=%d, threads=%d)\n",
+         "ply=%d[k=%d], rt=%d, K=%d, threads=%d",
          startLine, terminalLines, static_cast<unsigned long long>(seed), games, nValid,
          100.0 * static_cast<double>(nValid) / static_cast<double>(games), warmSec, outPly, outTopK,
          rtFrames, K, threads);
+  if (anySpatialArm) {
+    printf(", spatialK1=%d, VECLIB_MAXIMUM_THREADS=%s", spatialK1,
+           std::getenv("VECLIB_MAXIMUM_THREADS") ? std::getenv("VECLIB_MAXIMUM_THREADS") : "unset");
+  }
+  printf(")\n");
   if (hasExternalBase) {
     double bSum = 0.0;
     for (size_t i = 0; i < snaps.size(); ++i) {
@@ -773,6 +834,8 @@ int main(int argc, char **argv) {
     }
     const das::TinyDasNet *fhNnPtr =
         (spec.fhNnPath != "none" && armNns[ai].isLoaded()) ? &armNns[ai] : nullptr;
+    const das::SpatialNet20 *spatialPtr =
+        (spec.spatialNnPath != "none" && armSpatials[ai].isLoaded()) ? &armSpatials[ai] : nullptr;
 
     const auto t0 = std::chrono::steady_clock::now();
     ArmResult res{};
@@ -846,9 +909,11 @@ int main(int argc, char **argv) {
                 && fhTbPtr->hasLineCount(gs.lines)) {
               auto fopts = opts;
               fopts.outMargin = spec.outMarginFh;
+              fopts.spatialMarginFh = spec.spatialMarginFh;
+              fopts.spatialK1 = spatialK1;
               pr = das::chooseTbNnFhRtMove(
                   st, gs.curP, gs.nextP, fhTbPtr, fhNnPtr, eStat, tables, ws, fopts, bc,
-                  static_cast<const das::IndexedFhDasTablebase *>(nullptr));
+                  static_cast<const das::IndexedFhDasTablebase *>(nullptr), spatialPtr);
             } else {
               pr = das::chooseTbNnRtMove(st, gs.curP, gs.nextP, &statTb, &statNn, tables, ws, opts,
                                          bc);

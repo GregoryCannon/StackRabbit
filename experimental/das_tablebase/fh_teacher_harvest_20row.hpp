@@ -185,6 +185,7 @@ struct FhHarvestRunConfig {
   int ply3BeamK1 = 4;
   int ply3BeamK2 = 4;
   bool tier4Ply3 = false;
+  bool rootsOnly = false;
   uint64_t seed = 60000000ULL;
   int threads = 1;
   bool verbose = true;
@@ -270,6 +271,73 @@ labelFhCapturesBatch(const std::vector<FhPendingCapture> &acceptedBatch, const F
   }
   if (labeledBatch.size() < nAccepted) {
     labeledBatch.resize(nAccepted);
+  }
+  if (cfg.rootsOnly) {
+    const int K = fhTb.numDasBuckets();
+    const int termL = fhTb.terminalLines();
+    const int activeThreads = std::min(poolThreads, static_cast<int>(nAccepted));
+    std::atomic<size_t> nextCi{0};
+    pool.run([&](int tid) {
+      if (tid >= activeThreads) {
+        return;
+      }
+      RtDecisionWorkspace &ws = *workerScratches[static_cast<size_t>(tid)].ws1;
+      detail::RtCellGeom cells[DAS_MAX_LOCK_MOVES];
+      for (;;) {
+        const size_t ci = nextCi.fetch_add(1, std::memory_order_relaxed);
+        if (ci >= nAccepted) {
+          break;
+        }
+        const auto &pc = acceptedBatch[ci];
+        auto &lc = labeledBatch[ci];
+        lc.isOffPolicy = pc.isOffPolicy;
+        lc.rec = {};
+        lc.moves.clear();
+        const int startDas = std::clamp(static_cast<int>(pc.dasCharge), 0, DAS_CHARGE_MAX);
+        ws.search(tables, pc.board, static_cast<int>(pc.curPiece), &startDas, 1,
+                  /*forceZeroRt=*/false);
+        const int nCells = ws.numCells();
+        if (nCells <= 0 || nCells > DAS_MAX_LOCK_MOVES) {
+          continue;
+        }
+        detail::buildRtCellGeom(pc.board, static_cast<int>(pc.curPiece), K, /*zeroRt=*/false, ws,
+                                cells);
+        std::memcpy(lc.rec.rows, pc.board.rows(), sizeof(lc.rec.rows));
+        lc.rec.moveCount = static_cast<uint16_t>(nCells);
+        lc.rec.curPiece = pc.curPiece;
+        lc.rec.nextPiece = pc.nextPiece;
+        lc.rec.dasCharge = pc.dasCharge;
+        lc.rec.crisisTier = pc.crisisTier;
+        lc.rec.hasRolloutQ = 0U;
+        lc.rec.reserved0 = 0U;
+        lc.rec.lines = pc.lines;
+        lc.rec.reserved1 = 0U;
+        lc.rec.sourceGame = pc.sourceGame;
+        lc.rec.vParentBellman = 0.0f;
+        lc.moves.resize(static_cast<size_t>(nCells));
+        for (int i = 0; i < nCells; ++i) {
+          const detail::RtCellGeom &u = cells[i];
+          OutOfTbTeacherMoveRec &mr = lc.moves[static_cast<size_t>(i)];
+          mr = {};
+          std::memcpy(mr.afterRows, u.afterRows, sizeof(mr.afterRows));
+          mr.linesCleared = u.lc;
+          mr.endingDasBucket =
+              static_cast<uint8_t>(dasChargeToBucket(static_cast<int>(u.bestOverallDas), K));
+          const int nl = static_cast<int>(pc.lines) + static_cast<int>(u.lc);
+          uint8_t fl = 0U;
+          if (nl >= termL) {
+            fl |= OUT_OF_TB_MOVE_FLAG_TERMINAL | OUT_OF_TB_MOVE_FLAG_IN_TB;
+          } else {
+            fl |= OUT_OF_TB_MOVE_FLAG_SUPERVISED;
+            if (u.fitsKey && fhTb.contains(u.afterKey)) {
+              fl |= OUT_OF_TB_MOVE_FLAG_IN_TB;
+            }
+          }
+          mr.flags = fl;
+        }
+      }
+    });
+    return;
   }
   capOrder.resize(nAccepted);
   for (size_t ci = 0; ci < nAccepted; ++ci) {

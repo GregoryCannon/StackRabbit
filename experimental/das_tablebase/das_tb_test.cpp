@@ -21437,3 +21437,222 @@ TEST_CASE("NNUE v5 symmetric features: mirror invariance, v3 prefix identity, sa
   CHECK(std::isfinite(predAfter));
   CHECK(predAfter > 1.0);
 }
+
+TEST_CASE("SpatialNet20: SRSPN001 micro-batching, FH RT triggered routing, and MT determinism") {
+  das::pinAccelerateSingleThread();
+  const ScopedNnbTestTempDir tmp("das_spatial_net_test");
+  const std::string spnPath = (tmp.path / "mini_spatial.spn.bin").string();
+
+  // 1. Write a compact valid SRSPN001 file (globalDim=5, outHeads=14, numBins=8) and load it.
+  {
+    das::SpatialNetHeader hdr{};
+    std::memcpy(hdr.magic, das::SPATIAL_NET_MAGIC, 8);
+    hdr.version = das::SPATIAL_NET_VERSION;
+    hdr.inChannels = 3U;
+    hdr.midChannels = 4U;
+    hdr.stemChannels = 4U;
+    hdr.dModel = 8U;
+    hdr.nHead = 2U;
+    hdr.ffnDim = 16U;
+    hdr.numLayers = 1U;
+    hdr.globalDim = 5U;
+    hdr.rowDownDim = 4U;
+    hdr.fcDim = 8U;
+    hdr.outHeads = 14U;
+    hdr.numBins = 8U;
+    hdr.hlVMin = -0.5f;
+    hdr.hlVMax = 8.5f;
+    hdr.valueScale = static_cast<float>(das::FH_POINT_UNIT);
+    hdr.flags = das::SPATIAL_NET_FLAG_FINITE_HORIZON | das::SPATIAL_NET_FLAG_DAS_K2;
+    hdr.minLines = 200U;
+    hdr.terminalLines = 230U;
+    hdr.reserved0 = 0U;
+
+    std::ofstream ofs(spnPath, std::ios::binary);
+    REQUIRE(ofs.good());
+    ofs.write(reinterpret_cast<const char *>(&hdr), sizeof(hdr));
+    das::Rng rng(20261222ULL);
+    auto writeVec = [&](size_t n, float scale) {
+      std::vector<float> v(n);
+      for (size_t i = 0; i < n; ++i) {
+        const double u = static_cast<double>(rng.nextU64() & 0xFFFFULL) / 65535.0;
+        v[i] = static_cast<float>((2.0 * u - 1.0) * static_cast<double>(scale));
+      }
+      ofs.write(reinterpret_cast<const char *>(v.data()),
+                static_cast<std::streamsize>(n * sizeof(float)));
+    };
+    const size_t inCh = hdr.inChannels, midCh = hdr.midChannels, stemCh = hdr.stemChannels;
+    const size_t D = hdr.dModel, ffn = hdr.ffnDim, gDim = hdr.globalDim, nTok = 21U;
+    const size_t rowDown = hdr.rowDownDim, fc = hdr.fcDim, headOut = hdr.outHeads * hdr.numBins;
+    writeVec(midCh * 9U * inCh, 0.2f);
+    writeVec(midCh, 0.05f);
+    writeVec(stemCh * 9U * midCh, 0.2f);
+    writeVec(stemCh, 0.05f);
+    writeVec(D * das::BOARD_WIDTH * stemCh, 0.1f);
+    writeVec(D, 0.05f);
+    writeVec(nTok * D, 0.05f);
+    writeVec(D * gDim, 0.2f);
+    writeVec(D, 0.05f);
+    writeVec(D * D, 0.2f);
+    writeVec(D, 0.05f);
+    // 1 encoder layer
+    writeVec(D, 0.1f);
+    writeVec(D, 0.05f);
+    writeVec(3U * D * D, 0.2f);
+    writeVec(3U * D, 0.05f);
+    writeVec(D * D, 0.2f);
+    writeVec(D, 0.05f);
+    writeVec(D, 0.1f);
+    writeVec(D, 0.05f);
+    writeVec(ffn * D, 0.2f);
+    writeVec(ffn, 0.05f);
+    writeVec(D * ffn, 0.2f);
+    writeVec(D, 0.05f);
+    // Head
+    writeVec(D, 0.1f);
+    writeVec(D, 0.05f);
+    writeVec(rowDown * D, 0.2f);
+    writeVec(rowDown, 0.05f);
+    writeVec(fc * nTok * rowDown, 0.1f);
+    writeVec(fc, 0.05f);
+    writeVec(headOut * fc, 0.2f);
+    writeVec(headOut, 0.1f);
+    REQUIRE(ofs.good());
+  }
+
+  das::SpatialNet20 spNet;
+  std::string err;
+  REQUIRE(spNet.load(spnPath, &err));
+  CHECK(spNet.isLoaded());
+  CHECK(spNet.isFiniteHorizon());
+  CHECK(spNet.supportsDasK2());
+
+  // 2. Micro-batching (> SPATIAL_NET_MAX_MICRO_BATCH = 64) matches single-board eval.
+  {
+    constexpr int B = 75;
+    std::vector<uint16_t> boards(static_cast<size_t>(B) * das::BOARD_ROWS, 0U);
+    std::vector<int> nls(B, 224);
+    das::Rng rng(991122ULL);
+    for (int b = 0; b < B; ++b) {
+      nls[b] = 200 + (b % 30);
+      for (int r = 10; r < das::BOARD_ROWS; ++r) {
+        uint16_t m = static_cast<uint16_t>(rng.nextU64() & das::FULL_ROW_MASK);
+        if (m == das::FULL_ROW_MASK) {
+          m = 0x3FEU;
+        }
+        boards[static_cast<size_t>(b) * das::BOARD_ROWS + static_cast<size_t>(r)] = m;
+      }
+    }
+    std::vector<float> batchOut(static_cast<size_t>(B) * 14U, 0.0f);
+    das::SpatialNetScratch sc;
+    spNet.evalBatch(boards.data(), nls.data(), B, batchOut.data(), sc);
+    for (int b : {0, 1, 63, 64, 74}) {
+      float singleOut[14] = {};
+      spNet.evalBatch(boards.data() + static_cast<size_t>(b) * das::BOARD_ROWS, &nls[b], 1,
+                      singleOut, sc);
+      for (int h = 0; h < 14; ++h) {
+        CHECK(std::isfinite(batchOut[static_cast<size_t>(b) * 14U + static_cast<size_t>(h)]));
+        CHECK(std::fabs(batchOut[static_cast<size_t>(b) * 14U + static_cast<size_t>(h)]
+                        - singleOut[h])
+              < 1e-5f);
+      }
+    }
+  }
+
+  // 3. FH RT routing: grounded turn is bit-identical; ungrounded turn triggers SpatialNet20
+  //    across spatialK1 in {0, 4, -1} without auxScratch_ collision and with 4T determinism.
+  das::MoveSearchConfig mc{};
+  mc.gravity = das::GRAVITY_L19;
+  mc.reactionTime = 18;
+  mc.enableQuicktaps = false;
+  const das::DasRtMoveTables tables(mc);
+  const std::vector<das::BoardKey> keys = makeFhSoftBoundaryFixtureKeys(tables);
+  REQUIRE(keys.size() >= 60U);
+
+  const std::string fhPath = (tmp.path / "mini_fh_sp.tbs.bin").string();
+  das::SolveFhConfig20 scfg{};
+  scfg.levelBand = 19;
+  scfg.minLines = 224;
+  scfg.maxLines = 229;
+  scfg.terminalLines = 230;
+  scfg.numDasBuckets = 2;
+  scfg.rngMode = das::RngMode::Nes;
+  scfg.move = mc;
+  scfg.numThreads = 2;
+  scfg.verbose = false;
+  REQUIRE(das::solveFh20(keys, scfg, fhPath).ok);
+
+  das::IndexedFhDasTablebase fhTb;
+  REQUIRE(fhTb.open(fhPath, &err));
+
+  das::TinyDasNet fhNn;
+  fhNn.initRandom(32, 16, das::RngMode::Nes, 7902ULL, 14, /*horizonNormalized=*/false,
+                  das::NN_FEATURE_VERSION_V4, das::PlayMode::NextBox, 19U, /*fhRawPoints=*/true);
+
+  const das::BackendContexts bc = das::BackendContexts::make10Hz();
+  das::TbNnPrecomputeOptions opts;
+  opts.dasCharge = 16;
+  opts.reactionTime = 18;
+  opts.outMargin = 0.15;
+  opts.spatialMarginFh = 0.05;
+  opts.rngMode = das::RngMode::Nes;
+  opts.stationaryLevel = false;
+  opts.outCfg = das::NnSearchConfig20::ply3(6, das::OutPly3Trigger::AllOut);
+
+  // Grounded turn (empty board -> children hit mini_fh_sp TB): spatialNet must be bit-identical.
+  const das::IndexedFhDasTablebase *noTermTb = nullptr;
+  {
+    const GameState gsGrounded = das::board20ToGameState(das::Board20::empty(), 28, 225, bc, AGGRO);
+    das::RtDecisionWorkspace ws;
+    opts.spatialK1 = 4;
+    const auto rNoSp = das::chooseTbNnFhRtMove(gsGrounded, 0, 4, &fhTb, &fhNn, 0.0, tables, ws,
+                                               opts, bc, noTermTb, nullptr);
+    const auto rWithSp = das::chooseTbNnFhRtMove(gsGrounded, 0, 4, &fhTb, &fhNn, 0.0, tables, ws,
+                                                 opts, bc, noTermTb, &spNet);
+    REQUIRE(rNoSp.hasMove);
+    REQUIRE(rWithSp.hasMove);
+    CHECK(!rWithSp.usedAllOutFallback);
+    CHECK(rWithSp.rot == rNoSp.rot);
+    CHECK(rWithSp.x == rNoSp.x);
+    CHECK(rWithSp.y == rNoSp.y);
+    CHECK(rWithSp.chosenScore == rNoSp.chosenScore);
+  }
+
+  // Ungrounded messy board (high holed stack outside mini_fh_sp TB): triggers spatial path cleanly.
+  uint16_t messyRows[das::BOARD_ROWS] = {};
+  for (int r = 7; r < das::BOARD_ROWS; ++r) {
+    messyRows[r] = (r & 1) ? 0x2ABU : 0x155U;
+  }
+  const GameState gsMessy =
+      das::board20ToGameState(das::Board20::fromRows(messyRows), 28, 225, bc, AGGRO);
+  for (int k1 : {0, 4, -1}) {
+    opts.spatialK1 = k1;
+    das::RtDecisionWorkspace wsRef;
+    const auto ref = das::chooseTbNnFhRtMove(gsMessy, 4, 2, &fhTb, &fhNn, 0.0, tables, wsRef, opts,
+                                             bc, noTermTb, &spNet);
+    REQUIRE(ref.hasMove);
+    CHECK(ref.usedAllOutFallback);
+    CHECK(std::isfinite(ref.chosenScore));
+
+    using ChoiceT = std::decay_t<decltype(ref)>;
+    std::array<ChoiceT, 4> threadRes{};
+    std::vector<std::thread> workers;
+    for (int t = 0; t < 4; ++t) {
+      workers.emplace_back([&, t]() {
+        das::RtDecisionWorkspace wsT;
+        threadRes[static_cast<size_t>(t)] = das::chooseTbNnFhRtMove(
+            gsMessy, 4, 2, &fhTb, &fhNn, 0.0, tables, wsT, opts, bc, noTermTb, &spNet);
+      });
+    }
+    for (auto &w : workers) {
+      w.join();
+    }
+    for (int t = 0; t < 4; ++t) {
+      CHECK(threadRes[static_cast<size_t>(t)].hasMove);
+      CHECK(threadRes[static_cast<size_t>(t)].rot == ref.rot);
+      CHECK(threadRes[static_cast<size_t>(t)].x == ref.x);
+      CHECK(threadRes[static_cast<size_t>(t)].y == ref.y);
+      CHECK(threadRes[static_cast<size_t>(t)].chosenScore == ref.chosenScore);
+    }
+  }
+}

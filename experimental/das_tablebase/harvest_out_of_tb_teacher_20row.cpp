@@ -112,6 +112,7 @@ struct HarvestTeacherConfig {
   int ply3BeamK1 = 4;
   int ply3BeamK2 = 4;
   bool tier4Ply3 = false;
+  bool rootsOnly = false;
   int rolloutN = 0;
   int rolloutLen = 10;
   uint64_t seed = 60000000ULL;
@@ -153,13 +154,15 @@ void printUsage(FILE *stream, const char *prog) {
       "  --tier4-ply3=0|1         (SRTBS001 only) Use 2-step beam on Tier 4 out-of-TB moves\n"
       "                           (default 0 = exact 1-step Bellman; requires --tier2-ply3-k2 > "
       "0)\n"
+      "  --roots-only             (SRTBS001 only) Skip Phase C Bellman labeling and emit root\n"
+      "                           decisions + ply-1 moves with zeroed targets (for CRN relabeling)\n"
       "  --allout-ply3-beam=K1xK2 Tier 2/3 ply-3 re-entry beam (default 4x4, 1<=K1,K2<=%d)\n"
       "  --relabel-from=PATH      (SRTBV004/SRTBV003/SRTBN002) Skip Phase A simulation and "
       "re-label\n"
       "                           an existing SRDIGT02/01 dataset's crisis boards against (--tb,\n"
       "                           --nn)\n"
       "  --exclude-keys-from=PATHS Exclude decision root boards appearing in 1..4 comma-separated\n"
-      "                           SRDIGT03/02/01 teacher files (for board-disjoint val sets)\n"
+      "                           SRDIGT03/02/01 or SRDIG002/01 datasets (exact RowsOnlyKey)\n"
       "  --prefix-tb=PATH         (SRTBS001 only) Stationary SRTBV004 for prefix warm-up\n"
       "  --prefix-nn=PATH         (SRTBS001 only) Stationary SRNNV001 for prefix warm-up\n"
       "  --prefix-lines=N         (SRTBS001 only) Warm-up lines before entering FH (default 20)\n"
@@ -1508,6 +1511,7 @@ int runHarvestFhRt(const das::IndexedFhDasTablebase &fhTb, const das::FhBoundary
   runCfg.ply3BeamK1 = cfg.ply3BeamK1;
   runCfg.ply3BeamK2 = cfg.ply3BeamK2;
   runCfg.tier4Ply3 = cfg.tier4Ply3;
+  runCfg.rootsOnly = cfg.rootsOnly;
   runCfg.seed = cfg.seed;
   runCfg.threads = cfg.threads;
   runCfg.verbose = true;
@@ -1757,6 +1761,13 @@ int main(int argc, char **argv) {
       }
       continue;
     }
+    if (arg == "--roots-only") {
+      if (!markUniqueFlag(seenFlags, "--roots-only")) {
+        return 1;
+      }
+      cfg.rootsOnly = true;
+      continue;
+    }
     if (tryPrefix(arg, "--tier4-ply3=", val)) {
       if (!markUniqueFlag(seenFlags, "--tier4-ply3")) {
         return 1;
@@ -1966,9 +1977,14 @@ int main(int argc, char **argv) {
     fprintf(stderr, "Error: --prefix-* flags require a finite-horizon SRTBS001 --tb\n");
     return 1;
   }
-  if (!isFhTb && (hasMaxPerBand || hasOffPolicyFrac || hasTier4Ply3)) {
-    fprintf(stderr, "Error: --max-per-band/--off-policy-frac/--tier4-ply3 require a finite-horizon "
-                    "SRTBS001 --tb\n");
+  if (!isFhTb && (hasMaxPerBand || hasOffPolicyFrac || hasTier4Ply3 || cfg.rootsOnly)) {
+    fprintf(stderr, "Error: --max-per-band/--off-policy-frac/--tier4-ply3/--roots-only require a "
+                    "finite-horizon SRTBS001 --tb\n");
+    return 1;
+  }
+  if (cfg.rootsOnly && hasTier4Ply3) {
+    fprintf(stderr, "Error: --roots-only skips Phase C Bellman labeling and is incompatible with "
+                    "--tier4-ply3\n");
     return 1;
   }
   if (isFhTb && hasAllOutMargin && cfg.allOutMargin >= 1.0) {
@@ -1991,12 +2007,28 @@ int main(int argc, char **argv) {
   std::string err;
   das::OutOfTbBoardKeySet excludeKeys;
   for (const std::string &exPath : excludePaths) {
-    das::OutOfTbTeacherDataset exDs;
-    if (!das::loadOutOfTbTeacherDataset(exPath, exDs, &err)) {
-      fprintf(stderr, "Error loading --exclude-keys-from '%s': %s\n", exPath.c_str(), err.c_str());
-      return 1;
+    const std::string exMagic = das::peekFileMagic(exPath);
+    if (exMagic == std::string(das::DIG_DATASET_V2_MAGIC, 8)
+        || exMagic == std::string(das::DIG_DATASET_V1_MAGIC, 8)) {
+      das::DigDatasetHeaderV2 digHdr{};
+      std::vector<das::DigState20> digStates;
+      if (!das::loadDigDataset(exPath, digHdr, digStates, &err)) {
+        fprintf(stderr, "Error loading --exclude-keys-from '%s': %s\n", exPath.c_str(),
+                err.c_str());
+        return 1;
+      }
+      for (const auto &dsRec : digStates) {
+        excludeKeys.insertRows(dsRec.rows);
+      }
+    } else {
+      das::OutOfTbTeacherDataset exDs;
+      if (!das::loadOutOfTbTeacherDataset(exPath, exDs, &err)) {
+        fprintf(stderr, "Error loading --exclude-keys-from '%s': %s\n", exPath.c_str(),
+                err.c_str());
+        return 1;
+      }
+      excludeKeys.insertDecisionRoots(exDs);
     }
-    excludeKeys.insertDecisionRoots(exDs);
   }
   if (!excludeKeys.empty()) {
     printf("Loaded %zu excluded root boards from %zu --exclude-keys-from dataset(s)\n",

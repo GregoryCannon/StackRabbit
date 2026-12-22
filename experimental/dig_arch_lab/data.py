@@ -19,6 +19,8 @@ OUT_OF_TB_MOVE_FLAG_TERMINAL = 1 << 1
 OUT_OF_TB_MOVE_FLAG_SUPERVISED = 1 << 2
 
 REWARD_NORM_TETRIS = (0.0, 40.0 / 1200.0, 100.0 / 1200.0, 300.0 / 1200.0, 1.0)
+NES_RAW_BASE_POINTS = (0.0, 40.0, 100.0, 300.0, 1200.0)
+FH_POINT_UNIT = 36000.0
 PER_LINE_STEP_TIEBREAK = 0.9999
 
 # Exact 10 Hz L18 reachability caps from nnue_20row.hpp
@@ -81,7 +83,7 @@ class SrDigT02Dataset:
     dec_move_count: np.ndarray  # (N,) int64
     dec_cur_piece: np.ndarray  # (N,) int64
     dec_crisis_tier: np.ndarray  # (N,) uint8
-    dec_reserved0: np.ndarray  # (N,) uint8 (1 = value-only, skip rank loss)
+    dec_reserved0: np.ndarray  # (N,) uint8 (always 0 in valid SRDIGT03; value-only anchors use moveCount == 1)
     dec_source_game: np.ndarray  # (N,) uint32
     dec_v_parent: np.ndarray  # (N,) float32
     # Move arrays
@@ -228,6 +230,264 @@ def concat_srdigt02(datasets: list[SrDigT02Dataset]) -> SrDigT02Dataset:
         mv_cur_piece=np.concatenate([d.mv_cur_piece for d in datasets]),
         mv_reward=np.concatenate([d.mv_reward for d in datasets]),
         mv_disc=np.concatenate([d.mv_disc for d in datasets]),
+    )
+
+
+def fh_reward_at_lines_18_start_vec(lines: np.ndarray, lc: np.ndarray) -> np.ndarray:
+    """Vectorized exact NES 18-start raw points for clearing `lc` lines starting from `lines`."""
+    lines_i = lines.astype(np.int64)
+    lc_i = lc.astype(np.int64)
+    new_lines = lines_i + lc_i
+    lv_after = np.where(new_lines < 130, 18, 18 + (new_lines - 120) // 10)
+    base_lut = np.array(NES_RAW_BASE_POINTS, dtype=np.float64)
+    raw = np.where((lc_i > 0) & (lc_i <= 4), base_lut[np.clip(lc_i, 0, 4)] * (lv_after + 1), 0.0)
+    return raw.astype(np.float32)
+
+
+@dataclass
+class SrDigT03Dataset:
+    path: str
+    num_decisions: int
+    total_moves: int
+    play_mode: int
+    level: int
+    rng_mode: int
+    num_das_buckets: int
+    rt_frames: int
+    min_lines: int
+    max_lines: int
+    terminal_lines: int
+    harvest_seed: int
+    # Decision arrays
+    dec_move_offset: np.ndarray  # (N,) int64
+    dec_move_count: np.ndarray  # (N,) int64
+    dec_cur_piece: np.ndarray  # (N,) int64
+    dec_next_piece: np.ndarray  # (N,) int64
+    dec_lines: np.ndarray  # (N,) int32
+    dec_crisis_tier: np.ndarray  # (N,) uint8
+    dec_reserved0: np.ndarray  # (N,) uint8 (always 0 in valid SRDIGT03; value-only anchors use moveCount == 1)
+    dec_source_game: np.ndarray  # (N,) uint32
+    dec_v_parent: np.ndarray  # (N,) float32 (in FH_POINT_UNIT units)
+    # Move arrays (scaled by 1 / FH_POINT_UNIT = 1 / 36000.0)
+    mv_after_rows: np.ndarray  # (M, 20) uint16
+    mv_lines_cleared: np.ndarray  # (M,) uint8
+    mv_flags: np.ndarray  # (M,) uint8
+    mv_ending_das_bucket: np.ndarray  # (M,) int64
+    mv_cont_bellman: np.ndarray  # (M,) float32 (in FH_POINT_UNIT units)
+    mv_q_bellman: np.ndarray  # (M,) float32 (in FH_POINT_UNIT units)
+    mv_q_rollout: np.ndarray  # (M,) float32 (in FH_POINT_UNIT units)
+    # Precomputed per-move helpers
+    mv_next_piece: np.ndarray  # (M,) int64
+    mv_head_idx: np.ndarray  # (M,) int64 = next_piece * K + ending_das_bucket
+    mv_next_lines: np.ndarray  # (M,) int32 = dec_lines + lines_cleared
+    mv_reward: np.ndarray  # (M,) float32 (in FH_POINT_UNIT units)
+
+
+def load_srdigt03(path: str | Path, point_unit: float = FH_POINT_UNIT) -> SrDigT03Dataset:
+    """Loads a 104-byte-header SRDIGT03 finite-horizon dataset, scaling raw NES points by 1/point_unit."""
+    p = Path(path)
+    raw = p.read_bytes()
+    if len(raw) < 104:
+        raise ValueError(f"File too small for SRDIGT03 header: {p}")
+    magic = raw[:8]
+    if magic != b"SRDIGT03":
+        raise ValueError(f"Expected SRDIGT03 magic, got {magic!r} in {p}")
+    hdr = struct.unpack_from("<13IB3xdQ2I4I", raw, 8)
+    (
+        version,
+        num_dec,
+        total_moves,
+        play_mode,
+        level,
+        rng_mode,
+        _discount_mode,
+        rt_frames,
+        num_das_buckets,
+        _move_flags,
+        _dpad_gap,
+        _rot_gap,
+        _quicktap,
+        _input_speed,
+        _gamma,
+        harvest_seed,
+        _rollout_h,
+        _rollout_n,
+        min_lines,
+        max_lines,
+        terminal_lines,
+        reserved1,
+    ) = hdr
+    if version != 3:
+        raise ValueError(f"Unexpected SRDIGT03 version {version} in {p}")
+    if reserved1 != 0:
+        raise ValueError(f"Unexpected SRDIGT03 reserved1={reserved1} in {p}")
+    if num_das_buckets != 2:
+        raise ValueError(f"Expected K=2 DAS buckets, got {num_das_buckets} in {p}")
+    if not np.isfinite(point_unit) or point_unit <= 0.0:
+        raise ValueError(f"Invalid point_unit={point_unit}")
+
+    dec_end = 104 + num_dec * 64
+    mv_end = dec_end + total_moves * 56
+    if len(raw) != mv_end:
+        raise ValueError(f"Size mismatch in {p}: expected {mv_end}, got {len(raw)}")
+
+    decs = np.frombuffer(raw, dtype=DECISION_DTYPE, count=num_dec, offset=104).copy()
+    moves = np.frombuffer(raw, dtype=MOVE_DTYPE, count=total_moves, offset=dec_end).copy()
+
+    dec_move_offset = decs["moveOffset"].astype(np.int64)
+    dec_move_count = decs["moveCount"].astype(np.int64)
+    dec_cur_piece = decs["curPiece"].astype(np.int64)
+    dec_next_piece = decs["nextPiece"].astype(np.int64)
+    dec_lines = decs["lines"].astype(np.int32)
+
+    if num_dec > 0:
+        if not np.all(dec_move_count > 0):
+            raise ValueError(f"Zero moveCount decision in {p}")
+        if int(dec_move_count.sum()) != int(total_moves):
+            raise ValueError(
+                f"Sum of dec_move_count ({int(dec_move_count.sum())}) != total_moves ({total_moves}) in {p}"
+            )
+        expected_offsets = np.cumsum(np.concatenate(([0], dec_move_count[:-1])))
+        if not np.array_equal(dec_move_offset, expected_offsets):
+            raise ValueError(f"Non-contiguous moveOffset layout in {p}")
+        if np.any((dec_next_piece < 0) | (dec_next_piece >= 7)):
+            raise ValueError(f"Out-of-range dec_next_piece in {p}")
+    elif total_moves != 0:
+        raise ValueError(f"0 decisions with {total_moves} moves in {p}")
+
+    mv_next_piece = np.repeat(dec_next_piece, dec_move_count)
+    mv_dec_lines = np.repeat(dec_lines, dec_move_count)
+    mv_lc = moves["linesCleared"].copy()
+    mv_next_lines = (mv_dec_lines + mv_lc.astype(np.int32)).astype(np.int32)
+    mv_das_bkt = moves["endingDasBucket"].astype(np.int64)
+    if total_moves > 0 and np.any((mv_das_bkt < 0) | (mv_das_bkt >= int(num_das_buckets))):
+        raise ValueError(f"Out-of-range endingDasBucket in {p}")
+    mv_head_idx = mv_next_piece * int(num_das_buckets) + mv_das_bkt
+
+    inv_unit = np.float32(1.0 / float(point_unit))
+    mv_reward = fh_reward_at_lines_18_start_vec(mv_dec_lines, mv_lc) * inv_unit
+
+    dec_v_parent = (decs["vParentBellman"] * inv_unit).astype(np.float32)
+    mv_cont_bellman = (moves["contBellman"] * inv_unit).astype(np.float32)
+    mv_q_bellman = (moves["qBellman"] * inv_unit).astype(np.float32)
+    mv_q_rollout = (moves["qRollout"] * inv_unit).astype(np.float32)
+    if not (
+        np.all(np.isfinite(dec_v_parent))
+        and np.all(np.isfinite(mv_cont_bellman))
+        and np.all(np.isfinite(mv_q_bellman))
+        and np.all(np.isfinite(mv_q_rollout))
+    ):
+        raise ValueError(f"Non-finite float targets in {p}")
+
+    # Strictly exclude horizon-terminal (nl >= terminal_lines) moves from NN value supervision,
+    # preserving any nl < terminal_lines spawn-collision top-outs if supervised by a Bellman file.
+    mv_flags = moves["flags"].copy()
+    is_horizon_term = mv_next_lines >= int(terminal_lines)
+    mv_flags = np.where(is_horizon_term, mv_flags | np.uint8(OUT_OF_TB_MOVE_FLAG_TERMINAL), mv_flags)
+    mv_flags = np.where(
+        is_horizon_term,
+        mv_flags & np.uint8(~OUT_OF_TB_MOVE_FLAG_SUPERVISED & 0xFF),
+        mv_flags,
+    )
+
+    return SrDigT03Dataset(
+        path=str(p),
+        num_decisions=int(num_dec),
+        total_moves=int(total_moves),
+        play_mode=int(play_mode),
+        level=int(level),
+        rng_mode=int(rng_mode),
+        num_das_buckets=int(num_das_buckets),
+        rt_frames=int(rt_frames),
+        min_lines=int(min_lines),
+        max_lines=int(max_lines),
+        terminal_lines=int(terminal_lines),
+        harvest_seed=int(harvest_seed),
+        dec_move_offset=dec_move_offset,
+        dec_move_count=dec_move_count,
+        dec_cur_piece=dec_cur_piece,
+        dec_next_piece=dec_next_piece,
+        dec_lines=dec_lines,
+        dec_crisis_tier=decs["crisisTier"].copy(),
+        dec_reserved0=decs["reserved0"].copy(),
+        dec_source_game=decs["sourceGame"].copy(),
+        dec_v_parent=dec_v_parent,
+        mv_after_rows=moves["afterRows"].copy(),
+        mv_lines_cleared=mv_lc,
+        mv_flags=mv_flags,
+        mv_ending_das_bucket=mv_das_bkt,
+        mv_cont_bellman=mv_cont_bellman,
+        mv_q_bellman=mv_q_bellman,
+        mv_q_rollout=mv_q_rollout,
+        mv_next_piece=mv_next_piece,
+        mv_head_idx=mv_head_idx,
+        mv_next_lines=mv_next_lines,
+        mv_reward=mv_reward,
+    )
+
+
+def concat_srdigt03(datasets: list[SrDigT03Dataset]) -> SrDigT03Dataset:
+    """Concatenates multiple regime-matched SRDIGT03 datasets in memory."""
+    if not datasets:
+        raise ValueError("concat_srdigt03 requires at least one dataset")
+    if len(datasets) == 1:
+        return datasets[0]
+    base = datasets[0]
+    for ds in datasets[1:]:
+        if (
+            ds.play_mode,
+            ds.level,
+            ds.rng_mode,
+            ds.num_das_buckets,
+            ds.rt_frames,
+            ds.terminal_lines,
+        ) != (
+            base.play_mode,
+            base.level,
+            base.rng_mode,
+            base.num_das_buckets,
+            base.rt_frames,
+            base.terminal_lines,
+        ):
+            raise ValueError(f"SRDIGT03 regime mismatch concatenating {ds.path} with {base.path}")
+    dec_counts = np.concatenate([d.dec_move_count for d in datasets])
+    if len(dec_counts) > 0:
+        dec_offsets = np.cumsum(np.concatenate(([0], dec_counts[:-1])))
+    else:
+        dec_offsets = np.zeros((0,), dtype=np.int64)
+    return SrDigT03Dataset(
+        path=",".join(d.path for d in datasets),
+        num_decisions=int(sum(d.num_decisions for d in datasets)),
+        total_moves=int(sum(d.total_moves for d in datasets)),
+        play_mode=base.play_mode,
+        level=base.level,
+        rng_mode=base.rng_mode,
+        num_das_buckets=base.num_das_buckets,
+        rt_frames=base.rt_frames,
+        min_lines=min(d.min_lines for d in datasets),
+        max_lines=max(d.max_lines for d in datasets),
+        terminal_lines=base.terminal_lines,
+        harvest_seed=base.harvest_seed,
+        dec_move_offset=dec_offsets,
+        dec_move_count=dec_counts,
+        dec_cur_piece=np.concatenate([d.dec_cur_piece for d in datasets]),
+        dec_next_piece=np.concatenate([d.dec_next_piece for d in datasets]),
+        dec_lines=np.concatenate([d.dec_lines for d in datasets]),
+        dec_crisis_tier=np.concatenate([d.dec_crisis_tier for d in datasets]),
+        dec_reserved0=np.concatenate([d.dec_reserved0 for d in datasets]),
+        dec_source_game=np.concatenate([d.dec_source_game for d in datasets]),
+        dec_v_parent=np.concatenate([d.dec_v_parent for d in datasets]),
+        mv_after_rows=np.concatenate([d.mv_after_rows for d in datasets], axis=0),
+        mv_lines_cleared=np.concatenate([d.mv_lines_cleared for d in datasets]),
+        mv_flags=np.concatenate([d.mv_flags for d in datasets]),
+        mv_ending_das_bucket=np.concatenate([d.mv_ending_das_bucket for d in datasets]),
+        mv_cont_bellman=np.concatenate([d.mv_cont_bellman for d in datasets]),
+        mv_q_bellman=np.concatenate([d.mv_q_bellman for d in datasets]),
+        mv_q_rollout=np.concatenate([d.mv_q_rollout for d in datasets]),
+        mv_next_piece=np.concatenate([d.mv_next_piece for d in datasets]),
+        mv_head_idx=np.concatenate([d.mv_head_idx for d in datasets]),
+        mv_next_lines=np.concatenate([d.mv_next_lines for d in datasets]),
+        mv_reward=np.concatenate([d.mv_reward for d in datasets]),
     )
 
 
@@ -483,6 +743,39 @@ class BoardFeatureExtractor(torch.nn.Module):
         fv3 = self.extract_fv3(rows_i32, m=m)
         # [240..268] (29 v2 globals) + [272] (holeWeight) + [303..308] (6 v3 hole/diag) + [328..334] (7 flat/L18 reach)
         return torch.cat([fv3[:, 240:269], fv3[:, 272:273], fv3[:, 303:309], fv3[:, 328:335]], dim=1)
+
+    @torch.no_grad()
+    def extract_planes3(self, rows_i32: torch.Tensor) -> torch.Tensor:
+        """Returns (B, 3, 20, 10) pure spatial planes: filled, coord_row, coord_col."""
+        filled = ((rows_i32.unsqueeze(-1) >> self.bit_shifts) & 1).to(torch.float32)  # (B, 20, 10)
+        B = filled.shape[0]
+        return torch.stack(
+            [
+                filled,
+                self.coord_row.squeeze(1).expand(B, 20, 10),
+                self.coord_col.squeeze(1).expand(B, 20, 10),
+            ],
+            dim=1,
+        )
+
+    @torch.no_grad()
+    def extract_fh_line_context(
+        self, next_lines_i32: torch.Tensor, terminal_lines: int = 230
+    ) -> torch.Tensor:
+        """Returns (B, 5) global line-context token: [(termL - nl)/30.0, one_hot(nl % 4)]."""
+        nl_f = next_lines_i32.to(torch.float32)
+        rem = ((float(terminal_lines) - nl_f) / 30.0).unsqueeze(1)
+        mod4 = torch.remainder(next_lines_i32.to(torch.long), 4)
+        onehot = F.one_hot(mod4, num_classes=4).to(torch.float32)
+        return torch.cat([rem, onehot], dim=1)
+
+    @torch.no_grad()
+    def extract_planes3_and_line(
+        self, rows_i32: torch.Tensor, next_lines_i32: torch.Tensor, terminal_lines: int = 230
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        return self.extract_planes3(rows_i32), self.extract_fh_line_context(
+            next_lines_i32, terminal_lines=terminal_lines
+        )
 
     @torch.no_grad()
     def extract_planes16_and_glob(self, rows_i32: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:

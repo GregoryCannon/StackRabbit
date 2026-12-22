@@ -8,6 +8,7 @@
 #include "eval_adapter.hpp"
 #include "nnue_20row.hpp"
 #include "rt_nn_boundary_20row.hpp"
+#include "spatial_net_20row.hpp"
 #include "tablebase_fh_20row.hpp"
 
 #include <algorithm>
@@ -35,6 +36,8 @@ struct TbNnPrecomputeOptions {
   double gamma = 0.995;
   DiscountMode discountMode = DiscountMode::PerPiece;
   double outMargin = 0.25;
+  double spatialMarginFh = 0.0; // Separate margin (in FH_POINT_UNIT = 36k units) for triggered spatial FH turns
+  int spatialK1 = 0;            // 0 = 1-ply spatial, >0 = k1-pruned 2-ply spatial, -1 = unpruned 2-ply spatial
   NnSearchConfig20 outCfg = NnSearchConfig20::ply2();
   RngMode rngMode = RngMode::Nes;
   AggressionLevel aggro = AGGRO;
@@ -759,6 +762,8 @@ struct RtRegimeScoreMeta {
   }
 };
 
+struct SpatialEvalScratch;
+
 // Heap-owned per-workspace scratch for V_RT evaluation. Allocated once per RtDecisionWorkspace
 // (keeping worker-thread stack usage small and eliminating per-move 215+ KB dead initializations).
 struct RtEvalScratch {
@@ -767,6 +772,132 @@ struct RtEvalScratch {
   Ply2HybridEval20 ply2[DAS_MAX_LOCK_MOVES][NUM_PIECES][MAX_DAS_BUCKETS];
   double qAlt[DAS_MAX_LOCK_MOVES * MAX_RT_VALUES_PER_BOARD];
   double qAFast[DAS_MAX_LOCK_MOVES * MAX_RT_VALUES_PER_BOARD];
+  std::unique_ptr<SpatialEvalScratch> spatial;
+};
+
+// Per-workspace reusable buffers for whole-turn batched SpatialNet20 evaluation (zero per-turn
+// heap allocations after warm-up; open-addressed generation-stamped dedup table).
+struct SpatialEvalScratch {
+  struct DedupSlot {
+    uint32_t gen = 0;
+    int32_t leafIdx = -1;
+  };
+  struct ExpKey {
+    int cellIdx;
+    int nextPiece;
+    int kb;
+  };
+  struct Ply2LeafRef {
+    int expIdx;
+    int leafIdx;
+    int nextPiece;
+    int k2;
+    int nl2;
+    double rew2;
+    bool applyMargin;
+  };
+
+  SpatialNetScratch netScratch;
+  std::vector<uint16_t> batchRows;
+  std::vector<int> batchNls;
+  std::vector<float> batchOut;
+  std::vector<uint8_t> leafCanSpawnMask; // 7-bit mask: bit p == 1 iff piece p can spawn
+  std::vector<DedupSlot> dedupTable;
+  uint32_t dedupGen = 1U;
+  std::vector<ExpKey> expanded;
+  std::vector<Ply2LeafRef> leafRefs;
+  std::vector<double> expBestQ;
+  std::vector<uint8_t> expHasMove;
+  std::vector<int> cellToSlot;
+
+  static size_t hashRowsLine(const uint16_t rows[BOARD_ROWS], int nl) noexcept {
+    uint64_t h =
+        0xCBF29CE484222325ULL ^ static_cast<uint64_t>(nl) * 0x9E3779B97F4A7C15ULL;
+    for (int r = 0; r < BOARD_ROWS; r += 2) {
+      const uint64_t w = (static_cast<uint64_t>(rows[r] & FULL_ROW_MASK) << 16U)
+                         | static_cast<uint64_t>(rows[r + 1] & FULL_ROW_MASK);
+      h ^= w;
+      h *= 0x100000001B3ULL;
+    }
+    return static_cast<size_t>(detail::splitmix64Mix(h));
+  }
+
+  void ensureTableCapacity(size_t nextCount) {
+    if (dedupTable.empty()) {
+      dedupTable.assign(4096U, DedupSlot{});
+      dedupGen = 1U;
+      return;
+    }
+    if (nextCount * 2U < dedupTable.size()) {
+      return;
+    }
+    const size_t newCap = dedupTable.size() * 2U;
+    std::vector<DedupSlot> next(newCap, DedupSlot{});
+    const size_t mask = newCap - 1U;
+    const size_t nExisting = batchNls.size();
+    for (size_t i = 0; i < nExisting; ++i) {
+      size_t pos = hashRowsLine(batchRows.data() + i * BOARD_ROWS, batchNls[i]) & mask;
+      while (next[pos].gen == 1U) {
+        pos = (pos + 1U) & mask;
+      }
+      next[pos] = {1U, static_cast<int32_t>(i)};
+    }
+    dedupTable = std::move(next);
+    dedupGen = 1U;
+  }
+
+  int internLeaf(const uint16_t afterRows[BOARD_ROWS], int nl) {
+    uint16_t masked[BOARD_ROWS];
+    for (int r = 0; r < BOARD_ROWS; ++r) {
+      masked[r] = static_cast<uint16_t>(afterRows[r] & FULL_ROW_MASK);
+    }
+    ensureTableCapacity(batchNls.size() + 1U);
+    const size_t mask = dedupTable.size() - 1U;
+    size_t pos = hashRowsLine(masked, nl) & mask;
+    while (dedupTable[pos].gen == dedupGen) {
+      const int idx = dedupTable[pos].leafIdx;
+      if (batchNls[static_cast<size_t>(idx)] == nl
+          && std::memcmp(batchRows.data() + static_cast<size_t>(idx) * BOARD_ROWS, masked,
+                         sizeof(masked))
+                 == 0) {
+        return idx;
+      }
+      pos = (pos + 1U) & mask;
+    }
+    const int idx = static_cast<int>(batchNls.size());
+    dedupTable[pos] = {dedupGen, static_cast<int32_t>(idx)};
+    batchNls.push_back(nl);
+    const size_t oldSz = batchRows.size();
+    batchRows.resize(oldSz + BOARD_ROWS);
+    std::memcpy(batchRows.data() + oldSz, masked, sizeof(masked));
+    uint8_t spawnMask = 0x7FU;
+    if ((masked[0] | masked[1] | masked[2]) != 0U) {
+      const Board20 b = Board20::fromRows(masked);
+      spawnMask = 0U;
+      for (int p = 0; p < NUM_PIECES; ++p) {
+        if (!collides20(b, p, SPAWN_COL, PIECES_20[p].initialY, 0)) {
+          spawnMask = static_cast<uint8_t>(spawnMask | (1U << p));
+        }
+      }
+    }
+    leafCanSpawnMask.push_back(spawnMask);
+    return idx;
+  }
+
+  void resetBatch() {
+    batchRows.clear();
+    batchNls.clear();
+    leafCanSpawnMask.clear();
+    leafRefs.clear();
+    if (!dedupTable.empty()) {
+      if (++dedupGen == 0U) {
+        for (auto &s : dedupTable) {
+          s.gen = 0U;
+        }
+        dedupGen = 1U;
+      }
+    }
+  }
 };
 
 inline void buildRtCellGeom(const Board20 &board20, int curPieceIdx, int K, bool zeroRt,
@@ -1864,7 +1995,8 @@ inline TbNnPrecomputeResult
 chooseTbNnFhRtMove(const GameState &state, int curPieceIdx, int nextPieceIdx, const FhTbType *fhTb,
                    const TinyDasNet *nn, double statEmptyVal, const DasRtMoveTables &tables,
                    RtDecisionWorkspace &ws, const TbNnPrecomputeOptions &opts,
-                   const BackendContexts &bc, const FhTbType *terminalTb = nullptr) {
+                   const BackendContexts &bc, const FhTbType *terminalTb = nullptr,
+                   const SpatialNet20 *spatialNet = nullptr) {
   TbNnPrecomputeResult res{};
   if (curPieceIdx < 0
       || curPieceIdx >= NUM_PIECES
@@ -1988,6 +2120,282 @@ chooseTbNnFhRtMove(const GameState &state, int curPieceIdx, int nextPieceIdx, co
         }
       }
     }
+  }
+
+  // Whole-turn batched SpatialNet20 trigger: stays strictly off when every next piece n is
+  // TB-grounded (keeping grounded turns bit-identical on the primary FH NNUE at mFh), and fires
+  // whenever any next piece n lacks TB grounding (`exists n !anyTbGroundedForPiece[n]`).
+  bool triggerSpatial = false;
+  if (spatialNet != nullptr
+      && spatialNet->isLoaded()
+      && spatialNet->isFiniteHorizon()
+      && spatialNet->supportsDasK2()
+      && K == 2
+      && terminalTb == nullptr
+      && curLines >= spatialNet->minLines()
+      && spatialNet->terminalLines() == fhTb->terminalLines()) {
+    for (int n = nLo; n <= nHi; ++n) {
+      if (!meta.anyTbGroundedForPiece[n]) {
+        triggerSpatial = true;
+        break;
+      }
+    }
+  }
+
+  if (triggerSpatial) {
+    if (!scratch.spatial) {
+      scratch.spatial = std::make_unique<detail::SpatialEvalScratch>();
+    }
+    detail::SpatialEvalScratch &sp = *scratch.spatial;
+    const int termL = fhTb->terminalLines();
+    const double termHandoffMax = fhTerminalHandoffMax(terminalTb, termL);
+    const double spScale = spatialNet->valueScale();
+    const double spMarginPts =
+        (std::isfinite(opts.spatialMarginFh) && opts.spatialMarginFh > 0.0)
+            ? (opts.spatialMarginFh * spScale)
+            : 0.0;
+    auto spatialValToPts = [&](float rawUnits, int nl, bool applyMargin) noexcept -> double {
+      if (nl >= termL && terminalTb == nullptr) {
+        return 0.0;
+      }
+      const double cap = fhTheoreticalMaxScore(nl, termL, termHandoffMax);
+      const double rawPts = std::isfinite(rawUnits) ? (static_cast<double>(rawUnits) * spScale) : 0.0;
+      const double adj = applyMargin ? (rawPts - spMarginPts) : rawPts;
+      return std::clamp(adj, 0.0, cap);
+    };
+
+    // Populate in-TB cells first (exact TB values) and initialize out-of-TB cells to rew.
+    for (int i = 0; i < nCells; ++i) {
+      const detail::RtCellGeom &u = scratch.cells[i];
+      const double rew = fhRewardAtLines18Start(curLines, u.lc);
+      double *qc = ws.q(i);
+      for (int o = 0; o < vpb; ++o) {
+        qc[o] = rew;
+      }
+      if (meta.inTb[i] && !exactTerminalCell[i]) {
+        for (int o = 0; o < vpb; ++o) {
+          qc[o] = rew + static_cast<double>(scratch.tbRows[i][o]);
+        }
+      }
+    }
+
+    // Pass 1: if 1-ply (spatialK1 == 0) or k1-pruned 2-ply (spatialK1 > 0), score all unique
+    // out-of-TB ply-1 cells in a single batched forward pass.
+    if (opts.spatialK1 >= 0) {
+      sp.resetBatch();
+      sp.cellToSlot.assign(static_cast<size_t>(nCells), -1);
+      for (int i = 0; i < nCells; ++i) {
+        if (meta.inTb[i] || exactTerminalCell[i]) {
+          continue;
+        }
+        const detail::RtCellGeom &u = scratch.cells[i];
+        const int nl = curLines + static_cast<int>(u.lc);
+        if (nl >= termL && terminalTb == nullptr) {
+          continue;
+        }
+        sp.cellToSlot[static_cast<size_t>(i)] = sp.internLeaf(u.afterRows, nl);
+      }
+      const int nOut1 = static_cast<int>(sp.batchNls.size());
+      if (nOut1 > 0) {
+        sp.batchOut.resize(static_cast<size_t>(nOut1) * static_cast<size_t>(vpb));
+        spatialNet->evalBatch(sp.batchRows.data(), sp.batchNls.data(), nOut1, sp.batchOut.data(),
+                              sp.netScratch);
+      }
+      for (int i = 0; i < nCells; ++i) {
+        if (meta.inTb[i]) {
+          continue;
+        }
+        const int slot = sp.cellToSlot[static_cast<size_t>(i)];
+        if (slot < 0) {
+          continue;
+        }
+        const detail::RtCellGeom &u = scratch.cells[i];
+        const double rew = fhRewardAtLines18Start(curLines, u.lc);
+        const int nl = curLines + static_cast<int>(u.lc);
+        const uint8_t spawnMask = sp.leafCanSpawnMask[static_cast<size_t>(slot)];
+        const float *outRow =
+            sp.batchOut.data() + static_cast<size_t>(slot) * static_cast<size_t>(vpb);
+        double *qc = ws.q(i);
+        for (int n = nLo; n <= nHi; ++n) {
+          const bool canSpawn = ((spawnMask >> n) & 1U) != 0U;
+          const bool applyMargin = meta.anyTbGroundedForPiece[n];
+          for (int kb = 0; kb < K; ++kb) {
+            if (((u.bucketMask >> kb) & 1U) == 0U) {
+              continue;
+            }
+            const int o = rtValueIndex(n, kb, K);
+            double cont = canSpawn ? spatialValToPts(outRow[o], nl, applyMargin) : 0.0;
+            if (meta.usePly2HybridPath && scratch.ply2[i][n][kb].anyInTb) {
+              cont = std::max(cont, scratch.ply2[i][n][kb].bestTbOnly);
+            }
+            qc[o] = rew + cont;
+          }
+        }
+      }
+    }
+
+    // Pass 2 (optional): 2-ply batched spatial lookahead (k1-pruned when spatialK1 > 0, or
+    // unpruned when spatialK1 < 0) collecting and deduplicating all unique out-of-TB ply-2 leaves
+    // across all expanded (i, n, kb) pairs into a single batched evalBatch call.
+    // Note: under k1-pruned 2-ply, unexpanded cells retain their calibrated Pass-1 1-ply spatial Q
+    // (never writing -1e15 sentinels that would corrupt RT phantom averages across n in 0..6).
+    if (opts.spatialK1 != 0) {
+      sp.expanded.clear();
+      if (opts.spatialK1 < 0) {
+        for (int i = 0; i < nCells; ++i) {
+          if (meta.inTb[i] || exactTerminalCell[i]) {
+            continue;
+          }
+          const detail::RtCellGeom &u = scratch.cells[i];
+          const int nl = curLines + static_cast<int>(u.lc);
+          if (nl >= termL && terminalTb == nullptr) {
+            continue;
+          }
+          for (int n = nLo; n <= nHi; ++n) {
+            for (int kb = 0; kb < K; ++kb) {
+              if (((u.bucketMask >> kb) & 1U) != 0U) {
+                sp.expanded.push_back({i, n, kb});
+              }
+            }
+          }
+        }
+      } else {
+        struct Cand {
+          double q1;
+          int cellIdx;
+        };
+        Cand cands[DAS_MAX_LOCK_MOVES];
+        for (int n = nLo; n <= nHi; ++n) {
+          for (int kb = 0; kb < K; ++kb) {
+            int cnt = 0;
+            const int o = rtValueIndex(n, kb, K);
+            for (int i = 0; i < nCells; ++i) {
+              if (meta.inTb[i] || exactTerminalCell[i]) {
+                continue;
+              }
+              const detail::RtCellGeom &u = scratch.cells[i];
+              if (((u.bucketMask >> kb) & 1U) == 0U) {
+                continue;
+              }
+              const int nl = curLines + static_cast<int>(u.lc);
+              if (nl >= termL && terminalTb == nullptr) {
+                continue;
+              }
+              cands[cnt++] = {ws.q(i)[o], i};
+            }
+            const int keep = std::min(cnt, opts.spatialK1);
+            auto cmpCand = [](const Cand &a, const Cand &b) noexcept {
+              return (a.q1 != b.q1) ? (a.q1 > b.q1) : (a.cellIdx < b.cellIdx);
+            };
+            if (keep < cnt) {
+              std::partial_sort(cands, cands + keep, cands + cnt, cmpCand);
+            } else {
+              std::sort(cands, cands + cnt, cmpCand);
+            }
+            for (int c = 0; c < keep; ++c) {
+              sp.expanded.push_back({cands[c].cellIdx, n, kb});
+            }
+          }
+        }
+      }
+
+      if (!sp.expanded.empty()) {
+        sp.resetBatch();
+        sp.expBestQ.assign(sp.expanded.size(), -std::numeric_limits<double>::infinity());
+        sp.expHasMove.assign(sp.expanded.size(), 0U);
+        DasMoveList pl2;
+        uint16_t after2[BOARD_ROWS];
+        float tbRow2[MAX_RT_VALUES_PER_BOARD];
+
+        for (size_t ei = 0; ei < sp.expanded.size(); ++ei) {
+          const auto &ek = sp.expanded[ei];
+          const detail::RtCellGeom &u = scratch.cells[ek.cellIdx];
+          const int nl = curLines + static_cast<int>(u.lc);
+          const Board20 bAfter = Board20::fromRows(u.afterRows);
+          const int repDas = dasBucketRepresentativeCharge(ek.kb, K);
+          tables.searchMoves(bAfter, ek.nextPiece, DasStartState::spawn(ek.nextPiece, repDas), pl2);
+          if (pl2.count == 0) {
+            continue;
+          }
+          sp.expHasMove[ei] = 1U;
+          const bool applyMargin = meta.anyTbGroundedForPiece[ek.nextPiece];
+          for (int mi = 0; mi < pl2.count; ++mi) {
+            const DasLockMove &m = pl2.data[mi];
+            const uint8_t lc2 = applyPlacement20(bAfter, ek.nextPiece, m.rot, m.x, m.y, after2);
+            const double rew2 = fhRewardAtLines18Start(nl, lc2);
+            const int nl2 = nl + static_cast<int>(lc2);
+            const int k2 = dasChargeToBucket(m.dasChargeAfter, K);
+            const int sr = (lc2 == 0)
+                               ? std::max(0, std::min(static_cast<int>(bAfter.topNonEmptyRow),
+                                                      static_cast<int>(m.y)))
+                               : 0;
+            BoardKey key2{};
+            const bool fits2 = encodeBoardKey(after2, key2, sr);
+            bool exactTerm2 = false;
+            if (sc.lookupExact(nl2, fits2, key2, tbRow2, exactTerm2)) {
+              double evTb = 0.0;
+              if (!exactTerm2) {
+                for (int p3 = 0; p3 < NUM_PIECES; ++p3) {
+                  evTb += pieceTransitionProb(opts.rngMode, ek.nextPiece, p3)
+                          * static_cast<double>(tbRow2[rtValueIndex(p3, k2, K)]);
+                }
+              }
+              const double q2 = rew2 + evTb;
+              if (q2 > sp.expBestQ[ei]) {
+                sp.expBestQ[ei] = q2;
+              }
+            } else if (nl2 >= termL && terminalTb == nullptr) {
+              if (rew2 > sp.expBestQ[ei]) {
+                sp.expBestQ[ei] = rew2;
+              }
+            } else {
+              const int leafIdx = sp.internLeaf(after2, nl2);
+              sp.leafRefs.push_back(
+                  {static_cast<int>(ei), leafIdx, ek.nextPiece, k2, nl2, rew2, applyMargin});
+            }
+          }
+        }
+
+        const int nLeaf = static_cast<int>(sp.batchNls.size());
+        if (nLeaf > 0) {
+          sp.batchOut.resize(static_cast<size_t>(nLeaf) * static_cast<size_t>(vpb));
+          spatialNet->evalBatch(sp.batchRows.data(), sp.batchNls.data(), nLeaf, sp.batchOut.data(),
+                                sp.netScratch);
+          for (const auto &ref : sp.leafRefs) {
+            const float *leafOut =
+                sp.batchOut.data() + static_cast<size_t>(ref.leafIdx) * static_cast<size_t>(vpb);
+            const uint8_t spawnMask = sp.leafCanSpawnMask[static_cast<size_t>(ref.leafIdx)];
+            double ev3 = 0.0;
+            for (int p3 = 0; p3 < NUM_PIECES; ++p3) {
+              if (((spawnMask >> p3) & 1U) == 0U) {
+                continue;
+              }
+              ev3 += pieceTransitionProb(opts.rngMode, ref.nextPiece, p3)
+                     * spatialValToPts(leafOut[rtValueIndex(p3, ref.k2, K)], ref.nl2,
+                                       ref.applyMargin);
+            }
+            const double q2 = ref.rew2 + ev3;
+            if (q2 > sp.expBestQ[static_cast<size_t>(ref.expIdx)]) {
+              sp.expBestQ[static_cast<size_t>(ref.expIdx)] = q2;
+            }
+          }
+        }
+
+        for (size_t ei = 0; ei < sp.expanded.size(); ++ei) {
+          const auto &ek = sp.expanded[ei];
+          const double rew1 = fhRewardAtLines18Start(curLines, scratch.cells[ek.cellIdx].lc);
+          double cont2 = (sp.expHasMove[ei] != 0U) ? std::max(0.0, sp.expBestQ[ei]) : 0.0;
+          if (meta.usePly2HybridPath && scratch.ply2[ek.cellIdx][ek.nextPiece][ek.kb].anyInTb) {
+            cont2 = std::max(cont2, scratch.ply2[ek.cellIdx][ek.nextPiece][ek.kb].bestTbOnly);
+          }
+          ws.q(ek.cellIdx)[rtValueIndex(ek.nextPiece, ek.kb, K)] = rew1 + cont2;
+        }
+      }
+    }
+
+    return detail::finalizeRtMoveChoice(
+        state, curPieceIdx, nextPieceIdx, K, zeroRt, ws, scratch.cells, meta.inTb, nullptr,
+        !meta.isGroundedForPiece(nextPieceIdx), /*usedPly3=*/false, opts, bc, meta.anyInTbOverall);
   }
 
   const double tieEps = 1e-9;

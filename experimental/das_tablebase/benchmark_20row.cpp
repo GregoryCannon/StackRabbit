@@ -11,6 +11,7 @@
 #include "das_engine_20row.hpp"
 #include "eval_adapter.hpp"
 #include "nnue_20row.hpp"
+#include "spatial_net_20row.hpp"
 #include "tablebase_io_20row.hpp"
 #include "tbnn_precompute_adapter.hpp"
 
@@ -37,6 +38,8 @@ namespace {
 constexpr int FULL18_TRANS_WINDOW_LO = 120;
 constexpr int FULL18_TRANSITION_LINES = 130;
 constexpr int FULL18_TRANS_WINDOW_HI = 140;
+constexpr int FULL18_ENDGAME_200 = 200;
+constexpr int FULL18_ENDGAME_210 = 210;
 constexpr int FULL18_ENDGAME_LO = 220;
 constexpr int FULL18_KILLSCREEN_LINES = 230;
 
@@ -97,12 +100,18 @@ struct BenchConfig {
   std::string nnFhL18Path;
   std::string tbFhL19Path;
   std::string nnFhL19Path;
+  std::string nnFhSpatialPath;
+  std::string nnFhSpatialL19Path;
   double gamma = 0.995;
   das::DiscountMode discountMode = das::DiscountMode::PerPiece;
   double outMargin = 0.25;
   bool hasOutMargin = false;
   double outMarginFh = 0.04;
   bool hasOutMarginFh = false;
+  double spatialMarginFh = 0.0;
+  bool hasSpatialMarginFh = false;
+  int spatialK1 = 0;
+  bool hasSpatialK1 = false;
   int outPly = 2;
   bool hasOutPly = false;
   int outTopK = das::NN_DEFAULT_3PLY_TOPK;
@@ -128,6 +137,7 @@ struct BenchConfig {
   int allOutPly3BeamK1 = 0;
   int allOutPly3BeamK2 = 0;
   bool hasAllOutPly3 = false;
+  bool startRtAnchor = false;
 
   std::string dumpGamesPath;
 };
@@ -145,6 +155,7 @@ struct RegimeModel {
   das::IndexedFhDasTablebase fhTb;
   das::TinyDasNet nn;
   das::TinyDasNet nnFh;
+  das::SpatialNet20 spatialFh;
   double gamma = 0.995;
   das::DiscountMode discountMode = das::DiscountMode::PerPiece;
   double statEmptyVal = 0.0;
@@ -215,9 +226,12 @@ struct GameOutcome {
   uint64_t scoreAt120 = 0;
   uint64_t scoreAt130 = 0;
   uint64_t scoreAt140 = 0;
+  uint64_t scoreAt200 = 0;
   uint64_t scoreAt220 = 0;
   uint64_t scoreAt230 = 0;
   double normTetris = 0.0;
+  double empPerLine975 = 0.0;
+  double endDiscPow975 = 0.0;
   uint64_t tbHits = 0;
   uint64_t allOutMoves = 0;
   uint64_t ply3Moves = 0;
@@ -298,6 +312,7 @@ struct GameSimSlot {
   int curP = 0;
   int nextP = 0;
   int dasCharge = 0;
+  double discPow975 = 1.0;
   bool done = false;
   GameOutcome out{};
 };
@@ -317,7 +332,14 @@ void initGameSlot(GameSimSlot &gs, const BenchConfig &cfg, const das::BackendCon
   gs.curLevel = startLevel;
   gs.curP = gs.rng.sampleOpeningPiece(cfg.rngMode);
   gs.nextP = gs.rng.sampleNextPiece(cfg.rngMode, gs.curP);
-  gs.dasCharge = (cfg.inputSpeed == das::InputSpeed::Hz30 || !cfg.useDas) ? -1 : 0;
+  if (cfg.inputSpeed == das::InputSpeed::Hz30 || !cfg.useDas) {
+    gs.dasCharge = -1;
+  } else if (cfg.startRtAnchor) {
+    gs.dasCharge = das::dasBucketRepresentativeCharge(1, 2);
+  } else {
+    gs.dasCharge = 0;
+  }
+  gs.discPow975 = 1.0;
   gs.done = false;
   gs.out = GameOutcome{};
 }
@@ -350,6 +372,7 @@ void advanceGameUntil(GameSimSlot &gs, int stopAtGameLines, const BenchConfig &c
       r.fhTb = m->fhTbPtr();
       r.nn = m->nnPtr();
       r.nnFh = m->nnFh.isLoaded() ? &m->nnFh : nullptr;
+      r.spatialFh = m->spatialFh.isLoaded() ? &m->spatialFh : nullptr;
       r.gamma = m->gamma;
       r.discountMode = m->discountMode;
       r.statEmptyVal = m->statEmptyVal;
@@ -370,6 +393,8 @@ void advanceGameUntil(GameSimSlot &gs, int stopAtGameLines, const BenchConfig &c
   engineCfg.outMargin = cfg.outMargin;
   engineCfg.outMarginFh =
       cfg.hasOutMarginFh ? cfg.outMarginFh : (cfg.hasOutMargin ? cfg.outMargin : 0.04);
+  engineCfg.spatialMarginFh = cfg.spatialMarginFh;
+  engineCfg.spatialK1 = cfg.spatialK1;
   engineCfg.outCfg = outCfg;
   engineCfg.rngMode = cfg.rngMode;
   engineCfg.aggro = cfg.aggro;
@@ -379,6 +404,8 @@ void advanceGameUntil(GameSimSlot &gs, int stopAtGameLines, const BenchConfig &c
   engineCfg.transBlendMode = cfg.transBlendMode;
   engineCfg.fhMinLine = cfg.hasFhMinLine ? cfg.fhMinLine : 0;
 
+  const das::StepDiscountTable20 disc975 =
+      das::StepDiscountTable20::make(0.975, das::DiscountMode::PerLine);
   auto &rng = gs.rng;
   auto &st = gs.st;
   auto &b20 = gs.b20;
@@ -479,7 +506,9 @@ void advanceGameUntil(GameSimSlot &gs, int stopAtGameLines, const BenchConfig &c
       out.sumMaxHeight += static_cast<uint64_t>(boardMaxHeight(das::gameStateToBoard20(st)));
       engineCfg.dasCharge = dasCharge;
       engineCfg.reactionTime =
-          (cfg.agent == AgentKind::TbNn || out.pieces == 0) ? 0 : cfg.reactionTime;
+          (cfg.agent == AgentKind::TbNn || (!cfg.startRtAnchor && out.pieces == 0))
+              ? 0
+              : cfg.reactionTime;
       const int gameLines = startLines + out.lines;
       const das::UnifiedMoveResult um =
           das::chooseUnifiedDasMove(st, curP, nextP, engineModels, engineCfg, rtWs, bc);
@@ -545,6 +574,9 @@ void advanceGameUntil(GameSimSlot &gs, int stopAtGameLines, const BenchConfig &c
         }
       }
       if (isNonStationary) {
+        if (prevGameLines < FULL18_ENDGAME_200 && newGameLines >= FULL18_ENDGAME_200) {
+          out.scoreAt200 = out.score;
+        }
         if (prevGameLines < FULL18_ENDGAME_LO && newGameLines >= FULL18_ENDGAME_LO) {
           out.scoreAt220 = out.score;
         }
@@ -553,10 +585,12 @@ void advanceGameUntil(GameSimSlot &gs, int stopAtGameLines, const BenchConfig &c
           out.linesAt230 = newGameLines;
         }
       }
+      out.empPerLine975 += gs.discPow975 * das::REWARD_NORM_TETRIS[cleared];
       out.normTetris += das::REWARD_NORM_TETRIS[cleared];
       if (cleared == 4)
         out.tetrisCount++;
     }
+    gs.discPow975 *= disc975.f[(cleared >= 0 && cleared <= 4) ? cleared : 0];
     out.pieces++;
     curP = nextP;
     nextP = rng.sampleNextPiece(cfg.rngMode, curP);
@@ -584,11 +618,14 @@ GameOutcome finalizeGameSlot(GameSimSlot &gs, const BenchConfig &cfg) {
       out.scoreAt140 = out.score;
   }
   if (isNonStationary) {
+    if (finalGameLines < FULL18_ENDGAME_200)
+      out.scoreAt200 = out.score;
     if (finalGameLines < FULL18_ENDGAME_LO)
       out.scoreAt220 = out.score;
     if (finalGameLines < FULL18_KILLSCREEN_LINES)
       out.scoreAt230 = out.score;
   }
+  out.endDiscPow975 = out.toppedOut ? 0.0 : gs.discPow975;
   out.reached120 = (cfg.mode == BenchMode::Full18) && (finalGameLines >= FULL18_TRANS_WINDOW_LO);
   out.reachedTransition = (cfg.mode == BenchMode::Full18 || cfg.mode == BenchMode::L18)
                           && (out.lines >= FULL18_TRANSITION_LINES);
@@ -1038,6 +1075,144 @@ bool writeGamesCsv(const std::string &path, uint64_t baseSeed,
   return true;
 }
 
+void printDualBucketRtOodProbes(const char *tag, const RegimeModel &model) {
+  if (!model.rtTb.isLoaded() || !model.nn.isLoaded() || model.nn.isFiniteHorizon()) {
+    return;
+  }
+  const int K = model.rtTb.numDasBuckets();
+  if (K != 2 || model.nn.outDim != das::NUM_PIECES * 2) {
+    return;
+  }
+  auto makeClean = [](int h) {
+    std::array<uint16_t, das::BOARD_ROWS> rows{};
+    for (int r = das::BOARD_ROWS - h; r < das::BOARD_ROWS; ++r) {
+      rows[static_cast<size_t>(r)] = 0x3FEU; // 9 cols filled, col 9 well open
+    }
+    return rows;
+  };
+  auto makeHoled = [](int h, int holeCount) {
+    std::array<uint16_t, das::BOARD_ROWS> rows{};
+    const uint16_t mask9 = 0x3FEU;
+    for (int r = das::BOARD_ROWS - h; r < das::BOARD_ROWS; ++r) {
+      rows[static_cast<size_t>(r)] = mask9;
+    }
+    for (int k = 0; k < holeCount && k < h - 1; ++k) {
+      const int r = das::BOARD_ROWS - 1 - k;
+      const int c = (k * 3) % 8;
+      rows[static_cast<size_t>(r)] &= static_cast<uint16_t>(~(1U << (9 - c)));
+    }
+    return rows;
+  };
+  auto makeSpire = []() {
+    std::array<uint16_t, das::BOARD_ROWS> rows{};
+    for (int r = 2; r < das::BOARD_ROWS; ++r) {
+      rows[static_cast<size_t>(r)] = 0x070U; // center spire H=18
+    }
+    return rows;
+  };
+  struct Probe {
+    const char *name;
+    std::array<uint16_t, das::BOARD_ROWS> rows;
+  };
+  const std::array<Probe, 7> probes = {{
+      {"empty", {}},
+      {"clean_H8", makeClean(8)},
+      {"clean_H12", makeClean(12)},
+      {"clean_H14", makeClean(14)},
+      {"clean_H16", makeClean(16)},
+      {"3hole_H12", makeHoled(12, 3)},
+      {"spire_H18", makeSpire()},
+  }};
+  for (int kb = 1; kb >= 0; --kb) {
+    printf("OOD probes [%s, dasBucket=%d]:", tag, kb);
+    for (const auto &p : probes) {
+      float nnRow[das::MAX_RT_VALUES_PER_BOARD] = {};
+      das::evalNnRtRow(model.nn, p.rows.data(), K, nnRow);
+      double acc = 0.0;
+      for (int c = 0; c < das::NUM_PIECES; ++c) {
+        acc += das::openingPieceProb(model.nn.rngMode, c)
+               * static_cast<double>(nnRow[das::rtValueIndex(c, kb, K)]);
+      }
+      printf(" %s=%.4f", p.name, acc);
+    }
+    printf("\n");
+  }
+}
+
+const char *deathDecadeBinName(bool toppedOut, int finalGameLines) noexcept {
+  if (!toppedOut) {
+    return "alive";
+  }
+  if (finalGameLines < FULL18_TRANS_WINDOW_LO) {
+    return "0-119";
+  }
+  if (finalGameLines < FULL18_TRANSITION_LINES) {
+    return "120-129";
+  }
+  if (finalGameLines < FULL18_ENDGAME_200) {
+    return "130-199";
+  }
+  if (finalGameLines < FULL18_ENDGAME_210) {
+    return "200-209";
+  }
+  if (finalGameLines < FULL18_ENDGAME_LO) {
+    return "210-219";
+  }
+  if (finalGameLines < FULL18_KILLSCREEN_LINES) {
+    return "220-229";
+  }
+  return "230+";
+}
+
+bool writeNbGamesCsv(const std::string &path, uint64_t baseSeed, int startLines,
+                     const std::vector<GameOutcome> &outcomes) {
+  if (path.empty()) {
+    return true;
+  }
+  const std::string tmpPath = path + ".tmp";
+  FILE *f = std::fopen(tmpPath.c_str(), "wb");
+  if (f == nullptr) {
+    fprintf(stderr, "Error: failed to open --dump-games output '%s' for writing\n",
+            tmpPath.c_str());
+    return false;
+  }
+  bool ok = (std::fprintf(f, "game_idx,seed,score,lines,pieces,tetris_lines,reached_goal,"
+                             "topped_out,score_at_200,score_at_220,death_bin,emp975,end_disc975\n")
+             > 0);
+  for (size_t g = 0; ok && g < outcomes.size(); ++g) {
+    const uint64_t gameSeed = baseSeed + static_cast<uint64_t>(g) * 1009ULL;
+    const auto &o = outcomes[g];
+    const int finalGameLines = startLines + o.lines;
+    ok = (std::fprintf(f, "%zu,%llu,%llu,%d,%d,%d,%d,%d,%llu,%llu,%s,%.6f,%.6f\n", g,
+                       static_cast<unsigned long long>(gameSeed),
+                       static_cast<unsigned long long>(o.score), o.lines, o.pieces,
+                       o.tetrisCount * 4, o.reachedGoal ? 1 : 0, o.toppedOut ? 1 : 0,
+                       static_cast<unsigned long long>(o.scoreAt200),
+                       static_cast<unsigned long long>(o.scoreAt220),
+                       deathDecadeBinName(o.toppedOut, finalGameLines), o.empPerLine975,
+                       o.endDiscPow975)
+          > 0);
+  }
+  if (std::fflush(f) != 0) {
+    ok = false;
+  }
+  if (std::fclose(f) != 0) {
+    ok = false;
+  }
+  if (!ok) {
+    std::remove(tmpPath.c_str());
+    fprintf(stderr, "Error: failed writing --dump-games CSV '%s'\n", path.c_str());
+    return false;
+  }
+  if (std::rename(tmpPath.c_str(), path.c_str()) != 0) {
+    std::remove(tmpPath.c_str());
+    fprintf(stderr, "Error: failed renaming temp CSV '%s' -> '%s'\n", tmpPath.c_str(),
+            path.c_str());
+    return false;
+  }
+  return true;
+}
+
 struct CsvGameRow {
   uint64_t score = 0;
   int lines = 0;
@@ -1395,6 +1570,7 @@ int runNnbBenchmark(const BenchConfig &cfg) {
 } // namespace
 
 int main(int argc, char **argv) {
+  das::pinAccelerateSingleThread();
   using namespace das::cli;
 
   BenchConfig cfg;
@@ -1426,14 +1602,19 @@ int main(int argc, char **argv) {
           "[--nn-fh-l18=PATH] [--tb-fh-l19=PATH] [--nn-fh-l19=PATH] (NB dual full18)\n"
           "  --gamma=F --discount-mode=piece|line --out-margin=F|inf [--out-margin-fh=F|inf "
           "(SRNNF002/SRNNF001 margin, default 0.04)]\n"
+          "  --nn-fh-spatial=PATH / --nn-fh-spatial-l19=PATH  SRSPN001 triggered spatial FH net\n"
+          "  --spatial-margin-fh=F --spatial-k1=-1|0|1..64    Spatial FH margin (36k units) & tier\n"
           "  --out-ply=1|2|3 --out-topk=N --out-ply3-mode=always|allout|risk "
           "--out-ply3-min-h=0..21 --out-ply3-min-holes=0..200 (NB)\n"
           "  --trans-blend-start=0..128 --trans-blend-mode=full|fast2 --fh-min-line=N (NB)\n"
           "  --allout-ply2-top-k=K|all  2-ply expectimax on NNB allOut turns (0=off)\n"
           "  --allout-ply3-beam=K1xK2   Selective 3-ply beam on NNB allOut double-misses "
           "(0x0=off; 1<=K1<=%d, 1<=K2<=%d)\n"
+          "  --start-rt-anchor          Align move 0 to dasBucket=1 (repDas=15) & rt=cfg.rt\n"
+          "                             (NB tbnn-precompute only; matches SRTBV004 emptyBoardValue)\n"
           "  --dump-games=PATH          Write per-game CSV (game_idx,seed,score,lines,pieces,"
-          "tetris_lines,reached_goal,topped_out)\n",
+          "tetris_lines,reached_goal,topped_out[,score_at_200,score_at_220,death_bin,emp975,"
+          "end_disc975])\n",
           argv[0], das::MAX_PLY3_BEAM_K1, das::MAX_PLY3_BEAM_K2);
       return 0;
     }
@@ -1546,7 +1727,10 @@ int main(int argc, char **argv) {
         || tryPathFlag("--tb-fh-l18=", "--tb-fh-l18", cfg.tbFhL18Path, pathFlagErr)
         || tryPathFlag("--nn-fh-l18=", "--nn-fh-l18", cfg.nnFhL18Path, pathFlagErr)
         || tryPathFlag("--tb-fh-l19=", "--tb-fh-l19", cfg.tbFhL19Path, pathFlagErr)
-        || tryPathFlag("--nn-fh-l19=", "--nn-fh-l19", cfg.nnFhL19Path, pathFlagErr)) {
+        || tryPathFlag("--nn-fh-l19=", "--nn-fh-l19", cfg.nnFhL19Path, pathFlagErr)
+        || tryPathFlag("--nn-fh-spatial=", "--nn-fh-spatial", cfg.nnFhSpatialPath, pathFlagErr)
+        || tryPathFlag("--nn-fh-spatial-l19=", "--nn-fh-spatial-l19", cfg.nnFhSpatialL19Path,
+                       pathFlagErr)) {
       if (pathFlagErr) {
         return 1;
       }
@@ -1876,6 +2060,37 @@ int main(int argc, char **argv) {
       cfg.hasTbNnFlag = true;
       continue;
     }
+    if (tryPrefix(arg, "--spatial-margin-fh=", val)) {
+      if (!markUniqueFlag(seenFlags, "--spatial-margin-fh")) {
+        return 1;
+      }
+      if (!parseStrictDouble(val, cfg.spatialMarginFh) || cfg.spatialMarginFh < 0.0) {
+        fprintf(stderr, "Error: invalid --spatial-margin-fh (expected finite >= 0)\n");
+        return 1;
+      }
+      cfg.hasSpatialMarginFh = true;
+      cfg.hasTbNnFlag = true;
+      continue;
+    }
+    if (tryPrefix(arg, "--spatial-k1=", val)) {
+      if (!markUniqueFlag(seenFlags, "--spatial-k1")) {
+        return 1;
+      }
+      if (!parseStrictInt(val, cfg.spatialK1) || cfg.spatialK1 < -1 || cfg.spatialK1 > 64) {
+        fprintf(stderr, "Error: invalid --spatial-k1 (expected -1..64)\n");
+        return 1;
+      }
+      cfg.hasSpatialK1 = true;
+      cfg.hasTbNnFlag = true;
+      continue;
+    }
+    if (arg == "--start-rt-anchor") {
+      if (!markUniqueFlag(seenFlags, "--start-rt-anchor")) {
+        return 1;
+      }
+      cfg.startRtAnchor = true;
+      continue;
+    }
     if (tryPrefix(arg, "--dump-games=", val)) {
       if (!markUniqueFlag(seenFlags, "--dump-games")) {
         return 1;
@@ -1974,8 +2189,11 @@ int main(int argc, char **argv) {
     cfg.playMode = *detectedMode;
   }
 
-  const bool hasSingleModel =
-      !cfg.tbPath.empty() || !cfg.nnPath.empty() || !cfg.tbFhPath.empty() || !cfg.nnFhPath.empty();
+  const bool hasSingleModel = !cfg.tbPath.empty()
+                              || !cfg.nnPath.empty()
+                              || !cfg.tbFhPath.empty()
+                              || !cfg.nnFhPath.empty()
+                              || !cfg.nnFhSpatialPath.empty();
   const bool hasDualModel = !cfg.tbL18Path.empty()
                             || !cfg.nnL18Path.empty()
                             || !cfg.tbL19Path.empty()
@@ -1983,7 +2201,8 @@ int main(int argc, char **argv) {
                             || !cfg.tbFhL18Path.empty()
                             || !cfg.nnFhL18Path.empty()
                             || !cfg.tbFhL19Path.empty()
-                            || !cfg.nnFhL19Path.empty();
+                            || !cfg.nnFhL19Path.empty()
+                            || !cfg.nnFhSpatialL19Path.empty();
 
   if (cfg.playMode == das::PlayMode::NoNextBox) {
     if (cfg.hasInputSpeed && cfg.inputSpeed != das::InputSpeed::Hz10) {
@@ -2015,10 +2234,16 @@ int main(int argc, char **argv) {
         || cfg.hasOutPly3RiskThresh
         || cfg.hasTransBlendStart
         || cfg.hasTransBlendMode
-        || cfg.hasFhMinLine) {
+        || cfg.hasFhMinLine
+        || cfg.startRtAnchor
+        || !cfg.nnFhSpatialPath.empty()
+        || !cfg.nnFhSpatialL19Path.empty()
+        || cfg.hasSpatialMarginFh
+        || cfg.hasSpatialK1) {
       fprintf(stderr, "Error: Next-Box-only flags (--rt/--das/--playouts/--tb-l18/--tb-l19/--tb-fh/"
-                      "--nn-fh/--out-margin-fh/--out-ply/--out-topk/--out-ply3-*/--trans-blend-*/"
-                      "--fh-min-line) are not supported with --play-mode=nnb\n");
+                      "--nn-fh/--nn-fh-spatial*/--out-margin-fh/--spatial-margin-fh/--spatial-k1/"
+                      "--out-ply/--out-topk/--out-ply3-*/--trans-blend-*/--fh-min-line/"
+                      "--start-rt-anchor) are not supported with --play-mode=nnb\n");
       return 1;
     }
     if (cfg.agent == AgentKind::Eval1Ply) {
@@ -2368,6 +2593,88 @@ int main(int argc, char **argv) {
     models = {&modelSingle, &modelSingle};
   }
   cfg.inputSpeed = speedResolver.resolvedOrDefault();
+  if ((cfg.hasSpatialMarginFh || cfg.hasSpatialK1)
+      && cfg.nnFhSpatialPath.empty()
+      && cfg.nnFhSpatialL19Path.empty()) {
+    fprintf(stderr, "Error: --spatial-margin-fh/--spatial-k1 require --nn-fh-spatial or "
+                    "--nn-fh-spatial-l19\n");
+    return 1;
+  }
+  if (cfg.startRtAnchor) {
+    if (cfg.agent != AgentKind::TbNnPrecompute || !cfg.useDas
+        || cfg.inputSpeed == das::InputSpeed::Hz30) {
+      fprintf(stderr,
+              "Error: --start-rt-anchor requires --agent=tbnn-precompute with 10hz --das=1\n");
+      return 1;
+    }
+    if ((models.l18 != nullptr && models.l18->tb.isLoaded())
+        || (models.l19Plus != nullptr && models.l19Plus->tb.isLoaded())) {
+      fprintf(stderr, "Error: --start-rt-anchor requires SRTBV004 (not 0-frame SRTBV003)\n");
+      return 1;
+    }
+    if ((models.l18 != nullptr && models.l18->rtTb.isLoaded()
+         && models.l18->rtTb.numDasBuckets() != 2)
+        || (models.l19Plus != nullptr && models.l19Plus->rtTb.isLoaded()
+            && models.l19Plus->rtTb.numDasBuckets() != 2)) {
+      fprintf(stderr, "Error: --start-rt-anchor requires K=2 SRTBV004 tablebases\n");
+      return 1;
+    }
+  }
+  if (!cfg.nnFhSpatialPath.empty()) {
+    std::string spErr;
+    if (hasDualModel) {
+      fprintf(stderr, "Error: use --nn-fh-spatial-l19 with dual full18 models\n");
+      return 1;
+    }
+    if (!modelSingle.fhTb.isLoaded()) {
+      fprintf(stderr, "Error: --nn-fh-spatial requires an SRTBS001 --tb-fh\n");
+      return 1;
+    }
+    if (!modelSingle.spatialFh.load(cfg.nnFhSpatialPath, &spErr)) {
+      fprintf(stderr, "Error loading --nn-fh-spatial: %s\n", spErr.c_str());
+      return 1;
+    }
+    if (!modelSingle.spatialFh.isFiniteHorizon() || !modelSingle.spatialFh.supportsDasK2()
+        || modelSingle.fhTb.numDasBuckets() != 2
+        || modelSingle.spatialFh.minLines() > modelSingle.fhTb.minLines()
+        || modelSingle.spatialFh.terminalLines() != modelSingle.fhTb.terminalLines()) {
+      fprintf(stderr, "Error: --nn-fh-spatial metadata incompatible with SRTBS001 --tb-fh\n");
+      return 1;
+    }
+    printf("Loaded spatial FH net: %s (spatialMarginFh=%.4f, spatialK1=%d, "
+           "VECLIB_MAXIMUM_THREADS=%s)\n",
+           cfg.nnFhSpatialPath.c_str(), cfg.spatialMarginFh, cfg.spatialK1,
+           std::getenv("VECLIB_MAXIMUM_THREADS") ? std::getenv("VECLIB_MAXIMUM_THREADS") : "unset");
+  }
+  if (!cfg.nnFhSpatialL19Path.empty()) {
+    std::string spErr;
+    if (!hasDualModel || !modelL19.fhTb.isLoaded()) {
+      fprintf(stderr, "Error: --nn-fh-spatial-l19 requires dual full18 with --tb-fh-l19\n");
+      return 1;
+    }
+    if (!modelL19.spatialFh.load(cfg.nnFhSpatialL19Path, &spErr)) {
+      fprintf(stderr, "Error loading --nn-fh-spatial-l19: %s\n", spErr.c_str());
+      return 1;
+    }
+    if (!modelL19.spatialFh.isFiniteHorizon() || !modelL19.spatialFh.supportsDasK2()
+        || modelL19.fhTb.numDasBuckets() != 2
+        || modelL19.spatialFh.minLines() > modelL19.fhTb.minLines()
+        || modelL19.spatialFh.terminalLines() != modelL19.fhTb.terminalLines()) {
+      fprintf(stderr,
+              "Error: --nn-fh-spatial-l19 metadata incompatible with SRTBS001 --tb-fh-l19\n");
+      return 1;
+    }
+    printf("Loaded L19 spatial FH net: %s (spatialMarginFh=%.4f, spatialK1=%d, "
+           "VECLIB_MAXIMUM_THREADS=%s)\n",
+           cfg.nnFhSpatialL19Path.c_str(), cfg.spatialMarginFh, cfg.spatialK1,
+           std::getenv("VECLIB_MAXIMUM_THREADS") ? std::getenv("VECLIB_MAXIMUM_THREADS") : "unset");
+  }
+  if (hasDualModel) {
+    printDualBucketRtOodProbes("l18", modelL18);
+    printDualBucketRtOodProbes("l19", modelL19);
+  } else {
+    printDualBucketRtOodProbes(modeName(cfg.mode), modelSingle);
+  }
   if (cfg.inputSpeed == das::InputSpeed::Hz30) {
     if (cfg.hasDas && cfg.useDas == 1) {
       fprintf(stderr, "Error: --das=1 is incompatible with 30hz input speed (tap mode)\n");
@@ -2579,8 +2886,9 @@ int main(int argc, char **argv) {
   const double elapsed =
       std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
 
-  double sumScore = 0.0, sumScore120 = 0.0, sumScore130 = 0.0, sumScore140 = 0.0, sumScore230 = 0.0,
-         sumNorm = 0.0, sumLines = 0.0, sumPieces = 0.0;
+  double sumScore = 0.0, sumScore120 = 0.0, sumScore130 = 0.0, sumScore140 = 0.0, sumScore200 = 0.0,
+         sumScore220Uncond = 0.0, sumScore230 = 0.0, sumNorm = 0.0, sumEmp975 = 0.0,
+         sumEndDisc975 = 0.0, sumLines = 0.0, sumPieces = 0.0;
   double sumScore220Cond = 0.0, sumDScore220All = 0.0, sumDScore220Surv = 0.0;
   double sumEndLinesKs = 0.0;
   uint64_t totalPieces = 0, totalTbHits = 0, totalAllOut = 0, totalPly3 = 0, totalHeightSum = 0;
@@ -2589,8 +2897,12 @@ int main(int argc, char **argv) {
   int count120 = 0, transCount = 0, count140 = 0, count220 = 0, ksCount = 0, goalCount = 0,
       maxoutCount = 0;
   int deathsLt120 = 0, deaths120to129 = 0, deaths130to139 = 0, deaths140plus = 0;
+  int deaths130to199 = 0, deaths200to209 = 0, deaths210to219 = 0, deaths220to229 = 0,
+      deaths230plus = 0;
   uint64_t sumH120 = 0, sumH130 = 0, sumH140 = 0;
   int cntH120 = 0, cntH130 = 0, cntH140 = 0;
+  const int summaryStartLines =
+      (cfg.mode == BenchMode::L19 || cfg.mode == BenchMode::L19To28) ? 130 : 0;
   std::vector<double> scores;
   scores.reserve(outcomes.size());
 
@@ -2601,8 +2913,12 @@ int main(int argc, char **argv) {
     sumScore120 += static_cast<double>(o.scoreAt120);
     sumScore130 += static_cast<double>(o.scoreAt130);
     sumScore140 += static_cast<double>(o.scoreAt140);
+    sumScore200 += static_cast<double>(o.scoreAt200);
+    sumScore220Uncond += static_cast<double>(o.scoreAt220);
     sumScore230 += static_cast<double>(o.scoreAt230);
     sumNorm += o.normTetris;
+    sumEmp975 += o.empPerLine975;
+    sumEndDisc975 += o.endDiscPow975;
     sumLines += o.lines;
     sumPieces += o.pieces;
     totalPieces += static_cast<uint64_t>(o.pieces);
@@ -2646,30 +2962,51 @@ int main(int argc, char **argv) {
       cntH140++;
     }
     if (o.toppedOut) {
-      if (o.lines < 120)
+      const int dLines = summaryStartLines + o.lines;
+      if (dLines < 120)
         deathsLt120++;
-      else if (o.lines < 130)
+      else if (dLines < 130)
         deaths120to129++;
-      else if (o.lines < 140)
+      else if (dLines < 140)
         deaths130to139++;
       else
         deaths140plus++;
+      if (dLines >= 130 && dLines < 200)
+        deaths130to199++;
+      else if (dLines >= 200 && dLines < 210)
+        deaths200to209++;
+      else if (dLines >= 210 && dLines < 220)
+        deaths210to219++;
+      else if (dLines >= 220 && dLines < 230)
+        deaths220to229++;
+      else if (dLines >= 230)
+        deaths230plus++;
     }
   }
 
   const double n = static_cast<double>(cfg.games);
   const double meanScore = sumScore / n;
   const double meanNorm = sumNorm / n;
+  const double meanEmp975 = sumEmp975 / n;
+  const double meanEndDisc975 = sumEndDisc975 / n;
+  const double renewalDenom = std::max(1e-9, 1.0 - meanEndDisc975);
+  const double meanEmp975Inf = meanEmp975 / renewalDenom;
 
-  double varScoreAcc = 0.0, varNormAcc = 0.0;
+  double varScoreAcc = 0.0, varNormAcc = 0.0, varEmp975Acc = 0.0, varEmp975InfAcc = 0.0;
   for (const auto &o : outcomes) {
     const double ds = static_cast<double>(o.score) - meanScore;
     const double dn = o.normTetris - meanNorm;
+    const double de = o.empPerLine975 - meanEmp975;
+    const double uInf = (o.empPerLine975 - meanEmp975Inf * (1.0 - o.endDiscPow975)) / renewalDenom;
     varScoreAcc += ds * ds;
     varNormAcc += dn * dn;
+    varEmp975Acc += de * de;
+    varEmp975InfAcc += uInf * uInf;
   }
   const double seScore = (cfg.games > 1) ? std::sqrt((varScoreAcc / (n - 1.0)) / n) : 0.0;
   const double seNorm = (cfg.games > 1) ? std::sqrt((varNormAcc / (n - 1.0)) / n) : 0.0;
+  const double seEmp975 = (cfg.games > 1) ? std::sqrt((varEmp975Acc / (n - 1.0)) / n) : 0.0;
+  const double seEmp975Inf = (cfg.games > 1) ? std::sqrt((varEmp975InfAcc / (n - 1.0)) / n) : 0.0;
 
   std::sort(scores.begin(), scores.end());
   const double medScore = percentileSorted(scores, 0.50);
@@ -2747,6 +3084,18 @@ int main(int argc, char **argv) {
          p90Score, maxScore);
   printf("  NormTetris: %.3f +/- %.3f | lines=%.2f pieces=%.1f | TRT=%.1f%% | avgMaxH=%.2f\n",
          meanNorm, seNorm, sumLines / n, sumPieces / n, trtPct, avgMaxH);
+  printf("  Emp975:     raw=%.4f +/- %.4f | inf=%.4f +/- %.4f (meanD=%.4f%s)", meanEmp975,
+         seEmp975, meanEmp975Inf, seEmp975Inf, meanEndDisc975,
+         cfg.startRtAnchor ? ", anchor=RT" : "");
+  if (!hasDualModel
+      && modelSingle.rtTb.isLoaded()
+      && modelSingle.rtTb.emptyBoardValue() > 0.0
+      && modelSingle.discountMode == das::DiscountMode::PerLine
+      && std::abs(modelSingle.gamma - 0.975) < 1e-9) {
+    const double tb0 = modelSingle.rtTb.emptyBoardValue();
+    printf(" | TB(0)=%.4f | diff=%+.4f", tb0, meanEmp975Inf - tb0);
+  }
+  printf("\n");
   auto printEndgameSummary = [&]() {
     const double surv220to230 =
         (count220 > 0) ? (100.0 * static_cast<double>(ksCount) / static_cast<double>(count220))
@@ -2762,15 +3111,25 @@ int main(int argc, char **argv) {
     const std::string dAll = fmtOpt(sumDScore220All, count220, "+%.0f");
     const std::string dSurv = fmtOpt(sumDScore220Surv, ksCount, "+%.0f");
     const std::string endL = fmtOpt(sumEndLinesKs, ksCount, "%.2f");
-    printf("  Endgame:    surv220->230=%d/%d (%.1f%%) | scoreAt220=%s | "
-           "dScore(220->230)=%s (surv:%s) | avgKsEndLines=%s",
-           ksCount, count220, surv220to230, s220.c_str(), dAll.c_str(), dSurv.c_str(),
-           endL.c_str());
+    printf("  Endgame:    surv220->230=%d/%d (%.1f%%) | scoreAt220=%s (uncond:%.0f) | "
+           "scoreAt200=%.0f | dScore(220->230)=%s (surv:%s) | avgKsEndLines=%s",
+           ksCount, count220, surv220to230, s220.c_str(), sumScore220Uncond / n, sumScore200 / n,
+           dAll.c_str(), dSurv.c_str(), endL.c_str());
     if (isTbNnAgent && totalMoves220 > 0) {
       printf(" | hit220-229=%.2f%%",
              100.0 * static_cast<double>(totalTbHits220) / static_cast<double>(totalMoves220));
     }
     printf("\n");
+    if (cfg.mode == BenchMode::Full18) {
+      printf("  Deaths:     0-119=%d | 120-129=%d | 130-199=%d | 200-209=%d | 210-219=%d | "
+             "220-229=%d",
+             deathsLt120, deaths120to129, deaths130to199, deaths200to209, deaths210to219,
+             deaths220to229);
+      if (deaths230plus > 0) {
+        printf(" | 230+=%d", deaths230plus);
+      }
+      printf("\n");
+    }
   };
   if (cfg.mode == BenchMode::Full18) {
     printf("  Rates:      trans(L>=130)=%.1f%% | ks(L>=230)=%.1f%% | maxout(>=1M)=%.1f%% | "
@@ -2840,10 +3199,7 @@ int main(int argc, char **argv) {
   printf("  Speed:      %.2fs total | %.1f mv/s | %.3f ms/mv (wall)\n", elapsed,
          static_cast<double>(totalPieces) / std::max(1e-6, elapsed),
          (elapsed * 1000.0) / std::max<uint64_t>(1, totalPieces));
-  if (!writeGamesCsv(cfg.dumpGamesPath, cfg.seed, outcomes, [](const GameOutcome &o) {
-        return CsvGameRow{o.score,           o.lines,       o.pieces,
-                          o.tetrisCount * 4, o.reachedGoal, o.toppedOut};
-      })) {
+  if (!writeNbGamesCsv(cfg.dumpGamesPath, cfg.seed, summaryStartLines, outcomes)) {
     return 1;
   }
   return 0;
