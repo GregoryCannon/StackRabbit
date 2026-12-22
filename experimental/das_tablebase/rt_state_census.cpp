@@ -3150,6 +3150,11 @@ int runAnalyze(const CliArgs &a) {
     if (lhs.visits != rhs.visits) {
       return lhs.visits > rhs.visits;
     }
+    const uint64_t hl = das::hashBoardKeySlot(lhs.key);
+    const uint64_t hr = das::hashBoardKeySlot(rhs.key);
+    if (hl != hr) {
+      return hl < hr;
+    }
     return lhs.key < rhs.key;
   });
 
@@ -3310,19 +3315,19 @@ int runAnalyze(const CliArgs &a) {
   std::vector<uint8_t>().swap(fhAuditMeta);
 
   // 4. Incremental Ring Composition Tables.
-  std::vector<size_t> allCuts = {50000,   100000,  250000,   500000,          750000,
-                                 1000000, 1500000, 2000000,  3000000,         4000000,
+  std::vector<size_t> allCuts = {100000,  250000,  500000,   750000,          1000000,
+                                 1500000, 2000000, 2500000,  3000000,         4000000,
                                  6000000, 8000000, 15000000, rankedGe2.size()};
   printCompositionTable(rep, "4a. Incremental Rings — All Boards (sorted by census visits, v>=2)",
                         rankedGe2, /*maxHoles=*/-1, totalSumVisits, allCuts);
 
-  const std::vector<size_t> cleanCuts = {50000,   100000,  250000,  500000,  750000,
-                                         1000000, 1500000, 2000000, 3000000, thH0[1]};
+  const std::vector<size_t> cleanCuts = {100000,  250000,  500000,  750000,  1000000,
+                                         1500000, 2000000, 2500000, 3000000, thH0[1]};
   printCompositionTable(rep, "4b. Incremental Rings — Clean Boards Only (holes==0, v>=2)",
                         rankedGe2, /*maxHoles=*/0, totalSumVisits, cleanCuts);
 
-  const std::vector<size_t> h01Cuts = {100000,  250000,  500000,  750000,  1000000,
-                                       1500000, 2000000, 3000000, 4000000, thH01[1]};
+  const std::vector<size_t> h01Cuts = {100000,  250000,  500000,  750000,  1000000, 1500000,
+                                       2000000, 2500000, 3000000, 4000000, thH01[1]};
   printCompositionTable(rep, "4c. Incremental Rings — Near-Clean Boards (holes<=1, v>=2)",
                         rankedGe2, /*maxHoles=*/1, totalSumVisits, h01Cuts);
 
@@ -3334,9 +3339,10 @@ int runAnalyze(const CliArgs &a) {
         << "  Skipped: no boards reached visits >= 2 across input chunks.\n";
   } else if (wantAnyEval) {
     const size_t totalGe2 = rankedGe2.size();
-    std::vector<size_t> rawEvalCuts = {50000,   100000,  250000,   500000,   750000,
-                                       1000000, 1500000, 2000000,  3000000,  4000000,
-                                       6000000, 8000000, 12000000, 15000000, totalGe2};
+    std::vector<size_t> rawEvalCuts = {
+        100000,  250000,  500000,  750000,  1000000, 1500000,  2000000,
+        2500000, 3000000, 4000000, 6000000, 8000000, 15000000, static_cast<size_t>(thBoards[2]),
+        totalGe2};
     std::sort(rawEvalCuts.begin(), rawEvalCuts.end());
     std::vector<size_t> evalCuts;
     for (size_t c : rawEvalCuts) {
