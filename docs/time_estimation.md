@@ -151,6 +151,7 @@
 | 2026-12-21 | Local Mac (M5 MPS) | NNB L18 `(A, S)` ΔS lab Stage 0 Pilot (`spatial_as_harvester --mode=pilot`, Part A 8,704 × 100pc + Part B 1-pass nested 19,200 × H<=6, `conv_row_M_universal_g980_v4` `bf16`, `task-560`) | 8.0m (7–9m) | 8.5m (508s) | +6.2% | 24.59M unique boards @ 49.7k boards/s MPS (47.8k wall); locked `neutralMaxH = 8` (`timeout = 0.10%`, `rawOUT/ro = 337.3`). |
 | 2026-12-21 | Local Mac (M5 MPS) | NNB L18 `(A, S)` ΔS lab Stage 1 `val_as_200` harvest (200 dec × top-4 × 2×128 CRN = 204,800 rollouts, `neutralMaxH = 8`, `task-566`) | 22.3m (19–25m) | 26.4m (1,581s) | +18.2% | 72.05M unique boards @ 46.7k boards/s MPS (45.7k wall, 1.12× dedup); moves #2–#4 averaged 351.8 uniq/ro vs move #1's 313/ro. |
 | 2026-12-21 | Local Mac (M5 MPS) | NNB L18 `(A, S)` ΔS lab Stage 2 `train_as_12k` harvest (12,000 disjoint boards × M=16 = 192,000 rollouts, `neutralMaxH = 8`, `task-579`) | 24.3m (24–26m) | 23.8m (1,428s) | −2.1% | 65.44M unique boards @ 46.9k boards/s MPS (1.05× dedup); total Stages 0–4 compute ran 61.0m vs 83m approved budget. |
+| 2026-12-22 | Local Mac (10T) | RT18 Phase 0 Arm B Full 18 → 29 500g baseline + L19 100L / L18 130L 300g renewal anchor checks (`task-94`) | 36.5m (24m + 12.5m) | 40.9m (25.9m + 6.9m + 7.8m) | +12.0% | Full 18 → 29 500g ran 1,555.2s (5.327 ms/mv); L19 300g 100L ran 411.6s (5.336 ms/mv); L18 300g 130L ran 470.6s (4.652 ms/mv); brief compile overlap during anchor runs. |
 
 ---
 

@@ -1,0 +1,193 @@
+# 10 Hz 18-Frame Real-Time Next-Box Improvement Plan (JIT Edition)
+
+**Date:** December 22, 2026  
+**Status:** Active — Ready for Handoff (Phase 0 & Phase 1A Detailed; Phases 1B–5 Just-In-Time Roadmap)  
+**Regime:** Classic 18-frame Real-Time (RT) Next-Box (NB) play under `das_rt_move_gen.hpp` physics (7.5 Hz independent-thumb slow-taps + 10 Hz continuous Delayed Auto-Shift [DAS] hold + pole vaults and tucks), authentic NES piece randomizer, full Level 18 → Level 29 play (230-line killscreen transition and uncapped top-out).  
+**Commit Tag Prefix:** `RT18-<phase>:` (for example, `RT18-0:`, `RT18-1A:`, `RT18-1B:`, `RT18-2:`, `RT18-3:`, `RT18-4:`, `RT18-5:`).
+
+**Companion References:**
+- [shared_glossary.md](../shared_glossary.md) — Definitions of shared NES Tetris, tablebase, neural network, and evaluation terms (DAS, NB, NNB, RT, TRT, MDP, TB, MPI, FH, NN, NNUE, OOD, PPI, LCB, p95(+), MC, MAE, SE, `allOut`, `!fitsKey`, `K16-Opt2c`).
+- [strategic_reassessment.md](../strategic_reassessment.md) — Strategic context (why 18-frame RT NB fits Policy-Closed MDP + (A, S) + spatial out-of-TB neural networks, vs. Option A Tabula Rasa).
+- [tablebase_hard_rules.md](../tablebase_hard_rules.md) — Mandatory pre-flight invariants checked before proposing or launching any tablebase, solver, teacher, training, or benchmark command.
+- [universal_tb_training_strategy.md](../universal_tb_training_strategy.md) — Authoritative stationary and finite-horizon training strategy (including Revision 2 Section 6 ban on Soft-Boundary finite-horizon climbs from V_out = 0).
+- [time_estimation.md](../time_estimation.md) — Same-host Apple M5 Mac vs. Hetzner CCX43 throughput reference and mandatory ±25% accountability scoreboard.
+- [mistakes_and_learnings.md](../mistakes_and_learnings.md) — Scannable index of past solver, training, and measurement failures.
+- [completed_2026-11-25_tetris_20row_tablebase_plan.md](completed_2026-11-25_tetris_20row_tablebase_plan.md) — Originating 18-frame RT NB project plan, baseline numbers, and Phase 1–5 retrospective.
+- [completed_2026-12-07_endgame_tb_investigation_plan.md](completed_2026-12-07_endgame_tb_investigation_plan.md) — Forensic diagnosis of the Endgame lines 200 → 220 regression and Endgame v2 postmortem.
+- [completed_2026-12-15_macro_reentry_mdp_plan.md](completed_2026-12-15_macro_reentry_mdp_plan.md) — 30 Hz Policy-Closed MDP blueprint and MAC-3 Finding 3 (early-line walker failure amplification).
+- [2026-12-17_nnb_l18_dig_architecture_plan.md](2026-12-17_nnb_l18_dig_architecture_plan.md) — Spatial `ConvRowTransformer`, padded 60-bin HL-Gauss (`hlgauss_v2`), and Common Random Numbers (CRN) rollouts.
+
+---
+
+## 1. Just-In-Time (JIT) Workflow & Verified Baseline
+
+### Why This Plan Is Deliberately Just-In-Time
+Rather than locking brittle C++ bitfield and equation specs for 5 future phases upfront in Markdown, this plan commits to **one small, independently verifiable vertical slice at a time**:
+1. **Detail only what we are executing next:** Only **Phase 0** (free Arm B refresh + 250-line anchor check) and **Phase 1A** (Endgame lines 200–229 spatial evaluator — our #1 point leak with zero TB solver edits) are specified down to implementation level.
+2. **Prove correctness with executable invariants, not prose:** Every phase starts with a **< 1-minute executable invariant test** (numerical parity, throughput micro-benchmark, 50-board synthetic core Graph-Exact MC parity, or survival-ordering unit test) plus a **1% Rule 5 timing slice** before launching multi-hour compute.
+3. **Stop & Reassess Checkpoint after Phase 1A:** Once Phase 0 and Phase 1A land real paired Full 18 → 29 numbers, pause with the user to decide whether to continue into heavier C++ solver work (Phases 1B, 2, 3, 4) or pivot compute toward Tabula Rasa ([strategic_reassessment.md](../strategic_reassessment.md)).
+
+### Verified Current Baseline Snapshot (December 3–8, 2026)
+
+Every filename, stat, host label, and unconditional metric below is verified directly against disk logs (validation seeds 30,000,000 and 31,000,000; **held-out test seed 700,000 remains completely untouched**):
+
+| Phase / Benchmark | Verified Artifacts (`experimental/das_tablebase/data/`) | Verified Performance (3-ply `allOut` k = 6) | Known Bottlenecks & Baseline Red Flags |
+|---|---|---|---|
+| **Level 18** *(Lines 0–129, gravity = 3)* | `l18/dec3_18stat_nb_g975_15m.tb.bin` (1.0 GB, `SRTBV004`, γ = 0.975, E[V(0)] = 8.3327) + `l18/dec3_18stat_nb_g975_15m_d10.nn.bin` (404 KB v3 256×64, validation MAE = 0.0542, Clean = 0.0457) | **643,496 ± 1,729** (500 games quick check, seed 30M, median 643,340, 99.2% survival, 83.3% TRT, 96.75% TB hit, 0.87% `allOut`, 3.290 ms/move wall on 16-thread CCX43); prior TB (`nov28_18stat_nb_g975_15m.tb.bin` + `dec3_18stat_nb_dig_r3_256_stage3_d10.nn.bin`) 2,000 games: 638,869 ± 947 (99.6% survival / 8 deaths) | 2,000-game confirmation still open; **`dec3_18stat_nb_g975_15m_d10.nn.bin` carries `spire_H18` = +1.7646**; solved at m = 0.18 (un-audited for anchor depression). |
+| **Level 19 — Deployed Arm A** *(Lines 130–209, gravity = 2)* | `l19/nov26_19stat_nb_g975_15m.tb.bin` (1.0 GB) + `l19/dec4_19stat_nb_dig_r3_d05.nn.bin` (404 KB v3 256×64, Messy p95(+) = +0.2720) | **429,371 ± 1,187** (3,000 games paired recheck, seed 31M, median 440,000, 96.10% survival / 117 top-outs, 66.5% TRT, 95.13% TB hit, 2.06% `allOut`, 4.786 ms/move wall on 10-thread Mac) | Superseded on disk by Arm B (below). |
+| **Level 19 — Built Arm B** *(Already on disk, not yet wired)* | `l19/rt2_15m_v3.tb.bin` (1.0 GB, `SRTBV004`, γ = 0.975, E[V(0)] = 6.6810, solved at m = 0.22) + `l19/rt2_15m_v3_256_d10.nn.bin` (404 KB v3 256×64, Messy p95(+) = +0.2900) | **432,245 ± 1,135** (3,000 games paired recheck, seed 31M: **+2,874 ± 1,078, z = +2.67** over Arm A; median 441,200, 96.87% survival / 94 top-outs, 66.7% TRT, 95.16% TB hit, 1.97% `allOut`, 4.479 ms/move wall on 10-thread Mac); Dig Suite: **69.35% NN-only / 79.55% 2-ply (18.10% top-out)** | **Free immediate swap** into Full 18 → 29. Dig Suite top-out is still **18.10%**; `rt2_15m_v3.tb.bin` was solved at **m = 0.22 < boundary Messy p95(+) (+0.2720)** and un-audited for anchor depression. |
+| **Endgame** *(Lines 200–229, terminal L = 230)* | `fh/dec5_19fh_nb_endgame200_229_15m_final.tbs.bin` (12.84 GB, 30 slices `SRTBS001`) + `fh/dec5_19fh_nb_endgame200_229_15m_final.nn.bin` (404 KB `SRNNF001`, `OutOfTbVal` top-1 = **61.50%**) | **196,346 ± 1,313** (985 paired games, seed 31M, `fhMin` = 210, `mFh` = 0.150: +14,246 over `stat_only` 182,100; **unconditional** lines 220 → 230 = **+76,801** [conditional: +78,050], lines 220 → 230 survival = **93.8%**, lines 210–219 / 220–229 TB hit = 94.4% / 86.1%) | **#1 confirmed point leak:** −784 to −1,789 regression on lines 200 → 220 under every NN; E(200) = 187,166 sits **−9,180 below live play** (Cause-1 warp); flat NN hits only 61.50% out-of-TB top-1; lines 220 → 230 drops 6.2%–6.6% of games to top-outs. |
+| **Full Game (18 → 29)** *(230-line cap, ~585 moves/game)* | L18 `dec3` + L124–129 linear blend (`full`) + L19 Arm A + Endgame `dec5_final` (`fhMin` = 210, `mFh` = 0.150, 3-ply `allOut` k = 6) | **1,179,570 ± 4,863** (500 games, seed 30M, median 1,193,300, 96.4% maxout, 90.2% killscreen, lines 220 → 230 survival = **93.4%**, 2.602 ms/move wall on 16-thread CCX43 / ~4.9 ms/move wall on 10-thread Mac); 300-game subset: **1,183,598 ± 5,837** (median 1,202,060) | **+111.8k ahead of production 200 ms** (1,071.8k at line 230, 40 games) — leaving an unwired Arm B upgrade, 9.8% pre-killscreen deaths (mostly lines 220–229), a warped Soft-Boundary FH endgame, and an unrun seed 700,000 gate. |
+
+---
+
+## 2. Locked Invariants, Disjoint Seed Map & Anti-Complexity Rules
+
+### Non-Negotiable Invariants
+- **DAS buckets locked at K = 2 ({15, 5})** ([tablebase_hard_rules.md](../tablebase_hard_rules.md)).
+- **Local-first Apple M5 Mac (16 GB RAM, 10 CPU threads, Apple MPS for PyTorch training, Apple Accelerate `cblas_sgemm` for C++ inference):** Zero cloud spend for Phases 0 and 1A.
+- **No Soft-Boundary finite-horizon climbs** ([universal_tb_training_strategy.md](../universal_tb_training_strategy.md) Revision 2 Section 6).
+- **Production `src/` frozen until Phase 5 explicit user approval:** All code stays strictly under `experimental/das_tablebase/` and `experimental/dig_arch_lab/`.
+- **Consistent latency accounting:** Report latency explicitly in **both** 7-thread single-move wall ms (matching `live_game_server.cpp` and Production 200 ms; Fast target ≤ 15 ms/move avg, Tournament target ≤ 200 ms/move p99) and 10-thread parallel benchmark wall ms/move.
+- **Low-knob discipline:** Single architecture (`conv_row_tx`, 3 pure channels `filled` / `coord_row` / `coord_col`), padded 60-bin `hlgauss_v2` loss, separate grounded-`v3` vs. triggered-spatial margins, coarse-only sweeps (≤ 2–3 operating points), **≥ 2.5σ paired significance** on ≥ 1,000 paired phase games (`--dump-games`, unconditional per-decade metrics), mandatory **1% Rule 5 timing slices** ([time_estimation.md](../time_estimation.md)), and mandatory **3-reviewer gates** ([AGENTS.md](../../AGENTS.md)).
+- **Autonomous hygiene:** Start a bounded `caffeinate -ims -t <secs>` daemon before any autonomous session; halt on 2 consecutive stage failures or any off-plan deviation.
+
+### Disjoint Seed Map & Board-Exclusion Contract
+Every training harvest **must** pass explicit non-default `--seed` flags **and** enforce **`RowsOnlyKey` exclusion (`--exclude-keys-from`)** against validation sets and Dig Suites (`dig_suite_l19_500.dig.bin`, `dec3_18stat_nb_dig_suite_500.dig.bin`).
+
+| Purpose | Seed Range | Notes |
+|---|---|---|
+| Clean-core state generation | 20,000,000 – 29,999,999 | Training / core generation only |
+| **Primary Validation:** L18, L19, Full 18 → 29 | **30,000,000** | Paired `--dump-games` comparisons |
+| **Secondary Validation:** Endgame L200 → 230 & L19 rechecks | **31,000,000 / 31,500,000** | Paired `fh_shootout_20row` & high-N checks |
+| Dig Suites (held-out) | 40,000,000 / 50,000,000 | Existing 500-board L18 & L19 Dig Suites |
+| Spatial CRN / (A, S) **train** harvests | 60,000,000 – 69,999,999 | Explicit `--seed`, `RowsOnlyKey`-excluded |
+| Spatial CRN / (A, S) **offline validation** harvests | 85,000,000 – 89,999,999 | Explicit `--seed`, disjoint from train/val |
+| Long-horizon `emp975` & MC verification | 90,000,000 – 95,999,999 | Explicit `--seed` (avoid default-seed reuse) |
+| Closed-MDP rollout passes | 100,000,000+ | Independent per-pass seeds for Double-Q |
+| **Final Held-Out Ship Gate (Untouched)** | **700,000** | **STRICTLY UNTOUCHED until Phase 5** |
+
+---
+
+## 3. Detailed Spec — Phase 0: Arm B Refresh & Stationary Renewal Anchor Check *(Execute First)*
+
+**Goal:** Wire already-built Level 19 Arm B (`rt2_15m_v3.tb.bin` + `rt2_15m_v3_256_d10.nn.bin`, +2,874 paired over Arm A on 3,000 L19 games) into Full 18 → 29 to establish a paired `--dump-games` baseline CSV, and measure exact unbootstrapped anchor depression `Oracle(0) − TB(0)` for Level 18 and Level 19 using ~30 lines in `benchmark_20row.cpp` (instead of porting 1,755 lines of 0-frame `nb_frontier_audit`).
+
+*User-approved Phase 0 adjustments (Dec 22, 2026 — 7-hour autonomous budget):*
+- Skip the independent 100-minute Level 18 2,000-game confirmation and the Arm A Full 18 → 29 re-run (Dec 6's 500-game Arm A log and 3,000 paired L19 games already establish Arm B's advantage). Run the single 500-game Full 18 → 29 Arm B baseline (`--dump-games`) so Phase 1A has an exact paired seed-30M baseline.
+- Shorten anchor checks to natural regime lengths (**100 lines for L19**, **130 lines for L18**) with `--start-rt-anchor` and exact unbootstrapped stationary renewal tail correction `emp975_inf = E[R] / (1 − E[D_end · 1{surv}])` (≤ 0.02 Teq residual bias vs. raw 100-line truncation's ~0.52 Teq shortfall, using the live 3-ply `allOut` k = 6 agent at m = 0.10, while also printing raw `emp975` and `mean(D_end)`).
+
+### Checklist (Estimated Compute: ~37 Minutes on 10-Thread Mac; Total Phase 0 + 1A Budget: 7 Hours)
+- [x] **Step 0.1 — Lightweight `benchmark_20row.cpp` Diagnostics (~35 Lines):**
+  - Add unbootstrapped per-line γ = 0.975 return printout (`emp975_raw` and renewal-corrected `emp975_inf = E[R] / (1 − E[D_end · 1{surv}])`, mean ± SE, computed with `StepDiscountTable20::make(0.975, PerLine)` including `PER_LINE_STEP_TIEBREAK = 0.9999` so it matches `SRTBV004` without a +0.15–0.18 Teq inflation!) and `--start-rt-anchor` (aligning move 0 to `dasBucket = 1` [`repDas = 15`] and `rt = cfg.reactionTime`, matching `solver_rt_20row.hpp:1558`'s `emptyBoardValue`).
+  - Print dual-bucket OOD probes (`empty`, `clean_H8`, `clean_H12`, `clean_H14`, `clean_H16`, `3hole_H12`, `spire_H18` for **both** `dasBucket = 1` and `dasBucket = 0`) when loading `SRTBV004` + 14-output `SRNNV001`.
+  - Add `scoreAt200`, unconditional `scoreAt220`, and per-decade death bins (`0–119`, `120–129`, `130–199`, `200–209`, `210–219`, `220–229`) to `--dump-games` CSV output and summary printout.
+  - Compile cleanly (`-Wall -Wextra -Werror`) and verify `das_tb_test` passes. *(Done: full `das_tb_test` 67/67 passed, 11,904,895/11,904,895 assertions.)*
+- [x] **Step 0.2 — Paired Validation Baseline & Renewal Anchor Checks (`--dump-games`):**
+  - **Full 18 → 29 Arm B baseline (500 games, seed 30M, 230-line cap):** L18 `dec3` + L124–129 linear blend (`full`) + L19 Arm B (`rt2_15m_v3` + `rt2_15m_v3_256_d10`) + Endgame `dec5_final` (`fhMin` = 210, `mFh` = 0.150, `m` = 0.10, 3-ply `allOut` k = 6), saving unconditional per-decade CSV under `experimental/das_tablebase/data/rt18/phase0_full18_armB_500g.csv` (25.9 min).
+  - **Renewal-corrected unbootstrapped anchor checks (300 games each, `--start-rt-anchor`, seed 90,000,000, live 3-ply `allOut` k = 6 at m = 0.10):** Level 19 Arm B (`--max-lines=100`, `E = 6.6810`, 6.9 min) and Level 18 (`--max-lines=130`, `E = 8.3327`, 7.8 min), recording signed `Oracle(0) − TB(0)` and dual-bucket OOD probes (total Phase 0 wall time: **40.9 min** vs. 36.5 min est, +12.0% Merit).
+- [x] **Decision Gate 0:**
+  - Locked refreshed Arm B Full 18 → 29 (**1,180,984 ± 5,040**, 92.6% killscreen, 96.6% maxout, 19/37 deaths in lines 220–229) as the **RT18 Baseline** (`phase0_full18_armB_500g.csv`).
+  - Recorded **Level 19 signed `Oracle(0) − TB(0) = +0.6932 ± 0.0569 Teq`** (7.3741 vs. 6.6810; > 12σ above zero, exceeding both the 0.20 direct-anchor cap and the 0.60 Anchor Gate) and **Level 18 signed `Oracle(0) − TB(0) = +0.5122 ± 0.0353 Teq`** (8.8449 vs. 8.3327). **Implication for future phases:** Phase 1B must NOT bootstrap L19 CRN onto `rt2_15m_v3.tb.bin` directly — Phase 2's Closed-MDP core must run before Phase 1B. Proceeding immediately to Phase 1A (zero TB bootstrap dependency).
+
+---
+
+## 4. Detailed Spec — Phase 1A: Endgame (Lines 200–229) Native C++ Spatial Evaluator *(Execute Second)*
+
+**Goal:** Attack our #1 verified point leak (6.6% Full 18 → 29 deaths in lines 220–229; 61.50% flat `SRNNF001` top-1) with **zero TB solver changes** and **zero `dec5_final` value bootstrapping**, while building the reusable native C++ Accelerate `ConvRowTransformer` inference module upfront (avoiding ~2,000 lines of throwaway Python/MPS wave-RPC benchmarking code).
+
+### Locked Technical Design
+1. **Model & Loss (`experimental/dig_arch_lab/models.py` + `data.py` → export `SRSPN001`):**
+   - Architecture: **`conv_row_tx`** (~804k parameters, ~14.1M MACs/board): 3 pure channels (`filled`, `coord_row`, `coord_col`) + global line-context token computed from the **child line count `nl = d.lines + mr.linesCleared`** (`(230 − nl) / 30.0` + 4-dim mod-4 alignment one-hot) → 2D conv stem + 4-layer 20-row Transformer → **14 factored heads** (7 upcoming pieces × 2 DAS buckets {15, 5}).
+   - Loss: **Padded 60-bin HL-Gauss (`hlgauss_v2`) over `[-0.5, 8.5]` in `FH_POINT_UNIT` = 36,000 units** (`[-18,000, +306,000]` NES points — +0.90 = 8σ headroom above `FH_THEO_MAX_230[200]` = 273,560 points = 7.5989 units, eliminating both dead-board floor and upper-tail truncation). Run **one 15-minute offline check** on `val_rt_eg_crn1k` comparing `rankWeight = 0` vs. `rankWeight = 1.5, T = 0.35`, then lock the winner.
+   - `SRDIGT03` loader reads the 104-byte `OutOfTbTeacherHeaderV3`, divides raw NES targets by `36,000`, and excludes `OUT_OF_TB_MOVE_FLAG_TERMINAL` (`nl >= 230`) moves from NN value supervision.
+2. **Native C++ Batched Accelerate Module & Whole-Turn RT Routing (`spatial_net_20row.hpp` + `tbnn_precompute_adapter.hpp`):**
+   - Implement `experimental/das_tablebase/spatial_net_20row.hpp` (~450 lines, Apple Accelerate `cblas_sgemm` batched forward pass with portable scalar fallback). **Thread-safety note:** pin `VECLIB_MAXIMUM_THREADS=1` (single-threaded per-worker BLAS) inside 10-thread parallel game harnesses (`benchmark_20row`, `fh_shootout_20row`, `dig_benchmark_20row`) to prevent 10×10 GCD/AMX oversubscription!
+   - **Strict whole-turn trigger:** Run fast TB-grounding scan across `n ∈ {0..6}` first. Keep grounded turns (~86%–92% of Endgame moves) on `dec5_final.nn.bin` at its optimal `mFh = 0.150` untouched! Trigger spatial evaluation strictly when **`∃n ∈ {0..6} !meta.anyTbGroundedForPiece[n]`** (never `!meta.anyInTbOverall`). On triggered turns, collect-dedup-batch all unique out-of-TB leaves across all 7 `n` in one `cblas_sgemm` pass using a **separate** `--spatial-margin-fh` ∈ `{0.0, 0.0556}` (0 vs. 2,000 NES points) and per-arm `v3+spatial` + spatial-margin syntax in `fh_shootout_20row --arm`.
+   - **Mandatory 30-second throughput micro-benchmark (before designing search depth):** Measure batched Accelerate `boards/s` on Mac M5 to pick the spatial search tier from **`{1-ply spatial (~30 boards/turn), k1-pruned 2-ply spatial (~150–1,000 boards/turn), unpruned 2-ply spatial (~3,500–5,000 boards/turn), tight-k 3-ply spatial}`** keeping live 7-thread average latency ≤ 15 ms/move.
+3. **Warp-Free, 16 GB RAM-Safe 1-Ply RT Play-to-230 CRN Pipeline (`rt_crn_dig_harvester.cpp`):**
+   - Add ~30 lines to `harvest_out_of_tb_teacher_20row.cpp`: `--roots-only` (skips slow Phase 2–3 3-ply Bellman labeling, saving ~100 minutes of SSD streaming!) and `SRDIG002` (plus legacy `SRDIG001`) support in `--exclude-keys-from` via `das::loadDigDataset`.
+   - Play all M = 64 shared-CRN **1-ply RT** rollouts (stratifying `stream[r][0]` on `n2 ~ P(· | d.nextPiece)` from `(mr.afterRows, curP = d.nextPiece, das = repDas(mr.endingDasBucket), rt = 18)`; never 2-ply RT!) **all the way to line 230 or top-out** using **stationary `rt2_15m_v3.tb.bin` (~1.38 GB) on lines 200–219, switching to ONLY slices 220..229 (~4.74 GB) of `dec5_final.tbs.bin` on lines 220–229** (~6.1 GB resident total — zero 16 GB swap thrashing, zero Cause-1 warp on lines 200–219!).
+   - Label a small fixed **board-level** clean anchor slice (lines 200–229) with the **exact same 1-ply RT play-to-230 walker** (~2 minutes) plus probe-disjoint dead tall slabs (target 0.0) — never reading warped `dec5_final.tbs.bin` clean values!
+
+### Checklist (Estimated Compute: ~4–5 Hours Local Mac After 200-Decision Timing Slice)
+- [ ] **Step 1A.1 — Build `spatial_net_20row.hpp`, Export Path & Whole-Turn Batched Hook:**
+  - Extend `models.py` / `data.py` (`conv_row_tx` 3-ch 14-out × 60-bin `[-0.5, 8.5]`, `SRDIGT03` loader, `SRSPN001` exporter).
+  - Implement `experimental/das_tablebase/spatial_net_20row.hpp` and wire whole-turn collect-dedup-batch routing (`∃n !anyTbGroundedForPiece[n]`, separate `--spatial-margin-fh`) into `tbnn_precompute_adapter.hpp`, `das_engine_20row.hpp`, `benchmark_20row.cpp`, and `fh_shootout_20row.cpp`.
+  - **Executable Invariant Gate:** Verify max `|ΔV| < 1e-4` vs. PyTorch `fp32`, 2-thread vs. 10-thread bit-exact dumps, and run the 30-second Accelerate batched throughput micro-benchmark to lock the spatial search tier.
+  - Pass mandatory **3-reviewer code gate** (**Logic**, **Perf & Scale**, **Readability**) + full `das_tb_test` suite.
+- [ ] **Step 1A.2 — Harvest 1-Ply RT Play-to-230 Endgame CRN Dataset:**
+  - Add `--roots-only` and `SRDIG002` (`das::loadDigDataset`) exclusion to `harvest_out_of_tb_teacher_20row.cpp`.
+  - Implement `experimental/dig_arch_lab/rt_crn_dig_harvester.cpp` (1-ply RT Endgame play-to-230 mode loading only slices `220..229` of `dec5_final` + `rt2_15m_v3`), pass unit tests + 3-reviewer gate, and run a **200-decision Rule 5 timing slice** before quoting full ETA (expect ~3.5–4.5 hours for 12k M = 64 + 1k M = 128).
+  - Harvest disjoint 2D-stratified roots (explicit seeds 62M train / 86M val, `RowsOnlyKey`-excluded) and relabel `val_rt_eg_crn1k` (M = 128), `train_rt_eg_crn12k` (M = 64), plus the small 1-ply RT play-to-230 clean anchor slice.
+- [ ] **Step 1A.3 — Train, Verify & Benchmark Endgame Spatial Evaluator:**
+  - Evaluate `dec5_final.nn.bin` directly on `val_rt_eg_crn1k` for an apples-to-apples offline baseline; train `conv_row_tx_rt_eg_r1` on M5 MPS (~12–25 minutes; run one 15-minute `rankWeight = 0` vs. `1.5` check first), export to `SRSPN001`, and verify dual-bucket **alive-vs-dead OOD checks + dead-stack caps** (`empty > clean_H8 > clean_H12`, `clean_H14/H16/spire_H18 ≤ dead_cap`) across L = 200, 210, 220, 228.
+  - Benchmark natively via `fh_shootout_20row` (1,000 paired games, seed 31M, keeping `dec5_final.nn.bin` at `mFh = 0.150` while testing `--spatial-margin-fh` ∈ `{0.0, 0.0556}`) and `benchmark_20row` Full 18 → 29 (500 paired games, seed 30M, `--dump-games`).
+- [ ] **STOP & REASSESS CHECKPOINT (Mandatory User Check-In):**
+  - Require ≥ 2.5σ paired gain on 1,000 Endgame games (and positive Full 18 → 29 delta + reduced lines 220–229 deaths) within ≤ 15 ms/move 7-thread avg to promote `conv_row_tx_rt_eg_r1`.
+  - Present the updated Full 18 → 29 score and remaining death histogram to the user before detailing or launching Phases 1B–4 (or deciding to pivot compute to Tabula Rasa / Option A).
+
+---
+
+## 5. Future Phase Roadmap (JIT Placeholders — Detail Only Upon Entry!)
+
+> [!IMPORTANT]
+> **JIT Rule for Implementing Agents:** Do **not** expand or start coding any phase below until the preceding phase passes its gate and the user green-lights it. When entering a phase, write its concrete mini-spec directly against the live code on disk and prove its listed **Executable Invariant Gate** before launching full compute.
+
+- **Phase 1B *(Proven Win)* — Level 19 Stationary Spatial Digger (`conv_row_tx_rt_l19_r1`):**
+  - *Goal:* Cut Level 19 Dig Suite 18.10% top-out toward ≤ 10% using the exact `spatial_net_20row.hpp` + 1-ply RT `rt_crn_dig_harvester` built in Phase 1A (60-bin padded `[-0.5, 9.5]`, `H = 40` with `walkerNn` cap bootstrap, separate `--spatial-margin` ∈ `{0.00, 0.05}`, `RowsOnlyKey`-excluded from `dig_suite_l19_500.dig.bin`).
+  - *Guardrail:* Gate on Phase 0's 250-line anchor check (`|Oracle(0) − 6.6810| ≤ 0.20`; otherwise run Phase 2 first so CRN anchors to an un-warped core). Budget `dig_benchmark_20row` for 93.6% `allOut` fanout.
+  - *Executable Gate:* 200-decision Rule 5 slice + dual-bucket alive-vs-dead OOD checks before 1,000-game paired benchmark.
+
+- **Phase 2 *(Proven Win)* — 2-Bucket 18-Frame RT Policy-Closed MDP (`SRTBV004` + `SRTBS001`):**
+  - *Goal:* Replace the warped 12.84 GB `dec5_final.tbs.bin` (fixing the −784 to −1,789 lines 200 → 220 regression) and 1-ply Soft-Boundary `rt2_15m_v3.tb.bin` with a 500k 0-hole clean core (`generate_20row --max-holes=0`) solved with zero NN value reads inside `solver_rt_20row.hpp` and `solver_fh_20row.hpp`.
+  - *Captured Traps (Do Not Repeat):* Scope Opt-1 `SRMAC003` strictly to the **state `(b, c, d)` level** covering both `earlyMoves` (`H ≥ 11`) and `adjStates` with ply-2 `OUT → TB2` enabled (bypassing `BoardKey`-keyed `tb2Cache` on `!fitsKey` overhangs and passing `--stat-rank-tb` when building `SRFHGR01 --out-tb2=1`); have **both** stationary `SRTBV004` and FH `SRTBS001` share the exact same 500k `SRFHGR01 --out-tb2=1` graph (evaluating `SRMAC003`'s single canonical action `a*` at the action level — never writing into shared cell-level `qBuf` — and refreshing macro means inside inner MPI sweeps); use a legal **1-ply-RT** rollout walker (1× on Step 0 before 7-way `n2` stratification); pack `reentryDasBucket` in **bit 15 of `rawNormReward60`** (masking `& 0x7FFFU` in both stationary and FH reward readers); use a **68-slice `float` ring buffer** (~1.90 GB) in `solver_fh_20row.hpp`; keep **Stitched `SRTBV004` (L < 200) + `SRTBS001` (L ≥ 200)** co-primary alongside `fhMin = 130` (MAC-3 Finding 3; gate `effectiveFhNn()` on `L >= 200` so neither `dec5_final.nn.bin` nor Endgame spatial NN runs OOD on `L < 200`); enforce `--min-visits=2 --sibling-min-visits=0` (`sibFill == 0`), `--policy-cache=disk --inner-stop-ratio=5e-4`, `maxVBoard` + MC `steps` + Split-Sample Double-Q gates.
+  - *Executable Gate:* A **50-board synthetic RT core unit test** proving 100% **Graph-Exact MC parity (`|z| < 2`)** on both stationary and FH (including `earlyMoves` and `!fitsKey` overhangs) + 1% discover/rollout timing slice before Pass 0/1.
+
+- **Phase 3 *(Novel #1 — First After Proven Wins)* — Advantage/Survival (A, S) Split on Lines 0–199:**
+  - *Goal:* Test a γ-free two-headed `(A, S)` spatial digger (lines 0–199 only — keeping lines 200–229 Endgame sell-out separate) trained on low-variance stop-at-core rollouts, plus zero-rollout multi-γ Blackwell tangent tablebase `(A_core, S_core)` extraction (`γ_lo = 0.970` / `γ_hi = 0.980`).
+  - *Captured Traps (Do Not Repeat):* Stop strictly on **`b_reentry ∈ CoreTB && holes == 0 && H ≤ neutralMaxH`** (pilot `neutralMaxH ∈ {6, 8}`); include exact neutral potential offset `A_core(b_reentry, c, d)` on surviving rollouts (`R_raw − (ρ/4)·L_clear + A_core`) and `R_dead` on dead rollouts; stratify enough `(b, n, kb)` samples across all 14 heads (not just 12k single-slot boards) + include clean + dead tall-slab anchors and enforce dual-bucket alive-vs-dead OOD checks (`S(dead) ≈ 0`); keep spatial leaves non-negative (`max(0.0, λ(N)·S + A)`) and align mixed IN/OUT TB leaves via Blackwell tangent **`λ(N)·S_core + A_core`** (or `V_TB + (λ(N) − E_TB)·clamp(V_TB / E_TB, 0, 1)` — **never** an unweighted constant shift `+(λ − E_TB)`, which gives near-death in-TB boards phantom survival credit!) with exact clear backup `R(lc) + (λ(N) − (ρ/4)·lc)·S + A`.
+  - *Executable Gate:* Unit tests asserting `V(surviving) > V(topout) == 0.0` at `λ ∈ {6.7, 9.5, 15.0}` and `V(S=1, A=0) == V_TB_aligned(empty)`, plus 5-minute Stage-0 neutral pilot + sibling `ΔS` calibration check on `val_rt_l19_as`.
+
+- **Phase 4 *(Novel #2 — After (A, S))* — Selective Deeper Runtime Search (≤ 200 ms 7-Thread p99):**
+  - *Goal:* Harvest remaining live latency budget after honest leaves and un-warped TBs are locked.
+  - *Captured Traps (Do Not Repeat):* First add ply-2 TB short-circuit + exact ply-3 TB leaf lookup in `rt_nn_boundary_20row.hpp` / `tbnn_precompute_adapter.hpp` applying margin **strictly to ply-3 NN leaves** (removing outer `est3` subtractions for `ply >= 3` at `:974, 1010, 2058, 2078` while preserving `ply == 1/2` margin at `:1010`) and wire `--out-ply3-min-h`/`--out-ply3-min-holes`/`--out-ply3-min-line` into `fh_shootout_20row.cpp` (updating `BaseScoresHeader`). For 4-ply, keep all surviving leaves under **one consistent evaluator** (using `v3` strictly for move ordering/pruning) and prefer **post-reveal 4-ply inside `Edges(φ*)`** (`|Edges(φ*)| ≈ 2–6`) if pre-reveal `7^3` fanout exceeds 200 ms 7-thread p99.
+  - *Executable Gate:* Determinism + 2-thread vs. 10-thread invariance tests + measured 7-thread p99 ≤ 200 ms micro-benchmark before 500-game Full runs.
+
+- **Phase 5 *(Ship Gate & Deployment)* — Untouched Seed 700,000 Ship Gate & `src/` Integration Proposal:**
+  - *Goal:* Assemble the validation progression table directly from saved Gate 0–4 `--dump-games` logs (zero redundant re-runs), run the one-shot untouched `seed = 700,000` uncapped 18 → top-out gate (`./build/benchmark_20row --mode=full18 --max-lines=uncapped --agent=precompute --games=100 --seed=700000 --rt=18 --das=1 --breadth=-2 --playouts=200 --playout-len=8 --threads=1` [~3.6 hours; 1,000 games for TB/NN arms]), and obtain explicit user approval before editing `src/backend/live_game_server.cpp` (running the full `AGENTS.md` verification matrix including `precompute_verify`, `precompute_tsan`, `speed_benchmark`, and `wasm_build`).
+
+*(Explicitly Out of Scope unless separately approved: alternative architectures like `resnet_row_tx` / 2M `large`, custom 7.5 Hz/DAS reachability planes, Round-2 2-ply RT self-distillation, Level 18 spatial/Closed-MDP unless Gate 0 trips > 0.25, 1M–2M CCX43 scaling, sparse stratified extra passes, MAC-4 L224–229 rollouts, and open-ended MCTS.)*
+
+---
+
+## 6. Results & Observations Log
+
+*(Append paired `--dump-games` results, 250-line `emp975` checks, 1% timing slices, and reviewer sign-offs below as each phase executes.)*
+
+### Starting Verified Baseline (Pre-Phase 0, December 3–8, 2026)
+
+| Arm / Milestone | Benchmark & Seed | Games | Mean Score ± SE | Median | Survival / Goal | TRT | TB Hit | Wall Speed (Host) | Notes |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---|
+| Production StackRabbit 200 ms (b = −2) | Full 18 → 29 (seed 30M, score at L = 230) | 40 | 1,071,786 | — | 95.0% killscreen | — | — | ~214 ms/move (7-thread live) | Uncapped 18 → top-out: 1,074,642 ± 13,120 (82.5% maxout) |
+| Level 18 `dec3_18stat_nb_g975_15m` + `d10` | L18 0 → 130 (seed 30M, 3-ply `allOut` k = 6) | 500 | 643,496 ± 1,729 | 643,340 | 99.2% (496/500) | 83.3% | 96.75% | 3.290 ms/move (16-thread CCX43) | Needs 2,000-game Mac confirm; known `spire_H18` = +1.7646 |
+| Level 19 Arm A (`nov26` + `dec4_d05`) | L19 0 → 100 (seed 31M, 3-ply `allOut` k = 6) | 3,000 | 429,371 ± 1,187 | 440,000 | 96.10% (117 top-outs) | 66.5% | 95.13% | 4.786 ms/move (10-thread Mac) | Currently deployed in Dec 6 Full 18 → 29 stack |
+| Level 19 Arm B (`rt2_15m_v3` + `d10`) | L19 0 → 100 (seed 31M, 3-ply `allOut` k = 6) | 3,000 | **432,245 ± 1,135** | 441,200 | **96.87% (94 top-outs)** | 66.7% | 95.16% | 4.479 ms/move (10-thread Mac) | **+2,874 ± 1,078 (z = +2.67)** paired over Arm A; `allOut` = 1.97%; m = 0.22 < Messy p95 (+0.2720) |
+| Endgame `dec5_final` (`fhMin` = 210, `mFh` = 0.150) | L200 → 230 (seed 31M, 3-ply `allOut` k = 6) | 985 | 196,346 ± 1,313 | — | 93.8% (L220 → 230) | 69.7% | 94.4% / 86.1% | — | +14,246 over `stat_only`; **unconditional** L220 → 230 = **+76,801**; −784 to −1,789 on L200 → 220 |
+| Full 18 → 29 Dec 6 Champion (Arm A + `dec5_final`) | Full 18 → 29 (seed 30M, 230-line cap, 585 moves/game) | 500 | 1,179,570 ± 4,863 | 1,193,300 | 90.2% killscreen (93.4% L220 → 230) | — | 85.16% (L220–229) | 2.602 ms/move (16-thread CCX43) | 300-game subset: 1,183,598 ± 5,837 (median 1,202,060, 97.0% maxout) |
+
+### Execution Log
+
+#### Phase 0 — Arm B Full 18 → 29 Baseline & Renewal Anchor Checks (December 22, 2026)
+
+| Run | Mode & Seed | Games | Mean Score ± SE | Median | Survival / Goal | TRT | TB Hit (`allOut` / `ply3`) | Wall Speed (10T Mac) | Key Diagnostic |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---|
+| **RT18 Baseline (Arm B + `dec5_final`)** | Full 18 → 29 (seed 30M, `fhMin` = 210, `mFh` = 0.150) | 500 | **1,180,984 ± 5,040** | 1,196,900 | 99.2% trans, **92.6% KS**, 96.6% ≥ 1M | 76.3% | 95.45% (1.58% / 2.35%) | 25.9 min (5.327 ms/mv) | Uncond `scoreAt200` = 988,713; `scoreAt220` = 1,105,216 (cond 1,119,393); `surv220→230` = 463/482 (96.1%); `hit220–229` = 85.97% |
+| **L19 Arm B Renewal Anchor** | L19 100L `--start-rt-anchor` (seed 90M, m = 0.10) | 300 | 433,116 ± 3,574 | 442,200 | 96.7% (100L) | 67.0% | 95.49% (1.77% / 2.55%) | 6.9 min (5.336 ms/mv) | `emp975` raw = 6.8353 ± 0.0499; **renewal `inf` = 7.3741 ± 0.0569** (`meanD` = 0.0731) vs. `TB(0)` = 6.6810 → **diff = +0.6932 Teq** (+12.2σ) |
+| **L18 `dec3` Renewal Anchor** | L18 130L `--start-rt-anchor` (seed 90M, m = 0.10) | 300 | 641,667 ± 2,114 | 641,060 | 99.7% (130L) | 82.9% | 96.75% (0.83% / 1.36%) | 7.8 min (4.652 ms/mv) | `emp975` raw = 8.5375 ± 0.0341; **renewal `inf` = 8.8449 ± 0.0353** (`meanD` = 0.0347) vs. `TB(0)` = 8.3327 → **diff = +0.5122 Teq** (+14.5σ) |
+
+- **RT18 Baseline Death Histogram (37 deaths in 500 games):** lines 0–119 = 4, 120–129 = 0, 130–199 = 10, 200–209 = 0, 210–219 = 4, **220–229 = 19 (51.4% of all deaths)**.
+- **Dual-Bucket OOD Probes (both clean & monotonic):**
+  - L18 `dec3`: `dasBucket = 1`: empty 8.3321, H8 8.3777, H12 6.4451, H14 1.9124, H16 0.0067, 3hole_H12 3.5006, spire_H18 1.7646; `dasBucket = 0`: empty 8.3340, H8 8.3792, H12 6.3731, H14 1.8035, H16 −0.0804, 3hole_H12 3.4495, spire_H18 1.6054.
+  - L19 Arm B `rt2_15m_v3_256_d10`: `dasBucket = 1`: empty 6.6736, H8 6.4001, H12 1.1868, H14 0.1932, H16 −0.0343, 3hole_H12 0.6901, spire_H18 0.2295; `dasBucket = 0`: empty 6.6914, H8 6.1494, H12 1.1548, H14 0.1970, H16 −0.0232, 3hole_H12 0.6817, spire_H18 0.2322.
+- **Anchor Finding:** Both stationary 18f RT tablebases are materially depressed relative to their live 3-ply `allOut` policy (`+0.6932 Teq` on L19, `+0.5122 Teq` on L18 — even raw 100-line/130-line returns exceed `TB(0)` before renewal tail correction). This validates why Phase 1A's zero-TB-bootstrap Play-to-230 CRN approach is the right immediate attack, and confirms that Phase 2's Closed-MDP core must precede Phase 1B on L19.
