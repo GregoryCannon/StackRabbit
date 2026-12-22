@@ -12,6 +12,7 @@ This living document tracks the **current best model**, **training data**, **mea
 - [completed_2026-12-15_macro_reentry_mdp_plan.md](plans/completed_2026-12-15_macro_reentry_mdp_plan.md) — 30 Hz Closed-MDP (NN-value-free) stationary + exact full-game FH tablebases
 - [2026-12-17_nnb_l18_dig_architecture_plan.md](plans/2026-12-17_nnb_l18_dig_architecture_plan.md) — **Active:** NNB Level 18 spatial neural networks, exact 2-ply self-distillation, spatial-boundary TB re-solves, γ = 0.980
 - [2026-12-21_nnb_l18_left_vs_right_well_plan.md](plans/2026-12-21_nnb_l18_left_vs_right_well_plan.md) — **Active:** NNB Level 18 right-well vs. left-well apples-to-apples experiment
+- [2026-12-22_10hz_18f_rt_improvement_plan.md](plans/2026-12-22_10hz_18f_rt_improvement_plan.md) — **Active:** 18-frame Real-Time Next-Box JIT improvement plan (detailed Phase 0 Arm B refresh + 250-line anchor check and Phase 1A Endgame native C++ spatial evaluator, pause-and-reassess checkpoint, then JIT roadmap for L19 spatial, RT Policy-Closed MDP, (A, S) split, deeper search, and seed 700,000 gate)
 
 ---
 
