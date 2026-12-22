@@ -221,6 +221,16 @@ Every training harvest **must** pass explicit non-default `--seed` flags **and**
 | Full 18 → 29 (`seed = 30M`, 230 cap) | `RT18 Baseline` (Phase 0 Arm B) | 500 | 1,180,984 ± 5,040 | — | 85.97% | 96.1% (463/482) | +78,597 | 76.3% | 5.327 ms/mv (25.9m) |
 | Full 18 → 29 (`seed = 30M`, 230 cap) | **`Arm B + spatial_k6_m0556`** | 500 | **1,181,323 ± 5,026** | **+339 ± 580 (+0.59σ)** | **86.90%** | 95.0% (457/481) | **+79,025** | **76.4%** | **4.040 ms/mv (19.6m, 1.32×)** |
 
+**Standalone Spatial Diagnostic (Zero 12.84 GB FH Tablebase, `FH_TB = none`, `seed = 31M`):**
+
+| Arm (L200 → 230, Zero FH TB) | Games | Mean Score ± SE | vs. `stat_only` | vs. `dec5_base` (197,300) | `r220` | `surv220→230` | `d220` | TRT | Speed (10T-sum) |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---|
+| `stat_only` (L19 stationary `rt2_15m_v3`) | 984 | 182,630 ± 1,202 | — | −14,671 (−16.72σ) | 99.0% | 99.9% | +63,970 | 66.3% | 55.88 ms/mv (409.7s) |
+| `spatial_only_200_k0` (1-ply, L200–229) | 984 | 158,104 ± 1,538 | −24,526 | −39,196 (−25.59σ) | 94.9% | 78.7% | +63,482 | 57.5% | 13.67 ms/mv (105.7s) |
+| `spatial_only_210_k0` (1-ply, L210–229) | 984 | 174,220 ± 1,406 | −8,410 | −23,080 (−19.67σ) | 96.4% | 80.5% | +65,532 | 63.9% | 31.50 ms/mv (246.4s) |
+| **`spatial_only_210_k4` (2-ply `k1 = 4`, L210–229)** | 100 | **195,139 ± 3,512** | **+12,094 ± 2,713 (+4.46σ)** | ~−2,160 | **99.0%** | **87.9%** | **+75,869** | **70.1%** | 365.43 ms/mv (291.2s) |
+
+- **Standalone Takeaway:** Because `conv_row_tx_rt_eg_r1` was trained as an out-of-TB crisis specialist (11,922 messy/frontier decisions + only 1,500 clean boards across 30 lines ≈ 50/line), pure 1-ply standalone drops to 174.2k (80.5% survival) from clean-stack blunders. With 2-ply `k1 = 4` lookahead, however, the single 3.2 MB net jumps +20.9k to **195,139** (+12,094 / +4.46σ over `stat_only`, 70.1% TRT), capturing ~82% of the entire 12.84 GB FH tablebase's endgame gain with zero FH tablebase (at ~365 ms/mv 10T-sum vs. 51.6 ms/mv when gated behind a clean tablebase).
 - **Latency Accounting:** 10-thread benchmark wall speed improved **1.32×** on Full 18 → 29 (`5.327 → 4.040 ms/mv`) and **1.50×** on Endgame (`76.5–80.0 → 51.6–53.3 ms/mv` 10T-sum). Single-game 1-thread wall latency on Full 18 → 29 (5 games) measured **22.19 ms/mv** (~3.5–5.0 ms/mv live on 7 threads, well inside the ≤ 15 ms/mv Fast target).
 - **Updated Full 18 → 29 Death Histogram (500g, seed 30M — 43 deaths vs. 37 baseline; 90/500 games diverged in L210–229):**
   - Lines 0–119 = 4 (unchanged), 120–129 = 0, 130–199 = 10 (unchanged), 200–209 = 0, 210–219 = 5 (vs. 4), 220–229 = 24 (vs. 19). On the 450 games where both arms reached killscreen, `spatial_k6_m0556` led by `+510.5 ± 533.9` pts; on the 20 survival-flip games, `sp_only` wins (7) averaged `+28,469` vs. `base_only` losses (13) averaging `−19,558`.

@@ -595,10 +595,28 @@ int main(int argc, char **argv) {
   for (size_t ai = 0; ai < arms.size(); ++ai) {
     const ArmSpec &spec = arms[ai];
     if (spec.fhTbPath == "none") {
-      if (spec.fhNnPath != "none" || spec.spatialNnPath != "none") {
-        fprintf(stderr, "Error: arm '%s' has FH_TB=none so FH_NN and SPATIAL_NN must be 'none'\n",
+      if (spec.fhNnPath != "none") {
+        fprintf(stderr, "Error: arm '%s' has FH_TB=none so FH_NN must be 'none'\n",
                 spec.label.c_str());
         return 1;
+      }
+      if (spec.spatialNnPath != "none") {
+        anySpatialArm = true;
+        if (!armSpatials[ai].load(spec.spatialNnPath, &err)) {
+          fprintf(stderr, "Error loading arm '%s' SPATIAL NN: %s\n", spec.label.c_str(),
+                  err.c_str());
+          return 1;
+        }
+        if (!armSpatials[ai].isFiniteHorizon()
+            || !armSpatials[ai].supportsDasK2()
+            || K != 2
+            || spec.fhMinLine < armSpatials[ai].minLines()
+            || spec.fhMinLine >= armSpatials[ai].terminalLines()
+            || armSpatials[ai].terminalLines() != terminalLines) {
+          fprintf(stderr, "Error: arm '%s' standalone SPATIAL NN metadata incompatible\n",
+                  spec.label.c_str());
+          return 1;
+        }
       }
       continue;
     }
@@ -904,9 +922,13 @@ int main(int argc, char **argv) {
           while (gs.alive && gs.lines < bandEnd && gs.step < 2000 && gs.lines < terminalLines) {
             opts.dasCharge = gs.dasCharge;
             das::TbNnPrecomputeResult pr{};
-            if (fhTbPtr != nullptr
-                && gs.lines >= spec.fhMinLine
-                && fhTbPtr->hasLineCount(gs.lines)) {
+            const bool useFh = (gs.lines >= spec.fhMinLine)
+                               && ((fhTbPtr != nullptr && fhTbPtr->hasLineCount(gs.lines))
+                                   || (fhTbPtr == nullptr
+                                       && spatialPtr != nullptr
+                                       && gs.lines >= spatialPtr->minLines()
+                                       && gs.lines < spatialPtr->terminalLines()));
+            if (useFh) {
               auto fopts = opts;
               fopts.outMargin = spec.outMarginFh;
               fopts.spatialMarginFh = spec.spatialMarginFh;

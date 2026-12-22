@@ -1998,24 +1998,33 @@ chooseTbNnFhRtMove(const GameState &state, int curPieceIdx, int nextPieceIdx, co
                    const BackendContexts &bc, const FhTbType *terminalTb = nullptr,
                    const SpatialNet20 *spatialNet = nullptr) {
   TbNnPrecomputeResult res{};
+  const bool hasFhTb = (fhTb != nullptr && fhTb->isLoaded());
+  const bool standaloneSpatial =
+      !hasFhTb && spatialNet != nullptr && spatialNet->isLoaded() && spatialNet->isFiniteHorizon()
+      && spatialNet->supportsDasK2() && terminalTb == nullptr;
   if (curPieceIdx < 0
       || curPieceIdx >= NUM_PIECES
       || nextPieceIdx < 0
       || nextPieceIdx >= NUM_PIECES
       || opts.dasCharge < 0
-      || fhTb == nullptr
-      || !fhTb->isLoaded()) {
+      || (!hasFhTb && !standaloneSpatial)) {
     return res;
   }
   const int curLines = state.lines;
-  if (!fhTb->hasLineCount(curLines)) {
-    return res;
+  if (hasFhTb) {
+    if (!fhTb->hasLineCount(curLines)) {
+      return res;
+    }
+  } else {
+    if (curLines < spatialNet->minLines() || curLines >= spatialNet->terminalLines()) {
+      return res;
+    }
   }
-  const int K = fhTb->numDasBuckets();
+  const int K = hasFhTb ? fhTb->numDasBuckets() : 2;
   if (!isValidDasBucketCount(K)) {
     return res;
   }
-  if (terminalTb != nullptr && terminalTb->isLoaded()) {
+  if (hasFhTb && terminalTb != nullptr && terminalTb->isLoaded()) {
     if (terminalTb->numDasBuckets() != K || terminalTb->rngMode() != fhTb->rngMode()) {
       return res;
     }
@@ -2034,8 +2043,10 @@ chooseTbNnFhRtMove(const GameState &state, int curPieceIdx, int nextPieceIdx, co
   detail::buildRtCellGeom(board20, curPieceIdx, K, zeroRt, ws, scratch.cells);
 
   detail::FhRuntimeNnScaler<FhTbType> sc;
-  sc.init(fhTb, terminalTb, nn, K, opts.rngMode, statEmptyVal, opts.outMargin, curLines);
-  const bool hasNn = (nn != nullptr && nnSupportsDasBuckets(*nn, K) && sc.nnUnitScale > 0.0);
+  if (hasFhTb) {
+    sc.init(fhTb, terminalTb, nn, K, opts.rngMode, statEmptyVal, opts.outMargin, curLines);
+  }
+  const bool hasNn = hasFhTb && (nn != nullptr && nnSupportsDasBuckets(*nn, K) && sc.nnUnitScale > 0.0);
   const int vpb = NUM_PIECES * K;
   const int nLo = zeroRt ? nextPieceIdx : 0;
   const int nHi = zeroRt ? nextPieceIdx : (NUM_PIECES - 1);
@@ -2050,31 +2061,33 @@ chooseTbNnFhRtMove(const GameState &state, int curPieceIdx, int nextPieceIdx, co
     bestInTbForPiece[n] = -std::numeric_limits<double>::infinity();
   }
 
-  for (int i = 0; i < nCells; ++i) {
-    const detail::RtCellGeom &u = scratch.cells[i];
-    const int nl = curLines + static_cast<int>(u.lc);
-    bool exactTerm = false;
-    if (sc.lookupExact(nl, u.fitsKey, u.afterKey, scratch.tbRows[i], exactTerm)) {
-      meta.inTb[i] = true;
-      exactTerminalCell[i] = exactTerm;
-      meta.anyInTbOverall = true;
-      const double rew = fhRewardAtLines18Start(curLines, u.lc);
-      for (int n = nLo; n <= nHi; ++n) {
-        for (int kb = 0; kb < K; ++kb) {
-          if (((u.bucketMask >> kb) & 1U) == 0U)
-            continue;
-          const double cont =
-              exactTerm ? 0.0 : static_cast<double>(scratch.tbRows[i][rtValueIndex(n, kb, K)]);
-          const double q = rew + cont;
-          if (q > bestInTbForPiece[n]) {
-            bestInTbForPiece[n] = q;
+  if (hasFhTb) {
+    for (int i = 0; i < nCells; ++i) {
+      const detail::RtCellGeom &u = scratch.cells[i];
+      const int nl = curLines + static_cast<int>(u.lc);
+      bool exactTerm = false;
+      if (sc.lookupExact(nl, u.fitsKey, u.afterKey, scratch.tbRows[i], exactTerm)) {
+        meta.inTb[i] = true;
+        exactTerminalCell[i] = exactTerm;
+        meta.anyInTbOverall = true;
+        const double rew = fhRewardAtLines18Start(curLines, u.lc);
+        for (int n = nLo; n <= nHi; ++n) {
+          for (int kb = 0; kb < K; ++kb) {
+            if (((u.bucketMask >> kb) & 1U) == 0U)
+              continue;
+            const double cont =
+                exactTerm ? 0.0 : static_cast<double>(scratch.tbRows[i][rtValueIndex(n, kb, K)]);
+            const double q = rew + cont;
+            if (q > bestInTbForPiece[n]) {
+              bestInTbForPiece[n] = q;
+            }
           }
         }
       }
     }
   }
 
-  meta.usePly2HybridPath = opts.outCfg.usesPly2HybridPath(/*hasTb=*/true);
+  meta.usePly2HybridPath = hasFhTb && opts.outCfg.usesPly2HybridPath(/*hasTb=*/true);
   const bool isHighRisk = opts.outCfg.isPly3HighRisk(board20);
   const bool needSelectivePly3 = meta.usePly2HybridPath && opts.outCfg.ply >= 3 && hasNn;
   const bool needRiskPrescreen = needSelectivePly3 && isHighRisk && sc.finiteMargin;
@@ -2125,8 +2138,10 @@ chooseTbNnFhRtMove(const GameState &state, int curPieceIdx, int nextPieceIdx, co
   // Whole-turn batched SpatialNet20 trigger: stays strictly off when every next piece n is
   // TB-grounded (keeping grounded turns bit-identical on the primary FH NNUE at mFh), and fires
   // whenever any next piece n lacks TB grounding (`exists n !anyTbGroundedForPiece[n]`).
-  bool triggerSpatial = false;
-  if (spatialNet != nullptr
+  bool triggerSpatial = standaloneSpatial;
+  if (!triggerSpatial
+      && hasFhTb
+      && spatialNet != nullptr
       && spatialNet->isLoaded()
       && spatialNet->isFiniteHorizon()
       && spatialNet->supportsDasK2()
@@ -2147,7 +2162,7 @@ chooseTbNnFhRtMove(const GameState &state, int curPieceIdx, int nextPieceIdx, co
       scratch.spatial = std::make_unique<detail::SpatialEvalScratch>();
     }
     detail::SpatialEvalScratch &sp = *scratch.spatial;
-    const int termL = fhTb->terminalLines();
+    const int termL = hasFhTb ? fhTb->terminalLines() : spatialNet->terminalLines();
     const double termHandoffMax = fhTerminalHandoffMax(terminalTb, termL);
     const double spScale = spatialNet->valueScale();
     const double spMarginPts =
@@ -2332,7 +2347,7 @@ chooseTbNnFhRtMove(const GameState &state, int curPieceIdx, int nextPieceIdx, co
             BoardKey key2{};
             const bool fits2 = encodeBoardKey(after2, key2, sr);
             bool exactTerm2 = false;
-            if (sc.lookupExact(nl2, fits2, key2, tbRow2, exactTerm2)) {
+            if (hasFhTb && sc.lookupExact(nl2, fits2, key2, tbRow2, exactTerm2)) {
               double evTb = 0.0;
               if (!exactTerm2) {
                 for (int p3 = 0; p3 < NUM_PIECES; ++p3) {
