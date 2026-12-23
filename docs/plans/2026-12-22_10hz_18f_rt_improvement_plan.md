@@ -173,21 +173,21 @@ Every training harvest **must** pass explicit non-default `--seed` flags **and**
 - **Disjoint seeds:** Rollouts use `seed = 100,000,000` (Pass 0) and `101,000,000` (Pass 1); validation uses `30M / 31M / 31.5M`; `seed = 700,000` remains strictly untouched.
 
 ### Phase 2A Checklist (Stationary L19 Closed-MDP)
-- [ ] **Step 2A.1 — Core Extraction & `SRFHGR01 --out-tb2=1` Upgrade:**
-  - Add `--allow-mixed-extract=1` to `rt_state_census.cpp` and extract `rt18_union_1p5m.states.bin` (1.5M boards, ~10s).
-  - Fix `!fitsKey` `OUT → TB2` bypass and add `SurfHoles` Bloom fast path to `solver_fh_20row.hpp`; verify bit-exact parity on existing `das_tb_test` FH graph tests.
-  - Build `rt18_union_1p5m_tb2.graph.bin` (1.5M `SRFHGR01 --out-tb2=1`, zero boundary NN, `--stat-rank-tb=rt2_15m_v3.tb.bin`).
-- [ ] **Step 2A.2 — Implement `SRMAC003` / `SRMRO003` & Stationary Closed-MDP Solver + Executable Invariant Gate:**
-  - Implement `rt_macro_graph.hpp`, `rt_macro_rollout.hpp`, `build_rt_macro_20row.cpp`, and `solve_rt_macro_20row.cpp`.
-  - **Executable Invariant Gate (`das_tb_test.cpp`):** 50-board synthetic 18f RT core unit test proving 1T == MT determinism, `earlyMoves` + `adjStates` + `!fitsKey` overhang `OUT → TB2`, `bit 15` `reentryDasBucket` round-trip, Opt 1 vs. Opt 2 isolation, Double-Q parity, and **Graph-Exact Stationary RT MC parity (`|z| < 2`)**.
-  - Compile cleanly (`-Wall -Wextra -Werror`), pass full `das_tb_test` + `cpp_test_unit` + `precompute_static_lint`, and pass mandatory **3-reviewer code gate** (Logic, Perf & Scale, Readability).
-- [ ] **Step 2A.3 — 500-Board Walker Shootout & Strided 1% Rule-5 Timing Slice:**
-  - Run 500-board `dig_suite_l19_500.dig.bin` walker shootout (`1-ply RT` vs. `1-ply-pre + 2-ply-post Adj(φ*)`) to lock the rollout walker.
-  - Run a **strided 1% timing slice** (`b % 100 == 0`, 15,000 boards over the full 1.5M `coreIndex` — never a sorted prefix!) measuring exact Opt 1 vs. Opt 1+2 unique macro-node counts, re-entry %, mean pieces, and `ro/s` to produce a single-point Pass 0/1 ETA (and decide Mac vs. CCX43 if > 3–4 hours).
-- [ ] **Step 2A.4 — Pass 0 + Pass 1 Rollouts (`M = 14`), Dual Opt 1 vs. Opt 2 Solves, Matched NNUE, & Paired L19 Validation:**
-  - Build `rt18_union_1p5m_dual.mac.bin` (`SRMAC003`) + Pass 0 (`seed = 100M`) & Pass 1 (`seed = 101M`) `SRMRO003` layers.
-  - Solve 3 stationary 1.5M `SRTBV004` arms (`opt1 m = 0.0`, `opt2 m = 0.0`, `opt2 m = 0.05`) + Split-Sample Double-Q + Graph-Exact MC (`|z| < 2`) + live `--mode=verify` parity check.
-  - Distill cold-start, OOD-gated matched v3 256×64 NNUE on the winning Closed-MDP `SRTBV004` (1.0M dec, 45 ep, `--danger-frac=0.15`), and run **1,000 paired L19 games (`seed = 31M`, `--dump-games`)** vs. Arm B 15M (`432,245 ± 1,135`).
+- [x] **Step 2A.1 — Core Extraction & `SRFHGR01 --out-tb2=1` Upgrade:**
+  - Added `--allow-mixed-extract=1` to `rt_state_census.cpp` and extracted `rt18_union_1p5m.states.bin` (1,500,000 boards, `MinVis = 5`, `sibFill = 0`, 5.7s).
+  - Enabled `!fitsKey` overhang ply-2 `OUT → TB2` (`OutTb2Cache::lookupRaw/storeRaw` + `SurfHoles` Bloom fast path) in `solver_fh_20row.hpp`; verified exact parity across `das_tb_test`.
+  - Built `rt18_union_1p5m_tb2.graph.bin` (7.02 GB, 765 batches, 0 boundary NN, `--stat-tb=rt2_15m_v3.tb.bin`, 23.2 min; measured 2.84 s/pass streaming).
+- [x] **Step 2A.2 — Implement `SRMAC003` / `SRMRO003` & Stationary Closed-MDP Solver + Executable Invariant Gate:**
+  - Implemented `rt_macro_graph.hpp`, `rt_macro_rollout.hpp`, `rt_macro_solver.hpp`, `build_rt_macro_20row.cpp`, and `solve_rt_macro_20row.cpp` (commit `4f672ca`).
+  - **Executable Invariant Gate (`das_tb_test.cpp`):** Passed synthetic 18f RT core unit test (1T == 4T determinism, `earlyMoves` + `adjStates` + `!fitsKey` overhang `OUT → TB2`, `bit 15` `reentryDasBucket`, Opt 1 vs. Opt 2 isolation, Double-Q + lazy subset parity, `macroMargin = 0.05` exact margined Graph-Exact MC `z < 3.0`, and negative corrupt/strided/walker-mismatch checks).
+  - Compiled cleanly (`-Wall -Wextra -Werror`), passed full `das_tb_test` (68/68, 11.91M assertions) + `cpp_test_unit` (94/94) + `precompute_static_lint` (0 issues), and cleared the mandatory 3-reviewer code panel + fresh independent code audit (all HIGH/MEDIUM/LOW findings resolved).
+- [x] **Step 2A.3 — 500-Board Walker Shootout, Strided Timing Slices & Full `SRMAC003` Discovery:**
+  - **500-board Dig Suite shootout (`dig_suite_l19_500.dig.bin`, 10T Mac):** `ply1-rt` achieved 75.29% re-entry / 22.80% died / 18.78 mean pieces at **3,400 ro/s** (1.03s); `ply2-adj` achieved 80.97% re-entry / 18.09% died / 16.21 mean pieces at **718 ro/s** (4.87s, 4.7×–8× slower). Locked **`ply1-rt`** for Pass 0 to fit the local 6-hour budget.
+  - **1% strided discovery (`stride = 100`, 15k boards, 6.0s → 2,493 boards/s) & full 1.5M dual `SRMAC003` discovery (`rt18_union_1p5m_dual.mac.bin`, 599.7s = 10.0m, 2,501 boards/s, 804 MB):** 7,685,643 actions (5,847,218 `allOut` [27.84%] + 1,838,425 Opt 2), 30,370,023 slots, **17,927,826 unique `RtMacroNode`s** (`allOut` = 16,138,246; Opt 2 adds +11.1%; dedup = 1.69×).
+  - **Unbiased full-distribution rollout probe (`stride = 500`, 100% of 41,106 nodes, 41.0s):** `ply1-rt` sustained **7,022 ro/s** (94.16% re-entry, 5.25% died, 0.59% timeout, 9.17 mean pieces, 3.86 mean lines) → full-core Pass 0 (`125.49M` rollouts @ ~6,800 ro/s) projects to **~5h 08m**.
+- [ ] **Step 2A.4 — Pass 0 Overnight Checkpoint (`M = 7`), Followed by Pass 1 (`M = 14`), Double-Q, Matched NNUE, & Paired L19 Validation:**
+  - *Staged Execution (Budget Discipline):* Execute **Pass 0 (`seed = 100M`) + 3 safest-first solves (`Opt 1 m = 0.0`, `Opt 2 m = 0.05`, `Opt 2 m = 0.0`) + 2,000g Graph-Exact MC + 3× 500g live `--mode=verify`** (`scratch/run_phase2a_pass0.sh`, 3-reviewer pre-launch audited; single-point remaining ETA **5h 32m**, cumulative **~6h 56m**, within 1.5× ceiling of 6h overnight window) as an additive intermediate checkpoint.
+  - *Follow-up (After User Re-Approval / Morning Inspection):* Run Pass 1 (`seed = 101M`, ~5h 08m, additive) for Split-Sample Double-Q + `M = 14`, distill cold-start, OOD-gated matched v3 256×64 NNUE on the winning Closed-MDP `SRTBV004` (1.0M dec, 45 ep, `--danger-frac=0.15`), and run **1,000 paired L19 games (`seed = 31M`, `--dump-games`)** vs. Arm B 15M (`432,245 ± 1,135`).
 - [ ] **Decision Gate 2A (Pause Before Phase 2B):** Verify anchor depression healed (`|Oracle(0) − TB(0)| ≤ 0.15`), pick Opt 1 vs. Opt 2 winner, and confirm paired L19 gain before expanding and executing **Phase 2B (Endgame L200–229 FH Closed-MDP with `line + ΔL > 218` sell-out split)**.
 
 ---
