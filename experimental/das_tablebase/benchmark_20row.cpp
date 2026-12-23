@@ -102,12 +102,18 @@ struct BenchConfig {
   std::string nnFhL19Path;
   std::string nnFhSpatialPath;
   std::string nnFhSpatialL19Path;
+  std::string nnSpatialPath;
+  std::string nnSpatialL19Path;
   double gamma = 0.995;
   das::DiscountMode discountMode = das::DiscountMode::PerPiece;
   double outMargin = 0.25;
   bool hasOutMargin = false;
   double outMarginFh = 0.04;
   bool hasOutMarginFh = false;
+  double spatialMarginStat = 0.0;
+  bool hasSpatialMarginStat = false;
+  int spatialK1Stat = 0;
+  bool hasSpatialK1Stat = false;
   double spatialMarginFh = 0.0;
   bool hasSpatialMarginFh = false;
   int spatialK1 = 0;
@@ -155,17 +161,24 @@ struct RegimeModel {
   das::IndexedFhDasTablebase fhTb;
   das::TinyDasNet nn;
   das::TinyDasNet nnFh;
+  das::SpatialNet20 spatialStat;
   das::SpatialNet20 spatialFh;
   double gamma = 0.995;
   das::DiscountMode discountMode = das::DiscountMode::PerPiece;
   double statEmptyVal = 0.0;
 
   bool isLoaded() const noexcept {
-    return tb.isLoaded() || rtTb.isLoaded() || fhTb.isLoaded() || nn.isLoaded() || nnFh.isLoaded();
+    return tb.isLoaded()
+           || rtTb.isLoaded()
+           || fhTb.isLoaded()
+           || nn.isLoaded()
+           || nnFh.isLoaded()
+           || spatialStat.isLoaded();
   }
   bool useRtPath() const noexcept {
     return rtTb.isLoaded()
            || fhTb.isLoaded()
+           || spatialStat.isLoaded()
            || (nn.isLoaded() && nn.outDim > das::NUM_PIECES)
            || (nnFh.isLoaded() && nnFh.outDim > das::NUM_PIECES);
   }
@@ -184,14 +197,20 @@ struct RegimeModel {
     return p != nullptr && p->isFiniteHorizon();
   }
   std::string nnLabel() const {
+    std::string lbl;
     if (nnFh.isLoaded()) {
       const char *fhTag = nnFh.isFiniteHorizon() ? "fh" : "on";
-      if (nn.isLoaded()) {
-        return std::string("on+") + fhTag;
-      }
-      return std::string(fhTag);
+      lbl = nn.isLoaded() ? (std::string("on+") + fhTag) : std::string(fhTag);
+    } else {
+      lbl = nn.isLoaded() ? "on" : "off";
     }
-    return nn.isLoaded() ? "on" : "off";
+    if (spatialStat.isLoaded()) {
+      lbl = (lbl == "off") ? "spStat" : (lbl + "+spStat");
+    }
+    if (spatialFh.isLoaded()) {
+      lbl = (lbl == "off") ? "spFh" : (lbl + "+spFh");
+    }
+    return lbl;
   }
   std::string tbLabel() const {
     if (fhTb.isLoaded()) {
@@ -372,6 +391,7 @@ void advanceGameUntil(GameSimSlot &gs, int stopAtGameLines, const BenchConfig &c
       r.fhTb = m->fhTbPtr();
       r.nn = m->nnPtr();
       r.nnFh = m->nnFh.isLoaded() ? &m->nnFh : nullptr;
+      r.spatialStat = m->spatialStat.isLoaded() ? &m->spatialStat : nullptr;
       r.spatialFh = m->spatialFh.isLoaded() ? &m->spatialFh : nullptr;
       r.gamma = m->gamma;
       r.discountMode = m->discountMode;
@@ -393,6 +413,8 @@ void advanceGameUntil(GameSimSlot &gs, int stopAtGameLines, const BenchConfig &c
   engineCfg.outMargin = cfg.outMargin;
   engineCfg.outMarginFh =
       cfg.hasOutMarginFh ? cfg.outMarginFh : (cfg.hasOutMargin ? cfg.outMargin : 0.04);
+  engineCfg.spatialMarginStat = cfg.spatialMarginStat;
+  engineCfg.spatialK1Stat = cfg.spatialK1Stat;
   engineCfg.spatialMarginFh = cfg.spatialMarginFh;
   engineCfg.spatialK1 = cfg.spatialK1;
   engineCfg.outCfg = outCfg;
@@ -670,10 +692,15 @@ struct StagedRegimeTb {
   const char *fhSourceFlag = "";
 
   bool hasStationaryFallback(const RegimeModel &model) const noexcept {
-    return mappedRtTb.isLoaded() || mappedTb.isLoaded() || model.nn.isLoaded();
+    return mappedRtTb.isLoaded()
+           || mappedTb.isLoaded()
+           || model.nn.isLoaded()
+           || model.spatialStat.isLoaded();
   }
   bool hasStationaryRt(const RegimeModel &model) const noexcept {
-    return mappedRtTb.isLoaded() || (model.nn.isLoaded() && model.nn.outDim > das::NUM_PIECES);
+    return mappedRtTb.isLoaded()
+           || model.spatialStat.isLoaded()
+           || (model.nn.isLoaded() && model.nn.outDim > das::NUM_PIECES);
   }
   bool useRtPath(const RegimeModel &model) const noexcept {
     return hasStationaryRt(model)
@@ -684,7 +711,8 @@ struct StagedRegimeTb {
     if (mappedFhTb.isLoaded()) {
       return mappedFhTb.numDasBuckets();
     }
-    return das::resolveRtBucketCount(mappedRtTb.isLoaded() ? &mappedRtTb : nullptr, model.nnPtr());
+    return das::resolveRtBucketCount(mappedRtTb.isLoaded() ? &mappedRtTb : nullptr, model.nnPtr(),
+                                     model.spatialStat.isLoaded() ? &model.spatialStat : nullptr);
   }
 };
 
@@ -693,11 +721,13 @@ struct RegimeCliSpec {
   const std::string &nnPath;
   const std::string &fhTbPath;
   const std::string &fhNnPath;
+  const std::string &spatialStatPath;
   std::optional<int> expectedLevel;
   const char *tbFlag;
   const char *nnFlag;
   const char *fhFlag;
   const char *fhNnFlag;
+  const char *spatialStatFlag;
   bool allowFhNnOnMainFlag = false;
 };
 
@@ -921,6 +951,45 @@ bool stageRegimeModel(const RegimeCliSpec &spec, const BenchConfig &cfg, RegimeM
               spec.fhNnFlag, out.nnFh.outDim, effectiveFhFlag, staged.mappedFhTb.numDasBuckets());
       return false;
     }
+  }
+  if (!spec.spatialStatPath.empty()) {
+    if (staged.mappedTb.isLoaded()) {
+      fprintf(stderr, "Error: %s requires RT mode (incompatible with 0-frame SRTBV003 %s)\n",
+              spec.spatialStatFlag, spec.tbFlag);
+      return false;
+    }
+    if (!speedResolver.checkOrAdopt(das::InputSpeed::Hz10, spec.spatialStatFlag)) {
+      return false;
+    }
+    std::string spErr;
+    if (!out.spatialStat.load(spec.spatialStatPath, &spErr)) {
+      fprintf(stderr, "Error loading %s: %s\n", spec.spatialStatFlag, spErr.c_str());
+      return false;
+    }
+    if (out.spatialStat.isFiniteHorizon() || !out.spatialStat.supportsDasK2()) {
+      fprintf(stderr, "Error: %s must be a stationary K=2 SRSPN001 net\n", spec.spatialStatFlag);
+      return false;
+    }
+    if (staged.mappedRtTb.isLoaded() && staged.mappedRtTb.numDasBuckets() != 2) {
+      fprintf(stderr, "Error: %s requires K=2 SRTBV004 (%s has K=%d)\n", spec.spatialStatFlag,
+              spec.tbFlag, staged.mappedRtTb.numDasBuckets());
+      return false;
+    }
+    if (staged.mappedFhTb.isLoaded() && staged.mappedFhTb.numDasBuckets() != 2) {
+      fprintf(stderr, "Error: %s requires K=2 SRTBS001 (%s has K=%d)\n", spec.spatialStatFlag,
+              effectiveFhFlag, staged.mappedFhTb.numDasBuckets());
+      return false;
+    }
+    if (out.nn.isLoaded() && out.nn.numDasBuckets() >= 2 && out.nn.numDasBuckets() != 2) {
+      fprintf(stderr, "Error: %s requires K=2 NNUE (%s has K=%d)\n", spec.spatialStatFlag,
+              spec.nnFlag, out.nn.numDasBuckets());
+      return false;
+    }
+    printf("Loaded stationary spatial net (%s): %s (spatialMarginStat=%.4f, spatialK1Stat=%d, "
+           "VECLIB_MAXIMUM_THREADS=%s)\n",
+           spec.spatialStatFlag, spec.spatialStatPath.c_str(), cfg.spatialMarginStat,
+           cfg.spatialK1Stat,
+           std::getenv("VECLIB_MAXIMUM_THREADS") ? std::getenv("VECLIB_MAXIMUM_THREADS") : "unset");
   }
   return true;
 }
@@ -1183,14 +1252,13 @@ bool writeNbGamesCsv(const std::string &path, uint64_t baseSeed, int startLines,
     const uint64_t gameSeed = baseSeed + static_cast<uint64_t>(g) * 1009ULL;
     const auto &o = outcomes[g];
     const int finalGameLines = startLines + o.lines;
-    ok = (std::fprintf(f, "%zu,%llu,%llu,%d,%d,%d,%d,%d,%llu,%llu,%s,%.6f,%.6f\n", g,
-                       static_cast<unsigned long long>(gameSeed),
-                       static_cast<unsigned long long>(o.score), o.lines, o.pieces,
-                       o.tetrisCount * 4, o.reachedGoal ? 1 : 0, o.toppedOut ? 1 : 0,
-                       static_cast<unsigned long long>(o.scoreAt200),
-                       static_cast<unsigned long long>(o.scoreAt220),
-                       deathDecadeBinName(o.toppedOut, finalGameLines), o.empPerLine975,
-                       o.endDiscPow975)
+    ok = (std::fprintf(
+              f, "%zu,%llu,%llu,%d,%d,%d,%d,%d,%llu,%llu,%s,%.6f,%.6f\n", g,
+              static_cast<unsigned long long>(gameSeed), static_cast<unsigned long long>(o.score),
+              o.lines, o.pieces, o.tetrisCount * 4, o.reachedGoal ? 1 : 0, o.toppedOut ? 1 : 0,
+              static_cast<unsigned long long>(o.scoreAt200),
+              static_cast<unsigned long long>(o.scoreAt220),
+              deathDecadeBinName(o.toppedOut, finalGameLines), o.empPerLine975, o.endDiscPow975)
           > 0);
   }
   if (std::fflush(f) != 0) {
@@ -1602,8 +1670,13 @@ int main(int argc, char **argv) {
           "[--nn-fh-l18=PATH] [--tb-fh-l19=PATH] [--nn-fh-l19=PATH] (NB dual full18)\n"
           "  --gamma=F --discount-mode=piece|line --out-margin=F|inf [--out-margin-fh=F|inf "
           "(SRNNF002/SRNNF001 margin, default 0.04)]\n"
+          "  --nn-spatial=PATH / --nn-spatial-l19=PATH             SRSPN001 triggered stationary "
+          "spatial net\n"
+          "  --spatial-margin-stat=F --spatial-k1-stat=-1|0|1..64  Stationary spatial margin (Teq) "
+          "& tier\n"
           "  --nn-fh-spatial=PATH / --nn-fh-spatial-l19=PATH  SRSPN001 triggered spatial FH net\n"
-          "  --spatial-margin-fh=F --spatial-k1=-1|0|1..64    Spatial FH margin (36k units) & tier\n"
+          "  --spatial-margin-fh=F --spatial-k1=-1|0|1..64    Spatial FH margin (36k units) & "
+          "tier\n"
           "  --out-ply=1|2|3 --out-topk=N --out-ply3-mode=always|allout|risk "
           "--out-ply3-min-h=0..21 --out-ply3-min-holes=0..200 (NB)\n"
           "  --trans-blend-start=0..128 --trans-blend-mode=full|fast2 --fh-min-line=N (NB)\n"
@@ -1611,7 +1684,8 @@ int main(int argc, char **argv) {
           "  --allout-ply3-beam=K1xK2   Selective 3-ply beam on NNB allOut double-misses "
           "(0x0=off; 1<=K1<=%d, 1<=K2<=%d)\n"
           "  --start-rt-anchor          Align move 0 to dasBucket=1 (repDas=15) & rt=cfg.rt\n"
-          "                             (NB tbnn-precompute only; matches SRTBV004 emptyBoardValue)\n"
+          "                             (NB tbnn-precompute only; matches SRTBV004 "
+          "emptyBoardValue)\n"
           "  --dump-games=PATH          Write per-game CSV (game_idx,seed,score,lines,pieces,"
           "tetris_lines,reached_goal,topped_out[,score_at_200,score_at_220,death_bin,emp975,"
           "end_disc975])\n",
@@ -1730,6 +1804,9 @@ int main(int argc, char **argv) {
         || tryPathFlag("--nn-fh-l19=", "--nn-fh-l19", cfg.nnFhL19Path, pathFlagErr)
         || tryPathFlag("--nn-fh-spatial=", "--nn-fh-spatial", cfg.nnFhSpatialPath, pathFlagErr)
         || tryPathFlag("--nn-fh-spatial-l19=", "--nn-fh-spatial-l19", cfg.nnFhSpatialL19Path,
+                       pathFlagErr)
+        || tryPathFlag("--nn-spatial=", "--nn-spatial", cfg.nnSpatialPath, pathFlagErr)
+        || tryPathFlag("--nn-spatial-l19=", "--nn-spatial-l19", cfg.nnSpatialL19Path,
                        pathFlagErr)) {
       if (pathFlagErr) {
         return 1;
@@ -2060,6 +2137,32 @@ int main(int argc, char **argv) {
       cfg.hasTbNnFlag = true;
       continue;
     }
+    if (tryPrefix(arg, "--spatial-margin-stat=", val)) {
+      if (!markUniqueFlag(seenFlags, "--spatial-margin-stat")) {
+        return 1;
+      }
+      if (!parseStrictDouble(val, cfg.spatialMarginStat) || cfg.spatialMarginStat < 0.0) {
+        fprintf(stderr, "Error: invalid --spatial-margin-stat (expected finite >= 0)\n");
+        return 1;
+      }
+      cfg.hasSpatialMarginStat = true;
+      cfg.hasTbNnFlag = true;
+      continue;
+    }
+    if (tryPrefix(arg, "--spatial-k1-stat=", val)) {
+      if (!markUniqueFlag(seenFlags, "--spatial-k1-stat")) {
+        return 1;
+      }
+      if (!parseStrictInt(val, cfg.spatialK1Stat)
+          || cfg.spatialK1Stat < -1
+          || cfg.spatialK1Stat > 64) {
+        fprintf(stderr, "Error: invalid --spatial-k1-stat (expected -1..64)\n");
+        return 1;
+      }
+      cfg.hasSpatialK1Stat = true;
+      cfg.hasTbNnFlag = true;
+      continue;
+    }
     if (tryPrefix(arg, "--spatial-margin-fh=", val)) {
       if (!markUniqueFlag(seenFlags, "--spatial-margin-fh")) {
         return 1;
@@ -2193,6 +2296,7 @@ int main(int argc, char **argv) {
                               || !cfg.nnPath.empty()
                               || !cfg.tbFhPath.empty()
                               || !cfg.nnFhPath.empty()
+                              || !cfg.nnSpatialPath.empty()
                               || !cfg.nnFhSpatialPath.empty();
   const bool hasDualModel = !cfg.tbL18Path.empty()
                             || !cfg.nnL18Path.empty()
@@ -2202,6 +2306,7 @@ int main(int argc, char **argv) {
                             || !cfg.nnFhL18Path.empty()
                             || !cfg.tbFhL19Path.empty()
                             || !cfg.nnFhL19Path.empty()
+                            || !cfg.nnSpatialL19Path.empty()
                             || !cfg.nnFhSpatialL19Path.empty();
 
   if (cfg.playMode == das::PlayMode::NoNextBox) {
@@ -2236,14 +2341,18 @@ int main(int argc, char **argv) {
         || cfg.hasTransBlendMode
         || cfg.hasFhMinLine
         || cfg.startRtAnchor
+        || !cfg.nnSpatialPath.empty()
+        || !cfg.nnSpatialL19Path.empty()
+        || cfg.hasSpatialMarginStat
+        || cfg.hasSpatialK1Stat
         || !cfg.nnFhSpatialPath.empty()
         || !cfg.nnFhSpatialL19Path.empty()
         || cfg.hasSpatialMarginFh
         || cfg.hasSpatialK1) {
       fprintf(stderr, "Error: Next-Box-only flags (--rt/--das/--playouts/--tb-l18/--tb-l19/--tb-fh/"
-                      "--nn-fh/--nn-fh-spatial*/--out-margin-fh/--spatial-margin-fh/--spatial-k1/"
-                      "--out-ply/--out-topk/--out-ply3-*/--trans-blend-*/--fh-min-line/"
-                      "--start-rt-anchor) are not supported with --play-mode=nnb\n");
+                      "--nn-fh/--nn-spatial*/--nn-fh-spatial*/--out-margin-fh/--spatial-margin*/"
+                      "--spatial-k1*/--out-ply/--out-topk/--out-ply3-*/--trans-blend-*/"
+                      "--fh-min-line/--start-rt-anchor) are not supported with --play-mode=nnb\n");
       return 1;
     }
     if (cfg.agent == AgentKind::Eval1Ply) {
@@ -2293,9 +2402,9 @@ int main(int argc, char **argv) {
     return 1;
   }
   if (!isTbNnAgent && cfg.hasTbNnFlag) {
-    fprintf(stderr, "Error: --tb*/--nn*/--gamma/--discount-mode/--out-margin/--out-ply/--out-topk/"
-                    "--out-ply3-*/--trans-blend-*/--fh-min-line require tbnn or "
-                    "tbnn-precompute\n");
+    fprintf(stderr, "Error: --tb*/--nn*/--gamma/--discount-mode/--out-margin/--spatial-margin*/"
+                    "--spatial-k1*/--out-ply/--out-topk/--out-ply3-*/--trans-blend-*/--fh-min-line "
+                    "require tbnn or tbnn-precompute\n");
     return 1;
   }
   if (cfg.hasOutTopK && cfg.outPly != 3) {
@@ -2314,21 +2423,26 @@ int main(int argc, char **argv) {
     return 1;
   }
   if (hasSingleModel && hasDualModel) {
-    fprintf(stderr, "Error: --tb/--nn/--tb-fh/--nn-fh are mutually exclusive with --tb-l18/"
-                    "--nn-l18/--tb-l19/--nn-l19/--tb-fh-l18/--nn-fh-l18/--tb-fh-l19/--nn-fh-l19\n");
+    fprintf(stderr, "Error: single-regime model flags (--tb/--nn/--tb-fh/--nn-fh/--nn-spatial/"
+                    "--nn-fh-spatial) are mutually exclusive with dual-regime (*-l18/*-l19) "
+                    "flags\n");
     return 1;
   }
   if (hasDualModel && cfg.mode != BenchMode::Full18) {
-    fprintf(stderr, "Error: --tb-l18/--nn-l18/--tb-l19/--nn-l19/--tb-fh-l18/--nn-fh-l18/"
-                    "--tb-fh-l19/--nn-fh-l19 require --mode=full18\n");
+    fprintf(stderr, "Error: dual-regime (*-l18/*-l19) model flags require --mode=full18\n");
     return 1;
   }
   if (hasDualModel && cfg.tbL18Path.empty() && cfg.nnL18Path.empty() && cfg.tbFhL18Path.empty()) {
     fprintf(stderr, "Error: dual full18 mode requires --tb-l18, --tb-fh-l18, and/or --nn-l18\n");
     return 1;
   }
-  if (hasDualModel && cfg.tbL19Path.empty() && cfg.nnL19Path.empty() && cfg.tbFhL19Path.empty()) {
-    fprintf(stderr, "Error: dual full18 mode requires --tb-l19, --tb-fh-l19, and/or --nn-l19\n");
+  if (hasDualModel
+      && cfg.tbL19Path.empty()
+      && cfg.nnL19Path.empty()
+      && cfg.tbFhL19Path.empty()
+      && cfg.nnSpatialL19Path.empty()) {
+    fprintf(stderr, "Error: dual full18 mode requires --tb-l19, --tb-fh-l19, --nn-l19, and/or "
+                    "--nn-spatial-l19\n");
     return 1;
   }
   if (cfg.hasTransBlendStart && (!hasDualModel || cfg.mode != BenchMode::Full18)) {
@@ -2338,6 +2452,20 @@ int main(int argc, char **argv) {
   }
   if (cfg.hasTransBlendMode && cfg.transBlendStart <= 0) {
     fprintf(stderr, "Error: --trans-blend-mode requires --trans-blend-start > 0\n");
+    return 1;
+  }
+  if ((cfg.hasSpatialMarginFh || cfg.hasSpatialK1)
+      && cfg.nnFhSpatialPath.empty()
+      && cfg.nnFhSpatialL19Path.empty()) {
+    fprintf(stderr, "Error: --spatial-margin-fh/--spatial-k1 require --nn-fh-spatial or "
+                    "--nn-fh-spatial-l19\n");
+    return 1;
+  }
+  if ((cfg.hasSpatialMarginStat || cfg.hasSpatialK1Stat)
+      && cfg.nnSpatialPath.empty()
+      && cfg.nnSpatialL19Path.empty()) {
+    fprintf(stderr, "Error: --spatial-margin-stat/--spatial-k1-stat require --nn-spatial or "
+                    "--nn-spatial-l19\n");
     return 1;
   }
   if (cfg.hasOutPly3Mode) {
@@ -2447,12 +2575,14 @@ int main(int argc, char **argv) {
   if (hasDualModel) {
     StagedRegimeTb stagedL18;
     StagedRegimeTb stagedL19;
+    const std::string emptyPath;
     const RegimeCliSpec specL18{
-        cfg.tbL18Path, cfg.nnL18Path, cfg.tbFhL18Path, cfg.nnFhL18Path, 18,
-        "--tb-l18",    "--nn-l18",    "--tb-fh-l18",   "--nn-fh-l18",   false};
-    const RegimeCliSpec specL19{
-        cfg.tbL19Path, cfg.nnL19Path, cfg.tbFhL19Path, cfg.nnFhL19Path, 19,
-        "--tb-l19",    "--nn-l19",    "--tb-fh-l19",   "--nn-fh-l19",   false};
+        cfg.tbL18Path, cfg.nnL18Path, cfg.tbFhL18Path, cfg.nnFhL18Path, emptyPath, 18,
+        "--tb-l18",    "--nn-l18",    "--tb-fh-l18",   "--nn-fh-l18",   "",        false};
+    const RegimeCliSpec specL19{cfg.tbL19Path,   cfg.nnL19Path,        cfg.tbFhL19Path,
+                                cfg.nnFhL19Path, cfg.nnSpatialL19Path, 19,
+                                "--tb-l19",      "--nn-l19",           "--tb-fh-l19",
+                                "--nn-fh-l19",   "--nn-spatial-l19",   false};
     if (!stageRegimeModel(specL18, cfg, modelL18, stagedL18, speedResolver)
         || !stageRegimeModel(specL19, cfg, modelL19, stagedL19, speedResolver)) {
       return 1;
@@ -2536,8 +2666,8 @@ int main(int argc, char **argv) {
     }
     if (needRtTables && !cfg.useDas) {
       fprintf(stderr,
-              "Error: --das=0 is unsupported with SRTBV004/SRTBS001 tablebases or multi-bucket "
-              "NNUE\n");
+              "Error: --das=0 is unsupported with SRTBV004/SRTBS001 tablebases, multi-bucket "
+              "NNUE, or --nn-spatial*\n");
       return 1;
     }
     if (!finishIndexRegimeModel("--tb-l18", stagedL18.fhSourceFlag, stagedL18, modelL18)
@@ -2554,9 +2684,9 @@ int main(int argc, char **argv) {
     else if (cfg.mode == BenchMode::L18)
       expectedLevel = 18;
     StagedRegimeTb stagedSingle;
-    const RegimeCliSpec specSingle{cfg.tbPath,    cfg.nnPath, cfg.tbFhPath, cfg.nnFhPath,
-                                   expectedLevel, "--tb",     "--nn",       "--tb-fh",
-                                   "--nn-fh",     true};
+    const RegimeCliSpec specSingle{cfg.tbPath,        cfg.nnPath,    cfg.tbFhPath,   cfg.nnFhPath,
+                                   cfg.nnSpatialPath, expectedLevel, "--tb",         "--nn",
+                                   "--tb-fh",         "--nn-fh",     "--nn-spatial", true};
     if (!stageRegimeModel(specSingle, cfg, modelSingle, stagedSingle, speedResolver)) {
       return 1;
     }
@@ -2583,8 +2713,8 @@ int main(int argc, char **argv) {
     needRtTables = stagedSingle.useRtPath(modelSingle);
     if (needRtTables && !cfg.useDas) {
       fprintf(stderr,
-              "Error: --das=0 is unsupported with SRTBV004/SRTBS001 tablebases or multi-bucket "
-              "NNUE\n");
+              "Error: --das=0 is unsupported with SRTBV004/SRTBS001 tablebases, multi-bucket "
+              "NNUE, or --nn-spatial*\n");
       return 1;
     }
     if (!finishIndexRegimeModel("--tb", stagedSingle.fhSourceFlag, stagedSingle, modelSingle)) {
@@ -2593,15 +2723,9 @@ int main(int argc, char **argv) {
     models = {&modelSingle, &modelSingle};
   }
   cfg.inputSpeed = speedResolver.resolvedOrDefault();
-  if ((cfg.hasSpatialMarginFh || cfg.hasSpatialK1)
-      && cfg.nnFhSpatialPath.empty()
-      && cfg.nnFhSpatialL19Path.empty()) {
-    fprintf(stderr, "Error: --spatial-margin-fh/--spatial-k1 require --nn-fh-spatial or "
-                    "--nn-fh-spatial-l19\n");
-    return 1;
-  }
   if (cfg.startRtAnchor) {
-    if (cfg.agent != AgentKind::TbNnPrecompute || !cfg.useDas
+    if (cfg.agent != AgentKind::TbNnPrecompute
+        || !cfg.useDas
         || cfg.inputSpeed == das::InputSpeed::Hz30) {
       fprintf(stderr,
               "Error: --start-rt-anchor requires --agent=tbnn-precompute with 10hz --das=1\n");
@@ -2612,9 +2736,11 @@ int main(int argc, char **argv) {
       fprintf(stderr, "Error: --start-rt-anchor requires SRTBV004 (not 0-frame SRTBV003)\n");
       return 1;
     }
-    if ((models.l18 != nullptr && models.l18->rtTb.isLoaded()
+    if ((models.l18 != nullptr
+         && models.l18->rtTb.isLoaded()
          && models.l18->rtTb.numDasBuckets() != 2)
-        || (models.l19Plus != nullptr && models.l19Plus->rtTb.isLoaded()
+        || (models.l19Plus != nullptr
+            && models.l19Plus->rtTb.isLoaded()
             && models.l19Plus->rtTb.numDasBuckets() != 2)) {
       fprintf(stderr, "Error: --start-rt-anchor requires K=2 SRTBV004 tablebases\n");
       return 1;
@@ -2634,7 +2760,8 @@ int main(int argc, char **argv) {
       fprintf(stderr, "Error loading --nn-fh-spatial: %s\n", spErr.c_str());
       return 1;
     }
-    if (!modelSingle.spatialFh.isFiniteHorizon() || !modelSingle.spatialFh.supportsDasK2()
+    if (!modelSingle.spatialFh.isFiniteHorizon()
+        || !modelSingle.spatialFh.supportsDasK2()
         || modelSingle.fhTb.numDasBuckets() != 2
         || modelSingle.spatialFh.minLines() > modelSingle.fhTb.minLines()
         || modelSingle.spatialFh.terminalLines() != modelSingle.fhTb.terminalLines()) {
@@ -2656,7 +2783,8 @@ int main(int argc, char **argv) {
       fprintf(stderr, "Error loading --nn-fh-spatial-l19: %s\n", spErr.c_str());
       return 1;
     }
-    if (!modelL19.spatialFh.isFiniteHorizon() || !modelL19.spatialFh.supportsDasK2()
+    if (!modelL19.spatialFh.isFiniteHorizon()
+        || !modelL19.spatialFh.supportsDasK2()
         || modelL19.fhTb.numDasBuckets() != 2
         || modelL19.spatialFh.minLines() > modelL19.fhTb.minLines()
         || modelL19.spatialFh.terminalLines() != modelL19.fhTb.terminalLines()) {
@@ -3084,9 +3212,8 @@ int main(int argc, char **argv) {
          p90Score, maxScore);
   printf("  NormTetris: %.3f +/- %.3f | lines=%.2f pieces=%.1f | TRT=%.1f%% | avgMaxH=%.2f\n",
          meanNorm, seNorm, sumLines / n, sumPieces / n, trtPct, avgMaxH);
-  printf("  Emp975:     raw=%.4f +/- %.4f | inf=%.4f +/- %.4f (meanD=%.4f%s)", meanEmp975,
-         seEmp975, meanEmp975Inf, seEmp975Inf, meanEndDisc975,
-         cfg.startRtAnchor ? ", anchor=RT" : "");
+  printf("  Emp975:     raw=%.4f +/- %.4f | inf=%.4f +/- %.4f (meanD=%.4f%s)", meanEmp975, seEmp975,
+         meanEmp975Inf, seEmp975Inf, meanEndDisc975, cfg.startRtAnchor ? ", anchor=RT" : "");
   if (!hasDualModel
       && modelSingle.rtTb.isLoaded()
       && modelSingle.rtTb.emptyBoardValue() > 0.0

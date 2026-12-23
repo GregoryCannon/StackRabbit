@@ -70,6 +70,8 @@ struct HarvestCommonConfig {
 struct EvalCommonConfig {
   bool nnOnly = false;
   double outMargin = 0.05;
+  double spatialMargin = 0.0;
+  int spatialK1 = 0;
   int rolloutsPerState = 4;
   int maxPieces = 60;
   double recoveryThreshold = 2.0;
@@ -130,9 +132,14 @@ void printUsage(FILE *stream, const char *prog) {
       "0=uncapped)\n"
       "  --seed=U64                 Harvest base RNG seed (default 40000000)\n"
       "Eval options:\n"
-      "  --nn-only                  Agent ignores --tb during move selection (--tb still scores "
+      "  --nn-only                     Agent ignores --tb during move selection (--tb still scores "
       "healthy recovery)\n"
-      "  --rollouts-per-state=N     Paired future streams per dig state (default 4)\n"
+      "  --nn-spatial=PATH             Stationary K=2 SRSPN001 spatial net (SRTBV004 eval only)\n"
+      "  --spatial-margin-stat=F       Stationary spatial margin in Teq (default 0.0; invalid with "
+      "--nn-only)\n"
+      "  --spatial-k1-stat=-1|0|1..64  Spatial lookahead: 0=1-ply, >0=k1-pruned 2-ply, -1=full "
+      "2-ply\n"
+      "  --rollouts-per-state=N        Paired future streams per dig state (default 4)\n"
       "  --max-pieces=N             Piece cap per dig episode (default 60)\n"
       "  --recovery-threshold=F     Minimum authoritative V_TB for healthy recovery (default 2.0)\n"
       "  --seed=U64                 Eval base RNG seed (default 50000000)\n",
@@ -690,7 +697,8 @@ int runEvalNnb(const das::DigDatasetHeaderV2 &hdr, const std::vector<das::DigSta
 
 int runEvalRt(const das::DigDatasetHeaderV2 &hdr, const std::vector<das::DigState20> &states,
               const das::IndexedDasRtTablebase &tb, const das::TinyDasNet *nn,
-              const das::NnSearchConfig20 &outCfg, const EvalCommonConfig &cfg) {
+              const das::SpatialNet20 *spatialStat, const das::NnSearchConfig20 &outCfg,
+              const EvalCommonConfig &cfg) {
   const auto t0 = std::chrono::steady_clock::now();
   const int level = static_cast<int>(hdr.level);
   const int evalStartLines = stationaryEvalStartLines(level);
@@ -721,6 +729,8 @@ int runEvalRt(const das::DigDatasetHeaderV2 &hdr, const std::vector<das::DigStat
     opts.gamma = gamma;
     opts.discountMode = discMode;
     opts.outMargin = cfg.outMargin;
+    opts.spatialMarginStat = cfg.spatialMargin;
+    opts.spatialK1Stat = cfg.spatialK1;
     opts.outCfg = outCfg;
     opts.rngMode = rngMode;
     opts.stationaryLevel = true;
@@ -754,8 +764,9 @@ int runEvalRt(const das::DigDatasetHeaderV2 &hdr, const std::vector<das::DigStat
         // mid-game crises where the player must react to nextPiece at full reactionTime.
         opts.dasCharge = dasCharge;
         opts.reactionTime = rtFrames;
-        const auto ch = das::chooseTbNnRtMove(
-            state, curPiece, nextPiece, cfg.nnOnly ? nullptr : &tb, nn, tables, *ws, opts, bc);
+        const auto ch =
+            das::chooseTbNnRtMove(state, curPiece, nextPiece, cfg.nnOnly ? nullptr : &tb, nn,
+                                  tables, *ws, opts, bc, spatialStat);
         if (!ch.hasMove) {
           res.status = DigOutcomeStatus::TopOut;
           res.recoveryValue = earnedNorm;
@@ -821,7 +832,10 @@ int runEvalRt(const das::DigDatasetHeaderV2 &hdr, const std::vector<das::DigStat
   });
 
   const double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-  const char *agentLabel = cfg.nnOnly ? "nn-only" : (nn != nullptr ? "tbnn-rt" : "tb-only");
+  const char *agentLabel =
+      cfg.nnOnly ? ((spatialStat != nullptr) ? "spatial-only" : "nn-only")
+                 : ((spatialStat != nullptr) ? "tbnn-spatial-rt"
+                                             : (nn != nullptr ? "tbnn-rt" : "tb-only"));
   std::string tag = "rt="
                     + std::to_string(rtFrames)
                     + ", K="
@@ -830,6 +844,14 @@ int runEvalRt(const das::DigDatasetHeaderV2 &hdr, const std::vector<das::DigStat
                     + std::to_string(outCfg.ply);
   if (outCfg.ply >= 3) {
     tag += ", topK=" + std::to_string(outCfg.topK);
+  }
+  if (spatialStat != nullptr) {
+    tag += ", spatialK1=" + std::to_string(cfg.spatialK1);
+    if (!cfg.nnOnly) {
+      char mBuf[32];
+      std::snprintf(mBuf, sizeof(mBuf), ", mSp=%.3f", cfg.spatialMargin);
+      tag += mBuf;
+    }
   }
   printEvalSummary(agentLabel, "nb-rt", level, rngMode, nStates, static_cast<size_t>(tb.size()),
                    tb.gamma(), tb.discountMode(), nn, cfg, tag, results, sec,
@@ -1083,18 +1105,24 @@ int runEvalV3(const das::DigDatasetHeaderV2 &hdr, const std::vector<das::DigStat
 } // namespace
 
 int main(int argc, char **argv) {
+  das::pinAccelerateSingleThread();
   using namespace das::cli;
 
   DigCliMode mode = DigCliMode::Eval;
   bool hasMode = false;
   std::string tbPath;
   std::string nnPath;
+  std::string nnSpatialPath;
   std::string digPath;
   std::string outPath;
   bool nnOnly = false;
   bool nnAgnostic = false;
   double outMargin = 0.05;
   bool hasOutMargin = false;
+  double spatialMargin = 0.0;
+  bool hasSpatialMargin = false;
+  int spatialK1 = 0;
+  bool hasSpatialK1 = false;
 
   // NNB search options
   int ply2TopK = -1;
@@ -1172,6 +1200,35 @@ int main(int argc, char **argv) {
       if (!markUniqueFlag(seenFlags, "--nn") || !parseNonEmptyPath(val, "--nn", nnPath)) {
         return 1;
       }
+      continue;
+    }
+    if (tryPrefix(arg, "--nn-spatial=", val)) {
+      if (!markUniqueFlag(seenFlags, "--nn-spatial")
+          || !parseNonEmptyPath(val, "--nn-spatial", nnSpatialPath)) {
+        return 1;
+      }
+      continue;
+    }
+    if (tryPrefix(arg, "--spatial-margin-stat=", val)) {
+      if (!markUniqueFlag(seenFlags, "--spatial-margin-stat")) {
+        return 1;
+      }
+      if (!parseStrictDouble(val, spatialMargin) || spatialMargin < 0.0) {
+        fprintf(stderr, "Error: invalid --spatial-margin-stat (expected finite number >= 0)\n");
+        return 1;
+      }
+      hasSpatialMargin = true;
+      continue;
+    }
+    if (tryPrefix(arg, "--spatial-k1-stat=", val)) {
+      if (!markUniqueFlag(seenFlags, "--spatial-k1-stat")) {
+        return 1;
+      }
+      if (!parseStrictInt(val, spatialK1) || spatialK1 < -1 || spatialK1 > 64) {
+        fprintf(stderr, "Error: invalid --spatial-k1-stat (expected -1..64)\n");
+        return 1;
+      }
+      hasSpatialK1 = true;
       continue;
     }
     if (tryPrefix(arg, "--dig=", val)) {
@@ -1397,10 +1454,18 @@ int main(int argc, char **argv) {
       fprintf(stderr, "Error: --mode=harvest requires --tb, --nn, and --out\n");
       return 1;
     }
-    if (!digPath.empty() || nnOnly || hasRollouts || hasMaxPieces || hasThreshold) {
+    if (!digPath.empty()
+        || nnOnly
+        || hasRollouts
+        || hasMaxPieces
+        || hasThreshold
+        || !nnSpatialPath.empty()
+        || hasSpatialMargin
+        || hasSpatialK1) {
       fprintf(stderr,
-              "Error: eval-only flags (--dig, --nn-only, --rollouts-per-state, --max-pieces, "
-              "--recovery-threshold) cannot be used with --mode=harvest\n");
+              "Error: eval-only flags (--dig, --nn-only, --nn-spatial, --spatial-margin-stat, "
+              "--spatial-k1-stat, --rollouts-per-state, --max-pieces, --recovery-threshold) cannot "
+              "be used with --mode=harvest\n");
       return 1;
     }
     if (das::detail::isSameFilePath(outPath, tbPath)
@@ -1422,12 +1487,25 @@ int main(int argc, char **argv) {
               "cannot be used with --mode=eval\n");
       return 1;
     }
-    if (nnOnly && nnPath.empty()) {
-      fprintf(stderr, "Error: --nn-only requires --nn\n");
+    if (nnOnly && nnPath.empty() && nnSpatialPath.empty()) {
+      fprintf(stderr, "Error: --nn-only requires --nn or --nn-spatial\n");
+      return 1;
+    }
+    if (nnOnly && !nnPath.empty() && !nnSpatialPath.empty()) {
+      fprintf(stderr,
+              "Error: --nn-only accepts either --nn or --nn-spatial, not both (--nn is unused)\n");
+      return 1;
+    }
+    if ((hasSpatialMargin || hasSpatialK1) && nnSpatialPath.empty()) {
+      fprintf(stderr, "Error: --spatial-margin-stat/--spatial-k1-stat require --nn-spatial\n");
       return 1;
     }
     if (nnOnly && hasOutMargin) {
       fprintf(stderr, "Error: --out-margin cannot be used with --nn-only\n");
+      return 1;
+    }
+    if (nnOnly && hasSpatialMargin) {
+      fprintf(stderr, "Error: --spatial-margin-stat cannot be used with --nn-only\n");
       return 1;
     }
     if (!hasSeed) {
@@ -1464,6 +1542,10 @@ int main(int argc, char **argv) {
       hasOutPly || hasOutTopK || hasOutPly3Mode || hasOutPly3MinH || hasOutPly3MinHoles;
 
   if (isNnbTb) {
+    if (!nnSpatialPath.empty()) {
+      fprintf(stderr, "Error: --nn-spatial is only supported with stationary RT SRTBV004\n");
+      return 1;
+    }
     if (hasAnyNbOutFlag) {
       fprintf(stderr, "Error: NB flags (--out-ply, --out-topk, --out-ply3-*) cannot be used with "
                       "SRTBN002\n");
@@ -1640,6 +1722,10 @@ int main(int argc, char **argv) {
 
   std::string err;
   if (isV3Tb) {
+    if (!nnSpatialPath.empty()) {
+      fprintf(stderr, "Error: --nn-spatial is only supported with stationary RT SRTBV004\n");
+      return 1;
+    }
     das::IndexedDasTablebase tb;
     if (!tb.open(tbPath, &err)) {
       fprintf(stderr, "Error loading --tb: %s\n", err.c_str());
@@ -1779,13 +1865,33 @@ int main(int argc, char **argv) {
     return 1;
   }
 
+  das::SpatialNet20 spatialStat;
+  if (!nnSpatialPath.empty()) {
+    if (!spatialStat.load(nnSpatialPath, &err)) {
+      fprintf(stderr, "Error loading --nn-spatial: %s\n", err.c_str());
+      return 1;
+    }
+    if (spatialStat.isFiniteHorizon() || !spatialStat.supportsDasK2() || tb.numDasBuckets() != 2) {
+      fprintf(stderr,
+              "Error: --nn-spatial must be a stationary K=2 SRSPN001 net matching K=2 SRTBV004\n");
+      return 1;
+    }
+    printf("Loaded stationary spatial net: %s (spatialMargin=%.4f, spatialK1=%d, "
+           "VECLIB_MAXIMUM_THREADS=%s)\n",
+           nnSpatialPath.c_str(), spatialMargin, spatialK1,
+           std::getenv("VECLIB_MAXIMUM_THREADS") ? std::getenv("VECLIB_MAXIMUM_THREADS") : "unset");
+  }
+
   EvalCommonConfig ecfg{};
   ecfg.nnOnly = nnOnly;
   ecfg.outMargin = outMargin;
+  ecfg.spatialMargin = spatialMargin;
+  ecfg.spatialK1 = spatialK1;
   ecfg.rolloutsPerState = rolloutsPerState;
   ecfg.maxPieces = maxPieces;
   ecfg.recoveryThreshold = recoveryThreshold;
   ecfg.evalSeed = seed;
   ecfg.threads = threads;
-  return runEvalRt(hdr, states, tb, nnPath.empty() ? nullptr : &nn, outCfg, ecfg);
+  return runEvalRt(hdr, states, tb, nnPath.empty() ? nullptr : &nn,
+                   spatialStat.isLoaded() ? &spatialStat : nullptr, outCfg, ecfg);
 }

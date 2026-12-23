@@ -54,6 +54,7 @@ template <typename V3TbType, typename RtTbType, typename FhTbType> struct Unifie
   const FhTbType *fhTb = nullptr;
   const TinyDasNet *nn = nullptr;
   const TinyDasNet *nnFh = nullptr;
+  const SpatialNet20 *spatialStat = nullptr;
   const SpatialNet20 *spatialFh = nullptr;
   double gamma = 0.995;
   DiscountMode discountMode = DiscountMode::PerPiece;
@@ -74,8 +75,14 @@ template <typename V3TbType, typename RtTbType, typename FhTbType> struct Unifie
   const TinyDasNet *effectiveFhNn() const noexcept {
     return hasFhNn() ? nnFh : (hasNn() ? nn : nullptr);
   }
+  bool hasSpatialStat() const noexcept {
+    return spatialStat != nullptr
+           && spatialStat->isLoaded()
+           && !spatialStat->isFiniteHorizon()
+           && spatialStat->supportsDasK2();
+  }
   bool hasStationaryRt() const noexcept {
-    return hasRtTb() || (!hasV3Tb() && hasNn() && nn->outDim > NUM_PIECES);
+    return hasRtTb() || (!hasV3Tb() && ((hasNn() && nn->outDim > NUM_PIECES) || hasSpatialStat()));
   }
   bool useRtPath() const noexcept { return hasStationaryRt() || hasFhTb(); }
 };
@@ -154,8 +161,12 @@ struct UnifiedEngineConfig {
   int reactionTime = 18;
   double outMargin = 0.25;
   double outMarginFh = 0.04; // Applied when FiniteHorizon uses a horizon-normalized SRNNF001 net
-  double spatialMarginFh = 0.0; // Separate margin (in FH_POINT_UNIT = 36k units) for triggered spatial FH turns
-  int spatialK1 = 0;            // 0 = 1-ply spatial, >0 = k1-pruned 2-ply spatial, -1 = unpruned 2-ply spatial
+  double spatialMarginStat = 0.0; // Separate margin (Teq) for triggered stationary spatial RT turns
+  int spatialK1Stat = 0; // 0 = 1-ply stationary spatial, >0 = k1-pruned 2-ply, -1 = unpruned 2-ply
+  double spatialMarginFh =
+      0.0; // Separate margin (in FH_POINT_UNIT = 36k units) for triggered spatial FH turns
+  int spatialK1 =
+      0; // 0 = 1-ply spatial FH, >0 = k1-pruned 2-ply spatial FH, -1 = unpruned 2-ply spatial FH
   NnSearchConfig20 outCfg = NnSearchConfig20::ply2();
   RngMode rngMode = RngMode::Nes;
   AggressionLevel aggro = AGGRO;
@@ -276,7 +287,8 @@ resolveUnifiedRoute(int level, int lines,
   }
 
   d.dasBuckets = resolveRtBucketCount(active.hasRtTb() ? active.rtTb : nullptr,
-                                      active.hasNn() ? active.nn : nullptr);
+                                      active.hasNn() ? active.nn : nullptr,
+                                      active.hasSpatialStat() ? active.spatialStat : nullptr);
 
   const bool blendActive = cfg.enableHorizonRouting
                            && models.nb.dualRegime
@@ -440,6 +452,8 @@ chooseUnifiedDasMove(const GameState &state, int curPieceIdx, int nextPieceIdx,
   opts.gamma = route.nbActive->gamma;
   opts.discountMode = route.nbActive->discountMode;
   opts.outMargin = route.effectiveMargin;
+  opts.spatialMarginStat = cfg.spatialMarginStat;
+  opts.spatialK1Stat = cfg.spatialK1Stat;
   opts.spatialMarginFh = cfg.spatialMarginFh;
   opts.spatialK1 = cfg.spatialK1;
   opts.outCfg = cfg.outCfg;
@@ -485,12 +499,18 @@ chooseUnifiedDasMove(const GameState &state, int curPieceIdx, int nextPieceIdx,
     }
     const RtEvalRegime<RtTbType> regA{route.nbActive->hasRtTb() ? route.nbActive->rtTb : nullptr,
                                       route.nbActive->hasNn() ? route.nbActive->nn : nullptr,
-                                      route.moveTables, route.nbActive->gamma,
-                                      route.nbActive->discountMode};
+                                      route.moveTables,
+                                      route.nbActive->gamma,
+                                      route.nbActive->discountMode,
+                                      route.nbActive->hasSpatialStat() ? route.nbActive->spatialStat
+                                                                       : nullptr};
     const RtEvalRegime<RtTbType> regB{
         route.nbBlendTarget->hasRtTb() ? route.nbBlendTarget->rtTb : nullptr,
-        route.nbBlendTarget->hasNn() ? route.nbBlendTarget->nn : nullptr, route.l19MoveTables,
-        route.nbBlendTarget->gamma, route.nbBlendTarget->discountMode};
+        route.nbBlendTarget->hasNn() ? route.nbBlendTarget->nn : nullptr,
+        route.l19MoveTables,
+        route.nbBlendTarget->gamma,
+        route.nbBlendTarget->discountMode,
+        route.nbBlendTarget->hasSpatialStat() ? route.nbBlendTarget->spatialStat : nullptr};
     out.move =
         chooseTbNnRtBlendedMove(state, curPieceIdx, nextPieceIdx, regA, regB, route.blendAlpha,
                                 *route.moveTables, *ws, opts, bc, cfg.transBlendMode);
@@ -499,7 +519,8 @@ chooseUnifiedDasMove(const GameState &state, int curPieceIdx, int nextPieceIdx,
 
   out.move = chooseTbNnRtMove(
       state, curPieceIdx, nextPieceIdx, route.nbActive->hasRtTb() ? route.nbActive->rtTb : nullptr,
-      route.nbActive->hasNn() ? route.nbActive->nn : nullptr, *route.moveTables, *ws, opts, bc);
+      route.nbActive->hasNn() ? route.nbActive->nn : nullptr, *route.moveTables, *ws, opts, bc,
+      route.nbActive->hasSpatialStat() ? route.nbActive->spatialStat : nullptr);
   return out;
 }
 

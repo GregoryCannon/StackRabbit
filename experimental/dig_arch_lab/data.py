@@ -1,4 +1,4 @@
-"""Data loaders and exact GPU/NumPy feature extractors for NNB Level 18 SRDIGT02 datasets."""
+"""Zero-copy loaders for SRDIGT02 (NNB / NB-0f / NB-RT), SRDIGT03 (FH RT), and SRDIG002."""
 
 from __future__ import annotations
 
@@ -78,10 +78,12 @@ class SrDigT02Dataset:
     input_speed: int
     gamma: float
     harvest_seed: int
+    num_das_buckets: int
     # Decision arrays
     dec_move_offset: np.ndarray  # (N,) int64
     dec_move_count: np.ndarray  # (N,) int64
     dec_cur_piece: np.ndarray  # (N,) int64
+    dec_next_piece: np.ndarray  # (N,) int64 (-1 for NNB, 0..6 for NB)
     dec_crisis_tier: np.ndarray  # (N,) uint8
     dec_reserved0: np.ndarray  # (N,) uint8 (always 0 in valid SRDIGT03; value-only anchors use moveCount == 1)
     dec_source_game: np.ndarray  # (N,) uint32
@@ -90,11 +92,13 @@ class SrDigT02Dataset:
     mv_after_rows: np.ndarray  # (M, 20) uint16
     mv_lines_cleared: np.ndarray  # (M,) uint8
     mv_flags: np.ndarray  # (M,) uint8
+    mv_ending_das_bucket: np.ndarray  # (M,) uint8
     mv_cont_bellman: np.ndarray  # (M,) float32
     mv_q_bellman: np.ndarray  # (M,) float32
     mv_q_rollout: np.ndarray  # (M,) float32
     # Precomputed per-move decision index & discount helpers
     mv_cur_piece: np.ndarray  # (M,) int64
+    mv_head_idx: np.ndarray  # (M,) int64 (nextP*K + kb for NB RT, else curPiece)
     mv_reward: np.ndarray  # (M,) float32
     mv_disc: np.ndarray  # (M,) float32
 
@@ -141,13 +145,39 @@ def load_srdigt02(path: str | Path) -> SrDigT02Dataset:
     dec_move_offset = decs["moveOffset"].astype(np.int64)
     dec_move_count = decs["moveCount"].astype(np.int64)
     dec_cur_piece = decs["curPiece"].astype(np.int64)
+    dec_next_piece = decs["nextPiece"].astype(np.int64)
 
-    # Validate contiguity so grouped indexing is exact
+    # Validate contiguity, bounds, and finiteness so grouped indexing & gathers are exact
+    if num_dec == 0 or total_moves == 0:
+        raise ValueError(f"Empty SRDIGT02 dataset: {p} (dec={num_dec}, moves={total_moves})")
+    if np.any(dec_move_count <= 0) or int(dec_move_count.sum()) != int(total_moves):
+        raise ValueError(f"Invalid moveCount sum/zero in {p}")
     expected_offsets = np.cumsum(np.concatenate(([0], dec_move_count[:-1])))
     if not np.array_equal(dec_move_offset, expected_offsets):
         raise ValueError(f"Non-contiguous moveOffset layout in {p}")
+    if np.any((dec_cur_piece < 0) | (dec_cur_piece >= NUM_PIECES)):
+        raise ValueError(f"Invalid curPiece out of [0, 6] in {p}")
 
     mv_cur_piece = np.repeat(dec_cur_piece, dec_move_count)
+    mv_ending_das = moves["endingDasBucket"].copy()
+    if play_mode == 0:
+        if np.any((dec_next_piece < 0) | (dec_next_piece >= NUM_PIECES)):
+            raise ValueError(f"Invalid nextPiece out of [0, 6] in {p}")
+        mv_next_piece = np.repeat(dec_next_piece, dec_move_count)
+        if _num_das_buckets >= 2:
+            if np.any(mv_ending_das >= _num_das_buckets):
+                raise ValueError(f"Invalid endingDasBucket >= {_num_das_buckets} in {p}")
+            mv_head_idx = mv_next_piece * int(_num_das_buckets) + mv_ending_das.astype(np.int64)
+        else:
+            mv_head_idx = mv_next_piece.copy()
+    else:
+        mv_head_idx = mv_cur_piece.copy()
+    if not (
+        np.all(np.isfinite(moves["contBellman"]))
+        and np.all(np.isfinite(moves["qBellman"]))
+        and np.all(np.isfinite(decs["vParentBellman"]))
+    ):
+        raise ValueError(f"Non-finite Bellman targets in {p}")
     lc = moves["linesCleared"].astype(np.int64)
     rew_lut = np.array(REWARD_NORM_TETRIS, dtype=np.float32)
     if discount_mode == 1:  # PerLine
@@ -168,9 +198,11 @@ def load_srdigt02(path: str | Path) -> SrDigT02Dataset:
         input_speed=input_speed,
         gamma=gamma,
         harvest_seed=harvest_seed,
+        num_das_buckets=int(_num_das_buckets),
         dec_move_offset=dec_move_offset,
         dec_move_count=dec_move_count,
         dec_cur_piece=dec_cur_piece,
+        dec_next_piece=dec_next_piece,
         dec_crisis_tier=decs["crisisTier"].copy(),
         dec_reserved0=decs["reserved0"].copy(),
         dec_source_game=decs["sourceGame"].copy(),
@@ -178,10 +210,12 @@ def load_srdigt02(path: str | Path) -> SrDigT02Dataset:
         mv_after_rows=moves["afterRows"].copy(),
         mv_lines_cleared=moves["linesCleared"].copy(),
         mv_flags=moves["flags"].copy(),
+        mv_ending_das_bucket=mv_ending_das,
         mv_cont_bellman=moves["contBellman"].copy(),
         mv_q_bellman=moves["qBellman"].copy(),
         mv_q_rollout=moves["qRollout"].copy(),
         mv_cur_piece=mv_cur_piece,
+        mv_head_idx=mv_head_idx,
         mv_reward=rew_lut[lc],
         mv_disc=disc_lut[lc],
     )
@@ -189,16 +223,26 @@ def load_srdigt02(path: str | Path) -> SrDigT02Dataset:
 
 def concat_srdigt02(datasets: list[SrDigT02Dataset]) -> SrDigT02Dataset:
     """Concatenates multiple regime-matched SRDIGT02 datasets in memory."""
+    if not datasets:
+        raise ValueError("concat_srdigt02 requires at least one dataset")
     if len(datasets) == 1:
         return datasets[0]
     base = datasets[0]
     for ds in datasets[1:]:
-        if (ds.play_mode, ds.level, ds.rng_mode, ds.discount_mode, ds.input_speed) != (
+        if (
+            ds.play_mode,
+            ds.level,
+            ds.rng_mode,
+            ds.discount_mode,
+            ds.input_speed,
+            ds.num_das_buckets,
+        ) != (
             base.play_mode,
             base.level,
             base.rng_mode,
             base.discount_mode,
             base.input_speed,
+            base.num_das_buckets,
         ) or abs(ds.gamma - base.gamma) > 1e-9:
             raise ValueError(f"Regime mismatch concatenating {ds.path} with {base.path}")
     dec_counts = np.concatenate([d.dec_move_count for d in datasets])
@@ -214,9 +258,11 @@ def concat_srdigt02(datasets: list[SrDigT02Dataset]) -> SrDigT02Dataset:
         input_speed=base.input_speed,
         gamma=base.gamma,
         harvest_seed=base.harvest_seed,
+        num_das_buckets=base.num_das_buckets,
         dec_move_offset=dec_offsets,
         dec_move_count=dec_counts,
         dec_cur_piece=np.concatenate([d.dec_cur_piece for d in datasets]),
+        dec_next_piece=np.concatenate([d.dec_next_piece for d in datasets]),
         dec_crisis_tier=np.concatenate([d.dec_crisis_tier for d in datasets]),
         dec_reserved0=np.concatenate([d.dec_reserved0 for d in datasets]),
         dec_source_game=np.concatenate([d.dec_source_game for d in datasets]),
@@ -224,10 +270,12 @@ def concat_srdigt02(datasets: list[SrDigT02Dataset]) -> SrDigT02Dataset:
         mv_after_rows=np.concatenate([d.mv_after_rows for d in datasets], axis=0),
         mv_lines_cleared=np.concatenate([d.mv_lines_cleared for d in datasets]),
         mv_flags=np.concatenate([d.mv_flags for d in datasets]),
+        mv_ending_das_bucket=np.concatenate([d.mv_ending_das_bucket for d in datasets]),
         mv_cont_bellman=np.concatenate([d.mv_cont_bellman for d in datasets]),
         mv_q_bellman=np.concatenate([d.mv_q_bellman for d in datasets]),
         mv_q_rollout=np.concatenate([d.mv_q_rollout for d in datasets]),
         mv_cur_piece=np.concatenate([d.mv_cur_piece for d in datasets]),
+        mv_head_idx=np.concatenate([d.mv_head_idx for d in datasets]),
         mv_reward=np.concatenate([d.mv_reward for d in datasets]),
         mv_disc=np.concatenate([d.mv_disc for d in datasets]),
     )

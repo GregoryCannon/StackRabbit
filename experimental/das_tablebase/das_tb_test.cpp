@@ -21659,6 +21659,357 @@ TEST_CASE("SpatialNet20: SRSPN001 micro-batching, FH RT triggered routing, and M
   }
 }
 
+TEST_CASE("SpatialNet20 stationary (globalDim=0, SRTBV004): routing, partial grounding, Fast2 "
+          "blend, FH rejection, and 4T determinism") {
+  das::pinAccelerateSingleThread();
+  const ScopedNnbTestTempDir tmp("das_spatial_stat_test");
+  const std::string spnPath = (tmp.path / "mini_spatial_stat.spn.bin").string();
+
+  // 1. Write a compact stationary SRSPN001 file (globalDim=0, valueScale=1.0, K=2) and load it.
+  {
+    das::SpatialNetHeader hdr{};
+    std::memcpy(hdr.magic, das::SPATIAL_NET_MAGIC, 8);
+    hdr.version = das::SPATIAL_NET_VERSION;
+    hdr.inChannels = 3U;
+    hdr.midChannels = 4U;
+    hdr.stemChannels = 4U;
+    hdr.dModel = 8U;
+    hdr.nHead = 2U;
+    hdr.ffnDim = 16U;
+    hdr.numLayers = 1U;
+    hdr.globalDim = 0U;
+    hdr.rowDownDim = 4U;
+    hdr.fcDim = 8U;
+    hdr.outHeads = 14U;
+    hdr.numBins = 8U;
+    hdr.hlVMin = -0.5f;
+    hdr.hlVMax = 9.5f;
+    hdr.valueScale = 1.0f;
+    hdr.flags = das::SPATIAL_NET_FLAG_DAS_K2;
+    hdr.minLines = 0U;
+    hdr.terminalLines = 0U;
+    hdr.reserved0 = 0U;
+
+    std::ofstream ofs(spnPath, std::ios::binary);
+    REQUIRE(ofs.good());
+    ofs.write(reinterpret_cast<const char *>(&hdr), sizeof(hdr));
+    das::Rng rng(20261223ULL);
+    auto writeVec = [&](size_t n, float scale) {
+      std::vector<float> v(n);
+      for (size_t i = 0; i < n; ++i) {
+        const double u = static_cast<double>(rng.nextU64() & 0xFFFFULL) / 65535.0;
+        v[i] = static_cast<float>((2.0 * u - 1.0) * static_cast<double>(scale));
+      }
+      ofs.write(reinterpret_cast<const char *>(v.data()),
+                static_cast<std::streamsize>(n * sizeof(float)));
+    };
+    const size_t inCh = hdr.inChannels, midCh = hdr.midChannels, stemCh = hdr.stemChannels;
+    const size_t D = hdr.dModel, ffn = hdr.ffnDim, nTok = 20U;
+    const size_t rowDown = hdr.rowDownDim, fc = hdr.fcDim, headOut = hdr.outHeads * hdr.numBins;
+    writeVec(midCh * 9U * inCh, 0.2f);
+    writeVec(midCh, 0.05f);
+    writeVec(stemCh * 9U * midCh, 0.2f);
+    writeVec(stemCh, 0.05f);
+    writeVec(D * das::BOARD_WIDTH * stemCh, 0.1f);
+    writeVec(D, 0.05f);
+    writeVec(nTok * D, 0.05f);
+    // 1 encoder layer (no global MLP when globalDim == 0)
+    writeVec(D, 0.1f);
+    writeVec(D, 0.05f);
+    writeVec(3U * D * D, 0.2f);
+    writeVec(3U * D, 0.05f);
+    writeVec(D * D, 0.2f);
+    writeVec(D, 0.05f);
+    writeVec(D, 0.1f);
+    writeVec(D, 0.05f);
+    writeVec(ffn * D, 0.2f);
+    writeVec(ffn, 0.05f);
+    writeVec(D * ffn, 0.2f);
+    writeVec(D, 0.05f);
+    // Head
+    writeVec(D, 0.1f);
+    writeVec(D, 0.05f);
+    writeVec(rowDown * D, 0.2f);
+    writeVec(rowDown, 0.05f);
+    writeVec(fc * nTok * rowDown, 0.1f);
+    writeVec(fc, 0.05f);
+    writeVec(headOut * fc, 0.2f);
+    writeVec(headOut, 0.1f);
+    REQUIRE(ofs.good());
+  }
+
+  das::SpatialNet20 spStat;
+  std::string err;
+  REQUIRE(spStat.load(spnPath, &err));
+  CHECK(spStat.isLoaded());
+  CHECK(!spStat.isFiniteHorizon());
+  CHECK(spStat.supportsDasK2());
+
+  // 2. Stationary micro-batching (nextLines == nullptr, B = 75 > 64) matches single-board eval.
+  {
+    constexpr int B = 75;
+    std::vector<uint16_t> boards(static_cast<size_t>(B) * das::BOARD_ROWS, 0U);
+    das::Rng rng(774411ULL);
+    for (int b = 0; b < B; ++b) {
+      for (int r = 10; r < das::BOARD_ROWS; ++r) {
+        uint16_t m = static_cast<uint16_t>(rng.nextU64() & das::FULL_ROW_MASK);
+        if (m == das::FULL_ROW_MASK) {
+          m = 0x3FEU;
+        }
+        boards[static_cast<size_t>(b) * das::BOARD_ROWS + static_cast<size_t>(r)] = m;
+      }
+    }
+    std::vector<float> batchOut(static_cast<size_t>(B) * 14U, 0.0f);
+    das::SpatialNetScratch sc;
+    spStat.evalBatch(boards.data(), nullptr, B, batchOut.data(), sc);
+    for (int b : {0, 1, 63, 64, 74}) {
+      float singleOut[14] = {};
+      spStat.evalBatch(boards.data() + static_cast<size_t>(b) * das::BOARD_ROWS, nullptr, 1,
+                       singleOut, sc);
+      for (int h = 0; h < 14; ++h) {
+        CHECK(std::isfinite(batchOut[static_cast<size_t>(b) * 14U + static_cast<size_t>(h)]));
+        CHECK(std::fabs(batchOut[static_cast<size_t>(b) * 14U + static_cast<size_t>(h)]
+                        - singleOut[h])
+              < 1e-5f);
+      }
+    }
+  }
+
+  // 3. Build a tiny SRTBV004 containing empty board + its ply-1 children for piece 0.
+  das::MoveSearchConfig mc{};
+  mc.gravity = das::GRAVITY_L19;
+  mc.reactionTime = 18;
+  mc.enableQuicktaps = false;
+  const das::DasRtMoveTables tables(mc);
+  std::vector<das::BoardKey> keys = {das::EMPTY_BOARD_KEY};
+  {
+    das::DasMoveList pl;
+    tables.searchMoves(das::Board20::empty(), 0, das::DasStartState::spawn(0, 16), pl);
+    uint16_t after[das::BOARD_ROWS];
+    for (int i = 0; i < pl.count; ++i) {
+      const auto &m = pl.data[i];
+      das::applyPlacement20(das::Board20::empty(), 0, m.rot, m.x, m.y, after);
+      das::BoardKey k{};
+      if (das::encodeBoardKey(after, k)) {
+        keys.push_back(k);
+      }
+    }
+    std::sort(keys.begin(), keys.end());
+    keys.erase(std::unique(keys.begin(), keys.end()), keys.end());
+  }
+  std::vector<double> vals;
+  vals.reserve(keys.size() * 14U);
+  for (size_t i = 0; i < keys.size(); ++i) {
+    for (int o = 0; o < 14; ++o) {
+      vals.push_back(6.0 + 0.02 * static_cast<double>(o));
+    }
+  }
+  das::TablebaseHeaderV4 tbHdr{};
+  tbHdr.rngMode = static_cast<uint32_t>(das::RngMode::Nes);
+  tbHdr.level = 19U;
+  tbHdr.flags = das::TB_FLAG_DISCOUNT_PER_LINE;
+  tbHdr.numDasBuckets = 2U;
+  tbHdr.gamma = 0.975;
+  tbHdr.emptyBoardValue = 6.5;
+  das::fillHeaderV4MoveFields(tbHdr, mc);
+  const std::string tbPath = (tmp.path / "mini_stat_sp.tb.bin").string();
+  REQUIRE(das::writeTablebaseV4(tbPath, keys, vals, tbHdr, &err));
+  das::IndexedDasRtTablebase rtTb;
+  REQUIRE(rtTb.open(tbPath, &err));
+
+  das::TinyDasNet statNn;
+  statNn.initRandom(32, 16, das::RngMode::Nes, 7903ULL, 14, /*horizonNormalized=*/false,
+                    das::NN_FEATURE_VERSION_V4, das::PlayMode::NextBox, 19U, /*fhRawPoints=*/false);
+
+  const das::BackendContexts bc = das::BackendContexts::make10Hz();
+  das::TbNnPrecomputeOptions opts;
+  opts.dasCharge = 16;
+  opts.reactionTime = 18;
+  opts.gamma = 0.975;
+  opts.discountMode = das::DiscountMode::PerLine;
+  opts.outMargin = 0.15;
+  opts.spatialMarginStat = 0.05;
+  opts.rngMode = das::RngMode::Nes;
+  opts.stationaryLevel = true;
+  opts.outCfg = das::NnSearchConfig20::ply3(6, das::OutPly3Trigger::AllOut);
+
+  // Grounded turn: stationary SpatialNet20 must stay strictly dormant (bit-identical to MLP).
+  {
+    const GameState gsGrounded = das::board20ToGameState(das::Board20::empty(), 19, 130, bc, AGGRO);
+    das::RtDecisionWorkspace ws;
+    opts.spatialK1Stat = 4;
+    const auto rNoSp =
+        das::chooseTbNnRtMove(gsGrounded, 0, 4, &rtTb, &statNn, tables, ws, opts, bc, nullptr);
+    const auto rWithSp =
+        das::chooseTbNnRtMove(gsGrounded, 0, 4, &rtTb, &statNn, tables, ws, opts, bc, &spStat);
+    REQUIRE(rNoSp.hasMove);
+    REQUIRE(rWithSp.hasMove);
+    CHECK(!rWithSp.usedAllOutFallback);
+    CHECK(rWithSp.rot == rNoSp.rot);
+    CHECK(rWithSp.x == rNoSp.x);
+    CHECK(rWithSp.y == rNoSp.y);
+    CHECK(rWithSp.chosenScore == rNoSp.chosenScore);
+  }
+
+  // Ungrounded messy board: triggers stationary SpatialNet20 across spatialK1Stat in {0, 4, -1}
+  // and standalone (rtTb == nullptr, nn == nullptr) with 4T determinism.
+  uint16_t messyRows[das::BOARD_ROWS] = {};
+  for (int r = 7; r < das::BOARD_ROWS; ++r) {
+    messyRows[r] = (r & 1) ? 0x2ABU : 0x155U;
+  }
+  const GameState gsMessy =
+      das::board20ToGameState(das::Board20::fromRows(messyRows), 19, 130, bc, AGGRO);
+  for (int k1 : {0, 4, -1}) {
+    opts.spatialK1Stat = k1;
+    das::RtDecisionWorkspace wsRef;
+    const auto ref =
+        das::chooseTbNnRtMove(gsMessy, 4, 2, &rtTb, &statNn, tables, wsRef, opts, bc, &spStat);
+    REQUIRE(ref.hasMove);
+    CHECK(ref.usedAllOutFallback);
+    CHECK(std::isfinite(ref.chosenScore));
+
+    // Standalone spatial-only (no TB, no MLP): resolves K=2 cleanly.
+    const auto standalone = das::chooseTbNnRtMove<das::IndexedDasRtTablebase>(
+        gsMessy, 4, 2, nullptr, nullptr, tables, wsRef, opts, bc, &spStat);
+    REQUIRE(standalone.hasMove);
+    CHECK(std::isfinite(standalone.chosenScore));
+
+    using ChoiceT = std::decay_t<decltype(ref)>;
+    std::array<ChoiceT, 4> threadRes{};
+    std::vector<std::thread> workers;
+    for (int t = 0; t < 4; ++t) {
+      workers.emplace_back([&, t]() {
+        das::RtDecisionWorkspace wsT;
+        threadRes[static_cast<size_t>(t)] =
+            das::chooseTbNnRtMove(gsMessy, 4, 2, &rtTb, &statNn, tables, wsT, opts, bc, &spStat);
+      });
+    }
+    for (auto &w : workers) {
+      w.join();
+    }
+    for (int t = 0; t < 4; ++t) {
+      CHECK(threadRes[static_cast<size_t>(t)].hasMove);
+      CHECK(threadRes[static_cast<size_t>(t)].rot == ref.rot);
+      CHECK(threadRes[static_cast<size_t>(t)].x == ref.x);
+      CHECK(threadRes[static_cast<size_t>(t)].y == ref.y);
+      CHECK(threadRes[static_cast<size_t>(t)].chosenScore == ref.chosenScore);
+    }
+  }
+
+  // 4. Partially grounded turn (PIECE_CHARS = "IOLJTSZ": 0=I, 1=O): ply-1 has zero TB hits for
+  //    cur=1 (O) on a 2-row board with a 4-wide gap at cols 6..9; after O fills cols 6..7, ply-2
+  //    with n=0 (I) cannot clear both rows (ungrounded -> flips spatialWillTrigger = true), while
+  //    ply-2 with n=1 (O) fills cols 8..9 and clears rows 18..19 to EMPTY_BOARD_KEY (in rtTb!).
+  {
+    uint16_t partialRows[das::BOARD_ROWS] = {};
+    partialRows[18] = 0x3F0U; // cols 0..5 filled, cols 6..9 empty
+    partialRows[19] = 0x3F0U; // cols 0..5 filled, cols 6..9 empty
+    const GameState gsPartial =
+        das::board20ToGameState(das::Board20::fromRows(partialRows), 19, 130, bc, AGGRO);
+    das::RtDecisionWorkspace wsP;
+    opts.spatialK1Stat = 0;
+    opts.spatialMarginStat = 0.0;
+    const auto rM0 =
+        das::chooseTbNnRtMove(gsPartial, 1, 1, &rtTb, &statNn, tables, wsP, opts, bc, &spStat);
+    opts.spatialMarginStat = 2.0;
+    const auto rM2 =
+        das::chooseTbNnRtMove(gsPartial, 1, 1, &rtTb, &statNn, tables, wsP, opts, bc, &spStat);
+    REQUIRE(rM0.hasMove);
+    REQUIRE(rM2.hasMove);
+    // Zero ply-1 TB hits, yet nextPiece=1 (O) is grounded via ply-2 TB clear to EMPTY_BOARD_KEY.
+    CHECK(!rM0.anyPly1InTb);
+    CHECK(!rM0.usedAllOutFallback);
+    CHECK(rM0.chosenScore >= 5.0);
+    CHECK(rM2.chosenScore >= 5.0);
+
+    // For ungrounded nextPiece=0 (I) on the same turn, spatial path actually ran (differs from
+    // MLP).
+    opts.spatialMarginStat = 0.0;
+    const auto rUngSp =
+        das::chooseTbNnRtMove(gsPartial, 1, 0, &rtTb, &statNn, tables, wsP, opts, bc, &spStat);
+    const auto rUngMlp =
+        das::chooseTbNnRtMove(gsPartial, 1, 0, &rtTb, &statNn, tables, wsP, opts, bc, nullptr);
+    REQUIRE(rUngSp.hasMove);
+    REQUIRE(rUngMlp.hasMove);
+    CHECK(!rUngSp.anyPly1InTb);
+    CHECK(rUngSp.usedAllOutFallback);
+    CHECK(rUngSp.chosenScore != rUngMlp.chosenScore);
+  }
+
+  // 5. TransBlendMode::Fast2 with stationary SpatialNet20 exercises the !metaA.usedSpatial guard.
+  {
+    const das::RtEvalRegime<das::IndexedDasRtTablebase> regA{
+        &rtTb, &statNn, &tables, 0.975, das::DiscountMode::PerLine, &spStat};
+    const das::RtEvalRegime<das::IndexedDasRtTablebase> regB{
+        &rtTb, &statNn, &tables, 0.975, das::DiscountMode::PerLine, &spStat};
+    das::RtDecisionWorkspace wsB;
+    opts.spatialK1Stat = 4;
+    opts.outCfg = das::NnSearchConfig20::ply3(6, das::OutPly3Trigger::Always);
+    const auto rBlend = das::chooseTbNnRtBlendedMove(gsMessy, 4, 2, regA, regB, 0.5, tables, wsB,
+                                                     opts, bc, das::TransBlendMode::Fast2);
+    REQUIRE(rBlend.hasMove);
+    CHECK(std::isfinite(rBlend.chosenScore));
+  }
+
+  // 6. Explicit rejection of finite-horizon SRSPN001 passed to stationary RT entrypoints.
+  {
+    const std::string fhSpnPath = (tmp.path / "mini_fh_reject.spn.bin").string();
+    das::SpatialNetHeader fhHdr{};
+    std::memcpy(fhHdr.magic, das::SPATIAL_NET_MAGIC, 8);
+    fhHdr.version = das::SPATIAL_NET_VERSION;
+    fhHdr.inChannels = 3U;
+    fhHdr.midChannels = 4U;
+    fhHdr.stemChannels = 4U;
+    fhHdr.dModel = 8U;
+    fhHdr.nHead = 2U;
+    fhHdr.ffnDim = 16U;
+    fhHdr.numLayers = 1U;
+    fhHdr.globalDim = 5U;
+    fhHdr.rowDownDim = 4U;
+    fhHdr.fcDim = 8U;
+    fhHdr.outHeads = 14U;
+    fhHdr.numBins = 8U;
+    fhHdr.hlVMin = -0.5f;
+    fhHdr.hlVMax = 8.5f;
+    fhHdr.valueScale = static_cast<float>(das::FH_POINT_UNIT);
+    fhHdr.flags = das::SPATIAL_NET_FLAG_FINITE_HORIZON | das::SPATIAL_NET_FLAG_DAS_K2;
+    fhHdr.minLines = 200U;
+    fhHdr.terminalLines = 230U;
+    std::ofstream ofs(fhSpnPath, std::ios::binary);
+    REQUIRE(ofs.good());
+    ofs.write(reinterpret_cast<const char *>(&fhHdr), sizeof(fhHdr));
+    const size_t nTok = 21U, D = 8U, ffn = 16U;
+    const size_t totalFloats =
+        (4U * 9U * 3U + 4U)
+        + (4U * 9U * 4U + 4U)
+        + (D * das::BOARD_WIDTH * 4U + D)
+        + (nTok * D)
+        + (D * 5U + D + D * D + D)
+        + (D + D + 3U * D * D + 3U * D + D * D + D + D + D + ffn * D + ffn + D * ffn + D)
+        + (D + D + 4U * D + 4U + 8U * nTok * 4U + 8U + 14U * 8U * 8U + 14U * 8U);
+    std::vector<float> zeros(totalFloats, 0.01f);
+    ofs.write(reinterpret_cast<const char *>(zeros.data()),
+              static_cast<std::streamsize>(zeros.size() * sizeof(float)));
+    ofs.close();
+
+    das::SpatialNet20 spFhBad;
+    REQUIRE(spFhBad.load(fhSpnPath, &err));
+    REQUIRE(spFhBad.isFiniteHorizon());
+    das::RtDecisionWorkspace wsBad;
+    const auto badSingle =
+        das::chooseTbNnRtMove(gsMessy, 4, 2, &rtTb, &statNn, tables, wsBad, opts, bc, &spFhBad);
+    CHECK(!badSingle.hasMove);
+
+    const das::RtEvalRegime<das::IndexedDasRtTablebase> regBad{
+        &rtTb, &statNn, &tables, 0.975, das::DiscountMode::PerLine, &spFhBad};
+    const das::RtEvalRegime<das::IndexedDasRtTablebase> regOk{
+        &rtTb, &statNn, &tables, 0.975, das::DiscountMode::PerLine, &spStat};
+    const auto badBlend = das::chooseTbNnRtBlendedMove(gsMessy, 4, 2, regBad, regOk, 0.5, tables,
+                                                       wsBad, opts, bc, das::TransBlendMode::Full);
+    CHECK(!badBlend.hasMove);
+  }
+}
+
 TEST_CASE("Phase 2A: 18f RT Policy-Closed MDP (SRMAC003/SRMRO003) synthetic core, !fitsKey TB2, "
           "Opt 1 vs Opt 2, Double-Q, and Graph-Exact MC parity") {
   // 1. Verify bit-15 reentryDasBucket + rawNormReward60 + metaPacked round-trip.

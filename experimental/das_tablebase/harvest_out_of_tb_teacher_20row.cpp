@@ -154,8 +154,9 @@ void printUsage(FILE *stream, const char *prog) {
       "  --tier4-ply3=0|1         (SRTBS001 only) Use 2-step beam on Tier 4 out-of-TB moves\n"
       "                           (default 0 = exact 1-step Bellman; requires --tier2-ply3-k2 > "
       "0)\n"
-      "  --roots-only             (SRTBS001 only) Skip Phase C Bellman labeling and emit root\n"
-      "                           decisions + ply-1 moves with zeroed targets (for CRN relabeling)\n"
+      "  --roots-only             (SRTBS001/SRTBV004) Skip Phase C Bellman labeling and emit root\n"
+      "                           decisions + ply-1 moves with zeroed targets (for CRN "
+      "relabeling)\n"
       "  --allout-ply3-beam=K1xK2 Tier 2/3 ply-3 re-entry beam (default 4x4, 1<=K1,K2<=%d)\n"
       "  --relabel-from=PATH      (SRTBV004/SRTBV003/SRTBN002) Skip Phase A simulation and "
       "re-label\n"
@@ -1066,7 +1067,7 @@ int runHarvestRt(const das::IndexedDasRtTablebase &tb, const das::TinyDasNet &nn
     acceptBatchQuota(batchPending, batchCount, static_cast<int>(ds.decisions.size()),
                      cfg.numDecisions, tierQuota, tierGot, gamesRun, acceptedBatch);
 
-    // Phase C: Per-decision dynamic work-stealing exact RT Bellman labeling on accepted captures.
+    // Phase C: Per-decision dynamic work-stealing exact RT Bellman labeling (or roots-only).
     if (!acceptedBatch.empty()) {
       const size_t nAccepted = acceptedBatch.size();
       if (labeledBatch.size() < nAccepted) {
@@ -1074,24 +1075,81 @@ int runHarvestRt(const das::IndexedDasRtTablebase &tb, const das::TinyDasNet &nn
       }
       const int activeThreads = std::min(poolThreads, static_cast<int>(nAccepted));
       std::atomic<size_t> nextCap{0};
-      pool.run([&](int tid) {
-        if (tid >= activeThreads) {
-          return;
-        }
-        das::RtBellmanLabelScratch &sc = workerScratches[static_cast<size_t>(tid)];
-        for (;;) {
-          const size_t ci = nextCap.fetch_add(1, std::memory_order_relaxed);
-          if (ci >= nAccepted) {
-            break;
+      if (cfg.rootsOnly) {
+        const int K = tb.numDasBuckets();
+        pool.run([&](int tid) {
+          if (tid >= activeThreads) {
+            return;
           }
-          const auto &pc = acceptedBatch[ci];
-          auto &lc = labeledBatch[ci];
-          das::labelDecisionRtBellman20(
-              pc.board, static_cast<int>(pc.curPiece), static_cast<int>(pc.nextPiece),
-              static_cast<int>(pc.dasCharge), pc.crisisTier, pc.sourceGame, tb, nn, tables,
-              cfg.outMargin, cfg.tier2Ply3K2, sc, lc.rec, lc.moves, cfg.allOutMargin);
-        }
-      });
+          das::RtDecisionWorkspace &ws = *workerScratches[static_cast<size_t>(tid)].ws1;
+          das::detail::RtCellGeom cells[das::DAS_MAX_LOCK_MOVES];
+          for (;;) {
+            const size_t ci = nextCap.fetch_add(1, std::memory_order_relaxed);
+            if (ci >= nAccepted) {
+              break;
+            }
+            const auto &pc = acceptedBatch[ci];
+            auto &lc = labeledBatch[ci];
+            lc.rec = {};
+            lc.moves.clear();
+            const int startDas = std::clamp(static_cast<int>(pc.dasCharge), 0, DAS_CHARGE_MAX);
+            ws.search(tables, pc.board, static_cast<int>(pc.curPiece), &startDas, 1,
+                      /*forceZeroRt=*/false);
+            const int nCells = ws.numCells();
+            if (nCells <= 0 || nCells > das::DAS_MAX_LOCK_MOVES) {
+              continue;
+            }
+            das::detail::buildRtCellGeom(pc.board, static_cast<int>(pc.curPiece), K,
+                                         /*zeroRt=*/false, ws, cells);
+            std::memcpy(lc.rec.rows, pc.board.rows(), sizeof(lc.rec.rows));
+            lc.rec.moveCount = static_cast<uint16_t>(nCells);
+            lc.rec.curPiece = pc.curPiece;
+            lc.rec.nextPiece = pc.nextPiece;
+            lc.rec.dasCharge = pc.dasCharge;
+            lc.rec.crisisTier = pc.crisisTier;
+            lc.rec.hasRolloutQ = 0U;
+            lc.rec.reserved0 = 0U;
+            lc.rec.lines = 0U;
+            lc.rec.reserved1 = 0U;
+            lc.rec.sourceGame = pc.sourceGame;
+            lc.rec.vParentBellman = 0.0f;
+            lc.moves.resize(static_cast<size_t>(nCells));
+            for (int i = 0; i < nCells; ++i) {
+              const das::detail::RtCellGeom &u = cells[i];
+              das::OutOfTbTeacherMoveRec &mr = lc.moves[static_cast<size_t>(i)];
+              mr = {};
+              std::memcpy(mr.afterRows, u.afterRows, sizeof(mr.afterRows));
+              mr.linesCleared = u.lc;
+              mr.endingDasBucket = static_cast<uint8_t>(
+                  das::dasChargeToBucket(static_cast<int>(u.bestOverallDas), K));
+              uint8_t fl = das::OUT_OF_TB_MOVE_FLAG_SUPERVISED;
+              if (u.fitsKey && tb.findRow(u.afterKey) != nullptr) {
+                fl |= das::OUT_OF_TB_MOVE_FLAG_IN_TB;
+              }
+              mr.flags = fl;
+            }
+          }
+        });
+      } else {
+        pool.run([&](int tid) {
+          if (tid >= activeThreads) {
+            return;
+          }
+          das::RtBellmanLabelScratch &sc = workerScratches[static_cast<size_t>(tid)];
+          for (;;) {
+            const size_t ci = nextCap.fetch_add(1, std::memory_order_relaxed);
+            if (ci >= nAccepted) {
+              break;
+            }
+            const auto &pc = acceptedBatch[ci];
+            auto &lc = labeledBatch[ci];
+            das::labelDecisionRtBellman20(
+                pc.board, static_cast<int>(pc.curPiece), static_cast<int>(pc.nextPiece),
+                static_cast<int>(pc.dasCharge), pc.crisisTier, pc.sourceGame, tb, nn, tables,
+                cfg.outMargin, cfg.tier2Ply3K2, sc, lc.rec, lc.moves, cfg.allOutMargin);
+          }
+        });
+      }
 
       appendLabeledBatch(labeledBatch, nAccepted, ds, tierGot, hitMoveCap);
     }
@@ -1135,10 +1193,16 @@ int runHarvestRt(const das::IndexedDasRtTablebase &tb, const das::TinyDasNet &nn
          ds.decisions.size(), ds.moves.size(), cfg.outPath.c_str(), sec,
          static_cast<long long>(gamesRun), static_cast<unsigned long long>(cfg.seed), rtFrames,
          tb.numDasBuckets());
-  printf(
-      "  tiers: T1(allOut/TB2)=%d | T2(DM/TB3)=%d | T3(TripleMiss)=%d (2stepK2=%d, allOutM=%.3f)\n",
-      tierGot[1], tierGot[2], tierGot[3], cfg.tier2Ply3K2, cfg.allOutMargin);
-  printStationaryNbLabelSummary(ds);
+  if (cfg.rootsOnly) {
+    printf("  tiers: T1(allOut/TB2)=%d | T2(DM/TB3)=%d | T3(TripleMiss)=%d (roots-only; targets "
+           "zeroed for external CRN relabeling)\n",
+           tierGot[1], tierGot[2], tierGot[3]);
+  } else {
+    printf("  tiers: T1(allOut/TB2)=%d | T2(DM/TB3)=%d | T3(TripleMiss)=%d (2stepK2=%d, "
+           "allOutM=%.3f)\n",
+           tierGot[1], tierGot[2], tierGot[3], cfg.tier2Ply3K2, cfg.allOutMargin);
+    printStationaryNbLabelSummary(ds);
+  }
   return finalizeHarvestExitCode(ds, cfg, hitMoveCap);
 }
 
@@ -1977,9 +2041,17 @@ int main(int argc, char **argv) {
     fprintf(stderr, "Error: --prefix-* flags require a finite-horizon SRTBS001 --tb\n");
     return 1;
   }
-  if (!isFhTb && (hasMaxPerBand || hasOffPolicyFrac || hasTier4Ply3 || cfg.rootsOnly)) {
-    fprintf(stderr, "Error: --max-per-band/--off-policy-frac/--tier4-ply3/--roots-only require a "
+  if (!isFhTb && (hasMaxPerBand || hasOffPolicyFrac || hasTier4Ply3)) {
+    fprintf(stderr, "Error: --max-per-band/--off-policy-frac/--tier4-ply3 require a "
                     "finite-horizon SRTBS001 --tb\n");
+    return 1;
+  }
+  if (cfg.rootsOnly && !isFhTb && !isRtTb) {
+    fprintf(stderr, "Error: --roots-only requires an SRTBS001 or SRTBV004 --tb\n");
+    return 1;
+  }
+  if (cfg.rootsOnly && !relabelFromPath.empty()) {
+    fprintf(stderr, "Error: --roots-only is incompatible with --relabel-from\n");
     return 1;
   }
   if (cfg.rootsOnly && hasTier4Ply3) {
