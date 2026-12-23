@@ -213,7 +213,7 @@ Every training harvest **must** pass explicit non-default `--seed` flags **and**
   - *Executable Gates:*
     - [x] Unit test (`das_tb_test.cpp`): stationary `SRSPN001` (`globalDim = 0`) round-trip + grounded turn bit-identical + partial-grounding `bestTbOnly` floor + `Fast2` blend + FH rejection + ungrounded spatial trigger (`spatialK1Stat ∈ {0, 4, -1}`) + 4T determinism (`das_tb_test` 69/69 with 11,906,113 assertions, `cpp_test_unit` 94/94, `precompute_static_lint` 0); passed initial 3-reviewer code gate + fresh 3-reviewer pre-launch panel + final fresh verifier (**PASS: 0 HIGH, 0 MEDIUM**).
     - [x] 200-decision Rule 5 timing slice before full 12k harvest (**1.92 dec/s** with Step-0/1/2 hoisting, `0.000e+00` parity diff, **~140 min** total pipeline ETA) + dual-bucket OOD gate before `SRSPN001` export.
-    - [ ] **500-board `dig_suite_l19_500.dig.bin` shootout** (`d10` 69.35% NN-only / 79.55% 2-ply [18.10% top-out] vs. `conv_row_tx_rt_l19_r1` standalone & hybrid) + **300g–1,000g paired L19 `benchmark_20row` (`seed = 31M`)** vs. Arm B 15M (`432,245`) and Pass-0 `Opt 2 m=0.05 + d10`.
+    - [x] **500-board `dig_suite_l19_500.dig.bin` shootout** (`d10` vs. `conv_row_tx_rt_l19_r1` standalone) + **300g paired L19 `benchmark_20row` (`seed = 31M`)** vs. `Opt 2 m=0.05 + d10` (2-ply & 3-ply `allOut`) — **NEGATIVE RESULT (logged in Section 7 below); do not deploy `r1` over `d10`.**
 
 - **Phase 3 *(Novel #1 — First After Proven Wins)* — Advantage/Survival (A, S) Split on Lines 0–199:**
   - *Goal:* Test a γ-free two-headed `(A, S)` spatial digger (lines 0–199 only — keeping lines 200–229 Endgame sell-out separate) trained on low-variance stop-at-core rollouts, plus zero-rollout multi-γ Blackwell tangent tablebase `(A_core, S_core)` extraction (`γ_lo = 0.970` / `γ_hi = 0.980`).
@@ -381,4 +381,35 @@ Implemented the 2-bucket 18-frame RT Policy-Closed MDP stack (`rt_macro_graph.hp
 3. **Initial 300-Game Paired L19 Gameplay Readout (`seed = 31,000,000`, games `0..299`, `3-ply[allout, k = 6]`, `task-1289`, 12.1m):**
    - **Closed 1.5M `Opt 2 m = 0.05` (103 MB) + existing `d10` (`m = 0.00`):** **`439,923 ± 3,762`** (`med = 443,400`, `p90 = 500,400`, `max = 561,200`), **`goal(100l) = 292/300 (97.33%, 8 top-outs)`**, **`TRT = 68.0%`**, `emp975 inf = 7.4050 ± 0.0659` (`diff = +0.4645` vs. `TB(0) = 6.9405`), `hit = 88.56%`, `allOut = 5.97%`, `ply3 = 8.77%`, `9.399 ms/mv`.
    - **Paired vs. Arm B 15M (`rt2_15m_v3` 1.0 GB + `d10` `m = 0.10`, `436,787`, `288/300 = 96.00%` goal on the same 300 games):** **`+3,136 ± 4,494` (`z = +0.70`, W/T/L = `166 / 1 / 133`, 55.5% win rate, −33% deaths, +1.3% TRT)** — matching or beating the 10× larger 15M Soft-NN champion even at Pass 0 (`M = 7`) with a `−0.26 Teq` scale-mismatched MLP!
-4. **Checkpoint Boundary (Awaiting User Approval):** Ready for user decision on next step: (a) higher-power 1,000g–1,500g paired confirmation / Opt 1 vs. Opt 2 comparison, (b) Phase 1B stationary L19 Spatial Digger (`conv_row_tx_rt_l19_r1`) anchored on this un-warped 1.5M TB (which also unlocks distilling a spatial-grade MLP for future stronger rollouts), (c) additive Pass 1 (`seed = 101M`, `M = 14`, ~5h 10m), or (d) moving to Phase 2B Endgame FH (`SELLOUT_SPLIT_LINE = 218`).
+4. **Checkpoint Boundary (Awaiting User Approval):** Ready for user decision on next step: (a) higher-power 1,000g–1,500g paired confirmation / Opt 1 vs. Opt 2 comparison, (b) Phase 1B stationary L19 Spatial Digger (`conv_row_tx_rt_l19_r1`) anchored on this un-warped 1.5M TB (executed below), (c) additive Pass 1 (`seed = 101M`, `M = 14`, ~5h 10m), or (d) moving to Phase 2B Endgame FH (`SELLOUT_SPLIT_LINE = 218`).
+
+#### Phase 1B — Level 19 Stationary Spatial Digger (`conv_row_tx_rt_l19_r1`) Result & Diagnosis (December 23, 2026)
+
+Built and ran the full Phase 1B stationary spatial pipeline (`4c5da8b`, `task-1611`: **2h 28m** vs. 2h 20m est, +6.0% Merit) anchored on `rt18_closed_1p5m_p0_opt2_m005.tb.bin` (`E = 6.9405`), producing `conv_row_tx_rt_l19_r1.spn.bin` (3.0 MB, 783,772 params, `globalDim = 0`, 14 heads, 60-bin HL-Gauss `[-0.5, 9.5]`):
+- **Harvest & Training (`task-1611`):** 12,000 train roots (3,600 T1 / 3,600 T2 / 4,800 T3, 252,003 moves, 12.7m), 1,000 disjoint `M = 128` val decisions (18.6m, 66.5% re-entry), 41,514 value-only anchors (2,751 clean × 14 + 1,500 dead × 2 buckets, 19.1s), 3 × 4,000 `M = 64` CRN train shards (Step-0/1/2 hoisted, 67.3–67.7% re-entry, mean 25.0 pieces, ~37m/shard), and 16-epoch MPS `--bf16` training (`5.9m`, `21.4s/ep`).
+- **Validation & OOD Audit (`ep 13 *BEST*`):** `top1 = 58.42%`, `reg = 0.1370 Teq`, `mae = 0.4470`, `bias = +0.0660`, **`messyP95 = +1.3518`**, `T1 = 60.7% / T2 = 61.0% / T3 = 54.8%`. Dual-bucket stationary OOD audit **PASSED** (`kb = 1`: `empty = 6.794`, `clean_H8 = 5.870`, `clean_H12 = 0.093`, `clean_H14 = 0.041`, `clean_H16 = 0.038`, `clean_H18 = 0.049`, `3hole_H12 = 0.071`, `spire_H18 = 0.057`; `kb = 0`: `empty = 6.918`, `clean_H8 = 6.062`, `spire_H18 = 0.059`).
+
+**1. Standalone 500-Board Dig Suite (`dig_suite_l19_500.dig.bin`, 500 × 4 = 2,000 ep, scored on 1.5M Closed-MDP, `task-1648`):**
+
+| Standalone Agent (`--nn-only`) | Search | RecoveryVal ± SE | Recovered (V ≥ 2.0) | TopOut | Timeout | Wall Speed (10T) |
+|---|---|---:|---:|---:|---:|---:|
+| **`d10` MLP** (`rt2_15m_v3_256_d10.nn.bin`, 404 KB) | 1-ply | **4.0484 ± 0.0828** | **67.00% ± 1.45%** | **27.10%** | 5.90% | **0.015 ms/mv** |
+| **Phase 1B Spatial `r1`** (`conv_row_tx_rt_l19_r1.spn.bin`, 3.0 MB) | 1-ply (`k1 = 0`) | 4.0052 ± 0.0864 | 66.55% ± 1.52% | 28.20% | **5.25%** | 0.831 ms/mv |
+| **`d10` MLP** (`rt2_15m_v3_256_d10.nn.bin`, 404 KB) | 2-ply (full) | 4.7820 ± 0.0763 | 79.20% ± 1.30% | **17.95%** | 2.85% | **2.516 ms/mv** |
+| **Phase 1B Spatial `r1`** (`conv_row_tx_rt_l19_r1.spn.bin`, 3.0 MB) | 2-ply (`k1 = 6`) | **4.7933 ± 0.0769** | **79.35% ± 1.31%** | 18.65% | **2.00%** | 40.06 ms/mv |
+
+**2. Paired 300-Game L19 Gameplay (`seed = 31,000,000`, 1.5M Closed-MDP `Opt 2 m = 0.05` TB, `task-1289`, `task-1660`, `task-1666`):**
+
+| Agent on 1.5M Closed-MDP `Opt 2 m = 0.05` | Search | Mean Score ± SE | Median | Goal (100L) | TRT | TB Hit | `allOut` | Wall Speed | Paired vs. `d10` 2-ply |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---|
+| **`d10` MLP** (`m = 0.00`) | **3-ply `allOut` k = 6** | **439,923 ± 3,762** | 443,400 | **97.3% (292/300)** | **68.0%** | 88.56% | 5.97% | 9.40 ms/mv | *(+3,136 vs. Arm B 15M)* |
+| **`d10` MLP** (`m = 0.00`) | **2-ply (full)** | **438,919 ± 3,434** | **444,600** | **96.7% (290/300)** | **67.8%** | **88.58%** | **5.97%** | **2.31 ms/mv** | control |
+| **Phase 1B Spatial `r1`** (`mSp = 0.00`) | 2-ply (`k1 = 6`) | 431,339 ± 4,229 | 441,000 | 95.7% (287/300) | 67.0% | 87.29% | 7.19% | 6.17 ms/mv | **−7,580 ± 3,845 (z = −1.97)**, W/T/L 106/55/139 |
+| **Phase 1B Spatial `r1`** (`mSp = 0.00`) | 1-ply (`k1 = 0`) | 410,133 ± 5,619 | 436,800 | 87.7% (263/300) | 65.8% | 85.52% | 9.23% | 2.23 ms/mv | **−28,786** |
+
+**Root-Cause Diagnosis (Why Stationary Spatial `r1` Lost −7.6k to `d10` at Matched 2-Ply Depth):**
+1. **`ply1-rt(d10)` teacher policy ceiling:** Unlike Phase 1A Endgame (where `conv_row_tx` trained on finite-horizon play-to-230 rollouts that already crushed the flat `SRNNF001` baseline by +6–9% top-1), stationary `r1` trained on `ply1-rt(d10)` stop-at-core rollouts — whose own 1-ply Dig Suite recovery is only 67.0% — capping `r1` at `d10`'s 1-ply/2-ply Dig Suite ceiling (`4.793` vs. `4.782`).
+2. **High stationary survival rollout noise (`M = 64` → `±0.43 Teq` SE per move):** Deep stationary digs (`meanPcs = 25`, 67% re-entry vs. 33% binary top-out swing of `~7 Teq`) have ~4× higher label variance than 6-line Endgame rollouts, flooring `valMAE` at `0.433` and inflating `messyP95` to **`+1.35 Teq`** (4.6× wider than `d10`'s `+0.29 Teq`) while over-suppressing `clean_H12` to `0.09` (vs. `d10`'s `1.19`).
+3. **`k1 = 6` 1-ply pruning vs. unpruned 2-ply `d10`:** Full 2-ply `d10` evaluates every reachable ply-1 cell (2.31 ms/mv), whereas `Spatial r1` pruned to top-6 via its noisier 1-ply score (`410k` standalone 1-ply), missing tactical 2-ply saves outside top-6.
+4. **Bonus Finding on `1.5M Closed-MDP Opt 2 m = 0.05 + d10`:** Even at plain **2-ply (`2.31 ms/mv`, 2× faster than Arm B 15M and 4× faster than 3-ply `allOut`)**, `1.5M Opt 2 + d10` scored **438,919 ± 3,434** (96.7% goal, 67.8% TRT) — within 1k of 3-ply `allOut` (`439,923`) and +2.1k ahead of 15M Arm B (`436,787`) on a 10× smaller 103 MB TB.
+5. **Verdict:** Do **not** deploy `conv_row_tx_rt_l19_r1` over `d10` (keep the clean stationary `SpatialNet20` runtime/harvester infrastructure on disk for future stronger-teacher or `(A, S)` experiments). Next highest-ROI candidates: (a) native **2-step Bellman `train_nn_20row` (`v3 256×64`)** distilled directly from `1.5M Closed-MDP` (matching `E = 6.94` with ~0.04 MAE and fast 2-ply/3-ply search), (b) **Phase 2B Endgame L200–229 FH Closed-MDP (`SRTBS001`, 1.28 GB)** to eliminate the L200–220 regression, or (c) **1,000-game paired confirmation** of `1.5M Closed-MDP Opt 2 + d10` vs. Arm B 15M.
