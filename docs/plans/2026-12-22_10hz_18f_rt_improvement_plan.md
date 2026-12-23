@@ -185,9 +185,9 @@ Every training harvest **must** pass explicit non-default `--seed` flags **and**
   - **500-board Dig Suite shootout (`dig_suite_l19_500.dig.bin`, 10T Mac):** `ply1-rt` achieved 75.29% re-entry / 22.80% died / 18.78 mean pieces at **3,400 ro/s** (1.03s); `ply2-adj` achieved 80.97% re-entry / 18.09% died / 16.21 mean pieces at **718 ro/s** (4.87s, 4.7×–8× slower). Locked **`ply1-rt`** for Pass 0 to fit the local 6-hour budget.
   - **1% strided discovery (`stride = 100`, 15k boards, 6.0s → 2,493 boards/s) & full 1.5M dual `SRMAC003` discovery (`rt18_union_1p5m_dual.mac.bin`, 599.7s = 10.0m, 2,501 boards/s, 804 MB):** 7,685,643 actions (5,847,218 `allOut` [27.84%] + 1,838,425 Opt 2), 30,370,023 slots, **17,927,826 unique `RtMacroNode`s** (`allOut` = 16,138,246; Opt 2 adds +11.1%; dedup = 1.69×).
   - **Unbiased full-distribution rollout probe (`stride = 500`, 100% of 41,106 nodes, 41.0s):** `ply1-rt` sustained **7,022 ro/s** (94.16% re-entry, 5.25% died, 0.59% timeout, 9.17 mean pieces, 3.86 mean lines) → full-core Pass 0 (`125.49M` rollouts @ ~6,800 ro/s) projects to **~5h 08m**.
-- [ ] **Step 2A.4 — Pass 0 Overnight Checkpoint (`M = 7`), Followed by Pass 1 (`M = 14`), Double-Q, Matched NNUE, & Paired L19 Validation:**
-  - *Staged Execution (Budget Discipline):* Execute **Pass 0 (`seed = 100M`) + 3 safest-first solves (`Opt 1 m = 0.0`, `Opt 2 m = 0.05`, `Opt 2 m = 0.0`) + 2,000g Graph-Exact MC + 3× 500g live `--mode=verify`** (`scratch/run_phase2a_pass0.sh`, 3-reviewer pre-launch audited; single-point remaining ETA **5h 32m**, cumulative **~6h 56m**, within 1.5× ceiling of 6h overnight window) as an additive intermediate checkpoint.
-  - *Follow-up (After User Re-Approval / Morning Inspection):* Run Pass 1 (`seed = 101M`, ~5h 08m, additive) for Split-Sample Double-Q + `M = 14`, distill cold-start, OOD-gated matched v3 256×64 NNUE on the winning Closed-MDP `SRTBV004` (1.0M dec, 45 ep, `--danger-frac=0.15`), and run **1,000 paired L19 games (`seed = 31M`, `--dump-games`)** vs. Arm B 15M (`432,245 ± 1,135`).
+- [ ] **Step 2A.4 — Pass 0 Overnight Checkpoint (`M = 7`, COMPLETE), Followed by Pass 1 (`M = 14`), Double-Q, Matched NNUE, & Paired L19 Validation:**
+  - *Completed Pass 0 Checkpoint (`task-1212`, 5h 31m vs. 5h 32m est, −0.1%):* Built `rt18_union_1p5m_dual_p0.mro.bin` (`125.49M` `ply1-rt` rollouts @ 6,740 ro/s, 94.05% re-entry, 1.4 GiB) + solved and live-verified all 3 stationary 1.5M `SRTBV004` arms (`Opt 1 m = 0.0`, `Opt 2 m = 0.05`, `Opt 2 m = 0.0`; all converged to `≤ 1.9e-6`, 0-hole `maxVBoard`, Graph-Exact MC `z = 0.49–0.88 PASS`).
+  - *Next (Pending User Approval):* Distill cold-start, OOD-gated matched v3 256×64 NNUE on the Pass-0 winner (`Opt 2 m = 0.05`, ~15m) + run **1,000 paired L19 games (`seed = 31M`, `--dump-games`)** vs. Arm B 15M (`432,245 ± 1,135`, ~25m), and/or add Pass 1 (`seed = 101M`, `M = 14`, ~5h 10m) for Split-Sample Double-Q before Gate 2A.
 - [ ] **Decision Gate 2A (Pause Before Phase 2B):** Verify anchor depression healed (`|Oracle(0) − TB(0)| ≤ 0.15`), pick Opt 1 vs. Opt 2 winner, and confirm paired L19 gain before expanding and executing **Phase 2B (Endgame L200–229 FH Closed-MDP with `line + ΔL > 218` sell-out split)**.
 
 ---
@@ -338,3 +338,34 @@ Evaluated on **200 live Arm B 3-ply `allOut` L19 games** (51,065 moves; 38,221 w
 | **1.5M *(LOCKED)*** | 135 MB | **1.28 GB** | 4.22 GB | 5.71 GB (**2.86 GB**) | **88.1% / 78.8%** (93.7% / 92.2%) | **Locked shared Phase 2 core** (w/ `uint16` ring); 10× smaller than `dec5_final`; Endgame FH splits out-of-core exits at `line + ΔL > ~218` to line-aware sell-out |
 | **2.0M** | 180 MB | **1.71 GB** | 5.63 GB | 7.62 GB (**3.81 GB**) | **89.7% / 80.9%** (94.5% / 93.1%) | **High-coverage knee** (tight on 16 GB Mac; trivial on 61 GB CCX43) |
 | **3.0M** | 270 MB | 2.57 GB | 8.45 GB | 11.4 GB (5.71 GB) | 91.2% / 83.1% (95.3% / 94.0%) | Diminishing returns (+1.5% / +2.2% for +50% cost); CCX43-only solve |
+
+#### Phase 2A — Stationary L19 1.5M Policy-Closed MDP Pass-0 Checkpoint (December 23, 2026)
+
+Implemented the 2-bucket 18-frame RT Policy-Closed MDP stack (`rt_macro_graph.hpp`, `rt_macro_rollout.hpp`, `rt_macro_solver.hpp`, `build_rt_macro_20row.cpp`, `solve_rt_macro_20row.cpp`, plus `!fitsKey` overhang ply-2 `OUT → TB2` and `SurfHoles` Bloom fast path in `solver_fh_20row.hpp`, commit `4f672ca`), passed 68/68 `das_tb_test` (11.91M assertions) + 94/94 `cpp_test_unit` + 0 static-lint issues + 3-reviewer + fresh independent code audits, and executed the Pass-0 overnight checkpoint (`task-968`, `task-1119`, `task-1163`, `task-1174`, `task-1212`):
+
+- **Artifacts Built (`experimental/das_tablebase/data/rt18/phase2/`):**
+  - `rt18_union_1p5m.states.bin`: 1,500,000 boards (23 MB, `MinVis = 5`, `sibFill = 0`, 5.7s).
+  - `rt18_union_1p5m_tb2.graph.bin`: 7.02 GB `SRFHGR01 --out-tb2=1` (0 boundary NN, 765 batches, 23.2m build, 2.84 s/pass streaming; guaranteed cache HIT across all Phase 2A solves and future Phase 2B Endgame FH).
+  - `rt18_union_1p5m_dual.mac.bin`: 804 MB `SRMAC003` (10.0m, 2,501 boards/s) — 7,685,643 actions (5,847,218 `allOut` [27.84%] + 1,838,425 Opt 2), 30,370,023 slots, **17,927,826 unique `RtMacroNode`s** (`allOut` = 16,138,246; Opt 2 adds +11.1%; dedup = 1.69×).
+  - `rt18_union_1p5m_dual_p0.mro.bin`: 1.4 GiB `SRMRO003` Pass 0 (`seed = 100,000,000`, `ply1-rt`, `hMax = 80`) — **125,494,782 rollouts** in **310.3m (5h 10m)** at **6,740 ro/s** (94.05% re-entry, 5.36% died, 0.59% timeout, 9.28 mean pieces, 3.93 mean lines).
+
+**500-Board Dig Suite Rollout Walker Shootout (`dig_suite_l19_500.dig.bin`, 1.5M core, 7 trials/board, 10T Mac):**
+
+| Walker | Re-Entry % | Died % | Timeout % | Mean Pieces | Mean Disc Reward | Throughput | Wall Time |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| **`ply1-rt` *(locked for Pass 0)*** | 75.29% | 22.80% | 1.91% | 18.78 | 0.4573 | **3,400 ro/s** | 1.03s |
+| `ply2-adj` (1-ply-pre + 2-ply-post `Adj(φ*)`) | **80.97%** (+5.68 pp) | **18.09%** | **0.94%** | **16.21** | 0.4441 | 718 ro/s | 4.87s (4.7×–8× slower) |
+
+**Pass-0 (`M = 7`, Zero NN in Bellman) Dual Opt 1 vs. Opt 2 Solves & Live Executable Verification:**
+
+| Arm (`SRTBV004`, 103 MB, γ = 0.975 line) | Solve Wall | Resid | `E[V(0,full)]` | `maxVBoard` | Graph-Exact RT MC (2,000g) | Live Verify (500g × 100L, `ply1-rt`, seed 90M) | 100L Surv (`hMaxTO`) | `Oracle − TB` (`ply1-rt`) |
+|---|---:|---:|---:|---|---|---|---:|---:|
+| *Ref: `rt2_15m_v3` (15M Soft-NN, 1.0 GB)* | *~2.5h* | — | *6.68100* | — | — | *7.3741 ± 0.0569 (3-ply `allOut`)* | *96.7%* | ***+0.6932 (+12.2σ)*** |
+| `Opt 1` (`allOutOnly = 1, m = 0.00`) | 185.3s (12 out) | `1.91e-6` | **6.95113** | `H=10, 0h, 7.445` | `6.9301 ± 0.0334` (`z = 0.63 PASS`, `steps = 1144.9`, `macDeath = 80.55%`) | `6.8341 ± 0.0682` (86.32% in-core) | 83.80% (9) | −0.1170 (−1.7σ) |
+| **`Opt 2` (`m = 0.05`) *(Pass-0 Leader)*** | **112.6s (8 out)** | **`1.75e-6`** | **6.94050** | **`H=10, 0h, 7.437`** | **`6.9124 ± 0.0319`** (unmarg `6.9914`, `z = 0.88 PASS`, `steps = 1220.7`, `macDeath = 76.85%`) | **`6.9071 ± 0.0666`** (86.58% in-core) | **87.20% (5)** | **`−0.0334` (−0.5σ)** |
+| `Opt 2` (`m = 0.00`) | 155.1s (8 out) | `1.58e-6` | **7.02175** | `H=10, 0h, 7.504` | `7.0062 ± 0.0318` (`z = 0.49 PASS`, `steps = 1204.3`, `macDeath = 77.95%`) | `6.8788 ± 0.0690` (85.36% in-core) | 85.20% (8) | −0.1430 (−2.1σ) |
+
+**Key Takeaways from Pass-0 Overnight Checkpoint:**
+1. **Closed-MDP internal realizability verified:** All 3 arms converged cleanly to `≤ 1.91e-6` residual in 1.9–3.1 min on the cached 7.02 GB `SRFHGR01` graph, with healthy 0-hole `H = 10` `maxVBoard` (`7.437–7.504 << 10.383`) and Graph-Exact RT MC `z = 0.49–0.88 PASS`. Even with a 10× smaller 1.5M core and fast 1-ply rollout walker, `E[V_closed(0)]` lifted **+0.26 to +0.34 Teq** above `rt2_15m_v3.tb.bin` (`6.6810 → 6.9405–7.0218`), and `Opt 2 m = 0.05` achieved `Oracle(ply1-rt) − TB = −0.0334 Teq` (within 0.5σ of exact zero!).
+2. **Opt 2 (`m = 0.05`) beats both Opt 1 and un-margined Opt 2 (`m = 0.00`) on Pass 0:** Un-margined `Opt 2 m = 0.00` exhibited the predicted `M = 7` winner's curse (`Oracle − TB = −0.1430 Teq`, 85.20% live survival), whereas `m = 0.05` neutralized the winner's curse (`−0.0334 Teq`), beat `Opt 1` by **+3.40 percentage points in 100L live survival** (`87.20%` vs. `83.80%`) and **+0.073 Teq** in live renewal return (`6.9071` vs. `6.8341`), and extended Graph-MC `steps` from `1,144.9 → 1,220.7` (`macDeath 80.55% → 76.85%`).
+3. **Checkpoint Boundary (Awaiting User Approval):** Pass 0 is an additive intermediate checkpoint (`M = 7`, no Pass 1 Double-Q yet, no matched NNUE or paired 1,000g L19 `benchmark_20row` yet). Ready for user decision on (a) quick ~40m matched cold-start v3 256×64 NNUE + 1,000g paired L19 benchmark on `Opt 2 m = 0.05` right away, and/or (b) additive Pass 1 (`seed = 101M`, ~5h 10m) for `M = 14` + exact Split-Sample Double-Q.
