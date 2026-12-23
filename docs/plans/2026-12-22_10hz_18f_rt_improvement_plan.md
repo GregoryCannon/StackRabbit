@@ -1,7 +1,7 @@
 # 10 Hz 18-Frame Real-Time Next-Box Improvement Plan (JIT Edition)
 
 **Date:** December 22, 2026  
-**Status:** Active — Ready for Handoff (Phase 0 & Phase 1A Detailed; Phases 1B–5 Just-In-Time Roadmap)  
+**Status:** Active — Phase 0, Phase 1A, and 700k-Game Census Complete; **Phase 2 Detailed Spec Ready for Approval** (Phases 1B, 3–5 JIT Roadmap)  
 **Regime:** Classic 18-frame Real-Time (RT) Next-Box (NB) play under `das_rt_move_gen.hpp` physics (7.5 Hz independent-thumb slow-taps + 10 Hz continuous Delayed Auto-Shift [DAS] hold + pole vaults and tucks), authentic NES piece randomizer, full Level 18 → Level 29 play (230-line killscreen transition and uncapped top-out).  
 **Commit Tag Prefix:** `RT18-<phase>:` (for example, `RT18-0:`, `RT18-1A:`, `RT18-1B:`, `RT18-2:`, `RT18-3:`, `RT18-4:`, `RT18-5:`).
 
@@ -131,23 +131,79 @@ Every training harvest **must** pass explicit non-default `--seed` flags **and**
 
 ---
 
-## 5. Future Phase Roadmap (JIT Placeholders — Detail Only Upon Entry!)
+## 5. Detailed Spec — Phase 2: 2-Bucket 18-Frame RT Policy-Closed MDP (`SRTBV004` + `SRTBS001`) *(Execute Next)*
+
+**Goal:** Eliminate the **+0.6932 Teq** Cause-1 anchor depression on stationary L19 (`rt2_15m_v3.tb.bin`) and the **−784 to −1,789** L200 → 220 Soft-Boundary warp on Endgame (`dec5_final.tbs.bin`) using one shared, census-locked **1.5M All-Holes Union core** solved with **zero NN value reads** inside the Bellman equation.
+
+### Locked Architecture & Binary Formats (Verified Against Live Code)
+
+1. **Shared Core State Set (`rt18_union_1p5m.states.bin`, 1.5M Boards):**
+   - Extracted directly from the 14 unbiased census chunks already on disk (`6 L19 + 8 EG`, 693,677 games / 102.98M moves, `experimental/das_tablebase/data/rt18/census/`) by adding an explicit `--allow-mixed-extract=1` opt-in to `rt_state_census.cpp`.
+   - Top **1,500,000** All-Holes boards (`MinVis = 5`, pure `visits ≥ 2`, `sibFill = 0`, guaranteed `EMPTY_BOARD_KEY`): **88.09%** L19 / **89.35%** L210–219 / **78.78%** L220–229 live `StateHit` (93.74% / 92.23% `P12(nextP)`).
+   - Powers **both** stationary L19 (**135 MB** `SRTBV004`) and 30-slice Endgame FH (**1.28 GB** `SRTBS001`, ~1.42 GB combined vs. ~13.7 GB today) over one shared `FlatBoardIndex`.
+
+2. **Shared Core Transition Graph (`rt18_union_1p5m_tb2.graph.bin`, `SRFHGR01 --out-tb2=1`, Zero Boundary NN):**
+   - Fix `solver_fh_20row.hpp:1872` (`encodeGraphBatch`): remove `&& fitsKey` from the `enableOutTb2` condition and bypass `BoardKey`-keyed `tb2Cache` when `!fitsKey` so temporary ≥ 10-hole overhangs retain exact ply-2 `OUT → TB2` re-entry (matching MAC-2b's 30 Hz fix).
+   - Add an 8 MB `SurfHoles` Bloom filter (`coreIndex.mayContainSurfHolesHash`) + `lc2 == 0` fast path inside `computeOutTb2ForBoard` (bit-exact, ~3–4× faster graph build).
+   - Build once (~3–4 GB on disk, zero NN boundary payload) with `--stat-rank-tb=experimental/das_tablebase/data/l19/rt2_15m_v3.tb.bin` (used strictly to break ties when multiple ply-2 placements hit the 1.5M core), then stream verbatim in **both** the stationary Closed-MDP solver (Phase 2A) and the Endgame FH Closed-MDP solver (Phase 2B).
+
+3. **Action-Level 18-Frame RT Macro Graph (`SRMAC003`) & Stratified Rollouts (`SRMRO003`):**
+   - Split cleanly into NN-free `experimental/das_tablebase/rt_macro_graph.hpp` (included by solvers) and `experimental/das_tablebase/rt_macro_rollout.hpp` (discovery + live 18f RT rollout walker):
+   - **Canonical 18f RT Macro-Node (`RtMacroNode`, 28 bytes):** `(RawBoard25 board, uint8_t curPiece, uint8_t dasBucket, uint8_t reserved)` — the lossless 200-bit post-lock-1 board `b1` immediately after `curP` locks (leaving `curPiece = nextP` and `dasBucket = kb1`), sorted strictly ascending for O(1) deduplication across all core states. Because `n2` is unknown until frame 18 of `curPiece`, `(b1, curPiece, dasBucket)` is the exact canonical 18f RT rollout root.
+   - **Action-Level Macro Entry (`RtMacroAction`, 12 bytes + sparse `RtMacroSlot`, 8 bytes):** Keyed per board by `cd = c * K + d` (`0..13`), pointing to one legal action (`isEarly`, `actionIdx` in `SRFHGR01`) plus `1..7` sparse `(macroId, nextP, lc1, kb1)` slots for the `nextP` values whose edge exits the core.
+     - **Dual Opt 1 vs. Opt 2 Flag (`RT_MACRO_ACTION_ALLOUT`, bit 0 of `flags`):** Set iff **no single legal action** (`earlyMoves ∪ adjStates`) of `(b, c, d)` is fully grounded across all 7 `nextP` via ply-1 Core or ply-2 `OUT → TB2`. Under Opt 1 (`--macro-allout-only=1`), only `isAllOut == 1` actions are enabled; under Opt 2 (`--macro-allout-only=0`), guide-preferred out-of-core actions (`V_guide(a*) > V_guide(bestCoreAction) + opt2MinGain`) also compete against in-core actions — both solved from **one shared rollout file**.
+     - **Zero `qBuf` Contamination:** Both solvers evaluate all core actions over pure-core `qBuf` first, then evaluate `RtMacroAction` at the action level (overlaying its 1..7 macro slots onto that specific action's `bestPerNext[0..6]`), never mutating shared cell-level `qBuf`.
+   - **Stratified Additive Rollout Layers (`SRMRO003`, `RtMacroEndpoint12`, 12 bytes × 7 `n2` per node):**
+     - Each pass runs **7 stratified rollouts per `RtMacroNode`** — one per `n2 ∈ {0..6}` weighted by exact `P(n2 | node.curPiece)` — sharing a single RT move search on step 0. Pass 0 gives **M = 7**; Pass 0 + Pass 1 gives **M = 14** and enables exact Split-Sample Double-Q (`train Pass 0 → eval Pass 1`).
+     - Packs `reentryDasBucket` (`0` or `1`, `K = 2` locked) into **bit 15 of `rawNormReward60Packed`** (masking `& 0x7FFFU` in both stationary and FH reward readers; max `hMax = 100` → `dLines ≤ 60 ≤ 63`, max `rawNormReward60 ≤ 900 ≪ 32,767`).
+   - **Legal 18f RT Rollout Walker (Pure `guideNn`, Never Blindfolding `!fitsKey`):**
+     - Evaluates `!fitsKey` boards directly via `MacroNnCacheRt` (`BoardKey` + `RawBoard25` companion) — never clamping `!fitsKey → 0.0` in move selection.
+     - Before launching full rollouts, run a 2-minute 500-board dig shootout (`dig_suite_l19_500.dig.bin`) comparing **Walker A (`1-ply RT`)** vs. **Walker B (`1-ply-pre + 2-ply-post Adj(φ*)`, 100% legal 18f RT)** and lock the best speed/recovery point.
+
+4. **Two-Stage Execution & Endgame Rollout-Horizon Split (`line + ΔL > ~218`):**
+   - **Phase 2A (Stationary L19 `SRTBV004`, Execute First):** Zero killscreen horizon mismatch. `solve_rt_macro_20row` streams `rt18_union_1p5m_tb2.graph.bin` + `SRMAC003` + `SRMRO003` (policy store = 588 MB RAM, ~1–2 min/solve!), refreshes active macro means inside inner MPI sweeps, runs Split-Sample Double-Q + Graph-Exact Stationary RT MC (`|z| < 2`), and outputs a standard drop-in `SRTBV004`.
+   - **Phase 2B (Endgame L200–229 FH `SRTBS001`, After Phase 2A Gate):** Reuses the exact same 1.5M core, `SRFHGR01`, `SRMAC003`, and `SRMRO003` with a **2.86 GB `uint16` 68-slice ring buffer** (`L = 229 → 200`), enforcing the **rollout-horizon split at `SELLOUT_SPLIT_LINE = 218`**:
+     - Short re-entries finishing before sell-out (`linesPost1 + dLines ≤ 218`) use exact `SRMRO003` macro-reentry into `V_FH[linesPost1 + dLines]`.
+     - Late exits or deep digs crossing into sell-out (`linesPost1 + dLines > 218`, e.g., a 20-line dig starting at L217 that should pivot to sell-out Tetrises around L225) do **not** use stationary-dig endpoints; they use a **line-aware sell-out continuation** (Phase 1A's Play-to-230 `ConvRowTransformer` boundary or short line-aware Play-to-230 rollouts, finalized upon Phase 2B entry).
+
+### Pre-Flight Hard-Rules Check (`tablebase_hard_rules.md`)
+- **Zero NN values inside stationary Bellman:** Eliminates boundary margin cliffs and `E_bound − m > E_target` cash-outs by construction; Double-Q + Graph-Exact MC (`|z| < 2`) + `maxVBoard` (`holes == 0`) verified on every solve.
+- **Pure `visits ≥ 2`:** Locked 1.5M core has `MinVis = 5`, `sibFill = 0`.
+- **Fair Pass-1 & matched-guide gate:** Because `rt2_15m_v3_256_d10.nn.bin` was distilled at the depressed `E = 6.68` scale (vs. Closed-MDP `E ≈ 7.35`), benchmark the Phase 2A winner BOTH with existing `rt2_15m_v3_256_d10` (scale-checked) AND with a freshly distilled, cold-start, OOD-gated v3 256×64 NNUE matched to the new Closed-MDP `SRTBV004`.
+- **Disjoint seeds:** Rollouts use `seed = 100,000,000` (Pass 0) and `101,000,000` (Pass 1); validation uses `30M / 31M / 31.5M`; `seed = 700,000` remains strictly untouched.
+
+### Phase 2A Checklist (Stationary L19 Closed-MDP)
+- [ ] **Step 2A.1 — Core Extraction & `SRFHGR01 --out-tb2=1` Upgrade:**
+  - Add `--allow-mixed-extract=1` to `rt_state_census.cpp` and extract `rt18_union_1p5m.states.bin` (1.5M boards, ~10s).
+  - Fix `!fitsKey` `OUT → TB2` bypass and add `SurfHoles` Bloom fast path to `solver_fh_20row.hpp`; verify bit-exact parity on existing `das_tb_test` FH graph tests.
+  - Build `rt18_union_1p5m_tb2.graph.bin` (1.5M `SRFHGR01 --out-tb2=1`, zero boundary NN, `--stat-rank-tb=rt2_15m_v3.tb.bin`).
+- [ ] **Step 2A.2 — Implement `SRMAC003` / `SRMRO003` & Stationary Closed-MDP Solver + Executable Invariant Gate:**
+  - Implement `rt_macro_graph.hpp`, `rt_macro_rollout.hpp`, `build_rt_macro_20row.cpp`, and `solve_rt_macro_20row.cpp`.
+  - **Executable Invariant Gate (`das_tb_test.cpp`):** 50-board synthetic 18f RT core unit test proving 1T == MT determinism, `earlyMoves` + `adjStates` + `!fitsKey` overhang `OUT → TB2`, `bit 15` `reentryDasBucket` round-trip, Opt 1 vs. Opt 2 isolation, Double-Q parity, and **Graph-Exact Stationary RT MC parity (`|z| < 2`)**.
+  - Compile cleanly (`-Wall -Wextra -Werror`), pass full `das_tb_test` + `cpp_test_unit` + `precompute_static_lint`, and pass mandatory **3-reviewer code gate** (Logic, Perf & Scale, Readability).
+- [ ] **Step 2A.3 — 500-Board Walker Shootout & Strided 1% Rule-5 Timing Slice:**
+  - Run 500-board `dig_suite_l19_500.dig.bin` walker shootout (`1-ply RT` vs. `1-ply-pre + 2-ply-post Adj(φ*)`) to lock the rollout walker.
+  - Run a **strided 1% timing slice** (`b % 100 == 0`, 15,000 boards over the full 1.5M `coreIndex` — never a sorted prefix!) measuring exact Opt 1 vs. Opt 1+2 unique macro-node counts, re-entry %, mean pieces, and `ro/s` to produce a single-point Pass 0/1 ETA (and decide Mac vs. CCX43 if > 3–4 hours).
+- [ ] **Step 2A.4 — Pass 0 + Pass 1 Rollouts (`M = 14`), Dual Opt 1 vs. Opt 2 Solves, Matched NNUE, & Paired L19 Validation:**
+  - Build `rt18_union_1p5m_dual.mac.bin` (`SRMAC003`) + Pass 0 (`seed = 100M`) & Pass 1 (`seed = 101M`) `SRMRO003` layers.
+  - Solve 3 stationary 1.5M `SRTBV004` arms (`opt1 m = 0.0`, `opt2 m = 0.0`, `opt2 m = 0.05`) + Split-Sample Double-Q + Graph-Exact MC (`|z| < 2`) + live `--mode=verify` parity check.
+  - Distill cold-start, OOD-gated matched v3 256×64 NNUE on the winning Closed-MDP `SRTBV004` (1.0M dec, 45 ep, `--danger-frac=0.15`), and run **1,000 paired L19 games (`seed = 31M`, `--dump-games`)** vs. Arm B 15M (`432,245 ± 1,135`).
+- [ ] **Decision Gate 2A (Pause Before Phase 2B):** Verify anchor depression healed (`|Oracle(0) − TB(0)| ≤ 0.15`), pick Opt 1 vs. Opt 2 winner, and confirm paired L19 gain before expanding and executing **Phase 2B (Endgame L200–229 FH Closed-MDP with `line + ΔL > 218` sell-out split)**.
+
+---
+
+## 6. Future Phase Roadmap (JIT Placeholders — Detail Only Upon Entry!)
 
 > [!IMPORTANT]
 > **JIT Rule for Implementing Agents:** Do **not** expand or start coding any phase below until the preceding phase passes its gate and the user green-lights it. When entering a phase, write its concrete mini-spec directly against the live code on disk and prove its listed **Executable Invariant Gate** before launching full compute.
 
-- **Phase 1B *(Proven Win)* — Level 19 Stationary Spatial Digger (`conv_row_tx_rt_l19_r1`):**
-  - *Goal:* Cut Level 19 Dig Suite 18.10% top-out toward ≤ 10% using the exact `spatial_net_20row.hpp` + 1-ply RT `rt_crn_dig_harvester` built in Phase 1A (60-bin padded `[-0.5, 9.5]`, `H = 40` with `walkerNn` cap bootstrap, separate `--spatial-margin` ∈ `{0.00, 0.05}`, `RowsOnlyKey`-excluded from `dig_suite_l19_500.dig.bin`).
-  - *Guardrail:* Gate on Phase 0's 250-line anchor check (`|Oracle(0) − 6.6810| ≤ 0.20`; otherwise run Phase 2 first so CRN anchors to an un-warped core). Budget `dig_benchmark_20row` for 93.6% `allOut` fanout.
-  - *Executable Gate:* 200-decision Rule 5 slice + dual-bucket alive-vs-dead OOD checks before 1,000-game paired benchmark.
+- **Phase 2B *(Next After Gate 2A)* — Endgame L200–229 FH 18f RT Policy-Closed MDP (`SRTBS001`, 1.28 GB):**
+  - *Goal:* Reuse Phase 2A's 1.5M core, `rt18_union_1p5m_tb2.graph.bin`, `SRMAC003`, and `SRMRO003` with a **2.86 GB `uint16` 68-slice ring buffer** and the **`SELLOUT_SPLIT_LINE = 218`** horizon split (stationary macro-reentry for `linesPost1 + dLines ≤ 218`; Phase 1A `ConvRowTransformer` or short Play-to-230 line-aware continuation for `linesPost1 + dLines > 218`) to replace `dec5_final.tbs.bin` (12.84 GB) and eliminate the L200 → 220 regression.
+  - *Executable Gate:* 50-board synthetic FH Graph-Exact MC parity (`|z| < 2`) + 1,000g × 2 paired `fh_shootout_20row` (`seed = 31M, 31.5M`) + 500g Full 18 → 29 (`seed = 30M`, testing both Stitched `SRTBV004` (L < 200) + `SRTBS001` (L ≥ 200) and `fhMin = 210`).
 
-- **Phase 2 *(Proven Win)* — 2-Bucket 18-Frame RT Policy-Closed MDP (`SRTBV004` + `SRTBS001`):**
-  - *Locked Core Size (User-Approved Dec 22, 2026):* **One shared 1.5M All-Holes Union core** (`MinVis = 5` from the 700k-game / 103M-move census: 88.09% L19 / 89.35% L210–219 / 78.78% L220–229 live `StateHit`, 93.74% / 92.23% `P12(nextP)`), powering two separate value tables over one shared `FlatBoardIndex` — **135 MB stationary `SRTBV004`** + **1.28 GB 30-slice Endgame `SRTBS001`** (~1.42 GB combined, 10× smaller than `dec5_final`, using a **2.86 GB `uint16` 68-slice ring buffer** in `solver_fh_20row.hpp`).
-  - *Goal & Order of Execution:* Build **Stationary L19 (`SRTBV004`) first** (zero killscreen horizon mismatch; directly attacks the verified +0.6932 Teq Cause-1 depression on `rt2_15m_v3.tb.bin` across L130–209), then build **Endgame FH (`SRTBS001`, L200–229)** over that exact same 1.5M core to replace the warped 12.84 GB `dec5_final.tbs.bin` (fixing the −784 to −1,789 lines 200 → 220 regression).
-  - *Stationary vs. Endgame Rollout-Horizon Split:* While the 1.5M **state set** is shared, stationary-dig macro-edges are only accurate when a rollout re-enters the core *before* the killscreen sell-out window (`line + ΔL ≤ ~218`). For any Endgame FH exit where `line + ΔL > ~218` (for example, an exit at line 217 whose stationary dig would take 20 lines — where optimal play abandons the dig and pivots to high sell-out Tetrises around line 225), do **not** apply stationary-dig rollouts; instead evaluate `line + ΔL > ~218` exits with a **line-aware sell-out continuation** (either Phase 1A's Play-to-230 `ConvRowTransformer` boundary or short line-aware Play-to-230 rollouts).
-  - *Dual Opt 1 vs. Opt 2 A/B Plan:* Tag `SRMAC003` macro-edges with a 1-bit `isAllOut` flag (same dual-flag architecture as 30 Hz `SRMAC002`) so **one shared rollout file** solves both **Opt 1 (`--macro-allout-only=1`, `m = 0.0`)** and **Opt 2 (TB-competitive `--macro-allout-only=0`, `m ∈ {0.0, 0.05}`)** for direct paired A/B testing on L19 and Endgame L200–230 (specifically testing whether Opt 2 prevents forced bad in-core burns / `earlyMoves` on tall L220–229 sell-out boards without introducing Double-Q winner's curse). Before launching full Pass 0/1 rollouts, benchmark 1-ply RT vs. 1-ply-pre + 2-ply-post-reaction (`Adj(φ*)`) rollout walkers on a 500-board dig shootout, and measure exact Opt 1 vs. Opt 1+2 unique macro-node counts and mean re-entry lengths on a 1% timing slice.
-  - *Captured Traps (Do Not Repeat):* Scope `SRMAC003` cleanly at the state `(b, c, d)` / post-lock `(b1, n, d')` boundary covering both `earlyMoves` (`H ≥ 11`) and `adjStates` with ply-2 `OUT → TB2` enabled (bypassing `BoardKey`-keyed `tb2Cache` on `!fitsKey` overhangs and passing `--stat-rank-tb` when building `SRFHGR01 --out-tb2=1`); have **both** stationary `SRTBV004` and FH `SRTBS001` share the exact same 1.5M core `SRFHGR01 --out-tb2=1` graph (evaluating `SRMAC003`'s canonical macro action at the action level — never writing into shared cell-level `qBuf` — and refreshing macro means inside inner MPI sweeps); use a legal **18f RT** rollout walker; pack `reentryDasBucket` in **bit 15 of `rawNormReward60`** (masking `& 0x7FFFU` in both stationary and FH reward readers); keep **Stitched `SRTBV004` (L < 200) + `SRTBS001` (L ≥ 200)** co-primary alongside `fhMin = 130` (MAC-3 Finding 3; gate `effectiveFhNn()` on `L >= 200` so neither `dec5_final.nn.bin` nor Endgame spatial NN runs OOD on `L < 200`); enforce pure `visits ≥ 2` (`sibFill == 0`), `--policy-cache=disk --inner-stop-ratio=5e-4`, `maxVBoard` + MC `steps` + Split-Sample Double-Q gates.
-  - *Executable Gate:* A **50-board synthetic RT core unit test** proving 100% **Graph-Exact MC parity (`|z| < 2`)** on both stationary and FH (including `earlyMoves`, Opt 1 & Opt 2 flags, and `!fitsKey` overhangs) + 1% discover/rollout timing slice before Pass 0/1.
+- **Phase 1B *(Proven Win — Unblocked Once Gate 2A Heals L19 Anchor)* — Level 19 Stationary Spatial Digger (`conv_row_tx_rt_l19_r1`):**
+  - *Goal:* Cut Level 19 Dig Suite 18.10% top-out toward ≤ 10% using `spatial_net_20row.hpp` + 1-ply RT `rt_crn_dig_harvester` anchored on Phase 2A's un-warped 1.5M `SRTBV004` core (60-bin padded `[-0.5, 9.5]`, `H = 40`, separate `--spatial-margin` ∈ `{0.00, 0.05}`, `RowsOnlyKey`-excluded from `dig_suite_l19_500.dig.bin`).
+  - *Executable Gate:* 200-decision Rule 5 slice + dual-bucket alive-vs-dead OOD checks before 1,000-game paired benchmark.
 
 - **Phase 3 *(Novel #1 — First After Proven Wins)* — Advantage/Survival (A, S) Split on Lines 0–199:**
   - *Goal:* Test a γ-free two-headed `(A, S)` spatial digger (lines 0–199 only — keeping lines 200–229 Endgame sell-out separate) trained on low-variance stop-at-core rollouts, plus zero-rollout multi-γ Blackwell tangent tablebase `(A_core, S_core)` extraction (`γ_lo = 0.970` / `γ_hi = 0.980`).
@@ -166,7 +222,7 @@ Every training harvest **must** pass explicit non-default `--seed` flags **and**
 
 ---
 
-## 6. Results & Observations Log
+## 7. Results & Observations Log
 
 *(Append paired `--dump-games` results, 250-line `emp975` checks, 1% timing slices, and reviewer sign-offs below as each phase executes.)*
 
