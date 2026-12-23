@@ -17,6 +17,8 @@
 #include "nnue_20row.hpp"
 #include "out_of_tb_teacher_20row.hpp"
 #include "probe_fh_frontier_20row.hpp"
+#include "rt_macro_rollout.hpp"
+#include "rt_macro_solver.hpp"
 #include "rt_nn_boundary_20row.hpp"
 #include "solver_20row.hpp"
 #include "solver_fh_20row.hpp"
@@ -21655,4 +21657,354 @@ TEST_CASE("SpatialNet20: SRSPN001 micro-batching, FH RT triggered routing, and M
       CHECK(threadRes[static_cast<size_t>(t)].chosenScore == ref.chosenScore);
     }
   }
+}
+
+TEST_CASE("Phase 2A: 18f RT Policy-Closed MDP (SRMAC003/SRMRO003) synthetic core, !fitsKey TB2, "
+          "Opt 1 vs Opt 2, Double-Q, and Graph-Exact MC parity") {
+  // 1. Verify bit-15 reentryDasBucket + rawNormReward60 + metaPacked round-trip.
+  for (int bkt : {0, 1}) {
+    for (uint32_t rew : {0U, 2U, 60U, 900U, 32767U}) {
+      das::rt_macro::RtMacroEndpoint12 ep{};
+      ep.reentryBoardId = 42U;
+      ep.statDiscReward = 1.25f;
+      ep.rawNormReward60Packed = das::rt_macro::RtMacroEndpoint12::packRewardBucket(rew, bkt);
+      ep.metaPacked = das::rt_macro::RtMacroEndpoint12::packMeta(5, 19, 43);
+      CHECK(ep.isReentered());
+      CHECK(ep.rawNormReward60() == rew);
+      CHECK(ep.reentryDasBucket() == bkt);
+      CHECK(ep.reentryCurPiece() == 5);
+      CHECK(ep.dLines() == 19);
+      CHECK(ep.dPieces() == 43);
+    }
+  }
+
+  // 2. Verify !fitsKey (>= 10-hole overhang) ply-2 OUT->TB2 re-entry finds a legal fitsKey target
+  // inside ovKeys even though the ply-1 board cannot be encoded as a 64-bit BoardKey.
+  {
+    std::string err;
+    uint16_t overhangRows[das::BOARD_ROWS] = {};
+    overhangRows[14] = 0x3FEU; // cols 0..8 filled -> 9 holes in row 15
+    overhangRows[15] = 0x000U;
+    overhangRows[16] = 0x3FCU; // cols 0..7 filled, cols 8..9 open
+    overhangRows[17] = 0x3FCU;
+    overhangRows[18] = 0x3FCU; // overhangs (r19, c7)
+    overhangRows[19] = 0x3F9U; // cols 0..6 and c9 filled, c7..8 open (+1 hole = 10 holes total)
+    das::BoardKey chkKey{};
+    REQUIRE(!das::encodeBoardKey(overhangRows, chkKey)); // Confirmed !fitsKey (10 holes)!
+
+    das::MoveSearchConfig mc{};
+    mc.gravity = das::getGravity20(19);
+    mc.reactionTime = 18;
+    mc.enableQuicktaps = false;
+    const das::DasRtMoveTables tables(mc);
+    const das::Board20 ovB = das::Board20::fromRows(overhangRows);
+
+    // Find a genuine legal move from spawn on overhangRows that lands in a fitsKey board.
+    int foundPiece = -1;
+    das::BoardKey targetKey{};
+    uint8_t targetLc = 0;
+    das::DasMoveList mList;
+    for (int p = 0; p < das::NUM_PIECES && foundPiece < 0; ++p) {
+      tables.searchMoves(ovB, p, das::DasStartState::spawn(p, 15), mList);
+      for (int i = 0; i < mList.count; ++i) {
+        uint16_t after2[das::BOARD_ROWS];
+        const auto &m = mList.data[i];
+        const uint8_t lc = das::applyPlacement20(ovB, p, m.rot, m.x, m.y, after2);
+        das::BoardKey k2{};
+        if (das::encodeBoardKey(after2, k2)) {
+          foundPiece = p;
+          targetKey = k2;
+          targetLc = lc;
+          break;
+        }
+      }
+    }
+    REQUIRE(foundPiece >= 0);
+
+    std::vector<das::BoardKey> ovKeys = {das::EMPTY_BOARD_KEY, targetKey};
+    std::sort(ovKeys.begin(), ovKeys.end());
+    das::FlatBoardIndex ovIdx;
+    REQUIRE(ovIdx.build(ovKeys, &err, /*buildBloom=*/true));
+
+    const auto transProb = das::detail::buildTransitionProbMatrix(das::RngMode::Nes);
+    das::fh_detail::OutTb2Scratch scratch;
+    das::fh_detail::OutTb2Entry tb2{};
+    das::fh_detail::computeOutTb2ForBoard(overhangRows, 2, tables, ovIdx, nullptr, nullptr,
+                                          transProb, scratch, tb2);
+    const int oP1 = das::rtValueIndex(foundPiece, 1, 2);
+    CHECK(((tb2.mask >> static_cast<unsigned>(oP1)) & 1U) != 0U);
+    if (((tb2.mask >> static_cast<unsigned>(oP1)) & 1U) != 0U) {
+      uint32_t c2 = 0U;
+      int lc2 = 0, k2 = 0;
+      das::unpackOutTb2Entry(tb2.packed[oP1], c2, lc2, k2);
+      CHECK(ovKeys[c2] == targetKey);
+      CHECK(lc2 == static_cast<int>(targetLc));
+    }
+  }
+
+  // 3. Synthetic 60-board 18f RT core: empty + low stacks + H=11..13 early-move boards!
+  das::MoveSearchConfig mc{};
+  mc.gravity = das::getGravity20(19);
+  mc.reactionTime = 18;
+  mc.enableQuicktaps = false;
+  const das::DasRtMoveTables tables(mc);
+
+  std::vector<das::BoardKey> coreKeys;
+  coreKeys.push_back(das::EMPTY_BOARD_KEY);
+  {
+    das::RtDecisionWorkspace ws;
+    int reps[2] = {5, 15};
+    for (int c = 0; c < das::NUM_PIECES; ++c) {
+      ws.search(tables, das::Board20::empty(), c, reps, 2);
+      for (int i = 0; i < ws.numCells() && coreKeys.size() < 55; ++i) {
+        uint16_t rows[das::BOARD_ROWS];
+        ws.computeAfterRows(das::Board20::empty(), c, i, rows);
+        das::BoardKey k{};
+        if (das::encodeBoardKey(rows, k)) {
+          coreKeys.push_back(k);
+        }
+      }
+    }
+    for (int h = 11; h <= 13; ++h) {
+      for (int w : {0, 9}) {
+        uint16_t rows[das::BOARD_ROWS] = {};
+        const uint16_t mask = static_cast<uint16_t>(0x3FFU & ~(1U << (9 - w)));
+        for (int r = das::BOARD_ROWS - h; r < das::BOARD_ROWS; ++r) {
+          rows[r] = mask;
+        }
+        das::BoardKey k{};
+        if (das::encodeBoardKey(rows, k)) {
+          coreKeys.push_back(k);
+        }
+      }
+    }
+  }
+  std::sort(coreKeys.begin(), coreKeys.end());
+  coreKeys.erase(std::unique(coreKeys.begin(), coreKeys.end()), coreKeys.end());
+  REQUIRE(coreKeys.size() >= 40);
+
+  das::TinyDasNet guideNn;
+  guideNn.initRandom(32, 16, das::RngMode::Nes, 424242ULL, 14, /*horizonNormalized=*/false,
+                     das::NN_FEATURE_VERSION_V3, das::PlayMode::NextBox, 19U);
+
+  // Discover 1T vs 4T bit-exactness!
+  das::rt_macro::RtMacroGraph g1, g4;
+  bool stopped = false;
+  std::string err;
+  REQUIRE(das::rt_macro::discoverRtMacroGraph(
+      coreKeys, guideNn, 0x1234ULL, 19, 2, mc, das::RngMode::Nes, 0.975, das::DiscountMode::PerLine,
+      /*includeOpt2=*/true, /*opt2MinGain=*/0.0,
+      /*numThreads=*/1, /*verbose=*/false, nullptr, stopped, g1, &err));
+  REQUIRE(das::rt_macro::discoverRtMacroGraph(
+      coreKeys, guideNn, 0x1234ULL, 19, 2, mc, das::RngMode::Nes, 0.975, das::DiscountMode::PerLine,
+      /*includeOpt2=*/true, /*opt2MinGain=*/0.0,
+      /*numThreads=*/4, /*verbose=*/false, nullptr, stopped, g4, &err));
+  CHECK(g1.header.graphHash64 == g4.header.graphHash64);
+  CHECK(g1.header.numActions == g4.header.numActions);
+  CHECK(g1.header.numAllOutActions == g4.header.numAllOutActions);
+  CHECK(g1.header.numMacroNodes == g4.header.numMacroNodes);
+  REQUIRE(g1.header.numMacroNodes > 0);
+  REQUIRE(g1.header.numAllOutActions > 0);
+
+  // PID-scoped RAII temp files so cleanup runs even on test failure.
+  struct TempFilesGuard {
+    std::vector<std::string> paths;
+    ~TempFilesGuard() {
+      std::error_code ec;
+      for (const auto &p : paths) {
+        std::filesystem::remove(p, ec);
+      }
+    }
+  } tmpGuard;
+  const std::string tmpBase =
+      (std::filesystem::temp_directory_path()
+       / ("test_rt_macro_"
+          + std::to_string(static_cast<unsigned long long>(
+              std::chrono::steady_clock::now().time_since_epoch().count()))))
+          .string();
+  const std::string macPath = tmpBase + ".mac.bin";
+  const std::string mroPath0 = tmpBase + "_p0.mro.bin";
+  const std::string mroPath1 = tmpBase + "_p1.mro.bin";
+  const std::string mroPathAdj = tmpBase + "_adj.mro.bin";
+  const std::string corruptMroPath = tmpBase + "_corrupt.mro.bin";
+  tmpGuard.paths = {macPath, mroPath0, mroPath1, mroPathAdj, corruptMroPath};
+
+  // Save/load round-trip for SRMAC003.
+  REQUIRE(das::rt_macro::saveRtMacroGraph(macPath, g1, &err));
+  das::rt_macro::RtMacroGraph gReload;
+  REQUIRE(das::rt_macro::loadRtMacroGraph(macPath, gReload, &err));
+  CHECK(gReload.header.graphHash64 == g1.header.graphHash64);
+  CHECK(!gReload.isStridedProbe());
+  CHECK(gReload.hasDualOpt2());
+
+  // Strided discovery must set STRIDED_PROBE flag and be rejected by solveRtClosedMdpMPI.
+  das::rt_macro::RtMacroGraph gStrided;
+  REQUIRE(das::rt_macro::discoverRtMacroGraph(
+      coreKeys, guideNn, 0x1234ULL, 19, 2, mc, das::RngMode::Nes, 0.975, das::DiscountMode::PerLine,
+      /*includeOpt2=*/true, /*opt2MinGain=*/0.0,
+      /*numThreads=*/2, /*verbose=*/false, nullptr, stopped, gStrided, &err, /*boardStride=*/2ULL));
+  CHECK(gStrided.isStridedProbe());
+
+  // Generate 2 independent same-walker (Ply1Rt) stratified rollout passes for Double-Q,
+  // plus a Ply2PostAdj layer to test the 2-ply post-reveal refinement path.
+  das::FlatBoardIndex coreIdx;
+  REQUIRE(coreIdx.build(coreKeys, &err, /*buildBloom=*/true));
+  const auto transProb = das::detail::buildTransitionProbMatrix(das::RngMode::Nes);
+  const das::StepDiscountTable20 disc =
+      das::StepDiscountTable20::make(0.975, das::DiscountMode::PerLine);
+
+  auto makeLayer = [&](uint64_t seed, das::rt_macro::RtWalkerMode wm) {
+    das::rt_macro::RtMacroRolloutLayer layer{};
+    std::memcpy(layer.header.magic, das::rt_macro::RT_MACRO_ROLLOUT_MAGIC,
+                sizeof(das::rt_macro::RT_MACRO_ROLLOUT_MAGIC));
+    layer.header.level = 19U;
+    layer.header.numDasBuckets = 2U;
+    layer.header.rngMode = static_cast<uint32_t>(das::RngMode::Nes);
+    layer.header.discountMode = static_cast<uint32_t>(das::DiscountMode::PerLine);
+    das::rt_macro::fillRtMoveHeaderFields(layer.header, mc);
+    layer.header.hMax = 30U;
+    layer.header.walkerMode = static_cast<uint32_t>(wm);
+    layer.header.flags = das::rt_macro::RT_MACRO_ROLLOUT_FLAG_COMPLETE;
+    layer.header.gamma = 0.975;
+    layer.header.graphHash64 = g1.header.graphHash64;
+    layer.header.guideNnHash64 = 0x1234ULL;
+    layer.header.numCoreBoards = coreKeys.size();
+    layer.header.numMacroNodes = g1.numMacroNodes();
+    layer.header.completedNodes = g1.numMacroNodes();
+    layer.header.passSeed = seed;
+    layer.endpoints.resize(g1.numMacroNodes() * das::NUM_PIECES);
+    das::rt_macro::RtRolloutScratch sc;
+    das::rt_macro::RtRolloutOutcome outs[das::NUM_PIECES];
+    for (size_t mid = 0; mid < g1.numMacroNodes(); ++mid) {
+      const uint64_t ns = das::detail::splitmix64Mix(seed ^ (mid * 0xBF58476D1CE4E5B9ULL));
+      das::rt_macro::runRtMacroNodeStratified7(g1.macroNodes[mid], ns, 30, 2, coreIdx, tables,
+                                               guideNn, das::RngMode::Nes, transProb, disc, wm, sc,
+                                               outs);
+      for (int n2 = 0; n2 < das::NUM_PIECES; ++n2) {
+        layer.endpoints[mid * das::NUM_PIECES + static_cast<size_t>(n2)] = outs[n2].endpoint;
+        if (outs[n2].reentered) {
+          ++layer.header.reenteredCount;
+        } else if (outs[n2].died) {
+          ++layer.header.diedCount;
+        } else {
+          ++layer.header.timeoutCount;
+        }
+      }
+    }
+    return layer;
+  };
+
+  auto layer0 = makeLayer(100000001ULL, das::rt_macro::RtWalkerMode::Ply1Rt);
+  auto layer1 = makeLayer(101000001ULL, das::rt_macro::RtWalkerMode::Ply1Rt);
+  auto layerAdj = makeLayer(102000001ULL, das::rt_macro::RtWalkerMode::Ply2PostAdj);
+  REQUIRE(das::rt_macro::saveRtMacroRolloutLayer(mroPath0, layer0, &err));
+  REQUIRE(das::rt_macro::saveRtMacroRolloutLayer(mroPath1, layer1, &err));
+  REQUIRE(das::rt_macro::saveRtMacroRolloutLayer(mroPathAdj, layerAdj, &err));
+  das::rt_macro::RtMacroRolloutLayer layer0Load, layer1Load, layerAdjLoad;
+  REQUIRE(das::rt_macro::loadRtMacroRolloutLayer(mroPath0, layer0Load, &err));
+  REQUIRE(das::rt_macro::loadRtMacroRolloutLayer(mroPath1, layer1Load, &err));
+  REQUIRE(das::rt_macro::loadRtMacroRolloutLayer(mroPathAdj, layerAdjLoad, &err));
+
+  // Negative loader test: corrupt SRMRO003 with numMacroNodes >= INVALID_BOARD_ID must be rejected.
+  {
+    das::rt_macro::RtMacroRolloutHeader badHdr = layer0.header;
+    badHdr.numMacroNodes = static_cast<uint64_t>(das::INVALID_BOARD_ID);
+    badHdr.completedNodes = badHdr.numMacroNodes;
+    std::ofstream badOut(corruptMroPath, std::ios::binary);
+    badOut.write(reinterpret_cast<const char *>(&badHdr), sizeof(badHdr));
+    badOut.close();
+    das::rt_macro::RtMacroRolloutLayer badLoaded;
+    CHECK(!das::rt_macro::loadRtMacroRolloutLayer(corruptMroPath, badLoaded, &err));
+  }
+
+  // Release 28 B/node macroNodes before solving (matches solve_rt_macro_20row CLI lifecycle).
+  gReload.releaseMacroNodes();
+
+  // Solve Opt 1 (allOutOnly=true) and Opt 2 (allOutOnly=false, m=0.0 and m=0.05) + Double-Q + MC!
+  das::rt_macro::SolveRtMacroConfig scfg{};
+  scfg.level = 19;
+  scfg.numDasBuckets = 2;
+  scfg.rngMode = das::RngMode::Nes;
+  scfg.discountMode = das::DiscountMode::PerLine;
+  scfg.gamma = 0.975;
+  scfg.move = mc;
+  scfg.tolerance = 1e-7;
+  scfg.verbose = false;
+
+  std::vector<const das::rt_macro::RtMacroRolloutLayer *> trainLayers = {&layer0Load};
+  std::vector<const das::rt_macro::RtMacroRolloutLayer *> evalLayers = {&layer1Load};
+
+  // Negative solver tests: strided probe graph and mismatched train/eval walkerMode must be
+  // rejected.
+  {
+    const auto badRes =
+        das::rt_macro::solveRtClosedMdpMPI(coreKeys, scfg, gStrided, trainLayers, {});
+    CHECK(!badRes.ok);
+    const auto badWalkerRes =
+        das::rt_macro::solveRtClosedMdpMPI(coreKeys, scfg, gReload, trainLayers, {&layerAdjLoad});
+    CHECK(!badWalkerRes.ok);
+    const auto badLazyWalkerRes = das::rt_macro::solveRtClosedMdpMPI(
+        coreKeys, scfg, gReload, trainLayers, {}, nullptr, nullptr, {mroPathAdj});
+    CHECK(!badLazyWalkerRes.ok);
+  }
+
+  scfg.allOutOnly = true;
+  scfg.macroMargin = 0.0;
+  scfg.numThreads = 1;
+  const auto resOpt1_1T =
+      das::rt_macro::solveRtClosedMdpMPI(coreKeys, scfg, gReload, trainLayers, evalLayers);
+  INFO("resOpt1_1T.error = " << resOpt1_1T.error);
+  REQUIRE(resOpt1_1T.ok);
+  CHECK(resOpt1_1T.converged);
+  CHECK(resOpt1_1T.bellmanResidual <= 1e-6);
+  CHECK(resOpt1_1T.hasDoubleQEval);
+
+  // Verify 4T bit-exactness AND lazyEvalRolloutPaths parity against in-memory evalLayers!
+  scfg.numThreads = 4;
+  const auto resOpt1_4T = das::rt_macro::solveRtClosedMdpMPI(
+      coreKeys, scfg, gReload, trainLayers, /*evalLayers=*/{}, nullptr, nullptr, {mroPath1});
+  REQUIRE(resOpt1_4T.ok);
+  double maxThreadDiff = 0.0;
+  for (size_t i = 0; i < resOpt1_1T.values.size(); ++i) {
+    maxThreadDiff = std::max(maxThreadDiff, std::abs(resOpt1_1T.values[i] - resOpt1_4T.values[i]));
+  }
+  CHECK(maxThreadDiff < 1e-11);
+  CHECK(std::abs(resOpt1_1T.doubleQEmptyBoardValue - resOpt1_4T.doubleQEmptyBoardValue) < 1e-11);
+
+  const auto mcOpt1 = das::rt_macro::evaluateRtMacroGraphMC(
+      coreKeys, resOpt1_4T.values, scfg, gReload, trainLayers, nullptr, 4000, 90001234ULL, 4);
+  CHECK(mcOpt1.numGames == 4000);
+  CHECK(mcOpt1.zScore < 3.0);
+
+  // Opt 2 (allOutOnly=false, m=0.0): must dominate Opt 1 pointwise (>= Opt 1 - 1e-6) and pass MC!
+  scfg.allOutOnly = false;
+  scfg.macroMargin = 0.0;
+  const auto resOpt2 =
+      das::rt_macro::solveRtClosedMdpMPI(coreKeys, scfg, gReload, trainLayers, evalLayers);
+  REQUIRE(resOpt2.ok);
+  CHECK(resOpt2.converged);
+  CHECK(resOpt2.bellmanResidual <= 1e-6);
+  CHECK(resOpt2.hasDoubleQEval);
+  CHECK(resOpt2.activeMacroSlotsInPolicy > 0);
+  for (size_t i = 0; i < resOpt2.values.size(); ++i) {
+    CHECK(resOpt2.values[i] + 1e-6 >= resOpt1_4T.values[i]);
+  }
+  const auto mcOpt2 = das::rt_macro::evaluateRtMacroGraphMC(
+      coreKeys, resOpt2.values, scfg, gReload, trainLayers, nullptr, 4000, 90005678ULL, 4);
+  CHECK(mcOpt2.numGames == 4000);
+  CHECK(mcOpt2.zScore < 3.0);
+
+  // Opt 2 with non-zero macroMargin=0.05: Graph-Exact MC must remain unbiased (z < 3.0) using
+  // exact margined return, while meanUnmargined >= meanReturn!
+  scfg.macroMargin = 0.05;
+  const auto resOpt2M =
+      das::rt_macro::solveRtClosedMdpMPI(coreKeys, scfg, gReload, {&layerAdjLoad}, {});
+  REQUIRE(resOpt2M.ok);
+  CHECK(resOpt2M.converged);
+  CHECK(resOpt2M.bellmanResidual <= 1e-6);
+  const auto mcOpt2M = das::rt_macro::evaluateRtMacroGraphMC(
+      coreKeys, resOpt2M.values, scfg, gReload, {&layerAdjLoad}, nullptr, 4000, 90009999ULL, 4);
+  CHECK(mcOpt2M.numGames == 4000);
+  CHECK(mcOpt2M.zScore < 3.0);
+  CHECK(mcOpt2M.meanUnmargined + 1e-12 >= mcOpt2M.meanReturn);
 }

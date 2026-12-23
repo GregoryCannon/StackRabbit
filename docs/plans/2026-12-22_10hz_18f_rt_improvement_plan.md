@@ -1,7 +1,7 @@
 # 10 Hz 18-Frame Real-Time Next-Box Improvement Plan (JIT Edition)
 
 **Date:** December 22, 2026  
-**Status:** Active — Phase 0, Phase 1A, and 700k-Game Census Complete; **Phase 2 Detailed Spec Ready for Approval** (Phases 1B, 3–5 JIT Roadmap)  
+**Status:** Active — Phase 0, Phase 1A, and 700k-Game Census Complete; **Phase 2A User-Approved — Executing Stationary Policy-Closed MDP** (Phases 2B, 1B, 3–5 JIT Roadmap)  
 **Regime:** Classic 18-frame Real-Time (RT) Next-Box (NB) play under `das_rt_move_gen.hpp` physics (7.5 Hz independent-thumb slow-taps + 10 Hz continuous Delayed Auto-Shift [DAS] hold + pole vaults and tucks), authentic NES piece randomizer, full Level 18 → Level 29 play (230-line killscreen transition and uncapped top-out).  
 **Commit Tag Prefix:** `RT18-<phase>:` (for example, `RT18-0:`, `RT18-1A:`, `RT18-1B:`, `RT18-2:`, `RT18-3:`, `RT18-4:`, `RT18-5:`).
 

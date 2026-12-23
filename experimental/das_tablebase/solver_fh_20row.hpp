@@ -101,8 +101,8 @@ inline constexpr uint32_t FH_TB2_LC_SHIFT = 27U;
 inline constexpr uint32_t FH_TB2_LC_MASK = 0x7U;
 inline constexpr uint32_t FH_TB2_K_SHIFT = 30U;
 inline constexpr uint32_t FH_TB2_K_MASK = 0x3U;
-inline constexpr uint64_t FH_OUT_TB2_HASH_TAG = 0x5442325F4F5554ULL; // "TB2_OUT"
-inline constexpr double FH_TB2_FALLBACK_RANK_GAMMA = 0.975;          // ranking-only when no rankTb
+inline constexpr uint64_t FH_OUT_TB2_HASH_TAG = 0x5442325F4F555432ULL; // "TB2_OUT2" (!fitsKey)
+inline constexpr double FH_TB2_FALLBACK_RANK_GAMMA = 0.975; // ranking-only when no rankTb
 static_assert(MAX_RT_VALUES_PER_BOARD < 32,
               "OutTb2Entry::mask requires MAX_RT_VALUES_PER_BOARD<32");
 
@@ -1582,6 +1582,7 @@ struct OutTb2Entry {
 class OutTb2Cache {
 public:
   static constexpr size_t NUM_SLOTS = 131072; // 131,072 * (16 + 88) = ~13.6 MB per worker
+  static constexpr size_t RAW_SLOTS = 4096;   // lazily allocated on first !fitsKey (~475 KB)
 
   OutTb2Cache() : keys_(NUM_SLOTS, EMPTY_KEY), entries_(NUM_SLOTS) {}
 
@@ -1600,9 +1601,36 @@ public:
     entries_[idx] = val;
   }
 
+  bool lookupRaw(const RawBoard25 &rb, OutTb2Entry &out) const noexcept {
+    if (rawEntries_.empty()) {
+      return false;
+    }
+    const size_t idx = static_cast<size_t>(hashRawBoard25(rb)) & (RAW_SLOTS - 1);
+    if (rawOccupied_[idx] != 0U && rawBoards_[idx] == rb) {
+      out = rawEntries_[idx];
+      return true;
+    }
+    return false;
+  }
+
+  void storeRaw(const RawBoard25 &rb, const OutTb2Entry &val) {
+    if (rawEntries_.empty()) {
+      rawBoards_.resize(RAW_SLOTS);
+      rawOccupied_.assign(RAW_SLOTS, 0U);
+      rawEntries_.resize(RAW_SLOTS);
+    }
+    const size_t idx = static_cast<size_t>(hashRawBoard25(rb)) & (RAW_SLOTS - 1);
+    rawBoards_[idx] = rb;
+    rawOccupied_[idx] = 1U;
+    rawEntries_[idx] = val;
+  }
+
 private:
   std::vector<BoardKey> keys_;
   std::vector<OutTb2Entry> entries_;
+  std::vector<RawBoard25> rawBoards_;
+  std::vector<uint8_t> rawOccupied_;
+  std::vector<OutTb2Entry> rawEntries_;
 };
 
 // Reusable per-worker scratch for `computeOutTb2ForBoard` (eliminates per-call memset/fill).
@@ -1627,6 +1655,8 @@ inline void computeOutTb2ForBoard(const uint16_t afterRows[BOARD_ROWS], int K,
                                   OutTb2Scratch &scratch, OutTb2Entry &out) noexcept {
   out.mask = 0U;
   const Board20 bAfter = Board20::fromRows(afterRows);
+  detail::BoardSurfHoles20 surfAfter{};
+  surfAfter.initFromBoard(bAfter);
   const bool hasStatRank = (statRank != nullptr && statRank->tb != nullptr);
   const bool hasNn = (boundaryNn != nullptr && nnSupportsDasBuckets(*boundaryNn, K));
   const StepDiscountTable20 disc =
@@ -1678,13 +1708,24 @@ inline void computeOutTb2ForBoard(const uint16_t afterRows[BOARD_ROWS], int K,
           lc2 = ce.lc2;
           qVal = ce.qByBucket[k2];
         } else {
-          lc2 = applyPlacement20(bAfter, n, p.rot, p.x, p.y, after2);
-          const int sr2 = (lc2 == 0) ? std::max(0, std::min(static_cast<int>(bAfter.topNonEmptyRow),
-                                                            static_cast<int>(p.y)))
-                                     : 0;
-          BoardKey key2{};
-          const bool fits2 = encodeBoardKey(after2, key2, sr2);
-          cid2 = fits2 ? index.find(key2) : INVALID_BOARD_ID;
+          uint64_t sh54 = 0;
+          const detail::SurfHolesLc0Status shSt =
+              detail::computeSurfHolesLc0(bAfter, surfAfter, n, p.rot, p.x, p.y, sh54);
+          if (shSt == detail::SurfHolesLc0Status::OverflowHoles
+              || (shSt == detail::SurfHolesLc0Status::FastLc0
+                  && !index.mayContainSurfHolesHash(FlatBoardIndex::hashSurfHoles54(sh54)))) {
+            cid2 = INVALID_BOARD_ID;
+            lc2 = 0;
+          } else {
+            lc2 = applyPlacement20(bAfter, n, p.rot, p.x, p.y, after2);
+            const int sr2 = (lc2 == 0)
+                                ? std::max(0, std::min(static_cast<int>(bAfter.topNonEmptyRow),
+                                                       static_cast<int>(p.y)))
+                                : 0;
+            BoardKey key2{};
+            const bool fits2 = encodeBoardKey(after2, key2, sr2);
+            cid2 = fits2 ? index.find(key2) : INVALID_BOARD_ID;
+          }
 
           double qArr[MAX_DAS_BUCKETS] = {};
           if (cid2 != INVALID_BOARD_ID) {
@@ -1793,7 +1834,8 @@ inline void writeOutTb2Payload(std::vector<uint8_t> &outBuf, const OutTb2Entry &
 // Otherwise (SRFHGR01), when `termIndex != nullptr`, every lc >= 1 cell also stores its
 // terminal-regime child ID (`uint32_t`) and computes outVals whenever either the current-regime
 // child or the terminal-regime child is out-of-TB; when `enableOutTb2` is true, out-of-TB ply-1
-// cells with `fitsKey` also record the best in-TB ply-2 re-entry `(cid2, lc2, k2)` per `(n, kb)`.
+// cells (including !fitsKey overhangs) also record the best in-TB ply-2 re-entry `(cid2, lc2, k2)`
+// per `(n, kb)`.
 inline void encodeGraphBatch(const std::vector<BoardKey> &sortedKeys,
                              const std::vector<uint32_t> &dagOrder, size_t dagBegin, size_t dagEnd,
                              const FlatBoardIndex &index, const FlatBoardIndex *termIndex,
@@ -1869,13 +1911,27 @@ inline void encodeGraphBatch(const std::vector<BoardKey> &sortedKeys,
                                     && (cid == INVALID_BOARD_ID
                                         || (hasTerm && lc >= 1 && tCid == INVALID_BOARD_ID)));
         bool hasTb2Data = false;
-        if (!storeOutKeys && enableOutTb2 && fitsKey && cid == INVALID_BOARD_ID) {
+        if (!storeOutKeys && enableOutTb2 && cid == INVALID_BOARD_ID) {
           assert(tb2Scratch != nullptr);
-          if (tb2Cache == nullptr || !tb2Cache->lookup(afterKey, tb2Entry)) {
+          RawBoard25 rawAfter{};
+          bool cacheHit = false;
+          if (tb2Cache != nullptr) {
+            if (fitsKey) {
+              cacheHit = tb2Cache->lookup(afterKey, tb2Entry);
+            } else {
+              rawAfter = encodeRawBoard25(afterRows);
+              cacheHit = tb2Cache->lookupRaw(rawAfter, tb2Entry);
+            }
+          }
+          if (!cacheHit) {
             computeOutTb2ForBoard(afterRows, K, tables, index, statRank, boundaryNn, transProb,
                                   *tb2Scratch, tb2Entry);
             if (tb2Cache != nullptr) {
-              tb2Cache->store(afterKey, tb2Entry);
+              if (fitsKey) {
+                tb2Cache->store(afterKey, tb2Entry);
+              } else {
+                tb2Cache->storeRaw(rawAfter, tb2Entry);
+              }
             }
           }
           hasTb2Data = (tb2Entry.mask != 0U);
@@ -2052,6 +2108,7 @@ public:
       }
       return false;
     }
+    const bool checkBoundaryParams = (expected.graphFlags & FH_GRAPH_FLAG_BOUNDARY_NN) != 0U;
     if (hdr.numBoards != expected.numBoards
         || hdr.keysHash != expected.keysHash
         || hdr.boundaryHash != expected.boundaryHash
@@ -2065,8 +2122,9 @@ public:
         || hdr.quicktapDelayFrames != expected.quicktapDelayFrames
         || hdr.graphFlags != expected.graphFlags
         || hdr.hasTerminalTb != expected.hasTerminalTb
-        || hdr.outBoundaryScale != expected.outBoundaryScale
-        || hdr.boundaryMargin != expected.boundaryMargin) {
+        || (checkBoundaryParams
+            && (hdr.outBoundaryScale != expected.outBoundaryScale
+                || hdr.boundaryMargin != expected.boundaryMargin))) {
       ::close(fd);
       if (errOut) {
         const bool isGeom = (expected.graphFlags & FH_GRAPH_FLAG_OUT_KEYS) != 0U;
@@ -2130,7 +2188,7 @@ public:
     const bool useNoCache = (sortedKeys.size() >= FH_NOCACHE_MIN_BOARDS);
 
     FlatBoardIndex index;
-    if (!index.build(sortedKeys, errOut)) {
+    if (!index.build(sortedKeys, errOut, /*buildBloom=*/cfg.enableOutTb2)) {
       return false;
     }
     FhStatRankTable statRank;
@@ -4798,8 +4856,8 @@ inline SolveFhResult20 solveFh20(const std::vector<BoardKey> &sortedKeys,
     expectedHdr.graphFlags = (hasBoundary ? FH_GRAPH_FLAG_BOUNDARY_NN : 0U)
                              | (cfg.enableOutTb2 ? FH_GRAPH_FLAG_OUT_TB2 : 0U);
     expectedHdr.hasTerminalTb = (terminalTb != nullptr) ? 1U : 0U;
-    expectedHdr.outBoundaryScale = cfg.outBoundaryScale;
-    expectedHdr.boundaryMargin = static_cast<float>(cfg.boundaryMargin);
+    expectedHdr.outBoundaryScale = hasBoundary ? cfg.outBoundaryScale : 0.0f;
+    expectedHdr.boundaryMargin = hasBoundary ? static_cast<float>(cfg.boundaryMargin) : 0.0f;
   }
 
   fh_detail::FhGraphStore graph;
@@ -5217,38 +5275,48 @@ inline SoftMcFhResult20 evaluateSoftBoundaryMcFhRt20(const FhTbType &tb,
           }
           if (useOutTb2) {
             cellTb2WinMask[static_cast<size_t>(i)] = 0U;
+            fh_detail::OutTb2Entry &tb2 = cellTb2[static_cast<size_t>(i)];
+            RawBoard25 rawAfter{};
+            bool cacheHit = false;
             if (fits) {
-              fh_detail::OutTb2Entry &tb2 = cellTb2[static_cast<size_t>(i)];
-              if (!tb2Cache->lookup(k, tb2)) {
-                fh_detail::computeOutTb2ForBoard(afterRows, K, tables, *tbIndexPtr, statRankPtr,
-                                                 hasBoundary ? boundaryNn : nullptr, transProb,
-                                                 *tb2Scratch, tb2);
-                tb2Cache->store(k, tb2);
-              }
-              uint32_t m = tb2.mask;
-              uint32_t winMask = 0U;
-              while (m != 0U) {
-                const int o = __builtin_ctz(m);
-                m &= (m - 1U);
-                const int n = o / K;
-                uint32_t c2 = 0U;
-                int lc2 = 0;
-                int k2 = 0;
-                unpackOutTb2Entry(tb2.packed[o], c2, lc2, k2);
-                const int nl2 = nextLines + lc2;
-                double qTb2 = rew + fhRewardAtLines18Start(nextLines, lc2);
-                if (nl2 < terminalLines) {
-                  if (tb.decodeRowForLine(nl2, static_cast<uint64_t>(c2), row)) {
-                    qTb2 += fh_detail::expectedPieceValueAtBucket(row, n, k2, K, transProb);
-                  }
-                }
-                if (qTb2 > qc[o]) {
-                  qc[o] = qTb2;
-                  winMask |= (1U << static_cast<unsigned>(o));
-                }
-              }
-              cellTb2WinMask[static_cast<size_t>(i)] = winMask;
+              cacheHit = tb2Cache->lookup(k, tb2);
+            } else {
+              rawAfter = encodeRawBoard25(afterRows);
+              cacheHit = tb2Cache->lookupRaw(rawAfter, tb2);
             }
+            if (!cacheHit) {
+              fh_detail::computeOutTb2ForBoard(afterRows, K, tables, *tbIndexPtr, statRankPtr,
+                                               hasBoundary ? boundaryNn : nullptr, transProb,
+                                               *tb2Scratch, tb2);
+              if (fits) {
+                tb2Cache->store(k, tb2);
+              } else {
+                tb2Cache->storeRaw(rawAfter, tb2);
+              }
+            }
+            uint32_t m = tb2.mask;
+            uint32_t winMask = 0U;
+            while (m != 0U) {
+              const int o = __builtin_ctz(m);
+              m &= (m - 1U);
+              const int n = o / K;
+              uint32_t c2 = 0U;
+              int lc2 = 0;
+              int k2 = 0;
+              unpackOutTb2Entry(tb2.packed[o], c2, lc2, k2);
+              const int nl2 = nextLines + lc2;
+              double qTb2 = rew + fhRewardAtLines18Start(nextLines, lc2);
+              if (nl2 < terminalLines) {
+                if (tb.decodeRowForLine(nl2, static_cast<uint64_t>(c2), row)) {
+                  qTb2 += fh_detail::expectedPieceValueAtBucket(row, n, k2, K, transProb);
+                }
+              }
+              if (qTb2 > qc[o]) {
+                qc[o] = qTb2;
+                winMask |= (1U << static_cast<unsigned>(o));
+              }
+            }
+            cellTb2WinMask[static_cast<size_t>(i)] = winMask;
           }
         }
 

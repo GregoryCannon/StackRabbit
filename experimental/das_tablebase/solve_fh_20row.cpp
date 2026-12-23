@@ -294,8 +294,12 @@ int main(int argc, char **argv) {
         "Error: --boundary-scale-tb is mutually exclusive with --out-tb2=1 and --terminal-tb\n");
     return 1;
   }
-  if ((!statTbPath.empty() || hasStatEmpty) && boundaryNnPaths.empty()) {
-    fprintf(stderr, "Error: --stat-tb / --stat-empty require --boundary-nn\n");
+  if (hasStatEmpty && boundaryNnPaths.empty()) {
+    fprintf(stderr, "Error: --stat-empty requires --boundary-nn\n");
+    return 1;
+  }
+  if (!statTbPath.empty() && boundaryNnPaths.empty() && !cfg.enableOutTb2) {
+    fprintf(stderr, "Error: --stat-tb requires --boundary-nn or --out-tb2=1\n");
     return 1;
   }
   auto aliasesBoundaryNn = [&](const std::string &p) {
@@ -459,6 +463,11 @@ int main(int argc, char **argv) {
         statRtTb.close();
       }
     } else {
+      if (boundaryNnPaths.empty() && cfg.enableOutTb2) {
+        fprintf(stderr,
+                "Error: --stat-tb with --out-tb2=1 and no --boundary-nn requires SRTBV004\n");
+        return 1;
+      }
       das::MappedDasTablebase stb;
       if (!stb.open(statTbPath, &err)) {
         fprintf(stderr, "Error loading --stat-tb: %s\n", err.c_str());
