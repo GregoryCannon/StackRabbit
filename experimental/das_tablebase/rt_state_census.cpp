@@ -445,6 +445,7 @@ struct CliArgs {
   std::string extractOut;
   int extractMaxBoards = 0;
   int extractMaxHoles = 9;
+  bool allowMixedExtract = false;
   int numGames = 50000;
   int maxLines = 100;
   int prefixLines = 20;
@@ -494,7 +495,8 @@ void printUsage(const char *prog) {
           "--eval-l19-seed=U64 (91000000)\n"
           "  --eval-eg-games=N (500) --eval-eg-ply2-games=N (500) --eval-eg-seed=U64 (91500000)\n"
           "  --tmp-dir=DIR --out-report=PATH --threads=N (10)\n"
-          "  --extract-out=PATH --extract-max-boards=N --extract-max-holes=N (9, single-regime)\n",
+          "  --extract-out=PATH --extract-max-boards=N --extract-max-holes=N (9) "
+          "[--allow-mixed-extract=0|1]\n",
           prog, prog, prog);
 }
 
@@ -578,6 +580,12 @@ bool parseArgs(int argc, char **argv, CliArgs &a) {
       if (!markUniqueFlag(seen, "--extract-max-holes")
           || !parseBoundedInt(val, "--extract-max-holes", 0, 9, a.extractMaxHoles))
         return false;
+    } else if (tryPrefix(arg, "--allow-mixed-extract=", val)) {
+      if (!markUniqueFlag(seen, "--allow-mixed-extract")
+          || !das::cli::parseStrictBool01(val, a.allowMixedExtract)) {
+        fprintf(stderr, "Error: invalid value for --allow-mixed-extract (expected 0 or 1)\n");
+        return false;
+      }
     } else if (tryPrefix(arg, "--games=", val)) {
       if (!markUniqueFlag(seen, "--games")
           || !parseBoundedInt(val, "--games", 1, 10000000, a.numGames))
@@ -712,7 +720,8 @@ bool parseArgs(int argc, char **argv, CliArgs &a) {
                           "--eval-eg-seed",
                           "--extract-out",
                           "--extract-max-boards",
-                          "--extract-max-holes"}) {
+                          "--extract-max-holes",
+                          "--allow-mixed-extract"}) {
       if (!forbidFlag(f, "--mode=collect-l19"))
         return false;
     }
@@ -743,7 +752,8 @@ bool parseArgs(int argc, char **argv, CliArgs &a) {
          {"--max-lines", "--spatial-nn", "--spatial-k1", "--spatial-margin-fh", "--chunks",
           "--out-report", "--tmp-dir", "--eval-l19-games", "--eval-l19-ply2-games",
           "--eval-l19-max-lines", "--eval-l19-seed", "--eval-eg-games", "--eval-eg-ply2-games",
-          "--eval-eg-seed", "--extract-out", "--extract-max-boards", "--extract-max-holes"}) {
+          "--eval-eg-seed", "--extract-out", "--extract-max-boards", "--extract-max-holes",
+          "--allow-mixed-extract"}) {
       if (!forbidFlag(f, "--mode=collect-eg"))
         return false;
     }
@@ -808,8 +818,11 @@ bool parseArgs(int argc, char **argv, CliArgs &a) {
       }
     }
     if (a.extractOut.empty()
-        && (seen.count("--extract-max-boards") != 0 || seen.count("--extract-max-holes") != 0)) {
-      fprintf(stderr, "Error: --extract-max-boards/--extract-max-holes require --extract-out\n");
+        && (seen.count("--extract-max-boards") != 0
+            || seen.count("--extract-max-holes") != 0
+            || seen.count("--allow-mixed-extract") != 0)) {
+      fprintf(stderr, "Error: --extract-max-boards/--extract-max-holes/--allow-mixed-extract "
+                      "require --extract-out\n");
       return false;
     }
     if (!a.extractOut.empty() && a.extractMaxBoards <= 0) {
@@ -2851,9 +2864,9 @@ int runAnalyze(const CliArgs &a) {
         return 1;
       }
     }
-    if (!a.extractOut.empty() && preL19 > 0 && preEg > 0) {
+    if (!a.extractOut.empty() && !a.allowMixedExtract && preL19 > 0 && preEg > 0) {
       fprintf(stderr, "Error: --extract-out is forbidden on mixed L19 + Endgame chunks "
-                      "(separate conflicting regimes before extracting .states.bin)\n");
+                      "(pass --allow-mixed-extract=1 for an intentional shared union core)\n");
       return 1;
     }
   }
@@ -3007,9 +3020,9 @@ int runAnalyze(const CliArgs &a) {
     return partRc;
   }
 
-  if (!a.extractOut.empty() && sum.l19Chunks > 0 && sum.egChunks > 0) {
+  if (!a.extractOut.empty() && !a.allowMixedExtract && sum.l19Chunks > 0 && sum.egChunks > 0) {
     fprintf(stderr, "Error: --extract-out is forbidden on mixed L19 + Endgame chunks "
-                    "(separate conflicting regimes before extracting .states.bin)\n");
+                    "(pass --allow-mixed-extract=1 for an intentional shared union core)\n");
     return 1;
   }
 
