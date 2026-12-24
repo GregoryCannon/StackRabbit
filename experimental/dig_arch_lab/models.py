@@ -311,6 +311,7 @@ class ConvRowTransformer(nn.Module):
         hl_v_min: float = 0.0,
         hl_v_max: float = 8.5,
         num_heads: int = 7,
+        use_col_tokens: bool = False,
     ) -> None:
         super().__init__()
         self.in_channels = in_channels
@@ -326,6 +327,7 @@ class ConvRowTransformer(nn.Module):
         self.hl_v_min = hl_v_min
         self.hl_v_max = hl_v_max
         self.num_heads = num_heads
+        self.use_col_tokens = use_col_tokens
         if in_channels == 3 and global_dim == 5:
             self.input_kind = "planes3_line"
         elif in_channels == 3 and global_dim == 0:
@@ -346,7 +348,9 @@ class ConvRowTransformer(nn.Module):
             nn.SiLU(),
         )
         self.row_proj = nn.Linear(stem_channels * 10, d_model)
-        n_tokens = 21 if global_dim > 0 else 20
+        if use_col_tokens:
+            self.col_proj = nn.Linear(stem_channels * 20, d_model)
+        n_tokens = 20 + (10 if use_col_tokens else 0) + (1 if global_dim > 0 else 0)
         self.row_pos = nn.Parameter(torch.randn(1, n_tokens, d_model) * 0.02)
         if global_dim > 0:
             self.glob_proj = nn.Sequential(nn.Linear(global_dim, d_model), nn.SiLU(), nn.Linear(d_model, d_model))
@@ -381,11 +385,14 @@ class ConvRowTransformer(nn.Module):
         else:
             planes, glob = x, None
         h = self.stem(planes)
-        h = h.permute(0, 2, 1, 3).reshape(planes.shape[0], 20, -1)
-        tokens = self.row_proj(h)
+        h_row = h.permute(0, 2, 1, 3).reshape(planes.shape[0], 20, -1)
+        tokens = self.row_proj(h_row)
+        if self.use_col_tokens:
+            h_col = h.permute(0, 3, 1, 2).reshape(planes.shape[0], 10, -1)
+            tokens = torch.cat([tokens, self.col_proj(h_col)], dim=1)  # (B, 30, d_model)
         if glob is not None:
             g_tok = self.glob_proj(glob).unsqueeze(1)  # (B, 1, d_model)
-            tokens = torch.cat([tokens, g_tok], dim=1)  # (B, 21, d_model)
+            tokens = torch.cat([tokens, g_tok], dim=1)  # (B, 21 or 31, d_model)
         tokens = self.encoder(tokens + self.row_pos)
         tokens = F.silu(self.row_down(self.out_norm(tokens)))
         return F.silu(self.fc(tokens.flatten(1)))
@@ -653,6 +660,8 @@ def export_conv_row_tx_srspn001(
     """Exports a ConvRowTransformer to native C++ SRSPN001 binary format with BN & head fusion."""
     if not isinstance(model, ConvRowTransformer):
         raise TypeError(f"Expected ConvRowTransformer, got {type(model).__name__}")
+    if model.use_col_tokens:
+        raise ValueError("export_conv_row_tx_srspn001 does not support use_col_tokens=True")
     if min_lines is None:
         min_lines = 200 if finite_horizon else 0
     if terminal_lines is None:

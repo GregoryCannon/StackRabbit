@@ -1,7 +1,7 @@
 # Strategic Reassessment: Simplifying 20-Row Training & Eliminating Prescriptive Bias
 
 **Date:** December 21, 2026
-**Status:** Working strategic memo (both Option A and Option B drafted from discussion; ready for decision and pilot selection)
+**Status:** Active — **Option A (Neural-Only RL)** selected and piloted on M4 Pro MPS; see [2026-12-23_nn_only_rl_plan.md](plans/2026-12-23_nn_only_rl_plan.md) for full architecture, results (**406.8k** `c0` / **395.6k** `c9` on Level 19 100-line 10 Hz NNB), and next steps.
 **Glossary:** Common NES Tetris, tablebase, and neural network terms (TB, NN, NB, NNB, RT, TRT, MDP, MPI, FH, OOD, PPI, LCB, MAE, SE, MC, `allOut`, `!fitsKey`, E[V(0)], γ, Soft-Boundary, Policy-Closed MDP) are defined in [shared_glossary.md](shared_glossary.md).
 **Key References:** [universal_tb_training_strategy.md](universal_tb_training_strategy.md), [tablebase_hard_rules.md](tablebase_hard_rules.md), [mistakes_and_learnings.md](mistakes_and_learnings.md), [gamma_transfer_guide.md](gamma_transfer_guide.md), [project_overview.md](project_overview.md), [2026-12-21_nnb_l18_left_vs_right_well_plan.md](plans/2026-12-21_nnb_l18_left_vs_right_well_plan.md), [2026-12-17_nnb_l18_dig_architecture_plan.md](plans/2026-12-17_nnb_l18_dig_architecture_plan.md), [completed_2026-12-15_macro_reentry_mdp_plan.md](plans/completed_2026-12-15_macro_reentry_mdp_plan.md), [completed_2026-12-10_nnb_l18_grounded_loop_plan.md](plans/completed_2026-12-10_nnb_l18_grounded_loop_plan.md), [completed_2026-12-07_endgame_tb_investigation_plan.md](plans/completed_2026-12-07_endgame_tb_investigation_plan.md).
 

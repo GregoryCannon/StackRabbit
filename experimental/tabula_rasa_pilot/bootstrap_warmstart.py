@@ -1,24 +1,27 @@
 #!/usr/bin/env python3
-"""Standalone Step-1 MC rollout warm-starter (e.g., 30-line conv_row_s -> 100-line conv_row_m).
+"""MC rollout warm-starter & 2-ply Q-KL self-distillation trainer for Option A Tabula Rasa RL.
 
 Rolls out authentic unseeded target-horizon games in complete auto_reset=False batches (zero
-in-flight truncation bias) using existing specialist teachers, labels visited afterstates with
-exact undiscounted Monte Carlo remaining NES score (zero teacher value-scale leakage):
+in-flight truncation bias) using either 1-ply or exact 2-ply top-K teacher search, labels visited
+afterstates with exact undiscounted Monte Carlo remaining NES score plus Decision-Level Teacher
+Q-Softmax KL targets (with safe 2-ply/1-ply stitching and optional disagreement-balanced sampling):
   - 50% pure greedy games (100% of every game kept),
   - 50% exploring-prefix + strictly greedy-suffix games (random pre-prefix + 1..5 exploratory
     moves, then temp=0.0 strictly greedy to game end, keeping only t >= t_switch -> exact zero
     survivorship/collider bias on both recoveries and top-outs).
 
-Trains a fresh target architecture (e.g. conv_row_m in next_piece mode), evaluates the
-warm-started students on held-out unseeded games, and atomically saves init_warmstart.pt
-and incremental warmstart_summary.json per arm.
+Supports both cold-start warm-starting (e.g. 30L conv_row_s -> 100L conv_row_m) and warm-started
+2-ply self-distillation (--init-student-from-teacher), with atomic harvest_data.npz persistence/reuse
+and built-in Level-19-calibrated OOD monotonicity probes.
 """
 
 from __future__ import annotations
 
 import argparse
 import copy
+import json
 import math
+import os
 import signal
 import sys
 import time
@@ -30,7 +33,11 @@ import torch
 import torch.nn.functional as F
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import deep_search as ds  # noqa: E402
 import train_pilot as tp  # noqa: E402
+
+
+VALID_TEACHER_SEARCH_MODES = ("1ply", "2ply")
 
 
 def parse_teacher_arms_spec(spec: str) -> list[tuple[str, int, Path]]:
@@ -129,7 +136,7 @@ def load_and_validate_teacher_ckpt(
     if "ema_state_dict" not in ckpt and "state_dict" not in ckpt:
         raise ValueError(f"Teacher checkpoint {teacher_ckpt_path} has neither ema_state_dict nor state_dict")
     t_size = str(ckpt["model_size"])
-    if t_size not in ("s", "m"):
+    if t_size not in tp.VALID_MODEL_SIZES:
         raise ValueError(f"Teacher checkpoint {teacher_ckpt_path} unsupported model_size={t_size!r}")
     t_max_lines = int(ckpt["max_lines"])
     t_num_bins = int(ckpt["num_bins"])
@@ -168,7 +175,397 @@ def load_and_validate_teacher_ckpt(
         raise ValueError(
             f"Teacher checkpoint {teacher_ckpt_path} v_max={ckpt['v_max']} != expected {exp_vmax}"
         )
+    if args.teacher_search_mode == "2ply" and t_max_lines != args.max_lines:
+        raise ValueError(
+            f"2ply teacher search requires matching horizon: teacher max_lines={t_max_lines} != args.max_lines={args.max_lines}"
+        )
+    if bool(args.init_student_from_teacher):
+        mismatches = []
+        if t_size != args.target_model_size:
+            mismatches.append(f"model_size {t_size!r} != {args.target_model_size!r}")
+        if t_max_lines != args.max_lines:
+            mismatches.append(f"max_lines {t_max_lines} != {args.max_lines}")
+        if t_num_bins != args.num_bins:
+            mismatches.append(f"num_bins {t_num_bins} != {args.num_bins}")
+        if t_value_mode != args.value_mode:
+            mismatches.append(f"value_mode {t_value_mode!r} != {args.value_mode!r}")
+        if mismatches:
+            raise ValueError(
+                f"--init-student-from-teacher requires exact teacher/student architecture match "
+                f"for {teacher_ckpt_path}: " + ", ".join(mismatches)
+            )
     return ckpt
+
+
+def stitch_2ply_distill_targets(
+    q1_sl: np.ndarray,
+    q2_top_vals: np.ndarray,
+    top_rel_idx: np.ndarray,
+    term_sl: np.ndarray,
+    hit_cap_sl: np.ndarray,
+    stitch_margin: float = 0.02,
+) -> tuple[np.ndarray, np.ndarray, bool]:
+    """Combines exact 2-ply Q on top-K contenders with locally aligned 1-ply Q on rejected moves.
+
+    Returns:
+      - q_act: exact 2-ply/terminal Q on `top_rel_idx` and `MASKED_Q_SENTINEL` elsewhere (used for
+        teacher action selection so 2-ply contenders are never compared against 1-ply values).
+      - q_distill: finite Q targets for all legal candidates. Top-K moves keep exact `q2_top_vals`.
+        Rejected non-terminal moves are shifted uniformly by
+        `eff_delta = min(median(q2_top_nt - q1_top_nt), min_top - stitch_margin - max(q1_rej_nt))`,
+        guaranteeing every rejected move stays strictly below all alive top-K contenders while
+        preserving exact relative Q-gaps among rejected moves with zero flat-clamping distortion.
+      - disagreed: True iff 2-ply strictly overturns 1-ply's argmax (`q_act[best2] > q_act[best1] + 1e-6`).
+    """
+    cnt = int(q1_sl.shape[0])
+    q_act = np.full(cnt, tp.MASKED_Q_SENTINEL, dtype=np.float32)
+    q_act[top_rel_idx] = q2_top_vals
+
+    best_1ply = int(np.argmax(q1_sl))
+    best_2ply = int(np.argmax(q_act))
+    disagreed = (
+        best_2ply != best_1ply
+        and float(q_act[best_1ply]) > tp.MASKED_Q_SENTINEL * 0.5
+        and float(q_act[best_2ply]) > float(q_act[best_1ply]) + 1e-6
+    )
+
+    if int(top_rel_idx.size) == cnt:
+        return q_act, q_act.copy(), disagreed
+
+    q_distill = q1_sl.copy()
+    q_distill[top_rel_idx] = q2_top_vals
+
+    in_top = np.zeros(cnt, dtype=bool)
+    in_top[top_rel_idx] = True
+    rej_nt = (~in_top) & (term_sl == 0)
+    if np.any(rej_nt):
+        top_nt_mask = term_sl[top_rel_idx] == 0
+        if np.any(top_nt_mask):
+            delta = float(np.median(q2_top_vals[top_nt_mask] - q1_sl[top_rel_idx[top_nt_mask]]))
+        else:
+            delta = 0.0
+        top_alive_mask = (term_sl[top_rel_idx] == 0) | (hit_cap_sl[top_rel_idx] == 1)
+        top_healthy_mask = top_alive_mask & (q2_top_vals > float(stitch_margin))
+        if np.any(top_healthy_mask):
+            min_top = float(np.min(q2_top_vals[top_healthy_mask]))
+            ceil_rej = max(0.0, min_top - float(stitch_margin))
+        elif np.any(top_alive_mask):
+            min_top = float(np.min(q2_top_vals[top_alive_mask]))
+            ceil_rej = max(0.0, min_top - float(stitch_margin))
+        else:
+            ceil_rej = 0.0
+        max_rej_q1 = float(np.max(q1_sl[rej_nt]))
+        eff_delta = min(delta, ceil_rej - max_rej_q1)
+        # Floor surviving rejected moves at 0.0 so they never fall below DEAD_SPAWN_TIEBREAK (-1e-4).
+        q_distill[rej_nt] = np.maximum(
+            np.float32(0.0), (q1_sl[rej_nt] + np.float32(eff_delta)).astype(np.float32)
+        )
+
+    return q_act, q_distill, disagreed
+
+
+def compute_teacher_2ply_q_and_distill(
+    lib: Any,
+    env: tp.CppBatchEnv,
+    total: int,
+    active: np.ndarray,
+    teacher: tp.ConvRowTransformer,
+    fe: tp.BoardFeatureExtractor,
+    *,
+    k1: int,
+    stitch_margin: float,
+    max_lines: int,
+    start_level: int,
+    fixed_level: bool,
+    score_unit: float,
+    device: torch.device,
+    max_batch: int,
+    use_bf16: bool,
+    value_mode: str,
+    stats: ds.SearchStats | None = None,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Computes exact 2-ply `q_act`, stitched full-candidate `q_distill`, and per-game `disagreed`."""
+    num_games = int(active.shape[0])
+    counts = env.offsets[1:] - env.offsets[:-1]
+    disagreed_games = np.zeros(num_games, dtype=np.uint8)
+    if total == 0:
+        empty = np.empty(0, dtype=np.float32)
+        return empty, empty, disagreed_games
+
+    q1 = ds.eval_candidates_q_dedup(
+        lib,
+        teacher,
+        fe,
+        env.rows[:total],
+        env.piece[:total],
+        env.lines[:total],
+        env.level[:total],
+        env.reward[:total],
+        env.terminal[:total],
+        env.hit_line_cap[:total],
+        max_lines=max_lines,
+        score_unit=score_unit,
+        device=device,
+        max_batch=max_batch,
+        use_bf16=use_bf16,
+        value_mode=value_mode,
+        dedup=True,
+        stats=stats,
+        ply_idx=0,
+    )
+    act_multi = np.flatnonzero(active & (counts >= 2))
+    if stats is not None:
+        stats.moves_total += int(act_multi.size)
+        stats.deep_moves_triggered += int(act_multi.size)
+    if act_multi.size == 0:
+        return q1, q1, disagreed_games
+
+    term1 = env.terminal[:total]
+    hit1 = env.hit_line_cap[:total]
+    r1_teq = env.reward[:total] * np.float32(1.0 / score_unit)
+
+    game_top_rel: list[np.ndarray] = []
+    nt_global_list: list[int] = []
+    for g in act_multi:
+        st = int(env.offsets[g])
+        en = int(env.offsets[g + 1])
+        cnt = en - st
+        if k1 <= 0 or cnt <= k1:
+            rel = np.arange(cnt, dtype=np.int32)
+        else:
+            q_sl = q1[st:en]
+            rel = np.argpartition(q_sl, -k1)[-k1:].astype(np.int32)
+            best1 = int(np.argmax(q_sl))
+            if best1 not in rel:
+                # Guarantee argmax(q1) is included even if > k1 candidates tie at max(q1).
+                worst_pos = int(np.argmin(q_sl[rel]))
+                rel[worst_pos] = best1
+        game_top_rel.append(rel)
+        for r_idx in rel:
+            g_c = st + int(r_idx)
+            if term1[g_c] == 0:
+                nt_global_list.append(g_c)
+
+    q2_nt_map: dict[int, float] = {}
+    if nt_global_list:
+        nt_arr = np.asarray(nt_global_list, dtype=np.int32)
+        q2_nt = ds.eval_subtree_expectimax(
+            lib,
+            teacher,
+            fe,
+            env.rows[nt_arr],
+            env.piece[nt_arr],
+            env.lines[nt_arr],
+            env.level[nt_arr],
+            r1_teq[nt_arr],
+            beam_widths=(0,),
+            ply_idx=1,
+            max_lines=max_lines,
+            start_level=start_level,
+            fixed_level=fixed_level,
+            score_unit=score_unit,
+            device=device,
+            max_batch=max_batch,
+            use_bf16=use_bf16,
+            value_mode=value_mode,
+            dedup=True,
+            max_parents_chunk=768,
+            stats=stats,
+        )
+        for idx_pos, g_c in enumerate(nt_global_list):
+            q2_nt_map[g_c] = float(q2_nt[idx_pos])
+
+    q_act = q1.copy()
+    q_distill = q1.copy()
+    for g, rel in zip(act_multi, game_top_rel):
+        st = int(env.offsets[g])
+        en = int(env.offsets[g + 1])
+        q2_top = np.empty(rel.size, dtype=np.float32)
+        for j, r_idx in enumerate(rel):
+            g_c = st + int(r_idx)
+            if term1[g_c] == 0:
+                q2_top[j] = np.float32(q2_nt_map[g_c])
+            else:
+                q2_top[j] = q1[g_c]
+        qa_sl, qd_sl, dis = stitch_2ply_distill_targets(
+            q1[st:en],
+            q2_top,
+            rel,
+            term1[st:en],
+            hit1[st:en],
+            stitch_margin=stitch_margin,
+        )
+        q_act[st:en] = qa_sl
+        q_distill[st:en] = qd_sl
+        disagreed_games[g] = 1 if dis else 0
+
+    return q_act, q_distill, disagreed_games
+
+
+def save_harvest_npz(
+    dataset: dict[str, np.ndarray],
+    distill_data: dict[str, np.ndarray] | None,
+    stats: dict[str, Any],
+    arm_dir: Path,
+) -> Path:
+    """Atomically saves harvested MC + distillation arrays and metadata for reuse."""
+    npz_path = arm_dir / "harvest_data.npz"
+    tmp_path = arm_dir / f"harvest_data.{os.getpid()}.tmp.npz"
+    payload: dict[str, np.ndarray] = {f"mc_{k}": v for k, v in dataset.items()}
+    if distill_data is not None:
+        payload["has_distill"] = np.array([1], dtype=np.uint8)
+        for k, v in distill_data.items():
+            payload[f"d_{k}"] = v
+    else:
+        payload["has_distill"] = np.array([0], dtype=np.uint8)
+    try:
+        with tmp_path.open("wb") as f:
+            np.savez(f, **payload)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp_path, npz_path)
+    finally:
+        if tmp_path.exists():
+            tmp_path.unlink(missing_ok=True)
+    tp.atomic_json_save(stats, arm_dir / "harvest_stats.json")
+    return npz_path
+
+
+def validate_harvest_stats_file(
+    harvest_arm_dir: Path,
+    *,
+    expected_well: int,
+    args: argparse.Namespace,
+) -> dict[str, Any]:
+    """Validates cached harvest files exist and match target regime before overwriting anything."""
+    npz_path = harvest_arm_dir / "harvest_data.npz"
+    stats_path = harvest_arm_dir / "harvest_stats.json"
+    if not npz_path.is_file() or not stats_path.is_file():
+        raise FileNotFoundError(
+            f"Cached harvest missing in {harvest_arm_dir} (need harvest_data.npz & harvest_stats.json)"
+        )
+    stats = json.loads(stats_path.read_text(encoding="utf-8"))
+    for req_k in (
+        "target_well",
+        "target_max_lines",
+        "start_level",
+        "fixed_level",
+        "target_value_mode",
+        "teacher_search_mode",
+    ):
+        if req_k not in stats:
+            raise ValueError(f"Cached harvest {stats_path} missing required metadata key {req_k!r}")
+    if expected_well >= 0 and int(stats["target_well"]) != expected_well:
+        raise ValueError(
+            f"Cached harvest {harvest_arm_dir} target_well={stats['target_well']} != arm target_well={expected_well}"
+        )
+    for k, exp in (
+        ("target_max_lines", int(args.max_lines)),
+        ("start_level", int(args.start_level)),
+        ("fixed_level", bool(args.fixed_level)),
+        ("target_value_mode", str(args.value_mode)),
+    ):
+        if stats[k] != exp:
+            raise ValueError(f"Cached harvest {harvest_arm_dir} mismatch on {k}: {stats[k]!r} != {exp!r}")
+    if (args.teacher_search_mode == "2ply" or float(args.distill_disagree_frac) > 0.0) and stats[
+        "teacher_search_mode"
+    ] != "2ply":
+        raise ValueError(
+            f"Cached harvest {harvest_arm_dir} has teacher_search_mode={stats['teacher_search_mode']!r}, expected '2ply'"
+        )
+    return stats
+
+
+def load_harvest_npz(
+    harvest_arm_dir: Path,
+    *,
+    expected_well: int,
+    args: argparse.Namespace,
+) -> tuple[dict[str, np.ndarray], dict[str, np.ndarray] | None, dict[str, Any]]:
+    """Loads and regime-validates previously saved harvest_data.npz + harvest_stats.json."""
+    stats = validate_harvest_stats_file(harvest_arm_dir, expected_well=expected_well, args=args)
+    npz_path = harvest_arm_dir / "harvest_data.npz"
+    with np.load(npz_path, allow_pickle=False) as z:
+        dataset = {k[3:]: np.array(z[k], copy=True) for k in z.files if k.startswith("mc_")}
+        has_d = int(z["has_distill"][0]) == 1 if "has_distill" in z.files else False
+        distill_data = (
+            {k[2:]: np.array(z[k], copy=True) for k in z.files if k.startswith("d_")} if has_d else None
+        )
+    if int(args.distill_decisions) == 0 or float(args.distill_weight) == 0.0:
+        distill_data = None
+    elif distill_data is None:
+        raise ValueError(
+            f"Cached harvest {npz_path} has no distill decisions, but --distill-weight={args.distill_weight} "
+            f"and --distill-decisions={args.distill_decisions} requested Q-KL distillation"
+        )
+    return dataset, distill_data, stats
+
+
+def evaluate_ood_probes(
+    model: tp.ConvRowTransformer,
+    fe: tp.BoardFeatureExtractor,
+    *,
+    max_lines: int,
+    start_level: int,
+    device: torch.device,
+    max_batch: int,
+    use_bf16: bool,
+    value_mode: str,
+    target_well: int,
+) -> dict[str, Any]:
+    """Evaluates synthetic OOD height/hole monotonicity probes calibrated for target_well & level.
+
+    On Level 19 10 Hz, a flat left-well stack is already I-piece-unreachable by H=8 (true value 0.0),
+    whereas H=6 is alive for both c0 and c9. Probes check alive hole ordering (clean_H6 > 3hole_H6),
+    alive-to-dead height decay (clean_H6 > clean_H12 >= clean_H14 >= clean_H16 within tolerance),
+    and low values on dead stacks (clean_H16 <= 1.0, symmetric center spire_H18 <= 2.0).
+    """
+    w = target_well if 0 <= target_well < tp.BOARD_WIDTH else 9
+    full_w = np.uint16(0x3FF ^ (1 << (9 - w)))
+
+    def _clean(h: int) -> np.ndarray:
+        b = np.zeros(tp.BOARD_ROWS, dtype=np.uint16)
+        if h > 0:
+            b[tp.BOARD_ROWS - h :] = full_w
+        return b
+
+    b_empty = _clean(0)
+    b_c6 = _clean(6)
+    b_3h6 = _clean(6)
+    for r_idx, col_off in ((19, 2), (17, 4), (16, 6)):
+        c_h = (w + col_off) % tp.BOARD_WIDTH
+        b_3h6[r_idx] &= np.uint16(0x3FF ^ (1 << (9 - c_h)))
+    b_c8 = _clean(8)
+    b_c12 = _clean(12)
+    b_c14 = _clean(14)
+    b_c16 = _clean(16)
+    b_spire18 = _clean(6)
+    # Symmetric center spire on columns {4, 5} (away from both c0 and c9 wells).
+    spire_mask = np.uint16((1 << (9 - 4)) | (1 << (9 - 5)))
+    b_spire18[2:14] = spire_mask
+
+    names = ["empty", "clean_H6", "3hole_H6", "clean_H8", "clean_H12", "clean_H14", "clean_H16", "spire_H18"]
+    boards = np.stack([b_empty, b_c6, b_3h6, b_c8, b_c12, b_c14, b_c16, b_spire18], axis=0)
+    n_b = boards.shape[0]
+    rows_rep = np.repeat(boards, tp.NUM_PIECES, axis=0)
+    piece_rep = np.tile(np.arange(tp.NUM_PIECES, dtype=np.uint8), n_b)
+    lines_rep = np.full(n_b * tp.NUM_PIECES, min(20, max(0, max_lines - 1)), dtype=np.int32)
+    level_rep = np.full(n_b * tp.NUM_PIECES, start_level, dtype=np.int32)
+
+    vals = tp.infer_values(
+        model, fe, rows_rep, piece_rep, lines_rep, level_rep,
+        max_lines, device, max_batch, use_bf16, value_mode=value_mode,
+    ).reshape(n_b, tp.NUM_PIECES).mean(axis=1)
+    out: dict[str, Any] = {nm: round(float(v), 4) for nm, v in zip(names, vals)}
+    out["hole_order_ok"] = bool(out["clean_H6"] > out["3hole_H6"])
+    out["mono_height_ok"] = bool(
+        out["clean_H6"] > out["clean_H12"]
+        and out["clean_H12"] >= out["clean_H14"] - 0.05
+        and out["clean_H14"] >= out["clean_H16"] - 0.05
+    )
+    out["high_stack_low_ok"] = bool(out["clean_H16"] <= 1.0 and out["spire_H18"] <= 2.0)
+    out["ood_pass"] = bool(out["mono_height_ok"] and out["hole_order_ok"] and out["high_stack_low_ok"])
+    return out
 
 
 def validate_warmstart_args(args: argparse.Namespace) -> list[tuple[str, int, Path]]:
@@ -176,11 +573,36 @@ def validate_warmstart_args(args: argparse.Namespace) -> list[tuple[str, int, Pa
     arm_specs = parse_teacher_arms_spec(args.teacher_arms)
     for fname in (
         "min_tau", "max_tau", "lr", "lr_min", "weight_decay", "grad_clip", "ema_decay",
-        "distill_weight", "distill_temp_teacher", "distill_temp_student",
+        "mc_weight", "distill_weight", "distill_temp_teacher", "distill_temp_student",
+        "stitch_margin", "distill_disagree_frac",
     ):
         val = getattr(args, fname)
         if not math.isfinite(val):
             raise ValueError(f"--{fname.replace('_', '-')} must be finite, got {val}")
+    if args.teacher_search_mode not in VALID_TEACHER_SEARCH_MODES:
+        raise ValueError(f"Invalid --teacher-search-mode {args.teacher_search_mode!r}")
+    if args.teacher_search_mode == "2ply":
+        if args.teacher_ply2_top_k < 0 or args.teacher_ply2_top_k == 1:
+            raise ValueError(
+                f"--teacher-ply2-top-k must be 0 (all) or >= 2, got {args.teacher_ply2_top_k}"
+            )
+        if args.teacher_ply2_top_k > 0 and args.boltz_top_k > args.teacher_ply2_top_k:
+            raise ValueError(
+                f"--boltz-top-k ({args.boltz_top_k}) must be <= --teacher-ply2-top-k ({args.teacher_ply2_top_k}) "
+                "under 2ply teacher search"
+            )
+    elif args.distill_disagree_frac > 0.0 and not args.reuse_harvest_dir:
+        raise ValueError("--distill-disagree-frac > 0 requires --teacher-search-mode=2ply (or 2ply --reuse-harvest-dir)")
+    if args.stitch_margin < 0.0:
+        raise ValueError(f"--stitch-margin must be >= 0, got {args.stitch_margin}")
+    if not (0.0 <= args.distill_disagree_frac <= 1.0):
+        raise ValueError(f"--distill-disagree-frac must be in [0, 1], got {args.distill_disagree_frac}")
+    if bool(args.save_harvest) and bool(args.reuse_harvest_dir):
+        raise ValueError("--save-harvest and --reuse-harvest-dir are mutually exclusive")
+    if args.reuse_harvest_dir:
+        r_dir = Path(args.reuse_harvest_dir).expanduser().resolve()
+        if not r_dir.is_dir():
+            raise FileNotFoundError(f"--reuse-harvest-dir not found: {r_dir}")
     if args.value_mode not in tp.VALID_VALUE_MODES:
         raise ValueError(f"Invalid --value-mode {args.value_mode!r}")
     if args.start_level not in (18, 19, 29):
@@ -199,6 +621,8 @@ def validate_warmstart_args(args: argparse.Namespace) -> list[tuple[str, int, Pa
         raise ValueError("Require 0 < lr_min <= lr")
     if args.weight_decay < 0.0 or args.grad_clip < 0.0 or not (0.0 <= args.ema_decay <= 1.0):
         raise ValueError("Invalid weight_decay, grad_clip, or ema_decay")
+    if args.mc_weight < 0.0:
+        raise ValueError(f"--mc-weight must be >= 0, got {args.mc_weight}")
     if (
         args.distill_decisions < 0
         or args.distill_batch_decisions <= 0
@@ -207,6 +631,8 @@ def validate_warmstart_args(args: argparse.Namespace) -> list[tuple[str, int, Pa
         or args.distill_temp_student < 1e-4
     ):
         raise ValueError("Invalid teacher Q-distillation parameters (temps must be >= 1e-4)")
+    if args.mc_weight == 0.0 and (args.distill_weight == 0.0 or args.distill_decisions == 0):
+        raise ValueError("At least one of --mc-weight or (--distill-weight & --distill-decisions) must be > 0")
     for sname in ("seed", "eval_seed"):
         sval = getattr(args, sname)
         if sval < 0 or sval >= (1 << 63):
@@ -224,7 +650,7 @@ def check_no_input_overwrite_collision(
         rp = p.resolve()
         if rp == resolved_suite or resolved_suite in rp.parents:
             raise ValueError(
-                f"Refusing --overwrite: input checkpoint {rp} lies inside target suite_dir {resolved_suite}"
+                f"Refusing --overwrite: input path {rp} lies inside target suite_dir {resolved_suite}"
             )
 
 
@@ -237,9 +663,14 @@ def collect_teacher_mc_dataset(
     seed: int,
     *,
     teacher_ckpt: dict[str, Any] | None = None,
+    target_well: int = -1,
     stop_check: Any = None,
 ) -> tuple[dict[str, np.ndarray], dict[str, np.ndarray] | None, dict[str, Any]] | None:
-    ckpt = teacher_ckpt if teacher_ckpt is not None else load_and_validate_teacher_ckpt(teacher_ckpt_path, args)
+    ckpt = (
+        teacher_ckpt
+        if teacher_ckpt is not None
+        else load_and_validate_teacher_ckpt(teacher_ckpt_path, args, target_well=target_well)
+    )
     t_size = str(ckpt["model_size"])
     t_max_lines = int(ckpt["max_lines"])
     t_num_bins = int(ckpt["num_bins"])
@@ -248,6 +679,10 @@ def collect_teacher_mc_dataset(
     t_value_mode = str(ckpt.get("value_mode", "prev_piece"))
     t_score_unit = tp.score_unit_for_level(t_start_level)
     target_score_unit = tp.score_unit_for_level(args.start_level)
+    use_2ply = args.teacher_search_mode == "2ply"
+    if use_2ply:
+        ds.bind_deep_search_lib(lib)
+    search_stats = ds.SearchStats() if use_2ply else None
 
     teacher = tp.build_tabula_rasa_model(
         t_size,
@@ -290,7 +725,9 @@ def collect_teacher_mc_dataset(
     dec_q_teacher: list[np.ndarray] = []
     dec_prev_piece: list[int] = []
     dec_counts: list[int] = []
+    dec_disagreed: list[int] = []
     n_elig_dec_seen = 0
+    n_disagree_seen = 0
 
     greedy_scores: list[int] = []
     greedy_surv: list[int] = []
@@ -365,33 +802,56 @@ def collect_teacher_mc_dataset(
 
                     term_slice = env.terminal[:total]
                     hit_cap_slice = env.hit_line_cap[:total]
-                    non_term = np.flatnonzero(term_slice == 0)
-                    v_cont = np.zeros(total, dtype=np.float32)
-                    if non_term.size == total:
-                        t_lines = map_lines_for_teacher(
-                            cand_cur_lines, env.lines[:total], args.max_lines, t_max_lines
+                    disagreed_games: np.ndarray | None = None
+                    if use_2ply:
+                        q_act, q_distill_vals, disagreed_games = compute_teacher_2ply_q_and_distill(
+                            lib,
+                            env,
+                            total,
+                            active,
+                            teacher,
+                            fe,
+                            k1=int(args.teacher_ply2_top_k),
+                            stitch_margin=float(args.stitch_margin),
+                            max_lines=t_max_lines,
+                            start_level=t_start_level,
+                            fixed_level=t_fixed_level,
+                            score_unit=t_score_unit,
+                            device=device,
+                            max_batch=args.max_infer_batch,
+                            use_bf16=bool(args.bf16),
+                            value_mode=t_value_mode,
+                            stats=search_stats,
                         )
-                        raw_v = tp.infer_values(
-                            teacher, fe, env.rows[:total], env.piece[:total], t_lines, env.level[:total],
-                            t_max_lines, device, args.max_infer_batch, bool(args.bf16), value_mode=t_value_mode,
-                        )
-                        v_cont[:] = np.clip(raw_v, 0.0, float(teacher.head.v_max))
-                        boards_eval += total
-                    elif non_term.size > 0:
-                        t_lines = map_lines_for_teacher(
-                            cand_cur_lines[non_term], env.lines[non_term], args.max_lines, t_max_lines
-                        )
-                        raw_v = tp.infer_values(
-                            teacher, fe, env.rows[non_term], env.piece[non_term], t_lines, env.level[non_term],
-                            t_max_lines, device, args.max_infer_batch, bool(args.bf16), value_mode=t_value_mode,
-                        )
-                        v_cont[non_term] = np.clip(raw_v, 0.0, float(teacher.head.v_max))
-                        boards_eval += int(non_term.size)
+                    else:
+                        non_term = np.flatnonzero(term_slice == 0)
+                        v_cont = np.zeros(total, dtype=np.float32)
+                        if non_term.size == total:
+                            t_lines = map_lines_for_teacher(
+                                cand_cur_lines, env.lines[:total], args.max_lines, t_max_lines
+                            )
+                            raw_v = tp.infer_values(
+                                teacher, fe, env.rows[:total], env.piece[:total], t_lines, env.level[:total],
+                                t_max_lines, device, args.max_infer_batch, bool(args.bf16), value_mode=t_value_mode,
+                            )
+                            v_cont[:] = np.clip(raw_v, 0.0, float(teacher.head.v_max))
+                            boards_eval += total
+                        elif non_term.size > 0:
+                            t_lines = map_lines_for_teacher(
+                                cand_cur_lines[non_term], env.lines[non_term], args.max_lines, t_max_lines
+                            )
+                            raw_v = tp.infer_values(
+                                teacher, fe, env.rows[non_term], env.piece[non_term], t_lines, env.level[non_term],
+                                t_max_lines, device, args.max_infer_batch, bool(args.bf16), value_mode=t_value_mode,
+                            )
+                            v_cont[non_term] = np.clip(raw_v, 0.0, float(teacher.head.v_max))
+                            boards_eval += int(non_term.size)
 
-                    dead_mask = (term_slice == 1) & (hit_cap_slice == 0)
-                    if np.any(dead_mask):
-                        v_cont[dead_mask] = tp.DEAD_SPAWN_TIEBREAK
-                    q_vals = env.reward[:total] * np.float32(1.0 / t_score_unit) + v_cont
+                        dead_mask = (term_slice == 1) & (hit_cap_slice == 0)
+                        if np.any(dead_mask):
+                            v_cont[dead_mask] = tp.DEAD_SPAWN_TIEBREAK
+                        q_act = env.reward[:total] * np.float32(1.0 / t_score_unit) + v_cont
+                        q_distill_vals = q_act
 
                     if max_distill_dec > 0:
                         # Exact Algorithm R reservoir sampling for uniform coverage across all
@@ -402,10 +862,12 @@ def collect_teacher_mc_dataset(
                             en_d = int(env.offsets[g_d + 1])
                             if int(np.count_nonzero(term_slice[st_d:en_d] == 0)) == 0:
                                 continue
-                            q_sl = q_vals[st_d:en_d]
+                            q_sl = q_distill_vals[st_d:en_d]
                             if not np.all(np.isfinite(q_sl)):
                                 continue
+                            dis_flag = int(disagreed_games[g_d]) if disagreed_games is not None else 0
                             n_elig_dec_seen += 1
+                            n_disagree_seen += dis_flag
                             if len(dec_rows) < max_distill_dec:
                                 dec_rows.append(env.rows[st_d:en_d].copy())
                                 dec_lines.append(env.lines[st_d:en_d].copy())
@@ -418,6 +880,7 @@ def collect_teacher_mc_dataset(
                                 dec_q_teacher.append(q_sl.copy())
                                 dec_prev_piece.append(int(env.piece[st_d]))
                                 dec_counts.append(en_d - st_d)
+                                dec_disagreed.append(dis_flag)
                             else:
                                 repl_j = int(np_rng.integers(0, n_elig_dec_seen))
                                 if repl_j < max_distill_dec:
@@ -432,11 +895,12 @@ def collect_teacher_mc_dataset(
                                     dec_q_teacher[repl_j] = q_sl.copy()
                                     dec_prev_piece[repl_j] = int(env.piece[st_d])
                                     dec_counts[repl_j] = en_d - st_d
+                                    dec_disagreed[repl_j] = dis_flag
 
                     in_exp_window = active & (ep_len >= t_pre) & (ep_len < t_switch)
                     step_temps = np.where(in_exp_window, exp_tm, np.float32(0.0)).astype(np.float32)
                     chosen, _ = env.select_boltzmann(
-                        q_vals, step_temps, args.min_tau, args.max_tau, top_k=args.boltz_top_k
+                        q_act, step_temps, args.min_tau, args.max_tau, top_k=args.boltz_top_k
                     )
 
                     act_g = np.flatnonzero(active)
@@ -540,6 +1004,7 @@ def collect_teacher_mc_dataset(
         distill_data = {
             "offsets": offsets_d,
             "prev_piece": np.asarray(dec_prev_piece, dtype=np.uint8),
+            "disagreed": np.asarray(dec_disagreed, dtype=np.uint8),
             "rows": np.concatenate(dec_rows, axis=0),
             "lines": np.concatenate(dec_lines, axis=0),
             "level": np.concatenate(dec_level, axis=0),
@@ -550,11 +1015,19 @@ def collect_teacher_mc_dataset(
         }
     gs_arr = np.asarray(greedy_scores, dtype=np.float64)
     kept_total = kept_greedy_trans + kept_explore_trans
+    eff_boards_eval = search_stats.uniq_boards_eval if search_stats is not None else boards_eval
     stats = {
         "teacher_ckpt": str(teacher_ckpt_path),
         "teacher_model_size": t_size,
         "teacher_max_lines": t_max_lines,
         "teacher_value_mode": t_value_mode,
+        "teacher_search_mode": str(args.teacher_search_mode),
+        "teacher_ply2_top_k": int(args.teacher_ply2_top_k) if use_2ply else 0,
+        "target_well": int(target_well),
+        "target_max_lines": int(args.max_lines),
+        "start_level": int(args.start_level),
+        "fixed_level": bool(args.fixed_level),
+        "target_value_mode": str(args.value_mode),
         "rollout_games": total_games,
         "num_batches": num_batches,
         "skipped_piece_cap": skipped_piece_cap,
@@ -564,9 +1037,13 @@ def collect_teacher_mc_dataset(
         "kept_explore_transitions": kept_explore_trans,
         "kept_frac": float(kept_total / max(1, total_transitions)),
         "distill_decisions": int(n_distill_dec),
+        "distill_decisions_seen": int(n_elig_dec_seen),
+        "distill_disagree_kept": int(np.sum(distill_data["disagreed"])) if distill_data is not None else 0,
+        "distill_disagree_pct": round(100.0 * n_disagree_seen / max(1, n_elig_dec_seen), 2),
         "distill_candidates": int(distill_data["q_teacher"].shape[0]) if distill_data is not None else 0,
         "rollout_sec": round(elapsed, 1),
-        "boards_per_sec": round(boards_eval / max(elapsed, 1e-6), 0),
+        "boards_per_sec": round(eff_boards_eval / max(elapsed, 1e-6), 0),
+        "dedup_ratio": round(search_stats.dedup_ratio, 3) if search_stats is not None else 1.0,
         "greedy_games": int(gs_arr.size),
         "greedy_mean_score": float(gs_arr.mean()) if gs_arr.size else 0.0,
         "greedy_median_score": float(np.median(gs_arr)) if gs_arr.size else 0.0,
@@ -584,6 +1061,7 @@ def train_student_from_mc(
     seed: int,
     *,
     distill_data: dict[str, np.ndarray] | None = None,
+    init_state_dict: dict[str, torch.Tensor] | None = None,
     stop_check: Any = None,
 ) -> tuple[tp.ConvRowTransformer, tp.ConvRowTransformer, dict[str, Any]] | None:
     torch.manual_seed(seed)
@@ -597,6 +1075,8 @@ def train_student_from_mc(
         fixed_level=args.fixed_level,
         value_mode=args.value_mode,
     ).to(device)
+    if init_state_dict is not None:
+        model.load_state_dict(init_state_dict)
     ema_model = copy.deepcopy(model).to(device)
     ema_model.eval()
     fe = tp.BoardFeatureExtractor().to(device)
@@ -611,19 +1091,42 @@ def train_student_from_mc(
 
     use_distill = (
         distill_data is not None
+        and int(args.distill_decisions) > 0
         and float(args.distill_weight) > 0.0
         and int(distill_data["prev_piece"].shape[0]) > 0
     )
-    nes_prob_t = torch.from_numpy(tp.NES_TRANSITION_PROB).to(device) if use_distill else None
+    nes_prob_t = tp.get_nes_transition_tensor(device) if use_distill else None
     n_distill = int(distill_data["prev_piece"].shape[0]) if use_distill and distill_data is not None else 0
     v_max_f = float(model.head.v_max)
+
+    dis_arr_all = (
+        distill_data["disagreed"]
+        if (use_distill and distill_data is not None and "disagreed" in distill_data)
+        else None
+    )
+    dis_idx = np.flatnonzero(dis_arr_all != 0).astype(np.int64) if dis_arr_all is not None else np.empty(0, dtype=np.int64)
+    agr_idx = np.flatnonzero(dis_arr_all == 0).astype(np.int64) if dis_arr_all is not None else np.empty(0, dtype=np.int64)
+    use_dis_balance = (
+        use_distill
+        and float(args.distill_disagree_frac) > 0.0
+        and dis_idx.size > 0
+        and agr_idx.size > 0
+    )
 
     t0 = time.time()
     loss_first = 0.0
     loss_last = 0.0
     kl_first = 0.0
     kl_last = 0.0
+    agree_first = 0.0
+    agree_last = 0.0
+    dis_agree_first_sum = 0.0
+    dis_agree_first_n = 0
+    dis_agree_last_sum = 0.0
+    dis_agree_last_n = 0
     window = max(1, min(200, args.train_steps // 5))
+    cold_ema_ramp = init_state_dict is None
+    mc_w = float(args.mc_weight)
     for step in range(1, args.train_steps + 1):
         if stop_check is not None and stop_check():
             return None
@@ -632,6 +1135,12 @@ def train_student_from_mc(
         for pg in optimizer.param_groups:
             pg["lr"] = lr
         idx = np_rng.integers(0, n_samples, size=args.batch_size)
+        in_first_win = step <= window
+        in_last_win = step > args.train_steps - window
+        track_win = in_first_win or in_last_win
+        agree_v = 0.0
+        dis_agree_t: torch.Tensor | None = None
+        agree_t: torch.Tensor | None = None
         if not use_distill or distill_data is None:
             batch = (rows[idx], piece[idx], lines[idx], level[idx], target[idx])
             lv = tp.train_step(
@@ -640,7 +1149,22 @@ def train_student_from_mc(
             kl_v = 0.0
         else:
             b_dec = min(int(args.distill_batch_decisions), n_distill)
-            d_idx = np_rng.integers(0, n_distill, size=b_dec)
+            if use_dis_balance:
+                frac = float(args.distill_disagree_frac)
+                n_dis = int(round(b_dec * frac))
+                if 0.0 < frac < 1.0 and b_dec >= 2:
+                    n_dis = max(1, min(b_dec - 1, n_dis))
+                else:
+                    n_dis = max(0, min(b_dec, n_dis))
+                n_agr = b_dec - n_dis
+                parts = []
+                if n_dis > 0:
+                    parts.append(dis_idx[np_rng.integers(0, dis_idx.size, size=n_dis)])
+                if n_agr > 0:
+                    parts.append(agr_idx[np_rng.integers(0, agr_idx.size, size=n_agr)])
+                d_idx = np.concatenate(parts, axis=0)
+            else:
+                d_idx = np_rng.integers(0, n_distill, size=b_dec)
             d_off = distill_data["offsets"]
             d_starts = d_off[d_idx]
             d_ends = d_off[d_idx + 1]
@@ -749,9 +1273,18 @@ def train_student_from_mc(
                 log_p_t_safe = torch.where(valid_pad, log_p_t, zeros_pad)
                 log_p_s_safe = torch.where(valid_pad, log_p_s, zeros_pad)
                 loss_kl_t = (p_t_safe * (log_p_t_safe - log_p_s_safe)).sum(dim=1).mean()
-                loss = loss_mc + float(args.distill_weight) * loss_kl_t
+                loss = mc_w * loss_mc + float(args.distill_weight) * loss_kl_t
+                if track_win:
+                    with torch.no_grad():
+                        match_vec = (q_t_pad.argmax(dim=1) == q_s_pad.argmax(dim=1)).float()
+                        agree_t = match_vec.mean()
+                        if dis_arr_all is not None:
+                            dis_mask_np = dis_arr_all[d_idx] != 0
+                            if np.any(dis_mask_np):
+                                dis_mask_t = torch.from_numpy(dis_mask_np).to(device=device)
+                                dis_agree_t = match_vec[dis_mask_t].mean()
             else:
-                loss = loss_mc
+                loss = mc_w * loss_mc
 
             loss.backward()
             if args.grad_clip > 0.0:
@@ -761,25 +1294,44 @@ def train_student_from_mc(
             kl_v = float(loss_kl_t.item()) if loss_kl_t is not None else 0.0
             if not (math.isfinite(lv) and math.isfinite(kl_v)):
                 raise RuntimeError(f"Non-finite warmstart loss detected: mc={lv}, kl={kl_v}")
+            if agree_t is not None:
+                agree_v = float(agree_t.item())
+            if dis_agree_t is not None:
+                dv = float(dis_agree_t.item())
+                if in_first_win:
+                    dis_agree_first_sum += dv
+                    dis_agree_first_n += 1
+                if in_last_win:
+                    dis_agree_last_sum += dv
+                    dis_agree_last_n += 1
 
-        tp.update_ema(ema_model, model, args.ema_decay, step)
-        if step <= window:
+        tp.update_ema(ema_model, model, args.ema_decay, step, cold_start_ramp=cold_ema_ramp)
+        if in_first_win:
             loss_first += lv / window
             kl_first += kl_v / window
-        if step > args.train_steps - window:
+            agree_first += agree_v / window
+        if in_last_win:
             loss_last += lv / window
             kl_last += kl_v / window
+            agree_last += agree_v / window
 
     elapsed = time.time() - t0
     info = {
         "train_steps": args.train_steps,
         "train_sec": round(elapsed, 1),
         "ms_per_opt": round(1000.0 * elapsed / max(1, args.train_steps), 2),
+        "init_from_teacher": bool(init_state_dict is not None),
+        "mc_weight": mc_w,
         "loss_start": round(loss_first, 4),
         "loss_end": round(loss_last, 4),
         "kl_start": round(kl_first, 4),
         "kl_end": round(kl_last, 4),
+        "top1_agree_start_pct": round(100.0 * agree_first, 1),
+        "top1_agree_end_pct": round(100.0 * agree_last, 1),
+        "disagree_top1_start_pct": round(100.0 * dis_agree_first_sum / dis_agree_first_n, 1) if dis_agree_first_n else None,
+        "disagree_top1_end_pct": round(100.0 * dis_agree_last_sum / dis_agree_last_n, 1) if dis_agree_last_n else None,
         "distill_decisions_used": n_distill if use_distill else 0,
+        "distill_disagree_used": int(dis_idx.size) if use_dis_balance else 0,
         "target_mean_teq": round(float(target.mean()), 3),
         "target_p95_teq": round(float(np.percentile(target, 95)), 3),
         "target_zero_pct": round(float(100.0 * np.mean(target <= 1e-6)), 2),
@@ -792,7 +1344,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--suite-name", default="l19_100l_warmstart_c0_c9")
     p.add_argument("--out-dir", default="experimental/tabula_rasa_pilot/runs")
     p.add_argument("--teacher-arms", required=True, help="name:well:ckpt_path,...")
-    p.add_argument("--target-model-size", choices=["s", "m"], default="m")
+    p.add_argument("--target-model-size", choices=list(tp.VALID_MODEL_SIZES), default="m")
     p.add_argument("--value-mode", choices=list(tp.VALID_VALUE_MODES), default="next_piece")
     p.add_argument("--start-level", type=int, default=19)
     lvl_grp = p.add_mutually_exclusive_group()
@@ -812,11 +1364,19 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--explore-max-k", type=int, default=5)
     p.add_argument("--train-steps", type=int, default=4000)
     p.add_argument("--batch-size", type=int, default=512)
+    p.add_argument("--mc-weight", type=float, default=1.0, help="Weight on MC HL-Gauss value loss")
     p.add_argument("--distill-decisions", type=int, default=24000, help="Teacher candidate decisions for Q-KL distillation (0=off)")
     p.add_argument("--distill-batch-decisions", type=int, default=20, help="Teacher decisions per train step for Q-KL")
     p.add_argument("--distill-weight", type=float, default=2.0, help="Weight on teacher Q-softmax KL ranking loss")
     p.add_argument("--distill-temp-teacher", type=float, default=0.08, help="Teacher Q-softmax temperature (Teq)")
     p.add_argument("--distill-temp-student", type=float, default=0.12, help="Student Q-softmax temperature (Teq)")
+    p.add_argument("--teacher-search-mode", choices=list(VALID_TEACHER_SEARCH_MODES), default="1ply")
+    p.add_argument("--teacher-ply2-top-k", type=int, default=5, help="Ply-1 contenders expanded at 2-ply (0=all)")
+    p.add_argument("--stitch-margin", type=float, default=0.02, help="Min gap below min(Q2_topK) for rejected moves")
+    p.add_argument("--distill-disagree-frac", type=float, default=0.0, help="Fraction of KL batch from 2ply!=1ply moves")
+    p.add_argument("--init-student-from-teacher", action="store_true", help="Warm-start student & EMA from teacher")
+    p.add_argument("--save-harvest", action="store_true", help="Persist harvest_data.npz per arm before training")
+    p.add_argument("--reuse-harvest-dir", default="", help="Load cached <arm>/harvest_data.npz from existing suite dir")
     p.add_argument("--lr", type=float, default=3e-4)
     p.add_argument("--lr-min", type=float, default=3e-5)
     p.add_argument("--weight-decay", type=float, default=1e-4)
@@ -836,12 +1396,23 @@ def main() -> None:
     arm_specs = validate_warmstart_args(args)
 
     suite_dir = (tp.REPO_ROOT / args.out_dir / args.suite_name).resolve()
-    # Pre-validate collision and every teacher checkpoint BEFORE touching suite_dir under --overwrite.
-    check_no_input_overwrite_collision(suite_dir, [p for _, _, p in arm_specs], bool(args.overwrite))
+    # Pre-validate collisions, teacher checkpoints, and any cached harvests BEFORE --overwrite deletes anything.
+    input_paths = [p for _, _, p in arm_specs]
+    reuse_dir: Path | None = None
+    if args.reuse_harvest_dir:
+        reuse_dir = Path(args.reuse_harvest_dir).expanduser().resolve()
+        input_paths.append(reuse_dir)
+        for name, _, _ in arm_specs:
+            input_paths.append(reuse_dir / name / "harvest_data.npz")
+            input_paths.append(reuse_dir / name / "harvest_stats.json")
+    check_no_input_overwrite_collision(suite_dir, input_paths, bool(args.overwrite))
     preloaded_ckpts = {
         name: load_and_validate_teacher_ckpt(p, args, target_well=well)
         for name, well, p in arm_specs
     }
+    if reuse_dir is not None:
+        for name, well, _ in arm_specs:
+            validate_harvest_stats_file(reuse_dir / name, expected_well=well, args=args)
 
     tp.check_or_clean_run_dir(
         suite_dir, overwrite=bool(args.overwrite), extra_subdirs=[n for n, _, _ in arm_specs]
@@ -873,44 +1444,93 @@ def main() -> None:
         arm_dir = suite_dir / name
         arm_dir.mkdir(parents=True, exist_ok=True)
 
-        print(
-            f"\n[warmstart] arm={name} (well c{target_well}) collecting >= {args.rollout_games:,} "
-            f"unseeded L{args.start_level} {args.max_lines}L games (complete batches) from {teacher_path.name}...",
-            flush=True,
-        )
-        res_col = collect_teacher_mc_dataset(
-            lib, fe, teacher_path, args, device, arm_seed,
-            teacher_ckpt=preloaded_ckpts[name], stop_check=lambda: stop_signum != 0,
-        )
-        if res_col is None:
-            break
-        dataset, distill_data, r_stats = res_col
+        if reuse_dir is not None:
+            print(
+                f"\n[warmstart] arm={name} (well {f'c{target_well}' if target_well >= 0 else 'free'}) "
+                f"loading cached harvest from {reuse_dir / name}...",
+                flush=True,
+            )
+            dataset, distill_data, r_stats = load_harvest_npz(
+                reuse_dir / name, expected_well=target_well, args=args
+            )
+        else:
+            print(
+                f"\n[warmstart] arm={name} (well {f'c{target_well}' if target_well >= 0 else 'free'}) "
+                f"collecting >= {args.rollout_games:,} unseeded L{args.start_level} {args.max_lines}L games "
+                f"(search={args.teacher_search_mode}"
+                + (f", k1={args.teacher_ply2_top_k}" if args.teacher_search_mode == "2ply" else "")
+                + f") from {teacher_path.name}...",
+                flush=True,
+            )
+            res_col = collect_teacher_mc_dataset(
+                lib, fe, teacher_path, args, device, arm_seed,
+                teacher_ckpt=preloaded_ckpts[name], target_well=target_well,
+                stop_check=lambda: stop_signum != 0,
+            )
+            if res_col is None:
+                break
+            dataset, distill_data, r_stats = res_col
+            if bool(args.save_harvest):
+                save_harvest_npz(dataset, distill_data, r_stats, arm_dir)
+
         tw_teacher = tp.format_well_hist(np.asarray(r_stats["greedy_tetris_well_hist"], dtype=np.int64))
+        dis_str = (
+            f", disagree={r_stats.get('distill_disagree_kept', 0):,} ({r_stats.get('distill_disagree_pct', 0.0):.1f}%)"
+            f", dedup={r_stats.get('dedup_ratio', 1.0):.2f}x"
+            if args.teacher_search_mode == "2ply" or r_stats.get("teacher_search_mode") == "2ply"
+            else ""
+        )
         print(
             f"[warmstart] arm={name} teacher {args.max_lines}L greedy ({r_stats['greedy_games']}g): "
             f"mean={r_stats['greedy_mean_score']:,.0f} med={r_stats['greedy_median_score']:,.0f} "
             f"surv={r_stats['greedy_surv_pct']:.1f}% trt={r_stats['greedy_trt_pct']:.1f}% "
             f"well=[{tw_teacher}] | kept={r_stats['kept_transitions']:,}/{r_stats['total_transitions']:,} "
             f"(greedy={r_stats['kept_greedy_transitions']:,}, explore={r_stats['kept_explore_transitions']:,}, "
-            f"{100.0 * r_stats['kept_frac']:.1f}%), distill_dec={r_stats['distill_decisions']:,} "
+            f"{100.0 * r_stats['kept_frac']:.1f}%), distill_dec={r_stats['distill_decisions']:,}{dis_str} "
             f"in {r_stats['rollout_sec']}s",
             flush=True,
         )
 
+        init_sd = None
+        if bool(args.init_student_from_teacher):
+            ck_t = preloaded_ckpts[name]
+            init_sd = ck_t["ema_state_dict"] if "ema_state_dict" in ck_t else ck_t["state_dict"]
+
         res_tr = train_student_from_mc(
-            dataset, args, device, arm_seed + 555, distill_data=distill_data, stop_check=lambda: stop_signum != 0
+            dataset, args, device, arm_seed + 555, distill_data=distill_data,
+            init_state_dict=init_sd, stop_check=lambda: stop_signum != 0,
         )
         del dataset, distill_data
         if res_tr is None:
             break
         model, ema_model, tr_info = res_tr
+        dis_top1_str = (
+            f" dis_top1 {tr_info['disagree_top1_start_pct']}% -> {tr_info['disagree_top1_end_pct']}%"
+            if tr_info["disagree_top1_start_pct"] is not None
+            else ""
+        )
         print(
             f"[warmstart] arm={name} trained conv_row_{args.target_model_size} ({args.value_mode}, "
+            f"init={'teacher' if tr_info['init_from_teacher'] else 'cold'}, mc_w={tr_info['mc_weight']}, "
             f"hl=[{model.head.v_min:.2f},{model.head.v_max:.2f}]x{args.num_bins}) "
             f"{tr_info['train_steps']:,} steps in {tr_info['train_sec']}s ({tr_info['ms_per_opt']}ms/opt) "
             f"mc_loss {tr_info['loss_start']} -> {tr_info['loss_end']} "
             f"kl {tr_info['kl_start']} -> {tr_info['kl_end']} "
+            f"top1 {tr_info['top1_agree_start_pct']}% -> {tr_info['top1_agree_end_pct']}%{dis_top1_str} "
             f"(target mean={tr_info['target_mean_teq']} Teq, zero={tr_info['target_zero_pct']}%)",
+            flush=True,
+        )
+
+        ood_ema = evaluate_ood_probes(
+            ema_model, fe, max_lines=args.max_lines, start_level=args.start_level,
+            device=device, max_batch=args.max_infer_batch, use_bf16=bool(args.bf16),
+            value_mode=args.value_mode, target_well=target_well,
+        )
+        print(
+            f"[warmstart] arm={name} OOD(ema): empty={ood_ema['empty']:.2f} H6={ood_ema['clean_H6']:.2f} "
+            f"3hH6={ood_ema['3hole_H6']:.2f} H8={ood_ema['clean_H8']:.2f} H12={ood_ema['clean_H12']:.2f} "
+            f"H14={ood_ema['clean_H14']:.2f} H16={ood_ema['clean_H16']:.2f} spH18={ood_ema['spire_H18']:.2f} "
+            f"pass={ood_ema['ood_pass']}",
             flush=True,
         )
 
@@ -963,6 +1583,7 @@ def main() -> None:
             "train_info": tr_info,
             "eval_online": ev_on,
             "eval_ema": ev_ema,
+            "ood_ema": ood_ema,
         }
         ckpt_out = arm_dir / "init_warmstart.pt"
         tp.atomic_torch_save(ckpt_payload, ckpt_out)
@@ -975,6 +1596,7 @@ def main() -> None:
                 "train_info": tr_info,
                 "eval_online": ev_on,
                 "eval_ema": ev_ema,
+                "ood_ema": ood_ema,
             }
         )
         # Incremental atomic summary persistence after every completed arm.

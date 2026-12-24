@@ -46,6 +46,7 @@ DEAD_SPAWN_TIEBREAK = -1.0e-4
 MASKED_Q_SENTINEL = -1.0e9
 VALID_VALUE_MODES = ("prev_piece", "next_piece")
 VALID_SEARCH_MODES = ("1ply", "selective_2ply", "full_2ply")
+VALID_MODEL_SIZES = ("s", "m", "rc_m")
 # Exact NES piece transition numerators / 64 in PIECE_CHARS (I, O, L, J, T, S, Z) order
 # (bit-identical to experimental/das_tablebase/core_20row.hpp::NES_TRANSITION_NUM).
 NES_TRANSITION_NUM = np.array(
@@ -118,6 +119,8 @@ def check_or_clean_run_dir(target_dir: Path, overwrite: bool, extra_subdirs: lis
         "best_ema.pt",
         "init_warmstart.pt",
         "warmstart_summary.json",
+        "harvest_data.npz",
+        "harvest_stats.json",
         "metrics.jsonl",
         "leaderboard.jsonl",
         "config.json",
@@ -674,7 +677,7 @@ def build_tabula_rasa_model(
             hl_v_max=v_max,
             num_heads=7,
         )
-    elif model_size == "m":
+    elif model_size in ("m", "rc_m"):
         model = ConvRowTransformer(
             in_channels=3,
             stem_channels=32,
@@ -688,9 +691,10 @@ def build_tabula_rasa_model(
             hl_v_min=v_min,
             hl_v_max=v_max,
             num_heads=7,
+            use_col_tokens=(model_size == "rc_m"),
         )
     else:
-        raise ValueError(f"Unsupported model_size={model_size!r} (expected 's' or 'm')")
+        raise ValueError(f"Unsupported model_size={model_size!r} (expected one of {VALID_MODEL_SIZES})")
 
     # Zero-prior neutral initialization: center initial HL-Gauss distribution at 0.0
     # rather than the bin midpoint (~17 Teq) so early TD(lambda) targets do not inherit
@@ -1860,7 +1864,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Option A Tabula Rasa NNB NES Tetris MPS Pilot")
     parser.add_argument("--run-name", default="vanilla_s_l18")
     parser.add_argument("--out-dir", default="experimental/tabula_rasa_pilot/runs")
-    parser.add_argument("--model-size", choices=["s", "m"], default="s")
+    parser.add_argument("--model-size", choices=list(VALID_MODEL_SIZES), default="s")
     parser.add_argument("--max-lines", type=int, default=130)
     parser.add_argument("--max-pieces", type=int, default=2000)
     parser.add_argument("--eval-max-pieces", type=int, default=800)

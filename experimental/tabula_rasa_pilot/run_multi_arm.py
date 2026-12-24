@@ -883,7 +883,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--suite-name", default="l19_30l_well_shootout")
     p.add_argument("--out-dir", default="experimental/tabula_rasa_pilot/runs")
     p.add_argument("--arms", default="c0:0,c6:6,c7:7,c9:9")
-    p.add_argument("--model-size", choices=["s", "m"], default="s")
+    p.add_argument("--model-size", choices=list(tp.VALID_MODEL_SIZES), default="s")
     p.add_argument("--value-mode", choices=list(tp.VALID_VALUE_MODES), default="prev_piece")
     p.add_argument("--init-ckpts", default="", help="Optional per-arm init checkpoints: c0:/path,c9:/path")
     p.add_argument("--search-mode", choices=list(tp.VALID_SEARCH_MODES), default="1ply")

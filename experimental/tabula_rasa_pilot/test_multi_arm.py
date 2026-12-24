@@ -573,9 +573,336 @@ def test_warmstart_next_piece_init_ckpt_and_selective_2ply() -> None:
             pass
 
 
+def test_2ply_self_distillation_stitching_parity_and_cli() -> None:
+    import subprocess
+    import bootstrap_warmstart as bw
+    import deep_search as ds
+
+    # 1) Unit test stitch_2ply_distill_targets: trap case (no flat-clamping, strict margin, order preserved)
+    q1 = np.array([10.0, 9.8, 9.5, 9.2, 9.0, 8.9, 8.5, 8.0, tp.DEAD_SPAWN_TIEBREAK], dtype=np.float32)
+    top_rel = np.array([0, 1, 2, 3, 4], dtype=np.int32)
+    # Move 0 (1-ply best) turns out to be a 2-ply trap (drops to 6.0); move 1 wins at 9.7.
+    q2_top = np.array([6.0, 9.7, 9.4, 9.1, 8.9], dtype=np.float32)
+    term = np.array([0, 0, 0, 0, 0, 0, 0, 0, 1], dtype=np.uint8)
+    hit = np.zeros(9, dtype=np.uint8)
+    q_act, q_dist, dis = bw.stitch_2ply_distill_targets(q1, q2_top, top_rel, term, hit, stitch_margin=0.02)
+    assert dis is True
+    assert int(np.argmax(q_act)) == 1 and int(np.argmax(q_dist)) == 1
+    assert np.all(q_act[5:] == tp.MASKED_Q_SENTINEL)
+    assert np.allclose(q_dist[:5], q2_top)
+    # Rejected non-terminal moves [5, 6, 7] must all sit <= min(q2_top) - 0.02 = 5.98 AND keep exact gaps!
+    assert abs(float(q_dist[5]) - 5.98) < 1e-4
+    assert abs(float(q_dist[5] - q_dist[6]) - 0.4) < 1e-4
+    assert abs(float(q_dist[6] - q_dist[7]) - 0.5) < 1e-4
+    # Dead-spawn terminal move untouched
+    assert abs(float(q_dist[8]) - tp.DEAD_SPAWN_TIEBREAK) < 1e-7
+
+    # Agreement / exact tie case
+    q2_same = np.array([10.1, 9.7, 9.4, 9.1, 8.9], dtype=np.float32)
+    _, q_dist2, dis2 = bw.stitch_2ply_distill_targets(q1, q2_same, top_rel, term, hit, stitch_margin=0.02)
+    assert dis2 is False
+    # Normal median delta = -0.1 -> move 5 shifts to 8.8 <= 8.9 - 0.02 = 8.88 (no extra shift!)
+    assert abs(float(q_dist2[5]) - 8.8) < 1e-4
+
+    # Severe 2-ply trap (q2=0.0) alongside healthy moves + dead_spawn: rejected surviving moves must
+    # stay >= 0.0 > DEAD_SPAWN_TIEBREAK and remain strictly below healthy top-K moves!
+    q2_zero_trap = np.array([0.0, 9.7, 9.4, 9.1, 8.9], dtype=np.float32)
+    _, q_dist_zt, dis_zt = bw.stitch_2ply_distill_targets(q1, q2_zero_trap, top_rel, term, hit, stitch_margin=0.02)
+    assert dis_zt is True
+    assert np.all(q_dist_zt[5:8] >= 0.0) and np.all(q_dist_zt[5:8] > tp.DEAD_SPAWN_TIEBREAK)
+    assert float(np.max(q_dist_zt[5:8])) <= 8.9 - 0.02 + 1e-5
+    # All top-K collapse to 0.0: rejected surviving moves floor cleanly to 0.0 > DEAD_SPAWN_TIEBREAK
+    q2_all_zero = np.zeros(5, dtype=np.float32)
+    _, q_dist_az, _ = bw.stitch_2ply_distill_targets(q1, q2_all_zero, top_rel, term, hit, stitch_margin=0.02)
+    assert np.all(q_dist_az[5:8] == 0.0) and abs(float(q_dist_az[8]) - tp.DEAD_SPAWN_TIEBREAK) < 1e-7
+    # All-expanded case (cnt == len(top_rel)) returns exact copy
+    qa_all, qd_all, _ = bw.stitch_2ply_distill_targets(
+        q1[:5], q2_top, np.arange(5, dtype=np.int32), term[:5], hit[:5], stitch_margin=0.02
+    )
+    assert np.allclose(qa_all, qd_all)
+
+    # 2) Parity between compute_teacher_2ply_q_and_distill and deep_search.compute_deep_search_q_values
+    device = torch.device("mps" if torch.backends.mps.is_available() else "cpu")
+    lib = ds.bind_deep_search_lib(tp.load_env_lib())
+    fe = tp.BoardFeatureExtractor().to(device)
+    torch.manual_seed(123)
+    model = tp.build_tabula_rasa_model("s", 100, 160, start_level=19, fixed_level=True, value_mode="next_piece").to(device)
+    model.eval()
+    score_unit = tp.score_unit_for_level(19)
+    with tp.CppBatchEnv(lib, 6, 100, 100, seed_frac=0.0, seed=4242, start_level=19, fixed_level=True) as env:
+        total = env.expand()
+        active = np.ones(6, dtype=bool)
+        q_act, q_dist, _ = bw.compute_teacher_2ply_q_and_distill(
+            lib, env, total, active, model, fe,
+            k1=5, stitch_margin=0.02, max_lines=100, start_level=19, fixed_level=True,
+            score_unit=score_unit, device=device, max_batch=4096, use_bf16=False, value_mode="next_piece",
+        )
+        q_ref = ds.compute_deep_search_q_values(
+            lib, env, total, model, fe, ds.DeepSearchConfig(name="2ply_k5", depth=2, k1=5),
+            max_lines=100, start_level=19, fixed_level=True, score_unit=score_unit,
+            device=device, max_batch=4096, use_bf16=False, value_mode="next_piece",
+        )
+        assert np.allclose(q_act, q_ref, atol=1e-4), f"max diff={np.max(np.abs(q_act - q_ref))}"
+        assert np.all(np.isfinite(q_dist))
+        for g in range(6):
+            st, en = int(env.offsets[g]), int(env.offsets[g + 1])
+            assert int(np.argmax(q_dist[st:en])) == int(np.argmax(q_act[st:en]))
+
+    # 3) End-to-end CLI test: 2ply harvest + --init-student-from-teacher + --save-harvest + --reuse-harvest-dir
+    with tempfile.TemporaryDirectory() as td:
+        td_path = Path(td)
+        t_ckpt = td_path / "s1_c0.pt"
+        tp.atomic_torch_save(
+            {
+                "model_size": "s",
+                "value_mode": "next_piece",
+                "target_well": 0,
+                "max_lines": 100,
+                "start_level": 19,
+                "fixed_level": True,
+                "num_bins": 160,
+                "v_min": float(model.head.v_min),
+                "v_max": float(model.head.v_max),
+                "ema_state_dict": tp._cpu_state_dict(model),
+            },
+            t_ckpt,
+        )
+
+        # CLI validation guards
+        for bad_cli in [
+            ["--teacher-arms", f"c0:0:{t_ckpt}", "--teacher-search-mode", "2ply", "--teacher-ply2-top-k", "1"],
+            ["--teacher-arms", f"c0:0:{t_ckpt}", "--teacher-search-mode", "2ply", "--teacher-ply2-top-k", "3", "--boltz-top-k", "5"],
+            ["--teacher-arms", f"c0:0:{t_ckpt}", "--teacher-search-mode", "1ply", "--distill-disagree-frac", "0.5"],
+            ["--teacher-arms", f"c0:0:{t_ckpt}", "--stitch-margin", "-0.01"],
+            ["--teacher-arms", f"c0:0:{t_ckpt}", "--distill-disagree-frac", "1.5"],
+            ["--teacher-arms", f"c0:0:{t_ckpt}", "--mc-weight", "-0.1"],
+            ["--teacher-arms", f"c0:0:{t_ckpt}", "--mc-weight", "0.0", "--distill-weight", "0.0"],
+            ["--teacher-arms", f"c0:0:{t_ckpt}", "--save-harvest", "--reuse-harvest-dir", str(td_path)],
+            ["--teacher-arms", f"c0:0:{t_ckpt}", "--reuse-harvest-dir", str(td_path / "does_not_exist")],
+        ]:
+            try:
+                bw.validate_warmstart_args(bw.build_arg_parser().parse_args(bad_cli))
+                raise AssertionError(f"Expected ValueError/FileNotFoundError for {bad_cli}")
+            except (ValueError, FileNotFoundError):
+                pass
+
+        # Deterministic synthetic disagreement-balanced KL + --mc-weight=0.25 test
+        syn_rows = np.zeros((16, 20), dtype=np.uint16)
+        syn_rows[:, 19] = 0x3FE
+        syn_ds = {
+            "rows": syn_rows,
+            "piece": np.zeros(16, dtype=np.uint8),
+            "lines": np.full(16, 10, dtype=np.int32),
+            "level": np.full(16, 19, dtype=np.int32),
+            "target": np.full(16, 5.0, dtype=np.float32),
+        }
+        d_rows_2 = np.zeros((4, 20), dtype=np.uint16)
+        d_rows_2[0, 19] = 0x3FE
+        d_rows_2[1, 15:] = 0x155
+        d_rows_2[2, 19] = 0x1FF
+        d_rows_2[3, 15:] = 0x2AA
+        syn_dis_data = {
+            "offsets": np.array([0, 2, 4], dtype=np.int32),
+            "prev_piece": np.array([0, 1], dtype=np.uint8),
+            "disagreed": np.array([1, 0], dtype=np.uint8),
+            "rows": d_rows_2,
+            "lines": np.full(4, 10, dtype=np.int32),
+            "level": np.full(4, 19, dtype=np.int32),
+            "reward_teq": np.zeros(4, dtype=np.float32),
+            "terminal": np.zeros(4, dtype=np.uint8),
+            "hit_cap": np.zeros(4, dtype=np.uint8),
+            "q_teacher": np.array([6.0, 1.0, 6.0, 1.0], dtype=np.float32),
+        }
+        syn_dis_args = bw.build_arg_parser().parse_args(
+            [
+                "--teacher-arms", f"c0:0:{t_ckpt}",
+                "--target-model-size", "s",
+                "--value-mode", "next_piece",
+                "--teacher-search-mode", "2ply",
+                "--distill-disagree-frac", "0.5",
+                "--mc-weight", "0.25",
+                "--distill-weight", "2.0",
+                "--max-lines", "100",
+                "--num-bins", "160",
+                "--train-steps", "10",
+                "--batch-size", "8",
+                "--distill-decisions", "10",
+                "--distill-batch-decisions", "2",
+                "--lr", "1e-3",
+                "--lr-min", "1e-3",
+            ]
+        )
+        res_dis = bw.train_student_from_mc(
+            syn_ds, syn_dis_args, device, 88, distill_data=syn_dis_data, init_state_dict=tp._cpu_state_dict(model)
+        )
+        assert res_dis is not None
+        _, _, info_dis = res_dis
+        assert info_dis["distill_disagree_used"] == 1
+        assert info_dis["mc_weight"] == 0.25
+        assert info_dis["disagree_top1_end_pct"] is not None and info_dis["disagree_top1_end_pct"] > 0.0
+
+        # Arch mismatch under --init-student-from-teacher must fail loudly
+        bad_init_args = bw.build_arg_parser().parse_args(
+            ["--teacher-arms", f"c0:0:{t_ckpt}", "--target-model-size", "m", "--init-student-from-teacher"]
+        )
+        try:
+            bw.load_and_validate_teacher_ckpt(t_ckpt, bad_init_args, target_well=0)
+            raise AssertionError("Expected ValueError on model_size mismatch under --init-student-from-teacher")
+        except ValueError:
+            pass
+
+        cmd_2ply = [
+            sys.executable,
+            str(Path(__file__).resolve().parent / "bootstrap_warmstart.py"),
+            "--suite-name", "sd_2ply",
+            "--out-dir", str(td_path),
+            "--teacher-arms", f"c0:0:{t_ckpt}",
+            "--target-model-size", "s",
+            "--value-mode", "next_piece",
+            "--teacher-search-mode", "2ply",
+            "--teacher-ply2-top-k", "5",
+            "--init-student-from-teacher",
+            "--distill-disagree-frac", "0.5",
+            "--save-harvest",
+            "--max-lines", "100",
+            "--max-pieces", "18",
+            "--eval-max-pieces", "15",
+            "--num-bins", "160",
+            "--num-games", "4",
+            "--rollout-games", "4",
+            "--explore-max-prefix", "4",
+            "--train-steps", "4",
+            "--batch-size", "8",
+            "--distill-decisions", "64",
+            "--distill-batch-decisions", "4",
+            "--distill-temp-teacher", "0.08",
+            "--distill-temp-student", "0.08",
+            "--lr", "1e-4",
+            "--lr-min", "1e-5",
+            "--eval-games", "4",
+        ]
+        subprocess.run(cmd_2ply, check=True)
+        sd_dir = td_path / "sd_2ply"
+        assert (sd_dir / "c0" / "harvest_data.npz").is_file()
+        assert (sd_dir / "c0" / "harvest_stats.json").is_file()
+        assert (sd_dir / "c0" / "init_warmstart.pt").is_file()
+        sm = json.loads((sd_dir / "warmstart_summary.json").read_text(encoding="utf-8"))
+        assert sm["arms"][0]["train_info"]["init_from_teacher"] is True
+        assert "ood_ema" in sm["arms"][0] and "clean_H6" in sm["arms"][0]["ood_ema"]
+
+        # load_harvest_npz regime & target_well & overwrite-collision guards
+        try:
+            bw.check_no_input_overwrite_collision(
+                sd_dir / "c0", [sd_dir, sd_dir / "c0" / "harvest_data.npz"], overwrite=True
+            )
+            raise AssertionError("Expected ValueError on arm-subdir overwrite collision")
+        except ValueError:
+            pass
+        reuse_ok_args = bw.build_arg_parser().parse_args(
+            ["--teacher-arms", f"c0:0:{t_ckpt}", "--teacher-search-mode", "2ply", "--max-lines", "100", "--value-mode", "next_piece"]
+        )
+        try:
+            bw.load_harvest_npz(sd_dir / "c0", expected_well=9, args=reuse_ok_args)
+            raise AssertionError("Expected ValueError on target_well swap in load_harvest_npz")
+        except ValueError:
+            pass
+        reuse_bad_l = bw.build_arg_parser().parse_args(
+            ["--teacher-arms", f"c0:0:{t_ckpt}", "--teacher-search-mode", "2ply", "--max-lines", "30", "--value-mode", "next_piece"]
+        )
+        try:
+            bw.load_harvest_npz(sd_dir / "c0", expected_well=0, args=reuse_bad_l)
+            raise AssertionError("Expected ValueError on max_lines mismatch in load_harvest_npz")
+        except ValueError:
+            pass
+
+        # Reuse cached harvest into a new suite dir (skips rollout completely!)
+        cmd_reuse = [
+            sys.executable,
+            str(Path(__file__).resolve().parent / "bootstrap_warmstart.py"),
+            "--suite-name", "sd_reuse",
+            "--out-dir", str(td_path),
+            "--teacher-arms", f"c0:0:{t_ckpt}",
+            "--target-model-size", "s",
+            "--value-mode", "next_piece",
+            "--teacher-search-mode", "2ply",
+            "--init-student-from-teacher",
+            "--distill-disagree-frac", "0.5",
+            "--mc-weight", "0.25",
+            "--reuse-harvest-dir", str(sd_dir),
+            "--max-lines", "100",
+            "--eval-max-pieces", "15",
+            "--num-bins", "160",
+            "--train-steps", "4",
+            "--batch-size", "8",
+            "--distill-batch-decisions", "4",
+            "--lr", "1e-4",
+            "--lr-min", "1e-5",
+            "--eval-games", "4",
+        ]
+        subprocess.run(cmd_reuse, check=True)
+        assert (td_path / "sd_reuse" / "c0" / "init_warmstart.pt").is_file()
+
+
+def test_conv_rowcol_rc_m_forward_grad_and_mismatch_guards() -> None:
+    import bootstrap_warmstart as bw
+
+    device = torch.device("mps" if torch.backends.mps.is_available() else "cpu")
+    fe = tp.BoardFeatureExtractor().to(device)
+    m_base = tp.build_tabula_rasa_model("m", 100, 160, start_level=19, fixed_level=True, value_mode="next_piece").to(device)
+    m_rc = tp.build_tabula_rasa_model("rc_m", 100, 160, start_level=19, fixed_level=True, value_mode="next_piece").to(device)
+    assert not m_base.use_col_tokens and m_rc.use_col_tokens
+    assert m_rc.row_pos.shape == (1, 31, 128) and m_base.row_pos.shape == (1, 21, 128)
+    assert tp.count_params(m_rc) > tp.count_params(m_base)
+
+    rows = np.zeros((8, 20), dtype=np.uint16)
+    rows[:, 19] = 0x3FE
+    rows[1, 10:] = 0x1FF
+    inp = tp.build_raw_inputs(fe, rows, np.full(8, 20, dtype=np.int32), np.full(8, 19, dtype=np.int32), 100, device)
+    vals, logits = m_rc.forward_with_logits(inp)
+    assert vals.shape == (8, 7) and logits.shape == (8, 7, 160)
+    assert torch.all(torch.isfinite(vals)) and torch.all(torch.isfinite(logits))
+    loss = vals.sum()
+    loss.backward()
+    assert m_rc.col_proj.weight.grad is not None and float(m_rc.col_proj.weight.grad.abs().sum().item()) > 0.0
+
+    # Cross-model warmstart: m teacher -> rc_m student allowed without --init-student-from-teacher,
+    # rejected with --init-student-from-teacher.
+    with tempfile.TemporaryDirectory() as td:
+        t_ckpt = Path(td) / "teacher_m.pt"
+        tp.atomic_torch_save(
+            {
+                "model_size": "m",
+                "value_mode": "next_piece",
+                "target_well": 0,
+                "max_lines": 100,
+                "start_level": 19,
+                "fixed_level": True,
+                "num_bins": 160,
+                "v_min": float(m_base.head.v_min),
+                "v_max": float(m_base.head.v_max),
+                "ema_state_dict": tp._cpu_state_dict(m_base),
+            },
+            t_ckpt,
+        )
+        ok_args = bw.build_arg_parser().parse_args(
+            ["--teacher-arms", f"c0:0:{t_ckpt}", "--target-model-size", "rc_m", "--value-mode", "next_piece", "--max-lines", "100", "--num-bins", "160"]
+        )
+        bw.load_and_validate_teacher_ckpt(t_ckpt, ok_args, target_well=0)
+        bad_args = bw.build_arg_parser().parse_args(
+            ["--teacher-arms", f"c0:0:{t_ckpt}", "--target-model-size", "rc_m", "--init-student-from-teacher", "--value-mode", "next_piece", "--max-lines", "100", "--num-bins", "160"]
+        )
+        try:
+            bw.load_and_validate_teacher_ckpt(t_ckpt, bad_args, target_well=0)
+            raise AssertionError("Expected ValueError for m -> rc_m with --init-student-from-teacher")
+        except ValueError:
+            pass
+
+
 if __name__ == "__main__":
     test_parse_arms_validation_and_lr_schedule()
     test_overwrite_protection()
     test_l19_30l_hlgauss_bounds_and_two_phase_lockstep()
     test_warmstart_next_piece_init_ckpt_and_selective_2ply()
+    test_2ply_self_distillation_stitching_parity_and_cli()
+    test_conv_rowcol_rc_m_forward_grad_and_mismatch_guards()
     print("test_multi_arm PASSED")
