@@ -1,7 +1,7 @@
 # NN-Only RL Plan for 10 Hz NNB NES Tetris
 
 **Date:** December 23, 2026
-**Status:** Phases 0–5 completed & ready for Level 18 → 29 handoff (**386.9k** pure 1-ply / **412.3k** `2ply_k5` on Level 19 100-line 10 Hz NNB with `rc_m` 979k params on exact raw 3 planes — +24.9k 1-ply and +7.3k `2ply_k5` above `S1 c0`, and +44.6k above our prior best 15M tablebase+NN agent). Phase 5 overnight Expert Iteration solved Phase 4's HL-Gauss signal-to-noise wall via **Exact 7-Head 2-Ply Bellman + Direct Sibling-Difference Huber Loss (`V2_diff`)**, proved `rc_m` (979k) decisively beats `rc_l` (2.12M) on performance-per-millisecond, and a top-out autopsy revealed **95.7% survival to 90 lines** and **91.4% to 99 lines** (49.2% of all top-outs are optimal line-99 sell-outs gambling for a 99→103 overflow Tetris).
+**Status:** Phases 0–5 completed & ready for Level 18 → 29 handoff (**386.9k** pure 1-ply / **412.3k** `2ply_k5` fixed L19, and **509.8k ± 4.3k** under authentic progressive NES L19 → 29 `20×–30×` scoring on 350 unseen `2ply_k5` games — +44.6k fixed / ~+60k scaled above our prior 15M tablebase+NN agent, using `rc_m` 979k params on exact raw 3 planes). Phase 5 overnight Expert Iteration solved Phase 4's HL-Gauss signal-to-noise wall via **Exact 7-Head 2-Ply Bellman + Direct Sibling-Difference Huber Loss (`V2_diff`)**, proved `rc_m` (979k) decisively beats `rc_l` (2.12M) on performance-per-millisecond, and a top-out autopsy revealed **95.7% survival to 90 lines** and **91.4% to 99 lines** (49.2% of all top-outs are optimal line-99 sell-outs gambling for a 99→103 overflow Tetris).
 **Hardware:** Apple M4 Pro MacBook Pro (48 GB unified memory, PyTorch MPS float32, C++ `.dylib` via `ctypes`).
 **Glossary:** Common NES Tetris, tablebase, and neural network terms (TB, NN, NB, NNB, RT, TRT, MDP, OOD, PPI, MAE, SE, MC, γ) are defined in [shared_glossary.md](../shared_glossary.md).
 **Origin:** Executes **Option A** from [strategic_reassessment.md](../strategic_reassessment.md). Hardware throughput rates and ±25% ETA logs are tracked in [time_estimation.md](../time_estimation.md).
@@ -436,6 +436,18 @@ Breakdown of all 350 `V2_diff_w6` games by final line count:
 1. **Optimal finite-horizon line-99 sell-out accounts for 49.2% of all top-outs:** At line 99, burning a Single pays +800 points and ends the game, while holding out for a **99 → 103 overflow Tetris** pays **+24,000 points** (30:1 payout — mathematically worth risking top-out whenever I-piece survival probability exceeds ~3.3%). Among the 291 survivors, **59.8% (174 / 291)** finish at exact **line 103** (vs. 52.9% on `rc_m 40k`), with only 6.9% at line 100, 14.4% at line 101, and 18.9% at line 102. `V2_diff_w6` actually improved true survival (`surv90` +1.5%, `surv99` +1.0%) over `rc_m 40k` while selling out harder at line 99.
 2. **True midgame failure rate (`L < 90`) is only 4.29% (0.0% before line 30):** Across all 59 top-outs, **76.3%** (45 / 59) spent ≥ 15 of their last 30 moves digging with holes (only 8.5% were sudden < 10-move collapses from a clean stack), **62.7%** (37 / 59) hit a ≥ 15-piece I-drought in the last 35 pieces (30.5% ≥ 20 pieces), and **30.5%** had `col 0` plugged (`h[0] ≥ 4`) by T−10.
 3. **Evaluation rule going forward:** Never judge finite-horizon agents on raw cap survival (`surv100` / `surv230`) alone — always report **`surv90` and `surv99`** (or **`surv220` and `surv229`** on full 18→29 games) so optimal last-line sell-out is never mistaken for fragile midgame survival.
+
+#### Authentic NES Progressive Level 19 → 29 (`20× → 30×`) Re-Scoring
+
+Because Levels 19–28 share identical 2-frame gravity (`grav_regime = 0.5`), the fixed-Level-19 `V2_diff_w6` policy produces identical moves under progressive scoring. Re-scoring every clear move-by-move on those exact **350 unseen `V2_diff_w6` `2ply_k5` games** (`seed = 220001`) and **450 unseen `rc_m 40k` `2ply_k5` games** (`seed = 120001`) with authentic NES progression (`getLevelAfterLineClears20` + `nesRawScore`, `L = 130 → 230`, `20×` at L19 through `29×` at L28 and `30×` / 36,000 pts on the L29 crossing clear):
+
+| Model (`2ply_k5`, unseen games) | N | Fixed L19 (`20×`) Mean ± SE | **Scaled L19→29 (`20×–30×`) Mean ± SE** | Scaled Median | Scaled p90 | Scaled Max | Survivors Only Mean (Med) |
+|---|---:|---:|---:|---:|---:|---:|---|
+| **`V2_diff_w6` (Champion)** | 350 | 408,998 ± 3,255 | **509,832 ± 4,258** | **522,080** | **595,110** | **682,040** | 525,578 (531,840) |
+| `rc_m 40k` (Baseline) | 450 | 407,740 ± 3,268 | **507,638 ± 4,256** | 527,590 | 598,056 | 656,060 | 527,165 (530,370) |
+
+- **Ratio & late-level ramp (`V2_diff_w6`):** Scaled / fixed ratio is **1.2465×** (exact line-99 top-outs alone still average **497,639**). Because finite-horizon aggression aligns naturally with rising NES multipliers, TRT climbs from ~59–60% on L20–26 → **63.1% on L27 (`28×`, 56.3k)** → **71.0% on L28 (`29×`, 66.6k)** → **93.2% on L29 overflow clears (`30×`, 26.9k)** — even *before* training directly on progressive `20× → 30×` rewards.
+- **Full-game implication:** **509.8k** sits ~+60k above the 450k Level 19→29 proxy assumed in [project_overview.md](../project_overview.md) (implying ~1,070k back-of-the-envelope alongside a 564k Level 18 agent, before progressive L19→29 training or an NN-only L18 model; true stitched 18→29 transition handoff remains to be measured).
 
 ### 8.7 Exact Model I/O Contract & Handoff Notes for Level 18 → 29
 
