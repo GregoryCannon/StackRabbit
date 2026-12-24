@@ -1,7 +1,7 @@
 # NN-Only RL Plan for 10 Hz NNB NES Tetris
 
 **Date:** December 23, 2026
-**Status:** Active — Phases 0–5 completed (**386.9k** pure 1-ply / **412.3k** `2ply_k5` on Level 19 100-line 10 Hz NNB with `rc_m` 979k params on exact raw 3 planes — +24.9k 1-ply and +7.3k `2ply_k5` above `S1 c0`, and +40k–50k above our prior best tablebase agent). Phase 5 overnight Expert Iteration solved Phase 4's HL-Gauss signal-to-noise wall via **Exact 7-Head 2-Ply Bellman + Direct Sibling-Difference Huber Loss (`V2_diff`)** and proved `rc_m` (979k) decisively beats `rc_l` (2.12M) on performance-per-millisecond.
+**Status:** Phases 0–5 completed & ready for Level 18 → 29 handoff (**386.9k** pure 1-ply / **412.3k** `2ply_k5` on Level 19 100-line 10 Hz NNB with `rc_m` 979k params on exact raw 3 planes — +24.9k 1-ply and +7.3k `2ply_k5` above `S1 c0`, and +44.6k above our prior best 15M tablebase+NN agent). Phase 5 overnight Expert Iteration solved Phase 4's HL-Gauss signal-to-noise wall via **Exact 7-Head 2-Ply Bellman + Direct Sibling-Difference Huber Loss (`V2_diff`)**, proved `rc_m` (979k) decisively beats `rc_l` (2.12M) on performance-per-millisecond, and a top-out autopsy revealed **95.7% survival to 90 lines** and **91.4% to 99 lines** (49.2% of all top-outs are optimal line-99 sell-outs gambling for a 99→103 overflow Tetris).
 **Hardware:** Apple M4 Pro MacBook Pro (48 GB unified memory, PyTorch MPS float32, C++ `.dylib` via `ctypes`).
 **Glossary:** Common NES Tetris, tablebase, and neural network terms (TB, NN, NB, NNB, RT, TRT, MDP, OOD, PPI, MAE, SE, MC, γ) are defined in [shared_glossary.md](../shared_glossary.md).
 **Origin:** Executes **Option A** from [strategic_reassessment.md](../strategic_reassessment.md). Hardware throughput rates and ±25% ETA logs are tracked in [time_estimation.md](../time_estimation.md).
@@ -404,10 +404,55 @@ Running 40,000 optimizer steps (`20k` + `20k` warm continuation, `scaffold = 0`,
 1. **1-ply self-distillation is SOLVED (`+24.9k` over `S1 c0`, `+17.8k` over `rc_m 40k` in 6 minutes!):** Exact 7-head 2-ply Bellman + 25% danger coverage + Direct Sibling-Difference Huber (`δ = 0.05`) lifted pure 1-ply from **362.0k (`S1`) → 369.1k (`rc_m 40k`) → 386.9k (`V2_diff` / `V2_diff_w6` / `ei2_rc_m`)** with **400.8k median**, **78.4%–79.6% survival**, **58.9% TRT**, and spotless OOD (`spH18 = 0.32–0.59`) — closing ~45% of the entire 1-ply → 2-ply gap at **0.5 ms/move**.
 2. **Chosen-move MC + 1-step Bellman is a scale-clash trap (`V1_mc` = 320.1k):** Full-game 2-ply MC returns (~17.0 Teq) applied only to chosen boards clashed against 1-step Bellman backups (~15.4 Teq leaf scale) on non-chosen siblings, blowing up `sib_mae` 5.5× (`0.052 → 0.287`).
 3. **`rc_m` (979k) decisively beats `rc_l` (2.12M) on performance-per-size:** `rc_l` matched `rc_m` on 1-ply (386.7k, record 79.6% surv & 541.2k max with zero RL!) and trailed slightly on `2ply_k5` (406.4k vs. 412.3k) while running **2.5× slower** (`47.8 vs. 19.1 ms/mv`). We are **not** hitting a 979k-param capacity wall — in fact, testing a **smaller, faster `rc_s`** (~450k params, 2× faster than `rc_m` → enabling real-time 3-ply!) via `V2_diff` distillation from `rc_m` is now an exciting live-play Pareto option!
-4. **Why `2ply_k5` plateaued around ~410–412k across Round 1, RL polish, and Round 2:** All three 1-step `2ply_k5` backups (`rc_m 40k` 410.5k, `V2_diff_w6` **412.3k**, `ei2_rc_m` 403.5k) and 1-ply RL (`ei1_rl` 406.5k) share the same **~410k ceiling** because 1-step `2ply_k5` backups + 1-ply Retrace(λ) never provide an unbiased **multi-step (4–20 piece) long-horizon target** on all siblings equally (as seen in `V1_mc` vs. `V1`). Breaking cleanly from **412k → 430k–450k+** requires either:
-   - **True deeper-horizon / rollout targets on all top-K siblings** (e.g., CRN short-horizon `2ply` playout labels or `3ply`/`4ply` teacher backups on high-height/dig states — similar to our `dig_arch_lab` CRN breakthrough!), **and/or**
+4. **Why `2ply_k5` plateaued around ~410–412k across Round 1, RL polish, and Round 2:** All three 1-step `2ply_k5` backups (`rc_m 40k` 410.5k, `V2_diff_w6` **412.3k**, `ei2_rc_m` 403.5k) and 1-ply RL (`ei1_rl` 406.5k) share the same **~410k ceiling** because 1-step `2ply_k5` backups + 1-ply Retrace(λ) never provide an unbiased **multi-step (4–20 piece) long-horizon target** on all siblings equally (as seen in `V1_mc` vs. `V1`). In addition, `1 → 2` ply is the major tactical inflection point (+25k–37k), whereas `2 → 3` ply adds negligible mean gain once 2-ply lookahead is distilled (`V2_diff_w6` wide `3ply_sel` 410.3k vs. `2ply_k5` 412.3k, −0.35σ at 7.7× compute). Breaking cleanly from **412k → 430k–450k+** on Level 19 requires either:
+   - **True deeper-horizon / rollout targets on all top-K siblings** (e.g., CRN short-horizon `2ply` playout labels or `3ply`/`4ply` teacher backups on high-height/dig states), **and/or**
    - **Online `2ply_k5` self-play RL with `V2_diff` auxiliary loss** (so long-horizon Retrace(λ) returns come from 412k `2ply_k5` games while `V2_diff` keeps sibling precision razor-sharp), **and/or**
-   - **Distilling `rc_m V2_diff_w6` down into a fast `rc_s` (~450k)** for deeper live-play search (2× more plies per millisecond) + running `rc_m` on `c9`!
+   - **Distilling `rc_m V2_diff_w6` down into a fast `rc_s` (~450k)** for deeper live-play search (2× more plies per millisecond) + running `rc_m` on `c9`.
+
+### 8.6 Top-Out Autopsy & Optimal Line-99 Sell-Out Analysis
+
+Auditing the 350 clean `2ply_k5` games from `V2_diff_w6` (`harvest_450g.npz`, mean **408,998**) against the 450 clean `2ply_k5` games from `rc_m 40k` (`harvest_600g.npz`, mean **407,740**) revealed that raw 100-line survival (~83%–85%) severely understates the agent's true midgame survival:
+
+| Survival Milestone | `V2_diff_w6` `2ply_k5` (350g) | `rc_m 40k` `2ply_k5` (450g) |
+|---|---:|---:|
+| Reach ≥ 50 lines | **98.86%** (346 / 350) | 98.67% (444 / 450) |
+| Reach ≥ 80 lines | **97.14%** (340 / 350) | 95.78% (431 / 450) |
+| **Reach ≥ 90 lines (`surv90`)** | **95.71%** (335 / 350) | **94.22%** (424 / 450) |
+| Reach ≥ 96 lines | **93.71%** (328 / 350) | 92.22% (415 / 450) |
+| **Reach ≥ 99 lines (`surv99`)** | **91.43%** (320 / 350) | **90.44%** (407 / 450) |
+| Survive 100 lines (`surv100`) | **83.14%** (291 / 350) | 84.44% (380 / 450) |
+
+Breakdown of all 350 `V2_diff_w6` games by final line count:
+
+| Outcome Bucket (`V2_diff_w6`, N = 350) | Games (% of all) | % of Top-Outs | Mean Score | Med Max I-Drought (last 35 pc) | Med `H` @ T−10 | Med Holes @ T−10 |
+|---|---:|---:|---:|---:|---:|---:|
+| **Midgame deaths (`L < 90`)** | **15 (4.29%)** | 25.4% | 243,840 | 16.0 | 13.0 | 8.0 |
+| — `L < 30` / `L 30–59` / `L 60–79` / `L 80–89` | 0 / 5 / 5 / 5 | 0% / 8.5% / 8.5% / 8.5% | — / 161.1k / 253.1k / 317.3k | — / 18.0 / 13.0 / 12.0 | — / 12.0 / 13.0 / 13.0 | — / 8.0 / 8.0 / 5.0 |
+| **Late endgame deaths (`L 90–98`)** | **15 (4.29%)** | 25.4% | 372,853 | 18.0 | 13.0 | 3.0 |
+| **Exact Line-99 deaths (`L == 99`)** | **29 (8.29%)** | **49.2%** | **400,648** | 17.0 | 13.0 | 4.0 |
+| **Survivors (`L ≥ 100`)** | **291 (83.14%)** | — | 420,206 | 12.0 | 10.0 | 0.0 |
+
+**Key findings from the autopsy:**
+1. **Optimal finite-horizon line-99 sell-out accounts for 49.2% of all top-outs:** At line 99, burning a Single pays +800 points and ends the game, while holding out for a **99 → 103 overflow Tetris** pays **+24,000 points** (30:1 payout — mathematically worth risking top-out whenever I-piece survival probability exceeds ~3.3%). Among the 291 survivors, **59.8% (174 / 291)** finish at exact **line 103** (vs. 52.9% on `rc_m 40k`), with only 6.9% at line 100, 14.4% at line 101, and 18.9% at line 102. `V2_diff_w6` actually improved true survival (`surv90` +1.5%, `surv99` +1.0%) over `rc_m 40k` while selling out harder at line 99.
+2. **True midgame failure rate (`L < 90`) is only 4.29% (0.0% before line 30):** Across all 59 top-outs, **76.3%** (45 / 59) spent ≥ 15 of their last 30 moves digging with holes (only 8.5% were sudden < 10-move collapses from a clean stack), **62.7%** (37 / 59) hit a ≥ 15-piece I-drought in the last 35 pieces (30.5% ≥ 20 pieces), and **30.5%** had `col 0` plugged (`h[0] ≥ 4`) by T−10.
+3. **Evaluation rule going forward:** Never judge finite-horizon agents on raw cap survival (`surv100` / `surv230`) alone — always report **`surv90` and `surv99`** (or **`surv220` and `surv229`** on full 18→29 games) so optimal last-line sell-out is never mistaken for fragile midgame survival.
+
+### 8.7 Exact Model I/O Contract & Handoff Notes for Level 18 → 29
+
+For the upcoming Level 18 → 29 planning thread, here is the exact I/O contract of the current champion (`rc_m`, 979k params) and how it extends to full 18-start games (lines 0 → 230):
+
+- **Inputs (zero hand-crafted board features):**
+  - 3 spatial planes `(3, 20, 10)`: `filled` (binary `0/1`, row 0 = top, col `c` = bit `1 << (9 - c)`), `coord_row` (`r / 19`), `coord_col` (`c / 9`).
+  - 6 raw game scalars: `rem = clamp((max_lines - lines) / max_lines, 0, 1)`, `one_hot(lines % 4)` (4 dims — captures exact Tetris overflow phase), and `grav_regime` (`0.0` for Level 18 / 3f, `0.5` for Level 19–28 / 2f, `1.0` for Level 29+ / 1f).
+- **Outputs & objective:**
+  - `7 × 160` HL-Gauss logits spanning `[−5.0, +26.75]` Teq (`0.20 Teq` bin width) predicting exact undiscounted (**γ = 1.0**) remaining score `V(b', nextPiece)` in fixed-level Teq, combined via exact 7×7 NES Markov piece-transition probabilities.
+- **Two clean architectural paths for adding Level 18 (`0 → 230` lines, progressive level multiplier):**
+  1. **Path 1 — Two-Stage Progressive Stitch (lowest risk, fastest warm-start):**
+     - *Stage A (Progressive Level 19 → 29, lines 130–230):* Same 100-line `rem` horizon as today, updating `selfplay_env.cpp` for authentic NES progressive scoring (`level = 19 + (lines - 130) // 10`, multipliers 20..29, 24k → 34.8k per Tetris) with one added `level_norm` scalar (and slightly wider HL-Gauss `v_max` for higher late-level multipliers). Directly warm-startable from `V2_diff_w6`.
+     - *Stage B (Level 18, lines 0–130):* Dedicated 130-line Level 18 model whose terminal value at `lines ≥ 130` is the **exact frozen Level 19→29 model evaluation** `V_L19(b', nextPiece, L = 130)` (preserving exact transition board valuation, including clean-stack handoff and transition overflow Tetrises at `129 → 133`, while keeping `num_bins = 160` bin resolution tight on both regimes).
+  2. **Path 2 — Unified Single-Network `0 → 230` Model:**
+     - Single network trained across all 230 lines, adding `rem_to_130` alongside `rem_to_230` and `level_norm`, and expanding HL-Gauss support to ~`[−5, +60]` Teq (`num_bins = 256` to preserve ~0.25 Teq bin width). Shares representations across levels natively, at the cost of wider HL-Gauss value range and longer episodes from scratch.
+- **Proven recipe to carry over verbatim:** `rc_m` dual row+column tokens (979k, `fp32` static-bucketed MPS), `V(b', nextPiece)` with Rao-Blackwellized Retrace(λ), temporary Phase-1 well scaffolding (if cold-starting a well basin) followed by unshaped Phase 2, and **Exact 7-Head 2-Ply Bellman + 25% Danger-Zone Harvest + Direct Sibling-Difference Huber Loss (`V2_diff`, `δ = 0.05`)** for +17k–25k 1-ply self-distillation without OOD drift.
 
 ---
 
@@ -423,10 +468,133 @@ Running 40,000 optimizer steps (`20k` + `20k` warm continuation, `scaffold = 0`,
 | `experimental/tabula_rasa_pilot/harvest_2ply_7head.py` | Exact 7-head 2-ply Bellman + unbiased clean MC + top-K sibling harvester with danger-zone bursts & atomic `.npz` persistence. |
 | `experimental/tabula_rasa_pilot/distill_2ply.py` | Value-first 7-head 2-ply self-distillation trainer (`V1`, `V1_mc`, `V2_diff` Direct Sibling-Difference Huber, `rc_m`/`rc_l`) with zero-sync MPS loop, game-level 90/10 split, and OOD-gated checkpointing. |
 | `experimental/tabula_rasa_pilot/test_distill_2ply.py` | Unit tests covering `rc_l`, exact 7-head parity vs. `deep_search.py`, danger bursts, MC conservation, tie-averaging, all distill modes, and `run_multi_arm.py` compatibility. |
-| `experimental/tabula_rasa_pilot/deep_search.py` | General batched N-ply expectimax engine (`1ply`, `2ply_k5`, `2ply_full`, `3ply_sel_k2`, `4ply_sel`). |
-| `experimental/tabula_rasa_pilot/runs/l19_100l_ei1_rc_m_v2diff_w6/best_ema.pt` | **Current overall champion (`rc_m`, 979k):** **412,254 ± 4,455** `2ply_k5` (422k med, 480k p90, 62.2% TRT, 19.1 ms/mv) & **386,430 ± 3,430** 1-ply (**400.8k med**, **78.4% surv**, **58.9% TRT**, `spH18 = 0.59`). |
+| `experimental/tabula_rasa_pilot/deep_search.py` | General batched N-ply expectimax engine (`1ply`, `2ply_k5`, `2ply_full`, `3ply_sel_k2`, `4ply_sel`) with 60-second progress heartbeat. |
+| `experimental/tabula_rasa_pilot/inspector_server.py` & `inspector_moves_lib.cpp` | PyTorch MPS live inspector server & C++ move-generation bridge for visualizing NN-only model valuations and move rankings in the StackRabbit inspector UI. |
+| `experimental/tabula_rasa_pilot/runs/l19_100l_ei1_rc_m_v2diff_w6/best_ema.pt` | **Current overall champion (`rc_m`, 979k):** **412,254 ± 4,455** `2ply_k5` (422k med, 480k p90, 62.2% TRT, **95.7% `surv90`**, **91.4% `surv99`**, 19.1 ms/mv) & **386,430 ± 3,430** 1-ply (**400.8k med**, **78.4% surv**, **58.9% TRT**, `spH18 = 0.59`). |
 | `experimental/tabula_rasa_pilot/runs/l19_100l_ei1_rc_m_v2diff/best_ema.pt` | Tied 1-ply champion (`rc_m`, 979k): **386,913 ± 3,247** 1-ply (399k med, 75.0% surv, 58.8% TRT, `spH18 = 0.99`). |
 | `experimental/tabula_rasa_pilot/runs/l19_100l_ei2_rc_l_v2diff/best_ema.pt` | Largest tested model (`rc_l`, 2.12M, zero RL): **386,675 ± 3,430** 1-ply (**79.6% surv record**, **541.2k max**), 406,434 `2ply_k5` (47.8 ms/mv — 2.5× slower than `rc_m`). |
 | `experimental/tabula_rasa_pilot/runs/l19_100l_rc_m_c0_s2/c0/latest.pt` | Pure 1-ply RL `rc_m` 40k baseline: **369,122 ± 3,919** 1-ply (73.4% surv, `spH18 = 0.87`) & **410,486 ± 4,259** `2ply_k5` (87.5% surv). |
 | `experimental/tabula_rasa_pilot/runs/l19_100l_ei1_rc_m_c0/harvest_600g.npz` | Cached 600-game (450 clean + 150 danger) exact 7-head `2ply_k5` harvest (733.7k boards, 69.4 MB) ready for instant `rc_s` or ablation experiments. |
 | `experimental/tabula_rasa_pilot/runs/l19_100l_ei2_rc_m_c0/harvest_450g.npz` | Cached Round-2 450-game (350 clean + 100 danger) exact 7-head `2ply_k5` harvest from `V2_diff_w6` (563.9k boards, 53.4 MB). |
+
+---
+
+## 10. Appendix: Exact Reproducible Commands (Champion Lineage)
+
+Every run directory also saves its complete parsed arguments automatically (`config.json`, `suite_config.json`, `warmstart_summary.json`, `harvest_*.meta.json`, `distill_summary.json`). Below are the exact verified CLI commands reconstructing the full champion lineage from Phase 0 through Phase 5 `V2_diff_w6` and Round 2 (run from repo root with `.venv_dig/bin/python3`):
+
+<details>
+<summary>Click to expand exact CLI commands for Phases 0–5</summary>
+
+```bash
+# Phase 0 — Cold-start 30-min Level 18 130L pilots (vanilla & 50% seeded)
+.venv_dig/bin/python3 experimental/tabula_rasa_pilot/train_pilot.py \
+  --run-name vanilla_s_l18_30m --model-size s --max-lines 130 --num-bins 256 \
+  --seed-frac 0.0 --duration-sec 1800 --eval-every-sec 180 --eval-games 128 --seed 1001
+
+.venv_dig/bin/python3 experimental/tabula_rasa_pilot/train_pilot.py \
+  --run-name seeded50_s_l18_30m --model-size s --max-lines 130 --num-bins 256 \
+  --seed-frac 0.5 --duration-sec 1800 --eval-every-sec 180 --eval-games 128 --seed 1001
+
+# Phase 1 — 4-arm Level 19 30L well comparison (c0, c6, c7, c9)
+.venv_dig/bin/python3 experimental/tabula_rasa_pilot/run_multi_arm.py \
+  --suite-name l19_30l_c0_c6_c7_c9 --arms c0:0,c6:6,c7:7,c9:9 --model-size s \
+  --start-level 19 --fixed-level --max-lines 30 --max-pieces 600 --eval-max-pieces 400 \
+  --num-bins 128 --scaffold-opt-steps 4000 --max-opt-steps 16000 --eval-every-opt 2000 \
+  --eval-games 128 --final-eval-games 1000 --replay-capacity 200000 --replay-ratio 2.0 \
+  --lr 3e-4 --lr-min 3e-5 --seed 1001 --eval-seed 90000000 --final-eval-seed 91000000
+
+# Phase 2 Step 1 — Horizon warm-start v2 (30L conv_row_s -> 100L conv_row_m, next_piece)
+.venv_dig/bin/python3 experimental/tabula_rasa_pilot/bootstrap_warmstart.py \
+  --suite-name l19_100l_warmstart_v2_c0_c9 \
+  --teacher-arms c0:0:experimental/tabula_rasa_pilot/runs/l19_30l_c0_c6_c7_c9/c0/latest.pt,c9:9:experimental/tabula_rasa_pilot/runs/l19_30l_c0_c6_c7_c9/c9/latest.pt \
+  --target-model-size m --value-mode next_piece --start-level 19 --fixed-level \
+  --max-lines 100 --num-bins 160 --rollout-games 2560 --train-steps 3500 \
+  --distill-decisions 24000 --distill-batch-decisions 20 --distill-weight 1.5 \
+  --distill-temp-teacher 0.08 --distill-temp-student 0.12 --lr 3e-4 --lr-min 3e-5 \
+  --eval-games 128 --seed 2001 --eval-seed 90000000
+
+# Phase 2 Step 2 — Stage 1 1-ply RL (28k opt/arm, conv_row_m c0 & c9)
+.venv_dig/bin/python3 experimental/tabula_rasa_pilot/run_multi_arm.py \
+  --suite-name l19_100l_s1_m_c0_c9 --arms c0:0,c9:9 --model-size m --value-mode next_piece \
+  --init-ckpts c0:experimental/tabula_rasa_pilot/runs/l19_100l_warmstart_v2_c0_c9/c0/init_warmstart.pt,c9:experimental/tabula_rasa_pilot/runs/l19_100l_warmstart_v2_c0_c9/c9/init_warmstart.pt \
+  --start-level 19 --fixed-level --max-lines 100 --num-bins 160 --scaffold-opt-steps 0 \
+  --max-opt-steps 28000 --eval-every-opt 4000 --eval-games 128 --skip-final-shootout \
+  --late-temp-scale 0.4 --replay-capacity 400000 --replay-ratio 3.0 \
+  --lr 2.5e-4 --lr-min 2.5e-5 --max-infer-batch 6144 --seed 3001 --eval-seed 90000000
+
+# Phase 4 Step C — S1b continuation (+20k opt/arm -> 48k total, conv_row_m c0 & c9)
+.venv_dig/bin/python3 experimental/tabula_rasa_pilot/run_multi_arm.py \
+  --suite-name l19_100l_s1b_m_c0_c9 --arms c0:0,c9:9 --model-size m --value-mode next_piece \
+  --init-ckpts c0:experimental/tabula_rasa_pilot/runs/l19_100l_s1_m_c0_c9/c0/latest.pt,c9:experimental/tabula_rasa_pilot/runs/l19_100l_s1_m_c0_c9/c9/latest.pt \
+  --start-level 19 --fixed-level --max-lines 100 --num-bins 160 --scaffold-opt-steps 0 \
+  --max-opt-steps 20000 --eval-every-opt 4000 --eval-games 200 --final-eval-games 500 \
+  --late-temp-scale 0.35 --min-tau 0.02 --max-tau 0.30 --replay-capacity 600000 \
+  --replay-ratio 3.0 --lr 1.2e-4 --lr-min 1.5e-5 --max-infer-batch 6144 \
+  --seed 5001 --eval-seed 90000000 --final-eval-seed 91000000
+
+# Phase 5 Step 2 — Cold warm-start rc_m c0 from S1b c0
+.venv_dig/bin/python3 experimental/tabula_rasa_pilot/bootstrap_warmstart.py \
+  --suite-name l19_100l_ws_rc_m_c0 \
+  --teacher-arms c0:0:experimental/tabula_rasa_pilot/runs/l19_100l_s1b_m_c0_c9/c0/latest.pt \
+  --target-model-size rc_m --value-mode next_piece --start-level 19 --fixed-level \
+  --max-lines 100 --num-bins 160 --rollout-games 2560 --train-steps 4000 \
+  --mc-weight 1.0 --distill-decisions 32000 --distill-batch-decisions 20 \
+  --distill-weight 2.0 --distill-temp-teacher 0.06 --distill-temp-student 0.06 \
+  --lr 3e-4 --lr-min 3e-5 --eval-games 200 --seed 6001 --eval-seed 90000000
+
+# Phase 5 Step 3 — 40k 1-ply RL on rc_m c0 (20k + 20k continuation)
+.venv_dig/bin/python3 experimental/tabula_rasa_pilot/run_multi_arm.py \
+  --suite-name l19_100l_rc_m_c0 --arms c0:0 --model-size rc_m --value-mode next_piece \
+  --init-ckpts c0:experimental/tabula_rasa_pilot/runs/l19_100l_ws_rc_m_c0/c0/init_warmstart.pt \
+  --start-level 19 --fixed-level --max-lines 100 --num-bins 160 --scaffold-opt-steps 0 \
+  --max-opt-steps 20000 --eval-every-opt 4000 --eval-games 200 --final-eval-games 500 \
+  --late-temp-scale 0.35 --min-tau 0.02 --max-tau 0.35 --replay-capacity 600000 \
+  --replay-ratio 3.0 --lr 2e-4 --lr-min 2e-5 --max-infer-batch 6144 \
+  --seed 7001 --eval-seed 90000000 --final-eval-seed 91000000
+
+.venv_dig/bin/python3 experimental/tabula_rasa_pilot/run_multi_arm.py \
+  --suite-name l19_100l_rc_m_c0_s2 --arms c0:0 --model-size rc_m --value-mode next_piece \
+  --init-ckpts c0:experimental/tabula_rasa_pilot/runs/l19_100l_rc_m_c0/c0/latest.pt \
+  --start-level 19 --fixed-level --max-lines 100 --num-bins 160 --scaffold-opt-steps 0 \
+  --max-opt-steps 20000 --eval-every-opt 4000 --eval-games 200 --final-eval-games 500 \
+  --late-temp-scale 0.35 --min-tau 0.02 --max-tau 0.30 --replay-capacity 600000 \
+  --replay-ratio 3.0 --lr 1.2e-4 --lr-min 1.5e-5 --max-infer-batch 6144 \
+  --seed 8001 --eval-seed 90000000 --final-eval-seed 91000000
+
+# Phase 5 Step 4 — R1 600g exact 7-head 2-ply harvest + Champion V2_diff_w6 distillation
+.venv_dig/bin/python3 experimental/tabula_rasa_pilot/harvest_2ply_7head.py \
+  --teacher-ckpt experimental/tabula_rasa_pilot/runs/l19_100l_rc_m_c0_s2/c0/latest.pt \
+  --teacher-model-size rc_m --weights-kind ema \
+  --out-path experimental/tabula_rasa_pilot/runs/l19_100l_ei1_rc_m_c0/harvest_600g.npz \
+  --clean-games 450 --danger-games 150 --batch-games 150 --k1 5 \
+  --start-level 19 --fixed-level --max-lines 100 --num-bins 160 \
+  --max-infer-batch 6144 --max-parents-chunk 1024 --seed 120001
+
+.venv_dig/bin/python3 experimental/tabula_rasa_pilot/distill_2ply.py \
+  --run-name l19_100l_ei1_rc_m_v2diff_w6 \
+  --harvest-path experimental/tabula_rasa_pilot/runs/l19_100l_ei1_rc_m_c0/harvest_600g.npz \
+  --model-size rc_m --init-ckpt experimental/tabula_rasa_pilot/runs/l19_100l_rc_m_c0_s2/c0/latest.pt \
+  --epochs 6 --batch-size 512 --k-pad 5 --mc-weight 0.0 --diff-weight 6.0 --diff-delta 0.05 \
+  --lr 1e-4 --lr-min 1e-5 --warmup-steps 200 --eval-games 500 --eval-seed 91000000 \
+  --eval-best-only --seed 2029
+
+# Phase 5 Step 7 — R2 450g harvest from V2_diff_w6 + R2 rc_m & rc_l distillation
+.venv_dig/bin/python3 experimental/tabula_rasa_pilot/harvest_2ply_7head.py \
+  --teacher-ckpt experimental/tabula_rasa_pilot/runs/l19_100l_ei1_rc_m_v2diff_w6/best_ema.pt \
+  --teacher-model-size rc_m --weights-kind ema \
+  --out-path experimental/tabula_rasa_pilot/runs/l19_100l_ei2_rc_m_c0/harvest_450g.npz \
+  --clean-games 350 --danger-games 100 --batch-games 150 --k1 5 \
+  --start-level 19 --fixed-level --max-lines 100 --num-bins 160 \
+  --max-infer-batch 6144 --max-parents-chunk 1024 --seed 220001
+
+.venv_dig/bin/python3 experimental/tabula_rasa_pilot/distill_2ply.py \
+  --run-name l19_100l_ei2_rc_m_v2diff \
+  --harvest-path experimental/tabula_rasa_pilot/runs/l19_100l_ei2_rc_m_c0/harvest_450g.npz \
+  --model-size rc_m --init-ckpt experimental/tabula_rasa_pilot/runs/l19_100l_ei1_rc_m_v2diff_w6/best_ema.pt \
+  --epochs 5 --batch-size 512 --k-pad 5 --mc-weight 0.0 --diff-weight 3.0 --diff-delta 0.05 \
+  --lr 6e-5 --lr-min 8e-6 --warmup-steps 150 --eval-games 500 --eval-seed 91000000 \
+  --eval-best-only --seed 3026
+```
+
+</details>
