@@ -178,11 +178,14 @@
 <body>
 
 <header>
-  <h1>20×10 DAS Tablebase + NNUE Inspector</h1>
+  <h1 id="headerTitle">20×10 DAS Tablebase + NNUE Inspector</h1>
   <select id="selPlayMode" title="Switch active play mode (NB vs NNB)" style="display:none;font-weight:700;">
     <option value="nb">Next-Box (NB)</option>
     <option value="nnb">No-Next-Box (NNB)</option>
   </select>
+  <select id="selNnModel" title="Active playing model (A)" style="display:none;font-weight:700;"></select>
+  <button id="btnSwapModels" title="Swap active (A) and compare (B) models" style="display:none;">A↔B</button>
+  <select id="selNnCompare" title="Comparison model (B)" style="display:none;"></select>
   <span id="pillTb" class="pill">TB: loading...</span>
   <span id="pillTbL19" class="pill" style="display:none">L19 TB: —</span>
   <span id="pillNn" class="pill">NN: loading...</span>
@@ -229,7 +232,7 @@
           <div class="side-stat-row"><span class="side-stat-k">Regime</span><span id="sideRegime" class="side-stat-v">L18</span></div>
           <div class="side-stat-row" id="sideDasRow"><span class="side-stat-k">DAS</span><span id="sideDas" class="side-stat-v">16</span></div>
           <div class="side-stat-row"><span class="side-stat-k">Pieces</span><span id="sidePieces" class="side-stat-v">0</span></div>
-          <div class="side-stat-row"><span class="side-stat-k">TB Hit</span><span id="sideHit" class="side-stat-v">—</span></div>
+          <div class="side-stat-row" id="sideHitRow"><span class="side-stat-k">TB Hit</span><span id="sideHit" class="side-stat-v">—</span></div>
         </div>
       </div>
     </div>
@@ -257,6 +260,7 @@
       </div>
       <div class="btn-row">
         <button id="btnNewGame" style="flex:1">New Game</button>
+        <button id="btnReplaySeed" style="display:none;flex:1" title="Restart from empty board with the exact same piece seed">Replay Seed</button>
         <button id="btnClear" class="danger" style="flex:1">Clear Board</button>
       </div>
       <div class="btn-row">
@@ -291,6 +295,12 @@
           <span>Pause Autoplay at 230 lines (Killscreen)</span>
         </label>
       </div>
+      <div id="rowStop100" class="btn-row" style="display:none;margin-top:6px;">
+        <label class="inline">
+          <input id="chkStop100" type="checkbox" checked>
+          <span id="lblStop100">Pause Autoplay at 100 lines</span>
+        </label>
+      </div>
       <div id="rowShowPhantom" class="btn-row" style="margin-top:4px;">
         <label class="inline">
           <input id="chkShowPhantom" type="checkbox" checked>
@@ -301,8 +311,19 @@
       <hr class="divider">
 
       <div class="controls-grid" style="margin-top:0;">
-        <label>Out Margin
+        <label id="lblMargin">Out Margin
           <input id="inpMargin" type="number" step="0.05" min="0" value="0.15">
+        </label>
+        <label id="lblNnSearch" style="display:none">Search Depth
+          <select id="selNnSearch">
+            <option value="1ply" selected>1-ply (fast)</option>
+            <option value="2ply_k5">2-ply (k1=5)</option>
+            <option value="2ply_full">2-ply (full)</option>
+            <option value="3ply_sel_k2">3-ply (sel k2=2)</option>
+          </select>
+        </label>
+        <label id="lblNnSeed" style="display:none">Piece Seed
+          <input id="inpNnSeed" type="number" step="1" value="91000000">
         </label>
         <label id="lblPly">Out Ply
           <select id="selPly">
@@ -361,7 +382,7 @@
         <div id="expectedSummary" class="meta-line" style="margin:8px 0;">E[V_tb]=— | E[V_nn]=— | Err=—</div>
         <table>
           <thead>
-            <tr><th id="thValPiece">Piece</th><th>V_tb</th><th>V_nn</th><th>Err</th><th id="thValDiff">Diff</th></tr>
+            <tr><th id="thValPiece">Piece</th><th id="thValTb">V_tb</th><th id="thValNn">V_nn</th><th id="thValErr">Err</th><th id="thValDiff">Diff</th></tr>
           </thead>
           <tbody id="valTableBody"></tbody>
         </table>
@@ -379,8 +400,8 @@
             <th>Move</th>
             <th>LC</th>
             <th id="thDas" style="display:none">DAS'</th>
-            <th>TB Q</th>
-            <th>Hybrid Q</th>
+            <th id="thTb">TB Q</th>
+            <th id="thHyb">Hybrid Q</th>
             <th id="thNn2">NN 2p Q</th>
             <th id="thNn1">NN 1p Q</th>
             <th id="thEval">eval.cpp</th>
@@ -438,8 +459,13 @@ let lastPlay = null; // { piece, rot, x, y, lc }
 let serverInfo = {
   dualRegime: false, isRt: false, defaultRt: 0, level: 19, dasBuckets: 1,
   defaultPlayMode: 'nb', nbLoaded: false, nnbLoaded: false, nnb: null,
+  nnOnly: false, models: [], defaultModel: '', defaultCompareModel: '', maxLines: 100,
 };
 let activePlayMode = 'nb';
+let activeNnModel = '';
+let activeNnCompare = '';
+let gameSeed = 91000000;
+let rngState = 91000000 >>> 0;
 let previewMove = null;
 let lastMoves = [];
 let lastMoveMeta = null;
@@ -453,6 +479,25 @@ let serverRngMode = 'nes';
 
 function isNnbMode() {
   return activePlayMode === 'nnb';
+}
+function isNnOnlyMode() {
+  return Boolean(serverInfo && serverInfo.nnOnly);
+}
+function getNnModelMeta(id) {
+  if (!serverInfo || !Array.isArray(serverInfo.models)) return null;
+  return serverInfo.models.find(m => m.id === id) || null;
+}
+function nextSeededRand() {
+  rngState = (rngState + 0x6D2B79F5) >>> 0;
+  let t = Math.imul(rngState ^ (rngState >>> 15), 1 | rngState);
+  t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+  return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+}
+function nnOnlyQuerySuffix() {
+  if (!isNnOnlyMode()) return '';
+  const sm = document.getElementById('selNnSearch').value || '1ply';
+  const cmp = activeNnCompare || 'none';
+  return `&model=${encodeURIComponent(activeNnModel)}&compareModel=${encodeURIComponent(cmp)}&searchMode=${encodeURIComponent(sm)}`;
 }
 
 const canvas = document.getElementById('boardCanvas');
@@ -524,6 +569,23 @@ function updateHeaderPills() {
   const pNn = document.getElementById('pillNn');
   const pMeta = document.getElementById('pillMeta');
 
+  if (isNnOnlyMode()) {
+    const mA = getNnModelMeta(activeNnModel);
+    const mB = getNnModelMeta(activeNnCompare);
+    const sm = document.getElementById('selNnSearch').value || '1ply';
+    pTb19.style.display = 'none';
+    pTb.textContent = mA
+      ? `A: ${mA.shortLabel} (${mA.modelSize}, ${(mA.params / 1e3).toFixed(0)}k)`
+      : 'A: —';
+    pTb.className = 'pill on';
+    pNn.textContent = mB
+      ? `B: ${mB.shortLabel} (${mB.modelSize})`
+      : 'B: none';
+    pNn.className = 'pill' + (mB ? ' l19' : '');
+    pMeta.textContent = `L${mA ? mA.startLevel : gameLevel} ${mA ? mA.maxLines : 100}L NNB | ${sm} | ${d.device || 'cpu'}`;
+    return;
+  }
+
   if (isNnbMode()) {
     const nnb = d.nnb || {};
     pTb19.style.display = 'none';
@@ -575,8 +637,23 @@ function updateHeaderPills() {
 
 function syncPlayModeUi() {
   const nnb = isNnbMode();
+  const nnOnly = isNnOnlyMode();
   const nextCard = document.getElementById('nextBoxCard');
   nextCard.style.opacity = nnb ? '0.25' : '1';
+  document.getElementById('headerTitle').textContent = nnOnly
+    ? '20×10 NN-Only RL Inspector'
+    : '20×10 DAS Tablebase + NNUE Inspector';
+  document.getElementById('selNnModel').style.display = nnOnly ? '' : 'none';
+  document.getElementById('btnSwapModels').style.display = nnOnly ? '' : 'none';
+  document.getElementById('selNnCompare').style.display = nnOnly ? '' : 'none';
+  document.getElementById('btnReplaySeed').style.display = nnOnly ? '' : 'none';
+  document.getElementById('rowStop100').style.display = nnOnly ? '' : 'none';
+  document.getElementById('lblNnSearch').style.display = nnOnly ? '' : 'none';
+  document.getElementById('lblNnSeed').style.display = nnOnly ? '' : 'none';
+  document.getElementById('lblMargin').style.display = nnOnly ? 'none' : '';
+  document.getElementById('sideHitRow').style.display = nnOnly ? 'none' : '';
+  document.getElementById('btnStepHyb').textContent = nnOnly ? 'Play Move (A)' : 'Play Hybrid';
+  document.getElementById('btnReload').textContent = nnOnly ? 'Reload Models' : 'Reload TB/NN';
   document.getElementById('nextBoxLabel').textContent = nnb ? 'NONE' : 'NEXT';
   document.getElementById('nextPieceSection').style.display = nnb ? 'none' : '';
   document.getElementById('rowStop230').style.display = nnb ? 'none' : '';
@@ -585,16 +662,58 @@ function syncPlayModeUi() {
   document.getElementById('lblPly').style.display = nnb ? 'none' : '';
   document.getElementById('lblRt').style.display = (!nnb && serverInfo.isRt) ? '' : 'none';
   document.getElementById('lblDas').style.display = (!nnb && serverInfo.isRt) ? '' : 'none';
-  document.getElementById('lblNnbPly2').style.display = nnb ? '' : 'none';
-  document.getElementById('lblNnbPly3').style.display = nnb ? '' : 'none';
+  document.getElementById('lblNnbPly2').style.display = (nnb && !nnOnly) ? '' : 'none';
+  document.getElementById('lblNnbPly3').style.display = (nnb && !nnOnly) ? '' : 'none';
   document.getElementById('thDas').style.display = (!nnb && serverInfo.isRt) ? '' : 'none';
   document.getElementById('thNn2').style.display = nnb ? 'none' : '';
-  document.getElementById('thEval').textContent = nnb ? 'eval1ply' : 'eval.cpp';
-  document.getElementById('thValPiece').textContent = nnb ? 'Prev' : 'Piece';
-  document.getElementById('thValDiff').textContent = nnb ? 'Diff (cur)' : 'Diff';
-  document.getElementById('hoverLegend').innerHTML = nnb
-    ? 'Hover a move to preview (<span style="color:#58a6ff;">cyan</span> = placement). Click to play.'
-    : 'Hover a move to preview (<span style="color:#58a6ff;">cyan</span> = 1st piece, <span style="color:#d2a8ff;">purple</span> = Hybrid 2nd, <span style="color:#f0b942;">amber</span> = eval.cpp 2nd). Click to play.';
+
+  if (nnOnly) {
+    const mA = getNnModelMeta(activeNnModel);
+    const mB = getNnModelMeta(activeNnCompare);
+    const aLbl = mA ? mA.shortLabel : 'Model A';
+    const bLbl = mB ? mB.shortLabel : 'Model B';
+    const sm = document.getElementById('selNnSearch').value || '1ply';
+    const isDeep = sm !== '1ply';
+    document.getElementById('thTb').style.display = isDeep ? '' : 'none';
+    document.getElementById('thTb').textContent = `${aLbl} ${sm}`;
+    document.getElementById('thHyb').textContent = isDeep ? `${aLbl} 1p` : `${aLbl} Q`;
+    document.getElementById('thNn1').textContent = mB ? `${bLbl} Q` : 'B Q';
+    document.getElementById('thNn1').style.display = mB ? '' : 'none';
+    document.getElementById('thEval').textContent = 'A − B';
+    document.getElementById('thEval').style.display = mB ? '' : 'none';
+    document.getElementById('thValPiece').textContent = 'Next';
+    document.getElementById('thValTb').textContent = mB ? bLbl : 'B';
+    document.getElementById('thValNn').textContent = aLbl;
+    document.getElementById('thValErr').textContent = 'A − B';
+    document.getElementById('thValDiff').textContent = 'NES Δ';
+    document.getElementById('lblStop100').textContent = `Pause Autoplay at ${mA ? mA.maxLines : 100} lines`;
+    document.getElementById('hoverLegend').innerHTML = mB
+      ? `Board: <span style="color:#58a6ff;">cyan</span> = ${aLbl}, <span style="color:#bc8cff;">dashed purple</span> = ${bLbl} (when different). Hover a row to preview, click to play.`
+      : 'Hover a move to preview (<span style="color:#58a6ff;">cyan</span> = placement). Click to play.';
+    const selDis = document.getElementById('selDisagreeMode');
+    if (selDis.dataset.nnOnly !== '1') {
+      selDis.dataset.nnOnly = '1';
+      selDis.innerHTML =
+        '<option value="a-vs-b">Model A vs Model B</option>' +
+        '<option value="1ply-vs-2ply">1-ply vs 2-ply (Model A)</option>';
+    }
+  } else {
+    document.getElementById('thTb').style.display = '';
+    document.getElementById('thTb').textContent = 'TB Q';
+    document.getElementById('thHyb').textContent = 'Hybrid Q';
+    document.getElementById('thNn1').style.display = '';
+    document.getElementById('thNn1').textContent = 'NN 1p Q';
+    document.getElementById('thEval').style.display = '';
+    document.getElementById('thEval').textContent = nnb ? 'eval1ply' : 'eval.cpp';
+    document.getElementById('thValPiece').textContent = nnb ? 'Prev' : 'Piece';
+    document.getElementById('thValTb').textContent = 'V_tb';
+    document.getElementById('thValNn').textContent = 'V_nn';
+    document.getElementById('thValErr').textContent = 'Err';
+    document.getElementById('thValDiff').textContent = nnb ? 'Diff (cur)' : 'Diff';
+    document.getElementById('hoverLegend').innerHTML = nnb
+      ? 'Hover a move to preview (<span style="color:#58a6ff;">cyan</span> = placement). Click to play.'
+      : 'Hover a move to preview (<span style="color:#58a6ff;">cyan</span> = 1st piece, <span style="color:#d2a8ff;">purple</span> = Hybrid 2nd, <span style="color:#f0b942;">amber</span> = eval.cpp 2nd). Click to play.';
+  }
   if (nnb) {
     const pCanvas = document.getElementById('nextPieceCanvas');
     pCanvas.getContext('2d').clearRect(0, 0, pCanvas.width, pCanvas.height);
@@ -623,8 +742,9 @@ function updateHud() {
   const scoreEl = document.getElementById('hudScore');
   scoreEl.textContent = gameScore.toLocaleString();
   scoreEl.className = 'hud-val ' + (gameScore >= 999999 ? 'maxout' : 'score');
+  const maxL = isNnOnlyMode() ? ((getNnModelMeta(activeNnModel) && getNnModelMeta(activeNnModel).maxLines) || serverInfo.maxLines || 100) : 230;
   document.getElementById('hudLines').textContent =
-    (!isNnbMode() && serverInfo.dualRegime) ? `${gameLines}/230` : String(gameLines);
+    isNnOnlyMode() ? `${gameLines}/${maxL}` : ((!isNnbMode() && serverInfo.dualRegime) ? `${gameLines}/230` : String(gameLines));
   document.getElementById('hudLevel').textContent = String(gameLevel);
   document.getElementById('hudTrt').textContent =
     gameLines > 0 ? `${(400 * gameTetrises / gameLines).toFixed(1)}%` : '—';
@@ -746,12 +866,14 @@ function restoreHistoryAt(idx) {
 }
 
 function sampleNesOpening() {
-  return Math.floor(Math.random() * 7);
+  const u = isNnOnlyMode() ? nextSeededRand() : Math.random();
+  return Math.floor(u * 7);
 }
 function sampleNesNext(prev) {
-  if (serverRngMode === 'uniform') return Math.floor(Math.random() * 7);
+  const u = isNnOnlyMode() ? nextSeededRand() : Math.random();
+  if (serverRngMode === 'uniform') return Math.floor(u * 7);
   const row = NES_W[prev];
-  let r = Math.floor(Math.random() * 64);
+  let r = Math.floor(u * 64);
   for (let i = 0; i < 7; i++) {
     if (r < row[i]) return i;
     r -= row[i];
@@ -1046,13 +1168,15 @@ function drawBoard() {
   const isHoverPreview = Boolean(previewMove);
 
   // Draw the current settled board uniformly.
+  const mA = isNnOnlyMode() ? getNnModelMeta(activeNnModel) : null;
+  const wellCol = (mA && mA.targetWell >= 0 && mA.targetWell < 10) ? mA.targetWell : 9;
   const baseSrc = isHoverPreview ? strToBoard(previewMove.afterBoard) : board;
   for (let r = 0; r < 20; r++) {
     for (let c = 0; c < 10; c++) {
       const idx = r * 10 + c;
       const filled = baseSrc[idx] === 1;
       const origFilled = board[idx] === 1;
-      ctx2d.fillStyle = (c === 9) ? '#11161f' : '#0b0f16';
+      ctx2d.fillStyle = (c === wellCol) ? '#111824' : '#0b0f16';
       ctx2d.fillRect(c * CELL, r * CELL, CELL, CELL);
       if (filled) {
         if (isHoverPreview && !origFilled) {
@@ -1081,6 +1205,25 @@ function drawBoard() {
       ctx2d.strokeRect(c * CELL + 1.5, r * CELL + 1.5, CELL - 3, CELL - 3);
     }
     ctx2d.restore();
+  }
+
+  // In NN-only comparison mode, when paused & not hovering, also draw Model B's preferred
+  // placement in dashed purple whenever B disagrees with A.
+  if (isNnOnlyMode() && isPaused && !isHoverPreview) {
+    const cmpBest = lastMoves.find(m => m.isCompareBest);
+    if (cmpBest && cmpBest !== hybBest && Array.isArray(cmpBest.cells)) {
+      ctx2d.save();
+      for (const [r, c] of cmpBest.cells) {
+        if (r < 0 || r >= 20 || c < 0 || c >= 10) continue;
+        ctx2d.fillStyle = 'rgba(188, 140, 255, 0.28)';
+        ctx2d.fillRect(c * CELL + 2, r * CELL + 2, CELL - 4, CELL - 4);
+        ctx2d.strokeStyle = '#bc8cff';
+        ctx2d.lineWidth = 2;
+        ctx2d.setLineDash([4, 3]);
+        ctx2d.strokeRect(c * CELL + 2, r * CELL + 2, CELL - 4, CELL - 4);
+      }
+      ctx2d.restore();
+    }
   }
 
   // Overlay the reaction-time phantom ghost and (when paused) alternate next-piece branches.
@@ -1177,6 +1320,29 @@ async function fetchPing(applyDefaults = false) {
     const res = await fetch('/ping');
     const d = await res.json();
     serverInfo = d;
+    if (d.nnOnly && Array.isArray(d.models)) {
+      const selA = document.getElementById('selNnModel');
+      const selB = document.getElementById('selNnCompare');
+      const prevA = activeNnModel || d.defaultModel;
+      const prevB = applyDefaults ? (d.defaultCompareModel || '') : activeNnCompare;
+      selA.innerHTML = '';
+      selB.innerHTML = '<option value="">Compare: None</option>';
+      d.models.forEach((m) => {
+        const o1 = document.createElement('option');
+        o1.value = m.id;
+        o1.textContent = `A: ${m.label}`;
+        selA.appendChild(o1);
+        const o2 = document.createElement('option');
+        o2.value = m.id;
+        o2.textContent = `B: ${m.label}`;
+        selB.appendChild(o2);
+      });
+      activeNnModel = d.models.some(m => m.id === prevA) ? prevA : (d.defaultModel || (d.models[0] ? d.models[0].id : ''));
+      activeNnCompare = d.models.some(m => m.id === prevB) ? prevB : '';
+      selA.value = activeNnModel;
+      selB.value = activeNnCompare;
+    }
+
     if (applyDefaults) {
       activePlayMode = d.defaultPlayMode === 'nnb' ? 'nnb' : 'nb';
     }
@@ -1225,6 +1391,29 @@ async function fetchPing(applyDefaults = false) {
       selP3.value = p3Str;
     }
 
+    if (d.nnOnly && Array.isArray(d.models)) {
+      const selA = document.getElementById('selNnModel');
+      const selB = document.getElementById('selNnCompare');
+      const prevA = activeNnModel || d.defaultModel;
+      const prevB = applyDefaults ? (d.defaultCompareModel || '') : activeNnCompare;
+      selA.innerHTML = '';
+      selB.innerHTML = '<option value="">Compare: None</option>';
+      d.models.forEach((m) => {
+        const o1 = document.createElement('option');
+        o1.value = m.id;
+        o1.textContent = `A: ${m.label}`;
+        selA.appendChild(o1);
+        const o2 = document.createElement('option');
+        o2.value = m.id;
+        o2.textContent = `B: ${m.label}`;
+        selB.appendChild(o2);
+      });
+      activeNnModel = d.models.some(m => m.id === prevA) ? prevA : (d.defaultModel || (d.models[0] ? d.models[0].id : ''));
+      activeNnCompare = d.models.some(m => m.id === prevB) ? prevB : '';
+      selA.value = activeNnModel;
+      selB.value = activeNnCompare;
+    }
+
     if (applyDefaults) {
       if (isNnbMode() && d.nnb) {
         gameLevel = d.nnb.level || 19;
@@ -1264,7 +1453,7 @@ async function refreshAll(fastMode = false) {
   const qLines = queryLinesForApi();
   const nnb = isNnbMode();
   const qCommon = nnb
-    ? `playMode=nnb&board=${bStr}&margin=${encodeURIComponent(margin)}&level=${qLvl}${nnbSearchQuerySuffix()}`
+    ? `playMode=nnb&board=${bStr}&margin=${encodeURIComponent(margin)}&level=${qLvl}${isNnOnlyMode() ? nnOnlyQuerySuffix() : nnbSearchQuerySuffix()}`
     : `playMode=nb&board=${bStr}&next=${nextPiece}&margin=${encodeURIComponent(margin)}&ply=${ply}&level=${qLvl}&das=${gameDas}&rt=${rt}`;
   const wantSummary = document.getElementById('nbValuesDetails').open ? 1 : 0;
   const movesUrl = `/moves?${qCommon}&piece=${curPiece}&lines=${qLines}&fast=${fastMode ? 1 : 0}`;
@@ -1278,7 +1467,7 @@ async function refreshAll(fastMode = false) {
       mvData = await movesRes.json();
     } else {
       const [infoRes, movesRes] = await Promise.all([
-        fetch(`/state-info?${qCommon}&lines=${qLines}&summary=${wantSummary}`),
+        fetch(`/state-info?${qCommon}&piece=${curPiece}&lines=${qLines}&summary=${wantSummary}`),
         fetch(movesUrl),
       ]);
       if (mySeq !== reqSeq) return false;
@@ -1292,21 +1481,38 @@ async function refreshAll(fastMode = false) {
     if (info) {
       const infoFh = !!info.isFh;
       const infoNnb = info.playMode === 'nnb';
+      const infoNnOnly = !!info.nnOnly;
       const dasTxt = info.isRt ? ` | DAS=${info.das}(b${info.dasBucket})` : '';
-      document.getElementById('boardStats').textContent =
-        `MaxH=${info.maxHeight} | Holes=${info.holes} | K16=${info.fitsKey ? 'yes' : 'no'} | In TB=${info.inTablebase ? 'YES' : 'OUT'}${dasTxt}`;
+      document.getElementById('boardStats').textContent = infoNnOnly
+        ? `MaxH=${info.maxHeight} | Holes=${info.holes} | Seed=${gameSeed}`
+        : `MaxH=${info.maxHeight} | Holes=${info.holes} | K16=${info.fitsKey ? 'yes' : 'no'} | In TB=${info.inTablebase ? 'YES' : 'OUT'}${dasTxt}`;
       const regNote = infoFh
         ? ` [${info.activeRegime} · NES pts]`
         : ((info.transBlendAlpha > 0) ? ` [L18→L19 (${Math.round(info.transBlendAlpha * 100)}%)]` : '');
-      document.getElementById('nbValuesSummary').textContent = infoNnb
-        ? `Post-Lock Values V(b, prev) [${info.activeRegime}]`
-        : ((info.isRt ? `Next-Box Values V_RT(b, c, b${info.dasBucket})` : 'Next-Box Values V(b, c)') + regNote);
-      document.getElementById('expectedSummary').textContent =
-        `E[V_tb]=${fmtVal(info.expectedTb, infoFh, 4)} | E[V_nn]=${fmtVal(info.expectedNn, infoFh, 4)} | Err=${fmtVal(info.expectedErr, infoFh, 4)}`;
+      document.getElementById('nbValuesSummary').textContent = infoNnOnly
+        ? `Next-Piece Values V(b, next) [Teq · ${info.modelShortLabel || 'A'}${info.compareModelShortLabel ? ' vs ' + info.compareModelShortLabel : ''}]`
+        : (infoNnb
+          ? `Post-Lock Values V(b, prev) [${info.activeRegime}]`
+          : ((info.isRt ? `Next-Box Values V_RT(b, c, b${info.dasBucket})` : 'Next-Box Values V(b, c)') + regNote));
+      if (infoNnOnly) {
+        const su = Number(info.scoreUnit) || 24000;
+        const aLbl = info.modelShortLabel || 'A';
+        const bLbl = info.compareModelShortLabel || 'B';
+        const aPts = info.expectedNn !== null ? Math.round(info.expectedNn * su).toLocaleString() : '—';
+        const bPart = (info.expectedCompare !== null && info.expectedCompare !== undefined)
+          ? ` | E[${bLbl}]=${fmt(info.expectedCompare, 3)} (${Math.round(info.expectedCompare * su).toLocaleString()}) | Δ=${info.expectedErr >= 0 ? '+' : ''}${fmt(info.expectedErr, 3)}`
+          : '';
+        document.getElementById('expectedSummary').textContent =
+          `E[${aLbl}]=${fmt(info.expectedNn, 3)} (${aPts} pts)${bPart}`;
+      } else {
+        document.getElementById('expectedSummary').textContent =
+          `E[V_tb]=${fmtVal(info.expectedTb, infoFh, 4)} | E[V_nn]=${fmtVal(info.expectedNn, infoFh, 4)} | Err=${fmtVal(info.expectedErr, infoFh, 4)}`;
+      }
 
       const vtBody = document.getElementById('valTableBody');
       vtBody.innerHTML = '';
       const okThresh = infoFh ? 2500 : 0.15;
+      const su = Number(info.scoreUnit) || 24000;
       for (let c = 0; c < 7; c++) {
         const tbV = info.tbValues ? info.tbValues[c] : null;
         const nnV = info.nnValues ? info.nnValues[c] : null;
@@ -1319,7 +1525,10 @@ async function refreshAll(fastMode = false) {
         const tr = document.createElement('tr');
         tr.style.cursor = 'pointer';
         if (c === curPiece) tr.style.background = '#1e2736';
-        tr.innerHTML = `<td><b>${PIECES[c]}</b></td><td>${fmtVal(tbV, infoFh, 3)}</td><td>${fmtVal(nnV, infoFh, 3)}</td><td class="${errCls}">${err === null ? '—' : (err >= 0 ? '+' : '') + fmtVal(err, infoFh, 3)}</td><td>${badges.join('')}</td>`;
+        const lastCol = infoNnOnly
+          ? (err === null ? '—' : `${err >= 0 ? '+' : ''}${Math.round(err * su).toLocaleString()}`)
+          : badges.join('');
+        tr.innerHTML = `<td><b>${PIECES[c]}</b></td><td>${fmtVal(tbV, infoFh, 3)}</td><td>${fmtVal(nnV, infoFh, 3)}</td><td class="${errCls}">${err === null ? '—' : (err >= 0 ? '+' : '') + fmtVal(err, infoFh, 3)}</td><td>${lastCol}</td>`;
         tr.onclick = () => {
           stopAutoplay(false);
           curPiece = c;
@@ -1331,8 +1540,9 @@ async function refreshAll(fastMode = false) {
       }
     } else if (mvData.boardMaxHeight !== undefined) {
       const dasTxt = mvData.isRt ? ` | DAS=${mvData.das}(b${mvData.dasBucket})` : '';
-      document.getElementById('boardStats').textContent =
-        `MaxH=${mvData.boardMaxHeight} | Holes=${mvData.boardHoles} | K16=${mvData.boardFitsKey ? 'yes' : 'no'} | In TB=${mvData.boardInTb ? 'YES' : 'OUT'}${dasTxt}`;
+      document.getElementById('boardStats').textContent = mvData.nnOnly
+        ? `MaxH=${mvData.boardMaxHeight} | Holes=${mvData.boardHoles} | Seed=${gameSeed}`
+        : `MaxH=${mvData.boardMaxHeight} | Holes=${mvData.boardHoles} | K16=${mvData.boardFitsKey ? 'yes' : 'no'} | In TB=${mvData.boardInTb ? 'YES' : 'OUT'}${dasTxt}`;
     }
 
     lastMoveMeta = mvData;
@@ -1347,7 +1557,12 @@ async function refreshAll(fastMode = false) {
       return b.hybridQ - a.hybridQ;
     });
 
-    if (mvData.playMode === 'nnb') {
+    if (mvData.nnOnly) {
+      const msTxt = mvData.elapsedMs !== undefined ? ` · ${mvData.elapsedMs}ms` : '';
+      const cmpTxt = mvData.compareModelShortLabel ? ` vs ${mvData.compareModelShortLabel}` : '';
+      document.getElementById('movesHeader').textContent =
+        `Legal Moves (${lastMoves.length}) — ${PIECES[curPiece]} [${mvData.modelShortLabel}${cmpTxt} · ${mvData.searchMode}${msTxt}]`;
+    } else if (mvData.playMode === 'nnb') {
       let stageLbl = mvData.allOut ? 'allOut' : '1-ply';
       if (mvData.usedPly3) {
         stageLbl = `allOut 3-ply ${mvData.allOutPly3BeamK1}x${mvData.allOutPly3BeamK2}${mvData.ply3HasTbBranch ? ' [TB3]' : ''}`;
@@ -1371,37 +1586,65 @@ async function refreshAll(fastMode = false) {
     if (!fastMode) {
       const mvFh = !!mvData.isFh;
       const mvNnb = mvData.playMode === 'nnb';
+      const mvNnOnly = !!mvData.nnOnly;
+      const isDeepNnOnly = mvNnOnly && mvData.searchMode && mvData.searchMode !== '1ply';
+      const hasCmp = mvNnOnly && Boolean(mvData.compareModelId);
+      const aLbl = mvData.modelShortLabel || 'A';
+      const bLbl = mvData.compareModelShortLabel || 'B';
       const mtBody = document.getElementById('movesTableBody');
       mtBody.innerHTML = '';
       lastMoves.forEach((m) => {
         const tr = document.createElement('tr');
         tr.className = 'move-row' + (m.isHybridBest ? ' hyb-row' : '');
-        let bHtml = '';
-        if (m.isHybridBest) bHtml += '<span class="badge b-hyb">HYB</span>';
-        if (m.isNnBest) bHtml += '<span class="badge b-nn">NN</span>';
-        if (m.isEvalBest) bHtml += '<span class="badge b-eval">EVAL</span>';
-        if (!m.afterInTb) {
-          if (mvNnb && m.isHybridBest && mvData.usedPly3 && mvData.ply3HasTbBranch) {
-            bHtml += '<span class="badge b-tb2" title="3-ply beam re-entered TB">OUT→TB3</span>';
-          } else if (m.ply2ReenteredTb) {
-            bHtml += '<span class="badge b-tb2" title="Ply-1 is out of TB, but best ply-2 reply re-enters TB">OUT→TB2</span>';
-          } else {
-            bHtml += '<span class="badge b-out">OUT</span>';
-          }
-        }
         const tuck = (m.tuckInput && m.tuckInput !== '.' && m.tuckInput !== 'N') ? ` ${m.tuckInput}` : '';
-        const dasCell = (!mvNnb && mvData.isRt) ? `<td>${m.afterDas}</td>` : '';
-        const nn2Cell = mvNnb ? '' : `<td>${fmtVal(m.nnQ2, mvFh, 3)}</td>`;
-        tr.innerHTML =
-          `<td>r${m.rot} (${m.x},${m.y})${tuck}${bHtml}</td>` +
-          `<td>${m.linesCleared}</td>` +
-          dasCell +
-          `<td>${fmtVal(m.tbQ, mvFh, 3)}</td>` +
-          `<td><b>${fmtVal(m.hybridQ, mvFh, 3)}</b></td>` +
-          nn2Cell +
-          `<td>${fmtVal(m.nnQ1, mvFh, 3)}</td>` +
-          `<td>${fmt(m.evalQ, 1)}</td>` +
-          `<td>${m.afterMaxHeight}/${m.afterHoles}</td>`;
+        if (mvNnOnly) {
+          let bHtml = '';
+          if (m.isHybridBest) bHtml += `<span class="badge b-hyb">${aLbl}</span>`;
+          if (m.isCompareBest) bHtml += `<span class="badge b-nn">${bLbl}</span>`;
+          if (isDeepNnOnly && m.isNnBest && !m.isHybridBest) bHtml += '<span class="badge b-tb2">1p</span>';
+          const qA = isDeepNnOnly ? m.searchQ : m.nnQ1;
+          const qB = (m.compareQ !== null && m.compareQ !== undefined) ? m.compareQ : m.compareQ1;
+          const diffAB = (qA !== null && qA !== undefined && qB !== null && qB !== undefined) ? (qA - qB) : null;
+          const diffCls = diffAB === null ? '' : (diffAB > 0.05 ? 'err-ok' : (diffAB < -0.05 ? 'err-neg' : ''));
+          const deepCell = isDeepNnOnly ? `<td><b>${fmt(m.searchQ, 3)}</b></td>` : '';
+          const a1Cell = isDeepNnOnly ? `<td>${fmt(m.nnQ1, 3)}</td>` : `<td><b>${fmt(m.nnQ1, 3)}</b></td>`;
+          const bCell = hasCmp ? `<td>${fmt(qB, 3)}</td>` : '';
+          const dCell = hasCmp ? `<td class="${diffCls}">${diffAB === null ? '—' : (diffAB >= 0 ? '+' : '') + fmt(diffAB, 3)}</td>` : '';
+          tr.innerHTML =
+            `<td>r${m.rot} (${m.x},${m.y})${tuck}${bHtml}</td>` +
+            `<td>${m.linesCleared}</td>` +
+            deepCell +
+            a1Cell +
+            bCell +
+            dCell +
+            `<td>${m.afterMaxHeight}/${m.afterHoles}</td>`;
+        } else {
+          let bHtml = '';
+          if (m.isHybridBest) bHtml += '<span class="badge b-hyb">HYB</span>';
+          if (m.isNnBest) bHtml += '<span class="badge b-nn">NN</span>';
+          if (m.isEvalBest) bHtml += '<span class="badge b-eval">EVAL</span>';
+          if (!m.afterInTb) {
+            if (mvNnb && m.isHybridBest && mvData.usedPly3 && mvData.ply3HasTbBranch) {
+              bHtml += '<span class="badge b-tb2" title="3-ply beam re-entered TB">OUT→TB3</span>';
+            } else if (m.ply2ReenteredTb) {
+              bHtml += '<span class="badge b-tb2" title="Ply-1 is out of TB, but best ply-2 reply re-enters TB">OUT→TB2</span>';
+            } else {
+              bHtml += '<span class="badge b-out">OUT</span>';
+            }
+          }
+          const dasCell = (!mvNnb && mvData.isRt) ? `<td>${m.afterDas}</td>` : '';
+          const nn2Cell = mvNnb ? '' : `<td>${fmtVal(m.nnQ2, mvFh, 3)}</td>`;
+          tr.innerHTML =
+            `<td>r${m.rot} (${m.x},${m.y})${tuck}${bHtml}</td>` +
+            `<td>${m.linesCleared}</td>` +
+            dasCell +
+            `<td>${fmtVal(m.tbQ, mvFh, 3)}</td>` +
+            `<td><b>${fmtVal(m.hybridQ, mvFh, 3)}</b></td>` +
+            nn2Cell +
+            `<td>${fmtVal(m.nnQ1, mvFh, 3)}</td>` +
+            `<td>${fmt(m.evalQ, 1)}</td>` +
+            `<td>${m.afterMaxHeight}/${m.afterHoles}</td>`;
+        }
         tr.onmouseenter = () => { previewMove = m; drawBoard(); updateHoverInfo(); };
         tr.onmouseleave = () => { previewMove = null; drawBoard(); updateHoverInfo(); };
         tr.onclick = () => {
@@ -1468,6 +1711,17 @@ function playHybridOnce() {
   pushHistory();
   updateHud();
   renderPieceBars();
+  if (isNnOnlyMode() && document.getElementById('chkStop100').checked) {
+    const mA = getNnModelMeta(activeNnModel);
+    const cap = (mA && mA.maxLines) || serverInfo.maxLines || 100;
+    if (gameLines >= cap) {
+      const trt = gameLines > 0 ? `${(400 * gameTetrises / gameLines).toFixed(1)}% TRT` : '—';
+      const lbl = mA ? mA.shortLabel : activeNnModel;
+      showBanner(`${cap} LINES REACHED! Score: ${gameScore.toLocaleString()} (${gameLines}L · ${trt} · ${lbl} · seed ${gameSeed})`, false);
+      stopAutoplay(true);
+      return false;
+    }
+  }
   if (!isNnbMode() && serverInfo.dualRegime && document.getElementById('chkStop230').checked && gameLines >= 230) {
     const t130 = scoreAt130 !== null ? ` | @130: ${scoreAt130.toLocaleString()}` : '';
     const maxTag = gameScore >= 999999 ? 'MAXOUT! ' : '';
@@ -1501,11 +1755,22 @@ async function autoplayTick(runId) {
   }
 }
 
-function startNewGame() {
+function startNewGame(keepSeed = false) {
   stopAutoplay(false);
   board.fill(0);
+  if (isNnOnlyMode()) {
+    const seedEl = document.getElementById('inpNnSeed');
+    if (keepSeed) {
+      gameSeed = parseInt(seedEl.value, 10) || 91000000;
+    } else {
+      gameSeed = Math.floor(Math.random() * 100000000);
+      seedEl.value = String(gameSeed);
+    }
+    rngState = gameSeed >>> 0;
+  }
   if (isNnbMode() && serverInfo.nnb) {
-    gameLevel = serverInfo.nnb.level || 19;
+    const mA = isNnOnlyMode() ? getNnModelMeta(activeNnModel) : null;
+    gameLevel = (mA && mA.startLevel) || serverInfo.nnb.level || 19;
     gameLines = 0;
     gameDas = 16;
   } else {
@@ -1587,7 +1852,41 @@ window.addEventListener('keydown', (ev) => {
   }
 });
 
-document.getElementById('btnNewGame').onclick = () => startNewGame();
+document.getElementById('btnNewGame').onclick = () => startNewGame(false);
+document.getElementById('btnReplaySeed').onclick = () => startNewGame(true);
+document.getElementById('selNnModel').onchange = () => {
+  stopAutoplay(false);
+  activeNnModel = document.getElementById('selNnModel').value;
+  syncPlayModeUi();
+  updateHud();
+  refreshAll(false);
+};
+document.getElementById('selNnCompare').onchange = () => {
+  stopAutoplay(false);
+  activeNnCompare = document.getElementById('selNnCompare').value;
+  syncPlayModeUi();
+  refreshAll(false);
+};
+document.getElementById('btnSwapModels').onclick = () => {
+  stopAutoplay(false);
+  if (!activeNnCompare) return;
+  const tmp = activeNnModel;
+  activeNnModel = activeNnCompare;
+  activeNnCompare = tmp;
+  document.getElementById('selNnModel').value = activeNnModel;
+  document.getElementById('selNnCompare').value = activeNnCompare;
+  syncPlayModeUi();
+  updateHud();
+  refreshAll(false);
+};
+document.getElementById('selNnSearch').onchange = () => {
+  stopAutoplay(false);
+  syncPlayModeUi();
+  refreshAll(false);
+};
+document.getElementById('inpNnSeed').onchange = () => {
+  gameSeed = parseInt(document.getElementById('inpNnSeed').value, 10) || 91000000;
+};
 document.getElementById('btnClear').onclick = () => {
   stopAutoplay(false);
   board.fill(0);
@@ -1718,7 +2017,7 @@ document.getElementById('btnStepDisagree').onclick = async () => {
     const url = isNnbMode()
       ? (`/step-disagreement?playMode=nnb&board=${boardToStr(board)}&piece=${curPiece}` +
          `&mode=${mode}&seed=${disagreeSeed}&margin=${encodeURIComponent(margin)}` +
-         `&level=${qLvl}&lines=${queryLinesForApi()}${nnbSearchQuerySuffix()}`)
+         `&level=${qLvl}&lines=${queryLinesForApi()}${isNnOnlyMode() ? nnOnlyQuerySuffix() : nnbSearchQuerySuffix()}`)
       : (`/step-disagreement?playMode=nb&board=${boardToStr(board)}&piece=${curPiece}&next=${nextPiece}` +
          `&mode=${mode}&seed=${disagreeSeed}&margin=${encodeURIComponent(margin)}&ply=${ply}` +
          `&level=${qLvl}&lines=${queryLinesForApi()}&das=${gameDas}&rt=${rt}`);
@@ -1731,6 +2030,8 @@ document.getElementById('btnStepDisagree').onclick = async () => {
     curPiece = d.piece;
     if (d.next !== undefined && d.next >= 0) nextPiece = d.next;
     if (d.das !== undefined) gameDas = d.das;
+    if (d.lines !== undefined) gameLines = d.lines;
+    if (d.level !== undefined) gameLevel = d.level;
     disagreeSeed = d.nextSeed || (disagreeSeed + 1);
     lastPlay = null;
     showBanner('');
@@ -1749,7 +2050,7 @@ document.getElementById('btnStepDisagree').onclick = async () => {
 
 (async () => {
   await fetchPing(true);
-  startNewGame();
+  startNewGame(true);
 })();
 </script>
 </body>
