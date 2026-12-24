@@ -397,7 +397,7 @@ Running 40,000 optimizer steps (`20k` + `20k` warm continuation, `scaffold = 0`,
 | `rc_l` cold (R1) | 2.12M | Cold `V2_diff` 10 ep (22.5m) | 0.1424 / 0.0555 | 89.55% / 0.00411 | 1.97 (PASS) | 381,573 ± 3,585 (394.4k / 78.8% / 58.2%) | — |
 | `rc_l` warm (R2) | 2.12M | R2 warm `V2_diff` 8 ep (15.3m) | 0.1269 / 0.0471 | 91.02% / 0.00291 | 1.43 (PASS) | **386,675 ± 3,430** (398.6k / **79.6%** / 58.8%, **541.2k max**) | 406,434 ± 4,549 (87.5% / 61.1% / **47.8**) |
 
-*(R1 harvest `harvest_600g.npz`: 450 clean 407.7k / 84.4% surv + 150 danger 183.2k / 73.3% top-out = 733.7k boards, 46.9m. R2 harvest `harvest_450g.npz` from `V2_diff_w6`: 350 clean 409.0k / 83.1% surv + 100 danger 203.3k / 72.0% top-out = 563.9k boards, `disagree = 8.97%`, 38.0m.)*
+*(R1 harvest `harvest_600g.npz`: 450 clean 407.7k / 84.4% surv + 150 danger 183.2k / 73.3% top-out = 733.7k boards, 46.9m. R2 harvest `harvest_450g.npz` from `V2_diff_w6`: 350 clean 409.0k / 83.1% surv + 100 danger 203.3k / 72.0% top-out = 563.9k boards, `disagree = 8.97%`, 38.0m. Wide `3ply_sel` check on `V2_diff_w6` — `k1_deep = 3, k2 = 2, gap = 0.12, min_h = 8`, 89.0% trigger, 276.4M unique ply-3 boards, 129.0m / 147.7 ms/mv — scored **410,268 ± 4,988** [420.2k med, **482.8k p90**, **540.8k max**, **86.0% surv**, **62.3% TRT**], paired **−1,986 ± 5,687 / −0.35σ** vs. `V2_diff_w6` `2ply_k5` 412,254 — confirming explicit 3-ply adds zero further mean gain once 2-ply lookahead is distilled into `V2_diff_w6`.)*
 
 ### 8.5 Phase 5 Scientific Takeaways & What Actually Limits ~412k Now
 

@@ -809,6 +809,7 @@ def run_deep_eval(
     max_batch: int = 6144,
     use_bf16: bool = False,
     return_per_game_scores: bool = True,
+    progress_interval_sec: float = 60.0,
 ) -> dict[str, Any]:
     """Runs exact paired greedy evaluation under `DeepSearchConfig`."""
     bind_deep_search_lib(lib)
@@ -819,6 +820,8 @@ def run_deep_eval(
 
     model.eval()
     t0 = time.time()
+    last_hb_t = t0
+    step_idx = 0
     with tp.CppBatchEnv(
         lib, num_games, max_lines, eval_max_pieces, seed_frac=0.0, seed=seed,
         start_level=start_level, fixed_level=fixed_level,
@@ -839,6 +842,20 @@ def run_deep_eval(
                 cs = tp.EpisodeSummary()
                 ctypes.memmove(ctypes.byref(cs), ctypes.byref(env.summaries[i]), ctypes.sizeof(tp.EpisodeSummary))
                 completed.append(cs)
+            step_idx += 1
+            if progress_interval_sec > 0.0:
+                now = time.time()
+                if (now - last_hb_t) >= progress_interval_sec:
+                    elap = now - t0
+                    trig_pct = 100.0 * stats.deep_moves_triggered / max(1, stats.moves_total)
+                    bps = stats.uniq_boards_eval / max(elap, 1e-6)
+                    print(
+                        f"[deep_eval {cfg.name} t={elap/60:5.1f}m] step={step_idx} "
+                        f"done={len(completed)}/{num_games} moves={stats.moves_total:,} "
+                        f"trig={trig_pct:.1f}% rate={bps:,.0f} uniq b/s dedup={stats.dedup_ratio:.2f}x",
+                        flush=True,
+                    )
+                    last_hb_t = now
 
     elapsed = time.time() - t0
     completed.sort(key=lambda s: int(s.gameIdx))
