@@ -1,7 +1,7 @@
 # NN-Only RL Plan for 10 Hz NNB NES Tetris
 
 **Date:** December 23, 2026
-**Status:** Active — Phases 0–4 completed (**406.8k** left-well / **395.6k** right-well on Level 19 100-line 10 Hz NNB, surpassing our prior best 360–370k tablebase agent, with `S1b` plateauing at 363.9k/350.0k 1-ply and 398.8k/385.7k 2-ply); **Phase 5 (`rc_m` Row + Column Dual-Token Transformer)** in progress — architecture implemented, code-reviewed, and warm-started to **334.3k EMA** on `c0`, ready for Step 3 1-ply RL.
+**Status:** Active — Phases 0–5 completed (**386.9k** pure 1-ply / **412.3k** `2ply_k5` on Level 19 100-line 10 Hz NNB with `rc_m` 979k params on exact raw 3 planes — +24.9k 1-ply and +7.3k `2ply_k5` above `S1 c0`, and +40k–50k above our prior best tablebase agent). Phase 5 overnight Expert Iteration solved Phase 4's HL-Gauss signal-to-noise wall via **Exact 7-Head 2-Ply Bellman + Direct Sibling-Difference Huber Loss (`V2_diff`)** and proved `rc_m` (979k) decisively beats `rc_l` (2.12M) on performance-per-millisecond.
 **Hardware:** Apple M4 Pro MacBook Pro (48 GB unified memory, PyTorch MPS float32, C++ `.dylib` via `ctypes`).
 **Glossary:** Common NES Tetris, tablebase, and neural network terms (TB, NN, NB, NNB, RT, TRT, MDP, OOD, PPI, MAE, SE, MC, γ) are defined in [shared_glossary.md](../shared_glossary.md).
 **Origin:** Executes **Option A** from [strategic_reassessment.md](../strategic_reassessment.md). Hardware throughput rates and ±25% ETA logs are tracked in [time_estimation.md](../time_estimation.md).
@@ -30,6 +30,7 @@ The goal of this project is to build the **strongest possible 10 Hz NNB NES Tetr
    - `conv_row_s`: 411k–444k parameters (used in early pilots and 30-line scouts).
    - `conv_row_m`: 854,424 parameters (160 HL-Gauss bins spanning −5.0 to +26.75 Teq, 21 tokens: 20 rows + 1 global; used for Phases 2–4).
    - `rc_m` (`conv_row_m` with `use_col_tokens=True`): 978,712 parameters (31 tokens: 20 rows + 10 full-height columns + 1 global, still on the exact raw 3 planes; introduced in Phase 5 to give direct vertical column visibility without hand-engineered features).
+   - `rc_l` (`stem=48, d_model=192, nhead=6, ffn=384, layers=5, use_col_tokens=True`): 2,121,812 parameters (tested in Phase 5 Step 4/7c/8a; 2.5× slower than `rc_m` at runtime with no score win, confirming `rc_m` is the live-play Pareto winner).
 3. **Value representation upgrade (`next_piece` mode):**
    - Early pilots predicted V(b', previousPiece) — forcing the 7 output heads to implicitly average over the unknown next piece.
    - Starting in Phase 2, we upgraded to **V(b', nextPiece)** — predicting the continuation value *conditioned on the next piece that actually spawns* — and computing the exact expected value of an afterstate via the 7×7 NES piece-transition matrix:
@@ -52,11 +53,11 @@ The goal of this project is to build the **strongest possible 10 Hz NNB NES Tetr
   - [x] Step A: Extended `bootstrap_warmstart.py` with `2ply_k5` teacher search, safe 2-ply/1-ply Q-stitching, disagreement-balanced KL sampling, `--init-student-from-teacher`, atomic `harvest_data.npz` persistence/reuse, and Level-19-calibrated OOD probes; passed 3-reviewer audit + post-fix sign-off.
   - [x] Step B: Harvested 300 complete `2ply_k5` games per arm (~78k full decisions, ~7.7k disagreements per arm, teacher playing at 403.6k `c0` / 405.6k `c9`) and ran initial warm-start distillation (`l19_100l_sd1_2ply_c0_c9`), then ran 3 controlled diagnostics (`diag_2ply_sharp_kl.py`, `diag_2ply_ablation.py`, `diag_policy_head.py`) confirming a signal-to-noise wall inside 3-plane `conv_row_m` (median 2-ply Q-gap = 0.0163 Teq vs. ~0.045 Teq per-board MAE).
   - [x] Step C: Ran `S1b` 1-ply continuation (+20k steps/arm → 48k total: 363.9k `c0` / 350.0k `c9` 1-ply, flat 398.8k / 385.7k `2ply_k5`), confirming `conv_row_m` reached its 1-ply RL plateau; ran the 2×2 horizontal mirror counterfactual control proving `c0` vs. `c9` asymmetry comes from NES 10 Hz Level 19 reachability caps (height 5 left edge vs. height 8 right edge); audited 1-ply blunders showing the biggest −17k to −41k errors are vertical trench-capping on messy `H = 11–13` boards.
-- [ ] **Phase 5 — Row + Column Dual-Token Transformer (`rc_m`, Pure Raw 3 Planes, In Progress):**
-  - [x] Step 1: Added `use_col_tokens=True` to `ConvRowTransformer` (`models.py`) and wired `rc_m` across `train_pilot.py`, `run_multi_arm.py`, `bootstrap_warmstart.py`, and `test_multi_arm.py`; passed full unit test suite and independent code review (PASS, 0 HIGH / 0 MEDIUM; added `SRSPN001` export guard).
-  - [x] Step 2: Cold warm-started `rc_m` on `c0` from `S1b c0` (`l19_100l_ws_rc_m_c0`, 4,000 steps, 21.5 min) → **334,294 ± 8,136 EMA** (364.4k median, 51.5% survival, 54.5% TRT, 99.9% `c0` purity, 88.0% top-1 agreement) — **+45.6k stronger** starting point than `conv_row_m`'s `warmstart_v2`.
-  - [ ] Step 3: Run 1-ply on-policy RL on `rc_m c0` (`scaffold = 0`, pure NES score, 20k or 28k steps) and evaluate held-out 500-game 1-ply (seed 91,000,000) vs. `S1 c0` (362.0k) / `S1b c0` (363.9k), followed by a 200-game `2ply_k5` ceiling check if 1-ply improves.
-  - [ ] Step 4: If `rc_m` breaks cleanly past `conv_row_m`'s ceiling, expand to `rc_m c9` and/or scale capacity to `rc_l` (~2.4M parameters).
+- [x] **Phase 5 — Row + Column Dual-Token Transformer (`rc_m`) & Value-First 2-Ply Self-Distillation (Completed):**
+  - [x] Step 1: Added `use_col_tokens=True` to `ConvRowTransformer` (`models.py`) and wired `rc_m` & `rc_l` across `train_pilot.py`, `run_multi_arm.py`, `bootstrap_warmstart.py`, and `test_multi_arm.py`; passed full unit test suite and independent code review.
+  - [x] Step 2: Cold warm-started `rc_m` on `c0` from `S1b c0` (`l19_100l_ws_rc_m_c0`, 4,000 steps, 21.5 min) → **334,294 ± 8,136 EMA** (+45.6k ahead of `conv_row_m`'s `warmstart_v2`).
+  - [x] Step 3: Ran 40k steps of 1-ply Retrace(λ) RL on `rc_m c0` (`20k + 20k`, `59.3m + 60.9m`) → new 1-ply RL record **369,122 ± 3,919** (73.4% surv, spotless OOD `spH18 = 0.87`, +5.2k over `S1b`, +7.1k over `S1`) and new `2ply_k5` record **410,486 ± 4,259** (87.5% surv, 421.6k med).
+  - [x] Step 4 (6-Hour Overnight Value-First Self-Distillation Suite, 5h 50m actual, 12/12 ETA Merits): Built and 3-reviewer+fresh-audited `harvest_2ply_7head.py` and `distill_2ply.py`, harvested 600 exact 7-head `2ply_k5` games (450 clean + 150 danger), and benchmarked `V1` (pure 7-head Bellman: **377.6k**), `V1_mc` (Bellman + 25% chosen MC: 320.1k scale-clash failure), **`V2_diff` (7-head Bellman + Direct Sibling-Difference Huber `δ = 0.05`: 386,913 / 386,430 1-ply, 400.8k med, 78.4% surv, 412,254 `2ply_k5` record, spotless OOD `spH18 = 0.59`)**, `rc_l` 2.12M (386.7k 1-ply / 406.4k `2ply_k5` at 2.5× slower latency), Policy-Iteration RL polish (`ei1_rl`: 385.5k 1-ply / 406.5k `2ply_k5`), and Round-2 Expert Iteration (`ei2_rc_m`: 386.9k 1-ply / 403.5k `2ply_k5`, confirming Round-1 `V2_diff_w6` saturation).
 
 ---
 
@@ -362,12 +363,51 @@ Rather than paying for a cold Phase-1 well scaffold, we cold-distilled `rc_m` on
 
 - **Takeaway:** `rc_m` absorbed the `c0` stacking basin cleanly from random weights in 4,000 steps, landing +45.6k ahead of where `conv_row_m` began RL (`334.3k` vs. `288.7k`) with 99.9% well purity and monotonic height/hole ordering (the elevated `spH18 = 10.12` reflects offline training with only 1.39% terminal zeros and is expected to ground immediately once on-policy RL begins).
 
-### 8.3 Step 3 Plan: 1-Ply On-Policy RL on `rc_m c0`
+### 8.3 Step 3: 40k 1-Ply RL on `rc_m c0` (`l19_100l_rc_m_c0` + `_s2`, 120.2 minutes)
 
-Next step (awaiting budget choice): launch single-arm 1-ply Retrace(λ) RL on `rc_m c0` from `l19_100l_ws_rc_m_c0/c0/init_warmstart.pt` with zero scaffold (`scaffold = 0`, pure NES score, `lr = 2.0e-4 → 2.0e-5`, `diverse` + `late_temp_scale = 0.35`, `replay_capacity = 600,000`, 200-game dev milestones every 4,000 steps, and a held-out 500-game shootout on seed 91,000,000):
-- **Option A (20,000 opt steps, ~21k games):** ~63 minutes (range 56–70 min at ~372 opt/min).
-- **Option B (28,000 opt steps, ~30k games, matching `S1`):** ~87 minutes (range 77–97 min).
-- **Success criterion:** Cleanly beat `S1 c0` (362.0k) and `S1b c0` (363.9k) on held-out 500-game 1-ply while grounding OOD (`spH18 < 1.0`), then run a ~15-minute 200-game `2ply_k5` test against `S1 c0`'s 404.9k ceiling.
+Running 40,000 optimizer steps (`20k` + `20k` warm continuation, `scaffold = 0`, pure unshaped NES score, `replay_capacity = 600,000`) cleanly beat `conv_row_m` across both 1-ply and `2ply_k5` with spotless OOD:
+
+| Checkpoint (`c0`, seed 91,000,000) | Total RL Steps | 500g 1-Ply Mean ± SE (Med / Surv / TRT) | 200g `2ply_k5` Mean ± SE (Med / Surv / TRT) | OOD `H12 / H16 / spH18` |
+|---|---:|---|---|---|
+| `S1 c0` (`conv_row_m`, 854k) | 28k | 362,029 ± 4,077 (383.2k / 72.0% / 56.5%) | 404,912 ± 4,808 (415.4k / 85.0% / 61.2%) | `0.00 / 0.00 / 1.38` |
+| `S1b c0` (`conv_row_m`, 854k) | 48k | 363,906 ± 4,450 (383.2k / 72.0% / 57.4%) | 398,754 ± 5,371 (416.8k / 83.5% / 60.9%) | `0.00 / 0.00 / 0.30` (PASS) |
+| `rc_m c0` 20k (`l19_100l_rc_m_c0`) | 20k | 362,870 ± 4,124 (382.2k / 71.4% / 56.4%) | — | `0.03 / 0.00 / 2.66` |
+| **`rc_m c0` 40k (`l19_100l_rc_m_c0_s2`)** | **40k** | **369,122 ± 3,919** (384.2k / **73.4%** / 57.0%) | **410,486 ± 4,259** (**421.6k** / **87.5%** / **61.3%**) | `0.02 / 0.01 / 0.87` (**PASS**) |
+
+- Both `best_ema.pt` (36k: 369,120) and `latest.pt` (40k: 369,122) matched within 2 points on 500-game 1-ply (+5.2k over `S1b`, +7.1k over `S1`), and `2ply_k5` jumped **+5.6k** above `S1 c0` (surpassing even `S1`'s `3ply_sel_k2` 406.8k!).
+
+### 8.4 Overnight Value-First 2-Ply Self-Distillation & Expert Iteration Suite (5h 50m, 12/12 ETA Merits)
+
+**Key mathematical insight (`harvest_2ply_7head.py` + `distill_2ply.py`):**
+1. **Free Exact 7-Head 2-Ply Bellman Targets:** During normal `2ply_k5` gameplay, expanding the top-5 ply-1 moves across all 7 next pieces already computes the exact 1-step Bellman target `V_2ply(b', q)` for all 7 heads `q ∈ {0..6}` (with exact `0.0` on spawn-deaths and terminal boards) at zero extra MPS cost. Mixing **75% clean greedy games + 25% danger-zone exploratory games** (with short suboptimal bursts producing 73% top-outs and 16.2% `H ≥ 12` boards) completely eliminated Phase 4's OOD forgetting.
+2. **Solving the Huge-Range / Tiny-Sibling-Gap Problem (`V2_diff`):** HL-Gauss spans 31.75 Teq (`0.20 Teq` bins), giving flat curvature for `0.016 Teq` sibling move gaps, while Phase 4's sharp `T = 0.02` softmax KL (`1/T = 50×`) caused 65× gradient spikes. Packing 102 top-5 sibling decisions into a single static `bs = 512` forward pass and pairing exact 7-head Bellman HL-Gauss with **Direct Sibling-Difference Huber Loss (`δ = 0.05` Teq)** on continuous expected values `ΔQ_pred = Q_pred(j) − Q_pred(j*)` cancels the shared ~15 Teq parent baseline with strictly bounded gradients and correlates sibling errors.
+3. **Engineering & Review Gate:** Passed 3-reviewer audit (Logic/Math, Perf/Scale, CLI/Compliance — catching a critical local-vs-global candidate index bug in danger bursts/MC tracking, `V1_mc` step-count alignment, and per-step MPS syncs) plus a fresh independent post-fix audit (**PASS**, 0 HIGH, 0 unfixed MEDIUMs) and unit tests (`test_distill_2ply.py` + `test_multi_arm.py`). Zero-sync training accelerated `rc_m` 7-head steps to **43.3–44.8 ms/opt** and `rc_l` (2.12M) to **89.2–91.1 ms/opt** (`bs = 512`, zero MPS cliff).
+
+**Full Controlled Head-to-Head Results (Held-Out `seed = 91,000,000`, 500g 1-Ply & 200g `2ply_k5`):**
+
+| Arm / Model | Params | Training Recipe (Time) | Val `v7` / `sib` MAE | Val `top1` / `reg` | OOD `spH18` | **500g 1-Ply Mean ± SE (Med / Surv / TRT)** | **200g `2ply_k5` Mean ± SE (Surv / TRT / ms/mv)** |
+|---|---:|---|---:|---:|---:|---|---|
+| `rc_m 40k` (baseline) | 979k | 40k 1-ply RL (120m) | 0.1405 / 0.0546 | 89.95% / 0.00349 | 0.87 (PASS) | 369,122 ± 3,919 (384.2k / 73.4% / 57.0%) | 410,486 ± 4,259 (87.5% / 61.3% / 20.8) |
+| `V1` (R1) | 979k | Pure 7-head Bellman (6.1m) | **0.1331** / 0.0518 | 90.02% / 0.00340 | 0.96 (PASS) | **377,601 ± 3,787** (+8.5k; 399.0k / 76.0% / 58.1%) | — |
+| `V1_mc` (R1) | 979k | 75% Bell + 25% chosen MC (7.8m) | 0.3371 / 0.2874 | 82.02% / 0.01123 | 1.58 (PASS) | 320,074 ± 4,171 (−49.0k; 341.2k / 66.2% / 48.4%) | — |
+| **`V2_diff` (R1, `w=2`)** | **979k** | 7-head + Sib-Diff `w=2` (6.3m) | 0.1353 / 0.0489 | 90.65% / **0.00307** | 0.99 (PASS) | **386,913 ± 3,247** (**+17.8k**; 399.0k / 75.0% / 58.8%) | 407,660 ± 5,080 (85.0% / 61.7% / 19.1) |
+| **`V2_diff_w6` (R1, `w=6`)** | **979k** | 7-head + Sib-Diff `w=6` (7.3m) | 0.1364 / **0.0479** | **90.67%** / 0.00312 | **0.59** (PASS) | **386,430 ± 3,430** (**+17.3k**; **400.8k** / **78.4%** / **58.9%**) | **412,254 ± 4,455** (84.5% / **62.2%** / **19.1**) |
+| `ei1_rl` (`best.pt`) | 979k | +20k 1-ply RL from `w6` (57.9m) | — | — | 0.65 (PASS) | 385,478 ± 3,666 (**400.8k** / 77.0% / **59.3%**) | 406,462 ± 4,857 (82.5% / 62.0% / 19.2) |
+| `ei2_rc_m` (R2, `w=3`) | 979k | R2 450g harvest + `V2_diff` (5.2m) | **0.1257** / **0.0432** | **91.17%** / **0.00277** | **0.32** (PASS) | **386,899 ± 3,340** (400.2k / 77.2% / **58.9%**) | 403,532 ± 5,096 (85.5% / 61.2% / 20.9) |
+| `rc_l` cold (R1) | 2.12M | Cold `V2_diff` 10 ep (22.5m) | 0.1424 / 0.0555 | 89.55% / 0.00411 | 1.97 (PASS) | 381,573 ± 3,585 (394.4k / 78.8% / 58.2%) | — |
+| `rc_l` warm (R2) | 2.12M | R2 warm `V2_diff` 8 ep (15.3m) | 0.1269 / 0.0471 | 91.02% / 0.00291 | 1.43 (PASS) | **386,675 ± 3,430** (398.6k / **79.6%** / 58.8%, **541.2k max**) | 406,434 ± 4,549 (87.5% / 61.1% / **47.8**) |
+
+*(R1 harvest `harvest_600g.npz`: 450 clean 407.7k / 84.4% surv + 150 danger 183.2k / 73.3% top-out = 733.7k boards, 46.9m. R2 harvest `harvest_450g.npz` from `V2_diff_w6`: 350 clean 409.0k / 83.1% surv + 100 danger 203.3k / 72.0% top-out = 563.9k boards, `disagree = 8.97%`, 38.0m.)*
+
+### 8.5 Phase 5 Scientific Takeaways & What Actually Limits ~412k Now
+
+1. **1-ply self-distillation is SOLVED (`+24.9k` over `S1 c0`, `+17.8k` over `rc_m 40k` in 6 minutes!):** Exact 7-head 2-ply Bellman + 25% danger coverage + Direct Sibling-Difference Huber (`δ = 0.05`) lifted pure 1-ply from **362.0k (`S1`) → 369.1k (`rc_m 40k`) → 386.9k (`V2_diff` / `V2_diff_w6` / `ei2_rc_m`)** with **400.8k median**, **78.4%–79.6% survival**, **58.9% TRT**, and spotless OOD (`spH18 = 0.32–0.59`) — closing ~45% of the entire 1-ply → 2-ply gap at **0.5 ms/move**.
+2. **Chosen-move MC + 1-step Bellman is a scale-clash trap (`V1_mc` = 320.1k):** Full-game 2-ply MC returns (~17.0 Teq) applied only to chosen boards clashed against 1-step Bellman backups (~15.4 Teq leaf scale) on non-chosen siblings, blowing up `sib_mae` 5.5× (`0.052 → 0.287`).
+3. **`rc_m` (979k) decisively beats `rc_l` (2.12M) on performance-per-size:** `rc_l` matched `rc_m` on 1-ply (386.7k, record 79.6% surv & 541.2k max with zero RL!) and trailed slightly on `2ply_k5` (406.4k vs. 412.3k) while running **2.5× slower** (`47.8 vs. 19.1 ms/mv`). We are **not** hitting a 979k-param capacity wall — in fact, testing a **smaller, faster `rc_s`** (~450k params, 2× faster than `rc_m` → enabling real-time 3-ply!) via `V2_diff` distillation from `rc_m` is now an exciting live-play Pareto option!
+4. **Why `2ply_k5` plateaued around ~410–412k across Round 1, RL polish, and Round 2:** All three 1-step `2ply_k5` backups (`rc_m 40k` 410.5k, `V2_diff_w6` **412.3k**, `ei2_rc_m` 403.5k) and 1-ply RL (`ei1_rl` 406.5k) share the same **~410k ceiling** because 1-step `2ply_k5` backups + 1-ply Retrace(λ) never provide an unbiased **multi-step (4–20 piece) long-horizon target** on all siblings equally (as seen in `V1_mc` vs. `V1`). Breaking cleanly from **412k → 430k–450k+** requires either:
+   - **True deeper-horizon / rollout targets on all top-K siblings** (e.g., CRN short-horizon `2ply` playout labels or `3ply`/`4ply` teacher backups on high-height/dig states — similar to our `dig_arch_lab` CRN breakthrough!), **and/or**
+   - **Online `2ply_k5` self-play RL with `V2_diff` auxiliary loss** (so long-horizon Retrace(λ) returns come from 412k `2ply_k5` games while `V2_diff` keeps sibling precision razor-sharp), **and/or**
+   - **Distilling `rc_m V2_diff_w6` down into a fast `rc_s` (~450k)** for deeper live-play search (2× more plies per millisecond) + running `rc_m` on `c9`!
 
 ---
 
@@ -375,13 +415,18 @@ Next step (awaiting budget choice): launch single-arm 1-ply Retrace(λ) RL on `r
 
 | Path | Role |
 |---|---|
-| `experimental/dig_arch_lab/models.py` | `ConvRowTransformer` backbone including `use_col_tokens=True` dual row+column token mode (`rc_m`) and `SRSPN001` export guard. |
+| `experimental/dig_arch_lab/models.py` | `ConvRowTransformer` backbone including `use_col_tokens=True` dual row+column token mode (`rc_m`, `rc_l`) and `SRSPN001` export guard. |
 | `experimental/tabula_rasa_pilot/selfplay_env.cpp` | Lockstep C++ 10 Hz NNB NES Tetris engine, `V(b', nextPiece)`, `tr_expand_boards_all7`, exact `tr_dedup_boards`, `tr_env_reduce_2ply`. |
-| `experimental/tabula_rasa_pilot/train_pilot.py` | `ConvRowTransformer` (`s`/`m`/`rc_m`) + HL-Gauss + Rao-Blackwellized Retrace(λ) + static MPS batch bucketing. |
+| `experimental/tabula_rasa_pilot/train_pilot.py` | `ConvRowTransformer` (`s`/`m`/`rc_m`/`rc_l`) + HL-Gauss + Rao-Blackwellized Retrace(λ) + static MPS batch bucketing. |
 | `experimental/tabula_rasa_pilot/run_multi_arm.py` | Lockstep multi-arm RL runner (2-phase scaffold, `--init-ckpts`, `--max-wall-sec`, paired shootout). |
-| `experimental/tabula_rasa_pilot/bootstrap_warmstart.py` | Complete-batch MC + Teacher Q-KL warm-starter & 2-ply self-distiller with atomic `harvest_data.npz` caching and Level-19 OOD probes. |
+| `experimental/tabula_rasa_pilot/bootstrap_warmstart.py` | Complete-batch MC + Teacher Q-KL warm-starter & Level-19 OOD probes (`evaluate_ood_probes`). |
+| `experimental/tabula_rasa_pilot/harvest_2ply_7head.py` | Exact 7-head 2-ply Bellman + unbiased clean MC + top-K sibling harvester with danger-zone bursts & atomic `.npz` persistence. |
+| `experimental/tabula_rasa_pilot/distill_2ply.py` | Value-first 7-head 2-ply self-distillation trainer (`V1`, `V1_mc`, `V2_diff` Direct Sibling-Difference Huber, `rc_m`/`rc_l`) with zero-sync MPS loop, game-level 90/10 split, and OOD-gated checkpointing. |
+| `experimental/tabula_rasa_pilot/test_distill_2ply.py` | Unit tests covering `rc_l`, exact 7-head parity vs. `deep_search.py`, danger bursts, MC conservation, tie-averaging, all distill modes, and `run_multi_arm.py` compatibility. |
 | `experimental/tabula_rasa_pilot/deep_search.py` | General batched N-ply expectimax engine (`1ply`, `2ply_k5`, `2ply_full`, `3ply_sel_k2`, `4ply_sel`). |
-| `experimental/tabula_rasa_pilot/runs/l19_100l_s1_m_c0_c9/{c0,c9}/latest.pt` | `S1` 28k baseline (**406.8k `c0`** / **395.6k `c9`** at `3ply_sel_k2`; **404.9k** / **389.2k** at `2ply_k5`; **362.0k** / **342.1k** at 500g `1ply`). |
-| `experimental/tabula_rasa_pilot/runs/l19_100l_s1b_m_c0_c9/{c0,c9}/latest.pt` | `S1b` 48k continuation (**363.9k `c0`** / **350.0k `c9`** at 500g `1ply`; **398.8k** / **385.7k** at 200g `2ply_k5`; spotless `c0` OOD `spH18 = 0.30`). |
-| `experimental/tabula_rasa_pilot/runs/l19_100l_ws_rc_m_c0/c0/init_warmstart.pt` | Warm-started `rc_m c0` checkpoint (**334.3k EMA**, 99.9% `c0` purity) ready for Phase 5 Step 3 RL. |
-| `experimental/tabula_rasa_pilot/runs/l19_100l_sd1_2ply_c0_c9/{c0,c9}/harvest_data.npz` | Cached 300-game `2ply_k5` harvests (~78k decisions, ~7.7k disagreements per arm) ready for zero-harvest diagnostics. |
+| `experimental/tabula_rasa_pilot/runs/l19_100l_ei1_rc_m_v2diff_w6/best_ema.pt` | **Current overall champion (`rc_m`, 979k):** **412,254 ± 4,455** `2ply_k5` (422k med, 480k p90, 62.2% TRT, 19.1 ms/mv) & **386,430 ± 3,430** 1-ply (**400.8k med**, **78.4% surv**, **58.9% TRT**, `spH18 = 0.59`). |
+| `experimental/tabula_rasa_pilot/runs/l19_100l_ei1_rc_m_v2diff/best_ema.pt` | Tied 1-ply champion (`rc_m`, 979k): **386,913 ± 3,247** 1-ply (399k med, 75.0% surv, 58.8% TRT, `spH18 = 0.99`). |
+| `experimental/tabula_rasa_pilot/runs/l19_100l_ei2_rc_l_v2diff/best_ema.pt` | Largest tested model (`rc_l`, 2.12M, zero RL): **386,675 ± 3,430** 1-ply (**79.6% surv record**, **541.2k max**), 406,434 `2ply_k5` (47.8 ms/mv — 2.5× slower than `rc_m`). |
+| `experimental/tabula_rasa_pilot/runs/l19_100l_rc_m_c0_s2/c0/latest.pt` | Pure 1-ply RL `rc_m` 40k baseline: **369,122 ± 3,919** 1-ply (73.4% surv, `spH18 = 0.87`) & **410,486 ± 4,259** `2ply_k5` (87.5% surv). |
+| `experimental/tabula_rasa_pilot/runs/l19_100l_ei1_rc_m_c0/harvest_600g.npz` | Cached 600-game (450 clean + 150 danger) exact 7-head `2ply_k5` harvest (733.7k boards, 69.4 MB) ready for instant `rc_s` or ablation experiments. |
+| `experimental/tabula_rasa_pilot/runs/l19_100l_ei2_rc_m_c0/harvest_450g.npz` | Cached Round-2 450-game (350 clean + 100 danger) exact 7-head `2ply_k5` harvest from `V2_diff_w6` (563.9k boards, 53.4 MB). |

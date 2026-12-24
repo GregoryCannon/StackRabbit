@@ -46,7 +46,7 @@ DEAD_SPAWN_TIEBREAK = -1.0e-4
 MASKED_Q_SENTINEL = -1.0e9
 VALID_VALUE_MODES = ("prev_piece", "next_piece")
 VALID_SEARCH_MODES = ("1ply", "selective_2ply", "full_2ply")
-VALID_MODEL_SIZES = ("s", "m", "rc_m")
+VALID_MODEL_SIZES = ("s", "m", "rc_m", "rc_l")
 # Exact NES piece transition numerators / 64 in PIECE_CHARS (I, O, L, J, T, S, Z) order
 # (bit-identical to experimental/das_tablebase/core_20row.hpp::NES_TRANSITION_NUM).
 NES_TRANSITION_NUM = np.array(
@@ -126,6 +126,7 @@ def check_or_clean_run_dir(target_dir: Path, overwrite: bool, extra_subdirs: lis
         "config.json",
         "suite_config.json",
         "final_shootout.json",
+        "distill_summary.json",
     )
     dirs = [target_dir]
     if extra_subdirs:
@@ -692,6 +693,22 @@ def build_tabula_rasa_model(
             hl_v_max=v_max,
             num_heads=7,
             use_col_tokens=(model_size == "rc_m"),
+        )
+    elif model_size == "rc_l":
+        model = ConvRowTransformer(
+            in_channels=3,
+            stem_channels=48,
+            d_model=192,
+            nhead=6,
+            ffn_dim=384,
+            num_layers=5,
+            use_hlgauss=True,
+            global_dim=6,
+            hl_num_bins=num_bins,
+            hl_v_min=v_min,
+            hl_v_max=v_max,
+            num_heads=7,
+            use_col_tokens=True,
         )
     else:
         raise ValueError(f"Unsupported model_size={model_size!r} (expected one of {VALID_MODEL_SIZES})")
