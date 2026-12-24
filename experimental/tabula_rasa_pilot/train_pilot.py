@@ -1,0 +1,2250 @@
+#!/usr/bin/env python3
+"""Minimal Option A (Tabula Rasa) NNB NES Tetris RL pilot on Apple Silicon MPS.
+
+Zero prescriptive priors:
+  - Inputs: 3 spatial planes (filled, coord_row, coord_col) + 6 raw game-state globals
+    (remaining lines / max_lines, one-hot(next_lines % 4), gravity regime indicator).
+  - Architecture: ConvRowTransformer (conv_row_s or conv_row_m) + distributional HL-Gauss
+    head predicting undiscounted remaining NES score (gamma = 1.0) in Level-18 Tetris units.
+  - Loop: Lockstep C++ self-play (.dylib via ctypes) -> top-K Q-spread Boltzmann exploration
+    with greedy tier -> backward TD(lambda) with regret-scaled trace cutting & batched EMA
+    target valuation -> uniform replay training.
+"""
+
+from __future__ import annotations
+
+import argparse
+import copy
+import ctypes
+import json
+import math
+import os
+import re
+import signal
+import subprocess
+import sys
+import time
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import torch
+import torch.nn.functional as F
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(REPO_ROOT / "experimental" / "dig_arch_lab"))
+
+from data import BoardFeatureExtractor  # noqa: E402
+from models import ConvRowTransformer, count_params  # noqa: E402
+
+BOARD_ROWS = 20
+BOARD_WIDTH = 10
+NUM_PIECES = 7
+MAX_PLACEMENTS = 256
+SCORE_UNIT_L18_TETRIS = 22800.0
+DEAD_SPAWN_TIEBREAK = -1.0e-4
+MASKED_Q_SENTINEL = -1.0e9
+VALID_VALUE_MODES = ("prev_piece", "next_piece")
+VALID_SEARCH_MODES = ("1ply", "selective_2ply", "full_2ply")
+# Exact NES piece transition numerators / 64 in PIECE_CHARS (I, O, L, J, T, S, Z) order
+# (bit-identical to experimental/das_tablebase/core_20row.hpp::NES_TRANSITION_NUM).
+NES_TRANSITION_NUM = np.array(
+    [
+        [2, 10, 10, 10, 10, 12, 10],  # I
+        [10, 4, 10, 10, 10, 10, 10],  # O
+        [10, 10, 2, 10, 12, 10, 10],  # L
+        [10, 10, 10, 2, 12, 10, 10],  # J
+        [10, 10, 10, 10, 2, 10, 12],  # T
+        [10, 10, 10, 10, 10, 4, 10],  # S
+        [10, 10, 10, 12, 10, 10, 2],  # Z
+    ],
+    dtype=np.float32,
+)
+NES_TRANSITION_PROB = (NES_TRANSITION_NUM / 64.0).astype(np.float32)
+_NES_PROB_DEVICE_CACHE: dict[str, torch.Tensor] = {}
+
+
+def get_nes_transition_tensor(device: torch.device) -> torch.Tensor:
+    key = str(device)
+    t = _NES_PROB_DEVICE_CACHE.get(key)
+    if t is None:
+        t = torch.from_numpy(NES_TRANSITION_PROB).to(device=device, dtype=torch.float32)
+        _NES_PROB_DEVICE_CACHE[key] = t
+    return t
+INFER_BATCH_BUCKETS = (
+    64,
+    128,
+    256,
+    512,
+    1024,
+    1536,
+    2048,
+    2560,
+    3072,
+    4096,
+    5120,
+    5632,
+    6144,
+    7168,
+    8192,
+)
+SAFE_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*$")
+
+
+def validate_safe_name(name: str, label: str) -> str:
+    if not name or name in (".", "..") or not SAFE_NAME_RE.fullmatch(name):
+        raise ValueError(f"Invalid {label} {name!r}: must be a single safe path segment")
+    return name
+
+
+def atomic_json_save(payload: Any, path: Path) -> None:
+    tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
+    try:
+        with tmp.open("w", encoding="utf-8") as f:
+            json.dump(payload, f, indent=2)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+    finally:
+        if tmp.exists():
+            tmp.unlink(missing_ok=True)
+
+
+def check_or_clean_run_dir(target_dir: Path, overwrite: bool, extra_subdirs: list[str] | None = None) -> None:
+    """Prevents silent clobbering of existing checkpoints/logs unless overwrite=True."""
+    artifact_names = (
+        "latest.pt",
+        "best.pt",
+        "best_ema.pt",
+        "init_warmstart.pt",
+        "warmstart_summary.json",
+        "metrics.jsonl",
+        "leaderboard.jsonl",
+        "config.json",
+        "suite_config.json",
+        "final_shootout.json",
+    )
+    dirs = [target_dir]
+    if extra_subdirs:
+        dirs.extend(target_dir / sub for sub in extra_subdirs)
+    existing = [d / fn for d in dirs if d.exists() for fn in artifact_names if (d / fn).exists()]
+    if existing and not overwrite:
+        raise FileExistsError(
+            f"Refusing to overwrite existing artifacts in {target_dir} "
+            f"(found {len(existing)} file(s), e.g. {existing[0].name}); pass --overwrite or use a new name"
+        )
+    if overwrite:
+        for p in existing:
+            p.unlink(missing_ok=True)
+
+
+class EpisodeSummary(ctypes.Structure):
+    _fields_ = [
+        ("gameIdx", ctypes.c_int32),
+        ("score", ctypes.c_int32),
+        ("lines", ctypes.c_int32),
+        ("pieces", ctypes.c_int32),
+        ("singles", ctypes.c_int32),
+        ("doubles", ctypes.c_int32),
+        ("triples", ctypes.c_int32),
+        ("tetrises", ctypes.c_int32),
+        ("startLines", ctypes.c_int32),
+        ("toppedOut", ctypes.c_uint8),
+        ("hitLineCap", ctypes.c_uint8),
+        ("wasSeeded", ctypes.c_uint8),
+        ("nextPiece", ctypes.c_uint8),
+        ("tetrisWellCol", ctypes.c_int32 * BOARD_WIDTH),
+        ("cleanWellCol", ctypes.c_int32 * BOARD_WIDTH),
+    ]
+
+
+assert ctypes.sizeof(EpisodeSummary) == 120
+
+
+def ensure_env_dylib() -> Path:
+    src = Path(__file__).resolve().parent / "selfplay_env.cpp"
+    dylib = REPO_ROOT / "build" / "py_dylibs" / "libtabula_rasa_env.dylib"
+    deps = [
+        src,
+        REPO_ROOT / "experimental" / "das_tablebase" / "core_20row.hpp",
+        REPO_ROOT / "experimental" / "das_tablebase" / "board_key.hpp",
+    ]
+    need_build = not dylib.exists()
+    if not need_build:
+        m_dylib = dylib.stat().st_mtime
+        if any(p.stat().st_mtime > m_dylib for p in deps):
+            need_build = True
+    if need_build:
+        dylib.parent.mkdir(parents=True, exist_ok=True)
+        tmp_dylib = dylib.with_name(f"{dylib.stem}.{os.getpid()}.tmp.dylib")
+        cmd = [
+            "clang++",
+            "-O3",
+            "-march=native",
+            "-std=c++17",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+            "-shared",
+            "-fPIC",
+            "-I",
+            str(REPO_ROOT),
+            "-I",
+            str(REPO_ROOT / "src"),
+            str(src),
+            "-o",
+            str(tmp_dylib),
+        ]
+        print(f"[build] {' '.join(cmd)}", flush=True)
+        try:
+            subprocess.run(cmd, cwd=REPO_ROOT, check=True)
+            os.replace(tmp_dylib, dylib)
+        finally:
+            if tmp_dylib.exists():
+                tmp_dylib.unlink(missing_ok=True)
+    return dylib
+
+
+def load_env_lib() -> ctypes.CDLL:
+    dylib = ensure_env_dylib()
+    lib = ctypes.CDLL(str(dylib))
+
+    lib.tr_env_create_ex.argtypes = [
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_float,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_float,
+        ctypes.c_uint64,
+    ]
+    lib.tr_env_create_ex.restype = ctypes.c_void_p
+
+    lib.tr_env_create.argtypes = [
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_float,
+        ctypes.c_uint64,
+    ]
+    lib.tr_env_create.restype = ctypes.c_void_p
+
+    lib.tr_env_destroy.argtypes = [ctypes.c_void_p]
+    lib.tr_env_destroy.restype = None
+
+    lib.tr_env_set_seed_frac.argtypes = [ctypes.c_void_p, ctypes.c_float]
+    lib.tr_env_set_seed_frac.restype = ctypes.c_int
+
+    lib.tr_env_set_scaffold.argtypes = [ctypes.c_void_p, ctypes.c_float, ctypes.c_int, ctypes.c_float]
+    lib.tr_env_set_scaffold.restype = ctypes.c_int
+
+    lib.tr_env_reset_all.argtypes = [ctypes.c_void_p, ctypes.c_uint64, ctypes.c_int]
+    lib.tr_env_reset_all.restype = ctypes.c_int
+
+    lib.tr_env_expand.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_int,
+        ctypes.POINTER(ctypes.c_int32),
+        ctypes.POINTER(ctypes.c_uint16),
+        ctypes.POINTER(ctypes.c_uint8),
+        ctypes.POINTER(ctypes.c_int32),
+        ctypes.POINTER(ctypes.c_int32),
+        ctypes.POINTER(ctypes.c_float),
+        ctypes.POINTER(ctypes.c_uint8),
+        ctypes.POINTER(ctypes.c_uint8),
+    ]
+    lib.tr_env_expand.restype = ctypes.c_int
+
+    lib.tr_env_select_boltzmann.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.POINTER(ctypes.c_int32),
+        ctypes.POINTER(ctypes.c_float),
+        ctypes.POINTER(ctypes.c_float),
+        ctypes.c_float,
+        ctypes.c_float,
+        ctypes.c_int,
+        ctypes.POINTER(ctypes.c_int32),
+        ctypes.POINTER(ctypes.c_float),
+    ]
+    lib.tr_env_select_boltzmann.restype = ctypes.c_int
+
+    lib.tr_env_step.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_int,
+        ctypes.POINTER(ctypes.c_int32),
+        ctypes.c_int,
+        ctypes.POINTER(EpisodeSummary),
+    ]
+    lib.tr_env_step.restype = ctypes.c_int
+
+    lib.tr_env_get_board_stats.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_int,
+        ctypes.POINTER(ctypes.c_uint8),
+        ctypes.POINTER(ctypes.c_uint8),
+    ]
+    lib.tr_env_get_board_stats.restype = ctypes.c_int
+
+    lib.tr_env_expand_2ply.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_int,
+        ctypes.POINTER(ctypes.c_int32),
+        ctypes.POINTER(ctypes.c_int32),
+        ctypes.c_int,
+        ctypes.POINTER(ctypes.c_int32),
+        ctypes.POINTER(ctypes.c_uint16),
+        ctypes.POINTER(ctypes.c_uint8),
+        ctypes.POINTER(ctypes.c_int32),
+        ctypes.POINTER(ctypes.c_int32),
+        ctypes.POINTER(ctypes.c_float),
+        ctypes.POINTER(ctypes.c_uint8),
+        ctypes.POINTER(ctypes.c_uint8),
+    ]
+    lib.tr_env_expand_2ply.restype = ctypes.c_int
+
+    lib.tr_env_reduce_2ply.argtypes = [
+        ctypes.c_int,
+        ctypes.POINTER(ctypes.c_uint8),
+        ctypes.POINTER(ctypes.c_float),
+        ctypes.POINTER(ctypes.c_int32),
+        ctypes.c_int,
+        ctypes.POINTER(ctypes.c_float),
+        ctypes.POINTER(ctypes.c_float),
+    ]
+    lib.tr_env_reduce_2ply.restype = ctypes.c_int
+    return lib
+
+
+class CppBatchEnv:
+    """Zero-copy NumPy wrapper around libtabula_rasa_env.dylib."""
+
+    def __init__(
+        self,
+        lib: ctypes.CDLL,
+        num_games: int,
+        max_lines: int,
+        max_pieces: int,
+        seed_frac: float,
+        seed: int,
+        *,
+        start_level: int = 18,
+        fixed_level: bool = False,
+        seed_max_h: int = 7,
+        target_well: int = -1,
+        off_target_tet_mult: float = 1.0,
+    ) -> None:
+        self.handle = None
+        self.lib = lib
+        self.num_games = int(num_games)
+        self.max_lines = int(max_lines)
+        self.start_level = int(start_level)
+        self.fixed_level = bool(fixed_level)
+        self.max_cands = self.num_games * MAX_PLACEMENTS
+        self.handle = lib.tr_env_create_ex(
+            self.num_games,
+            self.max_lines,
+            int(max_pieces),
+            self.start_level,
+            1 if self.fixed_level else 0,
+            float(seed_frac),
+            int(seed_max_h),
+            int(target_well),
+            float(off_target_tet_mult),
+            int(seed),
+        )
+        if not self.handle:
+            raise RuntimeError("tr_env_create_ex failed (invalid arguments or allocation error)")
+
+        self.offsets = np.zeros(self.num_games + 1, dtype=np.int32)
+        self.rows = np.empty((self.max_cands, BOARD_ROWS), dtype=np.uint16)
+        self.piece = np.empty(self.max_cands, dtype=np.uint8)
+        self.lines = np.empty(self.max_cands, dtype=np.int32)
+        self.level = np.empty(self.max_cands, dtype=np.int32)
+        self.reward = np.empty(self.max_cands, dtype=np.float32)
+        self.terminal = np.empty(self.max_cands, dtype=np.uint8)
+        self.hit_line_cap = np.empty(self.max_cands, dtype=np.uint8)
+        self.chosen = np.empty(self.num_games, dtype=np.int32)
+        self.regret = np.empty(self.num_games, dtype=np.float32)
+        self.max_h = np.empty(self.num_games, dtype=np.uint8)
+        self.num_holes = np.empty(self.num_games, dtype=np.uint8)
+        self.summaries = (EpisodeSummary * self.num_games)()
+        self._p2_cap_pairs = 0
+        self._p2_cap_cands = 0
+        self._p2_slot_offsets: np.ndarray | None = None
+        self._p2_rows: np.ndarray | None = None
+        self._p2_piece: np.ndarray | None = None
+        self._p2_lines: np.ndarray | None = None
+        self._p2_level: np.ndarray | None = None
+        self._p2_reward: np.ndarray | None = None
+        self._p2_terminal: np.ndarray | None = None
+        self._p2_hit_cap: np.ndarray | None = None
+
+    def __enter__(self) -> "CppBatchEnv":
+        return self
+
+    def __exit__(self, _exc_type, _exc, _tb) -> None:
+        self.close()
+
+    def close(self) -> None:
+        if self.handle:
+            self.lib.tr_env_destroy(self.handle)
+            self.handle = None
+
+    def __del__(self) -> None:
+        self.close()
+
+    def _check_open(self) -> None:
+        if not self.handle:
+            raise RuntimeError("CppBatchEnv handle is closed")
+
+    def set_seed_frac(self, seed_frac: float) -> None:
+        self._check_open()
+        rc = self.lib.tr_env_set_seed_frac(self.handle, float(seed_frac))
+        if rc != 0:
+            raise ValueError(f"tr_env_set_seed_frac rejected seed_frac={seed_frac}")
+
+    def set_scaffold(self, seed_frac: float, target_well: int, off_target_tet_mult: float) -> None:
+        self._check_open()
+        rc = self.lib.tr_env_set_scaffold(
+            self.handle, float(seed_frac), int(target_well), float(off_target_tet_mult)
+        )
+        if rc != 0:
+            raise ValueError(
+                f"tr_env_set_scaffold rejected seed_frac={seed_frac}, target_well={target_well}, "
+                f"off_target_tet_mult={off_target_tet_mult}"
+            )
+
+    def reset_all(self, seed: int, force_vanilla: bool = False) -> None:
+        self._check_open()
+        rc = self.lib.tr_env_reset_all(self.handle, int(seed), 1 if force_vanilla else 0)
+        if rc != 0:
+            raise RuntimeError("tr_env_reset_all failed")
+
+    def expand(self) -> int:
+        self._check_open()
+        total = self.lib.tr_env_expand(
+            self.handle,
+            self.max_cands,
+            self.offsets.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+            self.rows.ctypes.data_as(ctypes.POINTER(ctypes.c_uint16)),
+            self.piece.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
+            self.lines.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+            self.level.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+            self.reward.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+            self.terminal.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
+            self.hit_line_cap.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
+        )
+        if total < 0:
+            raise RuntimeError("tr_env_expand failed (buffer overflow or invalid game state)")
+        return int(total)
+
+    def select_boltzmann(
+        self,
+        q_vals: np.ndarray,
+        temp_mults: np.ndarray,
+        min_tau: float,
+        max_tau: float,
+        top_k: int = 5,
+    ) -> tuple[np.ndarray, np.ndarray]:
+        self._check_open()
+        q_f32 = np.ascontiguousarray(q_vals, dtype=np.float32)
+        t_f32 = np.ascontiguousarray(temp_mults, dtype=np.float32)
+        if q_f32.ndim != 1 or q_f32.shape[0] < int(self.offsets[self.num_games]):
+            raise ValueError(
+                f"q_vals shape {q_f32.shape} incompatible with offsets[num_games]={int(self.offsets[self.num_games])}"
+            )
+        if t_f32.shape != (self.num_games,):
+            raise ValueError(f"temp_mults shape {t_f32.shape} != ({self.num_games},)")
+        rc = self.lib.tr_env_select_boltzmann(
+            self.handle,
+            self.num_games,
+            int(q_f32.shape[0]),
+            self.offsets.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+            q_f32.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+            t_f32.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+            float(min_tau),
+            float(max_tau),
+            int(top_k),
+            self.chosen.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+            self.regret.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+        )
+        if rc != 0:
+            raise RuntimeError("tr_env_select_boltzmann failed")
+        return self.chosen, self.regret
+
+    def step(self, chosen_local_idx: np.ndarray, auto_reset: bool = True) -> int:
+        self._check_open()
+        chosen_i32 = np.ascontiguousarray(chosen_local_idx, dtype=np.int32)
+        if chosen_i32.shape != (self.num_games,):
+            raise ValueError(f"chosen_local_idx shape {chosen_i32.shape} != ({self.num_games},)")
+        n_done = self.lib.tr_env_step(
+            self.handle,
+            self.num_games,
+            chosen_i32.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+            1 if auto_reset else 0,
+            self.summaries,
+        )
+        if n_done < 0:
+            raise RuntimeError("tr_env_step failed (invalid candidate index or double step)")
+        return int(n_done)
+
+    def get_board_stats(self) -> tuple[np.ndarray, np.ndarray]:
+        self._check_open()
+        rc = self.lib.tr_env_get_board_stats(
+            self.handle,
+            self.num_games,
+            self.max_h.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
+            self.num_holes.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
+        )
+        if rc != 0:
+            raise RuntimeError("tr_env_get_board_stats failed")
+        return self.max_h, self.num_holes
+
+    def _ensure_2ply_buffers(self, num_pairs: int) -> None:
+        need_pairs = max(1, int(num_pairs))
+        need_cands = need_pairs * NUM_PIECES * MAX_PLACEMENTS
+        if need_pairs > self._p2_cap_pairs or need_cands > self._p2_cap_cands:
+            self._p2_cap_pairs = need_pairs
+            self._p2_cap_cands = need_cands
+            self._p2_slot_offsets = np.empty(need_pairs * NUM_PIECES + 1, dtype=np.int32)
+            self._p2_rows = np.empty((need_cands, BOARD_ROWS), dtype=np.uint16)
+            self._p2_piece = np.empty(need_cands, dtype=np.uint8)
+            self._p2_lines = np.empty(need_cands, dtype=np.int32)
+            self._p2_level = np.empty(need_cands, dtype=np.int32)
+            self._p2_reward = np.empty(need_cands, dtype=np.float32)
+            self._p2_terminal = np.empty(need_cands, dtype=np.uint8)
+            self._p2_hit_cap = np.empty(need_cands, dtype=np.uint8)
+
+    def expand_2ply(
+        self, pair_game_idx: np.ndarray, pair_cand_idx: np.ndarray
+    ) -> tuple[int, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+        self._check_open()
+        g_i32 = np.ascontiguousarray(pair_game_idx, dtype=np.int32)
+        c_i32 = np.ascontiguousarray(pair_cand_idx, dtype=np.int32)
+        if g_i32.ndim != 1 or c_i32.shape != g_i32.shape:
+            raise ValueError(f"Mismatched 2-ply pair shapes: {g_i32.shape} vs {c_i32.shape}")
+        n_pairs = int(g_i32.shape[0])
+        self._ensure_2ply_buffers(n_pairs)
+        assert self._p2_slot_offsets is not None
+        assert self._p2_rows is not None
+        assert self._p2_piece is not None
+        assert self._p2_lines is not None
+        assert self._p2_level is not None
+        assert self._p2_reward is not None
+        assert self._p2_terminal is not None
+        assert self._p2_hit_cap is not None
+        total2 = self.lib.tr_env_expand_2ply(
+            self.handle,
+            n_pairs,
+            g_i32.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)) if n_pairs > 0 else None,
+            c_i32.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)) if n_pairs > 0 else None,
+            self._p2_cap_cands,
+            self._p2_slot_offsets.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+            self._p2_rows.ctypes.data_as(ctypes.POINTER(ctypes.c_uint16)),
+            self._p2_piece.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
+            self._p2_lines.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+            self._p2_level.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+            self._p2_reward.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+            self._p2_terminal.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
+            self._p2_hit_cap.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
+        )
+        if total2 < 0:
+            raise RuntimeError("tr_env_expand_2ply failed (invalid pair or buffer overflow)")
+        return (
+            int(total2),
+            self._p2_slot_offsets[: n_pairs * NUM_PIECES + 1],
+            self._p2_rows[:total2],
+            self._p2_piece[:total2],
+            self._p2_lines[:total2],
+            self._p2_level[:total2],
+            self._p2_reward[:total2],
+            self._p2_terminal[:total2],
+            self._p2_hit_cap[:total2],
+        )
+
+    def reduce_2ply(
+        self,
+        pair_prev_piece: np.ndarray,
+        pair_r1_teq: np.ndarray,
+        slot_offsets: np.ndarray,
+        q2_vals: np.ndarray,
+    ) -> np.ndarray:
+        prev_u8 = np.ascontiguousarray(pair_prev_piece, dtype=np.uint8)
+        r1_f32 = np.ascontiguousarray(pair_r1_teq, dtype=np.float32)
+        off_i32 = np.ascontiguousarray(slot_offsets, dtype=np.int32)
+        q2_f32 = np.ascontiguousarray(q2_vals, dtype=np.float32)
+        n_pairs = int(prev_u8.shape[0])
+        if r1_f32.shape != (n_pairs,) or off_i32.shape != (n_pairs * NUM_PIECES + 1,):
+            raise ValueError("Invalid shapes passed to reduce_2ply")
+        out_q2 = np.empty(n_pairs, dtype=np.float32)
+        rc = self.lib.tr_env_reduce_2ply(
+            n_pairs,
+            prev_u8.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)) if n_pairs > 0 else None,
+            r1_f32.ctypes.data_as(ctypes.POINTER(ctypes.c_float)) if n_pairs > 0 else None,
+            off_i32.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+            int(q2_f32.shape[0]),
+            q2_f32.ctypes.data_as(ctypes.POINTER(ctypes.c_float)) if q2_f32.shape[0] > 0 else None,
+            out_q2.ctypes.data_as(ctypes.POINTER(ctypes.c_float)) if n_pairs > 0 else None,
+        )
+        if rc != 0:
+            raise RuntimeError("tr_env_reduce_2ply failed")
+        return out_q2
+
+
+def score_unit_for_level(start_level: int) -> float:
+    return 1200.0 * float(start_level + 1)
+
+
+def compute_hlgauss_bounds(
+    max_lines: int,
+    num_bins: int,
+    *,
+    start_level: int = 18,
+    fixed_level: bool = False,
+    value_mode: str = "prev_piece",
+) -> tuple[float, float]:
+    """Computes HL-Gauss [v_min, v_max] bounds in start-level Teq with >= 4.5*sigma padding.
+
+    Derives the base all-Tetris ceiling (ceil(max_lines / 4) Tetrises; the +0.5 right buffer
+    absorbs up to +3 lines of endgame overflow) and adds left/right padding so neither 0.0 nor
+    the score ceiling suffers Gaussian truncation bias. In next_piece mode, scales left padding
+    with horizon (>= max(1.25, 0.20 * raw_max_teq)) so zero-mean Rao-Blackwellized control-
+    variate fluctuations on survival-critical states are not clipped asymmetrically.
+    """
+    if value_mode not in VALID_VALUE_MODES:
+        raise ValueError(f"Unsupported value_mode={value_mode!r} (expected one of {VALID_VALUE_MODES})")
+    score_unit = score_unit_for_level(start_level)
+    lines = 0
+    total_pts = 0.0
+    while lines < max_lines:
+        new_lines = lines + 4
+        if fixed_level:
+            lv_after = start_level
+        elif start_level == 18:
+            lv_after = 18 if new_lines < 130 else 18 + (new_lines - 120) // 10
+        elif start_level == 19:
+            lv_after = 19 if new_lines < 140 else 19 + (new_lines - 130) // 10
+        elif start_level == 29:
+            lv_after = 29 if new_lines < 200 else 29 + (new_lines - 190) // 10
+        else:
+            raise ValueError(f"Unsupported start_level={start_level} (expected 18, 19, or 29)")
+        total_pts += 1200.0 * (lv_after + 1)
+        lines = new_lines
+    raw_max_teq = total_pts / score_unit
+    right_pad = max(0.6, 4.5 * 0.75 * raw_max_teq / max(1, num_bins - 9))
+    if value_mode == "next_piece":
+        left_pad = max(1.25, 0.20 * raw_max_teq, right_pad)
+        v_min = -round(left_pad, 2)
+        v_max = round(raw_max_teq + max(1.25, right_pad) + 0.5, 2)
+    else:
+        v_min = -round(right_pad, 2)
+        v_max = round(raw_max_teq + right_pad + 0.5, 2)
+    return v_min, v_max
+
+
+def build_tabula_rasa_model(
+    model_size: str,
+    max_lines: int,
+    num_bins: int,
+    *,
+    start_level: int = 18,
+    fixed_level: bool = False,
+    value_mode: str = "prev_piece",
+) -> ConvRowTransformer:
+    v_min, v_max = compute_hlgauss_bounds(
+        max_lines, num_bins, start_level=start_level, fixed_level=fixed_level, value_mode=value_mode
+    )
+    if model_size == "s":
+        model = ConvRowTransformer(
+            in_channels=3,
+            stem_channels=24,
+            d_model=80,
+            nhead=4,
+            ffn_dim=160,
+            num_layers=3,
+            use_hlgauss=True,
+            global_dim=6,
+            hl_num_bins=num_bins,
+            hl_v_min=v_min,
+            hl_v_max=v_max,
+            num_heads=7,
+        )
+    elif model_size == "m":
+        model = ConvRowTransformer(
+            in_channels=3,
+            stem_channels=32,
+            d_model=128,
+            nhead=4,
+            ffn_dim=256,
+            num_layers=4,
+            use_hlgauss=True,
+            global_dim=6,
+            hl_num_bins=num_bins,
+            hl_v_min=v_min,
+            hl_v_max=v_max,
+            num_heads=7,
+        )
+    else:
+        raise ValueError(f"Unsupported model_size={model_size!r} (expected 's' or 'm')")
+
+    # Zero-prior neutral initialization: center initial HL-Gauss distribution at 0.0
+    # rather than the bin midpoint (~17 Teq) so early TD(lambda) targets do not inherit
+    # massive phantom optimism from the EMA target network.
+    with torch.no_grad():
+        p0 = model.head.target_probs(torch.zeros(1)).squeeze(0).clamp(min=1e-6)
+        model.head.base_logits.weight.mul_(0.05)
+        model.head.base_logits.bias.copy_(torch.log(p0))
+    return model
+
+
+@torch.no_grad()
+def build_raw_inputs(
+    fe: BoardFeatureExtractor,
+    rows_u16: np.ndarray,
+    lines_i32: np.ndarray,
+    level_i32: np.ndarray,
+    max_lines: int,
+    device: torch.device,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Converts raw board rows + game state into zero-prior (planes3, global6) tensors."""
+    # Row masks are 10-bit (0..1023), fitting losslessly in signed int16 (half transfer bandwidth).
+    rows_t = torch.from_numpy(rows_u16.view(np.int16)).to(device=device, dtype=torch.int32)
+    planes = fe.extract_planes3(rows_t)  # (B, 3, 20, 10)
+
+    lines_t = torch.from_numpy(lines_i32).to(device=device)
+    level_col = torch.from_numpy(level_i32).to(device=device).unsqueeze(1)
+
+    rem = ((float(max_lines) - lines_t.to(torch.float32)) / float(max_lines)).clamp(0.0, 1.0).unsqueeze(1)
+    mod4 = F.one_hot(torch.remainder(lines_t.to(torch.long), 4), num_classes=4).to(torch.float32)
+    grav_regime = ((level_col > 18).to(torch.float32) + (level_col >= 29).to(torch.float32)) * 0.5
+    glob = torch.cat([rem, mod4, grav_regime], dim=1)  # (B, 6)
+    return planes, glob
+
+
+def _bucket_batch_size(n: int, max_batch: int) -> int:
+    for b in INFER_BATCH_BUCKETS:
+        if n <= b and b <= max_batch:
+            return b
+    return max_batch
+
+
+@torch.inference_mode()
+def infer_all7_values(
+    model: ConvRowTransformer,
+    fe: BoardFeatureExtractor,
+    rows_u16: np.ndarray,
+    lines_i32: np.ndarray,
+    level_i32: np.ndarray,
+    max_lines: int,
+    device: torch.device,
+    max_batch: int,
+    use_bf16: bool,
+) -> np.ndarray:
+    """Evaluates all 7 value heads (N, 7) in start-level Teq units with static MPS batch buckets."""
+    n = int(rows_u16.shape[0])
+    if n == 0:
+        return np.empty((0, NUM_PIECES), dtype=np.float32)
+
+    was_training = model.training
+    if was_training:
+        model.eval()
+    dev_chunks: list[tuple[torch.Tensor, int]] = []
+    try:
+        for s in range(0, n, max_batch):
+            e = min(n, s + max_batch)
+            chunk_n = e - s
+            target_b = _bucket_batch_size(chunk_n, max_batch) if device.type == "mps" else chunk_n
+            r_sub = rows_u16[s:e]
+            l_sub = lines_i32[s:e]
+            lv_sub = level_i32[s:e]
+
+            if target_b > chunk_n:
+                pad = target_b - chunk_n
+                r_sub = np.pad(r_sub, ((0, pad), (0, 0)), mode="constant")
+                l_sub = np.pad(l_sub, (0, pad), mode="constant")
+                lv_sub = np.pad(lv_sub, (0, pad), mode="constant", constant_values=int(lv_sub[0]))
+
+            inp = build_raw_inputs(fe, r_sub, l_sub, lv_sub, max_lines, device)
+            if use_bf16 and device.type == "mps":
+                with torch.autocast("mps", dtype=torch.bfloat16):
+                    feat = model._encode_features(inp)
+                all7 = model.head(feat.float())
+            else:
+                all7 = model(inp)
+            dev_chunks.append((all7, chunk_n))
+
+        if len(dev_chunks) == 1:
+            t0, c0 = dev_chunks[0]
+            out = t0.cpu().numpy()[:c0].astype(np.float32, copy=False)
+        else:
+            host_parts = [t.cpu().numpy()[:c] for t, c in dev_chunks]
+            out = np.concatenate(host_parts, axis=0).astype(np.float32, copy=False)
+    finally:
+        if was_training:
+            model.train()
+
+    if not np.all(np.isfinite(out)):
+        bad = int((~np.isfinite(out)).sum())
+        raise RuntimeError(f"Non-finite network prediction detected ({bad}/{n * NUM_PIECES} values)")
+    return out
+
+
+@torch.inference_mode()
+def infer_values(
+    model: ConvRowTransformer,
+    fe: BoardFeatureExtractor,
+    rows_u16: np.ndarray,
+    piece_u8: np.ndarray,
+    lines_i32: np.ndarray,
+    level_i32: np.ndarray,
+    max_lines: int,
+    device: torch.device,
+    max_batch: int,
+    use_bf16: bool,
+    *,
+    value_mode: str = "prev_piece",
+) -> np.ndarray:
+    """Evaluates afterstate value V_after(afterBoard, prevPiece, nextLines, nextLevel) in Teq.
+
+    - value_mode == 'prev_piece': gathers head[prevPiece] directly.
+    - value_mode == 'next_piece': network outputs 7 next-piece heads V(b', nextPiece); clamps
+      each head to [0, v_max] and takes exact analytical NES expectation sum_q P_NES(q|prev)*V(b',q).
+    """
+    if value_mode not in VALID_VALUE_MODES:
+        raise ValueError(f"Unsupported value_mode={value_mode!r}")
+    n = int(rows_u16.shape[0])
+    if n == 0:
+        return np.empty(0, dtype=np.float32)
+
+    was_training = model.training
+    if was_training:
+        model.eval()
+    nes_prob_t = get_nes_transition_tensor(device) if value_mode == "next_piece" else None
+    v_max_f = float(model.head.v_max)
+    dev_chunks: list[tuple[torch.Tensor, int]] = []
+    try:
+        for s in range(0, n, max_batch):
+            e = min(n, s + max_batch)
+            chunk_n = e - s
+            target_b = _bucket_batch_size(chunk_n, max_batch) if device.type == "mps" else chunk_n
+            r_sub = rows_u16[s:e]
+            p_sub = piece_u8[s:e]
+            l_sub = lines_i32[s:e]
+            lv_sub = level_i32[s:e]
+
+            if target_b > chunk_n:
+                pad = target_b - chunk_n
+                r_sub = np.pad(r_sub, ((0, pad), (0, 0)), mode="constant")
+                p_sub = np.pad(p_sub, (0, pad), mode="constant")
+                l_sub = np.pad(l_sub, (0, pad), mode="constant")
+                lv_sub = np.pad(lv_sub, (0, pad), mode="constant", constant_values=int(lv_sub[0]))
+
+            inp = build_raw_inputs(fe, r_sub, l_sub, lv_sub, max_lines, device)
+            p_t = torch.from_numpy(p_sub).to(device=device, dtype=torch.long)
+
+            if use_bf16 and device.type == "mps":
+                with torch.autocast("mps", dtype=torch.bfloat16):
+                    feat = model._encode_features(inp)
+                all7 = model.head(feat.float())
+            else:
+                all7 = model(inp)
+            if value_mode == "next_piece":
+                assert nes_prob_t is not None
+                all7_clip = all7.clamp(0.0, v_max_f)
+                probs = nes_prob_t.index_select(0, p_t)
+                vals = (all7_clip * probs).sum(dim=1)
+            else:
+                vals = all7.gather(1, p_t.unsqueeze(1)).squeeze(1)
+            dev_chunks.append((vals, chunk_n))
+
+        if len(dev_chunks) == 1:
+            t0, c0 = dev_chunks[0]
+            out = t0.cpu().numpy()[:c0].astype(np.float32, copy=False)
+        else:
+            host_parts = [t.cpu().numpy()[:c] for t, c in dev_chunks]
+            out = np.concatenate(host_parts, axis=0).astype(np.float32, copy=False)
+    finally:
+        if was_training:
+            model.train()
+
+    if not np.all(np.isfinite(out)):
+        bad = int((~np.isfinite(out)).sum())
+        raise RuntimeError(f"Non-finite network prediction detected ({bad}/{n} values)")
+    return out
+
+
+class ReplayBuffer:
+    """Fixed-capacity rolling FIFO ring buffer of afterstate transitions and TD(lambda) targets."""
+
+    def __init__(self, capacity: int) -> None:
+        self.capacity = int(capacity)
+        self.rows = np.empty((self.capacity, BOARD_ROWS), dtype=np.uint16)
+        self.piece = np.empty(self.capacity, dtype=np.uint8)
+        self.lines = np.empty(self.capacity, dtype=np.int32)
+        self.level = np.empty(self.capacity, dtype=np.int32)
+        self.target = np.empty(self.capacity, dtype=np.float32)
+        self.size = 0
+        self.cursor = 0
+        self.total_added = 0
+
+    def add_batch(
+        self,
+        rows: np.ndarray,
+        piece: np.ndarray,
+        lines: np.ndarray,
+        level: np.ndarray,
+        target: np.ndarray,
+    ) -> None:
+        n = int(target.shape[0])
+        if n == 0:
+            return
+        if not np.all(np.isfinite(target)):
+            raise RuntimeError("Refusing to insert non-finite targets into ReplayBuffer")
+        if n >= self.capacity:
+            rows = rows[-self.capacity :]
+            piece = piece[-self.capacity :]
+            lines = lines[-self.capacity :]
+            level = level[-self.capacity :]
+            target = target[-self.capacity :]
+            n = self.capacity
+
+        first = min(n, self.capacity - self.cursor)
+        end = self.cursor + first
+        self.rows[self.cursor : end] = rows[:first]
+        self.piece[self.cursor : end] = piece[:first]
+        self.lines[self.cursor : end] = lines[:first]
+        self.level[self.cursor : end] = level[:first]
+        self.target[self.cursor : end] = target[:first]
+
+        rem = n - first
+        if rem > 0:
+            self.rows[:rem] = rows[first:]
+            self.piece[:rem] = piece[first:]
+            self.lines[:rem] = lines[first:]
+            self.level[:rem] = level[first:]
+            self.target[:rem] = target[first:]
+
+        self.cursor = (self.cursor + n) % self.capacity
+        self.size = min(self.capacity, self.size + n)
+        self.total_added += n
+
+    def clear(self) -> None:
+        self.size = 0
+        self.cursor = 0
+
+    def sample(
+        self, batch_size: int, rng: np.random.Generator
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+        idx = rng.integers(0, self.size, size=batch_size)
+        return self.rows[idx], self.piece[idx], self.lines[idx], self.level[idx], self.target[idx]
+
+
+def compute_td_lambda_targets(
+    rewards_teq: np.ndarray,
+    v_ema: np.ndarray,
+    terminal_flags: np.ndarray,
+    regrets: np.ndarray,
+    hit_line_cap_last: bool,
+    topped_out: bool,
+    td_lambda: float,
+    regret_scale: float = 0.25,
+) -> tuple[np.ndarray, int]:
+    """Computes backward afterstate Retrace(lambda) remaining-score targets with regret shielding.
+
+    For step t (0 <= t < T):
+      - Afterstate s'_t is the board *after* move t locks.
+      - Target G_t estimates remaining score strictly *after* move t (sum_{k > t} r_k).
+      - When move t+1 was an exploratory blunder (regret[t+1] = Q_max - Q_chosen > 0), the
+        full on-policy TD(lambda) update is blended back toward V_ema(s'_t) via
+        c = exp(-regret[t+1] / regret_scale): G_t = (1 - c) * V_ema(s'_t) + c * G_onpolicy.
+        This shields healthy ancestors from exploratory suicides while still assigning exact
+        G_{t+1} = 0.0 to the suicidal afterstate s'_{t+1} itself.
+      - On deterministic terminal states (terminal_flags[t+1] == 1, covering both hitLineCap and
+        unconditional dead-spawn), v_boot is strictly 0.0 (never bootstrapping hallucinated v_ema).
+      - If move T-1 hit max_lines (`hit_line_cap_last=True`), continuation after T-1 is hardcoded
+        0.0 during play, so we exclude s'_{T-1} (keep_count = T - 1) and set G_{T-2} = r_{T-1}.
+      - If the game topped out on spawn after move T-1 (`topped_out=True`), G_{T-1} = 0.0 and we
+        keep all T afterstates so the network learns lethal stacks have value 0.0.
+      - If the episode hit the safety piece cap (neither topped_out nor hit_line_cap_last), we
+        bootstrap G_{T-1} = v_ema[T-1] and keep all T afterstates.
+    """
+    t_len = int(rewards_teq.shape[0])
+    if t_len == 0:
+        return np.empty(0, dtype=np.float32), 0
+
+    targets = np.empty(t_len, dtype=np.float32)
+    if hit_line_cap_last:
+        targets[t_len - 1] = 0.0
+        keep_count = t_len - 1
+    elif topped_out:
+        targets[t_len - 1] = 0.0
+        keep_count = t_len
+    else:
+        targets[t_len - 1] = 0.0 if terminal_flags[t_len - 1] else float(v_ema[t_len - 1])
+        keep_count = t_len
+
+    base_lam = float(td_lambda)
+    g_next = float(targets[t_len - 1])
+
+    for t in range(t_len - 2, -1, -1):
+        r_next = float(rewards_teq[t + 1])
+        v_cur = 0.0 if terminal_flags[t] else float(v_ema[t])
+        v_boot = 0.0 if terminal_flags[t + 1] else float(v_ema[t + 1])
+        g_onpolicy = r_next + (1.0 - base_lam) * v_boot + base_lam * g_next
+        if regret_scale > 0.0:
+            reg = max(0.0, float(regrets[t + 1]))
+            c = math.exp(-reg / regret_scale) if reg > 0.0 else 1.0
+            g_cur = (1.0 - c) * v_cur + c * g_onpolicy
+        else:
+            g_cur = g_onpolicy
+        targets[t] = g_cur
+        g_next = g_cur
+
+    return targets[:keep_count], keep_count
+
+
+def compute_next_piece_td_lambda_targets(
+    rewards_teq: np.ndarray,
+    v_cur_next: np.ndarray,
+    v_after_exp: np.ndarray,
+    terminal_flags: np.ndarray,
+    regrets: np.ndarray,
+    hit_line_cap_last: bool,
+    topped_out: bool,
+    td_lambda: float,
+    regret_scale: float = 0.25,
+) -> tuple[np.ndarray, int]:
+    """Computes Rao-Blackwellized Retrace(lambda) targets for V(afterBoard_t, nextPiece_t)."""
+    t_len = int(rewards_teq.shape[0])
+    if t_len == 0:
+        return np.empty(0, dtype=np.float32), 0
+
+    targets = np.empty(t_len, dtype=np.float32)
+    if hit_line_cap_last:
+        targets[t_len - 1] = 0.0
+        keep_count = t_len - 1
+    elif topped_out:
+        targets[t_len - 1] = 0.0
+        keep_count = t_len
+    else:
+        targets[t_len - 1] = 0.0 if terminal_flags[t_len - 1] else float(v_cur_next[t_len - 1])
+        keep_count = t_len
+
+    base_lam = float(td_lambda)
+    g_next = float(targets[t_len - 1])
+
+    for t in range(t_len - 2, -1, -1):
+        r_next = float(rewards_teq[t + 1])
+        next_is_det_term = bool(terminal_flags[t + 1] != 0) or (
+            (t + 1 == t_len - 1) and hit_line_cap_last
+        )
+        if next_is_det_term:
+            g_onpolicy = r_next
+        else:
+            g_onpolicy = (
+                r_next
+                + float(v_after_exp[t + 1])
+                + base_lam * (g_next - float(v_cur_next[t + 1]))
+            )
+        if regret_scale > 0.0:
+            reg = max(0.0, float(regrets[t + 1]))
+            if reg > 0.0:
+                v_cur = 0.0 if terminal_flags[t] else float(v_cur_next[t])
+                c = math.exp(-reg / regret_scale)
+                g_cur = (1.0 - c) * v_cur + c * g_onpolicy
+            else:
+                g_cur = g_onpolicy
+        else:
+            g_cur = g_onpolicy
+        targets[t] = g_cur
+        g_next = g_cur
+
+    return targets[:keep_count], keep_count
+
+
+def update_ema(
+    ema_model: torch.nn.Module,
+    model: torch.nn.Module,
+    decay: float,
+    opt_step: int,
+    *,
+    cold_start_ramp: bool = True,
+) -> None:
+    """EMA-updates parameters and floating-point BatchNorm running stats cleanly."""
+    eff_decay = min(decay, float(opt_step + 1) / float(opt_step + 10)) if cold_start_ramp else decay
+    with torch.no_grad():
+        for p_ema, p in zip(ema_model.parameters(), model.parameters()):
+            p_ema.mul_(eff_decay).add_(p, alpha=1.0 - eff_decay)
+        for (name, b_ema), (_, b) in zip(ema_model.named_buffers(), model.named_buffers()):
+            if "running_mean" in name or "running_var" in name:
+                b_ema.mul_(eff_decay).add_(b, alpha=1.0 - eff_decay)
+            elif "num_batches_tracked" in name:
+                b_ema.copy_(b)
+
+
+def format_well_hist(counts: np.ndarray) -> str:
+    total = int(counts.sum())
+    if total == 0:
+        return "none"
+    pcts = [f"c{c}:{100.0 * counts[c] / total:.0f}%" for c in range(BOARD_WIDTH) if counts[c] > 0]
+    return " ".join(pcts)
+
+
+def _cpu_state_dict(module: torch.nn.Module) -> dict[str, torch.Tensor]:
+    return {k: v.detach().cpu() for k, v in module.state_dict().items()}
+
+
+def _cpu_optimizer_state_dict(optimizer: torch.optim.Optimizer) -> dict[str, Any]:
+    raw = optimizer.state_dict()
+    cpu_state: dict[Any, dict[str, Any]] = {}
+    for k, v in raw["state"].items():
+        cpu_state[k] = {
+            sk: (sv.detach().cpu() if isinstance(sv, torch.Tensor) else sv) for sk, sv in v.items()
+        }
+    return {"state": cpu_state, "param_groups": copy.deepcopy(raw["param_groups"])}
+
+
+def atomic_torch_save(payload: dict[str, Any], path: Path) -> None:
+    tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
+    try:
+        with tmp.open("wb") as f:
+            torch.save(payload, f)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+    finally:
+        if tmp.exists():
+            tmp.unlink(missing_ok=True)
+
+
+def compute_candidate_q_values(
+    env: CppBatchEnv,
+    total: int,
+    model: ConvRowTransformer,
+    fe: BoardFeatureExtractor,
+    max_lines: int,
+    device: torch.device,
+    max_batch: int,
+    use_bf16: bool,
+    score_unit: float = SCORE_UNIT_L18_TETRIS,
+    *,
+    value_mode: str = "prev_piece",
+) -> tuple[np.ndarray, int]:
+    """Computes Q = reward/score_unit + clamped V_cont with dead-spawn tie-break."""
+    term_slice = env.terminal[:total]
+    hit_cap_slice = env.hit_line_cap[:total]
+    non_term_idx = np.flatnonzero(term_slice == 0)
+
+    v_cont = np.zeros(total, dtype=np.float32)
+    eval_count = int(non_term_idx.size)
+    if eval_count == total:
+        raw_v = infer_values(
+            model,
+            fe,
+            env.rows[:total],
+            env.piece[:total],
+            env.lines[:total],
+            env.level[:total],
+            max_lines,
+            device,
+            max_batch,
+            use_bf16,
+            value_mode=value_mode,
+        )
+        v_cont[:] = np.clip(raw_v, 0.0, float(model.head.v_max))
+    elif eval_count > 0:
+        raw_v = infer_values(
+            model,
+            fe,
+            env.rows[non_term_idx],
+            env.piece[non_term_idx],
+            env.lines[non_term_idx],
+            env.level[non_term_idx],
+            max_lines,
+            device,
+            max_batch,
+            use_bf16,
+            value_mode=value_mode,
+        )
+        v_cont[non_term_idx] = np.clip(raw_v, 0.0, float(model.head.v_max))
+
+    # Ensure guaranteed instant top-out (terminal=1, hit_line_cap=0) always ranks strictly below
+    # any surviving move that predicts 0.0 continuation.
+    dead_spawn_mask = (term_slice == 1) & (hit_cap_slice == 0)
+    if np.any(dead_spawn_mask):
+        v_cont[dead_spawn_mask] = DEAD_SPAWN_TIEBREAK
+
+    q_vals = env.reward[:total] * np.float32(1.0 / score_unit) + v_cont
+    return q_vals, eval_count
+
+
+def compute_search_q_values(
+    env: CppBatchEnv,
+    total: int,
+    model: ConvRowTransformer,
+    fe: BoardFeatureExtractor,
+    max_lines: int,
+    device: torch.device,
+    max_batch: int,
+    use_bf16: bool,
+    score_unit: float = SCORE_UNIT_L18_TETRIS,
+    *,
+    value_mode: str = "prev_piece",
+    search_mode: str = "1ply",
+    ply2_top_k: int = 4,
+    ply2_gap_thresh: float = 0.30,
+    ply2_min_height: int = 8,
+    ply2_on_holes: bool = True,
+    max_pairs_chunk: int = 128,
+) -> tuple[np.ndarray, int, int, int]:
+    """Computes candidate Q values under 1ply, selective_2ply, or full_2ply expectimax.
+
+    Returns (q_vals, n_boards_evaluated, n_triggered_games, n_active_games).
+    """
+    if search_mode not in VALID_SEARCH_MODES:
+        raise ValueError(f"Unsupported search_mode={search_mode!r} (expected one of {VALID_SEARCH_MODES})")
+    q1, n_eval1 = compute_candidate_q_values(
+        env, total, model, fe, max_lines, device, max_batch, use_bf16,
+        score_unit=score_unit, value_mode=value_mode,
+    )
+    if search_mode == "1ply":
+        n_active = int(np.count_nonzero(env.offsets[1:] > env.offsets[:-1]))
+        return q1, n_eval1, 0, n_active
+
+    max_h, num_holes = env.get_board_stats() if search_mode == "selective_2ply" else (None, None)
+    triggered_games: list[tuple[int, int, int, np.ndarray]] = []
+    pair_g_list: list[int] = []
+    pair_c_list: list[int] = []
+    pair_gidx_list: list[int] = []
+    n_active = 0
+    k_limit = max(1, int(ply2_top_k))
+
+    for g in range(env.num_games):
+        s = int(env.offsets[g])
+        e = int(env.offsets[g + 1])
+        cnt = e - s
+        if cnt <= 0:
+            continue
+        n_active += 1
+        if cnt == 1:
+            continue
+        q_g = q1[s:e]
+        if search_mode == "full_2ply":
+            triggered = True
+        else:
+            assert max_h is not None and num_holes is not None
+            if (int(max_h[g]) >= ply2_min_height) or (ply2_on_holes and int(num_holes[g]) > 0):
+                triggered = True
+            else:
+                part = np.partition(q_g, -2)
+                triggered = float(part[-1] - part[-2]) < ply2_gap_thresh
+        if not triggered:
+            continue
+        k = min(cnt, k_limit)
+        if k == cnt:
+            top_idx = np.arange(cnt, dtype=np.int32)
+        else:
+            top_idx = np.argpartition(q_g, -k)[-k:].astype(np.int32, copy=False)
+        triggered_games.append((g, s, e, top_idx))
+        for cidx in top_idx:
+            gidx = s + int(cidx)
+            if env.terminal[gidx] == 0:
+                pair_g_list.append(g)
+                pair_c_list.append(int(cidx))
+                pair_gidx_list.append(gidx)
+
+    n_triggered = len(triggered_games)
+    if n_triggered == 0:
+        return q1, n_eval1, 0, n_active
+
+    q_out = q1.copy()
+    for _, s, e, top_idx in triggered_games:
+        q_out[s:e] = np.float32(MASKED_Q_SENTINEL)
+        for cidx in top_idx:
+            gidx = s + int(cidx)
+            if env.terminal[gidx] != 0:
+                q_out[gidx] = q1[gidx]
+
+    n_pairs = len(pair_g_list)
+    n_eval2 = 0
+    inv_unit = np.float32(1.0 / score_unit)
+    v_max_f = float(model.head.v_max)
+
+    if n_pairs > 0:
+        pair_g_arr = np.asarray(pair_g_list, dtype=np.int32)
+        pair_c_arr = np.asarray(pair_c_list, dtype=np.int32)
+        pair_gidx_arr = np.asarray(pair_gidx_list, dtype=np.int32)
+        chunk_sz = max(1, int(max_pairs_chunk))
+        for p0 in range(0, n_pairs, chunk_sz):
+            p1 = min(n_pairs, p0 + chunk_sz)
+            cg = pair_g_arr[p0:p1]
+            cc = pair_c_arr[p0:p1]
+            cgidx = pair_gidx_arr[p0:p1]
+            (
+                total2,
+                slot_off,
+                rows2,
+                piece2,
+                lines2,
+                level2,
+                reward2,
+                term2,
+                _hit_cap2,
+            ) = env.expand_2ply(cg, cc)
+            if total2 > 0:
+                non_term2 = np.flatnonzero(term2 == 0)
+                v_cont2 = np.zeros(total2, dtype=np.float32)
+                if non_term2.size == total2:
+                    raw_v2 = infer_values(
+                        model, fe, rows2, piece2, lines2, level2, max_lines,
+                        device, max_batch, use_bf16, value_mode=value_mode,
+                    )
+                    v_cont2[:] = np.clip(raw_v2, 0.0, v_max_f)
+                    n_eval2 += total2
+                elif non_term2.size > 0:
+                    raw_v2 = infer_values(
+                        model, fe, rows2[non_term2], piece2[non_term2], lines2[non_term2],
+                        level2[non_term2], max_lines, device, max_batch, use_bf16,
+                        value_mode=value_mode,
+                    )
+                    v_cont2[non_term2] = np.clip(raw_v2, 0.0, v_max_f)
+                    n_eval2 += int(non_term2.size)
+                q2_leaf = reward2 * inv_unit + v_cont2
+            else:
+                q2_leaf = np.empty(0, dtype=np.float32)
+
+            prev_p = env.piece[cgidx]
+            r1_teq = env.reward[cgidx] * inv_unit
+            q2_exp = env.reduce_2ply(prev_p, r1_teq, slot_off, q2_leaf)
+            q_out[cgidx] = q2_exp
+
+    return q_out, n_eval1 + n_eval2, n_triggered, n_active
+
+
+def run_greedy_eval(
+    lib: ctypes.CDLL,
+    model: ConvRowTransformer,
+    fe: BoardFeatureExtractor,
+    num_games: int,
+    max_lines: int,
+    eval_max_pieces: int,
+    eval_seed: int,
+    device: torch.device,
+    max_batch: int,
+    use_bf16: bool,
+    *,
+    start_level: int = 18,
+    fixed_level: bool = False,
+    score_unit: float | None = None,
+    return_per_game_scores: bool = False,
+    value_mode: str = "prev_piece",
+    search_mode: str = "1ply",
+    ply2_top_k: int = 4,
+    ply2_gap_thresh: float = 0.30,
+    ply2_min_height: int = 8,
+    ply2_on_holes: bool = True,
+    stop_check: Any = None,
+) -> dict[str, Any] | None:
+    """Runs strictly unseeded, greedy (T=0) evaluation games from empty board at line 0."""
+    if score_unit is None:
+        score_unit = score_unit_for_level(start_level)
+    t0 = time.time()
+    completed: list[EpisodeSummary] = []
+    zero_temps = np.zeros(num_games, dtype=np.float32)
+    eval_boards = 0
+    trig_sum = 0
+    act_sum = 0
+
+    with CppBatchEnv(
+        lib,
+        num_games,
+        max_lines,
+        eval_max_pieces,
+        seed_frac=0.0,
+        seed=eval_seed,
+        start_level=start_level,
+        fixed_level=fixed_level,
+        seed_max_h=5 if start_level >= 19 else 7,
+        target_well=-1,
+        off_target_tet_mult=1.0,
+    ) as env:
+        while len(completed) < num_games:
+            if stop_check is not None and stop_check():
+                return None
+            total = env.expand()
+            if total == 0:
+                break
+            q_vals, n_eval, n_trig, n_act = compute_search_q_values(
+                env,
+                total,
+                model,
+                fe,
+                max_lines,
+                device,
+                max_batch,
+                use_bf16,
+                score_unit=score_unit,
+                value_mode=value_mode,
+                search_mode=search_mode,
+                ply2_top_k=ply2_top_k,
+                ply2_gap_thresh=ply2_gap_thresh,
+                ply2_min_height=ply2_min_height,
+                ply2_on_holes=ply2_on_holes,
+            )
+            eval_boards += n_eval
+            trig_sum += n_trig
+            act_sum += n_act
+            chosen, _ = env.select_boltzmann(q_vals, zero_temps, min_tau=0.03, max_tau=0.40, top_k=5)
+            n_done = env.step(chosen, auto_reset=False)
+            for i in range(n_done):
+                copy_sum = EpisodeSummary()
+                ctypes.memmove(
+                    ctypes.byref(copy_sum), ctypes.byref(env.summaries[i]), ctypes.sizeof(EpisodeSummary)
+                )
+                completed.append(copy_sum)
+
+    # Sort by gameIdx and assert complete alignment for exact paired SE calculations
+    completed.sort(key=lambda s: int(s.gameIdx))
+    if len(completed) != num_games or [int(s.gameIdx) for s in completed] != list(range(num_games)):
+        raise RuntimeError(
+            f"run_greedy_eval expected {num_games} aligned games, got {len(completed)}"
+        )
+    scores = np.array([s.score for s in completed], dtype=np.float64)
+    lines = np.array([s.lines for s in completed], dtype=np.float64)
+    pieces = np.array([s.pieces for s in completed], dtype=np.float64)
+    surv = np.mean([1.0 if s.hitLineCap else 0.0 for s in completed]) if completed else 0.0
+    topped = np.mean([1.0 if s.toppedOut else 0.0 for s in completed]) if completed else 0.0
+    pcap = (
+        np.mean([1.0 if (not s.hitLineCap and not s.toppedOut) else 0.0 for s in completed])
+        if completed
+        else 0.0
+    )
+
+    tot_s = sum(int(s.singles) for s in completed)
+    tot_d = sum(int(s.doubles) for s in completed)
+    tot_t = sum(int(s.triples) for s in completed)
+    tot_tet = sum(int(s.tetrises) for s in completed)
+    tot_lines_cleared = max(1, tot_s + 2 * tot_d + 3 * tot_t + 4 * tot_tet)
+
+    tet_well = np.zeros(BOARD_WIDTH, dtype=np.int64)
+    clean_well = np.zeros(BOARD_WIDTH, dtype=np.int64)
+    for s in completed:
+        for c in range(BOARD_WIDTH):
+            tet_well[c] += int(s.tetrisWellCol[c])
+            clean_well[c] += int(s.cleanWellCol[c])
+
+    elapsed = time.time() - t0
+    res: dict[str, Any] = {
+        "games": len(completed),
+        "mean_score": float(scores.mean()) if completed else 0.0,
+        "median_score": float(np.median(scores)) if completed else 0.0,
+        "max_score": float(scores.max()) if completed else 0.0,
+        "se_score": float(scores.std(ddof=1) / math.sqrt(len(scores))) if len(scores) > 1 else 0.0,
+        "surv_pct": float(100.0 * surv),
+        "topped_out_pct": float(100.0 * topped),
+        "piece_cap_pct": float(100.0 * pcap),
+        "mean_lines": float(lines.mean()) if completed else 0.0,
+        "mean_pieces": float(pieces.mean()) if completed else 0.0,
+        "single_pct": float(100.0 * tot_s / tot_lines_cleared),
+        "double_pct": float(100.0 * 2 * tot_d / tot_lines_cleared),
+        "triple_pct": float(100.0 * 3 * tot_t / tot_lines_cleared),
+        "trt_pct": float(100.0 * 4 * tot_tet / tot_lines_cleared),
+        "tetrises_total": int(tot_tet),
+        "tetris_well_hist": tet_well.tolist(),
+        "clean_well_hist": clean_well.tolist(),
+        "eval_sec": elapsed,
+        "eval_boards_per_sec": float(eval_boards / max(elapsed, 1e-6)),
+        "ply2_trigger_pct": float(100.0 * trig_sum / max(act_sum, 1)),
+    }
+    if return_per_game_scores:
+        res["per_game_scores"] = scores
+    return res
+
+
+def make_temp_schedule(num_games: int, temp_profile: str) -> np.ndarray:
+    """Assigns per-slot Boltzmann temperature multipliers across parallel games."""
+    if temp_profile == "diverse":
+        # 25% greedy (0.00), 25% low (0.08), 25% medium (0.20), 25% high (0.40)
+        q = num_games // 4
+        r = num_games - 3 * q
+        return np.concatenate(
+            [
+                np.full(q, 0.00, dtype=np.float32),
+                np.full(q, 0.08, dtype=np.float32),
+                np.full(r, 0.20, dtype=np.float32),
+                np.full(q, 0.40, dtype=np.float32),
+            ]
+        )
+    if temp_profile == "sharp":
+        # 25% greedy (0.00), 25% 0.03, 25% 0.08, 25% 0.15 (for Stage-2 2-ply fine-tuning)
+        q = num_games // 4
+        r = num_games - 3 * q
+        return np.concatenate(
+            [
+                np.full(q, 0.00, dtype=np.float32),
+                np.full(q, 0.03, dtype=np.float32),
+                np.full(r, 0.08, dtype=np.float32),
+                np.full(q, 0.15, dtype=np.float32),
+            ]
+        )
+    if temp_profile == "warmstart":
+        # 50% greedy (0.00), 25% 0.05, 25% 0.15 (for high-quality MC warm-start rollouts)
+        q = num_games // 4
+        g = num_games - 2 * q
+        return np.concatenate(
+            [
+                np.full(g, 0.00, dtype=np.float32),
+                np.full(q, 0.05, dtype=np.float32),
+                np.full(q, 0.15, dtype=np.float32),
+            ]
+        )
+    if temp_profile == "uniform":
+        return np.full(num_games, 0.20, dtype=np.float32)
+    raise ValueError(f"Unknown temp_profile={temp_profile!r}")
+
+
+def train_step(
+    model: ConvRowTransformer,
+    fe: BoardFeatureExtractor,
+    optimizer: torch.optim.Optimizer,
+    batch: tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray],
+    max_lines: int,
+    device: torch.device,
+    use_bf16: bool,
+    grad_clip: float,
+) -> float:
+    rows_b, piece_b, lines_b, level_b, target_b = batch
+    model.train()
+    inp = build_raw_inputs(fe, rows_b, lines_b, level_b, max_lines, device)
+    p_t = torch.from_numpy(piece_b).to(device=device, dtype=torch.long)
+    t_t = torch.from_numpy(target_b).to(device=device, dtype=torch.float32)
+
+    optimizer.zero_grad(set_to_none=True)
+    if use_bf16 and device.type == "mps":
+        with torch.autocast("mps", dtype=torch.bfloat16):
+            feat = model._encode_features(inp)
+        logits = model.head.forward_logits(feat.float())
+    else:
+        feat = model._encode_features(inp)
+        logits = model.head.forward_logits(feat)
+
+    # Gather the 1 active head per sample (prevPiece or nextPiece depending on value_mode): (B, K)
+    idx_p = p_t.view(-1, 1, 1).expand(-1, 1, logits.shape[-1])
+    sel_logits = logits.gather(1, idx_p).squeeze(1)
+    target_probs = model.head.target_probs(t_t)
+    log_probs = F.log_softmax(sel_logits, dim=-1)
+    loss = -(target_probs * log_probs).sum(dim=-1).mean()
+
+    loss.backward()
+    if grad_clip > 0.0:
+        torch.nn.utils.clip_grad_norm_(model.parameters(), grad_clip)
+    optimizer.step()
+    loss_val = float(loss.item())
+    if not math.isfinite(loss_val):
+        raise RuntimeError(f"Non-finite training loss detected: {loss_val}")
+    return loss_val
+
+
+def validate_args(args: argparse.Namespace) -> None:
+    if args.max_lines <= 0:
+        raise ValueError(f"--max-lines must be > 0, got {args.max_lines}")
+    if args.max_pieces <= 0:
+        raise ValueError(f"--max-pieces must be > 0, got {args.max_pieces}")
+    if args.eval_max_pieces <= 0:
+        raise ValueError(f"--eval-max-pieces must be > 0, got {args.eval_max_pieces}")
+    if args.num_bins < 16:
+        raise ValueError(f"--num-bins must be >= 16, got {args.num_bins}")
+    if args.num_games <= 0:
+        raise ValueError(f"--num-games must be > 0, got {args.num_games}")
+    for fname in (
+        "seed_frac",
+        "min_tau",
+        "max_tau",
+        "td_lambda",
+        "regret_scale",
+        "ema_decay",
+        "replay_ratio",
+        "lr",
+        "weight_decay",
+        "grad_clip",
+        "duration_sec",
+        "eval_every_sec",
+    ):
+        val = getattr(args, fname)
+        if not math.isfinite(val):
+            raise ValueError(f"--{fname.replace('_', '-')} must be finite, got {val}")
+    if not (0.0 <= args.seed_frac <= 1.0):
+        raise ValueError(f"--seed-frac must be in [0, 1], got {args.seed_frac}")
+    if args.min_tau <= 0.0 or args.max_tau < args.min_tau:
+        raise ValueError(f"Invalid tau bounds: min_tau={args.min_tau}, max_tau={args.max_tau}")
+    if args.boltz_top_k < 2:
+        raise ValueError(f"--boltz-top-k must be >= 2, got {args.boltz_top_k}")
+    if not (0.0 <= args.td_lambda <= 1.0):
+        raise ValueError(f"--td-lambda must be in [0, 1], got {args.td_lambda}")
+    if args.regret_scale < 0.0:
+        raise ValueError(f"--regret-scale must be >= 0, got {args.regret_scale}")
+    if not (0.0 <= args.ema_decay <= 1.0):
+        raise ValueError(f"--ema-decay must be in [0, 1], got {args.ema_decay}")
+    if args.batch_size <= 0 or args.min_replay < args.batch_size or args.replay_capacity < args.min_replay:
+        raise ValueError(
+            f"Require 0 < batch_size ({args.batch_size}) <= min_replay ({args.min_replay}) "
+            f"<= replay_capacity ({args.replay_capacity})"
+        )
+    if args.replay_ratio < 0.0:
+        raise ValueError(f"--replay-ratio must be >= 0, got {args.replay_ratio}")
+    if args.lr <= 0.0 or args.weight_decay < 0.0 or args.grad_clip < 0.0:
+        raise ValueError(f"Invalid optimizer hyperparams: lr={args.lr}, wd={args.weight_decay}, clip={args.grad_clip}")
+    if args.max_infer_batch <= 0 or args.ema_flush_min <= 0:
+        raise ValueError(f"Invalid batch sizes: max_infer_batch={args.max_infer_batch}, ema_flush_min={args.ema_flush_min}")
+    if args.duration_sec <= 0.0 or args.eval_every_sec <= 0.0 or args.eval_games <= 0:
+        raise ValueError(
+            f"Invalid schedule args: duration={args.duration_sec}, eval_every={args.eval_every_sec}, "
+            f"eval_games={args.eval_games}"
+        )
+    if args.seed < 0 or args.eval_seed < 0 or args.seed >= (1 << 63) or args.eval_seed >= (1 << 63):
+        raise ValueError(f"--seed and --eval-seed must be in [0, 2^63), got {args.seed}, {args.eval_seed}")
+    validate_safe_name(args.run_name, "--run-name")
+
+
+def load_resume_checkpoint(
+    resume_path: str,
+    args: argparse.Namespace,
+    model: ConvRowTransformer,
+    ema_model: ConvRowTransformer,
+    optimizer: torch.optim.Optimizer,
+) -> dict[str, Any]:
+    ckpt = torch.load(resume_path, map_location="cpu", weights_only=False)
+    for key, expected in [
+        ("model_size", args.model_size),
+        ("max_lines", args.max_lines),
+        ("num_bins", args.num_bins),
+    ]:
+        if ckpt.get(key) != expected:
+            raise ValueError(
+                f"Checkpoint {resume_path} mismatch on {key}: ckpt={ckpt.get(key)!r} vs args={expected!r}"
+            )
+    if "v_min" in ckpt and abs(float(ckpt["v_min"]) - float(model.head.v_min)) > 1e-5:
+        raise ValueError(f"Checkpoint v_min={ckpt['v_min']} != model v_min={model.head.v_min}")
+    if "v_max" in ckpt and abs(float(ckpt["v_max"]) - float(model.head.v_max)) > 1e-5:
+        raise ValueError(f"Checkpoint v_max={ckpt['v_max']} != model v_max={model.head.v_max}")
+    if str(ckpt.get("value_mode", "prev_piece")) != "prev_piece":
+        raise ValueError(
+            f"Checkpoint {resume_path} has value_mode={ckpt.get('value_mode')!r} "
+            f"(train_pilot.py expects 'prev_piece')"
+        )
+    if int(ckpt.get("start_level", 18)) != 18 or bool(ckpt.get("fixed_level", False)):
+        raise ValueError(
+            f"Checkpoint regime mismatch: start_level={ckpt.get('start_level', 18)}, "
+            f"fixed_level={ckpt.get('fixed_level', False)} (train_pilot expects progressive L18)"
+        )
+
+    model.load_state_dict(ckpt["state_dict"])
+    if "ema_state_dict" in ckpt:
+        ema_model.load_state_dict(ckpt["ema_state_dict"])
+    else:
+        ema_model.load_state_dict(ckpt["state_dict"])
+    if "optimizer_state_dict" in ckpt:
+        optimizer.load_state_dict(ckpt["optimizer_state_dict"])
+    return {
+        "opt_steps": int(ckpt.get("opt_steps", 0)),
+        "sp_games": int(ckpt.get("sp_games", 0)),
+        "sp_transitions": int(ckpt.get("sp_transitions", 0)),
+        "sp_boards": int(ckpt.get("sp_boards", 0)),
+        "best_eval_score": float(ckpt.get("best_eval_score", -1.0)),
+    }
+
+
+class PendingEpisodeQueue:
+    """Buffers completed self-play episodes so EMA valuation runs in large MPS batches."""
+
+    def __init__(self) -> None:
+        self.meta: list[tuple[bool, bool, int, int]] = []
+        self.rows: list[np.ndarray] = []
+        self.piece: list[np.ndarray] = []
+        self.lines: list[np.ndarray] = []
+        self.level: list[np.ndarray] = []
+        self.reward: list[np.ndarray] = []
+        self.terminal: list[np.ndarray] = []
+        self.regret: list[np.ndarray] = []
+        self.total_steps = 0
+        self.clip_low_count = 0
+        self.clip_high_count = 0
+        self.flushed_total = 0
+
+    def clear(self) -> None:
+        self.meta.clear()
+        self.rows.clear()
+        self.piece.clear()
+        self.lines.clear()
+        self.level.clear()
+        self.reward.clear()
+        self.terminal.clear()
+        self.regret.clear()
+        self.total_steps = 0
+
+    def push(
+        self,
+        rows: np.ndarray,
+        piece: np.ndarray,
+        lines: np.ndarray,
+        level: np.ndarray,
+        reward: np.ndarray,
+        terminal: np.ndarray,
+        regret: np.ndarray,
+        hit_line_cap: bool,
+        topped_out: bool,
+        next_piece_last: int = 255,
+    ) -> None:
+        t_len = int(reward.shape[0])
+        if t_len == 0:
+            return
+        self.meta.append((hit_line_cap, topped_out, t_len, int(next_piece_last)))
+        self.rows.append(rows)
+        self.piece.append(piece)
+        self.lines.append(lines)
+        self.level.append(level)
+        self.reward.append(reward)
+        self.terminal.append(terminal)
+        self.regret.append(regret)
+        self.total_steps += t_len
+
+    def flush_to_replay(
+        self,
+        ema_model: ConvRowTransformer,
+        fe: BoardFeatureExtractor,
+        replay: ReplayBuffer,
+        max_lines: int,
+        td_lambda: float,
+        regret_scale: float,
+        device: torch.device,
+        max_batch: int,
+        use_bf16: bool,
+        *,
+        value_mode: str = "prev_piece",
+    ) -> int:
+        if value_mode not in VALID_VALUE_MODES:
+            raise ValueError(f"Unsupported value_mode={value_mode!r}")
+        if not self.meta:
+            return 0
+        cat_rows = np.concatenate(self.rows, axis=0)
+        cat_piece = np.concatenate(self.piece, axis=0)
+        cat_lines = np.concatenate(self.lines, axis=0)
+        cat_level = np.concatenate(self.level, axis=0)
+        cat_term = np.concatenate(self.terminal, axis=0)
+        valid_ema = cat_term == 0
+        v_max_f = float(ema_model.head.v_max)
+
+        add_rows: list[np.ndarray] = []
+        add_piece: list[np.ndarray] = []
+        add_lines: list[np.ndarray] = []
+        add_level: list[np.ndarray] = []
+        add_targ: list[np.ndarray] = []
+
+        if value_mode == "prev_piece":
+            v_ema_all = np.zeros(cat_term.shape[0], dtype=np.float32)
+            if np.any(valid_ema):
+                v_raw = infer_values(
+                    ema_model,
+                    fe,
+                    cat_rows[valid_ema],
+                    cat_piece[valid_ema],
+                    cat_lines[valid_ema],
+                    cat_level[valid_ema],
+                    max_lines,
+                    device,
+                    max_batch,
+                    use_bf16,
+                    value_mode="prev_piece",
+                )
+                v_ema_all[valid_ema] = np.clip(v_raw, 0.0, v_max_f)
+
+            off = 0
+            for idx_ep, (hit_cap, topped, t_len, _next_p_last) in enumerate(self.meta):
+                targs, keep = compute_td_lambda_targets(
+                    self.reward[idx_ep],
+                    v_ema_all[off : off + t_len],
+                    self.terminal[idx_ep],
+                    self.regret[idx_ep],
+                    hit_cap,
+                    topped,
+                    td_lambda,
+                    regret_scale=regret_scale,
+                )
+                if keep > 0:
+                    add_rows.append(cat_rows[off : off + keep])
+                    add_piece.append(cat_piece[off : off + keep])
+                    add_lines.append(cat_lines[off : off + keep])
+                    add_level.append(cat_level[off : off + keep])
+                    add_targ.append(targs)
+                off += t_len
+        else:
+            # next_piece mode: evaluate all 7 heads once, clip identically for v_cur_next and
+            # v_after_exp so the Rao-Blackwellized control variate has exact zero bias.
+            v_all7 = np.zeros((cat_term.shape[0], NUM_PIECES), dtype=np.float32)
+            if np.any(valid_ema):
+                raw7 = infer_all7_values(
+                    ema_model,
+                    fe,
+                    cat_rows[valid_ema],
+                    cat_lines[valid_ema],
+                    cat_level[valid_ema],
+                    max_lines,
+                    device,
+                    max_batch,
+                    use_bf16,
+                )
+                v_all7[valid_ema] = np.clip(raw7, 0.0, v_max_f)
+
+            v_after_exp_all = (NES_TRANSITION_PROB[cat_piece] * v_all7).sum(axis=1).astype(np.float32)
+
+            off = 0
+            for idx_ep, (hit_cap, topped, t_len, next_p_last) in enumerate(self.meta):
+                ep_p = self.piece[idx_ep]
+                q_arr = np.empty(t_len, dtype=np.uint8)
+                if t_len > 1:
+                    q_arr[:-1] = ep_p[1:]
+                if hit_cap:
+                    q_arr[-1] = 0
+                else:
+                    if not (0 <= next_p_last < NUM_PIECES):
+                        raise RuntimeError(
+                            f"Missing valid next_piece_last={next_p_last} for non-cap episode"
+                        )
+                    q_arr[-1] = np.uint8(next_p_last)
+
+                ep_all7 = v_all7[off : off + t_len]
+                v_cur_next_ep = ep_all7[np.arange(t_len), q_arr]
+                targs, keep = compute_next_piece_td_lambda_targets(
+                    self.reward[idx_ep],
+                    v_cur_next_ep,
+                    v_after_exp_all[off : off + t_len],
+                    self.terminal[idx_ep],
+                    self.regret[idx_ep],
+                    hit_cap,
+                    topped,
+                    td_lambda,
+                    regret_scale=regret_scale,
+                )
+                if keep > 0:
+                    add_rows.append(cat_rows[off : off + keep])
+                    add_piece.append(q_arr[:keep])
+                    add_lines.append(cat_lines[off : off + keep])
+                    add_level.append(cat_level[off : off + keep])
+                    add_targ.append(targs)
+                off += t_len
+
+        self.clear()
+
+        if not add_targ:
+            return 0
+        t_add = np.concatenate(add_targ, axis=0)
+        self.clip_low_count += int(np.count_nonzero(t_add < float(ema_model.head.v_min)))
+        self.clip_high_count += int(np.count_nonzero(t_add > float(ema_model.head.v_max)))
+        self.flushed_total += int(t_add.shape[0])
+        replay.add_batch(
+            np.concatenate(add_rows, axis=0),
+            np.concatenate(add_piece, axis=0),
+            np.concatenate(add_lines, axis=0),
+            np.concatenate(add_level, axis=0),
+            t_add,
+        )
+        return int(t_add.shape[0])
+
+
+def build_arg_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description="Option A Tabula Rasa NNB NES Tetris MPS Pilot")
+    parser.add_argument("--run-name", default="vanilla_s_l18")
+    parser.add_argument("--out-dir", default="experimental/tabula_rasa_pilot/runs")
+    parser.add_argument("--model-size", choices=["s", "m"], default="s")
+    parser.add_argument("--max-lines", type=int, default=130)
+    parser.add_argument("--max-pieces", type=int, default=2000)
+    parser.add_argument("--eval-max-pieces", type=int, default=800)
+    parser.add_argument("--num-bins", type=int, default=256)
+    parser.add_argument("--num-games", type=int, default=256)
+    parser.add_argument("--seed-frac", type=float, default=0.0, help="Fraction of seeded 0-hole starts (0.0=vanilla)")
+    parser.add_argument("--temp-profile", choices=["diverse", "uniform"], default="diverse")
+    parser.add_argument("--min-tau", type=float, default=0.03, help="Minimum Boltzmann tau in L18-Teq (~684 pts)")
+    parser.add_argument("--max-tau", type=float, default=0.40, help="Maximum Boltzmann tau in L18-Teq (~9,120 pts)")
+    parser.add_argument("--boltz-top-k", type=int, default=5, help="Top-K spread window for Boltzmann Q-spread")
+    parser.add_argument("--td-lambda", type=float, default=0.92)
+    parser.add_argument("--regret-scale", type=float, default=0.25, help="Regret scale (Teq) for off-policy trace decay (0=off)")
+    parser.add_argument("--ema-decay", type=float, default=0.995)
+    parser.add_argument("--ema-flush-min", type=int, default=2048, help="Min pending transitions before EMA flush")
+    parser.add_argument("--replay-capacity", type=int, default=250000)
+    parser.add_argument("--min-replay", type=int, default=4096)
+    parser.add_argument("--batch-size", type=int, default=512)
+    parser.add_argument("--replay-ratio", type=float, default=2.0, help="Trained samples per new transition")
+    parser.add_argument("--lr", type=float, default=3e-4)
+    parser.add_argument("--weight-decay", type=float, default=1e-4)
+    parser.add_argument("--grad-clip", type=float, default=1.0)
+    parser.add_argument("--max-infer-batch", type=int, default=8192)
+    parser.add_argument("--duration-sec", type=float, default=1800.0, help="Wall-clock budget in seconds")
+    parser.add_argument("--eval-every-sec", type=float, default=300.0)
+    parser.add_argument("--eval-games", type=int, default=128)
+    parser.add_argument("--seed", type=int, default=1001)
+    parser.add_argument("--eval-seed", type=int, default=90000000)
+    parser.add_argument("--bf16", action="store_true", help="Enable MPS bfloat16 trunk autocast (fp32 is faster on M4 Pro)")
+    parser.add_argument("--resume", default="", help="Optional checkpoint .pt path to resume full state from")
+    parser.add_argument("--overwrite", action="store_true", help="Allow overwriting an existing run directory")
+    return parser
+
+
+def main() -> None:
+    parser = build_arg_parser()
+    args = parser.parse_args()
+    validate_args(args)
+
+    use_bf16 = bool(args.bf16)
+    device = torch.device("mps" if torch.backends.mps.is_available() else "cpu")
+    torch.manual_seed(args.seed)
+    np_rng = np.random.default_rng(args.seed)
+
+    lib = load_env_lib()
+    fe = BoardFeatureExtractor().to(device)
+    model = build_tabula_rasa_model(args.model_size, args.max_lines, args.num_bins).to(device)
+    ema_model = copy.deepcopy(model).to(device)
+    ema_model.eval()
+    optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=args.weight_decay)
+
+    opt_steps = 0
+    sp_games = 0
+    sp_transitions = 0
+    sp_boards = 0
+    best_eval_score = -1.0
+
+    if args.resume:
+        restored = load_resume_checkpoint(args.resume, args, model, ema_model, optimizer)
+        opt_steps = restored["opt_steps"]
+        sp_games = restored["sp_games"]
+        sp_transitions = restored["sp_transitions"]
+        sp_boards = restored["sp_boards"]
+        best_eval_score = restored["best_eval_score"]
+        print(
+            f"[pilot] resumed {args.resume} (opt_steps={opt_steps:,} sp_games={sp_games:,} "
+            f"best_eval={best_eval_score:,.0f})",
+            flush=True,
+        )
+
+    run_dir = (REPO_ROOT / args.out_dir / args.run_name).resolve()
+    if not args.resume:
+        check_or_clean_run_dir(run_dir, overwrite=bool(args.overwrite))
+    run_dir.mkdir(parents=True, exist_ok=True)
+    metrics_path = run_dir / "metrics.jsonl"
+    atomic_json_save(vars(args), run_dir / "config.json")
+
+    print(
+        f"[pilot] run={args.run_name} device={device} prec={'bf16_trunk_fp32_head' if (use_bf16 and device.type == 'mps') else 'fp32'} "
+        f"model=conv_row_{args.model_size} params={count_params(model):,} "
+        f"hl=[{model.head.v_min:.2f}, {model.head.v_max:.2f}]x{args.num_bins} "
+        f"max_lines={args.max_lines} num_games={args.num_games} seed_frac={args.seed_frac:.2f} "
+        f"td_lambda={args.td_lambda} regret_scale={args.regret_scale} replay={args.replay_capacity:,} "
+        f"duration={args.duration_sec:.0f}s",
+        flush=True,
+    )
+
+    # Graceful interrupt handler: save latest.pt immediately and exit non-zero (128 + signum).
+    # Restores SIG_DFL on first signal so a second Ctrl+C aborts immediately if needed.
+    stop_signum = 0
+
+    def _handle_stop(signum: int, _frame: Any) -> None:
+        nonlocal stop_signum
+        stop_signum = signum
+        signal.signal(signum, signal.SIG_DFL)
+
+    signal.signal(signal.SIGINT, _handle_stop)
+    signal.signal(signal.SIGTERM, _handle_stop)
+
+    # Warm up MPS shaders once
+    with torch.inference_mode():
+        dummy_r = np.zeros((256, BOARD_ROWS), dtype=np.uint16)
+        dummy_l = np.zeros(256, dtype=np.int32)
+        dummy_lv = np.full(256, 18, dtype=np.int32)
+        dummy_p = np.zeros(256, dtype=np.uint8)
+        _ = infer_values(model, fe, dummy_r, dummy_p, dummy_l, dummy_lv, args.max_lines, device, 256, use_bf16)
+        if device.type == "mps":
+            torch.mps.synchronize()
+
+    t_start = time.time()
+    loss_sum = 0.0
+    loss_cnt = 0
+
+    def log_eval(tag: str, replay_size: int) -> None:
+        nonlocal best_eval_score, loss_sum, loss_cnt
+        mean_loss = (loss_sum / loss_cnt) if loss_cnt > 0 else 0.0
+        loss_sum = 0.0
+        loss_cnt = 0
+
+        ev = run_greedy_eval(
+            lib,
+            model,
+            fe,
+            args.eval_games,
+            args.max_lines,
+            args.eval_max_pieces,
+            args.eval_seed,
+            device,
+            args.max_infer_batch,
+            use_bf16,
+        )
+        if device.type == "mps":
+            torch.mps.empty_cache()
+
+        wall = time.time() - t_start
+        record = {
+            "tag": tag,
+            "eval_model": "online",
+            "wall_sec": round(wall, 1),
+            "sp_games": sp_games,
+            "sp_transitions": sp_transitions,
+            "replay_size": replay_size,
+            "opt_steps": opt_steps,
+            "mean_loss": round(mean_loss, 4),
+            "sp_boards": sp_boards,
+            **ev,
+        }
+        with metrics_path.open("a", encoding="utf-8") as f:
+            f.write(json.dumps(record) + "\n")
+
+        tet_w = format_well_hist(np.array(ev["tetris_well_hist"], dtype=np.int64))
+        cln_w = format_well_hist(np.array(ev["clean_well_hist"], dtype=np.int64))
+        print(
+            f"[eval {tag} t={wall:6.1f}s] sp_games={sp_games:,} opt={opt_steps:,} loss={mean_loss:.4f} | "
+            f"score={ev['mean_score']:,.0f} (med={ev['median_score']:,.0f} max={ev['max_score']:,.0f}) "
+            f"surv={ev['surv_pct']:.1f}% to={ev['topped_out_pct']:.1f}% cap={ev['piece_cap_pct']:.1f}% "
+            f"lines={ev['mean_lines']:.1f} pcs={ev['mean_pieces']:.1f} | "
+            f"S/D/T/Tet={ev['single_pct']:.0f}/{ev['double_pct']:.0f}/{ev['triple_pct']:.0f}/{ev['trt_pct']:.0f}% "
+            f"(tets={ev['tetrises_total']}) | tetWell=[{tet_w}] cleanWell=[{cln_w}]",
+            flush=True,
+        )
+
+        is_new_best = ev["mean_score"] > best_eval_score
+        if is_new_best:
+            best_eval_score = ev["mean_score"]
+
+        ckpt_payload = {
+            "model_size": args.model_size,
+            "max_lines": args.max_lines,
+            "start_level": 18,
+            "fixed_level": False,
+            "num_bins": args.num_bins,
+            "v_min": float(model.head.v_min),
+            "v_max": float(model.head.v_max),
+            "state_dict": _cpu_state_dict(model),
+            "ema_state_dict": _cpu_state_dict(ema_model),
+            "optimizer_state_dict": _cpu_optimizer_state_dict(optimizer),
+            "opt_steps": opt_steps,
+            "sp_games": sp_games,
+            "sp_transitions": sp_transitions,
+            "sp_boards": sp_boards,
+            "best_eval_score": best_eval_score,
+            "eval": ev,
+            "args": vars(args),
+        }
+        atomic_torch_save(ckpt_payload, run_dir / "latest.pt")
+        if is_new_best:
+            best_payload = {k: v for k, v in ckpt_payload.items() if k != "optimizer_state_dict"}
+            atomic_torch_save(best_payload, run_dir / "best.pt")
+
+    def save_latest_fast() -> None:
+        ckpt_payload = {
+            "model_size": args.model_size,
+            "max_lines": args.max_lines,
+            "start_level": 18,
+            "fixed_level": False,
+            "num_bins": args.num_bins,
+            "v_min": float(model.head.v_min),
+            "v_max": float(model.head.v_max),
+            "state_dict": _cpu_state_dict(model),
+            "ema_state_dict": _cpu_state_dict(ema_model),
+            "optimizer_state_dict": _cpu_optimizer_state_dict(optimizer),
+            "opt_steps": opt_steps,
+            "sp_games": sp_games,
+            "sp_transitions": sp_transitions,
+            "sp_boards": sp_boards,
+            "best_eval_score": best_eval_score,
+            "args": vars(args),
+        }
+        atomic_torch_save(ckpt_payload, run_dir / "latest.pt")
+
+    log_eval("init", 0)
+
+    replay = ReplayBuffer(args.replay_capacity)
+    pending = PendingEpisodeQueue()
+    temp_mults = make_temp_schedule(args.num_games, args.temp_profile)
+
+    # Preallocated contiguous episode trajectory buffers (zero per-step array allocations)
+    ep_rows = np.empty((args.num_games, args.max_pieces, BOARD_ROWS), dtype=np.uint16)
+    ep_piece = np.empty((args.num_games, args.max_pieces), dtype=np.uint8)
+    ep_lines = np.empty((args.num_games, args.max_pieces), dtype=np.int32)
+    ep_level = np.empty((args.num_games, args.max_pieces), dtype=np.int32)
+    ep_reward = np.empty((args.num_games, args.max_pieces), dtype=np.float32)
+    ep_terminal = np.empty((args.num_games, args.max_pieces), dtype=np.uint8)
+    ep_regret = np.empty((args.num_games, args.max_pieces), dtype=np.float32)
+    ep_len = np.zeros(args.num_games, dtype=np.int32)
+    game_indices = np.arange(args.num_games, dtype=np.int32)
+
+    train_budget = 0.0
+    max_train_budget = max(32.0 * float(args.batch_size), 4.0 * args.replay_ratio * float(args.ema_flush_min))
+    session_sp_boards = 0
+    next_eval_t = time.time() + args.eval_every_sec
+    last_hb_t = time.time()
+
+    with CppBatchEnv(lib, args.num_games, args.max_lines, args.max_pieces, args.seed_frac, args.seed) as env:
+        while (stop_signum == 0) and ((time.time() - t_start) < args.duration_sec):
+            total = env.expand()
+            if total == 0:
+                raise RuntimeError("Unexpected 0 candidates with auto_reset=True")
+            if np.any(env.offsets[1:] <= env.offsets[:-1]):
+                raise RuntimeError("Active self-play game produced 0 legal candidates")
+
+            q_vals, n_eval = compute_candidate_q_values(
+                env, total, model, fe, args.max_lines, device, args.max_infer_batch, use_bf16
+            )
+            sp_boards += n_eval
+            session_sp_boards += n_eval
+            chosen, regret = env.select_boltzmann(
+                q_vals, temp_mults, args.min_tau, args.max_tau, top_k=args.boltz_top_k
+            )
+
+            # Vectorized write of chosen afterstates into preallocated episode buffers
+            g_cand_idx = env.offsets[:-1] + chosen
+            ep_rows[game_indices, ep_len] = env.rows[g_cand_idx]
+            ep_piece[game_indices, ep_len] = env.piece[g_cand_idx]
+            ep_lines[game_indices, ep_len] = env.lines[g_cand_idx]
+            ep_level[game_indices, ep_len] = env.level[g_cand_idx]
+            ep_reward[game_indices, ep_len] = env.reward[g_cand_idx] * np.float32(1.0 / SCORE_UNIT_L18_TETRIS)
+            ep_terminal[game_indices, ep_len] = env.terminal[g_cand_idx]
+            ep_regret[game_indices, ep_len] = regret
+            ep_len += 1
+
+            n_done = env.step(chosen, auto_reset=True)
+            if n_done > 0:
+                for i in range(n_done):
+                    g = int(env.summaries[i].gameIdx)
+                    hit_cap = bool(env.summaries[i].hitLineCap)
+                    topped = bool(env.summaries[i].toppedOut)
+                    t_len = int(ep_len[g])
+                    if t_len > 0:
+                        pending.push(
+                            ep_rows[g, :t_len].copy(),
+                            ep_piece[g, :t_len].copy(),
+                            ep_lines[g, :t_len].copy(),
+                            ep_level[g, :t_len].copy(),
+                            ep_reward[g, :t_len].copy(),
+                            ep_terminal[g, :t_len].copy(),
+                            ep_regret[g, :t_len].copy(),
+                            hit_cap,
+                            topped,
+                        )
+                    ep_len[g] = 0
+                    sp_games += 1
+
+                if pending.total_steps >= args.ema_flush_min:
+                    added = pending.flush_to_replay(
+                        ema_model,
+                        fe,
+                        replay,
+                        args.max_lines,
+                        args.td_lambda,
+                        args.regret_scale,
+                        device,
+                        args.max_infer_batch,
+                        use_bf16,
+                    )
+                    sp_transitions += added
+                    if replay.size >= args.min_replay:
+                        train_budget = min(
+                            train_budget + args.replay_ratio * float(added),
+                            max_train_budget,
+                        )
+
+            if replay.size >= args.min_replay:
+                steps_this_tick = 0
+                while train_budget >= float(args.batch_size) and steps_this_tick < 16:
+                    batch = replay.sample(args.batch_size, np_rng)
+                    step_loss = train_step(
+                        model,
+                        fe,
+                        optimizer,
+                        batch,
+                        args.max_lines,
+                        device,
+                        use_bf16,
+                        args.grad_clip,
+                    )
+                    loss_sum += step_loss
+                    loss_cnt += 1
+                    opt_steps += 1
+                    steps_this_tick += 1
+                    update_ema(ema_model, model, args.ema_decay, opt_steps)
+                    train_budget -= float(args.batch_size)
+
+            now = time.time()
+            if now - last_hb_t >= 30.0:
+                elapsed = now - t_start
+                hb_loss = (loss_sum / loss_cnt) if loss_cnt > 0 else 0.0
+                mem_str = ""
+                if device.type == "mps":
+                    alloc_mb = torch.mps.current_allocated_memory() / (1024 * 1024)
+                    drv_mb = torch.mps.driver_allocated_memory() / (1024 * 1024)
+                    mem_str = f" mps={alloc_mb:.0f}/{drv_mb:.0f}MB"
+                print(
+                    f"[progress t={elapsed:6.1f}s/{args.duration_sec:.0f}s] "
+                    f"sp_games={sp_games:,} trans={sp_transitions:,} replay={replay.size:,} "
+                    f"opt={opt_steps:,} loss={hb_loss:.4f} "
+                    f"rate={session_sp_boards / max(elapsed, 1e-6):,.0f} boards/s{mem_str}",
+                    flush=True,
+                )
+                last_hb_t = now
+
+            if now >= next_eval_t:
+                if pending.total_steps > 0:
+                    added = pending.flush_to_replay(
+                        ema_model,
+                        fe,
+                        replay,
+                        args.max_lines,
+                        args.td_lambda,
+                        args.regret_scale,
+                        device,
+                        args.max_infer_batch,
+                        use_bf16,
+                    )
+                    sp_transitions += added
+                    if replay.size >= args.min_replay:
+                        train_budget = min(
+                            train_budget + args.replay_ratio * float(added),
+                            max_train_budget,
+                        )
+                log_eval(f"step{opt_steps}", replay.size)
+                next_eval_t = time.time() + args.eval_every_sec
+
+    if stop_signum != 0:
+        print(f"[pilot] Interrupted (signal {stop_signum}) — saving latest.pt and exiting non-zero...", flush=True)
+        save_latest_fast()
+        raise SystemExit(128 + stop_signum)
+
+    if pending.total_steps > 0:
+        sp_transitions += pending.flush_to_replay(
+            ema_model,
+            fe,
+            replay,
+            args.max_lines,
+            args.td_lambda,
+            args.regret_scale,
+            device,
+            args.max_infer_batch,
+            use_bf16,
+        )
+
+    log_eval("final", replay.size)
+    print(f"[pilot] finished. Checkpoints & metrics saved to {run_dir}", flush=True)
+
+
+if __name__ == "__main__":
+    main()
