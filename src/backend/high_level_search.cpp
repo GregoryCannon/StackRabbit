@@ -400,7 +400,8 @@ Possibility findPlayerMove(std::vector<Possibility> &possibilities,
 std::string rateMove(GameState gameState, const Piece *firstPiece, const Piece *secondPiece,
                      unsigned int playerBoardAfter[20], int numCandidatesToPlayout,
                      int playoutCount, int playoutLength, const EvalContext *evalContext,
-                     const PieceRangeContext pieceRangeContextLookup[3]) {
+                     const PieceRangeContext pieceRangeContextLookup[3], bool skipNnb = false,
+                     int playerSiblingBreadth = -1) {
   std::vector<Possibility> possibilitiesD1;
   std::vector<Possibility> possibilitiesD2;
   bool hasNb = secondPiece != NULL;
@@ -437,13 +438,15 @@ std::string rateMove(GameState gameState, const Piece *firstPiece, const Piece *
 
   // NO PLAYOUTS NEEDED
   if (playoutCount * playoutLength == 0) {
-    // NNB
-    // If no playouts are requested, add the NNB values based on the already sorted list
-    playerValNoAdj = playerMove.evalScoreInclReward;
-    bestValNoAdj = playerValNoAdj;
-    if (!sortedD1.empty()) {
-      float bestOtherVal = sortedD1[0]->evalScoreInclReward;
-      bestValNoAdj = std::max(playerValNoAdj, bestOtherVal);
+    if (!skipNnb) {
+      // NNB
+      // If no playouts are requested, add the NNB values based on the already sorted list
+      playerValNoAdj = playerMove.evalScoreInclReward;
+      bestValNoAdj = playerValNoAdj;
+      if (!sortedD1.empty()) {
+        float bestOtherVal = sortedD1[0]->evalScoreInclReward;
+        bestValNoAdj = std::max(playerValNoAdj, bestOtherVal);
+      }
     }
 
     if (hasNb) {
@@ -461,66 +464,106 @@ std::string rateMove(GameState gameState, const Piece *firstPiece, const Piece *
   }
   // PLAYOUTS NEEDED
   else {
-    // NNB Playouts (first on the player move, then on the rest)
-    playerValNoAdj = playerMove.immediateReward
-                     + getPlayoutScore(playerMove.resultingState, playoutCount, playoutLength,
-                                       pieceRangeContextLookup, firstPiece->index,
-                                       evalContext->aggressionLevel, evalContext->aiMode,
-                                       /* playoutDataList */ NULL);
+    if (!skipNnb) {
+      // NNB Playouts (first on the player move, then on the rest)
+      playerValNoAdj = playerMove.immediateReward
+                       + getPlayoutScore(playerMove.resultingState, playoutCount, playoutLength,
+                                         pieceRangeContextLookup, firstPiece->index,
+                                         evalContext->aggressionLevel, evalContext->aiMode,
+                                         /* playoutDataList */ NULL);
 
-    bestValNoAdj = playerValNoAdj;
-    int numPlayedOut = 0;
-    for (const Possibility *possibilityPtr : sortedD1) {
-      if (numPlayedOut >= numCandidatesToPlayout) {
-        break;
+      bestValNoAdj = playerValNoAdj;
+      int numPlayedOut = 0;
+      for (const Possibility *possibilityPtr : sortedD1) {
+        if (numPlayedOut >= numCandidatesToPlayout) {
+          break;
+        }
+        Possibility const &possibility = *possibilityPtr;
+        float overallScore =
+            possibility.immediateReward
+            + getPlayoutScore(possibility.resultingState, playoutCount, playoutLength,
+                              pieceRangeContextLookup, firstPiece->index,
+                              evalContext->aggressionLevel, evalContext->aiMode,
+                              /* playoutDataList */ NULL);
+        if (overallScore > bestValNoAdj) {
+          bestValNoAdj = overallScore;
+        }
+        numPlayedOut++;
       }
-      Possibility const &possibility = *possibilityPtr;
-      float overallScore =
-          possibility.immediateReward
-          + getPlayoutScore(possibility.resultingState, playoutCount, playoutLength,
-                            pieceRangeContextLookup, firstPiece->index,
-                            evalContext->aggressionLevel, evalContext->aiMode,
-                            /* playoutDataList */ NULL);
-      if (overallScore > bestValNoAdj) {
-        bestValNoAdj = overallScore;
-      }
-      numPlayedOut++;
     }
 
     if (hasNb) {
       // NB Playouts
       bestValAfterAdj = FLOAT_MIN;
       playerValAfterAdj = FLOAT_MIN;
-      numPlayedOut = 0;
-      // Play out the top `numCandidatesToPlayout` continuations, plus any continuations
-      // whose first placement matches the player's (the sorted list is fully scanned
-      // to find them, but scanning without playouts is cheap). The player's move can
-      // rank arbitrarily low in this list, so it must never gate early termination.
-      for (const Possibility *possibilityPtr : sortedD2) {
-        Possibility const &possibility = *possibilityPtr;
-        bool inTopSet = numPlayedOut < numCandidatesToPlayout;
-        bool isPlayerSibling =
-            lockLocationEquals(playerMove.firstPlacement, possibility.firstPlacement);
-        if (inTopSet || isPlayerSibling) {
-          float overallScore =
-              possibility.immediateReward
-              + getPlayoutScore(possibility.resultingState, playoutCount, playoutLength,
-                                pieceRangeContextLookup, secondPiece->index,
-                                evalContext->aggressionLevel, evalContext->aiMode,
-                                /* playoutDataList */ NULL);
-          if (overallScore > bestValAfterAdj) {
-            bestValAfterAdj = overallScore;
+      if (playerSiblingBreadth < 0) {
+        int numPlayedOut = 0;
+        // Play out the top `numCandidatesToPlayout` continuations, plus any continuations
+        // whose first placement matches the player's (the sorted list is fully scanned
+        // to find them, but scanning without playouts is cheap). The player's move can
+        // rank arbitrarily low in this list, so it must never gate early termination.
+        for (const Possibility *possibilityPtr : sortedD2) {
+          Possibility const &possibility = *possibilityPtr;
+          bool inTopSet = numPlayedOut < numCandidatesToPlayout;
+          bool isPlayerSibling =
+              lockLocationEquals(playerMove.firstPlacement, possibility.firstPlacement);
+          if (inTopSet || isPlayerSibling) {
+            float overallScore =
+                possibility.immediateReward
+                + getPlayoutScore(possibility.resultingState, playoutCount, playoutLength,
+                                  pieceRangeContextLookup, secondPiece->index,
+                                  evalContext->aggressionLevel, evalContext->aiMode,
+                                  /* playoutDataList */ NULL);
+            if (overallScore > bestValAfterAdj) {
+              bestValAfterAdj = overallScore;
+            }
+            if (isPlayerSibling && overallScore > playerValAfterAdj) {
+              playerValAfterAdj = overallScore;
+            }
+            numPlayedOut++;
           }
-          if (isPlayerSibling && overallScore > playerValAfterAdj) {
-            playerValAfterAdj = overallScore;
+        }
+      } else {
+        int topPlayedOut = 0;
+        int playerSiblingsPlayedOut = 0;
+        for (const Possibility *possibilityPtr : sortedD2) {
+          if (topPlayedOut >= numCandidatesToPlayout
+              && playerSiblingsPlayedOut >= playerSiblingBreadth) {
+            break;
           }
-          numPlayedOut++;
+          Possibility const &possibility = *possibilityPtr;
+          bool inTopSet = topPlayedOut < numCandidatesToPlayout;
+          bool isPlayerSibling =
+              lockLocationEquals(playerMove.firstPlacement, possibility.firstPlacement);
+          bool needPlayerSibling =
+              isPlayerSibling && playerSiblingsPlayedOut < playerSiblingBreadth;
+          if (inTopSet || needPlayerSibling) {
+            float overallScore =
+                possibility.immediateReward
+                + getPlayoutScore(possibility.resultingState, playoutCount, playoutLength,
+                                  pieceRangeContextLookup, secondPiece->index,
+                                  evalContext->aggressionLevel, evalContext->aiMode,
+                                  /* playoutDataList */ NULL);
+            if (overallScore > bestValAfterAdj) {
+              bestValAfterAdj = overallScore;
+            }
+            if (isPlayerSibling && overallScore > playerValAfterAdj) {
+              playerValAfterAdj = overallScore;
+            }
+            if (inTopSet) {
+              topPlayedOut++;
+            }
+            if (isPlayerSibling) {
+              playerSiblingsPlayedOut++;
+            }
+          }
         }
       }
     }
   }
 
-  return formatRateMove(playerValNoAdj, bestValNoAdj, playerValAfterAdj, bestValAfterAdj, hasNb);
+  return formatRateMove(playerValNoAdj, bestValNoAdj, playerValAfterAdj, bestValAfterAdj, hasNb,
+                        skipNnb);
 }
 
 /**

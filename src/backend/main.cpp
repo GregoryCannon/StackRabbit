@@ -74,6 +74,11 @@ std::string mainProcess(char const *inputStr, RequestType requestType,
   // Field 11, present only on PRECOMPUTE requests: the frames the player has to
   // react. 0..60, where 0 means the piece is still unplaced at the reaction time.
   int reactionTime = 0;
+  // Optional fields 11 and 12 for RATE_MOVE requests: skip NNB evaluation when
+  // nextPiece is known, and cap how many player-first-placement continuations
+  // receive playouts (-1 = uncapped).
+  bool skipNnb = false;
+  int playerSiblingBreadth = -1;
 
   // Loop through the other args
   std::string nonBoardInputString;
@@ -264,19 +269,34 @@ std::string mainProcess(char const *inputStr, RequestType requestType,
       fieldProvided[9] = true;
       break;
     case 10:
-      if (!isPrecomputePipeRequest(requestType)) {
-        break; // other request types ignore trailing fields
+      if (isPrecomputePipeRequest(requestType)) {
+        if (!isIntegerString(arg)) {
+          return "Error: invalid reactionTime value (expected an integer between 0 and 60): " + arg;
+        }
+        if (argAsInt < 0 || argAsInt > 60) {
+          return "Error: reaction time exceeds the maximum possible of 60 frames. Did you "
+                 "accidentally send it in milliseconds? "
+                 + arg;
+        }
+        reactionTime = argAsInt;
+        fieldProvided[10] = true;
+      } else if (requestType == RATE_MOVE) {
+        if (arg != "0" && arg != "1") {
+          return "Error: invalid skipNnb value (expected 0 or 1): " + arg;
+        }
+        skipNnb = (argAsInt == 1);
       }
-      if (!isIntegerString(arg)) {
-        return "Error: invalid reactionTime value (expected an integer between 0 and 60): " + arg;
+      break;
+    case 11:
+      if (requestType == RATE_MOVE) {
+        if (!isIntegerString(arg)) {
+          return "Error: invalid playerSiblingBreadth value (expected -1 or 1-1156): " + arg;
+        }
+        if (argAsInt != -1 && (argAsInt < 1 || argAsInt > 1156)) {
+          return "Error: invalid playerSiblingBreadth value (expected -1 or 1-1156): " + arg;
+        }
+        playerSiblingBreadth = argAsInt;
       }
-      if (argAsInt < 0 || argAsInt > 60) {
-        return "Error: reaction time exceeds the maximum possible of 60 frames. Did you "
-               "accidentally send it in milliseconds? "
-               + arg;
-      }
-      reactionTime = argAsInt;
-      fieldProvided[10] = true;
       break;
     default:
       break;
@@ -297,6 +317,9 @@ std::string mainProcess(char const *inputStr, RequestType requestType,
     if (!fieldProvided[i]) {
       return std::string("Error: please provide a value for ") + fieldNames[i] + ".";
     }
+  }
+  if (requestType == RATE_MOVE && skipNnb && nextPiece == NULL) {
+    return "Error: cannot skip NNB evaluation in RATE_MOVE when nextPiece is not provided (-1).";
   }
   if (pruningBreadth == -2
       && requestType != GET_LOCK_VALUE_LOOKUP
@@ -369,6 +392,9 @@ std::string mainProcess(char const *inputStr, RequestType requestType,
 
   SearchBudget timedBudget{};
   const SearchBudget *budgetPtr = nullptr;
+  if (requestType == RATE_MOVE && skipNnb && nextPiece == NULL) {
+    return "Error: cannot skip NNB evaluation in RATE_MOVE when nextPiece is not provided (-1).";
+  }
   if (pruningBreadth == -2) {
     const auto anchor = (timing != nullptr && timing->hasRequestReceived)
                             ? timing->requestReceived
@@ -432,7 +458,8 @@ std::string mainProcess(char const *inputStr, RequestType requestType,
 
   case RATE_MOVE: {
     return rateMove(startingGameState, curPiece, nextPiece, secondBoard, pruningBreadth,
-                    playoutCount, playoutLength, &context, pieceRangeContextLookup);
+                    playoutCount, playoutLength, &context, pieceRangeContextLookup, skipNnb,
+                    playerSiblingBreadth);
   }
 
   case GET_MOVE: {

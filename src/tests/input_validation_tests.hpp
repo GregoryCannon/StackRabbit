@@ -86,6 +86,70 @@ TEST_CASE("RATE_MOVE without a second board is rejected with an error") {
         == "Error: RATE_MOVE requests require a value for secondBoard.");
 }
 
+TEST_CASE("RATE_MOVE skipNnb omits NNB keys and preserves AfterAdjustment scores") {
+  auto playerBoard = makeBoardWithStackedColumn(4, 4, 0);
+  auto base = InputBuilder()
+                  .withBoard1(makeFlatBoard(4))
+                  .withBoard2(playerBoard)
+                  .withTimeline("X.X.X.X.X.X.X.X.")
+                  .build();
+  std::string fullOut = runRequest(RATE_MOVE, base + "0|");
+  std::string nbOnlyOut = runRequest(RATE_MOVE, base + "1|");
+
+  CHECK(nbOnlyOut.find("NoAdjustment") == std::string::npos);
+  size_t fullAfter = fullOut.find("\"playerMoveAfterAdjustment\"");
+  size_t nbAfter = nbOnlyOut.find("\"playerMoveAfterAdjustment\"");
+  REQUIRE(fullAfter != std::string::npos);
+  REQUIRE(nbAfter != std::string::npos);
+  CHECK(nbOnlyOut.substr(nbAfter) == fullOut.substr(fullAfter));
+}
+
+TEST_CASE("RATE_MOVE skipNnb=1 requires a next piece") {
+  auto playerBoard = makeBoardWithStackedColumn(4, 4, 0);
+  auto input = InputBuilder()
+                   .withBoard1(makeFlatBoard(4))
+                   .withBoard2(playerBoard)
+                   .withNextPiece(-1)
+                   .withTimeline("X.X.X.X.X.X.X.X.")
+                   .build()
+               + "1|";
+  CHECK(runRequest(RATE_MOVE, input)
+        == "Error: cannot skip NNB evaluation in RATE_MOVE when nextPiece is not provided (-1).");
+}
+
+TEST_CASE("RATE_MOVE playerSiblingBreadth=6 returns valid AfterAdjustment scores") {
+  auto playerBoard = makeBoardWithStackedColumn(4, 4, 0);
+  auto input = InputBuilder()
+                   .withBoard1(makeFlatBoard(4))
+                   .withBoard2(playerBoard)
+                   .withTimeline("X.X.X.X.X.X.X.X.")
+                   .build()
+               + "1|6|";
+  std::string output = runRequest(RATE_MOVE, input);
+  CHECK(output.find("NoAdjustment") == std::string::npos);
+  CHECK(output.find("\"playerMoveAfterAdjustment\"") != std::string::npos);
+  CHECK(output.find("\"bestMoveAfterAdjustment\"") != std::string::npos);
+}
+
+TEST_CASE("RATE_MOVE rejects invalid skipNnb and playerSiblingBreadth values") {
+  auto playerBoard = makeBoardWithStackedColumn(4, 4, 0);
+  auto base = InputBuilder()
+                  .withBoard1(makeFlatBoard(4))
+                  .withBoard2(playerBoard)
+                  .withTimeline("X.X.X.X.X.X.X.X.")
+                  .build();
+  CHECK(runRequest(RATE_MOVE, base + "2|")
+        == "Error: invalid skipNnb value (expected 0 or 1): 2");
+  CHECK(runRequest(RATE_MOVE, base + "abc|")
+        == "Error: invalid skipNnb value (expected 0 or 1): abc");
+  CHECK(runRequest(RATE_MOVE, base + "1|0|")
+        == "Error: invalid playerSiblingBreadth value (expected -1 or 1-1156): 0");
+  CHECK(runRequest(RATE_MOVE, base + "1|-2|")
+        == "Error: invalid playerSiblingBreadth value (expected -1 or 1-1156): -2");
+  CHECK(runRequest(RATE_MOVE, base + "1|abc|")
+        == "Error: invalid playerSiblingBreadth value (expected -1 or 1-1156): abc");
+}
+
 TEST_CASE("A board string shorter than 200 characters is rejected with an error") {
   // Regression: short inputs used to cause the arg slicing to read out of bounds.
   CHECK(runRequest(GET_MOVE, "123")

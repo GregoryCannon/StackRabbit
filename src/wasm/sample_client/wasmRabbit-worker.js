@@ -55,6 +55,13 @@ function getStackRabbitArgString(args) {
     args.dasCharge === undefined ? -1 : args.dasCharge, // -1 = tap mode
   ];
 
+  if (args.skipNnb !== undefined || args.playerSiblingBreadth !== undefined) {
+    fieldsToJoin.push(args.skipNnb ? 1 : 0);
+    fieldsToJoin.push(
+      args.playerSiblingBreadth === undefined ? -1 : args.playerSiblingBreadth
+    );
+  }
+
   return fieldsToJoin.join(DELIM) + DELIM; // The C++ parsing requires an extra delimiter at the end.
 }
 
