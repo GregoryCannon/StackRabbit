@@ -14,6 +14,8 @@
 #include "bfs_move_search.cpp"
 #include "full_move_search.cpp"
 #include "piece_ranges.cpp"
+#include "leaf_value.cpp"
+#include "expectimax_search.cpp"
 #include "playout.cpp"
 #include "high_level_search.cpp"
 #include "precompute.cpp"
@@ -415,7 +417,7 @@ std::string mainProcess(char const *inputStr, RequestType requestType,
     unsigned int *playerBoard = secondBoardStr.length() > 0 ? secondBoard : nullptr;
     return getTopMoveList(startingGameState, curPiece, nextPiece, NUM_ENGINE_MOVES, playoutCount,
                           playoutLength, &context, pieceRangeContextLookup,
-                          needExplanation(GET_TOP_MOVES), playerBoard);
+                          needExplanation(GET_TOP_MOVES), playerBoard, pruningBreadth);
   }
 
   case GET_TOP_MOVES_HYBRID: {
@@ -424,11 +426,11 @@ std::string mainProcess(char const *inputStr, RequestType requestType,
     std::string nnbResult =
         getTopMoveList(startingGameState, curPiece, /* nextPiece= */ NULL, NUM_ENGINE_MOVES,
                        playoutCount, playoutLength, &context, pieceRangeContextLookup,
-                       needExplanation(GET_TOP_MOVES_HYBRID), playerBoardHybrid);
+                       needExplanation(GET_TOP_MOVES_HYBRID), playerBoardHybrid, pruningBreadth);
     std::string nbResult =
         getTopMoveList(startingGameState, curPiece, nextPiece, NUM_ENGINE_MOVES_ADJUSTMENTS,
                        playoutCount, playoutLength, &context, pieceRangeContextLookup,
-                       needExplanation(GET_TOP_MOVES_HYBRID), playerBoardHybrid);
+                       needExplanation(GET_TOP_MOVES_HYBRID), playerBoardHybrid, pruningBreadth);
     return "{\"noNextBox\":" + nnbResult + ", \"nextBox\":" + nbResult + "}";
   }
 
@@ -448,89 +450,6 @@ std::string mainProcess(char const *inputStr, RequestType requestType,
     int rot = bestMove.rotationIndex;
     int yOffset = bestMove.y - curPiece->initialY;
     return string_format("[%d, %d, %d]", rot, xOffset, yOffset);
-    // int debugSequence[SEQUENCE_LENGTH] = {curPiece->index};
-    // playSequence(startingGameState, pieceRangeContextLookup, debugSequence, /* playoutLength= */
-    // 1); return "Debug playout complete.";
-  }
-
-  case GET_MOVE_AB_TEST: {
-    // needExplanation(GET_MOVE_AB_TEST) is true, so capture explanations for both weight sets.
-    // Passing nullptr (as GET_MOVE does) would skip the extra std::string work.
-    std::string explanationMain;
-    std::string explanationTest;
-    std::string *mainPtr = needExplanation(GET_MOVE_AB_TEST) ? &explanationMain : nullptr;
-    std::string *testPtr = needExplanation(GET_MOVE_AB_TEST) ? &explanationTest : nullptr;
-    LockLocation bestMove =
-        playOneMove(startingGameState, curPiece, nextPiece, pruningBreadth, playoutCount,
-                    playoutLength, &context, pieceRangeContextLookup, mainPtr);
-
-    const EvalContext contextTest = getEvalContext(startingGameState, pieceRangeContextLookup,
-                                                   /* useTestWeights= */ true, aggressionLevel);
-    LockLocation bestMoveTest =
-        playOneMove(startingGameState, curPiece, nextPiece, pruningBreadth, playoutCount,
-                    playoutLength, &contextTest, pieceRangeContextLookup, testPtr);
-
-    const bool mainNull = lockLocationEquals(bestMove, NULL_LOCK_LOCATION);
-    const bool testNull = lockLocationEquals(bestMoveTest, NULL_LOCK_LOCATION);
-    std::vector<FullMovePossibility> possibilities;
-    if (!mainNull || !testNull) {
-      // playOneMove searches tap reachability (exact for dasCharge == -1,
-      // DAS-equivalent approximation for dasCharge >= 0); any reachability
-      // mismatch against fullMoveSearch surfaces below as an explicit error.
-      fullMoveSearch(startingGameState, curPiece, inputFrameTimeline.c_str(), dasCharge,
-                     /* trackInputSequences= */ true, possibilities);
-    }
-
-    auto formatMove = [&](const LockLocation &move, std::string &formattedOut,
-                          std::string &errorOut) -> bool {
-      if (lockLocationEquals(move, NULL_LOCK_LOCATION)) {
-        formattedOut = "none";
-        return true;
-      }
-      for (const FullMovePossibility &p : possibilities) {
-        if (p.rotationIndex == move.rotationIndex && p.x == move.x && p.y == move.y) {
-          formattedOut = formatSinglePlacement(p, startingGameState.board, curPiece,
-                                               startingGameState.level, startingGameState.lines);
-          return true;
-        }
-      }
-      errorOut = string_format("Error: fullMoveSearch failed to match move [%d, %d, %d]",
-                               move.rotationIndex, move.x - INITIAL_X, move.y - curPiece->initialY);
-      return false;
-    };
-
-    std::string mainFormatted;
-    std::string formatError;
-    if (!formatMove(bestMove, mainFormatted, formatError)) {
-      return formatError;
-    }
-
-    bool agree = lockLocationEquals(bestMove, bestMoveTest);
-    std::string escMainFormatted = escapeJsonString(mainFormatted);
-    std::string escMainExp = escapeJsonString(explanationMain);
-    if (agree) {
-      return "[\"agree\", \""
-             + escMainFormatted
-             + "\", {\"explanationMain\":\""
-             + escMainExp
-             + "\"}]";
-    }
-
-    std::string testFormatted;
-    if (!formatMove(bestMoveTest, testFormatted, formatError)) {
-      return formatError;
-    }
-    std::string escTestFormatted = escapeJsonString(testFormatted);
-    std::string escTestExp = escapeJsonString(explanationTest);
-    return "[\"disagree\", \""
-           + escMainFormatted
-           + "\", \""
-           + escTestFormatted
-           + "\", {\"explanationMain\":\""
-           + escMainExp
-           + "\", \"explanationTest\":\""
-           + escTestExp
-           + "\"}]";
   }
 
   case PRECOMPUTE:
@@ -549,8 +468,7 @@ std::string mainProcess(char const *inputStr, RequestType requestType,
                                pieceRangeContextLookup, budgetPtr);
     }
     return runPrecomputeBackup(startingGameState, curPiece, inputFrameTimeline.c_str(), dasCharge,
-                               reactionTime, pruningBreadth, playoutCount, playoutLength, &context,
-                               pieceRangeContextLookup);
+                               reactionTime, &context, pieceRangeContextLookup);
   }
 
   default: {

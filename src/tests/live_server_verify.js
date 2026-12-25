@@ -10,9 +10,7 @@
  *   - backup-and-halt cancellation (early /async-result poll serves backup,
  *     halts a 500ms computation quickly, and /precompute-sync returns 503 Busy
  *     while the async job is running),
- *   - /precompute-sync (byte-identical to golden, 400 on missing p, 500 on junk/`|`),
- *   - /get-move-ab-test (valid JSON with formatted placement + explanations for
- *     11- and 12-field pipes, 400 on missing p, 500 on junk/`|`).
+ *   - /precompute-sync (byte-identical to golden, 400 on missing p, 500 on junk/`|`).
  *
  * The poll loop waits for the FULL result: because serving a backup response at
  * /async-result halts the in-flight computation on the server, kickAndAwaitFull
@@ -321,69 +319,6 @@ async function expectEngineRejection(host, port, junkPipe) {
   }
 }
 
-function assertValidFormattedPlacement(placement, label) {
-  if (placement === "none") {
-    return;
-  }
-  if (typeof placement !== "string") {
-    fail(`${label}: expected placement string, got ${typeof placement}`);
-  }
-  const parts = placement.split("|");
-  if (parts.length !== 6) {
-    fail(`${label}: expected 6 '|'-delimited placement fields, got ${parts.length} in ${JSON.stringify(placement)}`);
-  }
-  if (!/^-?\d+,-?\d+,-?\d+$/.test(parts[0])) {
-    fail(`${label}: malformed placement coordinates ${JSON.stringify(parts[0])}`);
-  }
-  if (parts[1].length === 0) {
-    fail(`${label}: empty input sequence in ${JSON.stringify(placement)}`);
-  }
-  if (!/^[01]{200}$/.test(parts[2])) {
-    fail(`${label}: expected 200-char 0/1 board, got length ${parts[2].length}`);
-  }
-  for (const [idx, name] of [[3, "level"], [4, "lines"], [5, "dasCharge"]]) {
-    if (!/^-?\d+$/.test(parts[idx])) {
-      fail(`${label}: malformed ${name} field ${JSON.stringify(parts[idx])}`);
-    }
-  }
-}
-
-function assertValidAbTestJson(body, label) {
-  let parsed;
-  try {
-    parsed = JSON.parse(body);
-  } catch (err) {
-    fail(`${label}: response is not valid JSON (${err.message}): ${JSON.stringify(body)}`);
-  }
-  if (!Array.isArray(parsed) || (parsed[0] !== "agree" && parsed[0] !== "disagree")) {
-    fail(`${label}: expected ["agree"|"disagree", ...], got ${JSON.stringify(body)}`);
-  }
-  if (parsed[0] === "agree") {
-    if (parsed.length !== 3) {
-      fail(`${label}: agree response must have 3 elements, got ${parsed.length}`);
-    }
-    assertValidFormattedPlacement(parsed[1], `${label} main placement`);
-    if (typeof parsed[2] !== "object" || parsed[2] === null || typeof parsed[2].explanationMain !== "string") {
-      fail(`${label}: agree response missing explanationMain string in ${JSON.stringify(parsed[2])}`);
-    }
-  } else {
-    if (parsed.length !== 4) {
-      fail(`${label}: disagree response must have 4 elements, got ${parsed.length}`);
-    }
-    assertValidFormattedPlacement(parsed[1], `${label} main placement`);
-    assertValidFormattedPlacement(parsed[2], `${label} test placement`);
-    if (
-      typeof parsed[3] !== "object" ||
-      parsed[3] === null ||
-      typeof parsed[3].explanationMain !== "string" ||
-      typeof parsed[3].explanationTest !== "string"
-    ) {
-      fail(`${label}: disagree response missing explanation strings in ${JSON.stringify(parsed[3])}`);
-    }
-  }
-  return parsed;
-}
-
 async function verifyPrecomputeSyncRoute(host, port, fixture) {
   const validPipe = buildPipeString(fixture);
   const ok = await get(host, port, "/precompute-sync?p=" + validPipe);
@@ -411,52 +346,6 @@ async function verifyPrecomputeSyncRoute(host, port, fixture) {
   );
   if (pipeDelim.status !== 500 || pipeDelim.body.length === 0) {
     fail(`/precompute-sync '|' delimiter: expected 500 + message, got ${pipeDelim.status} ${JSON.stringify(pipeDelim.body)}`);
-  }
-}
-
-async function verifyGetMoveAbTestRoute(host, port, fixture) {
-  const abRecord = {
-    ...fixture,
-    playoutCount: 4,
-    playoutLength: 2,
-    pruningBreadth: 4,
-    dasCharge: -1,
-  };
-  const pipe11 = buildPipeString(abRecord, ",", { includeReactionTime: false });
-  const pipe12 = buildPipeString(abRecord, ",", { includeReactionTime: true });
-
-  const res11 = await get(host, port, "/get-move-ab-test?p=" + pipe11);
-  if (res11.status !== 200) {
-    fail(`/get-move-ab-test (11 fields) returned ${res11.status}: ${JSON.stringify(res11.body)}`);
-  }
-  assertValidAbTestJson(res11.body, "/get-move-ab-test (11 fields)");
-
-  const res12 = await get(host, port, "/get-move-ab-test?p=" + pipe12);
-  if (res12.status !== 200) {
-    fail(`/get-move-ab-test (12 fields) returned ${res12.status}: ${JSON.stringify(res12.body)}`);
-  }
-  assertValidAbTestJson(res12.body, "/get-move-ab-test (12 fields)");
-  if (res11.body !== res12.body) {
-    fail(`/get-move-ab-test: 11-field and 12-field responses diverged`);
-  }
-
-  const missingP = await get(host, port, "/get-move-ab-test");
-  if (missingP.status !== 400) {
-    fail(`/get-move-ab-test missing p: expected 400, got ${missingP.status} ${JSON.stringify(missingP.body)}`);
-  }
-
-  const junk = await get(host, port, "/get-move-ab-test?p=" + encodeURIComponent(JUNK_PIPE));
-  if (junk.status !== 500 || junk.body.length === 0) {
-    fail(`/get-move-ab-test junk pipe: expected 500 + message, got ${junk.status} ${JSON.stringify(junk.body)}`);
-  }
-
-  const pipeDelim = await get(
-    host,
-    port,
-    "/get-move-ab-test?p=" + encodeURIComponent(buildPipeString(abRecord, "|", { includeReactionTime: false }))
-  );
-  if (pipeDelim.status !== 500 || pipeDelim.body.length === 0) {
-    fail(`/get-move-ab-test '|' delimiter: expected 500 + message, got ${pipeDelim.status} ${JSON.stringify(pipeDelim.body)}`);
   }
 }
 
@@ -490,7 +379,7 @@ function loadRepresentativeFixtures() {
   }
 
   // run() relies on fixtures[0] being a non-"none" production fixture for the
-  // backup-halt, /precompute-sync, and /get-move-ab-test checks.
+  // backup-halt and /precompute-sync checks.
   return [tapFixture, dasFixture, noneFixture];
 }
 
@@ -823,10 +712,6 @@ async function run(host, port, fixtures) {
   console.log("Synchronous route check: /precompute-sync ...");
   await verifyPrecomputeSyncRoute(host, port, fixtures[0]);
   console.log("  200 byte-identical, 400 missing p, 500 junk & '|' delimiter.");
-
-  console.log("Synchronous route check: /get-move-ab-test ...");
-  await verifyGetMoveAbTestRoute(host, port, fixtures[0]);
-  console.log("  200 valid JSON (11 & 12 fields), 400 missing p, 500 junk & '|' delimiter.");
 
   console.log("Synchronous route check: /debug-precompute ...");
   await verifyDebugPrecomputeRoute(host, port, fixtures[0]);

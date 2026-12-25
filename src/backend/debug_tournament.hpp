@@ -125,7 +125,8 @@ inline std::string runDebugTournament(const std::string &enginePipe, int nextPie
 
   const FirstMoveSearchResult firstMoves = buildFirstMoveBranches(
       req.gameState, req.curPiece, useDas ? req.dasCharge : -1,
-      useDas ? req.inputFrameTimeline.c_str() : contextTimeline, &evalContext);
+      useDas ? req.inputFrameTimeline.c_str() : contextTimeline, &evalContext, contexts,
+      /* hasNextBox= */ !isNnb, /* forceLegacyFastEval= */ true);
 
   // Map first-piece keys to their branch metadata (dasAfter, post-ply-1 board).
   struct BranchMeta {

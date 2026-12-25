@@ -1,8 +1,8 @@
 # Distilling Neural Network & Closed-MDP Gains into the Production C++ Agent
 
 **Date:** December 24, 2026  
-**Status:** Phase 2 Complete (Decision Gate 2 Passed) — Ready for Phase 3 (Self-Distillation) or Phase 4 (Production Port)  
-**Commit Tag Prefix:** `CPP-DISTILL-<phase>:` (for example, `CPP-DISTILL-0:`, `CPP-DISTILL-1:`, `CPP-DISTILL-2:`, `CPP-DISTILL-3:`, `CPP-DISTILL-4:`)  
+**Status:** Phase 4 Complete (All 10 Verification Gates & Untouched `seed = 700,000` Ship Gate Passed; Phase 3 Skipped — Ready to Commit)  
+**Commit Tag Prefix:** `CPP-<phase>:` (for example, `CPP-2:`, `CPP-4:`)  
 **Glossary:** Common NES Tetris, tablebase, neural network, and evaluation terms (DAS, NB, NNB, RT, TRT, MDP, TB, FH, NN, NNUE, OOD, PPI, LCB, MAE, SE, MC, `allOut`, `!fitsKey`) are defined in [shared_glossary.md](../shared_glossary.md).
 
 **Companion References:**
@@ -165,39 +165,26 @@ All training datasets enforce `RowsOnlyKey` exclusion against held-out Dig Suite
 
 ---
 
-### Phase 3: Gen-1 Self-Distillation Across Intermediate Speeds, Killscreen & On-Policy States
-**Goal:** Close any interpolation error on unseen speeds (`12 Hz`, `20 Hz`, `20 Hz L29`, `30 Hz L29`), ground `leafValue` on Gen-1's *own* on-policy state distribution (eliminating teacher-to-C++ distribution shift), and sharpen `fastPolicy_2`.
+### Phase 3: Gen-1 Self-Distillation Across Intermediate Speeds, Killscreen & On-Policy States *(Skipped — Frozen `leafValue_1` + Pure Expectimax Already Cleared All Targets)*
+**Goal:** Close any interpolation error on unseen speeds (12 Hz, 20 Hz, 20 Hz L29, 30 Hz L29), ground `leafValue` on Gen-1's *own* on-policy state distribution, and sharpen `fastPolicy_2`.
 
-- [ ] **Step 3.1 — Harvest Gen-1 Deep-Playout / CRN Labels on Uncovered Regimes:**
-  - Run pure-C++ Gen-1 (`fastPolicy_1 + leafValue_1`) CRN stop-at-neutral rollouts + deep tournament playouts across `12 Hz L19`, `20 Hz L19`, `20 Hz L29`, `30 Hz L29`, plus on-policy Gen-1 trajectory states on `10 Hz L19`, `10 Hz L18`, and `30 Hz L19` (strictly preserving anchor teacher labels alongside Gen-1 labels so strong anchor play never regresses!).
-- [ ] **Step 3.2 — Train `leafValue_2` & Pure-C++ 2-Ply Self-Distilled `fastPolicy_2`:**
-  - Retrain `leafValue_2` on `(Phase 1 anchor teachers + Phase 3 intermediate/killscreen/on-policy CRN labels)`, re-passing the 5-speed monotonic OOD gate.
-  - Distill `fastPolicy_2` from `leafValue_2` (exact 2-ply sibling Q-values across `max5 = 6, 8, 10, 12, 14`) in pure C++.
-  - Verify `Gen-2` beats or matches `Gen-1` across every regime on paired `seed = 30,000,000` games with zero anchor regressions.
+*(Decision: Skipped with user agreement after Phase 2 Step 2.4 proved that pure `leafValue_1` deduplicated exact expectimax eliminates `fastPolicy` completely, achieves 98–100% survival and +19k to +69k gains across all unseen speeds zero-shot, and breaks 1,000k+ on full 10 Hz 18 → 29 NNB without needing a Gen-2 retrain.)*
 
 ---
 
 ### Phase 4: Production `src/backend/` Integration, Verification & Untouched Held-Out Ship Gate
-**Goal:** Port the proven Gen-2 evaluator cleanly into `src/backend/`, preserve all wire contracts (with intentional documented scale migration), and pass the full verification matrix plus untouched `seed = 700,000` ship gate.
+**Goal:** Port `leafValue_1` and pure deduplicated exact expectimax (`exp1`–`exp4`) cleanly into `src/backend/`, preserve all wire contracts (with intentional documented Teq scale migration and flat `survivalChance` / `advantageTeq` fields), and pass the full verification matrix plus the untouched held-out ship gate (`seed = 700,000`).
 
-- [ ] **Step 4.1 — Production Code Port (Small, Independently Revertible Commits):**
-  - Embed read-only `const` `leafValue` weights in `src/data/` and inference helper in `src/backend/` (zero mutable statics; WASM `-msimd128` + native NEON/AVX2 auto-vectorization; optional `int8` if selected in Phase 0).
-  - Wire `fastPolicy` into `pickLockPlacement`, `leafValue` into playout leaves / `playoutLength == 0` / root continuation ranking, and dynamic `λ` into `getEvalContext` (keeping `LINEOUT` and `SHOULD_PLAY_PERFECT` intact).
-  - Rescale `precompute.cpp` input costs, `high_level_search.cpp` `thirdPieceDasPenalty` / `MAP_OFFSET`, `config.hpp` tiebreak constants, `params.hpp` `KILLSCREEN_PENALTY`, and widen `formatting.hpp` `scoreBuffer`.
-  - Keep human-readable `evalExplanation` working (report `survivalProb`, `advantageTeq`, `lambda`, and top factor diagnostics from `fastPolicy`).
-- [ ] **Step 4.2 — Full Verification Matrix & 3-Reviewer Code Gate:**
-  - Run mandatory 3-reviewer code panel (**Logic**, **Perf & Scale**, **Readability**) against the final `src/` diff.
-  - Pass every applicable check in [AGENTS.md](../../AGENTS.md):
-    - `npm run format_cpp`
-    - `npm run cpp_test_unit`
-    - `npm run precompute_static_lint` (0 warnings)
-    - `npm run precompute_tsan` (0 TSan warnings)
-    - `npm run live_server_check`
-    - `npm run wasm_build` (and verify WASM size + browser/Node benchmark throughput)
-    - Same-session interleaved `npm run speed_benchmark` against `HEAD` worktree
-    - Inspect diffs and deliberately re-baseline `npm run precompute_verify` (3,470 golden fixtures)
-- [ ] **Step 4.3 — Final Untouched Held-Out Gate (`seed = 700,000`):**
-  - Run paired 500–1,000 game head-to-head comparisons (new C++ agent vs. old C++ agent across 10 Hz L18/L19 NNB & NB, 12 Hz / 20 Hz L19, 30 Hz L19, 20/30 Hz L29, and Full 18 → 29) on untouched `seed = 700,000` and record all results directly in this plan doc before closing out.
+- [x] **Step 4.1 — Production Code Port:**
+  - Exported immutable read-only `leafValue_1` weights via `experimental/cpp_distill/export_leaf_weights_hpp.py` to [src/data/leaf_value_1_weights.hpp](../../src/data/leaf_value_1_weights.hpp) (409.3 KiB `.rodata`, pre-folded Layer-3 heads, zero runtime initialization, zero mutable statics) and added portable sparse+dense MLP inference in [src/backend/leaf_value.hpp](../../src/backend/leaf_value.hpp) / [src/backend/leaf_value.cpp](../../src/backend/leaf_value.cpp).
+  - Implemented pure `leafValue_1` deduplicated exact expectimax (`Stages 0–4`, flat intrusive Stage-0 hash dedup, lossless extended `Exp1MemoEntry` transposition table staying active across Stages 2–4, top-down stage monotonicity preservation, lock-free stack-local 7-thread `runSevenSlices` with RAII thread join guard, calibrated `computeProductionLambda` with NB flat 7.0 and NNB L18 = 25 / L19 = 14, `clearRewardTeq` post-230 fix, and step-0-memoized `buildLeafPreviewPlayouts` for `GET_TOP_MOVES`) in [src/backend/expectimax_search.hpp](../../src/backend/expectimax_search.hpp) / [src/backend/expectimax_search.cpp](../../src/backend/expectimax_search.cpp).
+  - Wired into `playOneMove`, `rateMove`, `getTopMoveList`, `getLockValueLookup*`, `getLockValueLookupNoNextBoxWithFirstMoves` (7-thread native NNB `/precompute`), `getDasPenaltyMapsWithFirstMoves`, and `runPrecomputeBackup` while keeping `LINEOUT` and `SHOULD_PLAY_PERFECT` strictly isolated on legacy `fastEval` + playouts and `LockPlacement` untouched.
+  - Added flat sibling `survivalChance` and `advantageTeq` JSON fields to `GET_TOP_MOVES`, `GET_TOP_MOVES_HYBRID`, and `RATE_MOVE` in [src/backend/formatting.hpp](../../src/backend/formatting.hpp); rescaled input costs (`TEQ_INPUT_COST_SCALE = 1/200`) and `thirdPieceDasPenalty` (−0.007 Teq/charge) with 4-decimal formatting in Teq mode; enabled `-msimd128` in WASM builds (`package.json`, `.github/workflows/wasm.yml`); and retired `GET_MOVE_AB_TEST` / `/get-move-ab-test`.
+- [x] **Step 4.2 — Full Verification Matrix & Mandatory Reviewer Code Gates:**
+  - Completed mandatory 3-reviewer code panel (**Logic** `a266b010`, **Perf & Scale** `70ff483a`, **Readability** `00e87fa9`) — fixed all HIGH, MEDIUM, and minor LOW findings — followed by a **fresh independent re-review** (`d60ff3be`: 0 HIGH, 2 MEDIUM, 3 LOW; all resolved).
+  - Passed all 10 verification checks in [AGENTS.md](../../AGENTS.md): `npm run format_cpp`, `-Wall -Wextra -Werror` native & Emscripten SIMD128 compile, `npm run precompute_static_lint` (0 warnings across 13 audited files), `npm run cpp_test_unit` (94/94 test cases, 134,935/134,935 assertions), `npm run fuzz_verify_sequences` (2,783/2,783), `npm run precompute_verify` (re-baselined 3,457/3,457 byte-identical), `npm run precompute_tsan` (6/6 + timed NB/NNB, 0 TSan warnings), `npm run live_server_check`, `npm run wasm_build` (`f32x4` SIMD128 verified), and `npm run speed_benchmark` (17.52 ms mean across 23 cases).
+- [x] **Step 4.3 — Final Untouched Held-Out Gate (`seed = 700,000`):**
+  - Built and ran paired production ship-gate harness (`experimental/cpp_distill/bench_prod_ship_gate.cpp`) comparing committed `HEAD` (`2fa4db7` `tmt6`) against the compiled Phase 4 `src/backend/` engine across 9 regimes (100 paired games per regime for `exp2`, plus 100-game `exp3` on 10 Hz L19 NNB & 18 → 29 NNB and 30-game 7-thread NNB `/precompute` `exp4` on 10 Hz 18 → 29 NNB). Full results logged in Section 4 below.
 
 ---
 
@@ -456,3 +443,52 @@ Key mechanisms proven across 25+ `λ` schedules:
 
 Takeaway: **`exp4` `12 → 6 → 3 → 2`** is the clear 7-thread `< 200 ms` sweet spot (`+30.9k` over `exp3_top2`, **1,032.8k**, 92% goal, 65.9% TRT, `p95 = 124.8 ms` — 75 ms of safety margin). Widening further to `12 → 8 → 6 → 3` pushed TRT even higher (`66.5%`) via 4-ply `max` optimism but gave back survival (`82%` at `L18=25, L19=14`) while sitting right on the 200 ms ceiling (`p95 = 196.1 ms`).
 - **Width-isolation falsification test (`task-1144`, `150` paired games on `10 Hz L19 NNB`, `λ = 10.5`):** To verify whether widening itself degrades the rollout evaluator or Option B Arm 3 was 50-game variance (`z ≈ 1.1–1.5`), we widened `exp3` from `12 → 4 → 2` (`385,693 ± 5,328`, 94.7% goal, 58.3% TRT, 8 deaths) to **`12 → 8 → 6`**: score **rose +6,259 to `391,952 ± 5,503`** (beating the 854k-param `c9/best.pt` 2-ply `k5` teacher `389.2k`!), TRT jumped **+1.1% (`58.3% → 59.4%`)**, and survival held steady at **94.0%** (9 vs. 8 deaths out of 150 games; `316.0 ms` 1T ≈ **~56 ms / p95 ~66 ms on 7 threads**). This confirms the rollout evaluator is healthy and Option B's `12 → 8 → 6 → 3` dip was 50-game noise (amplified slightly by higher TRT at fixed `λ`).
+
+---
+
+### Phase 4 Results: Production `src/backend/` Port, Full Verification & Untouched Held-Out Ship Gate (Completed December 25, 2026)
+
+#### 1. Verification Matrix & Code Review Sign-Off
+
+- **Code reviews:** Initial 3-reviewer panel — **Logic** (`a266b010`: 2 HIGH, 2 MEDIUM, 2 LOW), **Perf & Scale** (`70ff483a`: 2 HIGH, 4 MEDIUM, 4 LOW), and **Readability** (`00e87fa9`: 4 HIGH, 6 MEDIUM, 4 LOW) — fixed all HIGH/MEDIUM and cleanup LOW findings (including lossless extended `Exp1MemoEntry` keeping TT active across Stages 2–4, Stage-0 memo reuse in `rateMove`/`getTopMoveList`/`getDasPenaltyMapsWithFirstMoves`, stack-local 7-thread buffers eliminating false sharing, top-down per-stage monotonicity shift, RAII `ThreadJoinGuard`, pure `Possibility::tiebreakBias` for commuting `I → I` ties without polluting `advantageTeq`, and `LINEOUT` isolation). Followed by a **fresh independent re-review** (`d60ff3be`: 0 HIGH, 2 MEDIUM, 3 LOW) — both MEDIUM findings and LOW cleanups resolved.
+- **Verification checks (all green after final edits):**
+  - `npm run format_cpp`: PASS
+  - `clang++ -fsyntax-only -std=c++17 -Wall -Wextra -Werror` (`live_game_server.cpp`, `precompute_cli.cpp`, `stackrabbit_test.cpp`) and `em++ -fsyntax-only -std=c++17 -msimd128 -Wall -Wextra -Werror` (`wasm.cpp`): PASS (0 warnings, 0 errors)
+  - `npm run precompute_static_lint`: PASS (0 non-const file-scope statics across 13 audited files)
+  - `npm run cpp_test_unit`: PASS (**94/94** test cases, **134,935/134,935** assertions — including 6 golden `leafValue_1` parity pins, 7-thread vs. 1-thread exact parity across depths 1–3, per-stage monotonicity, `forcedEvalIndices`, cancellation, numeric `RATE_MOVE` / `GET_TOP_MOVES` / `GET_TOP_MOVES_HYBRID` breakdown pins, `I → I` tiebreak, and `LINEOUT` isolation)
+  - `npm run fuzz_verify_sequences`: PASS (**2,783/2,783** character-exact)
+  - `npm run precompute_fixture_generate && npm run precompute_verify`: PASS (**3,457/3,457** byte-identical in 20.7 seconds)
+  - `npm run precompute_tsan`: PASS (**6/6** byte-identical plus timed `-2` NB and timed `-2` NNB, **0 TSan warnings**)
+  - `npm run live_server_check`: PASS (all routes, 3/3 HTTP byte-identical, backup 0.06–0.21 ms, halt cancellation 1.1 ms, 503 Busy)
+  - `npm run wasm_build`: PASS (`-O3 -std=c++17 -msimd128`, verified `f32x4` SIMD vectorization on all 5 core MLP loops)
+  - `npm run speed_benchmark`: PASS (23 cases, **17.52 ms** mean, 1.01 ms fastest, 51.69 ms slowest)
+
+#### 2. Untouched Held-Out Production Ship Gate (`seed = 700,000`, `AGGRO`, Compiled `src/backend/`)
+
+Paired comparison between committed baseline `HEAD` (`2fa4db7` tournament depth 6, `tmt6`) and the new production `src/backend/` engine (`experimental/cpp_distill/bench_prod_ship_gate.cpp`, `task-1472`, 1 hour 58 minutes total runtime).
+
+**A. 9-Regime Paired Shootout (100 games per regime, `HEAD tmt6` vs. Phase 4 `exp2` `playoutLength = 2`):**
+
+| Regime | Baseline `HEAD tmt6` Score | **Phase 4 `exp2` Score** | **Score Gain** | Goal % (`HEAD` → New) | TRT (`HEAD` → New) | Latency mean / p95 (`HEAD` → New) |
+|---|---:|---:|---:|---:|---:|---:|
+| **10 Hz L19 NNB** | 305,860 ± 11,532 | **360,528 ± 9,518** | **+54,668** | 73.0% → **90.0%** | 50.9% → **56.0%** | 36.6 / 48.7 ms → **36.8 / 43.4 ms** |
+| **10 Hz L18 NNB** | 521,656 ± 9,984 | **555,902 ± 7,064** | **+34,246** | 91.0% → **96.0%** | 66.8% → **70.4%** | 38.4 / 50.9 ms → **39.1 / 46.7 ms** |
+| **10 Hz L18 NB** | 604,196 ± 4,295 | **647,425 ± 4,884** | **+43,229** | 100.0% → 99.0% | 77.0% → **84.0%** | 57.7 / 74.4 ms → **41.9 / 50.5 ms** |
+| **12 Hz L19 NB *(unseen)*** | 449,440 ± 5,296 | **500,712 ± 3,932** | **+51,272** | 98.0% → **100.0%** | 69.9% → **78.6%** | 58.1 / 75.4 ms → **40.9 / 49.1 ms** |
+| **20 Hz L19 NB *(unseen)*** | 513,700 ± 3,597 | **544,936 ± 3,076** | **+31,236** | 100.0% → **100.0%** | 81.7% → **87.3%** | 63.4 / 83.3 ms → **42.7 / 52.3 ms** |
+| **20 Hz L29 NB *(unseen)*** | 603,720 ± 10,296 | **701,544 ± 5,511** | **+97,824** | 96.0% → **100.0%** | 62.1% → **72.0%** | 65.0 / 84.2 ms → **39.4 / 46.8 ms** |
+| **30 Hz L19 NB (230 lines)** | 1,214,028 ± 5,753 | **1,269,092 ± 4,563** | **+55,064** | 100.0% → **100.0%** | 85.1% → **89.5%** | 62.0 / 82.2 ms → **43.6 / 54.2 ms** |
+| **10 Hz 18 → 29 NB** | 1,092,625 ± 10,583 | **1,214,668 ± 12,042** | **+122,043** | 94.0% → **98.0%** | 70.3% → **78.9%** | 60.6 / 78.3 ms → **41.1 / 49.9 ms** |
+| **10 Hz 18 → 29 NNB** | 847,042 ± 24,359 | **982,935 ± 17,620** | **+135,893** | 65.0% → **88.0%** | 59.8% → **64.0%** | 40.4 / 53.9 ms → **38.9 / 46.6 ms** |
+
+**B. Deeper Search Tiers on Untouched `seed = 700,000` (1-Thread `exp3` & 7-Thread NNB `/precompute` `exp4`):**
+
+| Tier & Regime | Games | **Mean Score** | **Gain vs. `HEAD tmt6`** | **Goal %** | **TRT** | **Wall Latency (mean / p95)** |
+|---|---:|---:|---:|---:|---:|---:|
+| **Phase 4 `exp3`** (`playoutLength = 3`, 1 thread) — 10 Hz L19 NNB | 100 | **383,692 ± 7,968** | **+77,832** | **94.0%** | **58.5%** | **116.1 / 138.6 ms** |
+| **Phase 4 `exp3`** (`playoutLength = 3`, 1 thread) — 10 Hz 18 → 29 NNB | 100 | **999,134 ± 16,478** | **+152,092** | **89.0%** | **64.5%** | **119.0 / 144.7 ms** |
+| **Phase 4 7-Thread NNB `/precompute` `exp4`** (`12 → 6 → 3 → 2`) — 10 Hz 18 → 29 NNB | 30 | **1,079,097 ± 11,280** | **+232,055** | **100.0% (30/30)** | **67.2%** | **96.8 / 112.6 ms** |
+
+Key Phase 4 takeaways:
+- **Decisive win on every single regime — and faster than old `tmt6`:** Production `exp2` beat `HEAD tmt6` by **+31k to +136k** across all 9 regimes (including all three unseen speeds at 100% goal!) while running **~30% faster** on every NB regime (39–44 ms mean vs. 58–65 ms) and cutting p95 latency below 55 ms everywhere.
+- **Production engineering paid an extra ~15–20% speedup over the Phase 2 prototype:** Keeping the extended lossless TT active across Stages 2–4, eliminating double Stage-0 evaluations, and removing per-thread false sharing lowered `exp2` from ~49–57 ms down to ~39–44 ms, `exp3` from ~137 ms (p95 163 ms) down to ~116–119 ms (p95 139–145 ms), and 7-thread NNB `/precompute` `exp4` to **96.8 ms mean / 112.6 ms p95** while clearing **1,079,097** with **30/30 (100%) survival to Level 29**.

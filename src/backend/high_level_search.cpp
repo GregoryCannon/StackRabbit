@@ -1,6 +1,8 @@
 #include "high_level_search.hpp"
-#include "full_move_search.hpp"
+#include "expectimax_search.hpp"
 #include "formatting.hpp"
+#include "full_move_search.hpp"
+#include "leaf_value.hpp"
 #include "tournament_search.hpp"
 #include <algorithm>
 #include <list>
@@ -28,14 +30,23 @@ sortPossibilitiesDesc(const std::vector<Possibility> &possibilities) {
 /** Searches 1-ply from a starting state, and performs an eval on each resulting state.
  * @returns the number of possibilities found
  * @param generateExplanation - when true, captures a per-move evalExplanation string
- *   (only used by GET_TOP_MOVES / GET_TOP_MOVES_HYBRID / GET_MOVE_AB_TEST paths).
+ *   (only used by GET_TOP_MOVES / GET_TOP_MOVES_HYBRID paths).
  */
 int searchDepth1(GameState gameState, const Piece *firstPiece, const EvalContext *evalContext,
-                 OUT std::vector<Possibility> &possibilities, bool generateExplanation) {
+                 OUT std::vector<Possibility> &possibilities, bool generateExplanation,
+                 const PieceRangeContext *pieceRangeContextLookup, bool hasNextBox) {
   vector<LockPlacement> firstLockPlacements;
   fastMoveSearch(gameState, firstPiece, evalContext->pieceRangeContext.inputFrameTimeline,
                  firstLockPlacements);
   possibilities.reserve(possibilities.size() + firstLockPlacements.size());
+
+  const bool leafMode = useLeafValueMode(evalContext);
+  const float rhoRoot =
+      leafMode ? leafInterpRho(evalContext->pieceRangeContext.max5TapHeight) : 0.0f;
+  const float lamRoot =
+      leafMode ? computeProductionLambda(gameState.level, hasNextBox, evalContext->aggressionLevel)
+               : 0.0f;
+
   for (auto it = begin(firstLockPlacements); it != end(firstLockPlacements); ++it) {
     LockPlacement firstPlacement = *it;
 
@@ -43,15 +54,29 @@ int searchDepth1(GameState gameState, const Piece *firstPiece, const EvalContext
     if (SHOULD_PLAY_PERFECT && ((resultingState.lines - gameState.lines) % 4) != 0) {
       continue; // While playing perfect, ignore any placements that burn lines
     }
-    float reward = getLineClearFactor(resultingState.lines - gameState.lines, evalContext->weights,
-                                      evalContext->shouldRewardLineClears, gameState.lines,
-                                      evalContext->lineoutAt29);
-    // Only allocate an explanation string when the caller requested it, to avoid overhead
-    // otherwise.
+
+    float reward = 0.0f;
+    float evalScoreInclReward = 0.0f;
     std::string explanation;
-    std::string *explanationPtr = generateExplanation ? &explanation : nullptr;
-    float evalScoreInclReward =
-        fastEval(gameState, resultingState, firstPlacement, evalContext, explanationPtr);
+    if (leafMode) {
+      const int lc = resultingState.lines - gameState.lines;
+      reward = clearRewardTeq(lc, gameState.lines, resultingState.level, gameState.level, rhoRoot,
+                              evalContext->lineoutAt29);
+      const LeafEvalSA sa =
+          evalStateLeafSA(resultingState, firstPiece->index, evalContext->aiMode,
+                          evalContext->lineoutAt29, evalContext, pieceRangeContextLookup);
+      evalScoreInclReward = reward + combineLeafSA(sa.survival, sa.advantage, lamRoot);
+      if (generateExplanation) {
+        explanation = formatLeafExplanation(sa.survival, reward + sa.advantage, reward, lamRoot);
+      }
+    } else {
+      reward = getLineClearFactor(resultingState.lines - gameState.lines, evalContext->weights,
+                                  evalContext->shouldRewardLineClears, gameState.lines,
+                                  evalContext->lineoutAt29);
+      std::string *explanationPtr = generateExplanation ? &explanation : nullptr;
+      evalScoreInclReward =
+          fastEval(gameState, resultingState, firstPlacement, evalContext, explanationPtr);
+    }
 
     Possibility newPossibility = {
         {firstPlacement.x, firstPlacement.y, firstPlacement.rotationIndex},
@@ -70,25 +95,49 @@ int searchDepth1(GameState gameState, const Piece *firstPiece, const EvalContext
 FirstMoveSearchResult buildFirstMoveBranches(const GameState &gameState, const Piece *firstPiece,
                                              int firstPieceDasCharge,
                                              char const *dasInputFrameTimeline,
-                                             const EvalContext *evalContext) {
+                                             const EvalContext *evalContext,
+                                             const PieceRangeContext *pieceRangeContextLookup,
+                                             bool hasNextBox, bool forceLegacyFastEval) {
   FirstMoveSearchResult result;
   result.useDas = firstPieceDasCharge >= 0;
+  result.useLegacyFastEval = forceLegacyFastEval;
   result.firstPiece = firstPiece;
+  result.rootState = gameState;
+
+  const bool leafMode = !forceLegacyFastEval && useLeafValueMode(evalContext);
+  const float rhoRoot =
+      leafMode ? leafInterpRho(evalContext->pieceRangeContext.max5TapHeight) : 0.0f;
+  const float lamRoot =
+      leafMode ? computeProductionLambda(gameState.level, hasNextBox, evalContext->aggressionLevel)
+               : 0.0f;
 
   auto appendBranch = [&](const LockPlacement &firstPlacement, int dasChargeAfter) {
     GameState afterFirstMove = advanceGameState(gameState, firstPlacement, evalContext);
     if (SHOULD_PLAY_PERFECT && ((afterFirstMove.lines - gameState.lines) % 4) != 0) {
       return; // While playing perfect, ignore any placements that burn lines
     }
-    float firstMoveReward = getLineClearFactor(
-        afterFirstMove.lines - gameState.lines, evalContext->weights,
-        evalContext->shouldRewardLineClears, gameState.lines, evalContext->lineoutAt29);
-    float firstMoveEval = fastEval(gameState, afterFirstMove, firstPlacement, evalContext,
-                                   /* outExplanation= */ nullptr);
+    float firstMoveReward = 0.0f;
+    float firstMoveEval = 0.0f;
     float firstMoveTiebreak = 0.0f;
-    if (!SHOULD_PLAY_PERFECT) {
-      firstMoveTiebreak = INTERMEDIATE_EVAL_TIEBREAK_WEIGHT
-                          * std::max(firstMoveEval, INTERMEDIATE_EVAL_TIEBREAK_FLOOR);
+    if (leafMode) {
+      const int lc = afterFirstMove.lines - gameState.lines;
+      firstMoveReward = clearRewardTeq(lc, gameState.lines, afterFirstMove.level, gameState.level,
+                                       rhoRoot, evalContext->lineoutAt29);
+      const LeafEvalSA sa =
+          evalStateLeafSA(afterFirstMove, firstPiece->index, evalContext->aiMode,
+                          evalContext->lineoutAt29, evalContext, pieceRangeContextLookup);
+      firstMoveEval = firstMoveReward + combineLeafSA(sa.survival, sa.advantage, lamRoot);
+      firstMoveTiebreak = 5e-4f * std::max(firstMoveEval, 0.0f);
+    } else {
+      firstMoveReward = getLineClearFactor(
+          afterFirstMove.lines - gameState.lines, evalContext->weights,
+          evalContext->shouldRewardLineClears, gameState.lines, evalContext->lineoutAt29);
+      firstMoveEval = fastEval(gameState, afterFirstMove, firstPlacement, evalContext,
+                               /* outExplanation= */ nullptr);
+      if (!SHOULD_PLAY_PERFECT) {
+        firstMoveTiebreak = INTERMEDIATE_EVAL_TIEBREAK_WEIGHT
+                            * std::max(firstMoveEval, INTERMEDIATE_EVAL_TIEBREAK_FLOOR);
+      }
     }
     result.branches.push_back({firstPlacement, dasChargeAfter, afterFirstMove, firstMoveEval,
                                firstMoveReward, firstMoveTiebreak});
@@ -132,7 +181,9 @@ int searchDepth2FromFirstMoves(const FirstMoveSearchResult &firstMoves, const Pi
                                OUT std::vector<Possibility> &possibilities,
                                bool generateExplanation,
                                OUT std::vector<int> *dasChargesForThirdPiece,
-                               const std::atomic<bool> *cancelFlag) {
+                               const std::atomic<bool> *cancelFlag,
+                               const PieceRangeContext *pieceRangeContextLookup,
+                               LeafEvalMemoMap *leafMemo, bool computeShallowEval) {
   if (!firstMoves.useDas && secondPieceDasCharge >= 0) {
     fprintf(stderr,
             "Error: searchDepth2FromFirstMoves received secondPieceDasCharge (%d) for tap-mode "
@@ -155,6 +206,24 @@ int searchDepth2FromFirstMoves(const FirstMoveSearchResult &firstMoves, const Pi
 
   const bool isDuplicatePiece =
       firstMoves.firstPiece != nullptr && firstMoves.firstPiece->index == secondPiece->index;
+  const bool leafMode = !firstMoves.useLegacyFastEval && useLeafValueMode(evalContext);
+  const bool runLeafStage0 = leafMode && computeShallowEval;
+  const float rhoRoot =
+      leafMode ? leafInterpRho(evalContext->pieceRangeContext.max5TapHeight) : 0.0f;
+  const float lamRoot =
+      runLeafStage0 ? computeProductionLambda(firstMoves.rootState.level, /* hasNextBox= */ true,
+                                              evalContext->aggressionLevel)
+                    : 0.0f;
+  LeafEvalMemoMap localLeafMemo;
+  LeafEvalMemoMap *activeMemo = nullptr;
+  if (runLeafStage0) {
+    if (leafMemo != nullptr) {
+      activeMemo = leafMemo;
+    } else {
+      localLeafMemo.reserve(firstMoves.branches.size() * 16 + 64);
+      activeMemo = &localLeafMemo;
+    }
+  }
 
   for (FirstMoveBranch const &branch : firstMoves.branches) {
     if (cancelFlag != nullptr && cancelFlag->load(std::memory_order_relaxed)) {
@@ -162,8 +231,9 @@ int searchDepth2FromFirstMoves(const FirstMoveSearchResult &firstMoves, const Pi
     }
     const LockPlacement &firstPlacement = branch.firstPlacement;
     const GameState &afterFirstMove = branch.afterFirstMove;
-    float firstMoveReward =
-        branch.firstMoveReward + (isDuplicatePiece ? branch.firstMoveTiebreak : 0.0f);
+    const float dupTiebreak = isDuplicatePiece ? branch.firstMoveTiebreak : 0.0f;
+    float firstMoveReward = branch.firstMoveReward + (leafMode ? 0.0f : dupTiebreak);
+    const bool ply1Crossed230 = leafMode && evalContext->lineoutAt29 && afterFirstMove.lines >= 230;
     maybePrint("\n\n\n\nNEW FIRST MOVE: rot=%d x=%d\n", firstPlacement.rotationIndex,
                firstPlacement.x);
 
@@ -182,16 +252,38 @@ int searchDepth2FromFirstMoves(const FirstMoveSearchResult &firstMoves, const Pi
       if (SHOULD_PLAY_PERFECT && ((resultingState.lines - afterFirstMove.lines) % 4) != 0) {
         return; // While playing perfect, ignore any placements that burn lines
       }
-      // Only allocate an explanation string when the caller requested it, to avoid overhead
-      // otherwise.
       std::string explanation;
-      std::string *explanationPtr = generateExplanation ? &explanation : nullptr;
-      float evalScore =
-          firstMoveReward
-          + fastEval(afterFirstMove, resultingState, secondPlacement, evalContext, explanationPtr);
-      float secondMoveReward = getLineClearFactor(
-          resultingState.lines - afterFirstMove.lines, evalContext->weights,
-          evalContext->shouldRewardLineClears, afterFirstMove.lines, evalContext->lineoutAt29);
+      float evalScore = 0.0f;
+      float secondMoveReward = 0.0f;
+      if (leafMode) {
+        const int lc2 = resultingState.lines - afterFirstMove.lines;
+        secondMoveReward =
+            ply1Crossed230
+                ? 0.0f
+                : clearRewardTeq(lc2, afterFirstMove.lines, resultingState.level,
+                                 firstMoves.rootState.level, rhoRoot, evalContext->lineoutAt29);
+        const float immTotal = firstMoveReward + secondMoveReward;
+        if (runLeafStage0) {
+          const LeafEvalSA sa = evalStateLeafSA(resultingState, secondPiece->index,
+                                                evalContext->aiMode, evalContext->lineoutAt29,
+                                                evalContext, pieceRangeContextLookup, activeMemo);
+          evalScore = immTotal + dupTiebreak + combineLeafSA(sa.survival, sa.advantage, lamRoot);
+          if (generateExplanation) {
+            explanation =
+                formatLeafExplanation(sa.survival, immTotal + sa.advantage, immTotal, lamRoot);
+          }
+        } else {
+          evalScore = immTotal + dupTiebreak;
+        }
+      } else {
+        std::string *explanationPtr = generateExplanation ? &explanation : nullptr;
+        evalScore = firstMoveReward
+                    + fastEval(afterFirstMove, resultingState, secondPlacement, evalContext,
+                               explanationPtr);
+        secondMoveReward = getLineClearFactor(
+            resultingState.lines - afterFirstMove.lines, evalContext->weights,
+            evalContext->shouldRewardLineClears, afterFirstMove.lines, evalContext->lineoutAt29);
+      }
 
       possibilities.push_back(
           {{firstPlacement.x, firstPlacement.y, firstPlacement.rotationIndex},
@@ -199,7 +291,8 @@ int searchDepth2FromFirstMoves(const FirstMoveSearchResult &firstMoves, const Pi
            resultingState,
            evalScore,
            firstMoveReward + secondMoveReward,
-           std::move(explanation)});
+           std::move(explanation),
+           leafMode ? dupTiebreak : 0.0f});
       if (dasChargesForThirdPiece != nullptr) {
         dasChargesForThirdPiece->push_back(dasChargeForThirdPiece);
       }
@@ -245,12 +338,14 @@ int searchDepth2FromFirstMoves(const FirstMoveSearchResult &firstMoves, const Pi
  *   with Q left over" independently of the path taken to the lock cell). Passing >= 0 with
  *   firstPieceDasCharge < 0 (tap mode) is invalid and returns 0.
  * @param generateExplanation - when true, captures a per-move evalExplanation string
- *   (only used by GET_TOP_MOVES / GET_TOP_MOVES_HYBRID / GET_MOVE_AB_TEST paths).
+ *   (only used by GET_TOP_MOVES / GET_TOP_MOVES_HYBRID paths).
  */
 int searchDepth2(GameState gameState, const Piece *firstPiece, const Piece *secondPiece,
                  int firstPieceDasCharge, int secondPieceDasCharge,
                  char const *dasInputFrameTimeline, const EvalContext *evalContext,
-                 OUT std::vector<Possibility> &possibilities, bool generateExplanation) {
+                 OUT std::vector<Possibility> &possibilities, bool generateExplanation,
+                 const PieceRangeContext *pieceRangeContextLookup, bool computeShallowEval,
+                 LeafEvalMemoMap *leafMemo) {
   if (firstPieceDasCharge < 0 && secondPieceDasCharge >= 0) {
     fprintf(stderr,
             "Error: searchDepth2 received secondPieceDasCharge (%d) with tap-mode "
@@ -259,60 +354,67 @@ int searchDepth2(GameState gameState, const Piece *firstPiece, const Piece *seco
     return 0;
   }
 
-  const FirstMoveSearchResult firstMoves = buildFirstMoveBranches(
-      gameState, firstPiece, firstPieceDasCharge, dasInputFrameTimeline, evalContext);
-  return searchDepth2FromFirstMoves(firstMoves, secondPiece, secondPieceDasCharge,
-                                    dasInputFrameTimeline, evalContext, possibilities,
-                                    generateExplanation);
+  const FirstMoveSearchResult firstMoves =
+      buildFirstMoveBranches(gameState, firstPiece, firstPieceDasCharge, dasInputFrameTimeline,
+                             evalContext, pieceRangeContextLookup, /* hasNextBox= */ true);
+  return searchDepth2FromFirstMoves(
+      firstMoves, secondPiece, secondPieceDasCharge, dasInputFrameTimeline, evalContext,
+      possibilities, generateExplanation, /* dasChargesForThirdPiece= */ nullptr,
+      /* cancelFlag= */ nullptr, pieceRangeContextLookup, leafMemo, computeShallowEval);
 }
 
-/** Plays one move from a given state, with or without knowledge of the next box.
- * @param outExplanation - optional output for the chosen move's eval explanation.
- *   When non-null, explanations are captured during search (used by GET_MOVE_AB_TEST);
- *   when null, no explanation strings are allocated.
- */
+/** Plays one move from a given state, with or without knowledge of the next box. */
 LockLocation playOneMove(GameState gameState, const Piece *firstPiece, const Piece *secondPiece,
                          int numCandidatesToPlayout, int playoutCount, int playoutLength,
                          const EvalContext *evalContext,
-                         const PieceRangeContext pieceRangeContextLookup[3],
-                         std::string *outExplanation) {
+                         const PieceRangeContext pieceRangeContextLookup[4]) {
   std::vector<Possibility> possibilities;
-  // Only capture explanations when the caller asked for them (AB-test path).
-  bool generateExplanation = (outExplanation != nullptr);
+  const bool hasNb = (secondPiece != NULL);
+  const bool leafMode = useLeafValueMode(evalContext);
 
   // Search depth either 1 or 2 depending on whether a next piece was provided
   const Piece *lastSeenPiece;
-  if (secondPiece == NULL) {
-    searchDepth1(gameState, firstPiece, evalContext, possibilities, generateExplanation);
+  if (!hasNb) {
+    searchDepth1(gameState, firstPiece, evalContext, possibilities,
+                 /* generateExplanation= */ false, pieceRangeContextLookup,
+                 /* hasNextBox= */ false);
     lastSeenPiece = firstPiece;
   } else {
     searchDepth2(gameState, firstPiece, secondPiece, /* dasCharge= */ -1,
                  /* secondPieceDasCharge= */ -1, evalContext->pieceRangeContext.inputFrameTimeline,
-                 evalContext, possibilities, generateExplanation);
+                 evalContext, possibilities, /* generateExplanation= */ false,
+                 pieceRangeContextLookup, /* computeShallowEval= */ !leafMode);
     lastSeenPiece = secondPiece;
   }
 
   if (possibilities.empty()) {
-    if (outExplanation != nullptr) {
-      *outExplanation = "";
-    }
     return NULL_LOCK_LOCATION; // Return an invalid lock location to indicate the agent has topped
                                // out
   }
+
+  if (useLeafValueMode(evalContext)) {
+    const SearchBudget budget = SearchBudget::fromWire(numCandidatesToPlayout, playoutCount);
+    const ExpectimaxConfig cfg =
+        buildExpectimaxConfig(budget, playoutLength, /* parallel7T= */ false);
+    const std::vector<ExpectimaxEvalResult> evals = evaluatePossibilitiesExpectimax(
+        gameState, possibilities, lastSeenPiece, hasNb, evalContext, pieceRangeContextLookup, cfg);
+    size_t bestIdx = 0;
+    for (size_t i = 1; i < evals.size(); ++i) {
+      if (evals[i].totalScore > evals[bestIdx].totalScore) {
+        bestIdx = i;
+      }
+    }
+    return possibilities[bestIdx].firstPlacement;
+  }
+
   const std::vector<const Possibility *> sorted = sortPossibilitiesDesc(possibilities);
 
   if (playoutCount * playoutLength == 0) {
-    // Return the highest-eval possibility
-    const Possibility &best = *sorted[0];
-    if (outExplanation != nullptr) {
-      *outExplanation = best.evalExplanation;
-    }
-    return best.firstPlacement;
+    return sorted[0]->firstPlacement;
   }
 
   LockLocation bestLockLocation = {NONE, NONE, NONE};
   float bestPossibilityScore = FLOAT_MIN;
-  std::string bestExplanation;
   int numPlayedOut = 0;
   for (const Possibility *possibilityPtr : sorted) {
     if (numPlayedOut >= numCandidatesToPlayout) {
@@ -333,20 +435,13 @@ LockLocation playOneMove(GameState gameState, const Piece *firstPiece, const Pie
     if (bestLockLocation.x == NONE || overallScore > bestPossibilityScore) {
       bestLockLocation = possibility.firstPlacement;
       bestPossibilityScore = overallScore;
-      bestExplanation = possibility.evalExplanation;
     }
     numPlayedOut++;
   }
 
   if (SHOULD_PLAY_PERFECT && bestPossibilityScore < 0.0001) {
     // Game is over
-    if (outExplanation != nullptr) {
-      *outExplanation = "";
-    }
     return {NONE, NONE, NONE};
-  }
-  if (outExplanation != nullptr) {
-    *outExplanation = bestExplanation;
   }
   return bestLockLocation;
 }
@@ -402,20 +497,140 @@ Possibility findPlayerMove(std::vector<Possibility> &possibilities,
 std::string rateMove(GameState gameState, const Piece *firstPiece, const Piece *secondPiece,
                      unsigned int playerBoardAfter[20], int numCandidatesToPlayout,
                      int playoutCount, int playoutLength, const EvalContext *evalContext,
-                     const PieceRangeContext pieceRangeContextLookup[3]) {
+                     const PieceRangeContext pieceRangeContextLookup[4]) {
   std::vector<Possibility> possibilitiesD1;
   std::vector<Possibility> possibilitiesD2;
   bool hasNb = secondPiece != NULL;
+  const bool leafMode = useLeafValueMode(evalContext);
+  LeafEvalMemoMap d2LeafMemo;
 
   // Search depth 1
-  searchDepth1(gameState, firstPiece, evalContext, possibilitiesD1);
+  searchDepth1(gameState, firstPiece, evalContext, possibilitiesD1,
+               /* generateExplanation= */ false, pieceRangeContextLookup, /* hasNextBox= */ false);
   if (hasNb) {
+    if (leafMode) {
+      d2LeafMemo.reserve(512);
+    }
     searchDepth2(gameState, firstPiece, secondPiece, /* dasCharge= */ -1,
                  /* secondPieceDasCharge= */ -1, evalContext->pieceRangeContext.inputFrameTimeline,
-                 evalContext, possibilitiesD2);
+                 evalContext, possibilitiesD2, /* generateExplanation= */ false,
+                 pieceRangeContextLookup, /* computeShallowEval= */ true,
+                 leafMode ? &d2LeafMemo : nullptr);
   }
   if (possibilitiesD1.empty() || (hasNb && possibilitiesD2.empty())) {
     return std::string("Error: no legal moves found");
+  }
+
+  if (leafMode) {
+    int playerD1Idx = -1;
+    for (size_t i = 0; i < possibilitiesD1.size(); ++i) {
+      if (boardMatchesPlayerBoard(possibilitiesD1[i].resultingState, playerBoardAfter)) {
+        playerD1Idx = static_cast<int>(i);
+        break;
+      }
+    }
+    if (playerD1Idx < 0) {
+      return std::string("Error: player move not found");
+    }
+    const LockLocation playerFirstPlacement =
+        possibilitiesD1[static_cast<size_t>(playerD1Idx)].firstPlacement;
+
+    const SearchBudget budget = SearchBudget::fromWire(numCandidatesToPlayout, playoutCount);
+    const ExpectimaxConfig cfg =
+        buildExpectimaxConfig(budget, playoutLength, /* parallel7T= */ false);
+
+    const std::vector<int> forcedD1 = {playerD1Idx};
+    const std::vector<ExpectimaxEvalResult> evalsD1 = evaluatePossibilitiesExpectimax(
+        gameState, possibilitiesD1, firstPiece, /* hasNextBox= */ false, evalContext,
+        pieceRangeContextLookup, cfg, &forcedD1);
+
+    size_t bestD1Idx = 0;
+    for (size_t i = 1; i < evalsD1.size(); ++i) {
+      if (evalsD1[i].totalScore > evalsD1[bestD1Idx].totalScore) {
+        bestD1Idx = i;
+      }
+    }
+
+    RateMoveLeafBreakdown leaf{};
+    const ExpectimaxEvalResult &p1Res = evalsD1[static_cast<size_t>(playerD1Idx)];
+    const ExpectimaxEvalResult &b1Res = evalsD1[bestD1Idx];
+    const float playerValNoAdj = p1Res.totalScore;
+    const float bestValNoAdj = b1Res.totalScore;
+    leaf.playerSurvivalNoAdj = p1Res.survivalChance;
+    leaf.bestSurvivalNoAdj = b1Res.survivalChance;
+    leaf.playerAdvantageNoAdj = p1Res.advantageTeq;
+    leaf.bestAdvantageNoAdj = b1Res.advantageTeq;
+
+    float playerValAfterAdj = 0.0f;
+    float bestValAfterAdj = 0.0f;
+    if (hasNb) {
+      // Force the top Stage-0 continuations sharing the player's first placement through the same
+      // expectimax depth so playerMoveAfterAdjustment is apples-to-apples with bestMove.
+      std::vector<int> playerSiblings;
+      for (size_t i = 0; i < possibilitiesD2.size(); ++i) {
+        if (lockLocationEquals(possibilitiesD2[i].firstPlacement, playerFirstPlacement)) {
+          playerSiblings.push_back(static_cast<int>(i));
+        }
+      }
+      std::stable_sort(playerSiblings.begin(), playerSiblings.end(), [&](int a, int b) {
+        return possibilitiesD2[static_cast<size_t>(a)].evalScoreInclReward
+               > possibilitiesD2[static_cast<size_t>(b)].evalScoreInclReward;
+      });
+      std::vector<int> forcedD2;
+      const size_t maxForcedSiblings = std::min(playerSiblings.size(), static_cast<size_t>(2));
+      for (size_t k = 0; k < maxForcedSiblings; ++k) {
+        forcedD2.push_back(playerSiblings[k]);
+      }
+
+      const std::vector<ExpectimaxEvalResult> evalsD2 = evaluatePossibilitiesExpectimax(
+          gameState, possibilitiesD2, secondPiece, /* hasNextBox= */ true, evalContext,
+          pieceRangeContextLookup, cfg, forcedD2.empty() ? nullptr : &forcedD2, &d2LeafMemo);
+
+      size_t bestD2Idx = 0;
+      for (size_t i = 1; i < evalsD2.size(); ++i) {
+        if (evalsD2[i].totalScore > evalsD2[bestD2Idx].totalScore) {
+          bestD2Idx = i;
+        }
+      }
+      bestValAfterAdj = evalsD2[bestD2Idx].totalScore;
+      leaf.bestSurvivalAfterAdj = evalsD2[bestD2Idx].survivalChance;
+      leaf.bestAdvantageAfterAdj = evalsD2[bestD2Idx].advantageTeq;
+
+      if (!playerSiblings.empty()) {
+        // Restrict selection to siblings evaluated at the deepest stage reached by any player
+        // sibling so an unpromoted Stage-0 sibling cannot outrank a forced deeper-stage sibling.
+        int maxPlayerStage = -1;
+        for (int sibIdx : playerSiblings) {
+          maxPlayerStage =
+              std::max(maxPlayerStage, evalsD2[static_cast<size_t>(sibIdx)].evaluatedStage);
+        }
+        int bestPlayerD2Idx = -1;
+        for (int sibIdx : playerSiblings) {
+          const ExpectimaxEvalResult &cand = evalsD2[static_cast<size_t>(sibIdx)];
+          if (cand.evaluatedStage != maxPlayerStage) {
+            continue;
+          }
+          if (bestPlayerD2Idx < 0
+              || cand.totalScore > evalsD2[static_cast<size_t>(bestPlayerD2Idx)].totalScore) {
+            bestPlayerD2Idx = sibIdx;
+          }
+        }
+        const ExpectimaxEvalResult &p2Res = evalsD2[static_cast<size_t>(bestPlayerD2Idx)];
+        playerValAfterAdj = p2Res.totalScore;
+        leaf.playerSurvivalAfterAdj = p2Res.survivalChance;
+        leaf.playerAdvantageAfterAdj = p2Res.advantageTeq;
+      } else {
+        // Ply 1 leaves no legal second placement (instant death on ply 2), preserving any ply-1
+        // clear reward earned before topping out.
+        const float ply1Rew = possibilitiesD1[static_cast<size_t>(playerD1Idx)].immediateReward;
+        playerValAfterAdj = ply1Rew;
+        leaf.playerSurvivalAfterAdj = 0.0f;
+        leaf.playerAdvantageAfterAdj = ply1Rew;
+      }
+    }
+
+    return formatRateMove(playerValNoAdj, bestValNoAdj, playerValAfterAdj, bestValAfterAdj, hasNb,
+                          &leaf);
   }
 
   // Find the player move (and remove it from the D1 possibility vector)
@@ -531,7 +746,7 @@ std::string rateMove(GameState gameState, const Piece *firstPiece, const Piece *
  * @returns true if the move had legal playouts and was added, false otherwise.
  */
 bool playoutAndInsert(Possibility const &possibility, int playoutCount, int playoutLength,
-                      const PieceRangeContext pieceRangeContextLookup[3], int lastSeenPieceIndex,
+                      const PieceRangeContext pieceRangeContextLookup[4], int lastSeenPieceIndex,
                       AggressionLevel aggressionLevel, AiMode originalAiMode,
                       bool generateExplanation, bool isPlayerMove,
                       OUT list<EngineMoveData> &sortedList) {
@@ -564,6 +779,9 @@ bool playoutAndInsert(Possibility const &possibility, int playoutCount, int play
       /* playout7 (worst case) */ playoutDataList.at(len - 1),
       /* evalExplanation */ generateExplanation ? possibility.evalExplanation : std::string(""),
       /* isPlayerMove */ isPlayerMove,
+      /* survivalChance */ 0.0f,
+      /* advantageTeq */ 0.0f,
+      /* hasLeafBreakdown */ false,
   };
   insertIntoList(newMoveData, sortedList);
   return true;
@@ -581,34 +799,163 @@ bool playoutAndInsert(Possibility const &possibility, int playoutCount, int play
  *   Included moves have isPlayerMove set to true in EngineMoveData and in the JSON output.
  */
 std::string getTopMoveList(GameState gameState, const Piece *firstPiece, const Piece *secondPiece,
-                           int pruningBreadth, int playoutCount, int playoutLength,
+                           int maxMovesToReturn, int playoutCount, int playoutLength,
                            const EvalContext *evalContext,
-                           const PieceRangeContext pieceRangeContextLookup[3],
-                           bool generateExplanation, unsigned int *playerBoardAfter) {
+                           const PieceRangeContext pieceRangeContextLookup[4],
+                           bool generateExplanation, unsigned int *playerBoardAfter,
+                           int searchBreadth) {
   std::vector<Possibility> possibilities;
   list<EngineMoveData> sortedList;
+  const bool hasNb = (secondPiece != NULL);
+  const bool leafMode = useLeafValueMode(evalContext);
+  LeafEvalMemoMap d2LeafMemo;
 
   // Search depth either 1 or 2 depending on whether a next piece was provided
   const Piece *lastSeenPiece;
-  if (secondPiece == NULL) {
-    searchDepth1(gameState, firstPiece, evalContext, possibilities, generateExplanation);
+  if (!hasNb) {
+    searchDepth1(gameState, firstPiece, evalContext, possibilities, generateExplanation,
+                 pieceRangeContextLookup, /* hasNextBox= */ false);
     lastSeenPiece = firstPiece;
   } else {
+    const bool needShallowForPlayer = (playerBoardAfter != nullptr);
+    if (leafMode && needShallowForPlayer) {
+      d2LeafMemo.reserve(512);
+    }
     searchDepth2(gameState, firstPiece, secondPiece, /* dasCharge= */ -1,
                  /* secondPieceDasCharge= */ -1, evalContext->pieceRangeContext.inputFrameTimeline,
-                 evalContext, possibilities, generateExplanation);
+                 evalContext, possibilities, generateExplanation, pieceRangeContextLookup,
+                 /* computeShallowEval= */ !leafMode || needShallowForPlayer,
+                 (leafMode && needShallowForPlayer) ? &d2LeafMemo : nullptr);
     lastSeenPiece = secondPiece;
   }
 
   if (possibilities.empty()) {
     return "No legal moves";
   }
+
+  if (leafMode) {
+    int playerPossIdx = -1;
+    LockLocation playerFirstPlacement = NULL_LOCK_LOCATION;
+    if (playerBoardAfter != nullptr) {
+      if (!hasNb) {
+        for (size_t i = 0; i < possibilities.size(); ++i) {
+          if (boardMatchesPlayerBoard(possibilities[i].resultingState, playerBoardAfter)) {
+            playerPossIdx = static_cast<int>(i);
+            playerFirstPlacement = possibilities[i].firstPlacement;
+            break;
+          }
+        }
+      } else {
+        std::vector<LockPlacement> d1Placements;
+        fastMoveSearch(gameState, firstPiece, evalContext->pieceRangeContext.inputFrameTimeline,
+                       d1Placements);
+        for (const LockPlacement &lp1 : d1Placements) {
+          const GameState after1 = advanceGameState(gameState, lp1, evalContext);
+          if (boardMatchesPlayerBoard(after1, playerBoardAfter)) {
+            playerFirstPlacement = {lp1.x, lp1.y, lp1.rotationIndex};
+            break;
+          }
+        }
+        if (playerFirstPlacement.x != NONE) {
+          float bestStage0 = FLOAT_MIN;
+          for (size_t i = 0; i < possibilities.size(); ++i) {
+            if (lockLocationEquals(possibilities[i].firstPlacement, playerFirstPlacement)) {
+              if (playerPossIdx < 0 || possibilities[i].evalScoreInclReward > bestStage0) {
+                bestStage0 = possibilities[i].evalScoreInclReward;
+                playerPossIdx = static_cast<int>(i);
+              }
+            }
+          }
+        }
+      }
+    }
+
+    const int effectiveSearchBreadth =
+        (searchBreadth == -999)
+            ? std::max(maxMovesToReturn, 1)
+            : (searchBreadth >= 0 ? std::max(searchBreadth, maxMovesToReturn) : searchBreadth);
+    const SearchBudget budget = SearchBudget::fromWire(effectiveSearchBreadth, playoutCount);
+    const ExpectimaxConfig cfg =
+        buildExpectimaxConfig(budget, playoutLength, /* parallel7T= */ false);
+
+    std::vector<int> forcedIndices;
+    if (playerPossIdx >= 0) {
+      forcedIndices.push_back(playerPossIdx);
+    }
+    const std::vector<ExpectimaxEvalResult> evals = evaluatePossibilitiesExpectimax(
+        gameState, possibilities, lastSeenPiece, hasNb, evalContext, pieceRangeContextLookup, cfg,
+        forcedIndices.empty() ? nullptr : &forcedIndices,
+        (hasNb && playerBoardAfter != nullptr) ? &d2LeafMemo : nullptr);
+
+    std::vector<int> order(possibilities.size());
+    for (size_t i = 0; i < possibilities.size(); ++i) {
+      order[i] = static_cast<int>(i);
+    }
+    std::stable_sort(order.begin(), order.end(), [&](int a, int b) {
+      return evals[static_cast<size_t>(a)].totalScore > evals[static_cast<size_t>(b)].totalScore;
+    });
+
+    auto makeEngineMove = [&](int idx, bool isPlayer) -> EngineMoveData {
+      const Possibility &poss = possibilities[static_cast<size_t>(idx)];
+      const ExpectimaxEvalResult &ev = evals[static_cast<size_t>(idx)];
+      PlayoutData previews[7];
+      const int previewLen = (playoutCount > 0 && playoutLength > 0) ? playoutLength : 0;
+      buildLeafPreviewPlayouts(poss.resultingState, ev.immediateReward, ev.shallowScore,
+                               lastSeenPiece->index, gameState.level, previewLen, evalContext,
+                               pieceRangeContextLookup, hasNb, previews);
+      std::string explanation;
+      if (generateExplanation) {
+        explanation = formatLeafExplanation(ev.survivalChance, ev.advantageTeq, ev.immediateReward,
+                                            ev.lambdaRoot);
+      }
+      return {
+          poss.firstPlacement,
+          poss.secondPlacement,
+          /* playoutScore */ ev.totalScore,
+          /* shallowEvalScore */ ev.shallowScore,
+          /* resultingBoard */ formatBoard(poss.resultingState.board),
+          std::move(previews[0]),
+          std::move(previews[1]),
+          std::move(previews[2]),
+          std::move(previews[3]),
+          std::move(previews[4]),
+          std::move(previews[5]),
+          std::move(previews[6]),
+          std::move(explanation),
+          isPlayer,
+          ev.survivalChance,
+          ev.advantageTeq,
+          /* hasLeafBreakdown */ true,
+      };
+    };
+
+    bool playerIncluded = false;
+    const int limit = std::min(static_cast<int>(order.size()), std::max(0, maxMovesToReturn));
+    for (int i = 0; i < limit; ++i) {
+      const int idx = order[static_cast<size_t>(i)];
+      const bool isPlayer =
+          playerFirstPlacement.x != NONE
+          && !playerIncluded
+          && lockLocationEquals(possibilities[static_cast<size_t>(idx)].firstPlacement,
+                                playerFirstPlacement);
+      if (isPlayer) {
+        playerIncluded = true;
+      }
+      insertIntoList(makeEngineMove(idx, isPlayer), sortedList);
+    }
+    if (playerPossIdx >= 0 && !playerIncluded) {
+      insertIntoList(makeEngineMove(playerPossIdx, /* isPlayer= */ true), sortedList);
+    }
+
+    return formatEngineMoveList(sortedList, firstPiece, secondPiece);
+  }
+
   const std::vector<const Possibility *> initiallySorted = sortPossibilitiesDesc(possibilities);
 
   // Perform playouts on the promising possibilities
   int numAdded = 0;
   for (const Possibility *possibilityPtr : initiallySorted) {
-    if (numAdded >= pruningBreadth) {
+    if (numAdded >= maxMovesToReturn) {
       break;
     }
     Possibility const &possibility = *possibilityPtr;
@@ -681,15 +1028,17 @@ std::string getTopMoveList(GameState gameState, const Piece *firstPiece, const P
 
 /**
  * Static penalty for leaving the third piece below full DAS charge (15) in the shallow
- * DAS bucket lookups: -2 points per charge point below 15, capped at charge 5 (-20), since
- * charges <= 5 all trigger a tap-reset to 0 on the first shift and behave equivalently.
+ * DAS bucket lookups: capped at charge 5, since charges <= 5 all trigger a tap-reset to 0
+ * on the first shift and behave equivalently. Uses Teq-calibrated scale (-0.007 Teq/charge,
+ * max -0.07 Teq) when useTeqUnits is true, or legacy fastEval scale (-2.0/charge, max -20.0).
  */
-static float thirdPieceDasPenalty(int dasChargeAfter) {
+static float thirdPieceDasPenalty(int dasChargeAfter, bool useTeqUnits = false) {
   if (dasChargeAfter < 0 || dasChargeAfter >= 15) {
     return 0.0f;
   }
   const int effectiveCharge = std::max(5, dasChargeAfter);
-  return -2.0f * static_cast<float>(15 - effectiveCharge);
+  const float perCharge = useTeqUnits ? -0.007f : -2.0f;
+  return perCharge * static_cast<float>(15 - effectiveCharge);
 }
 
 /** Builds a shallow (eval-only) lock-value map, optionally adding thirdPieceDasPenalty per
@@ -697,13 +1046,14 @@ static float thirdPieceDasPenalty(int dasChargeAfter) {
  */
 static unordered_map<string, float>
 buildShallowLockValueMap(const std::vector<Possibility> &possibilities,
-                         const std::vector<int> *dasChargesForThirdPiece) {
+                         const std::vector<int> *dasChargesForThirdPiece,
+                         bool useTeqUnits = false) {
   unordered_map<string, float> lockValueMap;
   for (size_t i = 0; i < possibilities.size(); i++) {
     Possibility const &possibility = possibilities[i];
     const string lockPosEncoded = encodeLockPosition(possibility.firstPlacement);
     const float penalty = dasChargesForThirdPiece != nullptr
-                              ? thirdPieceDasPenalty((*dasChargesForThirdPiece)[i])
+                              ? thirdPieceDasPenalty((*dasChargesForThirdPiece)[i], useTeqUnits)
                               : 0.0f;
     const float overallScore = possibility.evalScoreInclReward + penalty;
     auto it = lockValueMap.find(lockPosEncoded);
@@ -718,7 +1068,7 @@ static unordered_map<string, float>
 getLockValueLookupFromPossibilities(const std::vector<Possibility> &possibilities,
                                     int pruningBreadth, int playoutCount, int playoutLength,
                                     const Piece *lastSeenPiece, const EvalContext *evalContext,
-                                    const PieceRangeContext pieceRangeContextLookup[3],
+                                    const PieceRangeContext pieceRangeContextLookup[4],
                                     const std::atomic<bool> *cancelFlag = nullptr) {
   // If no playouts, just use the eval
   if (playoutCount * playoutLength == 0) {
@@ -804,30 +1154,52 @@ getLockValueLookup(GameState gameState, const Piece *firstPiece, const Piece *se
                    int pruningBreadth, int playoutCount, int playoutLength, int firstPieceDasCharge,
                    int secondPieceDasCharge, char const *dasInputFrameTimeline,
                    const EvalContext *evalContext,
-                   const PieceRangeContext pieceRangeContextLookup[3]) {
+                   const PieceRangeContext pieceRangeContextLookup[4]) {
+  const bool leafMode = useLeafValueMode(evalContext);
   std::vector<Possibility> possibilities;
   searchDepth2(gameState, firstPiece, secondPiece, firstPieceDasCharge, secondPieceDasCharge,
-               dasInputFrameTimeline, evalContext, possibilities);
+               dasInputFrameTimeline, evalContext, possibilities, /* generateExplanation= */ false,
+               pieceRangeContextLookup, /* computeShallowEval= */ !leafMode);
+  if (leafMode) {
+    const SearchBudget budget = SearchBudget::fromWire(pruningBreadth, playoutCount);
+    const ExpectimaxConfig cfg =
+        buildExpectimaxConfig(budget, playoutLength, /* parallel7T= */ false);
+    const std::vector<ExpectimaxEvalResult> evals = evaluatePossibilitiesExpectimax(
+        gameState, possibilities, secondPiece, /* hasNextBox= */ true, evalContext,
+        pieceRangeContextLookup, cfg);
+    unordered_map<string, float> lockValueMap;
+    for (size_t i = 0; i < possibilities.size(); ++i) {
+      const string key = encodeLockPosition(possibilities[i].firstPlacement);
+      const float score = evals[i].totalScore;
+      auto it = lockValueMap.find(key);
+      if (it == lockValueMap.end() || score > it->second) {
+        lockValueMap[key] = score;
+      }
+    }
+    return lockValueMap;
+  }
   return getLockValueLookupFromPossibilities(possibilities, pruningBreadth, playoutCount,
                                              playoutLength, secondPiece, evalContext,
                                              pieceRangeContextLookup);
 }
 
-std::string encodeMapToJSON(unordered_map<string, float> map) {
-  // Encode lookup to JSON
+std::string encodeMapToJSON(unordered_map<string, float> map, bool useTeqUnits = false) {
   std::string mapEncoded = std::string("{");
-  // float globalMax = 0; // Only used for perfect play
+  const char *fmt = useTeqUnits ? "%.4f" : "%.2f";
   for (const auto &n : map) {
-    char mapEntryBuf[30];
-    snprintf(mapEntryBuf, 30, "\"%s\":%.2f,", n.first.c_str(), n.second);
-    mapEncoded.append(mapEntryBuf);
-    // if (SHOULD_PLAY_PERFECT){
-    //   globalMax = std::max(globalMax, n.second);
-    // }
+    char valBuf[32];
+    snprintf(valBuf, sizeof(valBuf), fmt, static_cast<double>(n.second));
+    if (strcmp(valBuf, "-0.0000") == 0) {
+      strcpy(valBuf, "0.0000");
+    } else if (strcmp(valBuf, "-0.00") == 0) {
+      strcpy(valBuf, "0.00");
+    }
+    mapEncoded.push_back('"');
+    mapEncoded.append(n.first);
+    mapEncoded.append("\":");
+    mapEncoded.append(valBuf);
+    mapEncoded.push_back(',');
   }
-  // if (SHOULD_PLAY_PERFECT && globalMax < FLOAT_EPSILON){
-  //   return "{\"abort\": true}";
-  // }
   if (map.size() > 0) {
     mapEncoded.pop_back(); // Remove the last comma
   }
@@ -835,34 +1207,44 @@ std::string encodeMapToJSON(unordered_map<string, float> map) {
   return mapEncoded;
 }
 
-/** Calculates the valuation of every possible terminal position for a given piece on a given board,
- * and returns it as a map (see getLockValueLookupEncoded, its JSON-encoding wrapper).
- * @param pruningBreadth - -1 = fixed-playout tournament mode; -2 = timed tournament mode
- * (overridden when an explicit SearchBudget is passed via `budget`).
- *
- * Thread-safety contract: precompute calls this once per next piece on concurrent threads. It must
- * remain thread-safe, along with everything reachable from it (enforced by `npm run
- * precompute_tsan`; see AGENTS.md's rule against new non-const file-scope statics and
- * thread-unsafe libc calls on this path).
- */
 unordered_map<string, float> getLockValueLookupMapped(
     GameState gameState, const Piece *firstPiece, const Piece *secondPiece, int pruningBreadth,
     int playoutCount, int playoutLength, const EvalContext *evalContext,
-    const PieceRangeContext pieceRangeContextLookup[3], const SearchBudget *budget) {
-  const FirstMoveSearchResult firstMoves =
-      buildFirstMoveBranches(gameState, firstPiece, /* firstPieceDasCharge= */ -1,
-                             evalContext->pieceRangeContext.inputFrameTimeline, evalContext);
+    const PieceRangeContext pieceRangeContextLookup[4], const SearchBudget *budget) {
+  const FirstMoveSearchResult firstMoves = buildFirstMoveBranches(
+      gameState, firstPiece, /* firstPieceDasCharge= */ -1,
+      evalContext->pieceRangeContext.inputFrameTimeline, evalContext, pieceRangeContextLookup,
+      /* hasNextBox= */ true);
   return getLockValueLookupMappedWithFirstMoves(firstMoves, secondPiece, pruningBreadth,
                                                 playoutCount, playoutLength, evalContext,
                                                 pieceRangeContextLookup, budget);
 }
 
 static unordered_map<string, float> dispatchLookupFromPossibilities(
-    const std::vector<Possibility> &possibilities, const Piece *lastSeenPiece, int pruningBreadth,
-    int playoutCount, int playoutLength, const EvalContext *evalContext,
-    const PieceRangeContext pieceRangeContextLookup[3], const SearchBudget *budget) {
+    const GameState &rootState, const std::vector<Possibility> &possibilities,
+    const Piece *lastSeenPiece, int pruningBreadth, int playoutCount, int playoutLength,
+    const EvalContext *evalContext, const PieceRangeContext pieceRangeContextLookup[4],
+    const SearchBudget *budget, bool hasNextBox, bool parallel7T, bool useLegacyFastEval,
+    LeafEvalMemoMap *externalStage0Memo = nullptr) {
   const SearchBudget effectiveBudget =
       budget != nullptr ? *budget : SearchBudget::fromWire(pruningBreadth, playoutCount);
+  if (!useLegacyFastEval && useLeafValueMode(evalContext)) {
+    const ExpectimaxConfig cfg = buildExpectimaxConfig(effectiveBudget, playoutLength, parallel7T);
+    const std::vector<ExpectimaxEvalResult> evals = evaluatePossibilitiesExpectimax(
+        rootState, possibilities, lastSeenPiece, hasNextBox, evalContext, pieceRangeContextLookup,
+        cfg, /* forcedEvalIndices= */ nullptr, externalStage0Memo);
+    unordered_map<string, float> lockValueMap;
+    lockValueMap.reserve(possibilities.size());
+    for (size_t i = 0; i < possibilities.size(); ++i) {
+      const string key = encodeLockPosition(possibilities[i].firstPlacement);
+      const float score = evals[i].totalScore;
+      auto it = lockValueMap.find(key);
+      if (it == lockValueMap.end() || score > it->second) {
+        lockValueMap[key] = score;
+      }
+    }
+    return lockValueMap;
+  }
   if (effectiveBudget.mode == BUDGET_TIME_MS || effectiveBudget.pruningBreadth == -1) {
     return getLockValueLookupTournamentFromPossibilities(possibilities, lastSeenPiece,
                                                          playoutLength, effectiveBudget,
@@ -873,14 +1255,10 @@ static unordered_map<string, float> dispatchLookupFromPossibilities(
       lastSeenPiece, evalContext, pieceRangeContextLookup, effectiveBudget.cancelFlag);
 }
 
-/** Runs a 1-ply (next-box-independent) lock value lookup over precomputed firstMoves.
- * Intentionally accepts both tap-mode and DAS-mode firstMoves, deduplicating lock cells so
- * multiple DAS routes to the same (rot, x, y) never consume duplicate legacy playout slots.
- */
 std::unordered_map<std::string, float> getLockValueLookupNoNextBoxWithFirstMoves(
     const FirstMoveSearchResult &firstMoves, int pruningBreadth, int playoutCount,
     int playoutLength, const EvalContext *evalContext,
-    const PieceRangeContext pieceRangeContextLookup[3], const SearchBudget *budget) {
+    const PieceRangeContext pieceRangeContextLookup[4], const SearchBudget *budget) {
   if (firstMoves.firstPiece == nullptr) {
     fprintf(stderr, "Error: getLockValueLookupNoNextBoxWithFirstMoves received null firstPiece.\n");
     return {};
@@ -903,77 +1281,71 @@ std::unordered_map<std::string, float> getLockValueLookupNoNextBoxWithFirstMoves
          branch.firstMoveReward,
          ""});
   }
-  return dispatchLookupFromPossibilities(possibilities, firstMoves.firstPiece, pruningBreadth,
-                                         playoutCount, playoutLength, evalContext,
-                                         pieceRangeContextLookup, budget);
+#ifdef __EMSCRIPTEN__
+  const bool useParallel7T = false;
+#else
+  const bool useParallel7T = true;
+#endif
+  return dispatchLookupFromPossibilities(firstMoves.rootState, possibilities, firstMoves.firstPiece,
+                                         pruningBreadth, playoutCount, playoutLength, evalContext,
+                                         pieceRangeContextLookup, budget, /* hasNextBox= */ false,
+                                         useParallel7T, firstMoves.useLegacyFastEval);
 }
 
-/** Variant of getLockValueLookupMapped using precomputed tap-mode firstMoves shared read-only
- * across concurrent per-next-piece precompute threads (see thread-safety contract above).
- */
 unordered_map<string, float> getLockValueLookupMappedWithFirstMoves(
     const FirstMoveSearchResult &firstMoves, const Piece *secondPiece, int pruningBreadth,
     int playoutCount, int playoutLength, const EvalContext *evalContext,
-    const PieceRangeContext pieceRangeContextLookup[3], const SearchBudget *budget) {
+    const PieceRangeContext pieceRangeContextLookup[4], const SearchBudget *budget) {
   if (firstMoves.useDas) {
     fprintf(stderr,
             "Error: getLockValueLookupMappedWithFirstMoves expects tap-mode first moves.\n");
     return {};
   }
   const std::atomic<bool> *cancelFlag = budget != nullptr ? budget->cancelFlag : nullptr;
+  const bool leafMode = !firstMoves.useLegacyFastEval && useLeafValueMode(evalContext);
   std::vector<Possibility> possibilities;
   searchDepth2FromFirstMoves(firstMoves, secondPiece, /* secondPieceDasCharge= */ -1,
                              evalContext->pieceRangeContext.inputFrameTimeline, evalContext,
                              possibilities, /* generateExplanation= */ false,
-                             /* dasChargesForThirdPiece= */ nullptr, cancelFlag);
-  return dispatchLookupFromPossibilities(possibilities, secondPiece, pruningBreadth, playoutCount,
-                                         playoutLength, evalContext, pieceRangeContextLookup,
-                                         budget);
+                             /* dasChargesForThirdPiece= */ nullptr, cancelFlag,
+                             pieceRangeContextLookup, /* leafMemo= */ nullptr,
+                             /* computeShallowEval= */ !leafMode);
+  return dispatchLookupFromPossibilities(firstMoves.rootState, possibilities, secondPiece,
+                                         pruningBreadth, playoutCount, playoutLength, evalContext,
+                                         pieceRangeContextLookup, budget, /* hasNextBox= */ true,
+                                         /* parallel7T= */ false, firstMoves.useLegacyFastEval);
 }
 
 std::string getLockValueLookupEncoded(GameState gameState, const Piece *firstPiece,
                                       const Piece *secondPiece, int pruningBreadth,
                                       int playoutCount, int playoutLength,
                                       const EvalContext *evalContext,
-                                      const PieceRangeContext pieceRangeContextLookup[3],
+                                      const PieceRangeContext pieceRangeContextLookup[4],
                                       const SearchBudget *budget) {
   return encodeMapToJSON(getLockValueLookupMapped(gameState, firstPiece, secondPiece,
                                                   pruningBreadth, playoutCount, playoutLength,
-                                                  evalContext, pieceRangeContextLookup, budget));
+                                                  evalContext, pieceRangeContextLookup, budget),
+                         useLeafValueMode(evalContext));
 }
 
-/** Runs the full DAS-penalty lookup for one next piece: three low-depth bucket lookups (full /
- * partial / minimum second-piece charge) converted to relative penalties, plus one deep lookup for
- * the raw values (see getLockValueLookupDas, its JSON-encoding wrapper).
- *
- * Thread-safety contract: precompute calls this once per next piece on concurrent threads. It must
- * remain thread-safe, along with everything reachable from it (enforced by `npm run
- * precompute_tsan`; see AGENTS.md's rule against new non-const file-scope statics and
- * thread-unsafe libc calls on this path).
- */
 DasLockValueMaps getLockValueLookupDasMaps(
     GameState gameState, const Piece *firstPiece, const Piece *secondPiece, int pruningBreadth,
     int playoutCount, int playoutLength, int firstPieceDasCharge, char const *dasInputFrameTimeline,
-    const EvalContext *evalContext, const PieceRangeContext pieceRangeContextLookup[3],
+    const EvalContext *evalContext, const PieceRangeContext pieceRangeContextLookup[4],
     const SearchBudget *budget) {
-  const FirstMoveSearchResult firstMoves = buildFirstMoveBranches(
-      gameState, firstPiece, firstPieceDasCharge, dasInputFrameTimeline, evalContext);
+  const FirstMoveSearchResult firstMoves =
+      buildFirstMoveBranches(gameState, firstPiece, firstPieceDasCharge, dasInputFrameTimeline,
+                             evalContext, pieceRangeContextLookup, /* hasNextBox= */ true);
   return getLockValueLookupDasMapsWithFirstMoves(firstMoves, secondPiece, pruningBreadth,
                                                  playoutCount, playoutLength, dasInputFrameTimeline,
                                                  evalContext, pieceRangeContextLookup, budget);
 }
 
-/** Computes the shallow partial- and min-charge DAS penalty maps for one next piece against
- * precomputed DAS-mode firstMoves. Optionally outputs the full-charge (15) 2-ply possibilities so
- * 2-ply callers can reuse them for deep playouts without searching twice.
- *
- * Thread-safety contract: precompute calls this once per next piece on concurrent threads.
- */
-DasPenaltyMaps
-getDasPenaltyMapsWithFirstMoves(const FirstMoveSearchResult &firstMoves, const Piece *secondPiece,
-                                char const *dasInputFrameTimeline, const EvalContext *evalContext,
-                                const std::atomic<bool> *cancelFlag,
-                                OUT std::vector<Possibility> *outFullChargePossibilities) {
+DasPenaltyMaps getDasPenaltyMapsWithFirstMoves(
+    const FirstMoveSearchResult &firstMoves, const Piece *secondPiece,
+    char const *dasInputFrameTimeline, const EvalContext *evalContext,
+    const std::atomic<bool> *cancelFlag, OUT std::vector<Possibility> *outFullChargePossibilities,
+    const PieceRangeContext *pieceRangeContextLookup, OUT LeafEvalMemoMap *outLeafMemo) {
   if (!firstMoves.useDas) {
     fprintf(stderr, "Error: getDasPenaltyMapsWithFirstMoves expects DAS-mode first moves.\n");
     if (outFullChargePossibilities != nullptr) {
@@ -982,53 +1354,41 @@ getDasPenaltyMapsWithFirstMoves(const FirstMoveSearchResult &firstMoves, const P
     return {};
   }
   DasPenaltyMaps penalties;
-  // Do multiple shallow searches at low depth to check if finishing the first placement with
-  // partial or no DAS charge sabotages the next piece's placements. E.g. if the next piece will
-  // need full DAS (i.e. an I piece going all the way to the right), losing DAS during the first
-  // piece would be bad, and the penalty should be calculated to be high. However, if the best move
-  // for the next piece can still be done with a DAS charge of 0, then the penalties should all be
-  // zero and the agent has free reign to lose DAS during the first piece.
-  //
-  // These method calls pass in values for the SECOND piece DAS charge since we're concerned with
-  // how bad the DAS can be *after* the first piece without sacrificing eval quality. All three
-  // shallow lookups include thirdPieceDasPenalty so that unavoidable third-piece DAS losses
-  // cancel out against the full-charge baseline while newly forced losses are penalized.
+  const bool useTeqUnits = !firstMoves.useLegacyFastEval && useLeafValueMode(evalContext);
+  LeafEvalMemoMap localDasLeafMemo;
+  LeafEvalMemoMap *memoPtr = nullptr;
+  if (useTeqUnits) {
+    memoPtr = (outLeafMemo != nullptr) ? outLeafMemo : &localDasLeafMemo;
+    memoPtr->reserve(firstMoves.branches.size() * 16 + 64);
+  }
+
   std::vector<Possibility> fullChargePossibilities;
   std::vector<int> dasChargesForThirdPiece;
   searchDepth2FromFirstMoves(firstMoves, secondPiece, /* secondPieceDasCharge= */ 15,
                              dasInputFrameTimeline, evalContext, fullChargePossibilities,
-                             /* generateExplanation= */ false, &dasChargesForThirdPiece,
-                             cancelFlag);
+                             /* generateExplanation= */ false, &dasChargesForThirdPiece, cancelFlag,
+                             pieceRangeContextLookup, memoPtr);
   const unordered_map<string, float> shallowFullBaseline =
-      buildShallowLockValueMap(fullChargePossibilities, &dasChargesForThirdPiece);
+      buildShallowLockValueMap(fullChargePossibilities, &dasChargesForThirdPiece, useTeqUnits);
 
-  // Partial charge: 10 is the post-shift charge of a standard DAS shift (5 held
-  // frames away from the next shift).
   std::vector<Possibility> bucketPossibilities;
   dasChargesForThirdPiece.clear();
   searchDepth2FromFirstMoves(firstMoves, secondPiece, /* secondPieceDasCharge= */ 10,
                              dasInputFrameTimeline, evalContext, bucketPossibilities,
-                             /* generateExplanation= */ false, &dasChargesForThirdPiece,
-                             cancelFlag);
+                             /* generateExplanation= */ false, &dasChargesForThirdPiece, cancelFlag,
+                             pieceRangeContextLookup, memoPtr);
   penalties.partialPenalty =
-      buildShallowLockValueMap(bucketPossibilities, &dasChargesForThirdPiece);
+      buildShallowLockValueMap(bucketPossibilities, &dasChargesForThirdPiece, useTeqUnits);
 
-  // Minimum charge: 5 is the worst useful charge, since even with 0 charge you can
-  // just first-frame tap without holding during ARE, and it ends up being exactly equivalent:
-  // Charge < 5 : shift->0  1  2  3   4  5  6  7  8  9    10
-  // Charge = 5:   6       7  8  9  10 11 12 13 14 15 shift->10
   bucketPossibilities.clear();
   dasChargesForThirdPiece.clear();
   searchDepth2FromFirstMoves(firstMoves, secondPiece, /* secondPieceDasCharge= */ 5,
                              dasInputFrameTimeline, evalContext, bucketPossibilities,
-                             /* generateExplanation= */ false, &dasChargesForThirdPiece,
-                             cancelFlag);
-  penalties.minPenalty = buildShallowLockValueMap(bucketPossibilities, &dasChargesForThirdPiece);
+                             /* generateExplanation= */ false, &dasChargesForThirdPiece, cancelFlag,
+                             pieceRangeContextLookup, memoPtr);
+  penalties.minPenalty =
+      buildShallowLockValueMap(bucketPossibilities, &dasChargesForThirdPiece, useTeqUnits);
 
-  // Replace the raw value maps with maps of the penalty relative to the best placement (as negative
-  // numbers). NB: all three lookups share one first-piece search, so their key sets match; the
-  // guard below is a safety net. Skipped keys carry no penalty, matching the consumer's
-  // missing-key -> no-penalty rule.
   for (const auto &pair : shallowFullBaseline) {
     const string &key = pair.first;
     const float value = pair.second;
@@ -1038,13 +1398,6 @@ getDasPenaltyMapsWithFirstMoves(const FirstMoveSearchResult &firstMoves, const P
     float penaltyPartial = penalties.partialPenalty.at(key) - value;
     float penaltyMin = penalties.minPenalty.at(key) - value;
 
-    // A positive penalty means a lower-charge bucket scored the first placement HIGHER
-    // than full charge. This happens when the low-charge search finds maneuvers that
-    // are out of the engine's scope (e.g. double-tuck chains, which are deliberately
-    // omitted for complexity) -- the maneuver is real but the engine must not reward
-    // it, so clamp the delta at zero. The consumer adds these values to lock
-    // values, so clamping keeps "no advantage from losing DAS" instead of inflating
-    // the low-charge continuation.
     penalties.partialPenalty[key] = std::min(penaltyPartial, 0.0f);
     penalties.minPenalty[key] = std::min(penaltyMin, 0.0f);
   }
@@ -1055,14 +1408,10 @@ getDasPenaltyMapsWithFirstMoves(const FirstMoveSearchResult &firstMoves, const P
   return penalties;
 }
 
-/** Variant of getLockValueLookupDasMaps using precomputed DAS-mode firstMoves shared read-only
- * across concurrent per-next-piece precompute threads (see thread-safety contract above), reusing
- * the full-charge (15) possibility vector for the deep playouts when playouts are enabled.
- */
 DasLockValueMaps getLockValueLookupDasMapsWithFirstMoves(
     const FirstMoveSearchResult &firstMoves, const Piece *secondPiece, int pruningBreadth,
     int playoutCount, int playoutLength, char const *dasInputFrameTimeline,
-    const EvalContext *evalContext, const PieceRangeContext pieceRangeContextLookup[3],
+    const EvalContext *evalContext, const PieceRangeContext pieceRangeContextLookup[4],
     const SearchBudget *budget) {
   if (!firstMoves.useDas) {
     fprintf(stderr,
@@ -1071,25 +1420,28 @@ DasLockValueMaps getLockValueLookupDasMapsWithFirstMoves(
   }
   const std::atomic<bool> *cancelFlag = budget != nullptr ? budget->cancelFlag : nullptr;
   std::vector<Possibility> fullChargePossibilities;
-  DasPenaltyMaps penalties =
-      getDasPenaltyMapsWithFirstMoves(firstMoves, secondPiece, dasInputFrameTimeline, evalContext,
-                                      cancelFlag, &fullChargePossibilities);
+  LeafEvalMemoMap dasLeafMemo;
+  const bool useTeqUnits = !firstMoves.useLegacyFastEval && useLeafValueMode(evalContext);
+  DasPenaltyMaps penalties = getDasPenaltyMapsWithFirstMoves(
+      firstMoves, secondPiece, dasInputFrameTimeline, evalContext, cancelFlag,
+      &fullChargePossibilities, pieceRangeContextLookup, useTeqUnits ? &dasLeafMemo : nullptr);
 
   DasLockValueMaps maps;
   maps.partialPenalty = std::move(penalties.partialPenalty);
   maps.minPenalty = std::move(penalties.minPenalty);
 
-  // Then, do one deep search to see what the actual best move is, irrespective of DAS.
   const int deepAmount = budget != nullptr ? (budget->mode == BUDGET_TIME_MS ? budget->timeBudgetMs
                                                                              : budget->playoutCount)
                                            : playoutCount;
   if (deepAmount > 0 && playoutLength > 0) {
-    maps.lockValue = dispatchLookupFromPossibilities(fullChargePossibilities, secondPiece,
-                                                     pruningBreadth, playoutCount, playoutLength,
-                                                     evalContext, pieceRangeContextLookup, budget);
+    maps.lockValue = dispatchLookupFromPossibilities(
+        firstMoves.rootState, fullChargePossibilities, secondPiece, pruningBreadth, playoutCount,
+        playoutLength, evalContext, pieceRangeContextLookup, budget, /* hasNextBox= */ true,
+        /* parallel7T= */ false, firstMoves.useLegacyFastEval,
+        useTeqUnits ? &dasLeafMemo : nullptr);
   } else {
     maps.lockValue = buildShallowLockValueMap(fullChargePossibilities,
-                                              /* dasChargesForThirdPiece= */ nullptr);
+                                              /* dasChargesForThirdPiece= */ nullptr, useTeqUnits);
   }
 
   return maps;
@@ -1099,19 +1451,20 @@ std::string getLockValueLookupDas(GameState gameState, const Piece *firstPiece,
                                   const Piece *secondPiece, int pruningBreadth, int playoutCount,
                                   int playoutLength, int firstPieceDasCharge,
                                   char const *dasInputFrameTimeline, const EvalContext *evalContext,
-                                  const PieceRangeContext pieceRangeContextLookup[3],
+                                  const PieceRangeContext pieceRangeContextLookup[4],
                                   const SearchBudget *budget) {
   const DasLockValueMaps maps = getLockValueLookupDasMaps(
       gameState, firstPiece, secondPiece, pruningBreadth, playoutCount, playoutLength,
       firstPieceDasCharge, dasInputFrameTimeline, evalContext, pieceRangeContextLookup, budget);
+  const bool useTeqUnits = useLeafValueMode(evalContext);
 
   // Compile result as array of JSONs
   std::string resultStr = std::string("[\n");
-  resultStr.append(encodeMapToJSON(maps.partialPenalty));
+  resultStr.append(encodeMapToJSON(maps.partialPenalty, useTeqUnits));
   resultStr.append(",\n");
-  resultStr.append(encodeMapToJSON(maps.minPenalty));
+  resultStr.append(encodeMapToJSON(maps.minPenalty, useTeqUnits));
   resultStr.append(",\n");
-  resultStr.append(encodeMapToJSON(maps.lockValue));
+  resultStr.append(encodeMapToJSON(maps.lockValue, useTeqUnits));
   resultStr.append("\n]");
   return resultStr;
 }

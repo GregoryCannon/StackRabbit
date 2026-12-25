@@ -188,6 +188,7 @@ static double recomputedDasPenalty(bool useDas, int dasChargeAfter, const std::s
 
 static std::vector<double> recomputedPhantomTotals(const PrecomputeState &state,
                                                    const Piece *curPiece) {
+  const double inputScale = state.useTeqUnits ? TEQ_INPUT_COST_SCALE : 1.0;
   std::vector<double> totals;
   for (const PrecomputePhantom &phantom : state.phantoms) {
     double totalValue = 0;
@@ -200,7 +201,7 @@ static std::vector<double> recomputedPhantomTotals(const PrecomputeState &state,
             map.find(key) == map.end() ? std::numeric_limits<double>::quiet_NaN() : map.at(key);
         const double value =
             lock
-            + inputCostX10ForChar(phantom.initial.tuckInput) / 10.0
+            + (inputCostX10ForChar(phantom.initial.tuckInput) / 10.0) * inputScale
             + recomputedDasPenalty(state.useDAS, phantom.initial.dasChargeAfter, key,
                                    state.partialPenalties[i], state.minPenalties[i]);
         const double term = value * pieceProbability(curPiece, &PIECE_LIST[i]);
@@ -216,7 +217,7 @@ static std::vector<double> recomputedPhantomTotals(const PrecomputeState &state,
           }
           const double value =
               state.lockValues[i].at(key)
-              + adjustmentInputCost(adjustment, phantom, state.reactionTime)
+              + adjustmentInputCost(adjustment, phantom, state.reactionTime) * inputScale
               + recomputedDasPenalty(state.useDAS, adjustment.dasChargeAfter, key,
                                      state.partialPenalties[i], state.minPenalties[i]);
           // equal value keeps the later adjustment, mirroring the collapse
@@ -446,9 +447,10 @@ TEST_CASE("precompute pipeline invariants hold across all structural regimes") {
         if (prepared.state.lockValues[i - 1].find(key) == prepared.state.lockValues[i - 1].end()) {
           continue;
         }
+        const double inputScale = prepared.state.useTeqUnits ? TEQ_INPUT_COST_SCALE : 1.0;
         const double value =
             prepared.state.lockValues[i - 1].at(key)
-            + adjustmentInputCost(adjustment, winningPhantom, prepared.reactionTime)
+            + adjustmentInputCost(adjustment, winningPhantom, prepared.reactionTime) * inputScale
             + recomputedDasPenalty(prepared.state.useDAS, adjustment.dasChargeAfter, key,
                                    prepared.state.partialPenalties[i - 1],
                                    prepared.state.minPenalties[i - 1]);
@@ -555,16 +557,15 @@ TEST_CASE("precompute uses next-box-independent lock lookup when all phantoms lo
     gs.numTrueHoles = h2.first;
     gs.numPartialHoles = h2.second;
 
-    const FirstMoveSearchResult firstMoves =
-        buildFirstMoveBranches(gs, &PIECE_LIST[curPieceIdx], dasCharge,
-                               dasCharge >= 0 ? timeline.c_str() : ctxTimeline, &evalCtx);
+    const FirstMoveSearchResult firstMoves = buildFirstMoveBranches(
+        gs, &PIECE_LIST[curPieceIdx], dasCharge, dasCharge >= 0 ? timeline.c_str() : ctxTimeline,
+        &evalCtx, contexts, /* hasNextBox= */ false);
     const std::unordered_map<std::string, float> raw = getLockValueLookupNoNextBoxWithFirstMoves(
         firstMoves, pruningBreadth, playoutCount, playoutLength, &evalCtx, contexts);
     PrecomputeValueMap rounded;
+    const bool useTeq = useLeafValueMode(&evalCtx);
     for (const auto &entry : raw) {
-      char buf[32];
-      snprintf(buf, sizeof(buf), "%.2f", static_cast<double>(entry.second));
-      rounded[entry.first] = strtod(buf, NULL);
+      rounded[entry.first] = roundForConsumer(entry.second, useTeq);
     }
     return rounded;
   };
@@ -760,7 +761,8 @@ TEST_CASE("precompute uses next-box-independent lock lookup when all phantoms lo
     };
     const EvalContext evalCtx = getEvalContext(gs, contexts, /* useTestWeights= */ false, SAFE);
     std::vector<Possibility> depth1;
-    searchDepth1(gs, &PIECE_LIST[IDX_T], &evalCtx, depth1);
+    searchDepth1(gs, &PIECE_LIST[IDX_T], &evalCtx, depth1, /* generateExplanation= */ false,
+                 contexts, /* hasNextBox= */ false);
     TournamentTrace trace;
     getLockValueLookupTournamentFromPossibilities(
         depth1, &PIECE_LIST[IDX_T], /* playoutLength= */ 2,
@@ -791,20 +793,23 @@ TEST_CASE("precompute uses next-box-independent lock lookup when all phantoms lo
     const EvalContext evalCtx = getEvalContext(gs, contexts, /* useTestWeights= */ false, SAFE);
 
     // Tap-mode firstMoves rejected and outFullChargePossibilities cleared.
-    const FirstMoveSearchResult tapFirst = buildFirstMoveBranches(
-        gs, &PIECE_LIST[IDX_L], /* firstPieceDasCharge= */ -1, eqTimeline.c_str(), &evalCtx);
+    const FirstMoveSearchResult tapFirst =
+        buildFirstMoveBranches(gs, &PIECE_LIST[IDX_L], /* firstPieceDasCharge= */ -1,
+                               eqTimeline.c_str(), &evalCtx, contexts);
     std::vector<Possibility> stale(1);
-    const DasPenaltyMaps badPenalties = getDasPenaltyMapsWithFirstMoves(
-        tapFirst, &PIECE_LIST[IDX_I], "X.....", &evalCtx, /* cancelFlag= */ nullptr, &stale);
+    const DasPenaltyMaps badPenalties =
+        getDasPenaltyMapsWithFirstMoves(tapFirst, &PIECE_LIST[IDX_I], "X.....", &evalCtx,
+                                        /* cancelFlag= */ nullptr, &stale, contexts);
     CHECK(badPenalties.partialPenalty.empty());
     CHECK(badPenalties.minPenalty.empty());
     CHECK(stale.empty());
 
     // DAS-mode penalties match getLockValueLookupDasMapsWithFirstMoves verbatim.
     const FirstMoveSearchResult dasFirst = buildFirstMoveBranches(
-        gs, &PIECE_LIST[IDX_L], /* firstPieceDasCharge= */ 16, "X.....", &evalCtx);
-    const DasPenaltyMaps penalties =
-        getDasPenaltyMapsWithFirstMoves(dasFirst, &PIECE_LIST[IDX_I], "X.....", &evalCtx);
+        gs, &PIECE_LIST[IDX_L], /* firstPieceDasCharge= */ 16, "X.....", &evalCtx, contexts);
+    const DasPenaltyMaps penalties = getDasPenaltyMapsWithFirstMoves(
+        dasFirst, &PIECE_LIST[IDX_I], "X.....", &evalCtx, /* cancelFlag= */ nullptr,
+        /* outFullChargePossibilities= */ nullptr, contexts);
     const DasLockValueMaps fullMaps = getLockValueLookupDasMapsWithFirstMoves(
         dasFirst, &PIECE_LIST[IDX_I], /* pruningBreadth= */ 20, /* playoutCount= */ 0,
         /* playoutLength= */ 0, "X.....", &evalCtx, contexts);

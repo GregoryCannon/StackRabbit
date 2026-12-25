@@ -414,7 +414,8 @@ inline std::string runDebugGroundTruth(const std::string &enginePipe,
 
   const FirstMoveSearchResult allFirstMoves = buildFirstMoveBranches(
       req.gameState, req.curPiece, useDas ? req.dasCharge : -1,
-      useDas ? req.inputFrameTimeline.c_str() : contextTimeline, &evalContext);
+      useDas ? req.inputFrameTimeline.c_str() : contextTimeline, &evalContext, contexts,
+      /* hasNextBox= */ !noNextBox, /* forceLegacyFastEval= */ true);
 
   struct ReachableInfo {
     std::string key;
@@ -465,7 +466,9 @@ inline std::string runDebugGroundTruth(const std::string &enginePipe,
   // Build a filtered FirstMoveSearchResult containing only the requested reachable branches.
   FirstMoveSearchResult filteredFirstMoves;
   filteredFirstMoves.useDas = allFirstMoves.useDas;
+  filteredFirstMoves.useLegacyFastEval = allFirstMoves.useLegacyFastEval;
   filteredFirstMoves.firstPiece = allFirstMoves.firstPiece;
+  filteredFirstMoves.rootState = allFirstMoves.rootState;
 
   std::vector<CandidateGtResult> results(evalKeys.size());
   std::unordered_map<std::string, size_t> keyToResultIdx;

@@ -176,9 +176,8 @@ std::string formatPlayout(PlayoutData playoutData) {
 
   // Add the score
   output += " \"score\":";
-  char scoreBuffer[10]; // 4 digits for LHS + 1 for decimal + 2 for RHS + 1 for sign + 2 for expect
-                        // the unexpected
-  snprintf(scoreBuffer, 10, "%.2f", playoutData.totalScore);
+  char scoreBuffer[32];
+  snprintf(scoreBuffer, sizeof(scoreBuffer), "%.4f", static_cast<double>(playoutData.totalScore));
   output += scoreBuffer;
   output += " }";
   return output;
@@ -220,9 +219,12 @@ inline std::string escapeJsonString(const std::string &input) {
  *   {
  *     firstPlacement: [0, -4, 18],
  *     secondPlacement: [1, 4, 20],
- *     playoutScore: 31.587,
- *     shallowEvalScore: 28.44,
- *     evalExplanation: "surface=12.34;hole=-50.00", // Only present when non-empty
+ *     playoutScore: 10.4521,
+ *     shallowEvalScore: 10.3800,
+ *     survivalChance: 0.9912,       // Present in STANDARD/DIG (omitted in LINEOUT)
+ *     advantageTeq: 0.4510,         // Present in STANDARD/DIG (omitted in LINEOUT)
+ *     evalExplanation: "...",       // Only present when non-empty
+ *     isPlayerMove: true,           // Only present when matching secondBoard
  *   },
  *   { ... },
  *   { ... },
@@ -238,9 +240,18 @@ std::string formatEngineMoveList(list<EngineMoveData> moveList, const Piece *fir
       output += ", \"secondPlacement\":";
       output += formatLockPosition(move.secondPlacement, secondPiece->initialY);
     }
-    char formattedMoveBuffer[70]; // Max length I got in my testing was 108 with for just the scores
-    snprintf(formattedMoveBuffer, 70, ", \"playoutScore\":%.2f, \"shallowEvalScore\":%.2f",
-             move.playoutScore, move.evalScore);
+    char formattedMoveBuffer[192];
+    if (move.hasLeafBreakdown) {
+      snprintf(formattedMoveBuffer, sizeof(formattedMoveBuffer),
+               ", \"playoutScore\":%.4f, \"shallowEvalScore\":%.4f, \"survivalChance\":%.4f, "
+               "\"advantageTeq\":%.4f",
+               static_cast<double>(move.playoutScore), static_cast<double>(move.evalScore),
+               static_cast<double>(move.survivalChance), static_cast<double>(move.advantageTeq));
+    } else {
+      snprintf(formattedMoveBuffer, sizeof(formattedMoveBuffer),
+               ", \"playoutScore\":%.2f, \"shallowEvalScore\":%.2f",
+               static_cast<double>(move.playoutScore), static_cast<double>(move.evalScore));
+    }
     output.append(formattedMoveBuffer);
 
     output += ", \"resultingBoard\":\"";
@@ -284,17 +295,58 @@ std::string formatEngineMoveList(list<EngineMoveData> moveList, const Piece *fir
   return output;
 }
 
+struct RateMoveLeafBreakdown {
+  float playerSurvivalNoAdj = 0.0f;
+  float bestSurvivalNoAdj = 0.0f;
+  float playerAdvantageNoAdj = 0.0f;
+  float bestAdvantageNoAdj = 0.0f;
+  float playerSurvivalAfterAdj = 0.0f;
+  float bestSurvivalAfterAdj = 0.0f;
+  float playerAdvantageAfterAdj = 0.0f;
+  float bestAdvantageAfterAdj = 0.0f;
+};
+
+inline std::string formatFixedFloat4(float v) {
+  char buf[32];
+  snprintf(buf, sizeof(buf), "%.4f", static_cast<double>(v));
+  if (strcmp(buf, "-0.0000") == 0) {
+    return "0.0000";
+  }
+  return std::string(buf);
+}
+
 std::string formatRateMove(float playerNoAdj, float bestNoAdj, float playerWithAdj,
-                           float bestWithAdj, bool hasNb) {
+                           float bestWithAdj, bool hasNb,
+                           const RateMoveLeafBreakdown *leaf = nullptr) {
   std::string output = "{\"playerMoveNoAdjustment\":";
-  output += std::to_string(playerNoAdj);
+  output += leaf != nullptr ? formatFixedFloat4(playerNoAdj) : std::to_string(playerNoAdj);
   output += ", \"bestMoveNoAdjustment\":";
-  output += std::to_string(bestNoAdj);
+  output += leaf != nullptr ? formatFixedFloat4(bestNoAdj) : std::to_string(bestNoAdj);
+  if (leaf != nullptr) {
+    output += ", \"playerSurvivalNoAdjustment\":";
+    output += formatFixedFloat4(leaf->playerSurvivalNoAdj);
+    output += ", \"bestSurvivalNoAdjustment\":";
+    output += formatFixedFloat4(leaf->bestSurvivalNoAdj);
+    output += ", \"playerAdvantageNoAdjustment\":";
+    output += formatFixedFloat4(leaf->playerAdvantageNoAdj);
+    output += ", \"bestAdvantageNoAdjustment\":";
+    output += formatFixedFloat4(leaf->bestAdvantageNoAdj);
+  }
   if (hasNb) {
     output += ", \"playerMoveAfterAdjustment\":";
-    output += std::to_string(playerWithAdj);
+    output += leaf != nullptr ? formatFixedFloat4(playerWithAdj) : std::to_string(playerWithAdj);
     output += ", \"bestMoveAfterAdjustment\":";
-    output += std::to_string(bestWithAdj);
+    output += leaf != nullptr ? formatFixedFloat4(bestWithAdj) : std::to_string(bestWithAdj);
+    if (leaf != nullptr) {
+      output += ", \"playerSurvivalAfterAdjustment\":";
+      output += formatFixedFloat4(leaf->playerSurvivalAfterAdj);
+      output += ", \"bestSurvivalAfterAdjustment\":";
+      output += formatFixedFloat4(leaf->bestSurvivalAfterAdj);
+      output += ", \"playerAdvantageAfterAdjustment\":";
+      output += formatFixedFloat4(leaf->playerAdvantageAfterAdj);
+      output += ", \"bestAdvantageAfterAdjustment\":";
+      output += formatFixedFloat4(leaf->bestAdvantageAfterAdj);
+    }
   }
   output += "}";
   return output;

@@ -1,5 +1,5 @@
 // live_game_server.cpp — standalone HTTP server serving the live-game
-// precompute and A/B test contracts over native sockets (POSIX and Winsock2),
+// precompute contracts over native sockets (POSIX and Winsock2),
 // zero dependencies (also documented in docs/engine_endpoints.md).
 //
 // Build (from repo root):
@@ -27,9 +27,6 @@
 //                                      synchronously; 503 "Busy" if an async
 //                                      precompute is running; 400 if p absent;
 //                                      500 on delimiter/validation/engine error
-//   GET /get-move-ab-test?p=<pipe>  -> 200 + JSON A/B move comparison computed
-//                                      synchronously; 400 if p absent; 500 on
-//                                      delimiter/validation/engine error
 //   GET /debug-precompute?p=<pipe>  -> 200 + JSON phantom collapse breakdown
 //                                      (ranked phantoms, per-next-piece raw lock
 //                                      value, DAS penalty, input cost, reachable
@@ -71,11 +68,10 @@
 //                                      500 + message
 //   anything else                   -> 200 "Unknown request type. Received: <path>"
 //
-// The `p` parameter is the comma-delimited request string (12 fields for
-// precompute; 11 or 12 fields for get-move-ab-test) so URLs work unencoded in
-// browsers and stay readable (percent-encoded `,` is also accepted and decoded;
-// `|` is rejected at the HTTP boundary). Internally the server translates `,`
-// to `|` and delegates validation to mainProcess (in main.cpp). The agent's
+// The `p` parameter is the comma-delimited 12-field precompute request string
+// so URLs work unencoded in browsers and stay readable (percent-encoded `,` is
+// also accepted and decoded; `|` is rejected at the HTTP boundary). Internally the server
+// translates `,` to `|` and delegates validation to mainProcess (in main.cpp). The agent's
 // live-play flow: kick /precompute as soon as the upcoming piece is known, then
 // poll /async-result once, right before that piece spawns (~160ms later).
 
@@ -302,15 +298,17 @@ double calibratePrecomputeSpeed7T() {
   overhangBoard[11 * 10 + 7] = '0';
 
   auto measureBoard = [&](const std::string &board) {
+    // Benchmark a LINEOUT scenario (level 29, 10 Hz timeline -> max5TapHeight < 4) with
+    // reactionTime = 0 so preparePrecomputeState runs the genuine 7-thread 2-ply tournament path.
     auto makePipe = [&](int playouts, int breadth) {
       return board
-             + "|18|20|4|-1|X..|"
+             + "|29|230|4|-1|X.....|"
              + std::to_string(playouts)
              + "|"
              + std::to_string(calibLength)
              + "|"
              + std::to_string(breadth)
-             + "|safe|16|18|";
+             + "|safe|-1|0|";
     };
     const std::string zeroPipe = makePipe(0, -1);
     const std::string workPipe = makePipe(calibPlayouts, -1);
@@ -343,10 +341,9 @@ double calibratePrecomputeSpeed7T() {
   return blendedRate;
 }
 
-// Translates the URL's comma-delimited query value (12 fields for precompute;
-// 11 or 12 for get-move-ab-test) into the engine's internal '|'-delimited pipe
-// string. Rejects '|' so the HTTP boundary enforces commas strictly rather than
-// silently accepting both.
+// Translates the URL's comma-delimited 12-field precompute query value into
+// the engine's internal '|'-delimited pipe string. Rejects '|' so the HTTP
+// boundary enforces commas strictly rather than silently accepting both.
 bool urlQueryToEnginePipe(const std::string &queryInput, std::string &enginePipe,
                           std::string &errorOut) {
   if (queryInput.find('|') != std::string::npos) {
@@ -641,21 +638,6 @@ RouteResult handlePrecomputeSync(const std::string &query, double calibratedMove
   return {200, response, suffix};
 }
 
-RouteResult handleGetMoveAbTest(const std::string &query) {
-  auto started = std::chrono::steady_clock::now();
-  std::string enginePipe;
-  RouteResult parseError;
-  if (!parseEnginePipeQuery(query, enginePipe, parseError)) {
-    return parseError;
-  }
-  std::string response = mainProcess(enginePipe.c_str(), GET_MOVE_AB_TEST);
-  std::string suffix = formatDurationSuffix(started);
-  if (isEngineRejection(response)) {
-    return {500, response, suffix};
-  }
-  return {200, response, suffix};
-}
-
 RouteResult handleDebugPrecompute(const std::string &query, double calibratedMovesPerMs7T) {
   auto received = std::chrono::steady_clock::now();
   std::string enginePipe;
@@ -929,9 +911,6 @@ RouteResult routeRequest(const std::string &path, const std::string &query,
   }
   if (path == "/precompute-sync") {
     return handlePrecomputeSync(query, calibratedMovesPerMs7T);
-  }
-  if (path == "/get-move-ab-test") {
-    return handleGetMoveAbTest(query);
   }
   if (path == "/debug-precompute") {
     return handleDebugPrecompute(query, calibratedMovesPerMs7T);

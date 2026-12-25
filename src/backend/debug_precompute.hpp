@@ -296,11 +296,12 @@ inline std::string runDebugPrecompute(const std::string &enginePipe,
       }
       out << "\"" << debug_gt::jsonEscape(ph.adjustmentKeys[j]) << "\"";
     }
+    const int dec = preState.useTeqUnits ? 4 : 2;
     out
         << "],\"weightedAvg\":"
-        << debug_gt::fmtDouble(ph.weightedAvg, 2)
+        << debug_gt::fmtDouble(ph.weightedAvg, dec)
         << ",\"noAdjWeightedAvg\":"
-        << (ph.hasNoAdjAvg ? debug_gt::fmtDouble(ph.noAdjWeightedAvg, 2) : "null")
+        << (ph.hasNoAdjAvg ? debug_gt::fmtDouble(ph.noAdjWeightedAvg, dec) : "null")
         << ",\"byPiece\":{";
     for (int p = 0; p < 7; p++) {
       if (p > 0) {
@@ -330,16 +331,16 @@ inline std::string runDebugPrecompute(const std::string &enginePipe,
             << ",\"relY\":"
             << pb.relY
             << ",\"rawLockValue\":"
-            << debug_gt::fmtDouble(pb.rawLockValue, 2)
+            << debug_gt::fmtDouble(pb.rawLockValue, dec)
             << ",\"dasPenalty\":"
-            << debug_gt::fmtDouble(pb.dasPenalty, 2)
+            << debug_gt::fmtDouble(pb.dasPenalty, dec)
             << ",\"dasBucket\":\""
             << pb.dasBucket
             << "\""
             << ",\"inputCost\":"
-            << debug_gt::fmtDouble(pb.inputCost, 2)
+            << debug_gt::fmtDouble(pb.inputCost, dec)
             << ",\"totalValue\":"
-            << debug_gt::fmtDouble(pb.totalValue, 2)
+            << debug_gt::fmtDouble(pb.totalValue, dec)
             << ",\"dasChargeAfter\":"
             << pb.dasChargeAfter
             << ",\"linesCleared\":"

@@ -1,6 +1,7 @@
 #ifndef HIGH_LEVEL_SEARCH
 #define HIGH_LEVEL_SEARCH
 
+#include "expectimax_search.hpp"
 #include "types.hpp"
 #include <unordered_map>
 #include <vector>
@@ -8,21 +9,20 @@
 LockLocation playOneMove(GameState gameState, const Piece *firstPiece, const Piece *secondPiece,
                          int numCandidatesToPlayout, int playoutCount, int playoutLength,
                          const EvalContext *evalContext,
-                         const PieceRangeContext pieceRangeContextLookup[3],
-                         std::string *outExplanation = nullptr);
+                         const PieceRangeContext pieceRangeContextLookup[4]);
 
 std::string getTopMoveList(GameState gameState, const Piece *firstPiece, const Piece *secondPiece,
-                           int pruningBreadth, int playoutCount, int playoutLength,
+                           int maxMovesToReturn, int playoutCount, int playoutLength,
                            const EvalContext *evalContext,
-                           const PieceRangeContext pieceRangeContextLookup[3],
+                           const PieceRangeContext pieceRangeContextLookup[4],
                            bool generateExplanation = true,
-                           unsigned int *playerBoardAfter = nullptr);
+                           unsigned int *playerBoardAfter = nullptr, int searchBreadth = -999);
 
 std::string getLockValueLookupEncoded(GameState gameState, const Piece *firstPiece,
                                       const Piece *secondPiece, int pruningBreadth,
                                       int playoutCount, int playoutLength,
                                       const EvalContext *evalContext,
-                                      const PieceRangeContext pieceRangeContextLookup[3],
+                                      const PieceRangeContext pieceRangeContextLookup[4],
                                       const SearchBudget *budget = nullptr);
 
 /**
@@ -58,60 +58,67 @@ struct FirstMoveBranch {
 
 struct FirstMoveSearchResult {
   bool useDas = false;
+  bool useLegacyFastEval = false;
   const Piece *firstPiece = nullptr;
+  GameState rootState = {};
   std::vector<FirstMoveBranch> branches;
 };
 
-FirstMoveSearchResult buildFirstMoveBranches(const GameState &gameState, const Piece *firstPiece,
-                                             int firstPieceDasCharge,
-                                             char const *dasInputFrameTimeline,
-                                             const EvalContext *evalContext);
+FirstMoveSearchResult
+buildFirstMoveBranches(const GameState &gameState, const Piece *firstPiece, int firstPieceDasCharge,
+                       char const *dasInputFrameTimeline, const EvalContext *evalContext,
+                       const PieceRangeContext *pieceRangeContextLookup = nullptr,
+                       bool hasNextBox = true, bool forceLegacyFastEval = false);
 
 DasPenaltyMaps
 getDasPenaltyMapsWithFirstMoves(const FirstMoveSearchResult &firstMoves, const Piece *secondPiece,
                                 char const *dasInputFrameTimeline, const EvalContext *evalContext,
                                 const std::atomic<bool> *cancelFlag = nullptr,
-                                OUT std::vector<Possibility> *outFullChargePossibilities = nullptr);
+                                OUT std::vector<Possibility> *outFullChargePossibilities = nullptr,
+                                const PieceRangeContext *pieceRangeContextLookup = nullptr,
+                                OUT LeafEvalMemoMap *outLeafMemo = nullptr);
 
 std::unordered_map<std::string, float> getLockValueLookupNoNextBoxWithFirstMoves(
     const FirstMoveSearchResult &firstMoves, int pruningBreadth, int playoutCount,
     int playoutLength, const EvalContext *evalContext,
-    const PieceRangeContext pieceRangeContextLookup[3], const SearchBudget *budget = nullptr);
+    const PieceRangeContext pieceRangeContextLookup[4], const SearchBudget *budget = nullptr);
 
 DasLockValueMaps getLockValueLookupDasMapsWithFirstMoves(
     const FirstMoveSearchResult &firstMoves, const Piece *secondPiece, int pruningBreadth,
     int playoutCount, int playoutLength, char const *dasInputFrameTimeline,
-    const EvalContext *evalContext, const PieceRangeContext pieceRangeContextLookup[3],
+    const EvalContext *evalContext, const PieceRangeContext pieceRangeContextLookup[4],
     const SearchBudget *budget = nullptr);
 
 DasLockValueMaps getLockValueLookupDasMaps(
     GameState gameState, const Piece *firstPiece, const Piece *secondPiece, int pruningBreadth,
     int playoutCount, int playoutLength, int firstPieceDasCharge, char const *dasInputFrameTimeline,
-    const EvalContext *evalContext, const PieceRangeContext pieceRangeContextLookup[3],
+    const EvalContext *evalContext, const PieceRangeContext pieceRangeContextLookup[4],
     const SearchBudget *budget = nullptr);
 
 std::string getLockValueLookupDas(GameState gameState, const Piece *firstPiece,
                                   const Piece *secondPiece, int pruningBreadth, int playoutCount,
                                   int playoutLength, int firstPieceDasCharge,
                                   char const *dasInputFrameTimeline, const EvalContext *evalContext,
-                                  const PieceRangeContext pieceRangeContextLookup[3],
+                                  const PieceRangeContext pieceRangeContextLookup[4],
                                   const SearchBudget *budget = nullptr);
 
 unordered_map<string, float> getLockValueLookupMappedWithFirstMoves(
     const FirstMoveSearchResult &firstMoves, const Piece *secondPiece, int pruningBreadth,
     int playoutCount, int playoutLength, const EvalContext *evalContext,
-    const PieceRangeContext pieceRangeContextLookup[3], const SearchBudget *budget = nullptr);
+    const PieceRangeContext pieceRangeContextLookup[4], const SearchBudget *budget = nullptr);
 
 unordered_map<string, float> getLockValueLookupMapped(
     GameState gameState, const Piece *firstPiece, const Piece *secondPiece, int pruningBreadth,
     int playoutCount, int playoutLength, const EvalContext *evalContext,
-    const PieceRangeContext pieceRangeContextLookup[3], const SearchBudget *budget = nullptr);
+    const PieceRangeContext pieceRangeContextLookup[4], const SearchBudget *budget = nullptr);
 
 std::vector<const Possibility *>
 sortPossibilitiesDesc(const std::vector<Possibility> &possibilities);
 
 int searchDepth1(GameState gameState, const Piece *firstPiece, const EvalContext *evalContext,
-                 OUT std::vector<Possibility> &possibilities, bool generateExplanation = false);
+                 OUT std::vector<Possibility> &possibilities, bool generateExplanation = false,
+                 const PieceRangeContext *pieceRangeContextLookup = nullptr,
+                 bool hasNextBox = false);
 
 int searchDepth2FromFirstMoves(const FirstMoveSearchResult &firstMoves, const Piece *secondPiece,
                                int secondPieceDasCharge, char const *dasInputFrameTimeline,
@@ -119,11 +126,15 @@ int searchDepth2FromFirstMoves(const FirstMoveSearchResult &firstMoves, const Pi
                                OUT std::vector<Possibility> &possibilities,
                                bool generateExplanation = false,
                                OUT std::vector<int> *dasChargesForThirdPiece = nullptr,
-                               const std::atomic<bool> *cancelFlag = nullptr);
+                               const std::atomic<bool> *cancelFlag = nullptr,
+                               const PieceRangeContext *pieceRangeContextLookup = nullptr,
+                               LeafEvalMemoMap *leafMemo = nullptr, bool computeShallowEval = true);
 
 int searchDepth2(GameState gameState, const Piece *firstPiece, const Piece *secondPiece,
                  int firstPieceDasCharge, int secondPieceDasCharge,
                  char const *dasInputFrameTimeline, const EvalContext *evalContext,
-                 OUT std::vector<Possibility> &possibilities, bool generateExplanation = false);
+                 OUT std::vector<Possibility> &possibilities, bool generateExplanation = false,
+                 const PieceRangeContext *pieceRangeContextLookup = nullptr,
+                 bool computeShallowEval = true, LeafEvalMemoMap *leafMemo = nullptr);
 
 #endif

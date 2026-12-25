@@ -34,7 +34,7 @@ aggressionLevel | dasCharge |
 ## C++ live game server surface
 
 `src/backend/live_game_server.cpp` — standalone zero-dependency HTTP
-server serving the live precompute and A/B test endpoints over native sockets
+server serving the live precompute and debug endpoints over native sockets
 (POSIX and Winsock2; see the file's header comment for build commands and
 design details). Default port `3000`, overridable via `argv[1]` or the `PORT`
 env var (the verification script `live_server_check` uses port `3101`).
@@ -58,18 +58,6 @@ Routes:
   async `/precompute` job is currently running (avoids oversubscribing two
   concurrent 7-thread precomputes); `400` if `p` is absent; `500` on `|`
   delimiter, validation rejection, or engine exception.
-- `GET /get-move-ab-test?p=<pipe>` → `200` + synchronous JSON A/B move
-  comparison between main weights and test weights, formatted via
-  `fullMoveSearch`:
-  - Agree: `["agree", "<formatted>", {"explanationMain":"..."}]`
-  - Disagree: `["disagree", "<mainFormatted>", "<testFormatted>", {"explanationMain":"...", "explanationTest":"..."}]`
-  - Each `<formatted>` string has the shape
-    `rot,x,y|inputSequence|boardAfter|level|lines|dasCharge`, or `"none"` if no
-    legal move exists (topped-out board).
-  - Accepts either the 11-field standard comma-delimited pipe or the 12-field
-    precompute shape (an optional trailing `reactionTime` field is ignored).
-  - Returns `400` if `p` is absent, and `500` on `|` delimiter, validation
-    rejection, or engine exception.
 - `GET /debug-precompute?p=<pipe>` → `200` + synchronous JSON phantom collapse
   breakdown (ranked phantoms, per-next-piece `rawLockValue` / `dasPenalty` /
   `inputCost` / `totalValue`, reachable adjustments, and exact `response`
@@ -107,8 +95,8 @@ The comma-delimited URL contract: the `p` parameter is the request string
 delimited by `,` so queries are valid unencoded in browsers and match the
 server's `[compute] backup=<ms> full=<ms> input=<query>` replay logs (raw `,`
 is preferred; percent-encoded `%2C` is also accepted and decoded, while `|` is
-rejected with `500` — synchronously on `/precompute-sync` and
-`/get-move-ab-test`, and via `/async-result` on async `/precompute`). Internally
+rejected with `500` — synchronously on `/precompute-sync` and via `/async-result`
+on async `/precompute`). Internally
 `live_game_server.cpp` translates `,` to `|` and delegates to `mainProcess`'s
 strict field validation in `main.cpp`. Non-GET or malformed requests return
 `400`, header reads timing out return `408`, and unknown paths return `200`
@@ -172,9 +160,8 @@ for `PRECOMPUTE`, or serialized as JSON for `GET_LOCK_VALUE_LOOKUP_DAS`).
 ## Where DAS is modeled exactly vs approximated
 
 - **Exact**: `full_move_search.cpp` — the full move search used for both spawn
-  and mid-air adjustment searches in `precompute.cpp`, for `GET_MOVE_AB_TEST`
-  formatting, and for both pieces of `GET_LOCK_VALUE_LOOKUP_DAS`'s 2-ply
-  searches (per-goal frame simulation, midair dedup, fall phase with wall
+  and mid-air adjustment searches in `precompute.cpp` and for both pieces of
+  `GET_LOCK_VALUE_LOOKUP_DAS`'s 2-ply searches (per-goal frame simulation, midair dedup, fall phase with wall
   charges, reaction-time `adjTimeSimState` capture, and depth-1 tuck/spin DFS).
 - **Approximated**: `PieceRangeContext`, eval, and playouts simulate future
   pieces as tappers on the **DAS-equivalent timeline**

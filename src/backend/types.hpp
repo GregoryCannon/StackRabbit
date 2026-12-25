@@ -31,12 +31,10 @@ enum RequestType {
   GET_TOP_MOVES, // Gets a list of the top moves, using full playouts. Supports with or without next
                  // box.
   GET_TOP_MOVES_HYBRID, // Gets a list of the top moves *BOTH* with and without next box.
-  RATE_MOVE, // Compares a player move to the best move, and gives the score for both, with and
-             // without next box.
-  GET_MOVE,  // Gets a single best move for a given scenario, using full playouts. Supports with or
-             // without next box.
-  GET_MOVE_AB_TEST, // Compares the result of GET_MOVE between the set of main weights and test
-                    // weights.
+  RATE_MOVE,  // Compares a player move to the best move, and gives the score for both, with and
+              // without next box.
+  GET_MOVE,   // Gets a single best move for a given scenario, using full playouts. Supports with or
+              // without next box.
   PRECOMPUTE, // Chooses the current piece's placement by how well each reachable mid-air adjustment
               // leads into every possible next piece. Input: the standard 11-field pipe string plus
               // a reactionTime field (field 11); nextPiece is unused (-1).
@@ -56,10 +54,10 @@ inline bool isPrecomputePipeRequest(RequestType req) {
 }
 
 // Whether a request type needs per-move eval explanations.
-// Only GET_TOP_MOVES, GET_TOP_MOVES_HYBRID, and GET_MOVE_AB_TEST populate
-// evalExplanation; all other request types skip the extra std::string work.
+// Only GET_TOP_MOVES and GET_TOP_MOVES_HYBRID populate evalExplanation; all other
+// request types skip the extra std::string work.
 inline bool needExplanation(RequestType req) {
-  return req == GET_TOP_MOVES || req == GET_TOP_MOVES_HYBRID || req == GET_MOVE_AB_TEST;
+  return req == GET_TOP_MOVES || req == GET_TOP_MOVES_HYBRID;
 }
 
 struct Piece {
@@ -212,6 +210,8 @@ struct Possibility {
   float immediateReward;
   std::string
       evalExplanation; // Non-zero factor breakdown; only populated when explanations are requested
+  float tiebreakBias =
+      0.0f; // Small duplicate-piece intermediate tiebreak kept out of immediateReward
 };
 
 /** A data model for one playout within a series of such playouts*/
@@ -238,7 +238,10 @@ struct EngineMoveData {
   PlayoutData playout6;        // 16 %ile
   PlayoutData playout7;        // Worst case
   std::string evalExplanation; // Concatenated non‑zero factor contributions
-  bool isPlayerMove; // True when this move matches the player's move (from playerBoardAfter)
+  bool isPlayerMove;    // True when this move matches the player's move (from playerBoardAfter)
+  float survivalChance; // Calibrated survival probability S in [0, 1] when hasLeafBreakdown is true
+  float advantageTeq;   // Calibrated advantage in Tetrises (Teq) when hasLeafBreakdown is true
+  bool hasLeafBreakdown; // True when leafValue_1 is active (STANDARD/DIG); false in LINEOUT
 };
 
 enum SearchBudgetMode {
