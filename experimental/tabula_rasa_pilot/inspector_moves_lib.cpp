@@ -1,0 +1,131 @@
+// Shared-library helper for the Python NN-only inspector server.
+// Exposes exact 10 Hz placement generation (with rot/x/y/tuck/cells/afterRows/stats)
+// using core_20row.hpp without touching libtabula_rasa_env.dylib.
+
+#include "experimental/das_tablebase/core_20row.hpp"
+
+#include <algorithm>
+#include <cstdint>
+#include <cstring>
+
+namespace {
+
+inline bool anyPieceHasLegalMove(const uint16_t afterRows[das::BOARD_ROWS], int gravity) noexcept {
+  if ((afterRows[0] & 0x078U) == 0U) {
+    return true;
+  }
+  const das::Board20 b = das::Board20::fromRows(afterRows);
+  for (int p = 0; p < das::NUM_PIECES; ++p) {
+    if (das::hasAnyLegalMove10Hz(b, p, gravity)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+inline void extractPlacementCells(int pieceIdx, int rot, int x, int y,
+                                  int8_t outCells[8]) noexcept {
+  for (int i = 0; i < 8; ++i) {
+    outCells[i] = -1;
+  }
+  const int xIdx = x + das::detail::PIECE_MASK_X_OFFSET;
+  if (pieceIdx < 0 || pieceIdx >= das::NUM_PIECES || rot < 0 || rot >= 4 || xIdx < 0
+      || xIdx >= 16) {
+    return;
+  }
+  const uint64_t pieceMask = das::detail::PIECE_MASK_64.mask[pieceIdx][rot][xIdx];
+  int k = 0;
+  for (int dr = 0; dr < 4 && k < 4; ++dr) {
+    const int r = y + dr;
+    if (r < 0 || r >= das::BOARD_ROWS) {
+      continue;
+    }
+    const uint16_t rowBits = static_cast<uint16_t>((pieceMask >> (dr * 16)) & das::FULL_ROW_MASK);
+    for (int c = 0; c < das::BOARD_WIDTH && k < 4; ++c) {
+      if (((rowBits >> (9 - c)) & 1U) != 0U) {
+        outCells[k * 2] = static_cast<int8_t>(r);
+        outCells[k * 2 + 1] = static_cast<int8_t>(c);
+        ++k;
+      }
+    }
+  }
+}
+
+} // namespace
+
+extern "C" {
+
+int nn_insp_board_stats(const uint16_t *rows, int32_t *out_max_h, int32_t *out_holes) noexcept {
+  if (rows == nullptr || out_max_h == nullptr || out_holes == nullptr) {
+    return -1;
+  }
+  const das::Board20 b = das::Board20::fromRows(rows);
+  const int maxH = das::BOARD_ROWS - static_cast<int>(b.topNonEmptyRow);
+  *out_max_h = std::clamp(maxH, 0, das::BOARD_ROWS);
+  *out_holes = static_cast<int32_t>(b.numHoles);
+  return 0;
+}
+
+int nn_insp_list_moves(const uint16_t *rows, int piece, int lines, int level, int max_lines,
+                       int fixed_level, int max_out, uint8_t *out_rot, int8_t *out_x,
+                       int8_t *out_y, uint8_t *out_tuck, int8_t *out_cells,
+                       uint16_t *out_after_rows, uint8_t *out_lc, int32_t *out_next_lines,
+                       int32_t *out_next_level, float *out_reward, uint8_t *out_after_max_h,
+                       uint8_t *out_after_holes, uint8_t *out_terminal,
+                       uint8_t *out_hit_line_cap) noexcept {
+  if (rows == nullptr || piece < 0 || piece >= das::NUM_PIECES || lines < 0 || level < 0
+      || max_lines <= 0 || max_out <= 0 || out_rot == nullptr || out_x == nullptr
+      || out_y == nullptr || out_tuck == nullptr || out_cells == nullptr
+      || out_after_rows == nullptr || out_lc == nullptr || out_next_lines == nullptr
+      || out_next_level == nullptr || out_reward == nullptr || out_after_max_h == nullptr
+      || out_after_holes == nullptr || out_terminal == nullptr || out_hit_line_cap == nullptr) {
+    return -1;
+  }
+
+  const das::Board20 board = das::Board20::fromRows(rows);
+  const int grav = das::getGravity20(level);
+  const das::TuckSetupInfo tucks = das::computeTuckSetupInfo(board);
+  das::PlacementList pl;
+  das::findPlacements10Hz(board, tucks, piece, grav, pl);
+
+  const int count = std::min(pl.count, max_out);
+  for (int i = 0; i < count; ++i) {
+    const das::CompactPlacement &p = pl.data[i];
+    uint16_t *dstRows = out_after_rows + static_cast<size_t>(i) * das::BOARD_ROWS;
+    const uint8_t lc = das::applyPlacement20(board, piece, p.rot, p.x, p.y, dstRows);
+    const int32_t nextLines = lines + static_cast<int32_t>(lc);
+    const int32_t nextLevel =
+        (fixed_level != 0) ? level : das::getLevelAfterLineClears20(level, lines, lc);
+    const float rawReward = static_cast<float>(das::nesRawScore(static_cast<int>(lc), nextLevel));
+    const das::Board20 afterB = das::Board20::fromRows(dstRows);
+    const int afterMaxH = std::clamp(das::BOARD_ROWS - static_cast<int>(afterB.topNonEmptyRow), 0,
+                                     das::BOARD_ROWS);
+
+    const uint8_t hitCap = (nextLines >= max_lines) ? 1U : 0U;
+    uint8_t term = 0U;
+    if (hitCap != 0U) {
+      term = 1U;
+    } else {
+      const int nextGrav = das::getGravity20(nextLevel);
+      term = anyPieceHasLegalMove(dstRows, nextGrav) ? 0U : 1U;
+    }
+
+    out_rot[i] = p.rot;
+    out_x[i] = p.x;
+    out_y[i] = p.y;
+    out_tuck[i] = static_cast<uint8_t>(p.tuckInput);
+    extractPlacementCells(piece, p.rot, p.x, p.y, out_cells + static_cast<size_t>(i) * 8);
+    out_lc[i] = lc;
+    out_next_lines[i] = nextLines;
+    out_next_level[i] = nextLevel;
+    out_reward[i] = rawReward;
+    out_after_max_h[i] = static_cast<uint8_t>(afterMaxH);
+    out_after_holes[i] = afterB.numHoles;
+    out_terminal[i] = term;
+    out_hit_line_cap[i] = hitCap;
+  }
+
+  return count;
+}
+
+} // extern "C"

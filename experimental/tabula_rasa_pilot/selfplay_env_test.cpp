@@ -1,0 +1,915 @@
+// Unit tests for experimental/tabula_rasa_pilot/selfplay_env.cpp (run via python3 run_cpp.py).
+// NOTE: Because this test #includes "selfplay_env.cpp" and run_cpp.py only checks this file's
+// mtime, delete build/py_dylibs/libexperimental_tabula_rasa_pilot_selfplay_env_test.dylib
+// after editing selfplay_env.cpp to force a rebuild.
+
+#include "selfplay_env.cpp"
+
+#include <cmath>
+#include <cstdio>
+#include <limits>
+
+namespace {
+
+int gFailures = 0;
+
+#define CHECK(cond)                                                                                \
+  do {                                                                                             \
+    if (!(cond)) {                                                                                 \
+      std::fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond);                         \
+      ++gFailures;                                                                                 \
+    }                                                                                              \
+  } while (0)
+
+void testSeededZeroHoleInvariantsAndSymmetry() {
+  das::Rng rng(1234567ULL);
+  int nonEmpty = 0;
+  int minColHits[das::BOARD_WIDTH] = {};
+  constexpr int SAMPLES = 20000;
+  for (int i = 0; i < SAMPLES; ++i) {
+    const das::Board20 b = tr_pilot::sampleSeededZeroHoleBoard(rng, 7);
+    CHECK(b.numHoles == 0U);
+    int minH = 99;
+    int maxH = 0;
+    int totalCells = 0;
+    for (int c = 0; c < das::BOARD_WIDTH; ++c) {
+      const int hc = static_cast<int>(b.surface[c]);
+      minH = std::min(minH, hc);
+      maxH = std::max(maxH, hc);
+      totalCells += hc;
+    }
+    CHECK(minH == 0);
+    CHECK(maxH <= 7);
+    CHECK((totalCells % 2) == 0);
+    if (totalCells > 0) {
+      ++nonEmpty;
+    }
+    int bitCount = 0;
+    for (int r = 0; r < das::BOARD_ROWS; ++r) {
+      const uint16_t row = b.rows()[r];
+      CHECK(row != das::FULL_ROW_MASK);
+      bitCount += __builtin_popcount(row);
+    }
+    CHECK(bitCount == totalCells);
+    for (int p = 0; p < das::NUM_PIECES; ++p) {
+      CHECK(das::hasAnyLegalMove10Hz(b, p, das::GRAVITY_L18));
+      CHECK(das::hasAnyLegalMove10Hz(b, p, das::GRAVITY_L19));
+    }
+    const int wcol = tr_pilot::findUniqueDeepWellCol(b, 1);
+    if (wcol >= 0) {
+      minColHits[wcol] += 1;
+    }
+  }
+  CHECK(nonEmpty > SAMPLES - 100);
+  int leftHalf = 0;
+  int rightHalf = 0;
+  for (int c = 0; c < das::BOARD_WIDTH; ++c) {
+    CHECK(minColHits[c] > 200);
+    if (c < 5) {
+      leftHalf += minColHits[c];
+    } else {
+      rightHalf += minColHits[c];
+    }
+  }
+  // Exact mirror symmetry: left vs right half and col 0 vs col 9 must agree within 5%
+  const double halfDiff =
+      std::abs(static_cast<double>(leftHalf - rightHalf)) / static_cast<double>(leftHalf + rightHalf);
+  const double edgeDiff = std::abs(static_cast<double>(minColHits[0] - minColHits[9]))
+                          / static_cast<double>(minColHits[0] + minColHits[9]);
+  CHECK(halfDiff < 0.03);
+  CHECK(edgeDiff < 0.05);
+}
+
+void testAnyPieceHasLegalMoveFastPathParity() {
+  das::Rng rng(777ULL);
+  for (int t = 0; t < 2000; ++t) {
+    uint16_t rows[das::BOARD_ROWS] = {};
+    // Build random top rows to exercise both fast-path (row 0 cols 3..6 empty) and slow-path.
+    for (int r = 0; r < 4; ++r) {
+      rows[r] = static_cast<uint16_t>(rng.nextU64() & das::FULL_ROW_MASK);
+    }
+    const das::Board20 b = das::Board20::fromRows(rows);
+    for (int grav : {das::GRAVITY_L18, das::GRAVITY_L19, das::GRAVITY_L29}) {
+      bool exact = false;
+      for (int p = 0; p < das::NUM_PIECES; ++p) {
+        if (das::hasAnyLegalMove10Hz(b, p, grav)) {
+          exact = true;
+          break;
+        }
+      }
+      CHECK(tr_pilot::anyPieceHasLegalMove(rows, grav) == exact);
+    }
+  }
+}
+
+void testFindUniqueDeepWellCol() {
+  // Tied minimum columns must return -1.
+  uint16_t rows[das::BOARD_ROWS] = {};
+  for (int r = 16; r < 20; ++r) {
+    rows[r] = static_cast<uint16_t>(das::FULL_ROW_MASK & ~(1U << 0) & ~(1U << 9));
+  }
+  const das::Board20 tied = das::Board20::fromRows(rows);
+  CHECK(tr_pilot::findUniqueDeepWellCol(tied, 1) == -1);
+
+  // Unique right well (col 9) of depth 4.
+  for (int r = 16; r < 20; ++r) {
+    rows[r] = static_cast<uint16_t>(das::FULL_ROW_MASK & ~(1U << 0));
+  }
+  const das::Board20 rightWell = das::Board20::fromRows(rows);
+  CHECK(tr_pilot::findUniqueDeepWellCol(rightWell, 4) == 9);
+  CHECK(tr_pilot::findUniqueDeepWellCol(rightWell, 5) == -1);
+}
+
+void testLineCapAndPieceCapAndBoltzmann() {
+  // Piece cap termination (max_pieces = 3): toppedOut == 0 && hitLineCap == 0 && pieces == 3.
+  constexpr int N = 8;
+  constexpr int MAX_CANDS = N * das::MAX_PLACEMENTS;
+  void *env = tr_env_create(N, 130, 3, 0.0F, 111ULL);
+  CHECK(env != nullptr);
+
+  std::vector<int32_t> offsets(N + 1);
+  std::vector<uint16_t> rows(static_cast<size_t>(MAX_CANDS) * das::BOARD_ROWS);
+  std::vector<uint8_t> piece(MAX_CANDS);
+  std::vector<int32_t> lines(MAX_CANDS);
+  std::vector<int32_t> level(MAX_CANDS);
+  std::vector<float> reward(MAX_CANDS);
+  std::vector<uint8_t> terminal(MAX_CANDS);
+  std::vector<uint8_t> hitCap(MAX_CANDS);
+  std::vector<float> qVals(MAX_CANDS, 0.0F);
+  std::vector<float> tempMults(N, 0.2F);
+  tempMults[0] = 0.0F; // greedy slot
+  std::vector<int32_t> chosen(N, 0);
+  std::vector<float> regret(N, 0.0F);
+  std::vector<tr_pilot::EpisodeSummary> summaries(N);
+
+  int doneTotal = 0;
+  for (int step = 0; step < 3; ++step) {
+    const int total =
+        tr_env_expand(env, MAX_CANDS, offsets.data(), rows.data(), piece.data(), lines.data(),
+                      level.data(), reward.data(), terminal.data(), hitCap.data());
+    CHECK(total > 0);
+    // Put a NaN in candidate 0 of slot 0 and huge value in candidate 1 to verify NaN sanitization.
+    qVals[offsets[0]] = std::numeric_limits<float>::quiet_NaN();
+    if (offsets[1] - offsets[0] > 1) {
+      qVals[offsets[0] + 1] = 10.0F;
+    }
+    const int selRc =
+        tr_env_select_boltzmann(env, N, total, offsets.data(), qVals.data(), tempMults.data(),
+                                0.03F, 0.40F, 5, chosen.data(), regret.data());
+    CHECK(selRc == 0);
+    // Truncated num_cands must be rejected
+    CHECK(tr_env_select_boltzmann(env, N, total - 1, offsets.data(), qVals.data(), tempMults.data(),
+                                  0.03F, 0.40F, 5, chosen.data(), regret.data())
+          == -1);
+    if (offsets[1] - offsets[0] > 1) {
+      CHECK(chosen[0] == 1);
+      CHECK(regret[0] == 0.0F);
+    }
+    const int nDone = tr_env_step(env, N, chosen.data(), 0, summaries.data());
+    if (step < 2) {
+      CHECK(nDone == 0);
+    } else {
+      CHECK(nDone == N);
+      for (int i = 0; i < nDone; ++i) {
+        CHECK(summaries[static_cast<size_t>(i)].pieces == 3);
+        CHECK(summaries[static_cast<size_t>(i)].toppedOut == 0U);
+        CHECK(summaries[static_cast<size_t>(i)].hitLineCap == 0U);
+      }
+      doneTotal += nDone;
+    }
+  }
+  CHECK(doneTotal == N);
+  tr_env_destroy(env);
+
+  // Line-cap termination test: max_lines = 1, pick any clearing move or highest bottom-row fill.
+  void *envCap = tr_env_create(8, 1, 200, 0.0F, 222ULL);
+  CHECK(envCap != nullptr);
+  int capCleared = 0;
+  for (int step = 0; step < 100 && capCleared < 8; ++step) {
+    const int total =
+        tr_env_expand(envCap, MAX_CANDS, offsets.data(), rows.data(), piece.data(), lines.data(),
+                      level.data(), reward.data(), terminal.data(), hitCap.data());
+    if (total == 0) {
+      break;
+    }
+    for (int g = 0; g < 8; ++g) {
+      const int s = offsets[g];
+      const int e = offsets[g + 1];
+      int best = 0;
+      int bestScore = -1;
+      for (int i = s; i < e; ++i) {
+        if (hitCap[i] != 0U) {
+          CHECK(terminal[i] == 1U);
+          best = i - s;
+          break;
+        }
+        const int botFill = __builtin_popcount(rows[static_cast<size_t>(i) * das::BOARD_ROWS + 19]);
+        if (botFill > bestScore) {
+          bestScore = botFill;
+          best = i - s;
+        }
+      }
+      chosen[g] = best;
+    }
+    const int nDone = tr_env_step(envCap, 8, chosen.data(), 0, summaries.data());
+    for (int i = 0; i < nDone; ++i) {
+      if (summaries[static_cast<size_t>(i)].hitLineCap != 0U) {
+        CHECK(summaries[static_cast<size_t>(i)].lines >= 1);
+        CHECK(summaries[static_cast<size_t>(i)].score >= 760);
+        ++capCleared;
+      }
+    }
+  }
+  CHECK(capCleared >= 4);
+  tr_env_destroy(envCap);
+}
+
+void testAbiBoundaryGuards() {
+  // Invalid create arguments
+  CHECK(tr_env_create(0, 130, 100, 0.0F, 1ULL) == nullptr);
+  CHECK(tr_env_create(4, 0, 100, 0.0F, 1ULL) == nullptr);
+  CHECK(tr_env_create(4, 130, 100, -0.1F, 1ULL) == nullptr);
+  CHECK(tr_env_create(4, 130, 100, 1.1F, 1ULL) == nullptr);
+  CHECK(tr_env_create(4, 130, 100, std::numeric_limits<float>::quiet_NaN(), 1ULL) == nullptr);
+
+  // Invalid create_ex & set_scaffold arguments
+  CHECK(tr_env_create_ex(4, 30, 0, 19, 1, 0.0F, 5, 0, 0.35F, 1ULL) == nullptr);
+  CHECK(tr_env_create_ex(4, 30, 100, 10, 1, 0.0F, 5, 0, 0.35F, 1ULL) == nullptr);
+  CHECK(tr_env_create_ex(4, 30, 100, 19, 1, 0.0F, 1, 0, 0.35F, 1ULL) == nullptr);
+  CHECK(tr_env_create_ex(4, 30, 100, 19, 1, 0.0F, 8, 0, 0.35F, 1ULL) == nullptr);
+  CHECK(tr_env_create_ex(4, 30, 100, 19, 1, 0.0F, 5, -2, 0.35F, 1ULL) == nullptr);
+  CHECK(tr_env_create_ex(4, 30, 100, 19, 1, 0.0F, 5, 10, 0.35F, 1ULL) == nullptr);
+  CHECK(tr_env_create_ex(4, 30, 100, 19, 1, 0.0F, 5, 0, -0.1F, 1ULL) == nullptr);
+  CHECK(tr_env_create_ex(4, 30, 100, 19, 1, 0.0F, 5, 0, 1.5F, 1ULL) == nullptr);
+  CHECK(tr_env_create_ex(4, 30, 100, 19, 1, 0.0F, 5, 0, std::numeric_limits<float>::quiet_NaN(), 1ULL)
+        == nullptr);
+
+  void *env = tr_env_create(2, 130, 100, 0.0F, 99ULL);
+  CHECK(env != nullptr);
+  CHECK(tr_env_set_seed_frac(env, -0.1F) == -1);
+  CHECK(tr_env_set_seed_frac(env, std::numeric_limits<float>::quiet_NaN()) == -1);
+  CHECK(tr_env_set_seed_frac(env, 0.2F) == 0);
+  CHECK(tr_env_set_scaffold(nullptr, 0.0F, -1, 1.0F) == -1);
+  CHECK(tr_env_set_scaffold(env, -0.1F, -1, 1.0F) == -1);
+  CHECK(tr_env_set_scaffold(env, 0.5F, 10, 0.35F) == -1);
+  CHECK(tr_env_set_scaffold(env, 0.5F, 0, std::numeric_limits<float>::infinity()) == -1);
+  CHECK(tr_env_set_scaffold(env, 0.5F, 0, 0.35F) == 0);
+  CHECK(tr_env_set_scaffold(env, 0.0F, -1, 1.0F) == 0);
+
+  // Null pointer checks & overflow checks
+  int32_t offsets[3] = {};
+  uint16_t rows[2 * das::MAX_PLACEMENTS * das::BOARD_ROWS] = {};
+  uint8_t piece[2 * das::MAX_PLACEMENTS] = {};
+  int32_t lines[2 * das::MAX_PLACEMENTS] = {};
+  int32_t level[2 * das::MAX_PLACEMENTS] = {};
+  float reward[2 * das::MAX_PLACEMENTS] = {};
+  uint8_t terminal[2 * das::MAX_PLACEMENTS] = {};
+  uint8_t hitCap[2 * das::MAX_PLACEMENTS] = {};
+  CHECK(tr_env_expand(env, 100, offsets, nullptr, piece, lines, level, reward, terminal, hitCap) == -1);
+  CHECK(tr_env_expand(env, 1, offsets, rows, piece, lines, level, reward, terminal, hitCap) == -1);
+
+  const int total =
+      tr_env_expand(env, 2 * das::MAX_PLACEMENTS, offsets, rows, piece, lines, level, reward,
+                    terminal, hitCap);
+  CHECK(total > 0);
+
+  tr_pilot::EpisodeSummary summaries[2];
+  // Wrong num_games rejected
+  int32_t chosen[2] = {0, 0};
+  CHECK(tr_env_step(env, 1, chosen, 1, summaries) == -1);
+  // Invalid index in slot 1 must reject BEFORE mutating slot 0
+  int32_t badChosen[2] = {0, 9999};
+  CHECK(tr_env_step(env, 2, badChosen, 1, summaries) == -1);
+  // Valid step succeeds
+  CHECK(tr_env_step(env, 2, chosen, 1, summaries) >= 0);
+  // Calling step twice without expand must fail (gs.cands cleared)
+  CHECK(tr_env_step(env, 2, chosen, 1, summaries) == -1);
+
+  tr_env_destroy(env);
+}
+
+void testVanillaAndSeededRollout() {
+  constexpr int N = 16;
+  constexpr int MAX_CANDS = N * das::MAX_PLACEMENTS;
+  void *env = tr_env_create(N, 130, 500, 0.25F, 42ULL);
+  CHECK(env != nullptr);
+
+  std::vector<int32_t> offsets(N + 1);
+  std::vector<uint16_t> rows(static_cast<size_t>(MAX_CANDS) * das::BOARD_ROWS);
+  std::vector<uint8_t> piece(MAX_CANDS);
+  std::vector<int32_t> lines(MAX_CANDS);
+  std::vector<int32_t> level(MAX_CANDS);
+  std::vector<float> reward(MAX_CANDS);
+  std::vector<uint8_t> terminal(MAX_CANDS);
+  std::vector<uint8_t> hitCap(MAX_CANDS);
+  std::vector<int32_t> chosen(N, 0);
+  std::vector<tr_pilot::EpisodeSummary> summaries(N);
+
+  das::Rng pickRng(999ULL);
+  int completed = 0;
+  int seededCompleted = 0;
+  int vanillaCompleted = 0;
+
+  for (int step = 0; step < 300; ++step) {
+    const int total =
+        tr_env_expand(env, MAX_CANDS, offsets.data(), rows.data(), piece.data(), lines.data(),
+                      level.data(), reward.data(), terminal.data(), hitCap.data());
+    CHECK(total > 0);
+    for (int g = 0; g < N; ++g) {
+      const int cnt = offsets[g + 1] - offsets[g];
+      CHECK(cnt > 0);
+      chosen[g] = pickRng.nextInt(cnt);
+    }
+    const int nDone = tr_env_step(env, N, chosen.data(), 1, summaries.data());
+    CHECK(nDone >= 0 && nDone <= N);
+    for (int i = 0; i < nDone; ++i) {
+      const auto &s = summaries[static_cast<size_t>(i)];
+      CHECK(s.pieces >= 1);
+      CHECK(s.lines >= s.startLines);
+      CHECK(s.toppedOut == 1U || s.hitLineCap == 1U || s.pieces == 500);
+      if (s.wasSeeded) {
+        CHECK(s.startLines <= 115);
+        ++seededCompleted;
+      } else {
+        CHECK(s.startLines == 0);
+        ++vanillaCompleted;
+      }
+      ++completed;
+    }
+  }
+  CHECK(completed > 50);
+  CHECK(seededCompleted > 5);
+  CHECK(vanillaCompleted > 20);
+
+  // Eval mode (auto_reset=0, force_vanilla=1): all games finish and stay done.
+  CHECK(tr_env_reset_all(env, 777ULL, 1) == 0);
+  int evalDone = 0;
+  for (int step = 0; step < 500; ++step) {
+    const int total =
+        tr_env_expand(env, MAX_CANDS, offsets.data(), rows.data(), piece.data(), lines.data(),
+                      level.data(), reward.data(), terminal.data(), hitCap.data());
+    if (total == 0) {
+      break;
+    }
+    for (int g = 0; g < N; ++g) {
+      const int cnt = offsets[g + 1] - offsets[g];
+      chosen[g] = (cnt > 0) ? pickRng.nextInt(cnt) : 0;
+    }
+    const int nDone = tr_env_step(env, N, chosen.data(), 0, summaries.data());
+    CHECK(nDone >= 0);
+    for (int i = 0; i < nDone; ++i) {
+      CHECK(summaries[static_cast<size_t>(i)].wasSeeded == 0U);
+      CHECK(summaries[static_cast<size_t>(i)].startLines == 0);
+    }
+    evalDone += nDone;
+  }
+  CHECK(evalDone == N);
+
+  tr_env_destroy(env);
+}
+
+void testLevel18And19Scoring() {
+  CHECK(tr_pilot::levelForLines(18, false, 0) == 18);
+  CHECK(tr_pilot::levelForLines(18, false, 129) == 18);
+  CHECK(tr_pilot::levelForLines(18, false, 130) == 19);
+  CHECK(tr_pilot::levelForLines(18, false, 140) == 20);
+  CHECK(tr_pilot::levelForLines(19, true, 0) == 19);
+  CHECK(tr_pilot::levelForLines(19, true, 150) == 19);
+  CHECK(das::nesRawScore(1, 18) == 760);
+  CHECK(das::nesRawScore(2, 18) == 1900);
+  CHECK(das::nesRawScore(3, 18) == 5700);
+  CHECK(das::nesRawScore(4, 18) == 22800);
+  CHECK(das::nesRawScore(1, 19) == 800);
+  CHECK(das::nesRawScore(2, 19) == 2000);
+  CHECK(das::nesRawScore(3, 19) == 6000);
+  CHECK(das::nesRawScore(4, 19) == 24000);
+  CHECK(das::getLevelAfterLineClears20(18, 126, 4) == 19);
+  CHECK(das::nesRawScore(4, das::getLevelAfterLineClears20(18, 126, 4)) == 24000);
+}
+
+void testTargetedWellBoardsAndScaffoldDiscount() {
+  das::Rng rng(20261222ULL);
+  for (int w : {0, 6, 7, 9}) {
+    double sumCells = 0.0;
+    for (int i = 0; i < 2000; ++i) {
+      const das::Board20 b = tr_pilot::sampleTargetedWellBoard(rng, w, 5);
+      CHECK(b.numHoles == 0U);
+      CHECK(b.surface[w] == 0);
+      int cells = 0;
+      for (int c = 0; c < das::BOARD_WIDTH; ++c) {
+        if (c != w) {
+          CHECK(b.surface[c] >= 1 && b.surface[c] <= 5);
+        }
+        cells += b.surface[c];
+      }
+      CHECK((cells % 2) == 0);
+      // Every piece must be playable on Level 19 10 Hz, AND vertical I must specifically reach col w!
+      for (int p = 0; p < das::NUM_PIECES; ++p) {
+        CHECK(das::hasAnyLegalMove10Hz(b, p, das::GRAVITY_L19));
+      }
+      das::PlacementList iPl;
+      das::findPlacements10Hz(b, 0, das::GRAVITY_L19, iPl);
+      bool canDropVerticalIInWell = false;
+      for (int k = 0; k < iPl.count; ++k) {
+        if (iPl.data[k].rot == 1 && (static_cast<int>(iPl.data[k].x) + 2) == w) {
+          canDropVerticalIInWell = true;
+          break;
+        }
+      }
+      CHECK(canDropVerticalIInWell);
+      sumCells += cells;
+    }
+    // Identical mean cell count across all target columns (within sampling noise)
+    const double meanCells = sumCells / 2000.0;
+    CHECK(meanCells > 24.0 && meanCells < 34.0);
+  }
+
+  // Verify fixed Level 19 + off-target Tetris discount vs Phase-2 pure mode via tr_env_set_scaffold
+  void *env = tr_env_create_ex(1, 30, 500, 19, 1, 0.0F, 5, 9, 0.35F, 55ULL);
+  CHECK(env != nullptr);
+  auto *impl = static_cast<tr_pilot::SelfPlayEnv *>(env);
+  // Set up a 4-high board with a unique well in col 6 (off-target when targetWell=9) + I piece
+  uint16_t rows[das::BOARD_ROWS] = {};
+  for (int r = 16; r < 20; ++r) {
+    rows[r] = static_cast<uint16_t>(das::FULL_ROW_MASK & ~(1U << (9 - 6)));
+  }
+  impl->games[0].board = das::Board20::fromRows(rows);
+  impl->games[0].curPiece = 0; // I piece
+  impl->games[0].lines = 0;
+  impl->games[0].level = 19;
+
+  int32_t offsets[2];
+  uint16_t outRows[das::MAX_PLACEMENTS * das::BOARD_ROWS];
+  uint8_t outPiece[das::MAX_PLACEMENTS];
+  int32_t outLines[das::MAX_PLACEMENTS];
+  int32_t outLevel[das::MAX_PLACEMENTS];
+  float outReward[das::MAX_PLACEMENTS];
+  uint8_t outTerm[das::MAX_PLACEMENTS];
+  uint8_t outHitCap[das::MAX_PLACEMENTS];
+
+  int tot = tr_env_expand(env, das::MAX_PLACEMENTS, offsets, outRows, outPiece, outLines, outLevel,
+                          outReward, outTerm, outHitCap);
+  CHECK(tot > 0);
+  int discTetIdx = -1;
+  for (int i = 0; i < tot; ++i) {
+    if (outLines[i] == 4) {
+      CHECK(outLevel[i] == 19);
+      CHECK(std::abs(outReward[i] - 24000.0F * 0.35F) < 1.0F);
+      discTetIdx = i;
+    }
+  }
+  CHECK(discTetIdx >= 0);
+
+  // Stepping the discounted off-target Tetris must still award authentic 24,000 raw score!
+  tr_pilot::EpisodeSummary sum{};
+  CHECK(tr_env_step(env, 1, &discTetIdx, 0, &sum) == 0);
+  CHECK(impl->games[0].score == 24000);
+  CHECK(impl->games[0].tetrisWellCol[6] == 1);
+
+  // Restore board and switch scaffold to targetWell=6 -> exact 24,000 training reward
+  impl->games[0].board = das::Board20::fromRows(rows);
+  impl->games[0].curPiece = 0;
+  impl->games[0].lines = 0;
+  impl->games[0].level = 19;
+  impl->games[0].score = 0;
+  CHECK(tr_env_set_scaffold(env, 0.0F, 6, 0.35F) == 0);
+  tot = tr_env_expand(env, das::MAX_PLACEMENTS, offsets, outRows, outPiece, outLines, outLevel,
+                      outReward, outTerm, outHitCap);
+  bool foundFullTargetTet = false;
+  for (int i = 0; i < tot; ++i) {
+    if (outLines[i] == 4) {
+      CHECK(std::abs(outReward[i] - 24000.0F) < 1.0F);
+      foundFullTargetTet = true;
+    }
+  }
+  CHECK(foundFullTargetTet);
+
+  // Turn scaffold 100% off and verify fixed_level_mode holds level 19 across 136+4 transition line
+  impl->games[0].lines = 136;
+  impl->maxLines = 200;
+  CHECK(tr_env_set_scaffold(env, 0.0F, -1, 1.0F) == 0);
+  tot = tr_env_expand(env, das::MAX_PLACEMENTS, offsets, outRows, outPiece, outLines, outLevel,
+                      outReward, outTerm, outHitCap);
+  int tetIdx = -1;
+  for (int i = 0; i < tot; ++i) {
+    if (outLines[i] == 140) {
+      CHECK(outLevel[i] == 19);
+      CHECK(std::abs(outReward[i] - 24000.0F) < 1.0F);
+      tetIdx = i;
+      break;
+    }
+  }
+  CHECK(tetIdx >= 0);
+  CHECK(tr_env_step(env, 1, &tetIdx, 0, &sum) == 0);
+  CHECK(impl->games[0].score == 24000);
+  CHECK(impl->games[0].level == 19);
+
+  tr_env_destroy(env);
+}
+
+void testNextPieceSummaryAndBoardStatsAnd2Ply() {
+  // 1) Board stats on empty, holed, and done games + ABI guards
+  void *env = tr_env_create_ex(2, 100, 500, 19, 1, 0.0F, 5, -1, 1.0F, 9001ULL);
+  CHECK(env != nullptr);
+  auto *impl = static_cast<tr_pilot::SelfPlayEnv *>(env);
+
+  uint8_t maxH[2] = {99, 99};
+  uint8_t holes[2] = {99, 99};
+  CHECK(tr_env_get_board_stats(nullptr, 2, maxH, holes) == -1);
+  CHECK(tr_env_get_board_stats(env, 1, maxH, holes) == -1);
+  CHECK(tr_env_get_board_stats(env, 2, maxH, holes) == 0);
+  CHECK(maxH[0] == 0U && holes[0] == 0U);
+  CHECK(maxH[1] == 0U && holes[1] == 0U);
+
+  // Set game 0 to height 6 with 2 holes (rows 14..19, col 0 open at rows 18..19 under col 0 cap at row 17)
+  uint16_t hrows[das::BOARD_ROWS] = {};
+  hrows[14] = static_cast<uint16_t>(1U << 5); // col 4 height 6
+  hrows[15] = static_cast<uint16_t>(1U << 5);
+  hrows[16] = static_cast<uint16_t>(1U << 5);
+  hrows[17] = static_cast<uint16_t>((1U << 9) | (1U << 5)); // col 0 cap at row 17
+  hrows[18] = static_cast<uint16_t>(1U << 5);               // hole at (18, 0)
+  hrows[19] = static_cast<uint16_t>(1U << 5);               // hole at (19, 0)
+  impl->games[0].board = das::Board20::fromRows(hrows);
+  impl->games[1].done = true;
+  CHECK(tr_env_get_board_stats(env, 2, maxH, holes) == 0);
+  CHECK(maxH[0] == 6U && holes[0] == 2U);
+  CHECK(maxH[1] == 0U && holes[1] == 0U);
+
+  // 2) Exact 2-ply expand + reduce parity vs independent brute-force C++ calculation
+  impl->games[1].done = false;
+  impl->games[0].curPiece = 2; // L
+  impl->games[1].curPiece = 0; // I
+  constexpr int MAX_C1 = 2 * das::MAX_PLACEMENTS;
+  int32_t off1[3] = {};
+  std::vector<uint16_t> r1(static_cast<size_t>(MAX_C1) * das::BOARD_ROWS);
+  std::vector<uint8_t> p1(MAX_C1);
+  std::vector<int32_t> l1(MAX_C1);
+  std::vector<int32_t> lv1(MAX_C1);
+  std::vector<float> rw1(MAX_C1);
+  std::vector<uint8_t> t1(MAX_C1);
+  std::vector<uint8_t> hc1(MAX_C1);
+  const int tot1 = tr_env_expand(env, MAX_C1, off1, r1.data(), p1.data(), l1.data(), lv1.data(),
+                                 rw1.data(), t1.data(), hc1.data());
+  CHECK(tot1 > 4);
+
+  int32_t pairG[3] = {0, 0, 1};
+  int32_t pairC[3] = {0, 1, 0};
+  uint8_t pairPrev[3] = {p1[off1[0]], p1[off1[0] + 1], p1[off1[1]]};
+  float pairR1[3] = {rw1[off1[0]] / 24000.0F, rw1[off1[0] + 1] / 24000.0F,
+                     rw1[off1[1]] / 24000.0F};
+
+  constexpr int MAX_C2 = 3 * 7 * das::MAX_PLACEMENTS;
+  std::vector<int32_t> slotOff(3 * 7 + 1);
+  std::vector<uint16_t> r2(static_cast<size_t>(MAX_C2) * das::BOARD_ROWS);
+  std::vector<uint8_t> p2(MAX_C2);
+  std::vector<int32_t> l2(MAX_C2);
+  std::vector<int32_t> lv2(MAX_C2);
+  std::vector<float> rw2(MAX_C2);
+  std::vector<uint8_t> t2(MAX_C2);
+  std::vector<uint8_t> hc2(MAX_C2);
+
+  // ABI guards on expand_2ply
+  CHECK(tr_env_expand_2ply(nullptr, 3, pairG, pairC, MAX_C2, slotOff.data(), r2.data(), p2.data(),
+                           l2.data(), lv2.data(), rw2.data(), t2.data(), hc2.data())
+        == -1);
+  CHECK(tr_env_expand_2ply(env, 0, nullptr, nullptr, 0, slotOff.data(), nullptr, nullptr, nullptr,
+                           nullptr, nullptr, nullptr, nullptr)
+        == 0);
+  CHECK(slotOff[0] == 0);
+  // Overflow guard
+  CHECK(tr_env_expand_2ply(env, 3, pairG, pairC, 5, slotOff.data(), r2.data(), p2.data(),
+                           l2.data(), lv2.data(), rw2.data(), t2.data(), hc2.data())
+        == -1);
+
+  const int tot2 = tr_env_expand_2ply(env, 3, pairG, pairC, MAX_C2, slotOff.data(), r2.data(),
+                                      p2.data(), l2.data(), lv2.data(), rw2.data(), t2.data(),
+                                      hc2.data());
+  CHECK(tot2 > 100);
+  CHECK(slotOff[3 * 7] == tot2);
+
+  // Synthetic deterministic leaf score: 0.1 * popcount(bottom row) + rw2 / 24000
+  std::vector<float> q2(static_cast<size_t>(tot2));
+  for (int j = 0; j < tot2; ++j) {
+    const int bot = __builtin_popcount(r2[static_cast<size_t>(j) * das::BOARD_ROWS + 19]);
+    q2[static_cast<size_t>(j)] = rw2[static_cast<size_t>(j)] / 24000.0F + 0.1F * bot;
+  }
+  float outQ2[3] = {};
+  CHECK(tr_env_reduce_2ply(3, pairPrev, pairR1, slotOff.data(), tot2, q2.data(), outQ2) == 0);
+
+  // Independent brute-force verification
+  for (int pi = 0; pi < 3; ++pi) {
+    const auto &ce1 = impl->games[static_cast<size_t>(pairG[pi])].cands[static_cast<size_t>(pairC[pi])];
+    const das::Board20 b1 = das::Board20::fromRows(ce1.afterRows);
+    const das::TuckSetupInfo tk1 = das::computeTuckSetupInfo(b1);
+    double refExp = 0.0;
+    for (int q = 0; q < das::NUM_PIECES; ++q) {
+      das::PlacementList pl;
+      das::findPlacements10Hz(b1, tk1, q, das::GRAVITY_L19, pl);
+      CHECK((slotOff[pi * 7 + q + 1] - slotOff[pi * 7 + q]) == pl.count);
+      double best = 0.0;
+      for (int j = 0; j < pl.count; ++j) {
+        uint16_t rr[das::BOARD_ROWS];
+        const uint8_t lc = das::applyPlacement20(b1, q, pl.data[j].rot, pl.data[j].x, pl.data[j].y, rr);
+        const double sc = static_cast<double>(das::nesRawScore(lc, 19)) / 24000.0
+                          + 0.1 * __builtin_popcount(rr[19]);
+        if (sc > best) {
+          best = sc;
+        }
+      }
+      refExp += (static_cast<double>(das::NES_TRANSITION_NUM[ce1.piece][q]) / 64.0) * best;
+    }
+    const double refQ2 = static_cast<double>(pairR1[pi]) + refExp;
+    CHECK(std::abs(static_cast<double>(outQ2[pi]) - refQ2) < 1e-5);
+  }
+
+  // Reduce ABI guards: truncated num_cands2, invalid prevP, non-finite r1, non-finite q2, INT_MAX overflow, negative clamp
+  CHECK(tr_env_reduce_2ply(3, pairPrev, pairR1, slotOff.data(), tot2 - 1, q2.data(), outQ2) == -1);
+  uint8_t badPrev[3] = {7, 0, 0};
+  CHECK(tr_env_reduce_2ply(3, badPrev, pairR1, slotOff.data(), tot2, q2.data(), outQ2) == -1);
+  float badR1[3] = {std::numeric_limits<float>::quiet_NaN(), 0.0F, 0.0F};
+  CHECK(tr_env_reduce_2ply(3, pairPrev, badR1, slotOff.data(), tot2, q2.data(), outQ2) == -1);
+  std::vector<float> badQ2 = q2;
+  badQ2[0] = std::numeric_limits<float>::infinity();
+  CHECK(tr_env_reduce_2ply(3, pairPrev, pairR1, slotOff.data(), tot2, badQ2.data(), outQ2) == -1);
+  CHECK(tr_env_reduce_2ply(std::numeric_limits<int>::max() / 7 + 1, pairPrev, pairR1,
+                           slotOff.data(), tot2, q2.data(), outQ2)
+        == -1);
+  CHECK(tr_env_expand_2ply(env, std::numeric_limits<int>::max() / 7 + 1, pairG, pairC, MAX_C2,
+                           slotOff.data(), r2.data(), p2.data(), l2.data(), lv2.data(), rw2.data(),
+                           t2.data(), hc2.data())
+        == -1);
+
+  // Negative leaf Q values must clamp to 0.0 per next-piece slot
+  std::vector<float> negQ2(static_cast<size_t>(tot2), -0.5F);
+  CHECK(tr_env_reduce_2ply(3, pairPrev, pairR1, slotOff.data(), tot2, negQ2.data(), outQ2) == 0);
+  for (int pi = 0; pi < 3; ++pi) {
+    CHECK(std::abs(outQ2[pi] - pairR1[pi]) < 1e-6F);
+  }
+
+  // Spawn top-out empty slot in reduce_2ply must contribute exact 0.0
+  int32_t emptySlots[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+  uint8_t prev0[1] = {0};
+  float r1Zero[1] = {0.5F};
+  float outEmpty[1] = {-99.0F};
+  CHECK(tr_env_reduce_2ply(1, prev0, r1Zero, emptySlots, 0, nullptr, outEmpty) == 0);
+  CHECK(std::abs(outEmpty[0] - 0.5F) < 1e-6F);
+
+  // Masked Boltzmann selection (-1e9F): validCnt == 0, validCnt == 1, and qSpread exclusion
+  {
+    int32_t mOff[3] = {0, 4, 8};
+    float mQ[8] = {-1.0e9F, 5.0F, 4.9F, -1.0e9F, -1.0e9F, 3.0F, -1.0e9F, -1.0e9F};
+    float mTm[2] = {0.40F, 0.40F};
+    int32_t mCh[2] = {-1, -1};
+    float mReg[2] = {-1.0F, -1.0F};
+    for (int rep = 0; rep < 30; ++rep) {
+      CHECK(tr_env_select_boltzmann(env, 2, 8, mOff, mQ, mTm, 0.03F, 0.40F, 5, mCh, mReg) == 0);
+      CHECK(mCh[0] == 1 || mCh[0] == 2); // Never picks masked 0 or 3
+      CHECK(mCh[1] == 1 && mReg[1] == 0.0F); // validCnt == 1 -> greedy on index 1
+    }
+    float allMasked[8] = {-1.0e9F, -1.0e9F, -1.0e9F, -1.0e9F, -1.0e9F, -1.0e9F, -1.0e9F, -1.0e9F};
+    CHECK(tr_env_select_boltzmann(env, 2, 8, mOff, allMasked, mTm, 0.03F, 0.40F, 5, mCh, mReg) == 0);
+    CHECK(mCh[0] == 0 && mReg[0] == 0.0F);
+  }
+
+  // Reject OOB game, OOB cand, done game, and terminal ply-1 candidate in expand_2ply
+  int32_t badG[1] = {5};
+  int32_t okC[1] = {0};
+  CHECK(tr_env_expand_2ply(env, 1, badG, okC, MAX_C2, slotOff.data(), r2.data(), p2.data(),
+                           l2.data(), lv2.data(), rw2.data(), t2.data(), hc2.data())
+        == -1);
+  int32_t okG[1] = {0};
+  int32_t badC[1] = {999};
+  CHECK(tr_env_expand_2ply(env, 1, okG, badC, MAX_C2, slotOff.data(), r2.data(), p2.data(),
+                           l2.data(), lv2.data(), rw2.data(), t2.data(), hc2.data())
+        == -1);
+  impl->games[1].done = true;
+  int32_t doneG[1] = {1};
+  CHECK(tr_env_expand_2ply(env, 1, doneG, okC, MAX_C2, slotOff.data(), r2.data(), p2.data(),
+                           l2.data(), lv2.data(), rw2.data(), t2.data(), hc2.data())
+        == -1);
+
+  // Real ply-2 hitCap2, off_target_tet_mult discount on ply 2, and terminal ply-1 rejection
+  tr_env_destroy(env);
+  void *env2 = tr_env_create_ex(1, 4, 200, 19, 1, 0.0F, 5, 9, 0.35F, 777ULL);
+  auto *impl2 = static_cast<tr_pilot::SelfPlayEnv *>(env2);
+  uint16_t well6[das::BOARD_ROWS] = {};
+  for (int r = 16; r < 20; ++r) {
+    well6[r] = static_cast<uint16_t>(das::FULL_ROW_MASK & ~(1U << (das::BOARD_WIDTH - 1 - 6)));
+  }
+  impl2->games[0].board = das::Board20::fromRows(well6);
+  impl2->games[0].curPiece = 1; // O (cannot clear the col-6 well on ply 1, leaves it open for I on ply 2)
+  const int totW = tr_env_expand(env2, MAX_C1, off1, r1.data(), p1.data(), l1.data(), lv1.data(),
+                                 rw1.data(), t1.data(), hc1.data());
+  CHECK(totW > 0);
+  // Find a non-terminal O placement that does not cover col 6 (rows 16..19 keep col 6 open)
+  int keepOpenIdx = -1;
+  for (int i = 0; i < totW; ++i) {
+    if (t1[i] == 0U && l1[i] == 0) {
+      bool open6 = true;
+      for (int r = 0; r < 20; ++r) {
+        if ((r1[static_cast<size_t>(i) * 20 + r] & (1U << (9 - 6))) != 0U) {
+          open6 = false;
+          break;
+        }
+      }
+      if (open6) {
+        keepOpenIdx = i;
+        break;
+      }
+    }
+  }
+  CHECK(keepOpenIdx >= 0);
+  int32_t g0[1] = {0};
+  int32_t cOpen[1] = {keepOpenIdx};
+  const int totW2 = tr_env_expand_2ply(env2, 1, g0, cOpen, MAX_C2, slotOff.data(), r2.data(),
+                                       p2.data(), l2.data(), lv2.data(), rw2.data(), t2.data(),
+                                       hc2.data());
+  CHECK(totW2 > 0);
+  bool sawPly2DiscHitCap = false;
+  for (int j = slotOff[0]; j < slotOff[1]; ++j) { // nextP == 0 (I piece)
+    if (l2[j] == 4) {
+      CHECK(hc2[j] == 1U && t2[j] == 1U);
+      CHECK(std::abs(rw2[j] - 24000.0F * 0.35F) < 1.0F);
+      sawPly2DiscHitCap = true;
+    }
+  }
+  CHECK(sawPly2DiscHitCap);
+
+  // Now put piece I on ply 1 so a Tetris candidate is terminal (hitLineCap=1) -> expand_2ply must reject it,
+  // and stepping it must emit EpisodeSummary::hitLineCap == 1 && nextPiece == 0xFF.
+  impl2->games[0].curPiece = 0;
+  const int totI = tr_env_expand(env2, MAX_C1, off1, r1.data(), p1.data(), l1.data(), lv1.data(),
+                                 rw1.data(), t1.data(), hc1.data());
+  int termTetIdx = -1;
+  for (int i = 0; i < totI; ++i) {
+    if (hc1[i] == 1U) {
+      termTetIdx = i;
+      break;
+    }
+  }
+  CHECK(termTetIdx >= 0);
+  int32_t cTerm[1] = {termTetIdx};
+  CHECK(tr_env_expand_2ply(env2, 1, g0, cTerm, MAX_C2, slotOff.data(), r2.data(), p2.data(),
+                           l2.data(), lv2.data(), rw2.data(), t2.data(), hc2.data())
+        == -1);
+  tr_pilot::EpisodeSummary capSum{};
+  CHECK(tr_env_step(env2, 1, cTerm, 0, &capSum) == 1);
+  CHECK(capSum.hitLineCap == 1U && capSum.toppedOut == 0U && capSum.nextPiece == 0xFFU);
+  tr_env_destroy(env2);
+
+  // 3) Verify EpisodeSummary::nextPiece on piece-cap (0..6) and real top-out (0..6 & dead spawn)
+  void *envPC = tr_env_create_ex(2, 100, 1, 19, 1, 0.0F, 5, -1, 1.0F, 42ULL);
+  CHECK(envPC != nullptr);
+  const int totPC = tr_env_expand(envPC, MAX_C1, off1, r1.data(), p1.data(), l1.data(), lv1.data(),
+                                  rw1.data(), t1.data(), hc1.data());
+  CHECK(totPC > 0);
+  int32_t ch[2] = {0, 0};
+  tr_pilot::EpisodeSummary sums[2] = {};
+  CHECK(tr_env_step(envPC, 2, ch, 0, sums) == 2);
+  for (int i = 0; i < 2; ++i) {
+    CHECK(sums[i].hitLineCap == 0U && sums[i].toppedOut == 0U);
+    CHECK(sums[i].nextPiece < das::NUM_PIECES);
+  }
+  tr_env_destroy(envPC);
+
+  // Real spawn top-out: fill rows 0..19 except col 9 on row 0..19 -> next piece spawns dead
+  void *envTO = tr_env_create_ex(1, 100, 100, 19, 1, 0.0F, 5, -1, 1.0F, 123ULL);
+  auto *implTO = static_cast<tr_pilot::SelfPlayEnv *>(envTO);
+  // Leave rows 0..2 empty so move 0 is legal, fill rows 3..19 with alternating pattern -> play until topout
+  int toppedCount = 0;
+  for (int step = 0; step < 60 && toppedCount == 0; ++step) {
+    const int totT = tr_env_expand(envTO, MAX_C1, off1, r1.data(), p1.data(), l1.data(), lv1.data(),
+                                   rw1.data(), t1.data(), hc1.data());
+    CHECK(totT > 0);
+    // Pick candidate with highest top row (smallest topNonEmptyRow) to force rapid topout
+    int highestIdx = 0;
+    int bestRow = 20;
+    for (int i = 0; i < totT; ++i) {
+      int topR = 20;
+      for (int r = 0; r < 20; ++r) {
+        if (r1[static_cast<size_t>(i) * 20 + r] != 0U) {
+          topR = r;
+          break;
+        }
+      }
+      if (topR < bestRow) {
+        bestRow = topR;
+        highestIdx = i;
+      }
+    }
+    tr_pilot::EpisodeSummary toSum{};
+    const int nd = tr_env_step(envTO, 1, &highestIdx, 0, &toSum);
+    if (nd == 1) {
+      CHECK(toSum.toppedOut == 1U && toSum.hitLineCap == 0U);
+      CHECK(toSum.nextPiece < das::NUM_PIECES);
+      CHECK(!das::hasAnyLegalMove10Hz(implTO->games[0].board, toSum.nextPiece, das::GRAVITY_L19));
+      toppedCount += 1;
+    }
+  }
+  CHECK(toppedCount == 1);
+  tr_env_destroy(envTO);
+}
+
+void testExpandBoardsAll7AndDedup() {
+  // 1) Bit-exact parity between tr_expand_boards_all7 and tr_env_expand_2ply
+  void *env = tr_env_create_ex(2, 100, 100, 19, 1, 0.0F, 5, -1, 1.0F, 777ULL);
+  CHECK(env != nullptr);
+  constexpr int MAX_C1 = 2 * das::MAX_PLACEMENTS;
+  int32_t off1[3] = {};
+  std::vector<uint16_t> r1(static_cast<size_t>(MAX_C1) * 20);
+  std::vector<uint8_t> p1(MAX_C1), t1(MAX_C1), hc1(MAX_C1);
+  std::vector<int32_t> l1(MAX_C1), lv1(MAX_C1);
+  std::vector<float> rw1(MAX_C1);
+  const int tot1 = tr_env_expand(env, MAX_C1, off1, r1.data(), p1.data(), l1.data(), lv1.data(),
+                                 rw1.data(), t1.data(), hc1.data());
+  CHECK(tot1 >= 4);
+
+  int32_t pg[2] = {0, 1};
+  int32_t pc[2] = {0, 0};
+  constexpr int MAX_C2 = 2 * 7 * das::MAX_PLACEMENTS;
+  std::vector<int32_t> soA(15), soB(15);
+  std::vector<uint16_t> rA(static_cast<size_t>(MAX_C2) * 20), rB(static_cast<size_t>(MAX_C2) * 20);
+  std::vector<uint8_t> pA(MAX_C2), pB(MAX_C2), tA(MAX_C2), tB(MAX_C2), hcA(MAX_C2), hcB(MAX_C2);
+  std::vector<int32_t> lA(MAX_C2), lB(MAX_C2), lvA(MAX_C2), lvB(MAX_C2);
+  std::vector<float> rwA(MAX_C2), rwB(MAX_C2);
+
+  const int nA = tr_env_expand_2ply(env, 2, pg, pc, MAX_C2, soA.data(), rA.data(), pA.data(),
+                                    lA.data(), lvA.data(), rwA.data(), tA.data(), hcA.data());
+  uint16_t parRows[2 * 20];
+  int32_t parLines[2] = {l1[off1[0]], l1[off1[1]]};
+  int32_t parLevel[2] = {lv1[off1[0]], lv1[off1[1]]};
+  std::memcpy(parRows, r1.data() + static_cast<size_t>(off1[0]) * 20, 20 * sizeof(uint16_t));
+  std::memcpy(parRows + 20, r1.data() + static_cast<size_t>(off1[1]) * 20, 20 * sizeof(uint16_t));
+  const int nB = tr_expand_boards_all7(2, parRows, parLines, parLevel, 100, 19, 1, MAX_C2,
+                                       soB.data(), rB.data(), pB.data(), lB.data(), lvB.data(),
+                                       rwB.data(), tB.data(), hcB.data());
+  CHECK(nA > 0 && nA == nB);
+  for (int i = 0; i <= 14; ++i) CHECK(soA[i] == soB[i]);
+  for (int i = 0; i < nA; ++i) {
+    CHECK(pA[i] == pB[i] && lA[i] == lB[i] && lvA[i] == lvB[i]);
+    CHECK(rwA[i] == rwB[i] && tA[i] == tB[i] && hcA[i] == hcB[i]);
+    CHECK(std::memcmp(rA.data() + static_cast<size_t>(i) * 20,
+                      rB.data() + static_cast<size_t>(i) * 20, 20 * sizeof(uint16_t))
+          == 0);
+  }
+  // Boundary rejection: terminal parent (lines >= max_lines), bad start_level, overflow
+  int32_t badLines[1] = {100};
+  int32_t okLv[1] = {19};
+  CHECK(tr_expand_boards_all7(1, parRows, badLines, okLv, 100, 19, 1, MAX_C2, soB.data(), rB.data(),
+                              pB.data(), lB.data(), lvB.data(), rwB.data(), tB.data(), hcB.data())
+        == -1);
+  CHECK(tr_expand_boards_all7(1, parRows, parLines, okLv, 100, 15, 1, MAX_C2, soB.data(), rB.data(),
+                              pB.data(), lB.data(), lvB.data(), rwB.data(), tB.data(), hcB.data())
+        == -1);
+  CHECK(tr_expand_boards_all7(1, parRows, parLines, okLv, 100, 19, 1, 1, soB.data(), rB.data(),
+                              pB.data(), lB.data(), lvB.data(), rwB.data(), tB.data(), hcB.data())
+        == -1);
+  tr_env_destroy(env);
+
+  // 2) Exact dedup invariants over (rows[20], lines, level)
+  constexpr int D = 6;
+  uint16_t dRows[D * 20] = {};
+  int32_t dLines[D] = {10, 10, 10, 11, 10, 10};
+  int32_t dLevel[D] = {19, 19, 19, 19, 18, 19};
+  dRows[0 * 20 + 19] = 0x3FE;
+  dRows[1 * 20 + 19] = 0x3FE; // exact dup of 0
+  dRows[2 * 20 + 19] = 0x1FF; // distinct rows
+  dRows[3 * 20 + 19] = 0x3FE; // distinct lines
+  dRows[4 * 20 + 19] = 0x3FE; // distinct level
+  dRows[5 * 20 + 19] = 0x1FF; // exact dup of 2
+  int32_t uniqIdx[D] = {}, invMap[D] = {};
+  const int nU = tr_dedup_boards(D, dRows, dLines, dLevel, uniqIdx, invMap);
+  CHECK(nU == 4);
+  CHECK(invMap[0] == invMap[1] && invMap[2] == invMap[5]);
+  CHECK(invMap[0] != invMap[2] && invMap[0] != invMap[3] && invMap[0] != invMap[4]);
+  for (int i = 0; i < D; ++i) {
+    const int ref = uniqIdx[invMap[i]];
+    CHECK(dLines[ref] == dLines[i] && dLevel[ref] == dLevel[i]);
+    CHECK(std::memcmp(dRows + static_cast<size_t>(ref) * 20, dRows + static_cast<size_t>(i) * 20,
+                      20 * sizeof(uint16_t))
+          == 0);
+  }
+  CHECK(tr_dedup_boards(0, nullptr, nullptr, nullptr, nullptr, nullptr) == 0);
+  CHECK(tr_dedup_boards(-1, dRows, dLines, dLevel, uniqIdx, invMap) == -1);
+}
+
+} // namespace
+
+int main() {
+  testSeededZeroHoleInvariantsAndSymmetry();
+  testAnyPieceHasLegalMoveFastPathParity();
+  testFindUniqueDeepWellCol();
+  testLineCapAndPieceCapAndBoltzmann();
+  testAbiBoundaryGuards();
+  testVanillaAndSeededRollout();
+  testLevel18And19Scoring();
+  testTargetedWellBoardsAndScaffoldDiscount();
+  testNextPieceSummaryAndBoardStatsAnd2Ply();
+  testExpandBoardsAll7AndDedup();
+  if (gFailures != 0) {
+    std::fprintf(stderr, "selfplay_env_test FAILED (%d failures)\n", gFailures);
+    return 1;
+  }
+  std::printf("selfplay_env_test PASSED\n");
+  return 0;
+}

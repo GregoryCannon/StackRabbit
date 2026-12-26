@@ -1,0 +1,272 @@
+#!/usr/bin/env python3
+"""Unit tests for rc_l, harvest_2ply_7head.py, and distill_2ply.py."""
+
+from __future__ import annotations
+
+import sys
+import tempfile
+from pathlib import Path
+
+import numpy as np
+import torch
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import deep_search as ds  # noqa: E402
+import distill_2ply as d2  # noqa: E402
+import harvest_2ply_7head as h2  # noqa: E402
+import run_multi_arm as rma  # noqa: E402
+import train_pilot as tp  # noqa: E402
+
+
+def _make_perturbed_model(size: str = "s", max_lines: int = 100, num_bins: int = 64, seed: int = 42) -> tp.ConvRowTransformer:
+    torch.manual_seed(seed)
+    m = tp.build_tabula_rasa_model(
+        size, max_lines=max_lines, num_bins=num_bins,
+        start_level=19, fixed_level=True, value_mode="next_piece",
+    )
+    with torch.no_grad():
+        m.head.base_logits.weight.normal_(0.0, 0.2)
+        m.head.delta_logits.weight.normal_(0.0, 0.2)
+    m.eval()
+    return m
+
+
+def test_rc_l_build_and_forward() -> None:
+    model = tp.build_tabula_rasa_model(
+        "rc_l", max_lines=100, num_bins=160, start_level=19, fixed_level=True, value_mode="next_piece"
+    )
+    n_params = tp.count_params(model)
+    assert 2_000_000 <= n_params <= 2_600_000, f"Unexpected rc_l param count: {n_params}"
+    fe = tp.BoardFeatureExtractor()
+    rows = np.zeros((4, tp.BOARD_ROWS), dtype=np.uint16)
+    lines = np.zeros(4, dtype=np.int32)
+    levels = np.full(4, 19, dtype=np.int32)
+    inp = tp.build_raw_inputs(fe, rows, lines, levels, 100, torch.device("cpu"))
+    out = model(inp)
+    assert out.shape == (4, 7)
+    assert torch.isfinite(out).all()
+
+
+def test_7head_parity_and_danger_bursts() -> None:
+    lib = tp.load_env_lib()
+    ds.bind_deep_search_lib(lib)
+    device = torch.device("cpu")
+    fe = tp.BoardFeatureExtractor().to(device)
+    model = _make_perturbed_model("s", max_lines=100, num_bins=64, seed=42).to(device)
+
+    score_unit = tp.score_unit_for_level(19)
+    cfg = ds.DeepSearchConfig(name="2ply_k5", depth=2, k1=5, dedup=True, max_parents_chunk=64)
+    rng = np.random.default_rng(123)
+    with tp.CppBatchEnv(lib, 6, 100, 50, seed_frac=0.5, seed=12345, start_level=19, fixed_level=True) as env:
+        for step in range(5):
+            total = env.expand()
+            if total == 0:
+                break
+            q2_ref = ds.compute_deep_search_q_values(
+                lib, env, total, model, fe, cfg,
+                max_lines=100, start_level=19, fixed_level=True, score_unit=score_unit,
+                device=device, max_batch=512, use_bf16=False, value_mode="next_piece",
+            )
+            stats = ds.SearchStats()
+            q1, q2_harv, recs = h2.compute_2ply_k5_with_7head(
+                lib, env, total, model, fe,
+                k1=5, max_lines=100, start_level=19, fixed_level=True, score_unit=score_unit,
+                device=device, max_batch=512, use_bf16=False, value_mode="next_piece",
+                dedup=True, max_parents_chunk=64, stats=stats,
+            )
+            counts = env.offsets[1:] - env.offsets[:-1]
+            for g in np.flatnonzero(counts >= 2):
+                st, en = int(env.offsets[g]), int(env.offsets[g + 1])
+                diff = np.max(np.abs(q2_ref[st:en] - q2_harv[st:en]))
+                assert diff < 1e-4, f"Q2 parity mismatch on game {g}: max_diff={diff}"
+
+            for g, cands, v7_g in recs:
+                prev_p = int(env.piece[cands[0]])
+                probs = tp.NES_TRANSITION_PROB[prev_p]
+                for j, ci in enumerate(cands):
+                    r1 = float(env.reward[ci]) / float(score_unit)
+                    q_from_v7 = r1 + float(v7_g[j] @ probs)
+                    assert abs(q_from_v7 - float(q2_harv[ci])) <= 2e-4
+                    assert np.all(v7_g[j] >= 0.0) and np.all(v7_g[j] <= float(model.head.v_max) + 1e-5)
+                    if env.terminal[ci] != 0:
+                        assert np.allclose(v7_g[j], 0.0)
+
+            # Force danger bursts on ALL 6 games (including g >= 1) and verify env.step accepts local indices!
+            if step == 2:
+                chosen = h2._select_danger_moves(
+                    env, q1, q2_harv, np.full(6, 0.2, dtype=np.float32),
+                    np.ones(6, dtype=bool), 5, rng,
+                )
+                for g in range(6):
+                    cnt = int(counts[g])
+                    if cnt > 0:
+                        assert 0 <= int(chosen[g]) < cnt, f"Non-local burst index {chosen[g]} >= {cnt}"
+            else:
+                chosen, _ = env.select_boltzmann(q2_harv, np.zeros(6, dtype=np.float32), 0.03, 0.4, top_k=5)
+            env.step(chosen, auto_reset=False)
+
+
+def test_harvest_mc_conservation_and_distill_modes() -> None:
+    lib = tp.load_env_lib()
+    device = torch.device("cpu")
+    fe = tp.BoardFeatureExtractor().to(device)
+    teacher = _make_perturbed_model("s", max_lines=10, num_bins=32, seed=7).to(device)
+
+    # Forced danger bursts on batch_games=4 ensure g>=1 burst path executes cleanly
+    payload, meta = h2.harvest_2ply_7head(
+        lib, teacher, fe,
+        clean_games=6, danger_games=4, batch_games=4, k1=5,
+        max_lines=10, max_pieces=40, start_level=19, fixed_level=True,
+        value_mode="next_piece", seed=999, device=device, max_batch=512,
+        use_bf16=False, max_parents_chunk=64,
+        danger_burst_prob=1.0, danger_burst_min_start=1, danger_burst_min_len=2, danger_burst_max_len=3,
+    )
+    assert meta["total_boards"] > 60
+    assert meta["clean_boards"] > 0 and meta["danger_boards"] > 0
+
+    # H1 verification: EVERY clean decision (including g >= 1!) has exactly 1 chosen candidate!
+    n_clean_dec = int((payload["d_is_clean"] == 1).sum())
+    n_clean_chosen = int(payload["b_is_chosen"][payload["b_is_clean"] == 1].sum())
+    assert n_clean_chosen == n_clean_dec, f"Expected {n_clean_dec} chosen clean moves, got {n_clean_chosen}"
+
+    # Danger & non-chosen boards must NEVER have b_mc_valid == 1
+    assert np.all(payload["b_mc_valid"][payload["b_is_clean"] == 0] == 0)
+    assert np.all(payload["b_mc_valid"][payload["b_is_chosen"] == 0] == 0)
+
+    # Exact Bellman telescoping on clean MC returns & inclusion of final top-out step -> 0.0
+    clean_gids = np.unique(payload["b_game_id"][payload["b_is_clean"] == 1])
+    assert clean_gids.size == 6
+    saw_zero_terminal_mc = False
+    for gid in clean_gids:
+        mask = (payload["b_game_id"] == gid) & (payload["b_mc_valid"] == 1)
+        idxs = np.flatnonzero(mask)
+        assert idxs.size >= 1, f"Clean game {gid} had zero valid MC samples"
+        imms = payload["d_imm_teq"][idxs]
+        mct = payload["b_mc_target"][idxs]
+        for t in range(idxs.size - 1):
+            assert abs(float(mct[t]) - float(imms[t + 1] + mct[t + 1])) < 1e-3, (
+                f"MC telescoping mismatch on game {gid} step {t}: {mct[t]} vs {imms[t+1] + mct[t+1]}"
+            )
+        if float(mct[-1]) == 0.0:
+            saw_zero_terminal_mc = True
+    assert saw_zero_terminal_mc, "Expected final top-out transition (mc_target == 0.0) in clean MC targets"
+
+    # Game-level split has zero overlap
+    splits = d2.split_harvest_by_game(payload, val_frac=0.2)
+    assert np.intersect1d(splits["train_gids"], splits["val_gids"]).size == 0
+    assert np.intersect1d(splits["train_b_idx"], splits["val_b_idx"]).size == 0
+    assert np.intersect1d(splits["train_d_idx"], splits["val_d_idx"]).size == 0
+
+    # H3 tie-averaging check: constant-zero model must NOT get fake 100% top1 on sorted candidates
+    zero_m = tp.build_tabula_rasa_model(
+        "s", max_lines=10, num_bins=32, start_level=19, fixed_level=True, value_mode="next_piece"
+    )
+    with torch.no_grad():
+        zero_m.head.base_logits.weight.zero_()
+        zero_m.head.delta_logits.weight.zero_()
+    val_z = d2.evaluate_validation(
+        zero_m, fe, payload, splits["val_b_idx"], splits["val_d_idx"],
+        max_lines=10, device=device, max_batch=512, use_bf16=False,
+    )
+    assert val_z["val_all_top1_pct"] < 80.0, f"Tie-breaking leaked sorted order: {val_z['val_all_top1_pct']}%"
+
+    with tempfile.TemporaryDirectory() as td:
+        h_path = Path(td) / "harvest.npz"
+        h2.save_harvest_atomic(h_path, payload, meta)
+        assert h_path.is_file() and h_path.with_suffix(".meta.json").is_file()
+
+        # Test all 4 combinations including multi-epoch V1_mc (max_steps=0) and V2_diff + mc_weight
+        last_ckpt_path: Path | None = None
+        for mode_name, mc_w, diff_w, epochs, max_steps in [
+            ("v1", 0.0, 0.0, 2, 0),
+            ("v1_mc", 0.25, 0.0, 2, 0),
+            ("v2_diff", 0.0, 2.0, 2, 0),
+            ("v2_diff_mc", 0.25, 2.0, 1, 2),
+        ]:
+            args = d2.build_arg_parser().parse_args([
+                "--run-name", f"smoke_{mode_name}",
+                "--harvest-path", str(h_path),
+                "--model-size", "s",
+                "--max-lines", "10",
+                "--num-bins", "32",
+                "--val-frac", "0.2",
+                "--epochs", str(epochs),
+                "--max-steps", str(max_steps),
+                "--batch-size", "25",
+                "--mc-weight", str(mc_w),
+                "--diff-weight", str(diff_w),
+                "--eval-games", "0",
+            ])
+            d2.validate_distill_args(args)
+            out_dir = Path(td) / mode_name
+            out_dir.mkdir(parents=True, exist_ok=True)
+            summary = d2.train_distill(payload, args, out_dir, device)
+            assert (out_dir / "latest.pt").is_file()
+            assert (out_dir / "distill_summary.json").is_file()
+            assert summary["completed_epochs"] == epochs, (
+                f"{mode_name}: completed {summary['completed_epochs']} != expected {epochs}"
+            )
+            assert np.isfinite(summary["history"][-1]["val"]["val_v7_mae"])
+            last_ckpt_path = out_dir / "latest.pt"
+
+        # Checkpoint round-trip compatibility with run_multi_arm.validate_init_ckpt_payload
+        assert last_ckpt_path is not None
+        ck_loaded = torch.load(last_ckpt_path, map_location="cpu", weights_only=False)
+        rma_args = rma.build_arg_parser().parse_args([
+            "--suite-name", "compat_check",
+            "--arms", "c0:0",
+            "--model-size", "s",
+            "--value-mode", "next_piece",
+            "--start-level", "19",
+            "--fixed-level",
+            "--max-lines", "10",
+            "--num-bins", "32",
+        ])
+        rma.validate_init_ckpt_payload("c0", 0, last_ckpt_path, ck_loaded, rma_args)
+
+
+def test_cli_validation_and_guards() -> None:
+    # --no-fixed-level works on both CLIs
+    a_h = h2.build_arg_parser().parse_args([
+        "--teacher-ckpt", "x.pt", "--teacher-model-size", "rc_m", "--out-path", "o.npz", "--no-fixed-level"
+    ])
+    assert a_h.fixed_level is False
+    a_d = d2.build_arg_parser().parse_args([
+        "--run-name", "r1", "--harvest-path", "h.npz", "--no-fixed-level"
+    ])
+    assert a_d.fixed_level is False
+
+    # NaN / batch_size < 4 rejected
+    bad_nan = d2.build_arg_parser().parse_args(["--run-name", "r1", "--harvest-path", "h.npz", "--diff-delta", "nan"])
+    try:
+        d2.validate_distill_args(bad_nan)
+        raise AssertionError("Expected ValueError for NaN diff-delta")
+    except ValueError:
+        pass
+
+    bad_bs = d2.build_arg_parser().parse_args(["--run-name", "r1", "--harvest-path", "h.npz", "--batch-size", "3"])
+    try:
+        d2.validate_distill_args(bad_bs)
+        raise AssertionError("Expected ValueError for batch_size < 4")
+    except ValueError:
+        pass
+
+    # Overwrite collision guard
+    with tempfile.TemporaryDirectory() as td:
+        out_dir = Path(td) / "run_a"
+        out_dir.mkdir()
+        ck_inside = out_dir / "best_ema.pt"
+        ck_inside.write_bytes(b"dummy")
+        try:
+            d2._check_no_overwrite_collision(out_dir, [ck_inside], overwrite=True)
+            raise AssertionError("Expected ValueError for overwrite collision")
+        except ValueError:
+            pass
+
+
+if __name__ == "__main__":
+    test_rc_l_build_and_forward()
+    test_7head_parity_and_danger_bursts()
+    test_harvest_mc_conservation_and_distill_modes()
+    test_cli_validation_and_guards()
+    print("test_distill_2ply PASSED")
