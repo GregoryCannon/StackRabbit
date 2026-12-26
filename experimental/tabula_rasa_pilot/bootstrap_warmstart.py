@@ -512,6 +512,10 @@ def evaluate_ood_probes(
     use_bf16: bool,
     value_mode: str,
     target_well: int,
+    probe_line: int | None = None,
+    fixed_level: bool = True,
+    base_lines: int = 0,
+    rem_horizon: int | None = None,
 ) -> dict[str, Any]:
     """Evaluates synthetic OOD height/hole monotonicity probes calibrated for target_well & level.
 
@@ -549,12 +553,16 @@ def evaluate_ood_probes(
     n_b = boards.shape[0]
     rows_rep = np.repeat(boards, tp.NUM_PIECES, axis=0)
     piece_rep = np.tile(np.arange(tp.NUM_PIECES, dtype=np.uint8), n_b)
-    lines_rep = np.full(n_b * tp.NUM_PIECES, min(20, max(0, max_lines - 1)), dtype=np.int32)
-    level_rep = np.full(n_b * tp.NUM_PIECES, start_level, dtype=np.int32)
+    eff_line = min(20, max(0, max_lines - 1)) if probe_line is None else int(probe_line)
+    if eff_line < 0 or eff_line >= max_lines:
+        raise ValueError(f"probe_line={eff_line} out of range [0, {max_lines - 1}]")
+    eff_level = tp.level_for_lines(start_level, bool(fixed_level), int(base_lines), eff_line)
+    lines_rep = np.full(n_b * tp.NUM_PIECES, eff_line, dtype=np.int32)
+    level_rep = np.full(n_b * tp.NUM_PIECES, eff_level, dtype=np.int32)
 
     vals = tp.infer_values(
         model, fe, rows_rep, piece_rep, lines_rep, level_rep,
-        max_lines, device, max_batch, use_bf16, value_mode=value_mode,
+        max_lines, device, max_batch, use_bf16, value_mode=value_mode, rem_horizon=rem_horizon,
     ).reshape(n_b, tp.NUM_PIECES).mean(axis=1)
     out: dict[str, Any] = {nm: round(float(v), 4) for nm, v in zip(names, vals)}
     out["hole_order_ok"] = bool(out["clean_H6"] > out["3hole_H6"])
@@ -1525,6 +1533,7 @@ def main() -> None:
             ema_model, fe, max_lines=args.max_lines, start_level=args.start_level,
             device=device, max_batch=args.max_infer_batch, use_bf16=bool(args.bf16),
             value_mode=args.value_mode, target_well=target_well,
+            fixed_level=bool(args.fixed_level),
         )
         print(
             f"[warmstart] arm={name} OOD(ema): empty={ood_ema['empty']:.2f} H6={ood_ema['clean_H6']:.2f} "

@@ -72,9 +72,19 @@ inline bool isSupportedStartLevel(int startLevel) noexcept {
   return startLevel == 18 || startLevel == 19 || startLevel == 29;
 }
 
-inline int levelForLines(int startLevel, bool fixedLevelMode, int lines) noexcept {
+inline bool isValidBaseLines(int startLevel, bool fixedLevelMode, int baseLines) noexcept {
+  if (baseLines == 0) {
+    return true;
+  }
+  return (startLevel == 19) && (!fixedLevelMode) && (baseLines == 130);
+}
+
+inline int levelForLines(int startLevel, bool fixedLevelMode, int baseLines, int lines) noexcept {
   if (fixedLevelMode) {
     return startLevel;
+  }
+  if (startLevel == 19 && baseLines == 130) {
+    return 19 + (lines / 10);
   }
   if (startLevel == 18) {
     return (lines < 130) ? 18 : (18 + (lines - 120) / 10);
@@ -87,6 +97,21 @@ inline int levelForLines(int startLevel, bool fixedLevelMode, int lines) noexcep
   }
   return startLevel;
 }
+
+inline bool isValidBoardRows(const uint16_t rows[das::BOARD_ROWS]) noexcept {
+  for (int r = 0; r < das::BOARD_ROWS; ++r) {
+    if (rows[r] >= das::FULL_ROW_MASK) {
+      return false;
+    }
+  }
+  return true;
+}
+
+struct StartPoolEntry {
+  uint16_t rows[das::BOARD_ROWS];
+  int32_t lines;
+  uint8_t prevPiece; // 0..6 for sampleNextPiece, or 0xFF for sampleOpeningPiece
+};
 
 inline das::Board20 buildZeroHoleBoardFromHeights(const std::array<int, das::BOARD_WIDTH> &h) noexcept {
   uint16_t rows[das::BOARD_ROWS] = {};
@@ -108,7 +133,7 @@ inline das::Board20 buildZeroHoleBoardFromHeights(const std::array<int, das::BOA
 //   - max(h_i) <= maxH (ample spawn/reachability clearance)
 //   - sum(h_i) % 2 == 0 (every tetromino adds 4 cells and every clear removes 10)
 inline das::Board20 sampleSeededZeroHoleBoard(das::Rng &rng, int maxH) noexcept {
-  const int safeMaxH = std::clamp(maxH, 2, 7);
+  const int safeMaxH = std::clamp(maxH, 2, 10);
   std::array<int, das::BOARD_WIDTH> h{};
   for (int attempt = 0; attempt < 8; ++attempt) {
     if ((rng.nextU64() & 1ULL) == 0ULL) {
@@ -170,9 +195,9 @@ inline das::Board20 sampleSeededZeroHoleBoard(das::Rng &rng, int maxH) noexcept 
 // Every target column w in 0..9 receives the exact same height/roughness distribution:
 //   - h[w] == 0 (unique open well)
 //   - h[c] in [1, safeMaxH] for all c != w (50% flat-ish around baseH, 50% smooth +-1 walk)
-//   - 0 holes, sum(h_i) % 2 == 0, all 7 pieces legally playable (safeMaxH <= 5 on Level 19).
+//   - 0 holes, sum(h_i) % 2 == 0, all 7 pieces legally playable (safeMaxH <= 6 on L19, <= 10 on L18).
 inline das::Board20 sampleTargetedWellBoard(das::Rng &rng, int targetWell, int maxH) noexcept {
-  const int safeMaxH = std::clamp(maxH, 2, 7);
+  const int safeMaxH = std::clamp(maxH, 2, 10);
   const int w = std::clamp(targetWell, 0, das::BOARD_WIDTH - 1);
   std::array<int, das::BOARD_WIDTH> h{};
 
@@ -275,8 +300,9 @@ struct GameState {
   int cleanWellCol[das::BOARD_WIDTH] = {};
   std::vector<CandEntry> cands;
 
-  void reset(int maxLines, int startLevel, bool fixedLevelMode, float seedFrac, int seedMaxH,
-             int targetWell, bool forceVanilla) noexcept {
+  void reset(int maxLines, int startLevel, bool fixedLevelMode, int baseLines, float seedFrac,
+             int seedMaxH, int targetWell, float poolFrac,
+             const std::vector<StartPoolEntry> &startPool, bool forceVanilla) noexcept {
     done = false;
     toppedOut = false;
     hitLineCap = false;
@@ -290,6 +316,37 @@ struct GameState {
     std::memset(cleanWellCol, 0, sizeof(cleanWellCol));
     cands.clear();
 
+    if ((!forceVanilla) && (poolFrac > 0.0F) && (!startPool.empty())
+        && (rng.nextUniform01() < poolFrac)) {
+      const int poolN = static_cast<int>(startPool.size());
+      for (int attempt = 0; attempt < 8; ++attempt) {
+        const auto &e = startPool[static_cast<size_t>(rng.nextInt(poolN))];
+        const das::Board20 candBoard = das::Board20::fromRows(e.rows);
+        const int candLv = levelForLines(startLevel, fixedLevelMode, baseLines, e.lines);
+        const int candPiece =
+            (e.prevPiece == 0xFFU)
+                ? rng.sampleOpeningPiece(das::RngMode::Nes)
+                : rng.sampleNextPiece(das::RngMode::Nes, static_cast<int>(e.prevPiece));
+        if (das::hasAnyLegalMove10Hz(candBoard, candPiece, das::getGravity20(candLv))) {
+          board = candBoard;
+          lines = e.lines;
+          level = candLv;
+          startLines = lines;
+          curPiece = candPiece;
+          wasSeeded = true;
+          return;
+        }
+      }
+      // Fallback to empty board if all 8 pool draws immediately spawn-died.
+      board = das::Board20::empty();
+      lines = 0;
+      level = levelForLines(startLevel, fixedLevelMode, baseLines, 0);
+      startLines = 0;
+      curPiece = rng.sampleOpeningPiece(das::RngMode::Nes);
+      wasSeeded = false;
+      return;
+    }
+
     const bool doSeed = (!forceVanilla) && (seedFrac > 0.0F) && (rng.nextUniform01() < seedFrac);
     wasSeeded = doSeed;
     if (doSeed) {
@@ -298,11 +355,11 @@ struct GameState {
       const int margin = (maxLines <= 40) ? 8 : 15;
       const int maxStartL = std::max(0, maxLines - margin);
       lines = (maxStartL > 0) ? rng.nextInt(maxStartL + 1) : 0;
-      level = levelForLines(startLevel, fixedLevelMode, lines);
+      level = levelForLines(startLevel, fixedLevelMode, baseLines, lines);
     } else {
       board = das::Board20::empty();
       lines = 0;
-      level = startLevel;
+      level = levelForLines(startLevel, fixedLevelMode, baseLines, 0);
     }
     startLines = lines;
     curPiece = rng.sampleOpeningPiece(das::RngMode::Nes);
@@ -315,33 +372,42 @@ struct SelfPlayEnv {
   int maxPieces = 2000;
   int startLevel = 18;
   bool fixedLevelMode = false;
+  int baseLines = 0;
   float seedFrac = 0.0F;
   int seedMaxH = 7;
   int targetWell = -1;
   float offTargetTetMult = 1.0F;
+  float poolFrac = 0.0F;
+  std::vector<StartPoolEntry> startPool;
   std::vector<GameState> games;
 
-  SelfPlayEnv(int nGames, int maxL, int maxP, int startLv, bool fixedLv, float sFrac, int sMaxH,
-              int tWell, float offTetMult, uint64_t seed)
+  SelfPlayEnv(int nGames, int maxL, int maxP, int startLv, bool fixedLv, int baseL, float sFrac,
+              int sMaxH, int tWell, float offTetMult, uint64_t seed)
       : numGames(nGames), maxLines(maxL), maxPieces(maxP), startLevel(startLv),
-        fixedLevelMode(fixedLv), seedFrac(sFrac), seedMaxH(sMaxH), targetWell(tWell),
-        offTargetTetMult(offTetMult), games(static_cast<size_t>(std::max(0, nGames))) {
+        fixedLevelMode(fixedLv), baseLines(baseL), seedFrac(sFrac), seedMaxH(sMaxH),
+        targetWell(tWell), offTargetTetMult(offTetMult),
+        games(static_cast<size_t>(std::max(0, nGames))) {
     for (auto &gs : games) {
       gs.cands.reserve(das::MAX_PLACEMENTS);
     }
     resetAll(seed, false);
   }
 
+  void seedGameRngs(int g, uint64_t seed) noexcept {
+    const uint64_t gSeed =
+        das::detail::splitmix64Mix(seed ^ (static_cast<uint64_t>(g + 1) * 0x9E3779B97F4A7C15ULL));
+    const uint64_t pSeed = das::detail::splitmix64Mix(
+        (seed ^ 0xD6E8FEB86659FD93ULL) + static_cast<uint64_t>(g + 1) * 0xBF58476D1CE4E5B9ULL);
+    auto &gs = games[static_cast<size_t>(g)];
+    gs.rng = das::Rng(gSeed == 0ULL ? 1ULL : gSeed);
+    gs.policyRng = das::Rng(pSeed == 0ULL ? 1ULL : pSeed);
+  }
+
   void resetAll(uint64_t seed, bool forceVanilla) {
     for (int g = 0; g < numGames; ++g) {
-      const uint64_t gSeed =
-          das::detail::splitmix64Mix(seed ^ (static_cast<uint64_t>(g + 1) * 0x9E3779B97F4A7C15ULL));
-      const uint64_t pSeed = das::detail::splitmix64Mix(
-          (seed ^ 0xD6E8FEB86659FD93ULL) + static_cast<uint64_t>(g + 1) * 0xBF58476D1CE4E5B9ULL);
-      auto &gs = games[static_cast<size_t>(g)];
-      gs.rng = das::Rng(gSeed == 0ULL ? 1ULL : gSeed);
-      gs.policyRng = das::Rng(pSeed == 0ULL ? 1ULL : pSeed);
-      gs.reset(maxLines, startLevel, fixedLevelMode, seedFrac, seedMaxH, targetWell, forceVanilla);
+      seedGameRngs(g, seed);
+      games[static_cast<size_t>(g)].reset(maxLines, startLevel, fixedLevelMode, baseLines, seedFrac,
+                                          seedMaxH, targetWell, poolFrac, startPool, forceVanilla);
     }
   }
 };
@@ -350,29 +416,38 @@ struct SelfPlayEnv {
 
 extern "C" {
 
-void *tr_env_create_ex(int num_games, int max_lines, int max_pieces, int start_level,
-                       int fixed_level_mode, float seed_frac, int seed_max_h, int target_well,
-                       float off_target_tet_mult, uint64_t seed) noexcept {
+void *tr_env_create_v2(int num_games, int max_lines, int max_pieces, int start_level,
+                       int fixed_level_mode, int base_lines, float seed_frac, int seed_max_h,
+                       int target_well, float off_target_tet_mult, uint64_t seed) noexcept {
+  const int maxAllowedH = (start_level >= 19) ? 6 : 10;
   if (num_games <= 0 || max_lines <= 0 || max_pieces <= 0
-      || !tr_pilot::isSupportedStartLevel(start_level) || !std::isfinite(seed_frac)
-      || seed_frac < 0.0F || seed_frac > 1.0F || seed_max_h < 2 || seed_max_h > 7
-      || target_well < -1 || target_well >= das::BOARD_WIDTH
+      || !tr_pilot::isSupportedStartLevel(start_level)
+      || !tr_pilot::isValidBaseLines(start_level, fixed_level_mode != 0, base_lines)
+      || !std::isfinite(seed_frac) || seed_frac < 0.0F || seed_frac > 1.0F || seed_max_h < 2
+      || seed_max_h > maxAllowedH || target_well < -1 || target_well >= das::BOARD_WIDTH
       || !std::isfinite(off_target_tet_mult) || off_target_tet_mult < 0.0F
       || off_target_tet_mult > 1.0F) {
     return nullptr;
   }
   try {
     return new tr_pilot::SelfPlayEnv(num_games, max_lines, max_pieces, start_level,
-                                     fixed_level_mode != 0, seed_frac, seed_max_h, target_well,
-                                     off_target_tet_mult, seed);
+                                     fixed_level_mode != 0, base_lines, seed_frac, seed_max_h,
+                                     target_well, off_target_tet_mult, seed);
   } catch (...) {
     return nullptr;
   }
 }
 
+void *tr_env_create_ex(int num_games, int max_lines, int max_pieces, int start_level,
+                       int fixed_level_mode, float seed_frac, int seed_max_h, int target_well,
+                       float off_target_tet_mult, uint64_t seed) noexcept {
+  return tr_env_create_v2(num_games, max_lines, max_pieces, start_level, fixed_level_mode, 0,
+                          seed_frac, seed_max_h, target_well, off_target_tet_mult, seed);
+}
+
 void *tr_env_create(int num_games, int max_lines, int max_pieces, float seed_frac,
                     uint64_t seed) noexcept {
-  return tr_env_create_ex(num_games, max_lines, max_pieces, 18, 0, seed_frac, 7, -1, 1.0F, seed);
+  return tr_env_create_v2(num_games, max_lines, max_pieces, 18, 0, 0, seed_frac, 7, -1, 1.0F, seed);
 }
 
 void tr_env_destroy(void *handle) noexcept {
@@ -384,6 +459,9 @@ int tr_env_set_seed_frac(void *handle, float seed_frac) noexcept {
     return -1;
   }
   auto *env = static_cast<tr_pilot::SelfPlayEnv *>(handle);
+  if (seed_frac > 0.0F && env->poolFrac > 0.0F) {
+    return -1; // Mutually exclusive with start-pool seeding
+  }
   env->seedFrac = seed_frac;
   return 0;
 }
@@ -397,10 +475,134 @@ int tr_env_set_scaffold(void *handle, float seed_frac, int target_well,
     return -1;
   }
   auto *env = static_cast<tr_pilot::SelfPlayEnv *>(handle);
+  if (seed_frac > 0.0F && env->poolFrac > 0.0F) {
+    return -1; // Mutually exclusive with start-pool seeding
+  }
   env->seedFrac = seed_frac;
   env->targetWell = target_well;
   env->offTargetTetMult = off_target_tet_mult;
   return 0;
+}
+
+int tr_env_set_start_pool(void *handle, float pool_frac, int pool_size, const uint16_t *pool_rows,
+                          const int32_t *pool_lines, const uint8_t *pool_prev_piece) noexcept {
+  if (handle == nullptr || !std::isfinite(pool_frac) || pool_frac < 0.0F || pool_frac > 1.0F
+      || pool_size < 0) {
+    return -1;
+  }
+  try {
+    auto *env = static_cast<tr_pilot::SelfPlayEnv *>(handle);
+    if (pool_frac == 0.0F) {
+      if (pool_size != 0 || pool_rows != nullptr || pool_lines != nullptr
+          || pool_prev_piece != nullptr) {
+        return -1;
+      }
+      env->poolFrac = 0.0F;
+      std::vector<tr_pilot::StartPoolEntry>().swap(env->startPool);
+      return 0;
+    }
+    if (env->seedFrac > 0.0F || pool_size <= 0 || pool_rows == nullptr || pool_lines == nullptr
+        || pool_prev_piece == nullptr) {
+      return -1;
+    }
+    std::vector<tr_pilot::StartPoolEntry> nextPool(static_cast<size_t>(pool_size));
+    for (int i = 0; i < pool_size; ++i) {
+      const uint16_t *r = pool_rows + static_cast<size_t>(i) * das::BOARD_ROWS;
+      const int32_t ln = pool_lines[i];
+      const uint8_t pp = pool_prev_piece[i];
+      if (ln < 0 || ln >= env->maxLines
+          || (pp >= das::NUM_PIECES && pp != 0xFFU) || !tr_pilot::isValidBoardRows(r)) {
+        return -1;
+      }
+      auto &e = nextPool[static_cast<size_t>(i)];
+      std::memcpy(e.rows, r, das::BOARD_ROWS * sizeof(uint16_t));
+      e.lines = ln;
+      e.prevPiece = pp;
+    }
+    env->startPool = std::move(nextPool);
+    env->poolFrac = pool_frac;
+    return 0;
+  } catch (...) {
+    return -1;
+  }
+}
+
+int tr_env_reset_from_boards(void *handle, int num_games, uint64_t seed, const uint16_t *in_rows,
+                             const int32_t *in_lines, const int32_t *in_level,
+                             const uint8_t *in_prev_piece,
+                             tr_pilot::EpisodeSummary *out_immediate_summaries) noexcept {
+  if (handle == nullptr || in_rows == nullptr || in_lines == nullptr || in_level == nullptr
+      || in_prev_piece == nullptr || out_immediate_summaries == nullptr) {
+    return -1;
+  }
+  try {
+    auto *env = static_cast<tr_pilot::SelfPlayEnv *>(handle);
+    if (num_games != env->numGames) {
+      return -1;
+    }
+    // Validate all inputs before mutating env state.
+    for (int g = 0; g < num_games; ++g) {
+      const uint16_t *r = in_rows + static_cast<size_t>(g) * das::BOARD_ROWS;
+      const int32_t ln = in_lines[g];
+      const int32_t lv = in_level[g];
+      const uint8_t pp = in_prev_piece[g];
+      if (ln < 0 || ln >= env->maxLines
+          || lv != tr_pilot::levelForLines(env->startLevel, env->fixedLevelMode, env->baseLines, ln)
+          || (pp >= das::NUM_PIECES && pp != 0xFFU) || !tr_pilot::isValidBoardRows(r)) {
+        return -1;
+      }
+    }
+
+    int numImmediateDone = 0;
+    for (int g = 0; g < num_games; ++g) {
+      env->seedGameRngs(g, seed);
+      auto &gs = env->games[static_cast<size_t>(g)];
+      gs.done = false;
+      gs.toppedOut = false;
+      gs.hitLineCap = false;
+      gs.score = 0;
+      gs.pieces = 0;
+      gs.singles = 0;
+      gs.doubles = 0;
+      gs.triples = 0;
+      gs.tetrises = 0;
+      std::memset(gs.tetrisWellCol, 0, sizeof(gs.tetrisWellCol));
+      std::memset(gs.cleanWellCol, 0, sizeof(gs.cleanWellCol));
+      gs.cands.clear();
+
+      gs.board = das::Board20::fromRows(in_rows + static_cast<size_t>(g) * das::BOARD_ROWS);
+      gs.lines = in_lines[g];
+      gs.startLines = in_lines[g];
+      gs.level = in_level[g];
+      gs.wasSeeded = true;
+      gs.curPiece = (in_prev_piece[g] == 0xFFU)
+                        ? gs.rng.sampleOpeningPiece(das::RngMode::Nes)
+                        : gs.rng.sampleNextPiece(das::RngMode::Nes, static_cast<int>(in_prev_piece[g]));
+      if (!das::hasAnyLegalMove10Hz(gs.board, gs.curPiece, das::getGravity20(gs.level))) {
+        gs.done = true;
+        gs.toppedOut = true;
+        tr_pilot::EpisodeSummary &sum = out_immediate_summaries[numImmediateDone++];
+        sum.gameIdx = g;
+        sum.score = 0;
+        sum.lines = gs.lines;
+        sum.pieces = 0;
+        sum.singles = 0;
+        sum.doubles = 0;
+        sum.triples = 0;
+        sum.tetrises = 0;
+        sum.startLines = gs.startLines;
+        sum.toppedOut = 1U;
+        sum.hitLineCap = 0U;
+        sum.wasSeeded = 1U;
+        sum.nextPiece = static_cast<uint8_t>(gs.curPiece);
+        std::memset(sum.tetrisWellCol, 0, sizeof(sum.tetrisWellCol));
+        std::memset(sum.cleanWellCol, 0, sizeof(sum.cleanWellCol));
+      }
+    }
+    return numImmediateDone;
+  } catch (...) {
+    return -1;
+  }
 }
 
 int tr_env_reset_all(void *handle, uint64_t seed, int force_vanilla) noexcept {
@@ -463,7 +665,8 @@ int tr_env_expand(void *handle, int max_cands, int32_t *out_offsets, uint16_t *o
         ce.nextLevel =
             env->fixedLevelMode
                 ? env->startLevel
-                : das::getLevelAfterLineClears20(gs.level, gs.lines, static_cast<int>(ce.lc));
+                : das::getLevelAfterLineClears20(gs.level, env->baseLines + gs.lines,
+                                                 static_cast<int>(ce.lc));
         ce.rawReward = static_cast<float>(das::nesRawScore(static_cast<int>(ce.lc), ce.nextLevel));
         ce.trainReward = ce.rawReward;
         // Only vertical I (piece 0, rot 1) clears 4 lines; its exact column is always p.x + 2.
@@ -703,8 +906,9 @@ int tr_env_step(void *handle, int num_games, const int32_t *chosen_local_idx, in
         std::memcpy(sum.cleanWellCol, gs.cleanWellCol, sizeof(sum.cleanWellCol));
 
         if (auto_reset != 0) {
-          gs.reset(env->maxLines, env->startLevel, env->fixedLevelMode, env->seedFrac,
-                   env->seedMaxH, env->targetWell, false);
+          gs.reset(env->maxLines, env->startLevel, env->fixedLevelMode, env->baseLines,
+                   env->seedFrac, env->seedMaxH, env->targetWell, env->poolFrac, env->startPool,
+                   false);
         }
       }
     }
@@ -807,7 +1011,7 @@ int tr_env_expand_2ply(void *handle, int num_pairs, const int32_t *pair_game_idx
           const int32_t level2 =
               env->fixedLevelMode
                   ? env->startLevel
-                  : das::getLevelAfterLineClears20(ce1.nextLevel, ce1.nextLines,
+                  : das::getLevelAfterLineClears20(ce1.nextLevel, env->baseLines + ce1.nextLines,
                                                    static_cast<int>(lc2));
           float reward2 = static_cast<float>(das::nesRawScore(static_cast<int>(lc2), level2));
           if (applyWellDiscount && lc2 == 4U) {
@@ -909,14 +1113,16 @@ int tr_env_reduce_2ply(int num_pairs, const uint8_t *pair_prev_piece, const floa
 // Expands all 7 possible next pieces for an arbitrary batch of non-terminal parent boards.
 // Used for arbitrary-depth (2-ply, 3-ply, 4-ply) runtime expectimax search; writes contiguous
 // children with out_slot_offsets of length (num_parents * 7 + 1).
-int tr_expand_boards_all7(int num_parents, const uint16_t *in_rows, const int32_t *in_lines,
-                          const int32_t *in_level, int max_lines, int start_level, int fixed_level,
-                          int max_cands_out, int32_t *out_slot_offsets, uint16_t *out_rows,
-                          uint8_t *out_piece, int32_t *out_lines, int32_t *out_level,
-                          float *out_reward, uint8_t *out_terminal, uint8_t *out_hit_cap) noexcept {
+int tr_expand_boards_all7_ex(int num_parents, const uint16_t *in_rows, const int32_t *in_lines,
+                             const int32_t *in_level, int max_lines, int start_level,
+                             int fixed_level, int base_lines, int max_cands_out,
+                             int32_t *out_slot_offsets, uint16_t *out_rows, uint8_t *out_piece,
+                             int32_t *out_lines, int32_t *out_level, float *out_reward,
+                             uint8_t *out_terminal, uint8_t *out_hit_cap) noexcept {
   if (num_parents < 0 || num_parents > (std::numeric_limits<int>::max() / das::NUM_PIECES)
       || max_lines <= 0 || max_cands_out < 0 || out_slot_offsets == nullptr
-      || !tr_pilot::isSupportedStartLevel(start_level)) {
+      || !tr_pilot::isSupportedStartLevel(start_level)
+      || !tr_pilot::isValidBaseLines(start_level, fixed_level != 0, base_lines)) {
     return -1;
   }
   if (num_parents == 0) {
@@ -960,7 +1166,8 @@ int tr_expand_boards_all7(int num_parents, const uint16_t *in_rows, const int32_
           const int32_t childLines = curLines + static_cast<int32_t>(lc);
           const int32_t childLevel =
               fixedMode ? start_level
-                        : das::getLevelAfterLineClears20(curLevel, curLines, static_cast<int>(lc));
+                        : das::getLevelAfterLineClears20(curLevel, base_lines + curLines,
+                                                         static_cast<int>(lc));
           const float reward = static_cast<float>(das::nesRawScore(static_cast<int>(lc), childLevel));
           const uint8_t hitCap = (childLines >= max_lines) ? 1U : 0U;
           const uint8_t term =
@@ -988,6 +1195,17 @@ int tr_expand_boards_all7(int num_parents, const uint16_t *in_rows, const int32_
   } catch (...) {
     return -1;
   }
+}
+
+int tr_expand_boards_all7(int num_parents, const uint16_t *in_rows, const int32_t *in_lines,
+                          const int32_t *in_level, int max_lines, int start_level, int fixed_level,
+                          int max_cands_out, int32_t *out_slot_offsets, uint16_t *out_rows,
+                          uint8_t *out_piece, int32_t *out_lines, int32_t *out_level,
+                          float *out_reward, uint8_t *out_terminal, uint8_t *out_hit_cap) noexcept {
+  return tr_expand_boards_all7_ex(num_parents, in_rows, in_lines, in_level, max_lines, start_level,
+                                  fixed_level, 0, max_cands_out, out_slot_offsets, out_rows,
+                                  out_piece, out_lines, out_level, out_reward, out_terminal,
+                                  out_hit_cap);
 }
 
 // Exact bit-identical deduplication over (rows[20], lines, level) for N-ply leaf inference.

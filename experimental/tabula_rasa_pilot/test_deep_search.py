@@ -261,9 +261,12 @@ def test_exact_analytic_3ply_constant_value() -> None:
             if len(beam) == 1:
                 best = float(np.max(sl))
             else:
-                idxs = np.arange(st, en) if (k_here <= 0 or (en - st) <= k_here) else (
-                    st + np.argpartition(sl, -k_here)[-k_here:]
-                )
+                if k_here <= 0 or (en - st) <= k_here:
+                    idxs = np.arange(st, en)
+                elif k_here == 1:
+                    idxs = np.array([st + int(np.argmax(sl))])
+                else:
+                    idxs = st + np.argpartition(sl, -k_here)[-k_here:]
                 vals = []
                 for idx_i in idxs:
                     if ct[idx_i] == 1:
@@ -282,8 +285,8 @@ def test_exact_analytic_3ply_constant_value() -> None:
     orig_infer_all7 = tp.infer_all7_values
     orig_infer_val = tp.infer_values
     try:
-        tp.infer_all7_values = lambda m, fe, rows, lines, level, ml, dev, mb, bf16: analytic_all7(rows, lines)
-        tp.infer_values = lambda m, fe, rows, piece, lines, level, ml, dev, mb, bf16, value_mode="next_piece": (
+        tp.infer_all7_values = lambda m, fe, rows, lines, level, ml, dev, mb, bf16, rem_horizon=None: analytic_all7(rows, lines)
+        tp.infer_values = lambda m, fe, rows, piece, lines, level, ml, dev, mb, bf16, value_mode="next_piece", rem_horizon=None: (
             analytic_v_exp(rows, piece, lines)
         )
         dm = DeterministicBoardModel()

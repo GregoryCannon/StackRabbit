@@ -116,6 +116,32 @@ def load_moves_lib() -> ctypes.CDLL:
     lib.nn_insp_board_stats.argtypes = [c_u16_p, c_i32_p, c_i32_p]
     lib.nn_insp_board_stats.restype = ctypes.c_int
 
+    lib.nn_insp_list_moves_ex.argtypes = [
+        c_u16_p,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_int,
+        c_u8_p,
+        c_i8_p,
+        c_i8_p,
+        c_u8_p,
+        c_i8_p,
+        c_u16_p,
+        c_u8_p,
+        c_i32_p,
+        c_i32_p,
+        c_f32_p,
+        c_u8_p,
+        c_u8_p,
+        c_u8_p,
+        c_u8_p,
+    ]
+    lib.nn_insp_list_moves_ex.restype = ctypes.c_int
+
     lib.nn_insp_list_moves.argtypes = [
         c_u16_p,
         ctypes.c_int,
@@ -184,6 +210,9 @@ class LoadedModel:
     max_lines: int
     start_level: int
     fixed_level: bool
+    base_lines: int
+    rem_horizon: int
+    seam_eval: tp.SeamPayoutEvaluator | None
     value_mode: str
     score_unit: float
     opt_steps: int
@@ -198,8 +227,11 @@ class LoadedModel:
             "params": self.params,
             "targetWell": self.target_well,
             "maxLines": self.max_lines,
+            "remHorizon": self.rem_horizon,
             "startLevel": self.start_level,
             "fixedLevel": self.fixed_level,
+            "baseLines": self.base_lines,
+            "seamCkpt": str(self.seam_eval.ckpt_path) if self.seam_eval is not None else "",
             "valueMode": self.value_mode,
             "scoreUnit": self.score_unit,
             "optSteps": self.opt_steps,
@@ -212,6 +244,8 @@ def load_checkpoint_model(
     short_label: str,
     ckpt_path: Path,
     device: torch.device,
+    fe: tp.BoardFeatureExtractor | None = None,
+    max_batch: int = 2048,
 ) -> LoadedModel:
     ckpt = torch.load(ckpt_path, map_location="cpu", weights_only=False)
     model_size = str(ckpt["model_size"])
@@ -219,10 +253,26 @@ def load_checkpoint_model(
     num_bins = int(ckpt["num_bins"])
     start_level = int(ckpt.get("start_level", 19))
     fixed_level = bool(ckpt.get("fixed_level", True))
-    value_mode = str(ckpt.get("value_mode", "next_piece"))
+    raw_bl = ckpt.get("base_lines", 0)
+    if raw_bl is None:
+        raise ValueError(f"Checkpoint {ckpt_path} has invalid base_lines=None")
+    base_lines = int(raw_bl)
+    rem_horizon = tp.resolve_rem_horizon(max_lines, ckpt.get("rem_horizon"))
+    value_mode = str(ckpt.get("value_mode", "prev_piece"))
     target_well = int(ckpt.get("target_well", -1))
-    score_unit = float(ckpt.get("score_unit", 24000.0 if start_level >= 19 else 22800.0))
+    score_unit = float(ckpt.get("score_unit", tp.score_unit_for_level(start_level)))
     opt_steps = int(ckpt.get("opt_steps", 0))
+
+    seam_eval: tp.SeamPayoutEvaluator | None = None
+    seam_max_teq = 0.0
+    seam_ckpt_str = str(ckpt.get("seam_ckpt") or "").strip()
+    if seam_ckpt_str:
+        seam_fe = fe if fe is not None else tp.BoardFeatureExtractor().to(device)
+        seam_eval = tp.SeamPayoutEvaluator(
+            Path(seam_ckpt_str), seam_fe, device, max_batch=max_batch, use_bf16=False
+        )
+        seam_eval.validate_caller_max_lines(max_lines)
+        seam_max_teq = seam_eval.seam_max_teq_in_units(score_unit)
 
     model = tp.build_tabula_rasa_model(
         model_size,
@@ -230,11 +280,14 @@ def load_checkpoint_model(
         num_bins,
         start_level=start_level,
         fixed_level=fixed_level,
+        base_lines=base_lines,
         value_mode=value_mode,
+        seam_max_teq=seam_max_teq,
     )
     sd = ckpt.get("ema_state_dict") or ckpt.get("state_dict")
     if sd is None:
         raise ValueError(f"Checkpoint {ckpt_path} has neither ema_state_dict nor state_dict")
+    tp.validate_hlgauss_edges_match(sd, float(model.head.v_min), float(model.head.v_max), str(ckpt_path))
     model.load_state_dict(sd, strict=True)
     model.to(device)
     model.eval()
@@ -250,6 +303,9 @@ def load_checkpoint_model(
         max_lines=max_lines,
         start_level=start_level,
         fixed_level=fixed_level,
+        base_lines=base_lines,
+        rem_horizon=rem_horizon,
+        seam_eval=seam_eval,
         value_mode=value_mode,
         score_unit=score_unit,
         opt_steps=opt_steps,
@@ -280,7 +336,9 @@ class NnInspectorEngine:
         for mid, label, short_label, path in self.model_specs:
             if not path.exists():
                 continue
-            lm = load_checkpoint_model(mid, label, short_label, path, self.device)
+            lm = load_checkpoint_model(
+                mid, label, short_label, path, self.device, fe=self.fe, max_batch=self.max_batch
+            )
             loaded[mid] = lm
             order.append(mid)
         if not loaded:
@@ -320,6 +378,7 @@ class NnInspectorEngine:
         level: int,
         max_lines: int,
         fixed_level: bool,
+        base_lines: int = 0,
     ) -> dict[str, np.ndarray]:
         cap = tp.MAX_PLACEMENTS
         out_rot = np.empty(cap, dtype=np.uint8)
@@ -338,13 +397,14 @@ class NnInspectorEngine:
         out_hit_cap = np.empty(cap, dtype=np.uint8)
 
         n = int(
-            self.moves_lib.nn_insp_list_moves(
+            self.moves_lib.nn_insp_list_moves_ex(
                 rows.ctypes.data_as(ctypes.POINTER(ctypes.c_uint16)),
                 int(piece),
                 int(lines),
                 int(level),
                 int(max_lines),
                 1 if fixed_level else 0,
+                int(base_lines),
                 cap,
                 out_rot.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
                 out_x.ctypes.data_as(ctypes.POINTER(ctypes.c_int8)),
@@ -363,7 +423,7 @@ class NnInspectorEngine:
             )
         )
         if n < 0:
-            raise RuntimeError(f"nn_insp_list_moves failed (rc={n})")
+            raise RuntimeError(f"nn_insp_list_moves_ex failed (rc={n})")
         return {
             "count": n,
             "rot": out_rot[:n],
@@ -399,6 +459,7 @@ class NnInspectorEngine:
             self.device,
             self.max_batch,
             use_bf16=False,
+            rem_horizon=lm.rem_horizon,
         )[0]
         return np.clip(all7, np.float32(0.0), np.float32(lm.model.head.v_max))
 
@@ -433,6 +494,8 @@ class NnInspectorEngine:
             value_mode=lm.value_mode,
             dedup=True,
             ply_idx=0,
+            seam_eval=lm.seam_eval,
+            rem_horizon=lm.rem_horizon,
         )
         if search_mode == "1ply" or n == 1:
             return q1, q1, False, False
@@ -477,6 +540,9 @@ class NnInspectorEngine:
                 value_mode=lm.value_mode,
                 dedup=True,
                 max_parents_chunk=512,
+                base_lines=lm.base_lines,
+                seam_eval=lm.seam_eval,
+                rem_horizon=lm.rem_horizon,
             )
             q2[nt_cands] = q2_nt
 
@@ -513,6 +579,9 @@ class NnInspectorEngine:
                 value_mode=lm.value_mode,
                 dedup=True,
                 max_parents_chunk=256,
+                base_lines=lm.base_lines,
+                seam_eval=lm.seam_eval,
+                rem_horizon=lm.rem_horizon,
             )
             q3[nt_top2] = q3_nt
         return q3, q1, True, True
@@ -631,7 +700,7 @@ class NnInspectorEngine:
             lm_a = self.get_model(model_id)
             lm_b = None if fast else self.get_compare_model(compare_id)
             max_h, holes = self.board_stats(rows)
-            mv = self.list_moves(rows, piece, lines, level, lm_a.max_lines, lm_a.fixed_level)
+            mv = self.list_moves(rows, piece, lines, level, lm_a.max_lines, lm_a.fixed_level, lm_a.base_lines)
             q_a, q1_a, used_p2, used_p3 = self.eval_moves_for_model(lm_a, mv, search_mode)
             best_a = self._best_idx(q_a, q1_a)
             best_a1 = self._best_idx(q1_a, q1_a)
@@ -640,8 +709,20 @@ class NnInspectorEngine:
             q1_b: np.ndarray | None = None
             best_b = -1
             if lm_b is not None and mv["count"] > 0:
-                q_b, q1_b, _, _ = self.eval_moves_for_model(lm_b, mv, search_mode)
-                best_b = self._best_idx(q_b, q1_b)
+                if (lm_b.max_lines, lm_b.fixed_level, lm_b.base_lines) != (
+                    lm_a.max_lines,
+                    lm_a.fixed_level,
+                    lm_a.base_lines,
+                ):
+                    if lines < lm_b.max_lines:
+                        mv_b = self.list_moves(
+                            rows, piece, lines, level, lm_b.max_lines, lm_b.fixed_level, lm_b.base_lines
+                        )
+                        q_b, q1_b, _, _ = self.eval_moves_for_model(lm_b, mv_b, search_mode)
+                        best_b = self._best_idx(q_b, q1_b)
+                else:
+                    q_b, q1_b, _, _ = self.eval_moves_for_model(lm_b, mv, search_mode)
+                    best_b = self._best_idx(q_b, q1_b)
 
         moves_out: list[dict[str, Any]] = []
         n = int(mv["count"])
@@ -749,7 +830,13 @@ class NnInspectorEngine:
 
             for step in range(max_steps):
                 mv = self.list_moves(
-                    cur_rows, cur_piece, cur_lines, cur_level, lm_a.max_lines, lm_a.fixed_level
+                    cur_rows,
+                    cur_piece,
+                    cur_lines,
+                    cur_level,
+                    lm_a.max_lines,
+                    lm_a.fixed_level,
+                    lm_a.base_lines,
                 )
                 if mv["count"] == 0:
                     break
@@ -766,7 +853,25 @@ class NnInspectorEngine:
                             break
                     else:
                         assert lm_b is not None
-                        q_b, q1_b, _, _ = self.eval_moves_for_model(lm_b, mv, search_mode)
+                        if (lm_b.max_lines, lm_b.fixed_level, lm_b.base_lines) != (
+                            lm_a.max_lines,
+                            lm_a.fixed_level,
+                            lm_a.base_lines,
+                        ):
+                            if cur_lines >= lm_b.max_lines:
+                                break
+                            mv_b = self.list_moves(
+                                cur_rows,
+                                cur_piece,
+                                cur_lines,
+                                cur_level,
+                                lm_b.max_lines,
+                                lm_b.fixed_level,
+                                lm_b.base_lines,
+                            )
+                            q_b, q1_b, _, _ = self.eval_moves_for_model(lm_b, mv_b, search_mode)
+                        else:
+                            q_b, q1_b, _, _ = self.eval_moves_for_model(lm_b, mv, search_mode)
                         best_b = self._best_idx(q_b, q1_b)
                         if best_a != best_b:
                             found = True

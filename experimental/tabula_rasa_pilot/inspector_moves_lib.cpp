@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 
 namespace {
 
@@ -66,16 +67,18 @@ int nn_insp_board_stats(const uint16_t *rows, int32_t *out_max_h, int32_t *out_h
   return 0;
 }
 
-int nn_insp_list_moves(const uint16_t *rows, int piece, int lines, int level, int max_lines,
-                       int fixed_level, int max_out, uint8_t *out_rot, int8_t *out_x,
-                       int8_t *out_y, uint8_t *out_tuck, int8_t *out_cells,
-                       uint16_t *out_after_rows, uint8_t *out_lc, int32_t *out_next_lines,
-                       int32_t *out_next_level, float *out_reward, uint8_t *out_after_max_h,
-                       uint8_t *out_after_holes, uint8_t *out_terminal,
-                       uint8_t *out_hit_line_cap) noexcept {
+int nn_insp_list_moves_ex(const uint16_t *rows, int piece, int lines, int level, int max_lines,
+                          int fixed_level, int base_lines, int max_out, uint8_t *out_rot,
+                          int8_t *out_x, int8_t *out_y, uint8_t *out_tuck, int8_t *out_cells,
+                          uint16_t *out_after_rows, uint8_t *out_lc, int32_t *out_next_lines,
+                          int32_t *out_next_level, float *out_reward, uint8_t *out_after_max_h,
+                          uint8_t *out_after_holes, uint8_t *out_terminal,
+                          uint8_t *out_hit_line_cap) noexcept {
+  const bool validBase = (base_lines == 0) || (fixed_level == 0 && base_lines == 130);
   if (rows == nullptr || piece < 0 || piece >= das::NUM_PIECES || lines < 0 || level < 0
-      || max_lines <= 0 || max_out <= 0 || out_rot == nullptr || out_x == nullptr
-      || out_y == nullptr || out_tuck == nullptr || out_cells == nullptr
+      || max_lines <= 0 || !validBase || lines > (std::numeric_limits<int>::max() - base_lines)
+      || max_out <= 0 || out_rot == nullptr
+      || out_x == nullptr || out_y == nullptr || out_tuck == nullptr || out_cells == nullptr
       || out_after_rows == nullptr || out_lc == nullptr || out_next_lines == nullptr
       || out_next_level == nullptr || out_reward == nullptr || out_after_max_h == nullptr
       || out_after_holes == nullptr || out_terminal == nullptr || out_hit_line_cap == nullptr) {
@@ -95,7 +98,7 @@ int nn_insp_list_moves(const uint16_t *rows, int piece, int lines, int level, in
     const uint8_t lc = das::applyPlacement20(board, piece, p.rot, p.x, p.y, dstRows);
     const int32_t nextLines = lines + static_cast<int32_t>(lc);
     const int32_t nextLevel =
-        (fixed_level != 0) ? level : das::getLevelAfterLineClears20(level, lines, lc);
+        (fixed_level != 0) ? level : das::getLevelAfterLineClears20(level, base_lines + lines, lc);
     const float rawReward = static_cast<float>(das::nesRawScore(static_cast<int>(lc), nextLevel));
     const das::Board20 afterB = das::Board20::fromRows(dstRows);
     const int afterMaxH = std::clamp(das::BOARD_ROWS - static_cast<int>(afterB.topNonEmptyRow), 0,
@@ -126,6 +129,19 @@ int nn_insp_list_moves(const uint16_t *rows, int piece, int lines, int level, in
   }
 
   return count;
+}
+
+int nn_insp_list_moves(const uint16_t *rows, int piece, int lines, int level, int max_lines,
+                       int fixed_level, int max_out, uint8_t *out_rot, int8_t *out_x,
+                       int8_t *out_y, uint8_t *out_tuck, int8_t *out_cells,
+                       uint16_t *out_after_rows, uint8_t *out_lc, int32_t *out_next_lines,
+                       int32_t *out_next_level, float *out_reward, uint8_t *out_after_max_h,
+                       uint8_t *out_after_holes, uint8_t *out_terminal,
+                       uint8_t *out_hit_line_cap) noexcept {
+  return nn_insp_list_moves_ex(rows, piece, lines, level, max_lines, fixed_level, 0, max_out,
+                               out_rot, out_x, out_y, out_tuck, out_cells, out_after_rows, out_lc,
+                               out_next_lines, out_next_level, out_reward, out_after_max_h,
+                               out_after_holes, out_terminal, out_hit_line_cap);
 }
 
 } // extern "C"

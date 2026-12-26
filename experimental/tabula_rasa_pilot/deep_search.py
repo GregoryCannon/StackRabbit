@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """General batched N-ply runtime expectimax search (Full 2-ply, Pruned 3-ply, Pruned 4-ply).
 
-Built on C++ `tr_expand_boards_all7`, `tr_dedup_boards`, and `tr_env_reduce_2ply` with
+Built on C++ `tr_expand_boards_all7_ex`, `tr_dedup_boards`, and `tr_env_reduce_2ply` with
 bit-exact `(rows[20], lines, level)` deduplication before MPS inference.
 """
 
@@ -27,6 +27,27 @@ def bind_deep_search_lib(lib: ctypes.CDLL) -> ctypes.CDLL:
     c_u16_p = ctypes.POINTER(ctypes.c_uint16)
     c_u8_p = ctypes.POINTER(ctypes.c_uint8)
     c_f32_p = ctypes.POINTER(ctypes.c_float)
+
+    lib.tr_expand_boards_all7_ex.argtypes = [
+        ctypes.c_int,
+        c_u16_p,
+        c_i32_p,
+        c_i32_p,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_int,
+        c_i32_p,
+        c_u16_p,
+        c_u8_p,
+        c_i32_p,
+        c_i32_p,
+        c_f32_p,
+        c_u8_p,
+        c_u8_p,
+    ]
+    lib.tr_expand_boards_all7_ex.restype = ctypes.c_int
 
     lib.tr_expand_boards_all7.argtypes = [
         ctypes.c_int,
@@ -134,9 +155,17 @@ def _expand_boards_all7_np(
     max_lines: int,
     start_level: int,
     fixed_level: bool,
+    base_lines: int = 0,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-    """Calls C++ tr_expand_boards_all7 on contiguous parent arrays."""
+    """Calls C++ tr_expand_boards_all7_ex on contiguous parent arrays."""
+    tp.validate_base_lines(int(start_level), bool(fixed_level), int(base_lines))
+    if lines.ndim != 1:
+        raise ValueError(f"lines must be 1D, got shape {lines.shape}")
     num_p = int(lines.shape[0])
+    if rows.ndim != 2 or rows.shape != (num_p, tp.BOARD_ROWS):
+        raise ValueError(f"rows shape {rows.shape} != ({num_p}, {tp.BOARD_ROWS})")
+    if level.shape != (num_p,):
+        raise ValueError(f"level shape {level.shape} != ({num_p},)")
     slot_off = np.empty(num_p * tp.NUM_PIECES + 1, dtype=np.int32)
     if num_p == 0:
         slot_off[0] = 0
@@ -156,7 +185,7 @@ def _expand_boards_all7_np(
     level_c = np.ascontiguousarray(level, dtype=np.int32)
     max_out = num_p * tp.NUM_PIECES * tp.MAX_PLACEMENTS
     if max_out > 0x7FFFFFFF:
-        raise ValueError(f"tr_expand_boards_all7 max_out={max_out} exceeds int32 max (chunk parents smaller)")
+        raise ValueError(f"tr_expand_boards_all7_ex max_out={max_out} exceeds int32 max (chunk parents smaller)")
 
     out_rows = np.empty((max_out, tp.BOARD_ROWS), dtype=np.uint16)
     out_piece = np.empty(max_out, dtype=np.uint8)
@@ -167,7 +196,7 @@ def _expand_boards_all7_np(
     out_hit = np.empty(max_out, dtype=np.uint8)
 
     n_out = int(
-        lib.tr_expand_boards_all7(
+        lib.tr_expand_boards_all7_ex(
             num_p,
             rows_c.ctypes.data_as(ctypes.POINTER(ctypes.c_uint16)),
             lines_c.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
@@ -175,6 +204,7 @@ def _expand_boards_all7_np(
             int(max_lines),
             int(start_level),
             1 if fixed_level else 0,
+            int(base_lines),
             int(max_out),
             slot_off.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
             out_rows.ctypes.data_as(ctypes.POINTER(ctypes.c_uint16)),
@@ -187,7 +217,9 @@ def _expand_boards_all7_np(
         )
     )
     if n_out < 0:
-        raise RuntimeError(f"tr_expand_boards_all7 failed (num_p={num_p}, max_out={max_out})")
+        raise RuntimeError(
+            f"tr_expand_boards_all7_ex failed (num_p={num_p}, max_out={max_out}, base_lines={base_lines})"
+        )
     return (
         slot_off,
         out_rows[:n_out],
@@ -253,6 +285,9 @@ def eval_candidates_q_dedup(
     dedup: bool,
     stats: SearchStats | None = None,
     ply_idx: int = 0,
+    seam_eval: tp.SeamPayoutEvaluator | None = None,
+    rem_horizon: int | None = None,
+    seam_payout_out: np.ndarray | None = None,
 ) -> np.ndarray:
     """Computes Q = reward/score_unit + V_cont using bit-exact (rows, lines, level) dedup."""
     if value_mode not in tp.VALID_VALUE_MODES:
@@ -265,6 +300,17 @@ def eval_candidates_q_dedup(
     dead_mask = (terminal == 1) & (hit_cap == 0)
     if np.any(dead_mask):
         v_cont[dead_mask] = tp.DEAD_SPAWN_TIEBREAK
+    if seam_payout_out is not None:
+        seam_payout_out.fill(0.0)
+    if seam_eval is not None:
+        cap_idx = np.flatnonzero((terminal == 1) & (hit_cap == 1))
+        if cap_idx.size > 0:
+            sp = seam_eval.eval_handoffs(
+                rows[cap_idx], piece[cap_idx], lines[cap_idx], max_lines, score_unit
+            )
+            v_cont[cap_idx] = sp
+            if seam_payout_out is not None:
+                seam_payout_out[cap_idx] = sp
 
     nt = np.flatnonzero(terminal == 0)
     raw_n = int(nt.size)
@@ -297,6 +343,7 @@ def eval_candidates_q_dedup(
                 u_rows, u_lines, u_level = nt_rows[u_sel], nt_lines[u_sel], nt_level[u_sel]
             all7_u = tp.infer_all7_values(
                 model, fe, u_rows, u_lines, u_level, max_lines, device, max_batch, use_bf16,
+                rem_horizon=rem_horizon,
             )
             all7_u = np.clip(all7_u, np.float32(0.0), v_max_f)
             if value_mode == "next_piece":
@@ -309,6 +356,7 @@ def eval_candidates_q_dedup(
             raw_v = tp.infer_values(
                 model, fe, nt_rows, nt_piece, nt_lines, nt_level,
                 max_lines, device, max_batch, use_bf16, value_mode=value_mode,
+                rem_horizon=rem_horizon,
             )
             v_cont[nt] = np.clip(raw_v, np.float32(0.0), v_max_f)
             uniq_n = raw_n
@@ -379,6 +427,9 @@ def eval_subtree_expectimax(
     dedup: bool,
     max_parents_chunk: int,
     stats: SearchStats | None = None,
+    base_lines: int = 0,
+    seam_eval: tp.SeamPayoutEvaluator | None = None,
+    rem_horizon: int | None = None,
 ) -> np.ndarray:
     """Recursively evaluates exact NES expectimax over `len(beam_widths)` deeper plies.
 
@@ -406,6 +457,7 @@ def eval_subtree_expectimax(
             max_lines=max_lines,
             start_level=start_level,
             fixed_level=fixed_level,
+            base_lines=base_lines,
         )
         if (not is_leaf_ply) and k_here <= 0:
             # No pruning at this ply: skip wasted 1-ply NN pass since every non-terminal child
@@ -414,11 +466,18 @@ def eval_subtree_expectimax(
             dead_c = (c_term == 1) & (c_hit == 0)
             if np.any(dead_c):
                 q_child[dead_c] += np.float32(tp.DEAD_SPAWN_TIEBREAK)
+            if seam_eval is not None:
+                cap_c = np.flatnonzero((c_term == 1) & (c_hit == 1))
+                if cap_c.size > 0:
+                    q_child[cap_c] += seam_eval.eval_handoffs(
+                        c_rows[cap_c], c_piece[cap_c], c_lines[cap_c], max_lines, score_unit
+                    )
         else:
             q_child = eval_candidates_q_dedup(
                 lib, model, fe, c_rows, c_piece, c_lines, c_level, c_rew, c_term, c_hit,
                 max_lines=max_lines, score_unit=score_unit, device=device, max_batch=max_batch,
                 use_bf16=use_bf16, value_mode=value_mode, dedup=dedup, stats=stats, ply_idx=ply_idx,
+                seam_eval=seam_eval, rem_horizon=rem_horizon,
             )
 
         if is_leaf_ply:
@@ -463,6 +522,9 @@ def eval_subtree_expectimax(
                     dedup=dedup,
                     max_parents_chunk=max_parents_chunk,
                     stats=stats,
+                    base_lines=base_lines,
+                    seam_eval=seam_eval,
+                    rem_horizon=rem_horizon,
                 )
                 q_kept[nt_local] = q_backed
 
@@ -490,6 +552,9 @@ def compute_deep_search_q_values(
     use_bf16: bool,
     value_mode: str,
     stats: SearchStats | None = None,
+    base_lines: int | None = None,
+    seam_eval: tp.SeamPayoutEvaluator | None = None,
+    rem_horizon: int | None = None,
 ) -> np.ndarray:
     """Computes candidate Q-values for active games in `env` under `DeepSearchConfig`.
 
@@ -499,6 +564,11 @@ def compute_deep_search_q_values(
     """
     bind_deep_search_lib(lib)
     cfg.validate()
+    eff_base_lines = int(env.base_lines) if base_lines is None else int(base_lines)
+    if eff_base_lines != int(env.base_lines):
+        raise ValueError(
+            f"compute_deep_search_q_values base_lines={eff_base_lines} != env.base_lines={env.base_lines}"
+        )
     if value_mode not in tp.VALID_VALUE_MODES:
         raise ValueError(f"Unsupported value_mode={value_mode!r} (expected one of {tp.VALID_VALUE_MODES})")
     if total == 0:
@@ -529,11 +599,17 @@ def compute_deep_search_q_values(
         # Gather all ply-1 candidates belonging to multi-move games
         cand_idx_list = [np.arange(int(env.offsets[g]), int(env.offsets[g + 1]), dtype=np.int32) for g in act_games]
         all_c = np.concatenate(cand_idx_list, axis=0)
-        # Terminal ply-1 moves keep exact terminal Q (hitCap -> r1, deadSpawn -> r1 + tiebreak)
+        # Terminal ply-1 moves keep exact terminal Q (hitCap -> r1 + seam, deadSpawn -> r1 + tiebreak)
         t_mask = term1[all_c] == 1
         if np.any(t_mask):
             tc = all_c[t_mask]
             q_out[tc] = r1_teq[tc] + np.where(hit1[tc] == 0, np.float32(tp.DEAD_SPAWN_TIEBREAK), np.float32(0.0))
+            if seam_eval is not None:
+                tc_cap = tc[hit1[tc] == 1]
+                if tc_cap.size > 0:
+                    q_out[tc_cap] += seam_eval.eval_handoffs(
+                        env.rows[tc_cap], env.piece[tc_cap], env.lines[tc_cap], max_lines, score_unit
+                    )
 
         nt_c = all_c[~t_mask]
         if nt_c.size > 0:
@@ -545,7 +621,8 @@ def compute_deep_search_q_values(
                 max_lines=max_lines, start_level=start_level, fixed_level=fixed_level,
                 score_unit=score_unit, device=device, max_batch=max_batch, use_bf16=use_bf16,
                 value_mode=value_mode, dedup=cfg.dedup, max_parents_chunk=cfg.max_parents_chunk,
-                stats=stats,
+                stats=stats, base_lines=eff_base_lines,
+                seam_eval=seam_eval, rem_horizon=rem_horizon,
             )
             q_out[nt_c] = q2_nt
         return q_out
@@ -557,6 +634,7 @@ def compute_deep_search_q_values(
         env.reward[:total], env.terminal[:total], env.hit_line_cap[:total],
         max_lines=max_lines, score_unit=score_unit, device=device, max_batch=max_batch,
         use_bf16=use_bf16, value_mode=value_mode, dedup=cfg.dedup, stats=stats, ply_idx=0,
+        seam_eval=seam_eval, rem_horizon=rem_horizon,
     )
     if cfg.depth == 1 or act_games.size == 0:
         return q1
@@ -602,7 +680,8 @@ def compute_deep_search_q_values(
                 max_lines=max_lines, start_level=start_level, fixed_level=fixed_level,
                 score_unit=score_unit, device=device, max_batch=max_batch, use_bf16=use_bf16,
                 value_mode=value_mode, dedup=cfg.dedup, max_parents_chunk=cfg.max_parents_chunk,
-                stats=stats,
+                stats=stats, base_lines=eff_base_lines,
+                seam_eval=seam_eval, rem_horizon=rem_horizon,
             )
             q_out[nt_arr] = q2_nt
         return q_out
@@ -632,11 +711,13 @@ def compute_deep_search_q_values(
             max_lines=max_lines,
             start_level=start_level,
             fixed_level=fixed_level,
+            base_lines=eff_base_lines,
         )
         q2_leaf_c = eval_candidates_q_dedup(
             lib, model, fe, r2_c, p2_c, l2_c, lv2_c, rw2_c, t2_c, hc2_c,
             max_lines=max_lines, score_unit=score_unit, device=device, max_batch=max_batch,
             use_bf16=use_bf16, value_mode=value_mode, dedup=cfg.dedup, stats=stats, ply_idx=1,
+            seam_eval=seam_eval, rem_horizon=rem_horizon,
         )
         q2_nt[cs:ce] = _reduce_expectimax_np(lib, env.piece[sub_nt], r1_teq[sub_nt], slot_c, q2_leaf_c)
         k_off_c, k_idx_c = _prune_slots_top_k(slot_c, q2_leaf_c, cfg.k2)
@@ -780,7 +861,8 @@ def compute_deep_search_q_values(
                 max_lines=max_lines, start_level=start_level, fixed_level=fixed_level,
                 score_unit=score_unit, device=device, max_batch=max_batch, use_bf16=use_bf16,
                 value_mode=value_mode, dedup=cfg.dedup, max_parents_chunk=cfg.max_parents_chunk,
-                stats=stats,
+                stats=stats, base_lines=eff_base_lines,
+                seam_eval=seam_eval, rem_horizon=rem_horizon,
             )
             q_kept_p2[nt_p2_local] = q_p2_backed
 
@@ -804,19 +886,31 @@ def run_deep_eval(
     eval_max_pieces: int = 800,
     start_level: int = 19,
     fixed_level: bool = True,
+    base_lines: int = 0,
     value_mode: str = "next_piece",
     device: torch.device,
     max_batch: int = 6144,
     use_bf16: bool = False,
     return_per_game_scores: bool = True,
     progress_interval_sec: float = 60.0,
+    init_boards: tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray] | None = None,
+    seam_eval: tp.SeamPayoutEvaluator | None = None,
+    rem_horizon: int | None = None,
 ) -> dict[str, Any]:
-    """Runs exact paired greedy evaluation under `DeepSearchConfig`."""
+    """Runs exact paired greedy evaluation under `DeepSearchConfig`.
+
+    Optional `init_boards=(rows, lines, level, prev_piece)` starts each game from a supplied board
+    instead of empty board at line 0 (including faithfully recording immediate spawn top-outs).
+    """
     bind_deep_search_lib(lib)
+    if seam_eval is not None:
+        seam_eval.validate_caller_max_lines(max_lines)
+    eff_rem_horizon = tp.resolve_rem_horizon(max_lines, rem_horizon)
     score_unit = tp.score_unit_for_level(start_level)
     zero_t = np.zeros(num_games, dtype=np.float32)
     stats = SearchStats()
     completed: list[tp.EpisodeSummary] = []
+    seam_pts_by_game = np.zeros(num_games, dtype=np.float64)
 
     model.eval()
     t0 = time.time()
@@ -824,19 +918,41 @@ def run_deep_eval(
     step_idx = 0
     with tp.CppBatchEnv(
         lib, num_games, max_lines, eval_max_pieces, seed_frac=0.0, seed=seed,
-        start_level=start_level, fixed_level=fixed_level,
+        start_level=start_level, fixed_level=fixed_level, base_lines=base_lines,
     ) as env:
+        if init_boards is not None:
+            in_rows, in_lines, in_level, in_prev = init_boards
+            n_imm = env.reset_from_boards(seed, in_rows, in_lines, in_level, in_prev)
+            for i in range(n_imm):
+                cs = tp.EpisodeSummary()
+                ctypes.memmove(ctypes.byref(cs), ctypes.byref(env.summaries[i]), ctypes.sizeof(tp.EpisodeSummary))
+                completed.append(cs)
         while len(completed) < num_games:
             total = env.expand()
             if total == 0:
                 break
+            offs = env.offsets.copy()
+            cap = env.hit_line_cap[:total].copy() if seam_eval is not None else None
             q_vals = compute_deep_search_q_values(
                 lib, env, total, model, fe, cfg,
                 max_lines=max_lines, start_level=start_level, fixed_level=fixed_level,
                 score_unit=score_unit, device=device, max_batch=max_batch, use_bf16=use_bf16,
-                value_mode=value_mode, stats=stats,
+                value_mode=value_mode, stats=stats, base_lines=base_lines,
+                seam_eval=seam_eval, rem_horizon=eff_rem_horizon,
             )
             chosen, _ = env.select_boltzmann(q_vals, zero_t, 0.03, 0.40, top_k=5)
+            if seam_eval is not None:
+                assert cap is not None
+                act = np.flatnonzero(offs[1:] > offs[:-1])
+                gidx = offs[act] + chosen[act]
+                cap_hits = np.flatnonzero(cap[gidx] == 1)
+                if cap_hits.size > 0:
+                    c_idx = gidx[cap_hits]
+                    s_teq = seam_eval.eval_handoffs(
+                        env.rows[c_idx], env.piece[c_idx], env.lines[c_idx], max_lines, score_unit
+                    )
+                    for k_i, j_i in enumerate(cap_hits):
+                        seam_pts_by_game[int(act[j_i])] = float(s_teq[k_i]) * float(score_unit)
             n_done = env.step(chosen, auto_reset=False)
             for i in range(n_done):
                 cs = tp.EpisodeSummary()
@@ -895,6 +1011,16 @@ def run_deep_eval(
         "ply_raw": list(stats.ply_raw),
         "ply_uniq": list(stats.ply_uniq),
     }
+    if seam_eval is not None:
+        surv_mask = np.array([bool(s.hitLineCap) for s in completed], dtype=bool)
+        full_proxy = scores + np.where(surv_mask, seam_pts_by_game, 0.0)
+        res["mean_seam_pts_cond"] = float(seam_pts_by_game[surv_mask].mean()) if np.any(surv_mask) else 0.0
+        res["mean_full_proxy"] = float(full_proxy.mean())
+        res["se_full_proxy"] = float(full_proxy.std(ddof=1) / math.sqrt(len(full_proxy))) if len(full_proxy) > 1 else 0.0
+        res["median_full_proxy"] = float(np.median(full_proxy))
+        res["max_full_proxy"] = float(full_proxy.max())
+        if return_per_game_scores:
+            res["per_game_full_proxy"] = full_proxy
     if return_per_game_scores:
         res["per_game_scores"] = scores
     return res
