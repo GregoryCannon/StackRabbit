@@ -60,8 +60,12 @@ def split_harvest_by_game(
         gids.sort()
         n_val = max(1, int(round(gids.size * val_frac))) if gids.size >= 2 else 0
         if n_val > 0:
-            train_gids_list.append(gids[:-n_val])
-            val_gids_list.append(gids[-n_val:])
+            # Deterministic strided selection spreads validation evenly across merged shards
+            val_pos = np.linspace(0, gids.size - 1, num=n_val, dtype=np.intp)
+            val_mask = np.zeros(gids.size, dtype=np.bool_)
+            val_mask[val_pos] = True
+            train_gids_list.append(gids[~val_mask])
+            val_gids_list.append(gids[val_mask])
         else:
             train_gids_list.append(gids)
 
@@ -88,15 +92,19 @@ def build_padded_decisions(
     data: dict[str, np.ndarray],
     d_indices: np.ndarray,
     k_pad: int,
+    *,
+    has_seam: bool = False,
 ) -> dict[str, np.ndarray]:
     """Packs decisions into fixed-width (N_dec, k_pad) index tables with real-board padding."""
     offs = data["d_offsets"]
     n_dec = int(d_indices.size)
     cand_b_idx = np.empty((n_dec, k_pad), dtype=np.int32)
     valid_mask = np.zeros((n_dec, k_pad), dtype=np.float32)
+    v7_valid_mask = np.zeros((n_dec, k_pad), dtype=np.float32)
     q2_mat = np.zeros((n_dec, k_pad), dtype=np.float32)
     imm_mat = np.zeros((n_dec, k_pad), dtype=np.float32)
     term_mat = np.zeros((n_dec, k_pad), dtype=np.float32)
+    seam_mat = np.zeros((n_dec, k_pad), dtype=np.float32)
     dead_tie_mat = np.zeros((n_dec, k_pad), dtype=np.float32)
     best_j = np.zeros(n_dec, dtype=np.int64)
     has_pair = np.zeros(n_dec, dtype=np.float32)
@@ -105,6 +113,9 @@ def build_padded_decisions(
     d_imm = data["d_imm_teq"]
     d_term = data["d_term"]
     d_hit = data["d_hit_cap"]
+    if has_seam and "d_seam_payout" not in data:
+        raise KeyError("Seam-enabled harvest missing required 'd_seam_payout' array")
+    d_seam = data["d_seam_payout"] if "d_seam_payout" in data else None
 
     for i, di in enumerate(d_indices):
         st = int(offs[di])
@@ -123,24 +134,33 @@ def build_padded_decisions(
         for j in range(cnt):
             cand_b_idx[i, j] = st + j
             valid_mask[i, j] = 1.0
+            # With a seam payout, cap-crossing boards (lines >= max_lines) transition to the seam
+            # model and are excluded from 7-head student v7=0 supervision (while dead-spawn terminal
+            # boards remain supervised at v7=0).
+            v7_valid_mask[i, j] = 0.0 if (has_seam and d_hit[st + j] != 0) else 1.0
             q2_mat[i, j] = q_slice[j]
             imm_mat[i, j] = d_imm[st + j]
             term_mat[i, j] = float(d_term[st + j])
+            seam_mat[i, j] = float(d_seam[st + j]) if d_seam is not None else 0.0
             dead_tie_mat[i, j] = float(tp.DEAD_SPAWN_TIEBREAK) if (d_term[st + j] != 0 and d_hit[st + j] == 0) else 0.0
         for j in range(cnt, k_pad):
             cand_b_idx[i, j] = st + bj
             valid_mask[i, j] = 0.0
+            v7_valid_mask[i, j] = 0.0
             q2_mat[i, j] = q_slice[bj]
             imm_mat[i, j] = d_imm[st + bj]
             term_mat[i, j] = float(d_term[st + bj])
+            seam_mat[i, j] = float(d_seam[st + bj]) if d_seam is not None else 0.0
             dead_tie_mat[i, j] = float(tp.DEAD_SPAWN_TIEBREAK) if (d_term[st + bj] != 0 and d_hit[st + bj] == 0) else 0.0
 
     return {
         "cand_b_idx": cand_b_idx,
         "valid_mask": valid_mask,
+        "v7_valid_mask": v7_valid_mask,
         "q2": q2_mat,
         "imm": imm_mat,
         "term": term_mat,
+        "seam_payout": seam_mat,
         "dead_tie": dead_tie_mat,
         "best_j": best_j,
         "has_pair": has_pair,
@@ -161,10 +181,14 @@ def evaluate_validation(
     device: torch.device,
     max_batch: int,
     use_bf16: bool,
+    rem_horizon: int | None = None,
+    has_seam: bool = False,
 ) -> dict[str, float]:
     """Computes held-out 7-head MAE (all/clean/danger), sibling-diff MAE, top-1 agreement, and regret."""
     if val_b_idx.size == 0:
         raise ValueError("Validation split has zero boards")
+    if has_seam and "d_seam_payout" not in data:
+        raise KeyError("Seam-enabled validation missing required 'd_seam_payout' array")
     was_training = model.training
     model.eval()
     v_max = float(model.head.v_max)
@@ -175,18 +199,23 @@ def evaluate_validation(
         levels = data["b_level"][val_b_idx].astype(np.int32, copy=False)
         v7_true = data["b_v7"][val_b_idx]
         is_clean = data["b_is_clean"][val_b_idx]
+        hit_val = data["d_hit_cap"][val_b_idx]
 
         v7_pred = tp.infer_all7_values(
-            model, fe, rows, lines, levels, max_lines, device, max_batch, use_bf16
+            model, fe, rows, lines, levels, max_lines, device, max_batch, use_bf16,
+            rem_horizon=rem_horizon,
         )
         v7_pred_clip = np.clip(v7_pred, 0.0, v_max)
+        v7_eval_mask = (hit_val == 0) if has_seam else np.ones(val_b_idx.size, dtype=bool)
+        if not np.any(v7_eval_mask):
+            v7_eval_mask = np.ones(val_b_idx.size, dtype=bool)
         abs_err = np.abs(v7_pred_clip - v7_true)
-        v7_mae = float(abs_err.mean())
-        clean_mask = is_clean == 1
-        danger_mask = is_clean == 0
+        v7_mae = float(abs_err[v7_eval_mask].mean())
+        clean_mask = (is_clean == 1) & v7_eval_mask
+        danger_mask = (is_clean == 0) & v7_eval_mask
         clean_mae = float(abs_err[clean_mask].mean()) if np.any(clean_mask) else v7_mae
         danger_mae = float(abs_err[danger_mask].mean()) if np.any(danger_mask) else v7_mae
-        mean_bias = float((v7_pred_clip - v7_true).mean())
+        mean_bias = float((v7_pred_clip[v7_eval_mask] - v7_true[v7_eval_mask]).mean())
 
         g2l = np.full(int(data["b_rows"].shape[0]), -1, dtype=np.int32)
         g2l[val_b_idx] = np.arange(val_b_idx.size, dtype=np.int32)
@@ -196,6 +225,7 @@ def evaluate_validation(
         d_imm = data["d_imm_teq"]
         d_term = data["d_term"]
         d_hit = data["d_hit_cap"]
+        d_seam = data["d_seam_payout"] if "d_seam_payout" in data else None
         d_q2 = data["d_q2"]
         d_dis = data["d_disagreed"]
 
@@ -220,8 +250,9 @@ def evaluate_validation(
             v_exp = v7_pred_clip[loc] @ probs
             term_s = d_term[st:en]
             hit_s = d_hit[st:en]
+            seam_s = d_seam[st:en] if d_seam is not None else np.float32(0.0)
             dead_tie = np.where((term_s > 0) & (hit_s == 0), np.float32(tp.DEAD_SPAWN_TIEBREAK), np.float32(0.0))
-            q_pred = d_imm[st:en] + np.where(term_s > 0, 0.0, v_exp) + dead_tie
+            q_pred = d_imm[st:en] + np.where(term_s > 0, 0.0, v_exp) + seam_s + dead_tie
             q_true = d_q2[st:en]
 
             b_t = int(np.argmax(q_true))
@@ -282,6 +313,10 @@ def _save_student_ckpt(
     opt_steps: int,
     epoch: int,
     extra: dict[str, Any],
+    *,
+    rem_horizon: int,
+    seam_ckpt: str = "",
+    seam_max_teq: float = 0.0,
 ) -> None:
     payload = {
         "arm_name": args.arm_name,
@@ -292,8 +327,12 @@ def _save_student_ckpt(
         "value_mode": args.value_mode,
         "search_mode": "1ply",
         "max_lines": args.max_lines,
+        "rem_horizon": int(rem_horizon),
         "start_level": args.start_level,
         "fixed_level": bool(args.fixed_level),
+        "base_lines": int(getattr(args, "base_lines", 0)),
+        "seam_ckpt": seam_ckpt,
+        "seam_max_teq": float(seam_max_teq),
         "num_bins": args.num_bins,
         "v_min": float(model.head.v_min),
         "v_max": float(model.head.v_max),
@@ -306,10 +345,14 @@ def _save_student_ckpt(
     tp.atomic_torch_save(payload, path)
 
 
-def validate_init_ckpt(ck: dict[str, Any], args: argparse.Namespace) -> str:
+def validate_init_ckpt(ck: dict[str, Any], args: argparse.Namespace, *, seam_max_teq: float = 0.0) -> str:
+    base_lines = int(getattr(args, "base_lines", 0))
+    eff_rem_horizon = tp.resolve_rem_horizon(args.max_lines, int(getattr(args, "rem_horizon", 0)))
     expected_vmin, expected_vmax = tp.compute_hlgauss_bounds(
         args.max_lines, args.num_bins,
-        start_level=args.start_level, fixed_level=bool(args.fixed_level), value_mode=args.value_mode,
+        start_level=args.start_level, fixed_level=bool(args.fixed_level),
+        base_lines=base_lines, value_mode=args.value_mode,
+        seam_max_teq=seam_max_teq,
     )
     for k in ("model_size", "max_lines", "num_bins", "start_level", "fixed_level"):
         if k not in ck or ck[k] is None:
@@ -327,6 +370,18 @@ def validate_init_ckpt(ck: dict[str, Any], args: argparse.Namespace) -> str:
     for k, exp in checks:
         if ck[k] != exp:
             raise ValueError(f"Init checkpoint {k}={ck[k]!r} != expected {exp!r}")
+    raw_ck_bl = ck.get("base_lines", 0)
+    if raw_ck_bl is None:
+        raise ValueError("Init checkpoint has invalid base_lines=None")
+    if int(raw_ck_bl) != base_lines:
+        raise ValueError(f"Init checkpoint base_lines={raw_ck_bl!r} != expected {base_lines!r}")
+    ck_rem_h = tp.resolve_rem_horizon(int(ck["max_lines"]), ck.get("rem_horizon"))
+    if ck_rem_h != eff_rem_horizon:
+        raise ValueError(f"Init checkpoint rem_horizon={ck_rem_h} != expected {eff_rem_horizon}")
+    cli_seam = str(getattr(args, "seam_ckpt", "")).strip()
+    ck_seam = str(ck.get("seam_ckpt") or "").strip()
+    if cli_seam and ck_seam and Path(ck_seam).expanduser().resolve() != Path(cli_seam).expanduser().resolve():
+        raise ValueError(f"Init checkpoint seam_ckpt={ck_seam!r} != CLI --seam-ckpt={cli_seam!r}")
     tw = ck.get("target_well")
     if tw is not None and int(tw) >= 0 and args.target_well >= 0 and int(tw) != args.target_well:
         raise ValueError(f"Init checkpoint target_well={tw!r} != --target-well={args.target_well!r}")
@@ -334,47 +389,234 @@ def validate_init_ckpt(ck: dict[str, Any], args: argparse.Namespace) -> str:
         got = ck.get(k)
         if got is not None and abs(float(got) - float(exp)) > 1e-3:
             raise ValueError(f"Init checkpoint {k}={got} != expected {exp}")
-    skey = "ema_state_dict" if "ema_state_dict" in ck else "state_dict"
+    iwk = str(getattr(args, "init_weights_kind", "auto"))
+    if iwk == "ema":
+        skey = "ema_state_dict"
+    elif iwk == "online":
+        skey = "state_dict"
+    elif iwk == "auto":
+        skey = "ema_state_dict" if "ema_state_dict" in ck else "state_dict"
+    else:
+        raise ValueError(f"Unsupported --init-weights-kind={iwk!r} (expected auto, ema, or online)")
     if skey not in ck:
-        raise KeyError("Init checkpoint missing state_dict / ema_state_dict")
+        raise KeyError(f"Init checkpoint missing requested weights key {skey!r}")
+    tp.validate_hlgauss_edges_match(ck[skey], expected_vmin, expected_vmax, "Init checkpoint")
     return skey
 
 
-def validate_harvest_meta(meta: dict[str, Any], args: argparse.Namespace) -> None:
+def validate_harvest_meta(
+    meta: dict[str, Any],
+    args: argparse.Namespace,
+    *,
+    seam_max_teq: float = 0.0,
+    seam_ckpt_path: Path | None = None,
+) -> None:
+    if "base_lines" in meta and meta["base_lines"] is None:
+        raise ValueError("Harvest metadata has invalid base_lines=None")
+    eff_rem_horizon = tp.resolve_rem_horizon(args.max_lines, int(getattr(args, "rem_horizon", 0)))
     for k, exp in (
         ("max_lines", args.max_lines),
         ("start_level", args.start_level),
         ("fixed_level", bool(args.fixed_level)),
+        ("base_lines", int(getattr(args, "base_lines", 0))),
         ("value_mode", args.value_mode),
     ):
-        got = meta.get(k)
+        got = meta.get(k, 0 if k == "base_lines" else None)
         if got is not None and got != exp:
             raise ValueError(f"Harvest metadata {k}={got!r} != CLI {exp!r}")
+    meta_rem_h = tp.resolve_rem_horizon(int(meta.get("max_lines", args.max_lines)), meta.get("rem_horizon"))
+    if meta_rem_h != eff_rem_horizon:
+        raise ValueError(f"Harvest metadata rem_horizon={meta_rem_h} != CLI {eff_rem_horizon}")
+    meta_seam_max = float(meta.get("seam_max_teq", 0.0) or 0.0)
+    if abs(meta_seam_max - float(seam_max_teq)) > 1e-3:
+        raise ValueError(f"Harvest metadata seam_max_teq={meta_seam_max} != CLI {seam_max_teq}")
+    meta_seam_ckpt = str(meta.get("seam_ckpt") or "").strip()
+    if meta_seam_ckpt and seam_ckpt_path is not None:
+        if Path(meta_seam_ckpt).expanduser().resolve() != seam_ckpt_path.expanduser().resolve():
+            raise ValueError(
+                f"Harvest metadata seam_ckpt={meta_seam_ckpt!r} != CLI --seam-ckpt={str(seam_ckpt_path)!r}"
+            )
+    elif bool(meta_seam_ckpt) != (seam_ckpt_path is not None):
+        raise ValueError(
+            f"Harvest metadata seam_ckpt={meta_seam_ckpt!r} mismatches CLI seam_ckpt={seam_ckpt_path!r}"
+        )
     t_tw = meta.get("teacher_target_well")
     if t_tw is not None and int(t_tw) >= 0 and args.target_well >= 0 and int(t_tw) != args.target_well:
         raise ValueError(f"Harvest teacher_target_well={t_tw} != --target-well={args.target_well}")
     h_k1 = meta.get("k1")
     if args.diff_weight > 0.0 and h_k1 is not None and int(h_k1) > args.k_pad:
         raise ValueError(f"Harvest k1={h_k1} > --k-pad={args.k_pad}; increase --k-pad")
-    h_seed = meta.get("seed")
-    if h_seed is not None and args.eval_games > 0:
-        n_clean = int(meta.get("clean_games_requested", meta.get("clean_games", 0)))
-        n_danger = int(meta.get("danger_games_requested", meta.get("danger_games", 0)))
-        b_sz = max(1, int(meta.get("batch_games", 150)))
-        used_seeds = set()
-        for bi in range((n_clean + b_sz - 1) // b_sz):
-            used_seeds.add(int(h_seed) + bi * 10007)
-        for bi in range((n_danger + b_sz - 1) // b_sz):
-            used_seeds.add(int(h_seed) + 500003 + bi * 10007)
+    h_max_cands = meta.get("max_cands_per_decision")
+    if args.diff_weight > 0.0 and h_max_cands is not None and int(h_max_cands) > args.k_pad:
+        raise ValueError(
+            f"Harvest max_cands_per_decision={h_max_cands} > --k-pad={args.k_pad}; increase --k-pad"
+        )
+    if args.eval_games > 0:
+        seed_shards = meta.get("seed_shards")
+        shards_to_check = (
+            seed_shards
+            if (isinstance(seed_shards, list) and seed_shards)
+            else ([meta] if meta.get("seed") is not None else [])
+        )
+        used_seeds: set[int] = set()
+        for sh in shards_to_check:
+            h_seed = sh.get("seed")
+            if h_seed is None:
+                continue
+            n_clean = int(sh.get("clean_games_requested", sh.get("clean_games", 0)))
+            n_danger = int(sh.get("danger_games_requested", sh.get("danger_games", 0)))
+            b_sz = max(1, int(sh.get("batch_games", 150)))
+            for bi in range((n_clean + b_sz - 1) // b_sz):
+                used_seeds.add(int(h_seed) + bi * 10007)
+            for bi in range((n_danger + b_sz - 1) // b_sz):
+                used_seeds.add(int(h_seed) + 500003 + bi * 10007)
         if args.eval_seed in used_seeds:
             raise ValueError(f"--eval-seed={args.eval_seed} collides with harvest seeds")
+
+
+def split_anchor_data(
+    anc_data: dict[str, np.ndarray],
+    val_frac: float = 0.10,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Deterministic stratified train/val split over anchor boards (by b_source: burst vs dead_cand)."""
+    for req in ("b_rows", "b_lines", "b_level", "b_v7", "b_v7_mask"):
+        if req not in anc_data:
+            raise KeyError(f"Anchor npz missing required key {req!r}")
+    n = int(anc_data["b_rows"].shape[0])
+    if n < 2:
+        raise ValueError(f"Anchor npz must contain >= 2 boards, found {n}")
+    src = anc_data["b_source"] if "b_source" in anc_data else np.zeros(n, dtype=np.uint8)
+    train_parts: list[np.ndarray] = []
+    val_parts: list[np.ndarray] = []
+    for s_val in np.unique(src):
+        idx = np.flatnonzero(src == s_val).astype(np.int32)
+        if idx.size == 0:
+            continue
+        n_val = max(1, int(round(idx.size * val_frac))) if idx.size >= 2 else 0
+        if n_val > 0:
+            val_pos = np.linspace(0, idx.size - 1, num=n_val, dtype=np.intp)
+            vmask = np.zeros(idx.size, dtype=np.bool_)
+            vmask[val_pos] = True
+            train_parts.append(idx[~vmask])
+            val_parts.append(idx[vmask])
+        else:
+            train_parts.append(idx)
+    train_idx = np.concatenate(train_parts) if train_parts else np.empty(0, dtype=np.int32)
+    val_idx = np.concatenate(val_parts) if val_parts else np.empty(0, dtype=np.int32)
+    if train_idx.size == 0:
+        raise ValueError("Anchor train split has zero boards")
+    return train_idx, val_idx
+
+
+@torch.inference_mode()
+def evaluate_anchor_validation(
+    model: tp.ConvRowTransformer,
+    fe: tp.BoardFeatureExtractor,
+    anc_data: dict[str, np.ndarray],
+    val_anc_idx: np.ndarray,
+    *,
+    max_lines: int,
+    device: torch.device,
+    max_batch: int,
+    use_bf16: bool,
+    rem_horizon: int | None = None,
+) -> dict[str, float]:
+    """Computes held-out masked 7-head MAE (all / burst / dead) on the anchor validation split."""
+    if val_anc_idx.size == 0:
+        return {}
+    was_training = model.training
+    model.eval()
+    v_max = float(model.head.v_max)
+    try:
+        rows = anc_data["b_rows"][val_anc_idx]
+        lines = anc_data["b_lines"][val_anc_idx].astype(np.int32, copy=False)
+        levels = anc_data["b_level"][val_anc_idx].astype(np.int32, copy=False)
+        v7_true = np.clip(anc_data["b_v7"][val_anc_idx], 0.0, v_max)
+        v7_mask = anc_data["b_v7_mask"][val_anc_idx] > 0
+        src = anc_data["b_source"][val_anc_idx] if "b_source" in anc_data else np.zeros(val_anc_idx.size, dtype=np.uint8)
+
+        v7_pred = np.clip(
+            tp.infer_all7_values(
+                model, fe, rows, lines, levels, max_lines, device, max_batch, use_bf16,
+                rem_horizon=rem_horizon,
+            ),
+            0.0,
+            v_max,
+        )
+        abs_err = np.abs(v7_pred - v7_true)
+        all_mae = float(abs_err[v7_mask].mean()) if bool(np.any(v7_mask)) else 0.0
+        b_m = v7_mask & (src[:, None] == 0)
+        d_m = v7_mask & (src[:, None] == 1)
+        burst_mae = float(abs_err[b_m].mean()) if bool(np.any(b_m)) else all_mae
+        dead_mae = float(abs_err[d_m].mean()) if bool(np.any(d_m)) else 0.0
+        bias = float((v7_pred[v7_mask] - v7_true[v7_mask]).mean()) if bool(np.any(v7_mask)) else 0.0
+        return {
+            "val_anc_mae": round(all_mae, 5),
+            "val_anc_burst_mae": round(burst_mae, 5),
+            "val_anc_dead_mae": round(dead_mae, 5),
+            "val_anc_bias": round(bias, 5),
+        }
+    finally:
+        if was_training:
+            model.train()
+
+
+def validate_anchor_meta(
+    anc_meta: dict[str, Any],
+    args: argparse.Namespace,
+    *,
+    seam_ckpt_path: Path | None = None,
+) -> None:
+    eff_rem_horizon = tp.resolve_rem_horizon(args.max_lines, int(getattr(args, "rem_horizon", 0)))
+    for k, exp in (
+        ("max_lines", args.max_lines),
+        ("start_level", args.start_level),
+        ("fixed_level", bool(args.fixed_level)),
+        ("base_lines", int(getattr(args, "base_lines", 0))),
+    ):
+        got = anc_meta.get(k)
+        if got != exp:
+            raise ValueError(f"Anchor metadata {k}={got!r} != CLI {exp!r}")
+    anc_rem_h = tp.resolve_rem_horizon(int(anc_meta["max_lines"]), anc_meta.get("rem_horizon"))
+    if anc_rem_h != eff_rem_horizon:
+        raise ValueError(f"Anchor metadata rem_horizon={anc_rem_h} != CLI {eff_rem_horizon}")
+    t_tw = anc_meta.get("teacher_target_well")
+    if t_tw is not None and int(t_tw) >= 0 and args.target_well >= 0 and int(t_tw) != args.target_well:
+        raise ValueError(f"Anchor teacher_target_well={t_tw} != --target-well={args.target_well}")
+    anc_mode = anc_meta.get("mode")
+    if anc_mode == "single":
+        anc_seam = str(anc_meta.get("seam_ckpt") or "").strip()
+        if anc_seam and seam_ckpt_path is not None:
+            if Path(anc_seam).expanduser().resolve() != seam_ckpt_path.expanduser().resolve():
+                raise ValueError(f"Anchor seam_ckpt={anc_seam!r} != CLI --seam-ckpt={str(seam_ckpt_path)!r}")
+        elif bool(anc_seam) != (seam_ckpt_path is not None):
+            raise ValueError(f"Anchor seam_ckpt={anc_seam!r} mismatches CLI seam_ckpt={seam_ckpt_path!r}")
+    elif anc_mode == "unified":
+        if seam_ckpt_path is not None:
+            raise ValueError(f"Unified anchor cannot be paired with --seam-ckpt={seam_ckpt_path}")
+    else:
+        raise ValueError(f"Anchor metadata has invalid/missing mode={anc_mode!r}")
+    if args.eval_games > 0:
+        anc_seeds: set[int] = set()
+        if anc_meta.get("seed") is not None:
+            anc_seeds.add(int(anc_meta["seed"]))
+        for s in anc_meta.get("extend_seeds", []) or []:
+            anc_seeds.add(int(s))
+        n_ro_tot = max(1, int(anc_meta.get("total_rollouts_completed", 0) or 0))
+        max_batches = max(256, (n_ro_tot // 64) + 1)
+        for s in anc_seeds:
+            if args.eval_seed == s:
+                raise ValueError(f"--eval-seed={args.eval_seed} collides with anchor seed {s}")
+            diff_b = args.eval_seed - (s + 1_000_003)
+            if diff_b >= 0 and (diff_b % 10007 == 0) and (diff_b // 10007) < max_batches:
+                raise ValueError(f"--eval-seed={args.eval_seed} collides with anchor Phase B batch seed from {s}")
 
 
 def validate_distill_args(args: argparse.Namespace) -> None:
     tp.validate_safe_name(args.run_name, "--run-name")
     tp.validate_safe_name(args.arm_name, "--arm-name")
     for fname in (
-        "val_frac", "mc_weight", "diff_weight", "diff_delta",
+        "val_frac", "mc_weight", "diff_weight", "diff_delta", "anchor_weight",
         "lr", "lr_min", "weight_decay", "grad_clip", "ema_decay",
     ):
         val = getattr(args, fname)
@@ -386,6 +628,21 @@ def validate_distill_args(args: argparse.Namespace) -> None:
         raise ValueError(f"--mc-weight must be in [0, 1], got {args.mc_weight}")
     if args.diff_weight < 0.0 or args.diff_delta <= 0.0:
         raise ValueError("Require --diff-weight >= 0 and --diff-delta > 0")
+    if args.anchor_weight < 0.0:
+        raise ValueError("Require --anchor-weight >= 0")
+    if args.anchor_batch < 0:
+        raise ValueError("Require --anchor-batch >= 0")
+    anc_npz = str(getattr(args, "anchor_npz", "") or "").strip()
+    if anc_npz:
+        if args.anchor_weight <= 0.0:
+            raise ValueError("--anchor-npz requires --anchor-weight > 0")
+        if args.anchor_batch < 1 or args.anchor_batch >= args.batch_size:
+            raise ValueError(f"--anchor-batch must be in [1, batch_size-1], got {args.anchor_batch}")
+        if not Path(anc_npz).expanduser().is_file():
+            raise FileNotFoundError(f"--anchor-npz not found: {anc_npz}")
+    else:
+        if args.anchor_weight > 0.0 or args.anchor_batch != 0:
+            raise ValueError("--anchor-weight / --anchor-batch require --anchor-npz")
     if args.lr <= 0.0 or args.lr_min <= 0.0 or args.lr_min > args.lr:
         raise ValueError("Require 0 < lr_min <= lr")
     if args.weight_decay < 0.0 or args.grad_clip <= 0.0:
@@ -396,16 +653,24 @@ def validate_distill_args(args: argparse.Namespace) -> None:
         raise ValueError(f"distill_2ply requires --value-mode next_piece, got {args.value_mode!r}")
     if args.start_level not in (18, 19, 29):
         raise ValueError(f"--start-level must be 18, 19, or 29, got {args.start_level}")
+    tp.validate_base_lines(args.start_level, bool(args.fixed_level), int(getattr(args, "base_lines", 0)))
     if not (-1 <= args.target_well < tp.BOARD_WIDTH):
         raise ValueError(f"--target-well must be in [-1, 9], got {args.target_well}")
     if args.max_lines <= 0 or args.eval_max_pieces <= 0 or args.num_bins < 16:
         raise ValueError("Invalid max_lines / eval_max_pieces / num_bins")
+    tp.resolve_rem_horizon(args.max_lines, int(getattr(args, "rem_horizon", 0)))
+    seam_ckpt = str(getattr(args, "seam_ckpt", "")).strip()
+    if seam_ckpt and not Path(seam_ckpt).expanduser().is_file():
+        raise FileNotFoundError(f"--seam-ckpt not found: {seam_ckpt}")
     if args.batch_size < 4 or args.k_pad < 2 or args.max_infer_batch <= 0:
         raise ValueError("Require --batch-size >= 4, --k-pad >= 2, --max-infer-batch > 0")
     if args.max_steps < 0 or (args.max_steps == 0 and args.epochs < 1) or args.warmup_steps < 0:
         raise ValueError("Invalid epochs / max_steps / warmup_steps")
     if args.eval_games < 0:
         raise ValueError("--eval-games must be >= 0")
+    iwk = str(getattr(args, "init_weights_kind", "auto"))
+    if iwk != "auto" and not str(getattr(args, "init_ckpt", "")).strip():
+        raise ValueError(f"--init-weights-kind={iwk!r} requires --init-ckpt")
     for sname in ("seed", "eval_seed"):
         sv = getattr(args, sname)
         if not (0 <= sv < (1 << 63)):
@@ -420,12 +685,23 @@ def train_distill(
     *,
     init_ck: dict[str, Any] | None = None,
     init_skey: str = "",
+    seam_eval: tp.SeamPayoutEvaluator | None = None,
+    anchor_data: dict[str, np.ndarray] | None = None,
     stop_check: Callable[[], bool] | None = None,
 ) -> dict[str, Any]:
     """Runs value-first 2-ply self-distillation and returns full summary."""
     t_start = time.time()
     torch.manual_seed(args.seed)
     rng = np.random.default_rng(args.seed)
+    eff_rem_horizon = tp.resolve_rem_horizon(args.max_lines, int(getattr(args, "rem_horizon", 0)))
+    score_unit = tp.score_unit_for_level(args.start_level)
+    has_seam = seam_eval is not None
+    seam_max_teq = seam_eval.seam_max_teq_in_units(score_unit) if seam_eval is not None else 0.0
+    seam_ckpt_str = str(seam_eval.ckpt_path) if seam_eval is not None else ""
+    if has_seam:
+        seam_eval.validate_caller_max_lines(args.max_lines)
+        if "d_seam_payout" not in data:
+            raise KeyError("Seam-enabled distill requires 'd_seam_payout' in harvest npz")
 
     splits = split_harvest_by_game(data, val_frac=args.val_frac)
     train_b_idx = splits["train_b_idx"]
@@ -439,30 +715,54 @@ def train_distill(
 
     use_diff = args.diff_weight > 0.0
     use_mc = args.mc_weight > 0.0
+    use_anchor = anchor_data is not None and float(getattr(args, "anchor_weight", 0.0)) > 0.0
     k_pad = args.k_pad
+
+    if use_anchor:
+        assert anchor_data is not None
+        train_anc_idx, val_anc_idx = split_anchor_data(anchor_data, val_frac=args.val_frac)
+        b_anc_sz = int(getattr(args, "anchor_batch", 32))
+        anc_rows = anchor_data["b_rows"]
+        anc_lines = anchor_data["b_lines"].astype(np.int32, copy=False)
+        anc_level = anchor_data["b_level"].astype(np.int32, copy=False)
+        anc_v7 = anchor_data["b_v7"].astype(np.float32, copy=False)
+        anc_mask = (anchor_data["b_v7_mask"] > 0).astype(np.float32, copy=False)
+    else:
+        train_anc_idx = np.empty(0, dtype=np.int32)
+        val_anc_idx = np.empty(0, dtype=np.int32)
+        b_anc_sz = 0
+        anc_rows = anc_lines = anc_level = anc_v7 = anc_mask = None
 
     if use_mc and train_mc_idx.size < 1:
         raise ValueError(f"--mc-weight={args.mc_weight} requires >= 1 clean MC board, found {train_mc_idx.size}")
 
+    main_bs = args.batch_size - b_anc_sz
+    if main_bs < 4:
+        raise ValueError(f"batch_size={args.batch_size} too small after reserving anchor_batch={b_anc_sz}")
+
     if use_diff:
-        dec_pack = build_padded_decisions(data, train_d_idx, k_pad=k_pad)
+        dec_pack = build_padded_decisions(data, train_d_idx, k_pad=k_pad, has_seam=has_seam)
         n_train_dec = int(train_d_idx.size)
-        d_per_batch = args.batch_size // k_pad
+        d_per_batch = main_bs // k_pad
         if d_per_batch < 4:
-            raise ValueError(f"batch_size={args.batch_size} too small for k_pad={k_pad} (need >= {4 * k_pad})")
+            raise ValueError(f"main_bs={main_bs} too small for k_pad={k_pad} (need >= {4 * k_pad})")
         if n_train_dec < d_per_batch:
             raise ValueError(f"Not enough training decisions ({n_train_dec}) for d_per_batch={d_per_batch}")
-        pad_boards = args.batch_size - d_per_batch * k_pad
+        pad_boards = main_bs - d_per_batch * k_pad
         b_mc_sz = 0
-        b_gen_sz = args.batch_size
+        b_gen_sz = main_bs
         steps_per_epoch = n_train_dec // d_per_batch
     else:
         dec_pack = None
         n_train_dec = 0
         d_per_batch = 0
         pad_boards = 0
-        b_mc_sz = max(1, args.batch_size // 4) if use_mc else 0
-        b_gen_sz = args.batch_size - b_mc_sz
+        if has_seam:
+            train_b_idx = train_b_idx[data["d_hit_cap"][train_b_idx] == 0]
+        b_mc_sz = max(1, main_bs // 4) if use_mc else 0
+        b_gen_sz = main_bs - b_mc_sz
+        if b_gen_sz < 1:
+            raise ValueError(f"main_bs={main_bs} too small for b_mc_sz={b_mc_sz}")
         if train_b_idx.size < b_gen_sz:
             raise ValueError(f"Not enough training boards ({train_b_idx.size}) for b_gen_sz={b_gen_sz}")
         steps_per_epoch = int(train_b_idx.size) // b_gen_sz
@@ -481,7 +781,9 @@ def train_distill(
         args.num_bins,
         start_level=args.start_level,
         fixed_level=bool(args.fixed_level),
+        base_lines=int(getattr(args, "base_lines", 0)),
         value_mode=args.value_mode,
+        seam_max_teq=seam_max_teq,
     ).to(device)
 
     init_loaded = False
@@ -512,24 +814,72 @@ def train_distill(
     num_bins = int(model.head.num_bins)
     use_amp = bool(args.bf16) and device.type == "mps"
 
+    eff_base_lines = int(getattr(args, "base_lines", 0))
+    ood_probe_lines = list(
+        dict.fromkeys(
+            [0, min(60, args.max_lines - 1), 130, min(190, args.max_lines - 1)]
+            if (args.start_level == 18 and args.max_lines >= 200)
+            else (
+                [0, min(60, args.max_lines - 1), args.max_lines - 1]
+                if args.start_level == 18
+                else [min(20, args.max_lines - 1), 0]
+            )
+        )
+    )
+
+    def _run_ood_gate(mdl: tp.ConvRowTransformer) -> tuple[dict[str, dict[str, Any]], bool]:
+        by_line: dict[str, dict[str, Any]] = {}
+        ok_all = True
+        for pl in ood_probe_lines:
+            om = bw.evaluate_ood_probes(
+                mdl, fe, max_lines=args.max_lines, start_level=args.start_level,
+                device=device, max_batch=args.max_infer_batch, use_bf16=bool(args.bf16),
+                value_mode=args.value_mode, target_well=args.target_well,
+                probe_line=pl, fixed_level=bool(args.fixed_level), base_lines=eff_base_lines,
+                rem_horizon=eff_rem_horizon,
+            )
+            by_line[f"L{pl}"] = om
+            ok_all = ok_all and bool(om["ood_pass"])
+        return by_line, ok_all
+
+    def _fmt_ood_gate(by_line: dict[str, dict[str, Any]], ok_all: bool) -> str:
+        parts = [
+            f"{k}:H12={v['clean_H12']:.2f},H16={v['clean_H16']:.2f},sp18={v['spire_H18']:.2f}"
+            for k, v in by_line.items()
+        ]
+        return f"OOD({'; '.join(parts)}; pass={ok_all})"
+
     val0 = evaluate_validation(
         ema_model, fe, data, val_b_idx, val_d_idx,
         max_lines=args.max_lines, device=device, max_batch=args.max_infer_batch, use_bf16=bool(args.bf16),
+        rem_horizon=eff_rem_horizon, has_seam=has_seam,
     )
-    ood0 = bw.evaluate_ood_probes(
-        ema_model, fe, max_lines=args.max_lines, start_level=args.start_level,
-        device=device, max_batch=args.max_infer_batch, use_bf16=bool(args.bf16),
-        value_mode=args.value_mode, target_well=args.target_well,
-    )
+    if use_anchor and anchor_data is not None:
+        val0.update(
+            evaluate_anchor_validation(
+                ema_model, fe, anchor_data, val_anc_idx,
+                max_lines=args.max_lines, device=device, max_batch=args.max_infer_batch,
+                use_bf16=bool(args.bf16), rem_horizon=eff_rem_horizon,
+            )
+        )
+    ood0_by_line, ood0_gate_ok = _run_ood_gate(ema_model)
+    ood0 = ood0_by_line[f"L{ood_probe_lines[0]}"]
+    ood0_l0 = ood0_by_line["L0"]
+    anc0_s = f" anc={val0['val_anc_mae']:.4f}(b={val0['val_anc_burst_mae']:.4f},d={val0['val_anc_dead_mae']:.4f})" if "val_anc_mae" in val0 else ""
     print(
         f"[distill ep=0/{num_epochs}] v7_mae={val0['val_v7_mae']:.4f} (clean={val0['val_clean_mae']:.4f}, dgr={val0['val_danger_mae']:.4f}) "
         f"sib_mae={val0['val_sib_mae']:.4f} close_sib={val0['val_close_sib_mae']:.4f} "
-        f"top1={val0['val_all_top1_pct']:.2f}% dis={val0['val_dis_top1_pct']:.2f}% reg={val0['val_regret_mean']:.5f} "
-        f"| OOD(H12={ood0['clean_H12']:.2f}, H16={ood0['clean_H16']:.2f}, sp18={ood0['spire_H18']:.2f}, pass={ood0['ood_pass']})",
+        f"top1={val0['val_all_top1_pct']:.2f}% dis={val0['val_dis_top1_pct']:.2f}% reg={val0['val_regret_mean']:.5f}{anc0_s} "
+        f"| {_fmt_ood_gate(ood0_by_line, ood0_gate_ok)}",
         flush=True,
     )
 
-    history: list[dict[str, Any]] = [{"epoch": 0, "opt_steps": 0, "val": val0, "ood": ood0, "ood_gate_ok": bool(ood0["ood_pass"])}]
+    history: list[dict[str, Any]] = [
+        {
+            "epoch": 0, "opt_steps": 0, "val": val0,
+            "ood": ood0, "ood_L0": ood0_l0, "ood_by_line": ood0_by_line, "ood_gate_ok": ood0_gate_ok,
+        }
+    ]
     best_metric = float("inf")
     best_epoch = 0
     best_saved = False
@@ -547,6 +897,8 @@ def train_distill(
             "train_mc_boards": int(train_mc_idx.size),
             "train_decisions": int(train_d_idx.size),
             "val_decisions": int(val_d_idx.size),
+            "train_anchor_boards": int(train_anc_idx.size),
+            "val_anchor_boards": int(val_anc_idx.size),
             "steps_per_epoch": int(steps_per_epoch),
             "completed_epochs": int(last_epoch),
             "completed_steps": int(global_step),
@@ -574,6 +926,7 @@ def train_distill(
         loss_v7_acc = torch.zeros((), device=device)
         loss_mc_acc = torch.zeros((), device=device)
         loss_diff_acc = torch.zeros((), device=device)
+        loss_anc_acc = torch.zeros((), device=device)
         gn_tensors: list[torch.Tensor] = []
         ep_steps = 0
 
@@ -592,15 +945,31 @@ def train_distill(
                 cand_idx = dec_pack["cand_b_idx"][d_sel].reshape(-1)
                 flat_idx = np.concatenate([cand_idx, cand_idx[:pad_boards]], axis=0) if pad_boards > 0 else cand_idx
 
-                inp = tp.build_raw_inputs(
-                    fe, b_rows[flat_idx], b_lines[flat_idx], b_level[flat_idx], args.max_lines, device
-                )
+                if use_anchor:
+                    assert anc_rows is not None and anc_lines is not None and anc_level is not None and anc_v7 is not None and anc_mask is not None
+                    a_sel = train_anc_idx[rng.integers(0, train_anc_idx.size, size=b_anc_sz)]
+                    in_rows = np.concatenate([b_rows[flat_idx], anc_rows[a_sel]], axis=0)
+                    in_lines = np.concatenate([b_lines[flat_idx], anc_lines[a_sel]], axis=0)
+                    in_level = np.concatenate([b_level[flat_idx], anc_level[a_sel]], axis=0)
+                    inp = tp.build_raw_inputs(
+                        fe, in_rows, in_lines, in_level, args.max_lines, device,
+                        rem_horizon=eff_rem_horizon,
+                    )
+                    anc_v7_t = torch.from_numpy(anc_v7[a_sel]).to(device=device, dtype=torch.float32).clamp(0.0, v_max_f)
+                    anc_m_t = torch.from_numpy(anc_mask[a_sel]).to(device=device, dtype=torch.float32)
+                else:
+                    inp = tp.build_raw_inputs(
+                        fe, b_rows[flat_idx], b_lines[flat_idx], b_level[flat_idx], args.max_lines, device,
+                        rem_horizon=eff_rem_horizon,
+                    )
                 v7_t = torch.from_numpy(b_v7[flat_idx]).to(device=device, dtype=torch.float32)
 
                 valid_m = torch.from_numpy(dec_pack["valid_mask"][d_sel]).to(device=device)
+                v7_valid_m = torch.from_numpy(dec_pack["v7_valid_mask"][d_sel]).to(device=device)
                 q2_t = torch.from_numpy(dec_pack["q2"][d_sel]).to(device=device)
                 imm_t = torch.from_numpy(dec_pack["imm"][d_sel]).to(device=device)
                 term_t = torch.from_numpy(dec_pack["term"][d_sel]).to(device=device)
+                seam_t = torch.from_numpy(dec_pack["seam_payout"][d_sel]).to(device=device)
                 dead_tie_t = torch.from_numpy(dec_pack["dead_tie"][d_sel]).to(device=device)
                 best_j_t = torch.from_numpy(dec_pack["best_j"][d_sel]).to(device=device, dtype=torch.long)
                 has_pair_t = torch.from_numpy(dec_pack["has_pair"][d_sel]).to(device=device)
@@ -616,14 +985,15 @@ def train_distill(
                 t_probs = model.head.target_probs(v7_dk.reshape(-1)).view(n_dk, tp.NUM_PIECES, num_bins)
                 ce_per_b = -(t_probs * log_p).sum(dim=-1).mean(dim=-1)
                 valid_flat = valid_m.reshape(-1)
-                loss_v7 = (ce_per_b * valid_flat).sum() / valid_flat.sum().clamp(min=1.0)
+                v7_valid_flat = v7_valid_m.reshape(-1)
+                loss_v7 = (ce_per_b * v7_valid_flat).sum() / v7_valid_flat.sum().clamp(min=1.0)
 
                 # Reuse log_p.exp() for continuous expected values (avoids redundant softmax)
                 exp_v7 = (log_p.exp() * model.head.centers).sum(dim=-1).clamp(0.0, v_max_f)
                 exp_v7 = exp_v7.view(d_per_batch, k_pad, tp.NUM_PIECES)
                 nes_p = nes_prob_t.index_select(0, prev_p_t).unsqueeze(1)
                 v_exp = (exp_v7 * nes_p).sum(dim=-1)
-                q_pred = imm_t + (1.0 - term_t) * v_exp + dead_tie_t
+                q_pred = imm_t + (1.0 - term_t) * v_exp + seam_t + dead_tie_t
 
                 q_pred_best = q_pred.gather(1, best_j_t.unsqueeze(1))
                 q_true_best = q2_t.gather(1, best_j_t.unsqueeze(1))
@@ -654,6 +1024,14 @@ def train_distill(
                 else:
                     loss = loss_v7 + args.diff_weight * loss_diff
 
+                if use_anchor:
+                    log_p_anc = F.log_softmax(logits[main_bs:], dim=-1)
+                    tp_anc = model.head.target_probs(anc_v7_t.reshape(-1)).view(b_anc_sz, tp.NUM_PIECES, num_bins)
+                    ce_anc = -(tp_anc * log_p_anc).sum(dim=-1)
+                    loss_anc = (ce_anc * anc_m_t).sum() / anc_m_t.sum().clamp(min=1.0)
+                    loss = loss + args.anchor_weight * loss_anc
+                    loss_anc_acc = loss_anc_acc + loss_anc.detach()
+
                 loss.backward()
                 gn_t = torch.nn.utils.clip_grad_norm_(model.parameters(), args.grad_clip)
                 opt.step()
@@ -665,7 +1043,7 @@ def train_distill(
                 loss_diff_acc = loss_diff_acc + loss_diff.detach()
                 gn_tensors.append(gn_t.detach())
 
-                if (ep_steps % 100 == 0) and (not torch.isfinite(loss_v7_acc + loss_mc_acc + loss_diff_acc).item()):
+                if (ep_steps % 100 == 0) and (not torch.isfinite(loss_v7_acc + loss_mc_acc + loss_diff_acc + loss_anc_acc).item()):
                     raise RuntimeError(f"Non-finite training loss detected at step {global_step}")
         else:
             perm = rng.permutation(train_b_idx.size)
@@ -685,24 +1063,38 @@ def train_distill(
                 else:
                     flat_idx = gen_idx
 
-                inp = tp.build_raw_inputs(
-                    fe, b_rows[flat_idx], b_lines[flat_idx], b_level[flat_idx], args.max_lines, device
-                )
+                if use_anchor:
+                    assert anc_rows is not None and anc_lines is not None and anc_level is not None and anc_v7 is not None and anc_mask is not None
+                    a_sel = train_anc_idx[rng.integers(0, train_anc_idx.size, size=b_anc_sz)]
+                    in_rows = np.concatenate([b_rows[flat_idx], anc_rows[a_sel]], axis=0)
+                    in_lines = np.concatenate([b_lines[flat_idx], anc_lines[a_sel]], axis=0)
+                    in_level = np.concatenate([b_level[flat_idx], anc_level[a_sel]], axis=0)
+                    inp = tp.build_raw_inputs(
+                        fe, in_rows, in_lines, in_level, args.max_lines, device,
+                        rem_horizon=eff_rem_horizon,
+                    )
+                    anc_v7_t = torch.from_numpy(anc_v7[a_sel]).to(device=device, dtype=torch.float32).clamp(0.0, v_max_f)
+                    anc_m_t = torch.from_numpy(anc_mask[a_sel]).to(device=device, dtype=torch.float32)
+                else:
+                    inp = tp.build_raw_inputs(
+                        fe, b_rows[flat_idx], b_lines[flat_idx], b_level[flat_idx], args.max_lines, device,
+                        rem_horizon=eff_rem_horizon,
+                    )
                 v7_t = torch.from_numpy(b_v7[flat_idx]).to(device=device, dtype=torch.float32)
 
                 opt.zero_grad(set_to_none=True)
                 logits = _forward_logits(inp)
                 log_p = F.log_softmax(logits, dim=-1)
 
-                # Compute loss_v7 strictly on uniform general boards [:b_gen_sz] so MC sub-batch
-                # does not oversample clean chosen boards or downweight danger boards.
+                # Compute loss_v7 strictly on uniform general boards [:b_gen_sz] so MC/anchor sub-batches
+                # do not oversample clean chosen boards or downweight danger boards.
                 t_probs = model.head.target_probs(v7_t[:b_gen_sz].reshape(-1)).view(b_gen_sz, tp.NUM_PIECES, num_bins)
                 loss_v7 = -(t_probs * log_p[:b_gen_sz]).sum(dim=-1).mean()
 
                 if use_mc:
                     mc_p = torch.from_numpy(b_mc_piece[mc_idx]).to(device=device, dtype=torch.long)
                     mc_t = torch.from_numpy(b_mc_target[mc_idx]).to(device=device, dtype=torch.float32)
-                    log_mc = log_p[b_gen_sz:].gather(
+                    log_mc = log_p[b_gen_sz:main_bs].gather(
                         1, mc_p.view(-1, 1, 1).expand(-1, 1, num_bins)
                     ).squeeze(1)
                     tp_mc = model.head.target_probs(mc_t)
@@ -711,6 +1103,13 @@ def train_distill(
                     loss_mc_acc = loss_mc_acc + loss_mc.detach()
                 else:
                     loss = loss_v7
+
+                if use_anchor:
+                    tp_anc = model.head.target_probs(anc_v7_t.reshape(-1)).view(b_anc_sz, tp.NUM_PIECES, num_bins)
+                    ce_anc = -(tp_anc * log_p[main_bs:]).sum(dim=-1)
+                    loss_anc = (ce_anc * anc_m_t).sum() / anc_m_t.sum().clamp(min=1.0)
+                    loss = loss + args.anchor_weight * loss_anc
+                    loss_anc_acc = loss_anc_acc + loss_anc.detach()
 
                 loss.backward()
                 gn_t = torch.nn.utils.clip_grad_norm_(model.parameters(), args.grad_clip)
@@ -722,7 +1121,7 @@ def train_distill(
                 loss_v7_acc = loss_v7_acc + loss_v7.detach()
                 gn_tensors.append(gn_t.detach())
 
-                if (ep_steps % 100 == 0) and (not torch.isfinite(loss_v7_acc + loss_mc_acc + loss_diff_acc).item()):
+                if (ep_steps % 100 == 0) and (not torch.isfinite(loss_v7_acc + loss_mc_acc + loss_diff_acc + loss_anc_acc).item()):
                     raise RuntimeError(f"Non-finite training loss detected at step {global_step}")
 
         if ep_steps == 0:
@@ -735,22 +1134,28 @@ def train_distill(
         loss_v7_val = float(loss_v7_acc.item()) / max(1, ep_steps)
         loss_mc_val = float(loss_mc_acc.item()) / max(1, ep_steps)
         loss_diff_val = float(loss_diff_acc.item()) / max(1, ep_steps)
-        if not (math.isfinite(loss_v7_val) and math.isfinite(loss_mc_val) and math.isfinite(loss_diff_val)):
-            raise RuntimeError(f"Non-finite epoch loss at ep={ep}: v7={loss_v7_val} mc={loss_mc_val} diff={loss_diff_val}")
+        loss_anc_val = float(loss_anc_acc.item()) / max(1, ep_steps)
+        if not (math.isfinite(loss_v7_val) and math.isfinite(loss_mc_val) and math.isfinite(loss_diff_val) and math.isfinite(loss_anc_val)):
+            raise RuntimeError(f"Non-finite epoch loss at ep={ep}: v7={loss_v7_val} mc={loss_mc_val} diff={loss_diff_val} anc={loss_anc_val}")
         gn_arr = torch.stack(gn_tensors).cpu().numpy().astype(np.float64) if gn_tensors else np.zeros(1)
         last_epoch = ep
 
         val_m = evaluate_validation(
             ema_model, fe, data, val_b_idx, val_d_idx,
             max_lines=args.max_lines, device=device, max_batch=args.max_infer_batch, use_bf16=bool(args.bf16),
+            rem_horizon=eff_rem_horizon, has_seam=has_seam,
         )
-        ood_m = bw.evaluate_ood_probes(
-            ema_model, fe, max_lines=args.max_lines, start_level=args.start_level,
-            device=device, max_batch=args.max_infer_batch, use_bf16=bool(args.bf16),
-            value_mode=args.value_mode, target_well=args.target_well,
-        )
-        # Canonical Level-19 calibrated OOD gate (works identically for both c0 and c9)
-        ood_ok = bool(ood_m["ood_pass"])
+        if use_anchor and anchor_data is not None:
+            val_m.update(
+                evaluate_anchor_validation(
+                    ema_model, fe, anchor_data, val_anc_idx,
+                    max_lines=args.max_lines, device=device, max_batch=args.max_infer_batch,
+                    use_bf16=bool(args.bf16), rem_horizon=eff_rem_horizon,
+                )
+            )
+        ood_by_line, ood_ok = _run_ood_gate(ema_model)
+        ood_m = ood_by_line[f"L{ood_probe_lines[0]}"]
+        ood_l0_m = ood_by_line["L0"]
 
         sel_metric = val_m["val_regret_mean"] if use_diff else val_m["val_v7_mae"]
         is_best = False
@@ -761,12 +1166,14 @@ def train_distill(
             is_best = True
             _save_student_ckpt(
                 out_dir / "best_ema.pt", model, ema_model, args, global_step, ep,
-                {"val": val_m, "ood": ood_m},
+                {"val": val_m, "ood": ood_m, "ood_L0": ood_l0_m, "ood_by_line": ood_by_line},
+                rem_horizon=eff_rem_horizon, seam_ckpt=seam_ckpt_str, seam_max_teq=seam_max_teq,
             )
 
         _save_student_ckpt(
             out_dir / "latest.pt", model, ema_model, args, global_step, ep,
-            {"val": val_m, "ood": ood_m},
+            {"val": val_m, "ood": ood_m, "ood_L0": ood_l0_m, "ood_by_line": ood_by_line},
+            rem_horizon=eff_rem_horizon, seam_ckpt=seam_ckpt_str, seam_max_teq=seam_max_teq,
         )
 
         rec = {
@@ -777,31 +1184,41 @@ def train_distill(
             "loss_v7": round(loss_v7_val, 4),
             "loss_mc": round(loss_mc_val, 4),
             "loss_diff": round(loss_diff_val, 4),
+            "loss_anc": round(loss_anc_val, 4),
             "grad_norm_p95": round(float(np.percentile(gn_arr, 95)), 3),
             "grad_norm_max": round(float(gn_arr.max()), 3),
             "val": val_m,
             "ood": ood_m,
+            "ood_L0": ood_l0_m,
+            "ood_by_line": ood_by_line,
             "ood_gate_ok": ood_ok,
             "is_best": is_best,
         }
         history.append(rec)
         _write_summary()
+        anc_tr_s = f" anc={rec['loss_anc']:.3f}" if use_anchor else ""
+        anc_va_s = f" val_anc={val_m['val_anc_mae']:.4f}" if "val_anc_mae" in val_m else ""
         print(
             f"[distill ep={ep}/{num_epochs} step={global_step:,} {ep_sec:.1f}s ({ms_opt:.1f}ms/opt)] "
-            f"v7={rec['loss_v7']:.3f} mc={rec['loss_mc']:.3f} diff={rec['loss_diff']:.3f} "
+            f"v7={rec['loss_v7']:.3f} mc={rec['loss_mc']:.3f} diff={rec['loss_diff']:.3f}{anc_tr_s} "
             f"gn95={rec['grad_norm_p95']:.2f}(max={rec['grad_norm_max']:.2f}) | "
             f"val_v7={val_m['val_v7_mae']:.4f} sib={val_m['val_sib_mae']:.4f} close_sib={val_m['val_close_sib_mae']:.4f} "
-            f"top1={val_m['val_all_top1_pct']:.2f}% dis={val_m['val_dis_top1_pct']:.2f}% reg={val_m['val_regret_mean']:.5f} | "
-            f"OOD(H12={ood_m['clean_H12']:.2f}, H16={ood_m['clean_H16']:.2f}, sp18={ood_m['spire_H18']:.2f}, pass={ood_ok})"
+            f"top1={val_m['val_all_top1_pct']:.2f}% dis={val_m['val_dis_top1_pct']:.2f}% reg={val_m['val_regret_mean']:.5f}{anc_va_s} | "
+            f"{_fmt_ood_gate(ood_by_line, ood_ok)}"
             + (" *BEST*" if is_best else ""),
             flush=True,
         )
         if global_step >= total_steps:
             break
 
+    if not best_saved:
+        print(
+            f"[distill] WARNING: 0/{last_epoch} epochs passed multi-line OOD gate; best_ema.pt was NOT saved.",
+            flush=True,
+        )
+
     if args.eval_games > 0 and (stop_check is None or not stop_check()):
         lib = tp.load_env_lib()
-        score_unit = tp.score_unit_for_level(args.start_level)
         if args.eval_best_only:
             if (out_dir / "best_ema.pt").is_file():
                 eval_targets = [("best_ema", out_dir / "best_ema.pt")]
@@ -827,16 +1244,19 @@ def train_distill(
                 args.eval_games, args.max_lines, args.eval_max_pieces, args.eval_seed,
                 device, args.max_infer_batch, bool(args.bf16),
                 start_level=args.start_level, fixed_level=bool(args.fixed_level),
+                base_lines=int(getattr(args, "base_lines", 0)),
                 score_unit=score_unit, value_mode=args.value_mode, search_mode="1ply",
+                seam_eval=seam_eval, rem_horizon=eff_rem_horizon,
                 stop_check=stop_check,
             )
             if ev is None:
                 break
             eval_summary[tag] = ev
             _write_summary()
+            proxy_str = f" proxy={ev['mean_full_proxy']:,.0f}" if seam_eval is not None else ""
             print(
                 f"[distill eval {tag} ({args.eval_games}g seed={args.eval_seed})] "
-                f"mean={ev['mean_score']:,.0f} ± {ev['se_score']:,.0f} med={ev['median_score']:,.0f} "
+                f"mean={ev['mean_score']:,.0f} ± {ev['se_score']:,.0f}{proxy_str} med={ev['median_score']:,.0f} "
                 f"max={ev['max_score']:,.0f} surv={ev['surv_pct']:.1f}% trt={ev['trt_pct']:.1f}% "
                 f"in {ev['eval_sec']:.1f}s ({ev['eval_boards_per_sec']:,.0f} b/s)",
                 flush=True,
@@ -852,6 +1272,13 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--out-dir", type=str, default="experimental/tabula_rasa_pilot/runs")
     p.add_argument("--model-size", type=str, default="rc_m", choices=tp.VALID_MODEL_SIZES)
     p.add_argument("--init-ckpt", type=str, default="", help="Optional warm-start checkpoint path")
+    p.add_argument(
+        "--init-weights-kind",
+        type=str,
+        default="auto",
+        choices=("auto", "ema", "online"),
+        help="Which weight dict to load from --init-ckpt (auto=ema_state_dict else state_dict)",
+    )
     p.add_argument("--arm-name", type=str, default="c0")
     p.add_argument("--target-well", type=int, default=0)
     p.add_argument("--value-mode", type=str, default="next_piece", choices=("next_piece",))
@@ -859,17 +1286,29 @@ def build_arg_parser() -> argparse.ArgumentParser:
     lvl_grp = p.add_mutually_exclusive_group()
     lvl_grp.add_argument("--fixed-level", dest="fixed_level", action="store_true", default=True)
     lvl_grp.add_argument("--no-fixed-level", dest="fixed_level", action="store_false")
+    p.add_argument(
+        "--base-lines",
+        type=int,
+        default=0,
+        help="Authentic NES line offset (0, or 130 with --start-level 19 --no-fixed-level for 18-start L19->29)",
+    )
     p.add_argument("--max-lines", type=int, default=100)
+    p.add_argument("--rem-horizon", type=int, default=0, help="Remaining-lines feature horizon (0 -> max_lines; 230 for L18 full-game rem)")
+    p.add_argument("--seam-ckpt", type=str, default="", help="Optional frozen continuation seam-payout checkpoint")
     p.add_argument("--eval-max-pieces", type=int, default=800)
     p.add_argument("--num-bins", type=int, default=160)
     p.add_argument("--val-frac", type=float, default=0.10)
     p.add_argument("--epochs", type=int, default=5)
     p.add_argument("--max-steps", type=int, default=0, help="If > 0, caps total optimizer steps")
     p.add_argument("--batch-size", type=int, default=512)
-    p.add_argument("--k-pad", type=int, default=5)
+    p.add_argument("--k-pad", type=int, default=5,
+                   help="Padded candidates per decision for sibling-diff loss (must be >= harvest max_cands_per_decision, e.g. 6 with --extra-rand-prob/--include-burst-cand)")
     p.add_argument("--mc-weight", type=float, default=0.0)
     p.add_argument("--diff-weight", type=float, default=0.0)
     p.add_argument("--diff-delta", type=float, default=0.05)
+    p.add_argument("--anchor-npz", type=str, default="", help="Optional multi-rollout OOD anchor .npz from harvest_ood_anchor.py")
+    p.add_argument("--anchor-batch", type=int, default=0, help="Anchor boards reserved inside each batch_size step (required >0 with --anchor-npz, e.g. 32)")
+    p.add_argument("--anchor-weight", type=float, default=0.0, help="Loss weight on masked 7-head anchor HL-Gauss CE (required >0 with --anchor-npz, e.g. 0.25)")
     p.add_argument("--lr", type=float, default=1.0e-4)
     p.add_argument("--lr-min", type=float, default=1.0e-5)
     p.add_argument("--warmup-steps", type=int, default=200)
@@ -908,7 +1347,21 @@ def main() -> None:
     if not harvest_p.is_file():
         raise FileNotFoundError(f"Harvest file not found: {harvest_p}")
 
+    device = torch.device("mps" if torch.backends.mps.is_available() else "cpu")
     input_paths = [harvest_p]
+    seam_eval: tp.SeamPayoutEvaluator | None = None
+    seam_max_teq = 0.0
+    seam_ckpt_str = str(args.seam_ckpt).strip()
+    if seam_ckpt_str:
+        seam_p = Path(seam_ckpt_str).expanduser().resolve()
+        input_paths.append(seam_p)
+        fe_seam = tp.BoardFeatureExtractor().to(device)
+        seam_eval = tp.SeamPayoutEvaluator(
+            seam_p, fe_seam, device, max_batch=args.max_infer_batch, use_bf16=bool(args.bf16)
+        )
+        seam_eval.validate_caller_max_lines(args.max_lines)
+        seam_max_teq = seam_eval.seam_max_teq_in_units(tp.score_unit_for_level(args.start_level))
+
     init_ck: dict[str, Any] | None = None
     init_skey = ""
     if args.init_ckpt:
@@ -917,19 +1370,42 @@ def main() -> None:
             raise FileNotFoundError(f"Init checkpoint not found: {init_p}")
         input_paths.append(init_p)
         init_ck = torch.load(init_p, map_location="cpu", weights_only=False)
-        init_skey = validate_init_ckpt(init_ck, args)
+        init_skey = validate_init_ckpt(init_ck, args, seam_max_teq=seam_max_teq)
 
     meta_p = harvest_p.with_suffix(".meta.json")
     if meta_p.is_file():
-        validate_harvest_meta(json.loads(meta_p.read_text(encoding="utf-8")), args)
+        validate_harvest_meta(
+            json.loads(meta_p.read_text(encoding="utf-8")),
+            args,
+            seam_max_teq=seam_max_teq,
+            seam_ckpt_path=seam_eval.ckpt_path if seam_eval is not None else None,
+        )
 
-    # Validate overwrite collisions & inputs BEFORE touching out_dir!
+    anchor_data: dict[str, np.ndarray] | None = None
+    anc_str = str(args.anchor_npz or "").strip()
+    if anc_str:
+        anc_p = Path(anc_str).expanduser().resolve()
+        if not anc_p.is_file():
+            raise FileNotFoundError(f"Anchor file not found: {anc_p}")
+        input_paths.append(anc_p)
+        anc_meta_p = anc_p.with_suffix(".meta.json")
+        if not anc_meta_p.is_file():
+            raise FileNotFoundError(f"Anchor metadata not found: {anc_meta_p}")
+        validate_anchor_meta(
+            json.loads(anc_meta_p.read_text(encoding="utf-8")),
+            args,
+            seam_ckpt_path=seam_eval.ckpt_path if seam_eval is not None else None,
+        )
+
+    # Validate overwrite collisions & load harvest/anchor payloads BEFORE touching out_dir!
     _check_no_overwrite_collision(out_dir, input_paths, bool(args.overwrite))
-    tp.check_or_clean_run_dir(out_dir, overwrite=bool(args.overwrite))
-    out_dir.mkdir(parents=True, exist_ok=True)
-
     with np.load(harvest_p) as npz:
         data = {k: npz[k] for k in npz.files}
+    if anc_str:
+        with np.load(anc_p) as anpz:
+            anchor_data = {k: anpz[k] for k in anpz.files}
+    tp.check_or_clean_run_dir(out_dir, overwrite=bool(args.overwrite))
+    out_dir.mkdir(parents=True, exist_ok=True)
 
     stop_signum = 0
 
@@ -941,16 +1417,20 @@ def main() -> None:
     signal.signal(signal.SIGINT, _handle_stop)
     signal.signal(signal.SIGTERM, _handle_stop)
 
-    device = torch.device("mps" if torch.backends.mps.is_available() else "cpu")
     print(
-        f"[distill] run={args.run_name} model={args.model_size} bs={args.batch_size} "
+        f"[distill] run={args.run_name} model={args.model_size} bs={args.batch_size} k_pad={args.k_pad} "
         f"ep={args.epochs} mc_w={args.mc_weight} diff_w={args.diff_weight}(d={args.diff_delta}) "
-        f"lr={args.lr:.1e}->{args.lr_min:.1e} device={device}",
+        + (f"anc={Path(anc_str).name}(b={args.anchor_batch},w={args.anchor_weight}) " if anc_str else "")
+        + f"lr={args.lr:.1e}->{args.lr_min:.1e} rem_h={tp.resolve_rem_horizon(args.max_lines, args.rem_horizon)} "
+        + (f"seam={seam_eval.ckpt_path.parent.name}/{seam_eval.ckpt_path.name} " if seam_eval is not None else "")
+        + f"device={device}",
         flush=True,
     )
     summary = train_distill(
         data, args, out_dir, device,
-        init_ck=init_ck, init_skey=init_skey, stop_check=lambda: stop_signum != 0,
+        init_ck=init_ck, init_skey=init_skey, seam_eval=seam_eval,
+        anchor_data=anchor_data,
+        stop_check=lambda: stop_signum != 0,
     )
     if stop_signum != 0:
         print(f"[distill] Interrupted (signal {stop_signum}) — saved latest.pt & summary -> {out_dir}", flush=True)

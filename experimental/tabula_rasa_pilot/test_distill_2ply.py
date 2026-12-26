@@ -80,7 +80,8 @@ def test_7head_parity_and_danger_bursts() -> None:
                 diff = np.max(np.abs(q2_ref[st:en] - q2_harv[st:en]))
                 assert diff < 1e-4, f"Q2 parity mismatch on game {g}: max_diff={diff}"
 
-            for g, cands, v7_g in recs:
+            for g, cands, v7_g, sp_g in recs:
+                assert float(np.max(np.abs(sp_g))) == 0.0
                 prev_p = int(env.piece[cands[0]])
                 probs = tp.NES_TRANSITION_PROB[prev_p]
                 for j, ci in enumerate(cands):

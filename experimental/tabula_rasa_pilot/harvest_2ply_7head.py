@@ -85,29 +85,54 @@ def compute_2ply_k5_with_7head(
     dedup: bool,
     max_parents_chunk: int,
     stats: ds.SearchStats,
-) -> tuple[np.ndarray, np.ndarray, list[tuple[int, np.ndarray, np.ndarray]]]:
-    """Evaluates 2ply_k5 and returns (q1_all, q2_masked, per_game_records).
+    base_lines: int | None = None,
+    seam_eval: tp.SeamPayoutEvaluator | None = None,
+    rem_horizon: int | None = None,
+    seam_payout_out: np.ndarray | None = None,
+    in_burst: np.ndarray | None = None,
+    burst_style: np.ndarray | None = None,
+    include_burst_cand: bool = False,
+    extra_rand_prob: float = 0.0,
+    rng: np.random.Generator | None = None,
+    burst_local_out: np.ndarray | None = None,
+) -> tuple[np.ndarray, np.ndarray, list[tuple[int, np.ndarray, np.ndarray, np.ndarray]]]:
+    """Evaluates top-k1 (+ optional (k1+1)-th exploratory candidate) 2-ply expectimax.
 
-    Each item in `per_game_records` is `(game_idx, cand_global_indices, v7_targets)` for all
-    active games with >= 1 legal move:
-      - `cand_global_indices`: (K_g,) int32 global indices of the kept top-k1 candidates
-        (sorted descending by q2_val).
+    Each item in `per_game_records` is `(game_idx, cand_global_indices, v7_targets, seam_payouts)`
+    for all active games with >= 1 legal move:
+      - `cand_global_indices`: (K_g,) int32 global indices of the kept candidates (sorted descending
+        by q2_val). When `cnt > k1`, at most one extra (k1+1)-th candidate is appended:
+        (1) if `include_burst_cand` and the pre-picked burst move is outside top-k1, that burst move;
+        (2) else with probability `extra_rand_prob`, one uniformly random remaining move.
+      - Callers passing `in_burst` should pass `burst_local_out` and forward it as
+        `prepicked_burst_local` to `_select_danger_moves` so played and supervised burst moves match.
       - `v7_targets`: (K_g, 7) float32 exact 2-ply Bellman next-piece values in [0, v_max].
-        Terminal ply-1 candidates have exact `v7 = 0.0`.
+      - `seam_payouts`: (K_g,) float32 seam payout in caller Teq for cap-crossing candidates.
     """
     ds.bind_deep_search_lib(lib)
+    if not math.isfinite(extra_rand_prob) or not (0.0 <= extra_rand_prob <= 1.0):
+        raise ValueError(f"extra_rand_prob must be finite in [0, 1], got {extra_rand_prob}")
+    if extra_rand_prob > 0.0 and rng is None:
+        raise ValueError("rng is required when extra_rand_prob > 0")
+    eff_base_lines = int(env.base_lines) if base_lines is None else int(base_lines)
+    if eff_base_lines != int(env.base_lines):
+        raise ValueError(
+            f"compute_2ply_k5_with_7head base_lines={eff_base_lines} != env.base_lines={env.base_lines}"
+        )
     if value_mode != "next_piece":
         raise ValueError(f"7-head harvest requires value_mode='next_piece', got {value_mode!r}")
     if total == 0:
         return np.empty(0, dtype=np.float32), np.empty(0, dtype=np.float32), []
 
     v_max = float(model.head.v_max)
+    seam_payout_all = seam_payout_out if seam_payout_out is not None else np.zeros(total, dtype=np.float32)
     q1 = ds.eval_candidates_q_dedup(
         lib, model, fe,
         env.rows[:total], env.piece[:total], env.lines[:total], env.level[:total],
         env.reward[:total], env.terminal[:total], env.hit_line_cap[:total],
         max_lines=max_lines, score_unit=score_unit, device=device, max_batch=max_batch,
         use_bf16=use_bf16, value_mode=value_mode, dedup=dedup, stats=stats, ply_idx=0,
+        seam_eval=seam_eval, rem_horizon=rem_horizon, seam_payout_out=seam_payout_all,
     )
 
     counts = env.offsets[1:] - env.offsets[:-1]
@@ -120,24 +145,52 @@ def compute_2ply_k5_with_7head(
     hit1 = env.hit_line_cap[:total]
     r1_teq = env.reward[:total] * np.float32(1.0 / score_unit)
 
+    burst_local: np.ndarray | None = None
+    if in_burst is not None and bool(np.any(in_burst)):
+        if rng is None:
+            raise ValueError("rng is required when in_burst has active games")
+        burst_local = _pick_burst_moves_local(env, q1, in_burst, burst_style, rng)
+        if burst_local_out is not None:
+            burst_local_out[:] = burst_local
+    elif burst_local_out is not None:
+        burst_local_out.fill(-1)
+
     game_cands: list[tuple[int, np.ndarray]] = []
     nt_global_list: list[int] = []
     nt_pos_map: dict[int, int] = {}
 
     for g in act_games:
-        st = int(env.offsets[g])
-        en = int(env.offsets[g + 1])
+        gi = int(g)
+        st = int(env.offsets[gi])
+        en = int(env.offsets[gi + 1])
         cnt = en - st
         if k1 <= 0 or cnt <= k1:
             cands = np.arange(st, en, dtype=np.int32)
         else:
-            rel = np.argpartition(q1[st:en], -k1)[-k1:]
+            rel = np.argpartition(q1[st:en], -k1)[-k1:].astype(np.int32)
             best_rel = int(np.argmax(q1[st:en]))
             if best_rel not in rel:
                 worst_pos = int(np.argmin(q1[st + rel]))
                 rel[worst_pos] = best_rel
+            extra_rel = -1
+            if (
+                include_burst_cand
+                and burst_local is not None
+                and int(burst_local[gi]) >= 0
+                and int(burst_local[gi]) not in rel
+            ):
+                extra_rel = int(burst_local[gi])
+            elif extra_rand_prob > 0.0 and float(rng.random()) < extra_rand_prob:
+                assert rng is not None
+                rem_mask = np.ones(cnt, dtype=bool)
+                rem_mask[rel] = False
+                rem_pool = np.flatnonzero(rem_mask)
+                if rem_pool.size > 0:
+                    extra_rel = int(rem_pool[int(rng.integers(0, rem_pool.size))])
+            if extra_rel >= 0:
+                rel = np.append(rel, np.int32(extra_rel))
             cands = (st + rel).astype(np.int32)
-        game_cands.append((int(g), cands))
+        game_cands.append((gi, cands))
         for c_idx in cands:
             ci = int(c_idx)
             if term1[ci] == 0 and ci not in nt_pos_map:
@@ -166,12 +219,14 @@ def compute_2ply_k5_with_7head(
                 max_lines=max_lines,
                 start_level=start_level,
                 fixed_level=fixed_level,
+                base_lines=eff_base_lines,
             )
             q_child = ds.eval_candidates_q_dedup(
                 lib, model, fe,
                 c_rows, c_piece, c_lines, c_level, c_rew, c_term, c_hit,
                 max_lines=max_lines, score_unit=score_unit, device=device, max_batch=max_batch,
                 use_bf16=use_bf16, value_mode=value_mode, dedup=dedup, stats=stats, ply_idx=1,
+                seam_eval=seam_eval, rem_horizon=rem_horizon,
             )
             v7_chunk = _reduce_per_piece_max_np(slot_off, q_child, ce - cs, v_max)
             v7_nt[cs:ce] = v7_chunk
@@ -180,15 +235,18 @@ def compute_2ply_k5_with_7head(
             )
 
     q2_masked = np.full(total, np.float32(tp.MASKED_Q_SENTINEL), dtype=np.float32)
-    records: list[tuple[int, np.ndarray, np.ndarray]] = []
+    records: list[tuple[int, np.ndarray, np.ndarray, np.ndarray]] = []
     for g, cands in game_cands:
         k_g = int(cands.size)
         v7_g = np.zeros((k_g, tp.NUM_PIECES), dtype=np.float32)
         q2_g = np.empty(k_g, dtype=np.float32)
+        sp_g = seam_payout_all[cands].astype(np.float32, copy=True)
         for j, c_idx in enumerate(cands):
             ci = int(c_idx)
             if term1[ci] != 0:
-                q_t = float(r1_teq[ci]) + (float(tp.DEAD_SPAWN_TIEBREAK) if hit1[ci] == 0 else 0.0)
+                q_t = float(r1_teq[ci]) + (
+                    float(tp.DEAD_SPAWN_TIEBREAK) if hit1[ci] == 0 else float(seam_payout_all[ci])
+                )
                 q2_g[j] = np.float32(q_t)
             else:
                 pos = nt_pos_map[ci]
@@ -196,9 +254,57 @@ def compute_2ply_k5_with_7head(
                 q2_g[j] = q2_nt[pos]
         q2_masked[cands] = q2_g
         order = np.argsort(-q2_g, kind="stable")
-        records.append((g, cands[order], v7_g[order]))
+        records.append((g, cands[order], v7_g[order], sp_g[order]))
 
     return q1, q2_masked, records
+
+
+_COL_SHIFTS_U16 = np.arange(tp.BOARD_WIDTH - 1, -1, -1, dtype=np.uint16)
+
+
+def _pick_burst_moves_local(
+    env: tp.CppBatchEnv,
+    q1: np.ndarray,
+    in_burst: np.ndarray,
+    burst_style: np.ndarray | None,
+    rng: np.random.Generator,
+) -> np.ndarray:
+    """Pre-selects LOCAL burst move indices (or -1 if not bursting / single move) using env & q1."""
+    out = np.full(env.num_games, -1, dtype=np.int32)
+    for g in np.flatnonzero(in_burst):
+        gi = int(g)
+        st = int(env.offsets[gi])
+        en = int(env.offsets[gi + 1])
+        cnt = en - st
+        if cnt <= 1:
+            continue
+        if burst_style is not None and int(burst_style[gi]) == 1:
+            # Clean Height-Push burst (min holes, zero clears, top-3 max_h)
+            pool = np.flatnonzero(env.terminal[st:en] == 0)
+            if pool.size == 0:
+                continue
+            r_sub = env.rows[st + pool]
+            any_nz = r_sub != 0
+            mh = np.where(any_nz.any(axis=1), tp.BOARD_ROWS - np.argmax(any_nz, axis=1), 0)
+            bits = ((r_sub[:, :, None] >> _COL_SHIFTS_U16[None, None, :]) & np.uint16(1)) != 0
+            holes = ((~bits) & np.logical_or.accumulate(bits, axis=1)).sum(axis=(1, 2))
+            sub_idx = np.flatnonzero(holes == holes.min())
+            noclear = env.reward[st + pool[sub_idx]] == 0.0
+            if bool(np.any(noclear)):
+                sub_idx = sub_idx[noclear]
+            keys = mh[sub_idx].astype(np.float64) + rng.uniform(0.0, 1e-3, size=sub_idx.size)
+            top_k = min(3, sub_idx.size)
+            top_ord = np.argsort(-keys)[:top_k]
+            out[gi] = int(pool[int(sub_idx[int(top_ord[int(rng.integers(0, top_k))])])])
+            continue
+        q_slice = q1[st:en].astype(np.float64)
+        top_n = min(cnt, 10)
+        rel = np.argpartition(q_slice, -top_n)[-top_n:]
+        logits = (q_slice[rel] - np.max(q_slice[rel])) / 0.65
+        probs = np.exp(np.clip(logits, -30.0, 0.0))
+        probs /= probs.sum()
+        out[gi] = int(rng.choice(rel, p=probs))
+    return out
 
 
 def _select_danger_moves(
@@ -209,26 +315,20 @@ def _select_danger_moves(
     in_burst: np.ndarray,
     k1: int,
     rng: np.random.Generator,
+    burst_style: np.ndarray | None = None,
+    prepicked_burst_local: np.ndarray | None = None,
 ) -> np.ndarray:
     """Selects exploratory moves (LOCAL per-game indices in [0, cnt-1]) for danger games."""
     chosen_raw, _ = env.select_boltzmann(q2_masked, taus, 0.05, 0.45, top_k=max(2, k1))
     chosen = chosen_raw.copy()
-    burst_games = np.flatnonzero(in_burst)
-    for g in burst_games:
-        st = int(env.offsets[g])
-        en = int(env.offsets[g + 1])
-        cnt = en - st
-        if cnt <= 1:
-            continue
-        q_slice = q1[st:en].astype(np.float64)
-        top_n = min(cnt, 10)
-        rel = np.argpartition(q_slice, -top_n)[-top_n:]
-        logits = (q_slice[rel] - np.max(q_slice[rel])) / 0.65
-        probs = np.exp(np.clip(logits, -30.0, 0.0))
-        probs /= probs.sum()
-        pick_rel = int(rng.choice(rel, p=probs))
-        # env.step expects LOCAL per-game index in [0, cnt - 1]
-        chosen[g] = pick_rel
+    burst_local = (
+        prepicked_burst_local
+        if prepicked_burst_local is not None
+        else _pick_burst_moves_local(env, q1, in_burst, burst_style, rng)
+    )
+    active = np.flatnonzero(burst_local >= 0)
+    if active.size > 0:
+        chosen[active] = burst_local[active]
     return chosen
 
 
@@ -251,17 +351,39 @@ def harvest_2ply_7head(
     max_batch: int,
     use_bf16: bool,
     max_parents_chunk: int,
+    base_lines: int = 0,
+    seam_eval: tp.SeamPayoutEvaluator | None = None,
+    rem_horizon: int | None = None,
+    start_pool_data: tuple[np.ndarray, np.ndarray, np.ndarray] | None = None,
+    start_pool_frac: float = 0.0,
     danger_tau_min: float = 0.08,
     danger_tau_max: float = 0.40,
     danger_burst_prob: float = 0.65,
     danger_burst_min_start: int = 8,
+    danger_burst_max_start: int = 0,
     danger_burst_min_len: int = 2,
     danger_burst_max_len: int = 5,
+    danger_clean_burst_frac: float = 0.0,
+    extra_rand_prob: float = 0.0,
+    include_burst_cand: bool = False,
     stop_check: Callable[[], bool] | None = None,
     log_prefix: str = "[harvest]",
 ) -> tuple[dict[str, np.ndarray], dict[str, Any]]:
     """Harvests `clean_games` + `danger_games` exact 7-head 2-ply trajectories."""
     ds.bind_deep_search_lib(lib)
+    pf = float(start_pool_frac)
+    if not math.isfinite(pf) or pf < 0.0 or pf > 1.0:
+        raise ValueError(f"start_pool_frac must be finite in [0, 1], got {start_pool_frac}")
+    erp = float(extra_rand_prob)
+    if not math.isfinite(erp) or not (0.0 <= erp <= 1.0):
+        raise ValueError(f"extra_rand_prob must be finite in [0, 1], got {extra_rand_prob}")
+    if pf > 0.0 and start_pool_data is None:
+        raise ValueError("start_pool_data is required when start_pool_frac > 0")
+    if pf == 0.0 and start_pool_data is not None:
+        raise ValueError("start_pool_data must be None when start_pool_frac == 0")
+    if seam_eval is not None:
+        seam_eval.validate_caller_max_lines(max_lines)
+    eff_rem_horizon = tp.resolve_rem_horizon(max_lines, rem_horizon)
     score_unit = tp.score_unit_for_level(start_level)
     v_max = float(model.head.v_max)
     rng = np.random.default_rng(seed + 777)
@@ -272,6 +394,8 @@ def harvest_2ply_7head(
     batch_payloads: list[dict[str, np.ndarray]] = []
     clean_summaries: list[tp.EpisodeSummary] = []
     danger_summaries: list[tp.EpisodeSummary] = []
+    clean_seam_pts: list[float] = []
+    danger_seam_pts: list[float] = []
 
     next_game_id = 0
     interrupted = False
@@ -282,7 +406,9 @@ def harvest_2ply_7head(
         if n_games <= 0 or interrupted:
             return
         n_batches = (n_games + batch_games - 1) // batch_games
-        burst_hi = min(110, max(danger_burst_min_start + 2, max_pieces // 2))
+        default_burst_hi = max(110, int(round(max_lines * 2.2))) if max_lines >= 120 else 110
+        req_burst_hi = int(danger_burst_max_start) if int(danger_burst_max_start) > 0 else default_burst_hi
+        burst_hi = min(req_burst_hi, max(danger_burst_min_start + 2, max_pieces // 2))
         for b_idx in range(n_batches):
             if stop_check is not None and stop_check():
                 interrupted = True
@@ -299,6 +425,7 @@ def harvest_2ply_7head(
                 taus = np.zeros(cur_n, dtype=np.float32)
                 burst_starts = np.full(cur_n, 999999, dtype=np.int32)
                 burst_ends = np.full(cur_n, -1, dtype=np.int32)
+                burst_style = np.zeros(cur_n, dtype=np.int8)
             else:
                 u = np.linspace(0.0, 1.0, cur_n, dtype=np.float64)
                 rng.shuffle(u)
@@ -311,14 +438,22 @@ def harvest_2ply_7head(
                 ).astype(np.int32)
                 burst_lens = rng.integers(danger_burst_min_len, danger_burst_max_len + 1, size=cur_n)
                 burst_ends = np.where(has_burst, burst_starts + burst_lens, -1).astype(np.int32)
+                burst_style = (rng.random(cur_n) < float(danger_clean_burst_frac)).astype(np.int8)
 
             step_num = np.zeros(cur_n, dtype=np.int32)
             b_seed = phase_seed + b_idx * 10007
             batch_aborted = False
+            burst_local_buf = np.full(cur_n, -1, dtype=np.int32)
+            last_hb = time.time()
+            hb_step = 0
             with tp.CppBatchEnv(
                 lib, cur_n, max_lines, max_pieces, seed_frac=0.0, seed=b_seed,
-                start_level=start_level, fixed_level=fixed_level,
+                start_level=start_level, fixed_level=fixed_level, base_lines=base_lines,
             ) as env:
+                if pf > 0.0:
+                    assert start_pool_data is not None
+                    env.set_start_pool(pf, start_pool_data[0], start_pool_data[1], start_pool_data[2])
+                    env.reset_all(b_seed, force_vanilla=False)
                 while not np.all(slot_done):
                     if stop_check is not None and stop_check():
                         interrupted = True
@@ -327,6 +462,24 @@ def harvest_2ply_7head(
                     total = env.expand()
                     if total == 0:
                         break
+                    hb_step += 1
+                    now_t = time.time()
+                    if now_t - last_hb >= 60.0:
+                        act_cnt = int((~slot_done).sum())
+                        el_all = max(now_t - t0, 1e-6)
+                        print(
+                            f"  {log_prefix} hb {'clean' if is_clean else 'danger'} b{b_idx + 1} "
+                            f"step={hb_step} active={act_cnt}/{cur_n} | "
+                            f"{el_all / 60.0:.1f}m ({stats.uniq_boards_eval / el_all:,.0f} uniq b/s)",
+                            flush=True,
+                        )
+                        last_hb = now_t
+                    seam_payout_buf = np.zeros(total, dtype=np.float32)
+                    in_burst = (
+                        np.zeros(cur_n, dtype=bool)
+                        if is_clean
+                        else ((step_num >= burst_starts) & (step_num < burst_ends))
+                    )
                     q1, q2_masked, recs = compute_2ply_k5_with_7head(
                         lib, env, total, model, fe,
                         k1=k1, max_lines=max_lines, start_level=start_level,
@@ -334,14 +487,25 @@ def harvest_2ply_7head(
                         device=device, max_batch=max_batch, use_bf16=use_bf16,
                         value_mode=value_mode, dedup=True,
                         max_parents_chunk=max_parents_chunk, stats=stats,
+                        base_lines=base_lines,
+                        seam_eval=seam_eval, rem_horizon=eff_rem_horizon,
+                        seam_payout_out=seam_payout_buf,
+                        in_burst=(None if is_clean else in_burst),
+                        burst_style=(None if is_clean else burst_style),
+                        include_burst_cand=(bool(include_burst_cand) and (not is_clean)),
+                        extra_rand_prob=float(extra_rand_prob),
+                        rng=rng,
+                        burst_local_out=burst_local_buf,
                     )
                     if is_clean:
                         chosen, _ = env.select_boltzmann(q2_masked, taus, 0.03, 0.40, top_k=max(2, k1))
                     else:
-                        in_burst = (step_num >= burst_starts) & (step_num < burst_ends)
-                        chosen = _select_danger_moves(env, q1, q2_masked, taus, in_burst, k1, rng)
+                        chosen = _select_danger_moves(
+                            env, q1, q2_masked, taus, in_burst, k1, rng,
+                            burst_style=burst_style, prepicked_burst_local=burst_local_buf,
+                        )
 
-                    for g, cands, v7_g in recs:
+                    for g, cands, v7_g, sp_g in recs:
                         if slot_done[g]:
                             continue
                         st_all = int(env.offsets[g])
@@ -372,11 +536,13 @@ def harvest_2ply_7head(
                         ch_imm = float(env.reward[chosen_ci]) / float(score_unit)
                         ch_term = int(env.terminal[chosen_ci])
                         ch_hit_cap = int(env.hit_line_cap[chosen_ci])
+                        ch_seam = float(seam_payout_buf[chosen_ci]) if (ch_hit_cap == 1 and seam_eval is not None) else 0.0
                         slot_steps[g].append({
                             "rows": env.rows[cands].copy(),
                             "lines": env.lines[cands].astype(np.int16, copy=True),
                             "level": env.level[cands].astype(np.uint8, copy=True),
                             "v7": v7_g.copy(),
+                            "seam_payout": sp_g.copy(),
                             "is_chosen": is_ch,
                             "imm_teq": (env.reward[cands] * np.float32(1.0 / score_unit)).copy(),
                             "term": env.terminal[cands].astype(np.uint8, copy=True),
@@ -388,6 +554,7 @@ def harvest_2ply_7head(
                             "chosen_imm_teq": ch_imm,
                             "chosen_term": ch_term,
                             "chosen_hit_cap": ch_hit_cap,
+                            "chosen_seam_teq": ch_seam,
                             "next_piece_spawned": -1,
                         })
                         step_num[g] += 1
@@ -417,6 +584,7 @@ def harvest_2ply_7head(
             d_imm_l: list[np.ndarray] = []
             d_term_l: list[np.ndarray] = []
             d_hit_l: list[np.ndarray] = []
+            d_seam_l: list[np.ndarray] = []
             d_q2_l: list[np.ndarray] = []
             d_q1_l: list[np.ndarray] = []
             d_cnt_l: list[int] = []
@@ -429,11 +597,18 @@ def harvest_2ply_7head(
                 cs = slot_summaries[g]
                 if cs is None:
                     raise RuntimeError(f"Missing summary for game slot {g}")
+                steps = slot_steps[g]
+                final_seam_teq = (
+                    float(steps[-1]["chosen_seam_teq"])
+                    if (steps and bool(cs.hitLineCap) and seam_eval is not None)
+                    else 0.0
+                )
                 if is_clean:
                     clean_summaries.append(cs)
+                    clean_seam_pts.append(final_seam_teq * float(score_unit))
                 else:
                     danger_summaries.append(cs)
-                steps = slot_steps[g]
+                    danger_seam_pts.append(final_seam_teq * float(score_unit))
                 if not steps:
                     continue
                 gid = batch_base_gid + g
@@ -447,17 +622,17 @@ def harvest_2ply_7head(
 
                 T = len(steps)
                 rem_after = np.zeros(T, dtype=np.float32)
-                running = 0.0
+                running = final_seam_teq
                 for t in range(T - 1, -1, -1):
                     rem_after[t] = np.float32(min(running, v_max))
                     running += float(steps[t]["chosen_imm_teq"])
 
                 # Exact realized-return conservation check on every completed non-capped game
                 if is_clean and (not hit_piece_cap):
-                    expected_tot = float(cs.score) / float(score_unit)
+                    expected_tot = float(cs.score) / float(score_unit) + final_seam_teq
                     if abs(running - expected_tot) > 1e-2:
                         raise RuntimeError(
-                            f"Score conservation mismatch on game {gid}: sum(imm)={running:.4f} vs cs.score={expected_tot:.4f}"
+                            f"Score conservation mismatch on game {gid}: sum(imm)+seam={running:.4f} vs expected={expected_tot:.4f}"
                         )
 
                 for t, st_rec in enumerate(steps):
@@ -495,6 +670,7 @@ def harvest_2ply_7head(
                     d_imm_l.append(st_rec["imm_teq"])
                     d_term_l.append(st_rec["term"])
                     d_hit_l.append(st_rec["hit_cap"])
+                    d_seam_l.append(st_rec["seam_payout"])
                     d_q2_l.append(st_rec["q2"])
                     d_q1_l.append(st_rec["q1"])
 
@@ -519,6 +695,7 @@ def harvest_2ply_7head(
                     "d_imm_teq": np.concatenate(d_imm_l, axis=0),
                     "d_term": np.concatenate(d_term_l, axis=0),
                     "d_hit_cap": np.concatenate(d_hit_l, axis=0),
+                    "d_seam_payout": np.concatenate(d_seam_l, axis=0),
                     "d_q2": np.concatenate(d_q2_l, axis=0),
                     "d_q1": np.concatenate(d_q1_l, axis=0),
                     "d_counts": np.asarray(d_cnt_l, dtype=np.int32),
@@ -552,7 +729,7 @@ def harvest_2ply_7head(
     keys_concat = (
         "b_rows", "b_lines", "b_level", "b_v7", "b_game_id", "b_is_clean", "b_is_chosen",
         "b_mc_valid", "b_mc_piece", "b_mc_target", "d_imm_teq", "d_term", "d_hit_cap",
-        "d_q2", "d_q1", "d_game_id", "d_is_clean", "d_prev_piece", "d_disagreed",
+        "d_seam_payout", "d_q2", "d_q1", "d_game_id", "d_is_clean", "d_prev_piece", "d_disagreed",
     )
     payload: dict[str, np.ndarray] = {}
     d_counts_np = np.concatenate([bp.pop("d_counts") for bp in batch_payloads], axis=0)
@@ -569,9 +746,32 @@ def harvest_2ply_7head(
     top_row = np.argmax(rows_nz, axis=1)
     heights = np.where(has_any, 20 - top_row, 0)
     v7 = payload["b_v7"]
+    v7_stat_mask = (payload["d_hit_cap"] == 0) if seam_eval is not None else np.ones(v7.shape[0], dtype=bool)
+    v7_eff = v7[v7_stat_mask] if np.any(v7_stat_mask) else v7
+    b_lines_all = payload["b_lines"]
+    t1 = max(1, max_lines // 3)
+    t2 = max(t1 + 1, (2 * max_lines) // 3)
+    tercile_stats: dict[str, dict[str, Any]] = {}
+    for t_name, t_lo, t_hi in (
+        (f"L0_{t1 - 1}", 0, t1),
+        (f"L{t1}_{t2 - 1}", t1, t2),
+        (f"L{t2}_{max_lines - 1}", t2, max_lines),
+    ):
+        tm = v7_stat_mask & (b_lines_all >= t_lo) & (b_lines_all < t_hi)
+        cnt_t = int(tm.sum())
+        if cnt_t > 0:
+            tercile_stats[t_name] = {
+                "boards": cnt_t,
+                "h_ge_14_cnt": int((heights[tm] >= 14).sum()),
+                "h_ge_14_pct": round(100.0 * float((heights[tm] >= 14).mean()), 2),
+                "v7_all_zero_cnt": int((v7[tm].max(axis=1) <= 1e-6).sum()),
+                "v7_all_zero_pct": round(100.0 * float((v7[tm].max(axis=1) <= 1e-6).mean()), 2),
+            }
+        else:
+            tercile_stats[t_name] = {"boards": 0, "h_ge_14_cnt": 0, "h_ge_14_pct": 0.0, "v7_all_zero_cnt": 0, "v7_all_zero_pct": 0.0}
     elapsed = time.time() - t0
 
-    def _summarize_games(sums: list[tp.EpisodeSummary]) -> dict[str, Any]:
+    def _summarize_games(sums: list[tp.EpisodeSummary], seam_pts: list[float] | None = None) -> dict[str, Any]:
         if not sums:
             return {"games": 0}
         sc = np.array([s.score for s in sums], dtype=np.float64)
@@ -580,7 +780,7 @@ def harvest_2ply_7head(
         tot_t = sum(int(s.triples) for s in sums)
         tot_tet = sum(int(s.tetrises) for s in sums)
         tot_lc = max(1, tot_s + 2 * tot_d + 3 * tot_t + 4 * tot_tet)
-        return {
+        out_s: dict[str, Any] = {
             "games": len(sums),
             "mean_score": float(sc.mean()),
             "median_score": float(np.median(sc)),
@@ -593,6 +793,14 @@ def harvest_2ply_7head(
             "trt_pct": float(400.0 * tot_tet / tot_lc),
             "mean_pieces": float(np.mean([s.pieces for s in sums])),
         }
+        if seam_eval is not None and seam_pts is not None:
+            sp = np.asarray(seam_pts, dtype=np.float64)
+            fp = sc + sp
+            surv_m = np.array([bool(s.hitLineCap) for s in sums], dtype=bool)
+            out_s["mean_seam_pts_cond"] = float(sp[surv_m].mean()) if np.any(surv_m) else 0.0
+            out_s["mean_full_proxy"] = float(fp.mean())
+            out_s["se_full_proxy"] = float(fp.std(ddof=1) / math.sqrt(len(fp))) if len(fp) > 1 else 0.0
+        return out_s
 
     meta: dict[str, Any] = {
         "clean_games_requested": clean_games,
@@ -602,9 +810,16 @@ def harvest_2ply_7head(
         "interrupted": interrupted,
         "batch_games": batch_games,
         "k1": k1,
+        "extra_rand_prob": float(extra_rand_prob),
+        "include_burst_cand": bool(include_burst_cand),
+        "max_cands_per_decision": int(d_counts_np.max()) if d_counts_np.size > 0 else 0,
         "max_lines": max_lines,
+        "rem_horizon": eff_rem_horizon,
         "start_level": start_level,
         "fixed_level": fixed_level,
+        "base_lines": base_lines,
+        "seam_ckpt": str(seam_eval.ckpt_path) if seam_eval is not None else "",
+        "seam_max_teq": float(seam_eval.seam_max_teq_in_units(score_unit)) if seam_eval is not None else 0.0,
         "value_mode": value_mode,
         "seed": seed,
         "total_boards": int(payload["b_rows"].shape[0]),
@@ -617,11 +832,30 @@ def harvest_2ply_7head(
         "h_ge_10_pct": round(100.0 * float((heights >= 10).mean()), 2),
         "h_ge_12_pct": round(100.0 * float((heights >= 12).mean()), 2),
         "h_ge_14_pct": round(100.0 * float((heights >= 14).mean()), 2),
-        "v7_zero_head_pct": round(100.0 * float((v7 <= 1e-6).mean()), 2),
-        "v7_all_zero_board_pct": round(100.0 * float((v7.max(axis=1) <= 1e-6).mean()), 2),
-        "v7_mean": round(float(v7.mean()), 4),
-        "clean_stats": _summarize_games(clean_summaries),
-        "danger_stats": _summarize_games(danger_summaries),
+        "v7_zero_head_pct": round(100.0 * float((v7_eff <= 1e-6).mean()), 2),
+        "v7_all_zero_board_pct": round(100.0 * float((v7_eff.max(axis=1) <= 1e-6).mean()), 2),
+        "v7_mean": round(float(v7_eff.mean()), 4),
+        "tercile_stats": tercile_stats,
+        "clean_stats": _summarize_games(clean_summaries, clean_seam_pts),
+        "clean_empty_stats": _summarize_games(
+            [s for s in clean_summaries if not s.wasSeeded],
+            [p for s, p in zip(clean_summaries, clean_seam_pts) if not s.wasSeeded],
+        ),
+        "clean_pool_stats": _summarize_games(
+            [s for s in clean_summaries if s.wasSeeded],
+            [p for s, p in zip(clean_summaries, clean_seam_pts) if s.wasSeeded],
+        ),
+        "danger_stats": _summarize_games(danger_summaries, danger_seam_pts),
+        "danger_empty_stats": _summarize_games(
+            [s for s in danger_summaries if not s.wasSeeded],
+            [p for s, p in zip(danger_summaries, danger_seam_pts) if not s.wasSeeded],
+        ),
+        "danger_pool_stats": _summarize_games(
+            [s for s in danger_summaries if s.wasSeeded],
+            [p for s, p in zip(danger_summaries, danger_seam_pts) if s.wasSeeded],
+        ),
+        "start_pool_frac": pf,
+        "start_pool_size": int(start_pool_data[0].shape[0]) if start_pool_data is not None else 0,
         "wall_sec": round(elapsed, 2),
         "raw_boards_eval": int(stats.raw_boards_eval),
         "uniq_boards_eval": int(stats.uniq_boards_eval),
@@ -647,6 +881,219 @@ def save_harvest_atomic(out_path: Path, payload: dict[str, np.ndarray], meta: di
     tp.atomic_json_save(meta, meta_path)
 
 
+def _expand_shard_seeds(meta: dict[str, Any]) -> set[int]:
+    """Returns all C++ batch seeds used by a single or merged harvest metadata dict."""
+    shards = meta.get("seed_shards")
+    if isinstance(shards, list) and shards:
+        used: set[int] = set()
+        for sh in shards:
+            h_s = sh.get("seed")
+            if h_s is None:
+                continue
+            nc = int(sh.get("clean_games_requested", sh.get("clean_games", 0)))
+            nd = int(sh.get("danger_games_requested", sh.get("danger_games", 0)))
+            bsz = max(1, int(sh.get("batch_games", 150)))
+            for bi in range((nc + bsz - 1) // bsz):
+                used.add(int(h_s) + bi * 10007)
+            for bi in range((nd + bsz - 1) // bsz):
+                used.add(int(h_s) + 500003 + bi * 10007)
+        return used
+    h_s = meta.get("seed")
+    if h_s is None:
+        return set()
+    nc = int(meta.get("clean_games_requested", meta.get("clean_games", 0)))
+    nd = int(meta.get("danger_games_requested", meta.get("danger_games", 0)))
+    bsz = max(1, int(meta.get("batch_games", 150)))
+    used = set()
+    for bi in range((nc + bsz - 1) // bsz):
+        used.add(int(h_s) + bi * 10007)
+    for bi in range((nd + bsz - 1) // bsz):
+        used.add(int(h_s) + 500003 + bi * 10007)
+    return used
+
+
+def merge_harvest_files(in_paths: list[Path], out_path: Path, *, overwrite: bool = False) -> dict[str, Any]:
+    """Merges regime-compatible harvest .npz + .meta.json shards with disjoint game IDs & seeds."""
+    if len(in_paths) < 2:
+        raise ValueError("merge_harvest_files requires at least 2 input paths")
+    res_out = out_path.expanduser().resolve()
+    res_ins = [p.expanduser().resolve() for p in in_paths]
+    if res_out in res_ins:
+        raise ValueError(f"Refusing to overwrite input shard with merge output ({res_out})")
+    if res_out.exists() and not overwrite:
+        raise FileExistsError(f"Merge output already exists (pass overwrite=True): {res_out}")
+
+    ref_meta: dict[str, Any] | None = None
+    arrays: dict[str, list[np.ndarray]] = {}
+    d_counts_list: list[np.ndarray] = []
+    seed_shards: list[dict[str, Any]] = []
+    seen_batch_seeds: set[int] = set()
+    gid_offset = 0
+    total_clean_g = 0
+    total_danger_g = 0
+    total_clean_req = 0
+    total_danger_req = 0
+    source_shards_summary: list[dict[str, Any]] = []
+    for p in res_ins:
+        mp = p.with_suffix(".meta.json")
+        m = json.loads(mp.read_text(encoding="utf-8"))
+        if bool(m.get("interrupted", False)):
+            raise ValueError(f"Refusing to merge interrupted shard {p} (interrupted=True)")
+        sh_seeds = _expand_shard_seeds(m)
+        overlap = seen_batch_seeds & sh_seeds
+        if overlap:
+            raise ValueError(f"Shard {p} has overlapping batch seeds with earlier shard(s): {sorted(overlap)[:4]}")
+        seen_batch_seeds |= sh_seeds
+        if isinstance(m.get("seed_shards"), list) and m["seed_shards"]:
+            seed_shards.extend(m["seed_shards"])
+        elif m.get("seed") is not None:
+            seed_shards.append({
+                "seed": int(m["seed"]),
+                "clean_games_requested": int(m.get("clean_games_requested", m.get("clean_games_completed", 0))),
+                "danger_games_requested": int(m.get("danger_games_requested", m.get("danger_games_completed", 0))),
+                "batch_games": int(m.get("batch_games", 150)),
+            })
+        source_shards_summary.append({
+            "path": str(p),
+            "seed": m.get("seed"),
+            "clean_games_completed": int(m.get("clean_games_completed", 0)),
+            "danger_games_completed": int(m.get("danger_games_completed", 0)),
+            "total_boards": int(m.get("total_boards", 0)),
+            "max_cands_per_decision": m.get("max_cands_per_decision"),
+            "extra_rand_prob": m.get("extra_rand_prob"),
+            "include_burst_cand": m.get("include_burst_cand"),
+            "wall_sec": m.get("wall_sec"),
+            "danger_stats": m.get("danger_stats"),
+        })
+        if ref_meta is None:
+            ref_meta = m
+        else:
+            for k in (
+                "max_lines", "rem_horizon", "start_level", "fixed_level", "base_lines",
+                "value_mode", "k1", "teacher_target_well", "weights_kind",
+                "l18_weights_kind", "l19_weights_kind", "unified_weights_kind",
+            ):
+                if m.get(k) != ref_meta.get(k):
+                    raise ValueError(f"Shard {p} mismatch on {k}: {m.get(k)!r} != {ref_meta.get(k)!r}")
+            for pk in ("seam_ckpt", "teacher_ckpt", "l18_ckpt", "l19_ckpt", "unified_ckpt"):
+                sv = str(m.get(pk) or "").strip()
+                rv = str(ref_meta.get(pk) or "").strip()
+                if bool(sv) != bool(rv) or (sv and Path(sv).expanduser().resolve() != Path(rv).expanduser().resolve()):
+                    raise ValueError(f"Shard {p} mismatch on {pk}: {sv!r} != {rv!r}")
+            if abs(float(m.get("seam_max_teq", 0.0) or 0.0) - float(ref_meta.get("seam_max_teq", 0.0) or 0.0)) > 1e-3:
+                raise ValueError(f"Shard {p} seam_max_teq mismatch")
+        total_clean_g += int(m.get("clean_games_completed", 0))
+        total_danger_g += int(m.get("danger_games_completed", 0))
+        total_clean_req += int(m.get("clean_games_requested", m.get("clean_games_completed", 0)))
+        total_danger_req += int(m.get("danger_games_requested", m.get("danger_games_completed", 0)))
+        with np.load(p, allow_pickle=False) as z:
+            b_gid = z["b_game_id"].astype(np.int32, copy=True) + np.int32(gid_offset)
+            d_gid = z["d_game_id"].astype(np.int32, copy=True) + np.int32(gid_offset)
+            max_g = int(max(b_gid.max(), d_gid.max())) if b_gid.size > 0 else gid_offset - 1
+            gid_offset = max_g + 1
+            for k in (
+                "b_rows", "b_lines", "b_level", "b_v7", "b_is_clean",
+                "b_is_chosen", "b_mc_valid", "b_mc_piece", "b_mc_target",
+                "d_imm_teq", "d_term", "d_hit_cap", "d_seam_payout",
+                "d_q2", "d_q1", "d_is_clean", "d_prev_piece", "d_disagreed",
+            ):
+                arrays.setdefault(k, []).append(np.array(z[k], copy=True))
+            arrays.setdefault("b_game_id", []).append(b_gid)
+            arrays.setdefault("d_game_id", []).append(d_gid)
+            d_off = np.asarray(z["d_offsets"], dtype=np.int64)
+            d_counts_list.append(np.diff(d_off))
+
+    assert ref_meta is not None
+    out = {k: np.concatenate(v, axis=0) for k, v in arrays.items()}
+    d_counts = np.concatenate(d_counts_list, axis=0)
+    d_offsets = np.empty(d_counts.size + 1, dtype=np.int64)
+    d_offsets[0] = 0
+    np.cumsum(d_counts, out=d_offsets[1:])
+    out["d_offsets"] = d_offsets
+    rows_nz = out["b_rows"] != 0
+    heights = np.where(rows_nz.any(axis=1), tp.BOARD_ROWS - np.argmax(rows_nz, axis=1), 0)
+    v7_all = out["b_v7"]
+    has_seam = bool(str(ref_meta.get("seam_ckpt") or "").strip())
+    v7_valid = (out["d_hit_cap"] == 0) if has_seam else np.ones(v7_all.shape[0], dtype=bool)
+    v7_zero = v7_valid & (v7_all <= 1e-6).all(axis=1)
+    max_l = int(ref_meta.get("max_lines", 130))
+    t1 = max_l // 3
+    t2 = (2 * max_l) // 3
+    b_ln = out["b_lines"].astype(np.int32)
+    tercile_stats = {}
+    for t_lo, t_hi in ((0, t1 - 1), (t1, t2 - 1), (t2, max_l - 1)):
+        tm = (b_ln >= t_lo) & (b_ln <= t_hi)
+        tn = int(tm.sum())
+        h14 = int((tm & (heights >= 14)).sum())
+        vz = int((tm & v7_zero).sum())
+        tercile_stats[f"L{t_lo}_{t_hi}"] = {
+            "boards": tn,
+            "h_ge_14_cnt": h14,
+            "h_ge_14_pct": round(100.0 * h14 / max(1, tn), 2),
+            "v7_all_zero_cnt": vz,
+            "v7_all_zero_pct": round(100.0 * vz / max(1, tn), 2),
+        }
+    stale_single_shard_keys = (
+        "seed", "batch_games", "wall_sec", "raw_boards_eval", "uniq_boards_eval",
+        "dedup_ratio", "uniq_boards_per_sec", "clean_stats", "danger_stats",
+        "clean_empty_stats", "clean_pool_stats", "danger_empty_stats", "danger_pool_stats",
+        "start_pool_frac", "start_pool_size", "start_pool_npz", "regime_stats",
+        "danger_burst_max_start", "danger_burst_prob",
+        "danger_clean_burst_frac", "danger_burst_min_len", "danger_burst_max_len",
+        "danger_tau_min", "danger_tau_max", "extra_rand_prob", "include_burst_cand",
+    )
+    base_meta = {k: v for k, v in ref_meta.items() if k not in stale_single_shard_keys}
+    v7_valid_arr = v7_all[v7_valid]
+    v7_zero_head_pct = (
+        round(100.0 * float((v7_valid_arr <= 1e-6).mean()), 2) if int(v7_valid_arr.size) > 0 else 0.0
+    )
+    merged_regime_stats = None
+    if "regime_stats" in ref_meta:
+        merged_regime_stats = {}
+        for r_lo, r_hi in ((0, 64), (65, 129), (130, 179), (180, max_l - 1)):
+            rm = (b_ln >= r_lo) & (b_ln <= r_hi)
+            rn = int(rm.sum())
+            rh14 = int((rm & (heights >= 14)).sum())
+            rvz = int((rm & v7_zero).sum())
+            merged_regime_stats[f"L{r_lo}_{r_hi}"] = {
+                "boards": rn,
+                "h_ge_14_cnt": rh14,
+                "h_ge_14_pct": round(100.0 * rh14 / max(1, rn), 2),
+                "v7_all_zero_cnt": rvz,
+                "v7_all_zero_pct": round(100.0 * rvz / max(1, rn), 2),
+            }
+    merged_meta = {
+        **base_meta,
+        "interrupted": False,
+        "max_cands_per_decision": int(d_counts.max()) if d_counts.size > 0 else 0,
+        "merged_from": [str(p) for p in res_ins],
+        "seed_shards": seed_shards,
+        "source_shards_summary": source_shards_summary,
+        "clean_games_requested": total_clean_req,
+        "danger_games_requested": total_danger_req,
+        "clean_games_completed": total_clean_g,
+        "danger_games_completed": total_danger_g,
+        "total_boards": int(out["b_rows"].shape[0]),
+        "total_decisions": int(d_counts.size),
+        "clean_boards": int((out["b_is_clean"] == 1).sum()),
+        "danger_boards": int((out["b_is_clean"] == 0).sum()),
+        "mc_valid_boards": int((out["b_mc_valid"] == 1).sum()),
+        "disagree_decisions": int((out["d_disagreed"] != 0).sum()),
+        "disagree_pct": round(100.0 * float(out["d_disagreed"].mean()), 2),
+        "h_ge_10_pct": round(100.0 * float((heights >= 10).mean()), 2),
+        "h_ge_12_pct": round(100.0 * float((heights >= 12).mean()), 2),
+        "h_ge_14_pct": round(100.0 * float((heights >= 14).mean()), 2),
+        "v7_mean": round(float(v7_valid_arr.mean()) if int(v7_valid_arr.size) > 0 else 0.0, 4),
+        "v7_zero_head_pct": v7_zero_head_pct,
+        "v7_all_zero_board_pct": round(100.0 * float(v7_zero.sum()) / max(1, int(v7_valid.sum())), 2),
+        "tercile_stats": tercile_stats,
+    }
+    if merged_regime_stats is not None:
+        merged_meta["regime_stats"] = merged_regime_stats
+    save_harvest_atomic(res_out, out, merged_meta)
+    return merged_meta
+
+
 def validate_harvest_args(args: argparse.Namespace) -> None:
     if args.clean_games < 0 or args.danger_games < 0 or (args.clean_games + args.danger_games) <= 0:
         raise ValueError("clean_games + danger_games must be > 0 and both >= 0")
@@ -656,20 +1103,59 @@ def validate_harvest_args(args: argparse.Namespace) -> None:
         raise ValueError(f"--k1 must be >= 2, got {args.k1}")
     if args.start_level not in (18, 19, 29):
         raise ValueError(f"--start-level must be 18, 19, or 29, got {args.start_level}")
+    tp.validate_base_lines(args.start_level, bool(args.fixed_level), int(args.base_lines))
     if args.max_lines <= 0 or args.max_pieces <= 0 or args.num_bins < 16:
         raise ValueError("Invalid max_lines / max_pieces / num_bins")
+    dbm = int(getattr(args, "danger_burst_max_start", 0))
+    if dbm != 0 and dbm < 10:
+        raise ValueError(f"--danger-burst-max-start must be 0 (auto) or >= 10, got {dbm}")
+    dcbf = float(getattr(args, "danger_clean_burst_frac", 0.0))
+    if not math.isfinite(dcbf) or not (0.0 <= dcbf <= 1.0):
+        raise ValueError(f"--danger-clean-burst-frac must be in [0, 1], got {dcbf}")
+    erp = float(getattr(args, "extra_rand_prob", 0.0))
+    if not math.isfinite(erp) or not (0.0 <= erp <= 1.0):
+        raise ValueError(f"--extra-rand-prob must be finite in [0, 1], got {erp}")
+    dbp = float(getattr(args, "danger_burst_prob", 0.65))
+    if not math.isfinite(dbp) or not (0.0 <= dbp <= 1.0):
+        raise ValueError(f"--danger-burst-prob must be in [0, 1], got {dbp}")
+    dt_lo = float(getattr(args, "danger_tau_min", 0.08))
+    dt_hi = float(getattr(args, "danger_tau_max", 0.40))
+    if not (math.isfinite(dt_lo) and math.isfinite(dt_hi) and 0.0 < dt_lo <= dt_hi):
+        raise ValueError(f"Invalid danger tau range [{dt_lo}, {dt_hi}]")
+    dbl_lo = int(getattr(args, "danger_burst_min_len", 2))
+    dbl_hi = int(getattr(args, "danger_burst_max_len", 5))
+    if dbl_lo < 1 or dbl_hi < dbl_lo:
+        raise ValueError(f"Invalid danger burst length range [{dbl_lo}, {dbl_hi}]")
+    tp.resolve_rem_horizon(args.max_lines, int(getattr(args, "rem_horizon", 0)))
+    seam_ckpt = str(getattr(args, "seam_ckpt", "")).strip()
+    if seam_ckpt and not Path(seam_ckpt).expanduser().is_file():
+        raise FileNotFoundError(f"--seam-ckpt not found: {seam_ckpt}")
     if args.max_infer_batch <= 0 or args.max_parents_chunk <= 0:
         raise ValueError("--max-infer-batch and --max-parents-chunk must be > 0")
     if not (0 <= args.seed < (1 << 63)):
         raise ValueError(f"--seed must be in [0, 2^63), got {args.seed}")
     if args.value_mode != "next_piece":
         raise ValueError(f"7-head harvest requires --value-mode next_piece, got {args.value_mode!r}")
+    if not math.isfinite(args.start_pool_frac) or not (0.0 <= args.start_pool_frac <= 1.0):
+        raise ValueError(f"--start-pool-frac must be finite in [0, 1], got {args.start_pool_frac}")
+    pool_npz = str(args.start_pool_npz).strip()
+    if args.start_pool_frac > 0.0:
+        if not pool_npz:
+            raise ValueError("--start-pool-npz is required when --start-pool-frac > 0")
+        if not Path(pool_npz).expanduser().is_file():
+            raise FileNotFoundError(f"--start-pool-npz not found: {pool_npz}")
+    elif pool_npz:
+        raise ValueError("--start-pool-npz provided with --start-pool-frac == 0")
 
 
-def validate_teacher_ckpt(ck: dict[str, Any], args: argparse.Namespace) -> str:
+def validate_teacher_ckpt(ck: dict[str, Any], args: argparse.Namespace, *, seam_max_teq: float = 0.0) -> str:
+    base_lines = int(getattr(args, "base_lines", 0))
+    eff_rem_horizon = tp.resolve_rem_horizon(args.max_lines, int(getattr(args, "rem_horizon", 0)))
     expected_vmin, expected_vmax = tp.compute_hlgauss_bounds(
         args.max_lines, args.num_bins,
-        start_level=args.start_level, fixed_level=bool(args.fixed_level), value_mode=args.value_mode,
+        start_level=args.start_level, fixed_level=bool(args.fixed_level),
+        base_lines=base_lines, value_mode=args.value_mode,
+        seam_max_teq=seam_max_teq,
     )
     for k in ("model_size", "max_lines", "num_bins", "start_level", "fixed_level"):
         if k not in ck or ck[k] is None:
@@ -687,6 +1173,18 @@ def validate_teacher_ckpt(ck: dict[str, Any], args: argparse.Namespace) -> str:
     for k, exp in checks:
         if ck[k] != exp:
             raise ValueError(f"Teacher checkpoint {k}={ck[k]!r} != expected {exp!r}")
+    raw_ck_bl = ck.get("base_lines", 0)
+    if raw_ck_bl is None:
+        raise ValueError("Teacher checkpoint has invalid base_lines=None")
+    if int(raw_ck_bl) != base_lines:
+        raise ValueError(f"Teacher checkpoint base_lines={raw_ck_bl!r} != expected {base_lines!r}")
+    ck_rem_h = tp.resolve_rem_horizon(int(ck["max_lines"]), ck.get("rem_horizon"))
+    if ck_rem_h != eff_rem_horizon:
+        raise ValueError(f"Teacher checkpoint rem_horizon={ck_rem_h} != expected {eff_rem_horizon}")
+    cli_seam = str(getattr(args, "seam_ckpt", "")).strip()
+    ck_seam = str(ck.get("seam_ckpt") or "").strip()
+    if cli_seam and ck_seam and Path(ck_seam).expanduser().resolve() != Path(cli_seam).expanduser().resolve():
+        raise ValueError(f"Teacher checkpoint seam_ckpt={ck_seam!r} != CLI --seam-ckpt={cli_seam!r}")
     for k, exp in (("v_min", expected_vmin), ("v_max", expected_vmax)):
         got = ck.get(k)
         if got is not None and abs(float(got) - float(exp)) > 1e-3:
@@ -694,6 +1192,7 @@ def validate_teacher_ckpt(ck: dict[str, Any], args: argparse.Namespace) -> str:
     state_key = "ema_state_dict" if args.weights_kind == "ema" else "state_dict"
     if state_key not in ck:
         raise KeyError(f"Teacher checkpoint missing requested {state_key!r} (available keys: {sorted(ck.keys())})")
+    tp.validate_hlgauss_edges_match(ck[state_key], expected_vmin, expected_vmax, "Teacher checkpoint")
     return state_key
 
 
@@ -711,12 +1210,33 @@ def build_arg_parser() -> argparse.ArgumentParser:
     lvl_grp = p.add_mutually_exclusive_group()
     lvl_grp.add_argument("--fixed-level", dest="fixed_level", action="store_true", default=True)
     lvl_grp.add_argument("--no-fixed-level", dest="fixed_level", action="store_false")
+    p.add_argument(
+        "--base-lines",
+        type=int,
+        default=0,
+        help="Authentic NES line offset (0, or 130 with --start-level 19 --no-fixed-level for 18-start L19->29)",
+    )
+    p.add_argument("--start-pool-npz", type=str, default="", help="Optional .npz start pool (rows, lines, prev_piece)")
+    p.add_argument("--start-pool-frac", type=float, default=0.0, help="Fraction of clean/danger games started from pool")
     p.add_argument("--max-lines", type=int, default=100)
+    p.add_argument("--rem-horizon", type=int, default=0, help="Remaining-lines feature horizon (0 -> max_lines; 230 for L18 full-game rem)")
+    p.add_argument("--seam-ckpt", type=str, default="", help="Optional frozen continuation seam-payout checkpoint")
     p.add_argument("--max-pieces", type=int, default=1000)
     p.add_argument("--num-bins", type=int, default=160)
     p.add_argument("--value-mode", type=str, default="next_piece", choices=("next_piece",))
     p.add_argument("--max-infer-batch", type=int, default=6144)
     p.add_argument("--max-parents-chunk", type=int, default=1024)
+    p.add_argument("--danger-burst-max-start", type=int, default=0, help="Max piece index to start a danger burst (0 -> auto)")
+    p.add_argument("--danger-burst-prob", type=float, default=0.65, help="Probability a danger game triggers a burst")
+    p.add_argument("--danger-tau-min", type=float, default=0.08)
+    p.add_argument("--danger-tau-max", type=float, default=0.40)
+    p.add_argument("--danger-clean-burst-frac", type=float, default=0.0, help="Share of danger bursts using Clean Height-Push")
+    p.add_argument("--danger-burst-min-len", type=int, default=2)
+    p.add_argument("--danger-burst-max-len", type=int, default=5)
+    p.add_argument("--extra-rand-prob", type=float, default=0.0,
+                   help="Prob per decision (cnt > k1) of adding 1 uniformly random remaining candidate in the (k1+1)-th slot; shares slot with --include-burst-cand")
+    p.add_argument("--include-burst-cand", action="store_true",
+                   help="Include the chosen danger-burst move in the (k1+1)-th supervised slot when outside top-k1")
     p.add_argument("--seed", type=int, default=120001)
     p.add_argument("--bf16", action="store_true")
     p.add_argument("--overwrite", action="store_true")
@@ -730,11 +1250,39 @@ def main() -> None:
     if out_path.exists() and not args.overwrite:
         raise FileExistsError(f"Output already exists (pass --overwrite to replace): {out_path}")
 
+    start_pool_data: tuple[np.ndarray, np.ndarray, np.ndarray] | None = None
+    pool_path_str = ""
+    if args.start_pool_frac > 0.0:
+        pool_path = Path(str(args.start_pool_npz).strip()).expanduser().resolve()
+        if pool_path == out_path:
+            raise ValueError(f"Refusing to overwrite --start-pool-npz with --out-path ({out_path})")
+        start_pool_data = tp.load_and_validate_start_pool(pool_path, args.max_lines)
+        pool_path_str = str(pool_path)
+
     ckpt_path = Path(args.teacher_ckpt).expanduser().resolve()
     if not ckpt_path.is_file():
         raise FileNotFoundError(f"Teacher checkpoint not found: {ckpt_path}")
+    if ckpt_path == out_path:
+        raise ValueError(f"Refusing to overwrite --teacher-ckpt with --out-path ({out_path})")
+
+    device = torch.device("mps" if torch.backends.mps.is_available() else "cpu")
+    fe = tp.BoardFeatureExtractor().to(device)
+    seam_eval: tp.SeamPayoutEvaluator | None = None
+    seam_max_teq = 0.0
+    seam_ckpt_str = str(args.seam_ckpt).strip()
+    if seam_ckpt_str:
+        seam_p = Path(seam_ckpt_str).expanduser().resolve()
+        if seam_p == out_path:
+            raise ValueError(f"Refusing to overwrite --seam-ckpt with --out-path ({out_path})")
+        seam_eval = tp.SeamPayoutEvaluator(
+            seam_p, fe, device, max_batch=args.max_infer_batch, use_bf16=bool(args.bf16)
+        )
+        seam_eval.validate_caller_max_lines(args.max_lines)
+        seam_max_teq = seam_eval.seam_max_teq_in_units(tp.score_unit_for_level(args.start_level))
+    eff_rem_horizon = tp.resolve_rem_horizon(args.max_lines, int(args.rem_horizon))
+
     ck = torch.load(ckpt_path, map_location="cpu", weights_only=False)
-    state_key = validate_teacher_ckpt(ck, args)
+    state_key = validate_teacher_ckpt(ck, args, seam_max_teq=seam_max_teq)
 
     stop_signum = 0
 
@@ -746,16 +1294,16 @@ def main() -> None:
     signal.signal(signal.SIGINT, _handle_stop)
     signal.signal(signal.SIGTERM, _handle_stop)
 
-    device = torch.device("mps" if torch.backends.mps.is_available() else "cpu")
     lib = tp.load_env_lib()
-    fe = tp.BoardFeatureExtractor().to(device)
     model = tp.build_tabula_rasa_model(
         args.teacher_model_size,
         args.max_lines,
         args.num_bins,
         start_level=args.start_level,
         fixed_level=bool(args.fixed_level),
+        base_lines=int(args.base_lines),
         value_mode=args.value_mode,
+        seam_max_teq=seam_max_teq,
     ).to(device)
     model.load_state_dict(ck[state_key])
     model.eval()
@@ -763,7 +1311,11 @@ def main() -> None:
     print(
         f"[harvest] teacher={ckpt_path} ({args.teacher_model_size}, {state_key}) "
         f"clean={args.clean_games} danger={args.danger_games} batch={args.batch_games} "
-        f"k1={args.k1} seed={args.seed} -> {out_path}",
+        f"k1={args.k1} extra_rand={args.extra_rand_prob:.2f} burst_cand={int(bool(args.include_burst_cand))} "
+        f"base_lines={args.base_lines} rem_h={eff_rem_horizon} "
+        + (f"seam={seam_eval.ckpt_path.parent.name}/{seam_eval.ckpt_path.name} " if seam_eval is not None else "")
+        + f"pool={start_pool_data[0].shape[0] if start_pool_data is not None else 0}@{args.start_pool_frac:.2f} "
+        f"seed={args.seed} -> {out_path}",
         flush=True,
     )
     payload, meta = harvest_2ply_7head(
@@ -782,12 +1334,27 @@ def main() -> None:
         max_batch=args.max_infer_batch,
         use_bf16=bool(args.bf16),
         max_parents_chunk=args.max_parents_chunk,
+        base_lines=int(args.base_lines),
+        seam_eval=seam_eval,
+        rem_horizon=eff_rem_horizon,
+        start_pool_data=start_pool_data,
+        start_pool_frac=float(args.start_pool_frac),
+        danger_tau_min=float(args.danger_tau_min),
+        danger_tau_max=float(args.danger_tau_max),
+        danger_burst_prob=float(args.danger_burst_prob),
+        danger_burst_max_start=int(args.danger_burst_max_start),
+        danger_burst_min_len=int(args.danger_burst_min_len),
+        danger_burst_max_len=int(args.danger_burst_max_len),
+        danger_clean_burst_frac=float(args.danger_clean_burst_frac),
+        extra_rand_prob=float(args.extra_rand_prob),
+        include_burst_cand=bool(args.include_burst_cand),
         stop_check=lambda: stop_signum != 0,
     )
     meta["teacher_ckpt"] = str(ckpt_path)
     meta["teacher_model_size"] = args.teacher_model_size
     meta["teacher_target_well"] = ck.get("target_well")
     meta["weights_kind"] = state_key
+    meta["start_pool_npz"] = pool_path_str
     save_harvest_atomic(out_path, payload, meta)
     print(f"[harvest] Saved {out_path} ({out_path.stat().st_size / (1024*1024):.1f} MB)", flush=True)
     print(json.dumps(meta, indent=2), flush=True)
