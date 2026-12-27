@@ -1108,7 +1108,7 @@ TEST_CASE("playSequence preserves originalAiMode weights across mid-playout mode
     const EvalContext initialCtx = getEvalContext(g, contexts, /* useTestWeights= */ false, SAFE);
     REQUIRE(initialCtx.aiMode == STANDARD);
 
-    int seq[SEQUENCE_LENGTH] = {};
+    uint8_t seq[SEQUENCE_LENGTH] = {};
     seq[0] = IDX_O;
     seq[1] = IDX_O;
 
@@ -1175,7 +1175,7 @@ TEST_CASE("playSequence preserves originalAiMode weights across mid-playout mode
     const EvalContext initialCtx = getEvalContext(g, contexts, /* useTestWeights= */ false, SAFE);
     REQUIRE(initialCtx.aiMode == DIG);
 
-    int seq[SEQUENCE_LENGTH] = {};
+    uint8_t seq[SEQUENCE_LENGTH] = {};
     seq[0] = IDX_I;
     seq[1] = IDX_O;
 
@@ -1221,7 +1221,7 @@ TEST_CASE("playSequence preserves originalAiMode weights across mid-playout mode
     // Also verify that when the hole is cleared on the root candidate move before getPlayoutScore
     // is called (so after0 already has numTrueHoles == 0), passing initialCtx.aiMode (DIG) into
     // getPlayoutScore still evaluates the playout leaf with DIG weights rather than STANDARD.
-    int seqFromAfter0[SEQUENCE_LENGTH] = {};
+    uint8_t seqFromAfter0[SEQUENCE_LENGTH] = {};
     seqFromAfter0[0] = IDX_O;
     float scoreFromPostRootMove = playSequence(after0, contexts, seqFromAfter0,
                                                /* playoutLength= */ 1, SAFE, initialCtx.aiMode,
@@ -1266,7 +1266,7 @@ TEST_CASE("playSequence preserves originalAiMode weights across mid-playout mode
     const EvalContext initialCtx = getEvalContext(g, contexts, /* useTestWeights= */ false, SAFE);
     REQUIRE(initialCtx.aiMode == STANDARD);
 
-    int seq[SEQUENCE_LENGTH] = {IDX_I, IDX_Z, IDX_S, IDX_O, IDX_T, IDX_L};
+    uint8_t seq[SEQUENCE_LENGTH] = {IDX_I, IDX_Z, IDX_S, IDX_O, IDX_T, IDX_L};
 
     std::vector<LockPlacement> locks0;
     fastMoveSearch(g, &PIECE_LIST[seq[0]], initialCtx.pieceRangeContext.inputFrameTimeline, locks0);

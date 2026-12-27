@@ -3,7 +3,7 @@
 #include "canonical_sequences.hpp"
 
 // Canonical sequence batches, consumed via canonicalPieceSequencesForLastPiece below.
-const int canonicalSequencesNoLastPieceKnown[] = {
+const uint8_t canonicalSequencesNoLastPieceKnown[] = {
 	6, 3, 5, 6, 1, 6, 3, 2, 0, 1, 2, 2, 6, 4, 0, 1, 2, 6, 1, 3,
 	5, 1, 2, 4, 3, 1, 5, 6, 4, 0, 2, 6, 0, 3, 5, 2, 5, 3, 4, 5,
 	4, 0, 5, 4, 2, 6, 1, 6, 3, 0, 2, 5, 1, 6, 2, 3, 1, 0, 6, 3,
@@ -8005,7 +8005,7 @@ const int canonicalSequencesNoLastPieceKnown[] = {
 	2, 4, 6, 5, 0, 4, 3, 4, 5, 3, 0, 3, 4, 3, 2, 1, 0, 2, 1, 4,
 	0, 2, 0, 4, 2, 1, 5, 5, 0, 5, 4, 2, 0, 3, 0, 2, 6, 2, 5, 3,
 };
-const int canonicalSequencesAfterI[] = {
+const uint8_t canonicalSequencesAfterI[] = {
 	6, 2, 4, 6, 1, 6, 0, 2, 5, 3, 2, 6, 3, 6, 2, 1, 4, 5, 1, 6,
 	5, 2, 4, 2, 0, 3, 0, 6, 2, 5, 0, 5, 6, 4, 1, 2, 1, 2, 2, 1,
 	4, 1, 3, 4, 3, 2, 5, 2, 6, 4, 3, 4, 6, 5, 1, 6, 2, 1, 4, 0,
@@ -16007,7 +16007,7 @@ const int canonicalSequencesAfterI[] = {
 	3, 5, 6, 1, 2, 0, 1, 1, 3, 5, 6, 1, 6, 4, 6, 4, 2, 2, 3, 4,
 	6, 5, 4, 3, 1, 2, 0, 4, 5, 0, 6, 4, 3, 4, 3, 0, 3, 5, 6, 3,
 };
-const int canonicalSequencesAfterO[] = {
+const uint8_t canonicalSequencesAfterO[] = {
 	5, 0, 5, 6, 5, 5, 4, 6, 2, 1, 3, 5, 2, 0, 1, 5, 4, 6, 1, 3,
 	2, 0, 1, 2, 0, 3, 6, 2, 6, 1, 0, 1, 2, 5, 2, 5, 0, 2, 6, 2,
 	5, 6, 2, 3, 4, 0, 2, 1, 6, 5, 3, 6, 5, 0, 2, 1, 6, 4, 3, 2,
@@ -24009,7 +24009,7 @@ const int canonicalSequencesAfterO[] = {
 	4, 1, 2, 3, 5, 1, 0, 2, 6, 2, 1, 3, 0, 4, 5, 4, 6, 4, 5, 5,
 	0, 3, 4, 2, 3, 1, 4, 2, 6, 3, 4, 5, 1, 4, 1, 6, 2, 3, 4, 1,
 };
-const int canonicalSequencesAfterL[] = {
+const uint8_t canonicalSequencesAfterL[] = {
 	6, 3, 6, 2, 4, 0, 5, 5, 5, 0, 1, 3, 0, 4, 3, 3, 4, 3, 1, 5,
 	1, 5, 6, 4, 1, 1, 3, 5, 4, 6, 1, 6, 1, 5, 1, 2, 4, 3, 0, 3,
 	2, 4, 0, 4, 6, 5, 0, 6, 2, 5, 3, 0, 4, 5, 5, 6, 2, 6, 4, 5,
@@ -32011,7 +32011,7 @@ const int canonicalSequencesAfterL[] = {
 	6, 3, 0, 1, 4, 2, 6, 6, 1, 5, 6, 4, 3, 6, 5, 5, 1, 3, 1, 0,
 	5, 2, 6, 4, 5, 3, 5, 3, 5, 0, 5, 3, 0, 6, 4, 1, 0, 4, 1, 0,
 };
-const int canonicalSequencesAfterJ[] = {
+const uint8_t canonicalSequencesAfterJ[] = {
 	4, 5, 0, 1, 6, 3, 2, 0, 0, 4, 1, 2, 0, 6, 0, 2, 4, 2, 6, 0,
 	4, 6, 2, 1, 0, 3, 1, 2, 0, 1, 3, 2, 4, 6, 4, 1, 5, 3, 5, 0,
 	6, 1, 6, 2, 4, 2, 3, 6, 2, 1, 0, 5, 0, 1, 0, 6, 3, 2, 3, 5,
@@ -40013,7 +40013,7 @@ const int canonicalSequencesAfterJ[] = {
 	6, 1, 5, 4, 3, 1, 5, 6, 0, 1, 0, 2, 4, 3, 0, 6, 3, 0, 2, 4,
 	1, 6, 0, 5, 3, 4, 6, 5, 1, 2, 5, 1, 3, 5, 0, 4, 5, 2, 4, 3,
 };
-const int canonicalSequencesAfterT[] = {
+const uint8_t canonicalSequencesAfterT[] = {
 	2, 4, 2, 6, 1, 2, 1, 3, 4, 1, 5, 4, 3, 6, 2, 1, 6, 3, 2, 4,
 	1, 1, 2, 4, 0, 6, 2, 4, 2, 3, 1, 6, 5, 1, 3, 4, 0, 3, 4, 2,
 	6, 4, 5, 1, 5, 2, 0, 3, 4, 5, 3, 3, 6, 1, 4, 5, 3, 4, 6, 1,
@@ -48015,7 +48015,7 @@ const int canonicalSequencesAfterT[] = {
 	2, 4, 0, 5, 1, 3, 6, 5, 0, 1, 5, 4, 6, 4, 3, 5, 4, 5, 0, 3,
 	5, 0, 1, 5, 4, 1, 0, 6, 4, 6, 5, 0, 0, 1, 4, 3, 1, 1, 2, 0,
 };
-const int canonicalSequencesAfterS[] = {
+const uint8_t canonicalSequencesAfterS[] = {
 	2, 6, 4, 2, 1, 4, 6, 1, 0, 4, 6, 5, 1, 6, 1, 5, 1, 1, 4, 0,
 	1, 6, 1, 0, 3, 0, 4, 6, 5, 3, 0, 5, 0, 4, 3, 5, 0, 3, 2, 4,
 	3, 5, 0, 5, 4, 2, 6, 1, 6, 1, 2, 4, 3, 6, 6, 1, 2, 4, 0, 6,
@@ -56017,7 +56017,7 @@ const int canonicalSequencesAfterS[] = {
 	0, 1, 2, 0, 4, 2, 2, 4, 2, 4, 5, 4, 1, 4, 0, 4, 4, 6, 4, 3,
 	4, 2, 3, 5, 5, 5, 4, 5, 6, 4, 3, 4, 0, 2, 6, 3, 0, 5, 2, 4,
 };
-const int canonicalSequencesAfterZ[] = {
+const uint8_t canonicalSequencesAfterZ[] = {
 	0, 5, 1, 4, 5, 5, 1, 6, 4, 5, 3, 4, 6, 4, 6, 2, 1, 5, 6, 0,
 	4, 3, 1, 3, 4, 0, 0, 5, 2, 6, 5, 1, 0, 5, 1, 6, 3, 6, 2, 0,
 	0, 2, 5, 2, 4, 1, 5, 0, 4, 0, 1, 1, 0, 1, 4, 3, 1, 3, 4, 0,
@@ -64022,7 +64022,7 @@ const int canonicalSequencesAfterZ[] = {
  /*
  * Batch lookup by lastSeenPiece index in PIECE_LIST order (I,O,L,J,T,S,Z).
  */
-const int *canonicalPieceSequencesForLastPiece[7] = {
+const uint8_t *canonicalPieceSequencesForLastPiece[7] = {
 	canonicalSequencesAfterI,
 	canonicalSequencesAfterO,
 	canonicalSequencesAfterL,
@@ -64036,7 +64036,7 @@ const int *canonicalPieceSequencesForLastPiece[7] = {
  * A list of all possible piece sequences of length 1 - 4.
  * Ordered such that the first 7 entries contains all sequences of length 1, the first 7^2 entries contain all of length 2, etc.
  */
-const int exhaustivePieceSequences[] = {
+const uint8_t exhaustivePieceSequences[] = {
 0, 0, 0, 0,
 1, 0, 0, 0,
 2, 0, 0, 0,
