@@ -48,6 +48,9 @@ MASKED_Q_SENTINEL = -1.0e9
 VALID_VALUE_MODES = ("prev_piece", "next_piece")
 VALID_SEARCH_MODES = ("1ply", "selective_2ply", "full_2ply")
 VALID_MODEL_SIZES = ("s", "m", "rc_m", "rc_l")
+VALID_INPUT_SPEEDS = ("10hz", "12hz", "30hz")
+# Must match experimental/das_tablebase/core_20row.hpp::InputSpeed enum values.
+INPUT_SPEED_TO_CODE = {"10hz": 0, "30hz": 1, "12hz": 2}
 # Exact NES piece transition numerators / 64 in PIECE_CHARS (I, O, L, J, T, S, Z) order
 # (bit-identical to experimental/das_tablebase/core_20row.hpp::NES_TRANSITION_NUM).
 NES_TRANSITION_NUM = np.array(
@@ -218,6 +221,23 @@ def load_env_lib() -> ctypes.CDLL:
     dylib = ensure_env_dylib()
     lib = ctypes.CDLL(str(dylib))
 
+    lib.tr_env_create_v3.argtypes = [
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_float,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_float,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_uint64,
+    ]
+    lib.tr_env_create_v3.restype = ctypes.c_void_p
+
     lib.tr_env_create_v2.argtypes = [
         ctypes.c_int,
         ctypes.c_int,
@@ -232,6 +252,22 @@ def load_env_lib() -> ctypes.CDLL:
         ctypes.c_uint64,
     ]
     lib.tr_env_create_v2.restype = ctypes.c_void_p
+
+    lib.tr_env_create_ex2.argtypes = [
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_float,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_float,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_uint64,
+    ]
+    lib.tr_env_create_ex2.restype = ctypes.c_void_p
 
     lib.tr_env_create_ex.argtypes = [
         ctypes.c_int,
@@ -286,6 +322,9 @@ def load_env_lib() -> ctypes.CDLL:
         ctypes.POINTER(EpisodeSummary),
     ]
     lib.tr_env_reset_from_boards.restype = ctypes.c_int
+
+    lib.tr_env_set_seed_well_range.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int]
+    lib.tr_env_set_seed_well_range.restype = ctypes.c_int
 
     lib.tr_env_reset_all.argtypes = [ctypes.c_void_p, ctypes.c_uint64, ctypes.c_int]
     lib.tr_env_reset_all.restype = ctypes.c_int
@@ -384,6 +423,9 @@ class CppBatchEnv:
         seed_max_h: int | None = None,
         target_well: int = -1,
         off_target_tet_mult: float = 1.0,
+        input_speed: str = "10hz",
+        stationary: bool = False,
+        seed_well_range: tuple[int, int] | None = None,
     ) -> None:
         validate_base_lines(int(start_level), bool(fixed_level), int(base_lines))
         eff_seed_max_h = (5 if int(start_level) >= 19 else 7) if seed_max_h is None else int(seed_max_h)
@@ -394,8 +436,30 @@ class CppBatchEnv:
         self.start_level = int(start_level)
         self.fixed_level = bool(fixed_level)
         self.base_lines = int(base_lines)
+        self.stationary = bool(stationary)
+        if input_speed not in INPUT_SPEED_TO_CODE:
+            raise ValueError(f"Unsupported input_speed={input_speed!r} (expected one of {VALID_INPUT_SPEEDS})")
+        if self.stationary and not self.fixed_level:
+            raise ValueError("stationary=True requires fixed_level=True")
+        if self.stationary and self.base_lines != 0:
+            raise ValueError(f"stationary=True requires base_lines=0, got {self.base_lines}")
+        if self.stationary and self.max_lines != 0:
+            raise ValueError(f"stationary=True requires max_lines=0, got {self.max_lines}")
+        if (not self.stationary) and self.max_lines <= 0:
+            raise ValueError(f"stationary=False requires max_lines > 0, got {self.max_lines}")
+        if seed_well_range is not None:
+            if len(seed_well_range) != 2:
+                raise ValueError(f"seed_well_range must be a (min_col, max_col) pair, got {seed_well_range!r}")
+            wmin, wmax = int(seed_well_range[0]), int(seed_well_range[1])
+            if int(target_well) >= 0:
+                raise ValueError(
+                    f"Cannot combine target_well={target_well} with seed_well_range={seed_well_range!r}"
+                )
+            if wmin < 0 or wmax < wmin or wmax >= BOARD_WIDTH:
+                raise ValueError(f"Invalid seed_well_range={seed_well_range!r} (expected 0 <= min <= max <= 9)")
+        self.input_speed = input_speed
         self.max_cands = self.num_games * MAX_PLACEMENTS
-        self.handle = lib.tr_env_create_v2(
+        self.handle = lib.tr_env_create_v3(
             self.num_games,
             self.max_lines,
             int(max_pieces),
@@ -406,24 +470,33 @@ class CppBatchEnv:
             eff_seed_max_h,
             int(target_well),
             float(off_target_tet_mult),
+            INPUT_SPEED_TO_CODE[self.input_speed],
+            0 if self.stationary else 1,
             int(seed),
         )
         if not self.handle:
-            raise RuntimeError("tr_env_create_v2 failed (invalid arguments or allocation error)")
+            raise RuntimeError("tr_env_create_v3 failed (invalid arguments or allocation error)")
+        try:
+            if seed_well_range is not None:
+                self.set_seed_well_range(int(seed_well_range[0]), int(seed_well_range[1]))
+                self.reset_all(int(seed), force_vanilla=False)
 
-        self.offsets = np.zeros(self.num_games + 1, dtype=np.int32)
-        self.rows = np.empty((self.max_cands, BOARD_ROWS), dtype=np.uint16)
-        self.piece = np.empty(self.max_cands, dtype=np.uint8)
-        self.lines = np.empty(self.max_cands, dtype=np.int32)
-        self.level = np.empty(self.max_cands, dtype=np.int32)
-        self.reward = np.empty(self.max_cands, dtype=np.float32)
-        self.terminal = np.empty(self.max_cands, dtype=np.uint8)
-        self.hit_line_cap = np.empty(self.max_cands, dtype=np.uint8)
-        self.chosen = np.empty(self.num_games, dtype=np.int32)
-        self.regret = np.empty(self.num_games, dtype=np.float32)
-        self.max_h = np.empty(self.num_games, dtype=np.uint8)
-        self.num_holes = np.empty(self.num_games, dtype=np.uint8)
-        self.summaries = (EpisodeSummary * self.num_games)()
+            self.offsets = np.zeros(self.num_games + 1, dtype=np.int32)
+            self.rows = np.empty((self.max_cands, BOARD_ROWS), dtype=np.uint16)
+            self.piece = np.empty(self.max_cands, dtype=np.uint8)
+            self.lines = np.empty(self.max_cands, dtype=np.int32)
+            self.level = np.empty(self.max_cands, dtype=np.int32)
+            self.reward = np.empty(self.max_cands, dtype=np.float32)
+            self.terminal = np.empty(self.max_cands, dtype=np.uint8)
+            self.hit_line_cap = np.empty(self.max_cands, dtype=np.uint8)
+            self.chosen = np.empty(self.num_games, dtype=np.int32)
+            self.regret = np.empty(self.num_games, dtype=np.float32)
+            self.max_h = np.empty(self.num_games, dtype=np.uint8)
+            self.num_holes = np.empty(self.num_games, dtype=np.uint8)
+            self.summaries = (EpisodeSummary * self.num_games)()
+        except BaseException:
+            self.close()
+            raise
         self._p2_cap_pairs = 0
         self._p2_cap_cands = 0
         self._p2_slot_offsets: np.ndarray | None = None
@@ -469,6 +542,12 @@ class CppBatchEnv:
                 f"tr_env_set_scaffold rejected seed_frac={seed_frac}, target_well={target_well}, "
                 f"off_target_tet_mult={off_target_tet_mult}"
             )
+
+    def set_seed_well_range(self, min_col: int, max_col: int) -> None:
+        self._check_open()
+        rc = self.lib.tr_env_set_seed_well_range(self.handle, int(min_col), int(max_col))
+        if rc != 0:
+            raise ValueError(f"tr_env_set_seed_well_range rejected min_col={min_col}, max_col={max_col}")
 
     def reset_all(self, seed: int, force_vanilla: bool = False) -> None:
         self._check_open()
@@ -847,15 +926,20 @@ def compute_hlgauss_bounds(
     base_lines: int = 0,
     value_mode: str = "prev_piece",
     seam_max_teq: float = 0.0,
+    stationary: bool = False,
+    hl_v_min: float | None = None,
+    hl_v_max: float | None = None,
 ) -> tuple[float, float]:
     """Computes HL-Gauss [v_min, v_max] bounds in start-level Teq with >= 4.5*sigma padding.
 
-    Derives the base all-Tetris ceiling (ceil(max_lines / 4) Tetrises; the +0.5 right buffer
-    absorbs up to +3 lines of endgame overflow) plus optional seam continuation ceiling
-    `seam_max_teq`, and adds left/right padding so neither 0.0 nor the score ceiling suffers
-    Gaussian truncation bias. In next_piece mode, scales left padding with horizon
-    (>= max(1.25, 0.20 * raw_max_teq)) so zero-mean Rao-Blackwellized control-variate
-    fluctuations on survival-critical states are not clipped asymmetrically.
+    When explicit hl_v_min / hl_v_max overrides are provided (required for stationary uncapped
+    regimes), validates and returns them directly. Otherwise derives the base all-Tetris ceiling
+    (ceil(max_lines / 4) Tetrises; the +0.5 right buffer absorbs up to +3 lines of endgame
+    overflow) plus optional seam continuation ceiling `seam_max_teq`, and adds left/right padding
+    so neither 0.0 nor the score ceiling suffers Gaussian truncation bias. In next_piece mode,
+    scales left padding with horizon (>= max(1.25, 0.20 * raw_max_teq)) so zero-mean
+    Rao-Blackwellized control-variate fluctuations on survival-critical states are not clipped
+    asymmetrically.
     """
     if value_mode not in VALID_VALUE_MODES:
         raise ValueError(f"Unsupported value_mode={value_mode!r} (expected one of {VALID_VALUE_MODES})")
@@ -863,6 +947,29 @@ def compute_hlgauss_bounds(
     if not math.isfinite(sm_f) or sm_f < 0.0:
         raise ValueError(f"seam_max_teq must be finite and >= 0, got {seam_max_teq}")
     validate_base_lines(start_level, fixed_level, base_lines)
+    if stationary:
+        if not fixed_level:
+            raise ValueError("stationary=True requires fixed_level=True")
+        if base_lines != 0:
+            raise ValueError(f"stationary=True requires base_lines=0, got {base_lines}")
+        if sm_f > 0.0:
+            raise ValueError(f"stationary=True is incompatible with seam_max_teq={sm_f}")
+        if max_lines != 0:
+            raise ValueError(f"stationary=True requires max_lines=0, got {max_lines}")
+        if hl_v_min is None or hl_v_max is None:
+            raise ValueError("stationary=True requires explicit hl_v_min and hl_v_max")
+    elif max_lines <= 0:
+        raise ValueError(f"max_lines must be > 0 when stationary=False, got {max_lines}")
+    if hl_v_min is not None or hl_v_max is not None:
+        if hl_v_min is None or hl_v_max is None:
+            raise ValueError("Must specify both hl_v_min and hl_v_max when overriding HL-Gauss bounds")
+        vmin_f = float(hl_v_min)
+        vmax_f = float(hl_v_max)
+        if not (math.isfinite(vmin_f) and math.isfinite(vmax_f)):
+            raise ValueError(f"HL-Gauss bounds must be finite, got [{vmin_f}, {vmax_f}]")
+        if not (vmin_f < 0.0 < vmax_f):
+            raise ValueError(f"Require hl_v_min < 0.0 < hl_v_max, got [{vmin_f}, {vmax_f}]")
+        return vmin_f, vmax_f
     score_unit = score_unit_for_level(start_level)
     lines = 0
     total_pts = 0.0
@@ -893,6 +1000,9 @@ def build_tabula_rasa_model(
     base_lines: int = 0,
     value_mode: str = "prev_piece",
     seam_max_teq: float = 0.0,
+    stationary: bool = False,
+    hl_v_min: float | None = None,
+    hl_v_max: float | None = None,
 ) -> ConvRowTransformer:
     v_min, v_max = compute_hlgauss_bounds(
         max_lines,
@@ -902,6 +1012,9 @@ def build_tabula_rasa_model(
         base_lines=base_lines,
         value_mode=value_mode,
         seam_max_teq=seam_max_teq,
+        stationary=stationary,
+        hl_v_min=hl_v_min,
+        hl_v_max=hl_v_max,
     )
     if model_size == "s":
         model = ConvRowTransformer(
@@ -1068,19 +1181,33 @@ def build_raw_inputs(
     device: torch.device,
     *,
     rem_horizon: int | None = None,
+    stationary: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Converts raw board rows + game state into zero-prior (planes3, global6) tensors."""
-    eff_rem_h = resolve_rem_horizon(max_lines, rem_horizon)
+    """Converts raw board rows + game state into zero-prior (planes3, global6) tensors.
+
+    When stationary=True (uncapped fixed-level regime), zeros out remaining-lines and lines%4
+    globals so the network depends strictly on (board, gravity_regime) with no line-count drift.
+    """
     # Row masks are 10-bit (0..1023), fitting losslessly in signed int16 (half transfer bandwidth).
     rows_t = torch.from_numpy(rows_u16.view(np.int16)).to(device=device, dtype=torch.int32)
     planes = fe.extract_planes3(rows_t)  # (B, 3, 20, 10)
 
-    lines_t = torch.from_numpy(lines_i32).to(device=device)
     level_col = torch.from_numpy(level_i32).to(device=device).unsqueeze(1)
+    grav_regime = ((level_col > 18).to(torch.float32) + (level_col >= 29).to(torch.float32)) * 0.5
+    if stationary:
+        if max_lines != 0:
+            raise ValueError(f"build_raw_inputs requires max_lines=0 when stationary=True, got {max_lines}")
+        b = int(rows_u16.shape[0])
+        glob = torch.zeros((b, 6), device=device, dtype=torch.float32)
+        glob[:, 5:6] = grav_regime
+        return planes, glob
 
+    if max_lines <= 0:
+        raise ValueError(f"build_raw_inputs requires max_lines > 0 when stationary=False, got {max_lines}")
+    eff_rem_h = resolve_rem_horizon(max_lines, rem_horizon)
+    lines_t = torch.from_numpy(lines_i32).to(device=device)
     rem = ((float(eff_rem_h) - lines_t.to(torch.float32)) / float(eff_rem_h)).clamp(0.0, 1.0).unsqueeze(1)
     mod4 = F.one_hot(torch.remainder(lines_t.to(torch.long), 4), num_classes=4).to(torch.float32)
-    grav_regime = ((level_col > 18).to(torch.float32) + (level_col >= 29).to(torch.float32)) * 0.5
     glob = torch.cat([rem, mod4, grav_regime], dim=1)  # (B, 6)
     return planes, glob
 
@@ -1105,6 +1232,7 @@ def infer_all7_values(
     use_bf16: bool,
     *,
     rem_horizon: int | None = None,
+    stationary: bool = False,
 ) -> np.ndarray:
     """Evaluates all 7 value heads (N, 7) in start-level Teq units with static MPS batch buckets."""
     n = int(rows_u16.shape[0])
@@ -1130,7 +1258,9 @@ def infer_all7_values(
                 l_sub = np.pad(l_sub, (0, pad), mode="constant")
                 lv_sub = np.pad(lv_sub, (0, pad), mode="constant", constant_values=int(lv_sub[0]))
 
-            inp = build_raw_inputs(fe, r_sub, l_sub, lv_sub, max_lines, device, rem_horizon=rem_horizon)
+            inp = build_raw_inputs(
+                fe, r_sub, l_sub, lv_sub, max_lines, device, rem_horizon=rem_horizon, stationary=stationary
+            )
             if use_bf16 and device.type == "mps":
                 with torch.autocast("mps", dtype=torch.bfloat16):
                     feat = model._encode_features(inp)
@@ -1170,6 +1300,7 @@ def infer_values(
     *,
     value_mode: str = "prev_piece",
     rem_horizon: int | None = None,
+    stationary: bool = False,
 ) -> np.ndarray:
     """Evaluates afterstate value V_after(afterBoard, prevPiece, nextLines, nextLevel) in Teq.
 
@@ -1206,7 +1337,9 @@ def infer_values(
                 l_sub = np.pad(l_sub, (0, pad), mode="constant")
                 lv_sub = np.pad(lv_sub, (0, pad), mode="constant", constant_values=int(lv_sub[0]))
 
-            inp = build_raw_inputs(fe, r_sub, l_sub, lv_sub, max_lines, device, rem_horizon=rem_horizon)
+            inp = build_raw_inputs(
+                fe, r_sub, l_sub, lv_sub, max_lines, device, rem_horizon=rem_horizon, stationary=stationary
+            )
             p_t = torch.from_numpy(p_sub).to(device=device, dtype=torch.long)
 
             if use_bf16 and device.type == "mps":
@@ -1656,6 +1789,7 @@ def compute_candidate_q_values(
     value_mode: str = "prev_piece",
     seam_eval: SeamPayoutEvaluator | None = None,
     rem_horizon: int | None = None,
+    stationary: bool = False,
 ) -> tuple[np.ndarray, int]:
     """Computes Q = reward/score_unit + clamped V_cont (plus seam payout on cap-crossing moves)."""
     term_slice = env.terminal[:total]
@@ -1678,6 +1812,7 @@ def compute_candidate_q_values(
             use_bf16,
             value_mode=value_mode,
             rem_horizon=rem_horizon,
+            stationary=stationary,
         )
         v_cont[:] = np.clip(raw_v, 0.0, float(model.head.v_max))
     elif eval_count > 0:
@@ -1694,6 +1829,7 @@ def compute_candidate_q_values(
             use_bf16,
             value_mode=value_mode,
             rem_horizon=rem_horizon,
+            stationary=stationary,
         )
         v_cont[non_term_idx] = np.clip(raw_v, 0.0, float(model.head.v_max))
 
@@ -1739,6 +1875,7 @@ def compute_search_q_values(
     max_pairs_chunk: int = 128,
     seam_eval: SeamPayoutEvaluator | None = None,
     rem_horizon: int | None = None,
+    stationary: bool = False,
 ) -> tuple[np.ndarray, int, int, int]:
     """Computes candidate Q values under 1ply, selective_2ply, or full_2ply expectimax.
 
@@ -1749,6 +1886,7 @@ def compute_search_q_values(
     q1, n_eval1 = compute_candidate_q_values(
         env, total, model, fe, max_lines, device, max_batch, use_bf16,
         score_unit=score_unit, value_mode=value_mode, seam_eval=seam_eval, rem_horizon=rem_horizon,
+        stationary=stationary,
     )
     if search_mode == "1ply":
         n_active = int(np.count_nonzero(env.offsets[1:] > env.offsets[:-1]))
@@ -1841,6 +1979,7 @@ def compute_search_q_values(
                     raw_v2 = infer_values(
                         model, fe, rows2, piece2, lines2, level2, max_lines,
                         device, max_batch, use_bf16, value_mode=value_mode, rem_horizon=rem_horizon,
+                        stationary=stationary,
                     )
                     v_cont2[:] = np.clip(raw_v2, 0.0, v_max_f)
                     n_eval2 += total2
@@ -1848,7 +1987,7 @@ def compute_search_q_values(
                     raw_v2 = infer_values(
                         model, fe, rows2[non_term2], piece2[non_term2], lines2[non_term2],
                         level2[non_term2], max_lines, device, max_batch, use_bf16,
-                        value_mode=value_mode, rem_horizon=rem_horizon,
+                        value_mode=value_mode, rem_horizon=rem_horizon, stationary=stationary,
                     )
                     v_cont2[non_term2] = np.clip(raw_v2, 0.0, v_max_f)
                     n_eval2 += int(non_term2.size)
@@ -1919,6 +2058,8 @@ def run_greedy_eval(
     seam_eval: SeamPayoutEvaluator | None = None,
     rem_horizon: int | None = None,
     stop_check: Any = None,
+    input_speed: str = "10hz",
+    stationary: bool = False,
 ) -> dict[str, Any] | None:
     """Runs strictly unseeded, greedy (T=0) evaluation games from empty board at line 0."""
     if score_unit is None:
@@ -1949,6 +2090,8 @@ def run_greedy_eval(
         seed_max_h=5 if start_level >= 19 else 7,
         target_well=-1,
         off_target_tet_mult=1.0,
+        input_speed=input_speed,
+        stationary=stationary,
     ) as env:
         while len(completed) < num_games:
             if stop_check is not None and stop_check():
@@ -1974,6 +2117,7 @@ def run_greedy_eval(
                 ply2_on_holes=ply2_on_holes,
                 seam_eval=seam_eval,
                 rem_horizon=rem_horizon,
+                stationary=stationary,
             )
             eval_boards += n_eval
             trig_sum += n_trig
@@ -2090,6 +2234,9 @@ def run_greedy_eval(
         "topped_out_pct": float(100.0 * topped),
         "piece_cap_pct": float(100.0 * pcap),
         "mean_lines": float(lines.mean()) if completed else 0.0,
+        "median_lines": float(np.median(lines)) if completed else 0.0,
+        "p90_lines": float(np.percentile(lines, 90)) if completed else 0.0,
+        "max_lines": float(lines.max()) if completed else 0.0,
         "mean_pieces": float(pieces.mean()) if completed else 0.0,
         "single_pct": float(100.0 * tot_s / tot_lines_cleared),
         "double_pct": float(100.0 * 2 * tot_d / tot_lines_cleared),
@@ -2179,10 +2326,13 @@ def train_step(
     grad_clip: float,
     *,
     rem_horizon: int | None = None,
+    stationary: bool = False,
 ) -> float:
     rows_b, piece_b, lines_b, level_b, target_b = batch
     model.train()
-    inp = build_raw_inputs(fe, rows_b, lines_b, level_b, max_lines, device, rem_horizon=rem_horizon)
+    inp = build_raw_inputs(
+        fe, rows_b, lines_b, level_b, max_lines, device, rem_horizon=rem_horizon, stationary=stationary
+    )
     p_t = torch.from_numpy(piece_b).to(device=device, dtype=torch.long)
     t_t = torch.from_numpy(target_b).to(device=device, dtype=torch.float32)
 
@@ -2304,6 +2454,11 @@ def load_resume_checkpoint(
             f"Checkpoint regime mismatch: start_level={ckpt.get('start_level', 18)}, "
             f"fixed_level={ckpt.get('fixed_level', False)} (train_pilot expects progressive L18)"
         )
+    if str(ckpt.get("input_speed", "10hz")) != "10hz" or bool(ckpt.get("stationary", False)):
+        raise ValueError(
+            f"Checkpoint regime mismatch: input_speed={ckpt.get('input_speed', '10hz')!r}, "
+            f"stationary={ckpt.get('stationary', False)} (train_pilot expects 10hz capped)"
+        )
 
     model.load_state_dict(ckpt["state_dict"])
     if "ema_state_dict" in ckpt:
@@ -2406,6 +2561,7 @@ class PendingEpisodeQueue:
         seam_eval: SeamPayoutEvaluator | None = None,
         score_unit: float = SCORE_UNIT_L18_TETRIS,
         rem_horizon: int | None = None,
+        stationary: bool = False,
     ) -> int:
         if value_mode not in VALID_VALUE_MODES:
             raise ValueError(f"Unsupported value_mode={value_mode!r}")
@@ -2459,6 +2615,7 @@ class PendingEpisodeQueue:
                     use_bf16,
                     value_mode="prev_piece",
                     rem_horizon=rem_horizon,
+                    stationary=stationary,
                 )
                 v_ema_all[valid_ema] = np.clip(v_raw, 0.0, v_max_f)
 
@@ -2506,6 +2663,7 @@ class PendingEpisodeQueue:
                     max_batch,
                     use_bf16,
                     rem_horizon=rem_horizon,
+                    stationary=stationary,
                 )
                 v_all7[valid_ema] = np.clip(raw7, 0.0, v_max_f)
 

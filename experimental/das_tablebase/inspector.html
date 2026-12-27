@@ -582,7 +582,10 @@ function updateHeaderPills() {
       ? `B: ${mB.shortLabel} (${mB.modelSize})`
       : 'B: none';
     pNn.className = 'pill' + (mB ? ' l19' : '');
-    pMeta.textContent = `L${mA ? mA.startLevel : gameLevel} ${mA ? mA.maxLines : 100}L NNB | ${sm} | ${d.device || 'cpu'}`;
+    const regimeTag = mA && mA.stationary
+      ? `${mA.inputSpeed || '10hz'} Uncapped`
+      : `${mA ? mA.maxLines : 100}L`;
+    pMeta.textContent = `L${mA ? mA.startLevel : gameLevel} ${regimeTag} NNB | ${sm} | ${d.device || 'cpu'}`;
     return;
   }
 
@@ -686,6 +689,8 @@ function syncPlayModeUi() {
     document.getElementById('thValNn').textContent = aLbl;
     document.getElementById('thValErr').textContent = 'A − B';
     document.getElementById('thValDiff').textContent = 'NES Δ';
+    const isStat = Boolean(mA && mA.stationary);
+    document.getElementById('rowStop100').style.display = isStat ? 'none' : '';
     document.getElementById('lblStop100').textContent = `Pause Autoplay at ${mA ? mA.maxLines : 100} lines`;
     document.getElementById('hoverLegend').innerHTML = mB
       ? `Board: <span style="color:#58a6ff;">cyan</span> = ${aLbl}, <span style="color:#bc8cff;">dashed purple</span> = ${bLbl} (when different). Hover a row to preview, click to play.`
@@ -742,9 +747,12 @@ function updateHud() {
   const scoreEl = document.getElementById('hudScore');
   scoreEl.textContent = gameScore.toLocaleString();
   scoreEl.className = 'hud-val ' + (gameScore >= 999999 ? 'maxout' : 'score');
-  const maxL = isNnOnlyMode() ? ((getNnModelMeta(activeNnModel) && getNnModelMeta(activeNnModel).maxLines) || serverInfo.maxLines || 100) : 230;
+  const mA = isNnOnlyMode() ? getNnModelMeta(activeNnModel) : null;
+  const maxL = isNnOnlyMode() ? ((mA && mA.maxLines) || serverInfo.maxLines || 100) : 230;
   document.getElementById('hudLines').textContent =
-    isNnOnlyMode() ? `${gameLines}/${maxL}` : ((!isNnbMode() && serverInfo.dualRegime) ? `${gameLines}/230` : String(gameLines));
+    isNnOnlyMode()
+      ? (mA && mA.stationary ? String(gameLines) : `${gameLines}/${maxL}`)
+      : ((!isNnbMode() && serverInfo.dualRegime) ? `${gameLines}/230` : String(gameLines));
   document.getElementById('hudLevel').textContent = String(gameLevel);
   document.getElementById('hudTrt').textContent =
     gameLines > 0 ? `${(400 * gameTetrises / gameLines).toFixed(1)}%` : '—';
@@ -1713,13 +1721,15 @@ function playHybridOnce() {
   renderPieceBars();
   if (isNnOnlyMode() && document.getElementById('chkStop100').checked) {
     const mA = getNnModelMeta(activeNnModel);
-    const cap = (mA && mA.maxLines) || serverInfo.maxLines || 100;
-    if (gameLines >= cap) {
-      const trt = gameLines > 0 ? `${(400 * gameTetrises / gameLines).toFixed(1)}% TRT` : '—';
-      const lbl = mA ? mA.shortLabel : activeNnModel;
-      showBanner(`${cap} LINES REACHED! Score: ${gameScore.toLocaleString()} (${gameLines}L · ${trt} · ${lbl} · seed ${gameSeed})`, false);
-      stopAutoplay(true);
-      return false;
+    if (!(mA && mA.stationary)) {
+      const cap = (mA && mA.maxLines) || serverInfo.maxLines || 100;
+      if (gameLines >= cap) {
+        const trt = gameLines > 0 ? `${(400 * gameTetrises / gameLines).toFixed(1)}% TRT` : '—';
+        const lbl = mA ? mA.shortLabel : activeNnModel;
+        showBanner(`${cap} LINES REACHED! Score: ${gameScore.toLocaleString()} (${gameLines}L · ${trt} · ${lbl} · seed ${gameSeed})`, false);
+        stopAutoplay(true);
+        return false;
+      }
     }
   }
   if (!isNnbMode() && serverInfo.dualRegime && document.getElementById('chkStop230').checked && gameLines >= 230) {

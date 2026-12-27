@@ -22,21 +22,38 @@ inline constexpr int GRAVITY_L29 = 1;
 enum class InputSpeed : uint8_t {
   Hz10 = 0U, // "X.....": input on frame % 6 == 0
   Hz30 = 1U, // "X.": input on frame % 2 == 0
+  Hz12 = 2U, // "X....": input on frame % 5 == 0 (appended after Hz30 to preserve binary ABI)
 };
 
 inline constexpr const char *TIMELINE_10HZ_STR = "X.....";
 inline constexpr const char *TIMELINE_30HZ_STR = "X.";
+inline constexpr const char *TIMELINE_12HZ_STR = "X....";
 inline constexpr int TIMELINE_10HZ_PERIOD = 6; // "X.....": input on frame % 6 == 0
 inline constexpr int TIMELINE_30HZ_PERIOD = 2; // "X.": input on frame % 2 == 0
+inline constexpr int TIMELINE_12HZ_PERIOD = 5; // "X....": input on frame % 5 == 0
 
 constexpr const char *inputSpeedName(InputSpeed speed) noexcept {
-  return (speed == InputSpeed::Hz30) ? "30hz" : "10hz";
+  if (speed == InputSpeed::Hz30) {
+    return "30hz";
+  }
+  if (speed == InputSpeed::Hz12) {
+    return "12hz";
+  }
+  return "10hz";
 }
 
 constexpr const char *inputSpeedTimelineStr(InputSpeed speed) noexcept {
-  return (speed == InputSpeed::Hz30) ? TIMELINE_30HZ_STR : TIMELINE_10HZ_STR;
+  if (speed == InputSpeed::Hz30) {
+    return TIMELINE_30HZ_STR;
+  }
+  if (speed == InputSpeed::Hz12) {
+    return TIMELINE_12HZ_STR;
+  }
+  return TIMELINE_10HZ_STR;
 }
 
+// Parses tablebase-supported CLI speed names ("10hz" or "30hz").
+// Hz12 is intentionally excluded here until tablebase binary headers and DAS guards support it.
 constexpr bool parseInputSpeed(std::string_view s, InputSpeed &out) noexcept {
   if (s == "10hz" || s == "10Hz" || s == "10") {
     out = InputSpeed::Hz10;
@@ -487,7 +504,7 @@ constexpr std::array<int8_t, 7> buildShiftYTable(int period, int gravity, int in
   return res;
 }
 
-inline constexpr std::array<int8_t, 7> SHIFT_Y_TABLE[2][4][2] = {
+inline constexpr std::array<int8_t, 7> SHIFT_Y_TABLE[3][4][2] = {
     {
         {},
         {buildShiftYTable(TIMELINE_10HZ_PERIOD, 1, -1),
@@ -505,6 +522,15 @@ inline constexpr std::array<int8_t, 7> SHIFT_Y_TABLE[2][4][2] = {
          buildShiftYTable(TIMELINE_30HZ_PERIOD, 2, -2)},
         {buildShiftYTable(TIMELINE_30HZ_PERIOD, 3, -1),
          buildShiftYTable(TIMELINE_30HZ_PERIOD, 3, -2)},
+    },
+    {
+        {},
+        {buildShiftYTable(TIMELINE_12HZ_PERIOD, 1, -1),
+         buildShiftYTable(TIMELINE_12HZ_PERIOD, 1, -2)},
+        {buildShiftYTable(TIMELINE_12HZ_PERIOD, 2, -1),
+         buildShiftYTable(TIMELINE_12HZ_PERIOD, 2, -2)},
+        {buildShiftYTable(TIMELINE_12HZ_PERIOD, 3, -1),
+         buildShiftYTable(TIMELINE_12HZ_PERIOD, 3, -2)},
     },
 };
 
@@ -999,9 +1025,9 @@ inline char findTuckInput20(const Board20 &board, int pieceIdx, int x, int y, in
 
 } // namespace detail
 
-// Zero-allocation periodic tap move generator (10 Hz "X....." or 30 Hz "X.") matching
-// src/backend/move_search.cpp::fastMoveSearch bit-for-bit (including CAN_TUCK == 1 tucks) for
-// gravity in {1, 2, 3}.
+// Zero-allocation periodic tap move generator (10 Hz "X.....", 12 Hz "X....", or 30 Hz "X.")
+// matching src/backend/move_search.cpp::fastMoveSearch bit-for-bit (including CAN_TUCK == 1 tucks)
+// for gravity in {1, 2, 3}.
 inline int findPlacements(const Board20 &board, const TuckSetupInfo &tucks, int pieceIdx,
                           int gravity, PlacementList &out, InputSpeed inputSpeed = InputSpeed::Hz10,
                           bool enableTucks = true) noexcept {
@@ -1032,6 +1058,17 @@ inline int findPlacements(const Board20 &board, const TuckSetupInfo &tucks, int 
       detail::runBasicSearch<TIMELINE_30HZ_PERIOD, 1>(board, piece, pieceIdx, doTucks,
                                                       availableTuckCols, out);
     }
+  } else if (inputSpeed == InputSpeed::Hz12) {
+    if (safeGrav == 2) {
+      detail::runBasicSearch<TIMELINE_12HZ_PERIOD, 2>(board, piece, pieceIdx, doTucks,
+                                                      availableTuckCols, out);
+    } else if (safeGrav == 3) {
+      detail::runBasicSearch<TIMELINE_12HZ_PERIOD, 3>(board, piece, pieceIdx, doTucks,
+                                                      availableTuckCols, out);
+    } else {
+      detail::runBasicSearch<TIMELINE_12HZ_PERIOD, 1>(board, piece, pieceIdx, doTucks,
+                                                      availableTuckCols, out);
+    }
   } else {
     if (safeGrav == 2) {
       detail::runBasicSearch<TIMELINE_10HZ_PERIOD, 2>(board, piece, pieceIdx, doTucks,
@@ -1046,7 +1083,8 @@ inline int findPlacements(const Board20 &board, const TuckSetupInfo &tucks, int 
   }
 
   if (doTucks) {
-    const int speedIdx = (inputSpeed == InputSpeed::Hz30) ? 1 : 0;
+    const int speedIdx =
+        (inputSpeed == InputSpeed::Hz30) ? 1 : ((inputSpeed == InputSpeed::Hz12) ? 2 : 0);
     const auto &minTuckY = detail::SHIFT_Y_TABLE[speedIdx][safeGrav][piece.initialY == -2 ? 1 : 0];
     const TuckSpotList20 &spotList = TUCK_SPOTS_20[pieceIdx];
     uint64_t seenTuck[BOARD_ROWS] = {};

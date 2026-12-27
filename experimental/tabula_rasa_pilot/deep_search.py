@@ -69,6 +69,29 @@ def bind_deep_search_lib(lib: ctypes.CDLL) -> ctypes.CDLL:
     ]
     lib.tr_expand_boards_all7.restype = ctypes.c_int
 
+    lib.tr_expand_boards_all7_ex2.argtypes = [
+        ctypes.c_int,
+        c_u16_p,
+        c_i32_p,
+        c_i32_p,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_int,
+        c_i32_p,
+        c_u16_p,
+        c_u8_p,
+        c_i32_p,
+        c_i32_p,
+        c_f32_p,
+        c_u8_p,
+        c_u8_p,
+    ]
+    lib.tr_expand_boards_all7_ex2.restype = ctypes.c_int
+
     lib.tr_dedup_boards.argtypes = [
         ctypes.c_int,
         c_u16_p,
@@ -156,9 +179,15 @@ def _expand_boards_all7_np(
     start_level: int,
     fixed_level: bool,
     base_lines: int = 0,
+    input_speed: str = "10hz",
+    stationary: bool = False,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-    """Calls C++ tr_expand_boards_all7_ex on contiguous parent arrays."""
+    """Calls C++ tr_expand_boards_all7_ex2 on contiguous parent arrays."""
+    if stationary and int(base_lines) != 0:
+        raise ValueError(f"stationary=True requires base_lines=0, got {base_lines}")
     tp.validate_base_lines(int(start_level), bool(fixed_level), int(base_lines))
+    if input_speed not in tp.INPUT_SPEED_TO_CODE:
+        raise ValueError(f"Unsupported input_speed={input_speed!r}")
     if lines.ndim != 1:
         raise ValueError(f"lines must be 1D, got shape {lines.shape}")
     num_p = int(lines.shape[0])
@@ -196,7 +225,7 @@ def _expand_boards_all7_np(
     out_hit = np.empty(max_out, dtype=np.uint8)
 
     n_out = int(
-        lib.tr_expand_boards_all7_ex(
+        lib.tr_expand_boards_all7_ex2(
             num_p,
             rows_c.ctypes.data_as(ctypes.POINTER(ctypes.c_uint16)),
             lines_c.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
@@ -205,6 +234,8 @@ def _expand_boards_all7_np(
             int(start_level),
             1 if fixed_level else 0,
             int(base_lines),
+            tp.INPUT_SPEED_TO_CODE[input_speed],
+            0 if stationary else 1,
             int(max_out),
             slot_off.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
             out_rows.ctypes.data_as(ctypes.POINTER(ctypes.c_uint16)),
@@ -218,7 +249,8 @@ def _expand_boards_all7_np(
     )
     if n_out < 0:
         raise RuntimeError(
-            f"tr_expand_boards_all7_ex failed (num_p={num_p}, max_out={max_out}, base_lines={base_lines})"
+            f"tr_expand_boards_all7_ex2 failed (num_p={num_p}, max_out={max_out}, "
+            f"base_lines={base_lines}, input_speed={input_speed}, stationary={stationary})"
         )
     return (
         slot_off,
@@ -288,6 +320,7 @@ def eval_candidates_q_dedup(
     seam_eval: tp.SeamPayoutEvaluator | None = None,
     rem_horizon: int | None = None,
     seam_payout_out: np.ndarray | None = None,
+    stationary: bool = False,
 ) -> np.ndarray:
     """Computes Q = reward/score_unit + V_cont using bit-exact (rows, lines, level) dedup."""
     if value_mode not in tp.VALID_VALUE_MODES:
@@ -341,10 +374,16 @@ def eval_candidates_q_dedup(
             else:
                 u_sel = uniq_idx[:n_u]
                 u_rows, u_lines, u_level = nt_rows[u_sel], nt_lines[u_sel], nt_level[u_sel]
-            all7_u = tp.infer_all7_values(
-                model, fe, u_rows, u_lines, u_level, max_lines, device, max_batch, use_bf16,
-                rem_horizon=rem_horizon,
-            )
+            if stationary:
+                all7_u = tp.infer_all7_values(
+                    model, fe, u_rows, u_lines, u_level, max_lines, device, max_batch, use_bf16,
+                    rem_horizon=rem_horizon, stationary=True,
+                )
+            else:
+                all7_u = tp.infer_all7_values(
+                    model, fe, u_rows, u_lines, u_level, max_lines, device, max_batch, use_bf16,
+                    rem_horizon=rem_horizon,
+                )
             all7_u = np.clip(all7_u, np.float32(0.0), v_max_f)
             if value_mode == "next_piece":
                 v_exp_u = np.einsum("uq,pq->up", all7_u, tp.NES_TRANSITION_PROB)
@@ -353,11 +392,18 @@ def eval_candidates_q_dedup(
                 v_cont[nt] = all7_u[inv_map, nt_piece]
             uniq_n = n_u
         else:
-            raw_v = tp.infer_values(
-                model, fe, nt_rows, nt_piece, nt_lines, nt_level,
-                max_lines, device, max_batch, use_bf16, value_mode=value_mode,
-                rem_horizon=rem_horizon,
-            )
+            if stationary:
+                raw_v = tp.infer_values(
+                    model, fe, nt_rows, nt_piece, nt_lines, nt_level,
+                    max_lines, device, max_batch, use_bf16, value_mode=value_mode,
+                    rem_horizon=rem_horizon, stationary=True,
+                )
+            else:
+                raw_v = tp.infer_values(
+                    model, fe, nt_rows, nt_piece, nt_lines, nt_level,
+                    max_lines, device, max_batch, use_bf16, value_mode=value_mode,
+                    rem_horizon=rem_horizon,
+                )
             v_cont[nt] = np.clip(raw_v, np.float32(0.0), v_max_f)
             uniq_n = raw_n
 
@@ -430,6 +476,8 @@ def eval_subtree_expectimax(
     base_lines: int = 0,
     seam_eval: tp.SeamPayoutEvaluator | None = None,
     rem_horizon: int | None = None,
+    input_speed: str = "10hz",
+    stationary: bool = False,
 ) -> np.ndarray:
     """Recursively evaluates exact NES expectimax over `len(beam_widths)` deeper plies.
 
@@ -458,6 +506,8 @@ def eval_subtree_expectimax(
             start_level=start_level,
             fixed_level=fixed_level,
             base_lines=base_lines,
+            input_speed=input_speed,
+            stationary=stationary,
         )
         if (not is_leaf_ply) and k_here <= 0:
             # No pruning at this ply: skip wasted 1-ply NN pass since every non-terminal child
@@ -477,7 +527,7 @@ def eval_subtree_expectimax(
                 lib, model, fe, c_rows, c_piece, c_lines, c_level, c_rew, c_term, c_hit,
                 max_lines=max_lines, score_unit=score_unit, device=device, max_batch=max_batch,
                 use_bf16=use_bf16, value_mode=value_mode, dedup=dedup, stats=stats, ply_idx=ply_idx,
-                seam_eval=seam_eval, rem_horizon=rem_horizon,
+                seam_eval=seam_eval, rem_horizon=rem_horizon, stationary=stationary,
             )
 
         if is_leaf_ply:
@@ -525,6 +575,8 @@ def eval_subtree_expectimax(
                     base_lines=base_lines,
                     seam_eval=seam_eval,
                     rem_horizon=rem_horizon,
+                    input_speed=input_speed,
+                    stationary=stationary,
                 )
                 q_kept[nt_local] = q_backed
 
@@ -555,6 +607,8 @@ def compute_deep_search_q_values(
     base_lines: int | None = None,
     seam_eval: tp.SeamPayoutEvaluator | None = None,
     rem_horizon: int | None = None,
+    input_speed: str | None = None,
+    stationary: bool | None = None,
 ) -> np.ndarray:
     """Computes candidate Q-values for active games in `env` under `DeepSearchConfig`.
 
@@ -568,6 +622,16 @@ def compute_deep_search_q_values(
     if eff_base_lines != int(env.base_lines):
         raise ValueError(
             f"compute_deep_search_q_values base_lines={eff_base_lines} != env.base_lines={env.base_lines}"
+        )
+    eff_input_speed = str(env.input_speed) if input_speed is None else str(input_speed)
+    if eff_input_speed != str(env.input_speed):
+        raise ValueError(
+            f"compute_deep_search_q_values input_speed={eff_input_speed!r} != env.input_speed={env.input_speed!r}"
+        )
+    eff_stationary = bool(env.stationary) if stationary is None else bool(stationary)
+    if eff_stationary != bool(env.stationary):
+        raise ValueError(
+            f"compute_deep_search_q_values stationary={eff_stationary} != env.stationary={env.stationary}"
         )
     if value_mode not in tp.VALID_VALUE_MODES:
         raise ValueError(f"Unsupported value_mode={value_mode!r} (expected one of {tp.VALID_VALUE_MODES})")
@@ -623,6 +687,7 @@ def compute_deep_search_q_values(
                 value_mode=value_mode, dedup=cfg.dedup, max_parents_chunk=cfg.max_parents_chunk,
                 stats=stats, base_lines=eff_base_lines,
                 seam_eval=seam_eval, rem_horizon=rem_horizon,
+                input_speed=eff_input_speed, stationary=eff_stationary,
             )
             q_out[nt_c] = q2_nt
         return q_out
@@ -634,7 +699,7 @@ def compute_deep_search_q_values(
         env.reward[:total], env.terminal[:total], env.hit_line_cap[:total],
         max_lines=max_lines, score_unit=score_unit, device=device, max_batch=max_batch,
         use_bf16=use_bf16, value_mode=value_mode, dedup=cfg.dedup, stats=stats, ply_idx=0,
-        seam_eval=seam_eval, rem_horizon=rem_horizon,
+        seam_eval=seam_eval, rem_horizon=rem_horizon, stationary=eff_stationary,
     )
     if cfg.depth == 1 or act_games.size == 0:
         return q1
@@ -682,6 +747,7 @@ def compute_deep_search_q_values(
                 value_mode=value_mode, dedup=cfg.dedup, max_parents_chunk=cfg.max_parents_chunk,
                 stats=stats, base_lines=eff_base_lines,
                 seam_eval=seam_eval, rem_horizon=rem_horizon,
+                input_speed=eff_input_speed, stationary=eff_stationary,
             )
             q_out[nt_arr] = q2_nt
         return q_out
@@ -712,12 +778,14 @@ def compute_deep_search_q_values(
             start_level=start_level,
             fixed_level=fixed_level,
             base_lines=eff_base_lines,
+            input_speed=eff_input_speed,
+            stationary=eff_stationary,
         )
         q2_leaf_c = eval_candidates_q_dedup(
             lib, model, fe, r2_c, p2_c, l2_c, lv2_c, rw2_c, t2_c, hc2_c,
             max_lines=max_lines, score_unit=score_unit, device=device, max_batch=max_batch,
             use_bf16=use_bf16, value_mode=value_mode, dedup=cfg.dedup, stats=stats, ply_idx=1,
-            seam_eval=seam_eval, rem_horizon=rem_horizon,
+            seam_eval=seam_eval, rem_horizon=rem_horizon, stationary=eff_stationary,
         )
         q2_nt[cs:ce] = _reduce_expectimax_np(lib, env.piece[sub_nt], r1_teq[sub_nt], slot_c, q2_leaf_c)
         k_off_c, k_idx_c = _prune_slots_top_k(slot_c, q2_leaf_c, cfg.k2)
@@ -863,6 +931,7 @@ def compute_deep_search_q_values(
                 value_mode=value_mode, dedup=cfg.dedup, max_parents_chunk=cfg.max_parents_chunk,
                 stats=stats, base_lines=eff_base_lines,
                 seam_eval=seam_eval, rem_horizon=rem_horizon,
+                input_speed=eff_input_speed, stationary=eff_stationary,
             )
             q_kept_p2[nt_p2_local] = q_p2_backed
 
@@ -896,6 +965,8 @@ def run_deep_eval(
     init_boards: tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray] | None = None,
     seam_eval: tp.SeamPayoutEvaluator | None = None,
     rem_horizon: int | None = None,
+    input_speed: str = "10hz",
+    stationary: bool = False,
 ) -> dict[str, Any]:
     """Runs exact paired greedy evaluation under `DeepSearchConfig`.
 
@@ -905,7 +976,7 @@ def run_deep_eval(
     bind_deep_search_lib(lib)
     if seam_eval is not None:
         seam_eval.validate_caller_max_lines(max_lines)
-    eff_rem_horizon = tp.resolve_rem_horizon(max_lines, rem_horizon)
+    eff_rem_horizon = 0 if stationary else tp.resolve_rem_horizon(max_lines, rem_horizon)
     score_unit = tp.score_unit_for_level(start_level)
     zero_t = np.zeros(num_games, dtype=np.float32)
     stats = SearchStats()
@@ -919,6 +990,7 @@ def run_deep_eval(
     with tp.CppBatchEnv(
         lib, num_games, max_lines, eval_max_pieces, seed_frac=0.0, seed=seed,
         start_level=start_level, fixed_level=fixed_level, base_lines=base_lines,
+        input_speed=input_speed, stationary=stationary,
     ) as env:
         if init_boards is not None:
             in_rows, in_lines, in_level, in_prev = init_boards
@@ -939,6 +1011,7 @@ def run_deep_eval(
                 score_unit=score_unit, device=device, max_batch=max_batch, use_bf16=use_bf16,
                 value_mode=value_mode, stats=stats, base_lines=base_lines,
                 seam_eval=seam_eval, rem_horizon=eff_rem_horizon,
+                input_speed=input_speed, stationary=stationary,
             )
             chosen, _ = env.select_boltzmann(q_vals, zero_t, 0.03, 0.40, top_k=5)
             if seam_eval is not None:

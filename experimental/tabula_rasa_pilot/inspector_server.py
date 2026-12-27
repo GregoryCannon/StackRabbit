@@ -166,6 +166,33 @@ def load_moves_lib() -> ctypes.CDLL:
         c_u8_p,
     ]
     lib.nn_insp_list_moves.restype = ctypes.c_int
+    lib.nn_insp_list_moves_ex2.argtypes = [
+        c_u16_p,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_int,
+        c_u8_p,
+        c_i8_p,
+        c_i8_p,
+        c_u8_p,
+        c_i8_p,
+        c_u16_p,
+        c_u8_p,
+        c_i32_p,
+        c_i32_p,
+        c_f32_p,
+        c_u8_p,
+        c_u8_p,
+        c_u8_p,
+        c_u8_p,
+    ]
+    lib.nn_insp_list_moves_ex2.restype = ctypes.c_int
     return lib
 
 
@@ -213,6 +240,8 @@ class LoadedModel:
     base_lines: int
     rem_horizon: int
     seam_eval: tp.SeamPayoutEvaluator | None
+    input_speed: str
+    stationary: bool
     value_mode: str
     score_unit: float
     opt_steps: int
@@ -232,6 +261,8 @@ class LoadedModel:
             "fixedLevel": self.fixed_level,
             "baseLines": self.base_lines,
             "seamCkpt": str(self.seam_eval.ckpt_path) if self.seam_eval is not None else "",
+            "inputSpeed": self.input_speed,
+            "stationary": self.stationary,
             "valueMode": self.value_mode,
             "scoreUnit": self.score_unit,
             "optSteps": self.opt_steps,
@@ -257,11 +288,15 @@ def load_checkpoint_model(
     if raw_bl is None:
         raise ValueError(f"Checkpoint {ckpt_path} has invalid base_lines=None")
     base_lines = int(raw_bl)
-    rem_horizon = tp.resolve_rem_horizon(max_lines, ckpt.get("rem_horizon"))
+    input_speed = str(ckpt.get("input_speed", "10hz"))
+    stationary = bool(ckpt.get("stationary", False))
+    rem_horizon = 0 if stationary else tp.resolve_rem_horizon(max_lines, ckpt.get("rem_horizon"))
     value_mode = str(ckpt.get("value_mode", "prev_piece"))
     target_well = int(ckpt.get("target_well", -1))
     score_unit = float(ckpt.get("score_unit", tp.score_unit_for_level(start_level)))
     opt_steps = int(ckpt.get("opt_steps", 0))
+    hl_v_min = float(ckpt["v_min"]) if (stationary and "v_min" in ckpt) else None
+    hl_v_max = float(ckpt["v_max"]) if (stationary and "v_max" in ckpt) else None
 
     seam_eval: tp.SeamPayoutEvaluator | None = None
     seam_max_teq = 0.0
@@ -283,6 +318,9 @@ def load_checkpoint_model(
         base_lines=base_lines,
         value_mode=value_mode,
         seam_max_teq=seam_max_teq,
+        stationary=stationary,
+        hl_v_min=hl_v_min,
+        hl_v_max=hl_v_max,
     )
     sd = ckpt.get("ema_state_dict") or ckpt.get("state_dict")
     if sd is None:
@@ -306,6 +344,8 @@ def load_checkpoint_model(
         base_lines=base_lines,
         rem_horizon=rem_horizon,
         seam_eval=seam_eval,
+        input_speed=input_speed,
+        stationary=stationary,
         value_mode=value_mode,
         score_unit=score_unit,
         opt_steps=opt_steps,
@@ -379,6 +419,9 @@ class NnInspectorEngine:
         max_lines: int,
         fixed_level: bool,
         base_lines: int = 0,
+        *,
+        input_speed: str = "10hz",
+        stationary: bool = False,
     ) -> dict[str, np.ndarray]:
         cap = tp.MAX_PLACEMENTS
         out_rot = np.empty(cap, dtype=np.uint8)
@@ -397,7 +440,7 @@ class NnInspectorEngine:
         out_hit_cap = np.empty(cap, dtype=np.uint8)
 
         n = int(
-            self.moves_lib.nn_insp_list_moves_ex(
+            self.moves_lib.nn_insp_list_moves_ex2(
                 rows.ctypes.data_as(ctypes.POINTER(ctypes.c_uint16)),
                 int(piece),
                 int(lines),
@@ -405,6 +448,8 @@ class NnInspectorEngine:
                 int(max_lines),
                 1 if fixed_level else 0,
                 int(base_lines),
+                tp.INPUT_SPEED_TO_CODE[input_speed],
+                0 if stationary else 1,
                 cap,
                 out_rot.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
                 out_x.ctypes.data_as(ctypes.POINTER(ctypes.c_int8)),
@@ -423,7 +468,7 @@ class NnInspectorEngine:
             )
         )
         if n < 0:
-            raise RuntimeError(f"nn_insp_list_moves_ex failed (rc={n})")
+            raise RuntimeError(f"nn_insp_list_moves_ex2 failed (rc={n})")
         return {
             "count": n,
             "rot": out_rot[:n],
@@ -445,10 +490,10 @@ class NnInspectorEngine:
 
     def eval_board_all7(self, lm: LoadedModel, rows: np.ndarray, lines: int, level: int) -> np.ndarray:
         rows_b = np.ascontiguousarray(rows[None, :], dtype=np.uint16)
-        lines_b = np.array([min(lines, lm.max_lines)], dtype=np.int32)
-        level_b = np.array([level], dtype=np.int32)
-        if lines >= lm.max_lines:
+        if (not lm.stationary) and lines >= lm.max_lines:
             return np.zeros(tp.NUM_PIECES, dtype=np.float32)
+        lines_b = np.array([lines if lm.stationary else min(lines, lm.max_lines)], dtype=np.int32)
+        level_b = np.array([level], dtype=np.int32)
         all7 = tp.infer_all7_values(
             lm.model,
             self.fe,
@@ -460,6 +505,7 @@ class NnInspectorEngine:
             self.max_batch,
             use_bf16=False,
             rem_horizon=lm.rem_horizon,
+            stationary=lm.stationary,
         )[0]
         return np.clip(all7, np.float32(0.0), np.float32(lm.model.head.v_max))
 
@@ -496,6 +542,7 @@ class NnInspectorEngine:
             ply_idx=0,
             seam_eval=lm.seam_eval,
             rem_horizon=lm.rem_horizon,
+            stationary=lm.stationary,
         )
         if search_mode == "1ply" or n == 1:
             return q1, q1, False, False
@@ -543,6 +590,8 @@ class NnInspectorEngine:
                 base_lines=lm.base_lines,
                 seam_eval=lm.seam_eval,
                 rem_horizon=lm.rem_horizon,
+                input_speed=lm.input_speed,
+                stationary=lm.stationary,
             )
             q2[nt_cands] = q2_nt
 
@@ -582,6 +631,8 @@ class NnInspectorEngine:
                 base_lines=lm.base_lines,
                 seam_eval=lm.seam_eval,
                 rem_horizon=lm.rem_horizon,
+                input_speed=lm.input_speed,
+                stationary=lm.stationary,
             )
             q3[nt_top2] = q3_nt
         return q3, q1, True, True
@@ -662,7 +713,11 @@ class NnInspectorEngine:
             "nnOnly": True,
             "isFh": False,
             "isRt": False,
-            "activeRegime": f"L{level} {lm_a.max_lines}L NNB ({lm_a.short_label})",
+            "activeRegime": (
+                f"L{level} {lm_a.input_speed} Uncapped NNB ({lm_a.short_label})"
+                if lm_a.stationary
+                else f"L{level} {lm_a.max_lines}L NNB ({lm_a.short_label})"
+            ),
             "modelId": lm_a.model_id,
             "modelShortLabel": lm_a.short_label,
             "compareModelId": lm_b.model_id if lm_b else None,
@@ -700,7 +755,17 @@ class NnInspectorEngine:
             lm_a = self.get_model(model_id)
             lm_b = None if fast else self.get_compare_model(compare_id)
             max_h, holes = self.board_stats(rows)
-            mv = self.list_moves(rows, piece, lines, level, lm_a.max_lines, lm_a.fixed_level, lm_a.base_lines)
+            mv = self.list_moves(
+                rows,
+                piece,
+                lines,
+                level,
+                lm_a.max_lines,
+                lm_a.fixed_level,
+                lm_a.base_lines,
+                input_speed=lm_a.input_speed,
+                stationary=lm_a.stationary,
+            )
             q_a, q1_a, used_p2, used_p3 = self.eval_moves_for_model(lm_a, mv, search_mode)
             best_a = self._best_idx(q_a, q1_a)
             best_a1 = self._best_idx(q1_a, q1_a)
@@ -709,14 +774,30 @@ class NnInspectorEngine:
             q1_b: np.ndarray | None = None
             best_b = -1
             if lm_b is not None and mv["count"] > 0:
-                if (lm_b.max_lines, lm_b.fixed_level, lm_b.base_lines) != (
+                if (
+                    lm_b.max_lines,
+                    lm_b.fixed_level,
+                    lm_b.base_lines,
+                    lm_b.input_speed,
+                    lm_b.stationary,
+                ) != (
                     lm_a.max_lines,
                     lm_a.fixed_level,
                     lm_a.base_lines,
+                    lm_a.input_speed,
+                    lm_a.stationary,
                 ):
-                    if lines < lm_b.max_lines:
+                    if lm_b.stationary or lines < lm_b.max_lines:
                         mv_b = self.list_moves(
-                            rows, piece, lines, level, lm_b.max_lines, lm_b.fixed_level, lm_b.base_lines
+                            rows,
+                            piece,
+                            lines,
+                            level,
+                            lm_b.max_lines,
+                            lm_b.fixed_level,
+                            lm_b.base_lines,
+                            input_speed=lm_b.input_speed,
+                            stationary=lm_b.stationary,
                         )
                         q_b, q1_b, _, _ = self.eval_moves_for_model(lm_b, mv_b, search_mode)
                         best_b = self._best_idx(q_b, q1_b)
@@ -776,7 +857,11 @@ class NnInspectorEngine:
             "nnOnly": True,
             "isFh": False,
             "isRt": False,
-            "activeRegime": f"L{level} {lm_a.max_lines}L NNB ({lm_a.short_label})",
+            "activeRegime": (
+                f"L{level} {lm_a.input_speed} Uncapped NNB ({lm_a.short_label})"
+                if lm_a.stationary
+                else f"L{level} {lm_a.max_lines}L NNB ({lm_a.short_label})"
+            ),
             "searchMode": search_mode,
             "modelId": lm_a.model_id,
             "modelShortLabel": lm_a.short_label,
@@ -837,6 +922,8 @@ class NnInspectorEngine:
                     lm_a.max_lines,
                     lm_a.fixed_level,
                     lm_a.base_lines,
+                    input_speed=lm_a.input_speed,
+                    stationary=lm_a.stationary,
                 )
                 if mv["count"] == 0:
                     break
@@ -853,12 +940,20 @@ class NnInspectorEngine:
                             break
                     else:
                         assert lm_b is not None
-                        if (lm_b.max_lines, lm_b.fixed_level, lm_b.base_lines) != (
+                        if (
+                            lm_b.max_lines,
+                            lm_b.fixed_level,
+                            lm_b.base_lines,
+                            lm_b.input_speed,
+                            lm_b.stationary,
+                        ) != (
                             lm_a.max_lines,
                             lm_a.fixed_level,
                             lm_a.base_lines,
+                            lm_a.input_speed,
+                            lm_a.stationary,
                         ):
-                            if cur_lines >= lm_b.max_lines:
+                            if (not lm_b.stationary) and cur_lines >= lm_b.max_lines:
                                 break
                             mv_b = self.list_moves(
                                 cur_rows,
@@ -868,6 +963,8 @@ class NnInspectorEngine:
                                 lm_b.max_lines,
                                 lm_b.fixed_level,
                                 lm_b.base_lines,
+                                input_speed=lm_b.input_speed,
+                                stationary=lm_b.stationary,
                             )
                             q_b, q1_b, _, _ = self.eval_moves_for_model(lm_b, mv_b, search_mode)
                         else:
@@ -882,7 +979,7 @@ class NnInspectorEngine:
                 cur_lines = int(mv["next_lines"][best_a])
                 cur_level = int(mv["next_level"][best_a])
                 steps_taken += 1
-                if cur_lines >= lm_a.max_lines or int(mv["terminal"][best_a]) == 1:
+                if ((not lm_a.stationary) and cur_lines >= lm_a.max_lines) or int(mv["terminal"][best_a]) == 1:
                     break
                 probs = tp.NES_TRANSITION_PROB[cur_piece]
                 cur_piece = int(rng.choice(tp.NUM_PIECES, p=probs))

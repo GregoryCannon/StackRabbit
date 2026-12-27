@@ -11,15 +11,32 @@
 
 namespace {
 
-inline bool anyPieceHasLegalMove(const uint16_t afterRows[das::BOARD_ROWS], int gravity) noexcept {
+inline bool anyPieceHasLegalMove(const uint16_t afterRows[das::BOARD_ROWS], int gravity,
+                                 das::InputSpeed inputSpeed = das::InputSpeed::Hz10) noexcept {
   if ((afterRows[0] & 0x078U) == 0U) {
     return true;
   }
   const das::Board20 b = das::Board20::fromRows(afterRows);
   for (int p = 0; p < das::NUM_PIECES; ++p) {
-    if (das::hasAnyLegalMove10Hz(b, p, gravity)) {
+    if (das::hasAnyLegalMove(b, p, gravity, inputSpeed)) {
       return true;
     }
+  }
+  return false;
+}
+
+inline bool parseInputSpeedCode(int code, das::InputSpeed &out) noexcept {
+  if (code == static_cast<int>(das::InputSpeed::Hz10)) {
+    out = das::InputSpeed::Hz10;
+    return true;
+  }
+  if (code == static_cast<int>(das::InputSpeed::Hz30)) {
+    out = das::InputSpeed::Hz30;
+    return true;
+  }
+  if (code == static_cast<int>(das::InputSpeed::Hz12)) {
+    out = das::InputSpeed::Hz12;
+    return true;
   }
   return false;
 }
@@ -67,21 +84,29 @@ int nn_insp_board_stats(const uint16_t *rows, int32_t *out_max_h, int32_t *out_h
   return 0;
 }
 
-int nn_insp_list_moves_ex(const uint16_t *rows, int piece, int lines, int level, int max_lines,
-                          int fixed_level, int base_lines, int max_out, uint8_t *out_rot,
-                          int8_t *out_x, int8_t *out_y, uint8_t *out_tuck, int8_t *out_cells,
-                          uint16_t *out_after_rows, uint8_t *out_lc, int32_t *out_next_lines,
-                          int32_t *out_next_level, float *out_reward, uint8_t *out_after_max_h,
-                          uint8_t *out_after_holes, uint8_t *out_terminal,
-                          uint8_t *out_hit_line_cap) noexcept {
-  const bool validBase = (base_lines == 0) || (fixed_level == 0 && base_lines == 130);
+int nn_insp_list_moves_ex2(const uint16_t *rows, int piece, int lines, int level, int max_lines,
+                           int fixed_level, int base_lines, int input_speed_code, int use_line_cap,
+                           int max_out, uint8_t *out_rot, int8_t *out_x, int8_t *out_y,
+                           uint8_t *out_tuck, int8_t *out_cells, uint16_t *out_after_rows,
+                           uint8_t *out_lc, int32_t *out_next_lines, int32_t *out_next_level,
+                           float *out_reward, uint8_t *out_after_max_h, uint8_t *out_after_holes,
+                           uint8_t *out_terminal, uint8_t *out_hit_line_cap) noexcept {
+  das::InputSpeed speed = das::InputSpeed::Hz10;
+  if (!parseInputSpeedCode(input_speed_code, speed) || (use_line_cap != 0 && use_line_cap != 1)) {
+    return -1;
+  }
+  const bool lineCap = (use_line_cap != 0);
+  if (lineCap ? (max_lines <= 0) : (max_lines != 0)) {
+    return -1;
+  }
+  const bool validBase = (base_lines == 0) || (lineCap && fixed_level == 0 && base_lines == 130);
   if (rows == nullptr || piece < 0 || piece >= das::NUM_PIECES || lines < 0 || level < 0
-      || max_lines <= 0 || !validBase || lines > (std::numeric_limits<int>::max() - base_lines)
-      || max_out <= 0 || out_rot == nullptr
-      || out_x == nullptr || out_y == nullptr || out_tuck == nullptr || out_cells == nullptr
-      || out_after_rows == nullptr || out_lc == nullptr || out_next_lines == nullptr
-      || out_next_level == nullptr || out_reward == nullptr || out_after_max_h == nullptr
-      || out_after_holes == nullptr || out_terminal == nullptr || out_hit_line_cap == nullptr) {
+      || !validBase || lines > (std::numeric_limits<int>::max() - base_lines) || max_out <= 0
+      || out_rot == nullptr || out_x == nullptr || out_y == nullptr || out_tuck == nullptr
+      || out_cells == nullptr || out_after_rows == nullptr || out_lc == nullptr
+      || out_next_lines == nullptr || out_next_level == nullptr || out_reward == nullptr
+      || out_after_max_h == nullptr || out_after_holes == nullptr || out_terminal == nullptr
+      || out_hit_line_cap == nullptr) {
     return -1;
   }
 
@@ -89,7 +114,7 @@ int nn_insp_list_moves_ex(const uint16_t *rows, int piece, int lines, int level,
   const int grav = das::getGravity20(level);
   const das::TuckSetupInfo tucks = das::computeTuckSetupInfo(board);
   das::PlacementList pl;
-  das::findPlacements10Hz(board, tucks, piece, grav, pl);
+  das::findPlacements(board, tucks, piece, grav, pl, speed);
 
   const int count = std::min(pl.count, max_out);
   for (int i = 0; i < count; ++i) {
@@ -104,13 +129,13 @@ int nn_insp_list_moves_ex(const uint16_t *rows, int piece, int lines, int level,
     const int afterMaxH = std::clamp(das::BOARD_ROWS - static_cast<int>(afterB.topNonEmptyRow), 0,
                                      das::BOARD_ROWS);
 
-    const uint8_t hitCap = (nextLines >= max_lines) ? 1U : 0U;
+    const uint8_t hitCap = (lineCap && nextLines >= max_lines) ? 1U : 0U;
     uint8_t term = 0U;
     if (hitCap != 0U) {
       term = 1U;
     } else {
       const int nextGrav = das::getGravity20(nextLevel);
-      term = anyPieceHasLegalMove(dstRows, nextGrav) ? 0U : 1U;
+      term = anyPieceHasLegalMove(dstRows, nextGrav, speed) ? 0U : 1U;
     }
 
     out_rot[i] = p.rot;
@@ -131,6 +156,20 @@ int nn_insp_list_moves_ex(const uint16_t *rows, int piece, int lines, int level,
   return count;
 }
 
+int nn_insp_list_moves_ex(const uint16_t *rows, int piece, int lines, int level, int max_lines,
+                          int fixed_level, int base_lines, int max_out, uint8_t *out_rot,
+                          int8_t *out_x, int8_t *out_y, uint8_t *out_tuck, int8_t *out_cells,
+                          uint16_t *out_after_rows, uint8_t *out_lc, int32_t *out_next_lines,
+                          int32_t *out_next_level, float *out_reward, uint8_t *out_after_max_h,
+                          uint8_t *out_after_holes, uint8_t *out_terminal,
+                          uint8_t *out_hit_line_cap) noexcept {
+  return nn_insp_list_moves_ex2(rows, piece, lines, level, max_lines, fixed_level, base_lines,
+                                static_cast<int>(das::InputSpeed::Hz10), 1, max_out, out_rot, out_x,
+                                out_y, out_tuck, out_cells, out_after_rows, out_lc, out_next_lines,
+                                out_next_level, out_reward, out_after_max_h, out_after_holes,
+                                out_terminal, out_hit_line_cap);
+}
+
 int nn_insp_list_moves(const uint16_t *rows, int piece, int lines, int level, int max_lines,
                        int fixed_level, int max_out, uint8_t *out_rot, int8_t *out_x,
                        int8_t *out_y, uint8_t *out_tuck, int8_t *out_cells,
@@ -138,10 +177,11 @@ int nn_insp_list_moves(const uint16_t *rows, int piece, int lines, int level, in
                        int32_t *out_next_level, float *out_reward, uint8_t *out_after_max_h,
                        uint8_t *out_after_holes, uint8_t *out_terminal,
                        uint8_t *out_hit_line_cap) noexcept {
-  return nn_insp_list_moves_ex(rows, piece, lines, level, max_lines, fixed_level, 0, max_out,
-                               out_rot, out_x, out_y, out_tuck, out_cells, out_after_rows, out_lc,
-                               out_next_lines, out_next_level, out_reward, out_after_max_h,
-                               out_after_holes, out_terminal, out_hit_line_cap);
+  return nn_insp_list_moves_ex2(rows, piece, lines, level, max_lines, fixed_level, 0,
+                                static_cast<int>(das::InputSpeed::Hz10), 1, max_out, out_rot, out_x,
+                                out_y, out_tuck, out_cells, out_after_rows, out_lc, out_next_lines,
+                                out_next_level, out_reward, out_after_max_h, out_after_holes,
+                                out_terminal, out_hit_line_cap);
 }
 
 } // extern "C"

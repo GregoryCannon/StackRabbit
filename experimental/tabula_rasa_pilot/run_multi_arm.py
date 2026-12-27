@@ -7,11 +7,12 @@ and C++ self-play environments) in single-process round-robin lockstep so:
   - Exact equal-compute comparisons at identical optimizer step milestones.
   - Phase 1 (opt_steps < scaffold_opt_steps): targeted 0-hole starting well + temporary
     off-target Tetris discount so each arm cleanly establishes its assigned basin.
-  - Phase 2 (opt_steps >= scaffold_opt_steps): scaffold turned 100% OFF (1.0x raw NES score
-    on every column, replay & in-flight episodes flushed, warmup gate until balanced episodes
-    finish; starts from empty L = 0 boards by default, or from an optional --start-pool-npz
-    board pool when scaffold_opt_steps == 0), with cosine LR decay down to lr_min. All
-    reported evaluations remain strictly unseeded L = 0 games.
+  - Phase 2 (opt_steps >= scaffold_opt_steps): reward shaping turned 100% OFF (1.0x raw NES
+    score on every column; starts from empty L = 0 boards by default, or from an optional
+    --start-pool-npz board pool when scaffold_opt_steps == 0, or optional unshaped 0-hole
+    exploring starts via --phase2-seed-frac and --seed-well-range), replay & in-flight episodes
+    flushed, warmup gate until balanced episodes finish, with cosine LR decay down to lr_min.
+    All reported evaluations remain strictly unseeded L = 0 games.
   - Only Phase-2 pure-NES checkpoints can win best.pt / best_ema.pt when scaffold > 0,
     ending in a held-out 1,000-game paired shootout with full KxK paired deltas and SEs.
 """
@@ -57,6 +58,24 @@ def parse_arms_spec(spec: str) -> list[tuple[str, int]]:
     if not arms:
         raise ValueError("Must specify at least one arm in --arms")
     return arms
+
+
+def parse_seed_well_range(spec: str) -> tuple[int, int] | None:
+    """Parses optional inclusive well-column range 'min:max' (e.g. '2:8') or '' -> None."""
+    raw = spec.strip()
+    if not raw:
+        return None
+    parts = raw.split(":")
+    if len(parts) != 2 or not parts[0].strip() or not parts[1].strip():
+        raise ValueError(f"--seed-well-range must be 'min:max' (e.g. '2:8'), got {spec!r}")
+    try:
+        lo = int(parts[0].strip())
+        hi = int(parts[1].strip())
+    except ValueError as exc:
+        raise ValueError(f"--seed-well-range must contain integer endpoints 'min:max', got {spec!r}") from exc
+    if lo < 0 or hi < lo or hi >= tp.BOARD_WIDTH:
+        raise ValueError(f"--seed-well-range requires 0 <= min <= max <= 9, got {spec!r}")
+    return (lo, hi)
 
 
 def parse_init_ckpts_spec(spec: str, valid_arm_names: set[str]) -> dict[str, Path]:
@@ -170,6 +189,8 @@ def validate_init_ckpt_payload(
     checks: list[tuple[str, Any, Any]] = [
         ("model_size", args.model_size, ckpt.get("model_size")),
         ("value_mode", args.value_mode, ckpt_vm),
+        ("input_speed", args.input_speed, str(ckpt.get("input_speed", "10hz"))),
+        ("stationary", bool(args.stationary), bool(ckpt.get("stationary", False))),
     ]
     if not (allow_cross and warm_hl_scale > 0.0):
         checks.extend([
@@ -180,8 +201,16 @@ def validate_init_ckpt_payload(
     if not allow_cross:
         checks.append(("fixed_level", bool(args.fixed_level), bool(ckpt.get("fixed_level", False))))
         checks.append(("base_lines", base_lines, int(raw_ck_bl)))
-        exp_rem_h = tp.resolve_rem_horizon(args.max_lines, int(getattr(args, "rem_horizon", 0)))
-        ck_rem_h = tp.resolve_rem_horizon(int(ckpt.get("max_lines", args.max_lines)), ckpt.get("rem_horizon"))
+        exp_rem_h = (
+            0
+            if bool(args.stationary)
+            else tp.resolve_rem_horizon(args.max_lines, int(getattr(args, "rem_horizon", 0)))
+        )
+        ck_rem_h = (
+            0
+            if bool(ckpt.get("stationary", False))
+            else tp.resolve_rem_horizon(int(ckpt.get("max_lines", args.max_lines)), ckpt.get("rem_horizon"))
+        )
         checks.append(("rem_horizon", exp_rem_h, ck_rem_h))
         cli_seam = str(getattr(args, "seam_ckpt", "")).strip()
         ck_seam = str(ckpt.get("seam_ckpt") or "").strip()
@@ -209,6 +238,9 @@ def validate_init_ckpt_payload(
         base_lines=base_lines,
         value_mode=args.value_mode,
         seam_max_teq=seam_max_teq,
+        stationary=bool(args.stationary),
+        hl_v_min=args.hl_v_min,
+        hl_v_max=args.hl_v_max,
     )
     if "ema_state_dict" in ckpt:
         sd_key = "ema_state_dict"
@@ -472,7 +504,11 @@ class ArmRunner:
         self.device = device
         self.score_unit = tp.score_unit_for_level(args.start_level)
         self.base_lines = int(getattr(args, "base_lines", 0))
-        self.rem_horizon = tp.resolve_rem_horizon(args.max_lines, getattr(args, "rem_horizon", 0))
+        self.rem_horizon = (
+            0
+            if bool(args.stationary)
+            else tp.resolve_rem_horizon(args.max_lines, getattr(args, "rem_horizon", 0))
+        )
         self.seam_eval = seam_eval
         self.seam_max_teq = (
             seam_eval.seam_max_teq_in_units(self.score_unit) if seam_eval is not None else 0.0
@@ -511,6 +547,9 @@ class ArmRunner:
             base_lines=self.base_lines,
             value_mode=args.value_mode,
             seam_max_teq=self.seam_max_teq,
+            stationary=bool(args.stationary),
+            hl_v_min=args.hl_v_min,
+            hl_v_max=args.hl_v_max,
         ).to(device)
         if self.init_ckpt_path is not None:
             self._load_init_weights(self.init_ckpt_path, preloaded=init_ckpt_data)
@@ -521,9 +560,15 @@ class ArmRunner:
         )
 
         self.in_phase2 = self.scaffold_opt_steps <= 0
+        self.seed_well_range = parse_seed_well_range(args.seed_well_range)
         init_seed_frac = self.phase2_seed_frac if self.in_phase2 else args.phase1_seed_frac
         init_tw = -1 if self.in_phase2 else target_well
         init_mult = 1.0 if (self.in_phase2 or target_well < 0) else args.off_target_tet_mult
+        init_well_range = (
+            self.seed_well_range
+            if (self.seed_well_range is not None and init_tw < 0 and init_seed_frac > 0.0)
+            else None
+        )
 
         self.env = tp.CppBatchEnv(
             lib,
@@ -538,6 +583,9 @@ class ArmRunner:
             seed_max_h=args.seed_max_h,
             target_well=init_tw,
             off_target_tet_mult=init_mult,
+            input_speed=args.input_speed,
+            stationary=bool(args.stationary),
+            seed_well_range=init_well_range,
         )
         if self.start_pool_frac > 0.0:
             if start_pool_data is None:
@@ -592,10 +640,11 @@ class ArmRunner:
         self.max_steps_per_tick = max(
             32, int(math.ceil(8.0 * args.num_games * args.replay_ratio / args.batch_size))
         )
+        wave_horizon = float(args.max_pieces) if args.stationary else max(64.0, 2.5 * float(args.max_lines))
         self.max_train_budget = max(
             32.0 * float(args.batch_size),
             4.0 * args.replay_ratio * float(args.ema_flush_min),
-            args.replay_ratio * float(args.num_games) * max(64.0, 2.5 * float(args.max_lines)),
+            args.replay_ratio * float(args.num_games) * wave_horizon,
         )
         self.phase2_slot_done = np.zeros(args.num_games, dtype=np.bool_)
         self.phase2_warmup_slots = (
@@ -626,7 +675,7 @@ class ArmRunner:
             "score_unit": self.score_unit,
             "v_min": float(self.model.head.v_min),
             "v_max": float(self.model.head.v_max),
-            **vars(args),
+            **{k: v for k, v in vars(args).items() if not k.startswith("_")},
         }
         tp.atomic_json_save(cfg, self.run_dir / "config.json")
 
@@ -709,18 +758,28 @@ class ArmRunner:
         self.in_phase2 = True
         self.phase2_games_done = 0
         self.phase2_slot_done.fill(False)
-        self.env.set_scaffold(seed_frac=self.phase2_seed_frac, target_well=-1, off_target_tet_mult=1.0)
+        p2_seed = float(self.phase2_seed_frac)
+        self.env.set_scaffold(seed_frac=p2_seed, target_well=-1, off_target_tet_mult=1.0)
+        if p2_seed > 0.0 and self.seed_well_range is not None:
+            self.env.set_seed_well_range(self.seed_well_range[0], self.seed_well_range[1])
+        else:
+            self.env.set_seed_well_range(-1, -1)
         # Reset in-flight scaffolded episodes and flush Phase-1 transitions so Phase 2
-        # trains strictly on 1.0x raw NES score (with optional phase2_seed_frac tall starts).
-        self.env.reset_all(self.arm_seed + 777777, force_vanilla=(self.phase2_seed_frac == 0.0))
+        # trains strictly on unshaped 1.0x raw NES score (with optional persistent start seeding).
+        self.env.reset_all(self.arm_seed + 777777, force_vanilla=(p2_seed == 0.0))
         self.ep_len.fill(0)
         self.burst_tracker.reset_all()
         self.pending.clear()
         self.replay.clear()
         self.train_budget = 0.0
+        range_str = (
+            f" well_range={self.seed_well_range[0]}:{self.seed_well_range[1]}"
+            if (p2_seed > 0.0 and self.seed_well_range is not None)
+            else ""
+        )
         print(
             f"[phase2] arm={self.name} entered pure NES-score Phase 2 at opt={self.opt_steps:,} "
-            f"(seed_frac={self.phase2_seed_frac:.2f}, all wells 1.0x, replay flushed, "
+            f"(seed_frac={p2_seed:.2f}{range_str}, all wells 1.0x, replay flushed, "
             f"warmup={self.phase2_warmup_slots}/{self.args.num_games} slots)",
             flush=True,
         )
@@ -775,6 +834,7 @@ class ArmRunner:
             ply2_on_holes=bool(self.args.ply2_on_holes),
             seam_eval=self.seam_eval,
             rem_horizon=self.rem_horizon,
+            stationary=bool(self.args.stationary),
         )
         self.sp_boards += n_eval
         self.ply2_trig_sum += n_trig
@@ -874,6 +934,7 @@ class ArmRunner:
                     seam_eval=self.seam_eval,
                     score_unit=self.score_unit,
                     rem_horizon=self.rem_horizon,
+                    stationary=bool(self.args.stationary),
                 )
                 self.sp_transitions += added
                 if self._replay_ready():
@@ -903,6 +964,7 @@ class ArmRunner:
                     self.use_bf16,
                     self.args.grad_clip,
                     rem_horizon=self.rem_horizon,
+                    stationary=bool(self.args.stationary),
                 )
                 self.loss_sum += step_loss
                 self.loss_cnt += 1
@@ -936,6 +998,10 @@ class ArmRunner:
             "model_size": self.args.model_size,
             "value_mode": self.args.value_mode,
             "search_mode": self.args.search_mode,
+            "input_speed": self.args.input_speed,
+            "stationary": bool(self.args.stationary),
+            "phase2_seed_frac": self.phase2_seed_frac,
+            "seed_well_range": self.args.seed_well_range,
             "max_lines": self.args.max_lines,
             "rem_horizon": self.rem_horizon,
             "start_level": self.args.start_level,
@@ -943,7 +1009,6 @@ class ArmRunner:
             "base_lines": self.base_lines,
             "seam_ckpt": str(self.seam_eval.ckpt_path) if self.seam_eval is not None else "",
             "seam_max_teq": self.seam_max_teq,
-            "phase2_seed_frac": self.phase2_seed_frac,
             "num_bins": self.args.num_bins,
             "v_min": float(self.model.head.v_min),
             "v_max": float(self.model.head.v_max),
@@ -1004,6 +1069,8 @@ class ArmRunner:
             seam_eval=self.seam_eval,
             rem_horizon=self.rem_horizon,
             stop_check=stop_check,
+            input_speed=self.args.input_speed,
+            stationary=bool(self.args.stationary),
         )
         if ev_on is None:
             return None
@@ -1035,6 +1102,8 @@ class ArmRunner:
                 seam_eval=self.seam_eval,
                 rem_horizon=self.rem_horizon,
                 stop_check=stop_check,
+                input_speed=self.args.input_speed,
+                stationary=bool(self.args.stationary),
             )
             if ev_ema is None:
                 return None
@@ -1145,7 +1214,9 @@ class ArmRunner:
         tp.atomic_torch_save(ckpt, self.run_dir / "latest.pt")
 
 
-def print_leaderboard(tag: str, wall_sec: float, recs: list[dict[str, Any]]) -> None:
+def print_leaderboard(
+    tag: str, wall_sec: float, recs: list[dict[str, Any]], *, stationary: bool = False
+) -> None:
     has_proxy = bool(recs and "mean_full_proxy" in recs[0]["ema"])
     print(f"\n=== {len(recs)}-Arm Leaderboard [{tag}] t={wall_sec / 60.0:.1f}m ===", flush=True)
     if has_proxy:
@@ -1179,9 +1250,10 @@ def print_leaderboard(tag: str, wall_sec: float, recs: list[dict[str, Any]]) -> 
                     flush=True,
                 )
     else:
+        end_hdr = "Cap%" if stationary else "Surv%"
         print(
             f"{'Arm':<8} {'Ph':>2} {'Opt':>6} {'Games':>7} {'OnlineMean':>10} {'EmaMean':>10} "
-            f"{'EmaMed':>9} {'Surv%':>6} {'TRT%':>5} {'TetWell':<18} {'CleanWellCnt':>12}",
+            f"{'EmaMed':>9} {'Lines':>6} {end_hdr:>6} {'S/D/T/Tet%':<14} {'TetWell':<18} {'CleanWellCnt':>12}",
             flush=True,
         )
         for r in recs:
@@ -1189,10 +1261,15 @@ def print_leaderboard(tag: str, wall_sec: float, recs: list[dict[str, Any]]) -> 
             em = r["ema"]
             tw = top_well_str(em["tetris_well_hist"], r["target_well"])
             cw = sum(em["clean_well_hist"])
+            end_val = em["piece_cap_pct"] if stationary else em["surv_pct"]
+            sdtt = (
+                f"{em['single_pct']:.0f}/{em['double_pct']:.0f}/"
+                f"{em['triple_pct']:.0f}/{em['trt_pct']:.0f}"
+            )
             print(
                 f"{r['arm']:<8} {r['phase']:>2} {r['opt_steps']:>6,} {r['sp_games']:>7,} "
                 f"{on['mean_score']:>10,.0f} {em['mean_score']:>10,.0f} {em['median_score']:>9,.0f} "
-                f"{em['surv_pct']:>5.1f}% {em['trt_pct']:>4.1f}% {tw:<18} {cw:>12,}",
+                f"{em['mean_lines']:>6.1f} {end_val:>5.1f}% {sdtt:<14} {tw:<18} {cw:>12,}",
                 flush=True,
             )
     print("", flush=True)
@@ -1207,15 +1284,17 @@ def _build_paired_summary(
     se_key: str = "se_score",
     med_key: str = "median_score",
     max_key: str = "max_score",
+    stationary: bool = False,
 ) -> dict[str, Any]:
     results = sorted(results, key=lambda x: -x[rank_key])
     leader = results[0]["arm"]
     leader_vec = score_vecs[leader]
 
+    end_hdr = "Cap%" if stationary else "Surv%"
     print(f"\n=== {header} ===", flush=True)
     print(
         f"{'Rank':<4} {'Arm':<8} {'Ckpt (Ph/Opt)':<21} {'Mean ± SE':>17} {'Median':>9} {'Max':>8} "
-        f"{'Surv%':>6} {'TRT%':>5} {'vs Leader (paired)':>20} {'TetWell':<18}",
+        f"{'Lines':>6} {end_hdr:>6} {'TRT%':>5} {'vs Leader (paired)':>20} {'TetWell':<18}",
         flush=True,
     )
     paired_vs_leader: dict[str, dict[str, float]] = {}
@@ -1229,10 +1308,11 @@ def _build_paired_summary(
         vs_str = "LEADER" if r["arm"] == leader else f"{delta:+,.0f} ± {se_diff:,.0f} ({z:+.1f}σ)"
         tw = top_well_str(r["tetris_well_hist"], r["target_well"])
         ckpt_tag = f"{r['ckpt_used']}(p{r['ckpt_phase']}@{r['ckpt_opt_steps']})"
+        end_val = r["piece_cap_pct"] if stationary else r["surv_pct"]
         print(
             f"#{rank:<3} {r['arm']:<8} {ckpt_tag:<21} "
             f"{r[rank_key]:>8,.0f} ± {r[se_key]:<6,.0f} {r[med_key]:>9,.0f} "
-            f"{r[max_key]:>8,.0f} {r['surv_pct']:>5.1f}% {r['trt_pct']:>4.1f}% "
+            f"{r[max_key]:>8,.0f} {r['mean_lines']:>6.1f} {end_val:>5.1f}% {r['trt_pct']:>4.1f}% "
             f"{vs_str:>20} {tw:<18}",
             flush=True,
         )
@@ -1282,6 +1362,9 @@ def run_final_paired_shootout(
             base_lines=int(getattr(args, "base_lines", 0)),
             value_mode=args.value_mode,
             seam_max_teq=arm.seam_max_teq,
+            stationary=bool(args.stationary),
+            hl_v_min=args.hl_v_min,
+            hl_v_max=args.hl_v_max,
         ).to(arm.device)
         eval_model.load_state_dict(ckpt["ema_state_dict"] if use_ema else ckpt["state_dict"])
         eval_model.eval()
@@ -1310,6 +1393,8 @@ def run_final_paired_shootout(
             seam_eval=arm.seam_eval,
             rem_horizon=arm.rem_horizon,
             stop_check=stop_check,
+            input_speed=args.input_speed,
+            stationary=bool(args.stationary),
         )
         del eval_model
         if arm.device.type == "mps":
@@ -1377,6 +1462,7 @@ def run_final_paired_shootout(
         score_vecs,
         f"Final Held-Out Paired Shootout{metric_label} ({args.final_eval_games} games, "
         f"seed={args.final_eval_seed}, search={args.final_eval_search_mode})",
+        stationary=bool(args.stationary),
         **rank_kw,
     )
     latest_summary = _build_paired_summary(
@@ -1384,6 +1470,7 @@ def run_final_paired_shootout(
         latest_vecs,
         f"Zero-Selection-Bias Paired Shootout{metric_label}: latest.pt EMA ({args.final_eval_games} games, "
         f"seed={args.final_eval_seed}, search={args.final_eval_search_mode})",
+        stationary=bool(args.stationary),
         **rank_kw,
     )
     out = {
@@ -1399,6 +1486,8 @@ def run_final_paired_shootout(
             "rank_metric": "mean_full_proxy" if use_proxy else "mean_score",
             "max_lines": int(args.max_lines),
             "value_mode": args.value_mode,
+            "input_speed": args.input_speed,
+            "stationary": bool(args.stationary),
             "ply2_top_k": int(args.ply2_top_k),
             "ply2_gap_thresh": float(args.ply2_gap_thresh),
             "ply2_min_height": int(args.ply2_min_height),
@@ -1430,6 +1519,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     holes_grp.add_argument("--no-ply2-on-holes", dest="ply2_on_holes", action="store_false")
     p.add_argument("--skip-final-shootout", action="store_true", help="Skip final paired shootout after training")
     p.add_argument("--start-level", type=int, default=19)
+    p.add_argument("--input-speed", choices=list(tp.VALID_INPUT_SPEEDS), default="10hz")
     lvl_grp = p.add_mutually_exclusive_group()
     lvl_grp.add_argument("--fixed-level", dest="fixed_level", action="store_true", default=True)
     lvl_grp.add_argument("--no-fixed-level", dest="fixed_level", action="store_false")
@@ -1471,7 +1561,20 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--burst-height-frac", type=float, default=0.25, help="Share of bursts using Clean Height-Push (min holes, top-3 max_h)")
     p.add_argument("--burst-early-frac", type=float, default=0.50, help="Share of bursts biased to early pieces [2, 50] (0.0=uniform across [2, max_start])")
     p.add_argument("--dead-cand-max-per-tick", type=int, default=0, help="Max rejected terminal=1 non-cap candidates added to replay/tick with target 0.0")
-    p.add_argument("--max-lines", type=int, default=30)
+    p.add_argument(
+        "--stationary",
+        action="store_true",
+        default=False,
+        help="Uncapped stationary regime (no line cap; zeros rem/mod4 globals; requires --fixed-level and explicit --hl-v-min/--hl-v-max)",
+    )
+    p.add_argument(
+        "--max-lines",
+        type=int,
+        default=None,
+        help="Episode line cap (default: 30; mutually exclusive with --stationary)",
+    )
+    p.add_argument("--hl-v-min", type=float, default=None, help="Explicit HL-Gauss lower bound (Teq)")
+    p.add_argument("--hl-v-max", type=float, default=None, help="Explicit HL-Gauss upper bound (Teq)")
     p.add_argument("--max-pieces", type=int, default=600)
     p.add_argument("--eval-max-pieces", type=int, default=400)
     p.add_argument("--num-bins", type=int, default=128)
@@ -1482,7 +1585,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--phase2-seed-frac",
         type=float,
         default=0.0,
-        help="Optional Phase-2 zero-prior tall seeded start fraction (mutually exclusive with --start-pool-frac)",
+        help="Optional persistent 0-hole start seeding fraction in Phase 2 (1.0x unshaped NES score; mutually exclusive with --start-pool-frac; eval always 0.0)",
+    )
+    p.add_argument(
+        "--seed-well-range",
+        default="",
+        help="Optional inclusive 'min:max' column range (e.g. '2:8') for uniform random-well 0-hole start seeding",
     )
     p.add_argument("--off-target-tet-mult", type=float, default=0.35)
     p.add_argument("--scaffold-opt-steps", type=int, default=4000)
@@ -1580,9 +1688,43 @@ def validate_multi_args(args: argparse.Namespace) -> tuple[list[tuple[str, int]]
         raise ValueError("--warm-hl-scale and --warm-absorb-grav-shift require --allow-cross-regime-init")
     if args.start_level not in (18, 19, 29):
         raise ValueError(f"--start-level must be one of 18, 19, 29, got {args.start_level}")
+    if args.input_speed not in tp.VALID_INPUT_SPEEDS:
+        raise ValueError(f"Invalid --input-speed {args.input_speed!r}")
     tp.validate_base_lines(args.start_level, bool(args.fixed_level), int(args.base_lines))
-    tp.resolve_rem_horizon(args.max_lines, args.rem_horizon)
     seam_raw = str(args.seam_ckpt).strip()
+    if args.stationary:
+        if not args.fixed_level:
+            raise ValueError("--stationary requires --fixed-level (cannot combine with --no-fixed-level)")
+        if int(args.base_lines) != 0:
+            raise ValueError("--stationary requires --base-lines 0")
+        if int(args.rem_horizon) != 0:
+            raise ValueError("--stationary is mutually exclusive with --rem-horizon")
+        if seam_raw:
+            raise ValueError("--stationary is mutually exclusive with --seam-ckpt")
+        if (not getattr(args, "_stationary_max_lines_normalized", False)) and args.max_lines is not None:
+            raise ValueError("--stationary and --max-lines are mutually exclusive")
+        if args.hl_v_min is None or args.hl_v_max is None:
+            raise ValueError("--stationary requires explicit --hl-v-min and --hl-v-max")
+        args.max_lines = 0
+        args._stationary_max_lines_normalized = True
+    else:
+        if args.max_lines is None:
+            args.max_lines = 30
+        if args.max_lines <= 0:
+            raise ValueError(f"--max-lines must be > 0, got {args.max_lines}")
+        tp.resolve_rem_horizon(args.max_lines, args.rem_horizon)
+    if args.hl_v_min is not None or args.hl_v_max is not None:
+        tp.compute_hlgauss_bounds(
+            args.max_lines,
+            args.num_bins,
+            start_level=args.start_level,
+            fixed_level=args.fixed_level,
+            base_lines=int(args.base_lines),
+            value_mode=args.value_mode,
+            stationary=bool(args.stationary),
+            hl_v_min=args.hl_v_min,
+            hl_v_max=args.hl_v_max,
+        )
     if seam_raw and not Path(seam_raw).expanduser().is_file():
         raise FileNotFoundError(f"--seam-ckpt not found: {seam_raw}")
     if not (0.0 <= args.phase2_seed_frac <= 1.0):
@@ -1604,6 +1746,8 @@ def validate_multi_args(args: argparse.Namespace) -> tuple[list[tuple[str, int]]
     if args.dead_cand_max_per_tick < 0:
         raise ValueError(f"--dead-cand-max-per-tick must be >= 0, got {args.dead_cand_max_per_tick}")
     if args.start_pool_frac > 0.0:
+        if args.stationary:
+            raise ValueError("--start-pool-frac > 0 is mutually exclusive with --stationary")
         if not str(args.start_pool_npz).strip():
             raise ValueError("--start-pool-npz is required when --start-pool-frac > 0")
         if not Path(args.start_pool_npz).expanduser().is_file():
@@ -1614,8 +1758,8 @@ def validate_multi_args(args: argparse.Namespace) -> tuple[list[tuple[str, int]]
             raise ValueError("--start-pool-frac > 0 is mutually exclusive with --phase2-seed-frac > 0")
     elif str(args.start_pool_npz).strip():
         raise ValueError("--start-pool-npz provided with --start-pool-frac == 0")
-    if args.max_lines <= 0 or args.max_pieces <= 0 or args.eval_max_pieces <= 0:
-        raise ValueError("max_lines, max_pieces, eval_max_pieces must be > 0")
+    if args.max_pieces <= 0 or args.eval_max_pieces <= 0:
+        raise ValueError("max_pieces and eval_max_pieces must be > 0")
     max_allowed_h = 6 if args.start_level >= 19 else 10
     if not (2 <= args.seed_max_h <= max_allowed_h):
         raise ValueError(
@@ -1624,6 +1768,8 @@ def validate_multi_args(args: argparse.Namespace) -> tuple[list[tuple[str, int]]
         )
     if not (0.0 <= args.phase1_seed_frac <= 1.0):
         raise ValueError("--phase1-seed-frac must be in [0, 1]")
+    if not (0.0 <= args.phase2_seed_frac <= 1.0):
+        raise ValueError("--phase2-seed-frac must be in [0, 1]")
     if not (0.0 <= args.off_target_tet_mult <= 1.0):
         raise ValueError("--off-target-tet-mult must be in [0, 1]")
     if args.scaffold_opt_steps < 0 or args.max_opt_steps <= 0 or args.scaffold_opt_steps > args.max_opt_steps:
@@ -1631,10 +1777,24 @@ def validate_multi_args(args: argparse.Namespace) -> tuple[list[tuple[str, int]]
     arm_scaf_ovr = parse_arm_int_overrides(
         args.arm_scaffold_steps, arm_names, "--arm-scaffold-steps", 0, args.max_opt_steps
     )
-    if (args.burst_game_frac > 0.0 or args.dead_cand_max_per_tick > 0) and all(
-        arm_scaf_ovr.get(n, args.scaffold_opt_steps) >= args.max_opt_steps for n in arm_names
-    ):
+    all_skip_phase2 = all(arm_scaf_ovr.get(n, args.scaffold_opt_steps) >= args.max_opt_steps for n in arm_names)
+    if (args.burst_game_frac > 0.0 or args.dead_cand_max_per_tick > 0) and all_skip_phase2:
         raise ValueError("--burst-game-frac / --dead-cand-max-per-tick require Phase 2 (scaffold_opt_steps < max_opt_steps)")
+    if args.phase2_seed_frac > 0.0 and all_skip_phase2:
+        raise ValueError("--phase2-seed-frac > 0 requires scaffold_opt_steps < max_opt_steps (Phase 2 must run)")
+    seed_well_range = parse_seed_well_range(args.seed_well_range)
+    args.seed_well_range = f"{seed_well_range[0]}:{seed_well_range[1]}" if seed_well_range is not None else ""
+    if seed_well_range is not None:
+        has_p2_seed = args.phase2_seed_frac > 0.0
+        has_p1_untargeted_seed = any(
+            arm_scaf_ovr.get(n, args.scaffold_opt_steps) > 0 and args.phase1_seed_frac > 0.0 and tw < 0
+            for n, tw in arm_specs
+        )
+        if not (has_p2_seed or has_p1_untargeted_seed):
+            raise ValueError(
+                "--seed-well-range has no active untargeted seeding phase "
+                "(set --phase2-seed-frac > 0 or use untargeted arms in Phase 1 with --phase1-seed-frac > 0)"
+            )
     arm_lr_ovr = parse_arm_float_overrides(args.arm_lrs, arm_names, "--arm-lrs", 0.0)
     if args.lr <= 0.0 or args.lr_min <= 0.0 or args.lr_min > args.lr:
         raise ValueError("Require 0 < lr_min <= lr")
@@ -1714,7 +1874,10 @@ def main() -> None:
     )
     suite_dir.mkdir(parents=True, exist_ok=True)
     lb_path = suite_dir / "leaderboard.jsonl"
-    tp.atomic_json_save(vars(args), suite_dir / "suite_config.json")
+    tp.atomic_json_save(
+        {k: v for k, v in vars(args).items() if not k.startswith("_")},
+        suite_dir / "suite_config.json",
+    )
 
     lib = tp.load_env_lib()
 
@@ -1797,6 +1960,7 @@ def main() -> None:
             _ = tp.infer_values(
                 arms[0].model, fe, dummy_r, dummy_p, dummy_l, dummy_lv, args.max_lines, device, 256,
                 bool(args.bf16), value_mode=args.value_mode, rem_horizon=arms[0].rem_horizon,
+                stationary=bool(args.stationary),
             )
             if device.type == "mps":
                 torch.mps.synchronize()
@@ -1810,12 +1974,13 @@ def main() -> None:
             f"[multi_arm] suite={args.suite_name} arms={[f'{n}:c{w}' for n, w in arm_specs]} "
             f"device={device} prec={'bf16' if (args.bf16 and device.type == 'mps') else 'fp32'} "
             f"model=conv_row_{args.model_size} params={tp.count_params(arms[0].model):,} "
-            f"val={args.value_mode} search={args.search_mode} "
+            f"val={args.value_mode} search={args.search_mode} speed={args.input_speed} "
             f"level={args.start_level}({'fixed' if args.fixed_level else 'prog'},base={args.base_lines}) "
-            f"max_lines={args.max_lines} rem_h={arms[0].rem_horizon} "
+            f"{'stationary(uncapped)' if args.stationary else f'max_lines={args.max_lines} rem_h={arms[0].rem_horizon}'} "
             f"hl=[{arms[0].model.head.v_min:.2f}, {arms[0].model.head.v_max:.2f}]x{args.num_bins} "
             f"scaffold={scaf_str} max_opt={args.max_opt_steps:,}"
             + (f" p2_seed={args.phase2_seed_frac:.2f}@H<={args.seed_max_h}" if args.phase2_seed_frac > 0.0 else "")
+            + (f" well_range={args.seed_well_range}" if args.seed_well_range.strip() else "")
             + (f" seam={seam_eval.ckpt_path.parent.name}/{seam_eval.ckpt_path.name}" if seam_eval is not None else "")
             + (f" pool={arms[0].start_pool_size:,}@{args.start_pool_frac:.2f}" if args.start_pool_frac > 0.0 else "")
             + (
@@ -1844,7 +2009,7 @@ def main() -> None:
         if stop_signum == 0 and len(init_recs) == len(arms):
             if device.type == "mps":
                 torch.mps.empty_cache()
-            print_leaderboard("init", time.time() - t_start, init_recs)
+            print_leaderboard("init", time.time() - t_start, init_recs, stationary=bool(args.stationary))
             with lb_path.open("a", encoding="utf-8") as f:
                 f.write(
                     json.dumps({"tag": "init", "wall_sec": round(time.time() - t_start, 1), "arms": init_recs})
@@ -1921,7 +2086,7 @@ def main() -> None:
                 break
             if device.type == "mps":
                 torch.mps.empty_cache()
-            print_leaderboard(tag, time.time() - t_start, recs)
+            print_leaderboard(tag, time.time() - t_start, recs, stationary=bool(args.stationary))
             with lb_path.open("a", encoding="utf-8") as f:
                 f.write(
                     json.dumps({"tag": tag, "wall_sec": round(time.time() - t_start, 1), "arms": recs})

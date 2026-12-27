@@ -898,6 +898,445 @@ def test_conv_rowcol_rc_m_forward_grad_and_mismatch_guards() -> None:
             pass
 
 
+def test_stationary_12hz_l29_inputs_validation_and_smoke() -> None:
+    import subprocess
+
+    device = torch.device("cpu")
+    fe = tp.BoardFeatureExtractor().to(device)
+    rows = np.zeros((4, 20), dtype=np.uint16)
+    rows[:, 19] = 0x3FE
+    lines_a = np.array([0, 7, 25, 137], dtype=np.int32)
+    lines_b = np.array([10, 42, 99, 3], dtype=np.int32)
+    levels = np.full(4, 29, dtype=np.int32)
+
+    p_a, g_a = tp.build_raw_inputs(fe, rows, lines_a, levels, 0, device, stationary=True)
+    p_b, g_b = tp.build_raw_inputs(fe, rows, lines_b, levels, 0, device, stationary=True)
+    assert torch.equal(p_a, p_b)
+    assert torch.equal(g_a, g_b), "Stationary globals must be strictly invariant to line count"
+    assert torch.all(g_a[:, :5] == 0.0)
+    assert torch.all(g_a[:, 5] == 1.0)
+
+    # Validation guards for stationary mode & explicit bounds
+    for bad_cli in [
+        ["--stationary", "--max-lines", "30", "--hl-v-min", "-1.0", "--hl-v-max", "8.0"],
+        ["--stationary", "--max-lines", "0", "--hl-v-min", "-1.0", "--hl-v-max", "8.0"],
+        ["--stationary", "--no-fixed-level", "--hl-v-min", "-1.0", "--hl-v-max", "8.0"],
+        ["--stationary"],
+        ["--stationary", "--hl-v-min", "-1.0"],
+        ["--stationary", "--hl-v-max", "8.0"],
+        ["--stationary", "--hl-v-min", "0.5", "--hl-v-max", "8.0"],
+        ["--stationary", "--hl-v-min", "-1.0", "--hl-v-max", "0.0"],
+    ]:
+        a_bad = ma.build_arg_parser().parse_args(bad_cli)
+        try:
+            ma.validate_multi_args(a_bad)
+            raise AssertionError(f"Expected ValueError for {bad_cli}")
+        except ValueError:
+            pass
+
+    # Idempotent validate_multi_args on valid --stationary args
+    a_ok = ma.build_arg_parser().parse_args(
+        ["--stationary", "--start-level", "29", "--fixed-level", "--input-speed", "12hz", "--hl-v-min", "-1.5", "--hl-v-max", "10.0"]
+    )
+    ma.validate_multi_args(a_ok)
+    ma.validate_multi_args(a_ok)
+    assert a_ok.max_lines == 0
+
+    # validate_init_ckpt_payload rejects input_speed / stationary mismatch and accepts legacy defaults
+    stat_edges = torch.linspace(-1.5, 10.0, 129)
+    fake_ckpt = {
+        "model_size": "s",
+        "value_mode": "next_piece",
+        "input_speed": "12hz",
+        "stationary": True,
+        "max_lines": 0,
+        "start_level": 29,
+        "fixed_level": True,
+        "num_bins": 128,
+        "v_min": -1.5,
+        "v_max": 10.0,
+        "ema_state_dict": {
+            "head.edges": stat_edges,
+            "head.centers": 0.5 * (stat_edges[:-1] + stat_edges[1:]),
+        },
+    }
+    a_stat = ma.build_arg_parser().parse_args(
+        ["--model-size", "s", "--value-mode", "next_piece", "--input-speed", "12hz", "--start-level", "29", "--fixed-level", "--stationary", "--hl-v-min", "-1.5", "--hl-v-max", "10.0", "--num-bins", "128"]
+    )
+    ma.validate_multi_args(a_stat)
+    assert ma.validate_init_ckpt_payload("free", -1, Path("fake.pt"), fake_ckpt, a_stat) == "ema_state_dict"
+    for bad_patch in [{"input_speed": "10hz"}, {"stationary": False}]:
+        patched = {**fake_ckpt, **bad_patch}
+        try:
+            ma.validate_init_ckpt_payload("free", -1, Path("fake.pt"), patched, a_stat)
+            raise AssertionError(f"Expected mismatch for {bad_patch}")
+        except ValueError:
+            pass
+    # Legacy checkpoint omitting input_speed/stationary defaults to 10hz/capped
+    leg_vmin, leg_vmax = tp.compute_hlgauss_bounds(
+        30, 128, start_level=19, fixed_level=True, value_mode="next_piece"
+    )
+    leg_edges = torch.linspace(leg_vmin, leg_vmax, 129)
+    legacy_ckpt = {
+        "model_size": "s",
+        "value_mode": "next_piece",
+        "max_lines": 30,
+        "start_level": 19,
+        "fixed_level": True,
+        "num_bins": 128,
+        "ema_state_dict": {
+            "head.edges": leg_edges,
+            "head.centers": 0.5 * (leg_edges[:-1] + leg_edges[1:]),
+        },
+    }
+    a_leg = ma.build_arg_parser().parse_args(
+        ["--model-size", "s", "--value-mode", "next_piece", "--start-level", "19", "--fixed-level", "--max-lines", "30", "--num-bins", "128"]
+    )
+    ma.validate_multi_args(a_leg)
+    assert ma.validate_init_ckpt_payload("free", -1, Path("legacy.pt"), legacy_ckpt, a_leg) == "ema_state_dict"
+    try:
+        ma.validate_init_ckpt_payload("free", -1, Path("legacy.pt"), legacy_ckpt, a_stat)
+        raise AssertionError("Expected mismatch loading legacy 10hz capped ckpt into 12hz stationary")
+    except ValueError:
+        pass
+    # train_pilot.load_resume_checkpoint must reject 12hz / stationary checkpoints
+    with tempfile.TemporaryDirectory() as td_res:
+        m_res = tp.build_tabula_rasa_model("s", 30, 128, start_level=18, fixed_level=False, value_mode="prev_piece")
+        opt_res = torch.optim.AdamW(m_res.parameters(), lr=1e-4)
+        res_args = tp.build_arg_parser().parse_args(["--max-lines", "30", "--num-bins", "128"])
+        for bad_meta in [{"input_speed": "12hz"}, {"stationary": True}]:
+            bad_p = Path(td_res) / "bad_resume.pt"
+            tp.atomic_torch_save(
+                {
+                    "model_size": "s",
+                    "value_mode": "prev_piece",
+                    "max_lines": 30,
+                    "num_bins": 128,
+                    "v_min": float(m_res.head.v_min),
+                    "v_max": float(m_res.head.v_max),
+                    **bad_meta,
+                },
+                bad_p,
+            )
+            try:
+                tp.load_resume_checkpoint(str(bad_p), res_args, m_res, m_res, opt_res)
+                raise AssertionError(f"Expected load_resume_checkpoint rejection for {bad_meta}")
+            except ValueError:
+                pass
+
+    # Stationary selective_2ply eval smoke check
+    lib = tp.load_env_lib()
+    m_s = tp.build_tabula_rasa_model(
+        "s", 0, 128, start_level=29, fixed_level=True, value_mode="next_piece",
+        stationary=True, hl_v_min=-1.5, hl_v_max=10.0,
+    ).to(device)
+    ev2 = tp.run_greedy_eval(
+        lib, m_s, fe, 2, 0, 50, 9999, device, 256, False,
+        start_level=29, fixed_level=True, value_mode="next_piece",
+        search_mode="selective_2ply", ply2_top_k=3, ply2_min_height=2,
+        input_speed="12hz", stationary=True,
+    )
+    assert ev2 is not None and ev2["surv_pct"] == 0.0 and ev2["games"] == 2
+
+    # End-to-end 1-arm stationary 12 Hz Level 29 smoke test
+    with tempfile.TemporaryDirectory() as td:
+        cmd = [
+            sys.executable,
+            str(Path(__file__).resolve().parent / "run_multi_arm.py"),
+            "--suite-name", "smoke_l29_12hz_free",
+            "--out-dir", td,
+            "--arms", "free:-1",
+            "--model-size", "s",
+            "--value-mode", "next_piece",
+            "--input-speed", "12hz",
+            "--start-level", "29",
+            "--fixed-level",
+            "--stationary",
+            "--hl-v-min", "-1.5",
+            "--hl-v-max", "10.0",
+            "--num-bins", "128",
+            "--num-games", "16",
+            "--max-pieces", "200",
+            "--eval-max-pieces", "200",
+            "--scaffold-opt-steps", "0",
+            "--max-opt-steps", "4",
+            "--eval-every-opt", "4",
+            "--eval-games", "8",
+            "--final-eval-games", "8",
+            "--replay-capacity", "1024",
+            "--min-replay", "64",
+            "--batch-size", "32",
+            "--ema-flush-min", "64",
+            "--replay-ratio", "4.0",
+            "--min-tau", "0.01",
+            "--max-tau", "0.08",
+            "--regret-scale", "0.06",
+            "--td-lambda", "0.80",
+            "--seed", "42",
+        ]
+        subprocess.run(cmd, check=True)
+        ckpt = torch.load(Path(td) / "smoke_l29_12hz_free" / "free" / "latest.pt", map_location="cpu", weights_only=False)
+        assert ckpt["input_speed"] == "12hz"
+        assert ckpt["stationary"] is True
+        assert ckpt["max_lines"] == 0
+        assert ckpt["start_level"] == 29
+        assert ckpt["fixed_level"] is True
+        assert abs(float(ckpt["v_min"]) - (-1.5)) < 1e-5
+        assert abs(float(ckpt["v_max"]) - 10.0) < 1e-5
+        assert ckpt["eval_ema"]["surv_pct"] == 0.0
+        assert abs((ckpt["eval_ema"]["topped_out_pct"] + ckpt["eval_ema"]["piece_cap_pct"]) - 100.0) < 1e-6
+        assert "median_lines" in ckpt["eval_ema"] and "max_lines" in ckpt["eval_ema"]
+
+
+def test_phase2_seed_frac_and_seed_well_range() -> None:
+    # 1) parse_seed_well_range parsing & validation
+    assert ma.parse_seed_well_range("") is None
+    assert ma.parse_seed_well_range("  ") is None
+    assert ma.parse_seed_well_range("2:8") == (2, 8)
+    assert ma.parse_seed_well_range("4:4") == (4, 4)
+    assert ma.parse_seed_well_range("0:9") == (0, 9)
+    for bad in ("8:2", "-1:8", "2:10", "2", "2:3:4", "a:b", ":", "2:", ":8"):
+        try:
+            ma.parse_seed_well_range(bad)
+            raise AssertionError(f"Expected ValueError for seed_well_range={bad!r}")
+        except ValueError:
+            pass
+
+    # 2) validate_multi_args guards for --phase2-seed-frac and --seed-well-range
+    parser = ma.build_arg_parser()
+    for bad_cli in [
+        ["--phase2-seed-frac", "-0.1"],
+        ["--phase2-seed-frac", "1.1"],
+        ["--phase2-seed-frac", "nan"],
+        ["--scaffold-opt-steps", "4000", "--max-opt-steps", "4000", "--phase2-seed-frac", "0.25"],
+        # seed-well-range with no active untargeted seeding phase
+        ["--arms", "free:-1", "--scaffold-opt-steps", "0", "--seed-well-range", "2:8"],
+        ["--arms", "c4:4", "--scaffold-opt-steps", "4000", "--max-opt-steps", "8000", "--seed-well-range", "2:8"],
+        ["--arms", "free:-1", "--scaffold-opt-steps", "4000", "--phase1-seed-frac", "0.0", "--seed-well-range", "2:8"],
+    ]:
+        try:
+            ma.validate_multi_args(parser.parse_args(bad_cli))
+            raise AssertionError(f"Expected ValueError for {bad_cli}")
+        except ValueError:
+            pass
+
+    # Valid combinations: persistent Phase-2 seeding, Phase-1 targeted -> Phase-2 random-well,
+    # and mixed arms with untargeted Phase-1 random-well seeding (+ whitespace normalization).
+    a_p2 = parser.parse_args(
+        ["--arms", "free:-1", "--scaffold-opt-steps", "0", "--phase2-seed-frac", "0.30", "--seed-well-range", " 2 : 8 "]
+    )
+    ma.validate_multi_args(a_p2)
+    assert a_p2.seed_well_range == "2:8"
+    a_p1p2 = parser.parse_args(
+        [
+            "--arms", "c4:4", "--scaffold-opt-steps", "4", "--max-opt-steps", "8",
+            "--phase2-seed-frac", "0.25", "--seed-well-range", "2:8",
+        ]
+    )
+    ma.validate_multi_args(a_p1p2)
+    a_mixed = parser.parse_args(
+        [
+            "--arms", "c4:4,free:-1", "--scaffold-opt-steps", "4", "--max-opt-steps", "8",
+            "--phase1-seed-frac", "0.50", "--phase2-seed-frac", "0.0", "--seed-well-range", "2:8",
+        ]
+    )
+    ma.validate_multi_args(a_mixed)
+
+    # 3) CppBatchEnv seed_well_range mutual exclusion + initial reset verification
+    lib = tp.load_env_lib()
+    try:
+        tp.CppBatchEnv(
+            lib, 4, 0, 100, seed_frac=1.0, seed=7, start_level=29, fixed_level=True,
+            seed_max_h=5, target_well=4, input_speed="12hz", stationary=True, seed_well_range=(2, 8),
+        )
+        raise AssertionError("Expected ValueError combining target_well >= 0 and seed_well_range")
+    except ValueError:
+        pass
+
+    with tp.CppBatchEnv(
+        lib, 64, 0, 100, seed_frac=1.0, seed=77, start_level=29, fixed_level=True,
+        seed_max_h=5, target_well=-1, input_speed="12hz", stationary=True, seed_well_range=(2, 8),
+    ) as env:
+        max_h, holes = env.get_board_stats()
+        assert np.all(max_h >= 1) and np.all(max_h <= 5)
+        assert np.all(holes == 0)
+
+    # 4) ArmRunner Phase-1 targeted -> Phase-2 persistent random-well seeding transition + unseeded eval
+    device = torch.device("cpu")
+    fe = tp.BoardFeatureExtractor().to(device)
+    with tempfile.TemporaryDirectory() as td:
+        args = parser.parse_args(
+            [
+                "--suite-name", "p2_randwell_unit",
+                "--out-dir", td,
+                "--arms", "c4:4",
+                "--model-size", "s",
+                "--value-mode", "next_piece",
+                "--input-speed", "12hz",
+                "--start-level", "29",
+                "--fixed-level",
+                "--stationary",
+                "--hl-v-min", "-1.5",
+                "--hl-v-max", "10.0",
+                "--num-bins", "128",
+                "--num-games", "16",
+                "--max-pieces", "120",
+                "--eval-max-pieces", "120",
+                "--seed-max-h", "5",
+                "--phase1-seed-frac", "0.50",
+                "--phase2-seed-frac", "0.30",
+                "--seed-well-range", "2:8",
+                "--scaffold-opt-steps", "4",
+                "--max-opt-steps", "8",
+                "--eval-every-opt", "4",
+                "--eval-games", "4",
+                "--final-eval-games", "4",
+                "--replay-capacity", "1024",
+                "--min-replay", "64",
+                "--batch-size", "32",
+                "--ema-flush-min", "64",
+                "--replay-ratio", "4.0",
+                "--min-tau", "0.01",
+                "--max-tau", "0.08",
+                "--regret-scale", "0.06",
+                "--td-lambda", "0.85",
+                "--seed", "99",
+            ]
+        )
+        ma.validate_multi_args(args)
+        sdir = Path(td) / "p2_randwell_unit"
+        sdir.mkdir(parents=True, exist_ok=True)
+        arm = ma.ArmRunner("c4", 4, 0, args, lib, fe, device, sdir)
+        try:
+            while arm.opt_steps < 4:
+                arm.step_tick(4)
+            assert arm.in_phase2
+            # Verify Phase-2 env has seeded games active (30% of 16 games -> non-zero max_h on some slots)
+            max_h_p2, holes_p2 = arm.env.get_board_stats()
+            assert np.all(holes_p2 == 0)
+            assert np.any(max_h_p2 > 0) and np.any(max_h_p2 == 0)
+            while arm.opt_steps < 8:
+                arm.step_tick(8)
+            rec = arm.evaluate_and_checkpoint("opt8", 1.0, 4, 90000000)
+            assert rec is not None and rec["phase"] == 2
+            ckpt = torch.load(arm.run_dir / "latest.pt", map_location="cpu", weights_only=False)
+            assert abs(float(ckpt["phase2_seed_frac"]) - 0.30) < 1e-6
+            assert ckpt["seed_well_range"] == "2:8"
+        finally:
+            arm.close()
+
+    # 5) ArmRunner cold-start scaffold_opt_steps=0 with persistent --phase2-seed-frac & --seed-well-range
+    #    AND Phase-1 untargeted random-well -> Phase-2 vanilla (phase2_seed_frac=0.0) transition
+    with tempfile.TemporaryDirectory() as td:
+        args_cold = parser.parse_args(
+            [
+                "--suite-name", "p2_cold_randwell",
+                "--out-dir", td,
+                "--arms", "free:-1",
+                "--model-size", "s",
+                "--value-mode", "next_piece",
+                "--input-speed", "12hz",
+                "--start-level", "29",
+                "--fixed-level",
+                "--stationary",
+                "--hl-v-min", "-1.5",
+                "--hl-v-max", "10.0",
+                "--num-bins", "128",
+                "--num-games", "32",
+                "--max-pieces", "120",
+                "--eval-max-pieces", "120",
+                "--seed-max-h", "5",
+                "--phase2-seed-frac", "0.30",
+                "--seed-well-range", "2:8",
+                "--scaffold-opt-steps", "0",
+                "--max-opt-steps", "4",
+                "--eval-every-opt", "4",
+                "--eval-games", "4",
+                "--final-eval-games", "4",
+                "--replay-capacity", "1024",
+                "--min-replay", "64",
+                "--batch-size", "32",
+                "--ema-flush-min", "64",
+                "--replay-ratio", "4.0",
+                "--min-tau", "0.01",
+                "--max-tau", "0.08",
+                "--regret-scale", "0.06",
+                "--td-lambda", "0.85",
+                "--seed", "99",
+            ]
+        )
+        ma.validate_multi_args(args_cold)
+        sdir_c = Path(td) / "p2_cold_randwell"
+        sdir_c.mkdir(parents=True, exist_ok=True)
+        arm_c = ma.ArmRunner("free", -1, 0, args_cold, lib, fe, device, sdir_c)
+        try:
+            assert arm_c.in_phase2
+            mh0, ho0 = arm_c.env.get_board_stats()
+            assert np.all(ho0 == 0)
+            assert np.any(mh0 > 0) and np.any(mh0 == 0)
+            while arm_c.opt_steps < 4:
+                arm_c.step_tick(4)
+            rec_c = arm_c.evaluate_and_checkpoint("opt4", 1.0, 4, 90000000)
+            assert rec_c is not None and rec_c["phase"] == 2
+        finally:
+            arm_c.close()
+
+        # Phase-1 untargeted random-well -> Phase-2 pure empty-board transition
+        args_p1u = parser.parse_args(
+            [
+                "--suite-name", "p1_untargeted_randwell",
+                "--out-dir", td,
+                "--arms", "free:-1",
+                "--model-size", "s",
+                "--value-mode", "next_piece",
+                "--input-speed", "12hz",
+                "--start-level", "29",
+                "--fixed-level",
+                "--stationary",
+                "--hl-v-min", "-1.5",
+                "--hl-v-max", "10.0",
+                "--num-bins", "128",
+                "--num-games", "32",
+                "--max-pieces", "120",
+                "--eval-max-pieces", "120",
+                "--seed-max-h", "5",
+                "--phase1-seed-frac", "0.50",
+                "--phase2-seed-frac", "0.0",
+                "--seed-well-range", "2:8",
+                "--scaffold-opt-steps", "4",
+                "--max-opt-steps", "8",
+                "--eval-every-opt", "4",
+                "--eval-games", "4",
+                "--final-eval-games", "4",
+                "--replay-capacity", "1024",
+                "--min-replay", "64",
+                "--batch-size", "32",
+                "--ema-flush-min", "64",
+                "--replay-ratio", "4.0",
+                "--min-tau", "0.01",
+                "--max-tau", "0.08",
+                "--regret-scale", "0.06",
+                "--td-lambda", "0.85",
+                "--seed", "99",
+            ]
+        )
+        ma.validate_multi_args(args_p1u)
+        sdir_u = Path(td) / "p1_untargeted_randwell"
+        sdir_u.mkdir(parents=True, exist_ok=True)
+        arm_u = ma.ArmRunner("free", -1, 0, args_p1u, lib, fe, device, sdir_u)
+        try:
+            assert not arm_u.in_phase2
+            mh_p1, ho_p1 = arm_u.env.get_board_stats()
+            assert np.all(ho_p1 == 0) and np.any(mh_p1 > 0)
+            while arm_u.opt_steps < 4:
+                arm_u.step_tick(4)
+            assert arm_u.in_phase2
+            mh_p2, _ = arm_u.env.get_board_stats()
+            assert np.all(mh_p2 == 0), "Phase-2 with phase2_seed_frac=0.0 must reset all games to empty boards"
+        finally:
+            arm_u.close()
+
+
 if __name__ == "__main__":
     test_parse_arms_validation_and_lr_schedule()
     test_overwrite_protection()
@@ -905,4 +1344,6 @@ if __name__ == "__main__":
     test_warmstart_next_piece_init_ckpt_and_selective_2ply()
     test_2ply_self_distillation_stitching_parity_and_cli()
     test_conv_rowcol_rc_m_forward_grad_and_mismatch_guards()
+    test_stationary_12hz_l29_inputs_validation_and_smoke()
+    test_phase2_seed_frac_and_seed_well_range()
     print("test_multi_arm PASSED")

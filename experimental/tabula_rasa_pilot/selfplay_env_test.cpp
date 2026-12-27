@@ -90,14 +90,16 @@ void testAnyPieceHasLegalMoveFastPathParity() {
     }
     const das::Board20 b = das::Board20::fromRows(rows);
     for (int grav : {das::GRAVITY_L18, das::GRAVITY_L19, das::GRAVITY_L29}) {
-      bool exact = false;
-      for (int p = 0; p < das::NUM_PIECES; ++p) {
-        if (das::hasAnyLegalMove10Hz(b, p, grav)) {
-          exact = true;
-          break;
+      for (das::InputSpeed spd : {das::InputSpeed::Hz10, das::InputSpeed::Hz12, das::InputSpeed::Hz30}) {
+        bool exact = false;
+        for (int p = 0; p < das::NUM_PIECES; ++p) {
+          if (das::hasAnyLegalMove(b, p, grav, spd)) {
+            exact = true;
+            break;
+          }
         }
+        CHECK(tr_pilot::anyPieceHasLegalMove(rows, grav, spd) == exact);
       }
-      CHECK(tr_pilot::anyPieceHasLegalMove(rows, grav) == exact);
     }
   }
 }
@@ -369,12 +371,15 @@ void testVanillaAndSeededRollout() {
 }
 
 void testLevel18And19Scoring() {
-  CHECK(tr_pilot::levelForLines(18, false, 0) == 18);
-  CHECK(tr_pilot::levelForLines(18, false, 129) == 18);
-  CHECK(tr_pilot::levelForLines(18, false, 130) == 19);
-  CHECK(tr_pilot::levelForLines(18, false, 140) == 20);
-  CHECK(tr_pilot::levelForLines(19, true, 0) == 19);
-  CHECK(tr_pilot::levelForLines(19, true, 150) == 19);
+  CHECK(tr_pilot::levelForLines(18, false, 0, 0) == 18);
+  CHECK(tr_pilot::levelForLines(18, false, 0, 129) == 18);
+  CHECK(tr_pilot::levelForLines(18, false, 0, 130) == 19);
+  CHECK(tr_pilot::levelForLines(18, false, 0, 140) == 20);
+  CHECK(tr_pilot::levelForLines(19, true, 0, 0) == 19);
+  CHECK(tr_pilot::levelForLines(19, true, 0, 150) == 19);
+  CHECK(tr_pilot::levelForLines(19, false, 130, 0) == 19);
+  CHECK(tr_pilot::levelForLines(19, false, 130, 10) == 20);
+  CHECK(tr_pilot::levelForLines(19, false, 130, 100) == 29);
   CHECK(das::nesRawScore(1, 18) == 760);
   CHECK(das::nesRawScore(2, 18) == 1900);
   CHECK(das::nesRawScore(3, 18) == 5700);
@@ -893,6 +898,332 @@ void testExpandBoardsAll7AndDedup() {
   CHECK(tr_dedup_boards(-1, dRows, dLines, dLevel, uniqIdx, invMap) == -1);
 }
 
+void testHz12AndStationaryUncappedMode() {
+  // 1) Verify exact 12 Hz Level 29 (1G) vertical-I reachability geometry:
+  //    - Empty board: col 0 is unreachable (5 shifts -> frame 20, already locked at y=16);
+  //      cols 1..9 are reachable.
+  //    - Height-4 solid shelf across non-well cols: cols 1 and 9 become unreachable for vertical I
+  //      (collides on frame 14 before shift 4 on frame 15), while cols 2..8 remain Tetris-capable.
+  {
+    const das::Board20 empty = das::Board20::empty();
+    das::PlacementList pl;
+    das::findPlacements(empty, 0, das::GRAVITY_L29, pl, das::InputSpeed::Hz12);
+    bool vertCol[das::BOARD_WIDTH] = {};
+    for (int i = 0; i < pl.count; ++i) {
+      if (pl.data[i].rot == 1) {
+        const int col = static_cast<int>(pl.data[i].x) + 2;
+        CHECK(col >= 0 && col < das::BOARD_WIDTH);
+        vertCol[col] = true;
+      }
+    }
+    CHECK(!vertCol[0]);
+    for (int c = 1; c < das::BOARD_WIDTH; ++c) {
+      CHECK(vertCol[c]);
+    }
+
+    for (int well = 0; well < das::BOARD_WIDTH; ++well) {
+      uint16_t rows[das::BOARD_ROWS] = {};
+      const uint16_t wellMask = static_cast<uint16_t>(das::FULL_ROW_MASK ^ das::colBitMask(well));
+      for (int r = das::BOARD_ROWS - 4; r < das::BOARD_ROWS; ++r) {
+        rows[r] = wellMask;
+      }
+      const das::Board20 b = das::Board20::fromRows(rows);
+      das::findPlacements(b, 0, das::GRAVITY_L29, pl, das::InputSpeed::Hz12);
+      bool canTetris = false;
+      for (int i = 0; i < pl.count; ++i) {
+        if (pl.data[i].rot == 1 && (static_cast<int>(pl.data[i].x) + 2) == well) {
+          uint16_t after[das::BOARD_ROWS];
+          if (das::applyPlacement20(b, 0, pl.data[i].rot, pl.data[i].x, pl.data[i].y, after) == 4U) {
+            canTetris = true;
+          }
+        }
+      }
+      const bool expectTetris = (well >= 2 && well <= 8);
+      CHECK(canTetris == expectTetris);
+    }
+  }
+
+  // 2) ABI boundary guards for tr_env_create_ex2 & tr_expand_boards_all7_ex2
+  CHECK(tr_env_create_ex2(4, 0, 100, 29, 1, 0.0F, 3, -1, 1.0F, 99, 0, 1ULL) == nullptr);
+  CHECK(tr_env_create_ex2(4, 0, 100, 29, 1, 0.0F, 3, -1, 1.0F, 2, 2, 1ULL) == nullptr);
+  CHECK(tr_env_create_ex2(4, 30, 100, 29, 1, 0.0F, 3, -1, 1.0F, 2, 0, 1ULL) == nullptr);
+  CHECK(tr_env_create_ex2(4, 0, 100, 29, 1, 0.0F, 3, -1, 1.0F, 2, 1, 1ULL) == nullptr);
+  {
+    uint16_t dummyR[20] = {};
+    int32_t dummyL[1] = {0};
+    int32_t dummyLv[1] = {29};
+    int32_t so[8] = {};
+    uint16_t outR[16 * 20] = {};
+    uint8_t outP[16] = {}, outT[16] = {}, outHc[16] = {};
+    int32_t outL[16] = {}, outLv[16] = {};
+    float outRw[16] = {};
+    CHECK(tr_expand_boards_all7_ex2(1, dummyR, dummyL, dummyLv, 0, 29, 1, 0, 99, 0, 16, so, outR,
+                                    outP, outL, outLv, outRw, outT, outHc)
+          == -1);
+    CHECK(tr_expand_boards_all7_ex2(1, dummyR, dummyL, dummyLv, 0, 29, 1, 0, 2, 2, 16, so, outR,
+                                    outP, outL, outLv, outRw, outT, outHc)
+          == -1);
+    CHECK(tr_expand_boards_all7_ex2(1, dummyR, dummyL, dummyLv, 30, 29, 1, 0, 2, 0, 16, so, outR,
+                                    outP, outL, outLv, outRw, outT, outHc)
+          == -1);
+    CHECK(tr_expand_boards_all7_ex2(1, dummyR, dummyL, dummyLv, 0, 29, 1, 0, 2, 1, 16, so, outR,
+                                    outP, outL, outLv, outRw, outT, outHc)
+          == -1);
+  }
+
+  // 2b) 12 Hz overhang/tuck path exercises SHIFT_Y_TABLE[2] cleanly across gravities 1, 2, 3.
+  {
+    uint16_t tuckRows[das::BOARD_ROWS] = {};
+    // Open cols 0..3 beside an overhang ledge at col 4 (empty rows 18..19, roof at row 17).
+    tuckRows[19] = 0x01FU; // cols 5..9 filled
+    tuckRows[18] = 0x01FU; // cols 5..9 filled
+    tuckRows[17] = 0x03FU; // cols 4..9 filled (overhang at col 4)
+    const das::Board20 tb = das::Board20::fromRows(tuckRows);
+    const das::TuckSetupInfo ti = das::computeTuckSetupInfo(tb);
+    CHECK(ti.any);
+    das::PlacementList plTuck;
+    for (int g : {das::GRAVITY_L29, das::GRAVITY_L19, das::GRAVITY_L18}) {
+      for (int p = 0; p < das::NUM_PIECES; ++p) {
+        das::findPlacements(tb, ti, p, g, plTuck, das::InputSpeed::Hz12);
+        CHECK(plTuck.count > 0 && plTuck.count < das::MAX_PLACEMENTS);
+      }
+    }
+  }
+
+  // 2c) Seeded stationary reset keeps startLines == 0 and never trips hitLineCap.
+  {
+    void *seededEnv = tr_env_create_ex2(4, 0, 200, 29, 1, 1.0F, 3, -1, 1.0F,
+                                        static_cast<int>(das::InputSpeed::Hz12), 0, 77712ULL);
+    CHECK(seededEnv != nullptr);
+    constexpr int MAX_CS = 4 * das::MAX_PLACEMENTS;
+    int32_t offS[5] = {};
+    std::vector<uint16_t> rS(static_cast<size_t>(MAX_CS) * 20);
+    std::vector<uint8_t> pS(MAX_CS), tS(MAX_CS), hcS(MAX_CS);
+    std::vector<int32_t> lS(MAX_CS), lvS(MAX_CS);
+    std::vector<float> rwS(MAX_CS);
+    const int totS = tr_env_expand(seededEnv, MAX_CS, offS, rS.data(), pS.data(), lS.data(),
+                                   lvS.data(), rwS.data(), tS.data(), hcS.data());
+    CHECK(totS >= 4);
+    for (int i = 0; i < totS; ++i) {
+      CHECK(hcS[i] == 0U);
+      CHECK(lS[i] <= 4); // started at line 0
+    }
+    tr_env_destroy(seededEnv);
+  }
+
+  // 3) Stationary uncapped 12 Hz Level 29 rollout: never sets hitLineCap, always fixed level 29,
+  //    and tr_env_expand_2ply matches tr_expand_boards_all7_ex bit-identically.
+  void *env = tr_env_create_ex2(4, 0, 200, 29, 1, 0.0F, 3, -1, 1.0F,
+                                static_cast<int>(das::InputSpeed::Hz12), 0, 2912ULL);
+  CHECK(env != nullptr);
+  constexpr int MAX_C1 = 4 * das::MAX_PLACEMENTS;
+  int32_t off1[5] = {};
+  std::vector<uint16_t> r1(static_cast<size_t>(MAX_C1) * 20);
+  std::vector<uint8_t> p1(MAX_C1), t1(MAX_C1), hc1(MAX_C1);
+  std::vector<int32_t> l1(MAX_C1), lv1(MAX_C1);
+  std::vector<float> rw1(MAX_C1);
+  const int tot1 = tr_env_expand(env, MAX_C1, off1, r1.data(), p1.data(), l1.data(), lv1.data(),
+                                 rw1.data(), t1.data(), hc1.data());
+  CHECK(tot1 >= 4);
+  for (int i = 0; i < tot1; ++i) {
+    CHECK(hc1[i] == 0U);
+    CHECK(lv1[i] == 29);
+  }
+
+  int32_t pg[2] = {0, 1};
+  int32_t pc[2] = {0, 0};
+  constexpr int MAX_C2 = 2 * 7 * das::MAX_PLACEMENTS;
+  std::vector<int32_t> soA(15), soB(15);
+  std::vector<uint16_t> rA(static_cast<size_t>(MAX_C2) * 20), rB(static_cast<size_t>(MAX_C2) * 20);
+  std::vector<uint8_t> pA(MAX_C2), pB(MAX_C2), tA(MAX_C2), tB(MAX_C2), hcA(MAX_C2), hcB(MAX_C2);
+  std::vector<int32_t> lA(MAX_C2), lB(MAX_C2), lvA(MAX_C2), lvB(MAX_C2);
+  std::vector<float> rwA(MAX_C2), rwB(MAX_C2);
+  const int nA = tr_env_expand_2ply(env, 2, pg, pc, MAX_C2, soA.data(), rA.data(), pA.data(),
+                                    lA.data(), lvA.data(), rwA.data(), tA.data(), hcA.data());
+  uint16_t parRows[2 * 20];
+  int32_t parLines[2] = {l1[off1[0]], l1[off1[1]]};
+  int32_t parLevel[2] = {lv1[off1[0]], lv1[off1[1]]};
+  std::memcpy(parRows, r1.data() + static_cast<size_t>(off1[0]) * 20, 20 * sizeof(uint16_t));
+  std::memcpy(parRows + 20, r1.data() + static_cast<size_t>(off1[1]) * 20, 20 * sizeof(uint16_t));
+  const int nB = tr_expand_boards_all7_ex2(
+      2, parRows, parLines, parLevel, 0, 29, 1, 0, static_cast<int>(das::InputSpeed::Hz12), 0,
+      MAX_C2, soB.data(), rB.data(), pB.data(), lB.data(), lvB.data(), rwB.data(), tB.data(),
+      hcB.data());
+  CHECK(nA > 0 && nA == nB);
+  for (int i = 0; i <= 14; ++i) CHECK(soA[i] == soB[i]);
+  for (int i = 0; i < nA; ++i) {
+    CHECK(hcA[i] == 0U && hcB[i] == 0U);
+    CHECK(pA[i] == pB[i] && lA[i] == lB[i] && lvA[i] == lvB[i]);
+    CHECK(rwA[i] == rwB[i] && tA[i] == tB[i]);
+    CHECK(std::memcmp(rA.data() + static_cast<size_t>(i) * 20,
+                      rB.data() + static_cast<size_t>(i) * 20, 20 * sizeof(uint16_t))
+          == 0);
+  }
+  tr_env_destroy(env);
+}
+
+void testRandomSeedWellRangeMode() {
+  // 1) ABI guards & mutual exclusion between targetWell and seedWellRange
+  CHECK(tr_env_set_seed_well_range(nullptr, 2, 8) == -1);
+  void *envTgt = tr_env_create_ex2(2, 0, 100, 29, 1, 0.5F, 5, 4, 0.25F,
+                                   static_cast<int>(das::InputSpeed::Hz12), 0, 11ULL);
+  CHECK(envTgt != nullptr);
+  CHECK(tr_env_set_seed_well_range(envTgt, 2, 8) == -1);   // rejected while targetWell == 4
+  CHECK(tr_env_set_seed_well_range(envTgt, -1, -1) == 0);  // clearing is always allowed
+  CHECK(tr_env_set_scaffold(envTgt, 0.3F, -1, 1.0F) == 0); // transition to untargeted Phase 2
+  CHECK(tr_env_set_seed_well_range(envTgt, -1, 5) == -1);
+  CHECK(tr_env_set_seed_well_range(envTgt, 2, -1) == -1);
+  CHECK(tr_env_set_seed_well_range(envTgt, 6, 5) == -1);
+  CHECK(tr_env_set_seed_well_range(envTgt, 2, 10) == -1);
+  CHECK(tr_env_set_seed_well_range(envTgt, -2, 8) == -1);
+  CHECK(tr_env_set_seed_well_range(envTgt, 2, 8) == 0);
+  // Setting targetWell >= 0 while seedWellRange is active must be rejected
+  CHECK(tr_env_set_scaffold(envTgt, 0.5F, 4, 0.25F) == -1);
+  CHECK(tr_env_set_seed_well_range(envTgt, -1, -1) == 0);
+  CHECK(tr_env_set_scaffold(envTgt, 0.5F, 4, 0.25F) == 0);
+  tr_env_destroy(envTgt);
+
+  // 2) Uniform well distribution across cols 2..8 on 12 Hz L29 stationary mode (seedMaxH=5)
+  constexpr int N = 2800;
+  void *env = tr_env_create_ex2(N, 0, 200, 29, 1, 1.0F, 5, -1, 1.0F,
+                                static_cast<int>(das::InputSpeed::Hz12), 0, 20261226ULL);
+  CHECK(env != nullptr);
+  CHECK(tr_env_set_seed_well_range(env, 2, 8) == 0);
+  CHECK(tr_env_reset_all(env, 20261226ULL, 0) == 0);
+  auto *impl = static_cast<tr_pilot::SelfPlayEnv *>(env);
+  int wellHits[das::BOARD_WIDTH] = {};
+  for (int g = 0; g < N; ++g) {
+    const auto &gs = impl->games[static_cast<size_t>(g)];
+    CHECK(gs.wasSeeded);
+    CHECK(gs.lines == 0 && gs.startLines == 0 && gs.level == 29);
+    CHECK(gs.board.numHoles == 0U);
+    int zeroCount = 0;
+    int wellCol = -1;
+    for (int c = 0; c < das::BOARD_WIDTH; ++c) {
+      const int hc = static_cast<int>(gs.board.surface[c]);
+      if (hc == 0) {
+        ++zeroCount;
+        wellCol = c;
+      } else {
+        CHECK(hc >= 1 && hc <= 5);
+      }
+    }
+    CHECK(zeroCount == 1);
+    CHECK(wellCol >= 2 && wellCol <= 8);
+    if (wellCol >= 0 && wellCol < das::BOARD_WIDTH) {
+      wellHits[wellCol] += 1;
+    }
+    // Every piece must be playable and vertical I must reach the open well at 12 Hz L29
+    for (int p = 0; p < das::NUM_PIECES; ++p) {
+      CHECK(das::hasAnyLegalMove(gs.board, p, das::GRAVITY_L29, das::InputSpeed::Hz12));
+    }
+    das::PlacementList iPl;
+    das::findPlacements(gs.board, 0, das::GRAVITY_L29, iPl, das::InputSpeed::Hz12);
+    bool canDropI = false;
+    for (int k = 0; k < iPl.count; ++k) {
+      if (iPl.data[k].rot == 1 && (static_cast<int>(iPl.data[k].x) + 2) == wellCol) {
+        canDropI = true;
+        break;
+      }
+    }
+    CHECK(canDropI);
+  }
+  CHECK(wellHits[0] == 0 && wellHits[1] == 0 && wellHits[9] == 0);
+  for (int c = 2; c <= 8; ++c) {
+    // Expected 400 per column (sigma = 18.5); [300, 500] is > 5 sigma wide
+    CHECK(wellHits[c] >= 300 && wellHits[c] <= 500);
+  }
+
+  // 3) force_vanilla=1 must override active seedWellRange and produce 100% empty boards
+  CHECK(tr_env_reset_all(env, 9999ULL, 1) == 0);
+  for (int g = 0; g < N; ++g) {
+    const auto &gs = impl->games[static_cast<size_t>(g)];
+    CHECK(!gs.wasSeeded);
+    CHECK(gs.board.topNonEmptyRow == das::BOARD_ROWS);
+  }
+  tr_env_destroy(env);
+
+  // 4) Auto-reset in tr_env_step preserves seedWellRange (2..8), stationary hitLineCap == 0,
+  //    and unshaped 1.0x raw NES Tetris reward (36,000 pts at L29) across every column in 2..8.
+  {
+    constexpr int M = 16;
+    constexpr int MAX_CM = M * das::MAX_PLACEMENTS;
+    void *envStep = tr_env_create_ex2(M, 0, 5, 29, 1, 1.0F, 5, -1, 0.25F,
+                                      static_cast<int>(das::InputSpeed::Hz12), 0, 12345ULL);
+    CHECK(envStep != nullptr);
+    CHECK(tr_env_set_seed_well_range(envStep, 2, 8) == 0);
+    CHECK(tr_env_reset_all(envStep, 12345ULL, 0) == 0);
+    auto *stepImpl = static_cast<tr_pilot::SelfPlayEnv *>(envStep);
+
+    std::vector<int32_t> off(M + 1);
+    std::vector<uint16_t> r(static_cast<size_t>(MAX_CM) * 20);
+    std::vector<uint8_t> p(MAX_CM), t(MAX_CM), hc(MAX_CM);
+    std::vector<int32_t> l(MAX_CM), lv(MAX_CM);
+    std::vector<float> rw(MAX_CM);
+    std::vector<int32_t> chosen(M, 0);
+    std::vector<tr_pilot::EpisodeSummary> sums(M);
+
+    // Check unshaped 1.0x Tetris reward on every well col in 2..8 (even though off_target_tet_mult=0.25)
+    for (int w = 2; w <= 8; ++w) {
+      uint16_t tetRows[das::BOARD_ROWS] = {};
+      const uint16_t mask = static_cast<uint16_t>(das::FULL_ROW_MASK ^ das::colBitMask(w));
+      for (int rr = das::BOARD_ROWS - 4; rr < das::BOARD_ROWS; ++rr) {
+        tetRows[rr] = mask;
+      }
+      stepImpl->games[0].board = das::Board20::fromRows(tetRows);
+      stepImpl->games[0].curPiece = 0; // I piece
+      stepImpl->games[0].lines = 0;
+      stepImpl->games[0].level = 29;
+      const int tot = tr_env_expand(envStep, MAX_CM, off.data(), r.data(), p.data(), l.data(),
+                                    lv.data(), rw.data(), t.data(), hc.data());
+      CHECK(tot > 0);
+      bool found36k = false;
+      for (int i = off[0]; i < off[1]; ++i) {
+        if (l[i] == 4) {
+          CHECK(hc[i] == 0U);
+          CHECK(std::fabs(rw[i] - 36000.0F) < 1e-3F);
+          found36k = true;
+        }
+      }
+      CHECK(found36k);
+    }
+
+    // Run 6 steps so every game hits max_pieces=5 and auto-resets via tr_env_step
+    CHECK(tr_env_reset_all(envStep, 54321ULL, 0) == 0);
+    int doneCnt = 0;
+    for (int step = 0; step < 6; ++step) {
+      const int tot = tr_env_expand(envStep, MAX_CM, off.data(), r.data(), p.data(), l.data(),
+                                    lv.data(), rw.data(), t.data(), hc.data());
+      CHECK(tot >= M);
+      for (int g = 0; g < M; ++g) {
+        chosen[g] = 0;
+      }
+      const int nDone = tr_env_step(envStep, M, chosen.data(), 1, sums.data());
+      CHECK(nDone >= 0);
+      for (int i = 0; i < nDone; ++i) {
+        CHECK(sums[static_cast<size_t>(i)].wasSeeded == 1U);
+        CHECK(sums[static_cast<size_t>(i)].startLines == 0);
+        CHECK(sums[static_cast<size_t>(i)].hitLineCap == 0U);
+        const int g = sums[static_cast<size_t>(i)].gameIdx;
+        const auto &gs = stepImpl->games[static_cast<size_t>(g)];
+        CHECK(gs.wasSeeded && gs.board.numHoles == 0U && gs.startLines == 0);
+        int wCol = -1;
+        int zCnt = 0;
+        for (int c = 0; c < das::BOARD_WIDTH; ++c) {
+          if (gs.board.surface[c] == 0) {
+            ++zCnt;
+            wCol = c;
+          }
+        }
+        CHECK(zCnt == 1 && wCol >= 2 && wCol <= 8);
+      }
+      doneCnt += nDone;
+    }
+    CHECK(doneCnt >= M);
+    tr_env_destroy(envStep);
+  }
+}
+
 } // namespace
 
 int main() {
@@ -906,6 +1237,8 @@ int main() {
   testTargetedWellBoardsAndScaffoldDiscount();
   testNextPieceSummaryAndBoardStatsAnd2Ply();
   testExpandBoardsAll7AndDedup();
+  testHz12AndStationaryUncappedMode();
+  testRandomSeedWellRangeMode();
   if (gFailures != 0) {
     std::fprintf(stderr, "selfplay_env_test FAILED (%d failures)\n", gFailures);
     return 1;
