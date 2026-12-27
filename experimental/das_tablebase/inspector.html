@@ -149,6 +149,8 @@
   .b-eval { background: #3b2a10; color: var(--warn); border: 1px solid #6b4b1a; }
   .b-out { background: #36191a; color: var(--bad); border: 1px solid #6a2a2c; }
   .b-tb2 { background: #13323b; color: var(--cyan); border: 1px solid #24687a; }
+  .b-qt { background: #3a230b; color: #f0883e; border: 1px solid #7d4714; }
+  .b-wc { background: #122d22; color: var(--good); border: 1px solid #245c42; }
   .err-pos { color: #58a6ff; }
   .err-neg { color: #f85149; }
   .err-ok { color: var(--good); }
@@ -487,6 +489,11 @@ function getNnModelMeta(id) {
   if (!serverInfo || !Array.isArray(serverInfo.models)) return null;
   return serverInfo.models.find(m => m.id === id) || null;
 }
+function isNnOnlyDasQt() {
+  if (!isNnOnlyMode()) return false;
+  const mA = getNnModelMeta(activeNnModel);
+  return Boolean(mA && (mA.isDasQt || mA.inputSpeed === 'das_qt'));
+}
 function nextSeededRand() {
   rngState = (rngState + 0x6D2B79F5) >>> 0;
   let t = Math.imul(rngState ^ (rngState >>> 15), 1 | rngState);
@@ -497,7 +504,8 @@ function nnOnlyQuerySuffix() {
   if (!isNnOnlyMode()) return '';
   const sm = document.getElementById('selNnSearch').value || '1ply';
   const cmp = activeNnCompare || 'none';
-  return `&model=${encodeURIComponent(activeNnModel)}&compareModel=${encodeURIComponent(cmp)}&searchMode=${encodeURIComponent(sm)}`;
+  const dasPart = isNnOnlyDasQt() ? `&das=${gameDas}` : '';
+  return `&model=${encodeURIComponent(activeNnModel)}&compareModel=${encodeURIComponent(cmp)}&searchMode=${encodeURIComponent(sm)}${dasPart}`;
 }
 
 const canvas = document.getElementById('boardCanvas');
@@ -661,13 +669,14 @@ function syncPlayModeUi() {
   document.getElementById('nextPieceSection').style.display = nnb ? 'none' : '';
   document.getElementById('rowStop230').style.display = nnb ? 'none' : '';
   document.getElementById('rowShowPhantom').style.display = nnb ? 'none' : '';
-  document.getElementById('sideDasRow').style.display = nnb ? 'none' : '';
+  const showDas = (!nnb && serverInfo.isRt) || isNnOnlyDasQt();
+  document.getElementById('sideDasRow').style.display = showDas ? '' : 'none';
   document.getElementById('lblPly').style.display = nnb ? 'none' : '';
   document.getElementById('lblRt').style.display = (!nnb && serverInfo.isRt) ? '' : 'none';
-  document.getElementById('lblDas').style.display = (!nnb && serverInfo.isRt) ? '' : 'none';
+  document.getElementById('lblDas').style.display = showDas ? '' : 'none';
   document.getElementById('lblNnbPly2').style.display = (nnb && !nnOnly) ? '' : 'none';
   document.getElementById('lblNnbPly3').style.display = (nnb && !nnOnly) ? '' : 'none';
-  document.getElementById('thDas').style.display = (!nnb && serverInfo.isRt) ? '' : 'none';
+  document.getElementById('thDas').style.display = showDas ? '' : 'none';
   document.getElementById('thNn2').style.display = nnb ? 'none' : '';
 
   if (nnOnly) {
@@ -796,11 +805,13 @@ function updateHud() {
   const activeBuckets = (serverInfo.dualRegime && gameLevel >= 19 && serverInfo.l19 && serverInfo.l19.dasBuckets)
     ? serverInfo.l19.dasBuckets
     : serverInfo.dasBuckets;
-  const bucketLbl = serverInfo.isRt
-    ? (gameDas >= 15 ? ' (Full)' : (activeBuckets === 3 && gameDas >= 10 ? ' (Mid)' : ' (Min)'))
-    : '';
+  const bucketLbl = isNnOnlyDasQt()
+    ? (gameDas >= 15 ? ' (Full)' : (gameDas >= 10 ? ' (Mid)' : ' (Low)'))
+    : (serverInfo.isRt
+      ? (gameDas >= 15 ? ' (Full)' : (activeBuckets === 3 && gameDas >= 10 ? ' (Mid)' : ' (Min)'))
+      : '');
   dasEl.textContent = `${gameDas}${bucketLbl}`;
-  dasEl.style.color = gameDas >= 15 ? '#3fb950' : '#d29922';
+  dasEl.style.color = gameDas >= 15 ? '#3fb950' : (gameDas >= 10 ? '#d29922' : '#f85149');
   document.getElementById('inpDas').value = String(gameDas);
   document.getElementById('sidePieces').textContent = String(gamePieces);
   document.getElementById('sideHit').textContent =
@@ -1491,8 +1502,9 @@ async function refreshAll(fastMode = false) {
       const infoNnb = info.playMode === 'nnb';
       const infoNnOnly = !!info.nnOnly;
       const dasTxt = info.isRt ? ` | DAS=${info.das}(b${info.dasBucket})` : '';
+      const nnDasTxt = info.isDasQt ? ` | DAS=${info.das}` : '';
       document.getElementById('boardStats').textContent = infoNnOnly
-        ? `MaxH=${info.maxHeight} | Holes=${info.holes} | Seed=${gameSeed}`
+        ? `MaxH=${info.maxHeight} | Holes=${info.holes}${nnDasTxt} | Seed=${gameSeed}`
         : `MaxH=${info.maxHeight} | Holes=${info.holes} | K16=${info.fitsKey ? 'yes' : 'no'} | In TB=${info.inTablebase ? 'YES' : 'OUT'}${dasTxt}`;
       const regNote = infoFh
         ? ` [${info.activeRegime} · NES pts]`
@@ -1548,8 +1560,9 @@ async function refreshAll(fastMode = false) {
       }
     } else if (mvData.boardMaxHeight !== undefined) {
       const dasTxt = mvData.isRt ? ` | DAS=${mvData.das}(b${mvData.dasBucket})` : '';
+      const nnDasTxt = mvData.isDasQt ? ` | DAS=${mvData.das}` : '';
       document.getElementById('boardStats').textContent = mvData.nnOnly
-        ? `MaxH=${mvData.boardMaxHeight} | Holes=${mvData.boardHoles} | Seed=${gameSeed}`
+        ? `MaxH=${mvData.boardMaxHeight} | Holes=${mvData.boardHoles}${nnDasTxt} | Seed=${gameSeed}`
         : `MaxH=${mvData.boardMaxHeight} | Holes=${mvData.boardHoles} | K16=${mvData.boardFitsKey ? 'yes' : 'no'} | In TB=${mvData.boardInTb ? 'YES' : 'OUT'}${dasTxt}`;
     }
 
@@ -1568,8 +1581,9 @@ async function refreshAll(fastMode = false) {
     if (mvData.nnOnly) {
       const msTxt = mvData.elapsedMs !== undefined ? ` · ${mvData.elapsedMs}ms` : '';
       const cmpTxt = mvData.compareModelShortLabel ? ` vs ${mvData.compareModelShortLabel}` : '';
+      const dasTag = mvData.isDasQt ? ` · DAS ${mvData.das}` : '';
       document.getElementById('movesHeader').textContent =
-        `Legal Moves (${lastMoves.length}) — ${PIECES[curPiece]} [${mvData.modelShortLabel}${cmpTxt} · ${mvData.searchMode}${msTxt}]`;
+        `Legal Moves (${lastMoves.length}) — ${PIECES[curPiece]} [${mvData.modelShortLabel}${cmpTxt} · ${mvData.searchMode}${dasTag}${msTxt}]`;
     } else if (mvData.playMode === 'nnb') {
       let stageLbl = mvData.allOut ? 'allOut' : '1-ply';
       if (mvData.usedPly3) {
@@ -1610,10 +1624,18 @@ async function refreshAll(fastMode = false) {
           if (m.isHybridBest) bHtml += `<span class="badge b-hyb">${aLbl}</span>`;
           if (m.isCompareBest) bHtml += `<span class="badge b-nn">${bLbl}</span>`;
           if (isDeepNnOnly && m.isNnBest && !m.isHybridBest) bHtml += '<span class="badge b-tb2">1p</span>';
+          if (mvData.isDasQt && m.isQuicktap) bHtml += '<span class="badge b-qt" title="QuickTap (resets DAS to 0)">QT</span>';
+          if (mvData.isDasQt && m.isWallCharge) bHtml += '<span class="badge b-wc" title="Wall-Charge (recharges DAS to 16)">WC</span>';
           const qA = isDeepNnOnly ? m.searchQ : m.nnQ1;
           const qB = (m.compareQ !== null && m.compareQ !== undefined) ? m.compareQ : m.compareQ1;
           const diffAB = (qA !== null && qA !== undefined && qB !== null && qB !== undefined) ? (qA - qB) : null;
           const diffCls = diffAB === null ? '' : (diffAB > 0.05 ? 'err-ok' : (diffAB < -0.05 ? 'err-neg' : ''));
+          let dasCell = '';
+          if (mvData.isDasQt) {
+            const dVal = m.afterDas;
+            const dCol = (dVal >= 15) ? '#3fb950' : (dVal >= 10 ? '#d29922' : '#f85149');
+            dasCell = `<td style="color:${dCol};font-weight:600;">${dVal ?? '—'}</td>`;
+          }
           const deepCell = isDeepNnOnly ? `<td><b>${fmt(m.searchQ, 3)}</b></td>` : '';
           const a1Cell = isDeepNnOnly ? `<td>${fmt(m.nnQ1, 3)}</td>` : `<td><b>${fmt(m.nnQ1, 3)}</b></td>`;
           const bCell = hasCmp ? `<td>${fmt(qB, 3)}</td>` : '';
@@ -1621,6 +1643,7 @@ async function refreshAll(fastMode = false) {
           tr.innerHTML =
             `<td>r${m.rot} (${m.x},${m.y})${tuck}${bHtml}</td>` +
             `<td>${m.linesCleared}</td>` +
+            dasCell +
             deepCell +
             a1Cell +
             bCell +
@@ -1692,7 +1715,7 @@ function applyMoveState(m) {
   }
   gamePieces++;
   if (m.afterInTb) gameTbHits++;
-  if (!isNnbMode() && serverInfo.isRt && m.afterDas !== undefined) {
+  if (((!isNnbMode() && serverInfo.isRt) || isNnOnlyDasQt()) && m.afterDas !== undefined && m.afterDas !== null) {
     gameDas = m.afterDas;
   }
   board = strToBoard(m.afterBoard);
@@ -1867,6 +1890,15 @@ document.getElementById('btnReplaySeed').onclick = () => startNewGame(true);
 document.getElementById('selNnModel').onchange = () => {
   stopAutoplay(false);
   activeNnModel = document.getElementById('selNnModel').value;
+  if (gamePieces === 0 && isEmptyBoard(board)) {
+    const mA = getNnModelMeta(activeNnModel);
+    if (mA && mA.startLevel) gameLevel = mA.startLevel;
+    gameDas = 16;
+    if (historyIdx >= 0 && historyIdx < history.length) {
+      history[historyIdx].gameLevel = gameLevel;
+      history[historyIdx].gameDas = gameDas;
+    }
+  }
   syncPlayModeUi();
   updateHud();
   refreshAll(false);
@@ -1885,6 +1917,15 @@ document.getElementById('btnSwapModels').onclick = () => {
   activeNnCompare = tmp;
   document.getElementById('selNnModel').value = activeNnModel;
   document.getElementById('selNnCompare').value = activeNnCompare;
+  if (gamePieces === 0 && isEmptyBoard(board)) {
+    const mA = getNnModelMeta(activeNnModel);
+    if (mA && mA.startLevel) gameLevel = mA.startLevel;
+    gameDas = 16;
+    if (historyIdx >= 0 && historyIdx < history.length) {
+      history[historyIdx].gameLevel = gameLevel;
+      history[historyIdx].gameDas = gameDas;
+    }
+  }
   syncPlayModeUi();
   updateHud();
   refreshAll(false);

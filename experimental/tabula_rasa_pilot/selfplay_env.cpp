@@ -3,6 +3,7 @@
 // standalone native executables and eliminate IPC pipe overhead.
 
 #include "experimental/das_tablebase/core_20row.hpp"
+#include "experimental/das_tablebase/das_rt_move_gen.hpp"
 
 #include <algorithm>
 #include <array>
@@ -11,25 +12,82 @@
 #include <cstdint>
 #include <cstring>
 #include <limits>
+#include <memory>
 #include <type_traits>
 #include <vector>
 
 namespace tr_pilot {
 
-inline bool parseInputSpeedCode(int code, das::InputSpeed &out) noexcept {
-  if (code == static_cast<int>(das::InputSpeed::Hz10)) {
-    out = das::InputSpeed::Hz10;
+static_assert(das::DAS_MAX_LOCK_MOVES == das::MAX_PLACEMENTS,
+              "DAS_MAX_LOCK_MOVES must match MAX_PLACEMENTS");
+
+enum class PilotInputMode : int {
+  Hz10 = 0,
+  Hz30 = 1,
+  Hz12 = 2,
+  DasQt = 3,
+};
+
+inline bool parsePilotInputMode(int code, PilotInputMode &out) noexcept {
+  if (code == static_cast<int>(PilotInputMode::Hz10)) {
+    out = PilotInputMode::Hz10;
     return true;
   }
-  if (code == static_cast<int>(das::InputSpeed::Hz30)) {
-    out = das::InputSpeed::Hz30;
+  if (code == static_cast<int>(PilotInputMode::Hz30)) {
+    out = PilotInputMode::Hz30;
     return true;
   }
-  if (code == static_cast<int>(das::InputSpeed::Hz12)) {
-    out = das::InputSpeed::Hz12;
+  if (code == static_cast<int>(PilotInputMode::Hz12)) {
+    out = PilotInputMode::Hz12;
+    return true;
+  }
+  if (code == static_cast<int>(PilotInputMode::DasQt)) {
+    out = PilotInputMode::DasQt;
     return true;
   }
   return false;
+}
+
+inline bool isDasQtMode(PilotInputMode mode) noexcept {
+  return mode == PilotInputMode::DasQt;
+}
+
+inline das::InputSpeed toPeriodicInputSpeed(PilotInputMode mode) noexcept {
+  assert(!isDasQtMode(mode));
+  if (mode == PilotInputMode::Hz30) {
+    return das::InputSpeed::Hz30;
+  }
+  if (mode == PilotInputMode::Hz12) {
+    return das::InputSpeed::Hz12;
+  }
+  return das::InputSpeed::Hz10;
+}
+
+inline const das::DasRtMoveTables &getDasQtTables(int gravity) {
+  assert(gravity == das::GRAVITY_L29 || gravity == das::GRAVITY_L19 || gravity == das::GRAVITY_L18);
+  auto makeCfg = [](int g) noexcept {
+    das::MoveSearchConfig cfg;
+    cfg.gravity = g;
+    cfg.reactionTime = 0;
+    cfg.dpadGapFrames = 7;
+    cfg.rotGapFrames = 7;
+    cfg.quicktapDelayFrames = 2;
+    cfg.enableSlowTaps = true;
+    cfg.enablePoleVaults = true;
+    cfg.enableQuicktaps = true;
+    cfg.enableTucks = true;
+    return cfg;
+  };
+  if (gravity <= das::GRAVITY_L29) {
+    static const das::DasRtMoveTables kG1(makeCfg(das::GRAVITY_L29));
+    return kG1;
+  }
+  if (gravity == das::GRAVITY_L19) {
+    static const das::DasRtMoveTables kG2(makeCfg(das::GRAVITY_L19));
+    return kG2;
+  }
+  static const das::DasRtMoveTables kG3(makeCfg(das::GRAVITY_L18));
+  return kG3;
 }
 
 struct CandEntry {
@@ -43,6 +101,8 @@ struct CandEntry {
   uint8_t tetCol;     // Exact vertical-I column (p.x + 2) when lc == 4, else 0xFF
   uint8_t terminal;   // 1 if (useLineCap && nextLines >= maxLines) OR unconditional dead spawn
   uint8_t hitLineCap; // 1 if (useLineCap && nextLines >= maxLines)
+  uint8_t dasAfter;   // Exact ending DAS charge in [0..16] (16 in periodic modes)
+  uint8_t moveFlags;  // das::DasLockMove::flags bitmask (0 in periodic modes)
 };
 
 struct EpisodeSummary {
@@ -68,10 +128,57 @@ static_assert(sizeof(EpisodeSummary) == 120, "EpisodeSummary layout must match P
 static_assert(offsetof(EpisodeSummary, tetrisWellCol) == 40, "Unexpected tetrisWellCol offset");
 static_assert(offsetof(EpisodeSummary, cleanWellCol) == 80, "Unexpected cleanWellCol offset");
 
+struct EpisodeDasStats {
+  int32_t gameIdx;
+  int32_t qtMoves;         // Moves with MOVE_FLAG_QUICKTAP set
+  int32_t lowDasMoves;     // Moves ending with dasAfter < das::DAS_FULL_THRESHOLD (15)
+  int32_t wallChargeMoves; // Moves with MOVE_FLAG_WALL_CHARGE set
+  int32_t incomingDasSum;  // Sum of pre-move dasCharge across all executed moves in the episode
+};
+
+static_assert(std::is_standard_layout_v<EpisodeDasStats>, "EpisodeDasStats must be standard layout");
+static_assert(sizeof(EpisodeDasStats) == 20, "EpisodeDasStats layout must match Python ctypes struct");
+
+// In DAS+QT mode, holding no D-pad input drops the piece vertically from spawn (x=SPAWN_COL,
+// y=initialY, rot=0), so a collision-free spawn guarantees at least one legal placement regardless
+// of startDas.
+inline bool hasAnyLegalMoveDasQt(const das::Board20 &board, int pieceIdx, int gravity,
+                                 int startDas) noexcept {
+  assert(pieceIdx >= 0 && pieceIdx < das::NUM_PIECES);
+  const das::PieceDef20 &piece = das::PIECES_20[pieceIdx];
+  if (das::collides20(board, pieceIdx, das::SPAWN_COL, piece.initialY, 0)) {
+    return false;
+  }
+  const int8_t *bot = piece.bottomSurface[0];
+  bool spawnOk = true;
+  for (int c = 0; c < 4; ++c) {
+    if (bot[c] >= 0
+        && (das::BOARD_ROWS - bot[c] - piece.initialY - board.surface[das::SPAWN_COL + c]) < 0) {
+      spawnOk = false;
+      break;
+    }
+  }
+  if (spawnOk) {
+    return true;
+  }
+  das::DasMoveList ml;
+  getDasQtTables(gravity).searchMoves(board, pieceIdx, das::DasStartState::spawn(pieceIdx, startDas),
+                                      ml);
+  return ml.count > 0;
+}
+
+inline bool hasAnyLegalMoveForMode(const das::Board20 &board, int pieceIdx, int gravity,
+                                   int startDas, PilotInputMode mode) noexcept {
+  if (isDasQtMode(mode)) {
+    return hasAnyLegalMoveDasQt(board, pieceIdx, gravity, startDas);
+  }
+  return das::hasAnyLegalMove(board, pieceIdx, gravity, toPeriodicInputSpeed(mode));
+}
+
 // Fast unconditional dead-spawn check:
 // The I piece spawns horizontally at row 0, cols 3..6 (bit mask 0x078U). If all 4 of those cells
-// are empty, I is guaranteed to have a legal placement under any periodic tap speed and gravity
-// (stationary drop with zero shifts).
+// are empty, I is guaranteed to have a legal placement under any periodic tap speed, DAS+QT charge,
+// and gravity (stationary drop with zero shifts).
 inline bool anyPieceHasLegalMove(const uint16_t afterRows[das::BOARD_ROWS], int gravity,
                                  das::InputSpeed inputSpeed = das::InputSpeed::Hz10) noexcept {
   if ((afterRows[0] & 0x078U) == 0U) {
@@ -80,6 +187,23 @@ inline bool anyPieceHasLegalMove(const uint16_t afterRows[das::BOARD_ROWS], int 
   const das::Board20 b = das::Board20::fromRows(afterRows);
   for (int p = 0; p < das::NUM_PIECES; ++p) {
     if (das::hasAnyLegalMove(b, p, gravity, inputSpeed)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+inline bool anyPieceHasLegalMoveForMode(const uint16_t afterRows[das::BOARD_ROWS], int gravity,
+                                        int startDas, PilotInputMode mode) noexcept {
+  if (!isDasQtMode(mode)) {
+    return anyPieceHasLegalMove(afterRows, gravity, toPeriodicInputSpeed(mode));
+  }
+  if ((afterRows[0] & 0x078U) == 0U) {
+    return true;
+  }
+  const das::Board20 b = das::Board20::fromRows(afterRows);
+  for (int p = 0; p < das::NUM_PIECES; ++p) {
+    if (hasAnyLegalMoveDasQt(b, p, gravity, startDas)) {
       return true;
     }
   }
@@ -302,6 +426,7 @@ struct GameState {
   das::Rng policyRng{1ULL};
   das::Board20 board = das::Board20::empty();
   int curPiece = 0;
+  int dasCharge = das::DAS_MAX_CHARGE;
   int lines = 0;
   int level = 18;
   int startLines = 0;
@@ -311,6 +436,10 @@ struct GameState {
   int doubles = 0;
   int triples = 0;
   int tetrises = 0;
+  int qtMoves = 0;
+  int lowDasMoves = 0;
+  int wallChargeMoves = 0;
+  int incomingDasSum = 0;
   bool done = false;
   bool toppedOut = false;
   bool hitLineCap = false;
@@ -321,8 +450,8 @@ struct GameState {
 
   void reset(int maxLines, bool useLineCap, int startLevel, bool fixedLevelMode, int baseLines,
              float seedFrac, int seedMaxH, int targetWell, int seedWellMin, int seedWellMax,
-             float poolFrac, const std::vector<StartPoolEntry> &startPool,
-             das::InputSpeed inputSpeed, bool forceVanilla) noexcept {
+             float poolFrac, const std::vector<StartPoolEntry> &startPool, PilotInputMode inputMode,
+             bool forceVanilla, int initDasCharge = das::DAS_MAX_CHARGE) noexcept {
     done = false;
     toppedOut = false;
     hitLineCap = false;
@@ -332,6 +461,11 @@ struct GameState {
     doubles = 0;
     triples = 0;
     tetrises = 0;
+    qtMoves = 0;
+    lowDasMoves = 0;
+    wallChargeMoves = 0;
+    incomingDasSum = 0;
+    dasCharge = std::clamp(initDasCharge, 0, das::DAS_MAX_CHARGE);
     std::memset(tetrisWellCol, 0, sizeof(tetrisWellCol));
     std::memset(cleanWellCol, 0, sizeof(cleanWellCol));
     cands.clear();
@@ -347,7 +481,8 @@ struct GameState {
             (e.prevPiece == 0xFFU)
                 ? rng.sampleOpeningPiece(das::RngMode::Nes)
                 : rng.sampleNextPiece(das::RngMode::Nes, static_cast<int>(e.prevPiece));
-        if (das::hasAnyLegalMove(candBoard, candPiece, das::getGravity20(candLv), inputSpeed)) {
+        if (hasAnyLegalMoveForMode(candBoard, candPiece, das::getGravity20(candLv), dasCharge,
+                                   inputMode)) {
           board = candBoard;
           lines = e.lines;
           level = candLv;
@@ -411,17 +546,28 @@ struct SelfPlayEnv {
   int seedWellMax = -1;
   float offTargetTetMult = 1.0F;
   float poolFrac = 0.0F;
-  das::InputSpeed inputSpeed = das::InputSpeed::Hz10;
+  PilotInputMode inputMode = PilotInputMode::Hz10;
+  int initDasCharge = das::DAS_MAX_CHARGE;
+  mutable das::DasRtMoveTables::SpawnMoveBatchScratch dasScratch;
   std::vector<StartPoolEntry> startPool;
   std::vector<GameState> games;
 
   SelfPlayEnv(int nGames, int maxL, bool lineCap, int maxP, int startLv, bool fixedLv, int baseL,
-              float sFrac, int sMaxH, int tWell, float offTetMult, das::InputSpeed speed,
+              float sFrac, int sMaxH, int tWell, float offTetMult, PilotInputMode mode,
               uint64_t seed)
       : numGames(nGames), maxLines(maxL), useLineCap(lineCap), maxPieces(maxP),
         startLevel(startLv), fixedLevelMode(fixedLv), baseLines(baseL), seedFrac(sFrac),
-        seedMaxH(sMaxH), targetWell(tWell), offTargetTetMult(offTetMult), inputSpeed(speed),
+        seedMaxH(sMaxH), targetWell(tWell), offTargetTetMult(offTetMult), inputMode(mode),
         games(static_cast<size_t>(std::max(0, nGames))) {
+    if (isDasQtMode(inputMode)) {
+      if (fixedLevelMode) {
+        (void)getDasQtTables(das::getGravity20(startLevel));
+      } else {
+        (void)getDasQtTables(das::GRAVITY_L18);
+        (void)getDasQtTables(das::GRAVITY_L19);
+        (void)getDasQtTables(das::GRAVITY_L29);
+      }
+    }
     for (auto &gs : games) {
       gs.cands.reserve(das::MAX_PLACEMENTS);
     }
@@ -443,11 +589,529 @@ struct SelfPlayEnv {
       seedGameRngs(g, seed);
       games[static_cast<size_t>(g)].reset(maxLines, useLineCap, startLevel, fixedLevelMode,
                                           baseLines, seedFrac, seedMaxH, targetWell, seedWellMin,
-                                          seedWellMax, poolFrac, startPool, inputSpeed,
-                                          forceVanilla);
+                                          seedWellMax, poolFrac, startPool, inputMode, forceVanilla,
+                                          initDasCharge);
     }
   }
 };
+
+inline int envExpandImpl(SelfPlayEnv *env, int max_cands, int32_t *out_offsets, uint16_t *out_rows,
+                         uint8_t *out_piece, int32_t *out_lines, int32_t *out_level,
+                         float *out_reward, uint8_t *out_terminal, uint8_t *out_hit_line_cap,
+                         uint8_t *out_das_opt, uint8_t *out_flags_opt) noexcept {
+  const bool dasMode = isDasQtMode(env->inputMode);
+  const das::InputSpeed periodicSpeed =
+      dasMode ? das::InputSpeed::Hz10 : toPeriodicInputSpeed(env->inputMode);
+  const bool applyWellDiscount = (env->targetWell >= 0) && (env->offTargetTetMult < 1.0F);
+  das::PlacementList pl;
+  das::DasMoveList ml;
+  int total = 0;
+  out_offsets[0] = 0;
+
+  auto emitCand = [&](GameState &gs, int candIdx, int outIdx, int rot, int x, int y,
+                      uint8_t dasAfter, uint8_t moveFlags) noexcept {
+    auto &ce = gs.cands[static_cast<size_t>(candIdx)];
+    ce.lc = das::applyPlacement20(gs.board, gs.curPiece, rot, x, y, ce.afterRows);
+    ce.nextLines = gs.lines + static_cast<int32_t>(ce.lc);
+    ce.nextLevel =
+        env->fixedLevelMode
+            ? env->startLevel
+            : das::getLevelAfterLineClears20(gs.level, env->baseLines + gs.lines,
+                                             static_cast<int>(ce.lc));
+    ce.rawReward = static_cast<float>(das::nesRawScore(static_cast<int>(ce.lc), ce.nextLevel));
+    ce.trainReward = ce.rawReward;
+    const int tetColInt = (ce.lc == 4U) ? (x + 2) : -1;
+    ce.tetCol = (tetColInt >= 0 && tetColInt < das::BOARD_WIDTH)
+                    ? static_cast<uint8_t>(tetColInt)
+                    : 0xFFU;
+    if (applyWellDiscount && ce.lc == 4U && tetColInt != env->targetWell) {
+      ce.trainReward = ce.rawReward * env->offTargetTetMult;
+    }
+    ce.piece = static_cast<uint8_t>(gs.curPiece);
+    ce.dasAfter = dasAfter;
+    ce.moveFlags = moveFlags;
+    ce.hitLineCap = (env->useLineCap && ce.nextLines >= env->maxLines) ? 1U : 0U;
+    if (ce.hitLineCap != 0U) {
+      ce.terminal = 1U;
+    } else {
+      const int nextGrav = das::getGravity20(ce.nextLevel);
+      ce.terminal =
+          anyPieceHasLegalMoveForMode(ce.afterRows, nextGrav, static_cast<int>(ce.dasAfter),
+                                      env->inputMode)
+              ? 0U
+              : 1U;
+    }
+
+    std::memcpy(out_rows + static_cast<size_t>(outIdx) * das::BOARD_ROWS, ce.afterRows,
+                das::BOARD_ROWS * sizeof(uint16_t));
+    out_piece[outIdx] = ce.piece;
+    out_lines[outIdx] = ce.nextLines;
+    out_level[outIdx] = ce.nextLevel;
+    out_reward[outIdx] = ce.trainReward;
+    out_terminal[outIdx] = ce.terminal;
+    out_hit_line_cap[outIdx] = ce.hitLineCap;
+    if (out_das_opt != nullptr) {
+      out_das_opt[outIdx] = ce.dasAfter;
+    }
+    if (out_flags_opt != nullptr) {
+      out_flags_opt[outIdx] = ce.moveFlags;
+    }
+  };
+
+  for (int g = 0; g < env->numGames; ++g) {
+    auto &gs = env->games[static_cast<size_t>(g)];
+    gs.cands.clear();
+    if (gs.done) {
+      out_offsets[g + 1] = total;
+      continue;
+    }
+
+    const int grav = das::getGravity20(gs.level);
+    if (dasMode) {
+      const das::DasStartState sp = das::DasStartState::spawn(gs.curPiece, gs.dasCharge);
+      getDasQtTables(grav).searchMoves(gs.board, gs.curPiece, sp, ml);
+      if (ml.count == 0 || ml.count > max_cands - total) {
+        return -1;
+      }
+      gs.cands.resize(static_cast<size_t>(ml.count));
+      for (int i = 0; i < ml.count; ++i) {
+        const das::DasLockMove &m = ml.data[i];
+        emitCand(gs, i, total + i, static_cast<int>(m.rot), static_cast<int>(m.x),
+                 static_cast<int>(m.y), m.dasChargeAfter, m.flags);
+      }
+      total += ml.count;
+    } else {
+      const das::TuckSetupInfo tucks = das::computeTuckSetupInfo(gs.board);
+      das::findPlacements(gs.board, tucks, gs.curPiece, grav, pl, periodicSpeed);
+      if (pl.count == 0 || pl.count > max_cands - total) {
+        return -1;
+      }
+      gs.cands.resize(static_cast<size_t>(pl.count));
+      for (int i = 0; i < pl.count; ++i) {
+        const das::CompactPlacement &p = pl.data[i];
+        emitCand(gs, i, total + i, static_cast<int>(p.rot), static_cast<int>(p.x),
+                 static_cast<int>(p.y), static_cast<uint8_t>(das::DAS_MAX_CHARGE), 0U);
+      }
+      total += pl.count;
+    }
+    out_offsets[g + 1] = total;
+  }
+
+  return total;
+}
+
+inline int envStepImpl(SelfPlayEnv *env, int num_games, const int32_t *chosen_local_idx,
+                       int auto_reset, EpisodeSummary *out_summaries,
+                       EpisodeDasStats *out_das_stats_opt) noexcept {
+  if (num_games != env->numGames) {
+    return -1;
+  }
+  for (int g = 0; g < env->numGames; ++g) {
+    const auto &gs = env->games[static_cast<size_t>(g)];
+    if (gs.done) {
+      continue;
+    }
+    const int cidx = chosen_local_idx[g];
+    if (cidx < 0 || cidx >= static_cast<int>(gs.cands.size())) {
+      return -1;
+    }
+  }
+
+  int numDone = 0;
+  for (int g = 0; g < env->numGames; ++g) {
+    auto &gs = env->games[static_cast<size_t>(g)];
+    if (gs.done) {
+      continue;
+    }
+
+    const auto ce = gs.cands[static_cast<size_t>(chosen_local_idx[g])];
+    gs.cands.clear();
+
+    if (ce.lc == 4U && ce.tetCol < das::BOARD_WIDTH) {
+      gs.tetrisWellCol[ce.tetCol] += 1;
+    }
+    if (gs.board.numHoles == 0U) {
+      const int wcol = findUniqueDeepWellCol(gs.board, 2);
+      if (wcol >= 0) {
+        gs.cleanWellCol[wcol] += 1;
+      }
+    }
+
+    gs.incomingDasSum += gs.dasCharge;
+    if ((ce.moveFlags & das::MOVE_FLAG_QUICKTAP) != 0U) {
+      gs.qtMoves += 1;
+    }
+    if (ce.dasAfter < static_cast<uint8_t>(das::DAS_FULL_THRESHOLD)) {
+      gs.lowDasMoves += 1;
+    }
+    if ((ce.moveFlags & das::MOVE_FLAG_WALL_CHARGE) != 0U) {
+      gs.wallChargeMoves += 1;
+    }
+
+    gs.board = das::Board20::fromRows(ce.afterRows);
+    gs.lines = ce.nextLines;
+    gs.level = ce.nextLevel;
+    gs.dasCharge = static_cast<int>(ce.dasAfter);
+    gs.score += static_cast<int>(ce.rawReward);
+    gs.pieces += 1;
+    if (ce.lc == 1U) {
+      gs.singles += 1;
+    } else if (ce.lc == 2U) {
+      gs.doubles += 1;
+    } else if (ce.lc == 3U) {
+      gs.triples += 1;
+    } else if (ce.lc == 4U) {
+      gs.tetrises += 1;
+    }
+
+    if (ce.hitLineCap != 0U) {
+      gs.done = true;
+      gs.hitLineCap = true;
+    } else {
+      const int nextPiece = gs.rng.sampleNextPiece(das::RngMode::Nes, gs.curPiece);
+      const int nextGrav = das::getGravity20(gs.level);
+      gs.curPiece = nextPiece;
+      if (!hasAnyLegalMoveForMode(gs.board, nextPiece, nextGrav, gs.dasCharge, env->inputMode)) {
+        gs.done = true;
+        gs.toppedOut = true;
+      } else if (gs.pieces >= env->maxPieces) {
+        gs.done = true;
+        gs.toppedOut = false;
+      }
+    }
+
+    if (gs.done) {
+      const int doneIdx = numDone++;
+      EpisodeSummary &sum = out_summaries[doneIdx];
+      sum.gameIdx = g;
+      sum.score = gs.score;
+      sum.lines = gs.lines;
+      sum.pieces = gs.pieces;
+      sum.singles = gs.singles;
+      sum.doubles = gs.doubles;
+      sum.triples = gs.triples;
+      sum.tetrises = gs.tetrises;
+      sum.startLines = gs.startLines;
+      sum.toppedOut = gs.toppedOut ? 1U : 0U;
+      sum.hitLineCap = gs.hitLineCap ? 1U : 0U;
+      sum.wasSeeded = gs.wasSeeded ? 1U : 0U;
+      sum.nextPiece = gs.hitLineCap ? 0xFFU : static_cast<uint8_t>(gs.curPiece);
+      std::memcpy(sum.tetrisWellCol, gs.tetrisWellCol, sizeof(sum.tetrisWellCol));
+      std::memcpy(sum.cleanWellCol, gs.cleanWellCol, sizeof(sum.cleanWellCol));
+
+      if (out_das_stats_opt != nullptr) {
+        EpisodeDasStats &ds = out_das_stats_opt[doneIdx];
+        ds.gameIdx = g;
+        ds.qtMoves = gs.qtMoves;
+        ds.lowDasMoves = gs.lowDasMoves;
+        ds.wallChargeMoves = gs.wallChargeMoves;
+        ds.incomingDasSum = gs.incomingDasSum;
+      }
+
+      if (auto_reset != 0) {
+        gs.reset(env->maxLines, env->useLineCap, env->startLevel, env->fixedLevelMode,
+                 env->baseLines, env->seedFrac, env->seedMaxH, env->targetWell, env->seedWellMin,
+                 env->seedWellMax, env->poolFrac, env->startPool, env->inputMode, false,
+                 env->initDasCharge);
+      }
+    }
+  }
+
+  return numDone;
+}
+
+inline int envExpand2PlyImpl(const SelfPlayEnv *env, int num_pairs, const int32_t *pair_game_idx,
+                             const int32_t *pair_cand_idx, int max_cands2,
+                             int32_t *out_slot_offsets, uint16_t *out_rows2, uint8_t *out_piece2,
+                             int32_t *out_lines2, int32_t *out_level2, float *out_reward2,
+                             uint8_t *out_terminal2, uint8_t *out_hit_cap2,
+                             uint8_t *out_das2_opt) noexcept {
+  const bool dasMode = isDasQtMode(env->inputMode);
+  const das::InputSpeed periodicSpeed =
+      dasMode ? das::InputSpeed::Hz10 : toPeriodicInputSpeed(env->inputMode);
+  const bool applyWellDiscount = (env->targetWell >= 0) && (env->offTargetTetMult < 1.0F);
+  das::PlacementList pl2;
+  das::DasMoveList pieceMoves[das::NUM_PIECES];
+  int total2 = 0;
+
+  auto emitChild2 = [&](const CandEntry &ce1, const das::Board20 &b1, int nextP, int idx2, int rot,
+                        int x, int y, uint8_t dasAfter2) noexcept {
+    uint16_t rows2[das::BOARD_ROWS];
+    const uint8_t lc2 = das::applyPlacement20(b1, nextP, rot, x, y, rows2);
+    const int32_t lines2 = ce1.nextLines + static_cast<int32_t>(lc2);
+    const int32_t level2 =
+        env->fixedLevelMode
+            ? env->startLevel
+            : das::getLevelAfterLineClears20(ce1.nextLevel, env->baseLines + ce1.nextLines,
+                                             static_cast<int>(lc2));
+    float reward2 = static_cast<float>(das::nesRawScore(static_cast<int>(lc2), level2));
+    if (applyWellDiscount && lc2 == 4U) {
+      const int tetCol2 = x + 2;
+      if (tetCol2 != env->targetWell) {
+        reward2 *= env->offTargetTetMult;
+      }
+    }
+    const uint8_t hitCap2 = (env->useLineCap && lines2 >= env->maxLines) ? 1U : 0U;
+    const uint8_t term2 =
+        (hitCap2 != 0U)
+            ? 1U
+            : (anyPieceHasLegalMoveForMode(rows2, das::getGravity20(level2),
+                                           static_cast<int>(dasAfter2), env->inputMode)
+                   ? 0U
+                   : 1U);
+
+    std::memcpy(out_rows2 + static_cast<size_t>(idx2) * das::BOARD_ROWS, rows2,
+                das::BOARD_ROWS * sizeof(uint16_t));
+    out_piece2[idx2] = static_cast<uint8_t>(nextP);
+    out_lines2[idx2] = lines2;
+    out_level2[idx2] = level2;
+    out_reward2[idx2] = reward2;
+    out_terminal2[idx2] = term2;
+    out_hit_cap2[idx2] = hitCap2;
+    if (out_das2_opt != nullptr) {
+      out_das2_opt[idx2] = dasAfter2;
+    }
+  };
+
+  for (int pIdx = 0; pIdx < num_pairs; ++pIdx) {
+    const int g = pair_game_idx[pIdx];
+    const int cidx = pair_cand_idx[pIdx];
+    if (g < 0 || g >= env->numGames) {
+      return -1;
+    }
+    const auto &gs = env->games[static_cast<size_t>(g)];
+    if (gs.done || cidx < 0 || cidx >= static_cast<int>(gs.cands.size())) {
+      return -1;
+    }
+    const auto &ce1 = gs.cands[static_cast<size_t>(cidx)];
+    if (ce1.terminal != 0U) {
+      return -1;
+    }
+
+    const das::Board20 b1 = das::Board20::fromRows(ce1.afterRows);
+    const int grav1 = das::getGravity20(ce1.nextLevel);
+
+    if (dasMode) {
+      const int startDas1 = static_cast<int>(ce1.dasAfter);
+      getDasQtTables(grav1).searchSpawnMovesAllPiecesMultiDas(b1, &startDas1, 1, pieceMoves,
+                                                              env->dasScratch);
+      for (int nextP = 0; nextP < das::NUM_PIECES; ++nextP) {
+        out_slot_offsets[pIdx * das::NUM_PIECES + nextP] = total2;
+        const das::DasMoveList &ml2 = pieceMoves[nextP];
+        if (ml2.count == 0) {
+          continue;
+        }
+        if (ml2.count > max_cands2 - total2) {
+          return -1;
+        }
+        for (int j = 0; j < ml2.count; ++j) {
+          const das::DasLockMove &m2 = ml2.data[j];
+          emitChild2(ce1, b1, nextP, total2 + j, static_cast<int>(m2.rot), static_cast<int>(m2.x),
+                     static_cast<int>(m2.y), m2.dasChargeAfter);
+        }
+        total2 += ml2.count;
+      }
+    } else {
+      const das::TuckSetupInfo tucks1 = das::computeTuckSetupInfo(b1);
+      for (int nextP = 0; nextP < das::NUM_PIECES; ++nextP) {
+        out_slot_offsets[pIdx * das::NUM_PIECES + nextP] = total2;
+        das::findPlacements(b1, tucks1, nextP, grav1, pl2, periodicSpeed);
+        if (pl2.count == 0) {
+          continue;
+        }
+        if (pl2.count > max_cands2 - total2) {
+          return -1;
+        }
+        for (int j = 0; j < pl2.count; ++j) {
+          const das::CompactPlacement &p2 = pl2.data[j];
+          emitChild2(ce1, b1, nextP, total2 + j, static_cast<int>(p2.rot), static_cast<int>(p2.x),
+                     static_cast<int>(p2.y), static_cast<uint8_t>(das::DAS_MAX_CHARGE));
+        }
+        total2 += pl2.count;
+      }
+    }
+  }
+
+  out_slot_offsets[num_pairs * das::NUM_PIECES] = total2;
+  return total2;
+}
+
+inline int expandBoardsAll7Impl(int num_parents, const uint16_t *in_rows, const int32_t *in_lines,
+                                const int32_t *in_level, const uint8_t *in_das_opt, int max_lines,
+                                int start_level, int fixed_level, int base_lines,
+                                PilotInputMode mode, bool lineCap, int max_cands_out,
+                                int32_t *out_slot_offsets, uint16_t *out_rows, uint8_t *out_piece,
+                                int32_t *out_lines, int32_t *out_level, float *out_reward,
+                                uint8_t *out_terminal, uint8_t *out_hit_cap,
+                                uint8_t *out_das_opt) {
+  const bool fixedMode = (fixed_level != 0);
+  const bool dasMode = isDasQtMode(mode);
+  const das::InputSpeed periodicSpeed =
+      dasMode ? das::InputSpeed::Hz10 : toPeriodicInputSpeed(mode);
+  das::PlacementList pl;
+  thread_local das::DasRtMoveTables::SpawnMoveBatchScratch dasScratch;
+  das::DasMoveList pieceMoves[das::NUM_PIECES];
+  int totalOut = 0;
+
+  auto emitChild = [&](const das::Board20 &b, int32_t curLines, int32_t curLevel, int nextP,
+                       int idx, int rot, int x, int y, uint8_t dasAfter) noexcept {
+    uint16_t childRows[das::BOARD_ROWS];
+    const uint8_t lc = das::applyPlacement20(b, nextP, rot, x, y, childRows);
+    const int32_t childLines = curLines + static_cast<int32_t>(lc);
+    const int32_t childLevel =
+        fixedMode ? start_level
+                  : das::getLevelAfterLineClears20(curLevel, base_lines + curLines,
+                                                   static_cast<int>(lc));
+    const float reward = static_cast<float>(das::nesRawScore(static_cast<int>(lc), childLevel));
+    const uint8_t hitCap = (lineCap && childLines >= max_lines) ? 1U : 0U;
+    const uint8_t term =
+        (hitCap != 0U)
+            ? 1U
+            : (anyPieceHasLegalMoveForMode(childRows, das::getGravity20(childLevel),
+                                           static_cast<int>(dasAfter), mode)
+                   ? 0U
+                   : 1U);
+
+    std::memcpy(out_rows + static_cast<size_t>(idx) * das::BOARD_ROWS, childRows,
+                das::BOARD_ROWS * sizeof(uint16_t));
+    out_piece[idx] = static_cast<uint8_t>(nextP);
+    out_lines[idx] = childLines;
+    out_level[idx] = childLevel;
+    out_reward[idx] = reward;
+    out_terminal[idx] = term;
+    out_hit_cap[idx] = hitCap;
+    if (out_das_opt != nullptr) {
+      out_das_opt[idx] = dasAfter;
+    }
+  };
+
+  for (int pIdx = 0; pIdx < num_parents; ++pIdx) {
+    const int32_t curLines = in_lines[pIdx];
+    const int32_t curLevel = in_level[pIdx];
+    if (curLines < 0 || (lineCap && curLines >= max_lines) || curLevel < 0) {
+      return -1;
+    }
+    const uint16_t *parentRows = in_rows + static_cast<size_t>(pIdx) * das::BOARD_ROWS;
+    const das::Board20 b = das::Board20::fromRows(parentRows);
+    const int grav = das::getGravity20(curLevel);
+
+    if (in_das_opt != nullptr && static_cast<int>(in_das_opt[pIdx]) > das::DAS_MAX_CHARGE) {
+      return -1;
+    }
+
+    if (dasMode) {
+      const int startDas = static_cast<int>(in_das_opt[pIdx]);
+      getDasQtTables(grav).searchSpawnMovesAllPiecesMultiDas(b, &startDas, 1, pieceMoves,
+                                                             dasScratch);
+      for (int nextP = 0; nextP < das::NUM_PIECES; ++nextP) {
+        out_slot_offsets[pIdx * das::NUM_PIECES + nextP] = totalOut;
+        const das::DasMoveList &ml = pieceMoves[nextP];
+        if (ml.count == 0) {
+          continue;
+        }
+        if (ml.count > max_cands_out - totalOut) {
+          return -1;
+        }
+        for (int j = 0; j < ml.count; ++j) {
+          const das::DasLockMove &m = ml.data[j];
+          emitChild(b, curLines, curLevel, nextP, totalOut + j, static_cast<int>(m.rot),
+                    static_cast<int>(m.x), static_cast<int>(m.y), m.dasChargeAfter);
+        }
+        totalOut += ml.count;
+      }
+    } else {
+      const das::TuckSetupInfo tucks = das::computeTuckSetupInfo(b);
+      for (int nextP = 0; nextP < das::NUM_PIECES; ++nextP) {
+        out_slot_offsets[pIdx * das::NUM_PIECES + nextP] = totalOut;
+        das::findPlacements(b, tucks, nextP, grav, pl, periodicSpeed);
+        if (pl.count == 0) {
+          continue;
+        }
+        if (pl.count > max_cands_out - totalOut) {
+          return -1;
+        }
+        for (int j = 0; j < pl.count; ++j) {
+          const das::CompactPlacement &cp = pl.data[j];
+          emitChild(b, curLines, curLevel, nextP, totalOut + j, static_cast<int>(cp.rot),
+                    static_cast<int>(cp.x), static_cast<int>(cp.y),
+                    static_cast<uint8_t>(das::DAS_MAX_CHARGE));
+        }
+        totalOut += pl.count;
+      }
+    }
+  }
+
+  out_slot_offsets[num_parents * das::NUM_PIECES] = totalOut;
+  return totalOut;
+}
+
+inline int dedupBoardsImpl(int n, const uint16_t *rows, const int32_t *lines, const int32_t *level,
+                           const uint8_t *das_opt, int32_t *out_unique_idx,
+                           int32_t *out_inverse_map) {
+  static_assert(sizeof(size_t) >= 8U, "dedupBoardsImpl requires 64-bit size_t");
+  static_assert(das::BOARD_ROWS * sizeof(uint16_t) == 5U * sizeof(uint64_t),
+                "hashOne assumes 20 uint16_t rows == 5 uint64_t words");
+  size_t cap = 16U;
+  const size_t need = static_cast<size_t>(n) * 2U;
+  while (cap < need) {
+    cap <<= 1U;
+  }
+  const size_t mask = cap - 1U;
+  std::vector<int32_t> table(cap, -1);
+  int numUnique = 0;
+
+  auto mix64 = [](uint64_t x) noexcept -> uint64_t {
+    x += 0x9E3779B97F4A7C15ULL;
+    x = (x ^ (x >> 30U)) * 0xBF58476D1CE4E5B9ULL;
+    x = (x ^ (x >> 27U)) * 0x94D049BB133111EBULL;
+    return x ^ (x >> 31U);
+  };
+
+  auto hashOne = [&](int i) noexcept -> uint64_t {
+    const uint16_t *r = rows + static_cast<size_t>(i) * das::BOARD_ROWS;
+    uint64_t h = (static_cast<uint64_t>(static_cast<uint32_t>(lines[i])) << 32U)
+                 ^ static_cast<uint64_t>(static_cast<uint32_t>(level[i]));
+    h = mix64(h);
+    if (das_opt != nullptr) {
+      h = mix64(h ^ static_cast<uint64_t>(das_opt[i]));
+    }
+    for (int w = 0; w < 5; ++w) {
+      uint64_t word = 0ULL;
+      std::memcpy(&word, r + w * 4, sizeof(uint64_t));
+      h = mix64(h ^ word);
+    }
+    return h;
+  };
+
+  for (int i = 0; i < n; ++i) {
+    const uint16_t *ri = rows + static_cast<size_t>(i) * das::BOARD_ROWS;
+    const int32_t li = lines[i];
+    const int32_t lvi = level[i];
+    const uint8_t di = (das_opt != nullptr) ? das_opt[i] : 0U;
+    size_t slot = static_cast<size_t>(hashOne(i)) & mask;
+    while (true) {
+      const int32_t u = table[slot];
+      if (u < 0) {
+        const int32_t newU = numUnique++;
+        table[slot] = newU;
+        out_unique_idx[newU] = i;
+        out_inverse_map[i] = newU;
+        break;
+      }
+      const int32_t refIdx = out_unique_idx[u];
+      if (lines[refIdx] == li && level[refIdx] == lvi
+          && (das_opt == nullptr || das_opt[refIdx] == di)
+          && std::memcmp(rows + static_cast<size_t>(refIdx) * das::BOARD_ROWS, ri,
+                         das::BOARD_ROWS * sizeof(uint16_t))
+                 == 0) {
+        out_inverse_map[i] = u;
+        break;
+      }
+      slot = (slot + 1U) & mask;
+    }
+  }
+  return numUnique;
+}
 
 } // namespace tr_pilot
 
@@ -457,8 +1121,8 @@ void *tr_env_create_v3(int num_games, int max_lines, int max_pieces, int start_l
                        int fixed_level_mode, int base_lines, float seed_frac, int seed_max_h,
                        int target_well, float off_target_tet_mult, int input_speed_code,
                        int use_line_cap, uint64_t seed) noexcept {
-  das::InputSpeed speed = das::InputSpeed::Hz10;
-  if (!tr_pilot::parseInputSpeedCode(input_speed_code, speed)
+  tr_pilot::PilotInputMode mode = tr_pilot::PilotInputMode::Hz10;
+  if (!tr_pilot::parsePilotInputMode(input_speed_code, mode)
       || (use_line_cap != 0 && use_line_cap != 1)) {
     return nullptr;
   }
@@ -481,7 +1145,7 @@ void *tr_env_create_v3(int num_games, int max_lines, int max_pieces, int start_l
   try {
     return new tr_pilot::SelfPlayEnv(num_games, max_lines, lineCap, max_pieces, start_level,
                                      fixed_level_mode != 0, base_lines, seed_frac, seed_max_h,
-                                     target_well, off_target_tet_mult, speed, seed);
+                                     target_well, off_target_tet_mult, mode, seed);
   } catch (...) {
     return nullptr;
   }
@@ -634,6 +1298,11 @@ int tr_env_reset_from_boards(void *handle, int num_games, uint64_t seed, const u
       gs.doubles = 0;
       gs.triples = 0;
       gs.tetrises = 0;
+      gs.qtMoves = 0;
+      gs.lowDasMoves = 0;
+      gs.wallChargeMoves = 0;
+      gs.incomingDasSum = 0;
+      gs.dasCharge = env->initDasCharge;
       std::memset(gs.tetrisWellCol, 0, sizeof(gs.tetrisWellCol));
       std::memset(gs.cleanWellCol, 0, sizeof(gs.cleanWellCol));
       gs.cands.clear();
@@ -646,8 +1315,8 @@ int tr_env_reset_from_boards(void *handle, int num_games, uint64_t seed, const u
       gs.curPiece = (in_prev_piece[g] == 0xFFU)
                         ? gs.rng.sampleOpeningPiece(das::RngMode::Nes)
                         : gs.rng.sampleNextPiece(das::RngMode::Nes, static_cast<int>(in_prev_piece[g]));
-      if (!das::hasAnyLegalMove(gs.board, gs.curPiece, das::getGravity20(gs.level),
-                                env->inputSpeed)) {
+      if (!tr_pilot::hasAnyLegalMoveForMode(gs.board, gs.curPiece, das::getGravity20(gs.level),
+                                            gs.dasCharge, env->inputMode)) {
         gs.done = true;
         gs.toppedOut = true;
         tr_pilot::EpisodeSummary &sum = out_immediate_summaries[numImmediateDone++];
@@ -692,6 +1361,37 @@ int tr_env_set_seed_well_range(void *handle, int min_col, int max_col) noexcept 
   return 0;
 }
 
+// Sets starting DAS charge [0..16] applied on subsequent resets (ignored in periodic modes).
+int tr_env_set_init_das(void *handle, int init_das) noexcept {
+  if (handle == nullptr || init_das < 0 || init_das > das::DAS_MAX_CHARGE) {
+    return -1;
+  }
+  auto *env = static_cast<tr_pilot::SelfPlayEnv *>(handle);
+  env->initDasCharge = init_das;
+  return 0;
+}
+
+// Writes each game's current pre-move dasCharge in [0..16] (emits 0 for done games).
+int tr_env_get_das_charge(void *handle, int num_games, uint8_t *out_das) noexcept {
+  if (handle == nullptr || out_das == nullptr) {
+    return -1;
+  }
+  try {
+    const auto *env = static_cast<const tr_pilot::SelfPlayEnv *>(handle);
+    if (num_games != env->numGames) {
+      return -1;
+    }
+    for (int g = 0; g < num_games; ++g) {
+      const auto &gs = env->games[static_cast<size_t>(g)];
+      out_das[g] =
+          gs.done ? 0U : static_cast<uint8_t>(std::clamp(gs.dasCharge, 0, das::DAS_MAX_CHARGE));
+    }
+    return 0;
+  } catch (...) {
+    return -1;
+  }
+}
+
 int tr_env_reset_all(void *handle, uint64_t seed, int force_vanilla) noexcept {
   if (handle == nullptr) {
     return -1;
@@ -705,7 +1405,7 @@ int tr_env_reset_all(void *handle, uint64_t seed, int force_vanilla) noexcept {
   }
 }
 
-// Expands legal NNB placements for all active (not-done) games under env->inputSpeed.
+// Expands legal NNB placements for all active (not-done) games under env->inputMode.
 // out_reward emits training reward (equal to raw NES points unless target_well >= 0 and
 // off_target_tet_mult < 1.0 is active on a Tetris in a non-target column).
 int tr_env_expand(void *handle, int max_cands, int32_t *out_offsets, uint16_t *out_rows,
@@ -718,78 +1418,34 @@ int tr_env_expand(void *handle, int max_cands, int32_t *out_offsets, uint16_t *o
   }
   try {
     auto *env = static_cast<tr_pilot::SelfPlayEnv *>(handle);
-    das::PlacementList pl;
-    int total = 0;
-    out_offsets[0] = 0;
-
-    const bool applyWellDiscount = (env->targetWell >= 0) && (env->offTargetTetMult < 1.0F);
-
-    for (int g = 0; g < env->numGames; ++g) {
-      auto &gs = env->games[static_cast<size_t>(g)];
-      gs.cands.clear();
-      if (gs.done) {
-        out_offsets[g + 1] = total;
-        continue;
-      }
-
-      const int grav = das::getGravity20(gs.level);
-      const das::TuckSetupInfo tucks = das::computeTuckSetupInfo(gs.board);
-      das::findPlacements(gs.board, tucks, gs.curPiece, grav, pl, env->inputSpeed);
-      if (pl.count == 0) {
-        return -1;
-      }
-
-      if (pl.count > max_cands - total) {
-        return -1;
-      }
-
-      gs.cands.resize(static_cast<size_t>(pl.count));
-      for (int i = 0; i < pl.count; ++i) {
-        const das::CompactPlacement &p = pl.data[i];
-        auto &ce = gs.cands[static_cast<size_t>(i)];
-        ce.lc = das::applyPlacement20(gs.board, gs.curPiece, p.rot, p.x, p.y, ce.afterRows);
-        ce.nextLines = gs.lines + static_cast<int32_t>(ce.lc);
-        ce.nextLevel =
-            env->fixedLevelMode
-                ? env->startLevel
-                : das::getLevelAfterLineClears20(gs.level, env->baseLines + gs.lines,
-                                                 static_cast<int>(ce.lc));
-        ce.rawReward = static_cast<float>(das::nesRawScore(static_cast<int>(ce.lc), ce.nextLevel));
-        ce.trainReward = ce.rawReward;
-        // Only vertical I (piece 0, rot 1) clears 4 lines; its exact column is always p.x + 2.
-        const int tetColInt = (ce.lc == 4U) ? (static_cast<int>(p.x) + 2) : -1;
-        ce.tetCol = (tetColInt >= 0 && tetColInt < das::BOARD_WIDTH)
-                        ? static_cast<uint8_t>(tetColInt)
-                        : 0xFFU;
-        if (applyWellDiscount && ce.lc == 4U && tetColInt != env->targetWell) {
-          ce.trainReward = ce.rawReward * env->offTargetTetMult;
-        }
-        ce.piece = static_cast<uint8_t>(gs.curPiece);
-        ce.hitLineCap = (env->useLineCap && ce.nextLines >= env->maxLines) ? 1U : 0U;
-        if (ce.hitLineCap != 0U) {
-          ce.terminal = 1U;
-        } else {
-          const int nextGrav = das::getGravity20(ce.nextLevel);
-          ce.terminal =
-              tr_pilot::anyPieceHasLegalMove(ce.afterRows, nextGrav, env->inputSpeed) ? 0U : 1U;
-        }
-
-        const int idx = total + i;
-        std::memcpy(out_rows + static_cast<size_t>(idx) * das::BOARD_ROWS, ce.afterRows,
-                    das::BOARD_ROWS * sizeof(uint16_t));
-        out_piece[idx] = ce.piece;
-        out_lines[idx] = ce.nextLines;
-        out_level[idx] = ce.nextLevel;
-        out_reward[idx] = ce.trainReward;
-        out_terminal[idx] = ce.terminal;
-        out_hit_line_cap[idx] = ce.hitLineCap;
-      }
-
-      total += pl.count;
-      out_offsets[g + 1] = total;
+    if (tr_pilot::isDasQtMode(env->inputMode)) {
+      return -1; // DAS+QT environments must use tr_env_expand_das to receive exact out_das.
     }
+    return tr_pilot::envExpandImpl(env, max_cands, out_offsets, out_rows, out_piece, out_lines,
+                                   out_level, out_reward, out_terminal, out_hit_line_cap, nullptr,
+                                   nullptr);
+  } catch (...) {
+    return -1;
+  }
+}
 
-    return total;
+// DAS-aware expansion emitting exact ending DAS charge (out_das, required) and optional
+// move provenance flags (out_flags, nullable).
+int tr_env_expand_das(void *handle, int max_cands, int32_t *out_offsets, uint16_t *out_rows,
+                      uint8_t *out_piece, int32_t *out_lines, int32_t *out_level, float *out_reward,
+                      uint8_t *out_terminal, uint8_t *out_hit_line_cap, uint8_t *out_das,
+                      uint8_t *out_flags) noexcept {
+  if (handle == nullptr || max_cands < 0 || out_offsets == nullptr || out_rows == nullptr
+      || out_piece == nullptr || out_lines == nullptr || out_level == nullptr
+      || out_reward == nullptr || out_terminal == nullptr || out_hit_line_cap == nullptr
+      || out_das == nullptr) {
+    return -1;
+  }
+  try {
+    auto *env = static_cast<tr_pilot::SelfPlayEnv *>(handle);
+    return tr_pilot::envExpandImpl(env, max_cands, out_offsets, out_rows, out_piece, out_lines,
+                                   out_level, out_reward, out_terminal, out_hit_line_cap, out_das,
+                                   out_flags);
   } catch (...) {
     return -1;
   }
@@ -900,111 +1556,26 @@ int tr_env_select_boltzmann(void *handle, int num_games, int num_cands, const in
 }
 
 // Applies chosen local candidate index per active game, advances NES RNG, checks termination,
-// writes completed EpisodeSummaries (always authentic raw NES score), and optionally auto-resets.
-int tr_env_step(void *handle, int num_games, const int32_t *chosen_local_idx, int auto_reset,
-                tr_pilot::EpisodeSummary *out_summaries) noexcept {
+// writes completed EpisodeSummaries (always authentic raw NES score) + optional EpisodeDasStats,
+// and optionally auto-resets.
+int tr_env_step_ex(void *handle, int num_games, const int32_t *chosen_local_idx, int auto_reset,
+                   tr_pilot::EpisodeSummary *out_summaries,
+                   tr_pilot::EpisodeDasStats *out_das_stats) noexcept {
   if (handle == nullptr || chosen_local_idx == nullptr || out_summaries == nullptr) {
     return -1;
   }
   try {
     auto *env = static_cast<tr_pilot::SelfPlayEnv *>(handle);
-    if (num_games != env->numGames) {
-      return -1;
-    }
-
-    for (int g = 0; g < env->numGames; ++g) {
-      const auto &gs = env->games[static_cast<size_t>(g)];
-      if (gs.done) {
-        continue;
-      }
-      const int cidx = chosen_local_idx[g];
-      if (cidx < 0 || cidx >= static_cast<int>(gs.cands.size())) {
-        return -1;
-      }
-    }
-
-    int numDone = 0;
-
-    for (int g = 0; g < env->numGames; ++g) {
-      auto &gs = env->games[static_cast<size_t>(g)];
-      if (gs.done) {
-        continue;
-      }
-
-      const auto ce = gs.cands[static_cast<size_t>(chosen_local_idx[g])];
-      gs.cands.clear();
-
-      if (ce.lc == 4U && ce.tetCol < das::BOARD_WIDTH) {
-        gs.tetrisWellCol[ce.tetCol] += 1;
-      }
-      if (gs.board.numHoles == 0U) {
-        const int wcol = tr_pilot::findUniqueDeepWellCol(gs.board, 2);
-        if (wcol >= 0) {
-          gs.cleanWellCol[wcol] += 1;
-        }
-      }
-
-      gs.board = das::Board20::fromRows(ce.afterRows);
-      gs.lines = ce.nextLines;
-      gs.level = ce.nextLevel;
-      gs.score += static_cast<int>(ce.rawReward);
-      gs.pieces += 1;
-      if (ce.lc == 1U) {
-        gs.singles += 1;
-      } else if (ce.lc == 2U) {
-        gs.doubles += 1;
-      } else if (ce.lc == 3U) {
-        gs.triples += 1;
-      } else if (ce.lc == 4U) {
-        gs.tetrises += 1;
-      }
-
-      if (ce.hitLineCap != 0U) {
-        gs.done = true;
-        gs.hitLineCap = true;
-      } else {
-        const int nextPiece = gs.rng.sampleNextPiece(das::RngMode::Nes, gs.curPiece);
-        const int nextGrav = das::getGravity20(gs.level);
-        gs.curPiece = nextPiece;
-        if (!das::hasAnyLegalMove(gs.board, nextPiece, nextGrav, env->inputSpeed)) {
-          gs.done = true;
-          gs.toppedOut = true;
-        } else if (gs.pieces >= env->maxPieces) {
-          gs.done = true;
-          gs.toppedOut = false;
-        }
-      }
-
-      if (gs.done) {
-        tr_pilot::EpisodeSummary &sum = out_summaries[numDone++];
-        sum.gameIdx = g;
-        sum.score = gs.score;
-        sum.lines = gs.lines;
-        sum.pieces = gs.pieces;
-        sum.singles = gs.singles;
-        sum.doubles = gs.doubles;
-        sum.triples = gs.triples;
-        sum.tetrises = gs.tetrises;
-        sum.startLines = gs.startLines;
-        sum.toppedOut = gs.toppedOut ? 1U : 0U;
-        sum.hitLineCap = gs.hitLineCap ? 1U : 0U;
-        sum.wasSeeded = gs.wasSeeded ? 1U : 0U;
-        sum.nextPiece = gs.hitLineCap ? 0xFFU : static_cast<uint8_t>(gs.curPiece);
-        std::memcpy(sum.tetrisWellCol, gs.tetrisWellCol, sizeof(sum.tetrisWellCol));
-        std::memcpy(sum.cleanWellCol, gs.cleanWellCol, sizeof(sum.cleanWellCol));
-
-        if (auto_reset != 0) {
-          gs.reset(env->maxLines, env->useLineCap, env->startLevel, env->fixedLevelMode,
-                   env->baseLines, env->seedFrac, env->seedMaxH, env->targetWell, env->seedWellMin,
-                   env->seedWellMax, env->poolFrac, env->startPool, env->inputSpeed, false);
-        }
-      }
-    }
-
-    return numDone;
+    return tr_pilot::envStepImpl(env, num_games, chosen_local_idx, auto_reset, out_summaries,
+                                 out_das_stats);
   } catch (...) {
     return -1;
   }
+}
+
+int tr_env_step(void *handle, int num_games, const int32_t *chosen_local_idx, int auto_reset,
+                tr_pilot::EpisodeSummary *out_summaries) noexcept {
+  return tr_env_step_ex(handle, num_games, chosen_local_idx, auto_reset, out_summaries, nullptr);
 }
 
 // Writes per-game current board maxHeight (0..20) and numHoles for active games (0 if done).
@@ -1036,8 +1607,8 @@ int tr_env_get_board_stats(void *handle, int num_games, uint8_t *out_max_h,
 }
 
 // Expands all 7 possible next pieces for each selected non-terminal ply-1 candidate pair
-// (pair_game_idx[p], pair_cand_idx[p]). Computes TuckSetupInfo once per ply-1 board and writes
-// contiguous ply-2 candidates with out_slot_offsets of length (num_pairs * 7 + 1).
+// (pair_game_idx[p], pair_cand_idx[p]), emitting contiguous ply-2 candidates with
+// out_slot_offsets of length (num_pairs * 7 + 1).
 int tr_env_expand_2ply(void *handle, int num_pairs, const int32_t *pair_game_idx,
                        const int32_t *pair_cand_idx, int max_cands2, int32_t *out_slot_offsets,
                        uint16_t *out_rows2, uint8_t *out_piece2, int32_t *out_lines2,
@@ -1059,80 +1630,45 @@ int tr_env_expand_2ply(void *handle, int num_pairs, const int32_t *pair_game_idx
   }
   try {
     const auto *env = static_cast<const tr_pilot::SelfPlayEnv *>(handle);
-    const bool applyWellDiscount = (env->targetWell >= 0) && (env->offTargetTetMult < 1.0F);
-    das::PlacementList pl2;
-    int total2 = 0;
-
-    for (int pIdx = 0; pIdx < num_pairs; ++pIdx) {
-      const int g = pair_game_idx[pIdx];
-      const int cidx = pair_cand_idx[pIdx];
-      if (g < 0 || g >= env->numGames) {
-        return -1;
-      }
-      const auto &gs = env->games[static_cast<size_t>(g)];
-      if (gs.done || cidx < 0 || cidx >= static_cast<int>(gs.cands.size())) {
-        return -1;
-      }
-      const auto &ce1 = gs.cands[static_cast<size_t>(cidx)];
-      if (ce1.terminal != 0U) {
-        return -1;
-      }
-
-      const das::Board20 b1 = das::Board20::fromRows(ce1.afterRows);
-      const das::TuckSetupInfo tucks1 = das::computeTuckSetupInfo(b1);
-      const int grav1 = das::getGravity20(ce1.nextLevel);
-
-      for (int nextP = 0; nextP < das::NUM_PIECES; ++nextP) {
-        out_slot_offsets[pIdx * das::NUM_PIECES + nextP] = total2;
-        das::findPlacements(b1, tucks1, nextP, grav1, pl2, env->inputSpeed);
-        if (pl2.count == 0) {
-          continue; // Spawn top-out for nextP -> empty slot (exact 0.0 continuation)
-        }
-        if (pl2.count > max_cands2 - total2) {
-          return -1;
-        }
-        for (int j = 0; j < pl2.count; ++j) {
-          const das::CompactPlacement &p2 = pl2.data[j];
-          uint16_t rows2[das::BOARD_ROWS];
-          const uint8_t lc2 = das::applyPlacement20(b1, nextP, p2.rot, p2.x, p2.y, rows2);
-          const int32_t lines2 = ce1.nextLines + static_cast<int32_t>(lc2);
-          const int32_t level2 =
-              env->fixedLevelMode
-                  ? env->startLevel
-                  : das::getLevelAfterLineClears20(ce1.nextLevel, env->baseLines + ce1.nextLines,
-                                                   static_cast<int>(lc2));
-          float reward2 = static_cast<float>(das::nesRawScore(static_cast<int>(lc2), level2));
-          if (applyWellDiscount && lc2 == 4U) {
-            const int tetCol2 = static_cast<int>(p2.x) + 2;
-            if (tetCol2 != env->targetWell) {
-              reward2 *= env->offTargetTetMult;
-            }
-          }
-          const uint8_t hitCap2 = (env->useLineCap && lines2 >= env->maxLines) ? 1U : 0U;
-          const uint8_t term2 =
-              (hitCap2 != 0U)
-                  ? 1U
-                  : (tr_pilot::anyPieceHasLegalMove(rows2, das::getGravity20(level2),
-                                                    env->inputSpeed)
-                         ? 0U
-                         : 1U);
-
-          const int idx2 = total2 + j;
-          std::memcpy(out_rows2 + static_cast<size_t>(idx2) * das::BOARD_ROWS, rows2,
-                      das::BOARD_ROWS * sizeof(uint16_t));
-          out_piece2[idx2] = static_cast<uint8_t>(nextP);
-          out_lines2[idx2] = lines2;
-          out_level2[idx2] = level2;
-          out_reward2[idx2] = reward2;
-          out_terminal2[idx2] = term2;
-          out_hit_cap2[idx2] = hitCap2;
-        }
-        total2 += pl2.count;
-      }
+    if (tr_pilot::isDasQtMode(env->inputMode)) {
+      return -1; // DAS+QT environments must use tr_env_expand_2ply_das to receive exact out_das2.
     }
+    return tr_pilot::envExpand2PlyImpl(env, num_pairs, pair_game_idx, pair_cand_idx, max_cands2,
+                                       out_slot_offsets, out_rows2, out_piece2, out_lines2,
+                                       out_level2, out_reward2, out_terminal2, out_hit_cap2,
+                                       nullptr);
+  } catch (...) {
+    return -1;
+  }
+}
 
-    out_slot_offsets[num_pairs * das::NUM_PIECES] = total2;
-    return total2;
+// DAS-aware 2-ply expansion using each ply-1 candidate's exact dasAfter and emitting out_das2.
+int tr_env_expand_2ply_das(void *handle, int num_pairs, const int32_t *pair_game_idx,
+                           const int32_t *pair_cand_idx, int max_cands2, int32_t *out_slot_offsets,
+                           uint16_t *out_rows2, uint8_t *out_piece2, int32_t *out_lines2,
+                           int32_t *out_level2, float *out_reward2, uint8_t *out_terminal2,
+                           uint8_t *out_hit_cap2, uint8_t *out_das2) noexcept {
+  if (handle == nullptr || num_pairs < 0
+      || num_pairs > (std::numeric_limits<int>::max() / das::NUM_PIECES) || max_cands2 < 0
+      || out_slot_offsets == nullptr) {
+    return -1;
+  }
+  if (num_pairs == 0) {
+    out_slot_offsets[0] = 0;
+    return 0;
+  }
+  if (pair_game_idx == nullptr || pair_cand_idx == nullptr || out_rows2 == nullptr
+      || out_piece2 == nullptr || out_lines2 == nullptr || out_level2 == nullptr
+      || out_reward2 == nullptr || out_terminal2 == nullptr || out_hit_cap2 == nullptr
+      || out_das2 == nullptr) {
+    return -1;
+  }
+  try {
+    const auto *env = static_cast<const tr_pilot::SelfPlayEnv *>(handle);
+    return tr_pilot::envExpand2PlyImpl(env, num_pairs, pair_game_idx, pair_cand_idx, max_cands2,
+                                       out_slot_offsets, out_rows2, out_piece2, out_lines2,
+                                       out_level2, out_reward2, out_terminal2, out_hit_cap2,
+                                       out_das2);
   } catch (...) {
     return -1;
   }
@@ -1201,9 +1737,8 @@ int tr_env_reduce_2ply(int num_pairs, const uint8_t *pair_prev_piece, const floa
   }
 }
 
-// Expands all 7 possible next pieces for an arbitrary batch of non-terminal parent boards.
-// Used for arbitrary-depth (2-ply, 3-ply, 4-ply) runtime expectimax search; writes contiguous
-// children with out_slot_offsets of length (num_parents * 7 + 1).
+// Expands all 7 possible next pieces for an arbitrary batch of non-terminal parent boards
+// (periodic tap speeds only; DAS+QT requires tr_expand_boards_all7_das with explicit in_das/out_das).
 int tr_expand_boards_all7_ex2(int num_parents, const uint16_t *in_rows, const int32_t *in_lines,
                               const int32_t *in_level, int max_lines, int start_level,
                               int fixed_level, int base_lines, int input_speed_code,
@@ -1211,8 +1746,8 @@ int tr_expand_boards_all7_ex2(int num_parents, const uint16_t *in_rows, const in
                               uint16_t *out_rows, uint8_t *out_piece, int32_t *out_lines,
                               int32_t *out_level, float *out_reward, uint8_t *out_terminal,
                               uint8_t *out_hit_cap) noexcept {
-  das::InputSpeed speed = das::InputSpeed::Hz10;
-  if (!tr_pilot::parseInputSpeedCode(input_speed_code, speed)
+  tr_pilot::PilotInputMode mode = tr_pilot::PilotInputMode::Hz10;
+  if (!tr_pilot::parsePilotInputMode(input_speed_code, mode) || tr_pilot::isDasQtMode(mode)
       || (use_line_cap != 0 && use_line_cap != 1)) {
     return -1;
   }
@@ -1239,64 +1774,59 @@ int tr_expand_boards_all7_ex2(int num_parents, const uint16_t *in_rows, const in
     return -1;
   }
   try {
-    const bool fixedMode = (fixed_level != 0);
-    das::PlacementList pl;
-    int totalOut = 0;
+    return tr_pilot::expandBoardsAll7Impl(num_parents, in_rows, in_lines, in_level, nullptr,
+                                          max_lines, start_level, fixed_level, base_lines, mode,
+                                          lineCap, max_cands_out, out_slot_offsets, out_rows,
+                                          out_piece, out_lines, out_level, out_reward, out_terminal,
+                                          out_hit_cap, nullptr);
+  } catch (...) {
+    return -1;
+  }
+}
 
-    for (int pIdx = 0; pIdx < num_parents; ++pIdx) {
-      const int32_t curLines = in_lines[pIdx];
-      const int32_t curLevel = in_level[pIdx];
-      if (curLines < 0 || (lineCap && curLines >= max_lines) || curLevel < 0) {
-        return -1;
-      }
-      const uint16_t *parentRows = in_rows + static_cast<size_t>(pIdx) * das::BOARD_ROWS;
-      const das::Board20 b = das::Board20::fromRows(parentRows);
-      const das::TuckSetupInfo tucks = das::computeTuckSetupInfo(b);
-      const int grav = das::getGravity20(curLevel);
-
-      for (int nextP = 0; nextP < das::NUM_PIECES; ++nextP) {
-        out_slot_offsets[pIdx * das::NUM_PIECES + nextP] = totalOut;
-        das::findPlacements(b, tucks, nextP, grav, pl, speed);
-        if (pl.count == 0) {
-          continue; // Spawn top-out -> empty slot (exact 0.0 continuation)
-        }
-        if (pl.count > max_cands_out - totalOut) {
-          return -1;
-        }
-        for (int j = 0; j < pl.count; ++j) {
-          const das::CompactPlacement &cp = pl.data[j];
-          uint16_t childRows[das::BOARD_ROWS];
-          const uint8_t lc = das::applyPlacement20(b, nextP, cp.rot, cp.x, cp.y, childRows);
-          const int32_t childLines = curLines + static_cast<int32_t>(lc);
-          const int32_t childLevel =
-              fixedMode ? start_level
-                        : das::getLevelAfterLineClears20(curLevel, base_lines + curLines,
-                                                         static_cast<int>(lc));
-          const float reward = static_cast<float>(das::nesRawScore(static_cast<int>(lc), childLevel));
-          const uint8_t hitCap = (lineCap && childLines >= max_lines) ? 1U : 0U;
-          const uint8_t term =
-              (hitCap != 0U)
-                  ? 1U
-                  : (tr_pilot::anyPieceHasLegalMove(childRows, das::getGravity20(childLevel), speed)
-                         ? 0U
-                         : 1U);
-
-          const int idx = totalOut + j;
-          std::memcpy(out_rows + static_cast<size_t>(idx) * das::BOARD_ROWS, childRows,
-                      das::BOARD_ROWS * sizeof(uint16_t));
-          out_piece[idx] = static_cast<uint8_t>(nextP);
-          out_lines[idx] = childLines;
-          out_level[idx] = childLevel;
-          out_reward[idx] = reward;
-          out_terminal[idx] = term;
-          out_hit_cap[idx] = hitCap;
-        }
-        totalOut += pl.count;
-      }
-    }
-
-    out_slot_offsets[num_parents * das::NUM_PIECES] = totalOut;
-    return totalOut;
+// DAS-aware arbitrary-depth expansion supporting all input modes (including DAS+QT).
+int tr_expand_boards_all7_das(int num_parents, const uint16_t *in_rows, const int32_t *in_lines,
+                              const int32_t *in_level, const uint8_t *in_das, int max_lines,
+                              int start_level, int fixed_level, int base_lines,
+                              int input_speed_code, int use_line_cap, int max_cands_out,
+                              int32_t *out_slot_offsets, uint16_t *out_rows, uint8_t *out_piece,
+                              int32_t *out_lines, int32_t *out_level, float *out_reward,
+                              uint8_t *out_terminal, uint8_t *out_hit_cap,
+                              uint8_t *out_das) noexcept {
+  tr_pilot::PilotInputMode mode = tr_pilot::PilotInputMode::Hz10;
+  if (!tr_pilot::parsePilotInputMode(input_speed_code, mode)
+      || (use_line_cap != 0 && use_line_cap != 1)) {
+    return -1;
+  }
+  const bool lineCap = (use_line_cap != 0);
+  if (lineCap ? (max_lines <= 0) : (max_lines != 0)) {
+    return -1;
+  }
+  if (!lineCap && base_lines != 0) {
+    return -1;
+  }
+  if (num_parents < 0 || num_parents > (std::numeric_limits<int>::max() / das::NUM_PIECES)
+      || max_cands_out < 0 || out_slot_offsets == nullptr
+      || !tr_pilot::isSupportedStartLevel(start_level)
+      || !tr_pilot::isValidBaseLines(start_level, fixed_level != 0, base_lines)) {
+    return -1;
+  }
+  if (num_parents == 0) {
+    out_slot_offsets[0] = 0;
+    return 0;
+  }
+  if (in_rows == nullptr || in_lines == nullptr || in_level == nullptr || in_das == nullptr
+      || out_rows == nullptr || out_piece == nullptr || out_lines == nullptr || out_level == nullptr
+      || out_reward == nullptr || out_terminal == nullptr || out_hit_cap == nullptr
+      || out_das == nullptr) {
+    return -1;
+  }
+  try {
+    return tr_pilot::expandBoardsAll7Impl(num_parents, in_rows, in_lines, in_level, in_das,
+                                          max_lines, start_level, fixed_level, base_lines, mode,
+                                          lineCap, max_cands_out, out_slot_offsets, out_rows,
+                                          out_piece, out_lines, out_level, out_reward, out_terminal,
+                                          out_hit_cap, out_das);
   } catch (...) {
     return -1;
   }
@@ -1330,9 +1860,6 @@ int tr_expand_boards_all7(int num_parents, const uint16_t *in_rows, const int32_
 // to its unique slot out_inverse_map[i] in 0..numUnique-1. Returns numUnique (or -1 on error).
 int tr_dedup_boards(int n, const uint16_t *rows, const int32_t *lines, const int32_t *level,
                     int32_t *out_unique_idx, int32_t *out_inverse_map) noexcept {
-  static_assert(sizeof(size_t) >= 8U, "tr_dedup_boards requires 64-bit size_t");
-  static_assert(das::BOARD_ROWS * sizeof(uint16_t) == 5U * sizeof(uint64_t),
-                "hashOne assumes 20 uint16_t rows == 5 uint64_t words");
   if (n < 0) {
     return -1;
   }
@@ -1344,61 +1871,29 @@ int tr_dedup_boards(int n, const uint16_t *rows, const int32_t *lines, const int
     return -1;
   }
   try {
-    size_t cap = 16U;
-    const size_t need = static_cast<size_t>(n) * 2U;
-    while (cap < need) {
-      cap <<= 1U;
-    }
-    const size_t mask = cap - 1U;
-    std::vector<int32_t> table(cap, -1); // stores unique slot id u in 0..numUnique-1
-    int numUnique = 0;
+    return tr_pilot::dedupBoardsImpl(n, rows, lines, level, nullptr, out_unique_idx,
+                                     out_inverse_map);
+  } catch (...) {
+    return -1;
+  }
+}
 
-    auto mix64 = [](uint64_t x) noexcept -> uint64_t {
-      x += 0x9E3779B97F4A7C15ULL;
-      x = (x ^ (x >> 30U)) * 0xBF58476D1CE4E5B9ULL;
-      x = (x ^ (x >> 27U)) * 0x94D049BB133111EBULL;
-      return x ^ (x >> 31U);
-    };
-
-    auto hashOne = [&](int i) noexcept -> uint64_t {
-      const uint16_t *r = rows + static_cast<size_t>(i) * das::BOARD_ROWS;
-      uint64_t h = (static_cast<uint64_t>(static_cast<uint32_t>(lines[i])) << 32U)
-                   ^ static_cast<uint64_t>(static_cast<uint32_t>(level[i]));
-      h = mix64(h);
-      for (int w = 0; w < 5; ++w) {
-        uint64_t word = 0ULL;
-        std::memcpy(&word, r + w * 4, sizeof(uint64_t));
-        h = mix64(h ^ word);
-      }
-      return h;
-    };
-
-    for (int i = 0; i < n; ++i) {
-      const uint16_t *ri = rows + static_cast<size_t>(i) * das::BOARD_ROWS;
-      const int32_t li = lines[i];
-      const int32_t lvi = level[i];
-      size_t slot = static_cast<size_t>(hashOne(i)) & mask;
-      while (true) {
-        const int32_t u = table[slot];
-        if (u < 0) {
-          const int32_t newU = numUnique++;
-          table[slot] = newU;
-          out_unique_idx[newU] = i;
-          out_inverse_map[i] = newU;
-          break;
-        }
-        const int32_t refIdx = out_unique_idx[u];
-        if (lines[refIdx] == li && level[refIdx] == lvi
-            && std::memcmp(rows + static_cast<size_t>(refIdx) * das::BOARD_ROWS, ri,
-                           das::BOARD_ROWS * sizeof(uint16_t))
-                   == 0) {
-          out_inverse_map[i] = u;
-          break;
-        }
-        slot = (slot + 1U) & mask;
-      }
-    }
-    return numUnique;
+// Exact bit-identical deduplication over (rows[20], lines, level, das) for DAS+QT N-ply inference.
+int tr_dedup_boards_das(int n, const uint16_t *rows, const int32_t *lines, const int32_t *level,
+                        const uint8_t *das, int32_t *out_unique_idx,
+                        int32_t *out_inverse_map) noexcept {
+  if (n < 0) {
+    return -1;
+  }
+  if (n == 0) {
+    return 0;
+  }
+  if (rows == nullptr || lines == nullptr || level == nullptr || das == nullptr
+      || out_unique_idx == nullptr || out_inverse_map == nullptr) {
+    return -1;
+  }
+  try {
+    return tr_pilot::dedupBoardsImpl(n, rows, lines, level, das, out_unique_idx, out_inverse_map);
   } catch (...) {
     return -1;
   }

@@ -360,6 +360,12 @@ def validate_init_ckpt(ck: dict[str, Any], args: argparse.Namespace, *, seam_max
     got_vm = ck.get("value_mode", "prev_piece")
     if got_vm != args.value_mode:
         raise ValueError(f"Init checkpoint value_mode={got_vm!r} != expected {args.value_mode!r}")
+    if (
+        str(ck.get("input_speed", "10hz")) == "das_qt"
+        or bool(ck.get("use_das_globals", False))
+        or int(ck.get("global_dim") or tp.BASE_GLOBAL_DIM) != tp.BASE_GLOBAL_DIM
+    ):
+        raise ValueError("Init checkpoint uses DAS+QT globals, unsupported by distill_2ply.py")
     checks = [
         ("model_size", args.model_size),
         ("max_lines", args.max_lines),

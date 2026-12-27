@@ -186,10 +186,17 @@ def validate_init_ckpt_payload(
     raw_ck_bl = ckpt.get("base_lines", 0)
     if raw_ck_bl is None:
         raise ValueError(f"[{arm_name}] Init checkpoint {ckpt_path} has invalid base_lines=None")
+    exp_use_das = args.input_speed == "das_qt"
+    exp_global_dim = tp.DAS_GLOBAL_DIM if exp_use_das else tp.BASE_GLOBAL_DIM
+    raw_ck_gd = ckpt.get("global_dim", tp.BASE_GLOBAL_DIM)
+    if raw_ck_gd is None:
+        raise ValueError(f"[{arm_name}] Init checkpoint {ckpt_path} has invalid global_dim=None")
     checks: list[tuple[str, Any, Any]] = [
         ("model_size", args.model_size, ckpt.get("model_size")),
         ("value_mode", args.value_mode, ckpt_vm),
         ("input_speed", args.input_speed, str(ckpt.get("input_speed", "10hz"))),
+        ("use_das_globals", exp_use_das, bool(ckpt.get("use_das_globals", False))),
+        ("global_dim", exp_global_dim, int(raw_ck_gd)),
         ("stationary", bool(args.stationary), bool(ckpt.get("stationary", False))),
     ]
     if not (allow_cross and warm_hl_scale > 0.0):
@@ -522,6 +529,7 @@ class ArmRunner:
         self.arm_lr_min = min(float(args.lr_min), self.arm_lr)
         self.phase2_seed_frac = float(getattr(args, "phase2_seed_frac", 0.0))
         self.use_bf16 = bool(args.bf16)
+        self.use_das = args.input_speed == "das_qt"
         self.init_ckpt_path = init_ckpt_path.resolve() if init_ckpt_path is not None else None
         raw_pool_npz = str(getattr(args, "start_pool_npz", "")).strip()
         self.start_pool_path = Path(raw_pool_npz).expanduser().resolve() if raw_pool_npz else None
@@ -550,6 +558,7 @@ class ArmRunner:
             stationary=bool(args.stationary),
             hl_v_min=args.hl_v_min,
             hl_v_max=args.hl_v_max,
+            use_das_globals=self.use_das,
         ).to(device)
         if self.init_ckpt_path is not None:
             self._load_init_weights(self.init_ckpt_path, preloaded=init_ckpt_data)
@@ -600,7 +609,7 @@ class ArmRunner:
                 f"{self.start_pool_path} (pool_frac={self.start_pool_frac:.2f})",
                 flush=True,
             )
-        self.replay = tp.ReplayBuffer(args.replay_capacity)
+        self.replay = tp.ReplayBuffer(args.replay_capacity, store_das=self.use_das)
         self.pending = tp.PendingEpisodeQueue()
         self.base_temp_mults = tp.make_temp_schedule(args.num_games, args.temp_profile)
         self.burst_tracker = OrganicBurstTracker(
@@ -621,6 +630,9 @@ class ArmRunner:
         self.ep_piece = np.empty((args.num_games, args.max_pieces), dtype=np.uint8)
         self.ep_lines = np.empty((args.num_games, args.max_pieces), dtype=np.int32)
         self.ep_level = np.empty((args.num_games, args.max_pieces), dtype=np.int32)
+        self.ep_das: np.ndarray | None = (
+            np.empty((args.num_games, args.max_pieces), dtype=np.uint8) if self.use_das else None
+        )
         self.ep_reward = np.empty((args.num_games, args.max_pieces), dtype=np.float32)
         self.ep_terminal = np.empty((args.num_games, args.max_pieces), dtype=np.uint8)
         self.ep_regret = np.empty((args.num_games, args.max_pieces), dtype=np.float32)
@@ -878,12 +890,16 @@ class ArmRunner:
                         self.env.lines[pick_d],
                         self.env.level[pick_d],
                         np.zeros(k_dead, dtype=np.float32),
+                        das=self.env.das[pick_d] if self.use_das else None,
                     )
                     self.dead_cand_added += k_dead
         self.ep_rows[self.game_indices, self.ep_len] = self.env.rows[g_cand_idx]
         self.ep_piece[self.game_indices, self.ep_len] = self.env.piece[g_cand_idx]
         self.ep_lines[self.game_indices, self.ep_len] = self.env.lines[g_cand_idx]
         self.ep_level[self.game_indices, self.ep_len] = self.env.level[g_cand_idx]
+        if self.use_das:
+            assert self.ep_das is not None
+            self.ep_das[self.game_indices, self.ep_len] = self.env.das[g_cand_idx]
         self.ep_reward[self.game_indices, self.ep_len] = self.env.reward[g_cand_idx] * np.float32(
             1.0 / self.score_unit
         )
@@ -911,6 +927,7 @@ class ArmRunner:
                         hit_cap,
                         topped,
                         next_piece_last=next_p_last,
+                        das=self.ep_das[g, :t_len].copy() if (self.use_das and self.ep_das is not None) else None,
                     )
                 self.ep_len[g] = 0
                 self.burst_tracker.reset_slot(g)
@@ -999,6 +1016,8 @@ class ArmRunner:
             "value_mode": self.args.value_mode,
             "search_mode": self.args.search_mode,
             "input_speed": self.args.input_speed,
+            "use_das_globals": self.use_das,
+            "global_dim": int(self.model.global_dim),
             "stationary": bool(self.args.stationary),
             "phase2_seed_frac": self.phase2_seed_frac,
             "seed_well_range": self.args.seed_well_range,
@@ -1251,9 +1270,11 @@ def print_leaderboard(
                 )
     else:
         end_hdr = "Cap%" if stationary else "Surv%"
+        has_das = bool(recs and "qt_move_pct" in recs[0]["ema"])
+        das_hdr = f" {'QT%':>5} {'WC%':>5} {'LowD%':>6} {'AvgD':>5}" if has_das else ""
         print(
             f"{'Arm':<8} {'Ph':>2} {'Opt':>6} {'Games':>7} {'OnlineMean':>10} {'EmaMean':>10} "
-            f"{'EmaMed':>9} {'Lines':>6} {end_hdr:>6} {'S/D/T/Tet%':<14} {'TetWell':<18} {'CleanWellCnt':>12}",
+            f"{'EmaMed':>9} {'Lines':>6} {end_hdr:>6} {'S/D/T/Tet%':<14} {'TetWell':<18} {'CleanWellCnt':>12}{das_hdr}",
             flush=True,
         )
         for r in recs:
@@ -1266,10 +1287,16 @@ def print_leaderboard(
                 f"{em['single_pct']:.0f}/{em['double_pct']:.0f}/"
                 f"{em['triple_pct']:.0f}/{em['trt_pct']:.0f}"
             )
+            das_col = (
+                f" {em['qt_move_pct']:>4.1f}% {em['wall_charge_pct']:>4.1f}% "
+                f"{em['low_das_pct']:>5.1f}% {em['mean_incoming_das']:>5.2f}"
+                if has_das
+                else ""
+            )
             print(
                 f"{r['arm']:<8} {r['phase']:>2} {r['opt_steps']:>6,} {r['sp_games']:>7,} "
                 f"{on['mean_score']:>10,.0f} {em['mean_score']:>10,.0f} {em['median_score']:>9,.0f} "
-                f"{em['mean_lines']:>6.1f} {end_val:>5.1f}% {sdtt:<14} {tw:<18} {cw:>12,}",
+                f"{em['mean_lines']:>6.1f} {end_val:>5.1f}% {sdtt:<14} {tw:<18} {cw:>12,}{das_col}",
                 flush=True,
             )
     print("", flush=True)
@@ -1291,10 +1318,12 @@ def _build_paired_summary(
     leader_vec = score_vecs[leader]
 
     end_hdr = "Cap%" if stationary else "Surv%"
+    show_das = any("qt_move_pct" in r for r in results)
+    das_hdr = f" {'QT%':>5} {'WC%':>5} {'LowD%':>6} {'AvgD':>5}" if show_das else ""
     print(f"\n=== {header} ===", flush=True)
     print(
         f"{'Rank':<4} {'Arm':<8} {'Ckpt (Ph/Opt)':<21} {'Mean ± SE':>17} {'Median':>9} {'Max':>8} "
-        f"{'Lines':>6} {end_hdr:>6} {'TRT%':>5} {'vs Leader (paired)':>20} {'TetWell':<18}",
+        f"{'Lines':>6} {end_hdr:>6} {'TRT%':>5} {'vs Leader (paired)':>20} {'TetWell':<18}{das_hdr}",
         flush=True,
     )
     paired_vs_leader: dict[str, dict[str, float]] = {}
@@ -1309,11 +1338,19 @@ def _build_paired_summary(
         tw = top_well_str(r["tetris_well_hist"], r["target_well"])
         ckpt_tag = f"{r['ckpt_used']}(p{r['ckpt_phase']}@{r['ckpt_opt_steps']})"
         end_val = r["piece_cap_pct"] if stationary else r["surv_pct"]
+        das_str = ""
+        if show_das:
+            das_str = (
+                f" {float(r.get('qt_move_pct', 0.0)):>4.1f}%"
+                f" {float(r.get('wall_charge_pct', 0.0)):>4.1f}%"
+                f" {float(r.get('low_das_pct', 0.0)):>5.1f}%"
+                f" {float(r.get('mean_incoming_das', 0.0)):>5.2f}"
+            )
         print(
             f"#{rank:<3} {r['arm']:<8} {ckpt_tag:<21} "
             f"{r[rank_key]:>8,.0f} ± {r[se_key]:<6,.0f} {r[med_key]:>9,.0f} "
             f"{r[max_key]:>8,.0f} {r['mean_lines']:>6.1f} {end_val:>5.1f}% {r['trt_pct']:>4.1f}% "
-            f"{vs_str:>20} {tw:<18}",
+            f"{vs_str:>20} {tw:<18}{das_str}",
             flush=True,
         )
 
@@ -1365,6 +1402,7 @@ def run_final_paired_shootout(
             stationary=bool(args.stationary),
             hl_v_min=args.hl_v_min,
             hl_v_max=args.hl_v_max,
+            use_das_globals=arm.use_das,
         ).to(arm.device)
         eval_model.load_state_dict(ckpt["ema_state_dict"] if use_ema else ckpt["state_dict"])
         eval_model.eval()
@@ -1487,6 +1525,7 @@ def run_final_paired_shootout(
             "max_lines": int(args.max_lines),
             "value_mode": args.value_mode,
             "input_speed": args.input_speed,
+            "use_das_globals": bool(args.input_speed == "das_qt"),
             "stationary": bool(args.stationary),
             "ply2_top_k": int(args.ply2_top_k),
             "ply2_gap_thresh": float(args.ply2_gap_thresh),
@@ -1692,6 +1731,8 @@ def validate_multi_args(args: argparse.Namespace) -> tuple[list[tuple[str, int]]
         raise ValueError(f"Invalid --input-speed {args.input_speed!r}")
     tp.validate_base_lines(args.start_level, bool(args.fixed_level), int(args.base_lines))
     seam_raw = str(args.seam_ckpt).strip()
+    if seam_raw and args.input_speed == "das_qt":
+        raise ValueError("--input-speed das_qt is mutually exclusive with --seam-ckpt")
     if args.stationary:
         if not args.fixed_level:
             raise ValueError("--stationary requires --fixed-level (cannot combine with --no-fixed-level)")
@@ -1856,6 +1897,10 @@ def main() -> None:
         seam_eval = tp.SeamPayoutEvaluator(
             seam_path, fe, device, max_batch=args.max_infer_batch, use_bf16=bool(args.bf16)
         )
+        if seam_eval.input_speed != args.input_speed:
+            raise ValueError(
+                f"--seam-ckpt input_speed={seam_eval.input_speed!r} != --input-speed={args.input_speed!r}"
+            )
         seam_eval.validate_caller_max_lines(args.max_lines)
         seam_max_teq = seam_eval.seam_max_teq_in_units(tp.score_unit_for_level(args.start_level))
 
@@ -1957,10 +2002,11 @@ def main() -> None:
             dummy_l = np.zeros(256, dtype=np.int32)
             dummy_lv = np.full(256, args.start_level, dtype=np.int32)
             dummy_p = np.zeros(256, dtype=np.uint8)
+            dummy_d = np.full(256, tp.DAS_MAX_CHARGE, dtype=np.uint8) if arms[0].use_das else None
             _ = tp.infer_values(
                 arms[0].model, fe, dummy_r, dummy_p, dummy_l, dummy_lv, args.max_lines, device, 256,
                 bool(args.bf16), value_mode=args.value_mode, rem_horizon=arms[0].rem_horizon,
-                stationary=bool(args.stationary),
+                stationary=bool(args.stationary), das_u8=dummy_d,
             )
             if device.type == "mps":
                 torch.mps.synchronize()

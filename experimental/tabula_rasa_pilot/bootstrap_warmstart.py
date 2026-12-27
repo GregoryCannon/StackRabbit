@@ -153,6 +153,14 @@ def load_and_validate_teacher_ckpt(
     t_start_level = int(ckpt["start_level"])
     t_fixed_level = bool(ckpt["fixed_level"])
     t_value_mode = str(ckpt.get("value_mode", "prev_piece"))
+    if (
+        str(ckpt.get("input_speed", "10hz")) == "das_qt"
+        or bool(ckpt.get("use_das_globals", False))
+        or int(ckpt.get("global_dim") or tp.BASE_GLOBAL_DIM) != tp.BASE_GLOBAL_DIM
+    ):
+        raise ValueError(
+            f"Teacher checkpoint {teacher_ckpt_path} uses DAS+QT globals, unsupported by bootstrap_warmstart.py"
+        )
     if t_value_mode not in tp.VALID_VALUE_MODES:
         raise ValueError(f"Teacher checkpoint {teacher_ckpt_path} invalid value_mode={t_value_mode!r}")
     if t_start_level != args.start_level or t_fixed_level != bool(args.fixed_level):
@@ -685,6 +693,14 @@ def collect_teacher_mc_dataset(
     t_start_level = int(ckpt["start_level"])
     t_fixed_level = bool(ckpt["fixed_level"])
     t_value_mode = str(ckpt.get("value_mode", "prev_piece"))
+    if (
+        str(ckpt.get("input_speed", "10hz")) == "das_qt"
+        or bool(ckpt.get("use_das_globals", False))
+        or int(ckpt.get("global_dim") or tp.BASE_GLOBAL_DIM) != tp.BASE_GLOBAL_DIM
+    ):
+        raise ValueError(
+            f"Teacher checkpoint {teacher_ckpt_path} uses DAS+QT globals, unsupported by bootstrap_warmstart.py"
+        )
     t_score_unit = tp.score_unit_for_level(t_start_level)
     target_score_unit = tp.score_unit_for_level(args.start_level)
     use_2ply = args.teacher_search_mode == "2ply"

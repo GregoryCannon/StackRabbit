@@ -73,6 +73,24 @@ DEFAULT_MODELS: list[tuple[str, str, str, Path]] = [
         "rc_m c0",
         REPO_ROOT / "experimental/tabula_rasa_pilot/runs/l19_100l_rc_m_c0/c0/latest.pt",
     ),
+    (
+        "l29_dasqt_rc_m_polish36k",
+        "L29 DAS+QT rc_m (36k)",
+        "L29 rc_m",
+        REPO_ROOT / "experimental/tabula_rasa_pilot/runs/l29_dasqt_rc_m_polish36k/free/latest.pt",
+    ),
+    (
+        "l29_dasqt_rc_m_24k",
+        "L29 DAS+QT rc_m (24k)",
+        "L29 rc_m24",
+        REPO_ROOT / "experimental/tabula_rasa_pilot/runs/l29_dasqt_rc_m_24k/free/latest.pt",
+    ),
+    (
+        "l29_dasqt_rc_s_polish48k",
+        "L29 DAS+QT rc_s (48k)",
+        "L29 rc_s",
+        REPO_ROOT / "experimental/tabula_rasa_pilot/runs/l29_dasqt_rc_s_polish48k/free/latest.pt",
+    ),
 ]
 
 VALID_SEARCH_MODES = ("1ply", "2ply_k5", "2ply_full", "3ply_sel_k2")
@@ -84,8 +102,9 @@ def ensure_moves_dylib() -> Path:
     if not need_build:
         src_mtime = MOVES_LIB_SRC.stat().st_mtime
         core_mtime = (REPO_ROOT / "experimental/das_tablebase/core_20row.hpp").stat().st_mtime
+        das_mtime = (REPO_ROOT / "experimental/das_tablebase/das_rt_move_gen.hpp").stat().st_mtime
         lib_mtime = MOVES_LIB_PATH.stat().st_mtime
-        need_build = max(src_mtime, core_mtime) > lib_mtime
+        need_build = max(src_mtime, core_mtime, das_mtime) > lib_mtime
     if need_build:
         cmd = [
             "g++",
@@ -193,6 +212,36 @@ def load_moves_lib() -> ctypes.CDLL:
         c_u8_p,
     ]
     lib.nn_insp_list_moves_ex2.restype = ctypes.c_int
+
+    lib.nn_insp_list_moves_das.argtypes = [
+        c_u16_p,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_int,
+        c_u8_p,
+        c_i8_p,
+        c_i8_p,
+        c_u8_p,
+        c_i8_p,
+        c_u16_p,
+        c_u8_p,
+        c_i32_p,
+        c_i32_p,
+        c_f32_p,
+        c_u8_p,
+        c_u8_p,
+        c_u8_p,
+        c_u8_p,
+        c_u8_p,
+        c_u8_p,
+    ]
+    lib.nn_insp_list_moves_das.restype = ctypes.c_int
     return lib
 
 
@@ -241,6 +290,7 @@ class LoadedModel:
     rem_horizon: int
     seam_eval: tp.SeamPayoutEvaluator | None
     input_speed: str
+    use_das_globals: bool
     stationary: bool
     value_mode: str
     score_unit: float
@@ -262,6 +312,8 @@ class LoadedModel:
             "baseLines": self.base_lines,
             "seamCkpt": str(self.seam_eval.ckpt_path) if self.seam_eval is not None else "",
             "inputSpeed": self.input_speed,
+            "useDasGlobals": self.use_das_globals,
+            "isDasQt": self.input_speed == "das_qt",
             "stationary": self.stationary,
             "valueMode": self.value_mode,
             "scoreUnit": self.score_unit,
@@ -289,6 +341,25 @@ def load_checkpoint_model(
         raise ValueError(f"Checkpoint {ckpt_path} has invalid base_lines=None")
     base_lines = int(raw_bl)
     input_speed = str(ckpt.get("input_speed", "10hz"))
+    if input_speed not in tp.INPUT_SPEED_TO_CODE:
+        raise ValueError(
+            f"Checkpoint {ckpt_path} has unsupported input_speed={input_speed!r} "
+            f"(expected one of {tp.VALID_INPUT_SPEEDS})"
+        )
+    use_das_globals = input_speed == "das_qt"
+    raw_use_das = ckpt.get("use_das_globals", use_das_globals)
+    if raw_use_das is None or bool(raw_use_das) != use_das_globals:
+        raise ValueError(
+            f"Checkpoint {ckpt_path} has inconsistent input_speed={input_speed!r} vs "
+            f"use_das_globals={raw_use_das!r}"
+        )
+    expected_gd = tp.DAS_GLOBAL_DIM if use_das_globals else tp.BASE_GLOBAL_DIM
+    raw_gd = ckpt.get("global_dim", expected_gd)
+    if raw_gd is None or int(raw_gd) != expected_gd:
+        raise ValueError(
+            f"Checkpoint {ckpt_path} has global_dim={raw_gd!r}, expected {expected_gd} "
+            f"for input_speed={input_speed!r}"
+        )
     stationary = bool(ckpt.get("stationary", False))
     rem_horizon = 0 if stationary else tp.resolve_rem_horizon(max_lines, ckpt.get("rem_horizon"))
     value_mode = str(ckpt.get("value_mode", "prev_piece"))
@@ -302,6 +373,8 @@ def load_checkpoint_model(
     seam_max_teq = 0.0
     seam_ckpt_str = str(ckpt.get("seam_ckpt") or "").strip()
     if seam_ckpt_str:
+        if use_das_globals:
+            raise ValueError(f"Checkpoint {ckpt_path} combines input_speed='das_qt' with seam_ckpt")
         seam_fe = fe if fe is not None else tp.BoardFeatureExtractor().to(device)
         seam_eval = tp.SeamPayoutEvaluator(
             Path(seam_ckpt_str), seam_fe, device, max_batch=max_batch, use_bf16=False
@@ -321,6 +394,7 @@ def load_checkpoint_model(
         stationary=stationary,
         hl_v_min=hl_v_min,
         hl_v_max=hl_v_max,
+        use_das_globals=use_das_globals,
     )
     sd = ckpt.get("ema_state_dict") or ckpt.get("state_dict")
     if sd is None:
@@ -345,6 +419,7 @@ def load_checkpoint_model(
         rem_horizon=rem_horizon,
         seam_eval=seam_eval,
         input_speed=input_speed,
+        use_das_globals=use_das_globals,
         stationary=stationary,
         value_mode=value_mode,
         score_unit=score_unit,
@@ -422,7 +497,8 @@ class NnInspectorEngine:
         *,
         input_speed: str = "10hz",
         stationary: bool = False,
-    ) -> dict[str, np.ndarray]:
+        das: int = tp.DAS_MAX_CHARGE,
+    ) -> dict[str, Any]:
         cap = tp.MAX_PLACEMENTS
         out_rot = np.empty(cap, dtype=np.uint8)
         out_x = np.empty(cap, dtype=np.int8)
@@ -439,36 +515,74 @@ class NnInspectorEngine:
         out_terminal = np.empty(cap, dtype=np.uint8)
         out_hit_cap = np.empty(cap, dtype=np.uint8)
 
-        n = int(
-            self.moves_lib.nn_insp_list_moves_ex2(
-                rows.ctypes.data_as(ctypes.POINTER(ctypes.c_uint16)),
-                int(piece),
-                int(lines),
-                int(level),
-                int(max_lines),
-                1 if fixed_level else 0,
-                int(base_lines),
-                tp.INPUT_SPEED_TO_CODE[input_speed],
-                0 if stationary else 1,
-                cap,
-                out_rot.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
-                out_x.ctypes.data_as(ctypes.POINTER(ctypes.c_int8)),
-                out_y.ctypes.data_as(ctypes.POINTER(ctypes.c_int8)),
-                out_tuck.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
-                out_cells.ctypes.data_as(ctypes.POINTER(ctypes.c_int8)),
-                out_after_rows.ctypes.data_as(ctypes.POINTER(ctypes.c_uint16)),
-                out_lc.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
-                out_next_lines.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
-                out_next_level.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
-                out_reward.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
-                out_after_max_h.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
-                out_after_holes.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
-                out_terminal.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
-                out_hit_cap.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
+        if input_speed == "das_qt":
+            out_das_after = np.empty(cap, dtype=np.uint8)
+            out_move_flags = np.empty(cap, dtype=np.uint8)
+            n = int(
+                self.moves_lib.nn_insp_list_moves_das(
+                    rows.ctypes.data_as(ctypes.POINTER(ctypes.c_uint16)),
+                    int(piece),
+                    int(lines),
+                    int(level),
+                    int(max_lines),
+                    1 if fixed_level else 0,
+                    int(base_lines),
+                    int(das),
+                    0 if stationary else 1,
+                    cap,
+                    out_rot.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
+                    out_x.ctypes.data_as(ctypes.POINTER(ctypes.c_int8)),
+                    out_y.ctypes.data_as(ctypes.POINTER(ctypes.c_int8)),
+                    out_tuck.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
+                    out_cells.ctypes.data_as(ctypes.POINTER(ctypes.c_int8)),
+                    out_after_rows.ctypes.data_as(ctypes.POINTER(ctypes.c_uint16)),
+                    out_lc.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
+                    out_next_lines.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+                    out_next_level.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+                    out_reward.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+                    out_after_max_h.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
+                    out_after_holes.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
+                    out_terminal.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
+                    out_hit_cap.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
+                    out_das_after.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
+                    out_move_flags.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
+                )
             )
-        )
-        if n < 0:
-            raise RuntimeError(f"nn_insp_list_moves_ex2 failed (rc={n})")
+            if n < 0:
+                raise RuntimeError(f"nn_insp_list_moves_das failed (rc={n}, das={das})")
+        else:
+            out_das_after = None
+            out_move_flags = None
+            n = int(
+                self.moves_lib.nn_insp_list_moves_ex2(
+                    rows.ctypes.data_as(ctypes.POINTER(ctypes.c_uint16)),
+                    int(piece),
+                    int(lines),
+                    int(level),
+                    int(max_lines),
+                    1 if fixed_level else 0,
+                    int(base_lines),
+                    tp.INPUT_SPEED_TO_CODE[input_speed],
+                    0 if stationary else 1,
+                    cap,
+                    out_rot.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
+                    out_x.ctypes.data_as(ctypes.POINTER(ctypes.c_int8)),
+                    out_y.ctypes.data_as(ctypes.POINTER(ctypes.c_int8)),
+                    out_tuck.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
+                    out_cells.ctypes.data_as(ctypes.POINTER(ctypes.c_int8)),
+                    out_after_rows.ctypes.data_as(ctypes.POINTER(ctypes.c_uint16)),
+                    out_lc.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
+                    out_next_lines.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+                    out_next_level.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+                    out_reward.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+                    out_after_max_h.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
+                    out_after_holes.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
+                    out_terminal.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
+                    out_hit_cap.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
+                )
+            )
+            if n < 0:
+                raise RuntimeError(f"nn_insp_list_moves_ex2 failed (rc={n})")
         return {
             "count": n,
             "rot": out_rot[:n],
@@ -486,14 +600,25 @@ class NnInspectorEngine:
             "terminal": out_terminal[:n],
             "hit_cap": out_hit_cap[:n],
             "piece": np.full(n, piece, dtype=np.uint8),
+            "das_after": out_das_after[:n] if out_das_after is not None else None,
+            "move_flags": out_move_flags[:n] if out_move_flags is not None else None,
         }
 
-    def eval_board_all7(self, lm: LoadedModel, rows: np.ndarray, lines: int, level: int) -> np.ndarray:
+    def eval_board_all7(
+        self,
+        lm: LoadedModel,
+        rows: np.ndarray,
+        lines: int,
+        level: int,
+        *,
+        das: int = tp.DAS_MAX_CHARGE,
+    ) -> np.ndarray:
         rows_b = np.ascontiguousarray(rows[None, :], dtype=np.uint16)
         if (not lm.stationary) and lines >= lm.max_lines:
             return np.zeros(tp.NUM_PIECES, dtype=np.float32)
         lines_b = np.array([lines if lm.stationary else min(lines, lm.max_lines)], dtype=np.int32)
         level_b = np.array([level], dtype=np.int32)
+        das_b = np.array([das], dtype=np.uint8) if lm.use_das_globals else None
         all7 = tp.infer_all7_values(
             lm.model,
             self.fe,
@@ -506,6 +631,7 @@ class NnInspectorEngine:
             use_bf16=False,
             rem_horizon=lm.rem_horizon,
             stationary=lm.stationary,
+            das_u8=das_b,
         )[0]
         return np.clip(all7, np.float32(0.0), np.float32(lm.model.head.v_max))
 
@@ -521,6 +647,7 @@ class NnInspectorEngine:
             empty = np.empty(0, dtype=np.float32)
             return empty, empty, False, False
 
+        mv_das = mv["das_after"] if lm.use_das_globals else None
         q1 = ds.eval_candidates_q_dedup(
             self.env_lib,
             lm.model,
@@ -543,6 +670,7 @@ class NnInspectorEngine:
             seam_eval=lm.seam_eval,
             rem_horizon=lm.rem_horizon,
             stationary=lm.stationary,
+            das=mv_das,
         )
         if search_mode == "1ply" or n == 1:
             return q1, q1, False, False
@@ -592,6 +720,7 @@ class NnInspectorEngine:
                 rem_horizon=lm.rem_horizon,
                 input_speed=lm.input_speed,
                 stationary=lm.stationary,
+                par_das=mv_das[nt_cands] if mv_das is not None else None,
             )
             q2[nt_cands] = q2_nt
 
@@ -633,6 +762,7 @@ class NnInspectorEngine:
                 rem_horizon=lm.rem_horizon,
                 input_speed=lm.input_speed,
                 stationary=lm.stationary,
+                par_das=mv_das[nt_top2] if mv_das is not None else None,
             )
             q3[nt_top2] = q3_nt
         return q3, q1, True, True
@@ -690,6 +820,7 @@ class NnInspectorEngine:
         lines = max(0, int(params.get("lines", "0")))
         level = max(0, min(29, int(params.get("level", "19"))))
         piece = max(0, min(6, int(params.get("piece", "0"))))
+        das = max(0, min(tp.DAS_MAX_CHARGE, int(params.get("das", str(tp.DAS_MAX_CHARGE)))))
         model_id = params.get("model")
         compare_id = params.get("compareModel")
 
@@ -697,13 +828,13 @@ class NnInspectorEngine:
             lm_a = self.get_model(model_id)
             lm_b = self.get_compare_model(compare_id)
             max_h, holes = self.board_stats(rows)
-            v_a = self.eval_board_all7(lm_a, rows, lines, level)
+            v_a = self.eval_board_all7(lm_a, rows, lines, level, das=das)
             exp_a = float(np.dot(tp.NES_TRANSITION_PROB[piece], v_a))
             v_b_list: list[float] | None = None
             exp_b: float | None = None
             exp_diff: float | None = None
             if lm_b is not None:
-                v_b = self.eval_board_all7(lm_b, rows, lines, level)
+                v_b = self.eval_board_all7(lm_b, rows, lines, level, das=das)
                 v_b_list = [float(x) for x in v_b]
                 exp_b = float(np.dot(tp.NES_TRANSITION_PROB[piece], v_b))
                 exp_diff = exp_a - exp_b
@@ -713,6 +844,8 @@ class NnInspectorEngine:
             "nnOnly": True,
             "isFh": False,
             "isRt": False,
+            "isDasQt": lm_a.use_das_globals,
+            "das": das,
             "activeRegime": (
                 f"L{level} {lm_a.input_speed} Uncapped NNB ({lm_a.short_label})"
                 if lm_a.stationary
@@ -744,6 +877,7 @@ class NnInspectorEngine:
             raise ValueError(f"piece must be 0..6, got {piece}")
         lines = max(0, int(params.get("lines", "0")))
         level = max(0, min(29, int(params.get("level", "19"))))
+        das = max(0, min(tp.DAS_MAX_CHARGE, int(params.get("das", str(tp.DAS_MAX_CHARGE)))))
         fast = params.get("fast", "0") == "1"
         search_mode = params.get("searchMode", "1ply")
         if search_mode not in VALID_SEARCH_MODES:
@@ -765,6 +899,7 @@ class NnInspectorEngine:
                 lm_a.base_lines,
                 input_speed=lm_a.input_speed,
                 stationary=lm_a.stationary,
+                das=das,
             )
             q_a, q1_a, used_p2, used_p3 = self.eval_moves_for_model(lm_a, mv, search_mode)
             best_a = self._best_idx(q_a, q1_a)
@@ -798,15 +933,31 @@ class NnInspectorEngine:
                             lm_b.base_lines,
                             input_speed=lm_b.input_speed,
                             stationary=lm_b.stationary,
+                            das=das,
                         )
-                        q_b, q1_b, _, _ = self.eval_moves_for_model(lm_b, mv_b, search_mode)
-                        best_b = self._best_idx(q_b, q1_b)
+                        q_b_raw, q1_b_raw, _, _ = self.eval_moves_for_model(lm_b, mv_b, search_mode)
+                        best_b_raw = self._best_idx(q_b_raw, q1_b_raw)
+                        # Align Model B's scores onto Model A's placement list by (rot, x, y).
+                        b_key_to_j = {
+                            (int(mv_b["rot"][j]), int(mv_b["x"][j]), int(mv_b["y"][j])): j
+                            for j in range(int(mv_b["count"]))
+                        }
+                        q_b = np.full(int(mv["count"]), np.nan, dtype=np.float32)
+                        q1_b = np.full(int(mv["count"]), np.nan, dtype=np.float32)
+                        for i in range(int(mv["count"])):
+                            j = b_key_to_j.get((int(mv["rot"][i]), int(mv["x"][i]), int(mv["y"][i])))
+                            if j is not None:
+                                q_b[i] = q_b_raw[j]
+                                q1_b[i] = q1_b_raw[j]
+                                if j == best_b_raw:
+                                    best_b = i
                 else:
                     q_b, q1_b, _, _ = self.eval_moves_for_model(lm_b, mv, search_mode)
                     best_b = self._best_idx(q_b, q1_b)
 
         moves_out: list[dict[str, Any]] = []
         n = int(mv["count"])
+        has_das = mv["das_after"] is not None
         for i in range(n):
             cells = [
                 [int(mv["cells"][i, k, 0]), int(mv["cells"][i, k, 1])]
@@ -822,34 +973,41 @@ class NnInspectorEngine:
             if q1_b is not None:
                 q1b_val = float(q1_b[i]) if math.isfinite(float(q1_b[i])) else None
 
+            m_flags = int(mv["move_flags"][i]) if has_das else 0
             # Use finite sort key for hybridQ when pruned in 2-ply/3-ply
-            moves_out.append(
-                {
-                    "index": i,
-                    "rot": int(mv["rot"][i]),
-                    "x": int(mv["x"][i]),
-                    "y": int(mv["y"][i]),
-                    "tuckInput": chr(int(mv["tuck"][i])),
-                    "linesCleared": int(mv["lc"][i]),
-                    "cells": cells,
-                    "afterBoard": format_board_200(mv["after_rows"][i]),
-                    "afterFitsKey": True,
-                    "afterInTb": False,
-                    "afterMaxHeight": int(mv["after_max_h"][i]),
-                    "afterHoles": int(mv["after_holes"][i]),
-                    "hybridQ": qa_val if qa_val is not None else q1a_val,
-                    "searchQ": qa_val,
-                    "nnQ1": q1a_val,
-                    "compareQ": qb_val,
-                    "compareQ1": q1b_val,
-                    "tbQ": None,
-                    "evalQ": None,
-                    "isHybridBest": (i == best_a),
-                    "isNnBest": (i == best_a1),
-                    "isCompareBest": (i == best_b),
-                    "isEvalBest": False,
-                }
-            )
+            mv_entry: dict[str, Any] = {
+                "index": i,
+                "rot": int(mv["rot"][i]),
+                "x": int(mv["x"][i]),
+                "y": int(mv["y"][i]),
+                "tuckInput": chr(int(mv["tuck"][i])),
+                "linesCleared": int(mv["lc"][i]),
+                "cells": cells,
+                "afterBoard": format_board_200(mv["after_rows"][i]),
+                "afterFitsKey": True,
+                "afterInTb": False,
+                "afterMaxHeight": int(mv["after_max_h"][i]),
+                "afterHoles": int(mv["after_holes"][i]),
+                "hybridQ": qa_val if qa_val is not None else q1a_val,
+                "searchQ": qa_val,
+                "nnQ1": q1a_val,
+                "compareQ": qb_val,
+                "compareQ1": q1b_val,
+                "tbQ": None,
+                "evalQ": None,
+                "isHybridBest": (i == best_a),
+                "isNnBest": (i == best_a1),
+                "isCompareBest": (i == best_b),
+                "isEvalBest": False,
+            }
+            if has_das:
+                mv_entry["afterDas"] = int(mv["das_after"][i])
+                mv_entry["moveFlags"] = m_flags
+                mv_entry["isQuicktap"] = bool(m_flags & tp.MOVE_FLAG_QUICKTAP)
+                mv_entry["isWallCharge"] = bool(m_flags & tp.MOVE_FLAG_WALL_CHARGE)
+                mv_entry["isSlowTap"] = bool(m_flags & tp.MOVE_FLAG_SLOW_TAP)
+                mv_entry["isPoleVault"] = bool(m_flags & tp.MOVE_FLAG_POLE_VAULT)
+            moves_out.append(mv_entry)
 
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
         return {
@@ -857,6 +1015,8 @@ class NnInspectorEngine:
             "nnOnly": True,
             "isFh": False,
             "isRt": False,
+            "isDasQt": lm_a.use_das_globals,
+            "das": das,
             "activeRegime": (
                 f"L{level} {lm_a.input_speed} Uncapped NNB ({lm_a.short_label})"
                 if lm_a.stationary
@@ -889,6 +1049,7 @@ class NnInspectorEngine:
         piece = max(0, min(6, int(params.get("piece", "0"))))
         lines = max(0, int(params.get("lines", "0")))
         level = max(0, min(29, int(params.get("level", "19"))))
+        das = max(0, min(tp.DAS_MAX_CHARGE, int(params.get("das", str(tp.DAS_MAX_CHARGE)))))
         seed = int(params.get("seed", "91000000"))
         mode = params.get("mode", "a-vs-b")
         search_mode = params.get("searchMode", "1ply")
@@ -910,6 +1071,7 @@ class NnInspectorEngine:
             cur_piece = piece
             cur_lines = lines
             cur_level = level
+            cur_das = das
             found = False
             steps_taken = 0
 
@@ -924,6 +1086,7 @@ class NnInspectorEngine:
                     lm_a.base_lines,
                     input_speed=lm_a.input_speed,
                     stationary=lm_a.stationary,
+                    das=cur_das,
                 )
                 if mv["count"] == 0:
                     break
@@ -965,19 +1128,31 @@ class NnInspectorEngine:
                                 lm_b.base_lines,
                                 input_speed=lm_b.input_speed,
                                 stationary=lm_b.stationary,
+                                das=cur_das,
                             )
+                            if mv_b["count"] == 0:
+                                found = True
+                                break
                             q_b, q1_b, _, _ = self.eval_moves_for_model(lm_b, mv_b, search_mode)
+                            best_b = self._best_idx(q_b, q1_b)
+                            key_a = (int(mv["rot"][best_a]), int(mv["x"][best_a]), int(mv["y"][best_a]))
+                            key_b = (int(mv_b["rot"][best_b]), int(mv_b["x"][best_b]), int(mv_b["y"][best_b]))
+                            if key_a != key_b:
+                                found = True
+                                break
                         else:
                             q_b, q1_b, _, _ = self.eval_moves_for_model(lm_b, mv, search_mode)
-                        best_b = self._best_idx(q_b, q1_b)
-                        if best_a != best_b:
-                            found = True
-                            break
+                            best_b = self._best_idx(q_b, q1_b)
+                            if best_a != best_b:
+                                found = True
+                                break
 
                 # Advance one move using Model A
                 cur_rows = mv["after_rows"][best_a].copy()
                 cur_lines = int(mv["next_lines"][best_a])
                 cur_level = int(mv["next_level"][best_a])
+                if mv["das_after"] is not None:
+                    cur_das = int(mv["das_after"][best_a])
                 steps_taken += 1
                 if ((not lm_a.stationary) and cur_lines >= lm_a.max_lines) or int(mv["terminal"][best_a]) == 1:
                     break
@@ -991,6 +1166,7 @@ class NnInspectorEngine:
             "piece": cur_piece,
             "lines": cur_lines,
             "level": cur_level,
+            "das": cur_das,
             "nextSeed": seed + steps_taken + 1,
         }
 

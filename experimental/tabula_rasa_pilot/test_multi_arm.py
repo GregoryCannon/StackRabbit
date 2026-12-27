@@ -1046,7 +1046,7 @@ def test_stationary_12hz_l29_inputs_validation_and_smoke() -> None:
             "--suite-name", "smoke_l29_12hz_free",
             "--out-dir", td,
             "--arms", "free:-1",
-            "--model-size", "s",
+            "--model-size", "rc_s",
             "--value-mode", "next_piece",
             "--input-speed", "12hz",
             "--start-level", "29",
@@ -1337,6 +1337,124 @@ def test_phase2_seed_frac_and_seed_well_range() -> None:
             arm_u.close()
 
 
+def test_das_qt_l29_validation_and_end_to_end_smoke() -> None:
+    import subprocess
+
+    parser = ma.build_arg_parser()
+    # 1) validate_init_ckpt_payload rejects 12hz <-> das_qt and use_das_globals / global_dim mismatches
+    das_edges = torch.linspace(-1.5, 10.0, 129)
+    das_ckpt = {
+        "model_size": "s",
+        "value_mode": "next_piece",
+        "input_speed": "das_qt",
+        "use_das_globals": True,
+        "global_dim": 10,
+        "stationary": True,
+        "max_lines": 0,
+        "start_level": 29,
+        "fixed_level": True,
+        "num_bins": 128,
+        "v_min": -1.5,
+        "v_max": 10.0,
+        "ema_state_dict": {
+            "head.edges": das_edges,
+            "head.centers": 0.5 * (das_edges[:-1] + das_edges[1:]),
+        },
+    }
+    a_das = parser.parse_args(
+        [
+            "--model-size", "s", "--value-mode", "next_piece", "--input-speed", "das_qt",
+            "--start-level", "29", "--fixed-level", "--stationary",
+            "--hl-v-min", "-1.5", "--hl-v-max", "10.0", "--num-bins", "128",
+        ]
+    )
+    ma.validate_multi_args(a_das)
+    assert ma.validate_init_ckpt_payload("free", -1, Path("das.pt"), das_ckpt, a_das) == "ema_state_dict"
+    for bad_patch in [
+        {"input_speed": "12hz"},
+        {"use_das_globals": False},
+        {"global_dim": 6},
+        {"global_dim": None},
+    ]:
+        try:
+            ma.validate_init_ckpt_payload("free", -1, Path("das.pt"), {**das_ckpt, **bad_patch}, a_das)
+            raise AssertionError(f"Expected ValueError for {bad_patch}")
+        except ValueError:
+            pass
+    try:
+        ma.validate_multi_args(
+            parser.parse_args(["--input-speed", "das_qt", "--max-lines", "130", "--seam-ckpt", "dummy.pt"])
+        )
+        raise AssertionError("Expected ValueError combining --input-speed das_qt with --seam-ckpt")
+    except ValueError:
+        pass
+    a_12hz = parser.parse_args(
+        [
+            "--model-size", "s", "--value-mode", "next_piece", "--input-speed", "12hz",
+            "--start-level", "29", "--fixed-level", "--stationary",
+            "--hl-v-min", "-1.5", "--hl-v-max", "10.0", "--num-bins", "128",
+        ]
+    )
+    ma.validate_multi_args(a_12hz)
+    try:
+        ma.validate_init_ckpt_payload("free", -1, Path("das.pt"), das_ckpt, a_12hz)
+        raise AssertionError("Expected ValueError loading das_qt ckpt into 12hz run")
+    except ValueError:
+        pass
+
+    # 2) End-to-end 1-arm stationary DAS+QT Level 29 smoke test with 30% random-well starts (2:8)
+    with tempfile.TemporaryDirectory() as td:
+        cmd = [
+            sys.executable,
+            str(Path(__file__).resolve().parent / "run_multi_arm.py"),
+            "--suite-name", "smoke_l29_dasqt",
+            "--out-dir", td,
+            "--arms", "free:-1",
+            "--model-size", "rc_s",
+            "--value-mode", "next_piece",
+            "--input-speed", "das_qt",
+            "--start-level", "29",
+            "--fixed-level",
+            "--stationary",
+            "--hl-v-min", "-1.5",
+            "--hl-v-max", "10.0",
+            "--num-bins", "128",
+            "--num-games", "16",
+            "--max-pieces", "120",
+            "--eval-max-pieces", "120",
+            "--seed-max-h", "5",
+            "--phase2-seed-frac", "0.30",
+            "--seed-well-range", "2:8",
+            "--scaffold-opt-steps", "0",
+            "--max-opt-steps", "4",
+            "--eval-every-opt", "4",
+            "--eval-games", "8",
+            "--final-eval-games", "8",
+            "--replay-capacity", "1024",
+            "--min-replay", "64",
+            "--batch-size", "32",
+            "--ema-flush-min", "64",
+            "--replay-ratio", "4.0",
+            "--min-tau", "0.01",
+            "--max-tau", "0.08",
+            "--regret-scale", "0.06",
+            "--td-lambda", "0.85",
+            "--seed", "2912",
+        ]
+        subprocess.run(cmd, check=True)
+        suite_dir = Path(td) / "smoke_l29_dasqt"
+        ckpt = torch.load(suite_dir / "free" / "latest.pt", map_location="cpu", weights_only=False)
+        assert ckpt["model_size"] == "rc_s"
+        assert ckpt["input_speed"] == "das_qt"
+        assert ckpt["use_das_globals"] is True
+        assert ckpt["global_dim"] == 10
+        assert ckpt["stationary"] is True
+        assert ckpt["seed_well_range"] == "2:8"
+        for key in ("qt_move_pct", "low_das_pct", "wall_charge_pct", "mean_incoming_das"):
+            assert key in ckpt["eval_ema"]
+        assert (suite_dir / "final_shootout.json").is_file()
+
+
 if __name__ == "__main__":
     test_parse_arms_validation_and_lr_schedule()
     test_overwrite_protection()
@@ -1346,4 +1464,5 @@ if __name__ == "__main__":
     test_conv_rowcol_rc_m_forward_grad_and_mismatch_guards()
     test_stationary_12hz_l29_inputs_validation_and_smoke()
     test_phase2_seed_frac_and_seed_well_range()
+    test_das_qt_l29_validation_and_end_to_end_smoke()
     print("test_multi_arm PASSED")

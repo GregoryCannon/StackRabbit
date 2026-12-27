@@ -1224,6 +1224,433 @@ void testRandomSeedWellRangeMode() {
   }
 }
 
+void testDasQtMoveGenParityAndPropagation() {
+  // 1) Exact Level 29 DAS+QT vertical-I reachability on H4 and H5 shelves (das = 16)
+  //    plus quicktap (MOVE_FLAG_QUICKTAP, dasAfter = 0) vs wall-charge (MOVE_FLAG_WALL_CHARGE, dasAfter = 16).
+  {
+    const auto &tables29 = tr_pilot::getDasQtTables(das::GRAVITY_L29);
+    for (int shelfH : {4, 5}) {
+      for (int w = 0; w < das::BOARD_WIDTH; ++w) {
+        uint16_t rows[das::BOARD_ROWS] = {};
+        const uint16_t mask = static_cast<uint16_t>(das::FULL_ROW_MASK ^ das::colBitMask(w));
+        for (int r = das::BOARD_ROWS - shelfH; r < das::BOARD_ROWS; ++r) {
+          rows[r] = mask;
+        }
+        const das::Board20 b = das::Board20::fromRows(rows);
+        das::DasMoveList ml;
+        tables29.searchMoves(b, 0, das::DasStartState::spawn(0, 16), ml);
+        bool foundTet = false;
+        int bestDas = -1;
+        uint8_t bestFlags = 0;
+        for (int i = 0; i < ml.count; ++i) {
+          const auto &mv = ml.data[i];
+          if (mv.rot == 1 && (static_cast<int>(mv.x) + 2) == w) {
+            uint16_t after[das::BOARD_ROWS];
+            if (das::applyPlacement20(b, 0, mv.rot, mv.x, mv.y, after) == 4U) {
+              foundTet = true;
+              if (static_cast<int>(mv.dasChargeAfter) > bestDas) {
+                bestDas = static_cast<int>(mv.dasChargeAfter);
+                bestFlags = mv.flags;
+              }
+            }
+          }
+        }
+        if (shelfH == 4) {
+          const bool expectTet = (w >= 1 && w <= 9);
+          CHECK(foundTet == expectTet);
+          if (w == 1 || w == 9) {
+            CHECK(bestDas == 0);
+            CHECK((bestFlags & das::MOVE_FLAG_QUICKTAP) != 0U);
+          } else if (w >= 2 && w <= 8) {
+            CHECK(bestDas == 16);
+          }
+        } else {
+          // shelfH == 5: exactly c2..c8 remain Tetris-capable at das = 16 (all ending at das = 16).
+          const bool expectTet = (w >= 2 && w <= 8);
+          CHECK(foundTet == expectTet);
+          if (expectTet) {
+            CHECK(bestDas == 16);
+          }
+        }
+      }
+    }
+  }
+
+  // 2) Exact 0-mismatch parity of tr_env_expand_das vs DasRtMoveTables::searchRt across
+  //    gravities {1, 2, 3}, das in {0, 5, 10, 14, 15, 16}, and realistic/overhang/high boards.
+  {
+    const int testLevels[3] = {29, 19, 18};
+    const int testDas[6] = {0, 5, 10, 14, 15, 16};
+    std::vector<das::Board20> boards;
+    boards.push_back(das::Board20::empty());
+    // H4 c1 well (forces quicktap at das=16) and H4 c2 well (wall-charge)
+    for (int w : {1, 2, 5, 9}) {
+      uint16_t r[das::BOARD_ROWS] = {};
+      const uint16_t m = static_cast<uint16_t>(das::FULL_ROW_MASK ^ das::colBitMask(w));
+      for (int row = 16; row < 20; ++row) r[row] = m;
+      boards.push_back(das::Board20::fromRows(r));
+    }
+    // Overhang / tuck board
+    {
+      uint16_t r[das::BOARD_ROWS] = {};
+      r[19] = 0x01FU;
+      r[18] = 0x01FU;
+      r[17] = 0x03FU;
+      boards.push_back(das::Board20::fromRows(r));
+    }
+    // Random mid/high boards (heights 6..15)
+    das::Rng brng(20261227ULL);
+    for (int k = 0; k < 12; ++k) {
+      uint16_t r[das::BOARD_ROWS] = {};
+      const int top = 5 + static_cast<int>(brng.nextU64() % 10);
+      for (int row = top; row < 20; ++row) {
+        uint16_t mask = static_cast<uint16_t>(brng.nextU64() & 0x3FFU);
+        if (mask == 0x3FFU) mask = 0x3FEU;
+        r[row] = mask;
+      }
+      boards.push_back(das::Board20::fromRows(r));
+    }
+
+    for (int lv : testLevels) {
+      const int grav = das::getGravity20(lv);
+      const auto &tables = tr_pilot::getDasQtTables(grav);
+      void *env = tr_env_create_v3(1, 0, 200, lv, 1, 0, 0.0F, 5, -1, 1.0F,
+                                   static_cast<int>(tr_pilot::PilotInputMode::DasQt), 0, 99ULL);
+      CHECK(env != nullptr);
+      auto *impl = static_cast<tr_pilot::SelfPlayEnv *>(env);
+
+      int32_t off[2] = {};
+      std::vector<uint16_t> outR(das::MAX_PLACEMENTS * 20);
+      std::vector<uint8_t> outP(das::MAX_PLACEMENTS), outT(das::MAX_PLACEMENTS),
+          outHc(das::MAX_PLACEMENTS), outD(das::MAX_PLACEMENTS), outF(das::MAX_PLACEMENTS);
+      std::vector<int32_t> outL(das::MAX_PLACEMENTS), outLv(das::MAX_PLACEMENTS);
+      std::vector<float> outRw(das::MAX_PLACEMENTS);
+
+      for (const auto &b : boards) {
+        for (int p = 0; p < das::NUM_PIECES; ++p) {
+          for (int d : testDas) {
+            impl->games[0].board = b;
+            impl->games[0].curPiece = p;
+            impl->games[0].dasCharge = d;
+            impl->games[0].lines = 0;
+            impl->games[0].level = lv;
+            impl->games[0].done = false;
+
+            const int tot = tr_env_expand_das(
+                env, das::MAX_PLACEMENTS, off, outR.data(), outP.data(), outL.data(), outLv.data(),
+                outRw.data(), outT.data(), outHc.data(), outD.data(), outF.data());
+            das::DasMoveList refMl;
+            tables.searchMoves(b, p, das::DasStartState::spawn(p, d), refMl);
+            das::DasRtSearchResult rtRes;
+            tables.searchRt(b, p, d, rtRes);
+            CHECK(tot == refMl.count);
+            CHECK(rtRes.numUniqueCells == refMl.count);
+            CHECK(off[0] == 0 && off[1] == refMl.count);
+            for (int i = 0; i < refMl.count; ++i) {
+              const auto &mv = refMl.data[i];
+              CHECK(rtRes.uniqueCells[i].x == mv.x && rtRes.uniqueCells[i].y == mv.y &&
+                    rtRes.uniqueCells[i].rot == mv.rot &&
+                    rtRes.adjEdges[i].dasAfter == mv.dasChargeAfter);
+              uint16_t expAfter[das::BOARD_ROWS];
+              const uint8_t lc = das::applyPlacement20(b, p, mv.rot, mv.x, mv.y, expAfter);
+              CHECK(std::memcmp(outR.data() + static_cast<size_t>(i) * 20, expAfter,
+                                sizeof(expAfter))
+                    == 0);
+              CHECK(outP[i] == static_cast<uint8_t>(p));
+              CHECK(outL[i] == static_cast<int32_t>(lc));
+              CHECK(outLv[i] == lv);
+              CHECK(outHc[i] == 0U);
+              CHECK(outD[i] == mv.dasChargeAfter);
+              CHECK(outF[i] == mv.flags);
+              const bool expAlive = tr_pilot::anyPieceHasLegalMoveForMode(
+                  expAfter, grav, static_cast<int>(mv.dasChargeAfter),
+                  tr_pilot::PilotInputMode::DasQt);
+              CHECK(outT[i] == (expAlive ? 0U : 1U));
+            }
+          }
+        }
+      }
+      tr_env_destroy(env);
+    }
+  }
+
+  // 3) Exact parity of hasAnyLegalMoveDasQt vs DasRtMoveTables::searchMoves across
+  //    2,000 random high-stack boards x gravities {1, 2, 3} x das in {0, 5, 10, 14, 15, 16}.
+  {
+    das::Rng rng(777729ULL);
+    const int gravs[3] = {das::GRAVITY_L29, das::GRAVITY_L19, das::GRAVITY_L18};
+    const int dList[6] = {0, 5, 10, 14, 15, 16};
+    for (int trial = 0; trial < 2000; ++trial) {
+      uint16_t r[das::BOARD_ROWS] = {};
+      const int top = static_cast<int>(rng.nextU64() % 7); // rows 0..6
+      for (int row = top; row < 20; ++row) {
+        uint16_t mask = static_cast<uint16_t>(rng.nextU64() & 0x3FFU);
+        if (mask == 0x3FFU) mask = 0x3FEU;
+        r[row] = mask;
+      }
+      const das::Board20 b = das::Board20::fromRows(r);
+      const int g = gravs[trial % 3];
+      const int d = dList[trial % 6];
+      const int p = static_cast<int>(rng.nextU64() % das::NUM_PIECES);
+      const auto &tables = tr_pilot::getDasQtTables(g);
+      das::DasMoveList ml;
+      tables.searchMoves(b, p, das::DasStartState::spawn(p, d), ml);
+      const bool fast = tr_pilot::hasAnyLegalMoveDasQt(b, p, g, d);
+      CHECK(fast == (ml.count > 0));
+    }
+  }
+
+  // 4) Exact dasCharge propagation across tr_env_step_ex, tr_env_set_init_das,
+  //    tr_env_get_das_charge, EpisodeDasStats, and 2-ply parity using exact ply-1 dasAfter (d' != 16).
+  {
+    void *env = tr_env_create_v3(2, 0, 5, 29, 1, 0, 0.0F, 5, -1, 1.0F,
+                                 static_cast<int>(tr_pilot::PilotInputMode::DasQt), 0, 555ULL);
+    CHECK(env != nullptr);
+    auto *impl = static_cast<tr_pilot::SelfPlayEnv *>(env);
+
+    // Default initDasCharge is 16
+    uint8_t curD[2] = {};
+    CHECK(tr_env_get_das_charge(env, 2, curD) == 0);
+    CHECK(curD[0] == 16U && curD[1] == 16U);
+
+    // ABI boundary checks
+    CHECK(tr_env_set_init_das(env, -1) == -1);
+    CHECK(tr_env_set_init_das(env, 17) == -1);
+    CHECK(tr_env_set_init_das(env, 10) == 0);
+    CHECK(tr_env_reset_all(env, 555ULL, 1) == 0);
+    CHECK(tr_env_get_das_charge(env, 2, curD) == 0);
+    CHECK(curD[0] == 10U && curD[1] == 10U);
+    CHECK(tr_env_set_init_das(env, 16) == 0);
+    CHECK(tr_env_reset_all(env, 555ULL, 1) == 0);
+
+    // Put game 0 on H4 shelf with well c1 and piece I at das=16 so picking the Tetris move
+    // executes a QuickTap with MOVE_FLAG_QUICKTAP and dasAfter=0; put game 1 on H4 shelf c2
+    // so picking the Tetris move executes a non-QT placement with dasAfter=16.
+    for (int g = 0; g < 2; ++g) {
+      const int w = (g == 0) ? 1 : 2;
+      uint16_t r[das::BOARD_ROWS] = {};
+      const uint16_t mask = static_cast<uint16_t>(das::FULL_ROW_MASK ^ das::colBitMask(w));
+      for (int row = 16; row < 20; ++row) r[row] = mask;
+      impl->games[static_cast<size_t>(g)].board = das::Board20::fromRows(r);
+      impl->games[static_cast<size_t>(g)].curPiece = 0; // I piece
+      impl->games[static_cast<size_t>(g)].dasCharge = 16;
+    }
+
+    constexpr int MAX_C1 = 2 * das::MAX_PLACEMENTS;
+    int32_t off1[3] = {};
+    std::vector<uint16_t> r1(static_cast<size_t>(MAX_C1) * 20);
+    std::vector<uint8_t> p1(MAX_C1), t1(MAX_C1), hc1(MAX_C1), d1(MAX_C1), f1(MAX_C1);
+    std::vector<int32_t> l1(MAX_C1), lv1(MAX_C1);
+    std::vector<float> rw1(MAX_C1);
+    const int tot1 = tr_env_expand_das(env, MAX_C1, off1, r1.data(), p1.data(), l1.data(),
+                                       lv1.data(), rw1.data(), t1.data(), hc1.data(), d1.data(),
+                                       f1.data());
+    CHECK(tot1 >= 2);
+
+    int32_t tetLocal[2] = {-1, -1};
+    for (int g = 0; g < 2; ++g) {
+      for (int i = off1[g]; i < off1[g + 1]; ++i) {
+        if (l1[i] == 4) {
+          tetLocal[g] = i - off1[g];
+          break;
+        }
+      }
+      CHECK(tetLocal[g] >= 0);
+    }
+    const int g0Cand = off1[0] + tetLocal[0];
+    const int g1Cand = off1[1] + tetLocal[1];
+    CHECK(d1[g0Cand] == 0U && (f1[g0Cand] & das::MOVE_FLAG_QUICKTAP) != 0U);
+    CHECK(d1[g1Cand] == 16U);
+    // Legacy tr_env_expand and tr_env_expand_2ply MUST reject DasQt envs
+    CHECK(tr_env_expand(env, MAX_C1, off1, r1.data(), p1.data(), l1.data(), lv1.data(), rw1.data(),
+                        t1.data(), hc1.data())
+          == -1);
+    {
+      // Confirm MOVE_FLAG_WALL_CHARGE fires on a real wall-charge placement (empty board, vertical I
+      // at col 9 with das=0 -> holds into right wall to recharge or H4 c2 well; verify at least one
+      // candidate in game 0 or game 1 carries MOVE_FLAG_WALL_CHARGE).
+      bool sawWallCharge = false;
+      for (int i = off1[0]; i < off1[2]; ++i) {
+        if ((f1[i] & das::MOVE_FLAG_WALL_CHARGE) != 0U) {
+          CHECK(d1[i] == 16U);
+          sawWallCharge = true;
+        }
+      }
+      CHECK(sawWallCharge);
+    }
+
+    // Verify 2-ply uses EXACT ply-1 dasAfter (0 for game 0 vs 16 for game 1), and matches
+    // tr_expand_boards_all7_das bit-for-bit!
+    // Both ply-1 Tetris moves leave an empty board; game 0 has dasAfter=0 while game 1 has dasAfter=16.
+    // On an empty board at L29, das=0 produces strictly fewer ply-2 placements than das=16!
+    int32_t pg[2] = {0, 1};
+    int32_t pc[2] = {tetLocal[0], tetLocal[1]};
+    constexpr int MAX_C2 = 2 * 7 * das::MAX_PLACEMENTS;
+    std::vector<int32_t> soA(15), soB(15);
+    std::vector<uint16_t> rA(static_cast<size_t>(MAX_C2) * 20), rB(static_cast<size_t>(MAX_C2) * 20);
+    std::vector<uint8_t> pA(MAX_C2), pB(MAX_C2), tA(MAX_C2), tB(MAX_C2), hcA(MAX_C2), hcB(MAX_C2),
+        dA(MAX_C2), dB(MAX_C2);
+    std::vector<int32_t> lA(MAX_C2), lB(MAX_C2), lvA(MAX_C2), lvB(MAX_C2);
+    std::vector<float> rwA(MAX_C2), rwB(MAX_C2);
+
+    const int nA = tr_env_expand_2ply_das(env, 2, pg, pc, MAX_C2, soA.data(), rA.data(), pA.data(),
+                                          lA.data(), lvA.data(), rwA.data(), tA.data(), hcA.data(),
+                                          dA.data());
+    CHECK(tr_env_expand_2ply(env, 2, pg, pc, MAX_C2, soB.data(), rB.data(), pB.data(), lB.data(),
+                             lvB.data(), rwB.data(), tB.data(), hcB.data())
+          == -1);
+    uint16_t parRows[2 * 20];
+    int32_t parLines[2] = {l1[g0Cand], l1[g1Cand]};
+    int32_t parLevel[2] = {lv1[g0Cand], lv1[g1Cand]};
+    uint8_t parDas[2] = {d1[g0Cand], d1[g1Cand]};
+    std::memcpy(parRows, r1.data() + static_cast<size_t>(g0Cand) * 20, 20 * sizeof(uint16_t));
+    std::memcpy(parRows + 20, r1.data() + static_cast<size_t>(g1Cand) * 20, 20 * sizeof(uint16_t));
+    const int nB = tr_expand_boards_all7_das(
+        2, parRows, parLines, parLevel, parDas, 0, 29, 1, 0,
+        static_cast<int>(tr_pilot::PilotInputMode::DasQt), 0, MAX_C2, soB.data(), rB.data(),
+        pB.data(), lB.data(), lvB.data(), rwB.data(), tB.data(), hcB.data(), dB.data());
+    CHECK(nA > 0 && nA == nB);
+    const int cntG0 = soA[7] - soA[0];
+    const int cntG1 = soA[14] - soA[7];
+    CHECK(cntG0 > 0 && cntG1 > cntG0); // proves ply-2 used d'=0 vs d'=16 on identical empty boards!
+    for (int i = 0; i <= 14; ++i) CHECK(soA[i] == soB[i]);
+    for (int i = 0; i < nA; ++i) {
+      CHECK(pA[i] == pB[i] && lA[i] == lB[i] && lvA[i] == lvB[i]);
+      CHECK(rwA[i] == rwB[i] && tA[i] == tB[i] && hcA[i] == hcB[i] && dA[i] == dB[i]);
+      CHECK(std::memcmp(rA.data() + static_cast<size_t>(i) * 20,
+                        rB.data() + static_cast<size_t>(i) * 20, 20 * sizeof(uint16_t))
+            == 0);
+    }
+
+    // Legacy tr_expand_boards_all7_ex2 must reject DasQt; tr_expand_boards_all7_das must reject das > 16
+    CHECK(tr_expand_boards_all7_ex2(2, parRows, parLines, parLevel, 0, 29, 1, 0,
+                                    static_cast<int>(tr_pilot::PilotInputMode::DasQt), 0, MAX_C2,
+                                    soB.data(), rB.data(), pB.data(), lB.data(), lvB.data(),
+                                    rwB.data(), tB.data(), hcB.data())
+          == -1);
+    uint8_t badDas[2] = {17, 16};
+    CHECK(tr_expand_boards_all7_das(2, parRows, parLines, parLevel, badDas, 0, 29, 1, 0,
+                                    static_cast<int>(tr_pilot::PilotInputMode::DasQt), 0, MAX_C2,
+                                    soB.data(), rB.data(), pB.data(), lB.data(), lvB.data(),
+                                    rwB.data(), tB.data(), hcB.data(), dB.data())
+          == -1);
+
+    // Step and confirm dasCharge updates to 0 (game 0) and 16 (game 1), and EpisodeDasStats records it.
+    tr_pilot::EpisodeSummary sums[2] = {};
+    tr_pilot::EpisodeDasStats dstats[2] = {};
+    CHECK(tr_env_step_ex(env, 2, tetLocal, 1, sums, dstats) == 0);
+    CHECK(tr_env_get_das_charge(env, 2, curD) == 0);
+    CHECK(curD[0] == 0U && curD[1] == 16U);
+    CHECK(impl->games[0].qtMoves == 1 && impl->games[0].lowDasMoves == 1 &&
+          impl->games[0].incomingDasSum == 16);
+    CHECK(impl->games[1].qtMoves == 0 && impl->games[1].lowDasMoves == 0 &&
+          impl->games[1].incomingDasSum == 16);
+
+    // Finish remaining 4 pieces to hit maxPieces=5 and verify EpisodeDasStats output + auto-reset to das=16
+    int totalDone = 0;
+    bool sawG0Stats = false;
+    for (int st = 0; st < 4; ++st) {
+      const int tStep = tr_env_expand_das(env, MAX_C1, off1, r1.data(), p1.data(), l1.data(),
+                                          lv1.data(), rw1.data(), t1.data(), hc1.data(), d1.data(),
+                                          f1.data());
+      CHECK(tStep >= 2);
+      int32_t ch[2] = {0, 0};
+      const int nd = tr_env_step_ex(env, 2, ch, 1, sums, dstats);
+      CHECK(nd >= 0);
+      for (int i = 0; i < nd; ++i) {
+        CHECK(sums[i].gameIdx == dstats[i].gameIdx);
+        if (dstats[i].gameIdx == 0) {
+          CHECK(dstats[i].qtMoves >= 1);
+          CHECK(dstats[i].lowDasMoves >= 1);
+          CHECK(dstats[i].incomingDasSum >= 16);
+          sawG0Stats = true;
+        }
+      }
+      totalDone += nd;
+    }
+    CHECK(totalDone == 2 && sawG0Stats);
+    CHECK(tr_env_get_das_charge(env, 2, curD) == 0);
+    CHECK(curD[0] == 16U && curD[1] == 16U); // auto-reset restored initDasCharge = 16
+    tr_env_destroy(env);
+  }
+
+  // 5) Exact dedup invariants of tr_dedup_boards_das: identical (rows, lines, level) with
+  //    different das MUST stay distinct; identical (rows, lines, level, das) MUST collapse.
+  {
+    constexpr int D = 6;
+    uint16_t dRows[D * 20] = {};
+    int32_t dLines[D] = {10, 10, 10, 10, 10, 10};
+    int32_t dLevel[D] = {29, 29, 29, 29, 29, 29};
+    uint8_t dDas[D] = {16, 16, 0, 10, 0, 16};
+    dRows[0 * 20 + 19] = 0x3FE;
+    dRows[1 * 20 + 19] = 0x3FE; // dup of 0 (das=16)
+    dRows[2 * 20 + 19] = 0x3FE; // same board, das=0 -> distinct
+    dRows[3 * 20 + 19] = 0x3FE; // same board, das=10 -> distinct
+    dRows[4 * 20 + 19] = 0x3FE; // dup of 2 (das=0)
+    dRows[5 * 20 + 19] = 0x1FF; // different board, das=16 -> distinct
+    int32_t uniqIdx[D] = {}, invMap[D] = {};
+    const int nU = tr_dedup_boards_das(D, dRows, dLines, dLevel, dDas, uniqIdx, invMap);
+    CHECK(nU == 4);
+    CHECK(invMap[0] == invMap[1] && invMap[2] == invMap[4]);
+    CHECK(invMap[0] != invMap[2] && invMap[0] != invMap[3] && invMap[2] != invMap[3] &&
+          invMap[0] != invMap[5]);
+    for (int i = 0; i < D; ++i) {
+      const int ref = uniqIdx[invMap[i]];
+      CHECK(dDas[ref] == dDas[i] && dLines[ref] == dLines[i] && dLevel[ref] == dLevel[i]);
+      CHECK(std::memcmp(dRows + static_cast<size_t>(ref) * 20, dRows + static_cast<size_t>(i) * 20,
+                        20 * sizeof(uint16_t))
+            == 0);
+    }
+    CHECK(tr_dedup_boards_das(0, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr) == 0);
+    CHECK(tr_dedup_boards_das(1, dRows, dLines, dLevel, nullptr, uniqIdx, invMap) == -1);
+  }
+
+  // 6) Verify seed_well_range = 2..8 with seed_max_h = 5 under DAS+QT at Level 29 (das = 16):
+  //    zero dead starts across all 7 pieces and 100% playable vertical-I into the seeded well.
+  {
+    constexpr int N = 2800;
+    void *env = tr_env_create_v3(N, 0, 200, 29, 1, 0, 1.0F, 5, -1, 1.0F,
+                                 static_cast<int>(tr_pilot::PilotInputMode::DasQt), 0, 20261227ULL);
+    CHECK(env != nullptr);
+    CHECK(tr_env_set_seed_well_range(env, 2, 8) == 0);
+    CHECK(tr_env_reset_all(env, 20261227ULL, 0) == 0);
+    auto *impl = static_cast<tr_pilot::SelfPlayEnv *>(env);
+    const auto &tables29 = tr_pilot::getDasQtTables(das::GRAVITY_L29);
+    int wellHits[das::BOARD_WIDTH] = {};
+    for (int g = 0; g < N; ++g) {
+      const auto &gs = impl->games[static_cast<size_t>(g)];
+      CHECK(gs.wasSeeded && gs.dasCharge == 16 && gs.board.numHoles == 0U);
+      int wellCol = -1;
+      int zeroCnt = 0;
+      for (int c = 0; c < das::BOARD_WIDTH; ++c) {
+        if (gs.board.surface[c] == 0) {
+          ++zeroCnt;
+          wellCol = c;
+        }
+      }
+      CHECK(zeroCnt == 1 && wellCol >= 2 && wellCol <= 8);
+      if (wellCol >= 0 && wellCol < das::BOARD_WIDTH) wellHits[wellCol] += 1;
+      for (int p = 0; p < das::NUM_PIECES; ++p) {
+        CHECK(tr_pilot::hasAnyLegalMoveDasQt(gs.board, p, das::GRAVITY_L29, 16));
+      }
+      das::DasMoveList iMl;
+      tables29.searchMoves(gs.board, 0, das::DasStartState::spawn(0, 16), iMl);
+      bool canDropI = false;
+      for (int k = 0; k < iMl.count; ++k) {
+        if (iMl.data[k].rot == 1 && (static_cast<int>(iMl.data[k].x) + 2) == wellCol) {
+          canDropI = true;
+          break;
+        }
+      }
+      CHECK(canDropI);
+    }
+    for (int c = 2; c <= 8; ++c) {
+      CHECK(wellHits[c] >= 300 && wellHits[c] <= 500);
+    }
+    tr_env_destroy(env);
+  }
+}
+
 } // namespace
 
 int main() {
@@ -1239,6 +1666,7 @@ int main() {
   testExpandBoardsAll7AndDedup();
   testHz12AndStationaryUncappedMode();
   testRandomSeedWellRangeMode();
+  testDasQtMoveGenParityAndPropagation();
   if (gFailures != 0) {
     std::fprintf(stderr, "selfplay_env_test FAILED (%d failures)\n", gFailures);
     return 1;

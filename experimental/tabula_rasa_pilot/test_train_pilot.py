@@ -543,6 +543,178 @@ def test_next_piece_rao_blackwell_unbiasedness_and_2ply_parity() -> None:
             pass
 
 
+def test_das_qt_inputs_replay_and_training() -> None:
+    device = torch.device("cpu")
+    fe = tp.BoardFeatureExtractor().to(device)
+    das_vals = np.array([0, 5, 6, 9, 10, 14, 15, 16], dtype=np.uint8)
+    n = das_vals.shape[0]
+    rows = np.zeros((n, tp.BOARD_ROWS), dtype=np.uint16)
+    rows[:, 19] = 0x3FE
+    lines = np.zeros(n, dtype=np.int32)
+    levels = np.full(n, 29, dtype=np.int32)
+
+    planes, glob = tp.build_raw_inputs(
+        fe, rows, lines, levels, 0, device, stationary=True, das_u8=das_vals, use_das_globals=True
+    )
+    assert planes.shape == (n, 3, 20, 10) and glob.shape == (n, 10)
+    assert torch.all(glob[:, :5] == 0.0) and torch.all(glob[:, 5] == 1.0)
+    expected_das = torch.tensor(
+        [
+            [0.0 / 16.0, 1.0, 0.0, 0.0],
+            [5.0 / 16.0, 1.0, 0.0, 0.0],
+            [6.0 / 16.0, 0.0, 0.0, 0.0],
+            [9.0 / 16.0, 0.0, 0.0, 0.0],
+            [10.0 / 16.0, 0.0, 1.0, 0.0],
+            [14.0 / 16.0, 0.0, 1.0, 0.0],
+            [15.0 / 16.0, 0.0, 1.0, 1.0],
+            [16.0 / 16.0, 0.0, 1.0, 1.0],
+        ],
+        dtype=torch.float32,
+    )
+    assert torch.allclose(glob[:, 6:], expected_das, atol=1e-6)
+
+    # Mismatch, out-of-range, and mod-256 integer-narrowing guards
+    for kwargs in [
+        dict(das_u8=None, use_das_globals=True),
+        dict(das_u8=das_vals, use_das_globals=False),
+        dict(das_u8=np.full(n, 17, dtype=np.uint8), use_das_globals=True),
+        dict(das_u8=np.full(n, 256, dtype=np.int32), use_das_globals=True),
+        dict(das_u8=np.full(n, 272, dtype=np.int32), use_das_globals=True),
+    ]:
+        try:
+            tp.build_raw_inputs(fe, rows, lines, levels, 0, device, stationary=True, **kwargs)
+            raise AssertionError(f"Expected ValueError for {kwargs}")
+        except ValueError:
+            pass
+
+    # rc_s model (row+col, global_dim=10) + absorb_grav_regime_shift + ReplayBuffer(store_das=True)
+    model = tp.build_tabula_rasa_model(
+        "rc_s", 0, 128, start_level=29, fixed_level=True, value_mode="next_piece",
+        stationary=True, hl_v_min=-1.5, hl_v_max=10.0, use_das_globals=True,
+    ).to(device)
+    assert model.global_dim == tp.DAS_GLOBAL_DIM and model.use_col_tokens
+    assert tp.model_uses_das_globals(model) is True
+    tp.absorb_grav_regime_shift(model, 0.0)
+    ema = copy.deepcopy(model).to(device)
+    opt = torch.optim.AdamW(model.parameters(), lr=1e-3)
+
+    rb = tp.ReplayBuffer(12, store_das=True)
+    pq = tp.PendingEpisodeQueue()
+    for ep_i in range(3):
+        t_len = 5
+        pq.push(
+            rows[:t_len].copy(),
+            np.arange(t_len, dtype=np.uint8) % 7,
+            np.zeros(t_len, dtype=np.int32),
+            np.full(t_len, 29, dtype=np.int32),
+            np.zeros(t_len, dtype=np.float32),
+            np.array([0, 0, 0, 0, 1], dtype=np.uint8),
+            np.zeros(t_len, dtype=np.float32),
+            hit_line_cap=False,
+            topped_out=True,
+            next_piece_last=ep_i % 7,
+            das=np.array([16, 15, 10, 0, 16], dtype=np.uint8),
+        )
+    added = pq.flush_to_replay(
+        ema, fe, rb, 0, 0.85, 0.06, device, 64, False, value_mode="next_piece", stationary=True
+    )
+    assert added == 15 and rb.size == 12
+    rng = np.random.default_rng(123)
+    batch = rb.sample(8, rng)
+    assert len(batch) == 6
+    assert set(batch[5].tolist()).issubset({0, 10, 15, 16})
+    loss = tp.train_step(model, fe, opt, batch, 0, device, False, 1.0, stationary=True)
+    assert math.isfinite(loss)
+    assert model.glob_proj[0].weight.grad is not None
+    assert float(model.glob_proj[0].weight.grad[:, 6:].abs().sum().item()) > 0.0
+
+    # Non-DAS model rejects 6-tuple batch and DAS model rejects 5-tuple batch
+    try:
+        tp.train_step(model, fe, opt, batch[:5], 0, device, False, 1.0, stationary=True)
+        raise AssertionError("Expected ValueError passing 5-tuple to DAS model")
+    except ValueError:
+        pass
+    m_nodas = tp.build_tabula_rasa_model(
+        "s", 0, 128, start_level=29, fixed_level=True, value_mode="next_piece",
+        stationary=True, hl_v_min=-1.5, hl_v_max=10.0, use_das_globals=False,
+    ).to(device)
+    try:
+        tp.train_step(m_nodas, fe, torch.optim.AdamW(m_nodas.parameters()), batch, 0, device, False, 1.0, stationary=True)
+        raise AssertionError("Expected ValueError passing 6-tuple to non-DAS model")
+    except ValueError:
+        pass
+
+    # Legacy expand_2ply must reject das_qt env; ReplayBuffer rejects out-of-range das
+    lib = tp.load_env_lib()
+    with tp.CppBatchEnv(
+        lib, 2, 0, 40, seed_frac=0.0, seed=2929, start_level=29, fixed_level=True,
+        input_speed="das_qt", stationary=True,
+    ) as env_d:
+        env_d.expand()
+        try:
+            env_d.expand_2ply(np.array([0], dtype=np.int32), np.array([0], dtype=np.int32))
+            raise AssertionError("Expected ValueError calling expand_2ply on das_qt env")
+        except ValueError:
+            pass
+    try:
+        rb.add_batch(
+            rows[:1], np.zeros(1, dtype=np.uint8), np.zeros(1, dtype=np.int32),
+            np.full(1, 29, dtype=np.int32), np.zeros(1, dtype=np.float32),
+            das=np.array([272], dtype=np.int32),
+        )
+        raise AssertionError("Expected ValueError for out-of-range int32 das in ReplayBuffer")
+    except ValueError:
+        pass
+
+    # End-to-end run_greedy_eval in das_qt mode reports EpisodeDasStats keys
+    ev = tp.run_greedy_eval(
+        lib, model, fe, num_games=4, max_lines=0, eval_max_pieces=40, eval_seed=2929,
+        device=device, max_batch=512, use_bf16=False, start_level=29, fixed_level=True,
+        value_mode="next_piece", search_mode="selective_2ply", ply2_top_k=3, ply2_min_height=99,
+        ply2_gap_thresh=0.0, ply2_on_holes=False, ply2_on_das_loss=True, ply2_das_thresh=15,
+        ply2_das_top_n=2, input_speed="das_qt", stationary=True,
+    )
+    assert ev is not None and ev["games"] == 4
+    for key in ("qt_move_pct", "low_das_pct", "wall_charge_pct", "mean_incoming_das"):
+        assert key in ev and math.isfinite(float(ev[key]))
+    assert 0.0 <= float(ev["mean_incoming_das"]) <= 16.0
+
+    # Non-DAS env and invalid ply2_top_k/ply2_das_top_n must be rejected
+    with tp.CppBatchEnv(
+        lib, 1, 0, 20, seed_frac=0.0, seed=2929, start_level=29, fixed_level=True,
+        input_speed="das_qt", stationary=True,
+    ) as env_d2:
+        totd2 = env_d2.expand()
+        for bad_kw in (
+            dict(search_mode="selective_2ply", ply2_top_k=1, ply2_on_das_loss=True),
+            dict(search_mode="selective_2ply", ply2_top_k=3, ply2_on_das_loss=True, ply2_das_top_n=4),
+            dict(search_mode="full_2ply", ply2_top_k=3, ply2_on_das_loss=True),
+        ):
+            try:
+                tp.compute_search_q_values(
+                    env_d2, totd2, model, fe, 0, device, 64, False,
+                    score_unit=tp.score_unit_for_level(29), value_mode="next_piece",
+                    stationary=True, **bad_kw,
+                )
+                raise AssertionError(f"Expected ValueError for {bad_kw}")
+            except ValueError:
+                pass
+    with tp.CppBatchEnv(
+        lib, 1, 0, 20, seed_frac=0.0, seed=2929, start_level=29, fixed_level=True,
+        input_speed="12hz", stationary=True,
+    ) as env_12:
+        tot12 = env_12.expand()
+        try:
+            tp.compute_search_q_values(
+                env_12, tot12, m_nodas, fe, 0, device, 64, False,
+                score_unit=tp.score_unit_for_level(29), value_mode="next_piece",
+                search_mode="selective_2ply", ply2_top_k=3, ply2_on_das_loss=True, stationary=True,
+            )
+            raise AssertionError("Expected ValueError for ply2_on_das_loss on non-DAS env")
+        except ValueError:
+            pass
+
+
 if __name__ == "__main__":
     test_td_lambda_targets_and_regret_cut()
     test_raw_inputs_and_hlgauss_bounds()
@@ -551,4 +723,5 @@ if __name__ == "__main__":
     test_checkpoint_resume_and_validation()
     test_replay_buffer_and_pending_queue_end_to_end()
     test_next_piece_rao_blackwell_unbiasedness_and_2ply_parity()
+    test_das_qt_inputs_replay_and_training()
     print("test_train_pilot PASSED")

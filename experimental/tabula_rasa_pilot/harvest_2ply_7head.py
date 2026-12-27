@@ -1163,6 +1163,12 @@ def validate_teacher_ckpt(ck: dict[str, Any], args: argparse.Namespace, *, seam_
     got_vm = ck.get("value_mode", "prev_piece")
     if got_vm != args.value_mode:
         raise ValueError(f"Teacher checkpoint value_mode={got_vm!r} != expected {args.value_mode!r}")
+    if (
+        str(ck.get("input_speed", "10hz")) == "das_qt"
+        or bool(ck.get("use_das_globals", False))
+        or int(ck.get("global_dim") or tp.BASE_GLOBAL_DIM) != tp.BASE_GLOBAL_DIM
+    ):
+        raise ValueError("Teacher checkpoint uses DAS+QT globals, unsupported by harvest_2ply_7head.py")
     checks = [
         ("model_size", args.teacher_model_size),
         ("max_lines", args.max_lines),

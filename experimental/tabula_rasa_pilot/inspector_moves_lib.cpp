@@ -1,15 +1,84 @@
 // Shared-library helper for the Python NN-only inspector server.
-// Exposes exact 10 Hz placement generation (with rot/x/y/tuck/cells/afterRows/stats)
-// using core_20row.hpp without touching libtabula_rasa_env.dylib.
+// Exposes exact periodic (10/12/30 Hz) and frame-exact DAS+QT placement generation
+// (with rot/x/y/tuck/cells/afterRows/stats/dasAfter/moveFlags) without touching
+// libtabula_rasa_env.dylib.
 
 #include "experimental/das_tablebase/core_20row.hpp"
+#include "experimental/das_tablebase/das_rt_move_gen.hpp"
 
 #include <algorithm>
+#include <cassert>
 #include <cstdint>
 #include <cstring>
 #include <limits>
 
 namespace {
+
+inline const das::DasRtMoveTables &getDasQtTables(int gravity) {
+  assert(gravity == das::GRAVITY_L29 || gravity == das::GRAVITY_L19 || gravity == das::GRAVITY_L18);
+  auto makeCfg = [](int g) noexcept {
+    das::MoveSearchConfig cfg;
+    cfg.gravity = g;
+    cfg.reactionTime = 0;
+    cfg.dpadGapFrames = 7;
+    cfg.rotGapFrames = 7;
+    cfg.quicktapDelayFrames = 2;
+    cfg.enableSlowTaps = true;
+    cfg.enablePoleVaults = true;
+    cfg.enableQuicktaps = true;
+    cfg.enableTucks = true;
+    return cfg;
+  };
+  if (gravity <= das::GRAVITY_L29) {
+    static const das::DasRtMoveTables kG1(makeCfg(das::GRAVITY_L29));
+    return kG1;
+  }
+  if (gravity == das::GRAVITY_L19) {
+    static const das::DasRtMoveTables kG2(makeCfg(das::GRAVITY_L19));
+    return kG2;
+  }
+  static const das::DasRtMoveTables kG3(makeCfg(das::GRAVITY_L18));
+  return kG3;
+}
+
+inline bool hasAnyLegalMoveDasQt(const das::Board20 &board, int pieceIdx, int gravity,
+                                 int startDas) noexcept {
+  assert(pieceIdx >= 0 && pieceIdx < das::NUM_PIECES);
+  const das::PieceDef20 &piece = das::PIECES_20[pieceIdx];
+  if (das::collides20(board, pieceIdx, das::SPAWN_COL, piece.initialY, 0)) {
+    return false;
+  }
+  const int8_t *bot = piece.bottomSurface[0];
+  bool spawnOk = true;
+  for (int c = 0; c < 4; ++c) {
+    if (bot[c] >= 0
+        && (das::BOARD_ROWS - bot[c] - piece.initialY - board.surface[das::SPAWN_COL + c]) < 0) {
+      spawnOk = false;
+      break;
+    }
+  }
+  if (spawnOk) {
+    return true;
+  }
+  das::DasMoveList ml;
+  getDasQtTables(gravity).searchMoves(board, pieceIdx, das::DasStartState::spawn(pieceIdx, startDas),
+                                      ml);
+  return ml.count > 0;
+}
+
+inline bool anyPieceHasLegalMoveDas(const uint16_t afterRows[das::BOARD_ROWS], int gravity,
+                                    int startDas) noexcept {
+  if ((afterRows[0] & 0x078U) == 0U) {
+    return true;
+  }
+  const das::Board20 b = das::Board20::fromRows(afterRows);
+  for (int p = 0; p < das::NUM_PIECES; ++p) {
+    if (hasAnyLegalMoveDasQt(b, p, gravity, startDas)) {
+      return true;
+    }
+  }
+  return false;
+}
 
 inline bool anyPieceHasLegalMove(const uint16_t afterRows[das::BOARD_ROWS], int gravity,
                                  das::InputSpeed inputSpeed = das::InputSpeed::Hz10) noexcept {
@@ -182,6 +251,79 @@ int nn_insp_list_moves(const uint16_t *rows, int piece, int lines, int level, in
                                 out_y, out_tuck, out_cells, out_after_rows, out_lc, out_next_lines,
                                 out_next_level, out_reward, out_after_max_h, out_after_holes,
                                 out_terminal, out_hit_line_cap);
+}
+
+int nn_insp_list_moves_das(const uint16_t *rows, int piece, int lines, int level, int max_lines,
+                           int fixed_level, int base_lines, int start_das, int use_line_cap,
+                           int max_out, uint8_t *out_rot, int8_t *out_x, int8_t *out_y,
+                           uint8_t *out_tuck, int8_t *out_cells, uint16_t *out_after_rows,
+                           uint8_t *out_lc, int32_t *out_next_lines, int32_t *out_next_level,
+                           float *out_reward, uint8_t *out_after_max_h, uint8_t *out_after_holes,
+                           uint8_t *out_terminal, uint8_t *out_hit_line_cap,
+                           uint8_t *out_das_after, uint8_t *out_move_flags) noexcept {
+  if ((use_line_cap != 0 && use_line_cap != 1) || start_das < 0 || start_das > das::DAS_MAX_CHARGE) {
+    return -1;
+  }
+  const bool lineCap = (use_line_cap != 0);
+  if (lineCap ? (max_lines <= 0) : (max_lines != 0)) {
+    return -1;
+  }
+  const bool validBase = (base_lines == 0) || (lineCap && fixed_level == 0 && base_lines == 130);
+  if (rows == nullptr || piece < 0 || piece >= das::NUM_PIECES || lines < 0 || level < 0
+      || !validBase || lines > (std::numeric_limits<int>::max() - base_lines) || max_out <= 0
+      || out_rot == nullptr || out_x == nullptr || out_y == nullptr || out_tuck == nullptr
+      || out_cells == nullptr || out_after_rows == nullptr || out_lc == nullptr
+      || out_next_lines == nullptr || out_next_level == nullptr || out_reward == nullptr
+      || out_after_max_h == nullptr || out_after_holes == nullptr || out_terminal == nullptr
+      || out_hit_line_cap == nullptr || out_das_after == nullptr || out_move_flags == nullptr) {
+    return -1;
+  }
+
+  const das::Board20 board = das::Board20::fromRows(rows);
+  const int grav = das::getGravity20(level);
+  das::DasMoveList ml;
+  getDasQtTables(grav).searchMoves(board, piece, das::DasStartState::spawn(piece, start_das), ml);
+
+  const int count = std::min(ml.count, max_out);
+  for (int i = 0; i < count; ++i) {
+    const das::DasLockMove &m = ml.data[i];
+    uint16_t *dstRows = out_after_rows + static_cast<size_t>(i) * das::BOARD_ROWS;
+    const uint8_t lc = das::applyPlacement20(board, piece, m.rot, m.x, m.y, dstRows);
+    const int32_t nextLines = lines + static_cast<int32_t>(lc);
+    const int32_t nextLevel =
+        (fixed_level != 0) ? level : das::getLevelAfterLineClears20(level, base_lines + lines, lc);
+    const float rawReward = static_cast<float>(das::nesRawScore(static_cast<int>(lc), nextLevel));
+    const das::Board20 afterB = das::Board20::fromRows(dstRows);
+    const int afterMaxH = std::clamp(das::BOARD_ROWS - static_cast<int>(afterB.topNonEmptyRow), 0,
+                                     das::BOARD_ROWS);
+
+    const uint8_t hitCap = (lineCap && nextLines >= max_lines) ? 1U : 0U;
+    uint8_t term = 0U;
+    if (hitCap != 0U) {
+      term = 1U;
+    } else {
+      const int nextGrav = das::getGravity20(nextLevel);
+      term = anyPieceHasLegalMoveDas(dstRows, nextGrav, static_cast<int>(m.dasChargeAfter)) ? 0U : 1U;
+    }
+
+    out_rot[i] = m.rot;
+    out_x[i] = m.x;
+    out_y[i] = m.y;
+    out_tuck[i] = static_cast<uint8_t>(m.tuckInput);
+    extractPlacementCells(piece, m.rot, m.x, m.y, out_cells + static_cast<size_t>(i) * 8);
+    out_lc[i] = lc;
+    out_next_lines[i] = nextLines;
+    out_next_level[i] = nextLevel;
+    out_reward[i] = rawReward;
+    out_after_max_h[i] = static_cast<uint8_t>(afterMaxH);
+    out_after_holes[i] = afterB.numHoles;
+    out_terminal[i] = term;
+    out_hit_line_cap[i] = hitCap;
+    out_das_after[i] = m.dasChargeAfter;
+    out_move_flags[i] = m.flags;
+  }
+
+  return count;
 }
 
 } // extern "C"
