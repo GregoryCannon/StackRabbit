@@ -18,6 +18,8 @@
 
 #define NO_TUCK_NOTATION '.'
 
+#include "config.hpp"
+
 #include <atomic>
 #include <chrono>
 #include <string>
@@ -212,6 +214,8 @@ struct Possibility {
       evalExplanation; // Non-zero factor breakdown; only populated when explanations are requested
   float tiebreakBias =
       0.0f; // Small duplicate-piece intermediate tiebreak kept out of immediateReward
+  float survivalChance = 0.0f; // Stage-0 calibrated S in [0, 1] when leafValue_1 is active
+  float advantageTeq = 0.0f;   // Stage-0 calibrated A + immediateReward in Teq when active
 };
 
 /** A data model for one playout within a series of such playouts*/
@@ -245,27 +249,82 @@ struct EngineMoveData {
 };
 
 enum SearchBudgetMode {
+  BUDGET_FIXED_DEPTH,
   BUDGET_PLAYOUT_COUNT,
   BUDGET_TIME_MS,
 };
 
 /**
- * Explicit playout-count vs millisecond wall-clock budget for tournament/lookup searches.
- * Avoids overloading playoutCount inside internal engine functions.
+ * Overflow-safe plain base-10 integer parser (optional leading '-', digits only).
+ * Returns false on empty strings, non-digits, or 32-bit overflow.
+ */
+inline bool parseStrictInt(const std::string &s, int &outVal) {
+  if (s.empty()) {
+    return false;
+  }
+  size_t pos = 0;
+  bool neg = false;
+  if (s[0] == '-') {
+    neg = true;
+    pos = 1;
+  }
+  if (pos >= s.size()) {
+    return false;
+  }
+  long long acc = 0;
+  const long long limit = neg ? 2147483648LL : 2147483647LL;
+  for (; pos < s.size(); ++pos) {
+    const char c = s[pos];
+    if (c < '0' || c > '9') {
+      return false;
+    }
+    acc = acc * 10 + (c - '0');
+    if (acc > limit) {
+      return false;
+    }
+  }
+  outVal = neg ? static_cast<int>(-acc) : static_cast<int>(acc);
+  return true;
+}
+
+/**
+ * Explicit fixed-depth vs. millisecond wall-clock search budget for expectimax (STANDARD/DIG)
+ * and legacy LINEOUT searches.
  */
 struct SearchBudget {
-  SearchBudgetMode mode;
-  int pruningBreadth; // >= 0 for legacy, -1 for fixed-playout tournament
-  int playoutCount;   // Playouts when mode == BUDGET_PLAYOUT_COUNT
-  int timeBudgetMs;   // Millisecond budget when mode == BUDGET_TIME_MS
-  bool hasDeadline;
-  std::chrono::steady_clock::time_point deadline;
-  double calibratedMovesPerMs;                   // 0 = fall back to built-in conservative default
+  SearchBudgetMode mode = BUDGET_FIXED_DEPTH;
+  int pruningBreadth = 12; // Legacy LINEOUT fixed breadth or -1/-2 tournament mode
+  int playoutCount = 0;    // Legacy LINEOUT playouts when mode == BUDGET_PLAYOUT_COUNT
+  int timeBudgetMs = 0;    // Millisecond budget when mode == BUDGET_TIME_MS (> 0)
+  bool hasDeadline = false;
+  std::chrono::steady_clock::time_point deadline{};
+  double calibratedMovesPerMs = 0.0;             // 0 = fall back to built-in conservative default
   const std::atomic<bool> *cancelFlag = nullptr; // Optional cancellation token (live_game_server)
   double *observedMovesPerMsOut = nullptr;       // Optional output for measured playout throughput
+  // Optional per-stage expectimax breadth overrides (numStageBreadths == 0 -> calibrated defaults;
+  // otherwise numStageBreadths == expectimaxDepth and stageBreadths[0..numStageBreadths-1] >= 1).
+  int stageBreadths[MAX_EXPECTIMAX_DEPTH] = {};
+  int numStageBreadths = 0;
 
   bool isCancelled() const {
     return cancelFlag != nullptr && cancelFlag->load(std::memory_order_relaxed);
+  }
+
+  void setStageBreadths(const int breadths[MAX_EXPECTIMAX_DEPTH], int count) {
+    const int clamped =
+        count < 0 ? 0 : (count > MAX_EXPECTIMAX_DEPTH ? MAX_EXPECTIMAX_DEPTH : count);
+    numStageBreadths = clamped;
+    for (int i = 0; i < MAX_EXPECTIMAX_DEPTH; ++i) {
+      stageBreadths[i] = (breadths != nullptr && i < clamped) ? breadths[i] : 0;
+    }
+  }
+
+  static SearchBudget fromFixedDepth(const int breadths[MAX_EXPECTIMAX_DEPTH] = nullptr,
+                                     int count = 0) {
+    SearchBudget b{};
+    b.mode = BUDGET_FIXED_DEPTH;
+    b.setStageBreadths(breadths, count);
+    return b;
   }
 
   static SearchBudget fromPlayoutCount(int pruningBreadth, int playoutCount) {
@@ -293,13 +352,47 @@ struct SearchBudget {
     return b;
   }
 
-  static SearchBudget fromWire(int pruningBreadth, int playoutCount) {
+  static SearchBudget fromLegacyParams(int pruningBreadth, int playoutCount) {
     if (pruningBreadth == -2) {
       return fromTimeMs(playoutCount);
     }
     return fromPlayoutCount(pruningBreadth, playoutCount);
   }
 };
+
+/** Legacy LINEOUT playout parameters derived from expectimaxDepth / stageBreadths. */
+struct LineoutPlayoutParams {
+  int playoutCount;
+  int playoutLength;
+  int pruningBreadth;
+};
+
+/**
+ * Maps expectimaxDepth (0..4) and optional stageBreadths[0] to legacy LINEOUT playout parameters.
+ * When hasTimeBudget is true, lock-value lookup and precompute use timed tournament mode at
+ * playoutLength = 6 while single-request endpoints (GET_MOVE/GET_TOP_MOVES/RATE_MOVE) run a
+ * bounded 49 x 6 legacy search.
+ */
+inline LineoutPlayoutParams lineoutParamsForSearch(int expectimaxDepth,
+                                                   const int stageBreadths[MAX_EXPECTIMAX_DEPTH],
+                                                   int numStageBreadths, bool hasTimeBudget) {
+  const int b1 = (numStageBreadths > 0 && stageBreadths[0] > 0) ? stageBreadths[0] : 12;
+  if (hasTimeBudget) {
+    return {/* playoutCount= */ 49, /* playoutLength= */ 6, /* pruningBreadth= */ b1};
+  }
+  switch (expectimaxDepth) {
+  case 0:
+    return {0, 0, 0};
+  case 1:
+    return {49, 2, b1};
+  case 2:
+    return {49, 4, b1};
+  case 3:
+    return {300, 6, b1};
+  default:
+    return {600, 6, b1};
+  }
+}
 
 /**
  * Caller-supplied timing context for timed requests (used by live_game_server).

@@ -688,111 +688,228 @@ std::string formatLeafExplanation(float survivalChance, float advantageTeq, floa
   return std::string(buf);
 }
 
-ExpectimaxConfig buildExpectimaxConfig(const SearchBudget &budget, int playoutLength,
+static bool parsePositiveDigitsOnly(const std::string &s, int &outVal) {
+  if (s.empty()) {
+    return false;
+  }
+  long long acc = 0;
+  for (char c : s) {
+    if (c < '0' || c > '9') {
+      return false;
+    }
+    acc = acc * 10 + (c - '0');
+    if (acc > 1000000000LL) {
+      return false;
+    }
+  }
+  outVal = static_cast<int>(acc);
+  return true;
+}
+
+static inline int maxBreadthForStage(int stageIdx) {
+  static const int kMaxByStage[MAX_EXPECTIMAX_DEPTH] = {MAX_STAGE_BREADTH_1, MAX_STAGE_BREADTH_2,
+                                                        MAX_STAGE_BREADTH_3, MAX_STAGE_BREADTH_4};
+  return (stageIdx >= 0 && stageIdx < MAX_EXPECTIMAX_DEPTH) ? kMaxByStage[stageIdx] : 1;
+}
+
+bool parseStageBreadthsField(const std::string &arg, int expectimaxDepth,
+                             int outBreadths[MAX_EXPECTIMAX_DEPTH], int &outCount,
+                             std::string &errorOut) {
+  outCount = 0;
+  for (int i = 0; i < MAX_EXPECTIMAX_DEPTH; ++i) {
+    outBreadths[i] = 0;
+  }
+  if (expectimaxDepth < 0 || expectimaxDepth > MAX_EXPECTIMAX_DEPTH) {
+    errorOut = "Error: invalid expectimaxDepth (expected 0-"
+               + std::to_string(MAX_EXPECTIMAX_DEPTH)
+               + "): "
+               + std::to_string(expectimaxDepth);
+    return false;
+  }
+  if (arg.empty()) {
+    return true;
+  }
+  if (expectimaxDepth == 0) {
+    errorOut = "Error: stageBreadths must be empty when expectimaxDepth is 0.";
+    return false;
+  }
+  int parsed[MAX_EXPECTIMAX_DEPTH + 1] = {};
+  int count = 0;
+  size_t pos = 0;
+  while (true) {
+    size_t sep = arg.find('x', pos);
+    const std::string token =
+        (sep == std::string::npos) ? arg.substr(pos) : arg.substr(pos, sep - pos);
+    int val = 0;
+    if (!parsePositiveDigitsOnly(token, val) || val < 1) {
+      errorOut = "Error: invalid stageBreadths value (expected 'x'-separated positive integers, "
+                 "e.g. 12x4): "
+                 + arg;
+      return false;
+    }
+    if (count < MAX_EXPECTIMAX_DEPTH + 1) {
+      parsed[count] = val;
+    }
+    count++;
+    if (sep == std::string::npos) {
+      break;
+    }
+    pos = sep + 1;
+  }
+  if (count != expectimaxDepth) {
+    errorOut = "Error: stageBreadths length ("
+               + std::to_string(count)
+               + ") must match expectimaxDepth ("
+               + std::to_string(expectimaxDepth)
+               + ").";
+    return false;
+  }
+  for (int i = 0; i < count; ++i) {
+    const int stageMax = maxBreadthForStage(i);
+    if (parsed[i] > stageMax) {
+      errorOut = "Error: stageBreadths["
+                 + std::to_string(i)
+                 + "] exceeds max "
+                 + std::to_string(stageMax)
+                 + ": "
+                 + arg;
+      return false;
+    }
+    if (i > 0 && parsed[i] > parsed[i - 1]) {
+      errorOut = "Error: stageBreadths must be non-increasing: " + arg;
+      return false;
+    }
+  }
+  outCount = count;
+  for (int i = 0; i < count; ++i) {
+    outBreadths[i] = parsed[i];
+  }
+  return true;
+}
+
+bool parseTimeBudgetField(const std::string &arg, int expectimaxDepth, bool &outHasTimeBudget,
+                          int &outTimeBudgetMs, std::string &errorOut) {
+  outHasTimeBudget = false;
+  outTimeBudgetMs = 0;
+  if (arg.empty()) {
+    return true;
+  }
+  int val = 0;
+  if (!parsePositiveDigitsOnly(arg, val) || val < 1 || val > MAX_TIME_BUDGET_MS) {
+    errorOut = "Error: invalid timeBudgetMs value (omit for fixed depth, or pass a positive "
+               "integer 1-"
+               + std::to_string(MAX_TIME_BUDGET_MS)
+               + "): "
+               + arg;
+    return false;
+  }
+  if (expectimaxDepth == 0) {
+    errorOut = "Error: timeBudgetMs cannot be set when expectimaxDepth is 0.";
+    return false;
+  }
+  outHasTimeBudget = true;
+  outTimeBudgetMs = val;
+  return true;
+}
+
+ExpectimaxConfig buildExpectimaxConfig(const SearchBudget &budget, int expectimaxDepth,
                                        bool parallel7T) {
   ExpectimaxConfig cfg{};
   cfg.parallel7T = parallel7T;
   cfg.cancelFlag = budget.cancelFlag;
 
-  if (budget.mode == BUDGET_TIME_MS) {
-    cfg.hasDeadline = budget.hasDeadline;
-    cfg.deadline = budget.deadline;
-    cfg.timeBudgetMs = budget.timeBudgetMs;
-    if (playoutLength <= 0 || budget.timeBudgetMs <= 0) {
-      cfg.depth = 0;
-      return cfg;
-    }
-    if (parallel7T) {
-      cfg.depth = 4;
-      cfg.b1 = 12;
-      cfg.b2 = 6;
-      cfg.b3 = 3;
-      cfg.b4 = 2;
-    } else {
-      cfg.depth = 3;
-      cfg.b1 = 12;
-      cfg.b2 = 4;
-      cfg.b3 = 2;
-      cfg.b4 = 2;
-    }
-    if (!cfg.hasDeadline) {
-      if (parallel7T) {
-        if (budget.timeBudgetMs < 15) {
-          cfg.depth = 1;
-        } else if (budget.timeBudgetMs < 40) {
-          cfg.depth = 2;
-        } else if (budget.timeBudgetMs < 110) {
-          cfg.depth = 3;
-        } else {
-          cfg.depth = 4;
-        }
-      } else {
-        if (budget.timeBudgetMs < 15) {
-          cfg.depth = 0;
-        } else if (budget.timeBudgetMs < 60) {
-          cfg.depth = 1;
-        } else if (budget.timeBudgetMs < 150) {
-          cfg.depth = 2;
-        } else {
-          cfg.depth = 3;
-        }
-      }
-    }
-    return cfg;
-  }
-
-  if (budget.pruningBreadth == -1) {
-    if (playoutLength <= 0 || budget.playoutCount <= 0) {
-      cfg.depth = 0;
-      return cfg;
-    }
-    if (parallel7T) {
-      cfg.b1 = 12;
-      cfg.b2 = 6;
-      cfg.b3 = 3;
-      cfg.b4 = 2;
-      if (budget.playoutCount < 200) {
-        cfg.depth = 2;
-      } else if (budget.playoutCount <= 800) {
-        cfg.depth = 3;
-      } else {
-        cfg.depth = 4;
-      }
-    } else {
-      cfg.b1 = 12;
-      cfg.b2 = 4;
-      cfg.b3 = 2;
-      cfg.b4 = 2;
-      if (budget.playoutCount < 200) {
-        cfg.depth = 1;
-      } else if (budget.playoutCount <= 800) {
-        cfg.depth = 2;
-      } else {
-        cfg.depth = 3;
-      }
-    }
-    return cfg;
-  }
-
-  if (playoutLength <= 0 || budget.playoutCount <= 0 || budget.pruningBreadth <= 0) {
+  const int clampedDepth = std::max(0, std::min(expectimaxDepth, MAX_EXPECTIMAX_DEPTH));
+  if (clampedDepth <= 0) {
     cfg.depth = 0;
     return cfg;
   }
 
-  const int cappedB1 = std::max(1, std::min(budget.pruningBreadth, 12));
+  // Calibrated default stage breadths (1T: 12->4->2->2; 7T: 12->6->3->2).
   if (parallel7T) {
-    cfg.b1 = cappedB1;
-    cfg.b2 = std::min(cfg.b1, 6);
-    cfg.b3 = std::min(cfg.b2, 3);
-    cfg.b4 = std::min(cfg.b3, 2);
-    cfg.depth = std::min(playoutLength, 4);
-  } else {
-    cfg.b1 = cappedB1;
-    cfg.b2 = std::min(cfg.b1, 4);
-    cfg.b3 = std::min(cfg.b2, 2);
+    cfg.b1 = 12;
+    cfg.b2 = 6;
+    cfg.b3 = 3;
     cfg.b4 = 2;
-    cfg.depth = std::min(playoutLength, 3);
+  } else {
+    cfg.b1 = 12;
+    cfg.b2 = 4;
+    cfg.b3 = 2;
+    cfg.b4 = 2;
   }
+
+  // Explicit per-stage breadth overrides from wire/API.
+  if (budget.numStageBreadths > 0) {
+    cfg.b1 = std::max(1, std::min(budget.stageBreadths[0], MAX_STAGE_BREADTH_1));
+    if (budget.numStageBreadths >= 2) {
+      cfg.b2 =
+          std::max(1, std::min(budget.stageBreadths[1], std::min(cfg.b1, MAX_STAGE_BREADTH_2)));
+    } else {
+      cfg.b2 = std::min(cfg.b2, cfg.b1);
+    }
+    if (budget.numStageBreadths >= 3) {
+      cfg.b3 =
+          std::max(1, std::min(budget.stageBreadths[2], std::min(cfg.b2, MAX_STAGE_BREADTH_3)));
+    } else {
+      cfg.b3 = std::min(cfg.b3, cfg.b2);
+    }
+    if (budget.numStageBreadths >= 4) {
+      cfg.b4 =
+          std::max(1, std::min(budget.stageBreadths[3], std::min(cfg.b3, MAX_STAGE_BREADTH_4)));
+    } else {
+      cfg.b4 = std::min(cfg.b4, cfg.b3);
+    }
+  } else if (budget.mode == BUDGET_PLAYOUT_COUNT && budget.pruningBreadth > 0) {
+    // Internal C++ callers that omit stageBreadths may pass a smaller fixed b1 cap.
+    cfg.b1 = std::max(1, std::min(budget.pruningBreadth, 12));
+    cfg.b2 = std::min(cfg.b2, cfg.b1);
+    cfg.b3 = std::min(cfg.b3, cfg.b2);
+    cfg.b4 = std::min(cfg.b4, cfg.b3);
+  }
+
+  if (budget.mode == BUDGET_TIME_MS) {
+    cfg.hasDeadline = budget.hasDeadline;
+    cfg.deadline = budget.deadline;
+    cfg.timeBudgetMs = budget.timeBudgetMs;
+    if (budget.timeBudgetMs <= 0) {
+      cfg.depth = 0;
+      return cfg;
+    }
+    cfg.depth = clampedDepth;
+    if (!cfg.hasDeadline) {
+      int autoDepth = clampedDepth;
+      if (parallel7T) {
+        if (budget.timeBudgetMs < 15) {
+          autoDepth = 1;
+        } else if (budget.timeBudgetMs < 40) {
+          autoDepth = 2;
+        } else if (budget.timeBudgetMs < 110) {
+          autoDepth = 3;
+        } else {
+          autoDepth = 4;
+        }
+      } else {
+        if (budget.timeBudgetMs < 15) {
+          autoDepth = 0;
+        } else if (budget.timeBudgetMs < 60) {
+          autoDepth = 1;
+        } else if (budget.timeBudgetMs < 150) {
+          autoDepth = 2;
+        } else {
+          autoDepth = 3;
+        }
+      }
+      cfg.depth = std::min(clampedDepth, autoDepth);
+    }
+    return cfg;
+  }
+
+  if (budget.mode == BUDGET_PLAYOUT_COUNT
+      && (budget.playoutCount <= 0 || budget.pruningBreadth <= 0)) {
+    cfg.depth = 0;
+    return cfg;
+  }
+
+  cfg.depth = clampedDepth;
   return cfg;
 }
 
@@ -1224,6 +1341,10 @@ std::vector<ExpectimaxEvalResult> evaluatePossibilitiesExpectimax(
     vec.resize(static_cast<size_t>(n3));
   }
 
+  if (!useParallel7T) {
+    sharedTT.reserve(sharedTT.size() + static_cast<size_t>(std::max(128, n3 * 64)));
+  }
+
   const auto t3Start = std::chrono::steady_clock::now();
   runSevenSlices(useParallel7T, [&](int p1) {
     std::vector<LockPlacement> plVec;
@@ -1316,6 +1437,10 @@ std::vector<ExpectimaxEvalResult> evaluatePossibilitiesExpectimax(
     }
   }
 
+  if (!useParallel7T) {
+    sharedTT.reserve(sharedTT.size() + static_cast<size_t>(std::max(256, n4 * 256)));
+  }
+
   std::array<std::vector<ExpNodeVal>, 7> stage4ByPiece;
   for (auto &vec : stage4ByPiece) {
     vec.resize(static_cast<size_t>(n4));
@@ -1375,8 +1500,11 @@ void buildLeafPreviewPlayouts(const GameState &resultingState, float immediateRe
                               float shallowScore, int lastSeenPieceIdx, int rootLevel,
                               int previewLength, const EvalContext *evalContext,
                               const PieceRangeContext pieceRangeContextLookup[4], bool hasNextBox,
-                              OUT PlayoutData outPlayouts[7]) {
-  if (previewLength <= 0 || evalContext == nullptr || pieceRangeContextLookup == nullptr) {
+                              OUT PlayoutData outPlayouts[7], const ExpectimaxConfig *cfg) {
+  if (previewLength <= 0
+      || evalContext == nullptr
+      || pieceRangeContextLookup == nullptr
+      || (cfg != nullptr && isExpCancelledOrExpired(*cfg))) {
     PlayoutData base{};
     base.totalScore = shallowScore;
     std::memcpy(base.resultingBoard, resultingState.board, sizeof(base.resultingBoard));
@@ -1425,6 +1553,13 @@ void buildLeafPreviewPlayouts(const GameState &resultingState, float immediateRe
 
     bool terminated = false;
     for (int step = 0; step < steps; ++step) {
+      if (cfg != nullptr && isExpCancelledOrExpired(*cfg)) {
+        const ExpNodeVal nv = evalLeafNode(gs, step == 0 ? lastSeenPieceIdx : seq[step - 1],
+                                           origAiMode, lineoutAt29, pl, lamRoot);
+        finalScore = totalRew + nv.v;
+        terminated = true;
+        break;
+      }
       if ((origAiMode != LINEOUT && getAiMode(gs, pl.prc) == LINEOUT)
           || (lineoutAt29 && gs.lines >= 230)) {
         const ExpNodeVal nv = evalLeafNode(gs, step == 0 ? lastSeenPieceIdx : seq[step - 1],

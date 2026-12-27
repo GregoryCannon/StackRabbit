@@ -32,9 +32,9 @@ struct LeafEvalSA {
 };
 
 /** Returns true when the embedded leaf-value MLP and expectimax search govern this request.
- * LINEOUT and SHOULD_PLAY_PERFECT remain isolated on the legacy fastEval/playout paths.
+ * LINEOUT remains isolated on the legacy fastEval/playout paths.
  */
-inline bool useLeafValueMode(AiMode aiMode) { return !SHOULD_PLAY_PERFECT && aiMode != LINEOUT; }
+inline bool useLeafValueMode(AiMode aiMode) { return aiMode != LINEOUT; }
 
 inline bool useLeafValueMode(const EvalContext *evalContext) {
   return evalContext != nullptr && useLeafValueMode(evalContext->aiMode);

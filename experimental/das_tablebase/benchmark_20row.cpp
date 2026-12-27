@@ -2503,12 +2503,13 @@ int main(int argc, char **argv) {
     return 1;
   }
   if (cfg.agent == AgentKind::Precompute) {
+    constexpr long long MAX_PRECOMPUTE_PLAYOUT_MOVES = 99999999LL;
     const long long totalVol =
         (cfg.pruningBreadth < 0)
             ? static_cast<long long>(cfg.playoutCount)
             : static_cast<long long>(cfg.playoutCount) * static_cast<long long>(cfg.playoutLength);
-    if (totalVol > MAX_CPP_PLAYOUT_MOVES) {
-      fprintf(stderr, "Error: playout volume %lld exceeds MAX_CPP_PLAYOUT_MOVES\n", totalVol);
+    if (totalVol > MAX_PRECOMPUTE_PLAYOUT_MOVES) {
+      fprintf(stderr, "Error: playout volume %lld exceeds MAX_PRECOMPUTE_PLAYOUT_MOVES\n", totalVol);
       return 1;
     }
   }

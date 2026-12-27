@@ -16,7 +16,7 @@ matching the files or behaviors touched (full harness details in [TESTING.md](TE
 | **Behavior-preserving refactors / perf optimizations**, or **intentional eval / search / precompute changes** (inspect diffs & re-baseline) | + `npm run precompute_verify` (3,470/3,470 golden fixtures) |
 | **Full move search / simulation** (`full_move_search.cpp`, `tetrominoes.hpp`, `utils.hpp`) | + `npm run fuzz_verify_sequences` (2,783 character-exact fixtures) |
 | **Threading, shared state, or static-buffer / allocation changes** in `precompute.cpp` or lookup call tree (`high_level_search`, `tournament_search`, `playout`, `eval`, `move_search`, `piece_rng`, and the other files audited by `precompute_static_lint.js`) | + `npm run precompute_tsan` (zero TSan warnings required) |
-| **Eval / search quality or throughput changes** | + `npm run benchmark_run_agent -- GET_MOVE 49 2 20 hard` and/or interleaved `npm run speed_benchmark` |
+| **Eval / search quality or throughput changes** | + `npm run benchmark_run_agent -- GET_MOVE 2 - - hard` and/or interleaved `npm run speed_benchmark` |
 | **Shared engine changes or WASM glue** (`wasm.cpp`, `wasmRabbit-worker.js`, pipe format) | + `npm run wasm_build` |
 
 NB: a running `build/live_game_server` process keeps the OLD compiled binary in memory —

@@ -12,24 +12,20 @@ The static eval function was created and tuned with a combination of intentional
 
 # Recommended Configurations
 
-The quality of evaluation you get from StackRabbit does scale up with more computation time. 
+The quality of evaluation you get from StackRabbit scales with search depth (`expectimaxDepth`, `0..4`), optional per-stage pruning widths (`stageBreadths`), and an optional wall-clock deadline (`timeBudgetMs`).
 
 ### Live Games
-In live gameplay, the agent is only guaranteed to get 160ms (10 frames) of thinking time between when the previous piece locks into the stack and the next piece spawns. My recommendation for working under this limitation:
+In live gameplay, the agent is only guaranteed to get ~160ms (10 frames) of thinking time between when the previous piece locks into the stack and the next piece spawns. The Lua client enables dynamic frame deadlines automatically:
 
-`playoutCount = 400`, `playoutLength = 6`
+`expectimaxDepth = 4`, `stageBreadths = ""` (calibrated 7-thread defaults `[12, 6, 3, 2]`), `timeBudgetMs` set from remaining frames before lock
 
-These numbers work on my 2026 Macbook Air M5. You can scale it up or down depending on how strong your processor is. Just keep in mind that the higher the depth (playoutLength), more playouts are needed to reduce the variance.
+### Interactive / Web Analysis (WASM)
+For fast, zero-variance browser analysis with `leafValue_1` deduplicated expectimax:
 
-### In-depth Analysis
+`expectimaxDepth = 2` (or `3` for deeper single-threaded analysis), `stageBreadths` omitted (defaults `[12, 4, 2, 2]`), `timeBudgetMs` omitted (fixed depth)
 
-If your client can afford the wait time, doing a deeper search with much more playouts provides even better analysis. My recommendation:
-
-`playoutCount = 3000`, `playoutLength = 10`
-
-### Fast, Zero-variance Analysis
-
-At lower depth (depth 3 or less), Stackrabbit can do a fully exhaustive search over all possible upcoming sequences. This has more precision (zero variance from sampling), but due to the lower depth, it has less "wisdom" when evaluating long-term macro decisions.
+### Deep Analysis
+When latency is not constrained, `expectimaxDepth = 4` performs exact 4-ply deduplicated expectimax over all 7 NES piece transitions with calibrated survival + Tetris-equivalent (`Teq`) leaf evaluation.
 
 # Input Methods
 

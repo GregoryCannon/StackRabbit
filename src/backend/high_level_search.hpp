@@ -9,14 +9,22 @@
 LockLocation playOneMove(GameState gameState, const Piece *firstPiece, const Piece *secondPiece,
                          int numCandidatesToPlayout, int playoutCount, int playoutLength,
                          const EvalContext *evalContext,
-                         const PieceRangeContext pieceRangeContextLookup[4]);
+                         const PieceRangeContext pieceRangeContextLookup[4],
+                         const SearchBudget *budget = nullptr);
+
+std::string rateMove(GameState gameState, const Piece *firstPiece, const Piece *secondPiece,
+                     unsigned int playerBoardAfter[20], int numCandidatesToPlayout,
+                     int playoutCount, int playoutLength, const EvalContext *evalContext,
+                     const PieceRangeContext pieceRangeContextLookup[4],
+                     const SearchBudget *budget = nullptr);
 
 std::string getTopMoveList(GameState gameState, const Piece *firstPiece, const Piece *secondPiece,
                            int maxMovesToReturn, int playoutCount, int playoutLength,
                            const EvalContext *evalContext,
                            const PieceRangeContext pieceRangeContextLookup[4],
                            bool generateExplanation = true,
-                           unsigned int *playerBoardAfter = nullptr, int searchBreadth = -999);
+                           unsigned int *playerBoardAfter = nullptr, int searchBreadth = -999,
+                           const SearchBudget *budget = nullptr);
 
 std::string getLockValueLookupEncoded(GameState gameState, const Piece *firstPiece,
                                       const Piece *secondPiece, int pruningBreadth,
@@ -27,23 +35,30 @@ std::string getLockValueLookupEncoded(GameState gameState, const Piece *firstPie
 
 /**
  * The partial-charge and min-charge DAS penalty maps (relative to full charge,
- * clamped at zero) for one next piece.
+ * clamped at zero) for one next piece, plus optional (dS, dA) decompositions
+ * when leafValue_1 is active.
  */
 struct DasPenaltyMaps {
   std::unordered_map<std::string, float> partialPenalty;
   std::unordered_map<std::string, float> minPenalty;
+  std::unordered_map<std::string, LeafEvalSA> partialPenaltySA;
+  std::unordered_map<std::string, LeafEvalSA> minPenaltySA;
 };
 
 /**
  * The three value maps behind a DAS lock value lookup: the partial-charge and
  * min-charge penalty maps (relative to full charge, clamped at zero) and the
- * deep lock value map. Returned directly so in-process consumers can use the
- * maps without re-parsing generated JSON.
+ * deep lock value map, plus optional (S, A) decompositions when leafValue_1 is
+ * active. Returned directly so in-process consumers can use the maps without
+ * re-parsing generated JSON.
  */
 struct DasLockValueMaps {
   std::unordered_map<std::string, float> partialPenalty;
   std::unordered_map<std::string, float> minPenalty;
   std::unordered_map<std::string, float> lockValue;
+  std::unordered_map<std::string, LeafEvalSA> partialPenaltySA;
+  std::unordered_map<std::string, LeafEvalSA> minPenaltySA;
+  std::unordered_map<std::string, LeafEvalSA> lockSA;
 };
 
 /** Precomputed first-piece placement and post-placement state shared across next-piece lookups. */
@@ -81,7 +96,8 @@ getDasPenaltyMapsWithFirstMoves(const FirstMoveSearchResult &firstMoves, const P
 std::unordered_map<std::string, float> getLockValueLookupNoNextBoxWithFirstMoves(
     const FirstMoveSearchResult &firstMoves, int pruningBreadth, int playoutCount,
     int playoutLength, const EvalContext *evalContext,
-    const PieceRangeContext pieceRangeContextLookup[4], const SearchBudget *budget = nullptr);
+    const PieceRangeContext pieceRangeContextLookup[4], const SearchBudget *budget = nullptr,
+    OUT std::unordered_map<std::string, LeafEvalSA> *outLockSA = nullptr);
 
 DasLockValueMaps getLockValueLookupDasMapsWithFirstMoves(
     const FirstMoveSearchResult &firstMoves, const Piece *secondPiece, int pruningBreadth,
@@ -105,7 +121,8 @@ std::string getLockValueLookupDas(GameState gameState, const Piece *firstPiece,
 unordered_map<string, float> getLockValueLookupMappedWithFirstMoves(
     const FirstMoveSearchResult &firstMoves, const Piece *secondPiece, int pruningBreadth,
     int playoutCount, int playoutLength, const EvalContext *evalContext,
-    const PieceRangeContext pieceRangeContextLookup[4], const SearchBudget *budget = nullptr);
+    const PieceRangeContext pieceRangeContextLookup[4], const SearchBudget *budget = nullptr,
+    OUT std::unordered_map<std::string, LeafEvalSA> *outLockSA = nullptr);
 
 unordered_map<string, float> getLockValueLookupMapped(
     GameState gameState, const Piece *firstPiece, const Piece *secondPiece, int pruningBreadth,

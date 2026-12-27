@@ -51,12 +51,11 @@ int searchDepth1(GameState gameState, const Piece *firstPiece, const EvalContext
     LockPlacement firstPlacement = *it;
 
     GameState resultingState = advanceGameState(gameState, firstPlacement, evalContext);
-    if (SHOULD_PLAY_PERFECT && ((resultingState.lines - gameState.lines) % 4) != 0) {
-      continue; // While playing perfect, ignore any placements that burn lines
-    }
 
     float reward = 0.0f;
     float evalScoreInclReward = 0.0f;
+    float survivalChance = 0.0f;
+    float advantageTeq = 0.0f;
     std::string explanation;
     if (leafMode) {
       const int lc = resultingState.lines - gameState.lines;
@@ -65,6 +64,8 @@ int searchDepth1(GameState gameState, const Piece *firstPiece, const EvalContext
       const LeafEvalSA sa =
           evalStateLeafSA(resultingState, firstPiece->index, evalContext->aiMode,
                           evalContext->lineoutAt29, evalContext, pieceRangeContextLookup);
+      survivalChance = sa.survival;
+      advantageTeq = reward + sa.advantage;
       evalScoreInclReward = reward + combineLeafSA(sa.survival, sa.advantage, lamRoot);
       if (generateExplanation) {
         explanation = formatLeafExplanation(sa.survival, reward + sa.advantage, reward, lamRoot);
@@ -84,7 +85,10 @@ int searchDepth1(GameState gameState, const Piece *firstPiece, const EvalContext
         resultingState,
         evalScoreInclReward,
         reward,
-        std::move(explanation)};
+        std::move(explanation),
+        /* tiebreakBias= */ 0.0f,
+        survivalChance,
+        advantageTeq};
     possibilities.push_back(std::move(newPossibility));
   }
   return (int)possibilities.size();
@@ -113,9 +117,6 @@ FirstMoveSearchResult buildFirstMoveBranches(const GameState &gameState, const P
 
   auto appendBranch = [&](const LockPlacement &firstPlacement, int dasChargeAfter) {
     GameState afterFirstMove = advanceGameState(gameState, firstPlacement, evalContext);
-    if (SHOULD_PLAY_PERFECT && ((afterFirstMove.lines - gameState.lines) % 4) != 0) {
-      return; // While playing perfect, ignore any placements that burn lines
-    }
     float firstMoveReward = 0.0f;
     float firstMoveEval = 0.0f;
     float firstMoveTiebreak = 0.0f;
@@ -134,10 +135,8 @@ FirstMoveSearchResult buildFirstMoveBranches(const GameState &gameState, const P
           evalContext->shouldRewardLineClears, gameState.lines, evalContext->lineoutAt29);
       firstMoveEval = fastEval(gameState, afterFirstMove, firstPlacement, evalContext,
                                /* outExplanation= */ nullptr);
-      if (!SHOULD_PLAY_PERFECT) {
-        firstMoveTiebreak = INTERMEDIATE_EVAL_TIEBREAK_WEIGHT
-                            * std::max(firstMoveEval, INTERMEDIATE_EVAL_TIEBREAK_FLOOR);
-      }
+      firstMoveTiebreak = INTERMEDIATE_EVAL_TIEBREAK_WEIGHT
+                          * std::max(firstMoveEval, INTERMEDIATE_EVAL_TIEBREAK_FLOOR);
     }
     result.branches.push_back({firstPlacement, dasChargeAfter, afterFirstMove, firstMoveEval,
                                firstMoveReward, firstMoveTiebreak});
@@ -249,12 +248,11 @@ int searchDepth2FromFirstMoves(const FirstMoveSearchResult &firstMoves, const Pi
     auto appendSecondPlacement = [&](const LockPlacement &secondPlacement,
                                      int dasChargeForThirdPiece) {
       GameState resultingState = advanceGameState(afterFirstMove, secondPlacement, evalContext);
-      if (SHOULD_PLAY_PERFECT && ((resultingState.lines - afterFirstMove.lines) % 4) != 0) {
-        return; // While playing perfect, ignore any placements that burn lines
-      }
       std::string explanation;
       float evalScore = 0.0f;
       float secondMoveReward = 0.0f;
+      float survivalChance = 0.0f;
+      float advantageTeq = 0.0f;
       if (leafMode) {
         const int lc2 = resultingState.lines - afterFirstMove.lines;
         secondMoveReward =
@@ -267,6 +265,8 @@ int searchDepth2FromFirstMoves(const FirstMoveSearchResult &firstMoves, const Pi
           const LeafEvalSA sa = evalStateLeafSA(resultingState, secondPiece->index,
                                                 evalContext->aiMode, evalContext->lineoutAt29,
                                                 evalContext, pieceRangeContextLookup, activeMemo);
+          survivalChance = sa.survival;
+          advantageTeq = immTotal + sa.advantage;
           evalScore = immTotal + dupTiebreak + combineLeafSA(sa.survival, sa.advantage, lamRoot);
           if (generateExplanation) {
             explanation =
@@ -292,7 +292,9 @@ int searchDepth2FromFirstMoves(const FirstMoveSearchResult &firstMoves, const Pi
            evalScore,
            firstMoveReward + secondMoveReward,
            std::move(explanation),
-           leafMode ? dupTiebreak : 0.0f});
+           leafMode ? dupTiebreak : 0.0f,
+           survivalChance,
+           advantageTeq});
       if (dasChargesForThirdPiece != nullptr) {
         dasChargesForThirdPiece->push_back(dasChargeForThirdPiece);
       }
@@ -367,7 +369,8 @@ int searchDepth2(GameState gameState, const Piece *firstPiece, const Piece *seco
 LockLocation playOneMove(GameState gameState, const Piece *firstPiece, const Piece *secondPiece,
                          int numCandidatesToPlayout, int playoutCount, int playoutLength,
                          const EvalContext *evalContext,
-                         const PieceRangeContext pieceRangeContextLookup[4]) {
+                         const PieceRangeContext pieceRangeContextLookup[4],
+                         const SearchBudget *budget) {
   std::vector<Possibility> possibilities;
   const bool hasNb = (secondPiece != NULL);
   const bool leafMode = useLeafValueMode(evalContext);
@@ -392,10 +395,12 @@ LockLocation playOneMove(GameState gameState, const Piece *firstPiece, const Pie
                                // out
   }
 
-  if (useLeafValueMode(evalContext)) {
-    const SearchBudget budget = SearchBudget::fromWire(numCandidatesToPlayout, playoutCount);
+  if (leafMode) {
+    const SearchBudget effectiveBudget =
+        budget != nullptr ? *budget
+                          : SearchBudget::fromLegacyParams(numCandidatesToPlayout, playoutCount);
     const ExpectimaxConfig cfg =
-        buildExpectimaxConfig(budget, playoutLength, /* parallel7T= */ false);
+        buildExpectimaxConfig(effectiveBudget, playoutLength, /* parallel7T= */ false);
     const std::vector<ExpectimaxEvalResult> evals = evaluatePossibilitiesExpectimax(
         gameState, possibilities, lastSeenPiece, hasNb, evalContext, pieceRangeContextLookup, cfg);
     size_t bestIdx = 0;
@@ -439,10 +444,6 @@ LockLocation playOneMove(GameState gameState, const Piece *firstPiece, const Pie
     numPlayedOut++;
   }
 
-  if (SHOULD_PLAY_PERFECT && bestPossibilityScore < 0.0001) {
-    // Game is over
-    return {NONE, NONE, NONE};
-  }
   return bestLockLocation;
 }
 
@@ -497,7 +498,8 @@ Possibility findPlayerMove(std::vector<Possibility> &possibilities,
 std::string rateMove(GameState gameState, const Piece *firstPiece, const Piece *secondPiece,
                      unsigned int playerBoardAfter[20], int numCandidatesToPlayout,
                      int playoutCount, int playoutLength, const EvalContext *evalContext,
-                     const PieceRangeContext pieceRangeContextLookup[4]) {
+                     const PieceRangeContext pieceRangeContextLookup[4],
+                     const SearchBudget *budget) {
   std::vector<Possibility> possibilitiesD1;
   std::vector<Possibility> possibilitiesD2;
   bool hasNb = secondPiece != NULL;
@@ -535,14 +537,29 @@ std::string rateMove(GameState gameState, const Piece *firstPiece, const Piece *
     const LockLocation playerFirstPlacement =
         possibilitiesD1[static_cast<size_t>(playerD1Idx)].firstPlacement;
 
-    const SearchBudget budget = SearchBudget::fromWire(numCandidatesToPlayout, playoutCount);
-    const ExpectimaxConfig cfg =
-        buildExpectimaxConfig(budget, playoutLength, /* parallel7T= */ false);
+    const SearchBudget effectiveBudget =
+        budget != nullptr ? *budget
+                          : SearchBudget::fromLegacyParams(numCandidatesToPlayout, playoutCount);
+    ExpectimaxConfig cfgD1 =
+        buildExpectimaxConfig(effectiveBudget, playoutLength, /* parallel7T= */ false);
+    ExpectimaxConfig cfgD2 = cfgD1;
+    // When running both NNB (D1) and NB (D2) under a shared deadline, give D1 half the
+    // remaining budget so it cannot starve D2 down to Stage 0.
+    if (hasNb && cfgD1.hasDeadline) {
+      const auto now = std::chrono::steady_clock::now();
+      const auto remMs =
+          std::chrono::duration_cast<std::chrono::milliseconds>(cfgD1.deadline - now).count();
+      if (remMs > 0) {
+        const long long halfMs = std::max(1LL, remMs / 2);
+        cfgD1.deadline = now + std::chrono::milliseconds(halfMs);
+        cfgD1.timeBudgetMs = static_cast<int>(halfMs);
+      }
+    }
 
     const std::vector<int> forcedD1 = {playerD1Idx};
     const std::vector<ExpectimaxEvalResult> evalsD1 = evaluatePossibilitiesExpectimax(
         gameState, possibilitiesD1, firstPiece, /* hasNextBox= */ false, evalContext,
-        pieceRangeContextLookup, cfg, &forcedD1);
+        pieceRangeContextLookup, cfgD1, &forcedD1);
 
     size_t bestD1Idx = 0;
     for (size_t i = 1; i < evalsD1.size(); ++i) {
@@ -584,7 +601,7 @@ std::string rateMove(GameState gameState, const Piece *firstPiece, const Piece *
 
       const std::vector<ExpectimaxEvalResult> evalsD2 = evaluatePossibilitiesExpectimax(
           gameState, possibilitiesD2, secondPiece, /* hasNextBox= */ true, evalContext,
-          pieceRangeContextLookup, cfg, forcedD2.empty() ? nullptr : &forcedD2, &d2LeafMemo);
+          pieceRangeContextLookup, cfgD2, forcedD2.empty() ? nullptr : &forcedD2, &d2LeafMemo);
 
       size_t bestD2Idx = 0;
       for (size_t i = 1; i < evalsD2.size(); ++i) {
@@ -750,6 +767,33 @@ bool playoutAndInsert(Possibility const &possibility, int playoutCount, int play
                       AggressionLevel aggressionLevel, AiMode originalAiMode,
                       bool generateExplanation, bool isPlayerMove,
                       OUT list<EngineMoveData> &sortedList) {
+  if (playoutCount * playoutLength == 0) {
+    PlayoutData base{};
+    base.totalScore = possibility.evalScoreInclReward;
+    std::memcpy(base.resultingBoard, possibility.resultingState.board, sizeof(base.resultingBoard));
+    EngineMoveData newMoveData = {
+        possibility.firstPlacement,
+        possibility.secondPlacement,
+        /* playoutScore */ possibility.evalScoreInclReward,
+        /* shallowEvalScore */ possibility.evalScoreInclReward,
+        /* resultingBoard */ formatBoard(possibility.resultingState.board),
+        base,
+        base,
+        base,
+        base,
+        base,
+        base,
+        base,
+        /* evalExplanation */ generateExplanation ? possibility.evalExplanation : std::string(""),
+        /* isPlayerMove */ isPlayerMove,
+        /* survivalChance */ 0.0f,
+        /* advantageTeq */ 0.0f,
+        /* hasLeafBreakdown */ false,
+    };
+    insertIntoList(newMoveData, sortedList);
+    return true;
+  }
+
   vector<PlayoutData> playoutDataList = {};
   float overallScore = possibility.immediateReward
                        + getPlayoutScore(possibility.resultingState, playoutCount, playoutLength,
@@ -803,7 +847,7 @@ std::string getTopMoveList(GameState gameState, const Piece *firstPiece, const P
                            const EvalContext *evalContext,
                            const PieceRangeContext pieceRangeContextLookup[4],
                            bool generateExplanation, unsigned int *playerBoardAfter,
-                           int searchBreadth) {
+                           int searchBreadth, const SearchBudget *budget) {
   std::vector<Possibility> possibilities;
   list<EngineMoveData> sortedList;
   const bool hasNb = (secondPiece != NULL);
@@ -870,13 +914,18 @@ std::string getTopMoveList(GameState gameState, const Piece *firstPiece, const P
       }
     }
 
-    const int effectiveSearchBreadth =
-        (searchBreadth == -999)
-            ? std::max(maxMovesToReturn, 1)
-            : (searchBreadth >= 0 ? std::max(searchBreadth, maxMovesToReturn) : searchBreadth);
-    const SearchBudget budget = SearchBudget::fromWire(effectiveSearchBreadth, playoutCount);
+    SearchBudget effectiveBudget{};
+    if (budget != nullptr) {
+      effectiveBudget = *budget;
+    } else {
+      const int effectiveSearchBreadth =
+          (searchBreadth == -999)
+              ? std::max(maxMovesToReturn, 1)
+              : (searchBreadth >= 0 ? std::max(searchBreadth, maxMovesToReturn) : searchBreadth);
+      effectiveBudget = SearchBudget::fromLegacyParams(effectiveSearchBreadth, playoutCount);
+    }
     const ExpectimaxConfig cfg =
-        buildExpectimaxConfig(budget, playoutLength, /* parallel7T= */ false);
+        buildExpectimaxConfig(effectiveBudget, playoutLength, /* parallel7T= */ false);
 
     std::vector<int> forcedIndices;
     if (playerPossIdx >= 0) {
@@ -899,10 +948,12 @@ std::string getTopMoveList(GameState gameState, const Piece *firstPiece, const P
       const Possibility &poss = possibilities[static_cast<size_t>(idx)];
       const ExpectimaxEvalResult &ev = evals[static_cast<size_t>(idx)];
       PlayoutData previews[7];
-      const int previewLen = (playoutCount > 0 && playoutLength > 0) ? playoutLength : 0;
+      const int previewLen = (ev.evaluatedStage > 0 && cfg.depth > 0)
+                                 ? std::min(ev.evaluatedStage, MAX_EXPECTIMAX_DEPTH)
+                                 : 0;
       buildLeafPreviewPlayouts(poss.resultingState, ev.immediateReward, ev.shallowScore,
                                lastSeenPiece->index, gameState.level, previewLen, evalContext,
-                               pieceRangeContextLookup, hasNb, previews);
+                               pieceRangeContextLookup, hasNb, previews, &cfg);
       std::string explanation;
       if (generateExplanation) {
         explanation = formatLeafExplanation(ev.survivalChance, ev.advantageTeq, ev.immediateReward,
@@ -1042,13 +1093,18 @@ static float thirdPieceDasPenalty(int dasChargeAfter, bool useTeqUnits = false) 
 }
 
 /** Builds a shallow (eval-only) lock-value map, optionally adding thirdPieceDasPenalty per
- * index-aligned second-placement charge.
+ * index-aligned second-placement charge and optionally recording the winning placement's (S, A)
+ * decomposition (with thirdPieceDasPenalty folded into advantageTeq).
  */
 static unordered_map<string, float>
 buildShallowLockValueMap(const std::vector<Possibility> &possibilities,
-                         const std::vector<int> *dasChargesForThirdPiece,
-                         bool useTeqUnits = false) {
+                         const std::vector<int> *dasChargesForThirdPiece, bool useTeqUnits = false,
+                         OUT std::unordered_map<std::string, LeafEvalSA> *outLockSA = nullptr) {
   unordered_map<string, float> lockValueMap;
+  if (outLockSA != nullptr) {
+    outLockSA->clear();
+    outLockSA->reserve(std::min<size_t>(possibilities.size(), 64));
+  }
   for (size_t i = 0; i < possibilities.size(); i++) {
     Possibility const &possibility = possibilities[i];
     const string lockPosEncoded = encodeLockPosition(possibility.firstPlacement);
@@ -1059,6 +1115,10 @@ buildShallowLockValueMap(const std::vector<Possibility> &possibilities,
     auto it = lockValueMap.find(lockPosEncoded);
     if (it == lockValueMap.end() || overallScore > it->second) {
       lockValueMap[lockPosEncoded] = overallScore;
+      if (outLockSA != nullptr) {
+        (*outLockSA)[lockPosEncoded] = {possibility.survivalChance,
+                                        possibility.advantageTeq + penalty};
+      }
     }
   }
   return lockValueMap;
@@ -1114,7 +1174,7 @@ getLockValueLookupFromPossibilities(const std::vector<Possibility> &possibilitie
                                        /* playoutDataList */ NULL, /* outPlayoutScores= */ nullptr,
                                        /* sequenceOffset= */ 0, /* outMovesExecuted= */ nullptr,
                                        cancelFlag)
-               : (SHOULD_PLAY_PERFECT ? 0 : evalContext->weights.deathCoef));
+               : evalContext->weights.deathCoef);
 
       if (lockValueMap.count(lockPosEncoded) == 0 || overallScore > lockValueMap[lockPosEncoded]) {
         if (PLAYOUT_LOGGING_ENABLED || PLAYOUT_RESULT_LOGGING_ENABLED) {
@@ -1161,7 +1221,7 @@ getLockValueLookup(GameState gameState, const Piece *firstPiece, const Piece *se
                dasInputFrameTimeline, evalContext, possibilities, /* generateExplanation= */ false,
                pieceRangeContextLookup, /* computeShallowEval= */ !leafMode);
   if (leafMode) {
-    const SearchBudget budget = SearchBudget::fromWire(pruningBreadth, playoutCount);
+    const SearchBudget budget = SearchBudget::fromLegacyParams(pruningBreadth, playoutCount);
     const ExpectimaxConfig cfg =
         buildExpectimaxConfig(budget, playoutLength, /* parallel7T= */ false);
     const std::vector<ExpectimaxEvalResult> evals = evaluatePossibilitiesExpectimax(
@@ -1225,22 +1285,33 @@ static unordered_map<string, float> dispatchLookupFromPossibilities(
     const Piece *lastSeenPiece, int pruningBreadth, int playoutCount, int playoutLength,
     const EvalContext *evalContext, const PieceRangeContext pieceRangeContextLookup[4],
     const SearchBudget *budget, bool hasNextBox, bool parallel7T, bool useLegacyFastEval,
-    LeafEvalMemoMap *externalStage0Memo = nullptr) {
+    LeafEvalMemoMap *externalStage0Memo = nullptr,
+    OUT std::unordered_map<std::string, LeafEvalSA> *outLockSA = nullptr) {
+  if (outLockSA != nullptr) {
+    outLockSA->clear();
+  }
   const SearchBudget effectiveBudget =
-      budget != nullptr ? *budget : SearchBudget::fromWire(pruningBreadth, playoutCount);
+      budget != nullptr ? *budget : SearchBudget::fromLegacyParams(pruningBreadth, playoutCount);
   if (!useLegacyFastEval && useLeafValueMode(evalContext)) {
     const ExpectimaxConfig cfg = buildExpectimaxConfig(effectiveBudget, playoutLength, parallel7T);
     const std::vector<ExpectimaxEvalResult> evals = evaluatePossibilitiesExpectimax(
         rootState, possibilities, lastSeenPiece, hasNextBox, evalContext, pieceRangeContextLookup,
         cfg, /* forcedEvalIndices= */ nullptr, externalStage0Memo);
+    const size_t lockReserve = std::min<size_t>(possibilities.size(), 64);
     unordered_map<string, float> lockValueMap;
-    lockValueMap.reserve(possibilities.size());
+    lockValueMap.reserve(lockReserve);
+    if (outLockSA != nullptr) {
+      outLockSA->reserve(lockReserve);
+    }
     for (size_t i = 0; i < possibilities.size(); ++i) {
       const string key = encodeLockPosition(possibilities[i].firstPlacement);
       const float score = evals[i].totalScore;
       auto it = lockValueMap.find(key);
       if (it == lockValueMap.end() || score > it->second) {
         lockValueMap[key] = score;
+        if (outLockSA != nullptr) {
+          (*outLockSA)[key] = {evals[i].survivalChance, evals[i].advantageTeq};
+        }
       }
     }
     return lockValueMap;
@@ -1258,9 +1329,13 @@ static unordered_map<string, float> dispatchLookupFromPossibilities(
 std::unordered_map<std::string, float> getLockValueLookupNoNextBoxWithFirstMoves(
     const FirstMoveSearchResult &firstMoves, int pruningBreadth, int playoutCount,
     int playoutLength, const EvalContext *evalContext,
-    const PieceRangeContext pieceRangeContextLookup[4], const SearchBudget *budget) {
+    const PieceRangeContext pieceRangeContextLookup[4], const SearchBudget *budget,
+    OUT std::unordered_map<std::string, LeafEvalSA> *outLockSA) {
   if (firstMoves.firstPiece == nullptr) {
     fprintf(stderr, "Error: getLockValueLookupNoNextBoxWithFirstMoves received null firstPiece.\n");
+    if (outLockSA != nullptr) {
+      outLockSA->clear();
+    }
     return {};
   }
   std::vector<Possibility> possibilities;
@@ -1286,19 +1361,23 @@ std::unordered_map<std::string, float> getLockValueLookupNoNextBoxWithFirstMoves
 #else
   const bool useParallel7T = true;
 #endif
-  return dispatchLookupFromPossibilities(firstMoves.rootState, possibilities, firstMoves.firstPiece,
-                                         pruningBreadth, playoutCount, playoutLength, evalContext,
-                                         pieceRangeContextLookup, budget, /* hasNextBox= */ false,
-                                         useParallel7T, firstMoves.useLegacyFastEval);
+  return dispatchLookupFromPossibilities(
+      firstMoves.rootState, possibilities, firstMoves.firstPiece, pruningBreadth, playoutCount,
+      playoutLength, evalContext, pieceRangeContextLookup, budget, /* hasNextBox= */ false,
+      useParallel7T, firstMoves.useLegacyFastEval, /* externalStage0Memo= */ nullptr, outLockSA);
 }
 
 unordered_map<string, float> getLockValueLookupMappedWithFirstMoves(
     const FirstMoveSearchResult &firstMoves, const Piece *secondPiece, int pruningBreadth,
     int playoutCount, int playoutLength, const EvalContext *evalContext,
-    const PieceRangeContext pieceRangeContextLookup[4], const SearchBudget *budget) {
+    const PieceRangeContext pieceRangeContextLookup[4], const SearchBudget *budget,
+    OUT std::unordered_map<std::string, LeafEvalSA> *outLockSA) {
   if (firstMoves.useDas) {
     fprintf(stderr,
             "Error: getLockValueLookupMappedWithFirstMoves expects tap-mode first moves.\n");
+    if (outLockSA != nullptr) {
+      outLockSA->clear();
+    }
     return {};
   }
   const std::atomic<bool> *cancelFlag = budget != nullptr ? budget->cancelFlag : nullptr;
@@ -1313,7 +1392,8 @@ unordered_map<string, float> getLockValueLookupMappedWithFirstMoves(
   return dispatchLookupFromPossibilities(firstMoves.rootState, possibilities, secondPiece,
                                          pruningBreadth, playoutCount, playoutLength, evalContext,
                                          pieceRangeContextLookup, budget, /* hasNextBox= */ true,
-                                         /* parallel7T= */ false, firstMoves.useLegacyFastEval);
+                                         /* parallel7T= */ false, firstMoves.useLegacyFastEval,
+                                         /* externalStage0Memo= */ nullptr, outLockSA);
 }
 
 std::string getLockValueLookupEncoded(GameState gameState, const Piece *firstPiece,
@@ -1364,12 +1444,16 @@ DasPenaltyMaps getDasPenaltyMapsWithFirstMoves(
 
   std::vector<Possibility> fullChargePossibilities;
   std::vector<int> dasChargesForThirdPiece;
+  std::unordered_map<std::string, LeafEvalSA> fullSA;
+  std::unordered_map<std::string, LeafEvalSA> partialSA;
+  std::unordered_map<std::string, LeafEvalSA> minSA;
   searchDepth2FromFirstMoves(firstMoves, secondPiece, /* secondPieceDasCharge= */ 15,
                              dasInputFrameTimeline, evalContext, fullChargePossibilities,
                              /* generateExplanation= */ false, &dasChargesForThirdPiece, cancelFlag,
                              pieceRangeContextLookup, memoPtr);
   const unordered_map<string, float> shallowFullBaseline =
-      buildShallowLockValueMap(fullChargePossibilities, &dasChargesForThirdPiece, useTeqUnits);
+      buildShallowLockValueMap(fullChargePossibilities, &dasChargesForThirdPiece, useTeqUnits,
+                               useTeqUnits ? &fullSA : nullptr);
 
   std::vector<Possibility> bucketPossibilities;
   dasChargesForThirdPiece.clear();
@@ -1378,7 +1462,8 @@ DasPenaltyMaps getDasPenaltyMapsWithFirstMoves(
                              /* generateExplanation= */ false, &dasChargesForThirdPiece, cancelFlag,
                              pieceRangeContextLookup, memoPtr);
   penalties.partialPenalty =
-      buildShallowLockValueMap(bucketPossibilities, &dasChargesForThirdPiece, useTeqUnits);
+      buildShallowLockValueMap(bucketPossibilities, &dasChargesForThirdPiece, useTeqUnits,
+                               useTeqUnits ? &partialSA : nullptr);
 
   bucketPossibilities.clear();
   dasChargesForThirdPiece.clear();
@@ -1386,9 +1471,13 @@ DasPenaltyMaps getDasPenaltyMapsWithFirstMoves(
                              dasInputFrameTimeline, evalContext, bucketPossibilities,
                              /* generateExplanation= */ false, &dasChargesForThirdPiece, cancelFlag,
                              pieceRangeContextLookup, memoPtr);
-  penalties.minPenalty =
-      buildShallowLockValueMap(bucketPossibilities, &dasChargesForThirdPiece, useTeqUnits);
+  penalties.minPenalty = buildShallowLockValueMap(bucketPossibilities, &dasChargesForThirdPiece,
+                                                  useTeqUnits, useTeqUnits ? &minSA : nullptr);
 
+  if (useTeqUnits) {
+    penalties.partialPenaltySA.reserve(shallowFullBaseline.size());
+    penalties.minPenaltySA.reserve(shallowFullBaseline.size());
+  }
   for (const auto &pair : shallowFullBaseline) {
     const string &key = pair.first;
     const float value = pair.second;
@@ -1400,6 +1489,22 @@ DasPenaltyMaps getDasPenaltyMapsWithFirstMoves(
 
     penalties.partialPenalty[key] = std::min(penaltyPartial, 0.0f);
     penalties.minPenalty[key] = std::min(penaltyMin, 0.0f);
+
+    if (useTeqUnits) {
+      const auto fIt = fullSA.find(key);
+      const auto pIt = partialSA.find(key);
+      const auto mIt = minSA.find(key);
+      if (fIt != fullSA.end() && pIt != partialSA.end() && mIt != minSA.end()) {
+        penalties.partialPenaltySA[key] =
+            penaltyPartial < 0.0f ? LeafEvalSA{pIt->second.survival - fIt->second.survival,
+                                               pIt->second.advantage - fIt->second.advantage}
+                                  : LeafEvalSA{0.0f, 0.0f};
+        penalties.minPenaltySA[key] =
+            penaltyMin < 0.0f ? LeafEvalSA{mIt->second.survival - fIt->second.survival,
+                                           mIt->second.advantage - fIt->second.advantage}
+                              : LeafEvalSA{0.0f, 0.0f};
+      }
+    }
   }
 
   if (outFullChargePossibilities != nullptr) {
@@ -1429,19 +1534,22 @@ DasLockValueMaps getLockValueLookupDasMapsWithFirstMoves(
   DasLockValueMaps maps;
   maps.partialPenalty = std::move(penalties.partialPenalty);
   maps.minPenalty = std::move(penalties.minPenalty);
+  maps.partialPenaltySA = std::move(penalties.partialPenaltySA);
+  maps.minPenaltySA = std::move(penalties.minPenaltySA);
 
   const int deepAmount = budget != nullptr ? (budget->mode == BUDGET_TIME_MS ? budget->timeBudgetMs
                                                                              : budget->playoutCount)
                                            : playoutCount;
-  if (deepAmount > 0 && playoutLength > 0) {
+  if (playoutLength > 0 && (useTeqUnits || deepAmount > 0)) {
     maps.lockValue = dispatchLookupFromPossibilities(
         firstMoves.rootState, fullChargePossibilities, secondPiece, pruningBreadth, playoutCount,
         playoutLength, evalContext, pieceRangeContextLookup, budget, /* hasNextBox= */ true,
-        /* parallel7T= */ false, firstMoves.useLegacyFastEval,
-        useTeqUnits ? &dasLeafMemo : nullptr);
+        /* parallel7T= */ false, firstMoves.useLegacyFastEval, useTeqUnits ? &dasLeafMemo : nullptr,
+        useTeqUnits ? &maps.lockSA : nullptr);
   } else {
     maps.lockValue = buildShallowLockValueMap(fullChargePossibilities,
-                                              /* dasChargesForThirdPiece= */ nullptr, useTeqUnits);
+                                              /* dasChargesForThirdPiece= */ nullptr, useTeqUnits,
+                                              useTeqUnits ? &maps.lockSA : nullptr);
   }
 
   return maps;

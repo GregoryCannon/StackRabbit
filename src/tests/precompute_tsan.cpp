@@ -10,7 +10,7 @@
 // per-next-piece lock lookups run on concurrent threads; that concurrency is
 // what ThreadSanitizer checks. In addition to the deterministic golden replays
 // (covering tap + DAS across reactionTime = 0, 8, 20), this harness derives and
-// runs two timed tournament (`pruningBreadth == -2`, 150ms budget) DAS
+// runs two timed (`timeBudgetMs = 150`, depth cap 4) DAS
 // precompute requests: one standard 2-ply request and one no-next-box
 // (`reactionTime = 60`, level >= 19) request whose 7-thread DAS penalty path is
 // explicitly asserted via `PrecomputeState::usedNoNextBoxPath`.
@@ -63,9 +63,9 @@ std::string buildTimedDasPipe(const std::string &dasPipe, int budgetMs, int leve
   if (levelOverride >= 18) {
     fields[1] = std::to_string(levelOverride);
   }
-  fields[6] = std::to_string(budgetMs); // playoutCount = wall-clock budget in ms
-  fields[7] = "2";                      // playoutLength
-  fields[8] = "-2";                     // pruningBreadth = timed tournament mode
+  fields[6] = "4";                      // expectimaxDepth cap
+  fields[7] = "";                       // stageBreadths = defaults
+  fields[8] = std::to_string(budgetMs); // timeBudgetMs
   if (reactionTimeOverride >= 0) {
     fields[11] = std::to_string(reactionTimeOverride);
   }
@@ -114,12 +114,14 @@ bool runTimedPrecomputeCheck(const std::string &pipe, const char *label, bool re
       gs.numTrueHoles = h2.first;
       gs.numPartialHoles = h2.second;
       const Piece *curPiece = &PIECE_LIST[atoi(fields[3].c_str())];
-      const int budgetMs = atoi(fields[6].c_str());
+      const int expectimaxDepth = atoi(fields[6].c_str());
+      const int budgetMs = atoi(fields[8].c_str());
       const SearchBudget budget = SearchBudget::fromDeadline(
           budgetMs, std::chrono::steady_clock::now() + std::chrono::milliseconds(budgetMs));
       const PrecomputeState state = preparePrecomputeState(
           gs, curPiece, fields[5].c_str(), dasCharge, atoi(fields[11].c_str()),
-          atoi(fields[8].c_str()), budgetMs, atoi(fields[7].c_str()), &evalCtx, contexts, &budget);
+          /* pruningBreadth= */ 12, /* playoutCount= */ 1, expectimaxDepth, &evalCtx, contexts,
+          &budget);
       if (!state.usedNoNextBoxPath) {
         fprintf(stderr, "precompute_tsan: %s did not take the no-next-box path\n", label);
         return false;
@@ -196,22 +198,20 @@ int main(int argc, char **argv) {
   bool timedOk = false;
   bool nnbTimedOk = false;
   if (firstDasPipe.empty()) {
-    fprintf(
-        stderr,
-        "precompute_tsan: no non-'none' DAS fixture found in dump to derive timed -2 request\n");
+    fprintf(stderr,
+            "precompute_tsan: no non-'none' DAS fixture found in dump to derive timed request\n");
   } else {
     const std::string timedPipe = buildTimedDasPipe(firstDasPipe, /* budgetMs= */ 150);
-    timedOk = runTimedPrecomputeCheck(timedPipe, "timed -2 request", /* requireNnb= */ false);
+    timedOk = runTimedPrecomputeCheck(timedPipe, "timed request", /* requireNnb= */ false);
 
     // Force level 19 (gravity 2: max fall time ~40 frames << reactionTime 60) so every phantom
     // is guaranteed to lock before reactionTime regardless of fixture piece/board.
     const std::string nnbTimedPipe = buildTimedDasPipe(
         firstDasPipe, /* budgetMs= */ 150, /* levelOverride= */ 19, /* reactionTimeOverride= */ 60);
-    nnbTimedOk =
-        runTimedPrecomputeCheck(nnbTimedPipe, "NNB timed -2 request", /* requireNnb= */ true);
+    nnbTimedOk = runTimedPrecomputeCheck(nnbTimedPipe, "NNB timed request", /* requireNnb= */ true);
   }
 
-  printf("%zu/%zu byte-identical; timed -2 request %s; NNB timed -2 request %s\n", matches,
-         requestCount, timedOk ? "OK" : "FAILED", nnbTimedOk ? "OK" : "FAILED");
+  printf("%zu/%zu byte-identical; timed request %s; NNB timed request %s\n", matches, requestCount,
+         timedOk ? "OK" : "FAILED", nnbTimedOk ? "OK" : "FAILED");
   return (matches == requestCount && timedOk && nnbTimedOk) ? 0 : 1;
 }

@@ -2,6 +2,7 @@
 #define PRECOMPUTE_HPP
 
 #include "full_move_search.hpp"
+#include "leaf_value.hpp"
 #include "types.hpp"
 
 #include <string>
@@ -49,6 +50,7 @@ struct PrecomputePhantom {
 };
 
 typedef std::unordered_map<std::string, double> PrecomputeValueMap;
+typedef std::unordered_map<std::string, LeafEvalSA> PrecomputeSAMap;
 
 /** The searches' output: what the collapse and formatters consume. */
 struct PrecomputeState {
@@ -57,9 +59,13 @@ struct PrecomputeState {
   int reactionTime = 0;
   bool usedNoNextBoxPath = false;   // true when every initial placement locked before reactionTime
   bool useTeqUnits = false;         // true when lockValues/penalties are in calibrated Teq units
+  bool hasLeafSA = false;           // true when lockSA / DAS SA penalty maps are populated
   PrecomputeValueMap lockValues[7]; // one map per next piece (shared 1-ply map in NNB mode)
   PrecomputeValueMap partialPenalties[7]; // DAS mode only
   PrecomputeValueMap minPenalties[7];     // DAS mode only
+  PrecomputeSAMap lockSA[7];              // Teq mode only: raw (S, A) per lock key
+  PrecomputeSAMap partialPenaltySA[7];    // Teq + DAS mode only: (dS, dA) for partial charge
+  PrecomputeSAMap minPenaltySA[7];        // Teq + DAS mode only: (dS, dA) for min charge
 };
 
 /**
@@ -108,6 +114,9 @@ struct PrecomputePieceBreakdown {
   const char *dasBucket = "tap"; // "full" | "partial" | "min" | "tap"
   double inputCost = 0.0;
   double totalValue = 0.0;
+  bool hasLeafBreakdown = false;
+  double survivalChance = 0.0; // Clamped [0, 1] survival probability after DAS penalty
+  double advantageTeq = 0.0;   // Advantage in Teq after DAS penalty + inputCost
   int dasChargeAfter = -1;
   int linesCleared = 0;
   std::string inputSequence; // post-reaction adjustment sequence (full sequence when RT == 0,
@@ -133,6 +142,13 @@ struct PrecomputePhantomBreakdown {
   double weightedAvg = 0.0;      // NES-weighted score WITH adjustments
   double noAdjWeightedAvg = 0.0; // NES-weighted score using initial placement only
   bool hasNoAdjAvg = false;
+  bool hasLeafBreakdown = false;
+  double survivalChance = 0.0; // NES-weighted survival probability WITH adjustments
+  double advantageTeq = 0.0;   // NES-weighted advantage (Teq) WITH adjustments
+  bool hasNoAdjLeafBreakdown = false;
+  double noAdjSurvivalChance =
+      0.0;                        // NES-weighted survival probability using initial placement only
+  double noAdjAdvantageTeq = 0.0; // NES-weighted advantage (Teq) using initial placement only
   bool isWinner = false;
   PrecomputePieceBreakdown byPiece[7]; // indexed by PIECE_LIST (I,O,L,J,T,S,Z)
 };

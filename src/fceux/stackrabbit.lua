@@ -46,9 +46,9 @@ REACTION_TIME_FRAMES = 18
 -- placement starts.
 FIRST_PIECE_RESULT_FRAMES = 20
 INPUT_TIMELINE = TIMELINE_20_HZ;
-PLAYOUT_COUNT = 160
-PLAYOUT_LENGTH = 8
-PRUNING_BREADTH = -2
+EXPECTIMAX_DEPTH = 4
+STAGE_BREADTHS = "" -- Empty string = calibrated defaults; or e.g. "12x6x3x2"
+USE_TIME_BUDGET = true -- true: dynamic per-piece frame deadline; false: fixed expectimaxDepth
 GAME_OVER_DELAY_SECONDS = 10
 MOVIE_PATH = "C:\\Users\\Greg\\Desktop\\VODs\\" -- Where to store the fm2 VODS (absolute path)
 SCORES_PATH = "C:\\Users\\Greg\\Desktop\\sr-test-scores.txt"
@@ -182,7 +182,7 @@ end
 -- Convert remaining emulator frames into a backend timed-search deadline (ms),
 -- scaled by EMULATION_SPEED_PERCENT (e.g. 200% speed halves ms per frame).
 -- Subtracts 2 frames (current frame + lock/gamePhase == 8 transition offset)
--- plus a small HTTP/scheduling margin; clamps so playoutCount stays positive.
+-- plus a small HTTP/scheduling margin; clamps so timeBudgetMs stays positive.
 function framesToDeadlineMs(remainingFrames)
   if type(EMULATION_SPEED_PERCENT) ~= "number" or EMULATION_SPEED_PERCENT <= 0 then
     error("EMULATION_SPEED_PERCENT must be a positive number")
@@ -201,12 +201,13 @@ end
 -- unencoded in browsers and match the server's `[compute] input=` replay logs.
 -- nextPiece is always -1 because precompute searches all seven next pieces
 -- itself; live_game_server translates `,` to `|` for main.cpp's parser.
-function buildPrecomputePipe(board, level, lines, pieceName, dasCharge, reactionTime, playoutCount)
+-- timeBudgetMs may be "" (fixed depth) or a positive integer in ms.
+function buildPrecomputePipe(board, level, lines, pieceName, dasCharge, reactionTime, timeBudgetMs)
   local pipe = board
       .. "," .. level .. "," .. lines
       .. "," .. PIECE_INDEX[pieceName] .. ",-1"
       .. "," .. INPUT_TIMELINE
-      .. "," .. playoutCount .. "," .. PLAYOUT_LENGTH .. "," .. PRUNING_BREADTH
+      .. "," .. EXPECTIMAX_DEPTH .. "," .. STAGE_BREADTHS .. "," .. (timeBudgetMs or "")
       .. "," .. AGGRESSION_LEVEL .. "," .. dasCharge .. "," .. reactionTime .. ","
   return pipe
 end
@@ -236,18 +237,18 @@ function requestPrecompute()
     return
   end
 
-  local playoutCount = PLAYOUT_COUNT
-  if PRUNING_BREADTH == -2 then
+  local timeBudgetMs = ""
+  if USE_TIME_BUDGET and EXPECTIMAX_DEPTH > 0 then
     local remainingFrames = math.max(0, string.len(inputSequence) - inputSequenceIndex)
-    playoutCount = framesToDeadlineMs(remainingFrames)
-    print("Precompute deadline: " .. playoutCount .. "ms (" .. remainingFrames
+    timeBudgetMs = framesToDeadlineMs(remainingFrames)
+    print("Precompute deadline: " .. timeBudgetMs .. "ms (" .. remainingFrames
           .. " frames left @ " .. EMULATION_SPEED_PERCENT .. "%)")
   end
 
   local reqStr = LIVE_SERVER_URL .. "/precompute?p="
       .. buildPrecomputePipe(stateForNextPiece.board, reqLevel, reqLines,
                              orientToPiece[pnext], reqDasCharge, REACTION_TIME_FRAMES,
-                             playoutCount)
+                             timeBudgetMs)
 
   local response = makeHttpRequest(reqStr)
   -- On Mac, httpFetch hardcodes code=200 and returns the body in response.data
@@ -267,11 +268,11 @@ end
 -- the standard shape (nextPiece = -1) -- the result is indexed for the known
 -- piece when it is fetched, same as every other precompute.
 function requestFirstPlacement()
-  local playoutCount =
-      (PRUNING_BREADTH == -2) and framesToDeadlineMs(FIRST_PIECE_RESULT_FRAMES) or PLAYOUT_COUNT
+  local timeBudgetMs =
+      (USE_TIME_BUDGET and EXPECTIMAX_DEPTH > 0) and framesToDeadlineMs(FIRST_PIECE_RESULT_FRAMES) or ""
   local reqStr = LIVE_SERVER_URL .. "/precompute?p="
       .. buildPrecomputePipe(getEncodedBoard(), level, numLines, orientToPiece[pcur],
-                             (USE_DAS and 0 or -1), 0, playoutCount)
+                             (USE_DAS and 0 or -1), 0, timeBudgetMs)
 
   local response = makeHttpRequest(reqStr)
   if response.code ~= 200 or response.data ~= "Request accepted." then

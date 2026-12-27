@@ -290,7 +290,7 @@ static LockPlacement pickPlayoutMove(const GameState &gs, const EvalContext *ctx
                                      float lamRoot, bool stationaryLevel, const SearchConfig &cfg) {
   const bool useNewPolicy = (arm == ArmKind::FpOldLeaf || arm == ArmKind::Both || arm == ArmKind::FpOnly);
   const bool useMlpPolicy = (arm == ArmKind::MlpRollout);
-  if ((!useNewPolicy && !useMlpPolicy) || ctx->aiMode == LINEOUT || SHOULD_PLAY_PERFECT) {
+  if ((!useNewPolicy && !useMlpPolicy) || ctx->aiMode == LINEOUT) {
     float bestScore = ctx->weights.deathCoef - 1.0f;
     LockPlacement best{};
     for (const auto &lp : placements) {
@@ -973,8 +973,8 @@ static LockLocation chooseCustomMove(const GameState &gs, const Piece *curPiece,
       (arm == ArmKind::OldFpMlp || arm == ArmKind::Both || arm == ArmKind::MlpRollout);
   const bool isFpOnly = (arm == ArmKind::FpOnly);
 
-  // Keep LINEOUT and SHOULD_PLAY_PERFECT strictly isolated to production code.
-  if (rootCtx.aiMode == LINEOUT || SHOULD_PLAY_PERFECT) {
+  // Keep LINEOUT strictly isolated to production code.
+  if (rootCtx.aiMode == LINEOUT) {
     if (cfg.pruningBreadth == -1 || (cfg.pruningBreadth == -2 && cfg.expDepth >= 2)) {
       const int poCount = (cfg.pruningBreadth == -1) ? cfg.playoutCount : 1200;
       const int poLen = (cfg.pruningBreadth == -1) ? cfg.playoutLength : 6;
