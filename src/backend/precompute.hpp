@@ -2,6 +2,7 @@
 #define PRECOMPUTE_HPP
 
 #include "full_move_search.hpp"
+#include "leaf_value.hpp"
 #include "types.hpp"
 
 #include <string>
@@ -49,6 +50,7 @@ struct PrecomputePhantom {
 };
 
 typedef std::unordered_map<std::string, double> PrecomputeValueMap;
+typedef std::unordered_map<std::string, LeafEvalSA> PrecomputeSAMap;
 
 /** The searches' output: what the collapse and formatters consume. */
 struct PrecomputeState {
@@ -56,9 +58,14 @@ struct PrecomputeState {
   bool useDAS = false; // false = tap mode (incoming dasCharge == -1)
   int reactionTime = 0;
   bool usedNoNextBoxPath = false;   // true when every initial placement locked before reactionTime
+  bool useTeqUnits = false;         // true when lockValues/penalties are in calibrated Teq units
+  bool hasLeafSA = false;           // true when lockSA / DAS SA penalty maps are populated
   PrecomputeValueMap lockValues[7]; // one map per next piece (shared 1-ply map in NNB mode)
   PrecomputeValueMap partialPenalties[7]; // DAS mode only
   PrecomputeValueMap minPenalties[7];     // DAS mode only
+  PrecomputeSAMap lockSA[7];              // Teq mode only: raw (S, A) per lock key
+  PrecomputeSAMap partialPenaltySA[7];    // Teq + DAS mode only: (dS, dA) for partial charge
+  PrecomputeSAMap minPenaltySA[7];        // Teq + DAS mode only: (dS, dA) for min charge
 };
 
 /**
@@ -78,7 +85,7 @@ PrecomputeState preparePrecomputeState(GameState gameState, const Piece *curPiec
                                        char const *inputFrameTimeline, int dasCharge,
                                        int reactionTime, int pruningBreadth, int playoutCount,
                                        int playoutLength, const EvalContext *evalContext,
-                                       const PieceRangeContext pieceRangeContextLookup[3],
+                                       const PieceRangeContext pieceRangeContextLookup[4],
                                        const SearchBudget *budget = nullptr);
 
 /**
@@ -107,6 +114,9 @@ struct PrecomputePieceBreakdown {
   const char *dasBucket = "tap"; // "full" | "partial" | "min" | "tap"
   double inputCost = 0.0;
   double totalValue = 0.0;
+  bool hasLeafBreakdown = false;
+  double survivalChance = 0.0; // Clamped [0, 1] survival probability after DAS penalty
+  double advantageTeq = 0.0;   // Advantage in Teq after DAS penalty + inputCost
   int dasChargeAfter = -1;
   int linesCleared = 0;
   std::string inputSequence; // post-reaction adjustment sequence (full sequence when RT == 0,
@@ -132,6 +142,13 @@ struct PrecomputePhantomBreakdown {
   double weightedAvg = 0.0;      // NES-weighted score WITH adjustments
   double noAdjWeightedAvg = 0.0; // NES-weighted score using initial placement only
   bool hasNoAdjAvg = false;
+  bool hasLeafBreakdown = false;
+  double survivalChance = 0.0; // NES-weighted survival probability WITH adjustments
+  double advantageTeq = 0.0;   // NES-weighted advantage (Teq) WITH adjustments
+  bool hasNoAdjLeafBreakdown = false;
+  double noAdjSurvivalChance =
+      0.0;                        // NES-weighted survival probability using initial placement only
+  double noAdjAdvantageTeq = 0.0; // NES-weighted advantage (Teq) using initial placement only
   bool isWinner = false;
   PrecomputePieceBreakdown byPiece[7]; // indexed by PIECE_LIST (I,O,L,J,T,S,Z)
 };
@@ -143,14 +160,6 @@ struct PrecomputePhantomBreakdown {
  */
 std::vector<PrecomputePhantomBreakdown> analyzePrecomputeCollapse(const PrecomputeState &state,
                                                                   const Piece *piece);
-
-/**
- * Formats one spawn-entry placement from fullMoveSearch into the wire format:
- * "relRot,relX,relY|inputSequence|boardAfter|levelAfter|linesAfter|dasChargeAfter".
- */
-std::string formatSinglePlacement(const FullMovePossibility &possibility,
-                                  const unsigned int board[20], const Piece *piece, int level,
-                                  int lines, bool pushDown = false);
 
 /**
  * Serializes a prepared PrecomputeState into structured JSON with mid-air hover
@@ -167,7 +176,7 @@ std::string runPrecomputeJson(GameState gameState, const Piece *curPiece,
                               char const *inputFrameTimeline, int dasCharge, int reactionTime,
                               int pruningBreadth, int playoutCount, int playoutLength,
                               const EvalContext *evalContext,
-                              const PieceRangeContext pieceRangeContextLookup[3],
+                              const PieceRangeContext pieceRangeContextLookup[4],
                               const SearchBudget *budget = nullptr);
 
 /**
@@ -178,22 +187,19 @@ std::string runPrecompute(GameState gameState, const Piece *curPiece,
                           char const *inputFrameTimeline, int dasCharge, int reactionTime,
                           int pruningBreadth, int playoutCount, int playoutLength,
                           const EvalContext *evalContext,
-                          const PieceRangeContext pieceRangeContextLookup[3],
+                          const PieceRangeContext pieceRangeContextLookup[4],
                           const SearchBudget *budget = nullptr);
 
 /**
  * The backup response for the live game server: the best-eval placement of the
  * current piece plus keep-playing-the-default markers for every next piece.
- * Served when the full precompute has not finished by poll time. Takes the
- * same arguments as runPrecompute (the search parameters are unused -- only
- * the first pipeline step runs) so callers can switch between the two freely.
+ * Served when the full precompute has not finished by poll time.
  * The response is "none" when the piece has no legal placement, otherwise
  * "Default:<placement>" plus one ":continue" line per next piece.
  */
 std::string runPrecomputeBackup(GameState gameState, const Piece *curPiece,
                                 char const *inputFrameTimeline, int dasCharge, int reactionTime,
-                                int pruningBreadth, int playoutCount, int playoutLength,
                                 const EvalContext *evalContext,
-                                const PieceRangeContext pieceRangeContextLookup[3]);
+                                const PieceRangeContext pieceRangeContextLookup[4]);
 
 #endif // PRECOMPUTE_HPP

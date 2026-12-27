@@ -382,7 +382,9 @@ inline bool resolveCompareSidesNnb(const debug_gt::ParsedDebugPipe &req,
                                    CompareSideInput &sideB, std::string &errorOut) {
   const FirstMoveSearchResult allFirst = buildFirstMoveBranches(
       req.gameState, req.curPiece, useDas ? req.dasCharge : -1,
-      useDas ? req.inputFrameTimeline.c_str() : contextTimeline, &evalContext);
+      useDas ? req.inputFrameTimeline.c_str() : contextTimeline, &evalContext,
+      /* pieceRangeContextLookup= */ nullptr, /* hasNextBox= */ false,
+      /* forceLegacyFastEval= */ true);
   const FirstMoveBranch *bA = nullptr;
   const FirstMoveBranch *bB = nullptr;
   for (const FirstMoveBranch &b : allFirst.branches) {
@@ -430,10 +432,15 @@ inline bool resolveCompareSides2Ply(const debug_gt::ParsedDebugPipe &req,
                                     const std::string &bFirst, const std::string &bSecond,
                                     CompareSideInput &sideA, CompareSideInput &sideB,
                                     std::string &errorOut) {
+  const FirstMoveSearchResult firstMoves = buildFirstMoveBranches(
+      req.gameState, req.curPiece, useDas ? req.dasCharge : -1,
+      useDas ? req.inputFrameTimeline.c_str() : contextTimeline, &evalContext,
+      /* pieceRangeContextLookup= */ nullptr, /* hasNextBox= */ true,
+      /* forceLegacyFastEval= */ true);
   std::vector<Possibility> poss;
-  searchDepth2(req.gameState, req.curPiece, nextPiece, useDas ? req.dasCharge : -1,
-               useDas ? 15 : -1, useDas ? req.inputFrameTimeline.c_str() : contextTimeline,
-               &evalContext, poss, /* generateExplanation= */ true);
+  searchDepth2FromFirstMoves(firstMoves, nextPiece, useDas ? 15 : -1,
+                             useDas ? req.inputFrameTimeline.c_str() : contextTimeline,
+                             &evalContext, poss, /* generateExplanation= */ true);
 
   const Possibility *pA = nullptr;
   const Possibility *pB = nullptr;

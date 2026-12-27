@@ -1,0 +1,2019 @@
+<!DOCTYPE html>
+<html lang="en">
+
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>StackRabbit — Very Low Lineout Tablebase Harness</title>
+  <style>
+    :root {
+      --bg: #f5f6f8;
+      --panel: #ffffff;
+      --surface-alt: #f8fafc;
+      --border: #d5dce6;
+      --border-hover: #94a3b8;
+      --text: #1e293b;
+      --muted: #64748b;
+      --accent: #2563eb;
+      --green: #15803d;
+      --green-bg: #dcfce7;
+      --amber: #b45309;
+      --amber-bg: #fef3c7;
+      --red: #dc2626;
+      --red-bg: #fee2e2;
+      --cell: 26px;
+      --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    }
+
+    * {
+      box-sizing: border-box;
+    }
+
+    body {
+      margin: 0;
+      background: var(--bg);
+      color: var(--text);
+      font-family: var(--sans);
+      font-size: 13px;
+      line-height: 1.4;
+    }
+
+    header {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      padding: 10px 18px;
+      background: var(--panel);
+      border-bottom: 1px solid var(--border);
+    }
+
+    h1 {
+      margin: 0;
+      font-size: 15px;
+      font-weight: 600;
+    }
+
+    .row-controls {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 8px;
+    }
+
+    input,
+    select,
+    button {
+      font-family: inherit;
+      font-size: 12.5px;
+      color: var(--text);
+    }
+
+    input[type="text"],
+    select {
+      background: #fff;
+      border: 1px solid var(--border);
+      border-radius: 5px;
+      padding: 4px 8px;
+      outline: none;
+    }
+
+    input:focus,
+    select:focus {
+      border-color: var(--accent);
+    }
+
+    button {
+      background: var(--surface-alt);
+      border: 1px solid var(--border);
+      border-radius: 5px;
+      padding: 5px 10px;
+      cursor: pointer;
+    }
+
+    button:hover:not(:disabled) {
+      background: #eef2f6;
+      border-color: var(--border-hover);
+    }
+
+    button:disabled {
+      opacity: 0.45;
+      cursor: not-allowed;
+    }
+
+    button.primary {
+      background: var(--accent);
+      border-color: var(--accent);
+      color: #fff;
+      font-weight: 500;
+    }
+
+    button.primary:hover:not(:disabled) {
+      background: #1d4ed8;
+      border-color: #1d4ed8;
+    }
+
+    button.active-toggle {
+      background: #dbeafe;
+      border-color: var(--accent);
+      color: #1e40af;
+      font-weight: 600;
+    }
+
+    .badge {
+      display: inline-block;
+      padding: 2px 7px;
+      border-radius: 999px;
+      font-size: 11px;
+      font-weight: 600;
+      font-family: var(--mono);
+    }
+
+    .badge.ok {
+      background: var(--green-bg);
+      color: var(--green);
+    }
+
+    .badge.warn {
+      background: var(--amber-bg);
+      color: var(--amber);
+    }
+
+    .badge.err {
+      background: var(--red-bg);
+      color: var(--red);
+    }
+
+    .badge.neutral {
+      background: #e2e8f0;
+      color: #334155;
+    }
+
+    .badge.accent {
+      background: #dbeafe;
+      color: #1d4ed8;
+    }
+
+    .badge.nn {
+      background: #f3e8ff;
+      color: #7e22ce;
+    }
+
+    main {
+      display: grid;
+      grid-template-columns: 325px 1fr;
+      gap: 16px;
+      padding: 16px 18px;
+      max-width: 1460px;
+      margin: 0 auto;
+    }
+
+    @media (max-width: 960px) {
+      main {
+        grid-template-columns: 1fr;
+      }
+    }
+
+    .card {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 12px 14px;
+      margin-bottom: 12px;
+    }
+
+    .card h2 {
+      margin: 0 0 10px 0;
+      font-size: 13.5px;
+      font-weight: 600;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+    }
+
+    .board-wrap {
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      user-select: none;
+    }
+
+    .board-grid {
+      display: grid;
+      grid-template-columns: repeat(10, var(--cell));
+      grid-template-rows: repeat(20, var(--cell));
+      border: 2px solid #334155;
+      background: #0f172a;
+      position: relative;
+    }
+
+    .cell {
+      width: var(--cell);
+      height: var(--cell);
+      border: 1px solid rgba(148, 163, 184, 0.14);
+      position: relative;
+    }
+
+    /* Rows 0..11: Forbidden upper ceiling */
+    .cell.forbidden-upper {
+      background: repeating-linear-gradient(-45deg,
+          #1e293b,
+          #1e293b 4px,
+          #172033 4px,
+          #172033 8px);
+      opacity: 0.72;
+    }
+
+    /* Rows 12..15: 4-row Entry Zone above the pre-clear ceiling */
+    .cell.entry-zone {
+      background: repeating-linear-gradient(-45deg,
+          #1e293b,
+          #1e293b 5px,
+          #233047 5px,
+          #233047 10px);
+    }
+
+    /* Red 4-row pre-clear ceiling line above playable rows 16..19 */
+    .cell.ceiling-border {
+      border-top: 2px solid #ef4444;
+    }
+
+    .cell.playable {
+      background: #0f172a;
+    }
+
+    .cell.editable {
+      cursor: crosshair;
+    }
+
+    .cell.filled {
+      background: #64748b;
+      box-shadow: inset 0 0 0 2px rgba(255, 255, 255, 0.22);
+    }
+
+    .cell.active-piece {
+      box-shadow: inset 0 0 0 2px rgba(255, 255, 255, 0.45);
+    }
+
+    .cell.ghost-valid {
+      background: rgba(59, 130, 246, 0.35);
+      box-shadow: inset 0 0 0 2px #60a5fa;
+    }
+
+    .cell.ghost-illegal {
+      background: rgba(239, 68, 68, 0.35);
+      box-shadow: inset 0 0 0 2px #f87171;
+    }
+
+    .cell.hover-preview {
+      background: rgba(34, 197, 94, 0.48) !important;
+      box-shadow: inset 0 0 0 2px #4ade80 !important;
+    }
+
+    .cell.clear-highlight::after {
+      content: "";
+      position: absolute;
+      inset: 0;
+      background: rgba(250, 204, 21, 0.28);
+      pointer-events: none;
+    }
+
+    .zone-legend {
+      margin-top: 6px;
+      font-size: 11px;
+      color: var(--muted);
+      text-align: center;
+    }
+
+    .piece-pills {
+      display: flex;
+      gap: 4px;
+      flex-wrap: wrap;
+      margin-top: 8px;
+    }
+
+    .piece-pill {
+      min-width: 30px;
+      padding: 4px 7px;
+      font-family: var(--mono);
+      font-weight: 700;
+      text-align: center;
+    }
+
+    .piece-pill.selected {
+      background: var(--accent);
+      border-color: var(--accent);
+      color: #fff;
+    }
+
+    .piece-pill.next-selected {
+      background: #0f766e;
+      border-color: #0f766e;
+      color: #fff;
+    }
+
+    .next-preview-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      margin-top: 8px;
+      padding: 6px 8px;
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      background: var(--surface-alt);
+    }
+
+    .next-mini-grid {
+      display: grid;
+      grid-template-columns: repeat(4, 14px);
+      grid-template-rows: repeat(2, 14px);
+      gap: 1px;
+      padding: 4px;
+      background: #0f172a;
+      border-radius: 4px;
+      border: 1px solid #334155;
+      flex-shrink: 0;
+    }
+
+    .next-mini-cell {
+      width: 14px;
+      height: 14px;
+      border-radius: 2px;
+      background: rgba(148, 163, 184, 0.08);
+    }
+
+    .next-mini-cell.filled {
+      box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.45);
+    }
+
+    .stats-grid {
+      display: grid;
+      grid-template-columns: repeat(2, 1fr);
+      gap: 6px 12px;
+      font-size: 12.5px;
+    }
+
+    .stat-item {
+      display: flex;
+      justify-content: space-between;
+      border-bottom: 1px dashed #e2e8f0;
+      padding-bottom: 3px;
+    }
+
+    .stat-val {
+      font-family: var(--mono);
+      font-weight: 600;
+    }
+
+    .piece-ev-strip {
+      display: grid;
+      grid-template-columns: repeat(7, 1fr);
+      gap: 6px;
+      margin-top: 8px;
+    }
+
+    .piece-ev-box {
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 5px 4px;
+      text-align: center;
+      background: var(--surface-alt);
+      cursor: pointer;
+    }
+
+    .piece-ev-box.active {
+      border-color: var(--accent);
+      background: #eff6ff;
+    }
+
+    .piece-ev-box.disagree {
+      border-color: #f59e0b;
+      background: #fffbeb;
+    }
+
+    .ev-char {
+      font-weight: 700;
+      font-family: var(--mono);
+    }
+
+    .ev-val {
+      font-size: 11px;
+      font-family: var(--mono);
+    }
+
+    .ev-nn {
+      font-size: 10px;
+      font-family: var(--mono);
+      color: #7e22ce;
+    }
+
+    .ev-q {
+      font-size: 10.5px;
+      font-family: var(--mono);
+      color: var(--accent);
+    }
+
+    .ev-mv {
+      font-size: 10px;
+    }
+
+    .table-scroll {
+      max-height: 520px;
+      overflow-y: auto;
+      border: 1px solid var(--border);
+      border-radius: 6px;
+    }
+
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 12px;
+    }
+
+    th,
+    td {
+      padding: 6px 8px;
+      text-align: left;
+      border-bottom: 1px solid #eef2f6;
+      font-family: var(--mono);
+    }
+
+    th {
+      position: sticky;
+      top: 0;
+      background: #f1f5f9;
+      font-family: var(--sans);
+      font-weight: 600;
+      color: #334155;
+      z-index: 1;
+    }
+
+    tbody tr {
+      cursor: pointer;
+    }
+
+    tbody tr:hover {
+      background: #eff6ff;
+    }
+
+    tbody tr.best-row {
+      background: #f0fdf4;
+    }
+
+    tbody tr.disagree-tb-row {
+      background: #fffbeb;
+    }
+
+    tbody tr.disagree-heur-row {
+      background: #f0f9ff;
+    }
+
+    tbody tr.disagree-nn-row {
+      background: #faf5ff;
+    }
+
+    .kbd {
+      display: inline-block;
+      padding: 1px 5px;
+      border: 1px solid var(--border);
+      border-radius: 4px;
+      background: var(--surface-alt);
+      font-family: var(--mono);
+      font-size: 11px;
+    }
+
+    .muted {
+      color: var(--muted);
+    }
+
+    .banner {
+      padding: 7px 10px;
+      border-radius: 6px;
+      margin-top: 8px;
+      font-size: 12px;
+    }
+
+    .banner.err {
+      background: var(--red-bg);
+      color: var(--red);
+    }
+
+    .banner.warn {
+      background: var(--amber-bg);
+      color: var(--amber);
+    }
+  </style>
+</head>
+
+<body>
+  <header>
+    <div class="row-controls">
+      <h1>Very Low Lineout — Tablebase Harness</h1>
+      <span id="serverStatus" class="badge neutral" title="Click to ping server"
+        style="cursor:pointer;">Connecting...</span>
+    </div>
+    <div class="row-controls">
+      <label class="muted">Server:</label>
+      <input id="serverUrlInput" type="text" value="http://127.0.0.1:3030"
+        style="width:180px;font-family:var(--mono);" />
+      <button id="btnPing">Ping</button>
+      <button id="btnReloadTb" title="Reload the CLI-configured tablebase and/or neural evaluator">Reload</button>
+    </div>
+  </header>
+
+  <main>
+    <!-- Left column: Playfield + Human/Edit Controls -->
+    <div>
+      <div class="card">
+        <h2>
+          <span>Playfield (4-Row Cap)</span>
+          <span id="modeBadge" class="badge ok">PLAY MODE</span>
+        </h2>
+
+        <div class="board-wrap">
+          <div id="boardGrid" class="board-grid" tabindex="0"></div>
+          <div class="zone-legend">
+            Striped = Empty Ceiling / Entry Zone &middot; <span style="color:#dc2626;font-weight:600;">Red Line</span> =
+            4-Row Pre-Clear Cap &middot; Bottom 4 = Playfield
+          </div>
+        </div>
+
+        <div id="gameOverBanner" class="banner err" style="display:none;text-align:center;font-weight:600;">
+          TOP-OUT — Zero legal placements inside the bottom 4 rows!
+        </div>
+        <div id="canonicalBanner" class="banner warn" style="display:none;"></div>
+
+        <div style="margin-top:10px;">
+          <div class="row-controls" style="justify-content:space-between;">
+            <span class="muted" style="font-weight:600;">Current Piece:</span>
+            <span id="tuckStateBadge" class="badge neutral">Entry Zone (free x/rot)</span>
+          </div>
+          <div id="piecePills" class="piece-pills"></div>
+
+          <div id="nextPieceSection" class="next-preview-row" style="display:none;">
+            <div style="min-width:0;flex:1;">
+              <div class="row-controls" style="gap:6px;">
+                <span class="muted" style="font-weight:600;">Next Piece:</span>
+                <span id="nextPieceBadge" class="badge accent">Next: ?</span>
+              </div>
+              <div id="nextPiecePills" class="piece-pills" style="margin-top:5px;"></div>
+            </div>
+            <div id="nextMiniGrid" class="next-mini-grid" title="Visible Next Box piece"></div>
+          </div>
+        </div>
+
+        <div class="row-controls" style="margin-top:10px;">
+          <button id="btnNewGame" class="primary">New Game</button>
+          <button id="btnUndo" disabled>Undo</button>
+          <button id="btnToggleEdit">Edit Board</button>
+          <button id="btnClearBoard">Clear</button>
+        </div>
+
+        <div class="row-controls" style="margin-top:8px;">
+          <label class="muted">Seed:</label>
+          <input id="seedInput" type="text" value="42" style="width:96px;font-family:var(--mono);" />
+          <label class="muted" style="display:inline-flex;align-items:center;gap:4px;cursor:pointer;"
+            title="Generate a fresh seed from the system clock on each New Game">
+            <input id="randomSeedCheckbox" type="checkbox" checked />
+            <span>Clock</span>
+          </label>
+          <label class="muted" style="display:inline-flex;align-items:center;gap:4px;cursor:pointer;"
+            title="Use exact 7x7 NES Tetris piece RNG instead of uniform 1/7">
+            <input id="nesRngCheckbox" type="checkbox" />
+            <span>NES RNG</span>
+          </label>
+          <label class="muted">Hex:</label>
+          <input id="hexInput" type="text" value="0000000000" maxlength="10"
+            style="width:105px;font-family:var(--mono);" />
+          <button id="btnLoadHex">Set</button>
+        </div>
+
+        <div style="margin-top:10px;font-size:11.5px;" class="muted">
+          <div><span class="kbd">←</span><span class="kbd">→</span> Shift &nbsp; <span class="kbd">Z</span>/<span
+              class="kbd">X</span> Spin &nbsp; <span class="kbd">Space</span> Drop</div>
+          <div style="margin-top:3px;"><span class="kbd">↓</span> Step down for 1-input tuck/spin (shift then spin at
+            the same row performs combo <span class="kbd">E/I/F/G</span>; <span class="kbd">R</span> resets drop).</div>
+        </div>
+      </div>
+    </div>
+
+    <!-- Right column: Stats, AI Scrubber, Per-Piece Breakdown, Move Inspector -->
+    <div>
+      <div class="card">
+        <h2>
+          <span>Game &amp; AI Controls</span>
+          <span id="disagreeIndicator" class="badge warn" style="display:none;">TB ≠ Heuristic on this turn!</span>
+        </h2>
+
+        <div class="row-controls" style="margin-bottom:10px;">
+          <label class="muted">AI Policy:</label>
+          <select id="aiPolicySelect">
+            <option value="nbTb">Next-Box Tablebase (V(b,c))</option>
+            <option value="tbNn">TB + NN Partial-OUT (m=2.0)</option>
+            <option value="nn2">Tiny NN (2-ply)</option>
+            <option value="nn1">Tiny NN (1-ply Fast)</option>
+            <option value="hybrid">Hybrid Next-Box (NNB TB + 2-ply)</option>
+            <option value="nbHeur">Next-Box Heuristic (2-ply)</option>
+            <option value="tb">NNB Tablebase (fallback 2-ply)</option>
+            <option value="heur2">NNB Heuristic (2-ply Expectimax)</option>
+            <option value="heur1">NNB Heuristic (1-ply Fast)</option>
+          </select>
+          <button id="btnStepAi" class="primary">Step AI (1)</button>
+          <button id="btnAutoPlay">Autoplay</button>
+          <select id="disagreeTargetSelect" title="Comparison target for disagreement highlight &amp; stepping">
+            <option value="heur">TB ≠ Heur</option>
+            <option value="nn2">TB ≠ NN (2p)</option>
+          </select>
+          <button id="btnNextDisagree" disabled
+            title="Requires a loaded tablebase: steps AI forward until Tablebase and the selected baseline pick different afterBoards">Step
+            to Disagreement</button>
+          <label class="muted">Speed:</label>
+          <input id="speedInput" type="range" min="1" max="60" value="12" style="width:90px;" />
+          <span id="speedLabel" class="muted" style="font-family:var(--mono);width:48px;">12/s</span>
+        </div>
+
+        <div id="rngMismatchBanner" class="banner warn" style="display:none;margin-top:0;margin-bottom:10px;"></div>
+
+        <div class="stats-grid">
+          <div class="stat-item"><span>Lines Cleared</span><span id="statLines" class="stat-val">0</span></div>
+          <div class="stat-item"><span>Pieces Placed</span><span id="statPieces" class="stat-val">0</span></div>
+          <div class="stat-item"><span id="statBoardValLabel">Tablebase V(b)</span><span id="statBoardVal"
+              class="stat-val">—</span></div>
+          <div class="stat-item"><span id="statBackupValLabel">Bellman 1/7 Σ max Q</span><span id="statBackupVal"
+              class="stat-val">—</span>
+          </div>
+          <div class="stat-item"><span id="statNnValLabel">NN V̂(b, c) / E[V̂]</span><span id="statNnVal"
+              class="stat-val">—</span></div>
+          <div class="stat-item"><span id="statNnErrLabel">NN Error (V̂ − V*)</span><span id="statNnErr"
+              class="stat-val">—</span></div>
+          <div class="stat-item"><span>Holes (Open Overhangs)</span><span id="statHoles" class="stat-val">0 (0)</span>
+          </div>
+          <div class="stat-item"><span>Heuristic Board Score</span><span id="statHeur" class="stat-val">0.00</span>
+          </div>
+        </div>
+
+        <div style="margin-top:10px;">
+          <div id="pieceStripHeader" class="muted" style="font-size:12px;font-weight:600;">Per-Piece Best Q (click to
+            switch current piece; amber = TB ≠ Heuristic):</div>
+          <div id="pieceEvStrip" class="piece-ev-strip"></div>
+        </div>
+      </div>
+
+      <div class="card">
+        <h2>
+          <span>Legal Placements (<span id="moveCountLabel">0</span>)</span>
+          <div class="row-controls">
+            <label class="muted" style="font-weight:400;">Sort by:</label>
+            <select id="sortModeSelect">
+              <option value="auto">Active Policy Score</option>
+              <option value="tb">Tablebase Q = r + V(b')</option>
+              <option value="nn2">NN Q (2-ply)</option>
+              <option value="nn1">NN Q (1-ply)</option>
+              <option value="heur">Heuristic Score</option>
+            </select>
+          </div>
+        </h2>
+
+        <div class="table-scroll">
+          <table>
+            <thead>
+              <tr>
+                <th>#</th>
+                <th>Pick</th>
+                <th>Rot / X / Y</th>
+                <th>Tuck</th>
+                <th>Clears</th>
+                <th>Holes'</th>
+                <th>TB Status</th>
+                <th id="tbQColHeader">TB Q (r + V')</th>
+                <th id="nnQColHeader">NN Q (2p / 1p)</th>
+                <th id="heurColHeader">Heuristic (2-ply)</th>
+                <th>After Hex</th>
+              </tr>
+            </thead>
+            <tbody id="movesTableBody"></tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+  </main>
+
+  <script>
+    const PIECE_CHARS = ["I", "O", "L", "J", "T", "S", "Z"];
+    const PIECE_COLORS = {
+      I: "#38bdf8", O: "#facc15", L: "#fb923c", J: "#60a5fa",
+      T: "#c084fc", S: "#4ade80", Z: "#f87171"
+    };
+    const TUCK_DESCRIPTIONS = {
+      ".": "Straight drop (no tuck)",
+      "L": "Left shift tuck",
+      "R": "Right shift tuck",
+      "A": "CW spin (A)",
+      "B": "CCW spin (B)",
+      "E": "Left shift + CW spin (L+A)",
+      "I": "Right shift + CW spin (R+A)",
+      "F": "Left shift + CCW spin (L+B)",
+      "G": "Right shift + CCW spin (R+B)"
+    };
+    const COMBO_TUCK_CODE = {
+      "L:A": "E",
+      "R:A": "I",
+      "L:B": "F",
+      "R:B": "G"
+    };
+
+    // Exact 4x4 piece masks matching core.hpp (bits 9..6 = cols 0..3 at x = 0).
+    const PIECES = [
+      { id: "I", numRots: 2, rows: [[0, 0, 960, 0], [128, 128, 128, 128]] },
+      { id: "O", numRots: 1, rows: [[0, 384, 384, 0]] },
+      { id: "L", numRots: 4, rows: [[0, 448, 256, 0], [384, 128, 128, 0], [64, 448, 0, 0], [128, 128, 192, 0]] },
+      { id: "J", numRots: 4, rows: [[0, 448, 64, 0], [128, 128, 384, 0], [256, 448, 0, 0], [192, 128, 128, 0]] },
+      { id: "T", numRots: 4, rows: [[0, 448, 128, 0], [128, 384, 128, 0], [128, 448, 0, 0], [128, 192, 128, 0]] },
+      { id: "S", numRots: 2, rows: [[0, 192, 384, 0], [128, 192, 64, 0]] },
+      { id: "Z", numRots: 2, rows: [[0, 384, 192, 0], [64, 192, 128, 0]] }
+    ];
+
+    const NES_TRANSITION_NUM = [
+      [2, 10, 10, 10, 10, 12, 10],
+      [10, 4, 10, 10, 10, 10, 10],
+      [10, 10, 2, 10, 12, 10, 10],
+      [10, 10, 10, 2, 12, 10, 10],
+      [10, 10, 10, 10, 2, 10, 12],
+      [10, 10, 10, 10, 10, 4, 10],
+      [10, 10, 10, 12, 10, 10, 2]
+    ];
+    const NES_STATIONARY_DENOM = 335916n;
+    const NES_STATIONARY_NUM = [46655n, 47988n, 46655n, 47989n, 49284n, 49321n, 48024n];
+
+    // Deterministic SplitMix64 + Xoshiro256** in BigInt matching tb::Rng in core.hpp.
+    class JsRng {
+      constructor(seedBigInt) {
+        const MASK64 = (1n << 64n) - 1n;
+        this.MASK64 = MASK64;
+        this.s = [0n, 0n, 0n, 0n];
+        let z = BigInt(seedBigInt) & MASK64;
+        for (let i = 0; i < 4; i++) {
+          z = (z + 0x9E3779B97F4A7C15n) & MASK64;
+          let x = z;
+          x = ((x ^ (x >> 30n)) * 0xBF58476D1CE4E5B9n) & MASK64;
+          x = ((x ^ (x >> 27n)) * 0x94D049BB133111EBn) & MASK64;
+          this.s[i] = (x ^ (x >> 31n)) & MASK64;
+        }
+      }
+      rotl(x, k) {
+        return ((x << k) | (x >> (64n - k))) & this.MASK64;
+      }
+      nextU64() {
+        const M = this.MASK64;
+        const result = (this.rotl((this.s[1] * 5n) & M, 7n) * 9n) & M;
+        const t = (this.s[1] << 17n) & M;
+        this.s[2] ^= this.s[0];
+        this.s[3] ^= this.s[1];
+        this.s[1] ^= this.s[2];
+        this.s[0] ^= this.s[3];
+        this.s[2] ^= t;
+        this.s[3] = this.rotl(this.s[3], 45n);
+        return result;
+      }
+      nextBounded(boundBig) {
+        const limit = this.MASK64 - (this.MASK64 % boundBig);
+        while (true) {
+          const r = this.nextU64();
+          if (r < limit) return r % boundBig;
+        }
+      }
+      nextPiece() {
+        return Number(this.nextBounded(7n));
+      }
+      nextOpeningPiece(useNes) {
+        if (!useNes) return this.nextPiece();
+        let roll = this.nextBounded(NES_STATIONARY_DENOM);
+        for (let i = 0; i < 7; i++) {
+          if (roll < NES_STATIONARY_NUM[i]) return i;
+          roll -= NES_STATIONARY_NUM[i];
+        }
+        return 6;
+      }
+      nextPieceAfter(useNes, prevPiece) {
+        if (!useNes) return this.nextPiece();
+        let roll = Number(this.nextU64() & 63n);
+        const row = NES_TRANSITION_NUM[prevPiece];
+        for (let i = 0; i < 7; i++) {
+          if (roll < row[i]) return i;
+          roll -= row[i];
+        }
+        return 6;
+      }
+      cloneState() { return [...this.s]; }
+      restoreState(st) { this.s = [...st]; }
+    }
+
+    if (window.location.protocol === "http:" || window.location.protocol === "https:") {
+      document.getElementById("serverUrlInput").value = window.location.origin;
+    }
+
+    // Application state
+    let rng = new JsRng(42n);
+    let boardBig = 0n;
+    let currentPiece = 0;
+    let nextPiece = 0;
+    let linesClearedTotal = 0;
+    let piecesPlacedTotal = 0;
+    let historyStack = [];
+    let editMode = false;
+    let isPainting = false;
+    let paintValue = true;
+
+    // Human drop cursor: tuckStage transitions "none" -> "shifted" (at tuckY) -> "done",
+    // allowing all 8 NES single-frame tuck inputs (L, R, A, B, and Shift->Rotate combos E, I, F, G).
+    let cursor = { rot: 0, x: 3, y: 0, tuckStage: "none", tuckY: -1, lastTuckChar: "." };
+    let hoveredMove = null;
+    let currentMoves = [];
+    let movesReady = false;
+    let refreshSeq = 0;
+    let tbLoaded = false;
+    let tbFormat = "none";
+    let tbRngMode = null;
+    let nnLoaded = false;
+    let nnRngMode = null;
+    let nnHidden = null;
+    let lastStateInfo = null;
+    let hasSyncedServerDefaults = false;
+    let autoTimer = null;
+    let seekSeq = 0;
+
+    const PARTIAL_OUT_MARGIN = 2.0;
+    const PARTIAL_OUT_TIE_EPS = 1e-12;
+    const NN_ERR_GOOD = 2.0;
+    const NN_ERR_WARN = 5.0;
+
+    const gridEl = document.getElementById("boardGrid");
+    const cellEls = [];
+
+    function initBoardDom() {
+      gridEl.innerHTML = "";
+      cellEls.length = 0;
+      for (let visRow = 0; visRow < 20; visRow++) {
+        for (let col = 0; col < 10; col++) {
+          const d = document.createElement("div");
+          let cls = "cell ";
+          if (visRow < 12) cls += "forbidden-upper";
+          else if (visRow < 16) cls += "entry-zone";
+          else cls += "playable";
+          if (visRow === 16) cls += " ceiling-border";
+          d.className = cls;
+
+          if (visRow >= 16) {
+            const rowFromBottom = 19 - visRow;
+            d.addEventListener("mousedown", (e) => {
+              if (!editMode) return;
+              e.preventDefault();
+              isPainting = true;
+              paintValue = !getBoardCell(boardBig, rowFromBottom, col);
+              setBoardCellEdit(rowFromBottom, col, paintValue);
+            });
+            d.addEventListener("mouseenter", () => {
+              if (editMode && isPainting) {
+                setBoardCellEdit(rowFromBottom, col, paintValue);
+              }
+            });
+          }
+          gridEl.appendChild(d);
+          cellEls.push(d);
+        }
+      }
+      window.addEventListener("mouseup", () => { isPainting = false; });
+    }
+
+    function cellBitBig(rowFromBottom, col) {
+      return 1n << BigInt(rowFromBottom * 10 + (9 - col));
+    }
+
+    function getBoardCell(b, rowFromBottom, col) {
+      return (b & cellBitBig(rowFromBottom, col)) !== 0n;
+    }
+
+    function formatHexBig(b) {
+      return (b & ((1n << 40n) - 1n)).toString(16).padStart(10, "0");
+    }
+
+    function parseHexBig(hex) {
+      if (!/^[0-9a-fA-F]{1,10}$/.test(hex)) return null;
+      return BigInt("0x" + hex);
+    }
+
+    function parseSeedBig(raw) {
+      const trimmed = raw.trim();
+      if (!/^\d+$/.test(trimmed)) return null;
+      return BigInt(trimmed);
+    }
+
+    function evalPieceCells(pieceIdx, rot, x, y, b) {
+      const p = PIECES[pieceIdx];
+      if (!p || rot < 0 || rot >= p.numRots) {
+        return { inBounds: false, collides: true, fitsCeiling: false, cells: [] };
+      }
+      const cells = [];
+      let fitsCeiling = true;
+      for (let r = 0; r < 4; r++) {
+        const rowBits = p.rows[rot][r];
+        if (!rowBits) continue;
+        for (let c = 0; c < 4; c++) {
+          if ((rowBits & (1 << (9 - c))) === 0) continue;
+          const col = x + c;
+          const gridY = y + r;
+          if (col < 0 || col >= 10 || gridY < 0 || gridY >= 8) {
+            return { inBounds: false, collides: true, fitsCeiling: false, cells: [] };
+          }
+          if (gridY < 4) {
+            fitsCeiling = false;
+          } else {
+            const rfb = 7 - gridY;
+            if (getBoardCell(b, rfb, col)) {
+              return { inBounds: true, collides: true, fitsCeiling: false, cells: [] };
+            }
+          }
+          cells.push({ visRow: 12 + gridY, col });
+        }
+      }
+      return { inBounds: true, collides: false, fitsCeiling, cells };
+    }
+
+    function resetCursor() {
+      cursor = { rot: 0, x: 3, y: 0, tuckStage: "none", tuckY: -1, lastTuckChar: "." };
+      if (evalPieceCells(currentPiece, cursor.rot, cursor.x, 0, boardBig).collides) {
+        cursor.x = 2;
+      }
+      updateTuckBadge();
+    }
+
+    function updateTuckBadge() {
+      const el = document.getElementById("tuckStateBadge");
+      if (editMode) {
+        el.textContent = "Click/drag cells to paint";
+        el.className = "badge warn";
+      } else if (cursor.y === 0) {
+        el.textContent = "Entry Zone (free x/rot)";
+        el.className = "badge neutral";
+      } else if (cursor.tuckStage === "none") {
+        el.textContent = `Mid-Drop y=${cursor.y} (1 tuck left)`;
+        el.className = "badge ok";
+      } else if (cursor.tuckStage === "shifted" && cursor.y === cursor.tuckY) {
+        el.textContent = `Shifted '${cursor.lastTuckChar}' (spin Z/X allowed)`;
+        el.className = "badge accent";
+      } else {
+        el.textContent = `Tuck '${cursor.lastTuckChar}' used`;
+        el.className = "badge warn";
+      }
+    }
+
+    function renderBoard() {
+      for (let visRow = 0; visRow < 20; visRow++) {
+        for (let col = 0; col < 10; col++) {
+          const el = cellEls[visRow * 10 + col];
+          el.classList.remove(
+            "filled", "active-piece", "ghost-valid", "ghost-illegal", "hover-preview", "clear-highlight"
+          );
+          el.style.backgroundColor = "";
+          if (editMode && visRow >= 16) el.classList.add("editable");
+          else el.classList.remove("editable");
+
+          if (visRow >= 16) {
+            const rfb = 19 - visRow;
+            if (getBoardCell(boardBig, rfb, col)) {
+              el.classList.add("filled");
+            }
+          }
+        }
+      }
+
+      if (hoveredMove) {
+        const mask = BigInt("0x" + hoveredMove.lockedMaskHex);
+        const combined = boardBig | mask;
+        for (let rfb = 0; rfb < 4; rfb++) {
+          const rowBits = Number((combined >> BigInt(rfb * 10)) & 0x3FFn);
+          const isFull = rowBits === 0x3FF;
+          for (let col = 0; col < 10; col++) {
+            const visRow = 19 - rfb;
+            const el = cellEls[visRow * 10 + col];
+            if (getBoardCell(mask, rfb, col)) {
+              el.classList.add("hover-preview");
+            }
+            if (isFull) {
+              el.classList.add("clear-highlight");
+            }
+          }
+        }
+        return;
+      }
+
+      if (!editMode && movesReady && currentMoves.length > 0) {
+        let dropY = cursor.y;
+        while (!evalPieceCells(currentPiece, cursor.rot, cursor.x, dropY + 1, boardBig).collides) {
+          dropY++;
+        }
+        const ghost = evalPieceCells(currentPiece, cursor.rot, cursor.x, dropY, boardBig);
+        for (const c of ghost.cells) {
+          cellEls[c.visRow * 10 + c.col].classList.add(
+            ghost.fitsCeiling ? "ghost-valid" : "ghost-illegal"
+          );
+        }
+
+        const cur = evalPieceCells(currentPiece, cursor.rot, cursor.x, cursor.y, boardBig);
+        const color = PIECE_COLORS[PIECE_CHARS[currentPiece]];
+        for (const c of cur.cells) {
+          const el = cellEls[c.visRow * 10 + c.col];
+          el.classList.add("active-piece");
+          el.style.backgroundColor = color;
+        }
+      }
+    }
+
+    function apiBase() {
+      return document.getElementById("serverUrlInput").value.replace(/\/+$/, "");
+    }
+
+    const AI_POLICIES = {
+      nbTb: { nextBox: true, useTb: true, mode: "tb", ply: 2, allowedFormats: ["nextbox"], requiresNn: false },
+      tbNn: { nextBox: true, useTb: true, mode: "tbNn", ply: 2, allowedFormats: ["nextbox"], requiresNn: true },
+      nn2: { nextBox: true, useTb: false, mode: "nn2", ply: 2, allowedFormats: ["nextbox", "nnb", "none"], requiresNn: true },
+      nn1: { nextBox: true, useTb: false, mode: "nn1", ply: 2, allowedFormats: ["nextbox", "nnb", "none"], requiresNn: true },
+      hybrid: { nextBox: true, useTb: true, mode: "tb", ply: 2, allowedFormats: ["nnb"], requiresNn: false },
+      nbHeur: { nextBox: true, useTb: false, mode: "heur", ply: 2, allowedFormats: ["nextbox", "nnb", "none"], requiresNn: false },
+      tb: { nextBox: false, useTb: true, mode: "tb", ply: 2, allowedFormats: ["nnb"], requiresNn: false },
+      heur2: { nextBox: false, useTb: false, mode: "heur", ply: 2, allowedFormats: ["nnb", "none"], requiresNn: false },
+      heur1: { nextBox: false, useTb: false, mode: "heur", ply: 1, allowedFormats: ["nnb", "none"], requiresNn: false }
+    };
+
+    function currentPolicySpec() {
+      const val = document.getElementById("aiPolicySelect").value;
+      return AI_POLICIES[val] || AI_POLICIES.nbHeur;
+    }
+
+    function isNextBoxView() {
+      return isNextBoxPolicy() || tbFormat === "nextbox";
+    }
+
+    function formatSigned(v, digits) {
+      return `${v >= 0 ? "+" : ""}${v.toFixed(digits)}`;
+    }
+
+    function activeDisagreeTarget() {
+      const sel = document.getElementById("disagreeTargetSelect");
+      return (sel && sel.value === "nn2" && nnLoaded && isNextBoxView()) ? "nn2" : "heur";
+    }
+
+    function updateTbDependentButtons() {
+      document.getElementById("btnStepAi").disabled = editMode;
+      document.getElementById("btnAutoPlay").disabled = editMode;
+      document.getElementById("btnNextDisagree").disabled = !tbLoaded || editMode;
+
+      const sel = document.getElementById("aiPolicySelect");
+      for (const [key, spec] of Object.entries(AI_POLICIES)) {
+        const opt = sel.querySelector(`option[value="${key}"]`);
+        if (opt) {
+          opt.disabled = !spec.allowedFormats.includes(tbFormat) || (spec.requiresNn && !nnLoaded);
+        }
+      }
+      const curOpt = sel.querySelector(`option[value="${sel.value}"]`);
+      if (!curOpt || curOpt.disabled) {
+        if (tbFormat === "nextbox") sel.value = "nbTb";
+        else if (tbFormat === "nnb") sel.value = "hybrid";
+        else if (nnLoaded) sel.value = "nn2";
+        else sel.value = "nbHeur";
+      }
+
+      const nbView = isNextBoxView();
+      const cmpSel = document.getElementById("disagreeTargetSelect");
+      const canCompareNn = tbLoaded && nnLoaded && nbView;
+      const nnCmpOpt = cmpSel.querySelector('option[value="nn2"]');
+      if (nnCmpOpt) nnCmpOpt.disabled = !canCompareNn;
+      if (cmpSel.value === "nn2" && !canCompareNn) {
+        cmpSel.value = "heur";
+      }
+      cmpSel.disabled = !tbLoaded || editMode;
+
+      const sortSel = document.getElementById("sortModeSelect");
+      const tbSortOpt = sortSel.querySelector('option[value="tb"]');
+      const nn2SortOpt = sortSel.querySelector('option[value="nn2"]');
+      const nn1SortOpt = sortSel.querySelector('option[value="nn1"]');
+      if (tbSortOpt) tbSortOpt.disabled = !tbLoaded;
+      if (nn2SortOpt) nn2SortOpt.disabled = !(nnLoaded && nbView);
+      if (nn1SortOpt) nn1SortOpt.disabled = !(nnLoaded && nbView);
+      const curSortOpt = sortSel.querySelector(`option[value="${sortSel.value}"]`);
+      if (!curSortOpt || curSortOpt.disabled) {
+        sortSel.value = "auto";
+      }
+
+      updateRngMismatchBanner();
+    }
+
+    function updateRngMismatchBanner() {
+      const banner = document.getElementById("rngMismatchBanner");
+      const uiRng = useNesRng() ? "nes" : "uniform";
+      const warnings = [];
+      if (tbFormat === "nextbox" && tbRngMode && uiRng !== tbRngMode) {
+        warnings.push(
+          `Loaded Next-Box tablebase was solved for ${tbRngMode.toUpperCase()} RNG, while UI is using ${uiRng.toUpperCase()} RNG.`
+        );
+      }
+      if (nnLoaded && nnRngMode && uiRng !== nnRngMode) {
+        warnings.push(
+          `Loaded Tiny NN was trained for ${nnRngMode.toUpperCase()} RNG, while UI is using ${uiRng.toUpperCase()} RNG.`
+        );
+      }
+      if (tbFormat === "nextbox" && nnLoaded && tbRngMode && nnRngMode && tbRngMode !== nnRngMode) {
+        warnings.push(
+          `NN 2-ply expectations follow the active Next-Box tablebase's ${tbRngMode.toUpperCase()} RNG.`
+        );
+      }
+      if (warnings.length > 0) {
+        banner.textContent = "Note: " + warnings.join(" ");
+        banner.style.display = "block";
+        return;
+      }
+      banner.style.display = "none";
+    }
+
+    function formatServerStatusBadge(data) {
+      const nnDimsText = nnHidden ? `${nnHidden[0]}×${nnHidden[1]}` : "";
+      if (tbLoaded) {
+        const nnTag = nnLoaded ? ` · NN ${nnDimsText}` : "";
+        if (tbFormat === "nextbox") {
+          const ev = data.emptyBoardValue !== null ? ` · E[V(0)]=${data.emptyBoardValue.toFixed(2)}` : "";
+          const rngTag = tbRngMode ? ` (${tbRngMode.toUpperCase()})` : "";
+          return {
+            text: `Connected · NB TB${rngTag}: ${data.boardCount.toLocaleString()} boards${ev}${nnTag}`,
+            cls: "badge ok"
+          };
+        }
+        const ev = data.emptyBoardValue !== null ? ` · V(0)=${data.emptyBoardValue.toFixed(2)}` : "";
+        return {
+          text: `Connected · NNB TB: ${data.boardCount.toLocaleString()} boards${ev}${nnTag}`,
+          cls: "badge ok"
+        };
+      }
+      if (nnLoaded) {
+        const rngTag = nnRngMode ? ` (${nnRngMode.toUpperCase()})` : "";
+        return { text: `Connected · NN ${nnDimsText}${rngTag} · No TB`, cls: "badge ok" };
+      }
+      return { text: "Connected · No TB/NN loaded (Heuristic mode)", cls: "badge warn" };
+    }
+
+    function applyPingPayload(data, syncDefaults = false) {
+      const badge = document.getElementById("serverStatus");
+      const prevFmt = tbFormat;
+      const prevRng = tbRngMode;
+      const prevNnLoaded = nnLoaded;
+      const prevNnRng = nnRngMode;
+      tbLoaded = !!data.tablebaseLoaded;
+      tbFormat = data.tablebaseFormat || (tbLoaded ? "nnb" : "none");
+      tbRngMode = data.rngMode || null;
+      nnLoaded = !!data.nnLoaded;
+      nnRngMode = data.nnRngMode || null;
+      nnHidden = Array.isArray(data.nnHidden) && data.nnHidden.length === 2 ? data.nnHidden : null;
+
+      const assetsChanged = tbFormat !== prevFmt || tbRngMode !== prevRng ||
+        nnLoaded !== prevNnLoaded || nnRngMode !== prevNnRng;
+      const shouldAutoSelect = syncDefaults || !hasSyncedServerDefaults || assetsChanged;
+      if (shouldAutoSelect && (tbLoaded || nnLoaded)) {
+        hasSyncedServerDefaults = true;
+        const sel = document.getElementById("aiPolicySelect");
+        const preferredRng = (tbFormat === "nextbox") ? tbRngMode : (!tbLoaded ? nnRngMode : null);
+        if (preferredRng === "nes" || preferredRng === "uniform") {
+          document.getElementById("nesRngCheckbox").checked = (preferredRng === "nes");
+        }
+        if (tbFormat === "nextbox") {
+          sel.value = "nbTb";
+          if (nnLoaded) {
+            document.getElementById("disagreeTargetSelect").value = "nn2";
+          }
+        } else if (!tbLoaded && nnLoaded) {
+          sel.value = "nn2";
+        }
+      }
+      updateTbDependentButtons();
+
+      const status = formatServerStatusBadge(data);
+      badge.textContent = status.text;
+      badge.className = status.cls;
+    }
+
+    async function pingServer(syncDefaults = false) {
+      const badge = document.getElementById("serverStatus");
+      try {
+        const res = await fetch(`${apiBase()}/ping`);
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.error || res.statusText);
+        applyPingPayload(data, syncDefaults);
+      } catch (err) {
+        tbLoaded = false;
+        tbFormat = "none";
+        tbRngMode = null;
+        nnLoaded = false;
+        nnRngMode = null;
+        nnHidden = null;
+        updateTbDependentButtons();
+        badge.textContent = `Offline (${err.message})`;
+        badge.className = "badge err";
+      }
+    }
+
+    function isNextBoxPolicy() {
+      return currentPolicySpec().nextBox;
+    }
+
+    function useNesRng() {
+      return document.getElementById("nesRngCheckbox").checked;
+    }
+
+    function selectedHeuristicPly() {
+      return currentPolicySpec().ply;
+    }
+
+    function updateTableHeaders(nbMode, ply) {
+      document.getElementById("heurColHeader").textContent =
+        nbMode ? `Heuristic (Next ${PIECE_CHARS[nextPiece]})` : `Heuristic (${ply}-ply)`;
+      document.getElementById("tbQColHeader").textContent =
+        tbFormat === "nextbox"
+          ? `TB Q (r + V(b', ${PIECE_CHARS[nextPiece]}))`
+          : (nbMode ? "Hybrid Q (2-ply)" : "TB Q (r + V')");
+    }
+
+    function renderNextMiniGrid() {
+      const grid = document.getElementById("nextMiniGrid");
+      grid.innerHTML = "";
+      const p = PIECES[nextPiece];
+      const color = PIECE_COLORS[PIECE_CHARS[nextPiece]];
+      const rows = p.rows[0];
+      // Piece spawn masks occupy rows 1..2 (or row 2 for I); find the two non-empty display rows.
+      const startRow = (rows[1] === 0 && rows[2] !== 0) ? 2 : 1;
+      for (let dr = 0; dr < 2; dr++) {
+        const r = startRow + dr;
+        const rowBits = r < 4 ? rows[r] : 0;
+        for (let c = 0; c < 4; c++) {
+          const cell = document.createElement("div");
+          cell.className = "next-mini-cell";
+          if ((rowBits & (1 << (9 - c))) !== 0) {
+            cell.classList.add("filled");
+            cell.style.backgroundColor = color;
+          }
+          grid.appendChild(cell);
+        }
+      }
+    }
+
+    async function refreshPosition() {
+      const reqId = ++refreshSeq;
+      const hex = formatHexBig(boardBig);
+      document.getElementById("hexInput").value = hex;
+      movesReady = false;
+      currentMoves = [];
+      hoveredMove = null;
+      const nbMode = isNextBoxView();
+      document.getElementById("nextPieceSection").style.display = nbMode ? "flex" : "none";
+      document.getElementById("nextPieceBadge").textContent = `Next: ${PIECE_CHARS[nextPiece]}`;
+      renderPiecePills();
+      if (nbMode) renderNextMiniGrid();
+      renderBoard();
+
+      const ply = selectedHeuristicPly();
+      updateTableHeaders(nbMode, ply);
+      const nextParam = nbMode ? `&next=${nextPiece}` : "";
+      try {
+        const [movesRes, infoRes] = await Promise.all([
+          fetch(`${apiBase()}/moves?board=${hex}&piece=${currentPiece}&ply=${ply}${nextParam}`),
+          fetch(`${apiBase()}/state-info?board=${hex}&ply=${ply}${nextParam}`)
+        ]);
+        const movesData = await movesRes.json();
+        const infoData = await infoRes.json();
+        if (reqId !== refreshSeq) return;
+        if (!movesRes.ok) throw new Error(movesData.error || "Failed /moves");
+        if (!infoRes.ok) throw new Error(infoData.error || "Failed /state-info");
+
+        tbLoaded = !!movesData.tablebaseLoaded;
+        if (movesData.tablebaseFormat) tbFormat = movesData.tablebaseFormat;
+        if (infoData.rngMode !== undefined) tbRngMode = infoData.rngMode;
+        nnLoaded = !!movesData.nnLoaded;
+        if (infoData.nnRngMode !== undefined) nnRngMode = infoData.nnRngMode;
+        updateTbDependentButtons();
+        updateTableHeaders(isNextBoxView(), selectedHeuristicPly());
+        currentMoves = movesData.moves || [];
+        lastStateInfo = infoData;
+        movesReady = true;
+
+        updateStatsAndBanners(infoData);
+        renderMovesTable();
+        renderBoard();
+      } catch (err) {
+        if (reqId !== refreshSeq) return;
+        document.getElementById("serverStatus").textContent = `Error: ${err.message}`;
+        document.getElementById("serverStatus").className = "badge err";
+        renderBoard();
+      }
+    }
+
+    function updateGameOverBanner() {
+      const goBanner = document.getElementById("gameOverBanner");
+      goBanner.style.display = (!editMode && movesReady && currentMoves.length === 0) ? "block" : "none";
+    }
+
+    function updateStatsAndBanners(info) {
+      document.getElementById("statLines").textContent = linesClearedTotal.toLocaleString();
+      document.getElementById("statPieces").textContent = piecesPlacedTotal.toLocaleString();
+
+      const isNbTb = info.tablebaseFormat === "nextbox";
+      const curPieceInfo = info.perPiece.find((p) => p.piece === currentPiece);
+      const curChar = PIECE_CHARS[currentPiece];
+      const cmpTarget = activeDisagreeTarget();
+      const cmpLabel = cmpTarget === "nn2" ? "TB ≠ NN (2p)" : "TB ≠ Heuristic";
+
+      if (isNbTb) {
+        document.getElementById("statBoardValLabel").textContent = `V(b, ${curChar}) / E[V(b)]`;
+        if (curPieceInfo && curPieceInfo.tablebaseValue !== null && info.boardValue !== null) {
+          document.getElementById("statBoardVal").textContent =
+            `${curPieceInfo.tablebaseValue.toFixed(3)} / ${info.boardValue.toFixed(3)}`;
+        } else {
+          document.getElementById("statBoardVal").textContent = info.tablebaseLoaded ? "OUT (0.0)" : "—";
+        }
+        document.getElementById("statBackupValLabel").textContent = `Bellman Backup (${curChar})`;
+        document.getElementById("statBackupVal").textContent =
+          curPieceInfo && typeof curPieceInfo.bellmanBackupValue === "number"
+            ? curPieceInfo.bellmanBackupValue.toFixed(4)
+            : "—";
+        document.getElementById("pieceStripHeader").textContent =
+          `Per-Piece V(b, c) & Best Q for Next=${PIECE_CHARS[nextPiece]} (click to switch current; amber = ${cmpLabel}):`;
+      } else {
+        document.getElementById("statBoardValLabel").textContent = "Tablebase V(b)";
+        document.getElementById("statBoardVal").textContent =
+          info.boardValue !== null ? info.boardValue.toFixed(4) : (info.tablebaseLoaded ? "OUT (0.0)" : "—");
+        document.getElementById("statBackupValLabel").textContent = "Bellman 1/7 Σ max Q";
+        document.getElementById("statBackupVal").textContent =
+          info.bellmanBackupValue !== null ? info.bellmanBackupValue.toFixed(4) : "—";
+        document.getElementById("pieceStripHeader").textContent =
+          isNextBoxPolicy()
+            ? `Per-Piece Best Q for Next=${PIECE_CHARS[nextPiece]} (click to switch current; amber = ${cmpLabel}):`
+            : `Per-Piece Best Q (click to switch current piece; amber = ${cmpLabel}):`;
+      }
+
+      document.getElementById("statNnValLabel").textContent = `NN V̂(b, ${curChar}) / E[V̂]`;
+      const statNnValEl = document.getElementById("statNnVal");
+      const statNnErrEl = document.getElementById("statNnErr");
+      statNnErrEl.style.color = "";
+      if (info.nnLoaded && curPieceInfo && typeof curPieceInfo.nnValue === "number" &&
+          typeof info.nnBoardValue === "number") {
+        statNnValEl.textContent = `${curPieceInfo.nnValue.toFixed(3)} / ${info.nnBoardValue.toFixed(3)}`;
+        if (typeof curPieceInfo.nnError === "number") {
+          statNnErrEl.textContent = formatSigned(curPieceInfo.nnError, 3);
+          const absErr = Math.abs(curPieceInfo.nnError);
+          statNnErrEl.style.color =
+            absErr <= NN_ERR_GOOD ? "var(--green)" : (absErr <= NN_ERR_WARN ? "var(--amber)" : "var(--red)");
+        } else {
+          statNnErrEl.textContent = isNbTb ? "OUT" : "—";
+        }
+      } else {
+        statNnValEl.textContent = "—";
+        statNnErrEl.textContent = "—";
+      }
+
+      document.getElementById("statHoles").textContent = `${info.holes} (${info.overhangs})`;
+      document.getElementById("statHeur").textContent = info.heuristicBoardScore.toFixed(2);
+
+      updateGameOverBanner();
+
+      const canBanner = document.getElementById("canonicalBanner");
+      if (!info.isCanonical) {
+        const reasons = [];
+        if (info.popcount % 2 !== 0) reasons.push(`odd cell count (${info.popcount})`);
+        else reasons.push("contains a full row or floating empty row");
+        canBanner.textContent = `Non-canonical edited board: ${reasons.join(", ")}.`;
+        canBanner.style.display = "block";
+      } else {
+        canBanner.style.display = "none";
+      }
+
+      const curDisagrees = renderPieceEvStrip(info, isNbTb, cmpTarget);
+      const ind = document.getElementById("disagreeIndicator");
+      ind.textContent = `${cmpLabel} on this turn!`;
+      ind.style.display = curDisagrees ? "inline-block" : "none";
+    }
+
+    function renderPieceEvStrip(info, isNbTb, cmpTarget) {
+      const strip = document.getElementById("pieceEvStrip");
+      strip.innerHTML = "";
+      let curDisagrees = false;
+      for (const p of info.perPiece) {
+        const pieceDisagrees = cmpTarget === "nn2" ? !!p.nnDisagree : !!p.disagree;
+        if (p.piece === currentPiece && pieceDisagrees) curDisagrees = true;
+        const box = document.createElement("div");
+        box.className = "piece-ev-box" +
+          (p.piece === currentPiece ? " active" : "") +
+          (pieceDisagrees ? " disagree" : "");
+        const qText = p.numTransitions === 0
+          ? "DEAD"
+          : (p.bestTablebaseQ !== null
+            ? p.bestTablebaseQ.toFixed(2)
+            : (typeof p.bestNnQ2 === "number" ? p.bestNnQ2.toFixed(2) : p.bestHeuristicScore.toFixed(1)));
+        const errTitle = typeof p.nnError === "number" ? ` (err ${formatSigned(p.nnError, 2)})` : "";
+        const nnLine = info.nnLoaded && typeof p.nnValue === "number"
+          ? `<div class="ev-nn" title="NN V̂(b, ${p.pieceChar})${errTitle}">V̂=${p.nnValue.toFixed(2)}</div>`
+          : "";
+        const bodyLines = isNbTb
+          ? `<div class="ev-val" title="Stored V(b, ${p.pieceChar})">V=${p.tablebaseValue !== null ? p.tablebaseValue.toFixed(2) : "OUT"}</div>` +
+            nnLine +
+            `<div class="ev-q" title="Best Q = r + V(b', ${PIECE_CHARS[nextPiece]})">Q=${qText}</div>`
+          : nnLine + `<div class="ev-val">${qText}</div>`;
+        box.innerHTML =
+          `<div class="ev-char">${p.pieceChar}</div>` +
+          bodyLines +
+          `<div class="muted ev-mv">${p.numTransitions} mv</div>`;
+        box.addEventListener("click", () => {
+          stopAutoplay();
+          currentPiece = p.piece;
+          resetCursor();
+          refreshPosition();
+        });
+        strip.appendChild(box);
+      }
+      return curDisagrees;
+    }
+
+    function partialOutScore(m) {
+      if (m.afterInTablebase) return m.tablebaseQ;
+      if (typeof m.nnQ2 !== "number") return m.linesCleared;
+      const estCont = Math.max(0, m.nnQ2 - m.linesCleared);
+      return m.linesCleared + Math.max(0, estCont - PARTIAL_OUT_MARGIN);
+    }
+
+    function chooseBestMoves(moves) {
+      if (moves.length === 0) {
+        return { bestHeur: null, bestTb: null, bestTbNn: null, bestNn2: null, bestNn1: null, anyInTb: false };
+      }
+      let bestHeur = moves[0];
+      let bestNn1 = null;
+      let bestNn2 = null;
+      for (const m of moves) {
+        if (m.heuristicScore > bestHeur.heuristicScore) bestHeur = m;
+        if (typeof m.nnQ1 === "number" && (!bestNn1 || m.nnQ1 > bestNn1.nnQ1)) bestNn1 = m;
+        if (typeof m.nnQ2 === "number" && (!bestNn2 || m.nnQ2 > bestNn2.nnQ2)) bestNn2 = m;
+      }
+      if (!tbLoaded) {
+        return { bestHeur, bestTb: bestHeur, bestTbNn: bestNn2 || bestHeur, bestNn2, bestNn1, anyInTb: false };
+      }
+
+      const anyInTb = moves.some((m) => m.afterInTablebase);
+      if (!anyInTb) {
+        return { bestHeur, bestTb: bestHeur, bestTbNn: bestNn2 || bestHeur, bestNn2, bestNn1, anyInTb: false };
+      }
+
+      let bestTb = moves[0];
+      for (const m of moves) {
+        if (m.tablebaseQ > bestTb.tablebaseQ ||
+          (m.tablebaseQ === bestTb.tablebaseQ && m.heuristicScore > bestTb.heuristicScore)) {
+          bestTb = m;
+        }
+      }
+
+      // Mirror chooseNextBoxHybridFallbackMove (partial-OUT with PARTIAL_OUT_MARGIN).
+      let bestTbNn = bestTb;
+      if (nnLoaded && bestNn2) {
+        let refQ = -Infinity;
+        bestTbNn = moves[0];
+        for (let i = 0; i < moves.length; i++) {
+          const m = moves[i];
+          const q = partialOutScore(m);
+          if (i === 0 || q > refQ + PARTIAL_OUT_TIE_EPS) {
+            bestTbNn = m;
+            refQ = q;
+          } else if (Math.abs(q - refQ) <= PARTIAL_OUT_TIE_EPS) {
+            refQ = Math.max(refQ, q);
+            if (m.afterInTablebase && !bestTbNn.afterInTablebase) {
+              bestTbNn = m;
+            } else if (m.afterInTablebase === bestTbNn.afterInTablebase &&
+              m.heuristicScore > bestTbNn.heuristicScore) {
+              bestTbNn = m;
+            }
+          }
+        }
+      }
+      return { bestHeur, bestTb, bestTbNn, bestNn2, bestNn1, anyInTb: true };
+    }
+
+    function getComparisonBest(picks) {
+      return (activeDisagreeTarget() === "nn2" && picks.bestNn2) ? picks.bestNn2 : picks.bestHeur;
+    }
+
+    function hasCurrentDisagreement(picks) {
+      if (!tbLoaded || !picks.anyInTb || !picks.bestTb) return false;
+      const target = getComparisonBest(picks);
+      return !!target && picks.bestTb.afterBoardHex !== target.afterBoardHex;
+    }
+
+    function pickMoveForActivePolicy(moves) {
+      const picks = chooseBestMoves(moves);
+      const mode = currentPolicySpec().mode;
+      if (mode === "tb" && tbLoaded) return picks.bestTb;
+      if (mode === "tbNn" && tbLoaded) return picks.bestTbNn;
+      if (mode === "nn2" && picks.bestNn2) return picks.bestNn2;
+      if (mode === "nn1" && picks.bestNn1) return picks.bestNn1;
+      return picks.bestHeur;
+    }
+
+    function resolveSortMode(sortMode, policyMode, anyInTb) {
+      if (sortMode !== "auto") return sortMode;
+      if (policyMode === "tbNn") return anyInTb ? "tbNn" : "nn2";
+      if (policyMode === "nn2") return "nn2";
+      if (policyMode === "nn1") return "nn1";
+      if (policyMode === "heur") return "heur";
+      return (tbLoaded && anyInTb) ? "tb" : "heur";
+    }
+
+    function classifyMoveRow(m, picks, policyMode, cmpTarget, cmpBest, policiesDisagree) {
+      const hex = m.afterBoardHex;
+      const isBestTb = tbLoaded && picks.anyInTb && picks.bestTb && hex === picks.bestTb.afterBoardHex;
+      const isBestTbNn = tbLoaded && policyMode === "tbNn" && picks.bestTbNn &&
+        hex === picks.bestTbNn.afterBoardHex && (!picks.bestTb || !picks.anyInTb || hex !== picks.bestTb.afterBoardHex);
+      const isBestNn = nnLoaded && picks.bestNn2 && hex === picks.bestNn2.afterBoardHex;
+      const isBestNn1 = nnLoaded && policyMode === "nn1" && picks.bestNn1 &&
+        hex === picks.bestNn1.afterBoardHex && (!picks.bestNn2 || hex !== picks.bestNn2.afterBoardHex);
+      const isBestHeur = picks.bestHeur && hex === picks.bestHeur.afterBoardHex;
+
+      const tags = [];
+      if (isBestTb) tags.push("TB");
+      if (isBestTbNn) tags.push("TB+NN");
+      if (isBestNn) tags.push("NN");
+      if (isBestNn1) tags.push("NN1");
+      if (isBestHeur) tags.push("HEUR");
+      if (tags.length === 0) return { rowClass: "", pickPills: "" };
+
+      const label = tags.join("+");
+      const isBestCmp = cmpBest && hex === cmpBest.afterBoardHex;
+      let rowClass = "";
+      let badgeCls = "accent";
+
+      if (tbLoaded && picks.anyInTb) {
+        if (isBestTb && isBestCmp) {
+          rowClass = "best-row";
+          badgeCls = "ok";
+        } else if (isBestTb) {
+          rowClass = policiesDisagree ? "disagree-tb-row" : "best-row";
+          badgeCls = "warn";
+        } else {
+          if (policiesDisagree && isBestCmp) {
+            rowClass = cmpTarget === "nn2" ? "disagree-nn-row" : "disagree-heur-row";
+          } else if (isBestTbNn) {
+            rowClass = "best-row";
+          }
+          badgeCls = (isBestTbNn || isBestNn || isBestNn1) ? "nn" : "accent";
+        }
+      } else if (isBestTbNn || isBestNn || isBestNn1) {
+        rowClass = "best-row";
+        badgeCls = "nn";
+      } else if (isBestHeur) {
+        rowClass = nnLoaded ? "" : "best-row";
+        badgeCls = nnLoaded ? "accent" : "ok";
+      }
+      return { rowClass, pickPills: `<span class="badge ${badgeCls}">${label}</span>` };
+    }
+
+    function renderMovesTable() {
+      document.getElementById("moveCountLabel").textContent = currentMoves.length;
+      const tbody = document.getElementById("movesTableBody");
+      tbody.innerHTML = "";
+      hoveredMove = null;
+      if (currentMoves.length === 0) return;
+
+      const picks = chooseBestMoves(currentMoves);
+      const cmpTarget = activeDisagreeTarget();
+      const cmpBest = getComparisonBest(picks);
+      const policiesDisagree = hasCurrentDisagreement(picks);
+
+      const sortMode = document.getElementById("sortModeSelect").value;
+      const policyMode = currentPolicySpec().mode;
+      const effSort = resolveSortMode(sortMode, policyMode, picks.anyInTb);
+
+      const sorted = [...currentMoves].sort((a, b) => {
+        if (effSort === "tbNn" && tbLoaded && picks.anyInTb) {
+          const pa = partialOutScore(a);
+          const pb = partialOutScore(b);
+          if (Math.abs(pa - pb) > PARTIAL_OUT_TIE_EPS) return pb - pa;
+          if (a.afterInTablebase !== b.afterInTablebase) return a.afterInTablebase ? -1 : 1;
+        } else if (effSort === "tb" && a.tablebaseQ !== null && b.tablebaseQ !== null && a.tablebaseQ !== b.tablebaseQ) {
+          return b.tablebaseQ - a.tablebaseQ;
+        } else if (effSort === "nn2" && typeof a.nnQ2 === "number" && typeof b.nnQ2 === "number" && a.nnQ2 !== b.nnQ2) {
+          return b.nnQ2 - a.nnQ2;
+        } else if (effSort === "nn1" && typeof a.nnQ1 === "number" && typeof b.nnQ1 === "number" && a.nnQ1 !== b.nnQ1) {
+          return b.nnQ1 - a.nnQ1;
+        }
+        return b.heuristicScore - a.heuristicScore;
+      });
+
+      sorted.forEach((m, rank) => {
+        const tr = document.createElement("tr");
+        const { rowClass, pickPills } = classifyMoveRow(
+          m, picks, policyMode, cmpTarget, cmpBest, policiesDisagree
+        );
+        if (rowClass) tr.className = rowClass;
+
+        const tuckDesc = TUCK_DESCRIPTIONS[m.tuckInput] || m.tuckInput;
+        const tuckBadge = m.tuckInput === "."
+          ? `<span class="muted" title="${tuckDesc}">.</span>`
+          : `<span class="badge warn" title="${tuckDesc}">${m.tuckInput}</span>`;
+        const tbStatus = !tbLoaded
+          ? `<span class="muted">—</span>`
+          : (m.afterInTablebase
+            ? `<span class="badge ok">IN</span>`
+            : `<span class="badge warn">OUT</span>`);
+        const tbQText = m.tablebaseQ !== null ? m.tablebaseQ.toFixed(4) : "—";
+        const nnQText = (typeof m.nnQ2 === "number" && typeof m.nnQ1 === "number")
+          ? `${m.nnQ2.toFixed(2)} <span class="muted">/ ${m.nnQ1.toFixed(2)}</span>`
+          : "—";
+
+        tr.innerHTML =
+          `<td>${rank + 1}</td>` +
+          `<td>${pickPills}</td>` +
+          `<td>r${m.rot} x=${m.x} y=${m.lockY}</td>` +
+          `<td>${tuckBadge}</td>` +
+          `<td>${m.linesCleared > 0 ? `<strong>+${m.linesCleared}</strong>` : "0"}</td>` +
+          `<td>${m.afterHoles}</td>` +
+          `<td>${tbStatus}</td>` +
+          `<td>${tbQText}</td>` +
+          `<td>${nnQText}</td>` +
+          `<td>${m.heuristicScore.toFixed(2)}</td>` +
+          `<td>${m.afterBoardHex}</td>`;
+
+        tr.addEventListener("mouseenter", () => {
+          hoveredMove = m;
+          renderBoard();
+        });
+        tr.addEventListener("mouseleave", () => {
+          hoveredMove = null;
+          renderBoard();
+        });
+        tr.addEventListener("click", () => {
+          stopAutoplay();
+          commitMove(m);
+        });
+        tbody.appendChild(tr);
+      });
+    }
+
+    function renderPiecePillRow(containerId, activeIdx, activeClass, onSelect) {
+      const wrap = document.getElementById(containerId);
+      wrap.innerHTML = "";
+      PIECE_CHARS.forEach((ch, idx) => {
+        const btn = document.createElement("button");
+        btn.className = "piece-pill" + (idx === activeIdx ? ` ${activeClass}` : "");
+        btn.textContent = ch;
+        btn.addEventListener("click", () => {
+          stopAutoplay();
+          onSelect(idx);
+        });
+        wrap.appendChild(btn);
+      });
+    }
+
+    function renderPiecePills() {
+      renderPiecePillRow("piecePills", currentPiece, "selected", (idx) => {
+        currentPiece = idx;
+        resetCursor();
+        refreshPosition();
+      });
+      renderPiecePillRow("nextPiecePills", nextPiece, "next-selected", (idx) => {
+        nextPiece = idx;
+        refreshPosition();
+      });
+    }
+
+    async function commitMove(move) {
+      if (!movesReady) return;
+      historyStack.push({
+        boardBig,
+        currentPiece,
+        nextPiece,
+        linesClearedTotal,
+        piecesPlacedTotal,
+        rngState: rng.cloneState()
+      });
+      document.getElementById("btnUndo").disabled = false;
+
+      boardBig = BigInt("0x" + move.afterBoardHex);
+      linesClearedTotal += move.linesCleared;
+      piecesPlacedTotal += 1;
+      currentPiece = nextPiece;
+      nextPiece = rng.nextPieceAfter(useNesRng(), currentPiece);
+      movesReady = false;
+      currentMoves = [];
+      hoveredMove = null;
+      resetCursor();
+      await refreshPosition();
+    }
+
+    function setBoardCellEdit(rowFromBottom, col, val) {
+      const bit = cellBitBig(rowFromBottom, col);
+      if (val) boardBig |= bit;
+      else boardBig &= ~bit;
+      renderBoard();
+      refreshPosition();
+    }
+
+    window.addEventListener("keydown", (e) => {
+      if (e.target.tagName === "INPUT" || e.target.tagName === "SELECT") return;
+      if (editMode || !movesReady || currentMoves.length === 0) return;
+
+      const numRots = PIECES[currentPiece].numRots;
+
+      if (e.key === "r" || e.key === "R" || e.key === "Escape") {
+        e.preventDefault();
+        resetCursor();
+        renderBoard();
+        return;
+      }
+
+      if (e.key === " ") {
+        e.preventDefault();
+        let dropY = cursor.y;
+        while (!evalPieceCells(currentPiece, cursor.rot, cursor.x, dropY + 1, boardBig).collides) {
+          dropY++;
+        }
+        const match = currentMoves.find(
+          (m) => m.rot === cursor.rot && m.x === cursor.x && m.lockY === dropY
+        );
+        if (match) commitMove(match);
+        return;
+      }
+
+      if (e.key === "ArrowDown" || e.key === "s" || e.key === "S") {
+        e.preventDefault();
+        if (!evalPieceCells(currentPiece, cursor.rot, cursor.x, cursor.y + 1, boardBig).collides) {
+          if (cursor.tuckStage === "shifted") {
+            cursor.tuckStage = "done";
+          }
+          cursor.y += 1;
+          updateTuckBadge();
+          renderBoard();
+        } else {
+          const match = currentMoves.find(
+            (m) => m.rot === cursor.rot && m.x === cursor.x && m.lockY === cursor.y
+          );
+          if (match) commitMove(match);
+        }
+        return;
+      }
+
+      let dx = 0;
+      let dRot = 0;
+      let code = ".";
+      if (e.key === "ArrowLeft") { dx = -1; code = "L"; }
+      else if (e.key === "ArrowRight") { dx = 1; code = "R"; }
+      else if (e.key === "x" || e.key === "X" || e.key === "ArrowUp") { dRot = 1; code = "A"; }
+      else if (e.key === "z" || e.key === "Z") { dRot = -1; code = "B"; }
+      else return;
+
+      e.preventDefault();
+      const nextX = cursor.x + dx;
+      const nextRot = (cursor.rot + dRot + numRots) % numRots;
+
+      if (cursor.y === 0) {
+        if (!evalPieceCells(currentPiece, nextRot, nextX, 0, boardBig).collides) {
+          cursor.x = nextX;
+          cursor.rot = nextRot;
+          renderBoard();
+        }
+        return;
+      }
+
+      // Mid-drop 1-input tuck/spin following NES Shift -> Rotate frame order:
+      //   - From "none": L/R shifts and enters "shifted" at tuckY = y; A/B spins and enters "done".
+      //   - From "shifted" at the same tuckY: one A/B spin completes a combo tuck (E/I/F/G).
+      if (cursor.tuckStage === "none") {
+        if (dx !== 0) {
+          if (evalPieceCells(currentPiece, cursor.rot, nextX, cursor.y, boardBig).collides) return;
+          cursor.x = nextX;
+          cursor.tuckStage = "shifted";
+          cursor.tuckY = cursor.y;
+          cursor.lastTuckChar = code;
+        } else {
+          if (evalPieceCells(currentPiece, nextRot, cursor.x, cursor.y, boardBig).collides) return;
+          cursor.rot = nextRot;
+          cursor.tuckStage = "done";
+          cursor.lastTuckChar = code;
+        }
+        updateTuckBadge();
+        renderBoard();
+      } else if (cursor.tuckStage === "shifted" && cursor.y === cursor.tuckY && dRot !== 0) {
+        if (evalPieceCells(currentPiece, nextRot, cursor.x, cursor.y, boardBig).collides) return;
+        cursor.rot = nextRot;
+        cursor.tuckStage = "done";
+        cursor.lastTuckChar = COMBO_TUCK_CODE[`${cursor.lastTuckChar}:${code}`] || code;
+        updateTuckBadge();
+        renderBoard();
+      }
+    });
+
+    async function stepAiOnce() {
+      if (editMode || !movesReady || currentMoves.length === 0) return false;
+      const chosen = pickMoveForActivePolicy(currentMoves);
+      if (!chosen) return false;
+      await commitMove(chosen);
+      return movesReady && currentMoves.length > 0;
+    }
+
+    function stopAutoplay() {
+      if (autoTimer) {
+        clearInterval(autoTimer);
+        autoTimer = null;
+      }
+      seekSeq++;
+      const btn = document.getElementById("btnAutoPlay");
+      btn.textContent = "Autoplay";
+      btn.classList.remove("active-toggle");
+    }
+
+    document.getElementById("btnAutoPlay").addEventListener("click", () => {
+      if (editMode) return;
+      if (autoTimer) {
+        stopAutoplay();
+        return;
+      }
+      const speed = Number(document.getElementById("speedInput").value) || 12;
+      const btn = document.getElementById("btnAutoPlay");
+      btn.textContent = "Pause";
+      btn.classList.add("active-toggle");
+      let busy = false;
+      autoTimer = setInterval(async () => {
+        if (busy) return;
+        busy = true;
+        const alive = await stepAiOnce();
+        busy = false;
+        if (!alive) stopAutoplay();
+      }, Math.max(16, Math.round(1000 / speed)));
+    });
+
+    document.getElementById("speedInput").addEventListener("input", (e) => {
+      document.getElementById("speedLabel").textContent = `${e.target.value}/s`;
+      if (autoTimer) {
+        stopAutoplay();
+        document.getElementById("btnAutoPlay").click();
+      }
+    });
+
+    document.getElementById("btnStepAi").addEventListener("click", () => {
+      if (editMode) return;
+      stopAutoplay();
+      stepAiOnce();
+    });
+
+    document.getElementById("btnNextDisagree").addEventListener("click", async () => {
+      if (editMode || !tbLoaded) return;
+      stopAutoplay();
+      const mySeek = ++seekSeq;
+      for (let i = 0; i < 500; i++) {
+        if (mySeek !== seekSeq || !movesReady || currentMoves.length === 0) break;
+        await stepAiOnce();
+        if (mySeek !== seekSeq || !movesReady || currentMoves.length === 0) break;
+        if (hasCurrentDisagreement(chooseBestMoves(currentMoves))) {
+          break;
+        }
+      }
+    });
+
+    function generateClockSeed() {
+      const nowMs = BigInt(Date.now());
+      const perfUs = BigInt(Math.floor((typeof performance !== "undefined" ? performance.now() : 0) * 1000));
+      return (nowMs * 1000000n + (perfUs % 1000000n)) & ((1n << 48n) - 1n);
+    }
+
+    function syncSeedInputState() {
+      const useClock = document.getElementById("randomSeedCheckbox").checked;
+      document.getElementById("seedInput").disabled = useClock;
+    }
+
+    async function startNewGame(allowFallbackSeed = false) {
+      stopAutoplay();
+      let parsedSeed;
+      if (document.getElementById("randomSeedCheckbox").checked) {
+        parsedSeed = generateClockSeed();
+        document.getElementById("seedInput").value = parsedSeed.toString();
+      } else {
+        parsedSeed = parseSeedBig(document.getElementById("seedInput").value);
+        if (parsedSeed === null) {
+          if (allowFallbackSeed) {
+            parsedSeed = 42n;
+          } else {
+            alert("Seed must be a non-negative integer.");
+            return;
+          }
+        }
+      }
+      rng = new JsRng(parsedSeed);
+      boardBig = 0n;
+      linesClearedTotal = 0;
+      piecesPlacedTotal = 0;
+      historyStack = [];
+      document.getElementById("btnUndo").disabled = true;
+      currentPiece = rng.nextOpeningPiece(useNesRng());
+      nextPiece = rng.nextPieceAfter(useNesRng(), currentPiece);
+      resetCursor();
+      await refreshPosition();
+    }
+
+    document.getElementById("randomSeedCheckbox").addEventListener("change", syncSeedInputState);
+    document.getElementById("btnNewGame").addEventListener("click", () => startNewGame(false));
+
+    document.getElementById("btnUndo").addEventListener("click", () => {
+      stopAutoplay();
+      if (historyStack.length === 0) return;
+      const prev = historyStack.pop();
+      boardBig = prev.boardBig;
+      currentPiece = prev.currentPiece;
+      nextPiece = prev.nextPiece;
+      linesClearedTotal = prev.linesClearedTotal;
+      piecesPlacedTotal = prev.piecesPlacedTotal;
+      rng.restoreState(prev.rngState);
+      document.getElementById("btnUndo").disabled = historyStack.length === 0;
+      resetCursor();
+      refreshPosition();
+    });
+
+    document.getElementById("btnToggleEdit").addEventListener("click", (e) => {
+      stopAutoplay();
+      editMode = !editMode;
+      e.target.classList.toggle("active-toggle", editMode);
+      const mb = document.getElementById("modeBadge");
+      mb.textContent = editMode ? "EDIT MODE" : "PLAY MODE";
+      mb.className = editMode ? "badge warn" : "badge ok";
+      updateTbDependentButtons();
+      resetCursor();
+      updateGameOverBanner();
+      renderBoard();
+    });
+
+    document.getElementById("btnClearBoard").addEventListener("click", () => {
+      stopAutoplay();
+      boardBig = 0n;
+      resetCursor();
+      refreshPosition();
+    });
+
+    document.getElementById("btnLoadHex").addEventListener("click", () => {
+      stopAutoplay();
+      const parsed = parseHexBig(document.getElementById("hexInput").value.trim());
+      if (parsed === null) {
+        alert("Expected 1..10 hexadecimal digits (0000000000 .. ffffffffff).");
+        return;
+      }
+      boardBig = parsed;
+      resetCursor();
+      refreshPosition();
+    });
+
+    document.getElementById("sortModeSelect").addEventListener("change", renderMovesTable);
+    document.getElementById("disagreeTargetSelect").addEventListener("change", () => {
+      if (lastStateInfo) updateStatsAndBanners(lastStateInfo);
+      renderMovesTable();
+    });
+    document.getElementById("nesRngCheckbox").addEventListener("change", updateRngMismatchBanner);
+    document.getElementById("aiPolicySelect").addEventListener("change", () => {
+      stopAutoplay();
+      refreshPosition();
+    });
+    document.getElementById("btnPing").addEventListener("click", async () => {
+      stopAutoplay();
+      await pingServer();
+      await refreshPosition();
+    });
+    document.getElementById("serverStatus").addEventListener("click", () => {
+      document.getElementById("btnPing").click();
+    });
+    document.getElementById("btnReloadTb").addEventListener("click", async () => {
+      stopAutoplay();
+      try {
+        const res = await fetch(`${apiBase()}/reload`);
+        const data = await res.json();
+        if (!res.ok) {
+          alert(data.error || "Reload failed");
+          await pingServer();
+        } else {
+          applyPingPayload(data, false);
+        }
+      } catch (err) {
+        alert(err.message);
+        await pingServer();
+      }
+      await refreshPosition();
+    });
+
+    initBoardDom();
+    syncSeedInputState();
+    (async () => {
+      await pingServer(true);
+      await startNewGame(true);
+    })();
+  </script>
+</body>
+
+</html>

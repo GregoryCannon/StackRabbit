@@ -1052,17 +1052,17 @@
               <label for="pTimeline">Timeline</label>
               <input id="pTimeline" type="text" spellcheck="false" />
             </div>
-            <div class="param-field" data-param="playoutCount">
-              <label for="pPlayoutCount" id="pPlayoutCountLabel">Playouts / ms</label>
-              <input id="pPlayoutCount" type="number" min="0" />
+            <div class="param-field" data-param="expectimaxDepth">
+              <label for="pExpectimaxDepth">Depth (0–4)</label>
+              <input id="pExpectimaxDepth" type="number" min="0" max="4" />
             </div>
-            <div class="param-field" data-param="playoutLength">
-              <label for="pPlayoutLength">Depth</label>
-              <input id="pPlayoutLength" type="number" min="0" max="20" />
+            <div class="param-field" data-param="stageBreadths">
+              <label for="pStageBreadths">Breadths (e.g. 12x4)</label>
+              <input id="pStageBreadths" type="text" spellcheck="false" placeholder="default" />
             </div>
-            <div class="param-field" data-param="pruningBreadth">
-              <label for="pBreadth">Breadth (-2/-1/0+)</label>
-              <input id="pBreadth" type="number" min="-2" max="1156" />
+            <div class="param-field" data-param="timeBudgetMs">
+              <label for="pTimeBudgetMs">Time Budget (ms)</label>
+              <input id="pTimeBudgetMs" type="text" spellcheck="false" placeholder="fixed depth" />
             </div>
             <div class="param-field" data-param="aggressionLevel">
               <label for="pAggro">Aggression</label>
@@ -1307,7 +1307,7 @@
                 </select>
               </div>
               <button id="runTmtBtn" class="primary" type="button">Run Tournament Trace</button>
-              <button id="tmtEnableModeBtn" class="hidden" type="button">Switch to Timed (-2, 300ms)</button>
+              <button id="tmtEnableModeBtn" class="hidden" type="button">Switch to Timed (300ms)</button>
             </div>
 
             <div id="tmtError" class="error-box hidden"></div>
@@ -1512,7 +1512,7 @@
 
       const PARAM_KEYS = [
         "level", "lines", "currentPieceIdx", "nextPieceIdx", "inputFrameTimeline",
-        "playoutCount", "playoutLength", "pruningBreadth", "aggressionLevel",
+        "expectimaxDepth", "stageBreadths", "timeBudgetMs", "aggressionLevel",
         "dasCharge", "reactionTime",
       ];
 
@@ -1629,9 +1629,9 @@
           params.currentPieceIdx,
           params.nextPieceIdx,
           params.inputFrameTimeline,
-          params.playoutCount,
-          params.playoutLength,
-          params.pruningBreadth,
+          params.expectimaxDepth,
+          params.stageBreadths || "",
+          params.timeBudgetMs || "",
           params.aggressionLevel,
           params.dasCharge,
           params.reactionTime,
@@ -1674,9 +1674,9 @@
           currentPieceIdx: parseInt(parts[offset + 2], 10),
           nextPieceIdx: parseInt(parts[offset + 3], 10),
           inputFrameTimeline: parts[offset + 4],
-          playoutCount: parseInt(parts[offset + 5], 10),
-          playoutLength: parseInt(parts[offset + 6], 10),
-          pruningBreadth: parseInt(parts[offset + 7], 10),
+          expectimaxDepth: parseInt(parts[offset + 5], 10),
+          stageBreadths: parts[offset + 6] || "",
+          timeBudgetMs: parts[offset + 7] || "",
           aggressionLevel: parts[offset + 8],
           dasCharge: parseInt(parts[offset + 9], 10),
           reactionTime: (parts.length - offset >= 11 && parts[offset + 10] !== "")
@@ -1884,9 +1884,9 @@
           currentPieceIdx: 2, // L
           nextPieceIdx: -1,
           inputFrameTimeline: "X..",
-          playoutCount: 300,
-          playoutLength: 8,
-          pruningBreadth: -2,
+          expectimaxDepth: 4,
+          stageBreadths: "",
+          timeBudgetMs: "300",
           aggressionLevel: "aggro",
           dasCharge: 16,
           reactionTime: 18,
@@ -2087,9 +2087,9 @@
         currentPieceIdx: { el: $("pCurPiece"), type: "int" },
         nextPieceIdx: { el: $("pNextPiece"), type: "int" },
         inputFrameTimeline: { el: $("pTimeline"), type: "str" },
-        playoutCount: { el: $("pPlayoutCount"), type: "int" },
-        playoutLength: { el: $("pPlayoutLength"), type: "int" },
-        pruningBreadth: { el: $("pBreadth"), type: "int" },
+        expectimaxDepth: { el: $("pExpectimaxDepth"), type: "int" },
+        stageBreadths: { el: $("pStageBreadths"), type: "str" },
+        timeBudgetMs: { el: $("pTimeBudgetMs"), type: "str" },
         aggressionLevel: { el: $("pAggro"), type: "str" },
         dasCharge: { el: $("pDas"), type: "int" },
         reactionTime: { el: $("pReaction"), type: "int" },
@@ -2132,7 +2132,6 @@
             fieldWrap.classList.toggle("modified", params[key] !== entry.params[key]);
           }
         }
-        $("pPlayoutCountLabel").textContent = params.pruningBreadth === -2 ? "Budget (ms)" : "Playouts";
         elResetParamsBtn.classList.toggle("hidden", !hasOverrides(entry));
       }
 
@@ -2570,12 +2569,12 @@
         const variants = [
           { id: "base", label: "Baseline", axis: "base", params: { ...baseParams } },
         ];
-        if (!(baseParams.playoutLength === 0 && baseParams.playoutCount === 0)) {
+        if (baseParams.expectimaxDepth !== 0) {
           variants.push({
             id: "depth0",
             label: "Depth 0 (eval)",
             axis: "depth",
-            params: { ...baseParams, playoutLength: 0, playoutCount: 0, pruningBreadth: 20 },
+            params: { ...baseParams, expectimaxDepth: 0, stageBreadths: "", timeBudgetMs: "" },
           });
         }
         if (baseParams.reactionTime !== 0) {
@@ -2594,20 +2593,20 @@
             params: { ...baseParams, reactionTime: 60 },
           });
         }
-        if (baseParams.playoutLength !== 4) {
+        if (baseParams.expectimaxDepth !== 2) {
           variants.push({
-            id: "depth4",
-            label: "Depth 4",
+            id: "depth2",
+            label: "Depth 2",
             axis: "depth",
-            params: { ...baseParams, playoutLength: 4 },
+            params: { ...baseParams, expectimaxDepth: 2, stageBreadths: "", timeBudgetMs: "" },
           });
         }
-        if (baseParams.playoutLength !== 12) {
+        if (baseParams.expectimaxDepth !== 3) {
           variants.push({
-            id: "depth12",
-            label: "Depth 12",
+            id: "depth3",
+            label: "Depth 3",
             axis: "depth",
-            params: { ...baseParams, playoutLength: 12 },
+            params: { ...baseParams, expectimaxDepth: 3, stageBreadths: "", timeBudgetMs: "" },
           });
         }
         for (const mode of ["safe", "aggro", "hyper"]) {
@@ -2628,12 +2627,13 @@
             params: { ...baseParams, dasCharge: -1 },
           });
         }
-        const highMs = (baseParams.pruningBreadth === -2 && baseParams.playoutCount >= 1500) ? 4000 : 2000;
+        const baseBudget = parseInt(baseParams.timeBudgetMs, 10) || 0;
+        const highMs = baseBudget >= 1500 ? 4000 : 2000;
         variants.push({
           id: "highBudget",
           label: `Budget ${highMs}ms`,
           axis: "budget",
-          params: { ...baseParams, pruningBreadth: -2, playoutCount: highMs },
+          params: { ...baseParams, expectimaxDepth: 4, stageBreadths: "", timeBudgetMs: String(highMs) },
         });
         return variants;
       }
@@ -3163,7 +3163,7 @@
         tmt.nextPiece = pieceId;
         state.activeDiagTab = "tmt";
         renderCurrent();
-        if (!state.inFlight && getEffectiveParams(entry).pruningBreadth < 0) {
+        if (!state.inFlight && Boolean(getEffectiveParams(entry).timeBudgetMs)) {
           runTournamentTrace(pieceId);
         }
       }
@@ -3214,8 +3214,9 @@
           return;
         }
         const nVal = parseInt(elPcN.value, 10) || 500;
+        const mappedDepth = pc.overrideDepth <= 0 ? 0 : (pc.overrideDepth <= 2 ? 1 : (pc.overrideDepth <= 4 ? 2 : 3));
         const effectiveParams = pc.overrideDepth !== null
-          ? { ...params, playoutLength: pc.overrideDepth }
+          ? { ...params, expectimaxDepth: mappedDepth, stageBreadths: "", timeBudgetMs: "" }
           : params;
         const query = buildCommaQuery(entry.board, effectiveParams, entry.secondBoard);
 
@@ -4013,7 +4014,7 @@
         renderGroundTruthPane(entry, replay, gt);
 
         // ---- Stage 4: Tournament Funnel Pane ----
-        const isTmtMode = params.pruningBreadth < 0;
+        const isTmtMode = Boolean(params.timeBudgetMs);
         elTmtNextPiece.value = tmt.nextPiece;
         elTmtSortBy.value = tmt.sortBy;
         elRunTmtBtn.disabled = state.inFlight || !isTmtMode;
@@ -4022,8 +4023,8 @@
 
         if (!isTmtMode && !tmt.error) {
           elTmtError.textContent =
-            `Current pruningBreadth is ${params.pruningBreadth} (legacy non-tournament mode). ` +
-            `Switch pruningBreadth to -1 (fixed budget) or -2 (timed ms) to inspect the tournament funnel.`;
+            "Fixed-depth mode (timeBudgetMs is empty). " +
+            "Set timeBudgetMs (e.g. 300) to inspect the timed tournament funnel.";
           elTmtError.classList.remove("hidden");
         } else if (tmt.error) {
           elTmtError.textContent = tmt.error;
@@ -4369,10 +4370,7 @@
 
           const fieldWrap = el.closest(".param-field");
           if (fieldWrap) fieldWrap.classList.toggle("modified", val !== entry.params[key]);
-          if (key === "pruningBreadth") {
-            $("pPlayoutCountLabel").textContent = val === -2 ? "Budget (ms)" : "Playouts";
-          }
-          if (key === "playoutLength") {
+          if (key === "expectimaxDepth") {
             const pc = state.pcByIndex.get(entry.index);
             if (pc) pc.overrideDepth = null;
           }
@@ -4623,9 +4621,8 @@
         const entry = state.entries[state.currentIndex];
         if (!entry) return;
         const ov = state.overrides.get(entry.index) || {};
-        ov.pruningBreadth = -2;
-        ov.playoutCount = 300;
-        if (getEffectiveParams(entry).playoutLength === 0) ov.playoutLength = 8;
+        ov.timeBudgetMs = "300";
+        if (getEffectiveParams(entry).expectimaxDepth === 0) ov.expectimaxDepth = 4;
         state.overrides.set(entry.index, ov);
         getOrInitTmtState(entry).error = null;
         renderCurrent();

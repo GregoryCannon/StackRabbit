@@ -6,12 +6,12 @@
 //
 //  Usage (from repo root):
 //    g++ -O2 src/benchmark/run_agent.cpp -o build/run_agent && ./build/run_agent [requestType]
-//    [playoutCount] [playoutLength] [pruningBreadth] [mode]
+//    [expectimaxDepth] [stageBreadths|-] [timeBudgetMs|-] [mode]
 //
 //  - mode: trailing selector for the position/oracle pair - "standard" (default; curated
 //    benchmark_positions.jsonl + oracle_positions.jsonl) or "hard" (hard_benchmark_positions.jsonl
 //    + hard_oracle_positions.jsonl). When present it is the last argument, e.g.
-//    `./build/run_agent GET_MOVE 49 2 12 HARD`. Always runs the full position suite and
+//    `./build/run_agent GET_MOVE 2 - - HARD`. Always runs the full position suite and
 //    writes a timestamped results file.
 //
 //  - requestType: GET_MOVE, GET_LOCK_VALUE_LOOKUP (implemented); GET_TOP_MOVES (planned)
@@ -45,9 +45,9 @@ std::string timeline = "X.....";
 struct HarnessConfig {
   RequestType requestType;
   const char *requestTypeName;
-  int playoutCount;
-  int playoutLength;
-  int pruningBreadth;
+  int expectimaxDepth;
+  std::string stageBreadths;
+  std::string timeBudgetMs;
   std::string outputPath;
 };
 
@@ -163,7 +163,7 @@ std::string buildMainProcessInput(const BenchmarkPosition &pos, const HarnessCon
   unsigned int board[20];
   decodeCompressedBoard(pos.board, board);
   // Input format:
-  // board|level|lines|curPiece|nextPiece|timeline|playoutCount|playoutLength|pruningBreadth|aggression|dasCharge
+  // board|level|lines|curPiece|nextPiece|timeline|expectimaxDepth|stageBreadths|timeBudgetMs|aggression|dasCharge
   std::ostringstream input;
   input
       << encodeBoardToString(board)
@@ -178,11 +178,11 @@ std::string buildMainProcessInput(const BenchmarkPosition &pos, const HarnessCon
       << '|'
       << timeline
       << '|'
-      << config.playoutCount
+      << config.expectimaxDepth
       << '|'
-      << config.playoutLength
+      << config.stageBreadths
       << '|'
-      << config.pruningBreadth
+      << config.timeBudgetMs
       << "|safe|-1|";
   return input.str();
 }
@@ -330,13 +330,13 @@ void writeResultsFile(const HarnessConfig &config, const std::vector<BenchmarkPo
   out
       << "{\"type\":\"agentResults\",\"requestType\":\""
       << config.requestTypeName
-      << "\",\"playoutCount\":"
-      << config.playoutCount
-      << ",\"playoutLength\":"
-      << config.playoutLength
-      << ",\"pruningBreadth\":"
-      << config.pruningBreadth
-      << ",\"aggression\":\"safe\",\"timeline\":\""
+      << "\",\"expectimaxDepth\":"
+      << config.expectimaxDepth
+      << ",\"stageBreadths\":\""
+      << config.stageBreadths
+      << "\",\"timeBudgetMs\":\""
+      << config.timeBudgetMs
+      << "\",\"aggression\":\"safe\",\"timeline\":\""
       << timeline
       << "\",\"engineCommit\":\""
       << getEngineCommit()
@@ -502,9 +502,25 @@ int main(int argc, const char *argv[]) {
     return 1;
   }
   config.requestTypeName = requestTypeName;
-  config.playoutCount = numConfigArgs >= 2 ? atoi(argv[2]) : DEFAULT_PLAYOUT_COUNT;
-  config.playoutLength = numConfigArgs >= 3 ? atoi(argv[3]) : DEFAULT_PLAYOUT_LENGTH;
-  config.pruningBreadth = numConfigArgs >= 4 ? atoi(argv[4]) : DEFAULT_PRUNING_BREADTH;
+  if (numConfigArgs >= 2) {
+    int parsedDepth = 0;
+    if (!parseStrictInt(argv[2], parsedDepth)
+        || parsedDepth < 0
+        || parsedDepth > MAX_EXPECTIMAX_DEPTH) {
+      printf("Error: invalid expectimaxDepth '%s' (expected integer 0-%d)\n", argv[2],
+             MAX_EXPECTIMAX_DEPTH);
+      return 1;
+    }
+    config.expectimaxDepth = parsedDepth;
+  } else {
+    config.expectimaxDepth = DEFAULT_EXPECTIMAX_DEPTH;
+  }
+  if (numConfigArgs >= 3 && strcmp(argv[3], "-") != 0) {
+    config.stageBreadths = argv[3];
+  }
+  if (numConfigArgs >= 4 && strcmp(argv[4], "-") != 0) {
+    config.timeBudgetMs = argv[4];
+  }
   // Default output: a new timestamped file per run in the results folder
   {
     std::string typeLower = requestTypeName;
@@ -514,9 +530,11 @@ int main(int argc, const char *argv[]) {
     char timestampBuffer[20];
     strftime(timestampBuffer, sizeof(timestampBuffer), "%Y%m%d_%H%M%S", localtime(&now));
     mkdir(RESULTS_DIR, 0755); // No-op if it already exists
-    char nameBuffer[80];
-    snprintf(nameBuffer, sizeof(nameBuffer), "%s_%dx%d_b%d_%s.jsonl", typeLower.c_str(),
-             config.playoutCount, config.playoutLength, config.pruningBreadth, timestampBuffer);
+    char nameBuffer[128];
+    snprintf(nameBuffer, sizeof(nameBuffer), "%s_d%d_%s_%s.jsonl", typeLower.c_str(),
+             config.expectimaxDepth,
+             config.stageBreadths.empty() ? "default" : config.stageBreadths.c_str(),
+             timestampBuffer);
     config.outputPath = std::string(RESULTS_DIR) + "/" + nameBuffer;
   }
   const char *mode = modeStr.c_str();
@@ -595,9 +613,11 @@ int main(int argc, const char *argv[]) {
     positions.push_back(pos);
     oracles.push_back(oracle);
   }
-  printf("Running %s (playouts %d x %d, breadth %d) on %d positions -> %s\n",
-         config.requestTypeName, config.playoutCount, config.playoutLength, config.pruningBreadth,
-         (int)positions.size(), config.outputPath.c_str());
+  printf("Running %s (depth %d, breadths '%s', budget '%s') on %d positions -> %s\n",
+         config.requestTypeName, config.expectimaxDepth,
+         config.stageBreadths.empty() ? "default" : config.stageBreadths.c_str(),
+         config.timeBudgetMs.empty() ? "none" : config.timeBudgetMs.c_str(), (int)positions.size(),
+         config.outputPath.c_str());
 
   std::vector<AgentResult> results(positions.size());
   unsigned int numThreads = std::thread::hardware_concurrency();

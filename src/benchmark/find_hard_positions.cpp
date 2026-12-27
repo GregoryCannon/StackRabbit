@@ -4,8 +4,8 @@
 //
 //  For each benchmark position, re-randomizes the current + next piece, then gauges the
 //  engine's move choice through GET_LOCK_VALUE_LOOKUP at two depths:
-//    - shallow: playoutCount=0, playoutLength=0 (eval-only, static eval ranking)
-//    - deep:    playoutCount=2000, playoutLength=10, pruningBreadth=20 (playout search)
+//    - shallow: expectimaxDepth=0 (eval-only, static leafValue_1 ranking)
+//    - deep:    expectimaxDepth=3 (3-ply exact expectimax)
 //  A position is "hard" when the two gauges disagree; the randomized position is written to
 //  the hard set with provenance, ready for a future oracle regeneration.
 //
@@ -26,15 +26,11 @@
 const char *BENCHMARK_PATH = "src/benchmark/data/benchmark_positions.jsonl";
 const char *HARD_PATH = "src/benchmark/data/hard_benchmark_positions.jsonl";
 
-const int SHALLOW_PLAYOUT_COUNT = 0;
-const int SHALLOW_PLAYOUT_LENGTH = 0;
-const int DEEP_PLAYOUT_COUNT = 2000;
-const int DEEP_PLAYOUT_LENGTH = 10;
-const int DEEP_PRUNING_BREADTH = 20;
+const int SHALLOW_DEPTH = 0;
+const int DEEP_DEPTH = 3;
 const int MAX_ATTEMPTS = 30;
 
-std::string getAgentKey(const std::string &input, int playoutCount, int playoutLength,
-                        int pruningBreadth) {
+std::string getAgentKey(const std::string &input) {
   std::string result = mainProcess(input.c_str(), GET_LOCK_VALUE_LOOKUP);
   size_t pos = result.find('{');
   if (pos == std::string::npos) {
@@ -78,8 +74,7 @@ std::string getAgentKey(const std::string &input, int playoutCount, int playoutL
 }
 
 std::string buildInput(const BenchmarkPosition &pos, int curPiece, int nextPiece,
-                       const std::string &timeline, int playoutCount, int playoutLength,
-                       int pruningBreadth) {
+                       const std::string &timeline, int expectimaxDepth) {
   unsigned int board[20];
   decodeCompressedBoard(pos.board, board);
   std::ostringstream input;
@@ -96,12 +91,8 @@ std::string buildInput(const BenchmarkPosition &pos, int curPiece, int nextPiece
       << '|'
       << timeline
       << '|'
-      << playoutCount
-      << '|'
-      << playoutLength
-      << '|'
-      << pruningBreadth
-      << "|safe|-1|";
+      << expectimaxDepth
+      << "|||safe|-1|";
   return input.str();
 }
 
@@ -152,15 +143,11 @@ int main(int argc, const char *argv[]) {
     int sourceEasy = pos.index;
     bool hard = false;
     bool wasRandomized = false;
-    std::string origShallowInput = buildInput(pos, pos.curPiece, pos.nextPiece, timeline,
-                                              SHALLOW_PLAYOUT_COUNT, SHALLOW_PLAYOUT_LENGTH, 10);
-    std::string origDeepInput =
-        buildInput(pos, pos.curPiece, pos.nextPiece, timeline, DEEP_PLAYOUT_COUNT,
-                   DEEP_PLAYOUT_LENGTH, DEEP_PRUNING_BREADTH);
-    std::string keyShallowOrig =
-        getAgentKey(origShallowInput, SHALLOW_PLAYOUT_COUNT, SHALLOW_PLAYOUT_LENGTH, 10);
-    std::string keyDeepOrig =
-        getAgentKey(origDeepInput, DEEP_PLAYOUT_COUNT, DEEP_PLAYOUT_LENGTH, DEEP_PRUNING_BREADTH);
+    std::string origShallowInput =
+        buildInput(pos, pos.curPiece, pos.nextPiece, timeline, SHALLOW_DEPTH);
+    std::string origDeepInput = buildInput(pos, pos.curPiece, pos.nextPiece, timeline, DEEP_DEPTH);
+    std::string keyShallowOrig = getAgentKey(origShallowInput);
+    std::string keyDeepOrig = getAgentKey(origDeepInput);
     if (keyShallowOrig != keyDeepOrig) {
       hard = true;
     }
@@ -175,14 +162,10 @@ int main(int argc, const char *argv[]) {
       while (nextPiece == curPiece) {
         nextPiece = dist(rng);
       }
-      std::string shallowInput = buildInput(pos, curPiece, nextPiece, timeline,
-                                            SHALLOW_PLAYOUT_COUNT, SHALLOW_PLAYOUT_LENGTH, 10);
-      std::string deepInput = buildInput(pos, curPiece, nextPiece, timeline, DEEP_PLAYOUT_COUNT,
-                                         DEEP_PLAYOUT_LENGTH, DEEP_PRUNING_BREADTH);
-      std::string keyShallow =
-          getAgentKey(shallowInput, SHALLOW_PLAYOUT_COUNT, SHALLOW_PLAYOUT_LENGTH, 10);
-      std::string keyDeep =
-          getAgentKey(deepInput, DEEP_PLAYOUT_COUNT, DEEP_PLAYOUT_LENGTH, DEEP_PRUNING_BREADTH);
+      std::string shallowInput = buildInput(pos, curPiece, nextPiece, timeline, SHALLOW_DEPTH);
+      std::string deepInput = buildInput(pos, curPiece, nextPiece, timeline, DEEP_DEPTH);
+      std::string keyShallow = getAgentKey(shallowInput);
+      std::string keyDeep = getAgentKey(deepInput);
       if (keyShallow != keyDeep) {
         hard = true;
         wasRandomized = true;

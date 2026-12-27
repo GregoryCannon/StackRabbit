@@ -41,9 +41,11 @@ function buildPipeString(record) {
     curPieceIndex,
     -1, // nextPiece: precompute searches all seven next pieces
     record.inputFrameTimeline,
-    record.playoutCount,
-    record.playoutLength,
-    record.pruningBreadth,
+    record.expectimaxDepth,
+    record.stageBreadths || "",
+    record.timeBudgetMs !== undefined && record.timeBudgetMs !== null
+      ? String(record.timeBudgetMs)
+      : "",
     record.aggressionLevel,
     record.dasCharge,
     record.reactionTime,
@@ -206,7 +208,8 @@ function main() {
         `Fixture ${example.index} [${example.category}] tier=${f.tier}` +
           ` piece=${f.currentPiece} level=${f.level} lines=${f.lines}` +
           ` rt=${f.reactionTime} das=${f.dasCharge}` +
-          ` playouts=${f.playoutCount}/${f.playoutLength}` +
+          ` depth=${f.expectimaxDepth}` +
+          (f.stageBreadths ? ` breadths=${f.stageBreadths}` : "") +
           (f.source && f.source.syntheticTag ? ` tag=${f.source.syntheticTag}` : "")
       );
       console.log("--- Golden output ---");

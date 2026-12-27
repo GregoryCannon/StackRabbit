@@ -1,0 +1,2165 @@
+#!/usr/bin/env python3
+"""Lockstep simultaneous multi-arm Option A shootout on Apple Silicon MPS.
+
+Runs K completely isolated arms (independent models, EMA models, optimizers, replay buffers,
+and C++ self-play environments) in single-process round-robin lockstep so:
+  - Zero multi-process MPS contention (full peak GPU utilization).
+  - Exact equal-compute comparisons at identical optimizer step milestones.
+  - Phase 1 (opt_steps < scaffold_opt_steps): targeted 0-hole starting well + temporary
+    off-target Tetris discount so each arm cleanly establishes its assigned basin.
+  - Phase 2 (opt_steps >= scaffold_opt_steps): reward shaping turned 100% OFF (1.0x raw NES
+    score on every column; starts from empty L = 0 boards by default, or from an optional
+    --start-pool-npz board pool when scaffold_opt_steps == 0, or optional unshaped 0-hole
+    exploring starts via --phase2-seed-frac and --seed-well-range), replay & in-flight episodes
+    flushed, warmup gate until balanced episodes finish, with cosine LR decay down to lr_min.
+    All reported evaluations remain strictly unseeded L = 0 games.
+  - Only Phase-2 pure-NES checkpoints can win best.pt / best_ema.pt when scaffold > 0,
+    ending in a held-out 1,000-game paired shootout with full KxK paired deltas and SEs.
+"""
+
+from __future__ import annotations
+
+import argparse
+import copy
+import json
+import math
+import signal
+import sys
+import time
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import torch
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import train_pilot as tp  # noqa: E402
+
+
+def parse_arms_spec(spec: str) -> list[tuple[str, int]]:
+    """Parses e.g. 'c0:0,c6:6,c7:7,c9:9' or 'free:-1' into [(name, target_well), ...]."""
+    arms: list[tuple[str, int]] = []
+    seen: set[str] = set()
+    for part in spec.split(","):
+        part = part.strip()
+        if not part:
+            continue
+        if ":" not in part:
+            raise ValueError(f"Arm spec must be name:col (e.g. c9:9 or free:-1), got {part!r}")
+        name, col_s = part.split(":", 1)
+        name = tp.validate_safe_name(name.strip(), "arm name")
+        if name in seen:
+            raise ValueError(f"Duplicate arm name {name!r} in {spec!r}")
+        col = int(col_s.strip())
+        if col < -1 or col >= tp.BOARD_WIDTH:
+            raise ValueError(f"Target well col must be in [-1, 9], got {col} for arm {name!r}")
+        seen.add(name)
+        arms.append((name, col))
+    if not arms:
+        raise ValueError("Must specify at least one arm in --arms")
+    return arms
+
+
+def parse_seed_well_range(spec: str) -> tuple[int, int] | None:
+    """Parses optional inclusive well-column range 'min:max' (e.g. '2:8') or '' -> None."""
+    raw = spec.strip()
+    if not raw:
+        return None
+    parts = raw.split(":")
+    if len(parts) != 2 or not parts[0].strip() or not parts[1].strip():
+        raise ValueError(f"--seed-well-range must be 'min:max' (e.g. '2:8'), got {spec!r}")
+    try:
+        lo = int(parts[0].strip())
+        hi = int(parts[1].strip())
+    except ValueError as exc:
+        raise ValueError(f"--seed-well-range must contain integer endpoints 'min:max', got {spec!r}") from exc
+    if lo < 0 or hi < lo or hi >= tp.BOARD_WIDTH:
+        raise ValueError(f"--seed-well-range requires 0 <= min <= max <= 9, got {spec!r}")
+    return (lo, hi)
+
+
+def parse_init_ckpts_spec(spec: str, valid_arm_names: set[str]) -> dict[str, Path]:
+    """Parses e.g. 'c0:/path/to/c0.pt,c9:/path/to/c9.pt' or 'warm_c0:/path,cold_c0:none'.
+
+    When non-empty, requires full coverage of all arms (use 'arm:none' for an explicitly cold arm)
+    so an arm is never silently left cold by typo.
+    """
+    out: dict[str, Path] = {}
+    seen: set[str] = set()
+    raw = spec.strip()
+    if not raw:
+        return out
+    parts = [p.strip() for p in raw.split(",") if p.strip()]
+    if not parts:
+        raise ValueError(f"--init-ckpts cannot be punctuation-only: {spec!r}")
+    for part in parts:
+        if ":" not in part:
+            raise ValueError(f"--init-ckpts entries must be arm:path (or arm:none), got {part!r}")
+        name, path_s = part.split(":", 1)
+        name = name.strip()
+        if name not in valid_arm_names:
+            raise ValueError(f"--init-ckpts unknown arm {name!r} (valid: {sorted(valid_arm_names)})")
+        if name in seen:
+            raise ValueError(f"--init-ckpts duplicate arm {name!r}")
+        seen.add(name)
+        val_s = path_s.strip()
+        if val_s.lower() == "none":
+            continue
+        p = Path(val_s).expanduser().resolve()
+        if not p.is_file():
+            raise FileNotFoundError(f"--init-ckpts file not found for arm {name!r}: {p}")
+        out[name] = p
+    missing = sorted(valid_arm_names - seen)
+    if missing:
+        raise ValueError(
+            f"--init-ckpts must cover all arms when specified (use arm:none for cold arms; missing: {missing})"
+        )
+    return out
+
+
+def parse_arm_int_overrides(
+    spec: str, valid_arm_names: set[str], flag_name: str, min_val: int, max_val: int
+) -> dict[str, int]:
+    out: dict[str, int] = {}
+    raw = spec.strip()
+    if not raw:
+        return out
+    parts = [p.strip() for p in raw.split(",") if p.strip()]
+    if not parts:
+        raise ValueError(f"{flag_name} cannot be punctuation-only: {spec!r}")
+    for part in parts:
+        if ":" not in part:
+            raise ValueError(f"{flag_name} entries must be arm:int, got {part!r}")
+        name, val_s = part.split(":", 1)
+        name = name.strip()
+        if name not in valid_arm_names:
+            raise ValueError(f"{flag_name} unknown arm {name!r} (valid: {sorted(valid_arm_names)})")
+        if name in out:
+            raise ValueError(f"{flag_name} duplicate arm {name!r}")
+        v = int(val_s.strip())
+        if v < min_val or v > max_val:
+            raise ValueError(f"{flag_name} for {name!r} must be in [{min_val}, {max_val}], got {v}")
+        out[name] = v
+    return out
+
+
+def parse_arm_float_overrides(
+    spec: str, valid_arm_names: set[str], flag_name: str, min_val: float
+) -> dict[str, float]:
+    out: dict[str, float] = {}
+    raw = spec.strip()
+    if not raw:
+        return out
+    parts = [p.strip() for p in raw.split(",") if p.strip()]
+    if not parts:
+        raise ValueError(f"{flag_name} cannot be punctuation-only: {spec!r}")
+    for part in parts:
+        if ":" not in part:
+            raise ValueError(f"{flag_name} entries must be arm:float, got {part!r}")
+        name, val_s = part.split(":", 1)
+        name = name.strip()
+        if name not in valid_arm_names:
+            raise ValueError(f"{flag_name} unknown arm {name!r} (valid: {sorted(valid_arm_names)})")
+        if name in out:
+            raise ValueError(f"{flag_name} duplicate arm {name!r}")
+        v = float(val_s.strip())
+        if not math.isfinite(v) or v <= min_val:
+            raise ValueError(f"{flag_name} for {name!r} must be finite and > {min_val}, got {v}")
+        out[name] = v
+    return out
+
+
+def validate_init_ckpt_payload(
+    arm_name: str,
+    target_well: int,
+    ckpt_path: Path,
+    ckpt: dict[str, Any],
+    args: argparse.Namespace,
+    *,
+    seam_max_teq: float = 0.0,
+) -> str:
+    """Validates an init checkpoint against target run config and returns weight dict key."""
+    ckpt_vm = str(ckpt.get("value_mode", "prev_piece"))
+    allow_cross = bool(getattr(args, "allow_cross_regime_init", False))
+    warm_hl_scale = float(getattr(args, "warm_hl_scale", 0.0))
+    base_lines = int(getattr(args, "base_lines", 0))
+    raw_ck_bl = ckpt.get("base_lines", 0)
+    if raw_ck_bl is None:
+        raise ValueError(f"[{arm_name}] Init checkpoint {ckpt_path} has invalid base_lines=None")
+    exp_use_das = args.input_speed == "das_qt"
+    exp_global_dim = tp.DAS_GLOBAL_DIM if exp_use_das else tp.BASE_GLOBAL_DIM
+    raw_ck_gd = ckpt.get("global_dim", tp.BASE_GLOBAL_DIM)
+    if raw_ck_gd is None:
+        raise ValueError(f"[{arm_name}] Init checkpoint {ckpt_path} has invalid global_dim=None")
+    checks: list[tuple[str, Any, Any]] = [
+        ("model_size", args.model_size, ckpt.get("model_size")),
+        ("value_mode", args.value_mode, ckpt_vm),
+        ("input_speed", args.input_speed, str(ckpt.get("input_speed", "10hz"))),
+        ("use_das_globals", exp_use_das, bool(ckpt.get("use_das_globals", False))),
+        ("global_dim", exp_global_dim, int(raw_ck_gd)),
+        ("stationary", bool(args.stationary), bool(ckpt.get("stationary", False))),
+    ]
+    if not (allow_cross and warm_hl_scale > 0.0):
+        checks.extend([
+            ("max_lines", args.max_lines, ckpt.get("max_lines")),
+            ("start_level", args.start_level, ckpt.get("start_level")),
+            ("num_bins", args.num_bins, ckpt.get("num_bins")),
+        ])
+    if not allow_cross:
+        checks.append(("fixed_level", bool(args.fixed_level), bool(ckpt.get("fixed_level", False))))
+        checks.append(("base_lines", base_lines, int(raw_ck_bl)))
+        exp_rem_h = (
+            0
+            if bool(args.stationary)
+            else tp.resolve_rem_horizon(args.max_lines, int(getattr(args, "rem_horizon", 0)))
+        )
+        ck_rem_h = (
+            0
+            if bool(ckpt.get("stationary", False))
+            else tp.resolve_rem_horizon(int(ckpt.get("max_lines", args.max_lines)), ckpt.get("rem_horizon"))
+        )
+        checks.append(("rem_horizon", exp_rem_h, ck_rem_h))
+        cli_seam = str(getattr(args, "seam_ckpt", "")).strip()
+        ck_seam = str(ckpt.get("seam_ckpt") or "").strip()
+        if cli_seam and ck_seam and Path(ck_seam).expanduser().resolve() != Path(cli_seam).expanduser().resolve():
+            raise ValueError(
+                f"[{arm_name}] Init checkpoint {ckpt_path} seam_ckpt={ck_seam!r} != CLI --seam-ckpt={cli_seam!r}"
+            )
+    for key, expected, got in checks:
+        if got != expected:
+            raise ValueError(
+                f"[{arm_name}] Init checkpoint {ckpt_path} mismatch on {key}: "
+                f"ckpt={got!r} vs expected={expected!r}"
+            )
+    ckpt_tw = ckpt.get("target_well")
+    if ckpt_tw is not None and int(ckpt_tw) >= 0 and target_well >= 0 and int(ckpt_tw) != target_well:
+        raise ValueError(
+            f"[{arm_name}] Init checkpoint {ckpt_path} target_well={ckpt_tw} != arm target_well={target_well} "
+            f"(possible swapped checkpoint paths)"
+        )
+    exp_vmin, exp_vmax = tp.compute_hlgauss_bounds(
+        args.max_lines,
+        args.num_bins,
+        start_level=args.start_level,
+        fixed_level=args.fixed_level,
+        base_lines=base_lines,
+        value_mode=args.value_mode,
+        seam_max_teq=seam_max_teq,
+        stationary=bool(args.stationary),
+        hl_v_min=args.hl_v_min,
+        hl_v_max=args.hl_v_max,
+    )
+    if "ema_state_dict" in ckpt:
+        sd_key = "ema_state_dict"
+    elif "state_dict" in ckpt:
+        sd_key = "state_dict"
+    else:
+        raise ValueError(f"[{arm_name}] Init checkpoint {ckpt_path} lacks ema_state_dict and state_dict")
+    if not allow_cross:
+        if "v_min" in ckpt and ckpt["v_min"] is not None and abs(float(ckpt["v_min"]) - exp_vmin) > 1e-4:
+            raise ValueError(f"[{arm_name}] Init checkpoint v_min={ckpt['v_min']} != {exp_vmin}")
+        if "v_max" in ckpt and ckpt["v_max"] is not None and abs(float(ckpt["v_max"]) - exp_vmax) > 1e-4:
+            raise ValueError(f"[{arm_name}] Init checkpoint v_max={ckpt['v_max']} != {exp_vmax}")
+        tp.validate_hlgauss_edges_match(
+            ckpt[sd_key], exp_vmin, exp_vmax, f"[{arm_name}] Init checkpoint {ckpt_path}"
+        )
+    else:
+        if ckpt.get("v_min") is None or ckpt.get("v_max") is None:
+            raise ValueError(f"[{arm_name}] Cross-regime init requires non-None v_min/v_max in {ckpt_path}")
+        tp.validate_hlgauss_edges_match(
+            ckpt[sd_key], float(ckpt["v_min"]), float(ckpt["v_max"]), f"[{arm_name}] Source checkpoint {ckpt_path}"
+        )
+    return sd_key
+
+
+def check_no_init_overwrite_collision(
+    suite_dir: Path,
+    init_ckpts: dict[str, Path],
+    overwrite: bool,
+    extra_input_paths: list[tuple[str, Path]] | None = None,
+) -> None:
+    if not overwrite:
+        return
+    resolved_suite = suite_dir.resolve()
+    items: list[tuple[str, Path]] = [(f"--init-ckpts ({name})", p) for name, p in init_ckpts.items()]
+    if extra_input_paths:
+        items.extend(extra_input_paths)
+    for label, p in items:
+        rp = p.resolve()
+        if rp == resolved_suite or resolved_suite in rp.parents:
+            raise ValueError(
+                f"Refusing --overwrite: {label} ({rp}) lies inside target suite_dir {resolved_suite}"
+            )
+
+
+def load_and_validate_start_pool(
+    pool_path: Path, max_lines: int
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Loads and validates a start-pool .npz once before any suite_dir mutation."""
+    return tp.load_and_validate_start_pool(pool_path, max_lines)
+
+
+def cosine_phase2_lr(
+    next_opt_step: int,
+    scaffold_opt_steps: int,
+    max_opt_steps: int,
+    lr_max: float,
+    lr_min: float,
+) -> float:
+    """Cosine decay over Phase-2 steps (next_opt_step in [scaffold+1 .. max_opt_steps])."""
+    if next_opt_step <= scaffold_opt_steps or max_opt_steps <= scaffold_opt_steps:
+        return lr_max
+    prog = min(1.0, float(next_opt_step - scaffold_opt_steps) / float(max_opt_steps - scaffold_opt_steps))
+    return lr_min + 0.5 * (lr_max - lr_min) * (1.0 + math.cos(math.pi * prog))
+
+
+def phase2_temp_scale(
+    opt_steps: int,
+    scaffold_opt_steps: int,
+    max_opt_steps: int,
+    late_temp_scale: float,
+) -> float:
+    """Linearly tapers exploratory temperature multipliers over the second half of Phase 2."""
+    if late_temp_scale >= 1.0 or opt_steps <= scaffold_opt_steps or max_opt_steps <= scaffold_opt_steps:
+        return 1.0
+    prog = min(1.0, float(opt_steps - scaffold_opt_steps) / float(max_opt_steps - scaffold_opt_steps))
+    if prog <= 0.5:
+        return 1.0
+    frac = (prog - 0.5) / 0.5
+    return 1.0 + frac * (late_temp_scale - 1.0)
+
+
+def top_well_str(hist: list[int], target_well: int) -> str:
+    tot = sum(hist)
+    if tot == 0:
+        return "none"
+    best_c = int(np.argmax(hist))
+    best_pct = 100.0 * hist[best_c] / tot
+    if target_well >= 0:
+        tgt_pct = 100.0 * hist[target_well] / tot
+        if best_c == target_well:
+            return f"c{best_c}:{best_pct:.0f}%"
+        return f"c{best_c}:{best_pct:.0f}%(tgt c{target_well}:{tgt_pct:.0f}%)"
+    return f"c{best_c}:{best_pct:.0f}%"
+
+
+_COL_SHIFTS_U16 = np.arange(tp.BOARD_WIDTH - 1, -1, -1, dtype=np.uint16)
+
+
+class OrganicBurstTracker:
+    """Per-slot organic 3-style burst scheduler for probe-agnostic tall/OOD exploration.
+
+    Styles:
+      0 (Clean Up-Stack): uniform among min-hole, zero-line-clear placements; stops early at target_h.
+      1 (Clean Height-Push): random from top-3 highest-max_h, min-hole, zero-clear placements; stops early at target_h.
+      2 (Uniform-Random): uniform across all non-terminal legal placements.
+    Every burst move emits `BURST_REGRET_SENTINEL` so Retrace(lambda) cuts the trace at the burst
+    boundary (shielding clean pre-burst play) and PendingEpisodeQueue omits intermediate burst no-ops
+    while keeping the final burst board + all post-burst transitions under ground-truth returns.
+    """
+
+    def __init__(
+        self,
+        num_games: int,
+        max_lines: int,
+        max_pieces: int,
+        burst_game_frac: float,
+        burst_max_start: int,
+        clean_frac: float,
+        height_frac: float,
+        rng: np.random.Generator,
+        early_frac: float = 0.50,
+    ) -> None:
+        self.num_games = int(num_games)
+        self.burst_game_frac = float(burst_game_frac)
+        raw_hi = int(burst_max_start) if int(burst_max_start) > 0 else max(60, int(round(max_lines * 2.2)))
+        self.max_start = max(4, min(raw_hi, max(4, int(max_pieces) - 20)))
+        self.clean_frac = float(clean_frac)
+        self.height_frac = float(height_frac)
+        self.early_frac = float(early_frac)
+        self.rng = rng
+
+        self.start = np.full(self.num_games, -1, dtype=np.int32)
+        self.end = np.full(self.num_games, -1, dtype=np.int32)
+        self.style = np.zeros(self.num_games, dtype=np.int8)
+        self.target_h = np.full(self.num_games, 20, dtype=np.int32)
+        self.burst_moves_total = 0
+        self.burst_episodes_triggered = 0
+        self._ep_triggered = np.zeros(self.num_games, dtype=np.bool_)
+        self.reset_all()
+
+    def reset_slot(self, g: int) -> None:
+        self._ep_triggered[g] = False
+        if self.burst_game_frac <= 0.0 or float(self.rng.random()) >= self.burst_game_frac:
+            self.start[g] = -1
+            self.end[g] = -1
+            return
+        u_style = float(self.rng.random())
+        if u_style < self.clean_frac:
+            st = 0
+            b_len = int(self.rng.integers(8, 19))
+            tgt_h = int(self.rng.integers(14, 19))
+        elif u_style < self.clean_frac + self.height_frac:
+            st = 1
+            b_len = int(self.rng.integers(6, 17))
+            tgt_h = int(self.rng.integers(15, 19))
+        else:
+            st = 2
+            b_len = int(self.rng.integers(3, 8))
+            tgt_h = 20
+        early_hi = min(50, self.max_start)
+        if self.early_frac > 0.0 and float(self.rng.random()) < self.early_frac and early_hi > 2:
+            b_start = int(self.rng.integers(2, early_hi + 1))
+        else:
+            b_start = int(self.rng.integers(2, self.max_start + 1))
+        self.start[g] = b_start
+        self.end[g] = b_start + b_len
+        self.style[g] = st
+        self.target_h[g] = tgt_h
+
+    def reset_all(self) -> None:
+        for g in range(self.num_games):
+            self.reset_slot(g)
+
+    def apply_overrides(
+        self,
+        env: tp.CppBatchEnv,
+        ep_len: np.ndarray,
+        chosen: np.ndarray,
+        regret: np.ndarray,
+    ) -> int:
+        if self.burst_game_frac <= 0.0:
+            return 0
+        in_burst = (self.start >= 0) & (ep_len >= self.start) & (ep_len < self.end)
+        if not bool(in_burst.any()):
+            return 0
+        burst_gs = np.flatnonzero(in_burst)
+        for g in burst_gs:
+            gi = int(g)
+            st = int(env.offsets[gi])
+            en = int(env.offsets[gi + 1])
+            cnt = en - st
+            if cnt <= 0:
+                continue
+            term_sub = env.terminal[st:en]
+            pool = np.flatnonzero(term_sub == 0)
+            if pool.size == 0:
+                # All legal moves are already terminal (forced pre-burst top-out); end burst cleanly
+                # without stamping BURST_REGRET_SENTINEL so genuine deaths are not shielded away.
+                self.end[gi] = int(ep_len[gi])
+                continue
+            sty = int(self.style[gi])
+            if sty == 2:
+                pick = int(pool[int(self.rng.integers(0, pool.size))])
+            else:
+                r_sub = env.rows[st + pool]
+                any_nz = r_sub != 0
+                mh = np.where(any_nz.any(axis=1), tp.BOARD_ROWS - np.argmax(any_nz, axis=1), 0)
+                bits = ((r_sub[:, :, None] >> _COL_SHIFTS_U16[None, None, :]) & np.uint16(1)) != 0
+                seen_above = np.logical_or.accumulate(bits, axis=1)
+                holes = ((~bits) & seen_above).sum(axis=(1, 2))
+                sub_idx = np.flatnonzero(holes == holes.min())
+                noclear = env.reward[st + pool[sub_idx]] == 0.0
+                if bool(np.any(noclear)):
+                    sub_idx = sub_idx[noclear]
+                if sty == 0:
+                    chosen_sub = int(sub_idx[int(self.rng.integers(0, sub_idx.size))])
+                else:
+                    # Break height ties uniformly at random so left/right orientation isn't biased
+                    keys = mh[sub_idx].astype(np.float64) + self.rng.uniform(0.0, 1e-3, size=sub_idx.size)
+                    top_k = min(3, sub_idx.size)
+                    top_ord = np.argsort(-keys)[:top_k]
+                    chosen_sub = int(sub_idx[int(top_ord[int(self.rng.integers(0, top_k))])])
+                pick = int(pool[chosen_sub])
+                if int(mh[chosen_sub]) >= int(self.target_h[gi]):
+                    self.end[gi] = int(ep_len[gi]) + 1
+            chosen[gi] = np.int32(pick)
+            regret[gi] = np.float32(tp.BURST_REGRET_SENTINEL)
+            self.burst_moves_total += 1
+            if not self._ep_triggered[gi]:
+                self._ep_triggered[gi] = True
+                self.burst_episodes_triggered += 1
+        return int(burst_gs.size)
+
+
+class ArmRunner:
+    """One completely isolated training arm with its own weights, EMA, replay, and C++ env."""
+
+    def __init__(
+        self,
+        name: str,
+        target_well: int,
+        arm_index: int,
+        args: argparse.Namespace,
+        lib: Any,
+        fe: tp.BoardFeatureExtractor,
+        device: torch.device,
+        suite_dir: Path,
+        init_ckpt_path: Path | None = None,
+        init_ckpt_data: dict[str, Any] | None = None,
+        start_pool_data: tuple[np.ndarray, np.ndarray, np.ndarray] | None = None,
+        seam_eval: tp.SeamPayoutEvaluator | None = None,
+        scaffold_opt_steps_override: int | None = None,
+        lr_override: float | None = None,
+    ) -> None:
+        self.name = name
+        self.target_well = target_well
+        self.arm_index = arm_index
+        self.args = args
+        self.lib = lib
+        self.fe = fe
+        self.device = device
+        self.score_unit = tp.score_unit_for_level(args.start_level)
+        self.base_lines = int(getattr(args, "base_lines", 0))
+        self.rem_horizon = (
+            0
+            if bool(args.stationary)
+            else tp.resolve_rem_horizon(args.max_lines, getattr(args, "rem_horizon", 0))
+        )
+        self.seam_eval = seam_eval
+        self.seam_max_teq = (
+            seam_eval.seam_max_teq_in_units(self.score_unit) if seam_eval is not None else 0.0
+        )
+        self.scaffold_opt_steps = (
+            int(args.scaffold_opt_steps)
+            if scaffold_opt_steps_override is None
+            else int(scaffold_opt_steps_override)
+        )
+        self.arm_lr = float(args.lr) if lr_override is None else float(lr_override)
+        self.arm_lr_min = min(float(args.lr_min), self.arm_lr)
+        self.phase2_seed_frac = float(getattr(args, "phase2_seed_frac", 0.0))
+        self.use_bf16 = bool(args.bf16)
+        self.use_das = args.input_speed == "das_qt"
+        self.init_ckpt_path = init_ckpt_path.resolve() if init_ckpt_path is not None else None
+        raw_pool_npz = str(getattr(args, "start_pool_npz", "")).strip()
+        self.start_pool_path = Path(raw_pool_npz).expanduser().resolve() if raw_pool_npz else None
+        self.start_pool_frac = float(getattr(args, "start_pool_frac", 0.0))
+        self.start_pool_size = int(start_pool_data[0].shape[0]) if start_pool_data is not None else 0
+
+        self.run_dir = suite_dir / name
+        self.run_dir.mkdir(parents=True, exist_ok=True)
+        self.metrics_path = self.run_dir / "metrics.jsonl"
+
+        # Deterministic per-arm seed gives each arm independent initialization and training RNG.
+        arm_seed = int(args.seed) + arm_index * 100003
+        self.arm_seed = arm_seed
+        torch.manual_seed(arm_seed)
+        self.np_rng = np.random.default_rng(arm_seed)
+
+        self.model = tp.build_tabula_rasa_model(
+            args.model_size,
+            args.max_lines,
+            args.num_bins,
+            start_level=args.start_level,
+            fixed_level=args.fixed_level,
+            base_lines=self.base_lines,
+            value_mode=args.value_mode,
+            seam_max_teq=self.seam_max_teq,
+            stationary=bool(args.stationary),
+            hl_v_min=args.hl_v_min,
+            hl_v_max=args.hl_v_max,
+            use_das_globals=self.use_das,
+        ).to(device)
+        if self.init_ckpt_path is not None:
+            self._load_init_weights(self.init_ckpt_path, preloaded=init_ckpt_data)
+        self.ema_model = copy.deepcopy(self.model).to(device)
+        self.ema_model.eval()
+        self.optimizer = torch.optim.AdamW(
+            self.model.parameters(), lr=self.arm_lr, weight_decay=args.weight_decay
+        )
+
+        self.in_phase2 = self.scaffold_opt_steps <= 0
+        self.seed_well_range = parse_seed_well_range(args.seed_well_range)
+        init_seed_frac = self.phase2_seed_frac if self.in_phase2 else args.phase1_seed_frac
+        init_tw = -1 if self.in_phase2 else target_well
+        init_mult = 1.0 if (self.in_phase2 or target_well < 0) else args.off_target_tet_mult
+        init_well_range = (
+            self.seed_well_range
+            if (self.seed_well_range is not None and init_tw < 0 and init_seed_frac > 0.0)
+            else None
+        )
+
+        self.env = tp.CppBatchEnv(
+            lib,
+            args.num_games,
+            args.max_lines,
+            args.max_pieces,
+            seed_frac=init_seed_frac,
+            seed=arm_seed,
+            start_level=args.start_level,
+            fixed_level=args.fixed_level,
+            base_lines=self.base_lines,
+            seed_max_h=args.seed_max_h,
+            target_well=init_tw,
+            off_target_tet_mult=init_mult,
+            input_speed=args.input_speed,
+            stationary=bool(args.stationary),
+            seed_well_range=init_well_range,
+        )
+        if self.start_pool_frac > 0.0:
+            if start_pool_data is None:
+                assert self.start_pool_path is not None
+                start_pool_data = load_and_validate_start_pool(self.start_pool_path, args.max_lines)
+                self.start_pool_size = int(start_pool_data[0].shape[0])
+            p_rows, p_lines, p_prev = start_pool_data
+            self.env.set_start_pool(self.start_pool_frac, p_rows, p_lines, p_prev)
+            self.env.reset_all(arm_seed, force_vanilla=False)
+            print(
+                f"[start_pool] arm={name} loaded {self.start_pool_size:,} boards from "
+                f"{self.start_pool_path} (pool_frac={self.start_pool_frac:.2f})",
+                flush=True,
+            )
+        self.replay = tp.ReplayBuffer(args.replay_capacity, store_das=self.use_das)
+        self.pending = tp.PendingEpisodeQueue()
+        self.base_temp_mults = tp.make_temp_schedule(args.num_games, args.temp_profile)
+        self.burst_tracker = OrganicBurstTracker(
+            args.num_games,
+            args.max_lines,
+            args.max_pieces,
+            burst_game_frac=float(getattr(args, "burst_game_frac", 0.0)),
+            burst_max_start=int(getattr(args, "burst_max_start", 0)),
+            clean_frac=float(getattr(args, "burst_clean_frac", 0.50)),
+            height_frac=float(getattr(args, "burst_height_frac", 0.25)),
+            rng=np.random.default_rng(arm_seed + 54321),
+            early_frac=float(getattr(args, "burst_early_frac", 0.50)),
+        )
+        self.dead_cand_max_per_tick = int(getattr(args, "dead_cand_max_per_tick", 0))
+        self.dead_cand_added = 0
+
+        self.ep_rows = np.empty((args.num_games, args.max_pieces, tp.BOARD_ROWS), dtype=np.uint16)
+        self.ep_piece = np.empty((args.num_games, args.max_pieces), dtype=np.uint8)
+        self.ep_lines = np.empty((args.num_games, args.max_pieces), dtype=np.int32)
+        self.ep_level = np.empty((args.num_games, args.max_pieces), dtype=np.int32)
+        self.ep_das: np.ndarray | None = (
+            np.empty((args.num_games, args.max_pieces), dtype=np.uint8) if self.use_das else None
+        )
+        self.ep_reward = np.empty((args.num_games, args.max_pieces), dtype=np.float32)
+        self.ep_terminal = np.empty((args.num_games, args.max_pieces), dtype=np.uint8)
+        self.ep_regret = np.empty((args.num_games, args.max_pieces), dtype=np.float32)
+        self.ep_len = np.zeros(args.num_games, dtype=np.int32)
+        self.game_indices = np.arange(args.num_games, dtype=np.int32)
+
+        self.opt_steps = 0
+        self.phase2_opt_steps = 0
+        self.phase2_games_done = 0
+        self.sp_games = 0
+        self.sp_transitions = 0
+        self.sp_boards = 0
+        self.ply2_trig_sum = 0
+        self.ply2_act_sum = 0
+        self.train_budget = 0.0
+        self.budget_clipped_samples = 0.0
+        self.max_steps_per_tick = max(
+            32, int(math.ceil(8.0 * args.num_games * args.replay_ratio / args.batch_size))
+        )
+        wave_horizon = float(args.max_pieces) if args.stationary else max(64.0, 2.5 * float(args.max_lines))
+        self.max_train_budget = max(
+            32.0 * float(args.batch_size),
+            4.0 * args.replay_ratio * float(args.ema_flush_min),
+            args.replay_ratio * float(args.num_games) * wave_horizon,
+        )
+        self.phase2_slot_done = np.zeros(args.num_games, dtype=np.bool_)
+        self.phase2_warmup_slots = (
+            max(1, int(math.ceil(0.90 * args.num_games)))
+            if (self.scaffold_opt_steps > 0 or init_ckpt_path is not None)
+            else 0
+        )
+        self.loss_sum = 0.0
+        self.loss_cnt = 0
+        self.best_online_score = -1.0
+        self.best_ema_score = -1.0
+
+        cfg = {
+            "arm_name": name,
+            "target_well": target_well,
+            "arm_seed": arm_seed,
+            "arm_scaffold_opt_steps": self.scaffold_opt_steps,
+            "arm_lr": self.arm_lr,
+            "arm_lr_min": self.arm_lr_min,
+            "init_ckpt_path": str(self.init_ckpt_path) if self.init_ckpt_path is not None else "",
+            "seam_ckpt_path": str(self.seam_eval.ckpt_path) if self.seam_eval is not None else "",
+            "seam_max_teq": self.seam_max_teq,
+            "effective_rem_horizon": self.rem_horizon,
+            "start_pool_path": str(self.start_pool_path) if self.start_pool_path is not None else "",
+            "start_pool_size": self.start_pool_size,
+            "effective_burst_max_start": self.burst_tracker.max_start,
+            "effective_phase1_tet_mult": init_mult,
+            "score_unit": self.score_unit,
+            "v_min": float(self.model.head.v_min),
+            "v_max": float(self.model.head.v_max),
+            **{k: v for k, v in vars(args).items() if not k.startswith("_")},
+        }
+        tp.atomic_json_save(cfg, self.run_dir / "config.json")
+
+    def _load_init_weights(self, ckpt_path: Path, preloaded: dict[str, Any] | None = None) -> None:
+        ckpt = preloaded if preloaded is not None else torch.load(ckpt_path, map_location="cpu", weights_only=False)
+        use_ema_key = validate_init_ckpt_payload(
+            self.name, self.target_well, ckpt_path, ckpt, self.args, seam_max_teq=self.seam_max_teq
+        )
+        allow_cross = bool(getattr(self.args, "allow_cross_regime_init", False))
+        warm_hl_scale = float(getattr(self.args, "warm_hl_scale", 0.0))
+        warm_grav_shift = float(getattr(self.args, "warm_absorb_grav_shift", 0.0))
+        src_sd = ckpt[use_ema_key]
+        if allow_cross and warm_hl_scale > 0.0:
+            trunk_sd = {k: v for k, v in src_sd.items() if not k.startswith("head.")}
+            load_res = self.model.load_state_dict(trunk_sd, strict=False)
+            allowed_missing = {
+                "head.edges",
+                "head.centers",
+                "head.base_logits.weight",
+                "head.base_logits.bias",
+                "head.delta_logits.weight",
+                "head.delta_logits.bias",
+            }
+            if not set(load_res.missing_keys).issubset(allowed_missing) or load_res.unexpected_keys:
+                raise RuntimeError(
+                    f"[{self.name}] Unexpected key mismatch on warm HL-scale load: "
+                    f"missing={load_res.missing_keys}, unexpected={load_res.unexpected_keys}"
+                )
+            tp.project_hlgauss_head_linear(
+                src_sd, float(ckpt["v_min"]), float(ckpt["v_max"]), self.model.head, warm_hl_scale
+            )
+            if warm_grav_shift != 0.0:
+                tp.absorb_grav_regime_shift(self.model, warm_grav_shift)
+        elif allow_cross:
+            # Preserve the target model's HL-Gauss bin grid buffers (head.edges / head.centers)
+            # so cross-regime loading rescales the existing bin logits cleanly onto the new support.
+            filtered_sd = {k: v for k, v in src_sd.items() if k not in ("head.edges", "head.centers")}
+            load_res = self.model.load_state_dict(filtered_sd, strict=False)
+            if not set(load_res.missing_keys).issubset({"head.edges", "head.centers"}) or load_res.unexpected_keys:
+                raise RuntimeError(
+                    f"[{self.name}] Unexpected key mismatch on cross-regime load: "
+                    f"missing={load_res.missing_keys}, unexpected={load_res.unexpected_keys}"
+                )
+            if warm_grav_shift != 0.0:
+                tp.absorb_grav_regime_shift(self.model, warm_grav_shift)
+        else:
+            self.model.load_state_dict(src_sd, strict=True)
+        tp.validate_hlgauss_edges_match(
+            self.model.state_dict(),
+            float(self.model.head.v_min),
+            float(self.model.head.v_max),
+            f"[{self.name}] Post-load model",
+            tol=1e-4,
+        )
+        extra_note = ""
+        if allow_cross:
+            extra_note = (
+                f" [cross-regime hl: ({ckpt.get('v_min')}, {ckpt.get('v_max')})x{ckpt.get('num_bins')} -> "
+                f"({float(self.model.head.v_min):.2f}, {float(self.model.head.v_max):.2f})x{self.args.num_bins}"
+                + (f", K={warm_hl_scale:.4f}" if warm_hl_scale > 0.0 else "")
+                + (f", grav_shift={warm_grav_shift:+.2f}" if warm_grav_shift != 0.0 else "")
+                + "]"
+            )
+        print(
+            f"[init_ckpt] arm={self.name} loaded {use_ema_key} from {ckpt_path} "
+            f"(ckpt_opt={ckpt.get('opt_steps', 0)}, value_mode={ckpt.get('value_mode', 'prev_piece')}){extra_note}",
+            flush=True,
+        )
+
+    def close(self) -> None:
+        self.env.close()
+
+    @property
+    def is_phase2_trained(self) -> bool:
+        return self.phase2_opt_steps > 0
+
+    def _enter_phase2(self) -> None:
+        if self.in_phase2:
+            return
+        self.in_phase2 = True
+        self.phase2_games_done = 0
+        self.phase2_slot_done.fill(False)
+        p2_seed = float(self.phase2_seed_frac)
+        self.env.set_scaffold(seed_frac=p2_seed, target_well=-1, off_target_tet_mult=1.0)
+        if p2_seed > 0.0 and self.seed_well_range is not None:
+            self.env.set_seed_well_range(self.seed_well_range[0], self.seed_well_range[1])
+        else:
+            self.env.set_seed_well_range(-1, -1)
+        # Reset in-flight scaffolded episodes and flush Phase-1 transitions so Phase 2
+        # trains strictly on unshaped 1.0x raw NES score (with optional persistent start seeding).
+        self.env.reset_all(self.arm_seed + 777777, force_vanilla=(p2_seed == 0.0))
+        self.ep_len.fill(0)
+        self.burst_tracker.reset_all()
+        self.pending.clear()
+        self.replay.clear()
+        self.train_budget = 0.0
+        range_str = (
+            f" well_range={self.seed_well_range[0]}:{self.seed_well_range[1]}"
+            if (p2_seed > 0.0 and self.seed_well_range is not None)
+            else ""
+        )
+        print(
+            f"[phase2] arm={self.name} entered pure NES-score Phase 2 at opt={self.opt_steps:,} "
+            f"(seed_frac={p2_seed:.2f}{range_str}, all wells 1.0x, replay flushed, "
+            f"warmup={self.phase2_warmup_slots}/{self.args.num_games} slots)",
+            flush=True,
+        )
+
+    def _update_lr(self, next_opt_step: int) -> float:
+        lr = cosine_phase2_lr(
+            next_opt_step,
+            self.scaffold_opt_steps,
+            self.args.max_opt_steps,
+            self.arm_lr,
+            self.arm_lr_min,
+        )
+        for pg in self.optimizer.param_groups:
+            pg["lr"] = lr
+        return lr
+
+    def _replay_ready(self) -> bool:
+        if self.replay.size < self.args.min_replay:
+            return False
+        if self.in_phase2 and int(self.phase2_slot_done.sum()) < self.phase2_warmup_slots:
+            return False
+        return True
+
+    def step_tick(self, opt_cap: int) -> int:
+        """Executes one lockstep self-play tick + any earned replay updates up to opt_cap."""
+        if self.opt_steps >= opt_cap:
+            return 0
+        if (not self.in_phase2) and self.opt_steps >= self.scaffold_opt_steps:
+            self._enter_phase2()
+
+        total = self.env.expand()
+        if total == 0:
+            raise RuntimeError(f"[{self.name}] Unexpected 0 candidates with auto_reset=True")
+        if np.any(self.env.offsets[1:] <= self.env.offsets[:-1]):
+            raise RuntimeError(f"[{self.name}] Active self-play game produced 0 legal candidates")
+
+        q_vals, n_eval, n_trig, n_act = tp.compute_search_q_values(
+            self.env,
+            total,
+            self.model,
+            self.fe,
+            self.args.max_lines,
+            self.device,
+            self.args.max_infer_batch,
+            self.use_bf16,
+            score_unit=self.score_unit,
+            value_mode=self.args.value_mode,
+            search_mode=self.args.search_mode,
+            ply2_top_k=self.args.ply2_top_k,
+            ply2_gap_thresh=self.args.ply2_gap_thresh,
+            ply2_min_height=self.args.ply2_min_height,
+            ply2_on_holes=bool(self.args.ply2_on_holes),
+            seam_eval=self.seam_eval,
+            rem_horizon=self.rem_horizon,
+            stationary=bool(self.args.stationary),
+        )
+        self.sp_boards += n_eval
+        self.ply2_trig_sum += n_trig
+        self.ply2_act_sum += n_act
+        t_scale = phase2_temp_scale(
+            self.opt_steps,
+            self.scaffold_opt_steps,
+            self.args.max_opt_steps,
+            self.args.late_temp_scale,
+        )
+        cur_temps = self.base_temp_mults if t_scale >= 1.0 else (self.base_temp_mults * np.float32(t_scale))
+        chosen, regret = self.env.select_boltzmann(
+            q_vals,
+            cur_temps,
+            self.args.min_tau,
+            self.args.max_tau,
+            top_k=self.args.boltz_top_k,
+        )
+        if self.in_phase2:
+            self.burst_tracker.apply_overrides(self.env, self.ep_len, chosen, regret)
+
+        g_cand_idx = self.env.offsets[:-1] + chosen
+        if self.dead_cand_max_per_tick > 0 and self.in_phase2 and self.replay.size > 0:
+            dead_m = (self.env.terminal[:total] == 1) & (self.env.hit_line_cap[:total] == 0)
+            if bool(np.any(dead_m)):
+                dead_m[g_cand_idx] = False
+                dead_idx = np.flatnonzero(dead_m)
+                if dead_idx.size > 0:
+                    k_dead = min(int(dead_idx.size), self.dead_cand_max_per_tick)
+                    if dead_idx.size > k_dead:
+                        pick_d = self.np_rng.choice(dead_idx, size=k_dead, replace=False)
+                    else:
+                        pick_d = dead_idx
+                    if self.args.value_mode == "next_piece":
+                        p_dead = self.np_rng.integers(0, tp.NUM_PIECES, size=k_dead, dtype=np.uint8)
+                    else:
+                        p_dead = self.env.piece[pick_d]
+                    self.replay.add_batch(
+                        self.env.rows[pick_d],
+                        p_dead,
+                        self.env.lines[pick_d],
+                        self.env.level[pick_d],
+                        np.zeros(k_dead, dtype=np.float32),
+                        das=self.env.das[pick_d] if self.use_das else None,
+                    )
+                    self.dead_cand_added += k_dead
+        self.ep_rows[self.game_indices, self.ep_len] = self.env.rows[g_cand_idx]
+        self.ep_piece[self.game_indices, self.ep_len] = self.env.piece[g_cand_idx]
+        self.ep_lines[self.game_indices, self.ep_len] = self.env.lines[g_cand_idx]
+        self.ep_level[self.game_indices, self.ep_len] = self.env.level[g_cand_idx]
+        if self.use_das:
+            assert self.ep_das is not None
+            self.ep_das[self.game_indices, self.ep_len] = self.env.das[g_cand_idx]
+        self.ep_reward[self.game_indices, self.ep_len] = self.env.reward[g_cand_idx] * np.float32(
+            1.0 / self.score_unit
+        )
+        self.ep_terminal[self.game_indices, self.ep_len] = self.env.terminal[g_cand_idx]
+        self.ep_regret[self.game_indices, self.ep_len] = regret
+        self.ep_len += 1
+
+        n_done = self.env.step(chosen, auto_reset=True)
+        if n_done > 0:
+            for i in range(n_done):
+                g = int(self.env.summaries[i].gameIdx)
+                hit_cap = bool(self.env.summaries[i].hitLineCap)
+                topped = bool(self.env.summaries[i].toppedOut)
+                next_p_last = int(self.env.summaries[i].nextPiece)
+                t_len = int(self.ep_len[g])
+                if t_len > 0:
+                    self.pending.push(
+                        self.ep_rows[g, :t_len].copy(),
+                        self.ep_piece[g, :t_len].copy(),
+                        self.ep_lines[g, :t_len].copy(),
+                        self.ep_level[g, :t_len].copy(),
+                        self.ep_reward[g, :t_len].copy(),
+                        self.ep_terminal[g, :t_len].copy(),
+                        self.ep_regret[g, :t_len].copy(),
+                        hit_cap,
+                        topped,
+                        next_piece_last=next_p_last,
+                        das=self.ep_das[g, :t_len].copy() if (self.use_das and self.ep_das is not None) else None,
+                    )
+                self.ep_len[g] = 0
+                self.burst_tracker.reset_slot(g)
+                self.sp_games += 1
+                if self.in_phase2:
+                    self.phase2_games_done += 1
+                    self.phase2_slot_done[g] = True
+
+            if self.pending.total_steps >= self.args.ema_flush_min:
+                added = self.pending.flush_to_replay(
+                    self.ema_model,
+                    self.fe,
+                    self.replay,
+                    self.args.max_lines,
+                    self.args.td_lambda,
+                    self.args.regret_scale,
+                    self.device,
+                    self.args.max_infer_batch,
+                    self.use_bf16,
+                    value_mode=self.args.value_mode,
+                    seam_eval=self.seam_eval,
+                    score_unit=self.score_unit,
+                    rem_horizon=self.rem_horizon,
+                    stationary=bool(self.args.stationary),
+                )
+                self.sp_transitions += added
+                if self._replay_ready():
+                    raw_budget = self.train_budget + self.args.replay_ratio * float(added)
+                    if raw_budget > self.max_train_budget:
+                        self.budget_clipped_samples += raw_budget - self.max_train_budget
+                        self.train_budget = self.max_train_budget
+                    else:
+                        self.train_budget = raw_budget
+
+        steps_done = 0
+        if self._replay_ready():
+            while (
+                self.train_budget >= float(self.args.batch_size)
+                and steps_done < self.max_steps_per_tick
+                and self.opt_steps < opt_cap
+            ):
+                self._update_lr(self.opt_steps + 1)
+                batch = self.replay.sample(self.args.batch_size, self.np_rng)
+                step_loss = tp.train_step(
+                    self.model,
+                    self.fe,
+                    self.optimizer,
+                    batch,
+                    self.args.max_lines,
+                    self.device,
+                    self.use_bf16,
+                    self.args.grad_clip,
+                    rem_horizon=self.rem_horizon,
+                    stationary=bool(self.args.stationary),
+                )
+                self.loss_sum += step_loss
+                self.loss_cnt += 1
+                self.opt_steps += 1
+                if self.in_phase2:
+                    self.phase2_opt_steps += 1
+                steps_done += 1
+                tp.update_ema(
+                    self.ema_model,
+                    self.model,
+                    self.args.ema_decay,
+                    self.opt_steps,
+                    cold_start_ramp=(self.init_ckpt_path is None),
+                )
+                self.train_budget -= float(self.args.batch_size)
+
+                if (not self.in_phase2) and self.opt_steps >= self.scaffold_opt_steps:
+                    self._enter_phase2()
+                    break
+
+        return n_eval
+
+    def _base_meta(self) -> dict[str, Any]:
+        return {
+            "arm_name": self.name,
+            "target_well": self.target_well,
+            "phase": 2 if self.is_phase2_trained else 1,
+            "phase2_opt_steps": self.phase2_opt_steps,
+            "arm_scaffold_opt_steps": self.scaffold_opt_steps,
+            "arm_lr": self.arm_lr,
+            "model_size": self.args.model_size,
+            "value_mode": self.args.value_mode,
+            "search_mode": self.args.search_mode,
+            "input_speed": self.args.input_speed,
+            "use_das_globals": self.use_das,
+            "global_dim": int(self.model.global_dim),
+            "stationary": bool(self.args.stationary),
+            "phase2_seed_frac": self.phase2_seed_frac,
+            "seed_well_range": self.args.seed_well_range,
+            "max_lines": self.args.max_lines,
+            "rem_horizon": self.rem_horizon,
+            "start_level": self.args.start_level,
+            "fixed_level": self.args.fixed_level,
+            "base_lines": self.base_lines,
+            "seam_ckpt": str(self.seam_eval.ckpt_path) if self.seam_eval is not None else "",
+            "seam_max_teq": self.seam_max_teq,
+            "num_bins": self.args.num_bins,
+            "v_min": float(self.model.head.v_min),
+            "v_max": float(self.model.head.v_max),
+            "init_ckpt_path": str(self.init_ckpt_path) if self.init_ckpt_path is not None else "",
+            "allow_cross_regime_init": bool(getattr(self.args, "allow_cross_regime_init", False)),
+            "warm_hl_scale": float(getattr(self.args, "warm_hl_scale", 0.0)),
+            "warm_absorb_grav_shift": float(getattr(self.args, "warm_absorb_grav_shift", 0.0)),
+            "start_pool_npz": str(self.start_pool_path) if self.start_pool_path is not None else "",
+            "start_pool_size": self.start_pool_size,
+            "start_pool_frac": self.start_pool_frac,
+            "burst_game_frac": self.burst_tracker.burst_game_frac,
+            "effective_burst_max_start": self.burst_tracker.max_start,
+            "burst_clean_frac": self.burst_tracker.clean_frac,
+            "burst_height_frac": self.burst_tracker.height_frac,
+            "burst_early_frac": self.burst_tracker.early_frac,
+            "burst_episodes_triggered": self.burst_tracker.burst_episodes_triggered,
+            "burst_moves_total": self.burst_tracker.burst_moves_total,
+            "dead_cand_max_per_tick": self.dead_cand_max_per_tick,
+            "dead_cand_added": self.dead_cand_added,
+            "opt_steps": self.opt_steps,
+            "sp_games": self.sp_games,
+            "sp_transitions": self.sp_transitions,
+            "sp_boards": self.sp_boards,
+            "best_online_score": self.best_online_score,
+            "best_ema_score": self.best_ema_score,
+        }
+
+    def evaluate_and_checkpoint(
+        self,
+        tag: str,
+        wall_sec: float,
+        eval_games: int,
+        eval_seed: int,
+        save_best: bool = True,
+        stop_check: Any = None,
+    ) -> dict[str, Any] | None:
+        ev_on = tp.run_greedy_eval(
+            self.lib,
+            self.model,
+            self.fe,
+            eval_games,
+            self.args.max_lines,
+            self.args.eval_max_pieces,
+            eval_seed,
+            self.device,
+            self.args.max_infer_batch,
+            self.use_bf16,
+            start_level=self.args.start_level,
+            fixed_level=self.args.fixed_level,
+            base_lines=self.base_lines,
+            score_unit=self.score_unit,
+            value_mode=self.args.value_mode,
+            search_mode=self.args.eval_search_mode,
+            ply2_top_k=self.args.ply2_top_k,
+            ply2_gap_thresh=self.args.ply2_gap_thresh,
+            ply2_min_height=self.args.ply2_min_height,
+            ply2_on_holes=bool(self.args.ply2_on_holes),
+            seam_eval=self.seam_eval,
+            rem_horizon=self.rem_horizon,
+            stop_check=stop_check,
+            input_speed=self.args.input_speed,
+            stationary=bool(self.args.stationary),
+        )
+        if ev_on is None:
+            return None
+        # At opt_steps == 0, ema_model is an exact copy of model.
+        if self.opt_steps == 0:
+            ev_ema = copy.deepcopy(ev_on)
+        else:
+            ev_ema = tp.run_greedy_eval(
+                self.lib,
+                self.ema_model,
+                self.fe,
+                eval_games,
+                self.args.max_lines,
+                self.args.eval_max_pieces,
+                eval_seed,
+                self.device,
+                self.args.max_infer_batch,
+                self.use_bf16,
+                start_level=self.args.start_level,
+                fixed_level=self.args.fixed_level,
+                base_lines=self.base_lines,
+                score_unit=self.score_unit,
+                value_mode=self.args.value_mode,
+                search_mode=self.args.eval_search_mode,
+                ply2_top_k=self.args.ply2_top_k,
+                ply2_gap_thresh=self.args.ply2_gap_thresh,
+                ply2_min_height=self.args.ply2_min_height,
+                ply2_on_holes=bool(self.args.ply2_on_holes),
+                seam_eval=self.seam_eval,
+                rem_horizon=self.rem_horizon,
+                stop_check=stop_check,
+                input_speed=self.args.input_speed,
+                stationary=bool(self.args.stationary),
+            )
+            if ev_ema is None:
+                return None
+
+        l18_probes: dict[str, float] | None = None
+        l18_sp18_lines: dict[str, float] | None = None
+        if self.args.start_level == 18:
+            tw_p = self.target_well if self.target_well >= 0 else 0
+            l18_probes = tp.evaluate_l18_stack_probes(
+                self.ema_model,
+                self.fe,
+                self.args.max_lines,
+                self.device,
+                self.args.max_infer_batch,
+                self.use_bf16,
+                value_mode=self.args.value_mode,
+                target_well=tw_p,
+                rem_horizon=self.rem_horizon,
+                probe_line=min(60, max(0, self.args.max_lines - 1)),
+            )
+            p_l0 = tp.evaluate_l18_stack_probes(
+                self.ema_model, self.fe, self.args.max_lines, self.device,
+                self.args.max_infer_batch, self.use_bf16, value_mode=self.args.value_mode,
+                target_well=tw_p, rem_horizon=self.rem_horizon, probe_line=0,
+            )
+            p_lend = tp.evaluate_l18_stack_probes(
+                self.ema_model, self.fe, self.args.max_lines, self.device,
+                self.args.max_infer_batch, self.use_bf16, value_mode=self.args.value_mode,
+                target_well=tw_p, rem_horizon=self.rem_horizon, probe_line=max(0, self.args.max_lines - 1),
+            )
+            l18_sp18_lines = {
+                "L0": float(p_l0["spH18"]),
+                "L60": float(l18_probes["spH18"]),
+                f"L{max(0, self.args.max_lines - 1)}": float(p_lend["spH18"]),
+            }
+
+        mean_loss = (self.loss_sum / self.loss_cnt) if self.loss_cnt > 0 else 0.0
+        self.loss_sum = 0.0
+        self.loss_cnt = 0
+
+        # When Phase 2 exists (scaffold_opt_steps < max_opt_steps), only pure-NES Phase-2
+        # checkpoints (and strictly trained opt_steps > 0) are eligible for best.pt / best_ema.pt.
+        eligible_for_best = save_best and (self.opt_steps > 0) and (
+            self.is_phase2_trained or self.scaffold_opt_steps >= self.args.max_opt_steps
+        )
+        sel_key = "mean_full_proxy" if self.seam_eval is not None else "mean_score"
+        is_best_on = eligible_for_best and (ev_on[sel_key] > self.best_online_score)
+        if is_best_on:
+            self.best_online_score = ev_on[sel_key]
+        is_best_ema = eligible_for_best and (ev_ema[sel_key] > self.best_ema_score)
+        if is_best_ema:
+            self.best_ema_score = ev_ema[sel_key]
+
+        rec = {
+            "tag": tag,
+            "arm": self.name,
+            "target_well": self.target_well,
+            "phase": 2 if self.is_phase2_trained else 1,
+            "phase2_opt_steps": self.phase2_opt_steps,
+            "wall_sec": round(wall_sec, 1),
+            "opt_steps": self.opt_steps,
+            "sp_games": self.sp_games,
+            "sp_transitions": self.sp_transitions,
+            "replay_size": self.replay.size,
+            "burst_episodes_triggered": self.burst_tracker.burst_episodes_triggered,
+            "burst_moves_total": self.burst_tracker.burst_moves_total,
+            "dead_cand_added": self.dead_cand_added,
+            "mean_loss": round(mean_loss, 4),
+            "lr": self.optimizer.param_groups[0]["lr"],
+            "online": ev_on,
+            "ema": ev_ema,
+        }
+        if l18_probes is not None:
+            rec["l18_probes"] = l18_probes
+        if l18_sp18_lines is not None:
+            rec["l18_sp18_lines"] = l18_sp18_lines
+        with self.metrics_path.open("a", encoding="utf-8") as f:
+            f.write(json.dumps(rec) + "\n")
+
+        meta = self._base_meta()
+        online_sd = tp._cpu_state_dict(self.model)
+        ema_sd = tp._cpu_state_dict(self.ema_model)
+
+        latest_ckpt = {
+            **meta,
+            "state_dict": online_sd,
+            "ema_state_dict": ema_sd,
+            "optimizer_state_dict": tp._cpu_optimizer_state_dict(self.optimizer),
+            "eval_online": ev_on,
+            "eval_ema": ev_ema,
+        }
+        tp.atomic_torch_save(latest_ckpt, self.run_dir / "latest.pt")
+        if is_best_on:
+            tp.atomic_torch_save({**meta, "state_dict": online_sd, "eval_online": ev_on}, self.run_dir / "best.pt")
+        if is_best_ema:
+            tp.atomic_torch_save(
+                {**meta, "ema_state_dict": ema_sd, "eval_ema": ev_ema}, self.run_dir / "best_ema.pt"
+            )
+        return rec
+
+    def save_latest_only(self) -> None:
+        ckpt = {
+            **self._base_meta(),
+            "state_dict": tp._cpu_state_dict(self.model),
+            "ema_state_dict": tp._cpu_state_dict(self.ema_model),
+            "optimizer_state_dict": tp._cpu_optimizer_state_dict(self.optimizer),
+        }
+        tp.atomic_torch_save(ckpt, self.run_dir / "latest.pt")
+
+
+def print_leaderboard(
+    tag: str, wall_sec: float, recs: list[dict[str, Any]], *, stationary: bool = False
+) -> None:
+    has_proxy = bool(recs and "mean_full_proxy" in recs[0]["ema"])
+    print(f"\n=== {len(recs)}-Arm Leaderboard [{tag}] t={wall_sec / 60.0:.1f}m ===", flush=True)
+    if has_proxy:
+        print(
+            f"{'Arm':<8} {'Ph':>2} {'Opt':>6} {'Games':>6} {'OnProxy':>9} {'EmaProxy':>9} {'L18Mean':>8} "
+            f"{'S120/129/130':>15} {'TRT%':>5} {'Left(m/6+/9+)':>15} {'HO(H/hol%)':>11} {'TetWell':<14}",
+            flush=True,
+        )
+        for r in recs:
+            on = r["online"]
+            em = r["ema"]
+            tw = top_well_str(em["tetris_well_hist"], r["target_well"])
+            surv_s = f"{em['surv_m10_pct']:4.1f}/{em['surv_m1_pct']:4.1f}/{em['surv_pct']:4.1f}"
+            left_s = f"{em['mid_left_mean']:.1f}/{em['mid_left_ge6_pct']:2.0f}%/{em['mid_left_ge9_pct']:2.0f}%"
+            ho_s = f"{em['handoff_max_h']:.1f}/{em['handoff_holes_pct']:3.0f}%"
+            print(
+                f"{r['arm']:<8} {r['phase']:>2} {r['opt_steps']:>6,} {r['sp_games']:>6,} "
+                f"{on['mean_full_proxy']:>9,.0f} {em['mean_full_proxy']:>9,.0f} {em['mean_score']:>8,.0f} "
+                f"{surv_s:>15} {em['trt_pct']:>4.1f}% {left_s:>15} {ho_s:>11} {tw:<14}",
+                flush=True,
+            )
+            if "l18_probes" in r:
+                pr = r["l18_probes"]
+                sp3 = ""
+                if "l18_sp18_lines" in r:
+                    sp3 = " | sp18(" + "/".join(f"{k}={v:.1f}" for k, v in r["l18_sp18_lines"].items()) + ")"
+                print(
+                    f"  [L18 probes @L60] {r['arm']}: H0={pr['H0']:.1f} H6={pr['H6']:.1f} "
+                    f"3hH6={pr['3hH6']:.1f} H8={pr['H8']:.1f} H10={pr['H10']:.1f} "
+                    f"H12={pr['H12']:.1f} H14={pr['H14']:.1f} H16={pr['H16']:.1f} sp18={pr['spH18']:.1f}{sp3}",
+                    flush=True,
+                )
+    else:
+        end_hdr = "Cap%" if stationary else "Surv%"
+        has_das = bool(recs and "qt_move_pct" in recs[0]["ema"])
+        das_hdr = f" {'QT%':>5} {'WC%':>5} {'LowD%':>6} {'AvgD':>5}" if has_das else ""
+        print(
+            f"{'Arm':<8} {'Ph':>2} {'Opt':>6} {'Games':>7} {'OnlineMean':>10} {'EmaMean':>10} "
+            f"{'EmaMed':>9} {'Lines':>6} {end_hdr:>6} {'S/D/T/Tet%':<14} {'TetWell':<18} {'CleanWellCnt':>12}{das_hdr}",
+            flush=True,
+        )
+        for r in recs:
+            on = r["online"]
+            em = r["ema"]
+            tw = top_well_str(em["tetris_well_hist"], r["target_well"])
+            cw = sum(em["clean_well_hist"])
+            end_val = em["piece_cap_pct"] if stationary else em["surv_pct"]
+            sdtt = (
+                f"{em['single_pct']:.0f}/{em['double_pct']:.0f}/"
+                f"{em['triple_pct']:.0f}/{em['trt_pct']:.0f}"
+            )
+            das_col = (
+                f" {em['qt_move_pct']:>4.1f}% {em['wall_charge_pct']:>4.1f}% "
+                f"{em['low_das_pct']:>5.1f}% {em['mean_incoming_das']:>5.2f}"
+                if has_das
+                else ""
+            )
+            print(
+                f"{r['arm']:<8} {r['phase']:>2} {r['opt_steps']:>6,} {r['sp_games']:>7,} "
+                f"{on['mean_score']:>10,.0f} {em['mean_score']:>10,.0f} {em['median_score']:>9,.0f} "
+                f"{em['mean_lines']:>6.1f} {end_val:>5.1f}% {sdtt:<14} {tw:<18} {cw:>12,}{das_col}",
+                flush=True,
+            )
+    print("", flush=True)
+
+
+def _build_paired_summary(
+    results: list[dict[str, Any]],
+    score_vecs: dict[str, np.ndarray],
+    header: str,
+    *,
+    rank_key: str = "mean_score",
+    se_key: str = "se_score",
+    med_key: str = "median_score",
+    max_key: str = "max_score",
+    stationary: bool = False,
+) -> dict[str, Any]:
+    results = sorted(results, key=lambda x: -x[rank_key])
+    leader = results[0]["arm"]
+    leader_vec = score_vecs[leader]
+
+    end_hdr = "Cap%" if stationary else "Surv%"
+    show_das = any("qt_move_pct" in r for r in results)
+    das_hdr = f" {'QT%':>5} {'WC%':>5} {'LowD%':>6} {'AvgD':>5}" if show_das else ""
+    print(f"\n=== {header} ===", flush=True)
+    print(
+        f"{'Rank':<4} {'Arm':<8} {'Ckpt (Ph/Opt)':<21} {'Mean ± SE':>17} {'Median':>9} {'Max':>8} "
+        f"{'Lines':>6} {end_hdr:>6} {'TRT%':>5} {'vs Leader (paired)':>20} {'TetWell':<18}{das_hdr}",
+        flush=True,
+    )
+    paired_vs_leader: dict[str, dict[str, float]] = {}
+    for rank, r in enumerate(results, start=1):
+        vec = score_vecs[r["arm"]]
+        diff = vec - leader_vec
+        delta = float(diff.mean())
+        se_diff = float(diff.std(ddof=1) / math.sqrt(len(diff))) if len(diff) > 1 else 0.0
+        z = (delta / se_diff) if se_diff > 1e-9 else 0.0
+        paired_vs_leader[r["arm"]] = {"delta_vs_leader": delta, "se": se_diff, "z": z}
+        vs_str = "LEADER" if r["arm"] == leader else f"{delta:+,.0f} ± {se_diff:,.0f} ({z:+.1f}σ)"
+        tw = top_well_str(r["tetris_well_hist"], r["target_well"])
+        ckpt_tag = f"{r['ckpt_used']}(p{r['ckpt_phase']}@{r['ckpt_opt_steps']})"
+        end_val = r["piece_cap_pct"] if stationary else r["surv_pct"]
+        das_str = ""
+        if show_das:
+            das_str = (
+                f" {float(r.get('qt_move_pct', 0.0)):>4.1f}%"
+                f" {float(r.get('wall_charge_pct', 0.0)):>4.1f}%"
+                f" {float(r.get('low_das_pct', 0.0)):>5.1f}%"
+                f" {float(r.get('mean_incoming_das', 0.0)):>5.2f}"
+            )
+        print(
+            f"#{rank:<3} {r['arm']:<8} {ckpt_tag:<21} "
+            f"{r[rank_key]:>8,.0f} ± {r[se_key]:<6,.0f} {r[med_key]:>9,.0f} "
+            f"{r[max_key]:>8,.0f} {r['mean_lines']:>6.1f} {end_val:>5.1f}% {r['trt_pct']:>4.1f}% "
+            f"{vs_str:>20} {tw:<18}{das_str}",
+            flush=True,
+        )
+
+    pairwise: dict[str, dict[str, dict[str, float]]] = {}
+    for ra in results:
+        a = ra["arm"]
+        pairwise[a] = {}
+        for rb in results:
+            b = rb["arm"]
+            diff = score_vecs[a] - score_vecs[b]
+            delta = float(diff.mean())
+            se = float(diff.std(ddof=1) / math.sqrt(len(diff))) if len(diff) > 1 else 0.0
+            pairwise[a][b] = {"delta": delta, "se": se, "z": (delta / se) if se > 1e-9 else 0.0}
+
+    return {
+        "leader": leader,
+        "results": results,
+        "paired_vs_leader": paired_vs_leader,
+        "pairwise": pairwise,
+    }
+
+
+def run_final_paired_shootout(
+    arms: list[ArmRunner],
+    args: argparse.Namespace,
+    suite_dir: Path,
+    stop_check: Any = None,
+) -> dict[str, Any] | None:
+    """Evaluates both best-selected Phase-2 checkpoints and zero-selection-bias latest EMA."""
+    use_proxy = bool(arms and arms[0].seam_eval is not None)
+    results: list[dict[str, Any]] = []
+    score_vecs: dict[str, np.ndarray] = {}
+    latest_results: list[dict[str, Any]] = []
+    latest_vecs: dict[str, np.ndarray] = {}
+
+    def _eval_ckpt(
+        arm: ArmRunner, ckpt_path: Path, use_ema: bool
+    ) -> tuple[dict[str, Any], np.ndarray] | None:
+        ckpt = torch.load(ckpt_path, map_location="cpu", weights_only=False)
+        eval_model = tp.build_tabula_rasa_model(
+            args.model_size,
+            args.max_lines,
+            args.num_bins,
+            start_level=args.start_level,
+            fixed_level=args.fixed_level,
+            base_lines=int(getattr(args, "base_lines", 0)),
+            value_mode=args.value_mode,
+            seam_max_teq=arm.seam_max_teq,
+            stationary=bool(args.stationary),
+            hl_v_min=args.hl_v_min,
+            hl_v_max=args.hl_v_max,
+            use_das_globals=arm.use_das,
+        ).to(arm.device)
+        eval_model.load_state_dict(ckpt["ema_state_dict"] if use_ema else ckpt["state_dict"])
+        eval_model.eval()
+        ev = tp.run_greedy_eval(
+            arm.lib,
+            eval_model,
+            arm.fe,
+            args.final_eval_games,
+            args.max_lines,
+            args.eval_max_pieces,
+            args.final_eval_seed,
+            arm.device,
+            args.max_infer_batch,
+            arm.use_bf16,
+            start_level=args.start_level,
+            fixed_level=args.fixed_level,
+            base_lines=int(getattr(args, "base_lines", 0)),
+            score_unit=arm.score_unit,
+            return_per_game_scores=True,
+            value_mode=args.value_mode,
+            search_mode=args.final_eval_search_mode,
+            ply2_top_k=args.ply2_top_k,
+            ply2_gap_thresh=args.ply2_gap_thresh,
+            ply2_min_height=args.ply2_min_height,
+            ply2_on_holes=bool(args.ply2_on_holes),
+            seam_eval=arm.seam_eval,
+            rem_horizon=arm.rem_horizon,
+            stop_check=stop_check,
+            input_speed=args.input_speed,
+            stationary=bool(args.stationary),
+        )
+        del eval_model
+        if arm.device.type == "mps":
+            torch.mps.empty_cache()
+        if ev is None:
+            return None
+        per_game_raw = ev.pop("per_game_scores")
+        per_game_proxy = ev.pop("per_game_full_proxy", None)
+        per_game = per_game_proxy if (use_proxy and per_game_proxy is not None) else per_game_raw
+        ev["arm"] = arm.name
+        ev["target_well"] = arm.target_well
+        ev["ckpt_used"] = ckpt_path.name
+        ev["weights_kind"] = "ema" if use_ema else "online"
+        ev["ckpt_opt_steps"] = int(ckpt.get("opt_steps", 0))
+        ev["ckpt_phase"] = int(ckpt.get("phase", 0))
+        return ev, per_game
+
+    for arm in arms:
+        if stop_check is not None and stop_check():
+            return None
+        best_ema_path = arm.run_dir / "best_ema.pt"
+        best_on_path = arm.run_dir / "best.pt"
+        latest_path = arm.run_dir / "latest.pt"
+        use_ema = best_ema_path.exists() and (arm.best_ema_score >= arm.best_online_score)
+        ckpt_path = best_ema_path if use_ema else best_on_path
+        if not ckpt_path.exists():
+            ckpt_path = latest_path
+            use_ema = True
+        res_best = _eval_ckpt(arm, ckpt_path, use_ema)
+        if res_best is None:
+            return None
+        ev_best, vec_best = res_best
+        results.append(ev_best)
+        score_vecs[arm.name] = vec_best
+
+        # Also evaluate latest.pt (EMA) for zero-selection-bias comparison (reuse if identical opt_steps).
+        if use_ema and (ckpt_path == latest_path or ev_best["ckpt_opt_steps"] == arm.opt_steps):
+            ev_lat = copy.deepcopy(ev_best)
+            ev_lat["ckpt_used"] = "latest.pt"
+            latest_results.append(ev_lat)
+            latest_vecs[arm.name] = vec_best
+        else:
+            if stop_check is not None and stop_check():
+                return None
+            res_lat = _eval_ckpt(arm, latest_path, True)
+            if res_lat is None:
+                return None
+            ev_lat, vec_lat = res_lat
+            latest_results.append(ev_lat)
+            latest_vecs[arm.name] = vec_lat
+
+    rank_kw = (
+        {
+            "rank_key": "mean_full_proxy",
+            "se_key": "se_full_proxy",
+            "med_key": "median_full_proxy",
+            "max_key": "max_full_proxy",
+        }
+        if use_proxy
+        else {}
+    )
+    metric_label = " [Full-Game Proxy]" if use_proxy else ""
+    best_summary = _build_paired_summary(
+        results,
+        score_vecs,
+        f"Final Held-Out Paired Shootout{metric_label} ({args.final_eval_games} games, "
+        f"seed={args.final_eval_seed}, search={args.final_eval_search_mode})",
+        stationary=bool(args.stationary),
+        **rank_kw,
+    )
+    latest_summary = _build_paired_summary(
+        latest_results,
+        latest_vecs,
+        f"Zero-Selection-Bias Paired Shootout{metric_label}: latest.pt EMA ({args.final_eval_games} games, "
+        f"seed={args.final_eval_seed}, search={args.final_eval_search_mode})",
+        stationary=bool(args.stationary),
+        **rank_kw,
+    )
+    out = {
+        "provenance": {
+            "final_eval_games": int(args.final_eval_games),
+            "final_eval_seed": int(args.final_eval_seed),
+            "final_eval_search_mode": args.final_eval_search_mode,
+            "start_level": int(args.start_level),
+            "fixed_level": bool(args.fixed_level),
+            "base_lines": int(getattr(args, "base_lines", 0)),
+            "rem_horizon": arms[0].rem_horizon if arms else int(args.max_lines),
+            "seam_ckpt": str(arms[0].seam_eval.ckpt_path) if (arms and arms[0].seam_eval is not None) else "",
+            "rank_metric": "mean_full_proxy" if use_proxy else "mean_score",
+            "max_lines": int(args.max_lines),
+            "value_mode": args.value_mode,
+            "input_speed": args.input_speed,
+            "use_das_globals": bool(args.input_speed == "das_qt"),
+            "stationary": bool(args.stationary),
+            "ply2_top_k": int(args.ply2_top_k),
+            "ply2_gap_thresh": float(args.ply2_gap_thresh),
+            "ply2_min_height": int(args.ply2_min_height),
+            "ply2_on_holes": bool(args.ply2_on_holes),
+        },
+        **best_summary,
+        "latest_ema": latest_summary,
+    }
+    tp.atomic_json_save(out, suite_dir / "final_shootout.json")
+    return out
+
+
+def build_arg_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(description="Lockstep multi-arm Option A shootout on MPS")
+    p.add_argument("--suite-name", default="l19_30l_well_shootout")
+    p.add_argument("--out-dir", default="experimental/tabula_rasa_pilot/runs")
+    p.add_argument("--arms", default="c0:0,c6:6,c7:7,c9:9")
+    p.add_argument("--model-size", choices=list(tp.VALID_MODEL_SIZES), default="s")
+    p.add_argument("--value-mode", choices=list(tp.VALID_VALUE_MODES), default="prev_piece")
+    p.add_argument("--init-ckpts", default="", help="Optional per-arm init checkpoints: c0:/path,c9:/path")
+    p.add_argument("--search-mode", choices=list(tp.VALID_SEARCH_MODES), default="1ply")
+    p.add_argument("--eval-search-mode", choices=list(tp.VALID_SEARCH_MODES), default="1ply")
+    p.add_argument("--final-eval-search-mode", choices=list(tp.VALID_SEARCH_MODES), default="1ply")
+    p.add_argument("--ply2-top-k", type=int, default=4)
+    p.add_argument("--ply2-gap-thresh", type=float, default=0.30)
+    p.add_argument("--ply2-min-height", type=int, default=8)
+    holes_grp = p.add_mutually_exclusive_group()
+    holes_grp.add_argument("--ply2-on-holes", dest="ply2_on_holes", action="store_true", default=True)
+    holes_grp.add_argument("--no-ply2-on-holes", dest="ply2_on_holes", action="store_false")
+    p.add_argument("--skip-final-shootout", action="store_true", help="Skip final paired shootout after training")
+    p.add_argument("--start-level", type=int, default=19)
+    p.add_argument("--input-speed", choices=list(tp.VALID_INPUT_SPEEDS), default="10hz")
+    lvl_grp = p.add_mutually_exclusive_group()
+    lvl_grp.add_argument("--fixed-level", dest="fixed_level", action="store_true", default=True)
+    lvl_grp.add_argument("--no-fixed-level", dest="fixed_level", action="store_false")
+    p.add_argument(
+        "--base-lines",
+        type=int,
+        default=0,
+        help="Authentic NES line offset (0, or 130 with --start-level 19 --no-fixed-level for 18-start L19->29)",
+    )
+    p.add_argument(
+        "--allow-cross-regime-init",
+        action="store_true",
+        help="Explicit opt-in to load --init-ckpts across fixed/progressive, base-lines, or level/bin regime change",
+    )
+    p.add_argument(
+        "--warm-hl-scale",
+        type=float,
+        default=0.0,
+        help="Optional positive value-scale factor K projecting source HL-Gauss head linearly onto target bins",
+    )
+    p.add_argument(
+        "--warm-absorb-grav-shift",
+        type=float,
+        default=0.0,
+        help="Optional grav_regime offset absorbed into glob_proj[0].bias on warm init (e.g. +0.5 for L19->L18)",
+    )
+    p.add_argument("--seam-ckpt", default="", help="Optional frozen continuation checkpoint for cap-crossing seam payout")
+    p.add_argument(
+        "--rem-horizon",
+        type=int,
+        default=0,
+        help="Horizon for rem=(rem_horizon-lines)/rem_horizon input (0=max_lines; e.g. 230 for full-game rem on L18)",
+    )
+    p.add_argument("--start-pool-npz", default="", help="Optional .npz pool (rows, lines, prev_piece) for seeded resets")
+    p.add_argument("--start-pool-frac", type=float, default=0.0, help="Fraction of training resets drawn from start pool")
+    p.add_argument("--burst-game-frac", type=float, default=0.0, help="Fraction of Phase-2 episodes with an organic 3-style burst")
+    p.add_argument("--burst-max-start", type=int, default=0, help="Max piece index for burst start (0=auto max(60, round(max_lines*2.2)))")
+    p.add_argument("--burst-clean-frac", type=float, default=0.50, help="Share of bursts using Clean Up-Stack (min holes, 0 clears)")
+    p.add_argument("--burst-height-frac", type=float, default=0.25, help="Share of bursts using Clean Height-Push (min holes, top-3 max_h)")
+    p.add_argument("--burst-early-frac", type=float, default=0.50, help="Share of bursts biased to early pieces [2, 50] (0.0=uniform across [2, max_start])")
+    p.add_argument("--dead-cand-max-per-tick", type=int, default=0, help="Max rejected terminal=1 non-cap candidates added to replay/tick with target 0.0")
+    p.add_argument(
+        "--stationary",
+        action="store_true",
+        default=False,
+        help="Uncapped stationary regime (no line cap; zeros rem/mod4 globals; requires --fixed-level and explicit --hl-v-min/--hl-v-max)",
+    )
+    p.add_argument(
+        "--max-lines",
+        type=int,
+        default=None,
+        help="Episode line cap (default: 30; mutually exclusive with --stationary)",
+    )
+    p.add_argument("--hl-v-min", type=float, default=None, help="Explicit HL-Gauss lower bound (Teq)")
+    p.add_argument("--hl-v-max", type=float, default=None, help="Explicit HL-Gauss upper bound (Teq)")
+    p.add_argument("--max-pieces", type=int, default=600)
+    p.add_argument("--eval-max-pieces", type=int, default=400)
+    p.add_argument("--num-bins", type=int, default=128)
+    p.add_argument("--num-games", type=int, default=256)
+    p.add_argument("--seed-max-h", type=int, default=5)
+    p.add_argument("--phase1-seed-frac", type=float, default=0.50)
+    p.add_argument(
+        "--phase2-seed-frac",
+        type=float,
+        default=0.0,
+        help="Optional persistent 0-hole start seeding fraction in Phase 2 (1.0x unshaped NES score; mutually exclusive with --start-pool-frac; eval always 0.0)",
+    )
+    p.add_argument(
+        "--seed-well-range",
+        default="",
+        help="Optional inclusive 'min:max' column range (e.g. '2:8') for uniform random-well 0-hole start seeding",
+    )
+    p.add_argument("--off-target-tet-mult", type=float, default=0.35)
+    p.add_argument("--scaffold-opt-steps", type=int, default=4000)
+    p.add_argument("--arm-scaffold-steps", default="", help="Optional per-arm scaffold overrides: warm_c0:0,cold_c0:4000")
+    p.add_argument("--arm-lrs", default="", help="Optional per-arm peak LR overrides: warm_c0:1.2e-4,cold_c0:3.0e-4")
+    p.add_argument("--max-opt-steps", type=int, default=16000)
+    p.add_argument("--max-wall-sec", type=float, default=0.0, help="Optional soft wall-clock training cap (0=none)")
+    p.add_argument("--eval-every-opt", type=int, default=2000)
+    p.add_argument("--eval-games", type=int, default=128)
+    p.add_argument("--final-eval-games", type=int, default=1000)
+    p.add_argument("--temp-profile", choices=["diverse", "sharp", "warmstart", "uniform"], default="diverse")
+    p.add_argument("--late-temp-scale", type=float, default=1.0, help="Scale exploratory temps over 2nd half of Phase 2")
+    p.add_argument("--min-tau", type=float, default=0.03)
+    p.add_argument("--max-tau", type=float, default=0.40)
+    p.add_argument("--boltz-top-k", type=int, default=5)
+    p.add_argument("--td-lambda", type=float, default=0.92)
+    p.add_argument("--regret-scale", type=float, default=0.25)
+    p.add_argument("--ema-decay", type=float, default=0.995)
+    p.add_argument("--ema-flush-min", type=int, default=1920)
+    p.add_argument("--replay-capacity", type=int, default=200000)
+    p.add_argument("--min-replay", type=int, default=4096)
+    p.add_argument("--batch-size", type=int, default=512)
+    p.add_argument("--replay-ratio", type=float, default=2.0)
+    p.add_argument("--lr", type=float, default=3e-4)
+    p.add_argument("--lr-min", type=float, default=3e-5)
+    p.add_argument("--weight-decay", type=float, default=1e-4)
+    p.add_argument("--grad-clip", type=float, default=1.0)
+    p.add_argument("--max-infer-batch", type=int, default=8192)
+    p.add_argument("--seed", type=int, default=1001)
+    p.add_argument("--eval-seed", type=int, default=90000000)
+    p.add_argument("--final-eval-seed", type=int, default=91000000)
+    p.add_argument("--bf16", action="store_true")
+    p.add_argument("--overwrite", action="store_true", help="Allow overwriting an existing suite directory")
+    return p
+
+
+def validate_multi_args(args: argparse.Namespace) -> tuple[list[tuple[str, int]], dict[str, Path]]:
+    tp.validate_safe_name(args.suite_name, "--suite-name")
+    arm_specs = parse_arms_spec(args.arms)
+    arm_names = {n for n, _ in arm_specs}
+    init_ckpts = parse_init_ckpts_spec(args.init_ckpts, arm_names)
+    for fname in (
+        "phase1_seed_frac",
+        "phase2_seed_frac",
+        "off_target_tet_mult",
+        "min_tau",
+        "max_tau",
+        "td_lambda",
+        "regret_scale",
+        "ema_decay",
+        "replay_ratio",
+        "lr",
+        "lr_min",
+        "weight_decay",
+        "grad_clip",
+        "late_temp_scale",
+        "max_wall_sec",
+        "ply2_gap_thresh",
+        "start_pool_frac",
+        "burst_game_frac",
+        "burst_clean_frac",
+        "burst_height_frac",
+        "burst_early_frac",
+        "warm_hl_scale",
+        "warm_absorb_grav_shift",
+    ):
+        val = getattr(args, fname)
+        if not math.isfinite(val):
+            raise ValueError(f"--{fname.replace('_', '-')} must be finite, got {val}")
+    if args.value_mode not in tp.VALID_VALUE_MODES:
+        raise ValueError(f"Invalid --value-mode {args.value_mode!r}")
+    for sm_name in ("search_mode", "eval_search_mode", "final_eval_search_mode"):
+        sm_val = getattr(args, sm_name)
+        if sm_val not in tp.VALID_SEARCH_MODES:
+            raise ValueError(f"Invalid --{sm_name.replace('_', '-')} {sm_val!r}")
+    if args.temp_profile not in ("diverse", "sharp", "warmstart", "uniform"):
+        raise ValueError(f"Invalid --temp-profile {args.temp_profile!r}")
+    if not (0.0 < args.late_temp_scale <= 1.0):
+        raise ValueError(f"--late-temp-scale must be in (0, 1], got {args.late_temp_scale}")
+    if args.max_wall_sec < 0.0:
+        raise ValueError(f"--max-wall-sec must be >= 0, got {args.max_wall_sec}")
+    any_2ply = any(
+        m != "1ply" for m in (args.search_mode, args.eval_search_mode, args.final_eval_search_mode)
+    )
+    min_k2 = 2 if any_2ply else 1
+    if args.ply2_top_k < min_k2 or args.ply2_gap_thresh < 0.0 or args.ply2_min_height < 0:
+        raise ValueError(
+            f"Invalid ply2 search arguments (ply2_top_k must be >= {min_k2} when 2-ply is enabled)"
+        )
+    if args.allow_cross_regime_init and not init_ckpts:
+        raise ValueError("--allow-cross-regime-init requires at least one non-none entry in --init-ckpts")
+    if args.warm_hl_scale < 0.0:
+        raise ValueError(f"--warm-hl-scale must be >= 0, got {args.warm_hl_scale}")
+    if (args.warm_hl_scale > 0.0 or args.warm_absorb_grav_shift != 0.0) and not args.allow_cross_regime_init:
+        raise ValueError("--warm-hl-scale and --warm-absorb-grav-shift require --allow-cross-regime-init")
+    if args.start_level not in (18, 19, 29):
+        raise ValueError(f"--start-level must be one of 18, 19, 29, got {args.start_level}")
+    if args.input_speed not in tp.VALID_INPUT_SPEEDS:
+        raise ValueError(f"Invalid --input-speed {args.input_speed!r}")
+    tp.validate_base_lines(args.start_level, bool(args.fixed_level), int(args.base_lines))
+    seam_raw = str(args.seam_ckpt).strip()
+    if seam_raw and args.input_speed == "das_qt":
+        raise ValueError("--input-speed das_qt is mutually exclusive with --seam-ckpt")
+    if args.stationary:
+        if not args.fixed_level:
+            raise ValueError("--stationary requires --fixed-level (cannot combine with --no-fixed-level)")
+        if int(args.base_lines) != 0:
+            raise ValueError("--stationary requires --base-lines 0")
+        if int(args.rem_horizon) != 0:
+            raise ValueError("--stationary is mutually exclusive with --rem-horizon")
+        if seam_raw:
+            raise ValueError("--stationary is mutually exclusive with --seam-ckpt")
+        if (not getattr(args, "_stationary_max_lines_normalized", False)) and args.max_lines is not None:
+            raise ValueError("--stationary and --max-lines are mutually exclusive")
+        if args.hl_v_min is None or args.hl_v_max is None:
+            raise ValueError("--stationary requires explicit --hl-v-min and --hl-v-max")
+        args.max_lines = 0
+        args._stationary_max_lines_normalized = True
+    else:
+        if args.max_lines is None:
+            args.max_lines = 30
+        if args.max_lines <= 0:
+            raise ValueError(f"--max-lines must be > 0, got {args.max_lines}")
+        tp.resolve_rem_horizon(args.max_lines, args.rem_horizon)
+    if args.hl_v_min is not None or args.hl_v_max is not None:
+        tp.compute_hlgauss_bounds(
+            args.max_lines,
+            args.num_bins,
+            start_level=args.start_level,
+            fixed_level=args.fixed_level,
+            base_lines=int(args.base_lines),
+            value_mode=args.value_mode,
+            stationary=bool(args.stationary),
+            hl_v_min=args.hl_v_min,
+            hl_v_max=args.hl_v_max,
+        )
+    if seam_raw and not Path(seam_raw).expanduser().is_file():
+        raise FileNotFoundError(f"--seam-ckpt not found: {seam_raw}")
+    if not (0.0 <= args.phase2_seed_frac <= 1.0):
+        raise ValueError(f"--phase2-seed-frac must be in [0, 1], got {args.phase2_seed_frac}")
+    if not (0.0 <= args.start_pool_frac <= 1.0):
+        raise ValueError(f"--start-pool-frac must be in [0, 1], got {args.start_pool_frac}")
+    if not (0.0 <= args.burst_game_frac <= 1.0):
+        raise ValueError(f"--burst-game-frac must be in [0, 1], got {args.burst_game_frac}")
+    if not (0.0 <= args.burst_clean_frac <= 1.0) or not (0.0 <= args.burst_height_frac <= 1.0):
+        raise ValueError("--burst-clean-frac and --burst-height-frac must be in [0, 1]")
+    if not (0.0 <= args.burst_early_frac <= 1.0):
+        raise ValueError(f"--burst-early-frac must be in [0, 1], got {args.burst_early_frac}")
+    if args.burst_clean_frac + args.burst_height_frac > 1.0 + 1e-9:
+        raise ValueError("--burst-clean-frac + --burst-height-frac must be <= 1.0")
+    if args.burst_max_start < 0 or (args.burst_max_start > 0 and args.burst_max_start < 10):
+        raise ValueError(f"--burst-max-start must be 0 (auto) or >= 10, got {args.burst_max_start}")
+    if args.burst_game_frac > 0.0 and args.regret_scale <= 0.0:
+        raise ValueError("--burst-game-frac > 0 requires --regret-scale > 0.0 for Retrace burst shielding")
+    if args.dead_cand_max_per_tick < 0:
+        raise ValueError(f"--dead-cand-max-per-tick must be >= 0, got {args.dead_cand_max_per_tick}")
+    if args.start_pool_frac > 0.0:
+        if args.stationary:
+            raise ValueError("--start-pool-frac > 0 is mutually exclusive with --stationary")
+        if not str(args.start_pool_npz).strip():
+            raise ValueError("--start-pool-npz is required when --start-pool-frac > 0")
+        if not Path(args.start_pool_npz).expanduser().is_file():
+            raise FileNotFoundError(f"--start-pool-npz not found: {args.start_pool_npz}")
+        if args.scaffold_opt_steps > 0 or str(args.arm_scaffold_steps).strip():
+            raise ValueError("--start-pool-frac > 0 is mutually exclusive with scaffold steps")
+        if args.phase2_seed_frac > 0.0:
+            raise ValueError("--start-pool-frac > 0 is mutually exclusive with --phase2-seed-frac > 0")
+    elif str(args.start_pool_npz).strip():
+        raise ValueError("--start-pool-npz provided with --start-pool-frac == 0")
+    if args.max_pieces <= 0 or args.eval_max_pieces <= 0:
+        raise ValueError("max_pieces and eval_max_pieces must be > 0")
+    max_allowed_h = 6 if args.start_level >= 19 else 10
+    if not (2 <= args.seed_max_h <= max_allowed_h):
+        raise ValueError(
+            f"--seed-max-h must be in [2, {max_allowed_h}] for start_level={args.start_level}, "
+            f"got {args.seed_max_h}"
+        )
+    if not (0.0 <= args.phase1_seed_frac <= 1.0):
+        raise ValueError("--phase1-seed-frac must be in [0, 1]")
+    if not (0.0 <= args.phase2_seed_frac <= 1.0):
+        raise ValueError("--phase2-seed-frac must be in [0, 1]")
+    if not (0.0 <= args.off_target_tet_mult <= 1.0):
+        raise ValueError("--off-target-tet-mult must be in [0, 1]")
+    if args.scaffold_opt_steps < 0 or args.max_opt_steps <= 0 or args.scaffold_opt_steps > args.max_opt_steps:
+        raise ValueError("Require 0 <= scaffold_opt_steps <= max_opt_steps and max_opt_steps > 0")
+    arm_scaf_ovr = parse_arm_int_overrides(
+        args.arm_scaffold_steps, arm_names, "--arm-scaffold-steps", 0, args.max_opt_steps
+    )
+    all_skip_phase2 = all(arm_scaf_ovr.get(n, args.scaffold_opt_steps) >= args.max_opt_steps for n in arm_names)
+    if (args.burst_game_frac > 0.0 or args.dead_cand_max_per_tick > 0) and all_skip_phase2:
+        raise ValueError("--burst-game-frac / --dead-cand-max-per-tick require Phase 2 (scaffold_opt_steps < max_opt_steps)")
+    if args.phase2_seed_frac > 0.0 and all_skip_phase2:
+        raise ValueError("--phase2-seed-frac > 0 requires scaffold_opt_steps < max_opt_steps (Phase 2 must run)")
+    seed_well_range = parse_seed_well_range(args.seed_well_range)
+    args.seed_well_range = f"{seed_well_range[0]}:{seed_well_range[1]}" if seed_well_range is not None else ""
+    if seed_well_range is not None:
+        has_p2_seed = args.phase2_seed_frac > 0.0
+        has_p1_untargeted_seed = any(
+            arm_scaf_ovr.get(n, args.scaffold_opt_steps) > 0 and args.phase1_seed_frac > 0.0 and tw < 0
+            for n, tw in arm_specs
+        )
+        if not (has_p2_seed or has_p1_untargeted_seed):
+            raise ValueError(
+                "--seed-well-range has no active untargeted seeding phase "
+                "(set --phase2-seed-frac > 0 or use untargeted arms in Phase 1 with --phase1-seed-frac > 0)"
+            )
+    arm_lr_ovr = parse_arm_float_overrides(args.arm_lrs, arm_names, "--arm-lrs", 0.0)
+    if args.lr <= 0.0 or args.lr_min <= 0.0 or args.lr_min > args.lr:
+        raise ValueError("Require 0 < lr_min <= lr")
+    for aname, alr in arm_lr_ovr.items():
+        if args.lr_min > alr:
+            raise ValueError(f"--lr-min ({args.lr_min}) must be <= --arm-lrs[{aname}] ({alr})")
+    if args.eval_every_opt <= 0 or args.eval_games <= 0 or args.final_eval_games <= 0:
+        raise ValueError("eval_every_opt, eval_games, final_eval_games must be > 0")
+    if args.batch_size <= 0 or args.min_replay < args.batch_size or args.replay_capacity < args.min_replay:
+        raise ValueError("Require 0 < batch_size <= min_replay <= replay_capacity")
+    if args.replay_ratio <= 0.0:
+        raise ValueError(f"--replay-ratio must be > 0, got {args.replay_ratio}")
+    if args.weight_decay < 0.0 or args.grad_clip < 0.0:
+        raise ValueError(f"--weight-decay and --grad-clip must be >= 0, got {args.weight_decay}, {args.grad_clip}")
+    if args.min_tau <= 0.0 or args.max_tau < args.min_tau or args.boltz_top_k < 2:
+        raise ValueError("Invalid Boltzmann parameters")
+    if not (0.0 <= args.td_lambda <= 1.0) or args.regret_scale < 0.0 or not (0.0 <= args.ema_decay <= 1.0):
+        raise ValueError("Invalid TD/EMA parameters")
+    for sname in ("seed", "eval_seed", "final_eval_seed"):
+        sval = getattr(args, sname)
+        if sval < 0 or sval >= (1 << 63):
+            raise ValueError(f"--{sname.replace('_', '-')} must be in [0, 2^63), got {sval}")
+    if args.eval_seed == args.final_eval_seed:
+        raise ValueError("--eval-seed and --final-eval-seed must differ to prevent validation selection leakage")
+    if args.num_games <= 0 or args.num_bins < 16 or args.max_infer_batch <= 0 or args.ema_flush_min <= 0:
+        raise ValueError("Invalid batch/bin counts")
+    return arm_specs, init_ckpts
+
+
+def main() -> None:
+    parser = build_arg_parser()
+    args = parser.parse_args()
+    arm_specs, init_ckpts = validate_multi_args(args)
+
+    suite_dir = (tp.REPO_ROOT / args.out_dir / args.suite_name).resolve()
+    arm_names = {n for n, _ in arm_specs}
+    arm_scaffold_ovr = parse_arm_int_overrides(
+        args.arm_scaffold_steps, arm_names, "--arm-scaffold-steps", 0, args.max_opt_steps
+    )
+    arm_lr_ovr = parse_arm_float_overrides(args.arm_lrs, arm_names, "--arm-lrs", 0.0)
+
+    # Pre-validate overwrite collisions, seam checkpoint, init checkpoints, and start pool BEFORE deleting anything!
+    extra_inputs: list[tuple[str, Path]] = []
+    preloaded_pool: tuple[np.ndarray, np.ndarray, np.ndarray] | None = None
+    seam_path: Path | None = None
+    if args.start_pool_frac > 0.0:
+        pool_p = Path(args.start_pool_npz).expanduser().resolve()
+        extra_inputs.append(("--start-pool-npz", pool_p))
+    if str(args.seam_ckpt).strip():
+        seam_path = Path(str(args.seam_ckpt).strip()).expanduser().resolve()
+        extra_inputs.append(("--seam-ckpt", seam_path))
+    check_no_init_overwrite_collision(suite_dir, init_ckpts, bool(args.overwrite), extra_inputs)
+
+    device = torch.device("mps" if torch.backends.mps.is_available() else "cpu")
+    fe = tp.BoardFeatureExtractor().to(device)
+    seam_eval: tp.SeamPayoutEvaluator | None = None
+    seam_max_teq = 0.0
+    if seam_path is not None:
+        seam_eval = tp.SeamPayoutEvaluator(
+            seam_path, fe, device, max_batch=args.max_infer_batch, use_bf16=bool(args.bf16)
+        )
+        if seam_eval.input_speed != args.input_speed:
+            raise ValueError(
+                f"--seam-ckpt input_speed={seam_eval.input_speed!r} != --input-speed={args.input_speed!r}"
+            )
+        seam_eval.validate_caller_max_lines(args.max_lines)
+        seam_max_teq = seam_eval.seam_max_teq_in_units(tp.score_unit_for_level(args.start_level))
+
+    if args.start_pool_frac > 0.0:
+        preloaded_pool = load_and_validate_start_pool(pool_p, args.max_lines)
+    preloaded_init: dict[str, dict[str, Any]] = {}
+    for name, tw in arm_specs:
+        p_init = init_ckpts.get(name)
+        if p_init is not None:
+            ck = torch.load(p_init, map_location="cpu", weights_only=False)
+            validate_init_ckpt_payload(name, tw, p_init, ck, args, seam_max_teq=seam_max_teq)
+            preloaded_init[name] = ck
+
+    tp.check_or_clean_run_dir(
+        suite_dir, overwrite=bool(args.overwrite), extra_subdirs=[n for n, _ in arm_specs]
+    )
+    suite_dir.mkdir(parents=True, exist_ok=True)
+    lb_path = suite_dir / "leaderboard.jsonl"
+    tp.atomic_json_save(
+        {k: v for k, v in vars(args).items() if not k.startswith("_")},
+        suite_dir / "suite_config.json",
+    )
+
+    lib = tp.load_env_lib()
+
+    stop_signum = 0
+
+    def _handle_stop(signum: int, _frame: Any) -> None:
+        nonlocal stop_signum
+        stop_signum = signum
+        signal.signal(signum, signal.SIG_DFL)
+
+    signal.signal(signal.SIGINT, _handle_stop)
+    signal.signal(signal.SIGTERM, _handle_stop)
+
+    arms: list[ArmRunner] = []
+    t_start = time.time()
+    total_boards = 0
+    last_hb_t = time.time()
+
+    def _maybe_heartbeat(prefix: str = "progress") -> None:
+        nonlocal last_hb_t
+        now = time.time()
+        if now - last_hb_t < 60.0:
+            return
+        elapsed = now - t_start
+        opts_str = " ".join(f"{a.name}:{a.opt_steps:,}" for a in arms)
+        total_opt = sum(a.opt_steps for a in arms)
+        mem_str = ""
+        if device.type == "mps":
+            alloc_mb = torch.mps.current_allocated_memory() / (1024 * 1024)
+            drv_mb = torch.mps.driver_allocated_memory() / (1024 * 1024)
+            mem_str = f" mps={alloc_mb:.0f}/{drv_mb:.0f}MB"
+        clip_str = ""
+        tot_clip = sum(a.budget_clipped_samples for a in arms)
+        if tot_clip > 0.0:
+            clip_str = f" clipped={tot_clip:,.0f}"
+        tclip_lo = sum(a.pending.clip_low_count for a in arms)
+        tclip_hi = sum(a.pending.clip_high_count for a in arms)
+        tclip_str = f" tclip={tclip_lo}/{tclip_hi}" if (tclip_lo + tclip_hi) > 0 else ""
+        p2_str = ""
+        if args.search_mode != "1ply":
+            tot_tr = sum(a.ply2_trig_sum for a in arms)
+            tot_ac = max(1, sum(a.ply2_act_sum for a in arms))
+            p2_str = f" 2ply={100.0 * tot_tr / tot_ac:.1f}%"
+        aux_str = ""
+        tot_bep = sum(a.burst_tracker.burst_episodes_triggered for a in arms)
+        tot_bmv = sum(a.burst_tracker.burst_moves_total for a in arms)
+        tot_dc = sum(a.dead_cand_added for a in arms)
+        if tot_bep > 0 or tot_dc > 0:
+            aux_str = f" burst={tot_bep}ep/{tot_bmv}mv dead_c={tot_dc:,}"
+        print(
+            f"[{prefix} t={elapsed / 60.0:5.1f}m] opt=[{opts_str}] "
+            f"rate={total_boards / max(elapsed, 1e-6):,.0f} boards/s "
+            f"({total_opt / max(elapsed / 60.0, 1e-6):.0f} agg_opt/min){p2_str}{aux_str}{mem_str}{clip_str}{tclip_str}",
+            flush=True,
+        )
+        last_hb_t = now
+
+    try:
+        for idx, (name, tw) in enumerate(arm_specs):
+            arms.append(
+                ArmRunner(
+                    name, tw, idx, args, lib, fe, device, suite_dir,
+                    init_ckpt_path=init_ckpts.get(name),
+                    init_ckpt_data=preloaded_init.get(name),
+                    start_pool_data=preloaded_pool,
+                    seam_eval=seam_eval,
+                    scaffold_opt_steps_override=arm_scaffold_ovr.get(name),
+                    lr_override=arm_lr_ovr.get(name),
+                )
+            )
+        preloaded_init.clear()
+        preloaded_pool = None
+
+        # Warm up MPS shaders once
+        with torch.inference_mode():
+            dummy_r = np.zeros((256, tp.BOARD_ROWS), dtype=np.uint16)
+            dummy_l = np.zeros(256, dtype=np.int32)
+            dummy_lv = np.full(256, args.start_level, dtype=np.int32)
+            dummy_p = np.zeros(256, dtype=np.uint8)
+            dummy_d = np.full(256, tp.DAS_MAX_CHARGE, dtype=np.uint8) if arms[0].use_das else None
+            _ = tp.infer_values(
+                arms[0].model, fe, dummy_r, dummy_p, dummy_l, dummy_lv, args.max_lines, device, 256,
+                bool(args.bf16), value_mode=args.value_mode, rem_horizon=arms[0].rem_horizon,
+                stationary=bool(args.stationary), das_u8=dummy_d,
+            )
+            if device.type == "mps":
+                torch.mps.synchronize()
+
+        scaf_str = (
+            ",".join(f"{a.name}:{a.scaffold_opt_steps:,}" for a in arms)
+            if arm_scaffold_ovr
+            else f"{args.scaffold_opt_steps:,}"
+        )
+        print(
+            f"[multi_arm] suite={args.suite_name} arms={[f'{n}:c{w}' for n, w in arm_specs]} "
+            f"device={device} prec={'bf16' if (args.bf16 and device.type == 'mps') else 'fp32'} "
+            f"model=conv_row_{args.model_size} params={tp.count_params(arms[0].model):,} "
+            f"val={args.value_mode} search={args.search_mode} speed={args.input_speed} "
+            f"level={args.start_level}({'fixed' if args.fixed_level else 'prog'},base={args.base_lines}) "
+            f"{'stationary(uncapped)' if args.stationary else f'max_lines={args.max_lines} rem_h={arms[0].rem_horizon}'} "
+            f"hl=[{arms[0].model.head.v_min:.2f}, {arms[0].model.head.v_max:.2f}]x{args.num_bins} "
+            f"scaffold={scaf_str} max_opt={args.max_opt_steps:,}"
+            + (f" p2_seed={args.phase2_seed_frac:.2f}@H<={args.seed_max_h}" if args.phase2_seed_frac > 0.0 else "")
+            + (f" well_range={args.seed_well_range}" if args.seed_well_range.strip() else "")
+            + (f" seam={seam_eval.ckpt_path.parent.name}/{seam_eval.ckpt_path.name}" if seam_eval is not None else "")
+            + (f" pool={arms[0].start_pool_size:,}@{args.start_pool_frac:.2f}" if args.start_pool_frac > 0.0 else "")
+            + (
+                f" burst={args.burst_game_frac:.2f}(c{args.burst_clean_frac:.2f}/h{args.burst_height_frac:.2f},max={arms[0].burst_tracker.max_start})"
+                if args.burst_game_frac > 0.0
+                else ""
+            )
+            + (f" dead_c={args.dead_cand_max_per_tick}/tk" if args.dead_cand_max_per_tick > 0 else "")
+            + (" cross_regime=True" if args.allow_cross_regime_init else "")
+            + (f" wall_cap={args.max_wall_sec / 60.0:.1f}m" if args.max_wall_sec > 0.0 else ""),
+            flush=True,
+        )
+
+        # Initial step-0 baseline (never eligible for best.pt)
+        init_recs: list[dict[str, Any]] = []
+        for arm in arms:
+            if stop_signum != 0:
+                break
+            rec0 = arm.evaluate_and_checkpoint(
+                "init", time.time() - t_start, args.eval_games, args.eval_seed,
+                save_best=False, stop_check=lambda: stop_signum != 0,
+            )
+            if rec0 is None:
+                break
+            init_recs.append(rec0)
+        if stop_signum == 0 and len(init_recs) == len(arms):
+            if device.type == "mps":
+                torch.mps.empty_cache()
+            print_leaderboard("init", time.time() - t_start, init_recs, stationary=bool(args.stationary))
+            with lb_path.open("a", encoding="utf-8") as f:
+                f.write(
+                    json.dumps({"tag": "init", "wall_sec": round(time.time() - t_start, 1), "arms": init_recs})
+                    + "\n"
+                )
+
+        milestones_set = set(range(args.eval_every_opt, args.max_opt_steps + 1, args.eval_every_opt))
+        for arm in arms:
+            if arm.scaffold_opt_steps > 0:
+                milestones_set.add(arm.scaffold_opt_steps)
+        milestones_set.add(args.max_opt_steps)
+        milestones = sorted(milestones_set)
+
+        wall_capped = False
+        max_opt_skew = 64
+        for target_opt in milestones:
+            if stop_signum != 0:
+                break
+            # Check soft wall cap BEFORE starting a new milestone so post-eval overrun never
+            # triggers a redundant tick + duplicate evaluation.
+            if args.max_wall_sec > 0.0 and (time.time() - t_start) >= args.max_wall_sec:
+                wall_capped = True
+                print(
+                    f"[wall_cap] Reached {args.max_wall_sec / 60.0:.1f}m soft wall cap at milestone boundary "
+                    f"(opt={arms[0].opt_steps:,}); stopping cleanly.",
+                    flush=True,
+                )
+                break
+
+            while (stop_signum == 0) and any(arm.opt_steps < target_opt for arm in arms):
+                min_opt = min(a.opt_steps for a in arms)
+                for arm in arms:
+                    if stop_signum != 0:
+                        break
+                    if arm.opt_steps < target_opt and arm.opt_steps <= min_opt + max_opt_skew:
+                        total_boards += arm.step_tick(target_opt)
+
+                if args.max_wall_sec > 0.0 and (time.time() - t_start) >= args.max_wall_sec:
+                    wall_capped = True
+                    sync_opt = min(target_opt, max(a.opt_steps for a in arms))
+                    while (stop_signum == 0) and any(arm.opt_steps < sync_opt for arm in arms):
+                        for arm in arms:
+                            if stop_signum != 0:
+                                break
+                            if arm.opt_steps < sync_opt:
+                                total_boards += arm.step_tick(sync_opt)
+                        _maybe_heartbeat("wall_sync")
+                    if stop_signum == 0:
+                        print(
+                            f"[wall_cap] Reached {args.max_wall_sec / 60.0:.1f}m soft wall cap; "
+                            f"synced all arms to opt={sync_opt:,}",
+                            flush=True,
+                        )
+                    break
+
+                _maybe_heartbeat("progress")
+
+            if stop_signum != 0:
+                break
+
+            tag = f"wall_opt{arms[0].opt_steps}" if wall_capped else f"opt{target_opt}"
+            recs: list[dict[str, Any]] = []
+            for arm in arms:
+                if stop_signum != 0:
+                    break
+                rec = arm.evaluate_and_checkpoint(
+                    tag, time.time() - t_start, args.eval_games, args.eval_seed,
+                    stop_check=lambda: stop_signum != 0,
+                )
+                if rec is None:
+                    break
+                recs.append(rec)
+            if stop_signum != 0 or len(recs) != len(arms):
+                break
+            if device.type == "mps":
+                torch.mps.empty_cache()
+            print_leaderboard(tag, time.time() - t_start, recs, stationary=bool(args.stationary))
+            with lb_path.open("a", encoding="utf-8") as f:
+                f.write(
+                    json.dumps({"tag": tag, "wall_sec": round(time.time() - t_start, 1), "arms": recs})
+                    + "\n"
+                )
+            if wall_capped:
+                break
+
+        if stop_signum != 0:
+            print(
+                f"[multi_arm] Interrupted (signal {stop_signum}) — saving latest.pt for all arms...",
+                flush=True,
+            )
+            for arm in arms:
+                arm.save_latest_only()
+        elif not args.skip_final_shootout:
+            # Final milestone already persisted latest.pt/best*.pt with full eval metadata;
+            # never overwrite latest.pt if interrupted during the final shootout.
+            run_final_paired_shootout(arms, args, suite_dir, stop_check=lambda: stop_signum != 0)
+    finally:
+        for arm in arms:
+            arm.close()
+
+    if stop_signum != 0:
+        raise SystemExit(128 + stop_signum)
+    print(f"[multi_arm] Done in {(time.time() - t_start) / 60.0:.1f}m -> {suite_dir}", flush=True)
+
+
+if __name__ == "__main__":
+    main()

@@ -196,35 +196,37 @@ inline bool parseDebugPipe(const std::string &pipeStr, ParsedDebugPipe &out,
   const std::string &linesStr = fields[off + 1];
   const std::string &curPieceStr = fields[off + 2];
   const std::string &timelineStr = fields[off + 4];
-  const std::string &playoutLengthStr = fields[off + 6];
+  const std::string &depthStr = fields[off + 5];
+  const std::string &breadthsStr = fields[off + 6];
+  const std::string &timeBudgetStr = fields[off + 7];
   const std::string &aggroStr = fields[off + 8];
   const std::string &dasStr = fields[off + 9];
 
-  if (!isPlainInt(levelStr)) {
+  int level = 0;
+  if (!parseStrictInt(levelStr, level)) {
     errorOut = "Error: invalid level value: " + levelStr;
     return false;
   }
-  int level = std::atoi(levelStr.c_str());
   if (level < 18) {
     errorOut = "Error: unsupported level (minimum 18): " + levelStr;
     return false;
   }
 
-  if (!isPlainInt(linesStr)) {
+  int lines = 0;
+  if (!parseStrictInt(linesStr, lines)) {
     errorOut = "Error: invalid lines value: " + linesStr;
     return false;
   }
-  int lines = std::atoi(linesStr.c_str());
   if (lines < 0) {
     errorOut = "Error: invalid line count: " + linesStr;
     return false;
   }
 
-  if (!isPlainInt(curPieceStr)) {
+  int curIdx = 0;
+  if (!parseStrictInt(curPieceStr, curIdx)) {
     errorOut = "Error: invalid currentPiece value: " + curPieceStr;
     return false;
   }
-  int curIdx = std::atoi(curPieceStr.c_str());
   if (curIdx < 0 || curIdx > 6) {
     errorOut = "Error: unknown current piece: " + curPieceStr;
     return false;
@@ -237,15 +239,33 @@ inline bool parseDebugPipe(const std::string &pipeStr, ParsedDebugPipe &out,
     return false;
   }
 
-  if (!isPlainInt(playoutLengthStr)) {
-    errorOut = "Error: invalid playoutLength value: " + playoutLengthStr;
+  int expectimaxDepth = 0;
+  if (!parseStrictInt(depthStr, expectimaxDepth)) {
+    errorOut = "Error: invalid expectimaxDepth value: " + depthStr;
     return false;
   }
-  int playoutLength = std::atoi(playoutLengthStr.c_str());
-  if (playoutLength < 0 || playoutLength > 20) {
-    errorOut = "Error: invalid playout length (0-20): " + playoutLengthStr;
+  if (expectimaxDepth < 0 || expectimaxDepth > MAX_EXPECTIMAX_DEPTH) {
+    errorOut = "Error: invalid expectimaxDepth (expected 0-"
+               + std::to_string(MAX_EXPECTIMAX_DEPTH)
+               + "): "
+               + depthStr;
     return false;
   }
+  int stageBreadths[MAX_EXPECTIMAX_DEPTH] = {};
+  int numStageBreadths = 0;
+  if (!parseStageBreadthsField(breadthsStr, expectimaxDepth, stageBreadths, numStageBreadths,
+                               errorOut)) {
+    return false;
+  }
+  bool hasTimeBudget = false;
+  int timeBudgetMs = 0;
+  if (!parseTimeBudgetField(timeBudgetStr, expectimaxDepth, hasTimeBudget, timeBudgetMs,
+                            errorOut)) {
+    return false;
+  }
+  const LineoutPlayoutParams lo =
+      lineoutParamsForSearch(expectimaxDepth, stageBreadths, numStageBreadths, hasTimeBudget);
+  const int playoutLength = lo.playoutLength;
 
   AggressionLevel aggro = SAFE;
   if (aggroStr == "safe") {
@@ -259,11 +279,11 @@ inline bool parseDebugPipe(const std::string &pipeStr, ParsedDebugPipe &out,
     return false;
   }
 
-  if (!isPlainInt(dasStr)) {
+  int dasCharge = -1;
+  if (!parseStrictInt(dasStr, dasCharge)) {
     errorOut = "Error: invalid dasCharge value: " + dasStr;
     return false;
   }
-  int dasCharge = std::atoi(dasStr.c_str());
   if (dasCharge < -1 || dasCharge > 16) {
     errorOut = "Error: illegal DAS charge (expected -1 or 0-16): " + dasStr;
     return false;
@@ -414,7 +434,8 @@ inline std::string runDebugGroundTruth(const std::string &enginePipe,
 
   const FirstMoveSearchResult allFirstMoves = buildFirstMoveBranches(
       req.gameState, req.curPiece, useDas ? req.dasCharge : -1,
-      useDas ? req.inputFrameTimeline.c_str() : contextTimeline, &evalContext);
+      useDas ? req.inputFrameTimeline.c_str() : contextTimeline, &evalContext, contexts,
+      /* hasNextBox= */ !noNextBox, /* forceLegacyFastEval= */ true);
 
   struct ReachableInfo {
     std::string key;
@@ -465,7 +486,9 @@ inline std::string runDebugGroundTruth(const std::string &enginePipe,
   // Build a filtered FirstMoveSearchResult containing only the requested reachable branches.
   FirstMoveSearchResult filteredFirstMoves;
   filteredFirstMoves.useDas = allFirstMoves.useDas;
+  filteredFirstMoves.useLegacyFastEval = allFirstMoves.useLegacyFastEval;
   filteredFirstMoves.firstPiece = allFirstMoves.firstPiece;
+  filteredFirstMoves.rootState = allFirstMoves.rootState;
 
   std::vector<CandidateGtResult> results(evalKeys.size());
   std::unordered_map<std::string, size_t> keyToResultIdx;

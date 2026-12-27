@@ -10,16 +10,30 @@ table lives in [TESTING.md](../TESTING.md); the game-level DAS mechanics
 
 ```
 [board1 (200 chars 0/1)] | [optional board2] | level | lines | currentPieceIdx |
-nextPieceIdx | inputFrameTimeline | playoutCount | playoutLength | pruningBreadth |
+nextPieceIdx | inputFrameTimeline | expectimaxDepth | stageBreadths | timeBudgetMs |
 aggressionLevel | dasCharge |
 ```
 
-- Every non-board field is **mandatory and strictly validated** by the C++ parser
+- Every non-board pipe slot is **strictly validated** by the C++ parser
   (`main.cpp`) — see [TESTING.md](../TESTING.md) for the full contract.
-  `secondBoard` is the one genuinely optional field (per request type).
-- `PRECOMPUTE` and `PRECOMPUTE_BACKUP` append a mandatory 12th field,
-  `reactionTime` (`0..60` frames), after `dasCharge` (with `nextPiece = -1`,
-  since precompute searches all seven next pieces).
+  `secondBoard` is optional (per request type), and `stageBreadths` /
+  `timeBudgetMs` are optional empty-capable slots (`""` = defaults / fixed-depth
+  mode).
+- `expectimaxDepth`: mandatory integer `0..4` (`0` = Stage-0 `leafValue_1` only;
+  `1..4` = exact deduplicated expectimax depth; `LINEOUT` maps `0..4` to legacy
+  playout tiers).
+- `stageBreadths`: optional (`""` = calibrated defaults `[12, 4, 2, 2]` on 1T or
+  `[12, 6, 3, 2]` on 7T). When provided (e.g. `12x4x2` on wire, `[12, 4, 2]` in
+  JS), must be non-increasing positive integers within per-stage caps
+  `{64, 16, 8, 4}` whose length equals `expectimaxDepth` (must be empty when
+  `expectimaxDepth == 0`).
+- `timeBudgetMs`: optional (`""` = fixed depth). When provided, must be a
+  positive integer (`1..600000`, never `0`) with `expectimaxDepth >= 1`,
+  enabling iterative-deepening deadline mode capped at `expectimaxDepth` (and
+  timed tournament mode in `LINEOUT` lookups/precompute).
+- `PRECOMPUTE`, `PRECOMPUTE_BACKUP`, and `PRECOMPUTE_JSON` append a mandatory
+  12th field, `reactionTime` (`0..60` frames), after `dasCharge` (with
+  `nextPiece = -1`, since precompute searches all seven next pieces).
 - `dasCharge`: `-1` = tap mode, `0..16` = the player is holding DAS with that
   much charge.
 - The **real** input frame timeline is always sent. The C++ side derives its own
@@ -34,7 +48,7 @@ aggressionLevel | dasCharge |
 ## C++ live game server surface
 
 `src/backend/live_game_server.cpp` — standalone zero-dependency HTTP
-server serving the live precompute and A/B test endpoints over native sockets
+server serving the live precompute and debug endpoints over native sockets
 (POSIX and Winsock2; see the file's header comment for build commands and
 design details). Default port `3000`, overridable via `argv[1]` or the `PORT`
 env var (the verification script `live_server_check` uses port `3101`).
@@ -58,18 +72,6 @@ Routes:
   async `/precompute` job is currently running (avoids oversubscribing two
   concurrent 7-thread precomputes); `400` if `p` is absent; `500` on `|`
   delimiter, validation rejection, or engine exception.
-- `GET /get-move-ab-test?p=<pipe>` → `200` + synchronous JSON A/B move
-  comparison between main weights and test weights, formatted via
-  `fullMoveSearch`:
-  - Agree: `["agree", "<formatted>", {"explanationMain":"..."}]`
-  - Disagree: `["disagree", "<mainFormatted>", "<testFormatted>", {"explanationMain":"...", "explanationTest":"..."}]`
-  - Each `<formatted>` string has the shape
-    `rot,x,y|inputSequence|boardAfter|level|lines|dasCharge`, or `"none"` if no
-    legal move exists (topped-out board).
-  - Accepts either the 11-field standard comma-delimited pipe or the 12-field
-    precompute shape (an optional trailing `reactionTime` field is ignored).
-  - Returns `400` if `p` is absent, and `500` on `|` delimiter, validation
-    rejection, or engine exception.
 - `GET /debug-precompute?p=<pipe>` → `200` + synchronous JSON phantom collapse
   breakdown (ranked phantoms, per-next-piece `rawLockValue` / `dasPenalty` /
   `inputCost` / `totalValue`, reachable adjustments, and exact `response`
@@ -86,18 +88,19 @@ Routes:
   synchronous JSON round-by-round tournament funnel trace (`R1`/`Cut1`/`R2`/
   `Cut2`/`R3` sample counts, timings, per-candidate ranks & published LCBs, and
   per-continuation `samples`/`rawMean`/`se`/`lcbScore`/`deathPct`) for one next
-  piece or 1-ply NNB mode (`next=NNB` or `-1`); requires tournament mode
-  (`pruningBreadth == -1` or `-2`); `503` `Busy` while an async `/precompute`
-  job is running; `400` on missing `p`/`next`; `500` on `|` delimiter, pipe
-  error, or non-tournament `pruningBreadth`.
+  piece or 1-ply NNB mode (`next=NNB` or `-1`); requires `timeBudgetMs` to be
+  set; `503` `Busy` while an async `/precompute` job is running; `400` on
+  missing `p`/`next`; `500` on `|` delimiter, pipe error, or missing
+  `timeBudgetMs`.
 - `GET /debug-playout-compare?p=<pipe>&next=<0..6|I..Z|NNB|-1>&a=<spec>&b=<spec>[&n=500][&first=<0..6|I..Z>]`
   → `200` + synchronous JSON paired playout decomposition between two
   `(firstKey;secondKey)` pairs in 2-ply mode, or two ply-1 `firstKey` placements
   in 1-ply NNB mode (`next=NNB` or `-1`, with optional `first=` to restrict to
   canonical sequences starting with a specific piece; returned `playoutCount` may
   be smaller than `requestedPlayoutCount` if fewer matching rows exist in the
-  canonical batch), across `n` canonical sequences (if the pipe's `playoutLength`
-  is `0`, defaults to depth `8`; returns `sideA`/`sideB`, additive leaf-eval
+  canonical batch), across `n` canonical sequences (derives the legacy playout
+  depth from `expectimaxDepth`; if `0`, defaults to depth `8`; returns
+  `sideA`/`sideB`, additive leaf-eval
   factor deltas, quantiles, survival & behavioral stats, depth curve, and up to
   4 curated ply-by-ply traces; `503` `Busy` while an async `/precompute` job is
   running; `400` on missing/invalid params; `500` on pipe error or unreachable
@@ -107,8 +110,8 @@ The comma-delimited URL contract: the `p` parameter is the request string
 delimited by `,` so queries are valid unencoded in browsers and match the
 server's `[compute] backup=<ms> full=<ms> input=<query>` replay logs (raw `,`
 is preferred; percent-encoded `%2C` is also accepted and decoded, while `|` is
-rejected with `500` — synchronously on `/precompute-sync` and
-`/get-move-ab-test`, and via `/async-result` on async `/precompute`). Internally
+rejected with `500` — synchronously on `/precompute-sync` and via `/async-result`
+on async `/precompute`). Internally
 `live_game_server.cpp` translates `,` to `|` and delegates to `mainProcess`'s
 strict field validation in `main.cpp`. Non-GET or malformed requests return
 `400`, header reads timing out return `408`, and unknown paths return `200`
@@ -161,20 +164,18 @@ for `PRECOMPUTE`, or serialized as JSON for `GET_LOCK_VALUE_LOOKUP_DAS`).
   `adjustmentInputCost` (symmetric frame-by-frame deviation from the phantom's
   post-reaction default move plus tuck/spin cost); for a phantom without
   adjustments, it uses the initial placement's tuck cost.
-- **Tournament mode** (`pruningBreadth = -1` for fixed playout count,
-  `pruningBreadth = -2` for millisecond wall-clock budget):
-  `getLockValueLookupTournament` receives the same charges and threads them
-  through its `searchDepth2` pair enumeration; the tournament rounds/playouts
-  themselves stay tap-based. The eval-only bucket maps are identical between
-  tournament and legacy paths; only the deep map differs (tournament publishes
-  conservative lower-confidence-bound scores).
+- **Timed deadline mode** (`timeBudgetMs` set to a positive integer in ms):
+  In `STANDARD`/`DIG`, expectimax self-times each completed stage and stops
+  cleanly before launching a stage that would overrun `timeBudgetMs`, capped at
+  `expectimaxDepth`. In `LINEOUT`, `getLockValueLookupTournament` runs timed
+  legacy playouts within `timeBudgetMs`. The eval-only DAS penalty bucket maps
+  are identical between fixed-depth and timed modes.
 
 ## Where DAS is modeled exactly vs approximated
 
 - **Exact**: `full_move_search.cpp` — the full move search used for both spawn
-  and mid-air adjustment searches in `precompute.cpp`, for `GET_MOVE_AB_TEST`
-  formatting, and for both pieces of `GET_LOCK_VALUE_LOOKUP_DAS`'s 2-ply
-  searches (per-goal frame simulation, midair dedup, fall phase with wall
+  and mid-air adjustment searches in `precompute.cpp` and for both pieces of
+  `GET_LOCK_VALUE_LOOKUP_DAS`'s 2-ply searches (per-goal frame simulation, midair dedup, fall phase with wall
   charges, reaction-time `adjTimeSimState` capture, and depth-1 tuck/spin DFS).
 - **Approximated**: `PieceRangeContext`, eval, and playouts simulate future
   pieces as tappers on the **DAS-equivalent timeline**

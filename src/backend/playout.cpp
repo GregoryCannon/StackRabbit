@@ -96,16 +96,6 @@ float playSequence(GameState gameState, const PieceRangeContext pieceRangeContex
     // (Special case: if an agent that is too low-Hz to seriously play on killscreen transitions
     // into killscreen, the playout stops early and we do the final eval.
     if (i == playoutLength - 1 || reachedKillscreenLineout) {
-      if (SHOULD_PLAY_PERFECT) {
-        float eval = evalForPerfectPlay(gameState, nextState, bestMove, evalContext);
-        if (trackPlayouts) {
-          newPlayoutData.totalScore = totalReward + eval;
-          copyBoard(nextState.board, newPlayoutData.resultingBoard);
-          insertIntoList(newPlayoutData, playoutDataList);
-        }
-        return eval;
-      }
-
       // Override the current aiMode such that the end of a playout is always compared fairly
       // against other playouts using the root search's mode.
       EvalContext contextRaw = *evalContext;
@@ -138,23 +128,17 @@ float playSequence(GameState gameState, const PieceRangeContext pieceRangeContex
     int oldLines = gameState.lines;
     gameState = nextState;
 
-    if (SHOULD_PLAY_PERFECT) {
-      if ((gameState.lines - oldLines) % 4 != 0) {
-        return 0; // 0% chance of continuing perfect
-      }
-    } else {
-      // Score intermediate line clears with the root search's weights so plies 1-2, intermediate
-      // playout plies, the leaf ply, and terminal guaranteedBurns all price burns consistently.
-      FastEvalWeights rewardWeights =
-          getWeights(originalAiMode, /* useTestWeights= */ false, aggressionLevel);
-      int shouldRewardClears = (originalAiMode == LINEOUT);
-      totalReward += getLineClearFactor(gameState.lines - oldLines, rewardWeights,
-                                        shouldRewardClears, oldLines, evalContext->lineoutAt29);
-      if (PLAYOUT_LOGGING_ENABLED) {
-        printBoard(gameState.board);
-        printf("Best placement: %c %d, %d\n\n", bestMove.piece->id, bestMove.rotationIndex,
-               bestMove.x - SPAWN_X);
-      }
+    // Score intermediate line clears with the root search's weights so plies 1-2, intermediate
+    // playout plies, the leaf ply, and terminal guaranteedBurns all price burns consistently.
+    FastEvalWeights rewardWeights =
+        getWeights(originalAiMode, /* useTestWeights= */ false, aggressionLevel);
+    int shouldRewardClears = (originalAiMode == LINEOUT);
+    totalReward += getLineClearFactor(gameState.lines - oldLines, rewardWeights, shouldRewardClears,
+                                      oldLines, evalContext->lineoutAt29);
+    if (PLAYOUT_LOGGING_ENABLED) {
+      printBoard(gameState.board);
+      printf("Best placement: %c %d, %d\n\n", bestMove.piece->id, bestMove.rotationIndex,
+             bestMove.x - SPAWN_X);
     }
   }
   return -1; // Doesn't reach here, always returns from i == 9 case

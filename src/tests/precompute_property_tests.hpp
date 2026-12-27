@@ -64,8 +64,9 @@ static std::vector<std::string> splitPrecomputeByChar(const std::string &str, ch
 }
 
 static std::string makePrecomputePipe(const std::string &board, int level, int lines, int curPiece,
-                                      const std::string &timeline, int playoutCount,
-                                      int playoutLength, int pruningBreadth, int dasCharge,
+                                      const std::string &timeline, int expectimaxDepth,
+                                      const std::string &stageBreadths,
+                                      const std::string &timeBudgetMs, int dasCharge,
                                       int reactionTime) {
   return InputBuilder()
              .withBoard1(board)
@@ -74,9 +75,9 @@ static std::string makePrecomputePipe(const std::string &board, int level, int l
              .withCurPiece(curPiece)
              .withNextPiece(-1)
              .withTimeline(timeline)
-             .withPlayoutCount(playoutCount)
-             .withPlayoutLength(playoutLength)
-             .withPruningBreadth(pruningBreadth)
+             .withExpectimaxDepth(expectimaxDepth)
+             .withStageBreadths(stageBreadths)
+             .withTimeBudgetMsRaw(timeBudgetMs)
              .withAggression("safe")
              .withDasCharge(dasCharge)
              .build()
@@ -140,7 +141,31 @@ static PreparedFixture prepareFixtureFromPipe(const std::string &pipe) {
   gameState.numPartialHoles = holes2.second;
 
   const int curPieceIdx = atoi(fields[3].c_str());
+  const int expectimaxDepth = atoi(fields[6].c_str());
+  int stageBreadths[4] = {};
+  int numStageBreadths = 0;
+  bool hasTimeBudget = false;
+  int timeBudgetMs = 0;
+  std::string parseErr;
+  REQUIRE(parseStageBreadthsField(fields[7], expectimaxDepth, stageBreadths, numStageBreadths,
+                                  parseErr));
+  REQUIRE(parseTimeBudgetField(fields[8], expectimaxDepth, hasTimeBudget, timeBudgetMs, parseErr));
   const int reactionTime = atoi(fields[11].c_str());
+
+  const bool leafMode = useLeafValueMode(&evalContext);
+  const LineoutPlayoutParams lo =
+      lineoutParamsForSearch(expectimaxDepth, stageBreadths, numStageBreadths, hasTimeBudget);
+  const int searchDepthArg = leafMode ? expectimaxDepth : lo.playoutLength;
+  const int legacyPlayoutCount = leafMode ? 0 : lo.playoutCount;
+  const int legacyBreadth =
+      leafMode ? (numStageBreadths > 0 ? stageBreadths[0] : 12) : lo.pruningBreadth;
+  SearchBudget budget =
+      hasTimeBudget
+          ? SearchBudget::fromDeadline(timeBudgetMs, std::chrono::steady_clock::now()
+                                                         + std::chrono::milliseconds(timeBudgetMs))
+          : (leafMode ? SearchBudget::fromFixedDepth(stageBreadths, numStageBreadths)
+                      : SearchBudget::fromPlayoutCount(legacyBreadth, legacyPlayoutCount));
+  budget.setStageBreadths(stageBreadths, numStageBreadths);
 
   PreparedFixture prepared;
   prepared.boardStr = fields[0];
@@ -151,8 +176,8 @@ static PreparedFixture prepareFixtureFromPipe(const std::string &pipe) {
   prepared.curPieceIdx = curPieceIdx;
   prepared.state =
       preparePrecomputeState(gameState, &PIECE_LIST[curPieceIdx], fields[5].c_str(), dasCharge,
-                             reactionTime, atoi(fields[8].c_str()), atoi(fields[6].c_str()),
-                             atoi(fields[7].c_str()), &evalContext, pieceRangeContextLookup);
+                             reactionTime, legacyBreadth, legacyPlayoutCount, searchDepthArg,
+                             &evalContext, pieceRangeContextLookup, &budget);
   return prepared;
 }
 
@@ -188,6 +213,7 @@ static double recomputedDasPenalty(bool useDas, int dasChargeAfter, const std::s
 
 static std::vector<double> recomputedPhantomTotals(const PrecomputeState &state,
                                                    const Piece *curPiece) {
+  const double inputScale = state.useTeqUnits ? TEQ_INPUT_COST_SCALE : 1.0;
   std::vector<double> totals;
   for (const PrecomputePhantom &phantom : state.phantoms) {
     double totalValue = 0;
@@ -200,7 +226,7 @@ static std::vector<double> recomputedPhantomTotals(const PrecomputeState &state,
             map.find(key) == map.end() ? std::numeric_limits<double>::quiet_NaN() : map.at(key);
         const double value =
             lock
-            + inputCostX10ForChar(phantom.initial.tuckInput) / 10.0
+            + (inputCostX10ForChar(phantom.initial.tuckInput) / 10.0) * inputScale
             + recomputedDasPenalty(state.useDAS, phantom.initial.dasChargeAfter, key,
                                    state.partialPenalties[i], state.minPenalties[i]);
         const double term = value * pieceProbability(curPiece, &PIECE_LIST[i]);
@@ -216,7 +242,7 @@ static std::vector<double> recomputedPhantomTotals(const PrecomputeState &state,
           }
           const double value =
               state.lockValues[i].at(key)
-              + adjustmentInputCost(adjustment, phantom, state.reactionTime)
+              + adjustmentInputCost(adjustment, phantom, state.reactionTime) * inputScale
               + recomputedDasPenalty(state.useDAS, adjustment.dasChargeAfter, key,
                                      state.partialPenalties[i], state.minPenalties[i]);
           // equal value keeps the later adjustment, mirroring the collapse
@@ -306,37 +332,37 @@ TEST_CASE("precompute pipeline invariants hold across all structural regimes") {
   };
 
   const std::vector<PrecomputePropertyCase> cases = {
-      // 1. Tap mode with reaction time > 0 and production-shaped playouts.
+      // 1. Tap mode with reaction time > 0 and production-shaped depth.
       {"tap_rt8_production", EXPECT_TAP_RT_POS_CONTENT,
-       makePrecomputePipe(makeWellBoard(4, 4, 9), 18, 0, IDX_T, "X.....", 49, 2, 20,
+       makePrecomputePipe(makeWellBoard(4, 4, 9), 18, 0, IDX_T, "X.....", 2, "", "",
                           /* dasCharge= */ -1, /* reactionTime= */ 8)},
-      // 2. DAS mode with reaction time > 0 and production-shaped playouts.
+      // 2. DAS mode with reaction time > 0 and production-shaped depth.
       {"das_rt8_production", EXPECT_DAS_RT_POS_CONTENT,
-       makePrecomputePipe(makeWellBoard(4, 4, 9), 18, 0, IDX_L, "X.....", 49, 2, 20,
+       makePrecomputePipe(makeWellBoard(4, 4, 9), 18, 0, IDX_L, "X.....", 2, "", "",
                           /* dasCharge= */ 10, /* reactionTime= */ 8)},
       // 3. Zero reaction time ("Default:N/A (0 reaction time)").
       {"reaction_time_zero", EXPECT_ZERO_RT,
-       makePrecomputePipe(makeEmptyBoard(), 18, 0, IDX_I, "X.....", 0, 0, 20,
+       makePrecomputePipe(makeEmptyBoard(), 18, 0, IDX_I, "X.....", 0, "", "",
                           /* dasCharge= */ -1, /* reactionTime= */ 0)},
       // 4. Per-piece "continue" fallback: 16-high well board locks at frame 9
       //    (< reactionTime=12), while the full sequence (with lock/ARE frames) extends past
       //    reactionTime=12.
       {"per_piece_continue_fallback", EXPECT_PER_PIECE_CONTINUE,
-       makePrecomputePipe(makeWellBoard(16, 16, 9), 18, 0, IDX_O, "X.....", 0, 0, 20,
+       makePrecomputePipe(makeWellBoard(16, 16, 9), 18, 0, IDX_O, "X.....", 0, "", "",
                           /* dasCharge= */ -1, /* reactionTime= */ 12)},
       // 5. Per-piece "none" fallback: same 16-high well board locks before reactionTime=30
       //    and the full sequence (27 frames) does not extend past reactionTime=30.
       {"per_piece_none_fallback", EXPECT_PER_PIECE_NONE,
-       makePrecomputePipe(makeWellBoard(16, 16, 9), 18, 0, IDX_O, "X.....", 0, 0, 20,
+       makePrecomputePipe(makeWellBoard(16, 16, 9), 18, 0, IDX_O, "X.....", 0, "", "",
                           /* dasCharge= */ -1, /* reactionTime= */ 30)},
       // 6. Whole-response "none": topped-out right-well board with no legal O placement.
       {"whole_response_none", EXPECT_WHOLE_RESPONSE_NONE,
-       makePrecomputePipe(makeWellBoard(20, 20, 9), 18, 0, IDX_O, "X.....", 0, 0, 20,
+       makePrecomputePipe(makeWellBoard(20, 20, 9), 18, 0, IDX_O, "X.....", 0, "", "",
                           /* dasCharge= */ -1, /* reactionTime= */ 8)},
       // 7. Level transition: clearing the 4-deep right well at lines=129 advances level 18 -> 19.
       //    Relies on the evaluator taking the available Tetris clear for at least one next piece.
       {"level_transition_18_to_19", EXPECT_LEVEL_TRANSITION,
-       makePrecomputePipe(makeWellBoard(4, 4, 9), 18, 129, IDX_I, "X.....", 0, 0, 20,
+       makePrecomputePipe(makeWellBoard(4, 4, 9), 18, 129, IDX_I, "X.....", 0, "", "",
                           /* dasCharge= */ 15, /* reactionTime= */ 8)},
   };
 
@@ -446,9 +472,10 @@ TEST_CASE("precompute pipeline invariants hold across all structural regimes") {
         if (prepared.state.lockValues[i - 1].find(key) == prepared.state.lockValues[i - 1].end()) {
           continue;
         }
+        const double inputScale = prepared.state.useTeqUnits ? TEQ_INPUT_COST_SCALE : 1.0;
         const double value =
             prepared.state.lockValues[i - 1].at(key)
-            + adjustmentInputCost(adjustment, winningPhantom, prepared.reactionTime)
+            + adjustmentInputCost(adjustment, winningPhantom, prepared.reactionTime) * inputScale
             + recomputedDasPenalty(prepared.state.useDAS, adjustment.dasChargeAfter, key,
                                    prepared.state.partialPenalties[i - 1],
                                    prepared.state.minPenalties[i - 1]);
@@ -525,8 +552,8 @@ TEST_CASE("precompute uses next-box-independent lock lookup when all phantoms lo
   // against getLockValueLookupNoNextBoxWithFirstMoves (proving 1-ply semantics, not just
   // identical copies across the 7 slots).
   auto directNnbLockValues = [](const std::string &boardStr, int level, int lines, int curPieceIdx,
-                                const std::string &timeline, int playoutCount, int playoutLength,
-                                int pruningBreadth, int dasCharge) {
+                                const std::string &timeline, int expectimaxDepth,
+                                const std::string &stageBreadthsStr, int dasCharge) {
     GameState gs = {};
     encodeBoard(boardStr.c_str(), gs.board);
     gs.level = level;
@@ -555,29 +582,37 @@ TEST_CASE("precompute uses next-box-independent lock lookup when all phantoms lo
     gs.numTrueHoles = h2.first;
     gs.numPartialHoles = h2.second;
 
-    const FirstMoveSearchResult firstMoves =
-        buildFirstMoveBranches(gs, &PIECE_LIST[curPieceIdx], dasCharge,
-                               dasCharge >= 0 ? timeline.c_str() : ctxTimeline, &evalCtx);
+    int sb[4] = {};
+    int nsb = 0;
+    std::string err;
+    REQUIRE(parseStageBreadthsField(stageBreadthsStr, expectimaxDepth, sb, nsb, err));
+    SearchBudget budget =
+        SearchBudget::fromPlayoutCount(nsb > 0 ? sb[0] : 12, expectimaxDepth > 0 ? 1 : 0);
+    budget.setStageBreadths(sb, nsb);
+
+    const FirstMoveSearchResult firstMoves = buildFirstMoveBranches(
+        gs, &PIECE_LIST[curPieceIdx], dasCharge, dasCharge >= 0 ? timeline.c_str() : ctxTimeline,
+        &evalCtx, contexts, /* hasNextBox= */ false);
     const std::unordered_map<std::string, float> raw = getLockValueLookupNoNextBoxWithFirstMoves(
-        firstMoves, pruningBreadth, playoutCount, playoutLength, &evalCtx, contexts);
+        firstMoves, nsb > 0 ? sb[0] : 12, expectimaxDepth > 0 ? 1 : 0, expectimaxDepth, &evalCtx,
+        contexts, &budget);
     PrecomputeValueMap rounded;
+    const bool useTeq = useLeafValueMode(&evalCtx);
     for (const auto &entry : raw) {
-      char buf[32];
-      snprintf(buf, sizeof(buf), "%.2f", static_cast<double>(entry.second));
-      rounded[entry.first] = strtod(buf, NULL);
+      rounded[entry.first] = roundForConsumer(entry.second, useTeq);
     }
     return rounded;
   };
 
   SUBCASE("standard precompute with mid-air adjustments stays on 2-ply path") {
     const std::string rt8Pipe = makePrecomputePipe(makeWellBoard(4, 4, 9), 18, 0, IDX_T, "X.....",
-                                                   0, 0, 20, /* dasCharge= */ -1,
+                                                   0, "", "", /* dasCharge= */ -1,
                                                    /* reactionTime= */ 8);
     const PreparedFixture rt8 = prepareFixtureFromPipe(rt8Pipe);
     CHECK_FALSE(rt8.state.usedNoNextBoxPath);
 
-    const std::string rt0Pipe = makePrecomputePipe(makeEmptyBoard(), 18, 0, IDX_I, "X.....", 0, 0,
-                                                   20, /* dasCharge= */ -1, /* reactionTime= */ 0);
+    const std::string rt0Pipe = makePrecomputePipe(makeEmptyBoard(), 18, 0, IDX_I, "X.....", 0, "",
+                                                   "", /* dasCharge= */ -1, /* reactionTime= */ 0);
     const PreparedFixture rt0 = prepareFixtureFromPipe(rt0Pipe);
     CHECK_FALSE(rt0.state.usedNoNextBoxPath);
 
@@ -591,7 +626,7 @@ TEST_CASE("precompute uses next-box-independent lock lookup when all phantoms lo
       }
     }
     const std::string mixedPipe =
-        makePrecomputePipe(steppedBoard, 18, 0, IDX_O, "X.....", 0, 0, 20, /* dasCharge= */ -1,
+        makePrecomputePipe(steppedBoard, 18, 0, IDX_O, "X.....", 0, "", "", /* dasCharge= */ -1,
                            /* reactionTime= */ 16);
     const PreparedFixture mixed = prepareFixtureFromPipe(mixedPipe);
     bool sawLockedEarly = false;
@@ -608,63 +643,64 @@ TEST_CASE("precompute uses next-box-independent lock lookup when all phantoms lo
     CHECK_FALSE(mixed.state.usedNoNextBoxPath);
   }
 
-  SUBCASE("tap mode runs single 1-ply lookup across eval-only, legacy, and tournament") {
+  SUBCASE("tap mode runs single 1-ply lookup across eval-only, fixed depth, custom breadths, and "
+          "timed") {
     const std::string board = makeWellBoard(4, 4, 9);
 
-    // Eval-only NNB (0 playouts).
+    // Eval-only NNB (depth 0).
     const std::string evalOnlyPipe =
-        makePrecomputePipe(board, 18, 0, IDX_T, "X.....", 0, 0, 20,
+        makePrecomputePipe(board, 18, 0, IDX_T, "X.....", 0, "", "",
                            /* dasCharge= */ -1, /* reactionTime= */ 60);
     const PreparedFixture evalOnly = prepareFixtureFromPipe(evalOnlyPipe);
     CHECK(evalOnly.state.usedNoNextBoxPath);
     CHECK(evalOnly.state.lockValues[0]
-          == directNnbLockValues(board, 18, 0, IDX_T, "X.....", 0, 0, 20, -1));
+          == directNnbLockValues(board, 18, 0, IDX_T, "X.....", 0, "", -1));
     for (int i = 1; i < 7; i++) {
       CHECK(evalOnly.state.lockValues[i] == evalOnly.state.lockValues[0]);
     }
     CHECK(runRequest(PRECOMPUTE, evalOnlyPipe) == collapseFixture(evalOnly, evalOnly.state));
 
-    // Legacy fixed playouts.
-    const std::string legacyPipe = makePrecomputePipe(board, 18, 0, IDX_T, "X.....", 49, 2, 20,
-                                                      /* dasCharge= */ -1, /* reactionTime= */ 60);
-    const PreparedFixture legacy = prepareFixtureFromPipe(legacyPipe);
-    CHECK(legacy.state.usedNoNextBoxPath);
-    REQUIRE_FALSE(legacy.state.phantoms.empty());
-    for (const PrecomputePhantom &phantom : legacy.state.phantoms) {
+    // Fixed depth 2 (default breadths).
+    const std::string fixedPipe = makePrecomputePipe(board, 18, 0, IDX_T, "X.....", 2, "", "",
+                                                     /* dasCharge= */ -1, /* reactionTime= */ 60);
+    const PreparedFixture fixed = prepareFixtureFromPipe(fixedPipe);
+    CHECK(fixed.state.usedNoNextBoxPath);
+    REQUIRE_FALSE(fixed.state.phantoms.empty());
+    for (const PrecomputePhantom &phantom : fixed.state.phantoms) {
       CHECK_FALSE(phantom.hasAdjustmentState);
       CHECK(phantom.possibleAdjustments.empty());
     }
-    REQUIRE_FALSE(legacy.state.lockValues[0].empty());
-    CHECK(legacy.state.lockValues[0]
-          == directNnbLockValues(board, 18, 0, IDX_T, "X.....", 49, 2, 20, -1));
+    REQUIRE_FALSE(fixed.state.lockValues[0].empty());
+    CHECK(fixed.state.lockValues[0]
+          == directNnbLockValues(board, 18, 0, IDX_T, "X.....", 2, "", -1));
     for (int i = 0; i < 7; i++) {
       if (i > 0) {
-        CHECK(legacy.state.lockValues[i] == legacy.state.lockValues[0]);
+        CHECK(fixed.state.lockValues[i] == fixed.state.lockValues[0]);
       }
-      CHECK(legacy.state.partialPenalties[i].empty());
-      CHECK(legacy.state.minPenalties[i].empty());
+      CHECK(fixed.state.partialPenalties[i].empty());
+      CHECK(fixed.state.minPenalties[i].empty());
     }
-    const std::string legacyResp = collapseFixture(legacy, legacy.state);
-    checkResponseWellFormed(legacyResp);
-    CHECK(runRequest(PRECOMPUTE, legacyPipe) == legacyResp);
+    const std::string fixedResp = collapseFixture(fixed, fixed.state);
+    checkResponseWellFormed(fixedResp);
+    CHECK(runRequest(PRECOMPUTE, fixedPipe) == fixedResp);
 
-    // Fixed-playout tournament (-1).
-    const std::string tmtPipe = makePrecomputePipe(board, 18, 0, IDX_T, "X.....", 1500, 2, -1,
-                                                   /* dasCharge= */ -1, /* reactionTime= */ 60);
-    const PreparedFixture tmt = prepareFixtureFromPipe(tmtPipe);
-    CHECK(tmt.state.usedNoNextBoxPath);
-    REQUIRE_FALSE(tmt.state.lockValues[0].empty());
-    CHECK(tmt.state.lockValues[0]
-          == directNnbLockValues(board, 18, 0, IDX_T, "X.....", 1500, 2, -1, -1));
+    // Custom stageBreadths ("8x3").
+    const std::string customPipe = makePrecomputePipe(board, 18, 0, IDX_T, "X.....", 2, "8x3", "",
+                                                      /* dasCharge= */ -1, /* reactionTime= */ 60);
+    const PreparedFixture custom = prepareFixtureFromPipe(customPipe);
+    CHECK(custom.state.usedNoNextBoxPath);
+    REQUIRE_FALSE(custom.state.lockValues[0].empty());
+    CHECK(custom.state.lockValues[0]
+          == directNnbLockValues(board, 18, 0, IDX_T, "X.....", 2, "8x3", -1));
     for (int i = 1; i < 7; i++) {
-      CHECK(tmt.state.lockValues[i] == tmt.state.lockValues[0]);
+      CHECK(custom.state.lockValues[i] == custom.state.lockValues[0]);
     }
-    const std::string tmtResp = collapseFixture(tmt, tmt.state);
-    checkResponseWellFormed(tmtResp);
-    CHECK(runRequest(PRECOMPUTE, tmtPipe) == tmtResp);
+    const std::string customResp = collapseFixture(custom, custom.state);
+    checkResponseWellFormed(customResp);
+    CHECK(runRequest(PRECOMPUTE, customPipe) == customResp);
 
-    // Timed tournament (-2).
-    const std::string timedPipe = makePrecomputePipe(board, 18, 0, IDX_T, "X.....", 40, 2, -2,
+    // Optional timeBudgetMs (40ms).
+    const std::string timedPipe = makePrecomputePipe(board, 18, 0, IDX_T, "X.....", 3, "", "40",
                                                      /* dasCharge= */ -1, /* reactionTime= */ 60);
     const PreparedFixture timed = prepareFixtureFromPipe(timedPipe);
     CHECK(timed.state.usedNoNextBoxPath);
@@ -679,31 +715,31 @@ TEST_CASE("precompute uses next-box-independent lock lookup when all phantoms lo
     const std::string board = makeWellBoard(6, 4, 9);
 
     // Eval-only DAS NNB.
-    const std::string evalDasPipe = makePrecomputePipe(board, 19, 0, IDX_L, "X.....", 0, 0, 20,
+    const std::string evalDasPipe = makePrecomputePipe(board, 19, 0, IDX_L, "X.....", 0, "", "",
                                                        /* dasCharge= */ 16, /* reactionTime= */ 60);
     const PreparedFixture evalDas = prepareFixtureFromPipe(evalDasPipe);
     CHECK(evalDas.state.usedNoNextBoxPath);
     CHECK(evalDas.state.lockValues[0]
-          == directNnbLockValues(board, 19, 0, IDX_L, "X.....", 0, 0, 20, 16));
+          == directNnbLockValues(board, 19, 0, IDX_L, "X.....", 0, "", 16));
     CHECK(runRequest(PRECOMPUTE, evalDasPipe) == collapseFixture(evalDas, evalDas.state));
 
-    // Legacy fixed-playout DAS NNB.
-    const std::string legacyDasPipe = makePrecomputePipe(
-        board, 19, 0, IDX_L, "X.....", 49, 2, 20, /* dasCharge= */ 16, /* reactionTime= */ 60);
-    const PreparedFixture legacyDas = prepareFixtureFromPipe(legacyDasPipe);
-    CHECK(legacyDas.state.usedNoNextBoxPath);
-    CHECK(legacyDas.state.lockValues[0]
-          == directNnbLockValues(board, 19, 0, IDX_L, "X.....", 49, 2, 20, 16));
-    CHECK(runRequest(PRECOMPUTE, legacyDasPipe) == collapseFixture(legacyDas, legacyDas.state));
+    // Fixed depth 2 DAS NNB.
+    const std::string fixedDasPipe = makePrecomputePipe(
+        board, 19, 0, IDX_L, "X.....", 2, "", "", /* dasCharge= */ 16, /* reactionTime= */ 60);
+    const PreparedFixture fixedDas = prepareFixtureFromPipe(fixedDasPipe);
+    CHECK(fixedDas.state.usedNoNextBoxPath);
+    CHECK(fixedDas.state.lockValues[0]
+          == directNnbLockValues(board, 19, 0, IDX_L, "X.....", 2, "", 16));
+    CHECK(runRequest(PRECOMPUTE, fixedDasPipe) == collapseFixture(fixedDas, fixedDas.state));
 
-    // Fixed-playout tournament (-1) DAS NNB.
-    const std::string dasPipe = makePrecomputePipe(board, 19, 0, IDX_L, "X.....", 1500, 2, -1,
+    // Custom stageBreadths ("8x3") DAS NNB.
+    const std::string dasPipe = makePrecomputePipe(board, 19, 0, IDX_L, "X.....", 2, "8x3", "",
                                                    /* dasCharge= */ 16, /* reactionTime= */ 60);
     const PreparedFixture das = prepareFixtureFromPipe(dasPipe);
     CHECK(das.state.usedNoNextBoxPath);
     REQUIRE_FALSE(das.state.lockValues[0].empty());
     CHECK(das.state.lockValues[0]
-          == directNnbLockValues(board, 19, 0, IDX_L, "X.....", 1500, 2, -1, 16));
+          == directNnbLockValues(board, 19, 0, IDX_L, "X.....", 2, "8x3", 16));
     bool anyPenaltyDiffersAcrossPieces = false;
     for (int i = 0; i < 7; i++) {
       if (i > 0) {
@@ -728,9 +764,9 @@ TEST_CASE("precompute uses next-box-independent lock lookup when all phantoms lo
     checkResponseWellFormed(dasResp);
     CHECK(runRequest(PRECOMPUTE, dasPipe) == dasResp);
 
-    // Timed tournament (-2) DAS NNB.
+    // Optional timeBudgetMs (40ms) DAS NNB.
     const std::string timedDasPipe = makePrecomputePipe(
-        board, 19, 0, IDX_L, "X.....", 40, 2, -2, /* dasCharge= */ 10, /* reactionTime= */ 60);
+        board, 19, 0, IDX_L, "X.....", 3, "", "40", /* dasCharge= */ 10, /* reactionTime= */ 60);
     const PreparedFixture timedDas = prepareFixtureFromPipe(timedDasPipe);
     CHECK(timedDas.state.usedNoNextBoxPath);
     REQUIRE_FALSE(timedDas.state.lockValues[0].empty());
@@ -760,7 +796,8 @@ TEST_CASE("precompute uses next-box-independent lock lookup when all phantoms lo
     };
     const EvalContext evalCtx = getEvalContext(gs, contexts, /* useTestWeights= */ false, SAFE);
     std::vector<Possibility> depth1;
-    searchDepth1(gs, &PIECE_LIST[IDX_T], &evalCtx, depth1);
+    searchDepth1(gs, &PIECE_LIST[IDX_T], &evalCtx, depth1, /* generateExplanation= */ false,
+                 contexts, /* hasNextBox= */ false);
     TournamentTrace trace;
     getLockValueLookupTournamentFromPossibilities(
         depth1, &PIECE_LIST[IDX_T], /* playoutLength= */ 2,
@@ -791,20 +828,23 @@ TEST_CASE("precompute uses next-box-independent lock lookup when all phantoms lo
     const EvalContext evalCtx = getEvalContext(gs, contexts, /* useTestWeights= */ false, SAFE);
 
     // Tap-mode firstMoves rejected and outFullChargePossibilities cleared.
-    const FirstMoveSearchResult tapFirst = buildFirstMoveBranches(
-        gs, &PIECE_LIST[IDX_L], /* firstPieceDasCharge= */ -1, eqTimeline.c_str(), &evalCtx);
+    const FirstMoveSearchResult tapFirst =
+        buildFirstMoveBranches(gs, &PIECE_LIST[IDX_L], /* firstPieceDasCharge= */ -1,
+                               eqTimeline.c_str(), &evalCtx, contexts);
     std::vector<Possibility> stale(1);
-    const DasPenaltyMaps badPenalties = getDasPenaltyMapsWithFirstMoves(
-        tapFirst, &PIECE_LIST[IDX_I], "X.....", &evalCtx, /* cancelFlag= */ nullptr, &stale);
+    const DasPenaltyMaps badPenalties =
+        getDasPenaltyMapsWithFirstMoves(tapFirst, &PIECE_LIST[IDX_I], "X.....", &evalCtx,
+                                        /* cancelFlag= */ nullptr, &stale, contexts);
     CHECK(badPenalties.partialPenalty.empty());
     CHECK(badPenalties.minPenalty.empty());
     CHECK(stale.empty());
 
     // DAS-mode penalties match getLockValueLookupDasMapsWithFirstMoves verbatim.
     const FirstMoveSearchResult dasFirst = buildFirstMoveBranches(
-        gs, &PIECE_LIST[IDX_L], /* firstPieceDasCharge= */ 16, "X.....", &evalCtx);
-    const DasPenaltyMaps penalties =
-        getDasPenaltyMapsWithFirstMoves(dasFirst, &PIECE_LIST[IDX_I], "X.....", &evalCtx);
+        gs, &PIECE_LIST[IDX_L], /* firstPieceDasCharge= */ 16, "X.....", &evalCtx, contexts);
+    const DasPenaltyMaps penalties = getDasPenaltyMapsWithFirstMoves(
+        dasFirst, &PIECE_LIST[IDX_I], "X.....", &evalCtx, /* cancelFlag= */ nullptr,
+        /* outFullChargePossibilities= */ nullptr, contexts);
     const DasLockValueMaps fullMaps = getLockValueLookupDasMapsWithFirstMoves(
         dasFirst, &PIECE_LIST[IDX_I], /* pruningBreadth= */ 20, /* playoutCount= */ 0,
         /* playoutLength= */ 0, "X.....", &evalCtx, contexts);

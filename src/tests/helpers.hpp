@@ -76,10 +76,11 @@ static std::string withVerticalIOnColumn(const std::string &board1, int col) {
 
 // Builds the pipe-delimited input string that mainProcess expects:
 //   [board1 (200)] | [optional board2 (200)] | level | lines | currentPieceIdx |
-//   nextPieceIdx | inputFrameTimeline | playoutCount | playoutLength |
-//   pruningBreadth | aggressionLevel | dasCharge |
-// dasCharge is MANDATORY: -1 = tap mode, 0..16 = DAS mode. See
-// docs/engine_endpoints.md for the locked wire format.
+//   nextPieceIdx | inputFrameTimeline | expectimaxDepth | stageBreadths |
+//   timeBudgetMs | aggressionLevel | dasCharge |
+// stageBreadths ("" = defaults, or "b1x...xbd") and timeBudgetMs ("" = fixed
+// depth, or positive ms) are optional empty-capable slots. dasCharge is
+// MANDATORY: -1 = tap mode, 0..16 = DAS mode.
 struct InputBuilder {
   std::string board1 = makeEmptyBoard();
   bool hasBoard2 = false;
@@ -89,9 +90,9 @@ struct InputBuilder {
   int curPiece = IDX_I;
   int nextPiece = IDX_O;
   std::string timeline = "X...";
-  int playoutCount = 12;
-  int playoutLength = 2;
-  int pruningBreadth = 4;
+  int expectimaxDepth = 1;
+  std::string stageBreadths = "";
+  std::string timeBudgetMs = "";
   std::string aggression = "safe";
   int dasCharge = -1;
 
@@ -124,16 +125,24 @@ struct InputBuilder {
     timeline = t;
     return *this;
   }
-  InputBuilder &withPlayoutCount(int c) {
-    playoutCount = c;
+  InputBuilder &withExpectimaxDepth(int d) {
+    expectimaxDepth = d;
     return *this;
   }
-  InputBuilder &withPlayoutLength(int l) {
-    playoutLength = l;
+  InputBuilder &withStageBreadths(std::string b) {
+    stageBreadths = std::move(b);
     return *this;
   }
-  InputBuilder &withPruningBreadth(int b) {
-    pruningBreadth = b;
+  InputBuilder &withTimeBudgetMs(int ms) {
+    timeBudgetMs = std::to_string(ms);
+    return *this;
+  }
+  InputBuilder &withTimeBudgetMsRaw(std::string raw) {
+    timeBudgetMs = std::move(raw);
+    return *this;
+  }
+  InputBuilder &withoutTimeBudget() {
+    timeBudgetMs.clear();
     return *this;
   }
   InputBuilder &withAggression(std::string a) {
@@ -156,11 +165,11 @@ struct InputBuilder {
                        + "|"
                        + timeline
                        + "|"
-                       + std::to_string(playoutCount)
+                       + std::to_string(expectimaxDepth)
                        + "|"
-                       + std::to_string(playoutLength)
+                       + stageBreadths
                        + "|"
-                       + std::to_string(pruningBreadth)
+                       + timeBudgetMs
                        + "|"
                        + aggression
                        + "|"

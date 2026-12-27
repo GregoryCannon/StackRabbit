@@ -25,6 +25,8 @@ const ALLOWLIST_PATH = path.join(__dirname, "thread_static_allowlist.txt");
 
 const AUDITED_FILES = [
   "high_level_search.cpp",
+  "expectimax_search.cpp",
+  "leaf_value.cpp",
   "tournament_search.cpp",
   "playout.cpp",
   "eval.cpp",
@@ -32,6 +34,7 @@ const AUDITED_FILES = [
   "piece_rng.cpp",
   "move_result.cpp",
   "move_search.cpp",
+  "bfs_move_search.cpp",
   "full_move_search.cpp",
   "piece_ranges.cpp",
 ];

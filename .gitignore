@@ -13,7 +13,12 @@ src/server/fceux/reference_only/
 compiledWasmRabbit.js
 compiledWasmRabbit.wasm
 src/benchmark/agent_results
-.venv_dig
+experimental/four_row_tablebase/data/
+experimental/das_tablebase/data/
+experimental/tabula_rasa_pilot/runs/
+.venv_dig/
+*.pyc
+*.dylib
 
 # Media
 *.avi

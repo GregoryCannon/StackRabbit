@@ -24,26 +24,85 @@ TEST_CASE("Out-of-range piece indices are rejected for every request type") {
   CHECK(runRequest(GET_LOCK_VALUE_LOOKUP, nextInput) == "Error: unknown next piece: 7");
 }
 
-TEST_CASE("Engine-level range limits apply to every request type") {
+TEST_CASE("Engine-level range limits and search parameter validation apply to every request") {
   auto lowLevel = InputBuilder().withLevel(17).build();
   CHECK(
       runRequest(GET_MOVE, lowLevel)
       == "Error: currently only 18, 19, and 29 starts are supported by StackRabbit. Requested: 17");
-  auto badLength = InputBuilder().withPlayoutLength(21).build();
-  CHECK(runRequest(GET_MOVE, badLength) == "Error: invalid playout length (max is 20): 21");
+  auto badDepthHigh = InputBuilder().withExpectimaxDepth(5).build();
+  CHECK(runRequest(GET_MOVE, badDepthHigh) == "Error: invalid expectimaxDepth (expected 0-4): 5");
+  auto badDepthLow = InputBuilder().withExpectimaxDepth(-1).build();
+  CHECK(runRequest(GET_MOVE, badDepthLow) == "Error: invalid expectimaxDepth (expected 0-4): -1");
   auto badCharge = InputBuilder().withDasCharge(17).build();
   CHECK(runRequest(GET_MOVE, badCharge)
         == "Error: illegal DAS charge (expected -1 for tap mode, or 0-16): 17");
-  auto badBreadth = InputBuilder().withPruningBreadth(1157).build();
-  CHECK(runRequest(GET_MOVE, badBreadth)
-        == "Error: invalid pruning breadth (max is 1156, or 34x34): 1157");
-  auto tooLowBreadth = InputBuilder().withPruningBreadth(-3).build();
-  CHECK(runRequest(GET_MOVE, tooLowBreadth)
-        == "Error: invalid pruning breadth (expected -2, -1, or 0-1156): -3");
-  auto timedNonTournament = InputBuilder().withPruningBreadth(-2).withPlayoutCount(50).build();
-  CHECK(runRequest(GET_MOVE, timedNonTournament)
-        == "Error: timed tournament mode (pruningBreadth == -2) is only supported for lock value "
-           "lookup and precompute requests.");
+
+  // stageBreadths validation: must be empty at depth 0, match expectimaxDepth length, be positive
+  // integers within stage-scaled caps {64, 16, 8, 4}, and be non-increasing.
+  auto breadthsAtDepth0 = InputBuilder().withExpectimaxDepth(0).withStageBreadths("4").build();
+  CHECK(runRequest(GET_MOVE, breadthsAtDepth0)
+        == "Error: stageBreadths must be empty when expectimaxDepth is 0.");
+  auto breadthsLenMismatch =
+      InputBuilder().withExpectimaxDepth(2).withStageBreadths("12x4x2").build();
+  CHECK(runRequest(GET_MOVE, breadthsLenMismatch)
+        == "Error: stageBreadths length (3) must match expectimaxDepth (2).");
+  auto breadthsIncreasing = InputBuilder().withExpectimaxDepth(2).withStageBreadths("4x12").build();
+  CHECK(runRequest(GET_MOVE, breadthsIncreasing)
+        == "Error: stageBreadths must be non-increasing: 4x12");
+  auto breadthsStage0TooLarge =
+      InputBuilder().withExpectimaxDepth(2).withStageBreadths("65x4").build();
+  CHECK(runRequest(GET_MOVE, breadthsStage0TooLarge)
+        == "Error: stageBreadths[0] exceeds max 64: 65x4");
+  auto breadthsStage1TooLarge =
+      InputBuilder().withExpectimaxDepth(2).withStageBreadths("20x17").build();
+  CHECK(runRequest(GET_MOVE, breadthsStage1TooLarge)
+        == "Error: stageBreadths[1] exceeds max 16: 20x17");
+  auto breadthsStage2TooLarge =
+      InputBuilder().withExpectimaxDepth(3).withStageBreadths("12x10x9").build();
+  CHECK(runRequest(GET_MOVE, breadthsStage2TooLarge)
+        == "Error: stageBreadths[2] exceeds max 8: 12x10x9");
+  auto breadthsStage3TooLarge =
+      InputBuilder().withExpectimaxDepth(4).withStageBreadths("12x8x6x5").build();
+  CHECK(runRequest(GET_MOVE, breadthsStage3TooLarge)
+        == "Error: stageBreadths[3] exceeds max 4: 12x8x6x5");
+  auto breadthsZero = InputBuilder().withExpectimaxDepth(1).withStageBreadths("0").build();
+  CHECK(runRequest(GET_MOVE, breadthsZero)
+        == "Error: invalid stageBreadths value (expected 'x'-separated positive integers, e.g. "
+           "12x4): 0");
+  for (const char *malformed : {"12x", "x4", "12xx4", "12X4"}) {
+    auto bad = InputBuilder().withExpectimaxDepth(2).withStageBreadths(malformed).build();
+    CHECK(runRequest(GET_MOVE, bad)
+          == std::string("Error: invalid stageBreadths value (expected 'x'-separated positive "
+                         "integers, e.g. 12x4): ")
+                 + malformed);
+  }
+
+  // timeBudgetMs validation: optional ("" = fixed depth); 0, negative, >600000, or non-integer
+  // rejected, and forbidden when expectimaxDepth == 0.
+  auto zeroBudget = InputBuilder().withExpectimaxDepth(2).withTimeBudgetMs(0).build();
+  CHECK(runRequest(GET_MOVE, zeroBudget)
+        == "Error: invalid timeBudgetMs value (omit for fixed depth, or pass a positive integer "
+           "1-600000): 0");
+  auto negBudget = InputBuilder().withExpectimaxDepth(2).withTimeBudgetMs(-50).build();
+  CHECK(runRequest(GET_MOVE, negBudget)
+        == "Error: invalid timeBudgetMs value (omit for fixed depth, or pass a positive integer "
+           "1-600000): -50");
+  auto overMaxBudget = InputBuilder().withExpectimaxDepth(2).withTimeBudgetMs(600001).build();
+  CHECK(runRequest(GET_MOVE, overMaxBudget)
+        == "Error: invalid timeBudgetMs value (omit for fixed depth, or pass a positive integer "
+           "1-600000): 600001");
+  auto junkBudget = InputBuilder().withExpectimaxDepth(2).withTimeBudgetMsRaw("fast").build();
+  CHECK(runRequest(GET_MOVE, junkBudget)
+        == "Error: invalid timeBudgetMs value (omit for fixed depth, or pass a positive integer "
+           "1-600000): fast");
+  auto budgetAtDepth0 = InputBuilder().withExpectimaxDepth(0).withTimeBudgetMs(50).build();
+  CHECK(runRequest(GET_MOVE, budgetAtDepth0)
+        == "Error: timeBudgetMs cannot be set when expectimaxDepth is 0.");
+
+  // 32-bit integer overflow must be rejected instead of wrapping via atoi().
+  std::string overflowDepth = makeFlatBoard(4) + "|18|0|0|1|X....|4294967298|||safe|-1|";
+  CHECK(runRequest(GET_MOVE, overflowDepth)
+        == "Error: invalid expectimaxDepth value (expected an integer 0-4): 4294967298");
 }
 
 TEST_CASE("A missing next piece (-1) is valid and runs in no-next-box mode") {

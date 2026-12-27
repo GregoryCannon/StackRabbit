@@ -15,9 +15,11 @@ struct ParsedPrecomputePipe {
   GameState gameState{};
   const Piece *curPiece = nullptr;
   std::string inputFrameTimeline;
-  int playoutCount = 0;
-  int playoutLength = 0;
-  int pruningBreadth = 0;
+  int expectimaxDepth = 0;
+  int stageBreadths[MAX_EXPECTIMAX_DEPTH] = {};
+  int numStageBreadths = 0;
+  bool hasTimeBudget = false;
+  int timeBudgetMs = 0;
   AggressionLevel aggressionLevel = SAFE;
   int dasCharge = -1;
   int reactionTime = 0;
@@ -73,26 +75,28 @@ inline bool parsePrecomputeDebugPipe(const std::string &pipeStr, ParsedPrecomput
   const std::string &linesStr = fields[off + 1];
   const std::string &curPieceStr = fields[off + 2];
   const std::string &timelineStr = fields[off + 4];
-  const std::string &playoutCountStr = fields[off + 5];
-  const std::string &playoutLengthStr = fields[off + 6];
-  const std::string &breadthStr = fields[off + 7];
+  const std::string &depthStr = fields[off + 5];
+  const std::string &breadthsStr = fields[off + 6];
+  const std::string &timeBudgetStr = fields[off + 7];
   const std::string &aggroStr = fields[off + 8];
   const std::string &dasStr = fields[off + 9];
   const std::string &rtStr = fields[off + 10];
 
-  if (!debug_gt::isPlainInt(levelStr) || std::atoi(levelStr.c_str()) < 18) {
+  int level = 0;
+  if (!parseStrictInt(levelStr, level) || level < 18) {
     errorOut = "Error: invalid or unsupported level: " + levelStr;
     return false;
   }
-  if (!debug_gt::isPlainInt(linesStr) || std::atoi(linesStr.c_str()) < 0) {
+  int lines = 0;
+  if (!parseStrictInt(linesStr, lines) || lines < 0) {
     errorOut = "Error: invalid lines value: " + linesStr;
     return false;
   }
-  if (!debug_gt::isPlainInt(curPieceStr)) {
+  int curIdx = 0;
+  if (!parseStrictInt(curPieceStr, curIdx)) {
     errorOut = "Error: invalid currentPiece value: " + curPieceStr;
     return false;
   }
-  int curIdx = std::atoi(curPieceStr.c_str());
   if (curIdx < 0 || curIdx > 6) {
     errorOut = "Error: unknown current piece: " + curPieceStr;
     return false;
@@ -103,26 +107,31 @@ inline bool parsePrecomputeDebugPipe(const std::string &pipeStr, ParsedPrecomput
     errorOut = "Error: invalid inputFrameTimeline: " + timelineStr;
     return false;
   }
-  if (!debug_gt::isPlainInt(playoutCountStr) || std::atoi(playoutCountStr.c_str()) < 0) {
-    errorOut = "Error: invalid playoutCount value: " + playoutCountStr;
+  int expectimaxDepth = 0;
+  if (!parseStrictInt(depthStr, expectimaxDepth)) {
+    errorOut = "Error: invalid expectimaxDepth value (expected an integer 0-"
+               + std::to_string(MAX_EXPECTIMAX_DEPTH)
+               + "): "
+               + depthStr;
     return false;
   }
-  if (!debug_gt::isPlainInt(playoutLengthStr)) {
-    errorOut = "Error: invalid playoutLength value: " + playoutLengthStr;
+  if (expectimaxDepth < 0 || expectimaxDepth > MAX_EXPECTIMAX_DEPTH) {
+    errorOut = "Error: invalid expectimaxDepth (expected 0-"
+               + std::to_string(MAX_EXPECTIMAX_DEPTH)
+               + "): "
+               + depthStr;
     return false;
   }
-  int playoutLength = std::atoi(playoutLengthStr.c_str());
-  if (playoutLength < 0 || playoutLength > 20) {
-    errorOut = "Error: invalid playout length (0-20): " + playoutLengthStr;
+  int stageBreadths[MAX_EXPECTIMAX_DEPTH] = {};
+  int numStageBreadths = 0;
+  if (!parseStageBreadthsField(breadthsStr, expectimaxDepth, stageBreadths, numStageBreadths,
+                               errorOut)) {
     return false;
   }
-  if (!debug_gt::isPlainInt(breadthStr)) {
-    errorOut = "Error: invalid pruningBreadth value: " + breadthStr;
-    return false;
-  }
-  int pruningBreadth = std::atoi(breadthStr.c_str());
-  if (pruningBreadth < -2 || pruningBreadth > 1156) {
-    errorOut = "Error: invalid pruningBreadth (expected -2, -1, or 0-1156): " + breadthStr;
+  bool hasTimeBudget = false;
+  int timeBudgetMs = 0;
+  if (!parseTimeBudgetField(timeBudgetStr, expectimaxDepth, hasTimeBudget, timeBudgetMs,
+                            errorOut)) {
     return false;
   }
   AggressionLevel aggro = SAFE;
@@ -136,39 +145,28 @@ inline bool parsePrecomputeDebugPipe(const std::string &pipeStr, ParsedPrecomput
     errorOut = "Error: invalid aggressionLevel (expected safe, aggro, or hyper): " + aggroStr;
     return false;
   }
-  if (!debug_gt::isPlainInt(dasStr)) {
+  int dasCharge = -1;
+  if (!parseStrictInt(dasStr, dasCharge)) {
     errorOut = "Error: invalid dasCharge value: " + dasStr;
     return false;
   }
-  int dasCharge = std::atoi(dasStr.c_str());
   if (dasCharge < -1 || dasCharge > 16) {
     errorOut = "Error: illegal DAS charge (expected -1 or 0-16): " + dasStr;
     return false;
   }
-  if (!debug_gt::isPlainInt(rtStr)) {
+  int reactionTime = 0;
+  if (!parseStrictInt(rtStr, reactionTime)) {
     errorOut = "Error: invalid reactionTime value: " + rtStr;
     return false;
   }
-  int reactionTime = std::atoi(rtStr.c_str());
   if (reactionTime < 0 || reactionTime > 60) {
     errorOut = "Error: invalid reactionTime (expected 0-60): " + rtStr;
     return false;
   }
 
-  int playoutCount = std::atoi(playoutCountStr.c_str());
-  long long totalPlayoutVolume = pruningBreadth < 0
-                                     ? static_cast<long long>(playoutCount)
-                                     : static_cast<long long>(playoutCount) * playoutLength;
-  if (totalPlayoutVolume > MAX_CPP_PLAYOUT_MOVES) {
-    errorOut = "Error: playout volume exceeds the current limit of "
-               + std::to_string(MAX_CPP_PLAYOUT_MOVES)
-               + " moves.";
-    return false;
-  }
-
   out.gameState = {};
-  out.gameState.level = std::atoi(levelStr.c_str());
-  out.gameState.lines = std::atoi(linesStr.c_str());
+  out.gameState.level = level;
+  out.gameState.lines = lines;
   encodeBoard(pipeStr.c_str(), out.gameState.board);
   getSurfaceArray(out.gameState.board, out.gameState.surfaceArray);
   auto holes = updateSurfaceAndHoles(out.gameState.surfaceArray, out.gameState.board, 9, false);
@@ -176,9 +174,13 @@ inline bool parsePrecomputeDebugPipe(const std::string &pipeStr, ParsedPrecomput
   out.gameState.numPartialHoles = holes.second;
   out.curPiece = &PIECE_LIST[curIdx];
   out.inputFrameTimeline = timelineStr;
-  out.playoutCount = playoutCount;
-  out.playoutLength = playoutLength;
-  out.pruningBreadth = pruningBreadth;
+  out.expectimaxDepth = expectimaxDepth;
+  out.numStageBreadths = numStageBreadths;
+  for (int i = 0; i < MAX_EXPECTIMAX_DEPTH; ++i) {
+    out.stageBreadths[i] = stageBreadths[i];
+  }
+  out.hasTimeBudget = hasTimeBudget;
+  out.timeBudgetMs = timeBudgetMs;
   out.aggressionLevel = aggro;
   out.dasCharge = dasCharge;
   out.reactionTime = reactionTime;
@@ -218,20 +220,35 @@ inline std::string runDebugPrecompute(const std::string &enginePipe,
   req.gameState.numTrueHoles = holes2.first;
   req.gameState.numPartialHoles = holes2.second;
 
-  SearchBudget timedBudget{};
-  const SearchBudget *budgetPtr = nullptr;
-  if (req.pruningBreadth == -2) {
+  const bool leafMode = useLeafValueMode(&evalContext);
+  const LineoutPlayoutParams lo = lineoutParamsForSearch(req.expectimaxDepth, req.stageBreadths,
+                                                         req.numStageBreadths, req.hasTimeBudget);
+  const int searchDepthArg = leafMode ? req.expectimaxDepth : lo.playoutLength;
+  const int legacyPlayoutCount = leafMode ? 0 : lo.playoutCount;
+  const int legacyBreadth =
+      leafMode ? (req.numStageBreadths > 0 ? req.stageBreadths[0] : 12) : lo.pruningBreadth;
+
+  SearchBudget effectiveBudget{};
+  if (req.hasTimeBudget) {
     const auto anchor =
         (timing != nullptr && timing->hasRequestReceived) ? timing->requestReceived : started;
     const double calRate = timing != nullptr ? timing->calibratedMovesPerMs7T : 0.0;
-    timedBudget = SearchBudget::fromDeadline(
-        req.playoutCount, anchor + std::chrono::milliseconds(req.playoutCount), calRate);
-    budgetPtr = &timedBudget;
+    effectiveBudget = SearchBudget::fromDeadline(
+        req.timeBudgetMs, anchor + std::chrono::milliseconds(req.timeBudgetMs), calRate);
+  } else if (leafMode) {
+    effectiveBudget = SearchBudget::fromFixedDepth(req.stageBreadths, req.numStageBreadths);
+  } else {
+    effectiveBudget = SearchBudget::fromPlayoutCount(legacyBreadth, legacyPlayoutCount);
+  }
+  effectiveBudget.setStageBreadths(req.stageBreadths, req.numStageBreadths);
+  if (timing != nullptr) {
+    effectiveBudget.cancelFlag = timing->cancelFlag;
+    effectiveBudget.observedMovesPerMsOut = timing->observedMovesPerMsOut;
   }
 
   const PrecomputeState preState = preparePrecomputeState(
       req.gameState, req.curPiece, req.inputFrameTimeline.c_str(), req.dasCharge, req.reactionTime,
-      req.pruningBreadth, req.playoutCount, req.playoutLength, &evalContext, contexts, budgetPtr);
+      legacyBreadth, legacyPlayoutCount, searchDepthArg, &evalContext, contexts, &effectiveBudget);
   const std::string responseStr =
       collapseAndFormatPrecompute(preState, req.gameState.board, req.curPiece, req.gameState.level,
                                   req.gameState.lines, SHOULD_PUSHDOWN);
@@ -296,11 +313,12 @@ inline std::string runDebugPrecompute(const std::string &enginePipe,
       }
       out << "\"" << debug_gt::jsonEscape(ph.adjustmentKeys[j]) << "\"";
     }
+    const int dec = preState.useTeqUnits ? 4 : 2;
     out
         << "],\"weightedAvg\":"
-        << debug_gt::fmtDouble(ph.weightedAvg, 2)
+        << debug_gt::fmtDouble(ph.weightedAvg, dec)
         << ",\"noAdjWeightedAvg\":"
-        << (ph.hasNoAdjAvg ? debug_gt::fmtDouble(ph.noAdjWeightedAvg, 2) : "null")
+        << (ph.hasNoAdjAvg ? debug_gt::fmtDouble(ph.noAdjWeightedAvg, dec) : "null")
         << ",\"byPiece\":{";
     for (int p = 0; p < 7; p++) {
       if (p > 0) {
@@ -330,16 +348,16 @@ inline std::string runDebugPrecompute(const std::string &enginePipe,
             << ",\"relY\":"
             << pb.relY
             << ",\"rawLockValue\":"
-            << debug_gt::fmtDouble(pb.rawLockValue, 2)
+            << debug_gt::fmtDouble(pb.rawLockValue, dec)
             << ",\"dasPenalty\":"
-            << debug_gt::fmtDouble(pb.dasPenalty, 2)
+            << debug_gt::fmtDouble(pb.dasPenalty, dec)
             << ",\"dasBucket\":\""
             << pb.dasBucket
             << "\""
             << ",\"inputCost\":"
-            << debug_gt::fmtDouble(pb.inputCost, 2)
+            << debug_gt::fmtDouble(pb.inputCost, dec)
             << ",\"totalValue\":"
-            << debug_gt::fmtDouble(pb.totalValue, 2)
+            << debug_gt::fmtDouble(pb.totalValue, dec)
             << ",\"dasChargeAfter\":"
             << pb.dasChargeAfter
             << ",\"linesCleared\":"

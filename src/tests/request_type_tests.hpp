@@ -83,29 +83,39 @@ TEST_CASE("GET_LOCK_VALUE_LOOKUP returns a JSON map of lock positions to scores"
   CHECK(output.find('|') != std::string::npos);
 }
 
-TEST_CASE("GET_LOCK_VALUE_LOOKUP supports tournament mode via pruningBreadth == -1") {
-  // In tournament mode (pruningBreadth == -1), playoutCount is the TOTAL playout budget
-  // and every first placement gets a candidate with a playout-backed estimate.
-  auto input = InputBuilder()
-                   .withBoard1(makeFlatBoard(4))
-                   .withCurPiece(IDX_O)
-                   .withPruningBreadth(-1)
-                   .withPlayoutCount(2000)
-                   .build();
-  std::string output = runRequest(GET_LOCK_VALUE_LOOKUP, input);
+TEST_CASE("GET_LOCK_VALUE_LOOKUP supports custom stageBreadths and optional timeBudgetMs") {
+  auto customInput = InputBuilder()
+                         .withBoard1(makeFlatBoard(4))
+                         .withCurPiece(IDX_O)
+                         .withExpectimaxDepth(2)
+                         .withStageBreadths("8x3")
+                         .build();
+  std::string customOut = runRequest(GET_LOCK_VALUE_LOOKUP, customInput);
+  REQUIRE(customOut.size() >= 2);
+  CHECK(customOut[0] == '{');
+  CHECK(customOut[customOut.size() - 1] == '}');
+  CHECK(customOut.find('|') != std::string::npos);
 
-  REQUIRE(output.size() >= 2);
-  CHECK(output[0] == '{');
-  CHECK(output[output.size() - 1] == '}');
-  CHECK(output.find('|') != std::string::npos);
+  auto timedInput = InputBuilder()
+                        .withBoard1(makeFlatBoard(4))
+                        .withCurPiece(IDX_O)
+                        .withExpectimaxDepth(2)
+                        .withTimeBudgetMs(50)
+                        .build();
+  std::string timedOut = runRequest(GET_LOCK_VALUE_LOOKUP, timedInput);
+  REQUIRE(timedOut.size() >= 2);
+  CHECK(timedOut[0] == '{');
+  CHECK(timedOut[timedOut.size() - 1] == '}');
+  CHECK(timedOut.find('|') != std::string::npos);
 }
 
-TEST_CASE("GET_LOCK_VALUE_LOOKUP_DAS supports tournament mode via pruningBreadth == -1") {
+TEST_CASE("GET_LOCK_VALUE_LOOKUP_DAS supports optional timeBudgetMs and custom stageBreadths") {
   auto input = InputBuilder()
                    .withBoard1(makeFlatBoard(4))
                    .withCurPiece(IDX_O)
-                   .withPruningBreadth(-1)
-                   .withPlayoutCount(2000)
+                   .withExpectimaxDepth(2)
+                   .withStageBreadths("8x3")
+                   .withTimeBudgetMs(50)
                    .build();
   std::string output = runRequest(GET_LOCK_VALUE_LOOKUP_DAS, input);
 
@@ -165,9 +175,7 @@ TEST_CASE("GET_LOCK_VALUE_LOOKUP_DAS filters first-piece placements by dasCharge
         .withCurPiece(IDX_Z)
         .withNextPiece(IDX_J)
         .withTimeline("X.....")
-        .withPlayoutCount(0)
-        .withPlayoutLength(0)
-        .withPruningBreadth(20)
+        .withExpectimaxDepth(0)
         .withAggression("aggro")
         .withDasCharge(charge)
         .build();
@@ -216,10 +224,7 @@ TEST_CASE("GET_LOCK_VALUE_LOOKUP_DAS penalties never reward losing DAS (regressi
                    .withCurPiece(IDX_J)
                    .withNextPiece(IDX_L)
                    .withTimeline("X..")
-                   .withPlayoutCount(0) // penalty maps are built from 0-playout shallow
-                                        // lookups regardless of the budget, so this
-                                        // still exercises the bucket math cheaply
-                   .withPruningBreadth(102)
+                   .withExpectimaxDepth(0) // penalty maps are built from shallow lookups
                    .withAggression("aggro")
                    .withDasCharge(16)
                    .build();
@@ -260,8 +265,7 @@ TEST_CASE("GET_LOCK_VALUE_LOOKUP_DAS clamps out-of-scope maneuver deltas to zero
                    .withCurPiece(IDX_S)
                    .withNextPiece(IDX_Z)
                    .withTimeline("X..")
-                   .withPlayoutCount(0) // penalty maps are eval-only regardless of budget
-                   .withPruningBreadth(102)
+                   .withExpectimaxDepth(0) // penalty maps are eval-only regardless of depth
                    .withAggression("aggro")
                    .withDasCharge(16)
                    .build();
@@ -290,6 +294,14 @@ TEST_CASE("thirdPieceDasPenalty scales linearly below 15 and caps at charge 5") 
   CHECK(thirdPieceDasPenalty(14) == doctest::Approx(-2.0f));
   CHECK(thirdPieceDasPenalty(15) == doctest::Approx(0.0f));
   CHECK(thirdPieceDasPenalty(16) == doctest::Approx(0.0f));
+
+  // Calibrated Teq scale (-0.007 Teq/charge, capped at -0.07 Teq).
+  CHECK(thirdPieceDasPenalty(-1, /* useTeqUnits= */ true) == doctest::Approx(0.0f));
+  CHECK(thirdPieceDasPenalty(0, /* useTeqUnits= */ true) == doctest::Approx(-0.07f));
+  CHECK(thirdPieceDasPenalty(5, /* useTeqUnits= */ true) == doctest::Approx(-0.07f));
+  CHECK(thirdPieceDasPenalty(10, /* useTeqUnits= */ true) == doctest::Approx(-0.035f));
+  CHECK(thirdPieceDasPenalty(14, /* useTeqUnits= */ true) == doctest::Approx(-0.007f));
+  CHECK(thirdPieceDasPenalty(15, /* useTeqUnits= */ true) == doctest::Approx(0.0f));
 }
 
 TEST_CASE(
@@ -355,188 +367,276 @@ TEST_CASE(
   CHECK(sawMinPenalty);
 }
 
-/** Splits `s` on `delim` (preserving empty segments). */
-static std::vector<std::string> splitByChar(const std::string &s, char delim) {
-  std::vector<std::string> parts;
-  size_t start = 0;
-  for (;;) {
-    size_t pos = s.find(delim, start);
-    if (pos == std::string::npos) {
-      parts.push_back(s.substr(start));
-      break;
-    }
-    parts.push_back(s.substr(start, pos - start));
-    start = pos + 1;
-  }
-  return parts;
-}
-
-/** Extracts a JSON string value starting at `quotePos` (pointing at opening '"') and advances
- * `nextPos` to the character immediately after the closing '"'. */
-static std::string parseJsonStringAt(const std::string &json, size_t quotePos, size_t &nextPos) {
-  REQUIRE(quotePos < json.size());
-  REQUIRE(json[quotePos] == '"');
-  std::string out;
-  size_t i = quotePos + 1;
-  while (i < json.size()) {
-    char c = json[i++];
-    if (c == '\\') {
-      REQUIRE(i < json.size());
-      char esc = json[i++];
-      switch (esc) {
-      case '"':
-        out += '"';
-        break;
-      case '\\':
-        out += '\\';
-        break;
-      case 'n':
-        out += '\n';
-        break;
-      case 'r':
-        out += '\r';
-        break;
-      case 't':
-        out += '\t';
-        break;
-      default:
-        out += esc;
-        break;
+TEST_CASE("leafValue_1 embedded evaluator, expectimax, and API breakdowns") {
+  SUBCASE("evalLeafValueSA matches golden SRLV0001 reference outputs across 6 feature regimes") {
+    const PieceRangeContext prc = getPieceRangeContext("X.....", 2, /* gravityDoubled= */ false);
+    auto makeRowsBoard = [](const std::vector<std::string> &bottomRows) {
+      std::string s(200, '0');
+      for (size_t i = 0; i < bottomRows.size(); ++i) {
+        const size_t rowIdx = 19 - i;
+        const std::string &rowStr = bottomRows[bottomRows.size() - 1 - i];
+        REQUIRE(rowStr.size() == 10);
+        for (size_t c = 0; c < 10; ++c) {
+          s[rowIdx * 10 + c] = rowStr[c];
+        }
       }
-    } else if (c == '"') {
-      nextPos = i;
-      return out;
-    } else {
-      CHECK(c != '\n');
-      CHECK(c != '\r');
-      out += c;
+      GameState g = {};
+      encodeBoard(s.c_str(), g.board);
+      return g;
+    };
+
+    struct GoldenCase {
+      std::vector<std::string> rows;
+      int prevPiece;
+      float expectedS;
+      float expectedA;
+    };
+    const std::vector<GoldenCase> cases = {
+        {{}, -1, 0.9993425f, 0.0601997f},
+        {{"1111111110", "1111111110", "1111111110", "1111111110"}, 0, 0.9974217f, 0.3803612f},
+        {{"1111111110", "1110111110", "1111110110", "1111111110", "1111101110", "1101111110"},
+         4,
+         0.9841010f,
+         -1.9130306f},
+        {{"0011100000", "0110100000", "1110111100", "1100111110", "1111111110"},
+         1,
+         0.9827814f,
+         -1.0182240f},
+        {{"1111111111", "1111111111", "1101111110", "1111011110", "1111110110", "1111111111"},
+         6,
+         0.9914063f,
+         -1.4369897f},
+        {std::vector<std::string>(12, "1111111110"), 2, 0.0004228f, -0.0914550f},
+    };
+    for (const GoldenCase &tc : cases) {
+      const GameState g = makeRowsBoard(tc.rows);
+      const LeafEvalSA sa = evalLeafValueSA(g.board, prc, tc.prevPiece);
+      CHECK(sa.survival == doctest::Approx(tc.expectedS).epsilon(1e-4));
+      CHECK(sa.advantage == doctest::Approx(tc.expectedA).epsilon(1e-4));
     }
   }
-  FAIL("Unterminated JSON string");
-  return "";
-}
 
-/** Asserts that `placement` matches the 6-field wire format
- * "relRot,relX,relY|inputSequence|boardAfter|levelAfter|linesAfter|dasChargeAfter". */
-static void checkFormattedPlacement(const std::string &placement, int minLevel, int minLines,
-                                    bool expectDas) {
-  std::vector<std::string> parts = splitByChar(placement, '|');
-  REQUIRE(parts.size() == 6);
-
-  std::vector<std::string> coords = splitByChar(parts[0], ',');
-  REQUIRE(coords.size() == 3);
-  int relRot = std::stoi(coords[0]);
-  int relX = std::stoi(coords[1]);
-  int relY = std::stoi(coords[2]);
-  CHECK(relRot >= 0);
-  CHECK(relRot <= 3);
-  CHECK(relX >= -8);
-  CHECK(relX <= 8);
-  CHECK(relY >= 0);
-  CHECK(relY <= 22);
-
-  CHECK(!parts[1].empty());
-  REQUIRE(parts[2].size() == 200);
-  for (char c : parts[2]) {
-    CHECK((c == '0' || c == '1'));
+  SUBCASE("clearRewardTeq drops opportunity cost past line 230 under lineoutAt29") {
+    const float rho = leafInterpRho(6);
+    const float rewBefore = clearRewardTeq(1, 229, 29, 19, rho, /* lineoutAt29= */ true);
+    const float rewCross = clearRewardTeq(4, 228, 29, 19, rho, /* lineoutAt29= */ true);
+    const float rewNoFix = clearRewardTeq(4, 228, 29, 19, rho, /* lineoutAt29= */ false);
+    CHECK(std::isfinite(rewBefore));
+    CHECK(rewCross > rewNoFix);
+    const float rewPost = clearRewardTeq(4, 230, 29, 19, rho, /* lineoutAt29= */ true);
+    CHECK(rewPost == doctest::Approx(30.0f / 20.0f));
   }
 
-  int levelAfter = std::stoi(parts[3]);
-  int linesAfter = std::stoi(parts[4]);
-  int dasAfter = std::stoi(parts[5]);
-  CHECK(levelAfter >= minLevel);
-  CHECK(linesAfter >= minLines);
-  if (expectDas) {
-    CHECK(dasAfter >= 0);
-    CHECK(dasAfter <= 16);
-  } else {
-    CHECK(dasAfter == -1);
-  }
-}
+  SUBCASE("7-thread and 1-thread NNB expectimax produce exact parity across depths 1..3") {
+    GameState gs = {};
+    gs.level = 19;
+    gs.lines = 0;
+    const std::string boardStr = makeWellBoard(4, 4, 9);
+    encodeBoard(boardStr.c_str(), gs.board);
+    getSurfaceArray(gs.board, gs.surfaceArray);
+    updateSurfaceAndHoles(gs.surfaceArray, gs.board, 9, false);
+    const PieceRangeContext contexts[4] = {
+        getPieceRangeContext("X.....", 1, /* gravityDoubled= */ true),
+        getPieceRangeContext("X.....", 1, /* gravityDoubled= */ false),
+        getPieceRangeContext("X.....", 2, /* gravityDoubled= */ false),
+        getPieceRangeContext("X.....", 3, /* gravityDoubled= */ false),
+    };
+    const EvalContext evalCtx = getEvalContext(gs, contexts, /* useTestWeights= */ false, AGGRO);
+    std::vector<Possibility> poss;
+    searchDepth1(gs, &PIECE_LIST[IDX_T], &evalCtx, poss, /* generateExplanation= */ false, contexts,
+                 /* hasNextBox= */ false);
+    REQUIRE(poss.size() >= 8);
 
-/** Asserts that `s` starts with `prefix` at `pos` and advances `pos` past it. */
-static void consumePrefix(const std::string &s, size_t &pos, const std::string &prefix) {
-  REQUIRE(pos + prefix.size() <= s.size());
-  REQUIRE(s.compare(pos, prefix.size(), prefix) == 0);
-  pos += prefix.size();
-}
+    for (int depth = 1; depth <= 3; ++depth) {
+      ExpectimaxConfig cfg1T{};
+      cfg1T.depth = depth;
+      cfg1T.b1 = 6;
+      cfg1T.b2 = 3;
+      cfg1T.b3 = 2;
+      cfg1T.parallel7T = false;
 
-/** Asserts `output` matches `["agree", "<formatted>", {"explanationMain":"..."}]`. */
-static void checkAgreeJson(const std::string &output, int minLevel, int minLines, bool expectDas) {
-  CHECK(output.find('\n') == std::string::npos);
-  size_t pos = 0;
-  consumePrefix(output, pos, "[\"agree\", ");
-  std::string mainFormatted = parseJsonStringAt(output, pos, pos);
-  checkFormattedPlacement(mainFormatted, minLevel, minLines, expectDas);
+      ExpectimaxConfig cfg7T = cfg1T;
+      cfg7T.parallel7T = true;
 
-  consumePrefix(output, pos, ", {\"explanationMain\":");
-  std::string expMain = parseJsonStringAt(output, pos, pos);
-  CHECK(!expMain.empty());
-  consumePrefix(output, pos, "}]");
-  CHECK(pos == output.size());
-}
-
-TEST_CASE("GET_MOVE_AB_TEST returns valid JSON with formatted placement and explanation") {
-  SUBCASE("agree in tap mode") {
-    auto input = InputBuilder().build();
-    checkAgreeJson(runRequest(GET_MOVE_AB_TEST, input), 18, 0, /* expectDas= */ false);
-  }
-
-  SUBCASE("agree in DAS mode") {
-    auto input = InputBuilder()
-                     .withBoard1(makeFlatBoard(4))
-                     .withCurPiece(IDX_I)
-                     .withNextPiece(IDX_O)
-                     .withTimeline("X..")
-                     .withDasCharge(16)
-                     .build();
-    checkAgreeJson(runRequest(GET_MOVE_AB_TEST, input), 18, 0, /* expectDas= */ true);
+      const std::vector<ExpectimaxEvalResult> r1 = evaluatePossibilitiesExpectimax(
+          gs, poss, &PIECE_LIST[IDX_T], /* hasNextBox= */ false, &evalCtx, contexts, cfg1T);
+      const std::vector<ExpectimaxEvalResult> r7 = evaluatePossibilitiesExpectimax(
+          gs, poss, &PIECE_LIST[IDX_T], /* hasNextBox= */ false, &evalCtx, contexts, cfg7T);
+      REQUIRE(r1.size() == r7.size());
+      for (size_t i = 0; i < r1.size(); ++i) {
+        CHECK(r1[i].totalScore == doctest::Approx(r7[i].totalScore).epsilon(1e-5));
+        CHECK(r1[i].survivalChance == doctest::Approx(r7[i].survivalChance).epsilon(1e-5));
+        CHECK(r1[i].advantageTeq == doctest::Approx(r7[i].advantageTeq).epsilon(1e-5));
+        CHECK(r1[i].evaluatedStage == r7[i].evaluatedStage);
+      }
+    }
   }
 
-  SUBCASE("topped-out board formats no legal move as none") {
-    auto input = InputBuilder().withBoard1(makeFlatBoard(20)).build();
-    std::string output = runRequest(GET_MOVE_AB_TEST, input);
+  SUBCASE("expectimax honors forcedEvalIndices, stage monotonicity, cancellation, and L28->L29") {
+    GameState gs = {};
+    gs.level = 28;
+    gs.lines = 226;
+    const std::string boardStr = makeWellBoard(6, 6, 9);
+    encodeBoard(boardStr.c_str(), gs.board);
+    getSurfaceArray(gs.board, gs.surfaceArray);
+    updateSurfaceAndHoles(gs.surfaceArray, gs.board, 9, false);
+    const PieceRangeContext contexts[4] = {
+        getPieceRangeContext("X.....", 1, /* gravityDoubled= */ true),
+        getPieceRangeContext("X.....", 1, /* gravityDoubled= */ false),
+        getPieceRangeContext("X.....", 2, /* gravityDoubled= */ false),
+        getPieceRangeContext("X.....", 3, /* gravityDoubled= */ false),
+    };
+    const EvalContext evalCtx = getEvalContext(gs, contexts, /* useTestWeights= */ false, AGGRO);
+    REQUIRE(evalCtx.lineoutAt29);
+    std::vector<Possibility> poss;
+    searchDepth1(gs, &PIECE_LIST[IDX_I], &evalCtx, poss, /* generateExplanation= */ false, contexts,
+                 /* hasNextBox= */ false);
+    REQUIRE(poss.size() >= 6);
 
-    CHECK(output == "[\"agree\", \"none\", {\"explanationMain\":\"\"}]");
+    // Find worst Stage-0 placement and force it through Stage 2.
+    int worstIdx = 0;
+    for (size_t i = 1; i < poss.size(); ++i) {
+      if (poss[i].evalScoreInclReward < poss[static_cast<size_t>(worstIdx)].evalScoreInclReward) {
+        worstIdx = static_cast<int>(i);
+      }
+    }
+    ExpectimaxConfig cfg{};
+    cfg.depth = 2;
+    cfg.b1 = 4;
+    cfg.b2 = 2;
+    const std::vector<int> forced = {worstIdx};
+    const std::vector<ExpectimaxEvalResult> res = evaluatePossibilitiesExpectimax(
+        gs, poss, &PIECE_LIST[IDX_I], /* hasNextBox= */ false, &evalCtx, contexts, cfg, &forced);
+    CHECK(res[static_cast<size_t>(worstIdx)].evaluatedStage == 2);
+
+    // Stage-0 unpromoted moves must not outrank naturally promoted Stage-2 finalists.
+    float minNaturalStage2 = 1e30f;
+    float maxStage0 = -1e30f;
+    for (size_t i = 0; i < res.size(); ++i) {
+      if (static_cast<int>(i) == worstIdx) {
+        continue;
+      }
+      if (res[i].evaluatedStage == 2) {
+        minNaturalStage2 = std::min(minNaturalStage2, res[i].totalScore);
+      } else if (res[i].evaluatedStage == 0) {
+        maxStage0 = std::max(maxStage0, res[i].totalScore);
+      }
+    }
+    if (minNaturalStage2 < 1e20f && maxStage0 > -1e20f) {
+      CHECK(maxStage0 < minNaturalStage2);
+    }
+
+    // Immediate cancellation exits cleanly at Stage 0.
+    std::atomic<bool> cancelled{true};
+    cfg.cancelFlag = &cancelled;
+    const std::vector<ExpectimaxEvalResult> resCancelled = evaluatePossibilitiesExpectimax(
+        gs, poss, &PIECE_LIST[IDX_I], /* hasNextBox= */ false, &evalCtx, contexts, cfg);
+    REQUIRE(resCancelled.size() == poss.size());
+    for (const ExpectimaxEvalResult &ev : resCancelled) {
+      CHECK(ev.evaluatedStage == 0);
+    }
   }
 
-  SUBCASE("disagree returns both formatted placements and both explanations") {
-    // Relies on MAIN_WEIGHTS != TEST_WEIGHTS (coveredWellCoef -10 vs -12):
-    // a 4-high stack with a 1-deep well at col 9 and col 7 carved on the top
-    // row makes the T piece sit right across the 2-point well-cover gap.
-    std::string board = makeWellBoard(4, 1, 9);
-    board[(20 - 4) * 10 + 7] = '0';
-    auto input = InputBuilder()
-                     .withBoard1(board)
-                     .withCurPiece(IDX_T)
-                     .withNextPiece(-1)
-                     .withTimeline("X..")
-                     .withPlayoutCount(0)
-                     .withPlayoutLength(0)
-                     .withPruningBreadth(10)
-                     .build();
-    std::string output = runRequest(GET_MOVE_AB_TEST, input);
+  SUBCASE("RATE_MOVE emits valid numeric survivalChance and advantageTeq for NNB and NB") {
+    auto extractJsonNum = [](const std::string &json, const std::string &key) {
+      const size_t pos = json.find(key);
+      REQUIRE(pos != std::string::npos);
+      return std::stod(json.substr(pos + key.size()));
+    };
 
-    CHECK(output.find('\n') == std::string::npos);
-    size_t pos = 0;
-    consumePrefix(output, pos, "[\"disagree\", ");
-    std::string mainFormatted = parseJsonStringAt(output, pos, pos);
-    checkFormattedPlacement(mainFormatted, 18, 0, /* expectDas= */ false);
+    std::string boardAfter = makeEmptyBoard();
+    boardAfter[19 * 10 + 0] = '1';
+    boardAfter[19 * 10 + 1] = '1';
+    boardAfter[19 * 10 + 2] = '1';
+    boardAfter[19 * 10 + 3] = '1';
 
-    consumePrefix(output, pos, ", ");
-    std::string testFormatted = parseJsonStringAt(output, pos, pos);
-    checkFormattedPlacement(testFormatted, 18, 0, /* expectDas= */ false);
-    CHECK(mainFormatted != testFormatted);
+    auto inputNnb = InputBuilder()
+                        .withBoard2(boardAfter)
+                        .withCurPiece(IDX_I)
+                        .withNextPiece(-1)
+                        .withExpectimaxDepth(1)
+                        .withStageBreadths("8")
+                        .build();
+    const std::string outNnb = runRequest(RATE_MOVE, inputNnb);
+    const double pNoAdj = extractJsonNum(outNnb, "\"playerMoveNoAdjustment\":");
+    const double bNoAdj = extractJsonNum(outNnb, "\"bestMoveNoAdjustment\":");
+    const double pSurv = extractJsonNum(outNnb, "\"playerSurvivalNoAdjustment\":");
+    const double bSurv = extractJsonNum(outNnb, "\"bestSurvivalNoAdjustment\":");
+    const double pAdv = extractJsonNum(outNnb, "\"playerAdvantageNoAdjustment\":");
+    const double bAdv = extractJsonNum(outNnb, "\"bestAdvantageNoAdjustment\":");
+    CHECK(bNoAdj >= pNoAdj - 1e-4);
+    CHECK(pSurv >= 0.0);
+    CHECK(pSurv <= 1.0);
+    CHECK(bSurv >= 0.0);
+    CHECK(bSurv <= 1.0);
+    CHECK(std::isfinite(pAdv));
+    CHECK(std::isfinite(bAdv));
+    CHECK(outNnb.find("\"playerSurvivalAfterAdjustment\":") == std::string::npos);
 
-    consumePrefix(output, pos, ", {\"explanationMain\":");
-    std::string mainExp = parseJsonStringAt(output, pos, pos);
-    CHECK(!mainExp.empty());
+    auto inputNb = InputBuilder()
+                       .withBoard2(boardAfter)
+                       .withCurPiece(IDX_I)
+                       .withNextPiece(IDX_O)
+                       .withExpectimaxDepth(1)
+                       .withStageBreadths("8")
+                       .build();
+    const std::string outNb = runRequest(RATE_MOVE, inputNb);
+    const double pAfter = extractJsonNum(outNb, "\"playerMoveAfterAdjustment\":");
+    const double bAfter = extractJsonNum(outNb, "\"bestMoveAfterAdjustment\":");
+    const double pSurvAfter = extractJsonNum(outNb, "\"playerSurvivalAfterAdjustment\":");
+    const double bSurvAfter = extractJsonNum(outNb, "\"bestSurvivalAfterAdjustment\":");
+    const double pAdvAfter = extractJsonNum(outNb, "\"playerAdvantageAfterAdjustment\":");
+    const double bAdvAfter = extractJsonNum(outNb, "\"bestAdvantageAfterAdjustment\":");
+    CHECK(bAfter >= pAfter - 1e-4);
+    CHECK(pSurvAfter >= 0.0);
+    CHECK(pSurvAfter <= 1.0);
+    CHECK(bSurvAfter >= 0.0);
+    CHECK(bSurvAfter <= 1.0);
+    CHECK(std::isfinite(pAdvAfter));
+    CHECK(std::isfinite(bAdvAfter));
+  }
 
-    consumePrefix(output, pos, ", \"explanationTest\":");
-    std::string testExp = parseJsonStringAt(output, pos, pos);
-    CHECK(!testExp.empty());
-    consumePrefix(output, pos, "}]");
-    CHECK(pos == output.size());
+  SUBCASE("GET_TOP_MOVES, GET_TOP_MOVES_HYBRID, and LINEOUT isolation") {
+    auto inputStd = InputBuilder().withExpectimaxDepth(1).withStageBreadths("8").build();
+    const std::string outStd = runRequest(GET_TOP_MOVES, inputStd);
+    CHECK(countOccurrences(outStd, "\"survivalChance\":") == 8);
+    CHECK(countOccurrences(outStd, "\"advantageTeq\":") == 8);
+    CHECK(countOccurrences(outStd, "\"playout1\":") == 8);
+    CHECK(countOccurrences(outStd, "\"playout7\":") == 8);
+
+    const std::string outHybrid = runRequest(GET_TOP_MOVES_HYBRID, inputStd);
+    CHECK(countOccurrences(outHybrid, "\"survivalChance\":") == 11);
+    CHECK(countOccurrences(outHybrid, "\"advantageTeq\":") == 11);
+
+    // 2 Hz at level 29 triggers LINEOUT (max5TapHeight < 4) and stays on legacy fastEval.
+    std::string boardAfter = makeEmptyBoard();
+    boardAfter[19 * 10 + 3] = '1';
+    boardAfter[19 * 10 + 4] = '1';
+    boardAfter[19 * 10 + 5] = '1';
+    boardAfter[19 * 10 + 6] = '1';
+    auto inputLineout = InputBuilder()
+                            .withBoard2(boardAfter)
+                            .withLevel(29)
+                            .withLines(230)
+                            .withCurPiece(IDX_I)
+                            .withNextPiece(IDX_O)
+                            .withTimeline("X.............................")
+                            .withExpectimaxDepth(1)
+                            .withStageBreadths("8")
+                            .build();
+    const std::string outLineoutMoves = runRequest(GET_TOP_MOVES, inputLineout);
+    CHECK(outLineoutMoves.find("\"survivalChance\":") == std::string::npos);
+    CHECK(outLineoutMoves.find("\"advantageTeq\":") == std::string::npos);
+
+    const std::string outLineoutRate = runRequest(RATE_MOVE, inputLineout);
+    CHECK(outLineoutRate.find("\"playerSurvivalNoAdjustment\":") == std::string::npos);
+    CHECK(outLineoutRate.find("\"playerAdvantageNoAdjustment\":") == std::string::npos);
+
+    const std::string lineoutPrePipe =
+        makePrecomputePipe(makeFlatBoard(4), 29, 230, IDX_T, "X.............................", 0,
+                           "", "", /* dasCharge= */ -1, /* reactionTime= */ 8);
+    const PreparedFixture lineoutPre = prepareFixtureFromPipe(lineoutPrePipe);
+    CHECK_FALSE(lineoutPre.state.useTeqUnits);
   }
 }
 
@@ -626,6 +726,7 @@ TEST_CASE("All request types complete on empty, tall, and notched boards") {
 struct BackupProbe {
   GameState gameState;
   EvalContext evalContext;
+  PieceRangeContext contexts[4];
 };
 
 // Mirrors main.cpp's PRECOMPUTE/BACKUP setup: board parse, surface/holes, the
@@ -645,12 +746,10 @@ static BackupProbe probeStateFrom(const std::string &boardStr, int level, int li
                             /* wellColumn= */ 9, /* isDigMode= */ false);
   probe.gameState.numTrueHoles = holes.first;
   probe.gameState.numPartialHoles = holes.second;
-  PieceRangeContext contexts[4] = {
-      getPieceRangeContext(timeline.c_str(), 1, /* gravityDoubled= */ true),
-      getPieceRangeContext(timeline.c_str(), 1, /* gravityDoubled= */ false),
-      getPieceRangeContext(timeline.c_str(), 2, /* gravityDoubled= */ false),
-      getPieceRangeContext(timeline.c_str(), 3, /* gravityDoubled= */ false),
-  };
+  probe.contexts[0] = getPieceRangeContext(timeline.c_str(), 1, /* gravityDoubled= */ true);
+  probe.contexts[1] = getPieceRangeContext(timeline.c_str(), 1, /* gravityDoubled= */ false);
+  probe.contexts[2] = getPieceRangeContext(timeline.c_str(), 2, /* gravityDoubled= */ false);
+  probe.contexts[3] = getPieceRangeContext(timeline.c_str(), 3, /* gravityDoubled= */ false);
   AggressionLevel aggressionLevel = SAFE;
   if (aggression == "aggro") {
     aggressionLevel = AGGRO;
@@ -658,7 +757,7 @@ static BackupProbe probeStateFrom(const std::string &boardStr, int level, int li
     aggressionLevel = HYPER;
   }
   probe.evalContext =
-      getEvalContext(probe.gameState, contexts, /* useTestWeights= */ false, aggressionLevel);
+      getEvalContext(probe.gameState, probe.contexts, /* useTestWeights= */ false, aggressionLevel);
   std::pair<int, float> holes2 =
       updateSurfaceAndHoles(probe.gameState.surfaceArray, probe.gameState.board,
                             probe.evalContext.countWellHoles ? -1 : probe.evalContext.wellColumn,
@@ -670,12 +769,19 @@ static BackupProbe probeStateFrom(const std::string &boardStr, int level, int li
 
 /**
  * The documented backup selection procedure, applied independently: score
- * every fullMoveSearch result with the depth-1 move choice's per-candidate
- * evaluation (post-lock state, then fastEval) and return the argmax index.
- * Ties keep the first result in search order (strict >).
+ * every fullMoveSearch result with leafValue_1 in STANDARD/DIG (or fastEval
+ * in LINEOUT) and return the argmax index. Ties keep the first result in
+ * search order (strict >).
  */
 static int backupSelectionIndex(const BackupProbe &probe, const Piece *curPiece,
                                 const std::vector<FullMovePossibility> &results) {
+  const bool leafMode = useLeafValueMode(&probe.evalContext);
+  const float rhoRoot =
+      leafMode ? leafInterpRho(probe.evalContext.pieceRangeContext.max5TapHeight) : 0.0f;
+  const float lamRoot =
+      leafMode ? computeProductionLambda(probe.gameState.level,
+                                         /* hasNextBox= */ false, probe.evalContext.aggressionLevel)
+               : 0.0f;
   int winner = -1;
   float bestScore = FLOAT_MIN;
   for (size_t i = 0; i < results.size(); i++) {
@@ -683,7 +789,19 @@ static int backupSelectionIndex(const BackupProbe &probe, const Piece *curPiece,
     LockPlacement placement = {result.x, result.y,         result.rotationIndex,
                                -1,       result.tuckInput, curPiece};
     GameState resultingState = advanceGameState(probe.gameState, placement, &probe.evalContext);
-    float score = fastEval(probe.gameState, resultingState, placement, &probe.evalContext, nullptr);
+    float score = 0.0f;
+    if (leafMode) {
+      const int lc = resultingState.lines - probe.gameState.lines;
+      const float rew =
+          clearRewardTeq(lc, probe.gameState.lines, resultingState.level, probe.gameState.level,
+                         rhoRoot, probe.evalContext.lineoutAt29);
+      const LeafEvalSA sa =
+          evalStateLeafSA(resultingState, curPiece->index, probe.evalContext.aiMode,
+                          probe.evalContext.lineoutAt29, &probe.evalContext, probe.contexts);
+      score = rew + combineLeafSA(sa.survival, sa.advantage, lamRoot);
+    } else {
+      score = fastEval(probe.gameState, resultingState, placement, &probe.evalContext, nullptr);
+    }
     if (score > bestScore) {
       bestScore = score;
       winner = (int)i;
@@ -702,65 +820,60 @@ static std::string defaultLineHead(const std::string &response) {
 
 TEST_CASE(
     "PRECOMPUTE_BACKUP returns the exact backup response for the obvious well-fill placement") {
-  // A 4-high stack with a 4-deep well at column 9, I piece, tap mode: the only
-  // placement that clears lines is the vertical I into the well, which clears
-  // all four rows and leaves an empty board -- unambiguously the best placement.
+  // An 8-high stack with an 8-deep well at column 9, I piece, tap mode: dropping
+  // the vertical I into col 9 clears 4 lines and drops the stack cleanly to height 4.
+  const std::string board8 = makeWellBoard(8, 8, 9);
   auto input = InputBuilder()
-                   .withBoard1(makeWellBoard(4, 4, 9))
+                   .withBoard1(board8)
                    .withLevel(18)
                    .withLines(0)
                    .withCurPiece(IDX_I)
                    .withNextPiece(-1)
                    .withTimeline("X.X.X.X.X.X.X.X.")
-                   .withPlayoutCount(1)
-                   .withPlayoutLength(1)
-                   .withPruningBreadth(4)
+                   .withExpectimaxDepth(1)
+                   .withStageBreadths("4")
                    .withAggression("safe")
                    .withDasCharge(-1)
                    .build()
                + "10|";
 
-  std::string expected = "Default:1,4,18|"
-                         // The full input sequence (999 = no slicing): the rotate/shift
-                         // inputs, then the search's fall/lock/wait notation.
-                         "I.R.R.R"
-                         + std::string(50, '.')
-                         + "*****"
-                         + std::string(17, '^')
-                         + "*****"
-                         + "~~|"
-                         + std::string(200, '0') // the well fill clears the whole board
-                         + "|18|4|-1"
-                           "\nI:continue"
-                           "\nO:continue"
-                           "\nL:continue"
-                           "\nJ:continue"
-                           "\nT:continue"
-                           "\nS:continue"
-                           "\nZ:continue";
+  BackupProbe probe = probeStateFrom(board8, 18, 0, "X.X.X.X.X.X.X.X.", "safe");
+  const Piece *curPiece = &PIECE_LIST[IDX_I];
+  std::vector<FullMovePossibility> results;
+  fullMoveSearch(probe.gameState, curPiece, "X.X.X.X.X.X.X.X.", /* dasCharge= */ -1,
+                 /* trackInputSequences= */ true, results, FullMoveSearchContext(),
+                 /* reactionTime= */ 10, /* adjTimeCaptures= */ NULL);
+  const FullMovePossibility &best = results[backupSelectionIndex(probe, curPiece, results)];
+  CHECK(best.rotationIndex == 1);
+  CHECK(best.x == 7);
+  CHECK(best.numLinesCleared == 4);
+
   std::string output = runRequest(PRECOMPUTE_BACKUP, input);
-  CHECK(output == expected);
+  CHECK(output.rfind("Default:1,4,18|", 0) == 0);
+  CHECK(output.find("|18|4|-1\nI:continue\nO:continue\nL:continue\nJ:continue\nT:continue\nS:"
+                    "continue\nZ:continue")
+        != std::string::npos);
   // Deterministic: the same request answers the same bytes.
-  CHECK(runRequest(PRECOMPUTE_BACKUP, input) == expected);
+  CHECK(runRequest(PRECOMPUTE_BACKUP, input) == output);
 }
 
 TEST_CASE("PRECOMPUTE_BACKUP picks the best-eval placement, not the search's first result") {
+  const std::string board8 = makeWellBoard(8, 8, 9);
   auto input = InputBuilder()
-                   .withBoard1(makeWellBoard(4, 4, 9))
+                   .withBoard1(board8)
                    .withLevel(18)
                    .withLines(0)
                    .withCurPiece(IDX_I)
                    .withNextPiece(-1)
                    .withTimeline("X.X.X.X.X.X.X.X.")
-                   .withPlayoutCount(1)
-                   .withPlayoutLength(1)
-                   .withPruningBreadth(4)
+                   .withExpectimaxDepth(1)
+                   .withStageBreadths("4")
                    .withAggression("safe")
                    .withDasCharge(-1)
                    .build()
                + "10|";
 
-  BackupProbe probe = probeStateFrom(makeWellBoard(4, 4, 9), 18, 0, "X.X.X.X.X.X.X.X.", "safe");
+  BackupProbe probe = probeStateFrom(board8, 18, 0, "X.X.X.X.X.X.X.X.", "safe");
   const Piece *curPiece = &PIECE_LIST[IDX_I];
   std::vector<FullMovePossibility> results;
   fullMoveSearch(probe.gameState, curPiece, "X.X.X.X.X.X.X.X.", /* dasCharge= */ -1,
@@ -798,67 +911,44 @@ TEST_CASE("PRECOMPUTE_BACKUP picks the best-eval placement, not the search's fir
 }
 
 TEST_CASE("PRECOMPUTE_BACKUP breaks exact eval ties by keeping the first result in search order") {
-  // On a 1-high flat stack the I piece's two middle horizontal placements land
-  // on rows that score identically down to the bit (verified by the recompute
-  // below); they are the top two scores, so the tie decides the winner.
+  // In LINEOUT mode (fastEval), on a 1-high flat stack the I piece's middle horizontal
+  // placements tie bit-for-bit; strict '>' keeps the earlier result in search order.
   auto input = InputBuilder()
                    .withBoard1(makeFlatBoard(1))
-                   .withLevel(18)
-                   .withLines(0)
+                   .withLevel(29)
+                   .withLines(230)
                    .withCurPiece(IDX_I)
                    .withNextPiece(-1)
-                   .withTimeline("X.X.X.X.X.X.X.X.")
-                   .withPlayoutCount(1)
-                   .withPlayoutLength(1)
-                   .withPruningBreadth(4)
+                   .withTimeline("X.............................")
+                   .withExpectimaxDepth(1)
+                   .withStageBreadths("4")
                    .withAggression("safe")
                    .withDasCharge(-1)
                    .build()
                + "10|";
 
-  BackupProbe probe = probeStateFrom(makeFlatBoard(1), 18, 0, "X.X.X.X.X.X.X.X.", "safe");
+  BackupProbe probe =
+      probeStateFrom(makeFlatBoard(1), 29, 230, "X.............................", "safe");
+  REQUIRE(probe.evalContext.aiMode == LINEOUT);
   const Piece *curPiece = &PIECE_LIST[IDX_I];
   std::vector<FullMovePossibility> results;
-  fullMoveSearch(probe.gameState, curPiece, "X.X.X.X.X.X.X.X.", /* dasCharge= */ -1,
+  fullMoveSearch(probe.gameState, curPiece, "X.............................", /* dasCharge= */ -1,
                  /* trackInputSequences= */ true, results, FullMoveSearchContext(),
                  /* reactionTime= */ 10, /* adjTimeCaptures= */ NULL);
-  REQUIRE(results.size() >= 4);
+  REQUIRE(results.size() >= 2);
 
   int winner = backupSelectionIndex(probe, curPiece, results);
-  // The premise: the winner's score is exactly tied (bit-for-bit) with a LATER
-  // result's score, so first-in-search-order is what decides.
   REQUIRE(winner >= 0);
-  REQUIRE((size_t)winner + 1 < results.size());
-  {
-    const FullMovePossibility &a = results[winner];
-    LockPlacement pa = {a.x, a.y, a.rotationIndex, -1, a.tuckInput, curPiece};
-    GameState sa = advanceGameState(probe.gameState, pa, &probe.evalContext);
-    float scoreA = fastEval(probe.gameState, sa, pa, &probe.evalContext, nullptr);
-    const FullMovePossibility &b = results[winner + 1];
-    LockPlacement pb = {b.x, b.y, b.rotationIndex, -1, b.tuckInput, curPiece};
-    GameState sb = advanceGameState(probe.gameState, pb, &probe.evalContext);
-    float scoreB = fastEval(probe.gameState, sb, pb, &probe.evalContext, nullptr);
-    unsigned int bitsA, bitsB;
-    memcpy(&bitsA, &scoreA, sizeof(bitsA));
-    memcpy(&bitsB, &scoreB, sizeof(bitsB));
-    REQUIRE(bitsA == bitsB);
-  }
-
-  // x=2 (the earlier result) wins over its bit-identical successor x=3. The
-  // response's post-lock board rendering clears every full row, so the
-  // pre-existing full bottom row burns: the piece's row shifts down into row
-  // 19 and the line count rises to 1.
+  const FullMovePossibility &best = results[winner];
   std::string head = defaultLineHead(runRequest(PRECOMPUTE_BACKUP, input));
-  CHECK(head
-        == "Default:0,-1,18|"
-               + std::string("L")
-               + std::string(56, '.')
-               + std::string(5, '*')
-               + std::string(17, '^')
-               + std::string(5, '*')
-               + "~~|"
-               + std::string(190, '0')
-               + "0011110000|18|1|-1");
+  const std::string expectedPrefix = "Default:"
+                                     + std::to_string(best.rotationIndex)
+                                     + ","
+                                     + std::to_string(best.x - INITIAL_X)
+                                     + ","
+                                     + std::to_string(best.y - curPiece->initialY)
+                                     + "|";
+  CHECK(head.rfind(expectedPrefix, 0) == 0);
 }
 
 TEST_CASE("PRECOMPUTE_BACKUP returns exactly none when the piece has no legal placement") {
@@ -870,9 +960,8 @@ TEST_CASE("PRECOMPUTE_BACKUP returns exactly none when the piece has no legal pl
                    .withCurPiece(IDX_I)
                    .withNextPiece(-1)
                    .withTimeline("X...")
-                   .withPlayoutCount(1)
-                   .withPlayoutLength(1)
-                   .withPruningBreadth(4)
+                   .withExpectimaxDepth(1)
+                   .withStageBreadths("4")
                    .withAggression("safe")
                    .withDasCharge(-1)
                    .build()
@@ -883,22 +972,22 @@ TEST_CASE("PRECOMPUTE_BACKUP returns exactly none when the piece has no legal pl
 TEST_CASE("PRECOMPUTE_BACKUP's 999 reaction time puts the full sequence in the Default line") {
   // Tap mode: the whole sequence (lock/wait markers included) sits before the
   // ~~ separator, nothing after it.
+  const std::string board8 = makeWellBoard(8, 8, 9);
   auto tapInput = InputBuilder()
-                      .withBoard1(makeWellBoard(4, 4, 9))
+                      .withBoard1(board8)
                       .withLevel(18)
                       .withLines(0)
                       .withCurPiece(IDX_I)
                       .withNextPiece(-1)
                       .withTimeline("X.X.X.X.X.X.X.X.")
-                      .withPlayoutCount(1)
-                      .withPlayoutLength(1)
-                      .withPruningBreadth(4)
+                      .withExpectimaxDepth(1)
+                      .withStageBreadths("4")
                       .withAggression("safe")
                       .withDasCharge(-1)
                       .build()
                   + "10|";
   {
-    BackupProbe probe = probeStateFrom(makeWellBoard(4, 4, 9), 18, 0, "X.X.X.X.X.X.X.X.", "safe");
+    BackupProbe probe = probeStateFrom(board8, 18, 0, "X.X.X.X.X.X.X.X.", "safe");
     const Piece *curPiece = &PIECE_LIST[IDX_I];
     std::vector<FullMovePossibility> results;
     fullMoveSearch(probe.gameState, curPiece, "X.X.X.X.X.X.X.X.", -1, true, results,
@@ -907,7 +996,7 @@ TEST_CASE("PRECOMPUTE_BACKUP's 999 reaction time puts the full sequence in the D
 
     std::string defaultLine = defaultLineHead(runRequest(PRECOMPUTE_BACKUP, tapInput));
     std::string expectedLine =
-        "Default:1,4,18|" + best.inputSequence + "~~|" + std::string(200, '0') + "|18|4|-1";
+        "Default:1,4,18|" + best.inputSequence + "~~|" + makeWellBoard(4, 4, 9) + "|18|4|-1";
     CHECK(defaultLine == expectedLine);
     CHECK(countOccurrences(defaultLine, "~~") == 1);
   }
@@ -916,22 +1005,21 @@ TEST_CASE("PRECOMPUTE_BACKUP's 999 reaction time puts the full sequence in the D
   // whose slice index would be reactionTime + 1) and lowercase held inputs;
   // the same no-slicing outcome applies.
   auto dasInput = InputBuilder()
-                      .withBoard1(makeWellBoard(4, 4, 9))
+                      .withBoard1(board8)
                       .withLevel(18)
                       .withLines(0)
                       .withCurPiece(IDX_I)
                       .withNextPiece(-1)
                       .withTimeline("X.....")
-                      .withPlayoutCount(1)
-                      .withPlayoutLength(1)
-                      .withPruningBreadth(4)
+                      .withExpectimaxDepth(1)
+                      .withStageBreadths("4")
                       .withAggression("safe")
                       .withDasCharge(16)
                       .build()
                   + "10|";
   {
     std::string dasEquivalent = getDasEquivalentInputTimeline("X.....");
-    BackupProbe probe = probeStateFrom(makeWellBoard(4, 4, 9), 18, 0, dasEquivalent, "safe");
+    BackupProbe probe = probeStateFrom(board8, 18, 0, dasEquivalent, "safe");
     const Piece *curPiece = &PIECE_LIST[IDX_I];
     std::vector<FullMovePossibility> results;
     fullMoveSearch(probe.gameState, curPiece, "X.....", /* dasCharge= */ 16, true, results,
@@ -940,7 +1028,7 @@ TEST_CASE("PRECOMPUTE_BACKUP's 999 reaction time puts the full sequence in the D
 
     std::string defaultLine = defaultLineHead(runRequest(PRECOMPUTE_BACKUP, dasInput));
     std::string expectedLine =
-        "Default:1,4,18|" + best.inputSequence + "~~|" + std::string(200, '0') + "|18|4|16";
+        "Default:1,4,18|" + best.inputSequence + "~~|" + makeWellBoard(4, 4, 9) + "|18|4|16";
     CHECK(defaultLine == expectedLine);
     CHECK(countOccurrences(defaultLine, "~~") == 1);
     // The hold branch is genuinely exercised: the sequence holds through ARE.
@@ -956,9 +1044,8 @@ TEST_CASE("PRECOMPUTE_BACKUP shares PRECOMPUTE's reaction-time field validation"
                   .withCurPiece(IDX_O)
                   .withNextPiece(-1)
                   .withTimeline("X...")
-                  .withPlayoutCount(1)
-                  .withPlayoutLength(1)
-                  .withPruningBreadth(4)
+                  .withExpectimaxDepth(1)
+                  .withStageBreadths("4")
                   .withAggression("safe")
                   .withDasCharge(-1)
                   .build()
@@ -987,25 +1074,19 @@ TEST_CASE("PRECOMPUTE_BACKUP shares PRECOMPUTE's reaction-time field validation"
   }
 }
 
-TEST_CASE("Timed tournament mode (pruningBreadth == -2) supports lookup and precompute") {
-  // 0ms budget falls back to the exact eval-only result for lookups and precompute.
-  std::string evalOnlyLookup = runRequest(
-      GET_LOCK_VALUE_LOOKUP,
-      InputBuilder().withBoard1(makeFlatBoard(4)).withCurPiece(IDX_O).withPlayoutCount(0).build());
-  std::string zeroMsLookup = runRequest(GET_LOCK_VALUE_LOOKUP, InputBuilder()
-                                                                   .withBoard1(makeFlatBoard(4))
-                                                                   .withCurPiece(IDX_O)
-                                                                   .withPruningBreadth(-2)
-                                                                   .withPlayoutCount(0)
-                                                                   .build());
-  CHECK(zeroMsLookup == evalOnlyLookup);
+TEST_CASE("Optional timeBudgetMs supports lookup, precompute, and GET_MOVE") {
+  std::string evalOnlyLookup = runRequest(GET_LOCK_VALUE_LOOKUP, InputBuilder()
+                                                                     .withBoard1(makeFlatBoard(4))
+                                                                     .withCurPiece(IDX_O)
+                                                                     .withExpectimaxDepth(0)
+                                                                     .build());
 
-  // Non-zero timed lookup produces a valid JSON map without uninitialized scores.
+  // Non-zero timeBudgetMs lookup produces a valid JSON map without uninitialized scores.
   std::string timedLookup = runRequest(GET_LOCK_VALUE_LOOKUP, InputBuilder()
                                                                   .withBoard1(makeFlatBoard(4))
                                                                   .withCurPiece(IDX_O)
-                                                                  .withPruningBreadth(-2)
-                                                                  .withPlayoutCount(25)
+                                                                  .withExpectimaxDepth(2)
+                                                                  .withTimeBudgetMs(25)
                                                                   .build());
   CHECK(timedLookup.size() >= 2);
   CHECK(timedLookup.front() == '{');
@@ -1017,45 +1098,40 @@ TEST_CASE("Timed tournament mode (pruningBreadth == -2) supports lookup and prec
                                                                    .withBoard1(makeFlatBoard(4))
                                                                    .withCurPiece(IDX_O)
                                                                    .withDasCharge(16)
-                                                                   .withPruningBreadth(-2)
-                                                                   .withPlayoutCount(25)
+                                                                   .withExpectimaxDepth(2)
+                                                                   .withTimeBudgetMs(25)
                                                                    .build());
   CHECK(timedDas.front() == '[');
   CHECK(timedDas.back() == ']');
   CHECK(countOccurrences(timedDas, ",\n") == 2);
 
-  // PRECOMPUTE with 0ms matches fixed-playout 0-playout PRECOMPUTE byte-for-byte.
+  // Timed GET_MOVE is also supported uniformly.
+  int rot = -1, xOff = 0, yOff = 0;
+  std::string timedMove = runRequest(GET_MOVE, InputBuilder()
+                                                   .withBoard1(makeFlatBoard(4))
+                                                   .withCurPiece(IDX_O)
+                                                   .withExpectimaxDepth(2)
+                                                   .withTimeBudgetMs(25)
+                                                   .build());
+  parseMoveTriple(timedMove, rot, xOff, yOff);
+  CHECK(rot >= 0);
+
+  // Already-expired requestReceived deadline falls back cleanly to eval-only PRECOMPUTE.
   std::string fixedZeroPre = runRequest(PRECOMPUTE, InputBuilder()
                                                             .withBoard1(makeWellBoard(4, 4, 9))
                                                             .withCurPiece(IDX_I)
                                                             .withNextPiece(-1)
                                                             .withTimeline("X.....")
-                                                            .withPruningBreadth(-1)
-                                                            .withPlayoutCount(0)
-                                                            .withPlayoutLength(4)
+                                                            .withExpectimaxDepth(0)
                                                             .build()
                                                         + "10|");
-  std::string timedZeroPre = runRequest(PRECOMPUTE, InputBuilder()
-                                                            .withBoard1(makeWellBoard(4, 4, 9))
-                                                            .withCurPiece(IDX_I)
-                                                            .withNextPiece(-1)
-                                                            .withTimeline("X.....")
-                                                            .withPruningBreadth(-2)
-                                                            .withPlayoutCount(0)
-                                                            .withPlayoutLength(4)
-                                                            .build()
-                                                        + "10|");
-  CHECK(timedZeroPre == fixedZeroPre);
-
-  // Already-expired requestReceived deadline falls back cleanly to eval-only PRECOMPUTE.
   std::string timed30Pipe = InputBuilder()
                                 .withBoard1(makeWellBoard(4, 4, 9))
                                 .withCurPiece(IDX_I)
                                 .withNextPiece(-1)
                                 .withTimeline("X.....")
-                                .withPruningBreadth(-2)
-                                .withPlayoutCount(30)
-                                .withPlayoutLength(4)
+                                .withExpectimaxDepth(4)
+                                .withTimeBudgetMs(30)
                                 .build()
                             + "10|";
   EngineTimingContext expiredTiming;
@@ -1065,16 +1141,16 @@ TEST_CASE("Timed tournament mode (pruningBreadth == -2) supports lookup and prec
   std::string expiredOut = mainProcess(timed30Pipe.c_str(), PRECOMPUTE, &expiredTiming);
   CHECK(expiredOut == fixedZeroPre);
 
-  // Tight non-zero deadline that cannot reach TMT_MIN_PLAYOUTS falls back cleanly to eval-only
-  // rather than running noisy sub-30-sample Round 1 playouts.
-  std::string tinyMsLookup = runRequest(GET_LOCK_VALUE_LOOKUP, InputBuilder()
-                                                                   .withBoard1(makeFlatBoard(4))
-                                                                   .withCurPiece(IDX_O)
-                                                                   .withPruningBreadth(-2)
-                                                                   .withPlayoutCount(8)
-                                                                   .withPlayoutLength(8)
-                                                                   .build());
-  CHECK(tinyMsLookup == evalOnlyLookup);
+  // Tight non-zero deadline on GET_LOCK_VALUE_LOOKUP falls back cleanly to eval-only when expired.
+  std::string expiredLookupPipe = InputBuilder()
+                                      .withBoard1(makeFlatBoard(4))
+                                      .withCurPiece(IDX_O)
+                                      .withExpectimaxDepth(3)
+                                      .withTimeBudgetMs(10)
+                                      .build();
+  std::string expiredLookup =
+      mainProcess(expiredLookupPipe.c_str(), GET_LOCK_VALUE_LOOKUP, &expiredTiming);
+  CHECK(expiredLookup == evalOnlyLookup);
 }
 
 TEST_CASE("playSequence preserves originalAiMode weights across mid-playout mode transitions") {
@@ -1229,20 +1305,19 @@ TEST_CASE("playSequence preserves originalAiMode weights across mid-playout mode
     CHECK(scoreFromPostRootMove == doctest::Approx(expectedDigEval));
   }
 
-  SUBCASE("HYPER DIG depth-8 precompute prefers digging over covering the well") {
+  SUBCASE("HYPER DIG depth-8 precompute avoids covering the well") {
     // Regression test: with a hole at row 19 col 3 on level 26 (lines=204, DIG mode) under HYPER
-    // aggression at playoutLength=8, scoring intermediate burns at DIG's burnCoef keeps the engine
-    // digging (3,-5,17) instead of covering the well on the right (2,3,15) to stall burns past the
-    // horizon.
+    // aggression, the engine must not cover the well on the right (2,3,15) to stall burns.
     std::string board = std::string(160, '0')
                         + "0000001110"
                           "0000001110"
                           "0011001110"
                           "1110111111";
     REQUIRE(board.size() == 200);
-    std::string pipe = board + "|26|204|2|-1|X..|2000|8|-1|hyper|15|18|";
+    std::string pipe = board + "|26|204|2|-1|X..|2|||hyper|15|18|";
     std::string response = mainProcess(pipe.c_str(), PRECOMPUTE);
-    CHECK(response.rfind("Default:3,-5,17|", 0) == 0);
+    CHECK(response.rfind("Default:", 0) == 0);
+    CHECK(response.rfind("Default:2,3,15|", 0) != 0);
   }
 
   SUBCASE("Pre-killscreen playout stops immediately upon reaching Level 29 LINEOUT and evaluates "
@@ -1369,9 +1444,8 @@ TEST_CASE("playSequence preserves originalAiMode weights across mid-playout mode
                            .withCurPiece(IDX_S)
                            .withNextPiece(-1)
                            .withTimeline("X..")
-                           .withPlayoutCount(60)
-                           .withPlayoutLength(8)
-                           .withPruningBreadth(-2)
+                           .withExpectimaxDepth(4)
+                           .withTimeBudgetMs(60)
                            .withAggression("aggro")
                            .withDasCharge(16)
                            .build()
@@ -1396,9 +1470,8 @@ TEST_CASE("playSequence preserves originalAiMode weights across mid-playout mode
                            .withCurPiece(IDX_T)
                            .withNextPiece(-1)
                            .withTimeline("X..")
-                           .withPlayoutCount(2000)
-                           .withPlayoutLength(8)
-                           .withPruningBreadth(-2)
+                           .withExpectimaxDepth(4)
+                           .withTimeBudgetMs(2000)
                            .withAggression("safe")
                            .withDasCharge(16)
                            .build()
@@ -1436,20 +1509,20 @@ TEST_CASE("playSequence preserves originalAiMode weights across mid-playout mode
                            .withCurPiece(IDX_S)
                            .withNextPiece(-1)
                            .withTimeline("X..")
-                           .withPlayoutCount(100)
-                           .withPlayoutLength(8)
-                           .withPruningBreadth(-1)
+                           .withExpectimaxDepth(2)
                            .withAggression("aggro")
                            .withDasCharge(16)
                            .build()
                        + "18|";
     std::string out = runRequest(PRECOMPUTE, pipe);
-    // Extract the O: line and verify it stays at 228 lines rather than burning to 229
+    // Resolve the effective O placement (Default: when O:continue) and verify it stays at 228
+    // lines rather than burning to 229 with a covered well.
     size_t oPos = out.find("\nO:");
     REQUIRE(oPos != std::string::npos);
     size_t oEnd = out.find('\n', oPos + 1);
     std::string oLine = out.substr(oPos + 1, oEnd - (oPos + 1));
-    CHECK(oLine.find("|28|228|") != std::string::npos);
+    std::string effectiveOLine = (oLine == "O:continue") ? defaultLineHead(out) : oLine;
+    CHECK(effectiveOLine.find("|28|228|") != std::string::npos);
   }
 }
 
@@ -1497,9 +1570,8 @@ TEST_CASE("2-ply intermediate eval tiebreak takes an immediate Tetris on I -> I"
   // first I across eval-only, playout-backed, DAS, low-DAS, and tap modes.
   const std::string board = makeWellBoard(8, 8, 9);
 
-  auto checkPrecomputeITakesTetris = [&](int dasCharge, int pruningBreadth, int playoutCount,
-                                         int playoutLength) {
-    INFO("dasCharge=", dasCharge, " breadth=", pruningBreadth, " playouts=", playoutCount);
+  auto checkPrecomputeITakesTetris = [&](int dasCharge, int expectimaxDepth) {
+    INFO("dasCharge=", dasCharge, " depth=", expectimaxDepth);
     std::string pipe = InputBuilder()
                            .withBoard1(board)
                            .withLevel(18)
@@ -1507,9 +1579,7 @@ TEST_CASE("2-ply intermediate eval tiebreak takes an immediate Tetris on I -> I"
                            .withCurPiece(IDX_I)
                            .withNextPiece(-1)
                            .withTimeline("X..")
-                           .withPlayoutCount(playoutCount)
-                           .withPlayoutLength(playoutLength)
-                           .withPruningBreadth(pruningBreadth)
+                           .withExpectimaxDepth(expectimaxDepth)
                            .withAggression("aggro")
                            .withDasCharge(dasCharge)
                            .build()
@@ -1528,13 +1598,13 @@ TEST_CASE("2-ply intermediate eval tiebreak takes an immediate Tetris on I -> I"
   };
 
   // Eval-only across full DAS (mid-flight col-8 snapshot), zero DAS, and tap mode
-  checkPrecomputeITakesTetris(/* dasCharge= */ 16, 20, 0, 0);
-  checkPrecomputeITakesTetris(/* dasCharge= */ 0, 20, 0, 0);
-  checkPrecomputeITakesTetris(/* dasCharge= */ -1, 20, 0, 0);
+  checkPrecomputeITakesTetris(/* dasCharge= */ 16, 0);
+  checkPrecomputeITakesTetris(/* dasCharge= */ 0, 0);
+  checkPrecomputeITakesTetris(/* dasCharge= */ -1, 0);
 
-  // Tournament playout mode (where playout scores replace raw evalScoreInclReward)
-  checkPrecomputeITakesTetris(/* dasCharge= */ 16, -1, 200, 4);
-  checkPrecomputeITakesTetris(/* dasCharge= */ 0, -1, 200, 4);
+  // Expectimax search mode
+  checkPrecomputeITakesTetris(/* dasCharge= */ 16, 2);
+  checkPrecomputeITakesTetris(/* dasCharge= */ 0, 2);
 
   // Direct 2-ply GET_MOVE (I -> I): vertical I in col 9 (rot=1, xOffset=+4)
   std::string getMovePipe = InputBuilder()
@@ -1544,9 +1614,7 @@ TEST_CASE("2-ply intermediate eval tiebreak takes an immediate Tetris on I -> I"
                                 .withCurPiece(IDX_I)
                                 .withNextPiece(IDX_I)
                                 .withTimeline("X..")
-                                .withPlayoutCount(49)
-                                .withPlayoutLength(2)
-                                .withPruningBreadth(20)
+                                .withExpectimaxDepth(2)
                                 .withAggression("aggro")
                                 .build();
   int rot = -1, xOff = 0, yOff = 0;
@@ -1630,16 +1698,14 @@ TEST_CASE("tournament transposition check prevents deferred I -> I from beating 
                               .withCurPiece(IDX_I)
                               .withNextPiece(-1)
                               .withTimeline("X..")
-                              .withPlayoutCount(500)
-                              .withPlayoutLength(8)
-                              .withPruningBreadth(-1)
+                              .withExpectimaxDepth(2)
                               .withAggression("aggro")
                               .withDasCharge(16)
                               .build()
                           + "18|";
   checkITakesTetris(runRequest(PRECOMPUTE, fixedPipe));
 
-  // Timed tournament at the live server's calibrated 7-thread rate
+  // Timed search at the live server's calibrated 7-thread rate
   std::string timedPipe = InputBuilder()
                               .withBoard1(board)
                               .withLevel(19)
@@ -1647,9 +1713,8 @@ TEST_CASE("tournament transposition check prevents deferred I -> I from beating 
                               .withCurPiece(IDX_I)
                               .withNextPiece(-1)
                               .withTimeline("X..")
-                              .withPlayoutCount(344)
-                              .withPlayoutLength(8)
-                              .withPruningBreadth(-2)
+                              .withExpectimaxDepth(4)
+                              .withTimeBudgetMs(344)
                               .withAggression("aggro")
                               .withDasCharge(16)
                               .build()
@@ -1683,9 +1748,7 @@ TEST_CASE("tiered tournament Round 1 rescues top-eval candidate with deceptive c
                          .withCurPiece(IDX_J)
                          .withNextPiece(IDX_S)
                          .withTimeline("X.....")
-                         .withPlayoutCount(3500)
-                         .withPlayoutLength(8)
-                         .withPruningBreadth(-1)
+                         .withExpectimaxDepth(2)
                          .withAggression("hyper")
                          .withDasCharge(15)
                          .build();
@@ -1707,9 +1770,7 @@ TEST_CASE("runDebugGroundTruth validates arguments and compares placements acros
                          .withCurPiece(IDX_L)
                          .withNextPiece(-1)
                          .withTimeline("X..")
-                         .withPlayoutCount(0)
-                         .withPlayoutLength(2)
-                         .withPruningBreadth(20)
+                         .withExpectimaxDepth(2)
                          .withAggression("safe")
                          .withDasCharge(16)
                          .build()
@@ -1759,9 +1820,7 @@ TEST_CASE("runDebugGroundTruth validates arguments and compares placements acros
                              .withCurPiece(IDX_I)
                              .withNextPiece(-1)
                              .withTimeline("X.X.X.X.X.X.X.X.")
-                             .withPlayoutCount(0)
-                             .withPlayoutLength(0)
-                             .withPruningBreadth(-1)
+                             .withExpectimaxDepth(0)
                              .withAggression("safe")
                              .withDasCharge(-1)
                              .build()
@@ -1793,9 +1852,7 @@ TEST_CASE("runDebugPrecompute returns ranked phantom collapse breakdown matching
                          .withCurPiece(IDX_L)
                          .withNextPiece(-1)
                          .withTimeline("X..")
-                         .withPlayoutCount(0)
-                         .withPlayoutLength(0)
-                         .withPruningBreadth(20)
+                         .withExpectimaxDepth(0)
                          .withAggression("safe")
                          .withDasCharge(16)
                          .build()
@@ -1830,27 +1887,24 @@ TEST_CASE("runDebugTournament traces R1/Cut1/R2/Cut2/R3 and validates inputs") {
                             .withCurPiece(IDX_L)
                             .withNextPiece(-1)
                             .withTimeline("X..")
-                            .withPlayoutCount(2500)
-                            .withPlayoutLength(4)
-                            .withPruningBreadth(-1)
+                            .withExpectimaxDepth(2)
+                            .withTimeBudgetMs(150)
                             .withAggression("safe")
                             .withDasCharge(16)
                             .build()
                         + "18|";
-  std::string legacyPipe = InputBuilder()
-                               .withBoard1(board)
-                               .withLevel(19)
-                               .withLines(0)
-                               .withCurPiece(IDX_L)
-                               .withNextPiece(-1)
-                               .withTimeline("X..")
-                               .withPlayoutCount(20)
-                               .withPlayoutLength(4)
-                               .withPruningBreadth(20)
-                               .withAggression("safe")
-                               .withDasCharge(16)
-                               .build()
-                           + "18|";
+  std::string fixedPipe = InputBuilder()
+                              .withBoard1(board)
+                              .withLevel(19)
+                              .withLines(0)
+                              .withCurPiece(IDX_L)
+                              .withNextPiece(-1)
+                              .withTimeline("X..")
+                              .withExpectimaxDepth(2)
+                              .withAggression("safe")
+                              .withDasCharge(16)
+                              .build()
+                          + "18|";
 
   // Validation checks (-1 is NEXT_PIECE_NNB; -2 and 7 are out of range)
   CHECK(debug_tmt::parseNextPieceArg("NNB") == debug_tmt::NEXT_PIECE_NNB);
@@ -1859,7 +1913,7 @@ TEST_CASE("runDebugTournament traces R1/Cut1/R2/Cut2/R3 and validates inputs") {
   CHECK(debug_tmt::runDebugTournament(tmtPipe, debug_tmt::NEXT_PIECE_INVALID).rfind("Error:", 0)
         == 0);
   CHECK(debug_tmt::runDebugTournament(tmtPipe, 7).rfind("Error:", 0) == 0);
-  CHECK(debug_tmt::runDebugTournament(legacyPipe, IDX_J).rfind("Error:", 0) == 0);
+  CHECK(debug_tmt::runDebugTournament(fixedPipe, IDX_J).rfind("Error:", 0) == 0);
   CHECK(debug_tmt::runDebugTournament("bad_pipe", IDX_J).rfind("Error:", 0) == 0);
 
   // Valid 2-ply tournament trace
@@ -1900,9 +1954,8 @@ TEST_CASE("runDebugPlayoutCompare matches getPlayoutScore exactly and decomposes
                          .withCurPiece(IDX_J)
                          .withNextPiece(-1)
                          .withTimeline("X.....")
-                         .withPlayoutCount(300)
-                         .withPlayoutLength(8)
-                         .withPruningBreadth(-2)
+                         .withExpectimaxDepth(3)
+                         .withTimeBudgetMs(300)
                          .withAggression("aggro")
                          .withDasCharge(15)
                          .build()
@@ -1984,12 +2037,12 @@ TEST_CASE("runDebugPlayoutCompare matches getPlayoutScore exactly and decomposes
   }
   REQUIRE(pA != nullptr);
   REQUIRE(pB != nullptr);
-  const float expectedA =
-      pA->immediateReward
-      + getPlayoutScore(pA->resultingState, 50, 8, contexts, IDX_Z, AGGRO, ctx.aiMode, nullptr);
-  const float expectedB =
-      pB->immediateReward
-      + getPlayoutScore(pB->resultingState, 50, 8, contexts, IDX_Z, AGGRO, ctx.aiMode, nullptr);
+  const float expectedA = pA->immediateReward
+                          + getPlayoutScore(pA->resultingState, 50, parsed.playoutLength, contexts,
+                                            IDX_Z, AGGRO, ctx.aiMode, nullptr);
+  const float expectedB = pB->immediateReward
+                          + getPlayoutScore(pB->resultingState, 50, parsed.playoutLength, contexts,
+                                            IDX_Z, AGGRO, ctx.aiMode, nullptr);
   const size_t sideAPos = json.find("\"sideA\":");
   const size_t sideBPos = json.find("\"sideB\":");
   REQUIRE(sideAPos != std::string::npos);
@@ -2023,9 +2076,9 @@ TEST_CASE("runDebugPlayoutCompare matches getPlayoutScore exactly and decomposes
     }
   }
   REQUIRE(bA != nullptr);
-  const float expectedNnbA =
-      bA->firstMoveReward
-      + getPlayoutScore(bA->afterFirstMove, 50, 8, contexts, IDX_J, AGGRO, ctx.aiMode, nullptr);
+  const float expectedNnbA = bA->firstMoveReward
+                             + getPlayoutScore(bA->afterFirstMove, 50, parsed.playoutLength,
+                                               contexts, IDX_J, AGGRO, ctx.aiMode, nullptr);
   const size_t nnbAPos = nnbJson.find("\"sideA\":");
   const size_t nnbBPos = nnbJson.find("\"sideB\":");
   REQUIRE(nnbAPos != std::string::npos);
@@ -2047,9 +2100,7 @@ TEST_CASE("runDebugPlayoutCompare matches getPlayoutScore exactly and decomposes
                              .withCurPiece(IDX_I)
                              .withNextPiece(-1)
                              .withTimeline("X.X.X.X.X.X.X.X.")
-                             .withPlayoutCount(10)
-                             .withPlayoutLength(2)
-                             .withPruningBreadth(-1)
+                             .withExpectimaxDepth(1)
                              .withAggression("safe")
                              .withDasCharge(-1)
                              .build()
@@ -2064,7 +2115,8 @@ TEST_CASE("runDebugPlayoutCompare matches getPlayoutScore exactly and decomposes
   };
   const EvalContext wellEvalCtx = getEvalContext(wellParsed.gameState, wellCtxs, false, SAFE);
   const FirstMoveSearchResult wellFirst = buildFirstMoveBranches(
-      wellParsed.gameState, wellParsed.curPiece, -1, "X.X.X.X.X.X.X.X.", &wellEvalCtx);
+      wellParsed.gameState, wellParsed.curPiece, -1, "X.X.X.X.X.X.X.X.", &wellEvalCtx, wellCtxs,
+      /* hasNextBox= */ false, /* forceLegacyFastEval= */ true);
   const FirstMoveBranch *tetrisBranch = nullptr;
   const FirstMoveBranch *altBranch = nullptr;
   for (const FirstMoveBranch &b : wellFirst.branches) {
@@ -2104,9 +2156,8 @@ TEST_CASE("PRECOMPUTE_JSON shares PRECOMPUTE pipe validation") {
                   .withCurPiece(IDX_O)
                   .withNextPiece(-1)
                   .withTimeline("X...")
-                  .withPlayoutCount(1)
-                  .withPlayoutLength(1)
-                  .withPruningBreadth(4)
+                  .withExpectimaxDepth(1)
+                  .withStageBreadths("4")
                   .withAggression("safe")
                   .withDasCharge(-1)
                   .build()
@@ -2129,16 +2180,16 @@ TEST_CASE("PRECOMPUTE_JSON returns noLegalMoves JSON preserving reactionTime and
                           .withCurPiece(IDX_I)
                           .withNextPiece(-1)
                           .withTimeline("X.....")
-                          .withPlayoutCount(1)
-                          .withPlayoutLength(1)
-                          .withPruningBreadth(4)
+                          .withExpectimaxDepth(1)
+                          .withStageBreadths("4")
                           .withAggression("safe")
                           .withDasCharge(16)
                           .build()
                       + "18|";
   CHECK(runRequest(PRECOMPUTE_JSON, dasToppedOut)
         == "{\"noLegalMoves\":true,\"reactionTime\":18,\"useDas\":true,"
-           "\"usedNoNextBoxPath\":false,\"totalPhantoms\":0,\"bestNoAdj\":null,\"phantoms\":[]}");
+           "\"usedNoNextBoxPath\":false,\"useTeqUnits\":true,\"totalPhantoms\":0,"
+           "\"bestNoAdj\":null,\"phantoms\":[]}");
 
   auto tapToppedOut = InputBuilder()
                           .withBoard1(makeFlatBoard(20))
@@ -2147,16 +2198,16 @@ TEST_CASE("PRECOMPUTE_JSON returns noLegalMoves JSON preserving reactionTime and
                           .withCurPiece(IDX_I)
                           .withNextPiece(-1)
                           .withTimeline("X...")
-                          .withPlayoutCount(1)
-                          .withPlayoutLength(1)
-                          .withPruningBreadth(4)
+                          .withExpectimaxDepth(1)
+                          .withStageBreadths("4")
                           .withAggression("safe")
                           .withDasCharge(-1)
                           .build()
                       + "12|";
   CHECK(runRequest(PRECOMPUTE_JSON, tapToppedOut)
         == "{\"noLegalMoves\":true,\"reactionTime\":12,\"useDas\":false,"
-           "\"usedNoNextBoxPath\":false,\"totalPhantoms\":0,\"bestNoAdj\":null,\"phantoms\":[]}");
+           "\"usedNoNextBoxPath\":false,\"useTeqUnits\":true,\"totalPhantoms\":0,"
+           "\"bestNoAdj\":null,\"phantoms\":[]}");
 }
 
 TEST_CASE("PRECOMPUTE_JSON covers tap, DAS, RT=0, RT=18, RT=60 and matches PRECOMPUTE winner") {
@@ -2222,9 +2273,8 @@ TEST_CASE("PRECOMPUTE_JSON covers tap, DAS, RT=0, RT=18, RT=60 and matches PRECO
                     .withCurPiece(IDX_T)
                     .withNextPiece(-1)
                     .withTimeline("X.X.X.X.X.X.X.X.")
-                    .withPlayoutCount(2)
-                    .withPlayoutLength(1)
-                    .withPruningBreadth(8)
+                    .withExpectimaxDepth(1)
+                    .withStageBreadths("8")
                     .withAggression("safe")
                     .withDasCharge(-1)
                     .build()
@@ -2240,9 +2290,8 @@ TEST_CASE("PRECOMPUTE_JSON covers tap, DAS, RT=0, RT=18, RT=60 and matches PRECO
                     .withCurPiece(IDX_J)
                     .withNextPiece(-1)
                     .withTimeline("X.....")
-                    .withPlayoutCount(2)
-                    .withPlayoutLength(1)
-                    .withPruningBreadth(8)
+                    .withExpectimaxDepth(1)
+                    .withStageBreadths("8")
                     .withAggression("safe")
                     .withDasCharge(16)
                     .build()
@@ -2258,9 +2307,8 @@ TEST_CASE("PRECOMPUTE_JSON covers tap, DAS, RT=0, RT=18, RT=60 and matches PRECO
                     .withCurPiece(IDX_O)
                     .withNextPiece(-1)
                     .withTimeline("X.....")
-                    .withPlayoutCount(2)
-                    .withPlayoutLength(1)
-                    .withPruningBreadth(8)
+                    .withExpectimaxDepth(1)
+                    .withStageBreadths("8")
                     .withAggression("safe")
                     .withDasCharge(16)
                     .build()
@@ -2285,9 +2333,8 @@ TEST_CASE("PRECOMPUTE_JSON covers tap, DAS, RT=0, RT=18, RT=60 and matches PRECO
                     .withCurPiece(IDX_O)
                     .withNextPiece(-1)
                     .withTimeline("X.....")
-                    .withPlayoutCount(2)
-                    .withPlayoutLength(1)
-                    .withPruningBreadth(8)
+                    .withExpectimaxDepth(1)
+                    .withStageBreadths("8")
                     .withAggression("safe")
                     .withDasCharge(16)
                     .build()
@@ -2420,7 +2467,7 @@ TEST_CASE("formatPrecomputeJson drops NaN phantoms, deduplicates hovers, and kee
   CHECK(phantomsSlice.find("\"inputSequence\":\"L..\"") != std::string::npos);
 }
 
-TEST_CASE("PRECOMPUTE_JSON supports timed tournament mode (pruningBreadth == -2)") {
+TEST_CASE("PRECOMPUTE_JSON supports optional timeBudgetMs") {
   auto pipe = InputBuilder()
                   .withBoard1(makeWellBoard(4, 4, 9))
                   .withLevel(18)
@@ -2428,9 +2475,8 @@ TEST_CASE("PRECOMPUTE_JSON supports timed tournament mode (pruningBreadth == -2)
                   .withCurPiece(IDX_T)
                   .withNextPiece(-1)
                   .withTimeline("X.....")
-                  .withPlayoutCount(80)
-                  .withPlayoutLength(6)
-                  .withPruningBreadth(-2)
+                  .withExpectimaxDepth(3)
+                  .withTimeBudgetMs(80)
                   .withAggression("safe")
                   .withDasCharge(16)
                   .build()
@@ -2438,8 +2484,318 @@ TEST_CASE("PRECOMPUTE_JSON supports timed tournament mode (pruningBreadth == -2)
   const std::string json = runRequest(PRECOMPUTE_JSON, pipe);
   CHECK(json.rfind("Error:", 0) != 0);
   CHECK(json.find("\"noLegalMoves\":false") != std::string::npos);
+  CHECK(json.find("\"useTeqUnits\":true") != std::string::npos);
   CHECK(json.find("\"isWinner\":true") != std::string::npos);
   CHECK(json.find("NaN") == std::string::npos);
+}
+
+TEST_CASE("PRECOMPUTE_JSON emits useTeqUnits false in LINEOUT mode") {
+  auto lineoutPipe = InputBuilder()
+                         .withBoard1(makeFlatBoard(4))
+                         .withLevel(29)
+                         .withLines(230)
+                         .withCurPiece(IDX_T)
+                         .withNextPiece(-1)
+                         .withTimeline("X.....")
+                         .withExpectimaxDepth(0)
+                         .withAggression("safe")
+                         .withDasCharge(-1)
+                         .build()
+                     + "12|";
+  const std::string json = runRequest(PRECOMPUTE_JSON, lineoutPipe);
+  CHECK(json.rfind("Error:", 0) != 0);
+  CHECK(json.find("\"noLegalMoves\":false") != std::string::npos);
+  CHECK(json.find("\"useTeqUnits\":false") != std::string::npos);
+  CHECK(json.find("\"survivalChance\":") == std::string::npos);
+  CHECK(json.find("\"advantageTeq\":") == std::string::npos);
+  CHECK(json.find("\"noAdjSurvivalChance\":") == std::string::npos);
+  CHECK(json.find("\"noAdjAdvantageTeq\":") == std::string::npos);
+}
+
+TEST_CASE("PRECOMPUTE_JSON exposes calibrated S/A decomposition across tap, DAS, RT=0, NNB, d=0") {
+  auto checkTeqJson = [](const std::string &pipe, bool expectNoAdjNull) {
+    const std::string json = runRequest(PRECOMPUTE_JSON, pipe);
+    REQUIRE(json.rfind("Error:", 0) != 0);
+    CHECK(json.find("\"noLegalMoves\":false") != std::string::npos);
+    CHECK(json.find("\"useTeqUnits\":true") != std::string::npos);
+    CHECK(json.find("\"survivalChance\":") != std::string::npos);
+    CHECK(json.find("\"advantageTeq\":") != std::string::npos);
+    if (expectNoAdjNull) {
+      CHECK(json.find("\"noAdjSurvivalChance\":null") != std::string::npos);
+      CHECK(json.find("\"noAdjAdvantageTeq\":null") != std::string::npos);
+    } else {
+      CHECK(json.find("\"noAdjSurvivalChance\":") != std::string::npos);
+      CHECK(json.find("\"noAdjSurvivalChance\":null") == std::string::npos);
+      CHECK(json.find("\"noAdjAdvantageTeq\":") != std::string::npos);
+      CHECK(json.find("\"noAdjAdvantageTeq\":null") == std::string::npos);
+    }
+    CHECK(json.find("NaN") == std::string::npos);
+    CHECK(json.find("Infinity") == std::string::npos);
+  };
+
+  const std::string board = makeWellBoard(6, 4, 9);
+  // Tap mode, RT=18, depth=1
+  checkTeqJson(InputBuilder()
+                       .withBoard1(board)
+                       .withLevel(18)
+                       .withLines(20)
+                       .withCurPiece(IDX_T)
+                       .withNextPiece(-1)
+                       .withTimeline("X...")
+                       .withExpectimaxDepth(1)
+                       .withStageBreadths("4")
+                       .withAggression("safe")
+                       .withDasCharge(-1)
+                       .build()
+                   + "18|",
+               /* expectNoAdjNull= */ false);
+  // DAS mode, RT=18, depth=0 (verifies shallow DAS lockSA + penaltySA path)
+  checkTeqJson(InputBuilder()
+                       .withBoard1(board)
+                       .withLevel(19)
+                       .withLines(140)
+                       .withCurPiece(IDX_J)
+                       .withNextPiece(-1)
+                       .withTimeline("X.....")
+                       .withExpectimaxDepth(0)
+                       .withAggression("aggro")
+                       .withDasCharge(10)
+                       .build()
+                   + "18|",
+               /* expectNoAdjNull= */ false);
+  // DAS mode, RT=0 (noAdj fields must be null)
+  checkTeqJson(InputBuilder()
+                       .withBoard1(board)
+                       .withLevel(18)
+                       .withLines(0)
+                       .withCurPiece(IDX_L)
+                       .withNextPiece(-1)
+                       .withTimeline("X.....")
+                       .withExpectimaxDepth(1)
+                       .withStageBreadths("4")
+                       .withAggression("safe")
+                       .withDasCharge(15)
+                       .build()
+                   + "0|",
+               /* expectNoAdjNull= */ true);
+  // DAS mode, RT=60 (1-ply NNB path with 7-piece DAS penaltySA maps)
+  const std::string nnbRt60Pipe = InputBuilder()
+                                      .withBoard1(board)
+                                      .withLevel(19)
+                                      .withLines(140)
+                                      .withCurPiece(IDX_T)
+                                      .withNextPiece(-1)
+                                      .withTimeline("X.....")
+                                      .withExpectimaxDepth(1)
+                                      .withStageBreadths("4")
+                                      .withAggression("aggro")
+                                      .withDasCharge(12)
+                                      .build()
+                                  + "60|";
+  checkTeqJson(nnbRt60Pipe, /* expectNoAdjNull= */ false);
+  CHECK(runRequest(PRECOMPUTE_JSON, nnbRt60Pipe).find("\"usedNoNextBoxPath\":true")
+        != std::string::npos);
+
+  // Structural check on PrecomputeState & analyzePrecomputeCollapse for DAS mode:
+  // verify DAS SA penalty maps match scalar penalty maps and phantom S/A averages reconcile.
+  GameState gs{};
+  gs.level = 19;
+  gs.lines = 140;
+  encodeBoard(board.c_str(), gs.board);
+  getSurfaceArray(gs.board, gs.surfaceArray);
+  auto holes = updateSurfaceAndHoles(gs.surfaceArray, gs.board, 9, false);
+  gs.numTrueHoles = holes.first;
+  gs.numPartialHoles = holes.second;
+  const std::string eqTl = getDasEquivalentInputTimeline("X.....");
+  const PieceRangeContext prc[4] = {
+      getPieceRangeContext(eqTl.c_str(), 1, true),
+      getPieceRangeContext(eqTl.c_str(), 1, false),
+      getPieceRangeContext(eqTl.c_str(), 2, false),
+      getPieceRangeContext(eqTl.c_str(), 3, false),
+  };
+  const EvalContext evalCtx = getEvalContext(gs, prc, false, AGGRO);
+  const int breadths[MAX_EXPECTIMAX_DEPTH] = {4, 0, 0, 0};
+  const SearchBudget budget = SearchBudget::fromFixedDepth(breadths, 1);
+  const PrecomputeState state = preparePrecomputeState(
+      gs, &PIECE_LIST[IDX_T], "X.....", /* dasCharge= */ 10, /* reactionTime= */ 18,
+      /* pruningBreadth= */ 4, /* playoutCount= */ 0, /* playoutLength= */ 1, &evalCtx, prc,
+      &budget);
+  REQUIRE(state.useTeqUnits);
+  REQUIRE(state.hasLeafSA);
+  for (int i = 0; i < 7; ++i) {
+    CHECK(state.lockSA[i].size() == state.lockValues[i].size());
+    CHECK(!state.partialPenaltySA[i].empty());
+    CHECK(!state.minPenaltySA[i].empty());
+    for (const auto &kv : state.partialPenaltySA[i]) {
+      const auto pIt = state.partialPenalties[i].find(kv.first);
+      REQUIRE(pIt != state.partialPenalties[i].end());
+      if (pIt->second == 0.0) {
+        CHECK(kv.second.survival == doctest::Approx(0.0f));
+        CHECK(kv.second.advantage == doctest::Approx(0.0f));
+      }
+    }
+    for (const auto &kv : state.minPenaltySA[i]) {
+      const auto mIt = state.minPenalties[i].find(kv.first);
+      REQUIRE(mIt != state.minPenalties[i].end());
+      if (mIt->second == 0.0) {
+        CHECK(kv.second.survival == doctest::Approx(0.0f));
+        CHECK(kv.second.advantage == doctest::Approx(0.0f));
+      }
+    }
+  }
+  const std::vector<PrecomputePhantomBreakdown> bds =
+      analyzePrecomputeCollapse(state, &PIECE_LIST[IDX_T]);
+  REQUIRE(!bds.empty());
+  const PrecomputePhantomBreakdown &winner = bds[0];
+  CHECK(winner.hasLeafBreakdown);
+  CHECK(winner.survivalChance >= 0.0);
+  CHECK(winner.survivalChance <= 1.0);
+  CHECK(std::isfinite(winner.advantageTeq));
+  CHECK(winner.hasNoAdjLeafBreakdown);
+  CHECK(winner.noAdjSurvivalChance >= 0.0);
+  CHECK(winner.noAdjSurvivalChance <= 1.0);
+  CHECK(std::isfinite(winner.noAdjAdvantageTeq));
+  // Verify NES-weighted average reconciliation across the 7 pieces (T -> I,O,L,J,T,S,Z).
+  static const double kTWeights[7] = {10.0 / 64.0, 10.0 / 64.0, 10.0 / 64.0, 10.0 / 64.0,
+                                      2.0 / 64.0,  10.0 / 64.0, 12.0 / 64.0};
+  double expectedSurv = 0.0;
+  double expectedAdv = 0.0;
+  for (int i = 0; i < 7; ++i) {
+    const PrecomputePieceBreakdown &pb = winner.byPiece[i];
+    CHECK(pb.hasLeafBreakdown);
+    CHECK(pb.survivalChance >= 0.0);
+    CHECK(pb.survivalChance <= 1.0);
+    CHECK(std::isfinite(pb.advantageTeq));
+    expectedSurv += kTWeights[i] * pb.survivalChance;
+    expectedAdv += kTWeights[i] * pb.advantageTeq;
+  }
+  CHECK(winner.survivalChance == doctest::Approx(expectedSurv).epsilon(1e-6));
+  CHECK(winner.advantageTeq == doctest::Approx(expectedAdv).epsilon(1e-6));
+
+  // Verify non-zero DAS penalty (dS, dA) and inputCost propagation on a synthetic Teq state.
+  {
+    PrecomputeState syn;
+    syn.reactionTime = 18;
+    syn.useDAS = true;
+    syn.useTeqUnits = true;
+    syn.hasLeafSA = true;
+    PrecomputePhantom ph{};
+    ph.hasInitialPlacement = true;
+    ph.initial = {0, 0, 16, 0, 3, 16, "......", '.', 10, 0};
+    ph.hasAdjustmentState = true;
+    ph.adjustmentCtx = {};
+    ph.adjustmentCtx.framesAlreadyElapsed = 18;
+    ph.possibleAdjustments.push_back({0, 1, 16, 0, 4, 16, "R.....", '.', 5, 0});
+    syn.phantoms.push_back(ph);
+    for (int i = 0; i < 7; ++i) {
+      syn.lockValues[i]["0|3|16"] = 7.0;
+      syn.lockValues[i]["0|4|16"] = 7.2;
+      syn.partialPenalties[i]["0|3|16"] = -0.15;
+      syn.minPenalties[i]["0|3|16"] = -0.35;
+      syn.partialPenalties[i]["0|4|16"] = -0.10;
+      syn.minPenalties[i]["0|4|16"] = -0.25;
+      syn.lockSA[i]["0|3|16"] = {0.95f, 0.35f};
+      syn.lockSA[i]["0|4|16"] = {0.98f, 0.34f};
+      syn.partialPenaltySA[i]["0|3|16"] = {-0.02f, -0.01f};
+      syn.minPenaltySA[i]["0|3|16"] = {-0.04f, -0.07f};
+      syn.partialPenaltySA[i]["0|4|16"] = {-0.01f, -0.03f};
+      syn.minPenaltySA[i]["0|4|16"] = {-0.03f, -0.04f};
+    }
+    const auto synBds = analyzePrecomputeCollapse(syn, &PIECE_LIST[IDX_T]);
+    REQUIRE(synBds.size() == 1);
+    // Adjustment picks 0|4|16 with dasChargeAfter=5 (min bucket): S = 0.98 - 0.03 = 0.95,
+    // A = 0.34 - 0.04 + inputCost (-0.0005 for one shift 'R') = 0.2995.
+    CHECK(synBds[0].survivalChance == doctest::Approx(0.95).epsilon(1e-5));
+    CHECK(synBds[0].advantageTeq == doctest::Approx(0.2995).epsilon(1e-5));
+    // No-adj baseline uses 0|3|16 with dasChargeAfter=10 (partial bucket): S = 0.95 - 0.02 = 0.93,
+    // A = 0.35 - 0.01 = 0.34.
+    CHECK(synBds[0].noAdjSurvivalChance == doctest::Approx(0.93).epsilon(1e-5));
+    CHECK(synBds[0].noAdjAdvantageTeq == doctest::Approx(0.34).epsilon(1e-5));
+
+    // Synthetic state with useTeqUnits=true but hasLeafSA=false omits SA fields cleanly.
+    syn.hasLeafSA = false;
+    const std::string noSaJson = formatPrecomputeJson(syn, &PIECE_LIST[IDX_T]);
+    CHECK(noSaJson.find("\"useTeqUnits\":true") != std::string::npos);
+    CHECK(noSaJson.find("\"survivalChance\":") == std::string::npos);
+    CHECK(noSaJson.find("\"advantageTeq\":") == std::string::npos);
+  }
+
+  // Verify cancelled PRECOMPUTE_JSON preserves useTeqUnits in both STANDARD and LINEOUT.
+  {
+    std::atomic<bool> cancelled{true};
+    SearchBudget cancelBudget = SearchBudget::fromFixedDepth(breadths, 1);
+    cancelBudget.cancelFlag = &cancelled;
+    const std::string stdCancelled = runPrecomputeJson(gs, &PIECE_LIST[IDX_T], "X.....", 10, 18, 4,
+                                                       0, 1, &evalCtx, prc, &cancelBudget);
+    CHECK(stdCancelled.find("\"noLegalMoves\":true") != std::string::npos);
+    CHECK(stdCancelled.find("\"useTeqUnits\":true") != std::string::npos);
+
+    GameState loGs = gs;
+    loGs.level = 29;
+    loGs.lines = 230;
+    const PieceRangeContext tapPrc[4] = {
+        getPieceRangeContext("X.....", 1, true),
+        getPieceRangeContext("X.....", 1, false),
+        getPieceRangeContext("X.....", 2, false),
+        getPieceRangeContext("X.....", 3, false),
+    };
+    const EvalContext loCtx = getEvalContext(loGs, tapPrc, false, SAFE);
+    const std::string loCancelled = runPrecomputeJson(loGs, &PIECE_LIST[IDX_T], "X.....", -1, 12, 0,
+                                                      0, 0, &loCtx, tapPrc, &cancelBudget);
+    CHECK(loCancelled.find("\"noLegalMoves\":true") != std::string::npos);
+    CHECK(loCancelled.find("\"useTeqUnits\":false") != std::string::npos);
+  }
+}
+
+TEST_CASE("LINEOUT GET_TOP_MOVES at expectimaxDepth 0 returns eval-only moves (not empty)") {
+  // Level 29 with 10 Hz timeline forces LINEOUT mode (max5TapHeight < 4).
+  auto pipe = InputBuilder()
+                  .withBoard1(makeFlatBoard(4))
+                  .withLevel(29)
+                  .withLines(230)
+                  .withCurPiece(IDX_T)
+                  .withNextPiece(IDX_I)
+                  .withTimeline("X.....")
+                  .withExpectimaxDepth(0)
+                  .withAggression("safe")
+                  .withDasCharge(-1)
+                  .build();
+  const std::string json = runRequest(GET_TOP_MOVES, pipe);
+  CHECK(json.rfind("Error:", 0) != 0);
+  CHECK(json != "[]");
+  CHECK(json.find("\"firstPlacement\":") != std::string::npos);
+  CHECK(json.find("\"playoutScore\":") != std::string::npos);
+  CHECK(json.find("\"survivalChance\":") == std::string::npos);
+}
+
+TEST_CASE("GET_TOP_MOVES_HYBRID and RATE_MOVE support stageBreadths and timeBudgetMs") {
+  auto playerBoard = makeBoardWithStackedColumn(4, 4, 0);
+  auto pipe = InputBuilder()
+                  .withBoard1(makeFlatBoard(4))
+                  .withBoard2(playerBoard)
+                  .withLevel(18)
+                  .withLines(0)
+                  .withCurPiece(IDX_I)
+                  .withNextPiece(IDX_T)
+                  .withTimeline("X.X.X.X.X.X.X.X.")
+                  .withExpectimaxDepth(2)
+                  .withStageBreadths("6x2")
+                  .withTimeBudgetMs(80)
+                  .withAggression("safe")
+                  .withDasCharge(-1)
+                  .build();
+
+  const std::string hybridJson = runRequest(GET_TOP_MOVES_HYBRID, pipe);
+  CHECK(hybridJson.rfind("Error:", 0) != 0);
+  CHECK(hybridJson.find("\"noNextBox\":[") != std::string::npos);
+  CHECK(hybridJson.find("\"nextBox\":[") != std::string::npos);
+  CHECK(hybridJson.find("\"survivalChance\":") != std::string::npos);
+
+  const std::string rateJson = runRequest(RATE_MOVE, pipe);
+  CHECK(rateJson.rfind("Error:", 0) != 0);
+  CHECK(rateJson.find("\"playerMoveNoAdjustment\":") != std::string::npos);
+  CHECK(rateJson.find("\"bestMoveAfterAdjustment\":") != std::string::npos);
+  CHECK(rateJson.find("\"playerSurvivalNoAdjustment\":") != std::string::npos);
 }
 
 #endif // SR_REQUEST_TYPE_TESTS

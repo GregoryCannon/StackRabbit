@@ -11,8 +11,11 @@
 #include "eval_context.cpp"
 #include "move_result.cpp"
 #include "move_search.cpp"
+#include "bfs_move_search.cpp"
 #include "full_move_search.cpp"
 #include "piece_ranges.cpp"
+#include "leaf_value.cpp"
+#include "expectimax_search.cpp"
 #include "playout.cpp"
 #include "high_level_search.cpp"
 #include "precompute.cpp"
@@ -32,22 +35,6 @@ template <typename... Args> std::string string_format(const std::string &format,
   return std::string(buf.get(), buf.get() + size - 1); // We don't want the '\0' inside
 }
 
-// Returns true if the string parses as a plain integer (optional leading '-', digits only).
-// Used to validate the dasCharge field: unlike the other numeric fields (where
-// atoi("junk") -> 0 is harmless), a silent 0 would flip the engine into DAS mode.
-static bool isIntegerString(std::string const &arg) {
-  size_t start = (!arg.empty() && arg[0] == '-') ? 1 : 0;
-  if (arg.length() <= start) {
-    return false;
-  }
-  for (size_t i = start; i < arg.length(); i++) {
-    if (arg[i] < '0' || arg[i] > '9') {
-      return false;
-    }
-  }
-  return true;
-}
-
 std::string mainProcess(char const *inputStr, RequestType requestType,
                         const EngineTimingContext *timing = nullptr) {
   maybePrint("Input string %s, requestType %d\n", inputStr, requestType);
@@ -62,9 +49,9 @@ std::string mainProcess(char const *inputStr, RequestType requestType,
   unsigned int secondBoard[20] = {};
   const Piece *curPiece = NULL;
   const Piece *nextPiece = NULL;
-  int playoutCount = DEFAULT_PLAYOUT_COUNT;
-  int playoutLength = DEFAULT_PLAYOUT_LENGTH;
-  int pruningBreadth = DEFAULT_PRUNING_BREADTH;
+  int expectimaxDepth = DEFAULT_EXPECTIMAX_DEPTH;
+  std::string stageBreadthsRaw;
+  std::string timeBudgetMsRaw;
   std::string inputFrameTimeline;
   AggressionLevel aggressionLevel = SAFE;
   // Field 10 of the pipe string (appended after aggressionLevel). -1 = tap mode;
@@ -129,20 +116,18 @@ std::string mainProcess(char const *inputStr, RequestType requestType,
   std::string delim = "|";
   auto start = 0U;
   auto end = nonBoardInputString.find(delim);
-  // Every non-board field is mandatory: callers must state each value explicitly
-  // (use -1 / the documented defaults rather than omitting a field). A missing or
-  // malformed field is rejected with an error instead of silently degrading -- e.g.
-  // atoi("")->0 would otherwise play the I piece for a missing currentPiece, an
-  // empty timeline makes the engine never tap (x % 0), and stale defaults can
-  // silently kick off an expensive search.
+  // Every non-board pipe slot is mandatory (stageBreadths and timeBudgetMs may be
+  // empty strings "" to use defaults / fixed-depth mode). Missing or malformed fields
+  // are rejected with an error instead of silently degrading via atoi() truncation.
   bool fieldProvided[11] = {};
   for (int i = 0; end != std::string::npos; i++) {
     std::string arg = nonBoardInputString.substr(start, end - start);
-    int argAsInt = atoi(arg.c_str());
+    int argAsInt = 0;
+    const bool argIsInt = parseStrictInt(arg, argAsInt);
     maybePrint("ARG %d: %d\n", i, argAsInt);
     switch (i) {
     case 0:
-      if (!isIntegerString(arg)) {
+      if (!argIsInt) {
         return "Error: invalid level value (expected an integer): " + arg;
       }
       if (argAsInt < 18) {
@@ -154,7 +139,7 @@ std::string mainProcess(char const *inputStr, RequestType requestType,
       fieldProvided[0] = true;
       break;
     case 1:
-      if (!isIntegerString(arg)) {
+      if (!argIsInt) {
         return "Error: invalid lines value (expected an integer): " + arg;
       }
       if (argAsInt < 0) {
@@ -164,7 +149,7 @@ std::string mainProcess(char const *inputStr, RequestType requestType,
       fieldProvided[1] = true;
       break;
     case 2:
-      if (!isIntegerString(arg)) {
+      if (!argIsInt) {
         return "Error: invalid currentPiece value (expected a piece index or -1): " + arg;
       }
       if (argAsInt == -1) {
@@ -177,7 +162,7 @@ std::string mainProcess(char const *inputStr, RequestType requestType,
       fieldProvided[2] = true;
       break;
     case 3:
-      if (!isIntegerString(arg)) {
+      if (!argIsInt) {
         return "Error: invalid nextPiece value (expected a piece index or -1): " + arg;
       }
       if (argAsInt == -1) {
@@ -205,38 +190,30 @@ std::string mainProcess(char const *inputStr, RequestType requestType,
       fieldProvided[4] = true;
       break;
     case 5:
-      if (!isIntegerString(arg)) {
-        return "Error: invalid playoutCount value (expected an integer): " + arg;
+      if (!argIsInt) {
+        return "Error: invalid expectimaxDepth value (expected an integer 0-"
+               + std::to_string(MAX_EXPECTIMAX_DEPTH)
+               + "): "
+               + arg;
       }
-      if (argAsInt < 0) {
-        return "Error: invalid playout count: " + arg;
+      if (argAsInt < 0 || argAsInt > MAX_EXPECTIMAX_DEPTH) {
+        return "Error: invalid expectimaxDepth (expected 0-"
+               + std::to_string(MAX_EXPECTIMAX_DEPTH)
+               + "): "
+               + arg;
       }
-      playoutCount = argAsInt;
+      expectimaxDepth = argAsInt;
       fieldProvided[5] = true;
       break;
     case 6:
-      if (!isIntegerString(arg)) {
-        return "Error: invalid playoutLength value (expected an integer): " + arg;
-      }
-      if (argAsInt < 0 || argAsInt > 20) {
-        return "Error: invalid playout length (max is 20): " + arg;
-      }
-      playoutLength = argAsInt;
+      // Optional 'x'-delimited per-stage breadth overrides (e.g., "12x4x2"); empty = defaults.
+      // Validated after parsing once expectimaxDepth is known.
+      stageBreadthsRaw = arg;
       fieldProvided[6] = true;
       break;
     case 7:
-      // -1 = fixed-playout tournament mode (playoutCount is total playout budget)
-      // -2 = timed tournament mode (playoutCount is wall-clock budget in milliseconds)
-      if (!isIntegerString(arg)) {
-        return "Error: invalid pruningBreadth value (expected an integer): " + arg;
-      }
-      if (argAsInt < -2) {
-        return "Error: invalid pruning breadth (expected -2, -1, or 0-1156): " + arg;
-      }
-      if (argAsInt > 1156) {
-        return "Error: invalid pruning breadth (max is 1156, or 34x34): " + arg;
-      }
-      pruningBreadth = argAsInt;
+      // Optional positive wall-clock time budget in milliseconds; empty = fixed-depth mode.
+      timeBudgetMsRaw = arg;
       fieldProvided[7] = true;
       break;
     case 8:
@@ -254,7 +231,7 @@ std::string mainProcess(char const *inputStr, RequestType requestType,
       break;
     case 9:
       // Incoming DAS charge: -1 = tap mode, 0..16 = DAS mode.
-      if (!isIntegerString(arg)) {
+      if (!argIsInt) {
         return "Error: invalid dasCharge value (expected -1 or 0-16): " + arg;
       }
       if (argAsInt < -1 || argAsInt > 16) {
@@ -267,7 +244,7 @@ std::string mainProcess(char const *inputStr, RequestType requestType,
       if (!isPrecomputePipeRequest(requestType)) {
         break; // other request types ignore trailing fields
       }
-      if (!isIntegerString(arg)) {
+      if (!argIsInt) {
         return "Error: invalid reactionTime value (expected an integer between 0 and 60): " + arg;
       }
       if (argAsInt < 0 || argAsInt > 60) {
@@ -285,12 +262,12 @@ std::string mainProcess(char const *inputStr, RequestType requestType,
     start = (int)end + (int)delim.length();
     end = nonBoardInputString.find(delim, start);
   }
-  // All ten non-board fields are mandatory (dasCharge uses -1 for tap mode);
-  // the precompute pipe format additionally requires the reaction time as
-  // field 11.
+  // All ten non-board pipe slots are mandatory (stageBreadths and timeBudgetMs may be
+  // empty strings "" to use defaults / fixed-depth mode; dasCharge uses -1 for tap mode).
+  // The precompute pipe format additionally requires reactionTime as field 11.
   char const *fieldNames[11] = {
-      "level",        "lines",         "currentPiece",   "nextPiece",       "inputFrameTimeline",
-      "playoutCount", "playoutLength", "pruningBreadth", "aggressionLevel", "dasCharge",
+      "level",           "lines",         "currentPiece", "nextPiece",       "inputFrameTimeline",
+      "expectimaxDepth", "stageBreadths", "timeBudgetMs", "aggressionLevel", "dasCharge",
       "reactionTime"};
   const int requiredFields = isPrecomputePipeRequest(requestType) ? 11 : 10;
   for (int i = 0; i < requiredFields; i++) {
@@ -298,24 +275,18 @@ std::string mainProcess(char const *inputStr, RequestType requestType,
       return std::string("Error: please provide a value for ") + fieldNames[i] + ".";
     }
   }
-  if (pruningBreadth == -2
-      && requestType != GET_LOCK_VALUE_LOOKUP
-      && requestType != GET_LOCK_VALUE_LOOKUP_DAS
-      && !isPrecomputePipeRequest(requestType)) {
-    return "Error: timed tournament mode (pruningBreadth == -2) is only supported for lock "
-           "value lookup and precompute requests.";
+  int stageBreadths[MAX_EXPECTIMAX_DEPTH] = {};
+  int numStageBreadths = 0;
+  bool hasTimeBudget = false;
+  int timeBudgetMs = 0;
+  std::string searchParseError;
+  if (!parseStageBreadthsField(stageBreadthsRaw, expectimaxDepth, stageBreadths, numStageBreadths,
+                               searchParseError)) {
+    return searchParseError;
   }
-  if (isPrecomputePipeRequest(requestType)) {
-    // In tournament mode (pruningBreadth < 0) the wire field is the total playout
-    // budget (-1) or milliseconds (-2); otherwise the volume is count * length.
-    long long totalPlayoutVolume =
-        pruningBreadth < 0 ? playoutCount : static_cast<long long>(playoutCount) * playoutLength;
-    if (totalPlayoutVolume > MAX_CPP_PLAYOUT_MOVES) {
-      return "Error: playout volume exceeds the current limit of "
-             + std::to_string(MAX_CPP_PLAYOUT_MOVES)
-             + " moves. Current volume: "
-             + std::to_string(totalPlayoutVolume);
-    }
+  if (!parseTimeBudgetField(timeBudgetMsRaw, expectimaxDepth, hasTimeBudget, timeBudgetMs,
+                            searchParseError)) {
+    return searchParseError;
   }
   int wellColumn = 9;
   // Fill in the data structures
@@ -367,32 +338,46 @@ std::string mainProcess(char const *inputStr, RequestType requestType,
     return "Error: lock value lookup requests require a value for nextPiece.";
   }
 
-  SearchBudget timedBudget{};
-  const SearchBudget *budgetPtr = nullptr;
-  if (pruningBreadth == -2) {
+  const bool leafMode = useLeafValueMode(&context);
+  const LineoutPlayoutParams lo =
+      lineoutParamsForSearch(expectimaxDepth, stageBreadths, numStageBreadths, hasTimeBudget);
+  const int searchDepthArg = leafMode ? expectimaxDepth : lo.playoutLength;
+  const int legacyPlayoutCount = leafMode ? 0 : lo.playoutCount;
+  const int legacyPruningBreadth =
+      leafMode ? (numStageBreadths > 0 ? stageBreadths[0] : 12) : lo.pruningBreadth;
+
+  SearchBudget effectiveBudget{};
+  const bool useTimedTournament = hasTimeBudget
+                                  && (leafMode
+                                      || requestType == GET_LOCK_VALUE_LOOKUP
+                                      || requestType == GET_LOCK_VALUE_LOOKUP_DAS
+                                      || isPrecomputePipeRequest(requestType));
+  if (useTimedTournament) {
     const auto anchor = (timing != nullptr && timing->hasRequestReceived)
                             ? timing->requestReceived
                             : std::chrono::steady_clock::now();
     const double calibratedRate = (requestType == PRECOMPUTE || requestType == PRECOMPUTE_JSON)
                                       ? (timing != nullptr ? timing->calibratedMovesPerMs7T : 0.0)
                                       : (timing != nullptr ? timing->calibratedMovesPerMs1T : 0.0);
-    timedBudget = SearchBudget::fromDeadline(
-        playoutCount, anchor + std::chrono::milliseconds(playoutCount), calibratedRate);
-    budgetPtr = &timedBudget;
-  } else if (timing != nullptr && timing->cancelFlag != nullptr) {
-    timedBudget = SearchBudget::fromWire(pruningBreadth, playoutCount);
-    budgetPtr = &timedBudget;
+    effectiveBudget = SearchBudget::fromDeadline(
+        timeBudgetMs, anchor + std::chrono::milliseconds(timeBudgetMs), calibratedRate);
+  } else if (leafMode) {
+    effectiveBudget = SearchBudget::fromFixedDepth(stageBreadths, numStageBreadths);
+  } else {
+    effectiveBudget = SearchBudget::fromPlayoutCount(legacyPruningBreadth, legacyPlayoutCount);
   }
-  if (budgetPtr != nullptr && timing != nullptr) {
-    timedBudget.cancelFlag = timing->cancelFlag;
-    timedBudget.observedMovesPerMsOut = timing->observedMovesPerMsOut;
+  effectiveBudget.setStageBreadths(stageBreadths, numStageBreadths);
+  if (timing != nullptr) {
+    effectiveBudget.cancelFlag = timing->cancelFlag;
+    effectiveBudget.observedMovesPerMsOut = timing->observedMovesPerMsOut;
   }
+  const SearchBudget *budgetPtr = &effectiveBudget;
 
   switch (requestType) {
   case GET_LOCK_VALUE_LOOKUP: {
-    return getLockValueLookupEncoded(startingGameState, curPiece, nextPiece, pruningBreadth,
-                                     playoutCount, playoutLength, &context, pieceRangeContextLookup,
-                                     budgetPtr);
+    return getLockValueLookupEncoded(startingGameState, curPiece, nextPiece, legacyPruningBreadth,
+                                     legacyPlayoutCount, searchDepthArg, &context,
+                                     pieceRangeContextLookup, budgetPtr);
   }
 
   case GET_LOCK_VALUE_LOOKUP_DAS: {
@@ -401,8 +386,8 @@ std::string mainProcess(char const *inputStr, RequestType requestType,
     // starting dasCharge is provided (>= 0), filter first-piece reachability
     // from that charge; -1 falls back to DAS_CHARGE_MAX.
     const int firstPieceDasCharge = dasCharge >= 0 ? dasCharge : DAS_CHARGE_MAX;
-    return getLockValueLookupDas(startingGameState, curPiece, nextPiece, pruningBreadth,
-                                 playoutCount, playoutLength, firstPieceDasCharge,
+    return getLockValueLookupDas(startingGameState, curPiece, nextPiece, legacyPruningBreadth,
+                                 legacyPlayoutCount, searchDepthArg, firstPieceDasCharge,
                                  inputFrameTimeline.c_str(), &context, pieceRangeContextLookup,
                                  budgetPtr);
   }
@@ -412,34 +397,45 @@ std::string mainProcess(char const *inputStr, RequestType requestType,
     // Optionally includes the player's move (from secondBoard) even if it wouldn't otherwise make
     // the top N.
     unsigned int *playerBoard = secondBoardStr.length() > 0 ? secondBoard : nullptr;
-    return getTopMoveList(startingGameState, curPiece, nextPiece, NUM_ENGINE_MOVES, playoutCount,
-                          playoutLength, &context, pieceRangeContextLookup,
-                          needExplanation(GET_TOP_MOVES), playerBoard);
+    return getTopMoveList(startingGameState, curPiece, nextPiece, NUM_ENGINE_MOVES,
+                          legacyPlayoutCount, searchDepthArg, &context, pieceRangeContextLookup,
+                          needExplanation(GET_TOP_MOVES), playerBoard, legacyPruningBreadth,
+                          budgetPtr);
   }
 
   case GET_TOP_MOVES_HYBRID: {
     // needExplanation(GET_TOP_MOVES_HYBRID) is true, so both lists include evalExplanation.
     unsigned int *playerBoardHybrid = secondBoardStr.length() > 0 ? secondBoard : nullptr;
-    std::string nnbResult =
-        getTopMoveList(startingGameState, curPiece, /* nextPiece= */ NULL, NUM_ENGINE_MOVES,
-                       playoutCount, playoutLength, &context, pieceRangeContextLookup,
-                       needExplanation(GET_TOP_MOVES_HYBRID), playerBoardHybrid);
-    std::string nbResult =
-        getTopMoveList(startingGameState, curPiece, nextPiece, NUM_ENGINE_MOVES_ADJUSTMENTS,
-                       playoutCount, playoutLength, &context, pieceRangeContextLookup,
-                       needExplanation(GET_TOP_MOVES_HYBRID), playerBoardHybrid);
+    SearchBudget nnbBudget = effectiveBudget;
+    if (nnbBudget.mode == BUDGET_TIME_MS && nnbBudget.hasDeadline) {
+      const auto now = std::chrono::steady_clock::now();
+      if (nnbBudget.deadline > now) {
+        const auto halfRem = (nnbBudget.deadline - now) / 2;
+        nnbBudget.deadline = now + halfRem;
+      }
+      nnbBudget.timeBudgetMs = std::max(1, effectiveBudget.timeBudgetMs / 2);
+    }
+    std::string nnbResult = getTopMoveList(
+        startingGameState, curPiece, /* nextPiece= */ NULL, NUM_ENGINE_MOVES, legacyPlayoutCount,
+        searchDepthArg, &context, pieceRangeContextLookup, needExplanation(GET_TOP_MOVES_HYBRID),
+        playerBoardHybrid, legacyPruningBreadth, &nnbBudget);
+    std::string nbResult = getTopMoveList(
+        startingGameState, curPiece, nextPiece, NUM_ENGINE_MOVES_ADJUSTMENTS, legacyPlayoutCount,
+        searchDepthArg, &context, pieceRangeContextLookup, needExplanation(GET_TOP_MOVES_HYBRID),
+        playerBoardHybrid, legacyPruningBreadth, budgetPtr);
     return "{\"noNextBox\":" + nnbResult + ", \"nextBox\":" + nbResult + "}";
   }
 
   case RATE_MOVE: {
-    return rateMove(startingGameState, curPiece, nextPiece, secondBoard, pruningBreadth,
-                    playoutCount, playoutLength, &context, pieceRangeContextLookup);
+    return rateMove(startingGameState, curPiece, nextPiece, secondBoard, legacyPruningBreadth,
+                    legacyPlayoutCount, searchDepthArg, &context, pieceRangeContextLookup,
+                    budgetPtr);
   }
 
   case GET_MOVE: {
-    LockLocation bestMove =
-        playOneMove(startingGameState, curPiece, nextPiece, pruningBreadth, playoutCount,
-                    playoutLength, &context, pieceRangeContextLookup);
+    LockLocation bestMove = playOneMove(startingGameState, curPiece, nextPiece,
+                                        legacyPruningBreadth, legacyPlayoutCount, searchDepthArg,
+                                        &context, pieceRangeContextLookup, budgetPtr);
     // A topped-out board returns NULL_LOCK_LOCATION, which formats here as
     // sentinel coordinates (xOffset > 999999); wire callers rely on this
     // sentinel to detect "no legal moves".
@@ -447,89 +443,6 @@ std::string mainProcess(char const *inputStr, RequestType requestType,
     int rot = bestMove.rotationIndex;
     int yOffset = bestMove.y - curPiece->initialY;
     return string_format("[%d, %d, %d]", rot, xOffset, yOffset);
-    // int debugSequence[SEQUENCE_LENGTH] = {curPiece->index};
-    // playSequence(startingGameState, pieceRangeContextLookup, debugSequence, /* playoutLength= */
-    // 1); return "Debug playout complete.";
-  }
-
-  case GET_MOVE_AB_TEST: {
-    // needExplanation(GET_MOVE_AB_TEST) is true, so capture explanations for both weight sets.
-    // Passing nullptr (as GET_MOVE does) would skip the extra std::string work.
-    std::string explanationMain;
-    std::string explanationTest;
-    std::string *mainPtr = needExplanation(GET_MOVE_AB_TEST) ? &explanationMain : nullptr;
-    std::string *testPtr = needExplanation(GET_MOVE_AB_TEST) ? &explanationTest : nullptr;
-    LockLocation bestMove =
-        playOneMove(startingGameState, curPiece, nextPiece, pruningBreadth, playoutCount,
-                    playoutLength, &context, pieceRangeContextLookup, mainPtr);
-
-    const EvalContext contextTest = getEvalContext(startingGameState, pieceRangeContextLookup,
-                                                   /* useTestWeights= */ true, aggressionLevel);
-    LockLocation bestMoveTest =
-        playOneMove(startingGameState, curPiece, nextPiece, pruningBreadth, playoutCount,
-                    playoutLength, &contextTest, pieceRangeContextLookup, testPtr);
-
-    const bool mainNull = lockLocationEquals(bestMove, NULL_LOCK_LOCATION);
-    const bool testNull = lockLocationEquals(bestMoveTest, NULL_LOCK_LOCATION);
-    std::vector<FullMovePossibility> possibilities;
-    if (!mainNull || !testNull) {
-      // playOneMove searches tap reachability (exact for dasCharge == -1,
-      // DAS-equivalent approximation for dasCharge >= 0); any reachability
-      // mismatch against fullMoveSearch surfaces below as an explicit error.
-      fullMoveSearch(startingGameState, curPiece, inputFrameTimeline.c_str(), dasCharge,
-                     /* trackInputSequences= */ true, possibilities);
-    }
-
-    auto formatMove = [&](const LockLocation &move, std::string &formattedOut,
-                          std::string &errorOut) -> bool {
-      if (lockLocationEquals(move, NULL_LOCK_LOCATION)) {
-        formattedOut = "none";
-        return true;
-      }
-      for (const FullMovePossibility &p : possibilities) {
-        if (p.rotationIndex == move.rotationIndex && p.x == move.x && p.y == move.y) {
-          formattedOut = formatSinglePlacement(p, startingGameState.board, curPiece,
-                                               startingGameState.level, startingGameState.lines);
-          return true;
-        }
-      }
-      errorOut = string_format("Error: fullMoveSearch failed to match move [%d, %d, %d]",
-                               move.rotationIndex, move.x - INITIAL_X, move.y - curPiece->initialY);
-      return false;
-    };
-
-    std::string mainFormatted;
-    std::string formatError;
-    if (!formatMove(bestMove, mainFormatted, formatError)) {
-      return formatError;
-    }
-
-    bool agree = lockLocationEquals(bestMove, bestMoveTest);
-    std::string escMainFormatted = escapeJsonString(mainFormatted);
-    std::string escMainExp = escapeJsonString(explanationMain);
-    if (agree) {
-      return "[\"agree\", \""
-             + escMainFormatted
-             + "\", {\"explanationMain\":\""
-             + escMainExp
-             + "\"}]";
-    }
-
-    std::string testFormatted;
-    if (!formatMove(bestMoveTest, testFormatted, formatError)) {
-      return formatError;
-    }
-    std::string escTestFormatted = escapeJsonString(testFormatted);
-    std::string escTestExp = escapeJsonString(explanationTest);
-    return "[\"disagree\", \""
-           + escMainFormatted
-           + "\", \""
-           + escTestFormatted
-           + "\", {\"explanationMain\":\""
-           + escMainExp
-           + "\", \"explanationTest\":\""
-           + escTestExp
-           + "\"}]";
   }
 
   case PRECOMPUTE:
@@ -539,17 +452,16 @@ std::string mainProcess(char const *inputStr, RequestType requestType,
     // playout contexts above keep the derived tapper approximation.
     if (requestType == PRECOMPUTE) {
       return runPrecompute(startingGameState, curPiece, inputFrameTimeline.c_str(), dasCharge,
-                           reactionTime, pruningBreadth, playoutCount, playoutLength, &context,
-                           pieceRangeContextLookup, budgetPtr);
+                           reactionTime, legacyPruningBreadth, legacyPlayoutCount, searchDepthArg,
+                           &context, pieceRangeContextLookup, budgetPtr);
     }
     if (requestType == PRECOMPUTE_JSON) {
       return runPrecomputeJson(startingGameState, curPiece, inputFrameTimeline.c_str(), dasCharge,
-                               reactionTime, pruningBreadth, playoutCount, playoutLength, &context,
-                               pieceRangeContextLookup, budgetPtr);
+                               reactionTime, legacyPruningBreadth, legacyPlayoutCount,
+                               searchDepthArg, &context, pieceRangeContextLookup, budgetPtr);
     }
     return runPrecomputeBackup(startingGameState, curPiece, inputFrameTimeline.c_str(), dasCharge,
-                               reactionTime, pruningBreadth, playoutCount, playoutLength, &context,
-                               pieceRangeContextLookup);
+                               reactionTime, &context, pieceRangeContextLookup);
   }
 
   default: {
