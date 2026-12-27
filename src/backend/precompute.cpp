@@ -176,6 +176,22 @@ double dasPenalty(bool useDas, int dasChargeAfter, const std::string &key,
   return minPenalties.at(key);
 }
 
+LeafEvalSA dasPenaltySA(bool useDas, int dasChargeAfter, const std::string &key,
+                        const PrecomputeSAMap &partialPenalties,
+                        const PrecomputeSAMap &minPenalties) {
+  if (!useDas || dasChargeAfter >= 15) {
+    return {0.0f, 0.0f};
+  }
+  if (partialPenalties.find(key) == partialPenalties.end()
+      || minPenalties.find(key) == minPenalties.end()) {
+    return {0.0f, 0.0f};
+  }
+  if (dasChargeAfter >= 10) {
+    return partialPenalties.at(key);
+  }
+  return minPenalties.at(key);
+}
+
 const double SHIFT_INPUT_COST = -0.1;
 const double ROT_INPUT_COST = -0.2;
 const double COMBINED_SHIFT_ROT_INPUT_COST = -0.3;
@@ -467,6 +483,7 @@ PrecomputeState preparePrecomputeState(GameState gameState, const Piece *curPiec
   state.reactionTime = reactionTime;
   state.useDAS = dasCharge != -1;
   state.useTeqUnits = useLeafValueMode(evalContext);
+  state.hasLeafSA = state.useTeqUnits;
   if (initialResults.empty()) {
     // No legal placement: the state keeps no phantoms and the lock lookups do
     // not run at all; the collapse responds "none".
@@ -561,7 +578,7 @@ PrecomputeState preparePrecomputeState(GameState gameState, const Piece *curPiec
       state.useDAS ? inputFrameTimeline : evalContext->pieceRangeContext.inputFrameTimeline,
       evalContext, pieceRangeContextLookup, /* hasNextBox= */ anyPhantomHasAdjustment);
   SearchBudget lookupBudget =
-      budget != nullptr ? *budget : SearchBudget::fromWire(pruningBreadth, playoutCount);
+      budget != nullptr ? *budget : SearchBudget::fromLegacyParams(pruningBreadth, playoutCount);
   if (lookupBudget.mode == BUDGET_TIME_MS) {
     if (!lookupBudget.hasDeadline) {
       lookupBudget.hasDeadline = true;
@@ -627,11 +644,15 @@ PrecomputeState preparePrecomputeState(GameState gameState, const Piece *curPiec
           lookupBudgetPtr != nullptr ? lookupBudgetPtr->cancelFlag : nullptr;
       runForSevenPieces([&](int i) {
         const Piece *nextPiece = &PIECE_LIST[i];
-        const DasPenaltyMaps penalties = getDasPenaltyMapsWithFirstMoves(
+        DasPenaltyMaps penalties = getDasPenaltyMapsWithFirstMoves(
             firstMoves, nextPiece, inputFrameTimeline, evalContext, cancelFlag,
             /* outFullChargePossibilities= */ nullptr, pieceRangeContextLookup);
         roundAndCopyMap(penalties.partialPenalty, state.partialPenalties[i], state.useTeqUnits);
         roundAndCopyMap(penalties.minPenalty, state.minPenalties[i], state.useTeqUnits);
+        if (state.hasLeafSA) {
+          state.partialPenaltySA[i] = std::move(penalties.partialPenaltySA);
+          state.minPenaltySA[i] = std::move(penalties.minPenaltySA);
+        }
       });
       if (budget != nullptr && budget->isCancelled()) {
         return PrecomputeState();
@@ -645,10 +666,14 @@ PrecomputeState preparePrecomputeState(GameState gameState, const Piece *curPiec
 #endif
     roundAndCopyMap(getLockValueLookupNoNextBoxWithFirstMoves(
                         firstMoves, pruningBreadth, playoutCount, playoutLength, evalContext,
-                        pieceRangeContextLookup, lookupBudgetPtr),
+                        pieceRangeContextLookup, lookupBudgetPtr,
+                        state.hasLeafSA ? &state.lockSA[0] : nullptr),
                     state.lockValues[0], state.useTeqUnits);
     for (int i = 1; i < 7; i++) {
       state.lockValues[i] = state.lockValues[0];
+      if (state.hasLeafSA) {
+        state.lockSA[i] = state.lockSA[0];
+      }
     }
     return state;
   }
@@ -679,22 +704,29 @@ PrecomputeState preparePrecomputeState(GameState gameState, const Piece *curPiec
       const auto pieceDeadline =
           remainingMs > 0.0 ? now + std::chrono::milliseconds(sliceMs) : lookupBudget.deadline;
       pieceBudget = SearchBudget::fromDeadline(sliceMs, pieceDeadline, runningCalibratedRate);
+      pieceBudget.setStageBreadths(lookupBudget.stageBreadths, lookupBudget.numStageBreadths);
       pieceBudget.cancelFlag = lookupBudget.cancelFlag;
       pieceBudget.observedMovesPerMsOut = &pieceObservedRate;
       pieceBudgetPtr = &pieceBudget;
     }
 #endif
     if (state.useDAS) {
-      const DasLockValueMaps maps = getLockValueLookupDasMapsWithFirstMoves(
+      DasLockValueMaps maps = getLockValueLookupDasMapsWithFirstMoves(
           firstMoves, nextPiece, pruningBreadth, playoutCount, playoutLength, inputFrameTimeline,
           evalContext, pieceRangeContextLookup, pieceBudgetPtr);
       roundAndCopyMap(maps.partialPenalty, state.partialPenalties[i], state.useTeqUnits);
       roundAndCopyMap(maps.minPenalty, state.minPenalties[i], state.useTeqUnits);
       roundAndCopyMap(maps.lockValue, state.lockValues[i], state.useTeqUnits);
+      if (state.hasLeafSA) {
+        state.partialPenaltySA[i] = std::move(maps.partialPenaltySA);
+        state.minPenaltySA[i] = std::move(maps.minPenaltySA);
+        state.lockSA[i] = std::move(maps.lockSA);
+      }
     } else {
       roundAndCopyMap(getLockValueLookupMappedWithFirstMoves(
                           firstMoves, nextPiece, pruningBreadth, playoutCount, playoutLength,
-                          evalContext, pieceRangeContextLookup, pieceBudgetPtr),
+                          evalContext, pieceRangeContextLookup, pieceBudgetPtr,
+                          state.hasLeafSA ? &state.lockSA[i] : nullptr),
                       state.lockValues[i], state.useTeqUnits);
     }
 #ifdef __EMSCRIPTEN__
@@ -827,23 +859,53 @@ std::vector<PrecomputePhantomBreakdown> analyzePrecomputeCollapse(const Precompu
 
       // Compute no-adjustment baseline (initial placement for all 7 next pieces).
       double noAdjTotal = 0.0;
+      double noAdjSurvTotal = 0.0;
+      double noAdjAdvTotal = 0.0;
       bool noAdjOk = true;
+      bool noAdjSAOk = state.useTeqUnits && state.hasLeafSA;
       for (int i = 0; i < 7; i++) {
         auto it = state.lockValues[i].find(bd.defaultKey);
         if (it == state.lockValues[i].end()) {
           noAdjOk = false;
           break;
         }
+        const double inCost = (inputCostX10ForChar(phantom.initial.tuckInput) / 10.0) * inputScale;
         const double val = it->second
-                           + (inputCostX10ForChar(phantom.initial.tuckInput) / 10.0) * inputScale
+                           + inCost
                            + dasPenalty(state.useDAS, phantom.initial.dasChargeAfter, bd.defaultKey,
                                         state.partialPenalties[i], state.minPenalties[i]);
-        const double term = val * pieceProbability(piece, &PIECE_LIST[i]);
+        const double prob = pieceProbability(piece, &PIECE_LIST[i]);
+        // Separate multiply and add to disable FMA contraction and stay bit-exact with
+        // collapseAndFormatPrecompute on phantom tie-breaks.
+        const double term = val * prob;
         noAdjTotal += term;
+        if (noAdjSAOk) {
+          const auto saIt = state.lockSA[i].find(bd.defaultKey);
+          if (saIt == state.lockSA[i].end()) {
+            noAdjSAOk = false;
+          } else {
+            const LeafEvalSA dasSA =
+                dasPenaltySA(state.useDAS, phantom.initial.dasChargeAfter, bd.defaultKey,
+                             state.partialPenaltySA[i], state.minPenaltySA[i]);
+            const double s =
+                std::max(0.0, std::min(1.0, static_cast<double>(saIt->second.survival)
+                                                + static_cast<double>(dasSA.survival)));
+            const double a = static_cast<double>(saIt->second.advantage)
+                             + static_cast<double>(dasSA.advantage)
+                             + inCost;
+            noAdjSurvTotal += s * prob;
+            noAdjAdvTotal += a * prob;
+          }
+        }
       }
       if (noAdjOk) {
         bd.hasNoAdjAvg = true;
         bd.noAdjWeightedAvg = noAdjTotal;
+        if (noAdjSAOk) {
+          bd.hasNoAdjLeafBreakdown = true;
+          bd.noAdjSurvivalChance = std::max(0.0, std::min(1.0, noAdjSurvTotal));
+          bd.noAdjAdvantageTeq = noAdjAdvTotal;
+        }
       }
     }
 
@@ -857,6 +919,9 @@ std::vector<PrecomputePhantomBreakdown> analyzePrecomputeCollapse(const Precompu
     }
 
     double totalValue = 0.0;
+    double totalSurv = 0.0;
+    double totalAdv = 0.0;
+    bool allPiecesSAOk = state.useTeqUnits && state.hasLeafSA;
     if (phantom.possibleAdjustments.empty()) {
       if (phantom.hasInitialPlacement) {
         for (int i = 0; i < 7; i++) {
@@ -866,7 +931,8 @@ std::vector<PrecomputePhantomBreakdown> analyzePrecomputeCollapse(const Precompu
           const double pen = dasPenalty(state.useDAS, phantom.initial.dasChargeAfter, bd.defaultKey,
                                         state.partialPenalties[i], state.minPenalties[i]);
           const double value = raw + inCost + pen;
-          const double term = value * pieceProbability(piece, &PIECE_LIST[i]);
+          const double prob = pieceProbability(piece, &PIECE_LIST[i]);
+          const double term = value * prob;
           totalValue += term;
 
           PrecomputePieceBreakdown &pb = bd.byPiece[i];
@@ -887,7 +953,28 @@ std::vector<PrecomputePhantomBreakdown> analyzePrecomputeCollapse(const Precompu
           pb.dasChargeAfter = phantom.initial.dasChargeAfter;
           pb.linesCleared = phantom.initial.numLinesCleared;
           pb.inputSequence.clear();
+          if (state.useTeqUnits && state.hasLeafSA) {
+            const auto saIt = state.lockSA[i].find(bd.defaultKey);
+            if (pb.valid && saIt != state.lockSA[i].end()) {
+              const LeafEvalSA dasSA =
+                  dasPenaltySA(state.useDAS, phantom.initial.dasChargeAfter, bd.defaultKey,
+                               state.partialPenaltySA[i], state.minPenaltySA[i]);
+              pb.hasLeafBreakdown = true;
+              pb.survivalChance =
+                  std::max(0.0, std::min(1.0, static_cast<double>(saIt->second.survival)
+                                                  + static_cast<double>(dasSA.survival)));
+              pb.advantageTeq = static_cast<double>(saIt->second.advantage)
+                                + static_cast<double>(dasSA.advantage)
+                                + inCost;
+              totalSurv += pb.survivalChance * prob;
+              totalAdv += pb.advantageTeq * prob;
+            } else {
+              allPiecesSAOk = false;
+            }
+          }
         }
+      } else {
+        allPiecesSAOk = false;
       }
     } else {
       for (int i = 0; i < 7; i++) {
@@ -920,7 +1007,8 @@ std::vector<PrecomputePhantomBreakdown> analyzePrecomputeCollapse(const Precompu
             bestKey = key;
           }
         }
-        const double term = maxValue * pieceProbability(piece, &PIECE_LIST[i]);
+        const double prob = pieceProbability(piece, &PIECE_LIST[i]);
+        const double term = maxValue * prob;
         totalValue += term;
 
         if (bestAdjustment != NULL) {
@@ -942,12 +1030,38 @@ std::vector<PrecomputePhantomBreakdown> analyzePrecomputeCollapse(const Precompu
           pb.dasChargeAfter = bestAdjustment->dasChargeAfter;
           pb.linesCleared = bestAdjustment->numLinesCleared;
           pb.inputSequence = bestAdjustment->inputSequence;
+          if (state.useTeqUnits && state.hasLeafSA) {
+            const auto saIt = state.lockSA[i].find(bestKey);
+            if (saIt != state.lockSA[i].end()) {
+              const LeafEvalSA dasSA =
+                  dasPenaltySA(state.useDAS, bestAdjustment->dasChargeAfter, bestKey,
+                               state.partialPenaltySA[i], state.minPenaltySA[i]);
+              pb.hasLeafBreakdown = true;
+              pb.survivalChance =
+                  std::max(0.0, std::min(1.0, static_cast<double>(saIt->second.survival)
+                                                  + static_cast<double>(dasSA.survival)));
+              pb.advantageTeq = static_cast<double>(saIt->second.advantage)
+                                + static_cast<double>(dasSA.advantage)
+                                + bestInCost;
+              totalSurv += pb.survivalChance * prob;
+              totalAdv += pb.advantageTeq * prob;
+            } else {
+              allPiecesSAOk = false;
+            }
+          }
+        } else {
+          allPiecesSAOk = false;
         }
       }
     }
 
     const double phantomValue = totalValue / 7;
     bd.weightedAvg = totalValue;
+    if (allPiecesSAOk) {
+      bd.hasLeafBreakdown = true;
+      bd.survivalChance = std::max(0.0, std::min(1.0, totalSurv));
+      bd.advantageTeq = totalAdv;
+    }
     if (phantomValue > bestPhantomValue) {
       bestPhantomValue = phantomValue;
       winnerBreakdownIdx = static_cast<int>(breakdowns.size());
@@ -1002,6 +1116,8 @@ std::string formatPrecomputeJson(const PrecomputeState &state, const Piece *piec
         << ",\"useDas\":"
         << (state.useDAS ? "true" : "false")
         << ",\"usedNoNextBoxPath\":false"
+        << ",\"useTeqUnits\":"
+        << (state.useTeqUnits ? "true" : "false")
         << ",\"totalPhantoms\":0"
         << ",\"bestNoAdj\":null"
         << ",\"phantoms\":[]}";
@@ -1067,6 +1183,21 @@ std::string formatPrecomputeJson(const PrecomputeState &state, const Piece *piec
         << ((bd.hasNoAdjAvg && std::isfinite(bd.noAdjWeightedAvg))
                 ? formatJsonDouble(bd.noAdjWeightedAvg)
                 : "null");
+    if (bd.hasLeafBreakdown) {
+      out
+          << ",\"survivalChance\":"
+          << formatJsonDouble(bd.survivalChance)
+          << ",\"advantageTeq\":"
+          << formatJsonDouble(bd.advantageTeq)
+          << ",\"noAdjSurvivalChance\":"
+          << ((bd.hasNoAdjLeafBreakdown && std::isfinite(bd.noAdjSurvivalChance))
+                  ? formatJsonDouble(bd.noAdjSurvivalChance)
+                  : "null")
+          << ",\"noAdjAdvantageTeq\":"
+          << ((bd.hasNoAdjLeafBreakdown && std::isfinite(bd.noAdjAdvantageTeq))
+                  ? formatJsonDouble(bd.noAdjAdvantageTeq)
+                  : "null");
+    }
 
     out << ",\"midair\":";
     if (hasMidair) {
@@ -1147,7 +1278,15 @@ std::string formatPrecomputeJson(const PrecomputeState &state, const Piece *piec
             << ",\"dasPenalty\":"
             << formatJsonDouble(pb.dasPenalty)
             << ",\"inputCost\":"
-            << formatJsonDouble(pb.inputCost)
+            << formatJsonDouble(pb.inputCost);
+        if (pb.hasLeafBreakdown) {
+          out
+              << ",\"survivalChance\":"
+              << formatJsonDouble(pb.survivalChance)
+              << ",\"advantageTeq\":"
+              << formatJsonDouble(pb.advantageTeq);
+        }
+        out
             << ",\"dasChargeAfter\":"
             << pb.dasChargeAfter
             << ",\"dasBucket\":\""
@@ -1171,6 +1310,8 @@ std::string formatPrecomputeJson(const PrecomputeState &state, const Piece *piec
       << (state.useDAS ? "true" : "false")
       << ",\"usedNoNextBoxPath\":"
       << (state.usedNoNextBoxPath ? "true" : "false")
+      << ",\"useTeqUnits\":"
+      << (state.useTeqUnits ? "true" : "false")
       << ",\"totalPhantoms\":"
       << kept.size()
       << ",\"bestNoAdj\":";
@@ -1205,6 +1346,7 @@ std::string runPrecomputeJson(GameState gameState, const Piece *curPiece,
     PrecomputeState cancelled;
     cancelled.reactionTime = reactionTime;
     cancelled.useDAS = dasCharge != -1;
+    cancelled.useTeqUnits = useLeafValueMode(evalContext);
     return formatPrecomputeJson(cancelled, curPiece);
   }
   return formatPrecomputeJson(state, curPiece);
@@ -1241,7 +1383,7 @@ std::string runPrecomputeBackup(GameState gameState, const Piece *curPiece,
   }
 
   // The best-eval placement wins. In STANDARD/DIG mode each candidate is scored with
-  // leafValue_1 (0-ply calibrated Teq); in LINEOUT/SHOULD_PLAY_PERFECT it stays on fastEval.
+  // leafValue_1 (0-ply calibrated Teq); in LINEOUT it stays on fastEval.
   // Ties keep the first placement in search order.
   const bool leafMode = useLeafValueMode(evalContext);
   const float rhoRoot =

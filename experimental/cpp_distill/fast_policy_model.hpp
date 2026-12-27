@@ -16,7 +16,7 @@
 namespace distill {
 
 // Right-well (wellColumn == 9) ultra-fast linear rollout policy feature indices.
-// Kept strictly isolated from LINEOUT (max5TapHeight < 4) and SHOULD_PLAY_PERFECT.
+// Kept strictly isolated from LINEOUT (max5TapHeight < 4).
 enum FastPolicyFeature : int {
   FP_RANK_NORM = 0,
   FP_RANK_LOW_PEN,

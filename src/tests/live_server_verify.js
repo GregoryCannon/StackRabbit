@@ -55,9 +55,11 @@ function buildPipeString(record, delimiter = ",", { includeReactionTime = true }
     curPieceIndex,
     record.nextPiece !== undefined ? PIECE_LOOKUP.indexOf(record.nextPiece) : -1,
     record.inputFrameTimeline,
-    record.playoutCount,
-    record.playoutLength,
-    record.pruningBreadth,
+    record.expectimaxDepth,
+    record.stageBreadths || "",
+    record.timeBudgetMs !== undefined && record.timeBudgetMs !== null
+      ? String(record.timeBudgetMs)
+      : "",
     record.aggressionLevel,
     record.dasCharge,
   ];
@@ -203,9 +205,9 @@ async function kickAndAwaitFull(host, port, pipe, golden, { encodeQuery = false 
 async function verifyBackupHaltsComputation(host, port, fixture) {
   const heavyRecord = {
     ...fixture,
-    playoutCount: 500,
-    playoutLength: 8,
-    pruningBreadth: -2,
+    expectimaxDepth: 4,
+    stageBreadths: "",
+    timeBudgetMs: 500,
   };
   const pipe = buildPipeString(heavyRecord);
   const kick = await get(host, port, "/precompute?p=" + pipe);
@@ -514,7 +516,7 @@ async function verifyDebugGroundTruthRoute(host, port, fixture) {
 }
 
 async function verifyDebugTournamentRoute(host, port, fixture) {
-  const tmtFixture = { ...fixture, pruningBreadth: -1, playoutCount: 1500, playoutLength: 2 };
+  const tmtFixture = { ...fixture, expectimaxDepth: 2, stageBreadths: "", timeBudgetMs: 150 };
   const pipe = buildPipeString(tmtFixture);
   const ok = await get(host, port, `/debug-tournament?p=${pipe}&next=J`);
   if (ok.status !== 200) {
@@ -571,10 +573,10 @@ async function verifyDebugTournamentRoute(host, port, fixture) {
     fail(`/debug-tournament with invalid next expected 400, got ${badNext.status}`);
   }
 
-  const legacyPipe = buildPipeString({ ...fixture, pruningBreadth: 20 });
-  const legacyRes = await get(host, port, `/debug-tournament?p=${legacyPipe}&next=J`);
-  if (legacyRes.status !== 500) {
-    fail(`/debug-tournament with non-tournament pruningBreadth expected 500, got ${legacyRes.status}`);
+  const fixedPipe = buildPipeString({ ...fixture, expectimaxDepth: 2, timeBudgetMs: null });
+  const fixedRes = await get(host, port, `/debug-tournament?p=${fixedPipe}&next=J`);
+  if (fixedRes.status !== 500) {
+    fail(`/debug-tournament without timeBudgetMs expected 500, got ${fixedRes.status}`);
   }
 }
 
@@ -723,7 +725,7 @@ async function run(host, port, fixtures) {
 
   console.log("Synchronous route check: /debug-tournament ...");
   await verifyDebugTournamentRoute(host, port, fixtures[0]);
-  console.log("  200 valid JSON, 400 missing p / bad next, 500 legacy pruningBreadth.");
+  console.log("  200 valid JSON, 400 missing p / bad next, 500 missing timeBudgetMs.");
 
   console.log("Synchronous route check: /debug-playout-compare ...");
   await verifyDebugPlayoutCompareRoute(host, port, fixtures[0]);

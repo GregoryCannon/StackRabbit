@@ -70,18 +70,15 @@ inline bool parseLockKey(const std::string &key, int &rot, int &x, int &y) {
   std::string s0 = key.substr(0, p1);
   std::string s1 = key.substr(p1 + 1, p2 - p1 - 1);
   std::string s2 = key.substr(p2 + 1);
-  if (!debug_gt::isPlainInt(s0) || !debug_gt::isPlainInt(s1) || !debug_gt::isPlainInt(s2)) {
+  if (!parseStrictInt(s0, rot) || !parseStrictInt(s1, x) || !parseStrictInt(s2, y)) {
     return false;
   }
-  rot = std::atoi(s0.c_str());
-  x = std::atoi(s1.c_str());
-  y = std::atoi(s2.c_str());
   return true;
 }
 
 // Runs the tournament search for one (board, curPiece, nextPiece) — or 1-ply NNB mode when
 // nextPieceIdx == NEXT_PIECE_NNB (-1) — with full per-round tracing and returns JSON.
-// Requires tournament mode (pruningBreadth == -1 or -2).
+// Requires timed mode (timeBudgetMs set).
 inline std::string runDebugTournament(const std::string &enginePipe, int nextPieceIdx,
                                       const EngineTimingContext *timing = nullptr) {
   const auto started = std::chrono::steady_clock::now();
@@ -96,8 +93,8 @@ inline std::string runDebugTournament(const std::string &enginePipe, int nextPie
   if (!debug_pre::parsePrecomputeDebugPipe(enginePipe, req, parseError)) {
     return parseError;
   }
-  if (req.pruningBreadth >= 0) {
-    return "Error: /debug-tournament requires tournament mode (pruningBreadth == -1 or -2).";
+  if (!req.hasTimeBudget) {
+    return "Error: /debug-tournament requires timeBudgetMs to be set.";
   }
 
   const Piece *nextPiece = isNnb ? nullptr : &PIECE_LIST[nextPieceIdx];
@@ -223,20 +220,18 @@ inline std::string runDebugTournament(const std::string &enginePipe, int nextPie
                                &evalContext, possibilities);
   }
 
-  // Configure SearchBudget matching precompute.cpp's timed/fixed behavior.
-  SearchBudget budget = SearchBudget::fromWire(req.pruningBreadth, req.playoutCount);
-  if (budget.mode == BUDGET_TIME_MS) {
-    const auto anchor =
-        (timing != nullptr && timing->hasRequestReceived) ? timing->requestReceived : started;
-    const double calRate = timing != nullptr ? timing->calibratedMovesPerMs7T : 0.0;
-    budget = SearchBudget::fromDeadline(
-        req.playoutCount, anchor + std::chrono::milliseconds(req.playoutCount), calRate);
-    int reserveMs = std::min(PRECOMPUTE_COLLAPSE_RESERVE_MS, std::max(0, req.playoutCount / 3));
-    budget.deadline -= std::chrono::milliseconds(reserveMs);
-  }
+  const LineoutPlayoutParams lo = lineoutParamsForSearch(req.expectimaxDepth, req.stageBreadths,
+                                                         req.numStageBreadths, req.hasTimeBudget);
+  const auto anchor =
+      (timing != nullptr && timing->hasRequestReceived) ? timing->requestReceived : started;
+  const double calRate = timing != nullptr ? timing->calibratedMovesPerMs7T : 0.0;
+  SearchBudget budget = SearchBudget::fromDeadline(
+      req.timeBudgetMs, anchor + std::chrono::milliseconds(req.timeBudgetMs), calRate);
+  int reserveMs = std::min(PRECOMPUTE_COLLAPSE_RESERVE_MS, std::max(0, req.timeBudgetMs / 3));
+  budget.deadline -= std::chrono::milliseconds(reserveMs);
 
   TournamentTrace trace;
-  getLockValueLookupTournamentFromPossibilities(possibilities, lastSeenPiece, req.playoutLength,
+  getLockValueLookupTournamentFromPossibilities(possibilities, lastSeenPiece, lo.playoutLength,
                                                 budget, &evalContext, contexts, &trace);
 
   const double elapsedMs =
@@ -251,9 +246,9 @@ inline std::string runDebugTournament(const std::string &enginePipe, int nextPie
   out << "\"nextPieceIdx\":" << nextPieceIdx << ",";
   out << "\"useDas\":" << (useDas ? "true" : "false") << ",";
   out << "\"firstPieceDasCharge\":" << req.dasCharge << ",";
-  out << "\"playoutLength\":" << req.playoutLength << ",";
-  out << "\"pruningBreadth\":" << req.pruningBreadth << ",";
-  out << "\"playoutCount\":" << req.playoutCount << ",";
+  out << "\"expectimaxDepth\":" << req.expectimaxDepth << ",";
+  out << "\"timeBudgetMs\":" << req.timeBudgetMs << ",";
+  out << "\"playoutLength\":" << lo.playoutLength << ",";
   out << "\"elapsedMs\":" << debug_gt::fmtDouble(elapsedMs, 1) << ",";
 
   out << "\"usedEvalOnlyFallback\":" << (trace.usedEvalOnlyFallback ? "true" : "false") << ",";

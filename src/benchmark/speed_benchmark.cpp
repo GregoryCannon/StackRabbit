@@ -68,13 +68,14 @@ struct BenchmarkCase {
 
 // Build the non-board portion of the input string.
 // Parameters mirror the ones parsed in mainProcess():
-//   level | lines | curPiece | nextPiece | inputFrameTimeline | [playoutCount | playoutLength |
-//   pruningBreadth |]
+//   level | lines | curPiece | nextPiece | inputFrameTimeline | expectimaxDepth |
+//   stageBreadths | timeBudgetMs | aggressionLevel | dasCharge |
 static std::string makeArgs(int level, int lines, int curPiece, int nextPiece,
-                            const std::string &timeline, int playoutCount = DEFAULT_PLAYOUT_COUNT,
-                            int playoutLength = DEFAULT_PLAYOUT_LENGTH,
-                            int pruningBreadth = DEFAULT_PRUNING_BREADTH,
-                            std::string aggression = "safe", int dasCharge = -1) {
+                            const std::string &timeline,
+                            int expectimaxDepth = DEFAULT_EXPECTIMAX_DEPTH,
+                            const std::string &stageBreadths = "",
+                            const std::string &timeBudgetMs = "", std::string aggression = "safe",
+                            int dasCharge = -1) {
   return std::to_string(level)
          + "|"
          + std::to_string(lines)
@@ -85,11 +86,11 @@ static std::string makeArgs(int level, int lines, int curPiece, int nextPiece,
          + "|"
          + timeline
          + "|"
-         + std::to_string(playoutCount)
+         + std::to_string(expectimaxDepth)
          + "|"
-         + std::to_string(playoutLength)
+         + stageBreadths
          + "|"
-         + std::to_string(pruningBreadth)
+         + timeBudgetMs
          + "|"
          + aggression
          + "|"
@@ -114,127 +115,103 @@ static std::vector<BenchmarkCase> buildCases() {
   // --- Empty board, various pieces and speeds ---
   cases.push_back(
       {"Empty board | level 18 | I piece | 20hz",
-       makeInput(emptyBoard(), makeArgs(18, 0, /*I*/ 0, /*T*/ 4, "X.....", /*playoutCount*/ 49,
-                                        /*playoutLength*/ 2, /*pruningBreadth*/ 20))});
+       makeInput(emptyBoard(), makeArgs(18, 0, /*I*/ 0, /*T*/ 4, "X.....", /*depth*/ 2))});
 
   cases.push_back(
       {"Empty board | level 18 | T piece | 20hz",
-       makeInput(emptyBoard(), makeArgs(18, 0, /*T*/ 4, /*L*/ 2, "X.....", /*playoutCount*/ 49,
-                                        /*playoutLength*/ 2, /*pruningBreadth*/ 20))});
+       makeInput(emptyBoard(), makeArgs(18, 0, /*T*/ 4, /*L*/ 2, "X.....", /*depth*/ 2))});
 
   cases.push_back(
       {"Empty board | level 18 | S piece | 20hz",
-       makeInput(emptyBoard(), makeArgs(18, 0, /*S*/ 5, /*Z*/ 6, "X.....", /*playoutCount*/ 49,
-                                        /*playoutLength*/ 2, /*pruningBreadth*/ 20))});
+       makeInput(emptyBoard(), makeArgs(18, 0, /*S*/ 5, /*Z*/ 6, "X.....", /*depth*/ 2))});
 
   // --- 4 rows filled (tetris-ready), right well open ---
   cases.push_back(
       {"4-row fill | level 18 | I piece | 20hz",
-       makeInput(makeBoard(4, 9), makeArgs(18, 0, /*I*/ 0, /*J*/ 3, "X.....", /*playoutCount*/ 49,
-                                           /*playoutLength*/ 2, /*pruningBreadth*/ 20))});
+       makeInput(makeBoard(4, 9), makeArgs(18, 0, /*I*/ 0, /*J*/ 3, "X.....", /*depth*/ 2))});
 
-  cases.push_back({"4-row fill | level 19 | L piece | 13hz",
-                   makeInput(makeBoard(4, 9),
-                             makeArgs(19, 0, /*L*/ 2, /*I*/ 0, "X..X..X..X..", /*playoutCount*/ 49,
-                                      /*playoutLength*/ 2, /*pruningBreadth*/ 20))});
+  cases.push_back(
+      {"4-row fill | level 19 | L piece | 13hz",
+       makeInput(makeBoard(4, 9), makeArgs(19, 0, /*L*/ 2, /*I*/ 0, "X..X..X..X..", /*depth*/ 2))});
 
-  cases.push_back({"4-row fill | level 19 | O piece | 13hz",
-                   makeInput(makeBoard(4, 9),
-                             makeArgs(19, 0, /*O*/ 1, /*S*/ 5, "X..X..X..X..", /*playoutCount*/ 49,
-                                      /*playoutLength*/ 2, /*pruningBreadth*/ 20))});
+  cases.push_back(
+      {"4-row fill | level 19 | O piece | 13hz",
+       makeInput(makeBoard(4, 9), makeArgs(19, 0, /*O*/ 1, /*S*/ 5, "X..X..X..X..", /*depth*/ 2))});
 
   // --- 8 rows filled, building toward tetris ---
   cases.push_back(
       {"8-row fill | level 18 | J piece | 20hz",
-       makeInput(makeBoard(8, 9), makeArgs(18, 40, /*J*/ 3, /*T*/ 4, "X.....", /*playoutCount*/ 49,
-                                           /*playoutLength*/ 2, /*pruningBreadth*/ 20))});
+       makeInput(makeBoard(8, 9), makeArgs(18, 40, /*J*/ 3, /*T*/ 4, "X.....", /*depth*/ 2))});
 
   cases.push_back(
       {"8-row fill | level 18 | Z piece | 20hz",
-       makeInput(makeBoard(8, 9), makeArgs(18, 40, /*Z*/ 6, /*O*/ 1, "X.....", /*playoutCount*/ 49,
-                                           /*playoutLength*/ 2, /*pruningBreadth*/ 20))});
+       makeInput(makeBoard(8, 9), makeArgs(18, 40, /*Z*/ 6, /*O*/ 1, "X.....", /*depth*/ 2))});
 
   cases.push_back({"8-row fill | level 19 | T piece | 13hz",
                    makeInput(makeBoard(8, 9),
-                             makeArgs(19, 40, /*T*/ 4, /*L*/ 2, "X..X..X..X..", /*playoutCount*/ 49,
-                                      /*playoutLength*/ 2, /*pruningBreadth*/ 20))});
+                             makeArgs(19, 40, /*T*/ 4, /*L*/ 2, "X..X..X..X..", /*depth*/ 2))});
 
   // --- Jagged board — forces the AI to think harder about surface ---
   cases.push_back(
       {"Jagged board | level 18 | T piece | 20hz",
-       makeInput(jaggedBoard(), makeArgs(18, 20, /*T*/ 4, /*J*/ 3, "X.....", /*playoutCount*/ 49,
-                                         /*playoutLength*/ 2, /*pruningBreadth*/ 20))});
+       makeInput(jaggedBoard(), makeArgs(18, 20, /*T*/ 4, /*J*/ 3, "X.....", /*depth*/ 2))});
 
   cases.push_back(
       {"Jagged board | level 18 | S piece | 20hz",
-       makeInput(jaggedBoard(), makeArgs(18, 20, /*S*/ 5, /*Z*/ 6, "X.....", /*playoutCount*/ 49,
-                                         /*playoutLength*/ 2, /*pruningBreadth*/ 20))});
-
-  cases.push_back({"Jagged board | level 19 | I piece | 13hz",
-                   makeInput(jaggedBoard(),
-                             makeArgs(19, 20, /*I*/ 0, /*L*/ 2, "X..X..X..X..", /*playoutCount*/ 49,
-                                      /*playoutLength*/ 2, /*pruningBreadth*/ 20))});
-
-  // --- Nearly topped-out (high-stress, danger scenario) ---
-  cases.push_back({"Near top-out | level 18 | I piece | 20hz",
-                   makeInput(nearlyToppedOut(),
-                             makeArgs(18, 120, /*I*/ 0, /*T*/ 4, "X.....", /*playoutCount*/ 49,
-                                      /*playoutLength*/ 2, /*pruningBreadth*/ 20))});
-
-  cases.push_back({"Near top-out | level 19 | L piece | 13hz",
-                   makeInput(nearlyToppedOut(), makeArgs(19, 120, /*L*/ 2, /*I*/ 0, "X..X..X..X..",
-                                                         /*playoutCount*/ 49, /*playoutLength*/ 2,
-                                                         /*pruningBreadth*/ 20))});
+       makeInput(jaggedBoard(), makeArgs(18, 20, /*S*/ 5, /*Z*/ 6, "X.....", /*depth*/ 2))});
 
   cases.push_back(
-      {"Near top-out | level 29 | T piece | 30hz (killscreen)",
-       makeInput(nearlyToppedOut(),
-                 makeArgs(29, 220, /*T*/ 4, /*S*/ 5, "X.....X.....X..X.....", /*playoutCount*/ 49,
-                          /*playoutLength*/ 2, /*pruningBreadth*/ 20))});
+      {"Jagged board | level 19 | I piece | 13hz",
+       makeInput(jaggedBoard(), makeArgs(19, 20, /*I*/ 0, /*L*/ 2, "X..X..X..X..", /*depth*/ 2))});
+
+  // --- Nearly topped-out (high-stress, danger scenario) ---
+  cases.push_back(
+      {"Near top-out | level 18 | I piece | 20hz",
+       makeInput(nearlyToppedOut(), makeArgs(18, 120, /*I*/ 0, /*T*/ 4, "X.....", /*depth*/ 2))});
+
+  cases.push_back({"Near top-out | level 19 | L piece | 13hz",
+                   makeInput(nearlyToppedOut(),
+                             makeArgs(19, 120, /*L*/ 2, /*I*/ 0, "X..X..X..X..", /*depth*/ 2))});
+
+  cases.push_back({"Near top-out | level 29 | T piece | 30hz (killscreen)",
+                   makeInput(nearlyToppedOut(), makeArgs(29, 220, /*T*/ 4, /*S*/ 5,
+                                                         "X.....X.....X..X.....", /*depth*/ 2))});
 
   // --- High line counts (near-killscreen, different AI mode thresholds) ---
   cases.push_back({"4-row fill | level 19 | lines=190 | I piece | 13hz",
-                   makeInput(makeBoard(4, 9), makeArgs(19, 190, /*I*/ 0, /*J*/ 3, "X..X..X..X..",
-                                                       /*playoutCount*/ 49, /*playoutLength*/ 2,
-                                                       /*pruningBreadth*/ 20))});
+                   makeInput(makeBoard(4, 9),
+                             makeArgs(19, 190, /*I*/ 0, /*J*/ 3, "X..X..X..X..", /*depth*/ 2))});
 
   cases.push_back({"8-row fill | level 19 | lines=200 | Z piece | 13hz",
-                   makeInput(makeBoard(8, 9), makeArgs(19, 200, /*Z*/ 6, /*O*/ 1, "X..X..X..X..",
-                                                       /*playoutCount*/ 49, /*playoutLength*/ 2,
-                                                       /*pruningBreadth*/ 20))});
+                   makeInput(makeBoard(8, 9),
+                             makeArgs(19, 200, /*Z*/ 6, /*O*/ 1, "X..X..X..X..", /*depth*/ 2))});
 
   // --- No next piece (-1) — forces shallower search ---
   cases.push_back(
       {"Empty board | level 18 | I piece | no next | 20hz",
-       makeInput(emptyBoard(), makeArgs(18, 0, /*I*/ 0, /*none*/ -1, "X.....", /*playoutCount*/ 49,
-                                        /*playoutLength*/ 2, /*pruningBreadth*/ 20))});
+       makeInput(emptyBoard(), makeArgs(18, 0, /*I*/ 0, /*none*/ -1, "X.....", /*depth*/ 2))});
 
   cases.push_back({"8-row fill | level 19 | T piece | no next | 13hz",
-                   makeInput(makeBoard(8, 9), makeArgs(19, 40, /*T*/ 4, /*none*/ -1, "X..X..X..X..",
-                                                       /*playoutCount*/ 49, /*playoutLength*/ 2,
-                                                       /*pruningBreadth*/ 20))});
-
-  // --- Wider pruning breadth — stresses the search tree more ---
-  cases.push_back(
-      {"4-row fill | level 18 | T piece | breadth=33",
-       makeInput(makeBoard(4, 9), makeArgs(18, 0, /*T*/ 4, /*I*/ 0, "X.....", /*playoutCount*/ 49,
-                                           /*playoutLength*/ 2, /*pruningBreadth*/ 33))});
-
-  cases.push_back(
-      {"Jagged board | level 18 | J piece | breadth=33",
-       makeInput(jaggedBoard(), makeArgs(18, 20, /*J*/ 3, /*S*/ 5, "X.....", /*playoutCount*/ 49,
-                                         /*playoutLength*/ 2, /*pruningBreadth*/ 33))});
-
-  // --- Deeper playouts ---
-  cases.push_back(
-      {"4-row fill | level 18 | I piece | playoutLen=3",
-       makeInput(makeBoard(4, 9), makeArgs(18, 0, /*I*/ 0, /*T*/ 4, "X.....", /*playoutCount*/ 30,
-                                           /*playoutLength*/ 3, /*pruningBreadth*/ 20))});
-
-  cases.push_back({"8-row fill | level 19 | L piece | playoutLen=3",
                    makeInput(makeBoard(8, 9),
-                             makeArgs(19, 40, /*L*/ 2, /*J*/ 3, "X..X..X..X..", /*playoutCount*/ 30,
-                                      /*playoutLength*/ 3, /*pruningBreadth*/ 20))});
+                             makeArgs(19, 40, /*T*/ 4, /*none*/ -1, "X..X..X..X..", /*depth*/ 2))});
+
+  // --- Wider stage breadths — stresses the search tree more ---
+  cases.push_back({"4-row fill | level 18 | T piece | breadths=16x6",
+                   makeInput(makeBoard(4, 9),
+                             makeArgs(18, 0, /*T*/ 4, /*I*/ 0, "X.....", /*depth*/ 2, "16x6"))});
+
+  cases.push_back({"Jagged board | level 18 | J piece | breadths=16x6",
+                   makeInput(jaggedBoard(),
+                             makeArgs(18, 20, /*J*/ 3, /*S*/ 5, "X.....", /*depth*/ 2, "16x6"))});
+
+  // --- Deeper expectimax ---
+  cases.push_back(
+      {"4-row fill | level 18 | I piece | depth=3",
+       makeInput(makeBoard(4, 9), makeArgs(18, 0, /*I*/ 0, /*T*/ 4, "X.....", /*depth*/ 3))});
+
+  cases.push_back({"8-row fill | level 19 | L piece | depth=3",
+                   makeInput(makeBoard(8, 9),
+                             makeArgs(19, 40, /*L*/ 2, /*J*/ 3, "X..X..X..X..", /*depth*/ 3))});
 
   return cases;
 }

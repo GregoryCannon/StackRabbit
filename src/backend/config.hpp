@@ -22,9 +22,17 @@
 #define USE_RIGHT_WELL_FEATURES 1
 #define ALWAYS_LINEOUT 0
 #define ALWAYS_LINEOUT_29 0
-#define SHOULD_PLAY_PERFECT 0
 
-// Search Depth
+// Expectimax Search Depth & Breadth Bounds
+#define MAX_EXPECTIMAX_DEPTH 4
+#define MAX_STAGE_BREADTH_1 64
+#define MAX_STAGE_BREADTH_2 16
+#define MAX_STAGE_BREADTH_3 8
+#define MAX_STAGE_BREADTH_4 4
+#define DEFAULT_EXPECTIMAX_DEPTH 2
+#define MAX_TIME_BUDGET_MS 600000
+
+// Legacy LINEOUT defaults
 #define DEFAULT_PLAYOUT_COUNT 300
 #define DEFAULT_PLAYOUT_LENGTH 6
 #define DEFAULT_PRUNING_BREADTH 12
@@ -37,10 +45,7 @@
 // Engine API params
 #define NUM_ENGINE_MOVES 8
 #define NUM_ENGINE_MOVES_ADJUSTMENTS 3
-// Playout-volume cap for a single request. In tournament mode (pruningBreadth == -1 or -2) the
-// wire count field isn't multiplied by playoutLength (budget count or milliseconds respectively).
-#define MAX_CPP_PLAYOUT_MOVES 99999999LL
-// Conservative fallback speed (playout moves / ms) used for -2 timed mode when no startup
+// Conservative fallback speed (playout moves / ms) used for LINEOUT timed mode when no startup
 // calibration is provided by the host (e.g., direct CLI/addon calls or unit tests).
 #define DEFAULT_CALIBRATED_MOVES_PER_MS 180.0
 // Conservative initial fallback speed (playout moves / ms) for single-threaded Emscripten WASM

@@ -13,8 +13,8 @@ Match verification checks to what changed instead of running every heavy suite u
 | **HTTP server, routes, or Lua wire format** (`live_game_server.cpp`, `main.cpp` parsing, `stackrabbit.lua`) | + `npm run live_server_check` | +1.5–2s |
 | **Refactors / perf optimizations (behavior-preserving)** or **intentional eval / search / precompute changes** (inspect diffs & re-baseline) | + `npm run precompute_verify` (all 3,470 fixtures) | +9s |
 | **Full move search / simulation** (`full_move_search.cpp`, `tetrominoes.hpp`, `utils.hpp`) | + `npm run fuzz_verify_sequences` | +3s |
-| **Threading, shared state, or allocation / static-buffer changes** in `precompute.cpp` or lookup call tree (`high_level_search`, `tournament_search`, `playout`, `eval`, `move_search`, `piece_rng`, and the other files audited by `precompute_static_lint.js`) | + `npm run precompute_tsan` (6 fixtures + 1 timed `-2` request) | +5s |
-| **Eval / search quality or throughput changes** | + `npm run benchmark_run_agent -- GET_MOVE 49 2 20 hard` and/or interleaved `npm run speed_benchmark` | varies |
+| **Threading, shared state, or allocation / static-buffer changes** in `precompute.cpp` or lookup call tree (`high_level_search`, `tournament_search`, `playout`, `eval`, `move_search`, `piece_rng`, and the other files audited by `precompute_static_lint.js`) | + `npm run precompute_tsan` (6 fixtures + 2 timed requests) | +5s |
+| **Eval / search quality or throughput changes** | + `npm run benchmark_run_agent -- GET_MOVE 2 - - hard` and/or interleaved `npm run speed_benchmark` | varies |
 | **Shared engine changes or WASM glue** (`wasm.cpp`, `wasmRabbit-worker.js`, pipe format) | + `npm run wasm_build` | ~3s |
 
 ## Overview of Test Suites, Verifiers, and Benchmarks
@@ -33,12 +33,12 @@ StackRabbit maintains layered test harnesses with distinct verification depths. 
 * **Precompute Pipeline, Concurrency & Live Server Gates**
   * **Precompute Verifier** (`npm run precompute_verify` — `src/tests/precompute_cli.cpp`, `src/tests/precompute_verify.js`): Builds `build/precompute_cli`, streams all 3,470 fixtures from `src/tests/data/precompute_fixtures.jsonl` in a single batch invocation, and verifies byte-identical responses with categorized mismatch reporting.
   * **Precompute Fixture Generator** (`npm run precompute_fixture_generate` — `src/tests/precompute_cli.cpp`, `src/tests/precompute_fixture_generate.js`): Builds `build/precompute_cli` and regenerates the single golden file `src/tests/data/precompute_fixtures.jsonl` (3,470 fixtures) from `src/benchmark/data/position_log.jsonl` with strict coverage quotas across pieces, reaction times, and DAS buckets.
-  * **Precompute TSan Gate** (`npm run precompute_tsan` — `src/tests/precompute_tsan.cpp`): Compiles with `-fsanitize=thread` and replays 6 diverse non-`"none"` production fixtures covering `(tap, DAS) × (reactionTime 0, 8, 20)` plus 1 derived timed `-2` (150ms budget) DAS precompute request to catch data races across the 7 per-next-piece worker threads.
+  * **Precompute TSan Gate** (`npm run precompute_tsan` — `src/tests/precompute_tsan.cpp`): Compiles with `-fsanitize=thread` and replays 6 diverse non-`"none"` production fixtures covering `(tap, DAS) × (reactionTime 0, 8, 20)` plus 2 derived timed (`timeBudgetMs = 150`) DAS precompute requests (standard 2-ply + NNB) to catch data races across the 7 per-next-piece worker threads.
   * **Live Server Verifier** (`npm run live_server_check` — `src/tests/live_server_check.js`, `src/tests/live_server_verify.js`): Builds and boots `build/live_game_server` on isolated battery port 3101, verifies 3 representative HTTP golden fixtures (production tap, production DAS, and whole-response `"none"`), backup-and-halt cancellation, `503 Busy` under concurrent load, `/precompute-sync`, and HTTP error paths (`400` missing `p`, `500` on junk pipe or `|` delimiter).
   * **Precompute Static Lint** (`npm run precompute_static_lint` — `src/tests/precompute_static_lint.js`): Static tripwire ensuring no non-const, non-thread-local file-scope static variables exist in files reachable from concurrent precompute lookup calls (waivers tracked in `src/tests/thread_static_allowlist.txt`).
 * **Benchmarks**
   * **Throughput Benchmark** (`npm run speed_benchmark` — `src/benchmark/speed_benchmark.cpp`): Measures raw engine throughput (ms/call, ops/sec) for `GET_MOVE` across varying board topologies, speeds, and playout parameters.
-  * **Accuracy Benchmark Suite** (`npm run benchmark_run_agent` — `src/benchmark/run_agent.cpp`): Evaluates engine move choice and decision quality against a deep Monte Carlo oracle (1,000–8,000 playouts) on standard or hard positions (e.g. `npm run benchmark_run_agent -- GET_MOVE 49 2 20 hard`).
+  * **Accuracy Benchmark Suite** (`npm run benchmark_run_agent` — `src/benchmark/run_agent.cpp`): Evaluates engine move choice and decision quality against a deep Monte Carlo oracle (1,000–8,000 playouts) on standard or hard positions (e.g. `npm run benchmark_run_agent -- GET_MOVE 2 - - hard`).
   * **Associated Generators**:
     * `npm run benchmark_sample_positions` (`src/benchmark/sample_benchmark_positions.js`): Samples 200 diverse game positions from `position_log.jsonl` into `src/benchmark/data/benchmark_positions.jsonl`.
     * `npm run benchmark_find_hard` (`src/benchmark/find_hard_positions.cpp`): Mines positions where shallow eval diverges from deep search into `src/benchmark/data/hard_benchmark_positions.jsonl`.
@@ -53,7 +53,7 @@ StackRabbit maintains layered test harnesses with distinct verification depths. 
   * `precompute_verify.js` tests `build/precompute_cli` across all 3,470 fixtures (both eval-only and production tiers).
   * `live_server_check.js` tests the standalone multi-threaded HTTP server (`build/live_game_server`) on port 3101 across 3 representative golden fixtures plus protocol checks for `/precompute`, `/async-result` backup-and-halt cancellation, `503 Busy`, `/precompute-sync`, error handling, and socket teardown.
 * **`precompute_tsan.cpp` vs. `precompute_static_lint.js`**:
-  * `precompute_tsan.cpp` is a dynamic concurrency check: it replays 6 diverse production requests plus 1 timed `-2` request under ThreadSanitizer to detect data races during multi-threaded execution.
+  * `precompute_tsan.cpp` is a dynamic concurrency check: it replays 6 diverse production requests plus 2 timed requests under ThreadSanitizer to detect data races during multi-threaded execution.
   * `precompute_static_lint.js` is a static tripwire: it checks source code at build time for un-waived mutable file-scope statics in the concurrency call tree.
 
 ## Test binary layout
@@ -80,20 +80,28 @@ Input format (verified in `main.cpp`'s arg loop; see [docs/engine_endpoints.md](
 
 ```
 [board1 (200 chars 0/1)] | [optional board2 (200 chars 0/1)] | level | lines |
-currentPieceIdx | nextPieceIdx | inputFrameTimeline | playoutCount |
-playoutLength | pruningBreadth | aggressionLevel | dasCharge |
+currentPieceIdx | nextPieceIdx | inputFrameTimeline | expectimaxDepth |
+stageBreadths | timeBudgetMs | aggressionLevel | dasCharge |
 ```
 
-Every non-board field is **mandatory and strictly validated** by `main.cpp`:
+Every non-board pipe slot is **strictly validated** by `main.cpp` (`stageBreadths` and `timeBudgetMs` are optional empty-capable slots — pass `""` to omit them):
 
-- `level` / `lines` / `currentPiece` / `nextPiece` / `playoutCount` /
-  `playoutLength` / `pruningBreadth` / `dasCharge`: integers (`atoi("junk")` and
-  empty fields are rejected instead of silently becoming 0 — a silent 0 would
-  mean a degenerate game state, the I piece, or DAS mode).
-- `nextPiece = -1` explicitly means no-next-box; `pruningBreadth = -1` means
-  fixed-playout tournament mode (`playoutCount` = total playouts), and
-  `pruningBreadth = -2` means timed tournament mode (`playoutCount` =
-  wall-clock budget in milliseconds, for lock-value lookups and precompute).
+- `level` / `lines` / `currentPiece` / `nextPiece` / `expectimaxDepth` /
+  `dasCharge`: integers (`atoi("junk")` and empty fields are rejected instead of
+  silently becoming 0 — a silent 0 would mean a degenerate game state, the I
+  piece, or DAS mode).
+- `nextPiece = -1` explicitly means no-next-box.
+- `expectimaxDepth`: integer in `0..4` (`0` = Stage-0 `leafValue_1` only;
+  `1..4` = exact deduplicated expectimax depth; in `LINEOUT` mode maps to legacy
+  playout tiers `0×0`, `49×2`, `49×4`, `300×6`, `600×6`).
+- `stageBreadths`: optional (`""` = calibrated defaults `[12, 4, 2, 2]` on 1T or
+  `[12, 6, 3, 2]` on 7T). When non-empty, must be `'x'`-separated non-increasing
+  positive integers within stage caps `{64, 16, 8, 4}` whose length **must equal
+  `expectimaxDepth`** (and must be empty when `expectimaxDepth == 0`).
+- `timeBudgetMs`: optional (`""` = fixed-depth mode). When non-empty, must be a
+  positive integer (`1..600000`; `0` is rejected) and requires
+  `expectimaxDepth >= 1`. Enables iterative-deepening deadline mode up to
+  `expectimaxDepth` (and timed tournament mode in `LINEOUT` lookups/precompute).
 - `inputFrameTimeline`: non-empty, `X`/`.` characters only, at least one `X`
   (an empty timeline used to make the engine never tap via `x % 0`, and a
   no-`X` timeline used to hang the move search — finding 4 below).
@@ -157,7 +165,7 @@ they exercise.
 ### C. Characterization / regression goldens
 
 - Representative output checks for `GET_MOVE`, `GET_TOP_MOVES`, and `RATE_MOVE` across levels 18, 19, and 29 (kill-screen gravity) guard wire-format stability for WASM and HTTP clients.
-- Use small `playoutCount`/`playoutLength` in unit tests to keep the suite fast; heavy parameter runs stay in `src/benchmark/`.
+- Use small `expectimaxDepth` (0–1) in unit tests to keep the suite fast; heavy parameter runs stay in `src/benchmark/`.
 
 ## Findings (from building the suite)
 
@@ -284,9 +292,9 @@ output path argument, e.g.
 
 Design notes:
 
-- Two tiers: **eval_only** (3,428 fixtures, `playoutCount=0`,
-  `playoutLength=0` — fast, still exercises the full pipeline) and
-  **production** (42 fixtures with default engine params `49/2/20/safe`).
+- Two tiers: **eval_only** (3,428 fixtures, `expectimaxDepth=0` — fast, still
+  exercises the full pipeline) and **production** (42 fixtures with default
+  engine params `expectimaxDepth=2`, default `stageBreadths`, `safe`).
 - Each logged position contributes 2 fixtures with cycled `(reactionTime,
   dasCharge)` combos (`reactionTime ∈ {0, 8, 20}`; `dasCharge ∈ {-1, 0, 5, 10,
   15, 16}`) and a cycled current piece; the logged `nextPiece` is ignored

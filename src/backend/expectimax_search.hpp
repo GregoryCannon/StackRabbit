@@ -75,11 +75,25 @@ struct ExpectimaxConfig {
   const std::atomic<bool> *cancelFlag = nullptr;
 };
 
-/** Maps wire/budget parameters to an ExpectimaxConfig according to the budget-tiered schedule.
+/** Strictly parses the optional stageBreadths wire field ("" for defaults, or "b1x...xbd"
+ * with exact length == expectimaxDepth, non-increasing, within per-stage bounds {64, 16, 8, 4}).
+ */
+bool parseStageBreadthsField(const std::string &arg, int expectimaxDepth,
+                             int outBreadths[MAX_EXPECTIMAX_DEPTH], int &outCount,
+                             std::string &errorOut);
+
+/** Strictly parses the optional timeBudgetMs wire field ("" for fixed depth, or a positive
+ * integer in 1..MAX_TIME_BUDGET_MS; disallowed when expectimaxDepth == 0).
+ */
+bool parseTimeBudgetField(const std::string &arg, int expectimaxDepth, bool &outHasTimeBudget,
+                          int &outTimeBudgetMs, std::string &errorOut);
+
+/** Maps wire/budget parameters to an ExpectimaxConfig.
+ * @param expectimaxDepth - target/max expectimax depth in 0..4.
  * @param parallel7T - true when the caller can parallelize the 7 ply-1 branches across 7 threads
  *   (e.g., 1-ply NNB precompute on native builds).
  */
-ExpectimaxConfig buildExpectimaxConfig(const SearchBudget &budget, int playoutLength,
+ExpectimaxConfig buildExpectimaxConfig(const SearchBudget &budget, int expectimaxDepth,
                                        bool parallel7T);
 
 /** Per-possibility output from evaluatePossibilitiesExpectimax (index-aligned with inputs). */
@@ -114,11 +128,13 @@ std::vector<ExpectimaxEvalResult> evaluatePossibilitiesExpectimax(
 /**
  * Runs 7 deterministic greedy leafValue_1 sample traces (using the first 7 canonical piece
  * sequences) for GET_TOP_MOVES UI preview slots (playout1 = best .. playout7 = worst).
+ * Optionally respects cfg's deadline and cancelFlag to avoid overrunning timed requests.
  */
 void buildLeafPreviewPlayouts(const GameState &resultingState, float immediateReward,
                               float shallowScore, int lastSeenPieceIdx, int rootLevel,
                               int previewLength, const EvalContext *evalContext,
                               const PieceRangeContext pieceRangeContextLookup[4], bool hasNextBox,
-                              OUT PlayoutData outPlayouts[7]);
+                              OUT PlayoutData outPlayouts[7],
+                              const ExpectimaxConfig *cfg = nullptr);
 
 #endif // EXPECTIMAX_SEARCH_HPP

@@ -55,24 +55,6 @@ const FastEvalWeights TEST_WEIGHTS = {/* avgHeightCoef= */ -6,
                                       /* surfaceLeft= */ 0,
                                       /* unableToBurnCoef= */ -0.6};
 
-// No weights apply here, all are automatically set to 0
-const FastEvalWeights PLAY_PERFECT_WEIGHTS = {/* avgHeightCoef= */ 0,
-                                              /* builtOutLeftCoef= */ 0,
-                                              /* burnCoef= */ -1000,
-                                              /* coveredWellCoef= */ 0,
-                                              /* col9Coef= */ 0,
-                                              /* deathCoef= */ 0,
-                                              /* extremeGapCoef= */ 0,
-                                              /* holeCoef= */ 0,
-                                              /* holeWeightCoef= */ 0,
-                                              /* inaccessibleLeftCoef= */ 0,
-                                              /* inaccessibleRightCoef= */ 0,
-                                              /* tetrisCoef= */ 0,
-                                              /* tetrisReadyCoef= */ 0,
-                                              /* surfaceCoef= */ 0,
-                                              /* surfaceLeft= */ 0,
-                                              /* unableToBurnCoef= */ 0};
-
 const FastEvalWeights DIG_WEIGHTS = {MAIN_WEIGHTS.avgHeightCoef,
                                      MAIN_WEIGHTS.builtOutLeftCoef,
                                      /* burnCoef= */ -1,
@@ -114,9 +96,6 @@ const FastEvalWeights LINEOUT_WEIGHTS = {
 const float KILLSCREEN_PENALTY = -250.0f;
 
 FastEvalWeights getWeights(AiMode mode, bool useTestWeights, AggressionLevel aggressionLevel) {
-  if (SHOULD_PLAY_PERFECT) {
-    return PLAY_PERFECT_WEIGHTS;
-  }
   FastEvalWeights weights;
   switch (mode) {
   case DIG:

@@ -12,11 +12,8 @@ float getLineClearFactor(int numLinesCleared, const FastEvalWeights &weights,
   if (numLinesCleared == 4) {
     // Apply a one-time offset to the static KILLSCREEN_PENALTY when a Tetris crosses into 29.
     // This works as a one-time hack b/c playouts are halted after crossing into 29 mid-playout.
-    bool isTetrisIntoKillscreenLineout = !SHOULD_PLAY_PERFECT
-                                         && !shouldRewardLineClears
-                                         && lineoutAt29
-                                         && oldLines >= 226
-                                         && oldLines < 230;
+    bool isTetrisIntoKillscreenLineout =
+        !shouldRewardLineClears && lineoutAt29 && oldLines >= 226 && oldLines < 230;
     return weights.tetrisCoef - (isTetrisIntoKillscreenLineout ? KILLSCREEN_PENALTY : 0.0f);
   }
   return weights.burnCoef * numLinesCleared * (shouldRewardLineClears ? -0.25 : 1);
@@ -406,99 +403,12 @@ static inline int isTetrisReady(const unsigned int board[20], const int surfaceA
   return true;
 }
 
-/** Rate the "badness" of a surface, where more points is worse. */
-static inline float rateSurfaceForPerfectPlay(const int surfaceArray[10], int wellColumn) {
-  float score = 0;
-  for (int i = 0; i < 9; i++) {
-    if (i == wellColumn || i + 1 == wellColumn) {
-      continue;
-    }
-    int diff = surfaceArray[i + 1] - surfaceArray[i];
-
-    // Line dependencies
-    if (diff >= 7 && (i == 0 || surfaceArray[i - 1] - surfaceArray[i] >= 7)) {
-      score += 40;
-    } else if (diff >= 3 && (i == 0 || surfaceArray[i - 1] - surfaceArray[i] >= 3)) {
-      score += 20;
-    } else if (diff <= -7 && i == wellColumn - 2) {
-      score += 40;
-    } else if (diff <= -3 && i == wellColumn - 2) {
-      score += 20;
-    } else if (diff != 0) {
-      // Otherwise, punish based on the absolute value of the column differences
-      score += pow(abs(diff), 1.5);
-    }
-  }
-  return score;
-}
-
-/** Custom evaluation function designed for perfect play. The score it returns is aimed to emulate
- * the percent chance of maintaining a perfect board throughout all the playouts. */
-static inline float evalForPerfectPlay(const GameState &gameState, const GameState &newState,
-                                       const LockPlacement &lockPlacement,
-                                       const EvalContext *evalContext) {
-  // Check for burns
-  if (newState.lines != gameState.lines && newState.lines - gameState.lines != 4) {
-    return -1; // 0% chance of survival since it's over
-  }
-
-  // Check for holes or covered well
-  float tuckSetupCells = newState.numPartialHoles;
-  bool hasCoveredWell = newState.surfaceArray[evalContext->wellColumn] > 0;
-  bool inaccessibleRight = false;
-  for (int i = 5; i < 10; i++) {
-    if (newState.surfaceArray[i] > evalContext->pieceRangeContext.maxAccessibleRightSurface[i]) {
-      inaccessibleRight = true;
-    }
-  }
-  if (newState.numTrueHoles > 0 || hasCoveredWell || inaccessibleRight) {
-    return 0;
-  }
-
-  // We'll track the overall badness of a position, such that as badness increases, the eval
-  // approaches 0.
-  float badness = 0;
-
-  // Rate the surface
-  badness += rateSurfaceForPerfectPlay(newState.surfaceArray, evalContext->wellColumn);
-
-  // Evaluate tuck setups
-  badness += tuckSetupCells * 20;
-
-  // Evaluate board height
-  badness += 8 * max(0.0f, getAverageHeight(newState.surfaceArray, evalContext->wellColumn) - 4);
-
-  // Use a decaying exponential with the following key points:
-  // 0 badness -> 100% survival
-  // 50 badness -> 50% survival
-  // 100 badness -> 25% survival
-  // infinite badness -> 0% survival
-  float evalScore = 100.0f * pow(0.5f, badness / 50.0f);
-
-  // TODO: reward tetris, and tetrisReady
-
-  // Logging
-  if (LOGGING_ENABLED) {
-    maybePrint("\nEvaluating possibility %d %d %d\n", lockPlacement.rotationIndex,
-               lockPlacement.x - SPAWN_X, lockPlacement.y);
-    printBoard(newState.board);
-    printf("Numholes %d\n", newState.numTrueHoles);
-    maybePrint("badness %01f, evalScore %01f\n", badness, evalScore);
-  }
-
-  return evalScore;
-}
-
 // Short-circuits factor calculation to 0.0f when its weight coefficient is zero.
 #define EVAL_FACTOR(coef, expr) ((coef) != 0.0f ? ((coef) * (expr)) : 0.0f)
 
 float fastEval(const GameState &gameState, const GameState &newState,
                const LockPlacement &lockPlacement, const EvalContext *evalContext,
                std::string *outExplanation) {
-  if (SHOULD_PLAY_PERFECT) {
-    return evalForPerfectPlay(gameState, newState, lockPlacement, evalContext);
-  }
-
   const FastEvalWeights &weights = evalContext->weights;
   bool hasHoles = newState.numTrueHoles > 0;
   bool hasHolesOrTucks = hasHoles || (newState.numPartialHoles > 0);

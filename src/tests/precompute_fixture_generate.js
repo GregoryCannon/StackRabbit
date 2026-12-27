@@ -12,10 +12,9 @@
  *
  * Two-tier design:
  *   - eval_only tier: every logged position x 2 (rt/das) combos with
- *     playoutCount=0/playoutLength=0 (eval-only lock lookups).
+ *     expectimaxDepth=0 (eval-only lock lookups).
  *   - production tier: every 41st logged position with the default engine
- *     params (playoutCount=49, playoutLength=2, pruningBreadth=20,
- *     aggression=safe).
+ *     params (expectimaxDepth=2, default stageBreadths, aggression=safe).
  *
  * The logged nextPiece is ignored (precompute searches all 7 next pieces); the
  * current piece is deterministically cycled over all 7. Coverage quotas are
@@ -40,9 +39,8 @@ const DAS_BUCKETS = [-1, 0, 5, 10, 15, 16];
 const NUM_COMBOS = REACTION_TIMES.length * DAS_BUCKETS.length;
 const PRODUCTION_STRIDE = 41; // every 41st log position gets a production-tier fixture
 
-const DEFAULT_PLAYOUT_COUNT = 49;
-const DEFAULT_PLAYOUT_LENGTH = 2;
-const DEFAULT_PRUNING_BREADTH = 20;
+const DEFAULT_EXPECTIMAX_DEPTH = 2;
+const DEFAULT_STAGE_BREADTHS = "";
 const DEFAULT_AGGRESSION_LEVEL = "safe";
 
 // Coverage quota floors (hard-fail if unmet after generation).
@@ -261,9 +259,8 @@ function runFixtureBatch(timeline, specs) {
     inputFrameTimeline: timeline,
     reactionTime: spec.reactionTime,
     dasCharge: spec.dasCharge,
-    playoutCount: spec.tier === "production" ? DEFAULT_PLAYOUT_COUNT : 0,
-    playoutLength: spec.tier === "production" ? DEFAULT_PLAYOUT_LENGTH : 0,
-    pruningBreadth: DEFAULT_PRUNING_BREADTH,
+    expectimaxDepth: spec.tier === "production" ? DEFAULT_EXPECTIMAX_DEPTH : 0,
+    stageBreadths: DEFAULT_STAGE_BREADTHS,
     aggressionLevel: DEFAULT_AGGRESSION_LEVEL,
   }));
 
@@ -373,11 +370,10 @@ function main() {
       source: POSITION_LOG_SOURCE,
       timeline,
       engineParams: {
-        defaultPlayoutCount: DEFAULT_PLAYOUT_COUNT,
-        defaultPlayoutLength: DEFAULT_PLAYOUT_LENGTH,
-        pruningBreadth: DEFAULT_PRUNING_BREADTH,
+        defaultExpectimaxDepth: DEFAULT_EXPECTIMAX_DEPTH,
+        defaultStageBreadths: DEFAULT_STAGE_BREADTHS,
         aggressionLevel: DEFAULT_AGGRESSION_LEVEL,
-        evalOnlyTierPlayouts: "playoutCount=0&playoutLength=0",
+        evalOnlyTierParams: "expectimaxDepth=0",
       },
       counts: {
         total: records.length,
