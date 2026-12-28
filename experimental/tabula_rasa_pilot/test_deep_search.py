@@ -628,9 +628,152 @@ def test_selective_das_loss_2ply() -> None:
             assert np.allclose(q_tp[s:e][unm], q_sel[s:e][unm], atol=1e-4)
 
 
+def test_das_qt_stationary_seam_deep_search() -> None:
+    import tempfile
+
+    lib = tp.load_env_lib()
+    ds.bind_deep_search_lib(lib)
+    device = torch.device("cpu")
+    fe = tp.BoardFeatureExtractor().to(device)
+    torch.manual_seed(2629)
+    l26_unit = tp.score_unit_for_level(26)
+
+    seam_model = tp.build_tabula_rasa_model(
+        "rc_s", 0, 128, start_level=29, fixed_level=True, value_mode="next_piece",
+        stationary=True, hl_v_min=-1.5, hl_v_max=10.0, use_das_globals=True,
+    ).to(device)
+    with torch.no_grad():
+        seam_model.head.base_logits.weight.normal_(0.0, 0.2)
+        seam_model.head.base_logits.bias[40:80].fill_(2.0)
+        seam_model.head.delta_logits.weight.normal_(0.0, 0.15)
+
+    with tempfile.TemporaryDirectory() as td:
+        seam_p = Path(td) / "l29_seam.pt"
+        torch.save(
+            {
+                "model_size": "rc_s",
+                "value_mode": "next_piece",
+                "input_speed": "das_qt",
+                "use_das_globals": True,
+                "global_dim": tp.DAS_GLOBAL_DIM,
+                "start_level": 29,
+                "fixed_level": True,
+                "base_lines": 0,
+                "max_lines": 0,
+                "num_bins": 128,
+                "stationary": True,
+                "v_min": -1.5,
+                "v_max": 10.0,
+                "ema_state_dict": seam_model.state_dict(),
+            },
+            seam_p,
+        )
+        seam_eval = tp.SeamPayoutEvaluator(seam_p, fe, device, max_batch=64)
+        m26 = tp.build_tabula_rasa_model(
+            "rc_s", 30, 160, start_level=26, fixed_level=False, base_lines=200,
+            value_mode="next_piece", seam_max_teq=seam_eval.seam_max_teq_in_units(l26_unit),
+            use_das_globals=True,
+        ).to(device)
+        m26.eval()
+
+        # Start 4 games at lines=29 (level=28) with c2 H4 well and varied das in {0, 10, 16}
+        # so cap-crossing moves fire immediately on both 1-ply and 2-ply paths!
+        well_row = np.zeros(tp.BOARD_ROWS, dtype=np.uint16)
+        well_row[16:20] = np.uint16(0x3FF ^ (1 << (9 - 2)))
+        in_rows = np.stack([well_row] * 4, axis=0)
+        in_lines = np.array([29, 29, 28, 29], dtype=np.int32)
+        in_level = np.array([28, 28, 28, 28], dtype=np.int32)
+        in_prev = np.array([0, 1, 2, 3], dtype=np.uint8)
+        in_das = np.array([16, 10, 0, 16], dtype=np.uint8)
+
+        with tp.CppBatchEnv(
+            lib, 4, 30, 40, seed_frac=0.0, seed=2629, start_level=26, fixed_level=False,
+            base_lines=200, input_speed="das_qt", stationary=False,
+        ) as env:
+            assert env.reset_from_boards(2629, in_rows, in_lines, in_level, in_prev, das=in_das) == 0
+            assert env.get_das_charge().tolist() == [16, 10, 0, 16]
+            tot = env.expand()
+            assert np.any(env.hit_line_cap[:tot] == 1), "Expected at least one cap-crossing candidate at L=29"
+
+            q1_ds = ds.compute_deep_search_q_values(
+                lib, env, tot, m26, fe, ds.DeepSearchConfig("d1", depth=1),
+                max_lines=30, start_level=26, fixed_level=False, score_unit=l26_unit,
+                device=device, max_batch=256, use_bf16=False, value_mode="next_piece",
+                base_lines=200, seam_eval=seam_eval, input_speed="das_qt", stationary=False,
+            )
+            q1_tp, _ = tp.compute_candidate_q_values(
+                env, tot, m26, fe, 30, device, 256, False, score_unit=l26_unit,
+                value_mode="next_piece", seam_eval=seam_eval, stationary=False,
+            )
+            assert np.allclose(q1_ds, q1_tp, atol=1e-5)
+
+            q2_full = ds.compute_deep_search_q_values(
+                lib, env, tot, m26, fe, ds.DeepSearchConfig("d2_full", depth=2, k1=0),
+                max_lines=30, start_level=26, fixed_level=False, score_unit=l26_unit,
+                device=device, max_batch=256, use_bf16=False, value_mode="next_piece",
+                base_lines=200, seam_eval=seam_eval, input_speed="das_qt", stationary=False,
+            )
+            q2_tp, _, _, _ = tp.compute_search_q_values(
+                env, tot, m26, fe, 30, device, 256, False, score_unit=l26_unit,
+                value_mode="next_piece", search_mode="full_2ply", ply2_top_k=256,
+                seam_eval=seam_eval, stationary=False,
+            )
+            assert np.allclose(q2_full, q2_tp, atol=1e-4)
+
+        # End-to-end run_deep_eval with 5-tuple init_boards + stationary das_qt seam_eval
+        res = ds.run_deep_eval(
+            lib, m26, fe, ds.DeepSearchConfig("d2_k5", depth=2, k1=5),
+            num_games=4, seed=2629, max_lines=30, eval_max_pieces=30, start_level=26,
+            fixed_level=False, base_lines=200, value_mode="next_piece", device=device,
+            max_batch=256, use_bf16=False, progress_interval_sec=0.0,
+            init_boards=(in_rows, in_lines, in_level, in_prev, in_das),
+            seam_eval=seam_eval, input_speed="das_qt", stationary=False,
+        )
+        assert res["games"] == 4 and "mean_full_proxy" in res and "qt_move_pct" in res
+
+        # Cross-speed seam mismatch (10hz env + 12hz seam) must be rejected upfront on 1-ply
+        m12 = tp.build_tabula_rasa_model(
+            "rc_s", 0, 128, start_level=29, fixed_level=True, value_mode="next_piece",
+            stationary=True, hl_v_min=-1.5, hl_v_max=10.0, use_das_globals=False,
+        ).to(device)
+        seam12_p = Path(td) / "l29_12hz_seam.pt"
+        torch.save(
+            {
+                "model_size": "rc_s", "value_mode": "next_piece", "input_speed": "12hz",
+                "use_das_globals": False, "global_dim": tp.BASE_GLOBAL_DIM,
+                "start_level": 29, "fixed_level": True, "base_lines": 0, "max_lines": 0,
+                "num_bins": 128, "stationary": True, "v_min": -1.5, "v_max": 10.0,
+                "ema_state_dict": m12.state_dict(),
+            },
+            seam12_p,
+        )
+        seam12 = tp.SeamPayoutEvaluator(seam12_p, fe, device, max_batch=64)
+        m26_10 = tp.build_tabula_rasa_model(
+            "rc_s", 30, 160, start_level=26, fixed_level=False, base_lines=200,
+            value_mode="next_piece", seam_max_teq=seam12.seam_max_teq_in_units(l26_unit),
+            use_das_globals=False,
+        ).to(device)
+        with tp.CppBatchEnv(
+            lib, 1, 30, 20, seed_frac=0.0, seed=10, start_level=26, fixed_level=False,
+            base_lines=200, input_speed="10hz", stationary=False,
+        ) as env10:
+            tot10 = env10.expand()
+            try:
+                ds.compute_deep_search_q_values(
+                    lib, env10, tot10, m26_10, fe, ds.DeepSearchConfig("d1", depth=1),
+                    max_lines=30, start_level=26, fixed_level=False, score_unit=l26_unit,
+                    device=device, max_batch=64, use_bf16=False, value_mode="next_piece",
+                    base_lines=200, seam_eval=seam12, input_speed="10hz", stationary=False,
+                )
+                raise AssertionError("Expected ValueError for 10hz caller + 12hz seam in compute_deep_search_q_values")
+            except ValueError:
+                pass
+
+
 if __name__ == "__main__":
     test_parity_with_train_pilot_1ply_and_2ply()
     test_exact_analytic_3ply_constant_value()
     test_das_qt_deep_search_dedup_and_analytic_parity()
     test_selective_das_loss_2ply()
+    test_das_qt_stationary_seam_deep_search()
     print("test_deep_search PASSED")

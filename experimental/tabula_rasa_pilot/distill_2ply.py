@@ -705,7 +705,15 @@ def train_distill(
     seam_max_teq = seam_eval.seam_max_teq_in_units(score_unit) if seam_eval is not None else 0.0
     seam_ckpt_str = str(seam_eval.ckpt_path) if seam_eval is not None else ""
     if has_seam:
-        seam_eval.validate_caller_max_lines(args.max_lines)
+        seam_eval.validate_caller_regime(
+            args.start_level,
+            bool(args.fixed_level),
+            int(getattr(args, "base_lines", 0)),
+            args.max_lines,
+            caller_input_speed="10hz",
+            caller_use_das=False,
+            caller_name="train_distill",
+        )
         if "d_seam_payout" not in data:
             raise KeyError("Seam-enabled distill requires 'd_seam_payout' in harvest npz")
 
@@ -1365,7 +1373,15 @@ def main() -> None:
         seam_eval = tp.SeamPayoutEvaluator(
             seam_p, fe_seam, device, max_batch=args.max_infer_batch, use_bf16=bool(args.bf16)
         )
-        seam_eval.validate_caller_max_lines(args.max_lines)
+        seam_eval.validate_caller_regime(
+            args.start_level,
+            bool(args.fixed_level),
+            int(getattr(args, "base_lines", 0)),
+            args.max_lines,
+            caller_input_speed="10hz",
+            caller_use_das=False,
+            caller_name="distill_2ply",
+        )
         seam_max_teq = seam_eval.seam_max_teq_in_units(tp.score_unit_for_level(args.start_level))
 
     init_ck: dict[str, Any] | None = None

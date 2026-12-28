@@ -138,6 +138,11 @@ inline void extractPlacementCells(int pieceIdx, int rot, int x, int y,
   }
 }
 
+inline bool isValidInspectorBaseLines(bool lineCap, int fixedLevel, int baseLines) noexcept {
+  return (baseLines == 0)
+         || (lineCap && fixedLevel == 0 && (baseLines == 130 || baseLines == 200));
+}
+
 } // namespace
 
 extern "C" {
@@ -168,7 +173,7 @@ int nn_insp_list_moves_ex2(const uint16_t *rows, int piece, int lines, int level
   if (lineCap ? (max_lines <= 0) : (max_lines != 0)) {
     return -1;
   }
-  const bool validBase = (base_lines == 0) || (lineCap && fixed_level == 0 && base_lines == 130);
+  const bool validBase = isValidInspectorBaseLines(lineCap, fixed_level, base_lines);
   if (rows == nullptr || piece < 0 || piece >= das::NUM_PIECES || lines < 0 || level < 0
       || !validBase || lines > (std::numeric_limits<int>::max() - base_lines) || max_out <= 0
       || out_rot == nullptr || out_x == nullptr || out_y == nullptr || out_tuck == nullptr
@@ -268,7 +273,7 @@ int nn_insp_list_moves_das(const uint16_t *rows, int piece, int lines, int level
   if (lineCap ? (max_lines <= 0) : (max_lines != 0)) {
     return -1;
   }
-  const bool validBase = (base_lines == 0) || (lineCap && fixed_level == 0 && base_lines == 130);
+  const bool validBase = isValidInspectorBaseLines(lineCap, fixed_level, base_lines);
   if (rows == nullptr || piece < 0 || piece >= das::NUM_PIECES || lines < 0 || level < 0
       || !validBase || lines > (std::numeric_limits<int>::max() - base_lines) || max_out <= 0
       || out_rot == nullptr || out_x == nullptr || out_y == nullptr || out_tuck == nullptr

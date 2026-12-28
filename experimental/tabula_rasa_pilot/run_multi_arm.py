@@ -292,11 +292,11 @@ def check_no_init_overwrite_collision(
             )
 
 
-def load_and_validate_start_pool(
-    pool_path: Path, max_lines: int
-) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+def load_and_validate_start_pool_das(
+    pool_path: Path, max_lines: int, *, stationary: bool = False
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray | None]:
     """Loads and validates a start-pool .npz once before any suite_dir mutation."""
-    return tp.load_and_validate_start_pool(pool_path, max_lines)
+    return tp.load_and_validate_start_pool_das(pool_path, max_lines, stationary=stationary)
 
 
 def cosine_phase2_lr(
@@ -497,7 +497,11 @@ class ArmRunner:
         suite_dir: Path,
         init_ckpt_path: Path | None = None,
         init_ckpt_data: dict[str, Any] | None = None,
-        start_pool_data: tuple[np.ndarray, np.ndarray, np.ndarray] | None = None,
+        start_pool_data: (
+            tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray | None]
+            | tuple[np.ndarray, np.ndarray, np.ndarray]
+            | None
+        ) = None,
         seam_eval: tp.SeamPayoutEvaluator | None = None,
         scaffold_opt_steps_override: int | None = None,
         lr_override: float | None = None,
@@ -599,14 +603,31 @@ class ArmRunner:
         if self.start_pool_frac > 0.0:
             if start_pool_data is None:
                 assert self.start_pool_path is not None
-                start_pool_data = load_and_validate_start_pool(self.start_pool_path, args.max_lines)
+                start_pool_data = load_and_validate_start_pool_das(
+                    self.start_pool_path, args.max_lines, stationary=bool(args.stationary)
+                )
                 self.start_pool_size = int(start_pool_data[0].shape[0])
-            p_rows, p_lines, p_prev = start_pool_data
-            self.env.set_start_pool(self.start_pool_frac, p_rows, p_lines, p_prev)
+            if len(start_pool_data) == 4:
+                p_rows, p_lines, p_prev, p_das = start_pool_data
+            elif len(start_pool_data) == 3:
+                p_rows, p_lines, p_prev = start_pool_data
+                p_das = None
+            else:
+                raise ValueError(
+                    f"[{name}] start_pool_data must be a 3-tuple or 4-tuple, got len={len(start_pool_data)}"
+                )
+            if p_das is not None and not self.use_das:
+                raise ValueError(
+                    f"[{name}] Start pool {self.start_pool_path} contains 'das' column "
+                    f"which is only supported for input_speed='das_qt' (got {args.input_speed!r})"
+                )
+            self.env.set_start_pool(self.start_pool_frac, p_rows, p_lines, p_prev, pool_das=p_das)
             self.env.reset_all(arm_seed, force_vanilla=False)
             print(
                 f"[start_pool] arm={name} loaded {self.start_pool_size:,} boards from "
-                f"{self.start_pool_path} (pool_frac={self.start_pool_frac:.2f})",
+                f"{self.start_pool_path} (pool_frac={self.start_pool_frac:.2f}"
+                + (", das=pool" if p_das is not None else "")
+                + ")",
                 flush=True,
             )
         self.replay = tp.ReplayBuffer(args.replay_capacity, store_das=self.use_das)
@@ -1239,9 +1260,11 @@ def print_leaderboard(
     has_proxy = bool(recs and "mean_full_proxy" in recs[0]["ema"])
     print(f"\n=== {len(recs)}-Arm Leaderboard [{tag}] t={wall_sec / 60.0:.1f}m ===", flush=True)
     if has_proxy:
+        has_das = bool(recs and "qt_move_pct" in recs[0]["ema"])
+        das_hdr = f" {'HODAS':>6} {'QT%':>5} {'WC%':>5}" if has_das else ""
         print(
-            f"{'Arm':<8} {'Ph':>2} {'Opt':>6} {'Games':>6} {'OnProxy':>9} {'EmaProxy':>9} {'L18Mean':>8} "
-            f"{'S120/129/130':>15} {'TRT%':>5} {'Left(m/6+/9+)':>15} {'HO(H/hol%)':>11} {'TetWell':<14}",
+            f"{'Arm':<8} {'Ph':>2} {'Opt':>6} {'Games':>6} {'OnProxy':>9} {'EmaProxy':>9} {'BaseMean':>8} "
+            f"{'Sm10/m1/Cap':>15} {'TRT%':>5} {'Left(m/6+/9+)':>15} {'HO(H/hol%)':>11} {'TetWell':<14}{das_hdr}",
             flush=True,
         )
         for r in recs:
@@ -1251,10 +1274,18 @@ def print_leaderboard(
             surv_s = f"{em['surv_m10_pct']:4.1f}/{em['surv_m1_pct']:4.1f}/{em['surv_pct']:4.1f}"
             left_s = f"{em['mid_left_mean']:.1f}/{em['mid_left_ge6_pct']:2.0f}%/{em['mid_left_ge9_pct']:2.0f}%"
             ho_s = f"{em['handoff_max_h']:.1f}/{em['handoff_holes_pct']:3.0f}%"
+            ho_das_str = (
+                f"{em.get('handoff_das_mean', 0.0):>6.1f}" if em.get("handoff_count", 0) > 0 else f"{'n/a':>6}"
+            )
+            das_s = (
+                f" {ho_das_str} {em['qt_move_pct']:>4.1f}% {em['wall_charge_pct']:>4.1f}%"
+                if has_das
+                else ""
+            )
             print(
                 f"{r['arm']:<8} {r['phase']:>2} {r['opt_steps']:>6,} {r['sp_games']:>6,} "
                 f"{on['mean_full_proxy']:>9,.0f} {em['mean_full_proxy']:>9,.0f} {em['mean_score']:>8,.0f} "
-                f"{surv_s:>15} {em['trt_pct']:>4.1f}% {left_s:>15} {ho_s:>11} {tw:<14}",
+                f"{surv_s:>15} {em['trt_pct']:>4.1f}% {left_s:>15} {ho_s:>11} {tw:<14}{das_s}",
                 flush=True,
             )
             if "l18_probes" in r:
@@ -1557,7 +1588,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
     holes_grp.add_argument("--ply2-on-holes", dest="ply2_on_holes", action="store_true", default=True)
     holes_grp.add_argument("--no-ply2-on-holes", dest="ply2_on_holes", action="store_false")
     p.add_argument("--skip-final-shootout", action="store_true", help="Skip final paired shootout after training")
-    p.add_argument("--start-level", type=int, default=19)
+    p.add_argument(
+        "--start-level",
+        type=int,
+        default=19,
+        help="Starting NES level (18, 19, 26, or 29)",
+    )
     p.add_argument("--input-speed", choices=list(tp.VALID_INPUT_SPEEDS), default="10hz")
     lvl_grp = p.add_mutually_exclusive_group()
     lvl_grp.add_argument("--fixed-level", dest="fixed_level", action="store_true", default=True)
@@ -1566,7 +1602,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--base-lines",
         type=int,
         default=0,
-        help="Authentic NES line offset (0, or 130 with --start-level 19 --no-fixed-level for 18-start L19->29)",
+        help="Authentic NES line offset (0; 130 with --start-level 19 --no-fixed-level; 200 with --start-level 26 --no-fixed-level)",
     )
     p.add_argument(
         "--allow-cross-regime-init",
@@ -1592,7 +1628,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=0,
         help="Horizon for rem=(rem_horizon-lines)/rem_horizon input (0=max_lines; e.g. 230 for full-game rem on L18)",
     )
-    p.add_argument("--start-pool-npz", default="", help="Optional .npz pool (rows, lines, prev_piece) for seeded resets")
+    p.add_argument(
+        "--start-pool-npz",
+        default="",
+        help="Optional .npz pool (rows, lines, prev_piece[, das]) for seeded resets (lines==0 in --stationary mode; das requires --input-speed das_qt)",
+    )
     p.add_argument("--start-pool-frac", type=float, default=0.0, help="Fraction of training resets drawn from start pool")
     p.add_argument("--burst-game-frac", type=float, default=0.0, help="Fraction of Phase-2 episodes with an organic 3-style burst")
     p.add_argument("--burst-max-start", type=int, default=0, help="Max piece index for burst start (0=auto max(60, round(max_lines*2.2)))")
@@ -1725,14 +1765,12 @@ def validate_multi_args(args: argparse.Namespace) -> tuple[list[tuple[str, int]]
         raise ValueError(f"--warm-hl-scale must be >= 0, got {args.warm_hl_scale}")
     if (args.warm_hl_scale > 0.0 or args.warm_absorb_grav_shift != 0.0) and not args.allow_cross_regime_init:
         raise ValueError("--warm-hl-scale and --warm-absorb-grav-shift require --allow-cross-regime-init")
-    if args.start_level not in (18, 19, 29):
-        raise ValueError(f"--start-level must be one of 18, 19, 29, got {args.start_level}")
+    if args.start_level not in (18, 19, 26, 29):
+        raise ValueError(f"--start-level must be one of 18, 19, 26, 29, got {args.start_level}")
     if args.input_speed not in tp.VALID_INPUT_SPEEDS:
         raise ValueError(f"Invalid --input-speed {args.input_speed!r}")
     tp.validate_base_lines(args.start_level, bool(args.fixed_level), int(args.base_lines))
     seam_raw = str(args.seam_ckpt).strip()
-    if seam_raw and args.input_speed == "das_qt":
-        raise ValueError("--input-speed das_qt is mutually exclusive with --seam-ckpt")
     if args.stationary:
         if not args.fixed_level:
             raise ValueError("--stationary requires --fixed-level (cannot combine with --no-fixed-level)")
@@ -1787,8 +1825,6 @@ def validate_multi_args(args: argparse.Namespace) -> tuple[list[tuple[str, int]]
     if args.dead_cand_max_per_tick < 0:
         raise ValueError(f"--dead-cand-max-per-tick must be >= 0, got {args.dead_cand_max_per_tick}")
     if args.start_pool_frac > 0.0:
-        if args.stationary:
-            raise ValueError("--start-pool-frac > 0 is mutually exclusive with --stationary")
         if not str(args.start_pool_npz).strip():
             raise ValueError("--start-pool-npz is required when --start-pool-frac > 0")
         if not Path(args.start_pool_npz).expanduser().is_file():
@@ -1879,7 +1915,7 @@ def main() -> None:
 
     # Pre-validate overwrite collisions, seam checkpoint, init checkpoints, and start pool BEFORE deleting anything!
     extra_inputs: list[tuple[str, Path]] = []
-    preloaded_pool: tuple[np.ndarray, np.ndarray, np.ndarray] | None = None
+    preloaded_pool: tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray | None] | None = None
     seam_path: Path | None = None
     if args.start_pool_frac > 0.0:
         pool_p = Path(args.start_pool_npz).expanduser().resolve()
@@ -1897,15 +1933,26 @@ def main() -> None:
         seam_eval = tp.SeamPayoutEvaluator(
             seam_path, fe, device, max_batch=args.max_infer_batch, use_bf16=bool(args.bf16)
         )
-        if seam_eval.input_speed != args.input_speed:
-            raise ValueError(
-                f"--seam-ckpt input_speed={seam_eval.input_speed!r} != --input-speed={args.input_speed!r}"
-            )
-        seam_eval.validate_caller_max_lines(args.max_lines)
+        seam_eval.validate_caller_regime(
+            args.start_level,
+            bool(args.fixed_level),
+            int(args.base_lines),
+            args.max_lines,
+            caller_input_speed=args.input_speed,
+            caller_use_das=(args.input_speed == "das_qt"),
+            caller_name="run_multi_arm",
+        )
         seam_max_teq = seam_eval.seam_max_teq_in_units(tp.score_unit_for_level(args.start_level))
 
     if args.start_pool_frac > 0.0:
-        preloaded_pool = load_and_validate_start_pool(pool_p, args.max_lines)
+        preloaded_pool = load_and_validate_start_pool_das(
+            pool_p, args.max_lines, stationary=bool(args.stationary)
+        )
+        if preloaded_pool[3] is not None and args.input_speed != "das_qt":
+            raise ValueError(
+                f"--start-pool-npz {pool_p} contains 'das' column, which requires --input-speed das_qt "
+                f"(got {args.input_speed!r})"
+            )
     preloaded_init: dict[str, dict[str, Any]] = {}
     for name, tw in arm_specs:
         p_init = init_ckpts.get(name)

@@ -115,7 +115,9 @@ def collect_exploratory_tall_boards(
     fe = tp.BoardFeatureExtractor().to(device)
     score_unit = tp.score_unit_for_level(18)
     seam_eval = tp.SeamPayoutEvaluator(seam_ckpt_path, fe, device, max_batch=6144, use_bf16=False)
-    seam_eval.validate_caller_max_lines(130)
+    seam_eval.validate_caller_regime(
+        18, False, 0, 130, caller_input_speed="10hz", caller_use_das=False, caller_name="build_l18_ood_pool"
+    )
     seam_max_teq = seam_eval.seam_max_teq_in_units(score_unit)
 
     ck = torch.load(ckpt_path, map_location="cpu", weights_only=False)

@@ -513,10 +513,20 @@ def eval_candidates_q_dedup(
     if seam_payout_out is not None:
         seam_payout_out.fill(0.0)
     if seam_eval is not None:
+        if seam_eval.use_das_globals != model_use_das:
+            raise ValueError(
+                f"eval_candidates_q_dedup seam DAS mismatch: model_use_das={model_use_das} "
+                f"vs seam_eval.use_das_globals={seam_eval.use_das_globals}"
+            )
         cap_idx = np.flatnonzero((terminal == 1) & (hit_cap == 1))
         if cap_idx.size > 0:
             sp = seam_eval.eval_handoffs(
-                rows[cap_idx], piece[cap_idx], lines[cap_idx], max_lines, score_unit
+                rows[cap_idx],
+                piece[cap_idx],
+                lines[cap_idx],
+                max_lines,
+                score_unit,
+                das_u8=das[cap_idx] if das is not None else None,
             )
             v_cont[cap_idx] = sp
             if seam_payout_out is not None:
@@ -675,6 +685,12 @@ def eval_subtree_expectimax(
         raise ValueError("eval_subtree_expectimax requires par_das when input_speed == 'das_qt'")
     if (not use_das) and par_das is not None:
         raise ValueError("eval_subtree_expectimax received par_das for non-DAS input_speed")
+    if seam_eval is not None:
+        if seam_eval.input_speed != input_speed or seam_eval.use_das_globals != use_das:
+            raise ValueError(
+                f"eval_subtree_expectimax seam mismatch: caller(speed={input_speed!r}, use_das={use_das}) "
+                f"vs seam(speed={seam_eval.input_speed!r}, use_das={seam_eval.use_das_globals})"
+            )
     if num_p == 0:
         return np.empty(0, dtype=np.float32)
 
@@ -709,7 +725,12 @@ def eval_subtree_expectimax(
                 cap_c = np.flatnonzero((c_term == 1) & (c_hit == 1))
                 if cap_c.size > 0:
                     q_child[cap_c] += seam_eval.eval_handoffs(
-                        c_rows[cap_c], c_piece[cap_c], c_lines[cap_c], max_lines, score_unit
+                        c_rows[cap_c],
+                        c_piece[cap_c],
+                        c_lines[cap_c],
+                        max_lines,
+                        score_unit,
+                        das_u8=c_das[cap_c] if c_das is not None else None,
                     )
         else:
             q_child = eval_candidates_q_dedup(
@@ -834,6 +855,13 @@ def compute_deep_search_q_values(
             f"compute_deep_search_q_values mismatch: input_speed={eff_input_speed!r} "
             f"vs model.global_dim={getattr(model, 'global_dim', tp.BASE_GLOBAL_DIM)}"
         )
+    if seam_eval is not None:
+        if seam_eval.input_speed != eff_input_speed or seam_eval.use_das_globals != use_das:
+            raise ValueError(
+                f"compute_deep_search_q_values seam mismatch: "
+                f"caller(speed={eff_input_speed!r}, use_das={use_das}) "
+                f"vs seam(speed={seam_eval.input_speed!r}, use_das={seam_eval.use_das_globals})"
+            )
     if total == 0:
         return np.empty(0, dtype=np.float32)
 
@@ -881,7 +909,12 @@ def compute_deep_search_q_values(
                 tc_cap = tc[hit1[tc] == 1]
                 if tc_cap.size > 0:
                     q_out[tc_cap] += seam_eval.eval_handoffs(
-                        env.rows[tc_cap], env.piece[tc_cap], env.lines[tc_cap], max_lines, score_unit
+                        env.rows[tc_cap],
+                        env.piece[tc_cap],
+                        env.lines[tc_cap],
+                        max_lines,
+                        score_unit,
+                        das_u8=env.das[tc_cap] if use_das else None,
                     )
 
         nt_c = all_c[~t_mask]
@@ -1251,7 +1284,11 @@ def run_deep_eval(
     use_bf16: bool = False,
     return_per_game_scores: bool = True,
     progress_interval_sec: float = 60.0,
-    init_boards: tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray] | None = None,
+    init_boards: (
+        tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]
+        | tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]
+        | None
+    ) = None,
     seam_eval: tp.SeamPayoutEvaluator | None = None,
     rem_horizon: int | None = None,
     input_speed: str = "10hz",
@@ -1259,9 +1296,9 @@ def run_deep_eval(
 ) -> dict[str, Any]:
     """Runs exact paired greedy evaluation under `DeepSearchConfig`.
 
-    Optional `init_boards=(rows, lines, level, prev_piece)` starts each game from a supplied board
-    instead of empty board at line 0 (always initialized at `initDasCharge = 16` in `das_qt` mode,
-    and faithfully recording immediate spawn top-outs).
+    Optional `init_boards` is `(rows, lines, level, prev_piece)` or, in `das_qt` mode,
+    `(rows, lines, level, prev_piece, das)` to start each game from a supplied board and DAS
+    charge instead of empty board at line 0 (faithfully recording immediate spawn top-outs).
     """
     bind_deep_search_lib(lib)
     if input_speed not in tp.INPUT_SPEED_TO_CODE:
@@ -1273,13 +1310,17 @@ def run_deep_eval(
             f"vs model.global_dim={getattr(model, 'global_dim', tp.BASE_GLOBAL_DIM)}"
         )
     if seam_eval is not None:
-        if use_das:
-            raise ValueError("run_deep_eval cannot combine input_speed='das_qt' with seam_eval")
-        if seam_eval.input_speed != input_speed:
-            raise ValueError(
-                f"run_deep_eval input_speed={input_speed!r} != seam_eval.input_speed={seam_eval.input_speed!r}"
-            )
-        seam_eval.validate_caller_max_lines(max_lines)
+        if stationary:
+            raise ValueError("run_deep_eval cannot combine stationary=True with seam_eval")
+        seam_eval.validate_caller_regime(
+            start_level,
+            fixed_level,
+            base_lines,
+            max_lines,
+            caller_input_speed=input_speed,
+            caller_use_das=use_das,
+            caller_name="run_deep_eval",
+        )
     eff_rem_horizon = 0 if stationary else tp.resolve_rem_horizon(max_lines, rem_horizon)
     score_unit = tp.score_unit_for_level(start_level)
     zero_t = np.zeros(num_games, dtype=np.float32)
@@ -1287,6 +1328,11 @@ def run_deep_eval(
     completed: list[tp.EpisodeSummary] = []
     completed_das: list[tp.EpisodeDasStats] = []
     seam_pts_by_game = np.zeros(num_games, dtype=np.float64)
+    ho_games: list[int] = []
+    ho_rows: list[np.ndarray] = []
+    ho_piece: list[int] = []
+    ho_lines: list[int] = []
+    ho_das: list[int] = []
 
     model.eval()
     t0 = time.time()
@@ -1298,8 +1344,14 @@ def run_deep_eval(
         input_speed=input_speed, stationary=stationary,
     ) as env:
         if init_boards is not None:
-            in_rows, in_lines, in_level, in_prev = init_boards
-            n_imm = env.reset_from_boards(seed, in_rows, in_lines, in_level, in_prev)
+            if len(init_boards) == 5:
+                in_rows, in_lines, in_level, in_prev, in_das = init_boards
+            elif len(init_boards) == 4:
+                in_rows, in_lines, in_level, in_prev = init_boards
+                in_das = None
+            else:
+                raise ValueError(f"init_boards must be a 4-tuple or 5-tuple, got len={len(init_boards)}")
+            n_imm = env.reset_from_boards(seed, in_rows, in_lines, in_level, in_prev, das=in_das)
             for i in range(n_imm):
                 cs = tp.EpisodeSummary()
                 ctypes.memmove(ctypes.byref(cs), ctypes.byref(env.summaries[i]), ctypes.sizeof(tp.EpisodeSummary))
@@ -1310,8 +1362,6 @@ def run_deep_eval(
             total = env.expand()
             if total == 0:
                 break
-            offs = env.offsets.copy()
-            cap = env.hit_line_cap[:total].copy() if seam_eval is not None else None
             q_vals = compute_deep_search_q_values(
                 lib, env, total, model, fe, cfg,
                 max_lines=max_lines, start_level=start_level, fixed_level=fixed_level,
@@ -1322,17 +1372,17 @@ def run_deep_eval(
             )
             chosen, _ = env.select_boltzmann(q_vals, zero_t, 0.03, 0.40, top_k=5)
             if seam_eval is not None:
-                assert cap is not None
-                act = np.flatnonzero(offs[1:] > offs[:-1])
-                gidx = offs[act] + chosen[act]
-                cap_hits = np.flatnonzero(cap[gidx] == 1)
-                if cap_hits.size > 0:
-                    c_idx = gidx[cap_hits]
-                    s_teq = seam_eval.eval_handoffs(
-                        env.rows[c_idx], env.piece[c_idx], env.lines[c_idx], max_lines, score_unit
-                    )
-                    for k_i, j_i in enumerate(cap_hits):
-                        seam_pts_by_game[int(act[j_i])] = float(s_teq[k_i]) * float(score_unit)
+                act = np.flatnonzero(env.offsets[1:] > env.offsets[:-1])
+                gidx = env.offsets[act] + chosen[act]
+                cap_hits = np.flatnonzero(env.hit_line_cap[gidx] == 1)
+                for j_i in cap_hits:
+                    ci = int(gidx[j_i])
+                    ho_games.append(int(act[j_i]))
+                    ho_rows.append(env.rows[ci].copy())
+                    ho_piece.append(int(env.piece[ci]))
+                    ho_lines.append(int(env.lines[ci]))
+                    if use_das:
+                        ho_das.append(int(env.das[ci]))
             n_done = env.step(chosen, auto_reset=False)
             for i in range(n_done):
                 cs = tp.EpisodeSummary()
@@ -1356,6 +1406,18 @@ def run_deep_eval(
                         flush=True,
                     )
                     last_hb_t = now
+
+    if seam_eval is not None and ho_rows:
+        s_teq = seam_eval.eval_handoffs(
+            np.stack(ho_rows, axis=0),
+            np.asarray(ho_piece, dtype=np.uint8),
+            np.asarray(ho_lines, dtype=np.int32),
+            max_lines,
+            score_unit,
+            das_u8=np.asarray(ho_das, dtype=np.uint8) if use_das else None,
+        )
+        for gi, teq_v in zip(ho_games, s_teq):
+            seam_pts_by_game[gi] = float(teq_v) * float(score_unit)
 
     elapsed = time.time() - t0
     completed.sort(key=lambda s: int(s.gameIdx))

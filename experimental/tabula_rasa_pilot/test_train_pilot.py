@@ -715,6 +715,211 @@ def test_das_qt_inputs_replay_and_training() -> None:
             pass
 
 
+def test_l26_base200_start_pool_das_and_stationary_das_seam() -> None:
+    # 1) start_level=26 / base_lines=200 authentic NES progression & validation
+    assert tp.level_for_lines(26, False, 200, 0) == 26
+    assert tp.level_for_lines(26, False, 200, 9) == 26
+    assert tp.level_for_lines(26, False, 200, 10) == 27
+    assert tp.level_for_lines(26, False, 200, 19) == 27
+    assert tp.level_for_lines(26, False, 200, 20) == 28
+    assert tp.level_for_lines(26, False, 200, 29) == 28
+    assert tp.level_for_lines(26, False, 200, 30) == 29
+    assert tp.level_for_lines(26, False, 200, 33) == 29
+    assert tp.level_for_lines(26, True, 0, 25) == 26
+    for bad_args in [(26, False, 0), (26, False, 130), (26, True, 200)]:
+        try:
+            tp.validate_base_lines(*bad_args)
+            raise AssertionError(f"Expected ValueError for {bad_args}")
+        except ValueError:
+            pass
+
+    # 2) load_and_validate_start_pool_das (stationary + finite-horizon + optional das)
+    with tempfile.TemporaryDirectory() as td:
+        p_ok = Path(td) / "pool_stat_das.npz"
+        rows = np.zeros((4, tp.BOARD_ROWS), dtype=np.uint16)
+        rows[1, 19] = np.uint16(0x1FF)
+        np.savez(
+            p_ok,
+            rows=rows,
+            lines=np.zeros(4, dtype=np.int32),
+            prev_piece=np.array([0, 1, 6, 255], dtype=np.uint8),
+            das=np.array([0, 10, 15, 16], dtype=np.uint8),
+        )
+        r_out, l_out, pp_out, d_out = tp.load_and_validate_start_pool_das(p_ok, 0, stationary=True)
+        assert r_out.shape == (4, 20) and l_out.tolist() == [0, 0, 0, 0]
+        assert pp_out.tolist() == [0, 1, 6, 255] and d_out is not None and d_out.tolist() == [0, 10, 15, 16]
+        # 3-tuple non-DAS wrapper rejects pools containing 'das', and accepts 3-column pools
+        try:
+            tp.load_and_validate_start_pool(p_ok, 0, stationary=True)
+            raise AssertionError("Expected ValueError for 3-tuple load_and_validate_start_pool on DAS pool")
+        except ValueError:
+            pass
+        p_nodas = Path(td) / "pool_stat_nodas.npz"
+        np.savez(p_nodas, rows=rows, lines=np.zeros(4, dtype=np.int32), prev_piece=pp_out)
+        r3, l3, pp3 = tp.load_and_validate_start_pool(p_nodas, 0, stationary=True)
+        assert np.array_equal(r3, r_out) and np.array_equal(l3, l_out) and np.array_equal(pp3, pp_out)
+
+        # Stationary rejects non-zero lines; das > 16 rejected
+        p_bad_ln = Path(td) / "bad_stat_ln.npz"
+        np.savez(p_bad_ln, rows=rows, lines=np.array([0, 1, 0, 0], dtype=np.int32), prev_piece=pp_out)
+        p_bad_das = Path(td) / "bad_das.npz"
+        np.savez(p_bad_das, rows=rows, lines=np.zeros(4, dtype=np.int32), prev_piece=pp_out, das=np.array([0, 17, 10, 16], dtype=np.uint8))
+        for bad_p in (p_bad_ln, p_bad_das):
+            try:
+                tp.load_and_validate_start_pool_das(bad_p, 0, stationary=True)
+                raise AssertionError(f"Expected ValueError for {bad_p}")
+            except ValueError:
+                pass
+
+        # 3) SeamPayoutEvaluator stationary das_qt payout math, spawn-dead zeroing, & das sensitivity
+        device = torch.device("cpu")
+        fe = tp.BoardFeatureExtractor().to(device)
+        torch.manual_seed(2629)
+        seam_model = tp.build_tabula_rasa_model(
+            "rc_s", 0, 128, start_level=29, fixed_level=True, value_mode="next_piece",
+            stationary=True, hl_v_min=-1.5, hl_v_max=10.0, use_das_globals=True,
+        ).to(device)
+        # Non-zero head weights so das=0 vs das=16 produce distinct finite positive values
+        with torch.no_grad():
+            seam_model.head.base_logits.weight.normal_(0.0, 0.2)
+            seam_model.head.base_logits.bias.fill_(0.0)
+            seam_model.head.base_logits.bias[40:80].fill_(2.0)
+            seam_model.head.delta_logits.weight.normal_(0.0, 0.15)
+        seam_ckpt_p = Path(td) / "l29_seam.pt"
+        torch.save(
+            {
+                "model_size": "rc_s",
+                "value_mode": "next_piece",
+                "input_speed": "das_qt",
+                "use_das_globals": True,
+                "global_dim": tp.DAS_GLOBAL_DIM,
+                "start_level": 29,
+                "fixed_level": True,
+                "base_lines": 0,
+                "max_lines": 0,
+                "num_bins": 128,
+                "stationary": True,
+                "v_min": -1.5,
+                "v_max": 10.0,
+                "ema_state_dict": seam_model.state_dict(),
+            },
+            seam_ckpt_p,
+        )
+        seam_eval = tp.SeamPayoutEvaluator(seam_ckpt_p, fe, device, max_batch=64)
+        assert seam_eval.stationary is True and seam_eval.use_das_globals is True
+        l26_unit = tp.score_unit_for_level(26)  # 32,400
+        assert abs(seam_eval.seam_max_teq_in_units(l26_unit) - 10.0 * (36000.0 / 32400.0)) < 1e-5
+
+        b_empty = np.zeros(tp.BOARD_ROWS, dtype=np.uint16)
+        b_dead = np.zeros(tp.BOARD_ROWS, dtype=np.uint16)
+        b_dead[0] = np.uint16(0x078)
+        b_dead[1] = np.uint16(0x038)
+        ho_rows = np.stack([b_empty, b_empty, b_empty, b_dead], axis=0)
+        ho_prev = np.array([0, 0, 0, 0], dtype=np.uint8)
+        ho_lines = np.array([30, 33, 30, 30], dtype=np.int32)
+        ho_das = np.array([16, 16, 0, 16], dtype=np.uint8)
+        got = seam_eval.eval_handoffs(ho_rows, ho_prev, ho_lines, 30, l26_unit, das_u8=ho_das)
+        assert got.shape == (4,) and np.all(np.isfinite(got))
+        # Overshoot 30 vs 33 identical on stationary L29
+        assert abs(float(got[0]) - float(got[1])) < 1e-6
+        # Spawn-dead board pays exact 0.0
+        assert float(got[3]) == 0.0
+        # das=16 vs das=0 produce distinct payouts
+        assert abs(float(got[0]) - float(got[2])) > 1e-4, f"Expected das sensitivity, got {got[0]} vs {got[2]}"
+        # Exact match against manual infer_all7_values * NES_TRANSITION_PROB * (36000/32400)
+        raw7 = tp.infer_all7_values(
+            seam_eval.model, fe, ho_rows[:3], np.zeros(3, dtype=np.int32),
+            np.full(3, 29, dtype=np.int32), 0, device, 64, False,
+            rem_horizon=0, stationary=True, das_u8=ho_das[:3],
+        )
+        exp_v = (np.clip(raw7, 0.0, 10.0) * tp.NES_TRANSITION_PROB[ho_prev[:3]]).sum(axis=1)
+        assert np.allclose(got[:3], exp_v * (36000.0 / 32400.0), atol=1e-5)
+
+        # Reject missing das_u8, invalid das=17, new_lines < caller_max_lines, and regime mismatches
+        for bad_call in (
+            lambda: seam_eval.eval_handoffs(ho_rows[:1], ho_prev[:1], ho_lines[:1], 30, l26_unit),
+            lambda: seam_eval.eval_handoffs(ho_rows[:1], ho_prev[:1], ho_lines[:1], 30, l26_unit, das_u8=np.array([17], dtype=np.uint8)),
+            lambda: seam_eval.eval_handoffs(ho_rows[:1], ho_prev[:1], np.array([29], dtype=np.int32), 30, l26_unit, das_u8=np.array([16], dtype=np.uint8)),
+            # Exit-level / speed regime guards (validate_caller_regime)
+            lambda: seam_eval.validate_caller_regime(26, True, 0, 30, caller_input_speed="das_qt", caller_use_das=True),
+            lambda: seam_eval.validate_caller_regime(26, False, 200, 20, caller_input_speed="das_qt", caller_use_das=True),
+            lambda: seam_eval.validate_caller_regime(18, False, 0, 130, caller_input_speed="das_qt", caller_use_das=True),
+            lambda: seam_eval.validate_caller_regime(26, False, 200, 30, caller_input_speed="10hz", caller_use_das=False),
+        ):
+            try:
+                bad_call()
+                raise AssertionError("Expected ValueError on invalid stationary das_qt seam call")
+            except ValueError:
+                pass
+        # Valid caller regimes for L29 seam pass cleanly
+        seam_eval.validate_caller_regime(26, False, 200, 30, caller_input_speed="das_qt", caller_use_das=True)
+        seam_eval.validate_caller_regime(19, False, 130, 100, caller_input_speed="das_qt", caller_use_das=True)
+        seam_eval.validate_caller_regime(18, False, 0, 230, caller_input_speed="das_qt", caller_use_das=True)
+
+        # Malformed stationary seam metadata (missing v_min/v_max) must fail fast
+        bad_seam_p = Path(td) / "bad_seam.pt"
+        torch.save(
+            {
+                "model_size": "rc_s", "value_mode": "next_piece", "input_speed": "das_qt",
+                "use_das_globals": True, "global_dim": tp.DAS_GLOBAL_DIM,
+                "start_level": 29, "fixed_level": True, "base_lines": 0, "max_lines": 0,
+                "num_bins": 128, "stationary": True, "ema_state_dict": seam_model.state_dict(),
+            },
+            bad_seam_p,
+        )
+        try:
+            tp.SeamPayoutEvaluator(bad_seam_p, fe, device, max_batch=64)
+            raise AssertionError("Expected ValueError for stationary seam missing v_min/v_max")
+        except ValueError:
+            pass
+
+        # 4) Deterministic PendingEpisodeQueue.flush_to_replay with das_qt + stationary seam_eval
+        m26 = tp.build_tabula_rasa_model(
+            "rc_s", 30, 160, start_level=26, fixed_level=False, base_lines=200,
+            value_mode="next_piece", seam_max_teq=seam_eval.seam_max_teq_in_units(l26_unit),
+            use_das_globals=True,
+        ).to(device)
+        m26.eval()
+        rb = tp.ReplayBuffer(capacity=32, store_das=True)
+        pq = tp.PendingEpisodeQueue()
+        for ep_das in (16, 0):
+            ep_rows = np.stack([b_empty, b_empty], axis=0)
+            ep_piece = np.array([1, 0], dtype=np.uint8)
+            ep_lines = np.array([29, 33], dtype=np.int32)
+            ep_level = np.array([28, 29], dtype=np.int32)
+            ep_rew = np.array([0.0, 36000.0 / l26_unit], dtype=np.float32)
+            ep_term = np.array([0, 1], dtype=np.uint8)
+            ep_reg = np.array([0.0, 0.0], dtype=np.float32)
+            ep_das_arr = np.array([16, ep_das], dtype=np.uint8)
+            pq.push(
+                ep_rows, ep_piece, ep_lines, ep_level, ep_rew, ep_term, ep_reg,
+                hit_line_cap=True, topped_out=False, next_piece_last=0xFF, das=ep_das_arr,
+            )
+        added = pq.flush_to_replay(
+            m26, fe, rb, max_lines=30, td_lambda=0.90, regret_scale=0.06,
+            device=device, max_batch=64, use_bf16=False, value_mode="next_piece",
+            seam_eval=seam_eval, score_unit=l26_unit, rem_horizon=30, stationary=False,
+        )
+        assert added == 2 and rb.size == 2
+        # Step-0 target for each 2-step episode with regret=0 and r1=36000/32400 is exactly r1 + seam(das)
+        exp_t_16 = (36000.0 / l26_unit) + float(got[0])
+        exp_t_0 = (36000.0 / l26_unit) + float(got[2])
+        assert abs(float(rb.target[0]) - exp_t_16) < 1e-4, f"{rb.target[0]} vs {exp_t_16}"
+        assert abs(float(rb.target[1]) - exp_t_0) < 1e-4, f"{rb.target[1]} vs {exp_t_0}"
+        assert abs(float(rb.target[0]) - float(rb.target[1])) > 1e-4
+
+        # 5) End-to-end run_greedy_eval on L26 base_lines=200 max_lines=30 das_qt with stationary L29 seam
+        lib = tp.load_env_lib()
+        ev = tp.run_greedy_eval(
+            lib, m26, fe, num_games=4, max_lines=30, eval_max_pieces=80, eval_seed=2629,
+            device=device, max_batch=256, use_bf16=False, start_level=26, fixed_level=False,
+            base_lines=200, score_unit=l26_unit, value_mode="next_piece", search_mode="1ply",
+            seam_eval=seam_eval, input_speed="das_qt", stationary=False,
+        )
+        assert ev is not None and ev["games"] == 4
+        assert "mean_full_proxy" in ev and "qt_move_pct" in ev and "handoff_das_mean" in ev
+
+
 if __name__ == "__main__":
     test_td_lambda_targets_and_regret_cut()
     test_raw_inputs_and_hlgauss_bounds()
@@ -724,4 +929,5 @@ if __name__ == "__main__":
     test_replay_buffer_and_pending_queue_end_to_end()
     test_next_piece_rao_blackwell_unbiasedness_and_2ply_parity()
     test_das_qt_inputs_replay_and_training()
+    test_l26_base200_start_pool_das_and_stationary_das_seam()
     print("test_train_pilot PASSED")

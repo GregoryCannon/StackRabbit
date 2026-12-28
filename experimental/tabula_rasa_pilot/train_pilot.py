@@ -380,6 +380,17 @@ def load_env_lib() -> ctypes.CDLL:
     ]
     lib.tr_env_set_start_pool.restype = ctypes.c_int
 
+    lib.tr_env_set_start_pool_das.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_float,
+        ctypes.c_int,
+        ctypes.POINTER(ctypes.c_uint16),
+        ctypes.POINTER(ctypes.c_int32),
+        ctypes.POINTER(ctypes.c_uint8),
+        ctypes.POINTER(ctypes.c_uint8),
+    ]
+    lib.tr_env_set_start_pool_das.restype = ctypes.c_int
+
     lib.tr_env_reset_from_boards.argtypes = [
         ctypes.c_void_p,
         ctypes.c_int,
@@ -391,6 +402,19 @@ def load_env_lib() -> ctypes.CDLL:
         ctypes.POINTER(EpisodeSummary),
     ]
     lib.tr_env_reset_from_boards.restype = ctypes.c_int
+
+    lib.tr_env_reset_from_boards_das.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_int,
+        ctypes.c_uint64,
+        ctypes.POINTER(ctypes.c_uint16),
+        ctypes.POINTER(ctypes.c_int32),
+        ctypes.POINTER(ctypes.c_int32),
+        ctypes.POINTER(ctypes.c_uint8),
+        ctypes.POINTER(ctypes.c_uint8),
+        ctypes.POINTER(EpisodeSummary),
+    ]
+    lib.tr_env_reset_from_boards_das.restype = ctypes.c_int
 
     lib.tr_env_set_seed_well_range.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int]
     lib.tr_env_set_seed_well_range.restype = ctypes.c_int
@@ -709,13 +733,19 @@ class CppBatchEnv:
         pool_rows: np.ndarray | None = None,
         pool_lines: np.ndarray | None = None,
         pool_prev_piece: np.ndarray | None = None,
+        pool_das: np.ndarray | None = None,
     ) -> None:
         self._check_open()
         pf = float(pool_frac)
         if not math.isfinite(pf) or pf < 0.0 or pf > 1.0:
             raise ValueError(f"pool_frac must be finite and in [0, 1], got {pool_frac}")
         if pf == 0.0:
-            if pool_rows is not None or pool_lines is not None or pool_prev_piece is not None:
+            if (
+                pool_rows is not None
+                or pool_lines is not None
+                or pool_prev_piece is not None
+                or pool_das is not None
+            ):
                 raise ValueError("pool arrays must be None when pool_frac == 0.0")
             rc = self.lib.tr_env_set_start_pool(self.handle, 0.0, 0, None, None, None)
             if rc != 0:
@@ -733,18 +763,34 @@ class CppBatchEnv:
             raise ValueError(f"pool_rows length {n} exceeds int32 max")
         if l_i32.shape != (n,) or p_u8.shape != (n,):
             raise ValueError(f"pool_lines {l_i32.shape} / pool_prev_piece {p_u8.shape} must match ({n},)")
-        rc = self.lib.tr_env_set_start_pool(
-            self.handle,
-            pf,
-            n,
-            r_u16.ctypes.data_as(ctypes.POINTER(ctypes.c_uint16)),
-            l_i32.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
-            p_u8.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
-        )
+        if pool_das is not None:
+            if not self.use_das:
+                raise ValueError("pool_das is only supported when input_speed == 'das_qt'")
+            d_u8 = _validate_das_u8(pool_das, n, "pool_das")
+            rc = self.lib.tr_env_set_start_pool_das(
+                self.handle,
+                pf,
+                n,
+                r_u16.ctypes.data_as(ctypes.POINTER(ctypes.c_uint16)),
+                l_i32.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+                p_u8.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
+                d_u8.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
+            )
+            fn_name = "tr_env_set_start_pool_das"
+        else:
+            rc = self.lib.tr_env_set_start_pool(
+                self.handle,
+                pf,
+                n,
+                r_u16.ctypes.data_as(ctypes.POINTER(ctypes.c_uint16)),
+                l_i32.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+                p_u8.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
+            )
+            fn_name = "tr_env_set_start_pool"
         if rc != 0:
             raise ValueError(
-                f"tr_env_set_start_pool rejected pool_frac={pool_frac}, pool_size={n} "
-                f"(check seed_frac==0, lines in [0, max_lines), valid board rows, prev_piece in 0..6 or 255)"
+                f"{fn_name} rejected pool_frac={pool_frac}, pool_size={n} "
+                f"(check seed_frac==0, lines range, valid board rows, prev_piece in 0..6 or 255, das in 0..16)"
             )
 
     def reset_from_boards(
@@ -754,9 +800,13 @@ class CppBatchEnv:
         lines: np.ndarray,
         level: np.ndarray,
         prev_piece: np.ndarray,
+        *,
+        das: np.ndarray | None = None,
     ) -> int:
         """Resets all games deterministically to supplied starting states.
 
+        Optional `das` (uint8 shape `(num_games,)` in `0..16`, valid only when
+        `input_speed == 'das_qt'`) overrides `init_das` per game.
         Returns the number of immediate spawn top-outs written to self.summaries[0:n_done].
         """
         self._check_open()
@@ -768,18 +818,36 @@ class CppBatchEnv:
             raise ValueError(f"rows shape {r_u16.shape} != ({self.num_games}, {BOARD_ROWS})")
         if l_i32.shape != (self.num_games,) or lv_i32.shape != (self.num_games,) or p_u8.shape != (self.num_games,):
             raise ValueError("lines, level, and prev_piece must each have shape (num_games,)")
-        n_imm = self.lib.tr_env_reset_from_boards(
-            self.handle,
-            self.num_games,
-            int(seed),
-            r_u16.ctypes.data_as(ctypes.POINTER(ctypes.c_uint16)),
-            l_i32.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
-            lv_i32.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
-            p_u8.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
-            self.summaries,
-        )
+        if das is not None:
+            if not self.use_das:
+                raise ValueError("reset_from_boards das is only supported when input_speed == 'das_qt'")
+            d_u8 = _validate_das_u8(das, self.num_games, "das")
+            n_imm = self.lib.tr_env_reset_from_boards_das(
+                self.handle,
+                self.num_games,
+                int(seed),
+                r_u16.ctypes.data_as(ctypes.POINTER(ctypes.c_uint16)),
+                l_i32.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+                lv_i32.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+                p_u8.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
+                d_u8.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
+                self.summaries,
+            )
+            fn_name = "tr_env_reset_from_boards_das"
+        else:
+            n_imm = self.lib.tr_env_reset_from_boards(
+                self.handle,
+                self.num_games,
+                int(seed),
+                r_u16.ctypes.data_as(ctypes.POINTER(ctypes.c_uint16)),
+                l_i32.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+                lv_i32.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+                p_u8.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
+                self.summaries,
+            )
+            fn_name = "tr_env_reset_from_boards"
         if n_imm < 0:
-            raise ValueError("tr_env_reset_from_boards rejected invalid board, lines, level, or prev_piece")
+            raise ValueError(f"{fn_name} rejected invalid board, lines, level, prev_piece, or das")
         return int(n_imm)
 
     def expand(self) -> int:
@@ -1094,21 +1162,40 @@ def validate_hlgauss_edges_match(
         )
 
 
+def _validate_das_u8(arr: Any, expected_len: int, name: str) -> np.ndarray:
+    """Validates a 1D integer DAS array of shape (expected_len,) with values in [0, 16]."""
+    d_u8 = checked_int_array(arr, np.uint8, name)
+    if d_u8.shape != (expected_len,):
+        raise ValueError(f"{name} shape {d_u8.shape} != ({expected_len},)")
+    if expected_len > 0 and int(d_u8.max()) > DAS_MAX_CHARGE:
+        raise ValueError(f"{name} max={int(d_u8.max())} exceeds {DAS_MAX_CHARGE}")
+    return d_u8
+
+
 def validate_base_lines(start_level: int, fixed_level: bool, base_lines: int) -> None:
+    if start_level == 26:
+        if fixed_level and base_lines == 0:
+            return
+        if (not fixed_level) and base_lines == 200:
+            return
+        raise ValueError(
+            f"Unsupported base_lines={base_lines} for start_level=26, fixed_level={fixed_level} "
+            f"(expected 200 with fixed_level=False, or 0 with fixed_level=True)"
+        )
     if base_lines == 0:
         return
     if start_level == 19 and (not fixed_level) and base_lines == 130:
         return
     raise ValueError(
         f"Unsupported base_lines={base_lines} for start_level={start_level}, fixed_level={fixed_level} "
-        f"(expected 0, or 130 with start_level=19 and fixed_level=False)"
+        f"(expected 0, 130 with start_level=19 and fixed_level=False, or 200 with start_level=26 and fixed_level=False)"
     )
 
 
 def level_for_lines(start_level: int, fixed_level: bool, base_lines: int, lines: int) -> int:
     """Computes authentic NES level for local line count, matching selfplay_env.cpp::levelForLines."""
-    if start_level not in (18, 19, 29):
-        raise ValueError(f"Unsupported start_level={start_level} (expected 18, 19, or 29)")
+    if start_level not in (18, 19, 26, 29):
+        raise ValueError(f"Unsupported start_level={start_level} (expected 18, 19, 26, or 29)")
     if int(lines) < 0:
         raise ValueError(f"lines must be >= 0, got {lines}")
     validate_base_lines(start_level, fixed_level, base_lines)
@@ -1116,6 +1203,8 @@ def level_for_lines(start_level: int, fixed_level: bool, base_lines: int, lines:
         return int(start_level)
     if start_level == 19 and base_lines == 130:
         return 19 + int(lines) // 10
+    if start_level == 26 and base_lines == 200:
+        return 26 + int(lines) // 10
     if start_level == 18:
         return 18 if lines < 130 else 18 + (int(lines) - 120) // 10
     if start_level == 19:
@@ -1123,10 +1212,14 @@ def level_for_lines(start_level: int, fixed_level: bool, base_lines: int, lines:
     return 29 if lines < 200 else 29 + (int(lines) - 190) // 10
 
 
-def load_and_validate_start_pool(
-    pool_path: Path, max_lines: int
-) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Loads and validates a start-pool .npz (rows, lines, prev_piece) before env/dir mutation."""
+def load_and_validate_start_pool_das(
+    pool_path: Path, max_lines: int, *, stationary: bool = False
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray | None]:
+    """Loads and validates a start-pool .npz (rows, lines, prev_piece[, das]) before env/dir mutation."""
+    if stationary and int(max_lines) != 0:
+        raise ValueError(f"stationary=True requires max_lines=0, got {max_lines}")
+    if (not stationary) and int(max_lines) <= 0:
+        raise ValueError(f"stationary=False requires max_lines > 0, got {max_lines}")
     with np.load(pool_path, allow_pickle=False) as z:
         for key in ("rows", "lines", "prev_piece"):
             if key not in z.files:
@@ -1134,6 +1227,7 @@ def load_and_validate_start_pool(
         rows = checked_int_array(z["rows"], np.uint16, "start_pool.rows")
         lines = checked_int_array(z["lines"], np.int32, "start_pool.lines")
         prev_piece = checked_int_array(z["prev_piece"], np.uint8, "start_pool.prev_piece")
+        das = checked_int_array(z["das"], np.uint8, "start_pool.das") if "das" in z.files else None
     if rows.ndim != 2 or rows.shape[1] != BOARD_ROWS or rows.shape[0] <= 0:
         raise ValueError(f"--start-pool-npz rows must have shape (N>0, {BOARD_ROWS}), got {rows.shape}")
     n = int(rows.shape[0])
@@ -1141,13 +1235,33 @@ def load_and_validate_start_pool(
         raise ValueError(f"--start-pool-npz rows length {n} exceeds int32 max")
     if lines.shape != (n,) or prev_piece.shape != (n,):
         raise ValueError(f"--start-pool-npz lines/prev_piece shapes must match ({n},)")
+    if das is not None:
+        das = _validate_das_u8(das, n, "--start-pool-npz das")
     if int(rows.max()) >= 0x3FF:
         raise ValueError("--start-pool-npz contains invalid or full (>= 0x3FF) board row masks")
-    if int(lines.min()) < 0 or int(lines.max()) >= max_lines:
+    if stationary:
+        if int(lines.min()) != 0 or int(lines.max()) != 0:
+            raise ValueError("--start-pool-npz lines must all be 0 when stationary=True")
+    elif int(lines.min()) < 0 or int(lines.max()) >= max_lines:
         raise ValueError(f"--start-pool-npz lines must be in [0, {max_lines - 1}]")
     valid_p = (prev_piece < NUM_PIECES) | (prev_piece == 0xFF)
     if not bool(np.all(valid_p)):
         raise ValueError("--start-pool-npz prev_piece entries must be in 0..6 or 255")
+    return rows, lines, prev_piece, das
+
+
+def load_and_validate_start_pool(
+    pool_path: Path, max_lines: int, *, stationary: bool = False
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Loads a 3-column non-DAS start pool; rejects pools with a 'das' column."""
+    rows, lines, prev_piece, das = load_and_validate_start_pool_das(
+        pool_path, max_lines, stationary=stationary
+    )
+    if das is not None:
+        raise ValueError(
+            f"--start-pool-npz {pool_path} contains 'das' column; use load_and_validate_start_pool_das() "
+            f"for das_qt start pools"
+        )
     return rows, lines, prev_piece
 
 
@@ -1719,27 +1833,51 @@ class SeamPayoutEvaluator:
                 f"Seam checkpoint {self.ckpt_path} must use value_mode='next_piece', got {self.value_mode!r}"
             )
         self.input_speed = str(ck.get("input_speed", "10hz"))
-        raw_gd = ck.get("global_dim", BASE_GLOBAL_DIM)
-        if raw_gd is None:
-            raise ValueError(f"Seam checkpoint {self.ckpt_path} has invalid global_dim=None")
-        if (
-            self.input_speed == "das_qt"
-            or bool(ck.get("use_das_globals", False))
-            or int(raw_gd) != BASE_GLOBAL_DIM
-        ):
+        if self.input_speed not in INPUT_SPEED_TO_CODE:
             raise ValueError(
-                f"Seam checkpoint {self.ckpt_path} uses DAS+QT/non-base globals (input_speed={self.input_speed!r}, "
-                f"global_dim={raw_gd}), which are unsupported by SeamPayoutEvaluator"
+                f"Seam checkpoint {self.ckpt_path} has unsupported input_speed={self.input_speed!r}"
+            )
+        self.use_das_globals = self.input_speed == "das_qt"
+        expected_gd = DAS_GLOBAL_DIM if self.use_das_globals else BASE_GLOBAL_DIM
+        raw_gd = ck.get("global_dim", expected_gd)
+        if raw_gd is None or int(raw_gd) != expected_gd:
+            raise ValueError(
+                f"Seam checkpoint {self.ckpt_path} has global_dim={raw_gd!r}, expected {expected_gd} "
+                f"for input_speed={self.input_speed!r}"
+            )
+        raw_use_das = ck.get("use_das_globals", self.use_das_globals)
+        if raw_use_das is None or bool(raw_use_das) != self.use_das_globals:
+            raise ValueError(
+                f"Seam checkpoint {self.ckpt_path} has inconsistent input_speed={self.input_speed!r} "
+                f"vs use_das_globals={raw_use_das!r}"
             )
         self.start_level = int(ck["start_level"])
         self.fixed_level = bool(ck["fixed_level"])
+        self.stationary = bool(ck.get("stationary", False))
         raw_bl = ck.get("base_lines", 0)
         if raw_bl is None:
             raise ValueError(f"Seam checkpoint {self.ckpt_path} has invalid base_lines=None")
         self.base_lines = int(raw_bl)
         self.max_lines = int(ck["max_lines"])
         self.num_bins = int(ck["num_bins"])
-        self.rem_horizon = resolve_rem_horizon(self.max_lines, ck.get("rem_horizon"))
+        hl_v_min: float | None = None
+        hl_v_max: float | None = None
+        if self.stationary:
+            if not self.fixed_level or self.base_lines != 0 or self.max_lines != 0:
+                raise ValueError(
+                    f"Stationary seam checkpoint {self.ckpt_path} requires fixed_level=True, "
+                    f"base_lines=0, max_lines=0 (got fixed={self.fixed_level}, base={self.base_lines}, "
+                    f"max_lines={self.max_lines})"
+                )
+            if ck.get("v_min") is None or ck.get("v_max") is None:
+                raise ValueError(
+                    f"Stationary seam checkpoint {self.ckpt_path} missing required v_min/v_max metadata"
+                )
+            hl_v_min = float(ck["v_min"])
+            hl_v_max = float(ck["v_max"])
+            self.rem_horizon = 0
+        else:
+            self.rem_horizon = resolve_rem_horizon(self.max_lines, ck.get("rem_horizon"))
         self.score_unit = score_unit_for_level(self.start_level)
         self.fe = fe
         self.device = device
@@ -1754,6 +1892,10 @@ class SeamPayoutEvaluator:
             fixed_level=self.fixed_level,
             base_lines=self.base_lines,
             value_mode=self.value_mode,
+            stationary=self.stationary,
+            hl_v_min=hl_v_min,
+            hl_v_max=hl_v_max,
+            use_das_globals=self.use_das_globals,
         ).to(device)
         skey = "ema_state_dict" if "ema_state_dict" in ck else "state_dict"
         if skey not in ck:
@@ -1771,10 +1913,63 @@ class SeamPayoutEvaluator:
         return float(self.model.head.v_max) * (self.score_unit / float(caller_score_unit))
 
     def validate_caller_max_lines(self, caller_max_lines: int) -> None:
+        if self.stationary:
+            if int(caller_max_lines) <= 0:
+                raise ValueError(
+                    f"Stationary seam requires finite-horizon caller max_lines > 0, got {caller_max_lines}"
+                )
+            return
         if self.base_lines > 0 and int(caller_max_lines) != self.base_lines:
             raise ValueError(
                 f"Seam checkpoint base_lines={self.base_lines} != caller max_lines={caller_max_lines}"
             )
+
+    def validate_caller_regime(
+        self,
+        caller_start_level: int,
+        caller_fixed_level: bool,
+        caller_base_lines: int,
+        caller_max_lines: int,
+        *,
+        caller_input_speed: str | None = None,
+        caller_use_das: bool | None = None,
+        caller_name: str = "caller",
+    ) -> None:
+        """Validates caller speed/DAS parity, finite horizon, and exact exit-level continuity."""
+        if caller_input_speed is not None and caller_input_speed != self.input_speed:
+            raise ValueError(
+                f"{caller_name} input_speed={caller_input_speed!r} != seam input_speed={self.input_speed!r}"
+            )
+        if caller_use_das is not None and bool(caller_use_das) != self.use_das_globals:
+            raise ValueError(
+                f"{caller_name} use_das={bool(caller_use_das)} != seam use_das_globals={self.use_das_globals}"
+            )
+        if int(caller_max_lines) <= 0:
+            raise ValueError(
+                f"{caller_name} max_lines={caller_max_lines} must be > 0 when attaching a seam"
+            )
+        validate_base_lines(int(caller_start_level), bool(caller_fixed_level), int(caller_base_lines))
+        if self.stationary or self.base_lines > 0:
+            exit_level = level_for_lines(
+                int(caller_start_level), bool(caller_fixed_level), int(caller_base_lines), int(caller_max_lines)
+            )
+            if exit_level != self.start_level:
+                raise ValueError(
+                    f"{caller_name} exits at level={exit_level} "
+                    f"(start_level={caller_start_level}, fixed_level={caller_fixed_level}, "
+                    f"base_lines={caller_base_lines}, max_lines={caller_max_lines}), "
+                    f"but seam checkpoint starts at level={self.start_level}"
+                )
+        if (not self.stationary) and self.base_lines > 0:
+            if int(caller_base_lines) != 0:
+                raise ValueError(
+                    f"{caller_name} caller_base_lines={caller_base_lines} > 0 is unsupported with "
+                    f"non-stationary seam base_lines={self.base_lines}"
+                )
+            if int(caller_max_lines) != self.base_lines:
+                raise ValueError(
+                    f"{caller_name} max_lines={caller_max_lines} != seam checkpoint base_lines={self.base_lines}"
+                )
 
     @torch.inference_mode()
     def eval_handoffs(
@@ -1784,33 +1979,54 @@ class SeamPayoutEvaluator:
         new_lines_i32: np.ndarray,
         caller_max_lines: int,
         caller_score_unit: float,
+        *,
+        das_u8: np.ndarray | None = None,
     ) -> np.ndarray:
         """Evaluates cap-crossing handoff afterstates in caller Teq, zeroing spawn-dead pieces."""
         n = int(rows_u16.shape[0])
+        if self.use_das_globals:
+            if das_u8 is None:
+                raise ValueError("SeamPayoutEvaluator(das_qt) requires explicit das_u8")
+            das_arr = _validate_das_u8(das_u8, n, "seam_das")
+        else:
+            if das_u8 is not None:
+                raise ValueError("SeamPayoutEvaluator(non-DAS) received unexpected das_u8")
+            das_arr = None
         if n == 0:
             return np.empty(0, dtype=np.float32)
         self.validate_caller_max_lines(caller_max_lines)
-        local_lines = np.asarray(new_lines_i32, dtype=np.int32) - np.int32(caller_max_lines)
-        if int(local_lines.min()) < 0 or int(local_lines.max()) >= self.max_lines:
-            raise ValueError(
-                f"Handoff local_lines range [{int(local_lines.min())}, {int(local_lines.max())}] "
-                f"outside seam [0, {self.max_lines - 1}]"
+        new_lines_arr = np.asarray(new_lines_i32, dtype=np.int32)
+        if self.stationary:
+            if int(new_lines_arr.min()) < int(caller_max_lines):
+                raise ValueError(
+                    f"Handoff new_lines min={int(new_lines_arr.min())} < caller_max_lines={caller_max_lines}"
+                )
+            local_lines = np.zeros(n, dtype=np.int32)
+            seam_levels = np.full(n, self.start_level, dtype=np.int32)
+        else:
+            raw_local_lines = new_lines_arr - np.int32(caller_max_lines)
+            if int(raw_local_lines.min()) < 0 or int(raw_local_lines.max()) >= self.max_lines:
+                raise ValueError(
+                    f"Handoff local_lines range [{int(raw_local_lines.min())}, {int(raw_local_lines.max())}] "
+                    f"outside seam [0, {self.max_lines - 1}]"
+                )
+            local_lines = raw_local_lines
+            seam_levels = np.array(
+                [
+                    level_for_lines(self.start_level, self.fixed_level, self.base_lines, int(l))
+                    for l in local_lines
+                ],
+                dtype=np.int32,
             )
         # Mask out any next piece q in 0..6 that immediately spawn-collides on rows 0..1
-        # (bit-identical to core_20row.hpp::collides20 at SPAWN_COL=3, initialY, rot=0).
+        # (bit-identical to core_20row.hpp::collides20 at SPAWN_COL=3, initialY, rot=0;
+        # in DAS+QT a collision-free spawn guarantees a legal vertical drop regardless of das).
         spawn_alive = (
             ((rows_u16[:, 0:1] & NES_SPAWN_ROW0_MASK[None, :]) == 0)
             & ((rows_u16[:, 1:2] & NES_SPAWN_ROW1_MASK[None, :]) == 0)
         )
         if not bool(spawn_alive.any()):
             return np.zeros(n, dtype=np.float32)
-        seam_levels = np.array(
-            [
-                level_for_lines(self.start_level, self.fixed_level, self.base_lines, int(l))
-                for l in local_lines
-            ],
-            dtype=np.int32,
-        )
         raw7 = infer_all7_values(
             self.model,
             self.fe,
@@ -1822,6 +2038,8 @@ class SeamPayoutEvaluator:
             self.max_batch,
             self.use_bf16,
             rem_horizon=self.rem_horizon,
+            stationary=self.stationary,
+            das_u8=das_arr,
         )
         v7 = np.where(spawn_alive, np.clip(raw7, 0.0, float(self.model.head.v_max)), np.float32(0.0))
         probs = NES_TRANSITION_PROB[np.asarray(prev_piece_u8, dtype=np.intp)]
@@ -2211,6 +2429,11 @@ def compute_candidate_q_values(
         v_cont[non_term_idx] = np.clip(raw_v, 0.0, float(model.head.v_max))
 
     if seam_eval is not None:
+        if seam_eval.input_speed != env.input_speed or seam_eval.use_das_globals != env.use_das:
+            raise ValueError(
+                f"compute_candidate_q_values seam mismatch: env(speed={env.input_speed!r}, use_das={env.use_das}) "
+                f"vs seam(speed={seam_eval.input_speed!r}, use_das={seam_eval.use_das_globals})"
+            )
         cap_idx = np.flatnonzero(hit_cap_slice == 1)
         if cap_idx.size > 0:
             v_cont[cap_idx] = seam_eval.eval_handoffs(
@@ -2219,6 +2442,7 @@ def compute_candidate_q_values(
                 env.lines[cap_idx],
                 max_lines,
                 score_unit,
+                das_u8=env.das[cap_idx] if env.use_das else None,
             )
             eval_count += int(cap_idx.size)
 
@@ -2427,7 +2651,12 @@ def compute_search_q_values(
                     cap2 = np.flatnonzero(hit_cap2 == 1)
                     if cap2.size > 0:
                         v_cont2[cap2] = seam_eval.eval_handoffs(
-                            rows2[cap2], piece2[cap2], lines2[cap2], max_lines, score_unit,
+                            rows2[cap2],
+                            piece2[cap2],
+                            lines2[cap2],
+                            max_lines,
+                            score_unit,
+                            das_u8=das2[cap2] if das2 is not None else None,
                         )
                         n_eval2 += int(cap2.size)
                 q2_leaf = reward2 * inv_unit + v_cont2
@@ -2505,12 +2734,17 @@ def run_greedy_eval(
             f"run_greedy_eval mismatch: input_speed={input_speed!r} vs model.global_dim={getattr(model, 'global_dim', BASE_GLOBAL_DIM)}"
         )
     if seam_eval is not None:
-        if use_das:
-            raise ValueError("run_greedy_eval cannot combine input_speed='das_qt' with seam_eval")
-        if seam_eval.input_speed != input_speed:
-            raise ValueError(
-                f"run_greedy_eval input_speed={input_speed!r} != seam_eval.input_speed={seam_eval.input_speed!r}"
-            )
+        if stationary:
+            raise ValueError("run_greedy_eval cannot combine stationary=True with seam_eval")
+        seam_eval.validate_caller_regime(
+            start_level,
+            fixed_level,
+            base_lines,
+            max_lines,
+            caller_input_speed=input_speed,
+            caller_use_das=use_das,
+            caller_name="run_greedy_eval",
+        )
     if score_unit is None:
         score_unit = score_unit_for_level(start_level)
     t0 = time.time()
@@ -2526,6 +2760,7 @@ def run_greedy_eval(
     handoff_rows: list[np.ndarray] = []
     handoff_piece: list[int] = []
     handoff_lines: list[int] = []
+    handoff_das: list[int] = []
 
     with CppBatchEnv(
         lib,
@@ -2599,6 +2834,8 @@ def run_greedy_eval(
                     handoff_rows.append(env.rows[ci].copy())
                     handoff_piece.append(int(env.piece[ci]))
                     handoff_lines.append(int(env.lines[ci]))
+                    if use_das:
+                        handoff_das.append(int(env.das[ci]))
 
             n_done = env.step(chosen, auto_reset=False)
             for i in range(n_done):
@@ -2651,11 +2888,14 @@ def run_greedy_eval(
     ho_max_h = 0.0
     ho_holes_pct = 0.0
     ho_left_gt5_pct = 0.0
+    ho_das_mean = 0.0
+    ho_das_ge15_pct = 0.0
     mean_seam_pts_cond = 0.0
     if handoff_rows:
         ho_r = np.stack(handoff_rows, axis=0)
         ho_p = np.asarray(handoff_piece, dtype=np.uint8)
         ho_l = np.asarray(handoff_lines, dtype=np.int32)
+        ho_d = np.asarray(handoff_das, dtype=np.uint8) if use_das else None
         ho_any = ho_r != 0
         ho_mh = np.where(ho_any.any(axis=1), BOARD_ROWS - np.argmax(ho_any, axis=1), 0)
         ho_lnz = (ho_r & np.uint16(0x300)) != 0
@@ -2663,8 +2903,11 @@ def run_greedy_eval(
         ho_max_h = float(ho_mh.mean())
         ho_holes_pct = float(100.0 * _count_rows_with_holes(ho_r).mean())
         ho_left_gt5_pct = float(100.0 * (ho_lh > 5).mean())
+        if ho_d is not None:
+            ho_das_mean = float(ho_d.mean())
+            ho_das_ge15_pct = float(100.0 * (ho_d >= DAS_FULL_THRESHOLD).mean())
         if seam_eval is not None:
-            ho_teq = seam_eval.eval_handoffs(ho_r, ho_p, ho_l, max_lines, score_unit)
+            ho_teq = seam_eval.eval_handoffs(ho_r, ho_p, ho_l, max_lines, score_unit, das_u8=ho_d)
             ho_pts = ho_teq.astype(np.float64) * float(score_unit)
             mean_seam_pts_cond = float(ho_pts.mean())
             for gi, pts_v in zip(handoff_g, ho_pts):
@@ -2725,6 +2968,9 @@ def run_greedy_eval(
     }
     if use_das:
         res.update(summarize_episode_das_stats(completed_das, int(pieces.sum())))
+        if not stationary:
+            res["handoff_das_mean"] = round(ho_das_mean, 2)
+            res["handoff_das_ge15_pct"] = round(ho_das_ge15_pct, 1)
     if seam_eval is not None:
         res["mean_seam_pts_cond"] = mean_seam_pts_cond
         res["mean_full_proxy"] = float(full_proxy.mean())
@@ -3091,6 +3337,11 @@ class PendingEpisodeQueue:
 
         seam_payouts = np.zeros(len(self.meta), dtype=np.float32)
         if seam_eval is not None:
+            if seam_eval.use_das_globals != use_das:
+                raise ValueError(
+                    f"PendingEpisodeQueue.flush_to_replay seam DAS mismatch: use_das={use_das} "
+                    f"vs seam_eval.use_das_globals={seam_eval.use_das_globals}"
+                )
             cap_ep_indices: list[int] = []
             cap_flat_indices: list[int] = []
             off_scan = 0
@@ -3102,7 +3353,12 @@ class PendingEpisodeQueue:
             if cap_flat_indices:
                 fi = np.asarray(cap_flat_indices, dtype=np.int32)
                 vals_cap = seam_eval.eval_handoffs(
-                    cat_rows[fi], cat_piece[fi], cat_lines[fi], max_lines, score_unit
+                    cat_rows[fi],
+                    cat_piece[fi],
+                    cat_lines[fi],
+                    max_lines,
+                    score_unit,
+                    das_u8=cat_das[fi] if cat_das is not None else None,
                 )
                 for idx_ep, val_c in zip(cap_ep_indices, vals_cap):
                     seam_payouts[idx_ep] = val_c

@@ -532,7 +532,23 @@ function isEmptyBoard(arr) {
 }
 
 function nextLevelAfterClears(curLvl, prevLines, cleared) {
-  if (isNnbMode() || !serverInfo.dualRegime || cleared <= 0) return curLvl;
+  if (cleared <= 0) return curLvl;
+  if (isNnOnlyMode()) {
+    const mA = getNnModelMeta(activeNnModel);
+    if (!mA || mA.fixedLevel) return curLvl;
+    const newLines = prevLines + cleared;
+    if (mA.baseLines > 0) {
+      const nextLvl = mA.startLevel + Math.floor(newLines / 10);
+      return mA.seamCkpt ? Math.min(29, Math.max(curLvl, nextLvl)) : Math.max(curLvl, nextLvl);
+    }
+    if (mA.startLevel === 18) {
+      if (newLines < 130) return Math.max(curLvl, 18);
+      const nextLvl = 19 + Math.floor((newLines - 130) / 10);
+      return mA.seamCkpt ? Math.min(29, Math.max(curLvl, nextLvl)) : Math.max(curLvl, nextLvl);
+    }
+    return curLvl;
+  }
+  if (isNnbMode() || !serverInfo.dualRegime) return curLvl;
   const newLines = prevLines + cleared;
   if (newLines < 130) return Math.max(curLvl, 18);
   return Math.max(curLvl, 19 + Math.floor((newLines - 130) / 10));
@@ -1744,7 +1760,7 @@ function playHybridOnce() {
   renderPieceBars();
   if (isNnOnlyMode() && document.getElementById('chkStop100').checked) {
     const mA = getNnModelMeta(activeNnModel);
-    if (!(mA && mA.stationary)) {
+    if (!(mA && (mA.stationary || mA.seamCkpt))) {
       const cap = (mA && mA.maxLines) || serverInfo.maxLines || 100;
       if (gameLines >= cap) {
         const trt = gameLines > 0 ? `${(400 * gameTetrises / gameLines).toFixed(1)}% TRT` : '—';

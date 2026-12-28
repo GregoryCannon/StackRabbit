@@ -211,10 +211,13 @@ inline bool anyPieceHasLegalMoveForMode(const uint16_t afterRows[das::BOARD_ROWS
 }
 
 inline bool isSupportedStartLevel(int startLevel) noexcept {
-  return startLevel == 18 || startLevel == 19 || startLevel == 29;
+  return startLevel == 18 || startLevel == 19 || startLevel == 26 || startLevel == 29;
 }
 
 inline bool isValidBaseLines(int startLevel, bool fixedLevelMode, int baseLines) noexcept {
+  if (startLevel == 26) {
+    return fixedLevelMode ? (baseLines == 0) : (baseLines == 200);
+  }
   if (baseLines == 0) {
     return true;
   }
@@ -227,6 +230,9 @@ inline int levelForLines(int startLevel, bool fixedLevelMode, int baseLines, int
   }
   if (startLevel == 19 && baseLines == 130) {
     return 19 + (lines / 10);
+  }
+  if (startLevel == 26 && baseLines == 200) {
+    return 26 + (lines / 10);
   }
   if (startLevel == 18) {
     return (lines < 130) ? 18 : (18 + (lines - 120) / 10);
@@ -252,7 +258,8 @@ inline bool isValidBoardRows(const uint16_t rows[das::BOARD_ROWS]) noexcept {
 struct StartPoolEntry {
   uint16_t rows[das::BOARD_ROWS];
   int32_t lines;
-  uint8_t prevPiece; // 0..6 for sampleNextPiece, or 0xFF for sampleOpeningPiece
+  uint8_t prevPiece;  // 0..6 for sampleNextPiece, or 0xFF for sampleOpeningPiece
+  uint8_t das = 0xFF; // 0..16 in DasQt pools, or 0xFF to inherit env->initDasCharge
 };
 
 inline das::Board20 buildZeroHoleBoardFromHeights(const std::array<int, das::BOARD_WIDTH> &h) noexcept {
@@ -481,13 +488,19 @@ struct GameState {
             (e.prevPiece == 0xFFU)
                 ? rng.sampleOpeningPiece(das::RngMode::Nes)
                 : rng.sampleNextPiece(das::RngMode::Nes, static_cast<int>(e.prevPiece));
-        if (hasAnyLegalMoveForMode(candBoard, candPiece, das::getGravity20(candLv), dasCharge,
+        const int candDas =
+            isDasQtMode(inputMode)
+                ? ((e.das == 0xFFU) ? std::clamp(initDasCharge, 0, das::DAS_MAX_CHARGE)
+                                    : std::clamp(static_cast<int>(e.das), 0, das::DAS_MAX_CHARGE))
+                : das::DAS_MAX_CHARGE;
+        if (hasAnyLegalMoveForMode(candBoard, candPiece, das::getGravity20(candLv), candDas,
                                    inputMode)) {
           board = candBoard;
           lines = e.lines;
           level = candLv;
           startLines = lines;
           curPiece = candPiece;
+          dasCharge = candDas;
           wasSeeded = true;
           return;
         }
@@ -1113,6 +1126,147 @@ inline int dedupBoardsImpl(int n, const uint16_t *rows, const int32_t *lines, co
   return numUnique;
 }
 
+inline int setStartPoolImpl(void *handle, float pool_frac, int pool_size,
+                            const uint16_t *pool_rows, const int32_t *pool_lines,
+                            const uint8_t *pool_prev_piece, const uint8_t *pool_das_opt) noexcept {
+  if (handle == nullptr || !std::isfinite(pool_frac) || pool_frac < 0.0F || pool_frac > 1.0F
+      || pool_size < 0) {
+    return -1;
+  }
+  try {
+    auto *env = static_cast<SelfPlayEnv *>(handle);
+    if (pool_frac == 0.0F) {
+      if (pool_size != 0 || pool_rows != nullptr || pool_lines != nullptr
+          || pool_prev_piece != nullptr || pool_das_opt != nullptr) {
+        return -1;
+      }
+      env->poolFrac = 0.0F;
+      std::vector<StartPoolEntry>().swap(env->startPool);
+      return 0;
+    }
+    if (env->seedFrac > 0.0F || pool_size <= 0 || pool_rows == nullptr || pool_lines == nullptr
+        || pool_prev_piece == nullptr) {
+      return -1;
+    }
+    if (pool_das_opt != nullptr && !isDasQtMode(env->inputMode)) {
+      return -1;
+    }
+    std::vector<StartPoolEntry> nextPool(static_cast<size_t>(pool_size));
+    for (int i = 0; i < pool_size; ++i) {
+      const uint16_t *r = pool_rows + static_cast<size_t>(i) * das::BOARD_ROWS;
+      const int32_t ln = pool_lines[i];
+      const uint8_t pp = pool_prev_piece[i];
+      const uint8_t d = (pool_das_opt != nullptr) ? pool_das_opt[i] : 0xFFU;
+      if (ln < 0 || (env->useLineCap ? (ln >= env->maxLines) : (ln != 0))
+          || (pp >= das::NUM_PIECES && pp != 0xFFU)
+          || (pool_das_opt != nullptr && static_cast<int>(d) > das::DAS_MAX_CHARGE)
+          || !isValidBoardRows(r)) {
+        return -1;
+      }
+      auto &e = nextPool[static_cast<size_t>(i)];
+      std::memcpy(e.rows, r, das::BOARD_ROWS * sizeof(uint16_t));
+      e.lines = ln;
+      e.prevPiece = pp;
+      e.das = d;
+    }
+    env->startPool = std::move(nextPool);
+    env->poolFrac = pool_frac;
+    return 0;
+  } catch (...) {
+    return -1;
+  }
+}
+
+inline int resetFromBoardsImpl(void *handle, int num_games, uint64_t seed, const uint16_t *in_rows,
+                               const int32_t *in_lines, const int32_t *in_level,
+                               const uint8_t *in_prev_piece, const uint8_t *in_das_opt,
+                               EpisodeSummary *out_immediate_summaries) noexcept {
+  if (handle == nullptr || in_rows == nullptr || in_lines == nullptr || in_level == nullptr
+      || in_prev_piece == nullptr || out_immediate_summaries == nullptr) {
+    return -1;
+  }
+  try {
+    auto *env = static_cast<SelfPlayEnv *>(handle);
+    if (num_games != env->numGames) {
+      return -1;
+    }
+    if (in_das_opt != nullptr && !isDasQtMode(env->inputMode)) {
+      return -1;
+    }
+    // Validate all inputs before mutating env state.
+    for (int g = 0; g < num_games; ++g) {
+      const uint16_t *r = in_rows + static_cast<size_t>(g) * das::BOARD_ROWS;
+      const int32_t ln = in_lines[g];
+      const int32_t lv = in_level[g];
+      const uint8_t pp = in_prev_piece[g];
+      if (ln < 0 || (env->useLineCap && ln >= env->maxLines)
+          || lv != levelForLines(env->startLevel, env->fixedLevelMode, env->baseLines, ln)
+          || (pp >= das::NUM_PIECES && pp != 0xFFU)
+          || (in_das_opt != nullptr && static_cast<int>(in_das_opt[g]) > das::DAS_MAX_CHARGE)
+          || !isValidBoardRows(r)) {
+        return -1;
+      }
+    }
+
+    int numImmediateDone = 0;
+    for (int g = 0; g < num_games; ++g) {
+      env->seedGameRngs(g, seed);
+      auto &gs = env->games[static_cast<size_t>(g)];
+      gs.done = false;
+      gs.toppedOut = false;
+      gs.hitLineCap = false;
+      gs.score = 0;
+      gs.pieces = 0;
+      gs.singles = 0;
+      gs.doubles = 0;
+      gs.triples = 0;
+      gs.tetrises = 0;
+      gs.qtMoves = 0;
+      gs.lowDasMoves = 0;
+      gs.wallChargeMoves = 0;
+      gs.incomingDasSum = 0;
+      gs.dasCharge =
+          (in_das_opt != nullptr) ? static_cast<int>(in_das_opt[g]) : env->initDasCharge;
+      std::memset(gs.tetrisWellCol, 0, sizeof(gs.tetrisWellCol));
+      std::memset(gs.cleanWellCol, 0, sizeof(gs.cleanWellCol));
+      gs.cands.clear();
+
+      gs.board = das::Board20::fromRows(in_rows + static_cast<size_t>(g) * das::BOARD_ROWS);
+      gs.lines = in_lines[g];
+      gs.startLines = in_lines[g];
+      gs.level = in_level[g];
+      gs.wasSeeded = true;
+      gs.curPiece = (in_prev_piece[g] == 0xFFU)
+                        ? gs.rng.sampleOpeningPiece(das::RngMode::Nes)
+                        : gs.rng.sampleNextPiece(das::RngMode::Nes, static_cast<int>(in_prev_piece[g]));
+      if (!hasAnyLegalMoveForMode(gs.board, gs.curPiece, das::getGravity20(gs.level), gs.dasCharge,
+                                  env->inputMode)) {
+        gs.done = true;
+        gs.toppedOut = true;
+        EpisodeSummary &sum = out_immediate_summaries[numImmediateDone++];
+        sum.gameIdx = g;
+        sum.score = 0;
+        sum.lines = gs.lines;
+        sum.pieces = 0;
+        sum.singles = 0;
+        sum.doubles = 0;
+        sum.triples = 0;
+        sum.tetrises = 0;
+        sum.startLines = gs.startLines;
+        sum.toppedOut = 1U;
+        sum.hitLineCap = 0U;
+        sum.wasSeeded = 1U;
+        sum.nextPiece = static_cast<uint8_t>(gs.curPiece);
+        std::memset(sum.tetrisWellCol, 0, sizeof(sum.tetrisWellCol));
+        std::memset(sum.cleanWellCol, 0, sizeof(sum.cleanWellCol));
+      }
+    }
+    return numImmediateDone;
+  } catch (...) {
+    return -1;
+  }
+}
+
 } // namespace tr_pilot
 
 extern "C" {
@@ -1218,129 +1372,38 @@ int tr_env_set_scaffold(void *handle, float seed_frac, int target_well,
 
 int tr_env_set_start_pool(void *handle, float pool_frac, int pool_size, const uint16_t *pool_rows,
                           const int32_t *pool_lines, const uint8_t *pool_prev_piece) noexcept {
-  if (handle == nullptr || !std::isfinite(pool_frac) || pool_frac < 0.0F || pool_frac > 1.0F
-      || pool_size < 0) {
+  return tr_pilot::setStartPoolImpl(handle, pool_frac, pool_size, pool_rows, pool_lines,
+                                    pool_prev_piece, nullptr);
+}
+
+int tr_env_set_start_pool_das(void *handle, float pool_frac, int pool_size,
+                              const uint16_t *pool_rows, const int32_t *pool_lines,
+                              const uint8_t *pool_prev_piece, const uint8_t *pool_das) noexcept {
+  if (pool_frac > 0.0F && pool_das == nullptr) {
     return -1;
   }
-  try {
-    auto *env = static_cast<tr_pilot::SelfPlayEnv *>(handle);
-    if (pool_frac == 0.0F) {
-      if (pool_size != 0 || pool_rows != nullptr || pool_lines != nullptr
-          || pool_prev_piece != nullptr) {
-        return -1;
-      }
-      env->poolFrac = 0.0F;
-      std::vector<tr_pilot::StartPoolEntry>().swap(env->startPool);
-      return 0;
-    }
-    if (env->seedFrac > 0.0F || pool_size <= 0 || pool_rows == nullptr || pool_lines == nullptr
-        || pool_prev_piece == nullptr) {
-      return -1;
-    }
-    std::vector<tr_pilot::StartPoolEntry> nextPool(static_cast<size_t>(pool_size));
-    for (int i = 0; i < pool_size; ++i) {
-      const uint16_t *r = pool_rows + static_cast<size_t>(i) * das::BOARD_ROWS;
-      const int32_t ln = pool_lines[i];
-      const uint8_t pp = pool_prev_piece[i];
-      if (ln < 0 || (env->useLineCap && ln >= env->maxLines)
-          || (pp >= das::NUM_PIECES && pp != 0xFFU) || !tr_pilot::isValidBoardRows(r)) {
-        return -1;
-      }
-      auto &e = nextPool[static_cast<size_t>(i)];
-      std::memcpy(e.rows, r, das::BOARD_ROWS * sizeof(uint16_t));
-      e.lines = ln;
-      e.prevPiece = pp;
-    }
-    env->startPool = std::move(nextPool);
-    env->poolFrac = pool_frac;
-    return 0;
-  } catch (...) {
-    return -1;
-  }
+  return tr_pilot::setStartPoolImpl(handle, pool_frac, pool_size, pool_rows, pool_lines,
+                                    pool_prev_piece, pool_das);
 }
 
 int tr_env_reset_from_boards(void *handle, int num_games, uint64_t seed, const uint16_t *in_rows,
                              const int32_t *in_lines, const int32_t *in_level,
                              const uint8_t *in_prev_piece,
                              tr_pilot::EpisodeSummary *out_immediate_summaries) noexcept {
-  if (handle == nullptr || in_rows == nullptr || in_lines == nullptr || in_level == nullptr
-      || in_prev_piece == nullptr || out_immediate_summaries == nullptr) {
+  return tr_pilot::resetFromBoardsImpl(handle, num_games, seed, in_rows, in_lines, in_level,
+                                       in_prev_piece, nullptr, out_immediate_summaries);
+}
+
+int tr_env_reset_from_boards_das(void *handle, int num_games, uint64_t seed,
+                                 const uint16_t *in_rows, const int32_t *in_lines,
+                                 const int32_t *in_level, const uint8_t *in_prev_piece,
+                                 const uint8_t *in_das,
+                                 tr_pilot::EpisodeSummary *out_immediate_summaries) noexcept {
+  if (in_das == nullptr) {
     return -1;
   }
-  try {
-    auto *env = static_cast<tr_pilot::SelfPlayEnv *>(handle);
-    if (num_games != env->numGames) {
-      return -1;
-    }
-    // Validate all inputs before mutating env state.
-    for (int g = 0; g < num_games; ++g) {
-      const uint16_t *r = in_rows + static_cast<size_t>(g) * das::BOARD_ROWS;
-      const int32_t ln = in_lines[g];
-      const int32_t lv = in_level[g];
-      const uint8_t pp = in_prev_piece[g];
-      if (ln < 0 || (env->useLineCap && ln >= env->maxLines)
-          || lv != tr_pilot::levelForLines(env->startLevel, env->fixedLevelMode, env->baseLines, ln)
-          || (pp >= das::NUM_PIECES && pp != 0xFFU) || !tr_pilot::isValidBoardRows(r)) {
-        return -1;
-      }
-    }
-
-    int numImmediateDone = 0;
-    for (int g = 0; g < num_games; ++g) {
-      env->seedGameRngs(g, seed);
-      auto &gs = env->games[static_cast<size_t>(g)];
-      gs.done = false;
-      gs.toppedOut = false;
-      gs.hitLineCap = false;
-      gs.score = 0;
-      gs.pieces = 0;
-      gs.singles = 0;
-      gs.doubles = 0;
-      gs.triples = 0;
-      gs.tetrises = 0;
-      gs.qtMoves = 0;
-      gs.lowDasMoves = 0;
-      gs.wallChargeMoves = 0;
-      gs.incomingDasSum = 0;
-      gs.dasCharge = env->initDasCharge;
-      std::memset(gs.tetrisWellCol, 0, sizeof(gs.tetrisWellCol));
-      std::memset(gs.cleanWellCol, 0, sizeof(gs.cleanWellCol));
-      gs.cands.clear();
-
-      gs.board = das::Board20::fromRows(in_rows + static_cast<size_t>(g) * das::BOARD_ROWS);
-      gs.lines = in_lines[g];
-      gs.startLines = in_lines[g];
-      gs.level = in_level[g];
-      gs.wasSeeded = true;
-      gs.curPiece = (in_prev_piece[g] == 0xFFU)
-                        ? gs.rng.sampleOpeningPiece(das::RngMode::Nes)
-                        : gs.rng.sampleNextPiece(das::RngMode::Nes, static_cast<int>(in_prev_piece[g]));
-      if (!tr_pilot::hasAnyLegalMoveForMode(gs.board, gs.curPiece, das::getGravity20(gs.level),
-                                            gs.dasCharge, env->inputMode)) {
-        gs.done = true;
-        gs.toppedOut = true;
-        tr_pilot::EpisodeSummary &sum = out_immediate_summaries[numImmediateDone++];
-        sum.gameIdx = g;
-        sum.score = 0;
-        sum.lines = gs.lines;
-        sum.pieces = 0;
-        sum.singles = 0;
-        sum.doubles = 0;
-        sum.triples = 0;
-        sum.tetrises = 0;
-        sum.startLines = gs.startLines;
-        sum.toppedOut = 1U;
-        sum.hitLineCap = 0U;
-        sum.wasSeeded = 1U;
-        sum.nextPiece = static_cast<uint8_t>(gs.curPiece);
-        std::memset(sum.tetrisWellCol, 0, sizeof(sum.tetrisWellCol));
-        std::memset(sum.cleanWellCol, 0, sizeof(sum.cleanWellCol));
-      }
-    }
-    return numImmediateDone;
-  } catch (...) {
-    return -1;
-  }
+  return tr_pilot::resetFromBoardsImpl(handle, num_games, seed, in_rows, in_lines, in_level,
+                                       in_prev_piece, in_das, out_immediate_summaries);
 }
 
 int tr_env_set_seed_well_range(void *handle, int min_col, int max_col) noexcept {

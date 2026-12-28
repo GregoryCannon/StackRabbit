@@ -289,7 +289,76 @@ def test_inspector_engine_das_qt_endpoints() -> None:
             assert "das" in sd and 0 <= int(sd["das"]) <= 16
 
 
+def test_inspector_l26_base200_das_qt_seam() -> None:
+    device = torch.device("cpu")
+    l26_unit = tp.score_unit_for_level(26)
+
+    with tempfile.TemporaryDirectory() as td:
+        seam_p = Path(td) / "l29_seam.pt"
+        l26_p = Path(td) / "l26_seam.pt"
+        torch.manual_seed(2629)
+        m29 = tp.build_tabula_rasa_model(
+            "rc_s", 0, 128, start_level=29, fixed_level=True, value_mode="next_piece",
+            stationary=True, hl_v_min=-1.5, hl_v_max=10.0, use_das_globals=True,
+        )
+        with torch.no_grad():
+            m29.head.base_logits.weight.normal_(0.0, 0.25)
+            m29.head.base_logits.bias[40:80].fill_(2.0)
+            m29.head.delta_logits.weight.normal_(0.0, 0.15)
+        torch.save(
+            {
+                "model_size": "rc_s", "value_mode": "next_piece", "input_speed": "das_qt",
+                "use_das_globals": True, "global_dim": tp.DAS_GLOBAL_DIM,
+                "start_level": 29, "fixed_level": True, "base_lines": 0, "max_lines": 0,
+                "num_bins": 128, "stationary": True, "v_min": -1.5, "v_max": 10.0,
+                "ema_state_dict": m29.state_dict(),
+            },
+            seam_p,
+        )
+        seam_max_teq = 10.0 * (36000.0 / l26_unit)
+        m26 = tp.build_tabula_rasa_model(
+            "rc_s", 30, 160, start_level=26, fixed_level=False, base_lines=200,
+            value_mode="next_piece", seam_max_teq=seam_max_teq, use_das_globals=True,
+        )
+        torch.save(
+            {
+                "model_size": "rc_s", "value_mode": "next_piece", "input_speed": "das_qt",
+                "use_das_globals": True, "global_dim": tp.DAS_GLOBAL_DIM,
+                "start_level": 26, "fixed_level": False, "base_lines": 200, "max_lines": 30,
+                "num_bins": 160, "stationary": False, "seam_ckpt": str(seam_p),
+                "ema_state_dict": m26.state_dict(),
+            },
+            l26_p,
+        )
+        engine = insp.NnInspectorEngine(
+            [("l26_seam", "L26 Seam", "l26", l26_p)],
+            device=device,
+            max_batch=64,
+        )
+        lm26 = engine.get_model("l26_seam")
+        assert lm26.seam_eval is not None and lm26.base_lines == 200 and lm26.use_das_globals is True
+
+        rows = np.zeros(tp.BOARD_ROWS, dtype=np.uint16)
+        rows[16:20] = np.uint16(0x3FF ^ (1 << (9 - 2)))
+        b200 = insp.format_board_200(rows)
+        # At local_lines=29 (line 229, level 28), dropping vertical I into c2 crosses to 233 at L29 score 36,000
+        mv_raw = engine.list_moves(rows, 0, 29, 28, 30, False, 200, input_speed="das_qt", stationary=False, das=16)
+        assert np.any((mv_raw["next_lines"] == 33) & (mv_raw["next_level"] == 29) & (mv_raw["reward"] == 36000.0))
+        mv1 = engine.handle_moves(
+            {"board": b200, "piece": "0", "lines": "29", "level": "28", "das": "16", "searchMode": "1ply", "model": "l26_seam"}
+        )
+        mv2 = engine.handle_moves(
+            {"board": b200, "piece": "0", "lines": "29", "level": "28", "das": "16", "searchMode": "2ply_k5", "model": "l26_seam"}
+        )
+        assert mv1["isDasQt"] is True and len(mv1["moves"]) > 0
+        # Cap-crossing Tetris move (linesCleared==4) must include non-zero seam payout above raw 36000/32400
+        tet_moves = [m for m in mv1["moves"] if int(m["linesCleared"]) == 4]
+        assert len(tet_moves) > 0 and float(tet_moves[0]["nnQ1"]) > (36000.0 / l26_unit) + 0.1
+        assert mv2["usedPly2"] is True and any(m["searchQ"] is not None for m in mv2["moves"])
+
+
 if __name__ == "__main__":
     test_inspector_moves_das_parity_and_validation()
     test_inspector_engine_das_qt_endpoints()
+    test_inspector_l26_base200_das_qt_seam()
     print("test_inspector_das_qt PASSED")

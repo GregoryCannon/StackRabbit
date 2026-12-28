@@ -91,6 +91,24 @@ DEFAULT_MODELS: list[tuple[str, str, str, Path]] = [
         "L29 rc_s",
         REPO_ROOT / "experimental/tabula_rasa_pilot/runs/l29_dasqt_rc_s_polish48k/free/latest.pt",
     ),
+    (
+        "l26_29_seam_aware",
+        "L26->29 Seam-Aware (12k)",
+        "L26->29 Seam",
+        REPO_ROOT / "experimental/tabula_rasa_pilot/runs/l26_29_seam_aware/free/latest.pt",
+    ),
+    (
+        "l26_29_myopic_ctrl",
+        "L26->28 Myopic Control (12k)",
+        "L26->28 Myopic",
+        REPO_ROOT / "experimental/tabula_rasa_pilot/runs/l26_29_myopic_ctrl/free/latest.pt",
+    ),
+    (
+        "l29_dasqt_rc_s_seam_xgrav",
+        "L29 DAS+QT Seam Oracle (xgrav)",
+        "L29 xgrav",
+        REPO_ROOT / "experimental/tabula_rasa_pilot/runs/l29_dasqt_rc_s_seam_xgrav/free/latest.pt",
+    ),
 ]
 
 VALID_SEARCH_MODES = ("1ply", "2ply_k5", "2ply_full", "3ply_sel_k2")
@@ -295,6 +313,7 @@ class LoadedModel:
     value_mode: str
     score_unit: float
     opt_steps: int
+    seam_loaded_model: "LoadedModel | None" = None
 
     def to_meta_dict(self) -> dict[str, Any]:
         return {
@@ -373,13 +392,19 @@ def load_checkpoint_model(
     seam_max_teq = 0.0
     seam_ckpt_str = str(ckpt.get("seam_ckpt") or "").strip()
     if seam_ckpt_str:
-        if use_das_globals:
-            raise ValueError(f"Checkpoint {ckpt_path} combines input_speed='das_qt' with seam_ckpt")
         seam_fe = fe if fe is not None else tp.BoardFeatureExtractor().to(device)
         seam_eval = tp.SeamPayoutEvaluator(
             Path(seam_ckpt_str), seam_fe, device, max_batch=max_batch, use_bf16=False
         )
-        seam_eval.validate_caller_max_lines(max_lines)
+        seam_eval.validate_caller_regime(
+            start_level,
+            fixed_level,
+            base_lines,
+            max_lines,
+            caller_input_speed=input_speed,
+            caller_use_das=use_das_globals,
+            caller_name=str(ckpt_path),
+        )
         seam_max_teq = seam_eval.seam_max_teq_in_units(score_unit)
 
     model = tp.build_tabula_rasa_model(
@@ -403,6 +428,31 @@ def load_checkpoint_model(
     model.load_state_dict(sd, strict=True)
     model.to(device)
     model.eval()
+    seam_loaded_model: LoadedModel | None = None
+    if seam_eval is not None and seam_eval.stationary:
+        seam_loaded_model = LoadedModel(
+            model_id=f"{model_id}__seam",
+            label=f"{label} -> L{seam_eval.start_level} Seam",
+            short_label=f"{short_label}->L{seam_eval.start_level}",
+            path=seam_eval.ckpt_path,
+            model=seam_eval.model,
+            model_size=seam_eval.model_size,
+            params=int(tp.count_params(seam_eval.model)),
+            target_well=-1,
+            max_lines=0,
+            start_level=seam_eval.start_level,
+            fixed_level=True,
+            base_lines=0,
+            rem_horizon=0,
+            seam_eval=None,
+            input_speed=seam_eval.input_speed,
+            use_das_globals=seam_eval.use_das_globals,
+            stationary=True,
+            value_mode=seam_eval.value_mode,
+            score_unit=seam_eval.score_unit,
+            opt_steps=0,
+        )
+
     return LoadedModel(
         model_id=model_id,
         label=label,
@@ -424,6 +474,7 @@ def load_checkpoint_model(
         value_mode=value_mode,
         score_unit=score_unit,
         opt_steps=opt_steps,
+        seam_loaded_model=seam_loaded_model,
     )
 
 
@@ -815,6 +866,14 @@ class NnInspectorEngine:
             },
         }
 
+    @staticmethod
+    def _resolve_active_model(lm: LoadedModel, lines: int, level: int) -> tuple[LoadedModel, int, int]:
+        """Seamlessly hands off to stationary seam_eval once lines >= max_lines."""
+        if (not lm.stationary) and lm.seam_loaded_model is not None and lines >= lm.max_lines:
+            slm = lm.seam_loaded_model
+            return slm, 0, slm.start_level
+        return lm, lines, level
+
     def handle_state_info(self, params: dict[str, str]) -> dict[str, Any]:
         rows = parse_board_200(params.get("board", "empty"))
         lines = max(0, int(params.get("lines", "0")))
@@ -825,16 +884,21 @@ class NnInspectorEngine:
         compare_id = params.get("compareModel")
 
         with self.lock:
-            lm_a = self.get_model(model_id)
-            lm_b = self.get_compare_model(compare_id)
+            lm_a_raw = self.get_model(model_id)
+            lm_b_raw = self.get_compare_model(compare_id)
+            lm_a, eff_lines_a, eff_level_a = self._resolve_active_model(lm_a_raw, lines, level)
+            lm_b = None
+            eff_lines_b, eff_level_b = lines, level
+            if lm_b_raw is not None:
+                lm_b, eff_lines_b, eff_level_b = self._resolve_active_model(lm_b_raw, lines, level)
             max_h, holes = self.board_stats(rows)
-            v_a = self.eval_board_all7(lm_a, rows, lines, level, das=das)
+            v_a = self.eval_board_all7(lm_a, rows, eff_lines_a, eff_level_a, das=das)
             exp_a = float(np.dot(tp.NES_TRANSITION_PROB[piece], v_a))
             v_b_list: list[float] | None = None
             exp_b: float | None = None
             exp_diff: float | None = None
             if lm_b is not None:
-                v_b = self.eval_board_all7(lm_b, rows, lines, level, das=das)
+                v_b = self.eval_board_all7(lm_b, rows, eff_lines_b, eff_level_b, das=das)
                 v_b_list = [float(x) for x in v_b]
                 exp_b = float(np.dot(tp.NES_TRANSITION_PROB[piece], v_b))
                 exp_diff = exp_a - exp_b
@@ -847,9 +911,9 @@ class NnInspectorEngine:
             "isDasQt": lm_a.use_das_globals,
             "das": das,
             "activeRegime": (
-                f"L{level} {lm_a.input_speed} Uncapped NNB ({lm_a.short_label})"
+                f"L{eff_level_a} {lm_a.input_speed} Uncapped NNB ({lm_a.short_label})"
                 if lm_a.stationary
-                else f"L{level} {lm_a.max_lines}L NNB ({lm_a.short_label})"
+                else f"L{eff_level_a} {lm_a.max_lines}L NNB ({lm_a.short_label})"
             ),
             "modelId": lm_a.model_id,
             "modelShortLabel": lm_a.short_label,
@@ -886,14 +950,19 @@ class NnInspectorEngine:
         compare_id = params.get("compareModel")
 
         with self.lock:
-            lm_a = self.get_model(model_id)
-            lm_b = None if fast else self.get_compare_model(compare_id)
+            lm_a_raw = self.get_model(model_id)
+            lm_b_raw = None if fast else self.get_compare_model(compare_id)
+            lm_a, eff_lines_a, eff_level_a = self._resolve_active_model(lm_a_raw, lines, level)
+            lm_b = None
+            eff_lines_b, eff_level_b = lines, level
+            if lm_b_raw is not None:
+                lm_b, eff_lines_b, eff_level_b = self._resolve_active_model(lm_b_raw, lines, level)
             max_h, holes = self.board_stats(rows)
             mv = self.list_moves(
                 rows,
                 piece,
-                lines,
-                level,
+                eff_lines_a,
+                eff_level_a,
                 lm_a.max_lines,
                 lm_a.fixed_level,
                 lm_a.base_lines,
@@ -915,19 +984,23 @@ class NnInspectorEngine:
                     lm_b.base_lines,
                     lm_b.input_speed,
                     lm_b.stationary,
+                    eff_lines_b,
+                    eff_level_b,
                 ) != (
                     lm_a.max_lines,
                     lm_a.fixed_level,
                     lm_a.base_lines,
                     lm_a.input_speed,
                     lm_a.stationary,
+                    eff_lines_a,
+                    eff_level_a,
                 ):
-                    if lm_b.stationary or lines < lm_b.max_lines:
+                    if lm_b.stationary or eff_lines_b < lm_b.max_lines:
                         mv_b = self.list_moves(
                             rows,
                             piece,
-                            lines,
-                            level,
+                            eff_lines_b,
+                            eff_level_b,
                             lm_b.max_lines,
                             lm_b.fixed_level,
                             lm_b.base_lines,

@@ -1381,11 +1381,17 @@ def test_das_qt_l29_validation_and_end_to_end_smoke() -> None:
             raise AssertionError(f"Expected ValueError for {bad_patch}")
         except ValueError:
             pass
+    # Stationary + --seam-ckpt remains rejected; das_qt + --seam-ckpt is now valid (with finite horizon)
     try:
         ma.validate_multi_args(
-            parser.parse_args(["--input-speed", "das_qt", "--max-lines", "130", "--seam-ckpt", "dummy.pt"])
+            parser.parse_args(
+                [
+                    "--input-speed", "das_qt", "--start-level", "29", "--fixed-level", "--stationary",
+                    "--hl-v-min", "-1.5", "--hl-v-max", "10.0", "--seam-ckpt", "dummy.pt",
+                ]
+            )
         )
-        raise AssertionError("Expected ValueError combining --input-speed das_qt with --seam-ckpt")
+        raise AssertionError("Expected ValueError combining --stationary with --seam-ckpt")
     except ValueError:
         pass
     a_12hz = parser.parse_args(
@@ -1455,6 +1461,110 @@ def test_das_qt_l29_validation_and_end_to_end_smoke() -> None:
         assert (suite_dir / "final_shootout.json").is_file()
 
 
+def test_l26_29_das_qt_seam_and_stationary_start_pool_smoke() -> None:
+    """End-to-end smoke: stationary L29 DAS+QT with DAS start pool -> L26 base_lines=200 seam run."""
+    import subprocess
+    with tempfile.TemporaryDirectory() as td:
+        td_p = Path(td)
+        pool29_p = td_p / "l29_pool.npz"
+        rows = np.zeros((8, tp.BOARD_ROWS), dtype=np.uint16)
+        rows[2:, 18:20] = np.uint16(0x3FF ^ (1 << (9 - 2)))
+        np.savez(
+            pool29_p,
+            rows=rows,
+            lines=np.zeros(8, dtype=np.int32),
+            prev_piece=np.array([0, 1, 2, 3, 4, 5, 6, 255], dtype=np.uint8),
+            das=np.array([0, 10, 16, 0, 10, 16, 15, 16], dtype=np.uint8),
+        )
+        # 1) Stationary L29 DAS+QT run using --start-pool-npz with custom das column
+        cmd_l29 = [
+            sys.executable,
+            str(Path(__file__).resolve().parent / "run_multi_arm.py"),
+            "--suite-name", "smoke_l29_pool",
+            "--out-dir", td,
+            "--arms", "free:-1",
+            "--model-size", "rc_s",
+            "--value-mode", "next_piece",
+            "--input-speed", "das_qt",
+            "--start-level", "29",
+            "--fixed-level",
+            "--stationary",
+            "--hl-v-min", "-1.5",
+            "--hl-v-max", "10.0",
+            "--num-bins", "128",
+            "--start-pool-npz", str(pool29_p),
+            "--start-pool-frac", "0.50",
+            "--num-games", "16",
+            "--max-pieces", "80",
+            "--eval-max-pieces", "80",
+            "--scaffold-opt-steps", "0",
+            "--max-opt-steps", "3",
+            "--eval-every-opt", "3",
+            "--eval-games", "4",
+            "--final-eval-games", "4",
+            "--replay-capacity", "512",
+            "--min-replay", "32",
+            "--batch-size", "32",
+            "--ema-flush-min", "32",
+            "--replay-ratio", "4.0",
+            "--seed", "29001",
+            "--skip-final-shootout",
+        ]
+        subprocess.run(cmd_l29, check=True)
+        seam_ckpt = td_p / "smoke_l29_pool" / "free" / "latest.pt"
+        assert seam_ckpt.is_file()
+
+        # 2) L26 base_lines=200 max_lines=30 DAS+QT run attached to the stationary L29 seam_ckpt
+        pool26_p = td_p / "l26_pool.npz"
+        np.savez(
+            pool26_p,
+            rows=rows,
+            lines=np.array([0, 0, 8, 12, 18, 22, 26, 28], dtype=np.int32),
+            prev_piece=np.array([0, 1, 2, 3, 4, 5, 6, 255], dtype=np.uint8),
+            das=np.array([16, 10, 0, 16, 10, 16, 15, 0], dtype=np.uint8),
+        )
+        cmd_l26 = [
+            sys.executable,
+            str(Path(__file__).resolve().parent / "run_multi_arm.py"),
+            "--suite-name", "smoke_l26_seam",
+            "--out-dir", td,
+            "--arms", "free:-1",
+            "--model-size", "rc_s",
+            "--value-mode", "next_piece",
+            "--input-speed", "das_qt",
+            "--start-level", "26",
+            "--no-fixed-level",
+            "--base-lines", "200",
+            "--max-lines", "30",
+            "--num-bins", "160",
+            "--seam-ckpt", str(seam_ckpt),
+            "--start-pool-npz", str(pool26_p),
+            "--start-pool-frac", "0.60",
+            "--num-games", "16",
+            "--max-pieces", "100",
+            "--eval-max-pieces", "100",
+            "--scaffold-opt-steps", "0",
+            "--max-opt-steps", "3",
+            "--eval-every-opt", "3",
+            "--eval-games", "4",
+            "--final-eval-games", "4",
+            "--replay-capacity", "512",
+            "--min-replay", "32",
+            "--batch-size", "32",
+            "--ema-flush-min", "32",
+            "--replay-ratio", "4.0",
+            "--seed", "26001",
+        ]
+        subprocess.run(cmd_l26, check=True)
+        l26_dir = td_p / "smoke_l26_seam"
+        ck26 = torch.load(l26_dir / "free" / "latest.pt", map_location="cpu", weights_only=False)
+        assert ck26["start_level"] == 26 and ck26["base_lines"] == 200 and ck26["max_lines"] == 30
+        assert ck26["fixed_level"] is False and ck26["input_speed"] == "das_qt"
+        assert Path(ck26["seam_ckpt"]).resolve() == seam_ckpt.resolve()
+        assert "mean_full_proxy" in ck26["eval_ema"]
+        assert (l26_dir / "final_shootout.json").is_file()
+
+
 if __name__ == "__main__":
     test_parse_arms_validation_and_lr_schedule()
     test_overwrite_protection()
@@ -1465,4 +1575,5 @@ if __name__ == "__main__":
     test_stationary_12hz_l29_inputs_validation_and_smoke()
     test_phase2_seed_frac_and_seed_well_range()
     test_das_qt_l29_validation_and_end_to_end_smoke()
+    test_l26_29_das_qt_seam_and_stationary_start_pool_smoke()
     print("test_multi_arm PASSED")

@@ -382,7 +382,15 @@ def harvest_2ply_7head(
     if pf == 0.0 and start_pool_data is not None:
         raise ValueError("start_pool_data must be None when start_pool_frac == 0")
     if seam_eval is not None:
-        seam_eval.validate_caller_max_lines(max_lines)
+        seam_eval.validate_caller_regime(
+            start_level,
+            bool(fixed_level),
+            int(base_lines),
+            max_lines,
+            caller_input_speed="10hz",
+            caller_use_das=False,
+            caller_name="harvest_dataset",
+        )
     eff_rem_horizon = tp.resolve_rem_horizon(max_lines, rem_horizon)
     score_unit = tp.score_unit_for_level(start_level)
     v_max = float(model.head.v_max)
@@ -1283,7 +1291,15 @@ def main() -> None:
         seam_eval = tp.SeamPayoutEvaluator(
             seam_p, fe, device, max_batch=args.max_infer_batch, use_bf16=bool(args.bf16)
         )
-        seam_eval.validate_caller_max_lines(args.max_lines)
+        seam_eval.validate_caller_regime(
+            args.start_level,
+            bool(args.fixed_level),
+            int(args.base_lines),
+            args.max_lines,
+            caller_input_speed="10hz",
+            caller_use_das=False,
+            caller_name="harvest_2ply_7head",
+        )
         seam_max_teq = seam_eval.seam_max_teq_in_units(tp.score_unit_for_level(args.start_level))
     eff_rem_horizon = tp.resolve_rem_horizon(args.max_lines, int(args.rem_horizon))
 

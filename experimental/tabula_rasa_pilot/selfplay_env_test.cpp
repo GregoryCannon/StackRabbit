@@ -1651,6 +1651,132 @@ void testDasQtMoveGenParityAndPropagation() {
   }
 }
 
+void testLevel26BaseLines200AndStartPoolDas() {
+  // 1) Level 26 + base_lines=200 validation and authentic NES progression (200..233).
+  CHECK(tr_pilot::isSupportedStartLevel(26));
+  CHECK(tr_pilot::isValidBaseLines(26, false, 200));
+  CHECK(!tr_pilot::isValidBaseLines(26, false, 0));
+  CHECK(!tr_pilot::isValidBaseLines(26, false, 130));
+  CHECK(tr_pilot::isValidBaseLines(26, true, 0));
+  CHECK(!tr_pilot::isValidBaseLines(26, true, 200));
+  CHECK(tr_pilot::levelForLines(26, false, 200, 0) == 26);
+  CHECK(tr_pilot::levelForLines(26, false, 200, 9) == 26);
+  CHECK(tr_pilot::levelForLines(26, false, 200, 10) == 27);
+  CHECK(tr_pilot::levelForLines(26, false, 200, 19) == 27);
+  CHECK(tr_pilot::levelForLines(26, false, 200, 20) == 28);
+  CHECK(tr_pilot::levelForLines(26, false, 200, 29) == 28);
+  CHECK(tr_pilot::levelForLines(26, false, 200, 30) == 29);
+  CHECK(tr_pilot::levelForLines(26, false, 200, 33) == 29);
+
+  // Reject invalid (startLevel=26, fixed=0, baseLines=0)
+  CHECK(tr_env_create_v3(2, 30, 200, 26, 0, 0, 0.0F, 5, -1, 1.0F,
+                         static_cast<int>(tr_pilot::PilotInputMode::DasQt), 1, 1ULL)
+        == nullptr);
+
+  // 2) Authentic 229 -> 233 crossing Tetris at Level 29 score (36,000) under DasQt
+  void *env26 = tr_env_create_v3(1, 30, 200, 26, 0, 200, 0.0F, 5, -1, 1.0F,
+                                 static_cast<int>(tr_pilot::PilotInputMode::DasQt), 1, 2629ULL);
+  CHECK(env26 != nullptr);
+  uint16_t wellRows[das::BOARD_ROWS] = {};
+  for (int r = 16; r < 20; ++r) {
+    wellRows[r] = static_cast<uint16_t>(das::FULL_ROW_MASK ^ (1U << (9 - 2))); // c2 H4 well
+  }
+  const int32_t inL = 29;
+  const int32_t inLv = 28;
+  const uint8_t inPrev = 1; // O -> force I piece after reset
+  const uint8_t inDas = 10;
+  tr_pilot::EpisodeSummary imm[1] = {};
+  CHECK(tr_env_reset_from_boards_das(env26, 1, 123ULL, wellRows, &inL, &inLv, &inPrev, &inDas, imm)
+        == 0);
+  uint8_t curDas[1] = {99};
+  CHECK(tr_env_get_das_charge(env26, 1, curDas) == 0 && curDas[0] == 10);
+  // Set curPiece directly to I (0) to verify exact 229 -> 233 Tetris crossing at L29 score = 36,000.
+  static_cast<tr_pilot::SelfPlayEnv *>(env26)->games[0].curPiece = 0;
+  int32_t offs[2] = {};
+  uint16_t outRows[das::MAX_PLACEMENTS * das::BOARD_ROWS] = {};
+  uint8_t outPiece[das::MAX_PLACEMENTS] = {}, outTerm[das::MAX_PLACEMENTS] = {},
+          outHit[das::MAX_PLACEMENTS] = {}, outDas[das::MAX_PLACEMENTS] = {},
+          outFlags[das::MAX_PLACEMENTS] = {};
+  int32_t outLines[das::MAX_PLACEMENTS] = {}, outLevel[das::MAX_PLACEMENTS] = {};
+  float outRew[das::MAX_PLACEMENTS] = {};
+  const int tot = tr_env_expand_das(env26, das::MAX_PLACEMENTS, offs, outRows, outPiece, outLines,
+                                    outLevel, outRew, outTerm, outHit, outDas, outFlags);
+  CHECK(tot > 0);
+  bool foundCrossingTetris = false;
+  for (int i = 0; i < tot; ++i) {
+    if (outLines[i] == 33) {
+      CHECK(outLevel[i] == 29);
+      CHECK(std::fabs(outRew[i] - 36000.0F) < 1e-3F);
+      CHECK(outHit[i] == 1U && outTerm[i] == 1U);
+      foundCrossingTetris = true;
+    }
+  }
+  CHECK(foundCrossingTetris);
+  // Reject invalid das=17 and nullptr in_das in reset_from_boards_das
+  const uint8_t badDas = 17;
+  CHECK(tr_env_reset_from_boards_das(env26, 1, 123ULL, wellRows, &inL, &inLv, &inPrev, &badDas, imm)
+        == -1);
+  CHECK(tr_env_reset_from_boards_das(env26, 1, 123ULL, wellRows, &inL, &inLv, &inPrev, nullptr, imm)
+        == -1);
+
+  // 3) StartPoolEntry custom das in finite-horizon L26 (lines in 0..29) and stationary L29 (lines==0)
+  uint16_t poolRows[3 * das::BOARD_ROWS] = {};
+  int32_t poolLines26[3] = {0, 12, 24};
+  uint8_t poolPrev[3] = {0, 3, 0xFF};
+  uint8_t poolDas[3] = {0, 10, 16};
+  uint8_t badPoolDas[3] = {0, 17, 16};
+  CHECK(tr_env_set_start_pool_das(env26, 1.0F, 3, poolRows, poolLines26, poolPrev, badPoolDas) == -1);
+  CHECK(tr_env_set_start_pool_das(env26, 1.0F, 3, poolRows, poolLines26, poolPrev, nullptr) == -1);
+  CHECK(tr_env_set_start_pool_das(env26, 1.0F, 3, poolRows, poolLines26, poolPrev, poolDas) == 0);
+  CHECK(tr_env_reset_all(env26, 2601ULL, 0) == 0);
+  CHECK(tr_env_get_das_charge(env26, 1, curDas) == 0
+        && (curDas[0] == 0 || curDas[0] == 10 || curDas[0] == 16));
+  tr_env_destroy(env26);
+
+  void *env29 = tr_env_create_v3(64, 0, 200, 29, 1, 0, 0.0F, 5, -1, 1.0F,
+                                 static_cast<int>(tr_pilot::PilotInputMode::DasQt), 0, 2900ULL);
+  CHECK(env29 != nullptr);
+  int32_t badStatLines[3] = {0, 1, 0};
+  int32_t okStatLines[3] = {0, 0, 0};
+  CHECK(tr_env_set_start_pool_das(env29, 1.0F, 3, poolRows, badStatLines, poolPrev, poolDas) == -1);
+  CHECK(tr_env_set_start_pool_das(env29, 1.0F, 3, poolRows, okStatLines, poolPrev, poolDas) == 0);
+  CHECK(tr_env_reset_all(env29, 2901ULL, 0) == 0);
+  uint8_t gotDas[64] = {};
+  CHECK(tr_env_get_das_charge(env29, 64, gotDas) == 0);
+  int cnt0 = 0, cnt10 = 0, cnt16 = 0;
+  for (int g = 0; g < 64; ++g) {
+    CHECK(gotDas[g] == 0 || gotDas[g] == 10 || gotDas[g] == 16);
+    if (gotDas[g] == 0) ++cnt0;
+    if (gotDas[g] == 10) ++cnt10;
+    if (gotDas[g] == 16) ++cnt16;
+  }
+  CHECK(cnt0 > 5 && cnt10 > 5 && cnt16 > 5);
+  // Clearing pool with non-null pool_das must fail; clearing with null succeeds
+  CHECK(tr_env_set_start_pool_das(env29, 0.0F, 0, nullptr, nullptr, nullptr, poolDas) == -1);
+  CHECK(tr_env_set_start_pool_das(env29, 0.0F, 0, nullptr, nullptr, nullptr, nullptr) == 0);
+  // Backwards-compatible tr_env_set_start_pool honors initDasCharge (default 16, or custom via tr_env_set_init_das)
+  CHECK(tr_env_set_init_das(env29, 10) == 0);
+  CHECK(tr_env_set_start_pool(env29, 1.0F, 3, poolRows, okStatLines, poolPrev) == 0);
+  CHECK(tr_env_reset_all(env29, 2902ULL, 0) == 0);
+  CHECK(tr_env_get_das_charge(env29, 64, gotDas) == 0);
+  for (int g = 0; g < 64; ++g) {
+    CHECK(gotDas[g] == 10);
+  }
+  tr_env_destroy(env29);
+
+  // Periodic env rejects pool_das != nullptr, pool_das == nullptr on _das, and in_das on _das
+  void *env10 = tr_env_create_v3(1, 30, 200, 26, 0, 200, 0.0F, 5, -1, 1.0F,
+                                 static_cast<int>(tr_pilot::PilotInputMode::Hz10), 1, 10ULL);
+  CHECK(env10 != nullptr);
+  CHECK(tr_env_set_start_pool_das(env10, 1.0F, 3, poolRows, poolLines26, poolPrev, poolDas) == -1);
+  CHECK(tr_env_set_start_pool_das(env10, 1.0F, 3, poolRows, poolLines26, poolPrev, nullptr) == -1);
+  CHECK(tr_env_reset_from_boards_das(env10, 1, 123ULL, wellRows, &inL, &inLv, &inPrev, &inDas, imm)
+        == -1);
+  CHECK(tr_env_reset_from_boards_das(env10, 1, 123ULL, wellRows, &inL, &inLv, &inPrev, nullptr, imm)
+        == -1);
+  tr_env_destroy(env10);
+}
+
 } // namespace
 
 int main() {
@@ -1667,6 +1793,7 @@ int main() {
   testHz12AndStationaryUncappedMode();
   testRandomSeedWellRangeMode();
   testDasQtMoveGenParityAndPropagation();
+  testLevel26BaseLines200AndStartPoolDas();
   if (gFailures != 0) {
     std::fprintf(stderr, "selfplay_env_test FAILED (%d failures)\n", gFailures);
     return 1;

@@ -1050,7 +1050,15 @@ def main(argv: list[str] | None = None) -> None:
             seam_eval = tp.SeamPayoutEvaluator(
                 seam_p, fe, device, max_batch=args.max_infer_batch, use_bf16=bool(args.bf16)
             )
-            seam_eval.validate_caller_max_lines(args.max_lines)
+            seam_eval.validate_caller_regime(
+                args.start_level,
+                bool(args.fixed_level),
+                int(args.base_lines),
+                args.max_lines,
+                caller_input_speed="10hz",
+                caller_use_das=False,
+                caller_name="harvest_ood_anchor",
+            )
             seam_max_teq = seam_eval.seam_max_teq_in_units(tp.score_unit_for_level(args.start_level))
         m_s, ck_s, sk_s = hu._load_validated_teacher(
             ck_p, expected_start_level=args.start_level, expected_max_lines=args.max_lines,
