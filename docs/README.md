@@ -14,6 +14,7 @@
 - [DAS_explainer.md](DAS_explainer.md) — Frame-exact NES DAS charge model and movement mechanics.
 - [engine_endpoints.md](engine_endpoints.md) — C++ engine pipe wire format, standalone HTTP server routes, and DAS search costs.
 - [tetristrainer_migration_handoff.md](tetristrainer_migration_handoff.md) — Migration handoff for TetrisTrainer covering the `leafValue_1` engine upgrade, search-parameter hard-fork, response schemas, and UX score-communication guidelines.
+- [rate_move_integration_guide.md](rate_move_integration_guide.md) — Integration guide for external clients migrating `RATE_MOVE` to the new pipe format, `leafValue_1` `(S, A)` response schema, real-time latency budgets, and accuracy grading.
 
 ### 20-Row Tablebase & Neural Network Operations
 - [project_overview.md](project_overview.md) — Current best models, training datasets, benchmark scores, and active priorities across NB, NNB, and 30 Hz regimes.

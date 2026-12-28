@@ -1918,6 +1918,93 @@ int tr_expand_boards_all7(int num_parents, const uint16_t *in_rows, const int32_
                                    out_level, out_reward, out_terminal, out_hit_cap);
 }
 
+// Expands a single specified piece per parent board (used by batched CRN rollouts).
+// Writes contiguous children with out_offsets of length (num_parents + 1).
+int tr_expand_boards_single_piece(int num_parents, const uint16_t *in_rows, const int32_t *in_lines,
+                                  const int32_t *in_level, const uint8_t *in_piece, int max_lines,
+                                  int start_level, int fixed_level, int base_lines,
+                                  int max_cands_out, int32_t *out_offsets, uint16_t *out_rows,
+                                  uint8_t *out_piece, int32_t *out_lines, int32_t *out_level,
+                                  float *out_reward, uint8_t *out_terminal,
+                                  uint8_t *out_hit_cap) noexcept {
+  if (num_parents < 0 || max_lines <= 0 || max_cands_out < 0 || out_offsets == nullptr
+      || !tr_pilot::isSupportedStartLevel(start_level)
+      || !tr_pilot::isValidBaseLines(start_level, fixed_level != 0, base_lines)) {
+    return -1;
+  }
+  if (num_parents == 0) {
+    out_offsets[0] = 0;
+    return 0;
+  }
+  if (in_rows == nullptr || in_lines == nullptr || in_level == nullptr || in_piece == nullptr
+      || out_rows == nullptr || out_piece == nullptr || out_lines == nullptr
+      || out_level == nullptr || out_reward == nullptr || out_terminal == nullptr
+      || out_hit_cap == nullptr) {
+    return -1;
+  }
+  try {
+    const bool fixedMode = (fixed_level != 0);
+    das::PlacementList pl;
+    int totalOut = 0;
+
+    for (int pIdx = 0; pIdx < num_parents; ++pIdx) {
+      out_offsets[pIdx] = totalOut;
+      const int32_t curLines = in_lines[pIdx];
+      const int32_t curLevel = in_level[pIdx];
+      const int nextP = static_cast<int>(in_piece[pIdx]);
+      if (curLines < 0 || curLines >= max_lines || curLevel < 0 || nextP < 0
+          || nextP >= das::NUM_PIECES) {
+        return -1;
+      }
+      const uint16_t *parentRows = in_rows + static_cast<size_t>(pIdx) * das::BOARD_ROWS;
+      const das::Board20 b = das::Board20::fromRows(parentRows);
+      const das::TuckSetupInfo tucks = das::computeTuckSetupInfo(b);
+      const int grav = das::getGravity20(curLevel);
+
+      das::findPlacements10Hz(b, tucks, nextP, grav, pl);
+      if (pl.count == 0) {
+        continue;
+      }
+      if (pl.count > max_cands_out - totalOut) {
+        return -1;
+      }
+      for (int j = 0; j < pl.count; ++j) {
+        const das::CompactPlacement &cp = pl.data[j];
+        uint16_t childRows[das::BOARD_ROWS];
+        const uint8_t lc = das::applyPlacement20(b, nextP, cp.rot, cp.x, cp.y, childRows);
+        const int32_t childLines = curLines + static_cast<int32_t>(lc);
+        const int32_t childLevel =
+            fixedMode ? start_level
+                      : das::getLevelAfterLineClears20(curLevel, base_lines + curLines,
+                                                       static_cast<int>(lc));
+        const float reward = static_cast<float>(das::nesRawScore(static_cast<int>(lc), childLevel));
+        const uint8_t hitCap = (childLines >= max_lines) ? 1U : 0U;
+        const uint8_t term =
+            (hitCap != 0U)
+                ? 1U
+                : (tr_pilot::anyPieceHasLegalMove(childRows, das::getGravity20(childLevel)) ? 0U
+                                                                                            : 1U);
+
+        const int idx = totalOut + j;
+        std::memcpy(out_rows + static_cast<size_t>(idx) * das::BOARD_ROWS, childRows,
+                    das::BOARD_ROWS * sizeof(uint16_t));
+        out_piece[idx] = static_cast<uint8_t>(nextP);
+        out_lines[idx] = childLines;
+        out_level[idx] = childLevel;
+        out_reward[idx] = reward;
+        out_terminal[idx] = term;
+        out_hit_cap[idx] = hitCap;
+      }
+      totalOut += pl.count;
+    }
+
+    out_offsets[num_parents] = totalOut;
+    return totalOut;
+  } catch (...) {
+    return -1;
+  }
+}
+
 // Exact bit-identical deduplication over (rows[20], lines, level) for N-ply leaf inference.
 // Writes unique input indices to out_unique_idx[0..numUnique-1] and maps every input i in 0..n-1
 // to its unique slot out_inverse_map[i] in 0..numUnique-1. Returns numUnique (or -1 on error).

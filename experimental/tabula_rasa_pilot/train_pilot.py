@@ -48,7 +48,7 @@ BURST_REGRET_SENTINEL = 1.0e6
 MASKED_Q_SENTINEL = -1.0e9
 VALID_VALUE_MODES = ("prev_piece", "next_piece")
 VALID_SEARCH_MODES = ("1ply", "selective_2ply", "full_2ply")
-VALID_MODEL_SIZES = ("s", "rc_s", "m", "rc_m", "rc_l")
+VALID_MODEL_SIZES = ("s", "rc_s", "m", "rc_m", "rc_l", "rc_xs3", "rc_xs2", "rc_pico")
 VALID_INPUT_SPEEDS = ("10hz", "12hz", "30hz", "das_qt")
 # Matches selfplay_env.cpp::PilotInputMode (0..2 match core_20row.hpp::InputSpeed, 3 = DasQt).
 INPUT_SPEED_TO_CODE = {"10hz": 0, "30hz": 1, "12hz": 2, "das_qt": 3}
@@ -1414,6 +1414,44 @@ def build_tabula_rasa_model(
             num_heads=7,
             use_col_tokens=True,
         )
+    elif model_size in ("rc_xs3", "rc_xs2"):
+        model = ConvRowTransformer(
+            in_channels=3,
+            stem_channels=16,
+            mid_channels=16,
+            d_model=64,
+            nhead=4,
+            ffn_dim=128,
+            num_layers=3 if model_size == "rc_xs3" else 2,
+            row_down_dim=16,
+            fc_dim=64,
+            use_hlgauss=True,
+            global_dim=6,
+            hl_num_bins=num_bins,
+            hl_v_min=v_min,
+            hl_v_max=v_max,
+            num_heads=7,
+            use_col_tokens=True,
+        )
+    elif model_size == "rc_pico":
+        model = ConvRowTransformer(
+            in_channels=3,
+            stem_channels=16,
+            mid_channels=16,
+            d_model=32,
+            nhead=2,
+            ffn_dim=64,
+            num_layers=2,
+            row_down_dim=16,
+            fc_dim=48,
+            use_hlgauss=True,
+            global_dim=6,
+            hl_num_bins=num_bins,
+            hl_v_min=v_min,
+            hl_v_max=v_max,
+            num_heads=7,
+            use_col_tokens=True,
+        )
     else:
         raise ValueError(f"Unsupported model_size={model_size!r} (expected one of {VALID_MODEL_SIZES})")
 
@@ -1634,6 +1672,8 @@ def infer_all7_values(
         raise ValueError(
             f"infer_all7_values received das_u8 for non-DAS model (global_dim={getattr(model, 'global_dim', 6)})"
         )
+    if use_bf16 and getattr(model, "fp16_trunk_mode", False):
+        raise ValueError("Cannot combine use_bf16=True with fp16_trunk_mode")
     n = int(rows_u16.shape[0])
     if das_u8 is not None and das_u8.shape != (n,):
         raise ValueError(f"infer_all7_values das_u8 shape {das_u8.shape} != ({n},)")
@@ -1731,6 +1771,8 @@ def infer_values(
         raise ValueError(
             f"infer_values received das_u8 for non-DAS model (global_dim={getattr(model, 'global_dim', 6)})"
         )
+    if use_bf16 and getattr(model, "fp16_trunk_mode", False):
+        raise ValueError("Cannot combine use_bf16=True with fp16_trunk_mode")
     n = int(rows_u16.shape[0])
     if das_u8 is not None and das_u8.shape != (n,):
         raise ValueError(f"infer_values das_u8 shape {das_u8.shape} != ({n},)")

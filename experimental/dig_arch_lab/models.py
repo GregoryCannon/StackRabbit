@@ -312,15 +312,26 @@ class ConvRowTransformer(nn.Module):
         hl_v_max: float = 8.5,
         num_heads: int = 7,
         use_col_tokens: bool = False,
+        mid_channels: int | None = None,
+        row_down_dim: int = 32,
+        fc_dim: int = 128,
     ) -> None:
         super().__init__()
+        if mid_channels is not None and int(mid_channels) < 1:
+            raise ValueError(f"mid_channels must be >= 1, got {mid_channels}")
+        if int(row_down_dim) < 1:
+            raise ValueError(f"row_down_dim must be >= 1, got {row_down_dim}")
+        if int(fc_dim) < 1:
+            raise ValueError(f"fc_dim must be >= 1, got {fc_dim}")
         self.in_channels = in_channels
         self.stem_channels = stem_channels
-        self.mid_channels = max(24, stem_channels * 3 // 4)
+        self.mid_channels = int(mid_channels) if mid_channels is not None else max(24, stem_channels * 3 // 4)
         self.d_model = d_model
         self.nhead = nhead
         self.ffn_dim = ffn_dim
         self.num_layers = num_layers
+        self.row_down_dim = int(row_down_dim)
+        self.fc_dim = int(fc_dim)
         self.use_hlgauss = use_hlgauss
         self.global_dim = global_dim
         self.hl_num_bins = hl_num_bins
@@ -328,6 +339,7 @@ class ConvRowTransformer(nn.Module):
         self.hl_v_max = hl_v_max
         self.num_heads = num_heads
         self.use_col_tokens = use_col_tokens
+        self.fp16_trunk_mode = False
         if in_channels == 3 and global_dim == 5:
             self.input_kind = "planes3_line"
         elif in_channels == 3 and global_dim == 0:
@@ -365,25 +377,148 @@ class ConvRowTransformer(nn.Module):
         )
         self.encoder = nn.TransformerEncoder(enc_layer, num_layers=num_layers, enable_nested_tensor=False)
         self.out_norm = nn.LayerNorm(d_model)
-        self.row_down = nn.Linear(d_model, 32)
-        self.fc = nn.Linear(n_tokens * 32, 128)
+        self.row_down = nn.Linear(d_model, self.row_down_dim)
+        self.fc = nn.Linear(n_tokens * self.row_down_dim, self.fc_dim)
         self.head = (
             HlGaussNnbHead(
-                128,
+                self.fc_dim,
                 num_pieces=num_heads,
                 num_bins=hl_num_bins,
                 v_min=hl_v_min,
                 v_max=hl_v_max,
             )
             if use_hlgauss
-            else FactoredNnbHead(128, num_pieces=num_heads)
+            else FactoredNnbHead(self.fc_dim, num_pieces=num_heads)
         )
+
+    def train(self, mode: bool = True) -> "ConvRowTransformer":
+        if mode and getattr(self, "fp16_trunk_mode", False):
+            raise RuntimeError("Cannot switch a fp16_trunk_mode ConvRowTransformer back to training mode")
+        return super().train(mode)
+
+    def enable_fp16_trunk_inference(self) -> "ConvRowTransformer":
+        """Folds stem Conv2d+BatchNorm2d in fp32 and converts trunk to fp16 while keeping head in fp32."""
+        if self.fp16_trunk_mode:
+            return self
+        first_param = next(self.parameters())
+        if first_param.device.type not in ("mps", "cuda"):
+            raise ValueError(
+                f"enable_fp16_trunk_inference requires mps or cuda device, got {first_param.device}"
+            )
+        fp16_max = float(torch.finfo(torch.float16).max)
+
+        def _check_fp16_safe(name: str, t: torch.Tensor) -> None:
+            if not t.is_floating_point() or t.numel() == 0:
+                return
+            if not bool(torch.isfinite(t).all().item()):
+                raise ValueError(f"Non-finite value in {name!r} before fp16 trunk conversion")
+            max_abs = float(t.detach().float().abs().max().item())
+            if max_abs > fp16_max:
+                raise ValueError(
+                    f"Tensor {name!r} max_abs={max_abs:.4g} exceeds fp16 max ({fp16_max:.4g})"
+                )
+
+        def _fuse_conv_bn_fp32(conv: nn.Conv2d, bn: nn.BatchNorm2d, label: str) -> tuple[torch.Tensor, torch.Tensor]:
+            w = conv.weight.detach().float()
+            b = conv.bias.detach().float() if conv.bias is not None else torch.zeros(w.shape[0], device=w.device, dtype=torch.float32)
+            rm = bn.running_mean.detach().float()
+            rv = bn.running_var.detach().float()
+            gamma = bn.weight.detach().float() if bn.weight is not None else torch.ones_like(rm)
+            beta = bn.bias.detach().float() if bn.bias is not None else torch.zeros_like(rm)
+            if not (
+                bool(torch.isfinite(rm).all().item())
+                and bool(torch.isfinite(rv).all().item())
+                and bool((rv >= 0.0).all().item())
+            ):
+                raise ValueError(f"Invalid BatchNorm stats in {label!r} before fp16 folding")
+            scale = gamma * torch.rsqrt(rv + float(bn.eps))
+            w_f = w * scale.view(-1, 1, 1, 1)
+            b_f = (b - rm) * scale + beta
+            _check_fp16_safe(f"{label}.weight_fused", w_f)
+            _check_fp16_safe(f"{label}.bias_fused", b_f)
+            return w_f, b_f
+
+        # Validate all trunk tensors and pre-compute fused stem weights in fp32 BEFORE mutating self
+        fused_stem_pairs: list[tuple[nn.Conv2d, torch.Tensor, torch.Tensor]] = []
+        stem_is_standard = (
+            isinstance(self.stem, nn.Sequential)
+            and len(self.stem) == 6
+            and isinstance(self.stem[0], nn.Conv2d)
+            and isinstance(self.stem[1], nn.BatchNorm2d)
+            and self.stem[1].track_running_stats
+            and isinstance(self.stem[2], nn.SiLU)
+            and isinstance(self.stem[3], nn.Conv2d)
+            and isinstance(self.stem[4], nn.BatchNorm2d)
+            and self.stem[4].track_running_stats
+            and isinstance(self.stem[5], nn.SiLU)
+        )
+        if stem_is_standard:
+            w1, b1 = _fuse_conv_bn_fp32(self.stem[0], self.stem[1], "stem.0+1")
+            w2, b2 = _fuse_conv_bn_fp32(self.stem[3], self.stem[4], "stem.3+4")
+            fused_stem_pairs = [(self.stem[0], w1, b1), (self.stem[3], w2, b2)]
+
+        for name, child in self.named_children():
+            if name == "head" or (stem_is_standard and name == "stem"):
+                continue
+            for tn, t in list(child.named_parameters()) + list(child.named_buffers()):
+                _check_fp16_safe(f"{name}.{tn}", t)
+        for tn, p in self.named_parameters(recurse=False):
+            _check_fp16_safe(tn, p)
+        for tn, b in self.named_buffers(recurse=False):
+            _check_fp16_safe(tn, b)
+        for tn, t in list(self.head.named_parameters()) + list(self.head.named_buffers()):
+            if t.is_floating_point() and t.numel() > 0 and not bool(torch.isfinite(t).all().item()):
+                raise ValueError(f"Non-finite value in head.{tn!r}")
+
+        # Atomic commit: allocate fused stem first, then switch eval() and convert trunk only to fp16
+        new_stem: nn.Sequential | None = None
+        if stem_is_standard:
+            c1_orig, w1, b1 = fused_stem_pairs[0]
+            c2_orig, w2, b2 = fused_stem_pairs[1]
+            c1 = nn.Conv2d(
+                c1_orig.in_channels, c1_orig.out_channels, kernel_size=c1_orig.kernel_size,
+                stride=c1_orig.stride, padding=c1_orig.padding, dilation=c1_orig.dilation,
+                groups=c1_orig.groups, bias=True, device=w1.device, dtype=torch.float16,
+            )
+            c2 = nn.Conv2d(
+                c2_orig.in_channels, c2_orig.out_channels, kernel_size=c2_orig.kernel_size,
+                stride=c2_orig.stride, padding=c2_orig.padding, dilation=c2_orig.dilation,
+                groups=c2_orig.groups, bias=True, device=w2.device, dtype=torch.float16,
+            )
+            with torch.no_grad():
+                c1.weight.copy_(w1.half())
+                c1.bias.copy_(b1.half())
+                c2.weight.copy_(w2.half())
+                c2.bias.copy_(b2.half())
+            new_stem = nn.Sequential(c1, nn.SiLU(), c2, nn.SiLU())
+
+        self.eval()
+        if new_stem is not None:
+            self.stem = new_stem
+
+        for name, child in self.named_children():
+            if name != "head":
+                child.half()
+        for _, p in self.named_parameters(recurse=False):
+            if p.is_floating_point():
+                p.data = p.data.half()
+        for _, b in self.named_buffers(recurse=False):
+            if b.is_floating_point():
+                b.data = b.data.half()
+        for p in self.parameters():
+            p.requires_grad_(False)
+        self.fp16_trunk_mode = True
+        return self
 
     def _encode_features(self, x) -> torch.Tensor:
         if self.global_dim > 0:
             planes, glob = x
         else:
             planes, glob = x, None
+        if self.fp16_trunk_mode:
+            planes = planes.half()
+            if glob is not None:
+                glob = glob.half()
         h = self.stem(planes)
         h_row = h.permute(0, 2, 1, 3).reshape(planes.shape[0], 20, -1)
         tokens = self.row_proj(h_row)
@@ -398,10 +533,15 @@ class ConvRowTransformer(nn.Module):
         return F.silu(self.fc(tokens.flatten(1)))
 
     def forward(self, x) -> torch.Tensor:
-        return self.head(self._encode_features(x))
+        feat = self._encode_features(x)
+        if self.fp16_trunk_mode:
+            feat = feat.float()
+        return self.head(feat)
 
     def forward_with_logits(self, x) -> tuple[torch.Tensor, torch.Tensor]:
         feat = self._encode_features(x)
+        if self.fp16_trunk_mode:
+            feat = feat.float()
         logits = self.head.forward_logits(feat)
         return self.head.expected_from_logits(logits), logits
 
@@ -660,6 +800,8 @@ def export_conv_row_tx_srspn001(
     """Exports a ConvRowTransformer to native C++ SRSPN001 binary format with BN & head fusion."""
     if not isinstance(model, ConvRowTransformer):
         raise TypeError(f"Expected ConvRowTransformer, got {type(model).__name__}")
+    if getattr(model, "fp16_trunk_mode", False):
+        raise ValueError("export_conv_row_tx_srspn001 requires an unmodified fp32 model (fp16_trunk_mode=False)")
     if model.use_col_tokens:
         raise ValueError("export_conv_row_tx_srspn001 does not support use_col_tokens=True")
     if min_lines is None:
