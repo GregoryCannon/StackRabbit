@@ -1193,6 +1193,19 @@ function drawPhantomGhost(phantom, targetCells, pieceIdx, altTargets, showAltBra
   ctx2d.restore();
 }
 
+function pieceColorForLevel(lvl, r) {
+  if (lvl >= 29) {
+    // g=1 (Level 29+): orange (red warning in top 6 rows to stay distinct from orange)
+    return (r < 6) ? '#f85149' : '#f0883e';
+  }
+  if (lvl >= 19) {
+    // g=2 (Levels 19-28): keep existing green
+    return (r < 6) ? '#d29922' : '#3fb950';
+  }
+  // g=3 (Levels 16-18): blue (distinct from #58a6ff preview highlight)
+  return (r < 6) ? '#d29922' : '#388bfd';
+}
+
 function drawBoard() {
   ctx2d.clearRect(0, 0, canvas.width, canvas.height);
   const showExtras = document.getElementById('chkShowPhantom').checked;
@@ -1217,7 +1230,7 @@ function drawBoard() {
         if (isHoverPreview && !origFilled) {
           ctx2d.fillStyle = '#58a6ff';
         } else {
-          ctx2d.fillStyle = (r < 6) ? '#d29922' : '#3fb950';
+          ctx2d.fillStyle = pieceColorForLevel(queryLevelForApi(), r);
         }
         ctx2d.fillRect(c * CELL + 1, r * CELL + 1, CELL - 2, CELL - 2);
       }
