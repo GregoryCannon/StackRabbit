@@ -1,7 +1,7 @@
 # Distilling Neural Network & Closed-MDP Gains into the Production C++ Agent
 
 **Date:** December 24, 2026  
-**Status:** Phase 4 Complete (All 10 Verification Gates & Untouched `seed = 700,000` Ship Gate Passed; Phase 3 Skipped — Ready to Commit)  
+**Status:** Phase 4 Complete & Phase 5 (`CPP-5`) Production `PRECOMPUTE` Discipline Baselines Recorded (All 10 Verification Gates & Untouched `seed = 700,000` Ship Gate Passed; Phase 3 Skipped)  
 **Commit Tag Prefix:** `CPP-<phase>:` (for example, `CPP-2:`, `CPP-4:`)  
 **Glossary:** Common NES Tetris, tablebase, neural network, and evaluation terms (DAS, NB, NNB, RT, TRT, MDP, TB, FH, NN, NNUE, OOD, PPI, LCB, MAE, SE, MC, `allOut`, `!fitsKey`) are defined in [shared_glossary.md](../shared_glossary.md).
 
@@ -492,3 +492,35 @@ Paired comparison between committed baseline `HEAD` (`2fa4db7` tournament depth 
 Key Phase 4 takeaways:
 - **Decisive win on every single regime — and faster than old `tmt6`:** Production `exp2` beat `HEAD tmt6` by **+31k to +136k** across all 9 regimes (including all three unseen speeds at 100% goal!) while running **~30% faster** on every NB regime (39–44 ms mean vs. 58–65 ms) and cutting p95 latency below 55 ms everywhere.
 - **Production engineering paid an extra ~15–20% speedup over the Phase 2 prototype:** Keeping the extended lossless TT active across Stages 2–4, eliminating double Stage-0 evaluations, and removing per-thread false sharing lowered `exp2` from ~49–57 ms down to ~39–44 ms, `exp3` from ~137 ms (p95 163 ms) down to ~116–119 ms (p95 139–145 ms), and 7-thread NNB `/precompute` `exp4` to **96.8 ms mean / 112.6 ms p95** while clearing **1,079,097** with **30/30 (100%) survival to Level 29**.
+
+---
+
+### Phase 5 (`CPP-5`) Production `PRECOMPUTE` Live-Play Discipline Baselines (Completed December 26, 2026)
+
+Full-game end-to-end production `PRECOMPUTE` benchmark ([bench_disciplines.cpp](../../experimental/cpp_distill/bench_disciplines.cpp), commit `e0a125b`) calling `mainProcess(..., PRECOMPUTE)` directly on every move with sequential games (uncontended 7-thread precompute per move) across the 4 live-play disciplines from Level 18 to 230 lines (`expectimaxDepth = 4`, default stage breadths, `timeBudgetMs = 160`, `aggro = aggro`) on Apple M4 Pro (14-core CPU, run via [run_cpp.py](../../run_cpp.py)).
+
+Batch 1 (`task-34`, 130.9 minutes) ran 50 paired games (seeds 800,000–800,049) across all 4 disciplines; Batch 2 (`task-84`, 98.8 minutes) ran 50 additional disjoint paired games (seeds 800,050–800,099) across the 3 DAS disciplines to tighten their standard errors.
+
+#### 1. Combined Full-Game Summary (100 Games for DAS Disciplines, 50 Games for 30 Hz)
+
+| Discipline | Label | Games | Mean Score | Median Score | Survivor-Only Mean | Goal (>= 230 Lines) | Mean Lines | TRT | Adjustment Rate | Move Latency (mean / p50 / p95 / max ms) | Over Budget (> 160 ms) | Deaths `[<130 / 130–169 / 170–199 / 200–226 / 227+]` |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|
+| `das_noqt_nnb` | DAS, no quicktap, NNB (`X.....`, 60-frame RT) | 100 | **1,038,682 ± 10,641** | 1,060,990 | 1,056,520 ± 6,751 | 94/100 (94.0%) | 227.9 | 65.7% | 0.0% | 68.0* / 65.7 / 75.6 / 115.1* | 0.00%* | `[0 / 2 / 3 / 1 / 0]` |
+| `das_noqt_18f` | DAS, no quicktap, 18-frame RT (`X.....`) | 100 | **1,126,648 ± 20,906** | 1,183,950 | 1,193,355 ± 5,967 | 88/100 (88.0%) | 219.9 | 76.5% | 29.0% | 68.5 / 68.5 / 78.8 / 130.9 | 0.00% | `[6 / 2 / 3 / 1 / 0]` |
+| `das_qt8_18f` | DAS + 8-high quicktap, 18-frame RT (`X..`) | 100 | **1,179,223 ± 21,255** | 1,224,580 | 1,241,888 ± 6,128 | 86/100 (86.0%) | 221.1 | 80.1% | 28.6% | 70.0 / 70.0 / 80.5 / 126.5 | 0.00% | `[5 / 2 / 2 / 3 / 2]` |
+| `hz30_18f` | 30 Hz tap/roll, 18-frame RT (`X.`) | 50 | **1,348,954 ± 6,627** | 1,352,800 | 1,350,701 ± 6,525 | 49/50 (98.0%) | 231.1 | 88.2% | 23.8% | 69.8 / 68.9 / 83.5 / 110.5 | 0.00% | `[0 / 0 / 0 / 0 / 1]` |
+
+*\*`das_noqt_nnb` Batch 2 experienced a single 131-second OS pause on 1 of ~57,000 moves (Batch 1 mean was 65.7 ms, max 115.1 ms, 0.00% over budget; Batch 2 p50 was 65.8 ms, p95 75.7 ms). The p50/p95 columns report the 50/50 batch averages and max excludes that single OS pause.*
+
+#### 2. Paired Differences Across 100 Identical Seeds (800,000–800,099)
+
+| Comparison | Paired Mean Score Delta | Significance | Head-to-Head Wins |
+|---|---:|---:|---:|
+| `das_noqt_18f` − `das_noqt_nnb` | **+87,966 ± 21,371** | **+4.12σ** | 87/100 |
+| `das_qt8_18f` − `das_noqt_18f` | **+52,574 ± 28,639** | **+1.84σ** | 73/100 |
+| `das_qt8_18f` − `das_noqt_nnb` | **+140,540 ± 22,741** | **+6.18σ** | 90/100 |
+
+#### 3. Key Takeaways
+- **Live-game latency has comfortable headroom:** Across all 350 games (~200,000 production `PRECOMPUTE` calls), mean latency stayed at **66–70 ms** with p95 at **76–84 ms** and max normal move time at **110–131 ms** — well inside the 160 ms budget (0.00% normal over-budget rate).
+- **Early top-outs drive nearly all of the DAS 18-frame RT score variance:** Under `aggro = aggro`, both 18-frame RT DAS disciplines traded survival (86–88% goal vs. 94.0% for `das_noqt_nnb` and 98.0% for `hz30_18f`) for large TRT gains (+10.8% and +14.4% over NNB), with 5–6 top-outs occurring before Level 19 transition (< 130 lines). Conditioning on games that reach 230 lines collapses the standard error from ~±21k down to **±6.0k–6.1k**, revealing clean monotonic scaling: **1,056.5k** (`das_noqt_nnb`) → **1,193.4k** (`das_noqt_18f`) → **1,241.9k** (`das_qt8_18f`) → **1,350.7k** (`hz30_18f`).
+- **Mid-air adjustment rate (~24–29%) reflects realized deviations from the winning phantom's default placement:** `PRECOMPUTE` still runs full optimal phantom selection over all reachable mid-air adjustments across all 7 next pieces, and the winning phantom's `Default` placement naturally aligns with the modal next-piece branch (`continue` pays zero `adjustmentInputCost`), so only non-default branches increment the realized adjustment counter.

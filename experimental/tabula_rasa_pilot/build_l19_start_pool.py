@@ -350,14 +350,165 @@ def synthesize_smooth_tall_clean(
     return arr_r, arr_l, arr_p
 
 
+def capture_trained_l18_handoffs(
+    lib: Any,
+    model: tp.ConvRowTransformer,
+    seam_eval: tp.SeamPayoutEvaluator,
+    fe: tp.BoardFeatureExtractor,
+    device: torch.device,
+    *,
+    num_games: int,
+    batch_games: int,
+    seed: int,
+    forbidden: set[bytes],
+    stop_check: Any = None,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Plays authentic 1-ply Level 18 0->130 games with frozen seam payout and collects unique L=130..133 handoffs."""
+    if num_games <= 0:
+        return _empty_slice()
+    t0 = time.time()
+    seen: set[bytes] = set(forbidden)
+    out_r: list[np.ndarray] = []
+    out_l: list[int] = []
+    out_p: list[int] = []
+    l18_unit = float(tp.score_unit_for_level(18))
+    n_batches = (num_games + batch_games - 1) // batch_games
+    for bi in range(n_batches):
+        if stop_check is not None and stop_check():
+            break
+        cur_n = min(batch_games, num_games - bi * batch_games)
+        zero_t = np.zeros(cur_n, dtype=np.float32)
+        done = 0
+        with tp.CppBatchEnv(
+            lib, cur_n, 130, 1200, seed_frac=0.0, seed=seed + bi * 10007,
+            start_level=18, fixed_level=False, base_lines=0,
+        ) as env:
+            while done < cur_n:
+                if stop_check is not None and stop_check():
+                    break
+                total = env.expand()
+                if total == 0:
+                    break
+                offs = env.offsets.copy()
+                term = env.terminal[:total]
+                cap = env.hit_line_cap[:total]
+                v = np.zeros(total, dtype=np.float32)
+                ig = np.flatnonzero(term == 0)
+                if ig.size:
+                    raw = tp.infer_values(
+                        model, fe, env.rows[ig], env.piece[ig], env.lines[ig], env.level[ig],
+                        130, device, 6144, False, value_mode="next_piece", rem_horizon=230,
+                    )
+                    v[ig] = np.clip(raw, 0.0, float(model.head.v_max))
+                capi = np.flatnonzero((term == 1) & (cap == 1))
+                if capi.size:
+                    v[capi] = seam_eval.eval_handoffs(
+                        env.rows[capi], env.piece[capi], env.lines[capi], 130, l18_unit
+                    )
+                v[(term == 1) & (cap == 0)] = tp.DEAD_SPAWN_TIEBREAK
+                q = env.reward[:total] * np.float32(1.0 / l18_unit) + v
+                chosen, _ = env.select_boltzmann(q, zero_t, 0.03, 0.40, top_k=5)
+
+                act = np.flatnonzero(offs[1:] > offs[:-1])
+                gidx = offs[act] + chosen[act]
+                for j in np.flatnonzero(cap[gidx] == 1):
+                    ci = int(gidx[j])
+                    ln_after = int(env.lines[ci]) - 130
+                    if not (0 <= ln_after <= 3):
+                        continue
+                    row_b = env.rows[ci].copy()
+                    if (int(row_b[0]) & 0x078) != 0:
+                        continue
+                    key = row_b.tobytes()
+                    if int(row_b.max()) < 0x3FF and key not in seen:
+                        seen.add(key)
+                        out_r.append(row_b)
+                        out_l.append(ln_after)
+                        out_p.append(int(env.piece[ci]))
+
+                done += env.step(chosen, auto_reset=False)
+        print(
+            f"[pool l18_handoff] batch {bi + 1}/{n_batches} "
+            f"collected={len(out_r):,} elapsed={time.time() - t0:.1f}s",
+            flush=True,
+        )
+    if not out_r:
+        return _empty_slice()
+    return (
+        np.stack(out_r, axis=0).astype(np.uint16),
+        np.asarray(out_l, dtype=np.int32),
+        np.asarray(out_p, dtype=np.uint8),
+    )
+
+
+def validate_l18_ckpt(
+    ck: dict[str, Any],
+    ckpt_label: str,
+    seam_ckpt_path: Path,
+    seam_max_teq: float,
+    weights_kind: str,
+) -> str:
+    """Validates a trained Level 18 0->130 full-game-rem seam-payout checkpoint."""
+    if weights_kind not in ("ema", "online"):
+        raise ValueError(f"Unsupported --l18-weights-kind={weights_kind!r}")
+    checks = [
+        ("value_mode", "next_piece"),
+        ("start_level", 18),
+        ("fixed_level", False),
+        ("max_lines", 130),
+        ("rem_horizon", 230),
+    ]
+    for k, exp in checks:
+        got = ck.get(k)
+        if got != exp:
+            raise ValueError(f"L18 checkpoint {ckpt_label} mismatch on {k}: got {got!r}, expected {exp!r}")
+    raw_bl = ck.get("base_lines", 0)
+    if raw_bl is None or int(raw_bl) != 0:
+        raise ValueError(f"L18 checkpoint {ckpt_label} expected base_lines=0, got {raw_bl!r}")
+    ck_seam = str(ck.get("seam_ckpt") or "").strip()
+    if not ck_seam or Path(ck_seam).expanduser().resolve() != seam_ckpt_path.expanduser().resolve():
+        raise ValueError(
+            f"L18 checkpoint {ckpt_label} seam_ckpt={ck_seam!r} != --seam-ckpt={str(seam_ckpt_path)!r}"
+        )
+    skey = "ema_state_dict" if weights_kind == "ema" else "state_dict"
+    if skey not in ck:
+        raise KeyError(f"L18 checkpoint {ckpt_label} missing {skey!r}")
+    num_bins = int(ck["num_bins"])
+    exp_vmin, exp_vmax = tp.compute_hlgauss_bounds(
+        130, num_bins, start_level=18, fixed_level=False, base_lines=0,
+        value_mode="next_piece", seam_max_teq=seam_max_teq,
+    )
+    tp.validate_hlgauss_edges_match(ck[skey], exp_vmin, exp_vmax, ckpt_label)
+    return skey
+
+
 def validate_args(args: argparse.Namespace) -> None:
     if args.batch_games <= 0:
         raise ValueError(f"--batch-games must be > 0, got {args.batch_games}")
-    for fname in ("n_clean_mid", "n_holed_rec", "n_smooth_tall", "warm_l18_games", "capped_l18_games"):
+    for fname in ("n_clean_mid", "n_holed_rec", "n_smooth_tall", "warm_l18_games", "capped_l18_games", "l18_games"):
         v = int(getattr(args, fname))
         if v < 0:
             raise ValueError(f"--{fname.replace('_', '-')} must be >= 0, got {v}")
-    if (args.n_clean_mid + args.n_holed_rec + args.n_smooth_tall + args.warm_l18_games + args.capped_l18_games) <= 0:
+    use_trained_l18 = bool(str(args.l18_ckpt).strip())
+    use_legacy_l18 = (args.warm_l18_games > 0) or (args.capped_l18_games > 0)
+    if use_trained_l18 and use_legacy_l18:
+        raise ValueError(
+            "--l18-ckpt is mutually exclusive with --warm-l18-games / --capped-l18-games "
+            "(pass --warm-l18-games 0 --capped-l18-games 0)"
+        )
+    if use_trained_l18:
+        if not str(args.seam_ckpt).strip():
+            raise ValueError("--l18-ckpt requires --seam-ckpt")
+        if args.l18_games <= 0:
+            raise ValueError(f"--l18-ckpt requires --l18-games > 0, got {args.l18_games}")
+        if not Path(args.l18_ckpt).expanduser().is_file():
+            raise FileNotFoundError(f"L18 checkpoint not found: {args.l18_ckpt}")
+        if not Path(args.seam_ckpt).expanduser().is_file():
+            raise FileNotFoundError(f"Seam checkpoint not found: {args.seam_ckpt}")
+    else:
+        if str(args.seam_ckpt).strip() or args.l18_games > 0 or args.l18_weights_kind != "ema":
+            raise ValueError("--seam-ckpt, --l18-games, and --l18-weights-kind require --l18-ckpt")
+    if (args.n_clean_mid + args.n_holed_rec + args.n_smooth_tall + args.warm_l18_games + args.capped_l18_games + args.l18_games) <= 0:
         raise ValueError("At least one slice count or L18 game count must be > 0")
     if not (0 <= int(args.seed) < (1 << 63)):
         raise ValueError(f"--seed must be in [0, 2^63), got {args.seed}")
@@ -365,7 +516,7 @@ def validate_args(args: argparse.Namespace) -> None:
         for hp_s in (args.harvest_1, args.harvest_2):
             if not Path(hp_s).expanduser().is_file():
                 raise FileNotFoundError(f"Harvest input not found: {hp_s}")
-    if args.warm_l18_games > 0 or args.capped_l18_games > 0:
+    if use_legacy_l18:
         if not Path(args.ckpt).expanduser().is_file():
             raise FileNotFoundError(f"Checkpoint input not found: {args.ckpt}")
 
@@ -407,6 +558,10 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--n-smooth-tall", type=int, default=2200)
     p.add_argument("--warm-l18-games", type=int, default=1500)
     p.add_argument("--capped-l18-games", type=int, default=500)
+    p.add_argument("--l18-ckpt", type=str, default="", help="Optional trained Level 18 0->130 checkpoint (mutually exclusive with --warm/capped-l18-games)")
+    p.add_argument("--seam-ckpt", type=str, default="", help="Frozen L19->29 seam checkpoint paired with --l18-ckpt")
+    p.add_argument("--l18-weights-kind", choices=("ema", "online"), default="ema")
+    p.add_argument("--l18-games", type=int, default=0, help="Number of trained L18 games when --l18-ckpt is set")
     p.add_argument("--batch-games", type=int, default=500)
     p.add_argument("--seed", type=int, default=180001)
     p.add_argument("--handoff-cache", type=str, default="", help="Optional cache .npz path for L18 handoffs")
@@ -449,40 +604,85 @@ def main() -> None:
         if str(args.handoff_cache).strip()
         else out_path.with_name(f"{out_path.stem}_handoffs_cache.npz")
     )
-    if args.warm_l18_games > 0 or args.capped_l18_games > 0:
+    use_trained_l18 = bool(str(args.l18_ckpt).strip())
+    expected_cache_prov = json.dumps({
+        "l18_source": "trained_l18" if use_trained_l18 else "legacy_l19_dayone",
+        "l18_ckpt": str(Path(args.l18_ckpt).expanduser().resolve()) if use_trained_l18 else str(Path(args.ckpt).expanduser().resolve()),
+        "seam_ckpt": str(Path(args.seam_ckpt).expanduser().resolve()) if use_trained_l18 else "",
+        "l18_weights_kind": args.l18_weights_kind if use_trained_l18 else "ema",
+        "l18_games": int(args.l18_games),
+        "warm_l18_games": int(args.warm_l18_games),
+        "capped_l18_games": int(args.capped_l18_games),
+        "batch_games": int(args.batch_games),
+        "seed": int(args.seed),
+    }, sort_keys=True)
+    if cache_path == out_path:
+        raise ValueError(f"--handoff-cache ({cache_path}) cannot equal --out-path")
+    if use_trained_l18 or args.warm_l18_games > 0 or args.capped_l18_games > 0:
+        loaded_cache = False
         if cache_path.is_file():
             with np.load(cache_path, allow_pickle=False) as zc:
-                cr = tp.checked_int_array(zc["rows"], np.uint16, "cache.rows")
-                cl = tp.checked_int_array(zc["lines"], np.int32, "cache.lines")
-                cp = tp.checked_int_array(zc["prev_piece"], np.uint8, "cache.prev_piece")
-            # Re-filter against forbidden | existing_keys in case slice 1/3 changed
-            keep_c = [
-                i for i in range(cr.shape[0])
-                if (int(cr[i, 0]) & 0x078) == 0 and int(cr[i].max()) < 0x3FF
-                and cr[i].tobytes() not in (forbidden | existing_keys)
-            ]
-            s2 = (cr[keep_c], cl[keep_c], cp[keep_c]) if keep_c else _empty_slice()
-            print(f"[pool] Loaded {s2[0].shape[0]:,} cached L18 handoffs from {cache_path}", flush=True)
-        else:
+                got_prov = str(zc["provenance_json"].item()) if "provenance_json" in zc else ""
+                if got_prov == expected_cache_prov:
+                    cr = tp.checked_int_array(zc["rows"], np.uint16, "cache.rows")
+                    cl = tp.checked_int_array(zc["lines"], np.int32, "cache.lines")
+                    cp = tp.checked_int_array(zc["prev_piece"], np.uint8, "cache.prev_piece")
+                    seen_c = set(forbidden) | set(existing_keys)
+                    keep_c: list[int] = []
+                    for i in range(cr.shape[0]):
+                        kb = cr[i].tobytes()
+                        if (int(cr[i, 0]) & 0x078) == 0 and int(cr[i].max()) < 0x3FF and kb not in seen_c:
+                            seen_c.add(kb)
+                            keep_c.append(i)
+                    s2 = (cr[keep_c], cl[keep_c], cp[keep_c]) if keep_c else _empty_slice()
+                    loaded_cache = True
+                    print(f"[pool] Loaded {s2[0].shape[0]:,} cached L18 handoffs from {cache_path}", flush=True)
+                else:
+                    print(f"[pool] Ignoring stale/unverified handoff cache {cache_path} (provenance mismatch)", flush=True)
+        if not loaded_cache:
             device = torch.device("mps" if torch.backends.mps.is_available() else "cpu")
             lib = tp.load_env_lib()
             fe = tp.BoardFeatureExtractor().to(device)
-            model = tp.build_tabula_rasa_model(
-                "rc_m", 100, 160, start_level=19, fixed_level=True, base_lines=0, value_mode="next_piece"
-            ).to(device)
-            ck = torch.load(Path(args.ckpt).expanduser().resolve(), map_location="cpu", weights_only=False)
-            sd_key = validate_l19_fixed_ckpt(ck, args.ckpt)
-            model.load_state_dict(ck[sd_key], strict=True)
-            model.eval()
-            s2 = capture_l18_handoffs(
-                lib, model, fe, device,
-                warm_games=args.warm_l18_games,
-                capped_games=args.capped_l18_games,
-                batch_games=args.batch_games,
-                seed=args.seed,
-                forbidden=forbidden | existing_keys,
-                stop_check=lambda: stop_signum != 0,
-            )
+            if use_trained_l18:
+                l18_p = Path(args.l18_ckpt).expanduser().resolve()
+                seam_p = Path(args.seam_ckpt).expanduser().resolve()
+                seam_eval = tp.SeamPayoutEvaluator(seam_p, fe, device, max_batch=6144, use_bf16=False)
+                seam_eval.validate_caller_max_lines(130)
+                seam_max_teq = seam_eval.seam_max_teq_in_units(float(tp.score_unit_for_level(18)))
+                ck = torch.load(l18_p, map_location="cpu", weights_only=False)
+                sd_key = validate_l18_ckpt(ck, str(l18_p), seam_p, seam_max_teq, args.l18_weights_kind)
+                model = tp.build_tabula_rasa_model(
+                    str(ck["model_size"]), 130, int(ck["num_bins"]),
+                    start_level=18, fixed_level=False, base_lines=0,
+                    value_mode="next_piece", seam_max_teq=seam_max_teq,
+                ).to(device)
+                model.load_state_dict(ck[sd_key], strict=True)
+                model.eval()
+                s2 = capture_trained_l18_handoffs(
+                    lib, model, seam_eval, fe, device,
+                    num_games=args.l18_games,
+                    batch_games=args.batch_games,
+                    seed=args.seed,
+                    forbidden=forbidden | existing_keys,
+                    stop_check=lambda: stop_signum != 0,
+                )
+            else:
+                model = tp.build_tabula_rasa_model(
+                    "rc_m", 100, 160, start_level=19, fixed_level=True, base_lines=0, value_mode="next_piece"
+                ).to(device)
+                ck = torch.load(Path(args.ckpt).expanduser().resolve(), map_location="cpu", weights_only=False)
+                sd_key = validate_l19_fixed_ckpt(ck, args.ckpt)
+                model.load_state_dict(ck[sd_key], strict=True)
+                model.eval()
+                s2 = capture_l18_handoffs(
+                    lib, model, fe, device,
+                    warm_games=args.warm_l18_games,
+                    capped_games=args.capped_l18_games,
+                    batch_games=args.batch_games,
+                    seed=args.seed,
+                    forbidden=forbidden | existing_keys,
+                    stop_check=lambda: stop_signum != 0,
+                )
             if stop_signum != 0:
                 raise SystemExit(128 + stop_signum)
             # Persist expensive L18 handoff capture immediately before downstream synthesis/checks
@@ -490,7 +690,13 @@ def main() -> None:
             tmp_c = cache_path.with_name(f"{cache_path.name}.{os.getpid()}.tmp")
             try:
                 with tmp_c.open("wb") as f:
-                    np.savez(f, rows=s2[0], lines=s2[1], prev_piece=s2[2])
+                    np.savez(
+                        f,
+                        rows=s2[0],
+                        lines=s2[1],
+                        prev_piece=s2[2],
+                        provenance_json=np.asarray(expected_cache_prov),
+                    )
                     f.flush()
                     os.fsync(f.fileno())
                 os.replace(tmp_c, cache_path)
@@ -556,6 +762,9 @@ def main() -> None:
     n_tot = int(rows.shape[0])
     meta: dict[str, Any] = {
         "out_path": str(out_path),
+        "l18_source": "trained_l18" if use_trained_l18 else "legacy_l19_dayone",
+        "l18_ckpt": str(Path(args.l18_ckpt).expanduser().resolve()) if use_trained_l18 else "",
+        "seam_ckpt": str(Path(args.seam_ckpt).expanduser().resolve()) if use_trained_l18 else "",
         "total_boards": n_tot,
         "slices": {
             "clean_mid": int((slice_id == 0).sum()),

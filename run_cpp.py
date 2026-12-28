@@ -35,6 +35,8 @@ def compile_if_needed(src_path: Path, dylib_path: Path) -> None:
         "-I", str(REPO_ROOT),
         "-I", str(REPO_ROOT / "src"),
         "-I", str(src_path.parent),
+        "-I", str(REPO_ROOT / "src" / "backend"),
+        "-I", str(REPO_ROOT / "experimental" / "das_tablebase"),
         str(src_path),
         "-o", str(dylib_path),
     ]
