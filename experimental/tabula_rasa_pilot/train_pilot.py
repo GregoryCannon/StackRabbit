@@ -26,7 +26,7 @@ import subprocess
 import sys
 import time
 from pathlib import Path
-from typing import Any
+from typing import Any, Union
 
 import numpy as np
 import torch
@@ -80,10 +80,10 @@ MOVE_FLAG_POLE_VAULT = 1 << 2
 MOVE_FLAG_TUCK = 1 << 3
 MOVE_FLAG_WALL_CHARGE = 1 << 4
 
-ReplayBatch = (
-    tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]
-    | tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]
-)
+ReplayBatch = Union[
+    tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray],
+    tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray],
+]
 
 
 def model_uses_das_globals(model: Any) -> bool:

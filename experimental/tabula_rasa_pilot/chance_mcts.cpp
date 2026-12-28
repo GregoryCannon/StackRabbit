@@ -109,6 +109,12 @@ struct PendingLeaf {
   int32_t numChildren = 0;
 };
 
+struct FloorSlot {
+  int32_t gameIdx = -1;
+  int32_t chanceId = -1;
+  int32_t piece = -1;
+};
+
 struct GameTree {
   bool active = false;
   int32_t rootDecId = -1;
@@ -147,6 +153,8 @@ struct BatchMcts {
   int backupMode = 0; // 0 = MAX, 1 = MEAN
   std::vector<GameTree> trees;
   std::vector<PendingLeaf> pending;
+  std::vector<FloorSlot> floorQueue;
+  size_t floorHead = 0;
 
   BatchMcts(int nGames, int maxL, int startLv, bool fixedLv, int baseL, float sUnit, float vM,
             float cp, float tP, int bMode)
@@ -309,6 +317,93 @@ struct BatchMcts {
       curPiece = d.parentPiece;
     }
   }
+
+  // Allocates a new DecisionNode + child ChanceNodes for (selChance, selPiece) using precomputed
+  // placements `pl`, emits all non-terminal children into `out_*`, and pushes a PendingLeaf.
+  // Returns false only if `out_*` would overflow `maxOutBoards` or output pointers are null.
+  bool expandLeafWithPlacements(GameTree &gt, int32_t gameIdx, int32_t selChance, int32_t selPiece,
+                                const ChanceNode &parentCopy, const das::Board20 &b,
+                                const das::PlacementList &pl, int maxOutBoards,
+                                uint16_t *outRows, int32_t *outLines, int32_t *outLevel,
+                                int &totalNtBoards) {
+    // Check buffer capacity and output pointers before mutating tree vectors so errors leave
+    // the GameTree completely uncorrupted.
+    if (pl.count > 0 && (outRows == nullptr || outLines == nullptr || outLevel == nullptr)) {
+      return false;
+    }
+    if (totalNtBoards + pl.count > maxOutBoards) {
+      return false;
+    }
+    const float invScoreUnit = 1.0F / scoreUnit;
+    const int32_t newDecId = static_cast<int32_t>(gt.decisions.size());
+    const int32_t firstAct = static_cast<int32_t>(gt.actionChance.size());
+    const int32_t firstCh = static_cast<int32_t>(gt.chances.size());
+    const int32_t nChild = pl.count;
+
+    gt.chances[static_cast<size_t>(selChance)].childDec[selPiece] = newDecId;
+
+    gt.decisions.emplace_back();
+    auto &newD = gt.decisions[static_cast<size_t>(newDecId)];
+    newD.parentChance = selChance;
+    newD.parentPiece = selPiece;
+    newD.firstAction = firstAct;
+    newD.numActions = nChild;
+    newD.totalVisits = 0;
+
+    gt.actionChance.resize(static_cast<size_t>(firstAct + nChild));
+    gt.actionPrior.resize(static_cast<size_t>(firstAct + nChild), 0.0F);
+    gt.actionVisits.resize(static_cast<size_t>(firstAct + nChild), 0);
+    gt.actionQ.resize(static_cast<size_t>(firstAct + nChild), 0.0F);
+    gt.chances.resize(static_cast<size_t>(firstCh + nChild));
+
+    for (int j = 0; j < nChild; ++j) {
+      const das::CompactPlacement &cp = pl.data[j];
+      auto &cn = gt.chances[static_cast<size_t>(firstCh + j)];
+      const uint8_t lc = das::applyPlacement20(b, selPiece, cp.rot, cp.x, cp.y, cn.rows);
+      const int32_t childLines = parentCopy.lines + static_cast<int32_t>(lc);
+      const int32_t childLevel =
+          fixedLevel ? startLevel
+                     : das::getLevelAfterLineClears20(parentCopy.level,
+                                                      baseLines + parentCopy.lines,
+                                                      static_cast<int>(lc));
+      const float reward = static_cast<float>(das::nesRawScore(static_cast<int>(lc), childLevel));
+      const uint8_t hitCap = (childLines >= maxLines) ? 1U : 0U;
+      uint8_t aliveMask = 0U;
+      uint8_t term = 1U;
+      if (hitCap == 0U) {
+        aliveMask = computeSpawnAliveMask(cn.rows, das::getGravity20(childLevel));
+        term = (aliveMask != 0U) ? 0U : 1U;
+      }
+      cn.lines = childLines;
+      cn.level = childLevel;
+      cn.prevPiece = static_cast<uint8_t>(selPiece);
+      cn.immTeq = reward * invScoreUnit;
+      cn.terminal = term;
+      cn.hitCap = hitCap;
+      cn.aliveMask = aliveMask;
+      cn.parentDec = newDecId;
+      cn.parentActIdx = j;
+      gt.actionChance[static_cast<size_t>(firstAct + j)] = firstCh + j;
+
+      if (term == 0U) {
+        if (totalNtBoards >= maxOutBoards || outRows == nullptr || outLines == nullptr
+            || outLevel == nullptr) {
+          return false;
+        }
+        std::memcpy(outRows + static_cast<size_t>(totalNtBoards) * das::BOARD_ROWS, cn.rows,
+                    das::BOARD_ROWS * sizeof(uint16_t));
+        outLines[totalNtBoards] = childLines;
+        outLevel[totalNtBoards] = childLevel;
+        totalNtBoards += 1;
+      } else {
+        cn.recomputeChanceValue();
+        gt.actionQ[static_cast<size_t>(firstAct + j)] = cn.qValue();
+      }
+    }
+
+    pending.push_back(PendingLeaf{gameIdx, selChance, selPiece, newDecId, firstCh, nChild});
+    return true;
+  }
 };
 
 } // namespace cmcts
@@ -350,6 +445,8 @@ int cmcts_reset_roots(void *handle, const int32_t *game_offsets, const int32_t *
   try {
     auto *m = static_cast<cmcts::BatchMcts *>(handle);
     m->pending.clear();
+    m->floorQueue.clear();
+    m->floorHead = 0;
     const int totalCands = game_offsets[m->numGames];
     if (totalCands < 0) {
       return -1;
@@ -455,18 +552,19 @@ int cmcts_reset_roots(void *handle, const int32_t *game_offsets, const int32_t *
 int cmcts_select_and_expand_batch(void *handle, int max_out_boards, uint16_t *out_rows,
                                   int32_t *out_lines, int32_t *out_level,
                                   int32_t *out_pending_leaves) noexcept {
-  if (handle == nullptr || max_out_boards < 0 || out_pending_leaves == nullptr) {
+  if (handle == nullptr || max_out_boards < 0 || out_pending_leaves == nullptr
+      || (max_out_boards > 0
+          && (out_rows == nullptr || out_lines == nullptr || out_level == nullptr))) {
     return -1;
   }
   try {
     auto *m = static_cast<cmcts::BatchMcts *>(handle);
-    if (!m->pending.empty()) {
-      return -1; // Must call cmcts_apply_evals_and_backup before next selection pass
+    if (!m->pending.empty() || m->floorHead < m->floorQueue.size()) {
+      return -1; // Must complete pending evals and any queued floor pass before searching
     }
 
     das::PlacementList pl;
     int totalNtBoards = 0;
-    const float invScoreUnit = 1.0F / m->scoreUnit;
 
     for (int g = 0; g < m->numGames; ++g) {
       auto &gt = m->trees[static_cast<size_t>(g)];
@@ -536,74 +634,12 @@ int cmcts_select_and_expand_batch(void *handle, int max_out_boards, uint16_t *ou
         continue;
       }
 
-      const int32_t newDecId = static_cast<int32_t>(gt.decisions.size());
-      const int32_t firstAct = static_cast<int32_t>(gt.actionChance.size());
-      const int32_t firstCh = static_cast<int32_t>(gt.chances.size());
-      const int32_t nChild = pl.count;
-
-      gt.chances[static_cast<size_t>(selChance)].childDec[selPiece] = newDecId;
-
-      gt.decisions.emplace_back();
-      auto &newD = gt.decisions[static_cast<size_t>(newDecId)];
-      newD.parentChance = selChance;
-      newD.parentPiece = selPiece;
-      newD.firstAction = firstAct;
-      newD.numActions = nChild;
-      newD.totalVisits = 0;
-
-      gt.actionChance.resize(static_cast<size_t>(firstAct + nChild));
-      gt.actionPrior.resize(static_cast<size_t>(firstAct + nChild), 0.0F);
-      gt.actionVisits.resize(static_cast<size_t>(firstAct + nChild), 0);
-      gt.actionQ.resize(static_cast<size_t>(firstAct + nChild), 0.0F);
-      gt.chances.resize(static_cast<size_t>(firstCh + nChild));
-
-      for (int j = 0; j < nChild; ++j) {
-        const das::CompactPlacement &cp = pl.data[j];
-        auto &cn = gt.chances[static_cast<size_t>(firstCh + j)];
-        const uint8_t lc = das::applyPlacement20(b, selPiece, cp.rot, cp.x, cp.y, cn.rows);
-        const int32_t childLines = parentCopy.lines + static_cast<int32_t>(lc);
-        const int32_t childLevel =
-            m->fixedLevel ? m->startLevel
-                          : das::getLevelAfterLineClears20(parentCopy.level,
-                                                           m->baseLines + parentCopy.lines,
-                                                           static_cast<int>(lc));
-        const float reward = static_cast<float>(das::nesRawScore(static_cast<int>(lc), childLevel));
-        const uint8_t hitCap = (childLines >= m->maxLines) ? 1U : 0U;
-        uint8_t aliveMask = 0U;
-        uint8_t term = 1U;
-        if (hitCap == 0U) {
-          aliveMask = cmcts::computeSpawnAliveMask(cn.rows, das::getGravity20(childLevel));
-          term = (aliveMask != 0U) ? 0U : 1U;
-        }
-        cn.lines = childLines;
-        cn.level = childLevel;
-        cn.prevPiece = static_cast<uint8_t>(selPiece);
-        cn.immTeq = reward * invScoreUnit;
-        cn.terminal = term;
-        cn.hitCap = hitCap;
-        cn.aliveMask = aliveMask;
-        cn.parentDec = newDecId;
-        cn.parentActIdx = j;
-        gt.actionChance[static_cast<size_t>(firstAct + j)] = firstCh + j;
-
-        if (term == 0U) {
-          if (totalNtBoards >= max_out_boards || out_rows == nullptr || out_lines == nullptr
-              || out_level == nullptr) {
-            m->pending.clear();
-            return -1;
-          }
-          std::memcpy(out_rows + static_cast<size_t>(totalNtBoards) * das::BOARD_ROWS, cn.rows,
-                      das::BOARD_ROWS * sizeof(uint16_t));
-          out_lines[totalNtBoards] = childLines;
-          out_level[totalNtBoards] = childLevel;
-          totalNtBoards += 1;
-        } else {
-          cn.recomputeChanceValue();
-          gt.actionQ[static_cast<size_t>(firstAct + j)] = cn.qValue();
-        }
+      if (!m->expandLeafWithPlacements(gt, g, selChance, selPiece, parentCopy, b, pl,
+                                       max_out_boards, out_rows, out_lines, out_level,
+                                       totalNtBoards)) {
+        m->pending.clear();
+        return -1;
       }
-
-      m->pending.push_back(cmcts::PendingLeaf{g, selChance, selPiece, newDecId, firstCh, nChild});
     }
 
     *out_pending_leaves = static_cast<int32_t>(m->pending.size());
@@ -703,6 +739,198 @@ int cmcts_get_root_q(void *handle, int total_full_cands, float *out_q_full,
       }
     }
     return 0;
+  } catch (...) {
+    return -1;
+  }
+}
+
+// Exports root 7-head piece values (and optional per-piece visit counts) into caller's
+// candidate-indexed arrays. Caller initializes `out_v7_full` (and optional `out_n_piece_full`)
+// to zero before calling. Terminal and spawn-blocked piece slots are written as 0.
+int cmcts_get_root_v7(void *handle, int total_full_cands, float *out_v7_full,
+                      int32_t *out_n_piece_full) noexcept {
+  if (handle == nullptr || total_full_cands < 0
+      || (total_full_cands > 0 && out_v7_full == nullptr)) {
+    return -1;
+  }
+  try {
+    auto *m = static_cast<cmcts::BatchMcts *>(handle);
+    if (!m->pending.empty()) {
+      return -1;
+    }
+    for (int g = 0; g < m->numGames; ++g) {
+      const auto &gt = m->trees[static_cast<size_t>(g)];
+      if (!gt.active || gt.rootDecId < 0) {
+        continue;
+      }
+      const auto &rootD = gt.decisions[static_cast<size_t>(gt.rootDecId)];
+      for (int a = 0; a < rootD.numActions; ++a) {
+        const int origIdx = gt.rootOrigCandIdx[static_cast<size_t>(a)];
+        if (origIdx < 0 || origIdx >= total_full_cands) {
+          return -1;
+        }
+        const int32_t cId = gt.actionChance[static_cast<size_t>(rootD.firstAction + a)];
+        const auto &cn = gt.chances[static_cast<size_t>(cId)];
+        float *dstV = out_v7_full + static_cast<size_t>(origIdx) * das::NUM_PIECES;
+        int32_t *dstN = (out_n_piece_full != nullptr)
+                            ? (out_n_piece_full + static_cast<size_t>(origIdx) * das::NUM_PIECES)
+                            : nullptr;
+        for (int q = 0; q < das::NUM_PIECES; ++q) {
+          const bool alive = (cn.terminal == 0U)
+                             && ((cn.aliveMask & static_cast<uint8_t>(1U << q)) != 0U);
+          dstV[q] = alive ? cn.vPiece[q] : 0.0F;
+          if (dstN != nullptr) {
+            dstN[q] = alive ? cn.nPiece[q] : 0;
+          }
+        }
+      }
+    }
+    return 0;
+  } catch (...) {
+    return -1;
+  }
+}
+
+// Queues all unvisited spawn-alive (root_cand, piece) floor slots across kept root actions
+// (including single-move forced `numActions == 1` games) so every kept supervised sibling reaches
+// nPiece[q] >= 1 via batched `cmcts_expand_floor_chunk` + `cmcts_apply_evals_and_backup`.
+int cmcts_queue_floor_slots(void *handle, int total_full_cands, const uint8_t *cand_keep_mask,
+                            int32_t *out_queued) noexcept {
+  if (handle == nullptr || total_full_cands < 0 || out_queued == nullptr
+      || (total_full_cands > 0 && cand_keep_mask == nullptr)) {
+    return -1;
+  }
+  try {
+    auto *m = static_cast<cmcts::BatchMcts *>(handle);
+    if (!m->pending.empty()) {
+      return -1;
+    }
+    m->floorQueue.clear();
+    m->floorHead = 0;
+    for (int g = 0; g < m->numGames; ++g) {
+      const auto &gt = m->trees[static_cast<size_t>(g)];
+      if (!gt.active || gt.rootDecId < 0) {
+        continue;
+      }
+      const auto &rootD = gt.decisions[static_cast<size_t>(gt.rootDecId)];
+      for (int a = 0; a < rootD.numActions; ++a) {
+        const int origIdx = gt.rootOrigCandIdx[static_cast<size_t>(a)];
+        if (origIdx < 0 || origIdx >= total_full_cands) {
+          m->floorQueue.clear();
+          m->floorHead = 0;
+          return -1;
+        }
+        if (cand_keep_mask[origIdx] == 0U) {
+          continue;
+        }
+        const int32_t cId = gt.actionChance[static_cast<size_t>(rootD.firstAction + a)];
+        const auto &cn = gt.chances[static_cast<size_t>(cId)];
+        if (cn.terminal != 0U) {
+          continue;
+        }
+        for (int q = 0; q < das::NUM_PIECES; ++q) {
+          if ((cn.aliveMask & static_cast<uint8_t>(1U << q)) == 0U) {
+            continue;
+          }
+          if (cn.nPiece[q] == 0) {
+            if (cn.childDec[q] >= 0) {
+              m->floorQueue.clear();
+              m->floorHead = 0;
+              return -1; // Inconsistent tree state: expanded child with zero visits
+            }
+            m->floorQueue.push_back(cmcts::FloorSlot{g, cId, q});
+          }
+        }
+      }
+    }
+    *out_queued = static_cast<int32_t>(m->floorQueue.size());
+    return 0;
+  } catch (...) {
+    return -1;
+  }
+}
+
+// Expands one chunk of queued floor slots (bounded by `max_out_boards`) into `m->pending` and
+// `out_*` for batched MPS 7-head evaluation via `cmcts_apply_evals_and_backup`.
+// Sets `*out_remaining` to the number of unexpanded slots remaining in `m->floorQueue`.
+int cmcts_expand_floor_chunk(void *handle, int max_out_boards, uint16_t *out_rows,
+                             int32_t *out_lines, int32_t *out_level,
+                             int32_t *out_pending_leaves, int32_t *out_remaining) noexcept {
+  if (handle == nullptr || max_out_boards <= 0 || out_rows == nullptr || out_lines == nullptr
+      || out_level == nullptr || out_pending_leaves == nullptr || out_remaining == nullptr) {
+    return -1;
+  }
+  try {
+    auto *m = static_cast<cmcts::BatchMcts *>(handle);
+    if (!m->pending.empty()) {
+      return -1;
+    }
+    das::PlacementList pl;
+    int totalNtBoards = 0;
+    const size_t qSize = m->floorQueue.size();
+
+    while (m->floorHead < qSize) {
+      const auto fs = m->floorQueue[m->floorHead];
+      if (fs.gameIdx < 0 || fs.gameIdx >= m->numGames || fs.piece < 0
+          || fs.piece >= das::NUM_PIECES) {
+        m->pending.clear();
+        m->floorQueue.clear();
+        m->floorHead = 0;
+        return -1;
+      }
+      auto &gt = m->trees[static_cast<size_t>(fs.gameIdx)];
+      if (!gt.active || fs.chanceId < 0
+          || static_cast<size_t>(fs.chanceId) >= gt.chances.size()) {
+        m->pending.clear();
+        m->floorQueue.clear();
+        m->floorHead = 0;
+        return -1;
+      }
+      const cmcts::ChanceNode parentCopy = gt.chances[static_cast<size_t>(fs.chanceId)];
+      if (parentCopy.terminal != 0U || parentCopy.nPiece[fs.piece] > 0
+          || parentCopy.childDec[fs.piece] >= 0) {
+        m->floorHead += 1;
+        continue;
+      }
+      const das::Board20 b = das::Board20::fromRows(parentCopy.rows);
+      const das::TuckSetupInfo tucks = das::computeTuckSetupInfo(b);
+      const int grav = das::getGravity20(parentCopy.level);
+      das::findPlacements10Hz(b, tucks, fs.piece, grav, pl);
+
+      if (pl.count == 0) {
+        gt.chances[static_cast<size_t>(fs.chanceId)].aliveMask &=
+            static_cast<uint8_t>(~(1U << fs.piece));
+        m->backupFromChance(gt, fs.chanceId, fs.piece, 0.0F);
+        m->floorHead += 1;
+        continue;
+      }
+      if (pl.count > max_out_boards) {
+        m->pending.clear();
+        m->floorQueue.clear();
+        m->floorHead = 0;
+        return -1;
+      }
+      if (totalNtBoards > 0 && totalNtBoards + pl.count > max_out_boards) {
+        break;
+      }
+      if (!m->expandLeafWithPlacements(gt, fs.gameIdx, fs.chanceId, fs.piece, parentCopy, b, pl,
+                                       max_out_boards, out_rows, out_lines, out_level,
+                                       totalNtBoards)) {
+        m->pending.clear();
+        m->floorQueue.clear();
+        m->floorHead = 0;
+        return -1;
+      }
+      m->floorHead += 1;
+    }
+
+    if (m->floorHead >= qSize) {
+      m->floorQueue.clear();
+      m->floorHead = 0;
+    }
+    *out_pending_leaves = static_cast<int32_t>(m->pending.size());
+    *out_remaining = static_cast<int32_t>(m->floorQueue.size() - m->floorHead);
+    return totalNtBoards;
   } catch (...) {
     return -1;
   }

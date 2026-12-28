@@ -196,6 +196,27 @@ def test_mcts_7k_exact_2ply_equivalence() -> None:
             assert np.array_equal(mask_2, mask_m), f"Step {step} MCTS vs 2ply_k5 mask mismatch"
             max_err = float(np.max(np.abs(q_2ply[mask_2] - q_mcts[mask_m])))
             assert max_err < 1e-5, f"Step {step} MCTS 7*K vs exact 2ply_k5 mismatch: {max_err:.2e}"
+            # Verify cmcts_get_root_v7 matches exact per-piece 2-ply reconstruction
+            v7_root = np.zeros((total, tp.NUM_PIECES), dtype=np.float32)
+            np_root = np.zeros((total, tp.NUM_PIECES), dtype=np.int32)
+            rc_v7 = int(
+                mcts_lib.cmcts_get_root_v7(
+                    mcts.handle,
+                    total,
+                    v7_root.ctypes.data_as(tp.ctypes.POINTER(tp.ctypes.c_float)),
+                    np_root.ctypes.data_as(tp.ctypes.POINTER(tp.ctypes.c_int32)),
+                )
+            )
+            assert rc_v7 == 0
+            for ci in np.flatnonzero(mask_m):
+                r1_t = float(env.reward[ci]) / float(score_unit)
+                probs = tp.NES_TRANSITION_PROB[int(env.piece[ci])]
+                q_from_v7 = r1_t + float(np.dot(v7_root[ci].astype(np.float64), probs.astype(np.float64)))
+                assert abs(q_from_v7 - float(q_2ply[ci])) < 1e-5, (
+                    f"Step {step} v7 recon mismatch on cand {ci}: {q_from_v7} vs {q_2ply[ci]}"
+                )
+                if env.terminal[ci] == 0:
+                    assert np.all(np_root[ci] == 1), f"Expected np_root==1 on cand {ci}, got {np_root[ci]}"
             # Every selected non-terminal root action must have received exactly 7 visits
             assert np.all(visits[mask_m] == 7), f"Expected 7 visits per root action, got {visits[mask_m]}"
             chosen, _ = env.select_boltzmann(q_2ply, np.zeros(6, dtype=np.float32), 0.03, 0.4, top_k=5)
@@ -356,6 +377,177 @@ def test_uniform_expectimax_3ply_dedup_parity() -> None:
         assert float(np.max(np.abs(q_on - q_off))) < 1e-5
 
 
+def test_mcts_7head_floor_isolation_and_single_move() -> None:
+    env_lib = tp.load_env_lib()
+    mcts_lib = cmcts.load_mcts_lib()
+    device = torch.device("cpu")
+    fe = tp.BoardFeatureExtractor().to(device)
+    model = _make_test_model(205).to(device)
+    score_unit = tp.score_unit_for_level(18)
+
+    cfg = cmcts.ChanceMctsConfig(
+        name="mcts_floor_test", num_sims=20, k_root=6, c_puct=1.0, prior_temp=0.2, backup_mode="max", dedup=True
+    )
+    with (
+        tp.CppBatchEnv(env_lib, 3, 230, 100, seed_frac=0.0, seed=5151, start_level=18, fixed_level=False) as env,
+        cmcts.CppBatchMcts(mcts_lib, 3, 230, 18, False, 0, score_unit, float(model.head.v_max), cfg) as mcts_a,
+        cmcts.CppBatchMcts(mcts_lib, 3, 230, 18, False, 0, score_unit, float(model.head.v_max), cfg) as mcts_b,
+    ):
+        total = env.expand()
+        assert total > 0
+        # Run A: no forced extra candidate
+        q1_a, qm_a, recs_a, fi_a = cmcts.compute_chance_mcts_with_7head(
+            env_lib, mcts_a, env, total, model, fe,
+            k_keep=5, max_lines=230, score_unit=score_unit, device=device, max_batch=512,
+        )
+        # Pick an extra candidate for game 0 that is OUTSIDE top-k_root (guaranteed by unvisited q_pre)
+        cands0 = recs_a[0][1]
+        st0, en0 = int(env.offsets[0]), int(env.offsets[1])
+        forced_arr = np.full(3, -1, dtype=np.int32)
+        outside_rel = -1
+        for rel in range(en0 - st0):
+            if (st0 + rel) not in cands0:
+                outside_rel = rel
+                break
+        assert outside_rel >= 0
+        forced_arr[0] = outside_rel
+
+        # Run B: with forced extra candidate appended POST-search
+        q1_b, qm_b, recs_b, fi_b = cmcts.compute_chance_mcts_with_7head(
+            env_lib, mcts_b, env, total, model, fe,
+            k_keep=5, max_lines=230, score_unit=score_unit, device=device, max_batch=512,
+            forced_extra_local=forced_arr,
+        )
+        assert np.array_equal(q1_a, q1_b)
+        # Verify search tree (pre-floor visits, pre-floor Q, pre-floor nPiece) is 100% bit-identical!
+        for g in range(3):
+            g_a, c_a, _v7_a, vis_a, npp_a, qp_a = recs_a[g]
+            g_b, c_b, _v7_b, vis_b, npp_b, qp_b = recs_b[g]
+            assert g_a == g_b
+            map_a = {int(ci): i for i, ci in enumerate(c_a)}
+            map_b = {int(ci): i for i, ci in enumerate(c_b)}
+            for ci in c_a:
+                ia, ib = map_a[int(ci)], map_b[int(ci)]
+                assert int(vis_a[ia]) == int(vis_b[ib]), "Forced extra candidate altered pre-floor visits!"
+                assert np.array_equal(npp_a[ia], npp_b[ib]), "Forced extra candidate altered pre-floor nPiece!"
+                if np.isfinite(qp_a[ia]):
+                    assert abs(float(qp_a[ia]) - float(qp_b[ib])) < 1e-6, "Forced extra altered pre-floor Q!"
+        # Forced candidate must be included in recs_b[0] and expand all 7 alive pieces
+        assert (st0 + outside_rel) in recs_b[0][1]
+        assert int(recs_b[0][1].size) == 6
+        assert fi_b["floor_leaves"] >= fi_a["floor_leaves"]
+        # Check every in-root kept candidate in mcts_b reached nPiece[q] >= 1 on all alive pieces
+        v7_post_b = np.zeros((total, tp.NUM_PIECES), dtype=np.float32)
+        np_post_b = np.zeros((total, tp.NUM_PIECES), dtype=np.int32)
+        assert int(mcts_lib.cmcts_get_root_v7(
+            mcts_b.handle, total,
+            v7_post_b.ctypes.data_as(tp.ctypes.POINTER(tp.ctypes.c_float)),
+            np_post_b.ctypes.data_as(tp.ctypes.POINTER(tp.ctypes.c_int32)),
+        )) == 0
+        for g, c_b, v7_b, _vis_b, _npp_b, qp_b in recs_b:
+            prev_p = int(env.piece[c_b[0]])
+            probs = tp.NES_TRANSITION_PROB[prev_p]
+            for j, ci in enumerate(c_b):
+                r1_t = float(env.reward[ci]) / float(score_unit)
+                if env.terminal[ci] == 0:
+                    q_alg = r1_t + float(np.dot(v7_b[j].astype(np.float64), probs.astype(np.float64)))
+                    assert abs(q_alg - float(qm_b[ci])) < 1e-5
+                    if np.isfinite(qp_b[j]):
+                        # Check directly via tr_expand_boards_all7_ex that every piece with >=1 legal placement has nPiece >= 1
+                        s_off, *_rest = ds._expand_boards_all7_np(
+                            env_lib, env.rows[ci : ci + 1], env.lines[ci : ci + 1], env.level[ci : ci + 1],
+                            max_lines=230, start_level=18, fixed_level=False, base_lines=0,
+                        )
+                        for q in range(tp.NUM_PIECES):
+                            if s_off[q + 1] > s_off[q]:
+                                assert int(np_post_b[ci, q]) >= 1, (
+                                    f"Alive slot (cand={ci}, piece={q}) not floored (nPiece={np_post_b[ci, q]})"
+                                )
+
+        # Test null-pointer rejection upfront in cmcts_expand_floor_chunk
+        dummy_p0 = tp.ctypes.c_int32(0)
+        dummy_r0 = tp.ctypes.c_int32(0)
+        assert int(mcts_lib.cmcts_expand_floor_chunk(
+            mcts_b.handle, 64,
+            tp.ctypes.POINTER(tp.ctypes.c_uint16)(),
+            tp.ctypes.POINTER(tp.ctypes.c_int32)(),
+            tp.ctypes.POINTER(tp.ctypes.c_int32)(),
+            tp.ctypes.byref(dummy_p0), tp.ctypes.byref(dummy_r0),
+        )) == -1
+
+        # Test forced single-move (cnt == 1) board gets exact 2-ply floor on all alive pieces
+        with (
+            tp.CppBatchEnv(env_lib, 1, 230, 50, seed_frac=0.0, seed=1, start_level=18, fixed_level=False) as env1,
+            cmcts.CppBatchMcts(mcts_lib, 1, 230, 18, False, 0, score_unit, float(model.head.v_max), cfg) as mcts1,
+        ):
+            # Force cnt == 1 directly via cmcts_reset_roots with a 1-candidate slice
+            tot1 = env1.expand()
+            assert tot1 >= 1
+            offs1 = np.array([0, 1], dtype=np.int32)
+            orig1 = np.array([0], dtype=np.int32)
+            v7_init = np.full((1, tp.NUM_PIECES), 10.0, dtype=np.float32)
+            assert int(mcts_lib.cmcts_reset_roots(
+                mcts1.handle,
+                offs1.ctypes.data_as(tp.ctypes.POINTER(tp.ctypes.c_int32)),
+                orig1.ctypes.data_as(tp.ctypes.POINTER(tp.ctypes.c_int32)),
+                np.ascontiguousarray(env1.rows[:1]).ctypes.data_as(tp.ctypes.POINTER(tp.ctypes.c_uint16)),
+                np.ascontiguousarray(env1.piece[:1]).ctypes.data_as(tp.ctypes.POINTER(tp.ctypes.c_uint8)),
+                np.ascontiguousarray(env1.lines[:1]).ctypes.data_as(tp.ctypes.POINTER(tp.ctypes.c_int32)),
+                np.ascontiguousarray(env1.level[:1]).ctypes.data_as(tp.ctypes.POINTER(tp.ctypes.c_int32)),
+                np.ascontiguousarray(env1.reward[:1]).ctypes.data_as(tp.ctypes.POINTER(tp.ctypes.c_float)),
+                np.ascontiguousarray(env1.terminal[:1]).ctypes.data_as(tp.ctypes.POINTER(tp.ctypes.c_uint8)),
+                np.ascontiguousarray(env1.hit_line_cap[:1]).ctypes.data_as(tp.ctypes.POINTER(tp.ctypes.c_uint8)),
+                v7_init.ctypes.data_as(tp.ctypes.POINTER(tp.ctypes.c_float)),
+            )) == 0
+            keep1 = np.array([1], dtype=np.uint8)
+            queued = tp.ctypes.c_int32(0)
+            assert int(mcts_lib.cmcts_queue_floor_slots(
+                mcts1.handle, 1,
+                keep1.ctypes.data_as(tp.ctypes.POINTER(tp.ctypes.c_uint8)),
+                tp.ctypes.byref(queued),
+            )) == 0
+            assert queued.value == 7, f"Expected 7 queued floor slots for cnt==1 move, got {queued.value}"
+            # Verify cmcts_select_and_expand_batch refuses while floorQueue non-empty
+            dummy_p = tp.ctypes.c_int32(0)
+            assert int(mcts_lib.cmcts_select_and_expand_batch(
+                mcts1.handle, mcts1.max_out,
+                mcts1.buf_rows.ctypes.data_as(tp.ctypes.POINTER(tp.ctypes.c_uint16)),
+                mcts1.buf_lines.ctypes.data_as(tp.ctypes.POINTER(tp.ctypes.c_int32)),
+                mcts1.buf_level.ctypes.data_as(tp.ctypes.POINTER(tp.ctypes.c_int32)),
+                tp.ctypes.byref(dummy_p),
+            )) == -1
+            # Drain with tiny chunking (max_out_boards=64) to exercise multi-chunk loop!
+            rem_c = tp.ctypes.c_int32(queued.value)
+            chunks = 0
+            while rem_c.value > 0:
+                chunks += 1
+                n_nt = int(mcts_lib.cmcts_expand_floor_chunk(
+                    mcts1.handle, 64,
+                    mcts1.buf_rows.ctypes.data_as(tp.ctypes.POINTER(tp.ctypes.c_uint16)),
+                    mcts1.buf_lines.ctypes.data_as(tp.ctypes.POINTER(tp.ctypes.c_int32)),
+                    mcts1.buf_level.ctypes.data_as(tp.ctypes.POINTER(tp.ctypes.c_int32)),
+                    tp.ctypes.byref(dummy_p), tp.ctypes.byref(rem_c),
+                ))
+                assert n_nt >= 0
+                if dummy_p.value == 0:
+                    continue
+                v7_c = np.full((n_nt, tp.NUM_PIECES), 2.5, dtype=np.float32) if n_nt > 0 else np.empty((0, 7), dtype=np.float32)
+                assert int(mcts_lib.cmcts_apply_evals_and_backup(
+                    mcts1.handle, n_nt,
+                    v7_c.ctypes.data_as(tp.ctypes.POINTER(tp.ctypes.c_float)) if n_nt > 0 else tp.ctypes.POINTER(tp.ctypes.c_float)(),
+                )) == 0
+            assert chunks >= 2, f"Expected multi-chunk draining at max_out=64, got {chunks}"
+            v7_1 = np.zeros((1, tp.NUM_PIECES), dtype=np.float32)
+            np_1 = np.zeros((1, tp.NUM_PIECES), dtype=np.int32)
+            assert int(mcts_lib.cmcts_get_root_v7(
+                mcts1.handle, 1,
+                v7_1.ctypes.data_as(tp.ctypes.POINTER(tp.ctypes.c_float)),
+                np_1.ctypes.data_as(tp.ctypes.POINTER(tp.ctypes.c_int32)),
+            )) == 0
+            assert np.all(np_1[0] == 1), f"Expected all 7 pieces floored to nPiece==1, got {np_1[0]}"
+            assert np.allclose(v7_1[0], 2.5, atol=1e-4)
+
+
 def main() -> None:
     test_crn_d1_r1_exact_2ply_equivalence()
     print("[PASS] test_crn_d1_r1_exact_2ply_equivalence")
@@ -365,6 +557,8 @@ def main() -> None:
     print("[PASS] test_mcts_7k_exact_2ply_equivalence")
     test_mcts_mean_backup_batch_invariance_and_edge_cases()
     print("[PASS] test_mcts_mean_backup_batch_invariance_and_edge_cases")
+    test_mcts_7head_floor_isolation_and_single_move()
+    print("[PASS] test_mcts_7head_floor_isolation_and_single_move")
     test_uniform_expectimax_3ply_dedup_parity()
     print("[PASS] test_uniform_expectimax_3ply_dedup_parity")
     print("ALL PHASE 3 DEEP SEARCH TESTS PASSED")

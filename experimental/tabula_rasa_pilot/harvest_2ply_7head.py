@@ -964,22 +964,39 @@ def merge_harvest_files(in_paths: list[Path], out_path: Path, *, overwrite: bool
         source_shards_summary.append({
             "path": str(p),
             "seed": m.get("seed"),
+            "search_mode": m.get("search_mode") or "2ply",
             "clean_games_completed": int(m.get("clean_games_completed", 0)),
             "danger_games_completed": int(m.get("danger_games_completed", 0)),
             "total_boards": int(m.get("total_boards", 0)),
             "max_cands_per_decision": m.get("max_cands_per_decision"),
             "extra_rand_prob": m.get("extra_rand_prob"),
             "include_burst_cand": m.get("include_burst_cand"),
+            "danger_burst_styles": m.get("danger_burst_styles"),
+            "floor_leaves_per_move": m.get("floor_leaves_per_move"),
+            "floor_boards_per_move": m.get("floor_boards_per_move"),
             "wall_sec": m.get("wall_sec"),
+            "clean_stats": m.get("clean_stats"),
             "danger_stats": m.get("danger_stats"),
         })
         if ref_meta is None:
             ref_meta = m
         else:
+            # Normalize legacy keys so 2-ply shards cannot mix with MCTS or fp16-trunk shards
+            if str(m.get("search_mode") or "2ply") != str(ref_meta.get("search_mode") or "2ply"):
+                raise ValueError(
+                    f"Shard {p} search_mode mismatch: {m.get('search_mode') or '2ply'!r} "
+                    f"!= {ref_meta.get('search_mode') or '2ply'!r}"
+                )
+            if bool(m.get("fp16_trunk", False)) != bool(ref_meta.get("fp16_trunk", False)):
+                raise ValueError(
+                    f"Shard {p} fp16_trunk mismatch: {bool(m.get('fp16_trunk', False))} "
+                    f"!= {bool(ref_meta.get('fp16_trunk', False))}"
+                )
             for k in (
                 "max_lines", "rem_horizon", "start_level", "fixed_level", "base_lines",
                 "value_mode", "k1", "teacher_target_well", "weights_kind",
                 "l18_weights_kind", "l19_weights_kind", "unified_weights_kind",
+                "mcts_sims", "mcts_k_root", "mcts_c_puct", "mcts_prior_temp", "mcts_backup",
             ):
                 if m.get(k) != ref_meta.get(k):
                     raise ValueError(f"Shard {p} mismatch on {k}: {m.get(k)!r} != {ref_meta.get(k)!r}")
@@ -1008,6 +1025,16 @@ def merge_harvest_files(in_paths: list[Path], out_path: Path, *, overwrite: bool
                 arrays.setdefault(k, []).append(np.array(z[k], copy=True))
             arrays.setdefault("b_game_id", []).append(b_gid)
             arrays.setdefault("d_game_id", []).append(d_gid)
+            is_mcts_shard = str(ref_meta.get("search_mode") or "2ply") == "mcts"
+            for opt_k in ("b_mcts_visits", "b_mcts_npiece_pre"):
+                has_opt = opt_k in z.files
+                if is_mcts_shard and not has_opt:
+                    raise ValueError(f"MCTS shard {p} missing required array {opt_k!r}")
+                prev_has = opt_k in arrays
+                if len(source_shards_summary) > 1 and has_opt != prev_has:
+                    raise ValueError(f"Shard {p} optional key mismatch on {opt_k!r}: present={has_opt} != earlier={prev_has}")
+                if has_opt:
+                    arrays.setdefault(opt_k, []).append(np.array(z[opt_k], copy=True))
             d_off = np.asarray(z["d_offsets"], dtype=np.int64)
             d_counts_list.append(np.diff(d_off))
 
@@ -1049,6 +1076,9 @@ def merge_harvest_files(in_paths: list[Path], out_path: Path, *, overwrite: bool
         "danger_burst_max_start", "danger_burst_prob",
         "danger_clean_burst_frac", "danger_burst_min_len", "danger_burst_max_len",
         "danger_tau_min", "danger_tau_max", "extra_rand_prob", "include_burst_cand",
+        "danger_burst_styles", "danger_clean_frac", "danger_height_frac",
+        "floor_leaves_total", "floor_boards_total", "floor_leaves_per_move",
+        "floor_boards_per_move", "outside_extra_total", "mcts_diag",
     )
     base_meta = {k: v for k, v in ref_meta.items() if k not in stale_single_shard_keys}
     v7_valid_arr = v7_all[v7_valid]
@@ -1098,6 +1128,24 @@ def merge_harvest_files(in_paths: list[Path], out_path: Path, *, overwrite: bool
     }
     if merged_regime_stats is not None:
         merged_meta["regime_stats"] = merged_regime_stats
+    if str(ref_meta.get("search_mode") or "2ply") == "mcts" and "b_mcts_visits" in out:
+        vis_all = out["b_mcts_visits"]
+        merged_meta["mcts_diag"] = {
+            "visit_pct_0": round(100.0 * float((vis_all == 0).mean()), 2),
+            "visit_pct_1_6": round(100.0 * float(((vis_all >= 1) & (vis_all <= 6)).mean()), 2),
+            "visit_pct_7": round(100.0 * float((vis_all == 7).mean()), 2),
+            "visit_pct_8_49": round(100.0 * float(((vis_all >= 8) & (vis_all <= 49)).mean()), 2),
+            "visit_pct_50_199": round(100.0 * float(((vis_all >= 50) & (vis_all <= 199)).mean()), 2),
+            "visit_pct_200p": round(100.0 * float((vis_all >= 200).mean()), 2),
+            "mean_pre_floor_visits": round(float(vis_all.mean()), 2),
+        }
+        # Note per-shard floor totals/rates remain in source_shards_summary
+        tot_fl = [s.get("floor_leaves_per_move") for s in source_shards_summary]
+        if all(x is not None for x in tot_fl):
+            merged_meta["floor_leaves_per_move_shard_mean"] = round(float(np.mean(tot_fl)), 3)
+        tot_fb = [s.get("floor_boards_per_move") for s in source_shards_summary]
+        if all(x is not None for x in tot_fb):
+            merged_meta["floor_boards_per_move_shard_mean"] = round(float(np.mean(tot_fb)), 1)
     save_harvest_atomic(res_out, out, merged_meta)
     return merged_meta
 

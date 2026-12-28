@@ -1,14 +1,14 @@
 #!/usr/bin/env python3
-"""Unified 0 -> 230 7-head 2-ply harvester using stitched dedicated L18 + Progressive L19->29 teachers.
+"""Unified 0 -> 230 7-head 2-ply or MCTS harvester for pure-NN NES Tetris.
 
 Plays authentic full 18-start progressive NES Tetris games (lines 0 -> 230, Level 18 -> 29) in a
-single 230-line CppBatchEnv. Evaluates ply-1 and ply-2 leaf boards with the dedicated Level 18
-model on lines 0..129 and the Progressive Level 19 -> 29 model (rescaled by 24000/22800 = 20/19)
-on lines 130..229, producing unified-scale (L18 Teq = 22,800) exact 7-head 2-ply targets `v7` across
-all 230 lines — including authentic 2-ply cross-seam transitions at lines 126..129.
+single 230-line CppBatchEnv. Supports:
+  - `--search-mode 2ply`: single unified net or stitched L18 + L19*20/19 teachers.
+  - `--search-mode mcts`: single unified net using C++ Batched Expectimax Chance MCTS with
+    search-root isolation and a single chunked batched 2-ply floor pass across kept siblings.
 
-Outputs the exact same .npz + .meta.json schema as harvest_2ply_7head.py so distill_2ply.py trains
-a single unified 0 -> 230 network with zero seam model.
+Outputs the same .npz + .meta.json schema as harvest_2ply_7head.py (plus `b_mcts_visits` and
+`b_mcts_npiece_pre` in MCTS mode) so distill_2ply.py trains directly on merged shards.
 """
 
 from __future__ import annotations
@@ -27,6 +27,7 @@ import numpy as np
 import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import chance_mcts_search as cmcts  # noqa: E402
 import deep_search as ds  # noqa: E402
 import harvest_2ply_7head as h2  # noqa: E402
 import train_pilot as tp  # noqa: E402
@@ -414,6 +415,68 @@ def _select_unified_danger_moves(
     return chosen
 
 
+_COL_SHIFTS_U16 = np.arange(tp.BOARD_WIDTH - 1, -1, -1, dtype=np.uint16)
+
+
+def _pick_3style_burst_moves_local(
+    env: tp.CppBatchEnv,
+    in_burst: np.ndarray,
+    burst_style: np.ndarray,
+    burst_target_h: np.ndarray,
+    burst_ends: np.ndarray,
+    step_num: np.ndarray,
+    rng: np.random.Generator,
+) -> np.ndarray:
+    """3-style organic burst move picker matching OrganicBurstTracker.
+
+    Mutates `burst_ends` in-place when early-stopping at `burst_target_h` or when all legal moves
+    are terminal (`pool.size == 0`).
+
+    Styles:
+      0 (Clean Up-Stack): uniform among min-hole, zero-line-clear placements; stops early at target_h.
+      1 (Clean Height-Push): random from top-3 highest-max_h, min-hole, zero-clear; stops early at target_h.
+      2 (Uniform-Random): uniform across all non-terminal legal placements.
+    """
+    out = np.full(env.num_games, -1, dtype=np.int32)
+    for g in np.flatnonzero(in_burst):
+        gi = int(g)
+        st = int(env.offsets[gi])
+        en = int(env.offsets[gi + 1])
+        cnt = en - st
+        if cnt <= 1:
+            continue
+        pool = np.flatnonzero(env.terminal[st:en] == 0)
+        if pool.size == 0:
+            # All legal moves are terminal; end burst without forcing a dead override
+            burst_ends[gi] = int(step_num[gi])
+            continue
+        sty = int(burst_style[gi])
+        if sty == 2:
+            pick = int(pool[int(rng.integers(0, pool.size))])
+        else:
+            r_sub = env.rows[st + pool]
+            any_nz = r_sub != 0
+            mh = np.where(any_nz.any(axis=1), tp.BOARD_ROWS - np.argmax(any_nz, axis=1), 0)
+            bits = ((r_sub[:, :, None] >> _COL_SHIFTS_U16[None, None, :]) & np.uint16(1)) != 0
+            holes = ((~bits) & np.logical_or.accumulate(bits, axis=1)).sum(axis=(1, 2))
+            sub_idx = np.flatnonzero(holes == holes.min())
+            noclear = env.reward[st + pool[sub_idx]] == 0.0
+            if bool(np.any(noclear)):
+                sub_idx = sub_idx[noclear]
+            if sty == 0:
+                chosen_sub = int(sub_idx[int(rng.integers(0, sub_idx.size))])
+            else:
+                keys = mh[sub_idx].astype(np.float64) + rng.uniform(0.0, 1e-3, size=sub_idx.size)
+                top_k = min(3, sub_idx.size)
+                top_ord = np.argsort(-keys)[:top_k]
+                chosen_sub = int(sub_idx[int(top_ord[int(rng.integers(0, top_k))])])
+            pick = int(pool[chosen_sub])
+            if int(mh[chosen_sub]) >= int(burst_target_h[gi]):
+                burst_ends[gi] = int(step_num[gi]) + 1
+        out[gi] = np.int32(pick)
+    return out
+
+
 def harvest_unified_230l(
     lib: ctypes.CDLL,
     m18: tp.ConvRowTransformer,
@@ -434,22 +497,78 @@ def harvest_unified_230l(
     extra_rand_prob: float = 0.0,
     include_burst_cand: bool = False,
     l19_danger_frac: float = 0.40,
+    search_mode: str = "2ply",
+    mcts_sims: int = 500,
+    mcts_k_root: int = 12,
+    mcts_c_puct: float = 1.0,
+    mcts_prior_temp: float = 0.20,
+    mcts_backup: str = "max",
+    fp16_trunk: bool = False,
+    danger_burst_styles: str = "2style",
+    danger_clean_frac: float = 0.45,
+    danger_height_frac: float = 0.35,
     stop_check: Callable[[], bool] | None = None,
     log_prefix: str = "[harvest_u230]",
 ) -> tuple[dict[str, np.ndarray], dict[str, Any]]:
+    """Harvests clean and danger-burst unified 0 -> 230 trajectories via 2-ply or Chance MCTS."""
     ds.bind_deep_search_lib(lib)
+    if search_mode not in ("2ply", "mcts"):
+        raise ValueError(f"search_mode must be '2ply' or 'mcts', got {search_mode!r}")
+    if search_mode == "mcts" and m19 is not None:
+        raise ValueError("search_mode='mcts' requires a single unified model (m19=None)")
+    if danger_burst_styles not in ("2style", "3style"):
+        raise ValueError(f"danger_burst_styles must be '2style' or '3style', got {danger_burst_styles!r}")
+    if search_mode == "2ply" and danger_burst_styles == "3style":
+        raise ValueError("danger_burst_styles='3style' is only supported with search_mode='mcts'")
+    if search_mode == "mcts" and danger_burst_styles == "2style" and bool(include_burst_cand):
+        raise ValueError("search_mode='mcts' with include_burst_cand=True requires danger_burst_styles='3style'")
+    if bool(getattr(m18, "fp16_trunk_mode", False)) != bool(fp16_trunk):
+        raise ValueError(
+            f"fp16_trunk={bool(fp16_trunk)} does not match m18.fp16_trunk_mode={bool(getattr(m18, 'fp16_trunk_mode', False))}"
+        )
+    if not (math.isfinite(danger_clean_frac) and math.isfinite(danger_height_frac)
+            and 0.0 <= danger_clean_frac <= 1.0 and 0.0 <= danger_height_frac <= 1.0
+            and danger_clean_frac + danger_height_frac <= 1.0 + 1e-9):
+        raise ValueError(f"Invalid 3-style fractions clean={danger_clean_frac}, height={danger_height_frac}")
+    cmcts.ChanceMctsConfig(
+        num_sims=int(mcts_sims), k_root=int(mcts_k_root), c_puct=float(mcts_c_puct),
+        prior_temp=float(mcts_prior_temp), backup_mode=str(mcts_backup),
+    ).validate()
+    if int(mcts_k_root) > 0 and int(mcts_k_root) < k1:
+        raise ValueError(f"mcts_k_root ({mcts_k_root}) must be 0 or >= k1 ({k1})")
     erp = float(extra_rand_prob)
     if not math.isfinite(erp) or not (0.0 <= erp <= 1.0):
         raise ValueError(f"extra_rand_prob must be finite in [0, 1], got {extra_rand_prob}")
     l19f = float(l19_danger_frac)
     if not math.isfinite(l19f) or not (0.0 <= l19f <= 1.0):
         raise ValueError(f"l19_danger_frac must be finite in [0, 1], got {l19_danger_frac}")
+    is_mcts = search_mode == "mcts"
+    mcts_lib = cmcts.load_mcts_lib() if is_mcts else None
+    mcts_cfg = (
+        cmcts.ChanceMctsConfig(
+            name=f"harvest_mcts_s{mcts_sims}",
+            num_sims=int(mcts_sims),
+            k_root=int(mcts_k_root),
+            c_puct=float(mcts_c_puct),
+            prior_temp=float(mcts_prior_temp),
+            backup_mode=str(mcts_backup),
+            dedup=True,
+        )
+        if is_mcts
+        else None
+    )
+    score_unit_u = float(L18_UNIT)
     _, v_max_unified = tp.compute_hlgauss_bounds(
         UNIFIED_MAX_LINES, num_bins, start_level=18, fixed_level=False, base_lines=0, value_mode="next_piece"
     )
     rng = np.random.default_rng(seed + 777)
     stats = ds.SearchStats()
     t0 = time.time()
+    floor_leaves_total = 0
+    floor_boards_total = 0
+    outside_extra_total = 0
+    mcts_moves_count = 0
+    interrupted_partial_batch = False
 
     batch_payloads: list[dict[str, np.ndarray]] = []
     clean_summaries: list[tp.EpisodeSummary] = []
@@ -461,7 +580,8 @@ def harvest_unified_230l(
         m19.eval()
 
     def _run_phase(n_games: int, is_clean: bool, phase_seed: int) -> None:
-        nonlocal next_game_id, interrupted
+        nonlocal next_game_id, interrupted, interrupted_partial_batch
+        nonlocal floor_leaves_total, floor_boards_total, outside_extra_total, mcts_moves_count
         if n_games <= 0 or interrupted:
             return
         n_batches = (n_games + batch_games - 1) // batch_games
@@ -476,6 +596,7 @@ def harvest_unified_230l(
             slot_steps: list[list[dict[str, Any]]] = [[] for _ in range(cur_n)]
             slot_done = np.zeros(cur_n, dtype=bool)
             slot_summaries: list[tp.EpisodeSummary | None] = [None] * cur_n
+            burst_target_h = np.full(cur_n, 20, dtype=np.int32)
 
             if is_clean:
                 taus = np.zeros(cur_n, dtype=np.float32)
@@ -490,27 +611,57 @@ def harvest_unified_230l(
                 rng.shuffle(u)
                 taus = (0.12 * (0.48 / 0.12) ** u).astype(np.float32)
                 has_burst = rng.random(cur_n) < 0.95
-                # 60% L18 bursts (pieces 8..280, 70% Clean Height-Push len 8..16 / 30% noisy len 5..10);
-                # 40% L19->29 danger games play greedy through L0..129 so ~99% enter L19 alive, then
-                # trigger by line count in [130, 215] (60% Clean Height-Push len 5..10 / 40% noisy len 3..6).
+                # 60% L18 bursts; 40% L19->29 danger games play greedy through L0..129 so ~99%
+                # enter L19 alive, then trigger by line count in [130, 215].
                 is_l19_danger = rng.random(cur_n) < l19f
                 st_l18_hi = max(12, min(280, max_pieces - 20))
                 st_l18 = rng.integers(8, st_l18_hi, size=cur_n)
-                burst_style = np.where(
-                    is_l19_danger,
-                    (rng.random(cur_n) < 0.60).astype(np.int8),
-                    (rng.random(cur_n) < 0.70).astype(np.int8),
-                )
-                l18_len = np.where(
-                    burst_style == 1,
-                    rng.integers(8, 17, size=cur_n),
-                    rng.integers(5, 11, size=cur_n),
-                )
-                l19_burst_lens = np.where(
-                    burst_style == 1,
-                    rng.integers(5, 11, size=cur_n),
-                    rng.integers(3, 7, size=cur_n),
-                ).astype(np.int32)
+                if danger_burst_styles == "3style":
+                    u_st = rng.random(cur_n)
+                    burst_style = np.where(
+                        u_st < danger_clean_frac,
+                        0,
+                        np.where(u_st < danger_clean_frac + danger_height_frac, 1, 2),
+                    ).astype(np.int8)
+                    l18_len = np.where(
+                        burst_style == 0,
+                        rng.integers(8, 19, size=cur_n),
+                        np.where(
+                            burst_style == 1,
+                            rng.integers(6, 17, size=cur_n),
+                            rng.integers(3, 8, size=cur_n),
+                        ),
+                    )
+                    l19_burst_lens = np.where(
+                        burst_style == 0,
+                        rng.integers(5, 12, size=cur_n),
+                        np.where(
+                            burst_style == 1,
+                            rng.integers(5, 11, size=cur_n),
+                            rng.integers(3, 7, size=cur_n),
+                        ),
+                    ).astype(np.int32)
+                    burst_target_h = np.where(
+                        burst_style == 0,
+                        rng.integers(14, 19, size=cur_n),
+                        np.where(burst_style == 1, rng.integers(15, 19, size=cur_n), 20),
+                    ).astype(np.int32)
+                else:
+                    burst_style = np.where(
+                        is_l19_danger,
+                        (rng.random(cur_n) < 0.60).astype(np.int8),
+                        (rng.random(cur_n) < 0.70).astype(np.int8),
+                    )
+                    l18_len = np.where(
+                        burst_style == 1,
+                        rng.integers(8, 17, size=cur_n),
+                        rng.integers(5, 11, size=cur_n),
+                    )
+                    l19_burst_lens = np.where(
+                        burst_style == 1,
+                        rng.integers(5, 11, size=cur_n),
+                        rng.integers(3, 7, size=cur_n),
+                    ).astype(np.int32)
                 burst_starts = np.where(has_burst & (~is_l19_danger), st_l18, 999999).astype(np.int32)
                 burst_ends = np.where(has_burst & (~is_l19_danger), burst_starts + l18_len, -1).astype(np.int32)
                 l19_trigger_lines = np.where(
@@ -526,125 +677,218 @@ def harvest_unified_230l(
             burst_local_buf = np.full(cur_n, -1, dtype=np.int32)
             last_hb = time.time()
             hb_step = 0
-            with tp.CppBatchEnv(
-                lib, cur_n, UNIFIED_MAX_LINES, max_pieces, seed_frac=0.0, seed=b_seed,
-                start_level=18, fixed_level=False, base_lines=0,
-            ) as env:
-                while not np.all(slot_done):
-                    if stop_check is not None and stop_check():
-                        interrupted = True
-                        batch_aborted = True
-                        break
-                    total = env.expand()
-                    if total == 0:
-                        break
-                    hb_step += 1
-                    now_t = time.time()
-                    if now_t - last_hb >= 60.0:
-                        act_cnt = int((~slot_done).sum())
-                        el_all = max(now_t - t0, 1e-6)
-                        med_l = int(np.median(cur_game_lines[~slot_done])) if act_cnt > 0 else UNIFIED_MAX_LINES
-                        print(
-                            f"  {log_prefix} hb {'clean' if is_clean else 'danger'} b{b_idx + 1} step={hb_step} "
-                            f"active={act_cnt}/{cur_n} medL={med_l} | "
-                            f"{el_all / 60.0:.1f}m ({stats.uniq_boards_eval / el_all:,.0f} uniq b/s)",
-                            flush=True,
-                        )
-                        last_hb = now_t
-                    if is_clean:
-                        in_burst = np.zeros(cur_n, dtype=bool)
-                    else:
-                        # Arm L19 line-triggered bursts once game crosses its target line in [130, 215]
-                        trig_now = is_l19_danger & (burst_starts >= 999999) & (cur_game_lines >= l19_trigger_lines)
-                        if bool(np.any(trig_now)):
-                            burst_starts = np.where(trig_now, step_num, burst_starts)
-                            burst_ends = np.where(trig_now, step_num + l19_burst_lens, burst_ends)
-                        in_burst = (step_num >= burst_starts) & (step_num < burst_ends)
-                    q1, q2_masked, recs = compute_unified_2ply_k5_with_7head(
-                        lib, env, total, m18, m19, fe,
-                        k1=k1, v_max_unified=v_max_unified,
-                        device=device, max_batch=max_batch, use_bf16=use_bf16,
-                        max_parents_chunk=max_parents_chunk, stats=stats,
-                        in_burst=(None if is_clean else in_burst),
-                        burst_style=(None if is_clean else burst_style),
-                        include_burst_cand=(bool(include_burst_cand) and (not is_clean)),
-                        extra_rand_prob=float(extra_rand_prob),
-                        rng=rng,
-                        burst_local_out=burst_local_buf,
-                    )
-                    if is_clean:
-                        chosen, _ = env.select_boltzmann(q2_masked, taus, 0.03, 0.40, top_k=max(2, k1))
-                    else:
-                        eff_taus = np.where(is_l19_danger & (cur_game_lines < SEAM_LINE), np.float32(0.0), taus)
-                        chosen = _select_unified_danger_moves(
-                            env, q1, q2_masked, eff_taus, in_burst, burst_style, k1, rng,
-                            prepicked_burst_local=burst_local_buf,
-                        )
+            mcts_ctx = (
+                cmcts.CppBatchMcts(
+                    mcts_lib, cur_n, UNIFIED_MAX_LINES, 18, False, 0,
+                    score_unit_u, float(v_max_unified), mcts_cfg,
+                )
+                if is_mcts
+                else None
+            )
+            try:
+                with tp.CppBatchEnv(
+                    lib, cur_n, UNIFIED_MAX_LINES, max_pieces, seed_frac=0.0, seed=b_seed,
+                    start_level=18, fixed_level=False, base_lines=0,
+                ) as env:
+                    while not np.all(slot_done):
+                        if stop_check is not None and stop_check():
+                            interrupted = True
+                            batch_aborted = True
+                            break
+                        total = env.expand()
+                        if total == 0:
+                            break
+                        hb_step += 1
+                        now_t = time.time()
+                        if now_t - last_hb >= 60.0:
+                            act_cnt = int((~slot_done).sum())
+                            el_all = max(now_t - t0, 1e-6)
+                            med_l = int(np.median(cur_game_lines[~slot_done])) if act_cnt > 0 else UNIFIED_MAX_LINES
+                            print(
+                                f"  {log_prefix} hb {'clean' if is_clean else 'danger'} b{b_idx + 1} step={hb_step} "
+                                f"active={act_cnt}/{cur_n} medL={med_l} | "
+                                f"{el_all / 60.0:.1f}m ({stats.uniq_boards_eval / el_all:,.0f} uniq b/s)",
+                                flush=True,
+                            )
+                            last_hb = now_t
+                        if is_clean:
+                            in_burst = np.zeros(cur_n, dtype=bool)
+                        else:
+                            # Arm L19 line-triggered bursts once game crosses its target line in [130, 215]
+                            trig_now = is_l19_danger & (burst_starts >= 999999) & (cur_game_lines >= l19_trigger_lines)
+                            if bool(np.any(trig_now)):
+                                burst_starts = np.where(trig_now, step_num, burst_starts)
+                                burst_ends = np.where(trig_now, step_num + l19_burst_lens, burst_ends)
+                            in_burst = (step_num >= burst_starts) & (step_num < burst_ends)
 
-                    for g, cands, v7_g in recs:
-                        if slot_done[g]:
-                            continue
-                        st_all = int(env.offsets[g])
-                        en_all = int(env.offsets[g + 1])
-                        prev_p = int(env.piece[cands[0]])
-                        chosen_ci = st_all + int(chosen[g])
-                        if not (st_all <= chosen_ci < en_all):
-                            raise RuntimeError(f"Out-of-range chosen index {chosen[g]} for game {g}")
-                        if slot_steps[g]:
-                            slot_steps[g][-1]["next_piece_spawned"] = prev_p
+                        if is_mcts:
+                            assert mcts_ctx is not None
+                            if (not is_clean) and bool(np.any(in_burst)):
+                                if danger_burst_styles == "3style":
+                                    burst_local_buf[:] = _pick_3style_burst_moves_local(
+                                        env, in_burst, burst_style, burst_target_h, burst_ends, step_num, rng
+                                    )
+                                else:
+                                    # In 2-style mode, burst moves depend on q1 and are selected after MCTS returns.
+                                    burst_local_buf.fill(-1)
+                            else:
+                                burst_local_buf.fill(-1)
+                            forced_arg = (
+                                burst_local_buf
+                                if (include_burst_cand and (not is_clean) and danger_burst_styles == "3style")
+                                else None
+                            )
+                            q1, q2_masked, m_recs, f_info = cmcts.compute_chance_mcts_with_7head(
+                                lib, mcts_ctx, env, total, m18, fe,
+                                k_keep=k1, max_lines=UNIFIED_MAX_LINES, score_unit=score_unit_u,
+                                device=device, max_batch=max_batch, use_bf16=use_bf16,
+                                stats=stats, rem_horizon=UNIFIED_MAX_LINES,
+                                max_parents_chunk=max_parents_chunk,
+                                forced_extra_local=forced_arg,
+                                extra_rand_prob=float(extra_rand_prob),
+                                rng=rng,
+                            )
+                            floor_leaves_total += int(f_info["floor_leaves"])
+                            floor_boards_total += int(f_info["floor_boards"])
+                            outside_extra_total += int(f_info["outside_extra"])
+                            mcts_moves_count += int(len(m_recs))
+                            recs_iter: list[tuple[int, np.ndarray, np.ndarray, np.ndarray | None, np.ndarray | None, np.ndarray | None]] = [
+                                (g, cands, v7_g, vis_g, np_pre_g, qp_g)
+                                for (g, cands, v7_g, vis_g, np_pre_g, qp_g) in m_recs
+                            ]
+                            # Mask out outside-k_root 2-ply exploratory candidates from action selection
+                            # so clean games and pre-seam/Boltzmann play follow MCTS values strictly.
+                            q_play_masked = np.full(total, np.float32(tp.MASKED_Q_SENTINEL), dtype=np.float32)
+                            in_root_best_by_g: dict[int, int] = {}
+                            for g, cands, _v7_g, _vis_g, _npp, qp_g in recs_iter:
+                                assert qp_g is not None
+                                in_r_pos = np.flatnonzero(np.isfinite(qp_g))
+                                if in_r_pos.size == 0:
+                                    raise RuntimeError(f"Game {g} has zero in-root MCTS candidates")
+                                q_play_masked[cands[in_r_pos]] = q2_masked[cands[in_r_pos]]
+                                in_root_best_by_g[g] = int(cands[int(in_r_pos[0])])
+                            if is_clean:
+                                chosen = np.zeros(cur_n, dtype=np.int32)
+                                for g, best_ci in in_root_best_by_g.items():
+                                    chosen[g] = best_ci - int(env.offsets[g])
+                            else:
+                                eff_taus = np.where(is_l19_danger & (cur_game_lines < SEAM_LINE), np.float32(0.0), taus)
+                                if danger_burst_styles == "3style":
+                                    chosen_raw, _ = env.select_boltzmann(q_play_masked, eff_taus, 0.05, 0.45, top_k=max(2, k1))
+                                    chosen = chosen_raw.copy()
+                                    act_b = np.flatnonzero(burst_local_buf >= 0)
+                                    if act_b.size > 0:
+                                        chosen[act_b] = burst_local_buf[act_b]
+                                else:
+                                    chosen = _select_unified_danger_moves(
+                                        env, q1, q_play_masked, eff_taus, in_burst, burst_style, k1, rng,
+                                        prepicked_burst_local=None,
+                                    )
+                        else:
+                            q1, q2_masked, recs_2ply = compute_unified_2ply_k5_with_7head(
+                                lib, env, total, m18, m19, fe,
+                                k1=k1, v_max_unified=v_max_unified,
+                                device=device, max_batch=max_batch, use_bf16=use_bf16,
+                                max_parents_chunk=max_parents_chunk, stats=stats,
+                                in_burst=(None if is_clean else in_burst),
+                                burst_style=(None if is_clean else burst_style),
+                                include_burst_cand=(bool(include_burst_cand) and (not is_clean)),
+                                extra_rand_prob=float(extra_rand_prob),
+                                rng=rng,
+                                burst_local_out=burst_local_buf,
+                            )
+                            recs_iter = [(g, cands, v7_g, None, None, None) for (g, cands, v7_g) in recs_2ply]
+                            in_root_best_by_g = {g: int(cands[0]) for (g, cands, _v7_g) in recs_2ply}
+                            if is_clean:
+                                chosen, _ = env.select_boltzmann(q2_masked, taus, 0.03, 0.40, top_k=max(2, k1))
+                            else:
+                                eff_taus = np.where(is_l19_danger & (cur_game_lines < SEAM_LINE), np.float32(0.0), taus)
+                                chosen = _select_unified_danger_moves(
+                                    env, q1, q2_masked, eff_taus, in_burst, burst_style, k1, rng,
+                                    prepicked_burst_local=burst_local_buf,
+                                )
 
-                        q1_g = q1[cands].astype(np.float32, copy=True)
-                        q2_g = q2_masked[cands].astype(np.float32, copy=True)
-                        best_1ply_global = st_all + int(np.argmax(q1[st_all:en_all]))
-                        best_2ply_global = int(cands[0])
-                        disagreed = int(
-                            best_1ply_global != best_2ply_global
-                            and float(q2_masked[best_2ply_global]) > float(q2_masked[best_1ply_global]) + 1e-6
-                        )
-                        is_ch = (cands == chosen_ci).astype(np.uint8)
-                        if is_clean and int(is_ch.sum()) != 1:
-                            raise RuntimeError(f"Clean greedy move missing from top-k1 cands on game {g}")
-                        slot_steps[g].append({
-                            "rows": env.rows[cands].copy(),
-                            "lines": env.lines[cands].astype(np.int16, copy=True),
-                            "level": env.level[cands].astype(np.uint8, copy=True),
-                            "v7": v7_g.copy(),
-                            "is_chosen": is_ch,
-                            "imm_teq": (env.reward[cands] * np.float32(1.0 / L18_UNIT)).copy(),
-                            "term": env.terminal[cands].astype(np.uint8, copy=True),
-                            "hit_cap": env.hit_line_cap[cands].astype(np.uint8, copy=True),
-                            "q2": q2_g,
-                            "q1": q1_g,
-                            "prev_piece": prev_p,
-                            "disagreed": disagreed,
-                            "chosen_imm_teq": float(env.reward[chosen_ci]) / L18_UNIT,
-                            "next_piece_spawned": -1,
-                        })
-                        cur_game_lines[g] = int(env.lines[chosen_ci])
-                        step_num[g] += 1
+                        for g, cands, v7_g, vis_g, np_pre_g, _qp_g in recs_iter:
+                            if slot_done[g]:
+                                continue
+                            st_all = int(env.offsets[g])
+                            en_all = int(env.offsets[g + 1])
+                            prev_p = int(env.piece[cands[0]])
+                            chosen_ci = st_all + int(chosen[g])
+                            if not (st_all <= chosen_ci < en_all):
+                                raise RuntimeError(f"Out-of-range chosen index {chosen[g]} for game {g}")
+                            if slot_steps[g]:
+                                slot_steps[g][-1]["next_piece_spawned"] = prev_p
 
-                    n_done = env.step(chosen, auto_reset=False)
-                    for i in range(n_done):
-                        cs = tp.EpisodeSummary()
-                        ctypes.memmove(ctypes.byref(cs), ctypes.byref(env.summaries[i]), ctypes.sizeof(tp.EpisodeSummary))
-                        g = int(cs.gameIdx)
-                        slot_done[g] = True
-                        slot_summaries[g] = cs
+                            q1_g = q1[cands].astype(np.float32, copy=True)
+                            q2_g = q2_masked[cands].astype(np.float32, copy=True)
+                            best_1ply_global = st_all + int(np.argmax(q1[st_all:en_all]))
+                            best_search_global = in_root_best_by_g[g]
+                            disagreed = int(
+                                best_1ply_global != best_search_global
+                                and float(q2_masked[best_search_global]) > float(q2_masked[best_1ply_global]) + 1e-6
+                            )
+                            is_ch = (cands == chosen_ci).astype(np.uint8)
+                            if is_clean and int(is_ch.sum()) != 1:
+                                raise RuntimeError(f"Clean greedy move missing from kept cands on game {g}")
+                            st_dict: dict[str, Any] = {
+                                "rows": env.rows[cands].copy(),
+                                "lines": env.lines[cands].astype(np.int16, copy=True),
+                                "level": env.level[cands].astype(np.uint8, copy=True),
+                                "v7": v7_g.copy(),
+                                "is_chosen": is_ch,
+                                "imm_teq": (env.reward[cands] * np.float32(1.0 / L18_UNIT)).copy(),
+                                "term": env.terminal[cands].astype(np.uint8, copy=True),
+                                "hit_cap": env.hit_line_cap[cands].astype(np.uint8, copy=True),
+                                "q2": q2_g,
+                                "q1": q1_g,
+                                "prev_piece": prev_p,
+                                "disagreed": disagreed,
+                                "chosen_imm_teq": float(env.reward[chosen_ci]) / L18_UNIT,
+                                "next_piece_spawned": -1,
+                            }
+                            if vis_g is not None and np_pre_g is not None:
+                                if int(np_pre_g.max(initial=0)) > 65535:
+                                    raise ValueError(f"mcts_npiece_pre overflow (>65535): {int(np_pre_g.max())}")
+                                st_dict["mcts_visits"] = vis_g.astype(np.int32, copy=True)
+                                st_dict["mcts_npiece_pre"] = np_pre_g.astype(np.uint16, copy=True)
+                            slot_steps[g].append(st_dict)
+                            cur_game_lines[g] = int(env.lines[chosen_ci])
+                            step_num[g] += 1
+
+                        n_done = env.step(chosen, auto_reset=False)
+                        for i in range(n_done):
+                            cs = tp.EpisodeSummary()
+                            ctypes.memmove(ctypes.byref(cs), ctypes.byref(env.summaries[i]), ctypes.sizeof(tp.EpisodeSummary))
+                            g = int(cs.gameIdx)
+                            slot_done[g] = True
+                            slot_summaries[g] = cs
+            finally:
+                if mcts_ctx is not None:
+                    mcts_ctx.close()
 
             if batch_aborted:
-                break
+                interrupted_partial_batch = True
+                # Drain any already-completed games from this single batch so zero finished games are lost.
+                done_indices = [g for g in range(cur_n) if slot_done[g] and slot_summaries[g] is not None]
+                if not done_indices:
+                    break
+            else:
+                done_indices = list(range(cur_n))
 
             b_rows_l, b_lines_l, b_level_l, b_v7_l = [], [], [], []
             b_gid_l, b_clean_l, b_chosen_l, b_mcv_l, b_mcp_l, b_mct_l = [], [], [], [], [], []
+            b_vis_l, b_npp_l = [], []
             d_imm_l, d_term_l, d_hit_l, d_seam_l, d_q2_l, d_q1_l = [], [], [], [], [], []
             d_cnt_l, d_gid_l, d_clean_l, d_prev_l, d_dis_l = [], [], [], [], []
 
-            for g in range(cur_n):
+            for g in done_indices:
                 cs = slot_summaries[g]
                 if cs is None:
                     raise RuntimeError(f"Missing summary for game slot {g}")
                 (clean_summaries if is_clean else danger_summaries).append(cs)
                 steps = slot_steps[g]
+                slot_steps[g] = []
                 if not steps:
                     continue
                 gid = batch_base_gid + g
@@ -677,6 +921,9 @@ def harvest_unified_230l(
                     b_gid_l.append(np.full(k_g, gid, dtype=np.int32))
                     b_clean_l.append(np.full(k_g, 1 if is_clean else 0, dtype=np.uint8))
                     b_chosen_l.append(st_rec["is_chosen"])
+                    if is_mcts:
+                        b_vis_l.append(st_rec["mcts_visits"])
+                        b_npp_l.append(st_rec["mcts_npiece_pre"])
 
                     mcv = np.zeros(k_g, dtype=np.uint8)
                     mcp = np.zeros(k_g, dtype=np.uint8)
@@ -707,7 +954,7 @@ def harvest_unified_230l(
                     d_dis_l.append(int(st_rec["disagreed"]))
 
             if b_rows_l:
-                batch_payloads.append({
+                bp_dict: dict[str, np.ndarray] = {
                     "b_rows": np.concatenate(b_rows_l, axis=0),
                     "b_lines": np.concatenate(b_lines_l, axis=0),
                     "b_level": np.concatenate(b_level_l, axis=0),
@@ -729,7 +976,11 @@ def harvest_unified_230l(
                     "d_is_clean": np.asarray(d_clean_l, dtype=np.uint8),
                     "d_prev_piece": np.asarray(d_prev_l, dtype=np.uint8),
                     "d_disagreed": np.asarray(d_dis_l, dtype=np.uint8),
-                })
+                }
+                if is_mcts:
+                    bp_dict["b_mcts_visits"] = np.concatenate(b_vis_l, axis=0)
+                    bp_dict["b_mcts_npiece_pre"] = np.concatenate(b_npp_l, axis=0)
+                batch_payloads.append(bp_dict)
 
             elapsed = time.time() - t0
             ph_sums = clean_summaries if is_clean else danger_summaries
@@ -747,6 +998,8 @@ def harvest_unified_230l(
                 f"dedup={stats.dedup_ratio:.2f}x)",
                 flush=True,
             )
+            if batch_aborted:
+                break
 
     _run_phase(clean_games, True, seed)
     _run_phase(danger_games, False, seed + 500003)
@@ -754,15 +1007,24 @@ def harvest_unified_230l(
     if not batch_payloads:
         raise RuntimeError("Unified harvest produced zero completed batches")
 
-    out: dict[str, np.ndarray] = {}
-    for k in (
+    out_keys = [
         "b_rows", "b_lines", "b_level", "b_v7", "b_game_id", "b_is_clean",
         "b_is_chosen", "b_mc_valid", "b_mc_piece", "b_mc_target",
         "d_imm_teq", "d_term", "d_hit_cap", "d_seam_payout",
         "d_q2", "d_q1", "d_game_id", "d_is_clean", "d_prev_piece", "d_disagreed",
-    ):
-        out[k] = np.concatenate([p[k] for p in batch_payloads], axis=0)
-    d_counts = np.concatenate([p["d_counts"] for p in batch_payloads], axis=0)
+    ]
+    if is_mcts:
+        out_keys.extend(["b_mcts_visits", "b_mcts_npiece_pre"])
+    out: dict[str, np.ndarray] = {}
+    if len(batch_payloads) == 1:
+        bp0 = batch_payloads[0]
+        for k in out_keys:
+            out[k] = bp0[k]
+        d_counts = bp0["d_counts"]
+    else:
+        for k in out_keys:
+            out[k] = np.concatenate([p[k] for p in batch_payloads], axis=0)
+        d_counts = np.concatenate([p["d_counts"] for p in batch_payloads], axis=0)
     d_offsets = np.empty(d_counts.size + 1, dtype=np.int64)
     d_offsets[0] = 0
     np.cumsum(d_counts, out=d_offsets[1:])
@@ -795,6 +1057,9 @@ def harvest_unified_230l(
             return {"games": 0}
         sc = np.array([float(s.score) for s in sums], dtype=np.float64)
         s130 = float(np.mean([100.0 if s.lines >= 130 else 0.0 for s in sums]))
+        s200 = float(np.mean([100.0 if s.lines >= 200 else 0.0 for s in sums]))
+        s220 = float(np.mean([100.0 if s.lines >= 220 else 0.0 for s in sums]))
+        s229 = float(np.mean([100.0 if s.lines >= 229 else 0.0 for s in sums]))
         s230 = float(np.mean([100.0 if s.hitLineCap else 0.0 for s in sums]))
         top = float(np.mean([100.0 if s.toppedOut else 0.0 for s in sums]))
         pcs = float(np.mean([float(s.pieces) for s in sums]))
@@ -806,18 +1071,32 @@ def harvest_unified_230l(
             "median_score": round(float(np.median(sc)), 1),
             "se_score": round(float(sc.std(ddof=1) / math.sqrt(n_s)) if n_s > 1 else 0.0, 1),
             "surv130_pct": round(s130, 2),
+            "reach200_pct": round(s200, 2),
+            "surv220_pct": round(s220, 2),
+            "surv229_pct": round(s229, 2),
             "surv230_pct": round(s230, 2),
             "topped_out_pct": round(top, 2),
             "trt_pct": round(100.0 * tet_l / max(1, l_tot), 2),
             "mean_pieces": round(pcs, 1),
         }
 
-    meta = {
+    meta: dict[str, Any] = {
+        "search_mode": search_mode,
+        "fp16_trunk": bool(fp16_trunk),
+        "mcts_sims": int(mcts_sims) if is_mcts else None,
+        "mcts_k_root": int(mcts_k_root) if is_mcts else None,
+        "mcts_c_puct": float(mcts_c_puct) if is_mcts else None,
+        "mcts_prior_temp": float(mcts_prior_temp) if is_mcts else None,
+        "mcts_backup": str(mcts_backup) if is_mcts else None,
+        "danger_burst_styles": str(danger_burst_styles),
+        "danger_clean_frac": float(danger_clean_frac) if danger_burst_styles == "3style" else None,
+        "danger_height_frac": float(danger_height_frac) if danger_burst_styles == "3style" else None,
         "clean_games_requested": clean_games,
         "danger_games_requested": danger_games,
         "clean_games_completed": len(clean_summaries),
         "danger_games_completed": len(danger_summaries),
         "interrupted": interrupted,
+        "interrupted_partial_batch": interrupted_partial_batch,
         "batch_games": batch_games,
         "k1": k1,
         "extra_rand_prob": float(extra_rand_prob),
@@ -852,12 +1131,28 @@ def harvest_unified_230l(
         "dedup_ratio": round(stats.dedup_ratio, 3),
         "uniq_boards_per_sec": round(stats.uniq_boards_eval / max(wall_sec, 1e-6), 1),
     }
+    if is_mcts:
+        meta["floor_leaves_total"] = int(floor_leaves_total)
+        meta["floor_boards_total"] = int(floor_boards_total)
+        meta["outside_extra_total"] = int(outside_extra_total)
+        meta["floor_leaves_per_move"] = round(floor_leaves_total / max(1, mcts_moves_count), 3)
+        meta["floor_boards_per_move"] = round(floor_boards_total / max(1, mcts_moves_count), 1)
+        vis_all = out["b_mcts_visits"]
+        meta["mcts_diag"] = {
+            "visit_pct_0": round(100.0 * float((vis_all == 0).mean()), 2),
+            "visit_pct_1_6": round(100.0 * float(((vis_all >= 1) & (vis_all <= 6)).mean()), 2),
+            "visit_pct_7": round(100.0 * float((vis_all == 7).mean()), 2),
+            "visit_pct_8_49": round(100.0 * float(((vis_all >= 8) & (vis_all <= 49)).mean()), 2),
+            "visit_pct_50_199": round(100.0 * float(((vis_all >= 50) & (vis_all <= 199)).mean()), 2),
+            "visit_pct_200p": round(100.0 * float((vis_all >= 200).mean()), 2),
+            "mean_pre_floor_visits": round(float(vis_all.mean()), 2),
+        }
     return out, meta
 
 
 def build_arg_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
-        description="Harvest unified 0->230 7-head 2-ply dataset from a single unified teacher or stitched L18 + L19 teachers."
+        description="Harvest unified 0->230 7-head dataset (2-ply or Chance MCTS) from a single unified teacher or stitched L18 + L19 teachers."
     )
     p.add_argument("--unified-ckpt", type=str, default="", help="Single unified 0->230 teacher checkpoint (mutually exclusive with --l18-ckpt/--l19-ckpt)")
     p.add_argument("--unified-weights-kind", choices=("ema", "online"), default="ema")
@@ -880,6 +1175,16 @@ def build_arg_parser() -> argparse.ArgumentParser:
                    help="Include the chosen danger-burst move in the (k1+1)-th supervised slot when outside top-k1")
     p.add_argument("--l19-danger-frac", type=float, default=0.40,
                    help="Share of danger games targeting L19->29 (line-triggered in [130, 215]); remainder target L18")
+    p.add_argument("--search-mode", type=str, default="2ply", choices=("2ply", "mcts"))
+    p.add_argument("--mcts-sims", type=int, default=500)
+    p.add_argument("--mcts-k-root", type=int, default=12)
+    p.add_argument("--mcts-c-puct", type=float, default=1.0)
+    p.add_argument("--mcts-prior-temp", type=float, default=0.20)
+    p.add_argument("--mcts-backup", type=str, default="max", choices=("max", "mean"))
+    p.add_argument("--fp16-trunk", action="store_true", help="Fused Conv+BN fp16 trunk + fp32 head inference (MPS/CUDA only)")
+    p.add_argument("--danger-burst-styles", type=str, default="2style", choices=("2style", "3style"))
+    p.add_argument("--danger-clean-frac", type=float, default=0.45)
+    p.add_argument("--danger-height-frac", type=float, default=0.35)
     p.add_argument("--seed", type=int, default=420001)
     p.add_argument("--bf16", action="store_true")
     p.add_argument("--overwrite", action="store_true")
@@ -911,6 +1216,30 @@ def validate_unified_args(args: argparse.Namespace) -> None:
     l19f = float(getattr(args, "l19_danger_frac", 0.40))
     if not math.isfinite(l19f) or not (0.0 <= l19f <= 1.0):
         raise ValueError(f"--l19-danger-frac must be finite in [0, 1], got {l19f}")
+    if bool(getattr(args, "fp16_trunk", False)) and bool(getattr(args, "bf16", False)):
+        raise ValueError("--fp16-trunk and --bf16 are mutually exclusive")
+    sm = str(getattr(args, "search_mode", "2ply"))
+    m_sims = int(getattr(args, "mcts_sims", 500))
+    m_kroot = int(getattr(args, "mcts_k_root", 12))
+    m_cp = float(getattr(args, "mcts_c_puct", 1.0))
+    m_tp = float(getattr(args, "mcts_prior_temp", 0.20))
+    m_bm = str(getattr(args, "mcts_backup", "max"))
+    cmcts.ChanceMctsConfig(
+        num_sims=m_sims, k_root=m_kroot, c_puct=m_cp, prior_temp=m_tp, backup_mode=m_bm
+    ).validate()
+    if m_kroot > 0 and m_kroot < args.k1:
+        raise ValueError(f"--mcts-k-root ({m_kroot}) must be 0 or >= --k1 ({args.k1})")
+    if sm == "mcts" and not has_uni:
+        raise ValueError("--search-mode mcts requires --unified-ckpt (single unified network)")
+    dbs = str(getattr(args, "danger_burst_styles", "2style"))
+    dcf = float(getattr(args, "danger_clean_frac", 0.45))
+    dhf = float(getattr(args, "danger_height_frac", 0.35))
+    if not (math.isfinite(dcf) and math.isfinite(dhf) and 0.0 <= dcf <= 1.0 and 0.0 <= dhf <= 1.0 and dcf + dhf <= 1.0 + 1e-9):
+        raise ValueError(f"Invalid 3-style fractions clean={dcf}, height={dhf}")
+    if sm == "2ply" and dbs == "3style":
+        raise ValueError("--danger-burst-styles 3style is only supported with --search-mode mcts")
+    if sm == "mcts" and dbs == "2style" and bool(getattr(args, "include_burst_cand", False)):
+        raise ValueError("--search-mode mcts with --include-burst-cand requires --danger-burst-styles 3style")
     if not (0 <= args.seed < (1 << 63)):
         raise ValueError(f"--seed must be in [0, 2^63), got {args.seed}")
     out_p = Path(args.out_path).expanduser().resolve()
@@ -933,6 +1262,8 @@ def main(argv: list[str] | None = None) -> None:
     validate_unified_args(args)
 
     device = torch.device("mps" if torch.backends.mps.is_available() else "cpu")
+    if bool(getattr(args, "fp16_trunk", False)) and device.type not in ("mps", "cuda"):
+        raise ValueError(f"--fp16-trunk requires mps/cuda device, got {device}")
     lib = tp.load_env_lib()
     ds.bind_deep_search_lib(lib)
     fe = tp.BoardFeatureExtractor().to(device)
@@ -981,6 +1312,13 @@ def main(argv: list[str] | None = None) -> None:
             "teacher_target_well": ck18.get("target_well"),
         }
 
+    if bool(getattr(args, "fp16_trunk", False)):
+        if device.type not in ("mps", "cuda"):
+            raise ValueError(f"--fp16-trunk requires mps/cuda device, got {device}")
+        m18.enable_fp16_trunk_inference()
+        if m19 is not None:
+            m19.enable_fp16_trunk_inference()
+
     stop_signum = 0
 
     def _on_sig(signum: int, _frame: Any) -> None:
@@ -992,30 +1330,51 @@ def main(argv: list[str] | None = None) -> None:
     signal.signal(signal.SIGTERM, _on_sig)
 
     print(
-        f"[harvest_u230] {teacher_desc} | "
-        f"clean={args.clean_games} danger={args.danger_games} batch={args.batch_games} "
+        f"[harvest_u230] {teacher_desc} | mode={args.search_mode} fp16={int(bool(args.fp16_trunk))} "
+        + (
+            f"mcts(s={args.mcts_sims},kr={args.mcts_k_root},c={args.mcts_c_puct},t={args.mcts_prior_temp},{args.mcts_backup}) "
+            if args.search_mode == "mcts"
+            else ""
+        )
+        + f"clean={args.clean_games} danger={args.danger_games} batch={args.batch_games} "
         f"k1={args.k1} extra_rand={args.extra_rand_prob:.2f} burst_cand={int(bool(args.include_burst_cand))} "
-        f"l19_dgr={args.l19_danger_frac:.2f} seed={args.seed} -> {out_p}",
+        f"styles={args.danger_burst_styles} l19_dgr={args.l19_danger_frac:.2f} seed={args.seed} -> {out_p}",
         flush=True,
     )
-    data, meta = harvest_unified_230l(
-        lib, m18, m19, fe,
-        clean_games=args.clean_games,
-        danger_games=args.danger_games,
-        batch_games=args.batch_games,
-        k1=args.k1,
-        max_pieces=args.max_pieces,
-        num_bins=args.num_bins,
-        seed=args.seed,
-        device=device,
-        max_batch=args.max_infer_batch,
-        use_bf16=bool(args.bf16),
-        max_parents_chunk=args.max_parents_chunk,
-        extra_rand_prob=float(args.extra_rand_prob),
-        include_burst_cand=bool(args.include_burst_cand),
-        l19_danger_frac=float(args.l19_danger_frac),
-        stop_check=lambda: stop_signum != 0,
-    )
+    try:
+        data, meta = harvest_unified_230l(
+            lib, m18, m19, fe,
+            clean_games=args.clean_games,
+            danger_games=args.danger_games,
+            batch_games=args.batch_games,
+            k1=args.k1,
+            max_pieces=args.max_pieces,
+            num_bins=args.num_bins,
+            seed=args.seed,
+            device=device,
+            max_batch=args.max_infer_batch,
+            use_bf16=bool(args.bf16),
+            max_parents_chunk=args.max_parents_chunk,
+            extra_rand_prob=float(args.extra_rand_prob),
+            include_burst_cand=bool(args.include_burst_cand),
+            l19_danger_frac=float(args.l19_danger_frac),
+            search_mode=str(args.search_mode),
+            mcts_sims=int(args.mcts_sims),
+            mcts_k_root=int(args.mcts_k_root),
+            mcts_c_puct=float(args.mcts_c_puct),
+            mcts_prior_temp=float(args.mcts_prior_temp),
+            mcts_backup=str(args.mcts_backup),
+            fp16_trunk=bool(args.fp16_trunk),
+            danger_burst_styles=str(args.danger_burst_styles),
+            danger_clean_frac=float(args.danger_clean_frac),
+            danger_height_frac=float(args.danger_height_frac),
+            stop_check=lambda: stop_signum != 0,
+        )
+    except RuntimeError as exc:
+        if stop_signum != 0 and "zero completed batches" in str(exc):
+            print(f"[harvest_u230] Interrupted (signal {stop_signum}) before any game completed; nothing saved.", flush=True)
+            raise SystemExit(128 + stop_signum)
+        raise
     meta.update(teacher_meta)
     h2.save_harvest_atomic(out_p, data, meta)
     mb = out_p.stat().st_size / (1024 * 1024)

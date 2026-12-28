@@ -385,6 +385,154 @@ def test_stitched_eval_scale_and_cross_seam():
         except ValueError:
             pass
 
+        # End-to-end MCTS harvest (3-style bursts + include_burst_cand + extra_rand_prob=1.0)
+        # -> merge_harvest_files guards -> distill_2ply 1-epoch smoke load
+        mcts_h_out = td_p / "mcts_clean_dgr.npz"
+        hu.main([
+            "--unified-ckpt", str(u230_ck), "--out-path", str(mcts_h_out),
+            "--search-mode", "mcts", "--mcts-sims", "20", "--mcts-k-root", "8",
+            "--mcts-c-puct", "1.0", "--mcts-prior-temp", "0.20", "--mcts-backup", "max",
+            "--clean-games", "2", "--danger-games", "2", "--batch-games", "2",
+            "--k1", "5", "--max-pieces", "120", "--num-bins", "64",
+            "--danger-burst-styles", "3style", "--extra-rand-prob", "1.0",
+            "--include-burst-cand", "--l19-danger-frac", "0.40", "--seed", "920001",
+        ])
+        assert mcts_h_out.is_file() and mcts_h_out.with_suffix(".meta.json").is_file()
+        mh_meta = json.loads(mcts_h_out.with_suffix(".meta.json").read_text())
+        assert mh_meta["search_mode"] == "mcts" and mh_meta["mcts_sims"] == 20
+        assert mh_meta["mcts_k_root"] == 8 and mh_meta["k1"] == 5
+        assert mh_meta["danger_burst_styles"] == "3style"
+        assert "floor_leaves_per_move" in mh_meta and "mcts_diag" in mh_meta
+        d2.validate_harvest_meta(mh_meta, args, seam_max_teq=0.0, seam_ckpt_path=None)
+
+        # Reject merging 2ply shard with mcts shard
+        try:
+            h2.merge_harvest_files([uni_h_out, mcts_h_out], td_p / "bad_2ply_mcts_merge.npz")
+            raise AssertionError("Expected merge_harvest_files to reject 2ply + mcts merge")
+        except ValueError:
+            pass
+        # Verify saved MCTS .npz algebraic parity, terminal zeroing, and clean mc_target conservation
+        with np.load(mcts_h_out, allow_pickle=False) as zm_check:
+            mc_d = {k: np.array(zm_check[k], copy=True) for k in zm_check.files}
+        offs_mc = mc_d["d_offsets"]
+        for di in range(offs_mc.size - 1):
+            s0, e0 = int(offs_mc[di]), int(offs_mc[di + 1])
+            probs_d = tp.NES_TRANSITION_PROB[int(mc_d["d_prev_piece"][di])]
+            for ci in range(s0, e0):
+                if mc_d["d_term"][ci] != 0:
+                    assert np.all(mc_d["b_v7"][ci] == 0.0)
+                else:
+                    q_alg = float(mc_d["d_imm_teq"][ci]) + float(np.dot(mc_d["b_v7"][ci].astype(np.float64), probs_d.astype(np.float64)))
+                    assert abs(q_alg - float(mc_d["d_q2"][ci])) < 1e-4
+            if mc_d["d_is_clean"][di] == 1:
+                assert int(mc_d["b_is_chosen"][s0:e0].sum()) == 1
+        assert np.all(mc_d["b_mcts_visits"] >= 0)
+        assert np.all(mc_d["b_mcts_npiece_pre"] >= 0)
+
+        # Reject invalid CLI & Python API mode combinations
+        for bad_cli in (
+            ["--unified-ckpt", str(u230_ck), "--out-path", str(td_p / "x.npz"), "--search-mode", "2ply", "--danger-burst-styles", "3style"],
+            ["--unified-ckpt", str(u230_ck), "--out-path", str(td_p / "x.npz"), "--search-mode", "2ply", "--mcts-sims", "-1"],
+            ["--unified-ckpt", str(u230_ck), "--out-path", str(td_p / "x.npz"), "--search-mode", "2ply", "--danger-clean-frac", "nan"],
+        ):
+            try:
+                hu.validate_unified_args(hu.build_arg_parser().parse_args(bad_cli))
+                raise AssertionError(f"Expected ValueError for {bad_cli}")
+            except ValueError:
+                pass
+        try:
+            hu.harvest_unified_230l(
+                lib, mu_const, None, fe, clean_games=1, danger_games=0, batch_games=1,
+                k1=5, max_pieces=120, num_bins=64, seed=1, device=device, max_batch=64,
+                use_bf16=False, max_parents_chunk=64,
+                search_mode="mcts", danger_burst_styles="2style", include_burst_cand=True,
+            )
+            raise AssertionError("Expected ValueError for mcts+2style+include_burst_cand in Python API")
+        except ValueError:
+            pass
+        try:
+            hu.harvest_unified_230l(
+                lib, mu_const, None, fe, clean_games=1, danger_games=0, batch_games=1,
+                k1=5, max_pieces=120, num_bins=64, seed=1, device=device, max_batch=64,
+                use_bf16=False, max_parents_chunk=64, search_mode="mcts", fp16_trunk=True,
+            )
+            raise AssertionError("Expected ValueError for fp16_trunk mismatch in Python API")
+        except ValueError:
+            pass
+
+        # Unit-test _pick_3style_burst_moves_local (styles 0/1/2 + early stop + all-terminal)
+        with tp.CppBatchEnv(lib, 3, 230, 50, seed_frac=0.0, seed=321, start_level=18, fixed_level=False) as env_3s:
+            env_3s.expand()
+            b_ends = np.array([10, 10, 10], dtype=np.int32)
+            picks_3s = hu._pick_3style_burst_moves_local(
+                env_3s,
+                np.array([True, True, True]),
+                np.array([0, 1, 2], dtype=np.int8),
+                np.array([1, 1, 20], dtype=np.int32),  # styles 0 & 1 should early-stop at target_h=1
+                b_ends,
+                np.array([2, 2, 2], dtype=np.int32),
+                np.random.default_rng(7),
+            )
+            for gi in range(3):
+                cnt_g = int(env_3s.offsets[gi + 1] - env_3s.offsets[gi])
+                assert 0 <= int(picks_3s[gi]) < cnt_g
+            assert int(b_ends[0]) == 3 and int(b_ends[1]) == 3 and int(b_ends[2]) == 10
+
+        # Reject merging mismatched mcts_sims, mcts_k_root, mcts_c_puct, mcts_prior_temp, mcts_backup, fp16_trunk, or missing b_mcts_visits
+        mcts_h_bad = td_p / "mcts_bad.npz"
+        for bad_key, bad_val in (
+            ("mcts_sims", 50),
+            ("mcts_k_root", 10),
+            ("mcts_c_puct", 2.0),
+            ("mcts_prior_temp", 0.5),
+            ("mcts_backup", "mean"),
+            ("fp16_trunk", True),
+        ):
+            mh_bad_meta = copy.deepcopy(mh_meta)
+            mh_bad_meta["seed"] = 930001
+            mh_bad_meta[bad_key] = bad_val
+            with np.load(mcts_h_out, allow_pickle=False) as zm_m:
+                h2.save_harvest_atomic(mcts_h_bad, {k: zm_m[k] for k in zm_m.files}, mh_bad_meta)
+            try:
+                h2.merge_harvest_files([mcts_h_out, mcts_h_bad], td_p / "bad_mcts_merge.npz")
+                raise AssertionError(f"Expected merge_harvest_files to reject mismatched {bad_key}")
+            except ValueError:
+                pass
+        mh_miss_meta = copy.deepcopy(mh_meta)
+        mh_miss_meta["seed"] = 930009
+        with np.load(mcts_h_out, allow_pickle=False) as zm_m:
+            h2.save_harvest_atomic(
+                mcts_h_bad, {k: zm_m[k] for k in zm_m.files if k != "b_mcts_visits"}, mh_miss_meta
+            )
+        try:
+            h2.merge_harvest_files([mcts_h_out, mcts_h_bad], td_p / "bad_mcts_miss.npz")
+            raise AssertionError("Expected merge_harvest_files to reject MCTS shard missing b_mcts_visits")
+        except ValueError:
+            pass
+        # Accept merging matching MCTS shards & verify optional arrays + recomputed mcts_diag preserved
+        mcts_h_ok = td_p / "mcts_ok2.npz"
+        mh_ok_meta = copy.deepcopy(mh_meta)
+        mh_ok_meta["seed"] = 940001
+        with np.load(mcts_h_out, allow_pickle=False) as zm_m:
+            h2.save_harvest_atomic(mcts_h_ok, {k: zm_m[k] for k in zm_m.files}, mh_ok_meta)
+        mcts_merged = td_p / "mcts_merged.npz"
+        mm_meta = h2.merge_harvest_files([mcts_h_out, mcts_h_ok], mcts_merged)
+        assert mm_meta["search_mode"] == "mcts" and mm_meta["mcts_sims"] == 20
+        assert "mcts_diag" in mm_meta and "floor_leaves_per_move_shard_mean" in mm_meta
+        with np.load(mcts_merged, allow_pickle=False) as zmm:
+            assert "b_mcts_visits" in zmm.files and "b_mcts_npiece_pre" in zmm.files
+            assert int(zmm["b_mcts_visits"].shape[0]) == mm_meta["total_boards"]
+            mcts_data_loaded = {k: np.array(zmm[k], copy=True) for k in zmm.files}
+
+        # Smoke test distill_2ply 1-epoch load on merged MCTS harvest
+        mcts_d_args = copy.deepcopy(args)
+        mcts_d_args.run_name = "mcts_distill_smoke"
+        mcts_d_args.harvest_path = str(mcts_merged)
+        (td_p / "mcts_distill_smoke").mkdir(parents=True, exist_ok=True)
+        mcts_sum = d2.train_distill(mcts_data_loaded, mcts_d_args, td_p / "mcts_distill_smoke", device)
+        assert mcts_sum["completed_epochs"] == 1
+        assert np.isfinite(mcts_sum["history"][-1]["val"]["val_v7_mae"])
+
         # Smoke test scratch/benchmark_stitched_18to29.py (stitched 1ply+2ply_k5 and unified 1ply+2ply_k5 + compare-npz)
         bench_path = Path(
             "/Users/gregcannon/.gemini/antigravity/brain/1e4bad80-c03f-4551-b5cd-d4e425e1ed38/scratch/benchmark_stitched_18to29.py"
