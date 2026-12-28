@@ -550,7 +550,7 @@ std::string rateMove(GameState gameState, const Piece *firstPiece, const Piece *
       const auto remMs =
           std::chrono::duration_cast<std::chrono::milliseconds>(cfgD1.deadline - now).count();
       if (remMs > 0) {
-        const long long halfMs = std::max(1LL, remMs / 2);
+        const long long halfMs = std::max<long long>(1LL, remMs / 2);
         cfgD1.deadline = now + std::chrono::milliseconds(halfMs);
         cfgD1.timeBudgetMs = static_cast<int>(halfMs);
       }

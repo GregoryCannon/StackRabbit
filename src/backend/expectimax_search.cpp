@@ -1523,9 +1523,9 @@ void buildLeafPreviewPlayouts(const GameState &resultingState, float immediateRe
   const AggressionLevel aggro = evalContext->aggressionLevel;
   const int steps = std::min(previewLength, 6);
 
-  const int *seqTable = (lastSeenPieceIdx >= 0 && lastSeenPieceIdx < 7)
-                            ? canonicalPieceSequencesForLastPiece[lastSeenPieceIdx]
-                            : canonicalSequencesNoLastPieceKnown;
+  const uint8_t *seqTable = (lastSeenPieceIdx >= 0 && lastSeenPieceIdx < 7)
+                                ? canonicalPieceSequencesForLastPiece[lastSeenPieceIdx]
+                                : canonicalSequencesNoLastPieceKnown;
 
   // Memoize step 0 by piece index across the 7 traces to avoid duplicate root-step NN evals.
   struct Step0Memo {
@@ -1544,7 +1544,7 @@ void buildLeafPreviewPlayouts(const GameState &resultingState, float immediateRe
   PlayoutData traces[7];
 
   for (int t = 0; t < 7; ++t) {
-    const int *seq = seqTable + t * SEQUENCE_LENGTH;
+    const uint8_t *seq = seqTable + t * SEQUENCE_LENGTH;
     GameState gs = resultingState;
     float totalRew = immediateReward;
     float finalScore = immediateReward;

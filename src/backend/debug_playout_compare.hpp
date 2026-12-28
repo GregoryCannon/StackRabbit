@@ -218,8 +218,9 @@ inline PlayoutStepTrace makeStepTrace(int ply, const Piece *piece, AiMode aiMode
 // getPlayoutScore() exactly while collecting per-factor and behavioral diagnostics.
 inline DetailedPlayoutRun playSequenceDetailed(GameState gameState,
                                                const PieceRangeContext pieceRangeContextLookup[3],
-                                               const int pieceSequence[SEQUENCE_LENGTH], int seqIdx,
-                                               int playoutLength, AggressionLevel aggressionLevel,
+                                               const uint8_t pieceSequence[SEQUENCE_LENGTH],
+                                               int seqIdx, int playoutLength,
+                                               AggressionLevel aggressionLevel,
                                                AiMode originalAiMode, bool recordSteps) {
   DetailedPlayoutRun out;
   out.seqIdx = seqIdx;
@@ -487,7 +488,7 @@ inline bool resolveCompareSides2Ply(const debug_gt::ParsedDebugPipe &req,
   return true;
 }
 
-inline std::vector<int> selectCanonicalSequenceIndices(const int *seqBase, int playoutCount,
+inline std::vector<int> selectCanonicalSequenceIndices(const uint8_t *seqBase, int playoutCount,
                                                        int filterFirstPieceIdx) {
   std::vector<int> indices;
   indices.reserve(playoutCount);
@@ -509,7 +510,8 @@ inline std::vector<int> selectCanonicalSequenceIndices(const int *seqBase, int p
 inline PairedAggregate
 aggregatePairedPlayouts(const CompareSideInput &sideA, const CompareSideInput &sideB,
                         const PieceRangeContext contexts[4], const EvalContext &evalContext,
-                        const int *seqBase, const std::vector<int> &seqIndices, int playoutLength) {
+                        const uint8_t *seqBase, const std::vector<int> &seqIndices,
+                        int playoutLength) {
   PairedAggregate agg;
   const int effectiveN = static_cast<int>(seqIndices.size());
   agg.sortedDiffs.reserve(effectiveN);
@@ -552,7 +554,7 @@ aggregatePairedPlayouts(const CompareSideInput &sideA, const CompareSideInput &s
   };
 
   for (int seqIdx : seqIndices) {
-    const int *seq = seqBase + seqIdx * SEQUENCE_LENGTH;
+    const uint8_t *seq = seqBase + seqIdx * SEQUENCE_LENGTH;
     DetailedPlayoutRun rA = playSequenceDetailed(sideA.resultingState, contexts, seq, seqIdx,
                                                  playoutLength, evalContext.aggressionLevel,
                                                  evalContext.aiMode, /* recordSteps= */ false);
@@ -630,7 +632,8 @@ aggregatePairedPlayouts(const CompareSideInput &sideA, const CompareSideInput &s
 inline std::vector<DepthPoint> computeDepthCurve(const CompareSideInput &sideA,
                                                  const CompareSideInput &sideB,
                                                  const PieceRangeContext contexts[4],
-                                                 const EvalContext &evalContext, const int *seqBase,
+                                                 const EvalContext &evalContext,
+                                                 const uint8_t *seqBase,
                                                  const std::vector<int> &seqIndices,
                                                  int playoutLength, double meanA, double meanB) {
   std::set<int> depthSet(std::begin(DEPTH_CURVE_POINTS), std::end(DEPTH_CURVE_POINTS));
@@ -648,7 +651,7 @@ inline std::vector<DepthPoint> computeDepthCurve(const CompareSideInput &sideA,
       double sumA = 0.0;
       double sumB = 0.0;
       for (int seqIdx : seqIndices) {
-        const int *seq = seqBase + seqIdx * SEQUENCE_LENGTH;
+        const uint8_t *seq = seqBase + seqIdx * SEQUENCE_LENGTH;
         sumA += playSequence(sideA.resultingState, contexts, seq, depth,
                              evalContext.aggressionLevel, evalContext.aiMode, nullptr);
         sumB += playSequence(sideB.resultingState, contexts, seq, depth,
@@ -799,7 +802,7 @@ inline std::string
 serializePlayoutCompareJson(bool isNnb, int nextPieceIdx, int filterFirstPieceIdx, int effectiveN,
                             int requestedPlayouts, int playoutLength, double elapsedMs,
                             const EvalContext &evalContext, const PieceRangeContext contexts[4],
-                            const int *seqBase, const CompareSideInput &sideA,
+                            const uint8_t *seqBase, const CompareSideInput &sideA,
                             const CompareSideInput &sideB, const PairedAggregate &agg,
                             const std::vector<DepthPoint> &depthCurve) {
   auto quantileVal = [&](int pct) -> double {
@@ -958,7 +961,7 @@ serializePlayoutCompareJson(bool isNnb, int nextPieceIdx, int filterFirstPieceId
       out << ",";
     }
     int sIdx = selectedTraces[i].second;
-    const int *seq = seqBase + sIdx * SEQUENCE_LENGTH;
+    const uint8_t *seq = seqBase + sIdx * SEQUENCE_LENGTH;
     DetailedPlayoutRun tA = playSequenceDetailed(sideA.resultingState, contexts, seq, sIdx,
                                                  playoutLength, evalContext.aggressionLevel,
                                                  evalContext.aiMode, /* recordSteps= */ true);
@@ -1085,7 +1088,7 @@ inline std::string runDebugPlayoutCompare(const std::string &enginePipe, int nex
     lastSeenPieceIdx = nextPiece->index;
   }
 
-  const int *seqBase = canonicalPieceSequencesForLastPiece[lastSeenPieceIdx];
+  const uint8_t *seqBase = canonicalPieceSequencesForLastPiece[lastSeenPieceIdx];
   const std::vector<int> seqIndices =
       selectCanonicalSequenceIndices(seqBase, playoutCount, filterFirstPieceIdx);
   if (seqIndices.empty()) {

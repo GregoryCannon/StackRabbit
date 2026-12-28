@@ -365,7 +365,8 @@ static LockPlacement pickPlayoutMove(const GameState &gs, const EvalContext *ctx
 }
 
 // Runs one playout of length `playoutLength` starting from `startState` (after root 1-ply/2-ply move).
-static float runDistillPlayout(GameState gs, const int pieceSeq[SEQUENCE_LENGTH], int playoutLength,
+static float runDistillPlayout(GameState gs, const uint8_t pieceSeq[SEQUENCE_LENGTH],
+                               int playoutLength,
                                int lastPieceIdx, int rootLevel, float rhoRoot, float lamRoot,
                                AggressionLevel aggro, AiMode origAiMode, bool lineoutAt29,
                                ArmKind arm, bool useNewLeaf, const PhysicsLookup &pl,
@@ -446,18 +447,18 @@ static float avgPlayoutsForPossibility(const Possibility &p, int lastPieceIdx, i
                                        const distill::LeafValueMlp *mlp, bool stationaryLevel,
                                        const SearchConfig &cfg, std::vector<float> *outSamples) {
   const int capped = std::min(playoutCount, CANONICAL_SEQUENCE_BATCH_SIZE - seqOffset);
-  const int *lastPieceSeqs = (lastPieceIdx < 0)
-                                 ? canonicalSequencesNoLastPieceKnown
-                                 : canonicalPieceSequencesForLastPiece[lastPieceIdx];
+  const uint8_t *lastPieceSeqs = (lastPieceIdx < 0)
+                                     ? canonicalSequencesNoLastPieceKnown
+                                     : canonicalPieceSequencesForLastPiece[lastPieceIdx];
   const bool useExhaustive =
       (seqOffset == 0) &&
       ((capped == 7 && playoutLength == 1) || (capped == 49 && playoutLength == 2) ||
        (capped == 343 && playoutLength == 3) || (capped == 2401 && playoutLength == 4));
   double sum = 0.0;
   for (int i = 0; i < capped; ++i) {
-    const int *seq = useExhaustive
-                         ? (exhaustivePieceSequences + i * EXHAUSTIVE_SEQUENCE_LENGTH)
-                         : (lastPieceSeqs + (seqOffset + i) * SEQUENCE_LENGTH);
+    const uint8_t *seq = useExhaustive
+                             ? (exhaustivePieceSequences + i * EXHAUSTIVE_SEQUENCE_LENGTH)
+                             : (lastPieceSeqs + (seqOffset + i) * SEQUENCE_LENGTH);
     const float v = runDistillPlayout(p.resultingState, seq, playoutLength, lastPieceIdx, rootLevel,
                                       rhoRoot, lamRoot, aggro, origAiMode, lineoutAt29, arm,
                                       useNewLeaf, pl, mlp, stationaryLevel, cfg);
