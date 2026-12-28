@@ -25,6 +25,9 @@ rebuilding on disk does not update it. Rebuild and restart `live_game_server`
 
 ## Change discipline
 
+- **Always `git pull` before starting any code changes.** Check `git status` and pull the
+  latest upstream commits (or `git fetch` and surface any conflicts/divergences before
+  editing) so work starts on an up-to-date branch and avoids multi-machine desyncs.
 - Make changes in small, **independently revertible steps** (git checkout of individual
   files works — see `git status` before assuming). Run the applicable change-scoped
   checks after each step before proceeding.
