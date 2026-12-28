@@ -121,6 +121,7 @@ def test_harvest_mc_conservation_and_distill_modes() -> None:
         value_mode="next_piece", seed=999, device=device, max_batch=512,
         use_bf16=False, max_parents_chunk=64,
         danger_burst_prob=1.0, danger_burst_min_start=1, danger_burst_min_len=2, danger_burst_max_len=3,
+        danger_burst_styles="2style",
     )
     assert meta["total_boards"] > 60
     assert meta["clean_boards"] > 0 and meta["danger_boards"] > 0

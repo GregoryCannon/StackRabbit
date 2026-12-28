@@ -27,6 +27,7 @@ import numpy as np
 import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import burst_tracker as bt  # noqa: E402
 import chance_mcts_search as cmcts  # noqa: E402
 import deep_search as ds  # noqa: E402
 import harvest_2ply_7head as h2  # noqa: E402
@@ -415,9 +416,6 @@ def _select_unified_danger_moves(
     return chosen
 
 
-_COL_SHIFTS_U16 = np.arange(tp.BOARD_WIDTH - 1, -1, -1, dtype=np.uint16)
-
-
 def _pick_3style_burst_moves_local(
     env: tp.CppBatchEnv,
     in_burst: np.ndarray,
@@ -437,44 +435,16 @@ def _pick_3style_burst_moves_local(
       1 (Clean Height-Push): random from top-3 highest-max_h, min-hole, zero-clear; stops early at target_h.
       2 (Uniform-Random): uniform across all non-terminal legal placements.
     """
-    out = np.full(env.num_games, -1, dtype=np.int32)
-    for g in np.flatnonzero(in_burst):
-        gi = int(g)
-        st = int(env.offsets[gi])
-        en = int(env.offsets[gi + 1])
-        cnt = en - st
-        if cnt <= 1:
-            continue
-        pool = np.flatnonzero(env.terminal[st:en] == 0)
-        if pool.size == 0:
-            # All legal moves are terminal; end burst without forcing a dead override
-            burst_ends[gi] = int(step_num[gi])
-            continue
-        sty = int(burst_style[gi])
-        if sty == 2:
-            pick = int(pool[int(rng.integers(0, pool.size))])
-        else:
-            r_sub = env.rows[st + pool]
-            any_nz = r_sub != 0
-            mh = np.where(any_nz.any(axis=1), tp.BOARD_ROWS - np.argmax(any_nz, axis=1), 0)
-            bits = ((r_sub[:, :, None] >> _COL_SHIFTS_U16[None, None, :]) & np.uint16(1)) != 0
-            holes = ((~bits) & np.logical_or.accumulate(bits, axis=1)).sum(axis=(1, 2))
-            sub_idx = np.flatnonzero(holes == holes.min())
-            noclear = env.reward[st + pool[sub_idx]] == 0.0
-            if bool(np.any(noclear)):
-                sub_idx = sub_idx[noclear]
-            if sty == 0:
-                chosen_sub = int(sub_idx[int(rng.integers(0, sub_idx.size))])
-            else:
-                keys = mh[sub_idx].astype(np.float64) + rng.uniform(0.0, 1e-3, size=sub_idx.size)
-                top_k = min(3, sub_idx.size)
-                top_ord = np.argsort(-keys)[:top_k]
-                chosen_sub = int(sub_idx[int(top_ord[int(rng.integers(0, top_k))])])
-            pick = int(pool[chosen_sub])
-            if int(mh[chosen_sub]) >= int(burst_target_h[gi]):
-                burst_ends[gi] = int(step_num[gi]) + 1
-        out[gi] = np.int32(pick)
-    return out
+    return bt.pick_3style_burst_moves(
+        env,
+        in_burst,
+        burst_style,
+        burst_target_h,
+        burst_ends,
+        step_num,
+        rng,
+        min_candidates=2,
+    )
 
 
 def harvest_unified_230l(
