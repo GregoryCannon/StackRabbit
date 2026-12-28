@@ -92,6 +92,42 @@ DEFAULT_MODELS: list[tuple[str, str, str, Path]] = [
         REPO_ROOT / "experimental/tabula_rasa_pilot/runs/l29_dasqt_rc_s_polish48k/free/latest.pt",
     ),
     (
+        "l26_29_seam_aware_c9_center_cold",
+        "L26->29 DAS+QT c9+Center Cold (12k)",
+        "D+QT c9+CtrC",
+        REPO_ROOT / "experimental/tabula_rasa_pilot/runs/l26_29_seam_aware_c9_center_cold/free/latest.pt",
+    ),
+    (
+        "l26_29_seam_aware_c9_center",
+        "L26->29 Seam-Aware c9+Center (8k)",
+        "L26->29 c9+Ctr",
+        REPO_ROOT / "experimental/tabula_rasa_pilot/runs/l26_29_seam_aware_c9_center/free/latest.pt",
+    ),
+    (
+        "l26_29_10hz_seam_center",
+        "L26->29 10Hz Seam+Center (16k)",
+        "10Hz Seam+Ctr",
+        REPO_ROOT / "experimental/tabula_rasa_pilot/runs/l26_29_10hz_seam_center/free/latest.pt",
+    ),
+    (
+        "l26_29_10hz_myopic_ctrl",
+        "L26->28 10Hz Myopic Control (16k)",
+        "10Hz Myopic",
+        REPO_ROOT / "experimental/tabula_rasa_pilot/runs/l26_29_10hz_myopic_ctrl/free/latest.pt",
+    ),
+    (
+        "l29_10hz_s_seam_grounded",
+        "L29 10Hz Seam Oracle (grounded)",
+        "L29 10Hz",
+        REPO_ROOT / "experimental/tabula_rasa_pilot/runs/l29_10hz_s_seam_grounded/free/latest.pt",
+    ),
+    (
+        "l26_29_seam_aware_center",
+        "L26->29 Seam-Aware Center (12k)",
+        "L26->29 Ctr",
+        REPO_ROOT / "experimental/tabula_rasa_pilot/runs/l26_29_seam_aware_center/free/latest.pt",
+    ),
+    (
         "l26_29_seam_aware",
         "L26->29 Seam-Aware (12k)",
         "L26->29 Seam",
