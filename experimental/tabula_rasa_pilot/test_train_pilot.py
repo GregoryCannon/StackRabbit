@@ -984,6 +984,59 @@ def test_das_qt_rt18_end_to_end_and_retrace() -> None:
     assert abs(float(rb_rt.target[3]) - v_cur_next_1) < 1e-4
 
 
+def test_scalar1_das_encoding_and_compat() -> None:
+    """Verifies canonical 1-scalar DAS encoding (global_dim=7) and legacy4 (global_dim=10) compatibility."""
+    device = torch.device("cpu")
+    fe = tp.BoardFeatureExtractor().to(device)
+    rows = np.zeros((17, tp.BOARD_ROWS), dtype=np.uint16)
+    lines = np.full(17, 10, dtype=np.int32)
+    levels = np.full(17, 19, dtype=np.int32)
+    das_all = np.arange(17, dtype=np.uint8)
+
+    _, g_s1 = tp.build_raw_inputs(
+        fe, rows, lines, levels, 100, device, das_u8=das_all, use_das_globals=True, das_encoding="scalar1"
+    )
+    assert g_s1.shape == (17, 7), f"Expected (17, 7), got {g_s1.shape}"
+    expected = np.array([max(0.0, min(1.0, (float(d) - 5.0) / 10.0)) for d in range(17)], dtype=np.float32)
+    assert np.allclose(g_s1[:, 6].numpy(), expected, atol=1e-6), f"{g_s1[:, 6].numpy()} vs {expected}"
+
+    _, g_s1_stat = tp.build_raw_inputs(
+        fe, rows, lines, levels, 0, device, stationary=True,
+        das_u8=das_all, use_das_globals=True, das_encoding="scalar1",
+    )
+    assert g_s1_stat.shape == (17, 7)
+    assert np.allclose(g_s1_stat[:, 6].numpy(), expected, atol=1e-6)
+
+    _, g_l4 = tp.build_raw_inputs(
+        fe, rows, lines, levels, 100, device, das_u8=das_all, use_das_globals=True, das_encoding="legacy4"
+    )
+    assert g_l4.shape == (17, 10)
+
+    # Verify scalar1 rc_s model builds, infers, and trains cleanly
+    m_s1 = tp.build_tabula_rasa_model(
+        "rc_s", max_lines=100, num_bins=64, start_level=19, fixed_level=False,
+        base_lines=130, value_mode="next_piece", use_das_globals=True, das_encoding="scalar1",
+    ).to(device)
+    assert m_s1.global_dim == 7
+    assert tp.model_uses_das_globals(m_s1) is True
+    assert tp.das_encoding_for_global_dim(m_s1.global_dim) == "scalar1"
+    vals = tp.infer_all7_values(
+        m_s1, fe, rows, lines, levels, 100, device, 32, False, das_u8=das_all
+    )
+    assert vals.shape == (17, 7) and np.all(np.isfinite(vals))
+    opt = torch.optim.AdamW(m_s1.parameters(), lr=1e-4)
+    batch = (
+        rows[:4],
+        np.zeros(4, dtype=np.uint8),
+        lines[:4],
+        levels[:4],
+        np.full(4, 10.0, dtype=np.float32),
+        das_all[:4],
+    )
+    loss = tp.train_step(m_s1, fe, opt, batch, 100, device, False, 1.0)
+    assert np.isfinite(loss)
+
+
 if __name__ == "__main__":
     test_td_lambda_targets_and_regret_cut()
     test_raw_inputs_and_hlgauss_bounds()
@@ -995,4 +1048,5 @@ if __name__ == "__main__":
     test_das_qt_inputs_replay_and_training()
     test_l26_base200_start_pool_das_and_stationary_das_seam()
     test_das_qt_rt18_end_to_end_and_retrace()
+    test_scalar1_das_encoding_and_compat()
     print("test_train_pilot PASSED")

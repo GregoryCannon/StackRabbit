@@ -188,7 +188,8 @@ def validate_init_ckpt_payload(
     if raw_ck_bl is None:
         raise ValueError(f"[{arm_name}] Init checkpoint {ckpt_path} has invalid base_lines=None")
     exp_use_das = tp.is_das_input_speed(args.input_speed)
-    exp_global_dim = tp.DAS_GLOBAL_DIM if exp_use_das else tp.BASE_GLOBAL_DIM
+    exp_das_enc = str(getattr(args, "das_encoding", "scalar1")) if exp_use_das else "none"
+    exp_global_dim = tp.das_global_dim_for_encoding(exp_das_enc) if exp_use_das else tp.BASE_GLOBAL_DIM
     raw_ck_gd = ckpt.get("global_dim", tp.BASE_GLOBAL_DIM)
     if raw_ck_gd is None:
         raise ValueError(f"[{arm_name}] Init checkpoint {ckpt_path} has invalid global_dim=None")
@@ -199,6 +200,8 @@ def validate_init_ckpt_payload(
         ("global_dim", exp_global_dim, int(raw_ck_gd)),
         ("stationary", bool(args.stationary), bool(ckpt.get("stationary", False))),
     ]
+    if "das_encoding" in ckpt and ckpt["das_encoding"] is not None:
+        checks.append(("das_encoding", exp_das_enc, str(ckpt["das_encoding"])))
     if not allow_cross:
         checks.append(("input_speed", args.input_speed, str(ckpt.get("input_speed", "10hz"))))
     if not (allow_cross and warm_hl_scale > 0.0):
@@ -414,6 +417,9 @@ class ArmRunner:
         torch.manual_seed(arm_seed)
         self.np_rng = np.random.default_rng(arm_seed)
 
+        self.das_encoding = (
+            str(getattr(args, "das_encoding", "scalar1")) if self.use_das else "none"
+        )
         self.model = tp.build_tabula_rasa_model(
             args.model_size,
             args.max_lines,
@@ -427,6 +433,7 @@ class ArmRunner:
             hl_v_min=args.hl_v_min,
             hl_v_max=args.hl_v_max,
             use_das_globals=self.use_das,
+            das_encoding=self.das_encoding,
         ).to(device)
         if self.init_ckpt_path is not None:
             self._load_init_weights(self.init_ckpt_path, preloaded=init_ckpt_data)
@@ -931,6 +938,7 @@ class ArmRunner:
             "search_mode": self.args.search_mode,
             "input_speed": self.args.input_speed,
             "use_das_globals": self.use_das,
+            "das_encoding": self.das_encoding,
             "global_dim": int(self.model.global_dim),
             "stationary": bool(self.args.stationary),
             "phase2_seed_frac": self.phase2_seed_frac,
@@ -1327,6 +1335,7 @@ def run_final_paired_shootout(
             hl_v_min=args.hl_v_min,
             hl_v_max=args.hl_v_max,
             use_das_globals=arm.use_das,
+            das_encoding=arm.das_encoding,
         ).to(arm.device)
         eval_model.load_state_dict(ckpt["ema_state_dict"] if use_ema else ckpt["state_dict"])
         eval_model.eval()
@@ -1488,6 +1497,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Starting NES level (18, 19, 26, or 29)",
     )
     p.add_argument("--input-speed", choices=list(tp.VALID_INPUT_SPEEDS), default="10hz")
+    p.add_argument(
+        "--das-encoding",
+        choices=list(tp.VALID_DAS_ENCODINGS),
+        default="scalar1",
+        help="DAS global encoding for das_qt/das_qt_rt18: scalar1 (global_dim=7, canonical) or legacy4 (global_dim=10)",
+    )
     lvl_grp = p.add_mutually_exclusive_group()
     lvl_grp.add_argument("--fixed-level", dest="fixed_level", action="store_true", default=True)
     lvl_grp.add_argument("--no-fixed-level", dest="fixed_level", action="store_false")

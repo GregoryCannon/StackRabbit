@@ -63,14 +63,22 @@ def is_rt18_input_speed(input_speed: str) -> bool:
     return input_speed == "das_qt_rt18"
 BASE_GLOBAL_DIM = 6
 DAS_GLOBAL_DIM = 10
+DAS_SCALAR_GLOBAL_DIM = 7
 DAS_MAX_CHARGE = 16
 DAS_FULL_THRESHOLD = 15
-# Precomputed (17, 4) float32 LUT for dedicated DAS globals [das/16, 1[das<=5], 1[das>=10], 1[das>=15]].
+VALID_DAS_ENCODINGS = ("scalar1", "legacy4")
+# Precomputed (17, 4) float32 LUT for legacy4 DAS globals [das/16, 1[das<=5], 1[das>=10], 1[das>=15]].
 _DAS_FEAT_LUT_NP = np.array(
     [
         [float(d) / float(DAS_MAX_CHARGE), float(d <= 5), float(d >= 10), float(d >= 15)]
         for d in range(DAS_MAX_CHARGE + 1)
     ],
+    dtype=np.float32,
+)
+# Precomputed (17, 1) float32 LUT for canonical scalar1 DAS encoding:
+# max(0.0, min(1.0, (d - 5) / 10)), collapsing 0..5 -> 0.0 and 15..16 -> 1.0.
+_DAS_SCALAR_FEAT_LUT_NP = np.array(
+    [[max(0.0, min(1.0, (float(d) - 5.0) / 10.0))] for d in range(DAS_MAX_CHARGE + 1)],
     dtype=np.float32,
 )
 # Matches experimental/das_tablebase/das_rt_move_gen.hpp::MOVE_FLAG_*.
@@ -86,16 +94,30 @@ ReplayBatch = Union[
 ]
 
 
-def model_uses_das_globals(model: Any) -> bool:
-    """Returns True for DAS-enabled models (global_dim=10), False for base (global_dim=6)."""
-    gd = int(getattr(model, "global_dim", BASE_GLOBAL_DIM))
+def das_global_dim_for_encoding(das_encoding: str) -> int:
+    if das_encoding == "scalar1":
+        return DAS_SCALAR_GLOBAL_DIM
+    if das_encoding == "legacy4":
+        return DAS_GLOBAL_DIM
+    raise ValueError(f"Unsupported das_encoding={das_encoding!r} (expected one of {VALID_DAS_ENCODINGS})")
+
+
+def das_encoding_for_global_dim(global_dim: int) -> str:
+    gd = int(global_dim)
+    if gd == DAS_SCALAR_GLOBAL_DIM:
+        return "scalar1"
     if gd == DAS_GLOBAL_DIM:
-        return True
+        return "legacy4"
     if gd == BASE_GLOBAL_DIM:
-        return False
+        return "none"
     raise ValueError(
-        f"Unsupported model.global_dim={gd} (expected {BASE_GLOBAL_DIM} or {DAS_GLOBAL_DIM})"
+        f"Unsupported model.global_dim={gd} (expected {BASE_GLOBAL_DIM}, {DAS_SCALAR_GLOBAL_DIM}, or {DAS_GLOBAL_DIM})"
     )
+
+
+def model_uses_das_globals(model: Any) -> bool:
+    """Returns True for DAS-enabled models (global_dim=7 or 10), False for base (global_dim=6)."""
+    return das_encoding_for_global_dim(int(getattr(model, "global_dim", BASE_GLOBAL_DIM))) != "none"
 
 
 def summarize_episode_das_stats(
@@ -1482,6 +1504,7 @@ def build_tabula_rasa_model(
     hl_v_min: float | None = None,
     hl_v_max: float | None = None,
     use_das_globals: bool = False,
+    das_encoding: str = "legacy4",
 ) -> ConvRowTransformer:
     v_min, v_max = compute_hlgauss_bounds(
         max_lines,
@@ -1495,7 +1518,7 @@ def build_tabula_rasa_model(
         hl_v_min=hl_v_min,
         hl_v_max=hl_v_max,
     )
-    global_dim = DAS_GLOBAL_DIM if use_das_globals else BASE_GLOBAL_DIM
+    global_dim = das_global_dim_for_encoding(das_encoding) if use_das_globals else BASE_GLOBAL_DIM
     if model_size in ("s", "rc_s"):
         model = ConvRowTransformer(
             in_channels=3,
@@ -1675,9 +1698,9 @@ def absorb_grav_regime_shift(model: ConvRowTransformer, grav_shift: float) -> No
     if not hasattr(model, "glob_proj") or len(model.glob_proj) == 0 or not isinstance(model.glob_proj[0], torch.nn.Linear):
         raise ValueError("Model lacks expected glob_proj[0] Linear layer for gravity bias absorption")
     lin = model.glob_proj[0]
-    if lin.weight.shape[1] not in (BASE_GLOBAL_DIM, DAS_GLOBAL_DIM) or lin.bias is None:
+    if lin.weight.shape[1] not in (BASE_GLOBAL_DIM, DAS_SCALAR_GLOBAL_DIM, DAS_GLOBAL_DIM) or lin.bias is None:
         raise ValueError(
-            f"Expected glob_proj[0] with in_features in ({BASE_GLOBAL_DIM}, {DAS_GLOBAL_DIM}) and bias, "
+            f"Expected glob_proj[0] with in_features in ({BASE_GLOBAL_DIM}, {DAS_SCALAR_GLOBAL_DIM}, {DAS_GLOBAL_DIM}) and bias, "
             f"got shape={tuple(lin.weight.shape)}"
         )
     with torch.no_grad():
@@ -1706,13 +1729,15 @@ def build_raw_inputs(
     stationary: bool = False,
     das_u8: np.ndarray | None = None,
     use_das_globals: bool = False,
+    das_encoding: str = "legacy4",
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Converts raw board rows + game state into zero-prior (planes3, global6_or_10) tensors.
+    """Converts raw board rows + game state into zero-prior (planes3, global6_7_or_10) tensors.
 
     When stationary=True (uncapped fixed-level regime), zeros out remaining-lines and lines%4
     globals so the network depends strictly on (board, gravity_regime[, das]) with no line-count drift.
-    When use_das_globals=True, appends 4 dedicated DAS charge globals:
-      [das / 16.0, 1[das <= 5], 1[das >= 10], 1[das >= 15]].
+    When use_das_globals=True, appends DAS charge globals according to `das_encoding`:
+      - "scalar1" (global_dim=7): [max(0, min(1, (d - 5) / 10))]
+      - "legacy4" (global_dim=10): [d / 16.0, 1[d <= 5], 1[d >= 10], 1[d >= 15]]
     """
     if use_das_globals and das_u8 is None:
         raise ValueError("build_raw_inputs requires das_u8 when use_das_globals=True")
@@ -1731,15 +1756,17 @@ def build_raw_inputs(
             raise ValueError(f"build_raw_inputs das_u8 shape {das_arr.shape} != ({b},)")
         if b > 0 and int(das_arr.max()) > DAS_MAX_CHARGE:
             raise ValueError(f"build_raw_inputs das_u8 max={int(das_arr.max())} exceeds {DAS_MAX_CHARGE}")
-        das_feats_np = _DAS_FEAT_LUT_NP[das_arr]  # (B, 4) float32 on CPU
+        eff_gdim = das_global_dim_for_encoding(das_encoding)
+        lut = _DAS_SCALAR_FEAT_LUT_NP if das_encoding == "scalar1" else _DAS_FEAT_LUT_NP
+        das_feats_np = lut[das_arr]  # (B, 1) or (B, 4) float32 on CPU
         if stationary:
             if max_lines != 0:
                 raise ValueError(f"build_raw_inputs requires max_lines=0 when stationary=True, got {max_lines}")
-            glob_np = np.zeros((b, DAS_GLOBAL_DIM), dtype=np.float32)
+            glob_np = np.zeros((b, eff_gdim), dtype=np.float32)
             glob_np[:, 5] = (
                 (level_i32 > 18).astype(np.float32) + (level_i32 >= 29).astype(np.float32)
             ) * np.float32(0.5)
-            glob_np[:, 6:DAS_GLOBAL_DIM] = das_feats_np
+            glob_np[:, 6:eff_gdim] = das_feats_np
             return planes, torch.from_numpy(glob_np).to(device=device)
 
         if max_lines <= 0:
@@ -1751,7 +1778,7 @@ def build_raw_inputs(
         rem = ((float(eff_rem_h) - lines_t.to(torch.float32)) / float(eff_rem_h)).clamp(0.0, 1.0).unsqueeze(1)
         mod4 = F.one_hot(torch.remainder(lines_t.to(torch.long), 4), num_classes=4).to(torch.float32)
         das_feats = torch.from_numpy(das_feats_np).to(device=device)
-        return planes, torch.cat([rem, mod4, grav_regime, das_feats], dim=1)  # (B, 10)
+        return planes, torch.cat([rem, mod4, grav_regime, das_feats], dim=1)  # (B, 7) or (B, 10)
 
     level_col = torch.from_numpy(level_i32).to(device=device).unsqueeze(1)
     grav_regime = ((level_col > 18).to(torch.float32) + (level_col >= 29).to(torch.float32)) * 0.5
@@ -1795,9 +1822,12 @@ def infer_all7_values(
     das_u8: np.ndarray | None = None,
 ) -> np.ndarray:
     """Evaluates all 7 value heads (N, 7) in start-level Teq units with static MPS batch buckets."""
-    use_das_globals = model_uses_das_globals(model)
+    das_enc = das_encoding_for_global_dim(int(getattr(model, "global_dim", BASE_GLOBAL_DIM)))
+    use_das_globals = das_enc != "none"
     if use_das_globals and das_u8 is None:
-        raise ValueError("infer_all7_values requires das_u8 for model with global_dim=10")
+        raise ValueError(
+            f"infer_all7_values requires das_u8 for model with global_dim={getattr(model, 'global_dim', DAS_SCALAR_GLOBAL_DIM)}"
+        )
     if (not use_das_globals) and das_u8 is not None:
         raise ValueError(
             f"infer_all7_values received das_u8 for non-DAS model (global_dim={getattr(model, 'global_dim', 6)})"
@@ -1843,6 +1873,7 @@ def infer_all7_values(
                 stationary=stationary,
                 das_u8=d_sub,
                 use_das_globals=use_das_globals,
+                das_encoding=das_enc,
             )
             if use_bf16 and device.type == "mps":
                 with torch.autocast("mps", dtype=torch.bfloat16):
@@ -1894,9 +1925,12 @@ def infer_values(
     """
     if value_mode not in VALID_VALUE_MODES:
         raise ValueError(f"Unsupported value_mode={value_mode!r}")
-    use_das_globals = model_uses_das_globals(model)
+    das_enc = das_encoding_for_global_dim(int(getattr(model, "global_dim", BASE_GLOBAL_DIM)))
+    use_das_globals = das_enc != "none"
     if use_das_globals and das_u8 is None:
-        raise ValueError("infer_values requires das_u8 for model with global_dim=10")
+        raise ValueError(
+            f"infer_values requires das_u8 for model with global_dim={getattr(model, 'global_dim', DAS_SCALAR_GLOBAL_DIM)}"
+        )
     if (not use_das_globals) and das_u8 is not None:
         raise ValueError(
             f"infer_values received das_u8 for non-DAS model (global_dim={getattr(model, 'global_dim', 6)})"
@@ -1946,6 +1980,7 @@ def infer_values(
                 stationary=stationary,
                 das_u8=d_sub,
                 use_das_globals=use_das_globals,
+                das_encoding=das_enc,
             )
             p_t = torch.from_numpy(p_sub).to(device=device, dtype=torch.long)
 
@@ -2010,13 +2045,22 @@ class SeamPayoutEvaluator:
                 f"Seam checkpoint {self.ckpt_path} has unsupported input_speed={self.input_speed!r}"
             )
         self.use_das_globals = is_das_input_speed(self.input_speed)
-        expected_gd = DAS_GLOBAL_DIM if self.use_das_globals else BASE_GLOBAL_DIM
-        raw_gd = ck.get("global_dim", expected_gd)
-        if raw_gd is None or int(raw_gd) != expected_gd:
-            raise ValueError(
-                f"Seam checkpoint {self.ckpt_path} has global_dim={raw_gd!r}, expected {expected_gd} "
-                f"for input_speed={self.input_speed!r}"
-            )
+        if self.use_das_globals:
+            raw_gd = ck.get("global_dim", DAS_GLOBAL_DIM)
+            if raw_gd is None or int(raw_gd) not in (DAS_SCALAR_GLOBAL_DIM, DAS_GLOBAL_DIM):
+                raise ValueError(
+                    f"Seam checkpoint {self.ckpt_path} has global_dim={raw_gd!r}, "
+                    f"expected {DAS_SCALAR_GLOBAL_DIM} or {DAS_GLOBAL_DIM} for input_speed={self.input_speed!r}"
+                )
+            self.das_encoding = das_encoding_for_global_dim(int(raw_gd))
+        else:
+            raw_gd = ck.get("global_dim", BASE_GLOBAL_DIM)
+            if raw_gd is None or int(raw_gd) != BASE_GLOBAL_DIM:
+                raise ValueError(
+                    f"Seam checkpoint {self.ckpt_path} has global_dim={raw_gd!r}, "
+                    f"expected {BASE_GLOBAL_DIM} for input_speed={self.input_speed!r}"
+                )
+            self.das_encoding = "none"
         raw_use_das = ck.get("use_das_globals", self.use_das_globals)
         if raw_use_das is None or bool(raw_use_das) != self.use_das_globals:
             raise ValueError(
@@ -2068,6 +2112,7 @@ class SeamPayoutEvaluator:
             hl_v_min=hl_v_min,
             hl_v_max=hl_v_max,
             use_das_globals=self.use_das_globals,
+            das_encoding=(self.das_encoding if self.use_das_globals else "legacy4"),
         ).to(device)
         skey = "ema_state_dict" if "ema_state_dict" in ck else "state_dict"
         if skey not in ck:
@@ -3301,7 +3346,8 @@ def train_step(
     rem_horizon: int | None = None,
     stationary: bool = False,
 ) -> float:
-    use_das_globals = model_uses_das_globals(model)
+    das_enc = das_encoding_for_global_dim(int(getattr(model, "global_dim", BASE_GLOBAL_DIM)))
+    use_das_globals = das_enc != "none"
     if len(batch) == 6:
         if not use_das_globals:
             raise ValueError(
@@ -3310,7 +3356,9 @@ def train_step(
         rows_b, piece_b, lines_b, level_b, target_b, das_b = batch
     elif len(batch) == 5:
         if use_das_globals:
-            raise ValueError("train_step received 5-tuple (without das) for DAS model (global_dim=10)")
+            raise ValueError(
+                f"train_step received 5-tuple (without das) for DAS model (global_dim={getattr(model, 'global_dim', DAS_SCALAR_GLOBAL_DIM)})"
+            )
         rows_b, piece_b, lines_b, level_b, target_b = batch
         das_b = None
     else:
@@ -3327,6 +3375,7 @@ def train_step(
         stationary=stationary,
         das_u8=das_b,
         use_das_globals=use_das_globals,
+        das_encoding=das_enc,
     )
     p_t = torch.from_numpy(piece_b).to(device=device, dtype=torch.long)
     t_t = torch.from_numpy(target_b).to(device=device, dtype=torch.float32)
