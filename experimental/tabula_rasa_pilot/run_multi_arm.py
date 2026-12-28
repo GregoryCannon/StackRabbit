@@ -186,7 +186,7 @@ def validate_init_ckpt_payload(
     raw_ck_bl = ckpt.get("base_lines", 0)
     if raw_ck_bl is None:
         raise ValueError(f"[{arm_name}] Init checkpoint {ckpt_path} has invalid base_lines=None")
-    exp_use_das = args.input_speed == "das_qt"
+    exp_use_das = tp.is_das_input_speed(args.input_speed)
     exp_global_dim = tp.DAS_GLOBAL_DIM if exp_use_das else tp.BASE_GLOBAL_DIM
     raw_ck_gd = ckpt.get("global_dim", tp.BASE_GLOBAL_DIM)
     if raw_ck_gd is None:
@@ -194,11 +194,12 @@ def validate_init_ckpt_payload(
     checks: list[tuple[str, Any, Any]] = [
         ("model_size", args.model_size, ckpt.get("model_size")),
         ("value_mode", args.value_mode, ckpt_vm),
-        ("input_speed", args.input_speed, str(ckpt.get("input_speed", "10hz"))),
         ("use_das_globals", exp_use_das, bool(ckpt.get("use_das_globals", False))),
         ("global_dim", exp_global_dim, int(raw_ck_gd)),
         ("stationary", bool(args.stationary), bool(ckpt.get("stationary", False))),
     ]
+    if not allow_cross:
+        checks.append(("input_speed", args.input_speed, str(ckpt.get("input_speed", "10hz"))))
     if not (allow_cross and warm_hl_scale > 0.0):
         checks.extend([
             ("max_lines", args.max_lines, ckpt.get("max_lines")),
@@ -533,7 +534,8 @@ class ArmRunner:
         self.arm_lr_min = min(float(args.lr_min), self.arm_lr)
         self.phase2_seed_frac = float(getattr(args, "phase2_seed_frac", 0.0))
         self.use_bf16 = bool(args.bf16)
-        self.use_das = args.input_speed == "das_qt"
+        self.use_das = tp.is_das_input_speed(args.input_speed)
+        self.is_rt18 = tp.is_rt18_input_speed(args.input_speed)
         self.init_ckpt_path = init_ckpt_path.resolve() if init_ckpt_path is not None else None
         raw_pool_npz = str(getattr(args, "start_pool_npz", "")).strip()
         self.start_pool_path = Path(raw_pool_npz).expanduser().resolve() if raw_pool_npz else None
@@ -849,29 +851,6 @@ class ArmRunner:
         if np.any(self.env.offsets[1:] <= self.env.offsets[:-1]):
             raise RuntimeError(f"[{self.name}] Active self-play game produced 0 legal candidates")
 
-        q_vals, n_eval, n_trig, n_act = tp.compute_search_q_values(
-            self.env,
-            total,
-            self.model,
-            self.fe,
-            self.args.max_lines,
-            self.device,
-            self.args.max_infer_batch,
-            self.use_bf16,
-            score_unit=self.score_unit,
-            value_mode=self.args.value_mode,
-            search_mode=self.args.search_mode,
-            ply2_top_k=self.args.ply2_top_k,
-            ply2_gap_thresh=self.args.ply2_gap_thresh,
-            ply2_min_height=self.args.ply2_min_height,
-            ply2_on_holes=bool(self.args.ply2_on_holes),
-            seam_eval=self.seam_eval,
-            rem_horizon=self.rem_horizon,
-            stationary=bool(self.args.stationary),
-        )
-        self.sp_boards += n_eval
-        self.ply2_trig_sum += n_trig
-        self.ply2_act_sum += n_act
         t_scale = phase2_temp_scale(
             self.opt_steps,
             self.scaffold_opt_steps,
@@ -879,41 +858,93 @@ class ArmRunner:
             self.args.late_temp_scale,
         )
         cur_temps = self.base_temp_mults if t_scale >= 1.0 else (self.base_temp_mults * np.float32(t_scale))
-        chosen, regret = self.env.select_boltzmann(
-            q_vals,
-            cur_temps,
-            self.args.min_tau,
-            self.args.max_tau,
-            top_k=self.args.boltz_top_k,
-        )
-        if self.in_phase2:
-            self.burst_tracker.apply_overrides(self.env, self.ep_len, chosen, regret)
+        if self.is_rt18:
+            total_plans, n_eval = tp.compute_rt18_plan_q_values(
+                self.env,
+                total,
+                self.model,
+                self.fe,
+                self.args.max_lines,
+                self.device,
+                self.args.max_infer_batch,
+                self.use_bf16,
+                score_unit=self.score_unit,
+                use_train_reward=True,
+                seam_eval=self.seam_eval,
+                rem_horizon=self.rem_horizon,
+                stationary=bool(self.args.stationary),
+            )
+            self.sp_boards += n_eval
+            chosen_plan, regret = self.env.select_boltzmann_plans(
+                total_plans,
+                cur_temps,
+                self.args.min_tau,
+                self.args.max_tau,
+                top_k=self.args.boltz_top_k,
+            )
+            n_done = self.env.step_rt(chosen_plan, auto_reset=True)
+            assert self.env.chosen_cand_local is not None
+            g_cand_idx = self.env.offsets[:-1] + self.env.chosen_cand_local
+        else:
+            q_vals, n_eval, n_trig, n_act = tp.compute_search_q_values(
+                self.env,
+                total,
+                self.model,
+                self.fe,
+                self.args.max_lines,
+                self.device,
+                self.args.max_infer_batch,
+                self.use_bf16,
+                score_unit=self.score_unit,
+                value_mode=self.args.value_mode,
+                search_mode=self.args.search_mode,
+                ply2_top_k=self.args.ply2_top_k,
+                ply2_gap_thresh=self.args.ply2_gap_thresh,
+                ply2_min_height=self.args.ply2_min_height,
+                ply2_on_holes=bool(self.args.ply2_on_holes),
+                seam_eval=self.seam_eval,
+                rem_horizon=self.rem_horizon,
+                stationary=bool(self.args.stationary),
+            )
+            self.sp_boards += n_eval
+            self.ply2_trig_sum += n_trig
+            self.ply2_act_sum += n_act
+            chosen, regret = self.env.select_boltzmann(
+                q_vals,
+                cur_temps,
+                self.args.min_tau,
+                self.args.max_tau,
+                top_k=self.args.boltz_top_k,
+            )
+            if self.in_phase2:
+                self.burst_tracker.apply_overrides(self.env, self.ep_len, chosen, regret)
+            g_cand_idx = self.env.offsets[:-1] + chosen
+            if self.dead_cand_max_per_tick > 0 and self.in_phase2 and self.replay.size > 0:
+                dead_m = (self.env.terminal[:total] == 1) & (self.env.hit_line_cap[:total] == 0)
+                if bool(np.any(dead_m)):
+                    dead_m[g_cand_idx] = False
+                    dead_idx = np.flatnonzero(dead_m)
+                    if dead_idx.size > 0:
+                        k_dead = min(int(dead_idx.size), self.dead_cand_max_per_tick)
+                        if dead_idx.size > k_dead:
+                            pick_d = self.np_rng.choice(dead_idx, size=k_dead, replace=False)
+                        else:
+                            pick_d = dead_idx
+                        if self.args.value_mode == "next_piece":
+                            p_dead = self.np_rng.integers(0, tp.NUM_PIECES, size=k_dead, dtype=np.uint8)
+                        else:
+                            p_dead = self.env.piece[pick_d]
+                        self.replay.add_batch(
+                            self.env.rows[pick_d],
+                            p_dead,
+                            self.env.lines[pick_d],
+                            self.env.level[pick_d],
+                            np.zeros(k_dead, dtype=np.float32),
+                            das=self.env.das[pick_d] if self.use_das else None,
+                        )
+                        self.dead_cand_added += k_dead
+            n_done = self.env.step(chosen, auto_reset=True)
 
-        g_cand_idx = self.env.offsets[:-1] + chosen
-        if self.dead_cand_max_per_tick > 0 and self.in_phase2 and self.replay.size > 0:
-            dead_m = (self.env.terminal[:total] == 1) & (self.env.hit_line_cap[:total] == 0)
-            if bool(np.any(dead_m)):
-                dead_m[g_cand_idx] = False
-                dead_idx = np.flatnonzero(dead_m)
-                if dead_idx.size > 0:
-                    k_dead = min(int(dead_idx.size), self.dead_cand_max_per_tick)
-                    if dead_idx.size > k_dead:
-                        pick_d = self.np_rng.choice(dead_idx, size=k_dead, replace=False)
-                    else:
-                        pick_d = dead_idx
-                    if self.args.value_mode == "next_piece":
-                        p_dead = self.np_rng.integers(0, tp.NUM_PIECES, size=k_dead, dtype=np.uint8)
-                    else:
-                        p_dead = self.env.piece[pick_d]
-                    self.replay.add_batch(
-                        self.env.rows[pick_d],
-                        p_dead,
-                        self.env.lines[pick_d],
-                        self.env.level[pick_d],
-                        np.zeros(k_dead, dtype=np.float32),
-                        das=self.env.das[pick_d] if self.use_das else None,
-                    )
-                    self.dead_cand_added += k_dead
         self.ep_rows[self.game_indices, self.ep_len] = self.env.rows[g_cand_idx]
         self.ep_piece[self.game_indices, self.ep_len] = self.env.piece[g_cand_idx]
         self.ep_lines[self.game_indices, self.ep_len] = self.env.lines[g_cand_idx]
@@ -928,7 +959,6 @@ class ArmRunner:
         self.ep_regret[self.game_indices, self.ep_len] = regret
         self.ep_len += 1
 
-        n_done = self.env.step(chosen, auto_reset=True)
         if n_done > 0:
             for i in range(n_done):
                 g = int(self.env.summaries[i].gameIdx)
@@ -973,6 +1003,7 @@ class ArmRunner:
                     score_unit=self.score_unit,
                     rem_horizon=self.rem_horizon,
                     stationary=bool(self.args.stationary),
+                    rt_mode=self.is_rt18,
                 )
                 self.sp_transitions += added
                 if self._replay_ready():
@@ -1556,7 +1587,7 @@ def run_final_paired_shootout(
             "max_lines": int(args.max_lines),
             "value_mode": args.value_mode,
             "input_speed": args.input_speed,
-            "use_das_globals": bool(args.input_speed == "das_qt"),
+            "use_das_globals": tp.is_das_input_speed(args.input_speed),
             "stationary": bool(args.stationary),
             "ply2_top_k": int(args.ply2_top_k),
             "ply2_gap_thresh": float(args.ply2_gap_thresh),
@@ -1835,6 +1866,13 @@ def validate_multi_args(args: argparse.Namespace) -> tuple[list[tuple[str, int]]
             raise ValueError("--start-pool-frac > 0 is mutually exclusive with --phase2-seed-frac > 0")
     elif str(args.start_pool_npz).strip():
         raise ValueError("--start-pool-npz provided with --start-pool-frac == 0")
+    if tp.is_rt18_input_speed(args.input_speed):
+        if args.value_mode != "next_piece":
+            raise ValueError("--input-speed das_qt_rt18 requires --value-mode next_piece")
+        if args.search_mode != "1ply" or args.eval_search_mode != "1ply" or args.final_eval_search_mode != "1ply":
+            raise ValueError("--input-speed das_qt_rt18 requires 1ply search mode")
+        if args.burst_game_frac > 0.0 or args.dead_cand_max_per_tick > 0:
+            raise ValueError("--input-speed das_qt_rt18 does not support --burst-game-frac or --dead-cand-max-per-tick")
     if args.max_pieces <= 0 or args.eval_max_pieces <= 0:
         raise ValueError("max_pieces and eval_max_pieces must be > 0")
     max_allowed_h = 6 if args.start_level >= 19 else 10
@@ -1939,7 +1977,7 @@ def main() -> None:
             int(args.base_lines),
             args.max_lines,
             caller_input_speed=args.input_speed,
-            caller_use_das=(args.input_speed == "das_qt"),
+            caller_use_das=tp.is_das_input_speed(args.input_speed),
             caller_name="run_multi_arm",
         )
         seam_max_teq = seam_eval.seam_max_teq_in_units(tp.score_unit_for_level(args.start_level))
@@ -1948,7 +1986,7 @@ def main() -> None:
         preloaded_pool = load_and_validate_start_pool_das(
             pool_p, args.max_lines, stationary=bool(args.stationary)
         )
-        if preloaded_pool[3] is not None and args.input_speed != "das_qt":
+        if preloaded_pool[3] is not None and not tp.is_das_input_speed(args.input_speed):
             raise ValueError(
                 f"--start-pool-npz {pool_p} contains 'das' column, which requires --input-speed das_qt "
                 f"(got {args.input_speed!r})"

@@ -26,6 +26,7 @@ enum class PilotInputMode : int {
   Hz30 = 1,
   Hz12 = 2,
   DasQt = 3,
+  DasQtRt18 = 4,
 };
 
 inline bool parsePilotInputMode(int code, PilotInputMode &out) noexcept {
@@ -45,12 +46,22 @@ inline bool parsePilotInputMode(int code, PilotInputMode &out) noexcept {
     out = PilotInputMode::DasQt;
     return true;
   }
+  if (code == static_cast<int>(PilotInputMode::DasQtRt18)) {
+    out = PilotInputMode::DasQtRt18;
+    return true;
+  }
   return false;
 }
 
 inline bool isDasQtMode(PilotInputMode mode) noexcept {
-  return mode == PilotInputMode::DasQt;
+  return mode == PilotInputMode::DasQt || mode == PilotInputMode::DasQtRt18;
 }
+
+inline bool isDasQtRt18Mode(PilotInputMode mode) noexcept {
+  return mode == PilotInputMode::DasQtRt18;
+}
+
+inline constexpr int MAX_RT_PLANS_PER_GAME = das::DAS_MAX_LOCK_MOVES + das::DAS_MAX_ADJ_STATES;
 
 inline das::InputSpeed toPeriodicInputSpeed(PilotInputMode mode) noexcept {
   assert(!isDasQtMode(mode));
@@ -63,30 +74,45 @@ inline das::InputSpeed toPeriodicInputSpeed(PilotInputMode mode) noexcept {
   return das::InputSpeed::Hz10;
 }
 
+inline das::MoveSearchConfig makeDasQtConfig(int gravity, int reactionTime) noexcept {
+  das::MoveSearchConfig cfg;
+  cfg.gravity = gravity;
+  cfg.reactionTime = reactionTime;
+  cfg.dpadGapFrames = 7;
+  cfg.rotGapFrames = 7;
+  cfg.quicktapDelayFrames = 2;
+  cfg.enableSlowTaps = true;
+  cfg.enablePoleVaults = true;
+  cfg.enableQuicktaps = true;
+  cfg.enableTucks = true;
+  return cfg;
+}
+
 inline const das::DasRtMoveTables &getDasQtTables(int gravity) {
   assert(gravity == das::GRAVITY_L29 || gravity == das::GRAVITY_L19 || gravity == das::GRAVITY_L18);
-  auto makeCfg = [](int g) noexcept {
-    das::MoveSearchConfig cfg;
-    cfg.gravity = g;
-    cfg.reactionTime = 0;
-    cfg.dpadGapFrames = 7;
-    cfg.rotGapFrames = 7;
-    cfg.quicktapDelayFrames = 2;
-    cfg.enableSlowTaps = true;
-    cfg.enablePoleVaults = true;
-    cfg.enableQuicktaps = true;
-    cfg.enableTucks = true;
-    return cfg;
-  };
   if (gravity <= das::GRAVITY_L29) {
-    static const das::DasRtMoveTables kG1(makeCfg(das::GRAVITY_L29));
+    static const das::DasRtMoveTables kG1(makeDasQtConfig(das::GRAVITY_L29, 0));
     return kG1;
   }
   if (gravity == das::GRAVITY_L19) {
-    static const das::DasRtMoveTables kG2(makeCfg(das::GRAVITY_L19));
+    static const das::DasRtMoveTables kG2(makeDasQtConfig(das::GRAVITY_L19, 0));
     return kG2;
   }
-  static const das::DasRtMoveTables kG3(makeCfg(das::GRAVITY_L18));
+  static const das::DasRtMoveTables kG3(makeDasQtConfig(das::GRAVITY_L18, 0));
+  return kG3;
+}
+
+inline const das::DasRtMoveTables &getDasQtRt18Tables(int gravity) {
+  assert(gravity == das::GRAVITY_L29 || gravity == das::GRAVITY_L19 || gravity == das::GRAVITY_L18);
+  if (gravity <= das::GRAVITY_L29) {
+    static const das::DasRtMoveTables kG1(makeDasQtConfig(das::GRAVITY_L29, 18));
+    return kG1;
+  }
+  if (gravity == das::GRAVITY_L19) {
+    static const das::DasRtMoveTables kG2(makeDasQtConfig(das::GRAVITY_L19, 18));
+    return kG2;
+  }
+  static const das::DasRtMoveTables kG3(makeDasQtConfig(das::GRAVITY_L18, 18));
   return kG3;
 }
 
@@ -98,11 +124,12 @@ struct CandEntry {
   float trainReward; // Training reward (== rawReward unless Phase-1 off-target Tetris discount active)
   uint8_t piece;     // curPiece placed (becomes prevPiece for next NES draw)
   uint8_t lc;
-  uint8_t tetCol;     // Exact vertical-I column (p.x + 2) when lc == 4, else 0xFF
-  uint8_t terminal;   // 1 if (useLineCap && nextLines >= maxLines) OR unconditional dead spawn
-  uint8_t hitLineCap; // 1 if (useLineCap && nextLines >= maxLines)
-  uint8_t dasAfter;   // Exact ending DAS charge in [0..16] (16 in periodic modes)
-  uint8_t moveFlags;  // das::DasLockMove::flags bitmask (0 in periodic modes)
+  uint8_t tetCol;        // Exact vertical-I column (p.x + 2) when lc == 4, else 0xFF
+  uint8_t terminal;      // 1 if (useLineCap && nextLines >= maxLines) OR unconditional dead spawn
+  uint8_t hitLineCap;    // 1 if (useLineCap && nextLines >= maxLines)
+  uint8_t dasAfter;      // Exact ending DAS charge in [0..16] (16 in periodic modes)
+  uint8_t moveFlags;     // das::DasLockMove::flags bitmask (0 in periodic/RT18 modes)
+  uint8_t deadPieceMask; // 7-bit mask of next pieces with no legal move (populated in DasQtRt18)
 };
 
 struct EpisodeSummary {
@@ -454,6 +481,17 @@ struct GameState {
   int tetrisWellCol[das::BOARD_WIDTH] = {};
   int cleanWellCol[das::BOARD_WIDTH] = {};
   std::vector<CandEntry> cands;
+  std::vector<uint16_t> rtPlanOffsets;
+  std::vector<uint16_t> rtPlanEdgeCands;
+  std::vector<uint16_t> rtPlanBestCand;
+  bool rtPlansScored = false;
+
+  void clearRtPlans() noexcept {
+    rtPlanOffsets.clear();
+    rtPlanEdgeCands.clear();
+    rtPlanBestCand.clear();
+    rtPlansScored = false;
+  }
 
   void reset(int maxLines, bool useLineCap, int startLevel, bool fixedLevelMode, int baseLines,
              float seedFrac, int seedMaxH, int targetWell, int seedWellMin, int seedWellMax,
@@ -476,6 +514,7 @@ struct GameState {
     std::memset(tetrisWellCol, 0, sizeof(tetrisWellCol));
     std::memset(cleanWellCol, 0, sizeof(cleanWellCol));
     cands.clear();
+    clearRtPlans();
 
     if ((!forceVanilla) && (poolFrac > 0.0F) && (!startPool.empty())
         && (rng.nextUniform01() < poolFrac)) {
@@ -562,6 +601,13 @@ struct SelfPlayEnv {
   PilotInputMode inputMode = PilotInputMode::Hz10;
   int initDasCharge = das::DAS_MAX_CHARGE;
   mutable das::DasRtMoveTables::SpawnMoveBatchScratch dasScratch;
+  mutable das::DasRtSearchResult rtSearchRes;
+  mutable das::RtSearchScratch rtSearchScratch;
+  mutable std::array<int16_t, das::DAS_MAX_LOCK_MOVES * (das::DAS_MAX_CHARGE + 1)>
+      rtCellDasToCand{};
+  mutable std::vector<float> rtQCandScratch;
+  int lastExpandedTotal = 0;
+  std::vector<int32_t> lastExpandedOffsets;
   std::vector<StartPoolEntry> startPool;
   std::vector<GameState> games;
 
@@ -571,8 +617,17 @@ struct SelfPlayEnv {
       : numGames(nGames), maxLines(maxL), useLineCap(lineCap), maxPieces(maxP),
         startLevel(startLv), fixedLevelMode(fixedLv), baseLines(baseL), seedFrac(sFrac),
         seedMaxH(sMaxH), targetWell(tWell), offTargetTetMult(offTetMult), inputMode(mode),
+        lastExpandedOffsets(static_cast<size_t>(std::max(0, nGames) + 1), 0),
         games(static_cast<size_t>(std::max(0, nGames))) {
-    if (isDasQtMode(inputMode)) {
+    if (isDasQtRt18Mode(inputMode)) {
+      if (fixedLevelMode) {
+        (void)getDasQtRt18Tables(das::getGravity20(startLevel));
+      } else {
+        (void)getDasQtRt18Tables(das::GRAVITY_L18);
+        (void)getDasQtRt18Tables(das::GRAVITY_L19);
+        (void)getDasQtRt18Tables(das::GRAVITY_L29);
+      }
+    } else if (isDasQtMode(inputMode)) {
       if (fixedLevelMode) {
         (void)getDasQtTables(das::getGravity20(startLevel));
       } else {
@@ -598,6 +653,8 @@ struct SelfPlayEnv {
   }
 
   void resetAll(uint64_t seed, bool forceVanilla) {
+    lastExpandedTotal = 0;
+    std::fill(lastExpandedOffsets.begin(), lastExpandedOffsets.end(), 0);
     for (int g = 0; g < numGames; ++g) {
       seedGameRngs(g, seed);
       games[static_cast<size_t>(g)].reset(maxLines, useLineCap, startLevel, fixedLevelMode,
@@ -644,8 +701,25 @@ inline int envExpandImpl(SelfPlayEnv *env, int max_cands, int32_t *out_offsets, 
     ce.dasAfter = dasAfter;
     ce.moveFlags = moveFlags;
     ce.hitLineCap = (env->useLineCap && ce.nextLines >= env->maxLines) ? 1U : 0U;
+    ce.deadPieceMask = 0U;
     if (ce.hitLineCap != 0U) {
       ce.terminal = 1U;
+    } else if (isDasQtRt18Mode(env->inputMode)) {
+      if (((ce.afterRows[0] | ce.afterRows[1]) & 0x078U) != 0U) {
+        const int nextGrav = das::getGravity20(ce.nextLevel);
+        const das::Board20 afterBoard = das::Board20::fromRows(ce.afterRows);
+        uint8_t dmask = 0U;
+        for (int np = 0; np < das::NUM_PIECES; ++np) {
+          if (!hasAnyLegalMoveDasQt(afterBoard, np, nextGrav, static_cast<int>(ce.dasAfter))) {
+            dmask |= static_cast<uint8_t>(1U << np);
+          }
+        }
+        ce.deadPieceMask = dmask;
+        ce.terminal = (dmask == 0x7FU) ? 1U : 0U;
+      } else {
+        ce.deadPieceMask = 0U;
+        ce.terminal = 0U;
+      }
     } else {
       const int nextGrav = das::getGravity20(ce.nextLevel);
       ce.terminal =
@@ -671,16 +745,77 @@ inline int envExpandImpl(SelfPlayEnv *env, int max_cands, int32_t *out_offsets, 
     }
   };
 
+  const bool rt18Mode = isDasQtRt18Mode(env->inputMode);
+  env->lastExpandedTotal = 0;
+
   for (int g = 0; g < env->numGames; ++g) {
     auto &gs = env->games[static_cast<size_t>(g)];
     gs.cands.clear();
+    gs.clearRtPlans();
     if (gs.done) {
       out_offsets[g + 1] = total;
       continue;
     }
 
     const int grav = das::getGravity20(gs.level);
-    if (dasMode) {
+    if (rt18Mode) {
+      getDasQtRt18Tables(grav).searchRt(gs.board, gs.curPiece, gs.dasCharge, env->rtSearchRes,
+                                        &env->rtSearchScratch);
+      const auto &res = env->rtSearchRes;
+      if (res.numUniqueCells <= 0) {
+        return -1;
+      }
+      const int stride = das::DAS_MAX_CHARGE + 1;
+      std::memset(env->rtCellDasToCand.data(), 0xFF,
+                  static_cast<size_t>(res.numUniqueCells * stride) * sizeof(int16_t));
+
+      auto internEdge = [&](const das::AdjEdge &e) noexcept -> int {
+        const int key = static_cast<int>(e.cellIdx) * stride + static_cast<int>(e.dasAfter);
+        int16_t &slot = env->rtCellDasToCand[static_cast<size_t>(key)];
+        if (slot >= 0) {
+          return static_cast<int>(slot);
+        }
+        if (total >= max_cands) {
+          return -1;
+        }
+        const int cidx = static_cast<int>(gs.cands.size());
+        gs.cands.emplace_back();
+        const das::CompactPlacement &cp = res.uniqueCells[e.cellIdx];
+        emitCand(gs, cidx, total, static_cast<int>(cp.rot), static_cast<int>(cp.x),
+                 static_cast<int>(cp.y), e.dasAfter, 0U);
+        ++total;
+        slot = static_cast<int16_t>(cidx);
+        return cidx;
+      };
+
+      gs.rtPlanOffsets.push_back(0U);
+      for (int i = 0; i < res.numEarlyMoves; ++i) {
+        const int cidx = internEdge(res.earlyMoves[i]);
+        if (cidx < 0) {
+          return -1;
+        }
+        gs.rtPlanEdgeCands.push_back(static_cast<uint16_t>(cidx));
+        gs.rtPlanOffsets.push_back(static_cast<uint16_t>(gs.rtPlanEdgeCands.size()));
+      }
+      for (int a = 0; a < res.numAdjStates; ++a) {
+        const uint16_t beg = res.adjMoveOffset[a];
+        const uint16_t end = res.adjMoveOffset[a + 1];
+        if (end <= beg) {
+          continue;
+        }
+        for (uint16_t j = beg; j < end; ++j) {
+          const int cidx = internEdge(res.adjEdges[j]);
+          if (cidx < 0) {
+            return -1;
+          }
+          gs.rtPlanEdgeCands.push_back(static_cast<uint16_t>(cidx));
+        }
+        gs.rtPlanOffsets.push_back(static_cast<uint16_t>(gs.rtPlanEdgeCands.size()));
+      }
+      if (gs.rtPlanOffsets.size() <= 1U) {
+        return -1;
+      }
+    } else if (dasMode) {
       const das::DasStartState sp = das::DasStartState::spawn(gs.curPiece, gs.dasCharge);
       getDasQtTables(grav).searchMoves(gs.board, gs.curPiece, sp, ml);
       if (ml.count == 0 || ml.count > max_cands - total) {
@@ -710,13 +845,254 @@ inline int envExpandImpl(SelfPlayEnv *env, int max_cands, int32_t *out_offsets, 
     out_offsets[g + 1] = total;
   }
 
+  env->lastExpandedTotal = total;
+  std::memcpy(env->lastExpandedOffsets.data(), out_offsets,
+              static_cast<size_t>(env->numGames + 1) * sizeof(int32_t));
   return total;
+}
+
+inline int envScoreRtPlansImpl(SelfPlayEnv *env, int num_cands, const float *in_v_all7,
+                               float score_unit, int use_train_reward, int max_plans,
+                               int32_t *out_plan_offsets, float *out_plan_q) noexcept {
+  if (!isDasQtRt18Mode(env->inputMode) || num_cands != env->lastExpandedTotal
+      || !std::isfinite(score_unit) || score_unit <= 0.0F || max_plans < 0) {
+    return -1;
+  }
+  // Pre-validate all games and in_v_all7 finiteness before mutating any game state.
+  int checkTotalPlans = 0;
+  for (int g = 0; g < env->numGames; ++g) {
+    const auto &gs = env->games[static_cast<size_t>(g)];
+    if (gs.done) {
+      continue;
+    }
+    const int nCands = static_cast<int>(gs.cands.size());
+    const int nPlans =
+        (gs.rtPlanOffsets.size() > 1U) ? static_cast<int>(gs.rtPlanOffsets.size() - 1U) : 0;
+    if (nCands <= 0 || nPlans <= 0 || nPlans > max_plans - checkTotalPlans) {
+      return -1;
+    }
+    checkTotalPlans += nPlans;
+  }
+  const size_t totalV = static_cast<size_t>(num_cands) * das::NUM_PIECES;
+  for (size_t i = 0; i < totalV; ++i) {
+    if (!std::isfinite(in_v_all7[i])) {
+      return -1;
+    }
+  }
+
+  const float invUnit = 1.0F / score_unit;
+  const bool trainRew = (use_train_reward != 0);
+  int totalPlans = 0;
+  out_plan_offsets[0] = 0;
+  auto &qCand = env->rtQCandScratch;
+
+  for (int g = 0; g < env->numGames; ++g) {
+    auto &gs = env->games[static_cast<size_t>(g)];
+    if (gs.done) {
+      out_plan_offsets[g + 1] = totalPlans;
+      continue;
+    }
+    const int base = env->lastExpandedOffsets[static_cast<size_t>(g)];
+    const int nCands = static_cast<int>(gs.cands.size());
+    const int nPlans = static_cast<int>(gs.rtPlanOffsets.size() - 1U);
+
+    qCand.resize(static_cast<size_t>(nCands) * das::NUM_PIECES);
+    for (int c = 0; c < nCands; ++c) {
+      const CandEntry &ce = gs.cands[static_cast<size_t>(c)];
+      const float rTeq = (trainRew ? ce.trainReward : ce.rawReward) * invUnit;
+      const float *vRow = in_v_all7 + static_cast<size_t>(base + c) * das::NUM_PIECES;
+      for (int np = 0; np < das::NUM_PIECES; ++np) {
+        float vCont = 0.0F;
+        if (ce.hitLineCap != 0U) {
+          vCont = vRow[np];
+        } else if (ce.terminal == 0U && ((ce.deadPieceMask & static_cast<uint8_t>(1U << np)) == 0U)) {
+          vCont = vRow[np];
+        }
+        qCand[static_cast<size_t>(c) * das::NUM_PIECES + static_cast<size_t>(np)] = rTeq + vCont;
+      }
+    }
+
+    gs.rtPlanBestCand.resize(static_cast<size_t>(nPlans) * das::NUM_PIECES);
+    const auto &transRow = das::NES_TRANSITION_NUM[gs.curPiece];
+    constexpr float kInvDenom = 1.0F / static_cast<float>(das::NES_TRANSITION_DENOM);
+
+    for (int p = 0; p < nPlans; ++p) {
+      const uint16_t beg = gs.rtPlanOffsets[static_cast<size_t>(p)];
+      const uint16_t end = gs.rtPlanOffsets[static_cast<size_t>(p + 1)];
+      float bestQ[das::NUM_PIECES];
+      uint16_t bestC[das::NUM_PIECES];
+      const uint16_t c0 = gs.rtPlanEdgeCands[beg];
+      const float *q0 = qCand.data() + static_cast<size_t>(c0) * das::NUM_PIECES;
+      for (int np = 0; np < das::NUM_PIECES; ++np) {
+        bestC[np] = c0;
+        bestQ[np] = q0[np];
+      }
+      for (uint16_t j = beg + 1U; j < end; ++j) {
+        const uint16_t cidx = gs.rtPlanEdgeCands[j];
+        const float *qj = qCand.data() + static_cast<size_t>(cidx) * das::NUM_PIECES;
+        for (int np = 0; np < das::NUM_PIECES; ++np) {
+          if (qj[np] > bestQ[np]) {
+            bestQ[np] = qj[np];
+            bestC[np] = cidx;
+          }
+        }
+      }
+      float qPlan = 0.0F;
+      for (int np = 0; np < das::NUM_PIECES; ++np) {
+        gs.rtPlanBestCand[static_cast<size_t>(p) * das::NUM_PIECES + static_cast<size_t>(np)] =
+            bestC[np];
+        qPlan += (static_cast<float>(transRow[np]) * kInvDenom) * bestQ[np];
+      }
+      out_plan_q[totalPlans + p] = qPlan;
+    }
+
+    gs.rtPlansScored = true;
+    totalPlans += nPlans;
+    out_plan_offsets[g + 1] = totalPlans;
+  }
+
+  return totalPlans;
+}
+
+inline void envStepCommon(SelfPlayEnv *env, int g, int cidx, int forcedNextPiece, int auto_reset,
+                          int &numDone, EpisodeSummary *out_summaries,
+                          EpisodeDasStats *out_das_stats_opt) noexcept {
+  auto &gs = env->games[static_cast<size_t>(g)];
+  const auto ce = gs.cands[static_cast<size_t>(cidx)];
+  gs.cands.clear();
+  gs.clearRtPlans();
+
+  if (ce.lc == 4U && ce.tetCol < das::BOARD_WIDTH) {
+    gs.tetrisWellCol[ce.tetCol] += 1;
+  }
+  if (gs.board.numHoles == 0U) {
+    const int wcol = findUniqueDeepWellCol(gs.board, 2);
+    if (wcol >= 0) {
+      gs.cleanWellCol[wcol] += 1;
+    }
+  }
+
+  gs.incomingDasSum += gs.dasCharge;
+  if ((ce.moveFlags & das::MOVE_FLAG_QUICKTAP) != 0U) {
+    gs.qtMoves += 1;
+  }
+  if (ce.dasAfter < static_cast<uint8_t>(das::DAS_FULL_THRESHOLD)) {
+    gs.lowDasMoves += 1;
+  }
+  if ((ce.moveFlags & das::MOVE_FLAG_WALL_CHARGE) != 0U) {
+    gs.wallChargeMoves += 1;
+  }
+
+  gs.board = das::Board20::fromRows(ce.afterRows);
+  gs.lines = ce.nextLines;
+  gs.level = ce.nextLevel;
+  gs.dasCharge = static_cast<int>(ce.dasAfter);
+  gs.score += static_cast<int>(ce.rawReward);
+  gs.pieces += 1;
+  if (ce.lc == 1U) {
+    gs.singles += 1;
+  } else if (ce.lc == 2U) {
+    gs.doubles += 1;
+  } else if (ce.lc == 3U) {
+    gs.triples += 1;
+  } else if (ce.lc == 4U) {
+    gs.tetrises += 1;
+  }
+
+  if (ce.hitLineCap != 0U) {
+    gs.done = true;
+    gs.hitLineCap = true;
+  } else {
+    const int nextPiece = (forcedNextPiece >= 0)
+                              ? forcedNextPiece
+                              : gs.rng.sampleNextPiece(das::RngMode::Nes, gs.curPiece);
+    const int nextGrav = das::getGravity20(gs.level);
+    gs.curPiece = nextPiece;
+    if (!hasAnyLegalMoveForMode(gs.board, nextPiece, nextGrav, gs.dasCharge, env->inputMode)) {
+      gs.done = true;
+      gs.toppedOut = true;
+    } else if (gs.pieces >= env->maxPieces) {
+      gs.done = true;
+      gs.toppedOut = false;
+    }
+  }
+
+  if (gs.done) {
+    const int doneIdx = numDone++;
+    EpisodeSummary &sum = out_summaries[doneIdx];
+    sum.gameIdx = g;
+    sum.score = gs.score;
+    sum.lines = gs.lines;
+    sum.pieces = gs.pieces;
+    sum.singles = gs.singles;
+    sum.doubles = gs.doubles;
+    sum.triples = gs.triples;
+    sum.tetrises = gs.tetrises;
+    sum.startLines = gs.startLines;
+    sum.toppedOut = gs.toppedOut ? 1U : 0U;
+    sum.hitLineCap = gs.hitLineCap ? 1U : 0U;
+    sum.wasSeeded = gs.wasSeeded ? 1U : 0U;
+    sum.nextPiece = gs.hitLineCap ? 0xFFU : static_cast<uint8_t>(gs.curPiece);
+    std::memcpy(sum.tetrisWellCol, gs.tetrisWellCol, sizeof(sum.tetrisWellCol));
+    std::memcpy(sum.cleanWellCol, gs.cleanWellCol, sizeof(sum.cleanWellCol));
+
+    if (out_das_stats_opt != nullptr) {
+      EpisodeDasStats &ds = out_das_stats_opt[doneIdx];
+      ds.gameIdx = g;
+      ds.qtMoves = gs.qtMoves;
+      ds.lowDasMoves = gs.lowDasMoves;
+      ds.wallChargeMoves = gs.wallChargeMoves;
+      ds.incomingDasSum = gs.incomingDasSum;
+    }
+
+    if (auto_reset != 0) {
+      gs.reset(env->maxLines, env->useLineCap, env->startLevel, env->fixedLevelMode, env->baseLines,
+               env->seedFrac, env->seedMaxH, env->targetWell, env->seedWellMin, env->seedWellMax,
+               env->poolFrac, env->startPool, env->inputMode, false, env->initDasCharge);
+    }
+  }
+}
+
+inline int envStepRtImpl(SelfPlayEnv *env, int num_games, const int32_t *chosen_plan_idx,
+                         int auto_reset, EpisodeSummary *out_summaries,
+                         EpisodeDasStats *out_das_stats_opt,
+                         int32_t *out_chosen_cand_local) noexcept {
+  if (!isDasQtRt18Mode(env->inputMode) || num_games != env->numGames) {
+    return -1;
+  }
+  for (int g = 0; g < env->numGames; ++g) {
+    const auto &gs = env->games[static_cast<size_t>(g)];
+    if (gs.done) {
+      continue;
+    }
+    const int nPlans =
+        (gs.rtPlanOffsets.size() > 1U) ? static_cast<int>(gs.rtPlanOffsets.size() - 1U) : 0;
+    if (!gs.rtPlansScored || chosen_plan_idx[g] < 0 || chosen_plan_idx[g] >= nPlans) {
+      return -1;
+    }
+  }
+
+  int numDone = 0;
+  for (int g = 0; g < env->numGames; ++g) {
+    auto &gs = env->games[static_cast<size_t>(g)];
+    if (gs.done) {
+      out_chosen_cand_local[g] = 0;
+      continue;
+    }
+    const int nextPiece = gs.rng.sampleNextPiece(das::RngMode::Nes, gs.curPiece);
+    const int cidx = static_cast<int>(
+        gs.rtPlanBestCand[static_cast<size_t>(chosen_plan_idx[g]) * das::NUM_PIECES
+                          + static_cast<size_t>(nextPiece)]);
+    out_chosen_cand_local[g] = cidx;
+    envStepCommon(env, g, cidx, nextPiece, auto_reset, numDone, out_summaries, out_das_stats_opt);
+  }
+  return numDone;
 }
 
 inline int envStepImpl(SelfPlayEnv *env, int num_games, const int32_t *chosen_local_idx,
                        int auto_reset, EpisodeSummary *out_summaries,
                        EpisodeDasStats *out_das_stats_opt) noexcept {
-  if (num_games != env->numGames) {
+  if (isDasQtRt18Mode(env->inputMode) || num_games != env->numGames) {
     return -1;
   }
   for (int g = 0; g < env->numGames; ++g) {
@@ -732,102 +1108,12 @@ inline int envStepImpl(SelfPlayEnv *env, int num_games, const int32_t *chosen_lo
 
   int numDone = 0;
   for (int g = 0; g < env->numGames; ++g) {
-    auto &gs = env->games[static_cast<size_t>(g)];
+    const auto &gs = env->games[static_cast<size_t>(g)];
     if (gs.done) {
       continue;
     }
-
-    const auto ce = gs.cands[static_cast<size_t>(chosen_local_idx[g])];
-    gs.cands.clear();
-
-    if (ce.lc == 4U && ce.tetCol < das::BOARD_WIDTH) {
-      gs.tetrisWellCol[ce.tetCol] += 1;
-    }
-    if (gs.board.numHoles == 0U) {
-      const int wcol = findUniqueDeepWellCol(gs.board, 2);
-      if (wcol >= 0) {
-        gs.cleanWellCol[wcol] += 1;
-      }
-    }
-
-    gs.incomingDasSum += gs.dasCharge;
-    if ((ce.moveFlags & das::MOVE_FLAG_QUICKTAP) != 0U) {
-      gs.qtMoves += 1;
-    }
-    if (ce.dasAfter < static_cast<uint8_t>(das::DAS_FULL_THRESHOLD)) {
-      gs.lowDasMoves += 1;
-    }
-    if ((ce.moveFlags & das::MOVE_FLAG_WALL_CHARGE) != 0U) {
-      gs.wallChargeMoves += 1;
-    }
-
-    gs.board = das::Board20::fromRows(ce.afterRows);
-    gs.lines = ce.nextLines;
-    gs.level = ce.nextLevel;
-    gs.dasCharge = static_cast<int>(ce.dasAfter);
-    gs.score += static_cast<int>(ce.rawReward);
-    gs.pieces += 1;
-    if (ce.lc == 1U) {
-      gs.singles += 1;
-    } else if (ce.lc == 2U) {
-      gs.doubles += 1;
-    } else if (ce.lc == 3U) {
-      gs.triples += 1;
-    } else if (ce.lc == 4U) {
-      gs.tetrises += 1;
-    }
-
-    if (ce.hitLineCap != 0U) {
-      gs.done = true;
-      gs.hitLineCap = true;
-    } else {
-      const int nextPiece = gs.rng.sampleNextPiece(das::RngMode::Nes, gs.curPiece);
-      const int nextGrav = das::getGravity20(gs.level);
-      gs.curPiece = nextPiece;
-      if (!hasAnyLegalMoveForMode(gs.board, nextPiece, nextGrav, gs.dasCharge, env->inputMode)) {
-        gs.done = true;
-        gs.toppedOut = true;
-      } else if (gs.pieces >= env->maxPieces) {
-        gs.done = true;
-        gs.toppedOut = false;
-      }
-    }
-
-    if (gs.done) {
-      const int doneIdx = numDone++;
-      EpisodeSummary &sum = out_summaries[doneIdx];
-      sum.gameIdx = g;
-      sum.score = gs.score;
-      sum.lines = gs.lines;
-      sum.pieces = gs.pieces;
-      sum.singles = gs.singles;
-      sum.doubles = gs.doubles;
-      sum.triples = gs.triples;
-      sum.tetrises = gs.tetrises;
-      sum.startLines = gs.startLines;
-      sum.toppedOut = gs.toppedOut ? 1U : 0U;
-      sum.hitLineCap = gs.hitLineCap ? 1U : 0U;
-      sum.wasSeeded = gs.wasSeeded ? 1U : 0U;
-      sum.nextPiece = gs.hitLineCap ? 0xFFU : static_cast<uint8_t>(gs.curPiece);
-      std::memcpy(sum.tetrisWellCol, gs.tetrisWellCol, sizeof(sum.tetrisWellCol));
-      std::memcpy(sum.cleanWellCol, gs.cleanWellCol, sizeof(sum.cleanWellCol));
-
-      if (out_das_stats_opt != nullptr) {
-        EpisodeDasStats &ds = out_das_stats_opt[doneIdx];
-        ds.gameIdx = g;
-        ds.qtMoves = gs.qtMoves;
-        ds.lowDasMoves = gs.lowDasMoves;
-        ds.wallChargeMoves = gs.wallChargeMoves;
-        ds.incomingDasSum = gs.incomingDasSum;
-      }
-
-      if (auto_reset != 0) {
-        gs.reset(env->maxLines, env->useLineCap, env->startLevel, env->fixedLevelMode,
-                 env->baseLines, env->seedFrac, env->seedMaxH, env->targetWell, env->seedWellMin,
-                 env->seedWellMax, env->poolFrac, env->startPool, env->inputMode, false,
-                 env->initDasCharge);
-      }
-    }
+    envStepCommon(env, g, chosen_local_idx[g], -1, auto_reset, numDone, out_summaries,
+                  out_das_stats_opt);
   }
 
   return numDone;
@@ -1208,6 +1494,8 @@ inline int resetFromBoardsImpl(void *handle, int num_games, uint64_t seed, const
       }
     }
 
+    env->lastExpandedTotal = 0;
+    std::fill(env->lastExpandedOffsets.begin(), env->lastExpandedOffsets.end(), 0);
     int numImmediateDone = 0;
     for (int g = 0; g < num_games; ++g) {
       env->seedGameRngs(g, seed);
@@ -1230,6 +1518,7 @@ inline int resetFromBoardsImpl(void *handle, int num_games, uint64_t seed, const
       std::memset(gs.tetrisWellCol, 0, sizeof(gs.tetrisWellCol));
       std::memset(gs.cleanWellCol, 0, sizeof(gs.cleanWellCol));
       gs.cands.clear();
+      gs.clearRtPlans();
 
       gs.board = das::Board20::fromRows(in_rows + static_cast<size_t>(g) * das::BOARD_ROWS);
       gs.lines = in_lines[g];
@@ -1531,9 +1820,9 @@ int tr_env_select_boltzmann(void *handle, int num_games, int num_cands, const in
       return -1;
     }
 
-    std::array<float, das::MAX_PLACEMENTS> safeQ{};
-    std::array<float, das::MAX_PLACEMENTS> sortedQ{};
-    std::array<double, das::MAX_PLACEMENTS> weights{};
+    std::array<float, tr_pilot::MAX_RT_PLANS_PER_GAME> safeQ{};
+    std::array<float, tr_pilot::MAX_RT_PLANS_PER_GAME> sortedQ{};
+    std::array<double, tr_pilot::MAX_RT_PLANS_PER_GAME> weights{};
 
     for (int g = 0; g < num_games; ++g) {
       const int s = offsets[g];
@@ -1547,7 +1836,7 @@ int tr_env_select_boltzmann(void *handle, int num_games, int num_cands, const in
         out_regret[g] = 0.0F;
         continue;
       }
-      if (cnt > das::MAX_PLACEMENTS) {
+      if (cnt > tr_pilot::MAX_RT_PLANS_PER_GAME) {
         return -1;
       }
 
@@ -1641,6 +1930,43 @@ int tr_env_step(void *handle, int num_games, const int32_t *chosen_local_idx, in
   return tr_env_step_ex(handle, num_games, chosen_local_idx, auto_reset, out_summaries, nullptr);
 }
 
+// Scores all pre-RT plans for a DasQtRt18 environment given per-candidate 7-head continuation
+// values in_v_all7[num_cands * 7] (in start-level Teq). Caches best move per (plan, nextPiece).
+int tr_env_score_rt_plans(void *handle, int num_cands, const float *in_v_all7, float score_unit,
+                          int use_train_reward, int max_plans, int32_t *out_plan_offsets,
+                          float *out_plan_q) noexcept {
+  if (handle == nullptr || in_v_all7 == nullptr || out_plan_offsets == nullptr
+      || out_plan_q == nullptr) {
+    return -1;
+  }
+  try {
+    auto *env = static_cast<tr_pilot::SelfPlayEnv *>(handle);
+    return tr_pilot::envScoreRtPlansImpl(env, num_cands, in_v_all7, score_unit, use_train_reward,
+                                         max_plans, out_plan_offsets, out_plan_q);
+  } catch (...) {
+    return -1;
+  }
+}
+
+// Steps a DasQtRt18 environment by drawing each game's revealed nextPiece, executing the cached
+// optimal frame-18 adjustment for chosen_plan_idx[g], and returning out_chosen_cand_local[g].
+int tr_env_step_rt(void *handle, int num_games, const int32_t *chosen_plan_idx, int auto_reset,
+                   tr_pilot::EpisodeSummary *out_summaries,
+                   tr_pilot::EpisodeDasStats *out_das_stats,
+                   int32_t *out_chosen_cand_local) noexcept {
+  if (handle == nullptr || chosen_plan_idx == nullptr || out_summaries == nullptr
+      || out_chosen_cand_local == nullptr) {
+    return -1;
+  }
+  try {
+    auto *env = static_cast<tr_pilot::SelfPlayEnv *>(handle);
+    return tr_pilot::envStepRtImpl(env, num_games, chosen_plan_idx, auto_reset, out_summaries,
+                                   out_das_stats, out_chosen_cand_local);
+  } catch (...) {
+    return -1;
+  }
+}
+
 // Writes per-game current board maxHeight (0..20) and numHoles for active games (0 if done).
 int tr_env_get_board_stats(void *handle, int num_games, uint8_t *out_max_h,
                            uint8_t *out_num_holes) noexcept {
@@ -1728,6 +2054,9 @@ int tr_env_expand_2ply_das(void *handle, int num_pairs, const int32_t *pair_game
   }
   try {
     const auto *env = static_cast<const tr_pilot::SelfPlayEnv *>(handle);
+    if (tr_pilot::isDasQtRt18Mode(env->inputMode)) {
+      return -1; // 2-ply expansion is not defined for DasQtRt18 environments.
+    }
     return tr_pilot::envExpand2PlyImpl(env, num_pairs, pair_game_idx, pair_cand_idx, max_cands2,
                                        out_slot_offsets, out_rows2, out_piece2, out_lines2,
                                        out_level2, out_reward2, out_terminal2, out_hit_cap2,
@@ -1858,6 +2187,7 @@ int tr_expand_boards_all7_das(int num_parents, const uint16_t *in_rows, const in
                               uint8_t *out_das) noexcept {
   tr_pilot::PilotInputMode mode = tr_pilot::PilotInputMode::Hz10;
   if (!tr_pilot::parsePilotInputMode(input_speed_code, mode)
+      || tr_pilot::isDasQtRt18Mode(mode)
       || (use_line_cap != 0 && use_line_cap != 1)) {
     return -1;
   }

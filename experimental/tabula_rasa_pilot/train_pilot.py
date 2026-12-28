@@ -49,9 +49,18 @@ MASKED_Q_SENTINEL = -1.0e9
 VALID_VALUE_MODES = ("prev_piece", "next_piece")
 VALID_SEARCH_MODES = ("1ply", "selective_2ply", "full_2ply")
 VALID_MODEL_SIZES = ("s", "rc_s", "m", "rc_m", "rc_l")
-VALID_INPUT_SPEEDS = ("10hz", "12hz", "30hz", "das_qt")
-# Matches selfplay_env.cpp::PilotInputMode (0..2 match core_20row.hpp::InputSpeed, 3 = DasQt).
-INPUT_SPEED_TO_CODE = {"10hz": 0, "30hz": 1, "12hz": 2, "das_qt": 3}
+VALID_INPUT_SPEEDS = ("10hz", "12hz", "30hz", "das_qt", "das_qt_rt18")
+# Matches selfplay_env.cpp::PilotInputMode (0..2 = InputSpeed, 3 = DasQt, 4 = DasQtRt18).
+INPUT_SPEED_TO_CODE = {"10hz": 0, "30hz": 1, "12hz": 2, "das_qt": 3, "das_qt_rt18": 4}
+MAX_RT_PLANS_PER_GAME = MAX_PLACEMENTS + 96  # DAS_MAX_LOCK_MOVES + DAS_MAX_ADJ_STATES
+
+
+def is_das_input_speed(input_speed: str) -> bool:
+    return input_speed in ("das_qt", "das_qt_rt18")
+
+
+def is_rt18_input_speed(input_speed: str) -> bool:
+    return input_speed == "das_qt_rt18"
 BASE_GLOBAL_DIM = 6
 DAS_GLOBAL_DIM = 10
 DAS_MAX_CHARGE = 16
@@ -496,6 +505,29 @@ def load_env_lib() -> ctypes.CDLL:
     ]
     lib.tr_env_step_ex.restype = ctypes.c_int
 
+    lib.tr_env_score_rt_plans.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_int,
+        ctypes.POINTER(ctypes.c_float),
+        ctypes.c_float,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.POINTER(ctypes.c_int32),
+        ctypes.POINTER(ctypes.c_float),
+    ]
+    lib.tr_env_score_rt_plans.restype = ctypes.c_int
+
+    lib.tr_env_step_rt.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_int,
+        ctypes.POINTER(ctypes.c_int32),
+        ctypes.c_int,
+        ctypes.POINTER(EpisodeSummary),
+        ctypes.POINTER(EpisodeDasStats),
+        ctypes.POINTER(ctypes.c_int32),
+    ]
+    lib.tr_env_step_rt.restype = ctypes.c_int
+
     lib.tr_env_get_board_stats.argtypes = [
         ctypes.c_void_p,
         ctypes.c_int,
@@ -605,8 +637,10 @@ class CppBatchEnv:
             if wmin < 0 or wmax < wmin or wmax >= BOARD_WIDTH:
                 raise ValueError(f"Invalid seed_well_range={seed_well_range!r} (expected 0 <= min <= max <= 9)")
         self.input_speed = input_speed
-        self.use_das = self.input_speed == "das_qt"
-        self.max_cands = self.num_games * MAX_PLACEMENTS
+        self.use_das = is_das_input_speed(self.input_speed)
+        self.is_rt18 = is_rt18_input_speed(self.input_speed)
+        self.max_cands = max(self.num_games * 512, 1024) if self.is_rt18 else self.num_games * MAX_PLACEMENTS
+        self.max_rt_plans = self.num_games * MAX_RT_PLANS_PER_GAME if self.is_rt18 else 0
         self.handle = lib.tr_env_create_v3(
             self.num_games,
             self.max_lines,
@@ -646,6 +680,14 @@ class CppBatchEnv:
             self.num_holes = np.empty(self.num_games, dtype=np.uint8)
             self.summaries = (EpisodeSummary * self.num_games)()
             self.das_stats = (EpisodeDasStats * self.num_games)()
+            if self.is_rt18:
+                self.plan_offsets = np.zeros(self.num_games + 1, dtype=np.int32)
+                self.plan_q = np.empty(self.max_rt_plans, dtype=np.float32)
+                self.chosen_cand_local = np.zeros(self.num_games, dtype=np.int32)
+            else:
+                self.plan_offsets = None
+                self.plan_q = None
+                self.chosen_cand_local = None
         except BaseException:
             self.close()
             raise
@@ -921,6 +963,8 @@ class CppBatchEnv:
 
     def step(self, chosen_local_idx: np.ndarray, auto_reset: bool = True) -> int:
         self._check_open()
+        if self.is_rt18:
+            raise ValueError("Use step_rt() for input_speed='das_qt_rt18' environments")
         chosen_i32 = np.ascontiguousarray(chosen_local_idx, dtype=np.int32)
         if chosen_i32.shape != (self.num_games,):
             raise ValueError(f"chosen_local_idx shape {chosen_i32.shape} != ({self.num_games},)")
@@ -944,6 +988,88 @@ class CppBatchEnv:
         if n_done < 0:
             fn = "tr_env_step_ex" if self.use_das else "tr_env_step"
             raise RuntimeError(f"{fn} failed (invalid candidate index or double step)")
+        return int(n_done)
+
+    def score_rt_plans(
+        self, v_all7: np.ndarray, score_unit: float, *, use_train_reward: bool
+    ) -> int:
+        self._check_open()
+        if not self.is_rt18:
+            raise ValueError("score_rt_plans is only valid for input_speed='das_qt_rt18'")
+        assert self.plan_offsets is not None and self.plan_q is not None
+        v_f32 = np.ascontiguousarray(v_all7, dtype=np.float32)
+        if v_f32.ndim != 2 or v_f32.shape[1] != NUM_PIECES:
+            raise ValueError(f"v_all7 must have shape (N, 7), got {v_f32.shape}")
+        total_plans = self.lib.tr_env_score_rt_plans(
+            self.handle,
+            int(v_f32.shape[0]),
+            v_f32.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+            ctypes.c_float(float(score_unit)),
+            1 if use_train_reward else 0,
+            self.max_rt_plans,
+            self.plan_offsets.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+            self.plan_q.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+        )
+        if total_plans < 0:
+            raise RuntimeError("tr_env_score_rt_plans failed")
+        return int(total_plans)
+
+    def select_boltzmann_plans(
+        self,
+        total_plans: int,
+        temp_mults: np.ndarray,
+        min_tau: float,
+        max_tau: float,
+        top_k: int = 5,
+    ) -> tuple[np.ndarray, np.ndarray]:
+        self._check_open()
+        if not self.is_rt18:
+            raise ValueError("select_boltzmann_plans is only valid for input_speed='das_qt_rt18'")
+        assert self.plan_offsets is not None and self.plan_q is not None
+        temps_f32 = np.ascontiguousarray(temp_mults, dtype=np.float32)
+        if temps_f32.shape != (self.num_games,):
+            raise ValueError(f"temp_mults shape {temps_f32.shape} != ({self.num_games},)")
+        if int(total_plans) < int(self.plan_offsets[self.num_games]) or int(total_plans) > self.max_rt_plans:
+            raise ValueError(
+                f"total_plans={total_plans} out of bounds "
+                f"[{int(self.plan_offsets[self.num_games])}, {self.max_rt_plans}]"
+            )
+        rc = self.lib.tr_env_select_boltzmann(
+            self.handle,
+            self.num_games,
+            int(total_plans),
+            self.plan_offsets.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+            self.plan_q.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+            temps_f32.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+            ctypes.c_float(float(min_tau)),
+            ctypes.c_float(float(max_tau)),
+            int(top_k),
+            self.chosen.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+            self.regret.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+        )
+        if rc != 0:
+            raise RuntimeError("tr_env_select_boltzmann (RT plans) failed")
+        return self.chosen, self.regret
+
+    def step_rt(self, chosen_plan_idx: np.ndarray, auto_reset: bool = True) -> int:
+        self._check_open()
+        if not self.is_rt18:
+            raise ValueError("step_rt is only valid for input_speed='das_qt_rt18'")
+        assert self.chosen_cand_local is not None
+        chosen_i32 = np.ascontiguousarray(chosen_plan_idx, dtype=np.int32)
+        if chosen_i32.shape != (self.num_games,):
+            raise ValueError(f"chosen_plan_idx shape {chosen_i32.shape} != ({self.num_games},)")
+        n_done = self.lib.tr_env_step_rt(
+            self.handle,
+            self.num_games,
+            chosen_i32.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+            1 if auto_reset else 0,
+            self.summaries,
+            self.das_stats,
+            self.chosen_cand_local.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+        )
+        if n_done < 0:
+            raise RuntimeError("tr_env_step_rt failed (unscored plans, invalid plan index, or double step)")
         return int(n_done)
 
     def get_board_stats(self) -> tuple[np.ndarray, np.ndarray]:
@@ -1069,11 +1195,15 @@ class CppBatchEnv:
         np.ndarray,
         np.ndarray,
     ]:
+        if self.is_rt18:
+            raise ValueError("expand_2ply_das() is not supported for input_speed='das_qt_rt18'")
         return self._expand_2ply_impl(pair_game_idx, pair_cand_idx, include_das=True)  # type: ignore[return-value]
 
     def expand_2ply(
         self, pair_game_idx: np.ndarray, pair_cand_idx: np.ndarray
     ) -> tuple[int, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+        if self.is_rt18:
+            raise ValueError("expand_2ply() is not supported for input_speed='das_qt_rt18'")
         if self.use_das:
             raise ValueError("Use expand_2ply_das() for das_qt environments so exact dasAfter2 is preserved")
         return self._expand_2ply_impl(pair_game_idx, pair_cand_idx, include_das=False)  # type: ignore[return-value]
@@ -1837,7 +1967,7 @@ class SeamPayoutEvaluator:
             raise ValueError(
                 f"Seam checkpoint {self.ckpt_path} has unsupported input_speed={self.input_speed!r}"
             )
-        self.use_das_globals = self.input_speed == "das_qt"
+        self.use_das_globals = is_das_input_speed(self.input_speed)
         expected_gd = DAS_GLOBAL_DIM if self.use_das_globals else BASE_GLOBAL_DIM
         raw_gd = ck.get("global_dim", expected_gd)
         if raw_gd is None or int(raw_gd) != expected_gd:
@@ -2693,6 +2823,65 @@ def _count_rows_with_holes(rows_u16: np.ndarray) -> np.ndarray:
     return ((~bits) & seen_above).any(axis=(1, 2))
 
 
+def compute_rt18_plan_q_values(
+    env: CppBatchEnv,
+    total_cands: int,
+    model: ConvRowTransformer,
+    fe: BoardFeatureExtractor,
+    max_lines: int,
+    device: torch.device,
+    max_batch: int,
+    use_bf16: bool,
+    *,
+    score_unit: float,
+    use_train_reward: bool,
+    seam_eval: SeamPayoutEvaluator | None = None,
+    rem_horizon: int | None = None,
+    stationary: bool = False,
+) -> tuple[int, int]:
+    """Evaluates unique RT-18 candidate afterstates on MPS and scores all pre-RT plans in C++."""
+    if not env.is_rt18:
+        raise ValueError("compute_rt18_plan_q_values requires input_speed='das_qt_rt18'")
+    term = env.terminal[:total_cands]
+    hit_cap = env.hit_line_cap[:total_cands]
+    v_all7 = np.zeros((total_cands, NUM_PIECES), dtype=np.float32)
+    nt_idx = np.flatnonzero(term == 0)
+    if nt_idx.size > 0:
+        v_all7[nt_idx] = infer_all7_values(
+            model,
+            fe,
+            env.rows[nt_idx],
+            env.lines[nt_idx],
+            env.level[nt_idx],
+            max_lines,
+            device,
+            max_batch,
+            use_bf16,
+            rem_horizon=rem_horizon,
+            stationary=stationary,
+            das_u8=env.das[nt_idx],
+        )
+    if seam_eval is not None:
+        if seam_eval.input_speed != env.input_speed or seam_eval.use_das_globals != env.use_das:
+            raise ValueError(
+                f"compute_rt18_plan_q_values seam mismatch: env=({env.input_speed}, das={env.use_das}) "
+                f"vs seam=({seam_eval.input_speed}, das={seam_eval.use_das_globals})"
+            )
+        cap_idx = np.flatnonzero(hit_cap == 1)
+        if cap_idx.size > 0:
+            seam_vals = seam_eval.eval_handoffs(
+                env.rows[cap_idx],
+                env.piece[cap_idx],
+                env.lines[cap_idx],
+                max_lines,
+                score_unit,
+                das_u8=env.das[cap_idx],
+            )
+            v_all7[cap_idx, :] = seam_vals[:, None]
+    total_plans = env.score_rt_plans(v_all7, score_unit, use_train_reward=use_train_reward)
+    return total_plans, int(nt_idx.size)
+
+
 def run_greedy_eval(
     lib: ctypes.CDLL,
     model: ConvRowTransformer,
@@ -2728,7 +2917,12 @@ def run_greedy_eval(
     """Runs strictly unseeded, greedy (T=0) evaluation games from empty board at line 0."""
     if input_speed not in INPUT_SPEED_TO_CODE:
         raise ValueError(f"Unsupported input_speed={input_speed!r} (expected one of {VALID_INPUT_SPEEDS})")
-    use_das = input_speed == "das_qt"
+    use_das = is_das_input_speed(input_speed)
+    is_rt18 = is_rt18_input_speed(input_speed)
+    if is_rt18 and value_mode != "next_piece":
+        raise ValueError("run_greedy_eval with input_speed='das_qt_rt18' requires value_mode='next_piece'")
+    if is_rt18 and search_mode != "1ply":
+        raise ValueError("run_greedy_eval with input_speed='das_qt_rt18' requires search_mode='1ply'")
     if model_uses_das_globals(model) != use_das:
         raise ValueError(
             f"run_greedy_eval mismatch: input_speed={input_speed!r} vs model.global_dim={getattr(model, 'global_dim', BASE_GLOBAL_DIM)}"
@@ -2784,38 +2978,63 @@ def run_greedy_eval(
             total = env.expand()
             if total == 0:
                 break
-            q_vals, n_eval, n_trig, n_act = compute_search_q_values(
-                env,
-                total,
-                model,
-                fe,
-                max_lines,
-                device,
-                max_batch,
-                use_bf16,
-                score_unit=score_unit,
-                value_mode=value_mode,
-                search_mode=search_mode,
-                ply2_top_k=ply2_top_k,
-                ply2_gap_thresh=ply2_gap_thresh,
-                ply2_min_height=ply2_min_height,
-                ply2_on_holes=ply2_on_holes,
-                ply2_on_das_loss=ply2_on_das_loss,
-                ply2_das_thresh=ply2_das_thresh,
-                ply2_das_top_n=ply2_das_top_n,
-                seam_eval=seam_eval,
-                rem_horizon=rem_horizon,
-                stationary=stationary,
-            )
-            eval_boards += n_eval
-            trig_sum += n_trig
-            act_sum += n_act
-            chosen, _ = env.select_boltzmann(q_vals, zero_temps, min_tau=0.03, max_tau=0.40, top_k=5)
+            act_g = np.flatnonzero(env.offsets[1:] > env.offsets[:-1])
+            if is_rt18:
+                total_plans, n_eval = compute_rt18_plan_q_values(
+                    env,
+                    total,
+                    model,
+                    fe,
+                    max_lines,
+                    device,
+                    max_batch,
+                    use_bf16,
+                    score_unit=score_unit,
+                    use_train_reward=False,
+                    seam_eval=seam_eval,
+                    rem_horizon=rem_horizon,
+                    stationary=stationary,
+                )
+                eval_boards += n_eval
+                chosen_plan, _ = env.select_boltzmann_plans(
+                    total_plans, zero_temps, min_tau=0.03, max_tau=0.40, top_k=5
+                )
+                n_done = env.step_rt(chosen_plan, auto_reset=False)
+                assert env.chosen_cand_local is not None
+                chosen_cands = env.chosen_cand_local
+            else:
+                q_vals, n_eval, n_trig, n_act = compute_search_q_values(
+                    env,
+                    total,
+                    model,
+                    fe,
+                    max_lines,
+                    device,
+                    max_batch,
+                    use_bf16,
+                    score_unit=score_unit,
+                    value_mode=value_mode,
+                    search_mode=search_mode,
+                    ply2_top_k=ply2_top_k,
+                    ply2_gap_thresh=ply2_gap_thresh,
+                    ply2_min_height=ply2_min_height,
+                    ply2_on_holes=ply2_on_holes,
+                    ply2_on_das_loss=ply2_on_das_loss,
+                    ply2_das_thresh=ply2_das_thresh,
+                    ply2_das_top_n=ply2_das_top_n,
+                    seam_eval=seam_eval,
+                    rem_horizon=rem_horizon,
+                    stationary=stationary,
+                )
+                eval_boards += n_eval
+                trig_sum += n_trig
+                act_sum += n_act
+                chosen_cands, _ = env.select_boltzmann(q_vals, zero_temps, min_tau=0.03, max_tau=0.40, top_k=5)
+                n_done = env.step(chosen_cands, auto_reset=False)
 
             # Vectorized midgame stacking + handoff board capture from chosen afterstates
-            act_g = np.flatnonzero(env.offsets[1:] > env.offsets[:-1])
             if act_g.size > 0:
-                g_cand = env.offsets[:-1][act_g] + chosen[act_g]
+                g_cand = env.offsets[:-1][act_g] + chosen_cands[act_g]
                 ch_lines = env.lines[g_cand]
                 ch_hit = env.hit_line_cap[g_cand]
                 mid_m = (ch_lines >= 40) & (ch_lines < 90) & (ch_hit == 0)
@@ -2837,7 +3056,6 @@ def run_greedy_eval(
                     if use_das:
                         handoff_das.append(int(env.das[ci]))
 
-            n_done = env.step(chosen, auto_reset=False)
             for i in range(n_done):
                 copy_sum = EpisodeSummary()
                 ctypes.memmove(
@@ -3310,6 +3528,7 @@ class PendingEpisodeQueue:
         score_unit: float = SCORE_UNIT_L18_TETRIS,
         rem_horizon: int | None = None,
         stationary: bool = False,
+        rt_mode: bool = False,
     ) -> int:
         if value_mode not in VALID_VALUE_MODES:
             raise ValueError(f"Unsupported value_mode={value_mode!r}")
@@ -3462,11 +3681,18 @@ class PendingEpisodeQueue:
                     q_arr[-1] = np.uint8(next_p_last)
 
                 ep_all7 = v_all7[off : off + t_len]
-                v_cur_next_ep = ep_all7[np.arange(t_len), q_arr]
+                v_cur_next_ep = ep_all7[np.arange(t_len), q_arr].copy()
+                if rt_mode and topped and t_len > 0:
+                    # On partial deadPieceMask top-outs, the realized dead spawn (b'_{t_len-1}, next_p_last)
+                    # has exact continuation value 0.0; do not bootstrap V_ema into target[t_len - 2].
+                    v_cur_next_ep[t_len - 1] = 0.0
+                # In RT-18 mode, afterstate b'_{t+1} is chosen AFTER seeing nextPiece_{t+1}, so
+                # using E_q[V(b'_{t+1}, q)] as a control variate would introduce negative bias.
+                v_after_ep = v_cur_next_ep if rt_mode else v_after_exp_all[off : off + t_len]
                 targs, keep = compute_next_piece_td_lambda_targets(
                     self.reward[idx_ep],
                     v_cur_next_ep,
-                    v_after_exp_all[off : off + t_len],
+                    v_after_ep,
                     self.terminal[idx_ep],
                     self.regret[idx_ep],
                     hit_cap,

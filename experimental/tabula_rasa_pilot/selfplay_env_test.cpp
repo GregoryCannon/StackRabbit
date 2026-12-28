@@ -1777,6 +1777,138 @@ void testLevel26BaseLines200AndStartPoolDas() {
   tr_env_destroy(env10);
 }
 
+void testDasQtRt18PlanScoringAndStep() {
+  // 1) Create a DasQtRt18 L19 environment and verify expand + score_rt_plans + step_rt parity
+  //    against a direct DasRtMoveTables::searchRt reference, plus fail-fast mode guards.
+  constexpr int N = 4;
+  void *env = tr_env_create_v3(N, 100, 200, 19, 1, 0, 0.0F, 5, -1, 1.0F,
+                               static_cast<int>(tr_pilot::PilotInputMode::DasQtRt18), 1, 1819ULL);
+  CHECK(env != nullptr);
+  auto *impl = static_cast<tr_pilot::SelfPlayEnv *>(env);
+
+  constexpr int MAX_C = N * das::MAX_PLACEMENTS;
+  constexpr int MAX_P = N * tr_pilot::MAX_RT_PLANS_PER_GAME;
+  int32_t off[N + 1] = {};
+  std::vector<uint16_t> rows(static_cast<size_t>(MAX_C) * 20);
+  std::vector<uint8_t> piece(MAX_C), term(MAX_C), hit(MAX_C), dasA(MAX_C), flags(MAX_C);
+  std::vector<int32_t> lines(MAX_C), level(MAX_C);
+  std::vector<float> rew(MAX_C);
+  int32_t planOff[N + 1] = {};
+  std::vector<float> planQ(MAX_P, 0.0F);
+  int32_t chPlan[N] = {};
+  int32_t chCand[N] = {};
+  tr_pilot::EpisodeSummary sums[N] = {};
+  tr_pilot::EpisodeDasStats dstats[N] = {};
+
+  const int tot = tr_env_expand_das(env, MAX_C, off, rows.data(), piece.data(), lines.data(),
+                                    level.data(), rew.data(), term.data(), hit.data(), dasA.data(),
+                                    flags.data());
+  CHECK(tot > N);
+
+  // Fail-fast guards: step_rt before scoring must fail; legacy step_ex must fail on DasQtRt18
+  CHECK(tr_env_step_rt(env, N, chPlan, 0, sums, dstats, chCand) == -1);
+  CHECK(tr_env_step_ex(env, N, chPlan, 0, sums, dstats) == -1);
+  CHECK(tr_env_expand(env, MAX_C, off, rows.data(), piece.data(), lines.data(), level.data(),
+                      rew.data(), term.data(), hit.data())
+        == -1);
+
+  // Deterministic synthetic 7-head values v_all7[c, np] = 1.0 + 0.01*c + 0.1*np
+  std::vector<float> vAll7(static_cast<size_t>(tot) * das::NUM_PIECES, 0.0F);
+  for (int c = 0; c < tot; ++c) {
+    for (int np = 0; np < das::NUM_PIECES; ++np) {
+      vAll7[static_cast<size_t>(c) * das::NUM_PIECES + static_cast<size_t>(np)] =
+          1.0F + 0.01F * static_cast<float>(c % 37) + 0.1F * static_cast<float>(np);
+    }
+  }
+  const int totPlans =
+      tr_env_score_rt_plans(env, tot, vAll7.data(), 24000.0F, 0, MAX_P, planOff, planQ.data());
+  CHECK(totPlans >= N);
+
+  // Verify exact plan count and exact expected Q for game 0 vs direct searchRt reference
+  das::DasRtSearchResult refRes;
+  das::RtSearchScratch refScratch;
+  const auto &g0 = impl->games[0];
+  tr_pilot::getDasQtRt18Tables(das::GRAVITY_L19)
+      .searchRt(g0.board, g0.curPiece, g0.dasCharge, refRes, &refScratch);
+  int refPlans = refRes.numEarlyMoves;
+  for (int a = 0; a < refRes.numAdjStates; ++a) {
+    if (refRes.adjMoveOffset[a + 1] > refRes.adjMoveOffset[a]) {
+      ++refPlans;
+    }
+  }
+  CHECK((planOff[1] - planOff[0]) == refPlans);
+  // Check a multi-edge adjustment plan (end - beg > 1) Q matches manual weighted sum over bestC per nextPiece
+  {
+    const auto &gs0 = impl->games[0];
+    int multiPlan = -1;
+    for (int p = 0; p < (planOff[1] - planOff[0]); ++p) {
+      if ((gs0.rtPlanOffsets[static_cast<size_t>(p + 1)] - gs0.rtPlanOffsets[static_cast<size_t>(p)]) > 1U) {
+        multiPlan = p;
+        break;
+      }
+    }
+    CHECK(multiPlan >= 0);
+    const uint16_t beg = gs0.rtPlanOffsets[static_cast<size_t>(multiPlan)];
+    const uint16_t end = gs0.rtPlanOffsets[static_cast<size_t>(multiPlan + 1)];
+    double refQ = 0.0;
+    for (int np = 0; np < das::NUM_PIECES; ++np) {
+      float best = -1e9F;
+      for (uint16_t j = beg; j < end; ++j) {
+        const int cidx = static_cast<int>(gs0.rtPlanEdgeCands[j]);
+        const float qv = rew[cidx] / 24000.0F
+                         + vAll7[static_cast<size_t>(cidx) * das::NUM_PIECES + np];
+        if (qv > best) {
+          best = qv;
+        }
+      }
+      refQ += (static_cast<double>(das::NES_TRANSITION_NUM[gs0.curPiece][np]) / 64.0) * best;
+    }
+    CHECK(std::abs(static_cast<double>(planQ[multiPlan]) - refQ) < 1e-5);
+  }
+
+  // Error guards: NaN in vAll7 must fail without mutating state; reset_from_boards_das must clear RT plans
+  {
+    std::vector<float> badV = vAll7;
+    badV[0] = std::numeric_limits<float>::quiet_NaN();
+    CHECK(tr_env_score_rt_plans(env, tot, badV.data(), 24000.0F, 0, MAX_P, planOff, planQ.data())
+          == -1);
+    uint16_t zRows[N * 20] = {};
+    int32_t zL[N] = {}, zLv[N] = {19, 19, 19, 19};
+    uint8_t zPrev[N] = {0, 1, 2, 3}, zDas[N] = {16, 16, 16, 16};
+    CHECK(tr_env_reset_from_boards_das(env, N, 777ULL, zRows, zL, zLv, zPrev, zDas, sums) == 0);
+    CHECK(tr_env_step_rt(env, N, chPlan, 0, sums, dstats, chCand) == -1);
+  }
+
+  // Pick greedy plan for each game and run 15 steps cleanly with auto_reset=1
+  for (int step = 0; step < 15; ++step) {
+    const int t = tr_env_expand_das(env, MAX_C, off, rows.data(), piece.data(), lines.data(),
+                                    level.data(), rew.data(), term.data(), hit.data(), dasA.data(),
+                                    flags.data());
+    CHECK(t > 0);
+    std::vector<float> v7(static_cast<size_t>(t) * das::NUM_PIECES, 2.0F);
+    const int tpCnt =
+        tr_env_score_rt_plans(env, t, v7.data(), 24000.0F, 1, MAX_P, planOff, planQ.data());
+    CHECK(tpCnt >= N);
+    for (int g = 0; g < N; ++g) {
+      int bestP = 0;
+      float bestV = -1e9F;
+      for (int p = 0; p < planOff[g + 1] - planOff[g]; ++p) {
+        if (planQ[planOff[g] + p] > bestV) {
+          bestV = planQ[planOff[g] + p];
+          bestP = p;
+        }
+      }
+      chPlan[g] = bestP;
+    }
+    const int nd = tr_env_step_rt(env, N, chPlan, 1, sums, dstats, chCand);
+    CHECK(nd >= 0);
+    for (int g = 0; g < N; ++g) {
+      CHECK(chCand[g] >= 0 && chCand[g] < (off[g + 1] - off[g]));
+    }
+  }
+  tr_env_destroy(env);
+}
+
 } // namespace
 
 int main() {
@@ -1794,6 +1926,7 @@ int main() {
   testRandomSeedWellRangeMode();
   testDasQtMoveGenParityAndPropagation();
   testLevel26BaseLines200AndStartPoolDas();
+  testDasQtRt18PlanScoringAndStep();
   if (gFailures != 0) {
     std::fprintf(stderr, "selfplay_env_test FAILED (%d failures)\n", gFailures);
     return 1;

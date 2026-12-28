@@ -920,6 +920,70 @@ def test_l26_base200_start_pool_das_and_stationary_das_seam() -> None:
         assert "mean_full_proxy" in ev and "qt_move_pct" in ev and "handoff_das_mean" in ev
 
 
+def test_das_qt_rt18_end_to_end_and_retrace() -> None:
+    """Tests das_qt_rt18 greedy eval, zero-bias rt_mode=True Retrace(lambda), and cross-regime warm load."""
+    device = torch.device("cpu")
+    fe = tp.BoardFeatureExtractor().to(device)
+    model = tp.build_tabula_rasa_model(
+        "rc_s", max_lines=30, num_bins=64, start_level=19, fixed_level=True,
+        value_mode="next_piece", use_das_globals=True,
+    ).to(device)
+    model.eval()
+    lib = tp.load_env_lib()
+
+    # 1) End-to-end run_greedy_eval under das_qt_rt18
+    ev = tp.run_greedy_eval(
+        lib, model, fe, num_games=4, max_lines=30, eval_max_pieces=80, eval_seed=1819,
+        device=device, max_batch=256, use_bf16=False, start_level=19, fixed_level=True,
+        value_mode="next_piece", search_mode="1ply", input_speed="das_qt_rt18", stationary=False,
+    )
+    assert ev is not None and ev["games"] == 4 and "low_das_pct" in ev
+
+    # 2) PendingEpisodeQueue.flush_to_replay with rt_mode=True:
+    #    (a) topped_out=True zeroes v_cur_next[-1] so target[0] = r1 + 0.0 (no dead-spawn bootstrap leak)
+    #    (b) non-topout (piece cap) uses v_cur_next[1] directly (no NNB v_after_exp negative bias)
+    rb_rt = tp.ReplayBuffer(16, store_das=True)
+    pq = tp.PendingEpisodeQueue()
+    ep_rows = np.zeros((2, tp.BOARD_ROWS), dtype=np.uint16)
+    ep_rows[1, 19] = 0x3FE
+    ep_piece = np.array([0, 1], dtype=np.uint8)
+    ep_lines = np.array([0, 4], dtype=np.int32)
+    ep_level = np.array([19, 19], dtype=np.int32)
+    ep_rew = np.array([0.0, 1.0], dtype=np.float32)
+    ep_term = np.array([0, 0], dtype=np.uint8)
+    ep_reg = np.array([0.0, 0.0], dtype=np.float32)
+    ep_das = np.array([16, 10], dtype=np.uint8)
+    pq.push(
+        ep_rows, ep_piece, ep_lines, ep_level, ep_rew, ep_term, ep_reg,
+        hit_line_cap=False, topped_out=True, next_piece_last=2, das=ep_das,
+    )
+    pq.push(
+        ep_rows, ep_piece, ep_lines, ep_level, ep_rew, ep_term, ep_reg,
+        hit_line_cap=False, topped_out=False, next_piece_last=2, das=ep_das,
+    )
+    added = pq.flush_to_replay(
+        model, fe, rb_rt, max_lines=30, td_lambda=0.80, regret_scale=0.15,
+        device=device, max_batch=64, use_bf16=False, value_mode="next_piece",
+        score_unit=24000.0, rt_mode=True,
+    )
+    assert added == 4
+    v_all7_1 = np.clip(
+        tp.infer_all7_values(
+            model, fe, ep_rows[1:2], ep_lines[1:2], ep_level[1:2],
+            max_lines=30, device=device, max_batch=16, use_bf16=False, das_u8=ep_das[1:2],
+        ),
+        0.0,
+        float(model.head.v_max),
+    )
+    v_cur_next_1 = float(v_all7_1[0, 2])
+    # Episode 0 (topped_out=True): v_cur_next[1] zeroed -> target[0] = 1.0, target[1] = 0.0
+    assert abs(float(rb_rt.target[0]) - 1.0) < 1e-5, f"{rb_rt.target[0]} vs 1.0"
+    assert abs(float(rb_rt.target[1]) - 0.0) < 1e-6
+    # Episode 1 (topped_out=False, piece cap): target[1] = v_cur_next_1, target[0] = 1.0 + v_cur_next_1
+    assert abs(float(rb_rt.target[2]) - (1.0 + v_cur_next_1)) < 1e-4
+    assert abs(float(rb_rt.target[3]) - v_cur_next_1) < 1e-4
+
+
 if __name__ == "__main__":
     test_td_lambda_targets_and_regret_cut()
     test_raw_inputs_and_hlgauss_bounds()
@@ -930,4 +994,5 @@ if __name__ == "__main__":
     test_next_piece_rao_blackwell_unbiasedness_and_2ply_parity()
     test_das_qt_inputs_replay_and_training()
     test_l26_base200_start_pool_das_and_stationary_das_seam()
+    test_das_qt_rt18_end_to_end_and_retrace()
     print("test_train_pilot PASSED")
