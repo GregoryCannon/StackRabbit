@@ -734,6 +734,90 @@ def test_ood_dual_line_and_pool_loader_rejection() -> None:
                 pass
 
 
+def test_start_pool_builder_trained_l18_mode_validation() -> None:
+    p = pool_builder.build_arg_parser()
+    with tempfile.TemporaryDirectory() as tmpdir:
+        tmp_p = Path(tmpdir)
+        # 1. Mutual exclusion with legacy warm/capped games
+        args_both = p.parse_args([
+            "--out-path", str(tmp_p / "p.npz"),
+            "--l18-ckpt", str(tmp_p / "l18.pt"),
+            "--seam-ckpt", str(tmp_p / "l19.pt"),
+            "--l18-games", "10",
+            "--warm-l18-games", "5", "--capped-l18-games", "0",
+            "--n-clean-mid", "0", "--n-holed-rec", "0", "--n-smooth-tall", "4",
+        ])
+        try:
+            pool_builder.validate_args(args_both)
+            raise AssertionError("Expected ValueError on mutually exclusive --l18-ckpt + --warm-l18-games")
+        except ValueError:
+            pass
+
+        # 2. Missing --seam-ckpt rejected
+        args_noseam = p.parse_args([
+            "--out-path", str(tmp_p / "p.npz"),
+            "--l18-ckpt", str(tmp_p / "l18.pt"),
+            "--l18-games", "10",
+            "--warm-l18-games", "0", "--capped-l18-games", "0",
+            "--n-clean-mid", "0", "--n-holed-rec", "0", "--n-smooth-tall", "4",
+        ])
+        try:
+            pool_builder.validate_args(args_noseam)
+            raise AssertionError("Expected ValueError on --l18-ckpt without --seam-ckpt")
+        except ValueError:
+            pass
+
+        # 2b. --l18-weights-kind online without --l18-ckpt rejected
+        args_wk = p.parse_args([
+            "--out-path", str(tmp_p / "p.npz"),
+            "--l18-weights-kind", "online",
+            "--warm-l18-games", "0", "--capped-l18-games", "0",
+            "--n-clean-mid", "0", "--n-holed-rec", "0", "--n-smooth-tall", "4",
+        ])
+        try:
+            pool_builder.validate_args(args_wk)
+            raise AssertionError("Expected ValueError on --l18-weights-kind online without --l18-ckpt")
+        except ValueError:
+            pass
+
+        # 3. validate_l18_ckpt verifies regime, seam path, and HL-Gauss edges
+        m19 = tp.build_tabula_rasa_model(
+            "s", 100, 160, start_level=19, fixed_level=False, base_lines=130, value_mode="next_piece"
+        )
+        seam_p = tmp_p / "l19_seam.pt"
+        torch.save({
+            "model_size": "s", "value_mode": "next_piece", "start_level": 19,
+            "fixed_level": False, "base_lines": 130, "max_lines": 100, "num_bins": 160,
+            "ema_state_dict": m19.state_dict(),
+        }, seam_p)
+        fe = tp.BoardFeatureExtractor()
+        seam_eval = tp.SeamPayoutEvaluator(seam_p, fe, torch.device("cpu"), max_batch=64, use_bf16=False)
+        seam_max_teq = seam_eval.seam_max_teq_in_units(float(tp.score_unit_for_level(18)))
+        m18 = tp.build_tabula_rasa_model(
+            "s", 130, 256, start_level=18, fixed_level=False, base_lines=0,
+            value_mode="next_piece", seam_max_teq=seam_max_teq,
+        )
+        ck_ok = {
+            "model_size": "s", "value_mode": "next_piece", "start_level": 18,
+            "fixed_level": False, "base_lines": 0, "max_lines": 130, "rem_horizon": 230,
+            "num_bins": 256, "seam_ckpt": str(seam_p), "ema_state_dict": m18.state_dict(),
+        }
+        assert pool_builder.validate_l18_ckpt(ck_ok, "ok", seam_p, seam_max_teq, "ema") == "ema_state_dict"
+        ck_bad_seam = dict(ck_ok, seam_ckpt=str(tmp_p / "other.pt"))
+        try:
+            pool_builder.validate_l18_ckpt(ck_bad_seam, "bad_seam", seam_p, seam_max_teq, "ema")
+            raise AssertionError("Expected ValueError on mismatched seam_ckpt")
+        except ValueError:
+            pass
+        # Smoke capture_trained_l18_handoffs (ensures C++ env + seam evaluator execute without error)
+        lib = tp.load_env_lib()
+        r_h, l_h, p_h = pool_builder.capture_trained_l18_handoffs(
+            lib, m18, seam_eval, fe, torch.device("cpu"),
+            num_games=4, batch_games=4, seed=12345, forbidden=pool_builder.build_forbidden_probe_set(),
+        )
+        assert r_h.ndim == 2 and r_h.shape[1] == 20 and l_h.shape[0] == r_h.shape[0] and p_h.shape[0] == r_h.shape[0]
+
+
 def main() -> None:
     test_base_lines_validation_and_hlgauss_bounds()
     test_progressive_l19_scoring_1ply_2ply_all7_and_non_tetris()
@@ -741,6 +825,7 @@ def main() -> None:
     test_start_pool_seed_max_h_and_validation()
     test_cross_regime_init_preserves_hlgauss_buffers_and_rejects_poisoned_ckpts()
     test_start_pool_builder_forbidden_probes_and_validation()
+    test_start_pool_builder_trained_l18_mode_validation()
     test_harvest_with_start_pool_and_validation()
     test_ood_dual_line_and_pool_loader_rejection()
     print("test_prog_l19_and_seeding PASSED", flush=True)

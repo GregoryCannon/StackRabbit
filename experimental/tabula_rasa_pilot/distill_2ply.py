@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Value-First 2-Ply Self-Distillation Trainer (V1, V1_mc, V2_diff, rc_l).
 
-Trains a `ConvRowTransformer` (`rc_m`, `rc_l`, `m`, `s`) on a cached 7-head exact 2-ply
+Trains a `ConvRowTransformer` (`rc_m`, `rc_l`, `rc_xs3`, `rc_xs2`, `rc_pico`, `m`, `s`) on a cached 7-head exact 2-ply
 Bellman harvest produced by `harvest_2ply_7head.py`:
   - V1 (`--mc-weight 0 --diff-weight 0`): Pure exact 7-head 2-ply Bellman HL-Gauss loss.
   - V1_mc (`--mc-weight 0.25 --diff-weight 0`): Exact 7-head 2-ply Bellman blended with
