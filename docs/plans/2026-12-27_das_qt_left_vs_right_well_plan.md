@@ -351,3 +351,35 @@ The unambiguous signal is the post-230 gain (`L29u`: **+18,120 ± 3,135**, `z = 
   - On `10hz_l26`, the `L0 H16 ≤ 1.0` OOD gate caught real late-epoch drift: `best_ema.pt` (ep 3, `H16=0.95`) beat `latest.pt` (ep 16, `H16=1.15`) by **+2,407** points and **+4.0 pp** survival.
   - Both distilled Level 29 value matrices remained calibrated (`10hz_l29` fixed `c2` H = 8 from 17.8k → 38.3k; `dqt_l29` lifted reachable center cells, e.g. `c3` H = 12 from 36.6k → 43.4k).
   - All four distilled winners are wired into `inspector_server.py` (`http://127.0.0.1:3030`) alongside the original baselines.
+
+### Step 4: Transition-Horizon Divergence Analysis (When to Seam In)
+To find the earliest line where the seam-aware agents meaningfully diverge from their myopic controls (for future `stationary → transition specialist → L29` stitching), we ran two complementary tests:
+
+1. **Single-trajectory counterfactual scan** (300 shared empty-board games driven by the seam-aware policy, scoring identical legal moves with both `seam_aware` and `myopic_ctrl`):
+
+| Regime | Lines | Disag% | SeamReg | MyopReg | Big ≥2k% | p90 Regret | `dH` | `dHole` | `dClr` | `dDAS` |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| **DAS+QT** | `201–221` *(baseline)* | ~20–24% | ~550–850 | ~550–850 | ~7–11% | ~1.3k–2.1k | +0.08 | +0.04 | −0.03 | −0.16 |
+| **DAS+QT** | `222–225` *(ramp)* | 26 → 34% | 668 → 1,230 | 491 → 1,234 | 11 → 18% | 2.2k → 4.1k | +0.07 | +0.02 | +0.00 | −0.46 |
+| **DAS+QT** | **`226–229`** *(break)* | **42–49%** | **1,721–2,350** | 564–1,296 | **25–32%** | **6.0k–8.0k** | **+0.21** | **−0.15** | **−0.08** | **−0.56** |
+| **10 Hz** | `200–221` *(baseline)* | ~15–20% | ~280–480 | ~280–480 | ~4–8% | ~0.6k–1.5k | +0.01 | +0.03 | +0.00 | — |
+| **10 Hz** | `222–225` *(ramp)* | 23 → 30% | 404 → 594 | 401 → 629 | 6 → 11% | 1.1k → 2.1k | +0.04 | +0.04 | −0.01 | — |
+| **10 Hz** | **`226–229`** *(break)* | **32–41%** | **630–1,035** | 379–781 | **12–16%** | **2.3k–3.2k** | **+0.18** | −0.06 *(−0.13 @229)* | **−0.09** | — |
+
+On lines 226–229, DAS+QT holds back early clears (`dClr = −0.20` at 226), avoids holes (`dHole = −0.11 → −0.27`), stays taller (`dH = +0.39` at 226), and spends extra DAS (`dDAS = −0.32 → −0.90`); 10 Hz holds back clears (`dClr = −0.10 → −0.15` on 226–227) and builds taller (`dH = +0.12 → +0.26`) to stage H = 8 two-Tetris setups before cleaning holes at line 229.
+
+2. **Fake-line horizon ablation vs. myopic controls** (holding fixed synthetic boards constant and sweeping only `lines = 200..229` to isolate pure horizon sensitivity):
+
+| Global Line | **DAS+QT `SEAM`** `c4 − c9 @ H=8` | DAS+QT `MYOPIC` `c4 − c9 @ H=8` | **10 Hz `SEAM`** `c4 − c0 @ H=6` | 10 Hz `MYOPIC` `c4 − c0 @ H=6` |
+|---:|---:|---:|---:|---:|
+| **200** | −12.9k | −16.2k | −7.4k | −2.6k |
+| **205** | −16.6k | −15.5k | **−1.7k** *(+5.7k)* | −1.0k |
+| **210** | −11.3k | −13.2k | **+0.3k** *(+7.7k)* | +0.7k |
+| **215** | **−4.3k** *(+8.6k)* | −7.8k | **+3.1k** *(+10.5k)* | +1.3k |
+| **218** | **−1.0k** *(+12.0k)* | −5.7k | **+6.7k** *(+14.1k)* | +0.9k |
+| **220** | **+1.9k** *(+14.8k)* | −2.6k | **+8.0k** *(+15.4k)* | +2.0k |
+| **222** | **+6.4k** *(+19.3k)* | −0.6k | **+9.6k** *(+17.0k)* | −0.1k |
+| **226** | **+18.1k** *(+31.0k)* | +0.1k | **+20.8k** *(+28.2k)* | +0.7k |
+| **229** | **+22.2k** *(+35.2k)* | +2.0k | **+22.6k** *(+30.0k)* | +1.5k |
+
+- **Takeaway & seam-line recommendation:** Although the large tactical break happens at lines **222–226**, the fake-line ablation proves both seam-aware agents **subtly shift well preferences much earlier**: **line 205–210** on 10 Hz (`c4 − c0 @ H=6` crosses zero at 210, +30.0k total shift vs. +4.1k myopic) and **line 210–215** on DAS+QT (`c4 − c9 @ H=8` bends upward by 215 and crosses zero at 220, +35.2k total shift vs. myopic decaying toward 0). For stitching a strong stationary agent into a transition specialist: **line 220** suffices for late burn/cleanup/DAS management, while **line 210** (20 lines out) gives full runway for a low-stress edge-to-center well pivot.
