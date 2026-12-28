@@ -183,12 +183,17 @@ def evaluate_validation(
     use_bf16: bool,
     rem_horizon: int | None = None,
     has_seam: bool = False,
+    input_speed: str = "10hz",
+    stationary: bool = False,
 ) -> dict[str, float]:
     """Computes held-out 7-head MAE (all/clean/danger), sibling-diff MAE, top-1 agreement, and regret."""
     if val_b_idx.size == 0:
         raise ValueError("Validation split has zero boards")
     if has_seam and "d_seam_payout" not in data:
         raise KeyError("Seam-enabled validation missing required 'd_seam_payout' array")
+    use_das = tp.is_das_input_speed(input_speed)
+    if use_das and "b_das" not in data:
+        raise KeyError("das_qt validation missing required 'b_das' array")
     was_training = model.training
     model.eval()
     v_max = float(model.head.v_max)
@@ -197,13 +202,14 @@ def evaluate_validation(
         rows = data["b_rows"][val_b_idx]
         lines = data["b_lines"][val_b_idx].astype(np.int32, copy=False)
         levels = data["b_level"][val_b_idx].astype(np.int32, copy=False)
+        das = data["b_das"][val_b_idx].astype(np.uint8, copy=False) if use_das else None
         v7_true = data["b_v7"][val_b_idx]
         is_clean = data["b_is_clean"][val_b_idx]
         hit_val = data["d_hit_cap"][val_b_idx]
 
         v7_pred = tp.infer_all7_values(
             model, fe, rows, lines, levels, max_lines, device, max_batch, use_bf16,
-            rem_horizon=rem_horizon,
+            rem_horizon=rem_horizon, stationary=bool(stationary), das_u8=das,
         )
         v7_pred_clip = np.clip(v7_pred, 0.0, v_max)
         v7_eval_mask = (hit_val == 0) if has_seam else np.ones(val_b_idx.size, dtype=bool)
@@ -317,7 +323,11 @@ def _save_student_ckpt(
     rem_horizon: int,
     seam_ckpt: str = "",
     seam_max_teq: float = 0.0,
+    input_speed: str = "10hz",
+    stationary: bool = False,
 ) -> None:
+    use_das = tp.is_das_input_speed(input_speed)
+    eff_max_lines = 0 if stationary else int(args.max_lines)
     payload = {
         "arm_name": args.arm_name,
         "target_well": args.target_well,
@@ -326,8 +336,12 @@ def _save_student_ckpt(
         "model_size": args.model_size,
         "value_mode": args.value_mode,
         "search_mode": "1ply",
-        "max_lines": args.max_lines,
-        "rem_horizon": int(rem_horizon),
+        "input_speed": str(input_speed),
+        "use_das_globals": bool(use_das),
+        "global_dim": int(model.global_dim),
+        "stationary": bool(stationary),
+        "max_lines": eff_max_lines,
+        "rem_horizon": 0 if stationary else int(rem_horizon),
         "start_level": args.start_level,
         "fixed_level": bool(args.fixed_level),
         "base_lines": int(getattr(args, "base_lines", 0)),
@@ -347,12 +361,19 @@ def _save_student_ckpt(
 
 def validate_init_ckpt(ck: dict[str, Any], args: argparse.Namespace, *, seam_max_teq: float = 0.0) -> str:
     base_lines = int(getattr(args, "base_lines", 0))
-    eff_rem_horizon = tp.resolve_rem_horizon(args.max_lines, int(getattr(args, "rem_horizon", 0)))
+    is_stat = bool(getattr(args, "stationary", False))
+    inp_spd = str(getattr(args, "input_speed", "10hz"))
+    use_das = tp.is_das_input_speed(inp_spd)
+    eff_max_lines = 0 if is_stat else int(args.max_lines)
+    eff_rem_horizon = 0 if is_stat else tp.resolve_rem_horizon(eff_max_lines, int(getattr(args, "rem_horizon", 0)))
     expected_vmin, expected_vmax = tp.compute_hlgauss_bounds(
-        args.max_lines, args.num_bins,
+        eff_max_lines, args.num_bins,
         start_level=args.start_level, fixed_level=bool(args.fixed_level),
         base_lines=base_lines, value_mode=args.value_mode,
         seam_max_teq=seam_max_teq,
+        stationary=is_stat,
+        hl_v_min=getattr(args, "hl_v_min", None),
+        hl_v_max=getattr(args, "hl_v_max", None),
     )
     for k in ("model_size", "max_lines", "num_bins", "start_level", "fixed_level"):
         if k not in ck or ck[k] is None:
@@ -360,15 +381,22 @@ def validate_init_ckpt(ck: dict[str, Any], args: argparse.Namespace, *, seam_max
     got_vm = ck.get("value_mode", "prev_piece")
     if got_vm != args.value_mode:
         raise ValueError(f"Init checkpoint value_mode={got_vm!r} != expected {args.value_mode!r}")
-    if (
-        str(ck.get("input_speed", "10hz")) == "das_qt"
-        or bool(ck.get("use_das_globals", False))
-        or int(ck.get("global_dim") or tp.BASE_GLOBAL_DIM) != tp.BASE_GLOBAL_DIM
-    ):
-        raise ValueError("Init checkpoint uses DAS+QT globals, unsupported by distill_2ply.py")
+    got_spd = str(ck.get("input_speed", "10hz"))
+    got_use_das = bool(ck.get("use_das_globals", False))
+    if got_spd != inp_spd or got_use_das != use_das:
+        raise ValueError(
+            f"Init checkpoint input_speed={got_spd!r} (use_das_globals={got_use_das}) != CLI {inp_spd!r} ({use_das})"
+        )
+    exp_gdim = tp.DAS_GLOBAL_DIM if use_das else tp.BASE_GLOBAL_DIM
+    got_gdim = int(ck.get("global_dim") or tp.BASE_GLOBAL_DIM)
+    if got_gdim != exp_gdim:
+        raise ValueError(f"Init checkpoint global_dim={got_gdim} != expected {exp_gdim}")
+    got_stat = bool(ck.get("stationary", False))
+    if got_stat != is_stat:
+        raise ValueError(f"Init checkpoint stationary={got_stat} != CLI {is_stat}")
     checks = [
         ("model_size", args.model_size),
-        ("max_lines", args.max_lines),
+        ("max_lines", eff_max_lines),
         ("start_level", args.start_level),
         ("fixed_level", bool(args.fixed_level)),
         ("num_bins", args.num_bins),
@@ -381,9 +409,10 @@ def validate_init_ckpt(ck: dict[str, Any], args: argparse.Namespace, *, seam_max
         raise ValueError("Init checkpoint has invalid base_lines=None")
     if int(raw_ck_bl) != base_lines:
         raise ValueError(f"Init checkpoint base_lines={raw_ck_bl!r} != expected {base_lines!r}")
-    ck_rem_h = tp.resolve_rem_horizon(int(ck["max_lines"]), ck.get("rem_horizon"))
-    if ck_rem_h != eff_rem_horizon:
-        raise ValueError(f"Init checkpoint rem_horizon={ck_rem_h} != expected {eff_rem_horizon}")
+    if not is_stat:
+        ck_rem_h = tp.resolve_rem_horizon(int(ck["max_lines"]), ck.get("rem_horizon"))
+        if ck_rem_h != eff_rem_horizon:
+            raise ValueError(f"Init checkpoint rem_horizon={ck_rem_h} != expected {eff_rem_horizon}")
     cli_seam = str(getattr(args, "seam_ckpt", "")).strip()
     ck_seam = str(ck.get("seam_ckpt") or "").strip()
     if cli_seam and ck_seam and Path(ck_seam).expanduser().resolve() != Path(cli_seam).expanduser().resolve():
@@ -419,20 +448,30 @@ def validate_harvest_meta(
 ) -> None:
     if "base_lines" in meta and meta["base_lines"] is None:
         raise ValueError("Harvest metadata has invalid base_lines=None")
-    eff_rem_horizon = tp.resolve_rem_horizon(args.max_lines, int(getattr(args, "rem_horizon", 0)))
-    for k, exp in (
-        ("max_lines", args.max_lines),
-        ("start_level", args.start_level),
-        ("fixed_level", bool(args.fixed_level)),
-        ("base_lines", int(getattr(args, "base_lines", 0))),
-        ("value_mode", args.value_mode),
+    is_stat = bool(getattr(args, "stationary", False))
+    inp_spd = str(getattr(args, "input_speed", "10hz"))
+    use_das = tp.is_das_input_speed(inp_spd)
+    eff_max_lines = 0 if is_stat else int(args.max_lines)
+    eff_rem_horizon = 0 if is_stat else tp.resolve_rem_horizon(eff_max_lines, int(getattr(args, "rem_horizon", 0)))
+    for k, exp, dflt in (
+        ("max_lines", eff_max_lines, None),
+        ("start_level", args.start_level, None),
+        ("fixed_level", bool(args.fixed_level), None),
+        ("base_lines", int(getattr(args, "base_lines", 0)), 0),
+        ("value_mode", args.value_mode, None),
+        ("input_speed", inp_spd, "10hz"),
+        ("use_das_globals", use_das, False),
+        ("stationary", is_stat, False),
     ):
-        got = meta.get(k, 0 if k == "base_lines" else None)
+        if k in meta and meta[k] is None:
+            raise ValueError(f"Harvest metadata has invalid {k}=None")
+        got = meta.get(k, dflt)
         if got is not None and got != exp:
             raise ValueError(f"Harvest metadata {k}={got!r} != CLI {exp!r}")
-    meta_rem_h = tp.resolve_rem_horizon(int(meta.get("max_lines", args.max_lines)), meta.get("rem_horizon"))
-    if meta_rem_h != eff_rem_horizon:
-        raise ValueError(f"Harvest metadata rem_horizon={meta_rem_h} != CLI {eff_rem_horizon}")
+    if not is_stat:
+        meta_rem_h = tp.resolve_rem_horizon(int(meta.get("max_lines", eff_max_lines)), meta.get("rem_horizon"))
+        if meta_rem_h != eff_rem_horizon:
+            raise ValueError(f"Harvest metadata rem_horizon={meta_rem_h} != CLI {eff_rem_horizon}")
     meta_seam_max = float(meta.get("seam_max_teq", 0.0) or 0.0)
     if abs(meta_seam_max - float(seam_max_teq)) > 1e-3:
         raise ValueError(f"Harvest metadata seam_max_teq={meta_seam_max} != CLI {seam_max_teq}")
@@ -526,10 +565,15 @@ def evaluate_anchor_validation(
     max_batch: int,
     use_bf16: bool,
     rem_horizon: int | None = None,
+    input_speed: str = "10hz",
+    stationary: bool = False,
 ) -> dict[str, float]:
     """Computes held-out masked 7-head MAE (all / burst / dead) on the anchor validation split."""
     if val_anc_idx.size == 0:
         return {}
+    use_das = tp.is_das_input_speed(input_speed)
+    if use_das and "b_das" not in anc_data:
+        raise KeyError("das_qt anchor validation missing required 'b_das' array")
     was_training = model.training
     model.eval()
     v_max = float(model.head.v_max)
@@ -537,6 +581,7 @@ def evaluate_anchor_validation(
         rows = anc_data["b_rows"][val_anc_idx]
         lines = anc_data["b_lines"][val_anc_idx].astype(np.int32, copy=False)
         levels = anc_data["b_level"][val_anc_idx].astype(np.int32, copy=False)
+        das = anc_data["b_das"][val_anc_idx].astype(np.uint8, copy=False) if use_das else None
         v7_true = np.clip(anc_data["b_v7"][val_anc_idx], 0.0, v_max)
         v7_mask = anc_data["b_v7_mask"][val_anc_idx] > 0
         src = anc_data["b_source"][val_anc_idx] if "b_source" in anc_data else np.zeros(val_anc_idx.size, dtype=np.uint8)
@@ -544,7 +589,7 @@ def evaluate_anchor_validation(
         v7_pred = np.clip(
             tp.infer_all7_values(
                 model, fe, rows, lines, levels, max_lines, device, max_batch, use_bf16,
-                rem_horizon=rem_horizon,
+                rem_horizon=rem_horizon, stationary=bool(stationary), das_u8=das,
             ),
             0.0,
             v_max,
@@ -573,19 +618,27 @@ def validate_anchor_meta(
     *,
     seam_ckpt_path: Path | None = None,
 ) -> None:
-    eff_rem_horizon = tp.resolve_rem_horizon(args.max_lines, int(getattr(args, "rem_horizon", 0)))
-    for k, exp in (
-        ("max_lines", args.max_lines),
-        ("start_level", args.start_level),
-        ("fixed_level", bool(args.fixed_level)),
-        ("base_lines", int(getattr(args, "base_lines", 0))),
+    is_stat = bool(getattr(args, "stationary", False))
+    inp_spd = str(getattr(args, "input_speed", "10hz"))
+    use_das = tp.is_das_input_speed(inp_spd)
+    eff_max_lines = 0 if is_stat else int(args.max_lines)
+    eff_rem_horizon = 0 if is_stat else tp.resolve_rem_horizon(eff_max_lines, int(getattr(args, "rem_horizon", 0)))
+    for k, exp, dflt in (
+        ("max_lines", eff_max_lines, None),
+        ("start_level", args.start_level, None),
+        ("fixed_level", bool(args.fixed_level), None),
+        ("base_lines", int(getattr(args, "base_lines", 0)), None),
+        ("input_speed", inp_spd, "10hz"),
+        ("use_das_globals", use_das, False),
+        ("stationary", is_stat, False),
     ):
-        got = anc_meta.get(k)
+        got = anc_meta.get(k, dflt)
         if got != exp:
             raise ValueError(f"Anchor metadata {k}={got!r} != CLI {exp!r}")
-    anc_rem_h = tp.resolve_rem_horizon(int(anc_meta["max_lines"]), anc_meta.get("rem_horizon"))
-    if anc_rem_h != eff_rem_horizon:
-        raise ValueError(f"Anchor metadata rem_horizon={anc_rem_h} != CLI {eff_rem_horizon}")
+    if not is_stat:
+        anc_rem_h = tp.resolve_rem_horizon(int(anc_meta["max_lines"]), anc_meta.get("rem_horizon"))
+        if anc_rem_h != eff_rem_horizon:
+            raise ValueError(f"Anchor metadata rem_horizon={anc_rem_h} != CLI {eff_rem_horizon}")
     t_tw = anc_meta.get("teacher_target_well")
     if t_tw is not None and int(t_tw) >= 0 and args.target_well >= 0 and int(t_tw) != args.target_well:
         raise ValueError(f"Anchor teacher_target_well={t_tw} != --target-well={args.target_well}")
@@ -657,15 +710,29 @@ def validate_distill_args(args: argparse.Namespace) -> None:
         raise ValueError("--ema-decay must be in [0, 1]")
     if args.value_mode != "next_piece":
         raise ValueError(f"distill_2ply requires --value-mode next_piece, got {args.value_mode!r}")
-    if args.start_level not in (18, 19, 29):
-        raise ValueError(f"--start-level must be 18, 19, or 29, got {args.start_level}")
+    if args.start_level not in (18, 19, 26, 29):
+        raise ValueError(f"--start-level must be 18, 19, 26, or 29, got {args.start_level}")
     tp.validate_base_lines(args.start_level, bool(args.fixed_level), int(getattr(args, "base_lines", 0)))
     if not (-1 <= args.target_well < tp.BOARD_WIDTH):
         raise ValueError(f"--target-well must be in [-1, 9], got {args.target_well}")
-    if args.max_lines <= 0 or args.eval_max_pieces <= 0 or args.num_bins < 16:
-        raise ValueError("Invalid max_lines / eval_max_pieces / num_bins")
-    tp.resolve_rem_horizon(args.max_lines, int(getattr(args, "rem_horizon", 0)))
+    is_stat = bool(getattr(args, "stationary", False))
+    inp_spd = str(getattr(args, "input_speed", "10hz"))
+    if inp_spd not in ("10hz", "das_qt"):
+        raise ValueError(f"--input-speed must be '10hz' or 'das_qt', got {inp_spd!r}")
     seam_ckpt = str(getattr(args, "seam_ckpt", "")).strip()
+    if is_stat:
+        if not bool(args.fixed_level) or int(getattr(args, "base_lines", 0)) != 0:
+            raise ValueError("--stationary requires --fixed-level and --base-lines 0")
+        if seam_ckpt:
+            raise ValueError("--stationary is mutually exclusive with --seam-ckpt")
+        if int(args.max_lines) != 0:
+            raise ValueError(f"--stationary requires --max-lines 0 (got {args.max_lines})")
+    else:
+        if args.max_lines <= 0:
+            raise ValueError("Invalid max_lines (must be > 0 when not --stationary)")
+        tp.resolve_rem_horizon(args.max_lines, int(getattr(args, "rem_horizon", 0)))
+    if args.eval_max_pieces <= 0 or args.num_bins < 16:
+        raise ValueError("Invalid eval_max_pieces / num_bins")
     if seam_ckpt and not Path(seam_ckpt).expanduser().is_file():
         raise FileNotFoundError(f"--seam-ckpt not found: {seam_ckpt}")
     if args.batch_size < 4 or args.k_pad < 2 or args.max_infer_batch <= 0:
@@ -699,19 +766,25 @@ def train_distill(
     t_start = time.time()
     torch.manual_seed(args.seed)
     rng = np.random.default_rng(args.seed)
-    eff_rem_horizon = tp.resolve_rem_horizon(args.max_lines, int(getattr(args, "rem_horizon", 0)))
+    is_stat = bool(getattr(args, "stationary", False))
+    inp_spd = str(getattr(args, "input_speed", "10hz"))
+    use_das = tp.is_das_input_speed(inp_spd)
+    eff_max_lines = 0 if is_stat else int(args.max_lines)
+    eff_rem_horizon = 0 if is_stat else tp.resolve_rem_horizon(eff_max_lines, int(getattr(args, "rem_horizon", 0)))
     score_unit = tp.score_unit_for_level(args.start_level)
     has_seam = seam_eval is not None
     seam_max_teq = seam_eval.seam_max_teq_in_units(score_unit) if seam_eval is not None else 0.0
     seam_ckpt_str = str(seam_eval.ckpt_path) if seam_eval is not None else ""
+    if use_das and "b_das" not in data:
+        raise KeyError("das_qt distill requires 'b_das' in harvest npz")
     if has_seam:
         seam_eval.validate_caller_regime(
             args.start_level,
             bool(args.fixed_level),
             int(getattr(args, "base_lines", 0)),
-            args.max_lines,
-            caller_input_speed="10hz",
-            caller_use_das=False,
+            eff_max_lines,
+            caller_input_speed=inp_spd,
+            caller_use_das=use_das,
             caller_name="train_distill",
         )
         if "d_seam_payout" not in data:
@@ -739,13 +812,19 @@ def train_distill(
         anc_rows = anchor_data["b_rows"]
         anc_lines = anchor_data["b_lines"].astype(np.int32, copy=False)
         anc_level = anchor_data["b_level"].astype(np.int32, copy=False)
+        if use_das:
+            if "b_das" not in anchor_data:
+                raise KeyError("das_qt anchor distill requires 'b_das' in anchor npz")
+            anc_das = anchor_data["b_das"].astype(np.uint8, copy=False)
+        else:
+            anc_das = None
         anc_v7 = anchor_data["b_v7"].astype(np.float32, copy=False)
         anc_mask = (anchor_data["b_v7_mask"] > 0).astype(np.float32, copy=False)
     else:
         train_anc_idx = np.empty(0, dtype=np.int32)
         val_anc_idx = np.empty(0, dtype=np.int32)
         b_anc_sz = 0
-        anc_rows = anc_lines = anc_level = anc_v7 = anc_mask = None
+        anc_rows = anc_lines = anc_level = anc_das = anc_v7 = anc_mask = None
 
     if use_mc and train_mc_idx.size < 1:
         raise ValueError(f"--mc-weight={args.mc_weight} requires >= 1 clean MC board, found {train_mc_idx.size}")
@@ -791,13 +870,17 @@ def train_distill(
     fe = tp.BoardFeatureExtractor().to(device)
     model = tp.build_tabula_rasa_model(
         args.model_size,
-        args.max_lines,
+        eff_max_lines,
         args.num_bins,
         start_level=args.start_level,
         fixed_level=bool(args.fixed_level),
         base_lines=int(getattr(args, "base_lines", 0)),
         value_mode=args.value_mode,
         seam_max_teq=seam_max_teq,
+        stationary=is_stat,
+        hl_v_min=getattr(args, "hl_v_min", None),
+        hl_v_max=getattr(args, "hl_v_max", None),
+        use_das_globals=use_das,
     ).to(device)
 
     init_loaded = False
@@ -818,6 +901,7 @@ def train_distill(
     b_rows = data["b_rows"]
     b_lines = data["b_lines"].astype(np.int32, copy=False)
     b_level = data["b_level"].astype(np.int32, copy=False)
+    b_das = data["b_das"].astype(np.uint8, copy=False) if use_das else None
     b_v7 = data["b_v7"]
     b_mc_valid = data["b_mc_valid"]
     b_mc_piece = data["b_mc_piece"]
@@ -829,29 +913,68 @@ def train_distill(
     use_amp = bool(args.bf16) and device.type == "mps"
 
     eff_base_lines = int(getattr(args, "base_lines", 0))
-    ood_probe_lines = list(
-        dict.fromkeys(
-            [0, min(60, args.max_lines - 1), 130, min(190, args.max_lines - 1)]
-            if (args.start_level == 18 and args.max_lines >= 200)
-            else (
-                [0, min(60, args.max_lines - 1), args.max_lines - 1]
-                if args.start_level == 18
-                else [min(20, args.max_lines - 1), 0]
-            )
-        )
-    )
+    if is_stat:
+        ood_probe_lines = [0]
+    elif args.start_level == 18 and eff_max_lines >= 200:
+        ood_probe_lines = [0, 60, 130, 190]
+    elif args.start_level == 18:
+        ood_probe_lines = [0, min(60, eff_max_lines - 1), eff_max_lines - 1]
+    elif args.start_level == 26:
+        ood_probe_lines = list(dict.fromkeys([0, eff_max_lines // 2, eff_max_lines - 1]))
+    else:
+        ood_probe_lines = list(dict.fromkeys([min(20, eff_max_lines - 1), 0]))
+
+    # Prebuild static probe boards once outside _run_ood_gate for stationary / DAS+QT diagnostics.
+    diag_names = ("empty", "clean_H6", "3hole_H6", "clean_H8", "clean_H12", "clean_H14", "clean_H16", "spire_H18")
+    diag_w = args.target_well if 0 <= args.target_well < tp.BOARD_WIDTH else 9
+    diag_full_w = np.uint16(0x3FF ^ (1 << (9 - diag_w)))
+    def _mk_clean_b(h: int) -> np.ndarray:
+        b = np.zeros(tp.BOARD_ROWS, dtype=np.uint16)
+        if h > 0:
+            b[tp.BOARD_ROWS - h :] = diag_full_w
+        return b
+    diag_3h6 = _mk_clean_b(6)
+    for r_idx, col_off in ((19, 2), (17, 4), (16, 6)):
+        diag_3h6[r_idx] &= np.uint16(0x3FF ^ (1 << (9 - ((diag_w + col_off) % tp.BOARD_WIDTH))))
+    diag_sp18 = _mk_clean_b(6)
+    diag_sp18[2:14] = np.uint16((1 << (9 - 4)) | (1 << (9 - 5)))
+    diag_boards = np.stack([_mk_clean_b(0), _mk_clean_b(6), diag_3h6, _mk_clean_b(8), _mk_clean_b(12), _mk_clean_b(14), _mk_clean_b(16), diag_sp18], axis=0)
+    # Full DAS charge (16f) evaluates reachable stacks in DAS+QT diagnostic mode.
+    diag_p_das = np.full(diag_boards.shape[0], tp.DAS_MAX_CHARGE, dtype=np.uint8) if use_das else None
 
     def _run_ood_gate(mdl: tp.ConvRowTransformer) -> tuple[dict[str, dict[str, Any]], bool]:
         by_line: dict[str, dict[str, Any]] = {}
         ok_all = True
+        if (not is_stat) and (not use_das):
+            for pl in ood_probe_lines:
+                om = bw.evaluate_ood_probes(
+                    mdl, fe, max_lines=eff_max_lines, start_level=args.start_level,
+                    device=device, max_batch=args.max_infer_batch, use_bf16=bool(args.bf16),
+                    value_mode=args.value_mode, target_well=args.target_well,
+                    probe_line=pl, fixed_level=bool(args.fixed_level), base_lines=eff_base_lines,
+                    rem_horizon=eff_rem_horizon,
+                )
+                by_line[f"L{pl}"] = om
+                ok_all = ok_all and bool(om["ood_pass"])
+            return by_line, ok_all
+        # Diagnostic gate for stationary / DAS+QT regimes (where 10 Hz L19 H16<=1.0 does not apply).
+        # Stationary L29 models can invert clean_H6 vs 3hole_H6 under extreme gravity; gate on finite + empty > spire_H18,
+        # while always evaluating the full c0..c9 x H=4..12 matrix post-training.
+        n_b = diag_boards.shape[0]
         for pl in ood_probe_lines:
-            om = bw.evaluate_ood_probes(
-                mdl, fe, max_lines=args.max_lines, start_level=args.start_level,
-                device=device, max_batch=args.max_infer_batch, use_bf16=bool(args.bf16),
-                value_mode=args.value_mode, target_well=args.target_well,
-                probe_line=pl, fixed_level=bool(args.fixed_level), base_lines=eff_base_lines,
-                rem_horizon=eff_rem_horizon,
-            )
+            p_lvl = tp.level_for_lines(args.start_level, bool(args.fixed_level), eff_base_lines, pl)
+            vals = tp.infer_all7_values(
+                mdl, fe, diag_boards,
+                np.full(n_b, pl, dtype=np.int32),
+                np.full(n_b, p_lvl, dtype=np.int32),
+                eff_max_lines, device, args.max_infer_batch, bool(args.bf16),
+                rem_horizon=eff_rem_horizon, stationary=is_stat, das_u8=diag_p_das,
+            ).mean(axis=1)
+            om = {nm: round(float(v), 4) for nm, v in zip(diag_names, vals)}
+            om["hole_order_ok"] = bool(om["clean_H6"] > om["3hole_H6"])
+            om["mono_height_ok"] = bool(om["clean_H6"] > om["clean_H16"])
+            om["high_stack_low_ok"] = bool(all(math.isfinite(float(v)) for v in vals) and om["empty"] > om["spire_H18"])
+            om["ood_pass"] = bool(om["high_stack_low_ok"] and (om["hole_order_ok"] or is_stat))
             by_line[f"L{pl}"] = om
             ok_all = ok_all and bool(om["ood_pass"])
         return by_line, ok_all
@@ -865,15 +988,16 @@ def train_distill(
 
     val0 = evaluate_validation(
         ema_model, fe, data, val_b_idx, val_d_idx,
-        max_lines=args.max_lines, device=device, max_batch=args.max_infer_batch, use_bf16=bool(args.bf16),
-        rem_horizon=eff_rem_horizon, has_seam=has_seam,
+        max_lines=eff_max_lines, device=device, max_batch=args.max_infer_batch, use_bf16=bool(args.bf16),
+        rem_horizon=eff_rem_horizon, has_seam=has_seam, input_speed=inp_spd, stationary=is_stat,
     )
     if use_anchor and anchor_data is not None:
         val0.update(
             evaluate_anchor_validation(
                 ema_model, fe, anchor_data, val_anc_idx,
-                max_lines=args.max_lines, device=device, max_batch=args.max_infer_batch,
+                max_lines=eff_max_lines, device=device, max_batch=args.max_infer_batch,
                 use_bf16=bool(args.bf16), rem_horizon=eff_rem_horizon,
+                input_speed=inp_spd, stationary=is_stat,
             )
         )
     ood0_by_line, ood0_gate_ok = _run_ood_gate(ema_model)
@@ -965,16 +1089,20 @@ def train_distill(
                     in_rows = np.concatenate([b_rows[flat_idx], anc_rows[a_sel]], axis=0)
                     in_lines = np.concatenate([b_lines[flat_idx], anc_lines[a_sel]], axis=0)
                     in_level = np.concatenate([b_level[flat_idx], anc_level[a_sel]], axis=0)
+                    in_das = np.concatenate([b_das[flat_idx], anc_das[a_sel]], axis=0) if (use_das and b_das is not None and anc_das is not None) else None
                     inp = tp.build_raw_inputs(
-                        fe, in_rows, in_lines, in_level, args.max_lines, device,
-                        rem_horizon=eff_rem_horizon,
+                        fe, in_rows, in_lines, in_level, eff_max_lines, device,
+                        rem_horizon=eff_rem_horizon, stationary=is_stat,
+                        das_u8=in_das, use_das_globals=use_das,
                     )
                     anc_v7_t = torch.from_numpy(anc_v7[a_sel]).to(device=device, dtype=torch.float32).clamp(0.0, v_max_f)
                     anc_m_t = torch.from_numpy(anc_mask[a_sel]).to(device=device, dtype=torch.float32)
                 else:
                     inp = tp.build_raw_inputs(
-                        fe, b_rows[flat_idx], b_lines[flat_idx], b_level[flat_idx], args.max_lines, device,
-                        rem_horizon=eff_rem_horizon,
+                        fe, b_rows[flat_idx], b_lines[flat_idx], b_level[flat_idx], eff_max_lines, device,
+                        rem_horizon=eff_rem_horizon, stationary=is_stat,
+                        das_u8=(b_das[flat_idx] if b_das is not None else None),
+                        use_das_globals=use_das,
                     )
                 v7_t = torch.from_numpy(b_v7[flat_idx]).to(device=device, dtype=torch.float32)
 
@@ -1083,16 +1211,20 @@ def train_distill(
                     in_rows = np.concatenate([b_rows[flat_idx], anc_rows[a_sel]], axis=0)
                     in_lines = np.concatenate([b_lines[flat_idx], anc_lines[a_sel]], axis=0)
                     in_level = np.concatenate([b_level[flat_idx], anc_level[a_sel]], axis=0)
+                    in_das = np.concatenate([b_das[flat_idx], anc_das[a_sel]], axis=0) if (use_das and b_das is not None and anc_das is not None) else None
                     inp = tp.build_raw_inputs(
-                        fe, in_rows, in_lines, in_level, args.max_lines, device,
-                        rem_horizon=eff_rem_horizon,
+                        fe, in_rows, in_lines, in_level, eff_max_lines, device,
+                        rem_horizon=eff_rem_horizon, stationary=is_stat,
+                        das_u8=in_das, use_das_globals=use_das,
                     )
                     anc_v7_t = torch.from_numpy(anc_v7[a_sel]).to(device=device, dtype=torch.float32).clamp(0.0, v_max_f)
                     anc_m_t = torch.from_numpy(anc_mask[a_sel]).to(device=device, dtype=torch.float32)
                 else:
                     inp = tp.build_raw_inputs(
-                        fe, b_rows[flat_idx], b_lines[flat_idx], b_level[flat_idx], args.max_lines, device,
-                        rem_horizon=eff_rem_horizon,
+                        fe, b_rows[flat_idx], b_lines[flat_idx], b_level[flat_idx], eff_max_lines, device,
+                        rem_horizon=eff_rem_horizon, stationary=is_stat,
+                        das_u8=(b_das[flat_idx] if b_das is not None else None),
+                        use_das_globals=use_das,
                     )
                 v7_t = torch.from_numpy(b_v7[flat_idx]).to(device=device, dtype=torch.float32)
 
@@ -1156,15 +1288,16 @@ def train_distill(
 
         val_m = evaluate_validation(
             ema_model, fe, data, val_b_idx, val_d_idx,
-            max_lines=args.max_lines, device=device, max_batch=args.max_infer_batch, use_bf16=bool(args.bf16),
-            rem_horizon=eff_rem_horizon, has_seam=has_seam,
+            max_lines=eff_max_lines, device=device, max_batch=args.max_infer_batch, use_bf16=bool(args.bf16),
+            rem_horizon=eff_rem_horizon, has_seam=has_seam, input_speed=inp_spd, stationary=is_stat,
         )
         if use_anchor and anchor_data is not None:
             val_m.update(
                 evaluate_anchor_validation(
                     ema_model, fe, anchor_data, val_anc_idx,
-                    max_lines=args.max_lines, device=device, max_batch=args.max_infer_batch,
+                    max_lines=eff_max_lines, device=device, max_batch=args.max_infer_batch,
                     use_bf16=bool(args.bf16), rem_horizon=eff_rem_horizon,
+                    input_speed=inp_spd, stationary=is_stat,
                 )
             )
         ood_by_line, ood_ok = _run_ood_gate(ema_model)
@@ -1182,12 +1315,14 @@ def train_distill(
                 out_dir / "best_ema.pt", model, ema_model, args, global_step, ep,
                 {"val": val_m, "ood": ood_m, "ood_L0": ood_l0_m, "ood_by_line": ood_by_line},
                 rem_horizon=eff_rem_horizon, seam_ckpt=seam_ckpt_str, seam_max_teq=seam_max_teq,
+                input_speed=inp_spd, stationary=is_stat,
             )
 
         _save_student_ckpt(
             out_dir / "latest.pt", model, ema_model, args, global_step, ep,
             {"val": val_m, "ood": ood_m, "ood_L0": ood_l0_m, "ood_by_line": ood_by_line},
             rem_horizon=eff_rem_horizon, seam_ckpt=seam_ckpt_str, seam_max_teq=seam_max_teq,
+            input_speed=inp_spd, stationary=is_stat,
         )
 
         rec = {
@@ -1255,13 +1390,14 @@ def train_distill(
             ema_model.eval()
             ev = tp.run_greedy_eval(
                 lib, ema_model, fe,
-                args.eval_games, args.max_lines, args.eval_max_pieces, args.eval_seed,
+                args.eval_games, eff_max_lines, args.eval_max_pieces, args.eval_seed,
                 device, args.max_infer_batch, bool(args.bf16),
                 start_level=args.start_level, fixed_level=bool(args.fixed_level),
                 base_lines=int(getattr(args, "base_lines", 0)),
                 score_unit=score_unit, value_mode=args.value_mode, search_mode="1ply",
                 seam_eval=seam_eval, rem_horizon=eff_rem_horizon,
                 stop_check=stop_check,
+                input_speed=inp_spd, stationary=is_stat,
             )
             if ev is None:
                 break
@@ -1307,6 +1443,10 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Authentic NES line offset (0, or 130 with --start-level 19 --no-fixed-level for 18-start L19->29)",
     )
     p.add_argument("--max-lines", type=int, default=100)
+    p.add_argument("--input-speed", type=str, default="10hz", choices=("10hz", "das_qt"))
+    p.add_argument("--stationary", action="store_true", help="Uncapped stationary regime (requires --fixed-level --base-lines 0 --max-lines 0)")
+    p.add_argument("--hl-v-min", type=float, default=None, help="Override HL-Gauss lower bound (e.g. stationary L29 checkpoints)")
+    p.add_argument("--hl-v-max", type=float, default=None, help="Override HL-Gauss upper bound (e.g. stationary L29 checkpoints)")
     p.add_argument("--rem-horizon", type=int, default=0, help="Remaining-lines feature horizon (0 -> max_lines; 230 for L18 full-game rem)")
     p.add_argument("--seam-ckpt", type=str, default="", help="Optional frozen continuation seam-payout checkpoint")
     p.add_argument("--eval-max-pieces", type=int, default=800)
@@ -1362,6 +1502,11 @@ def main() -> None:
         raise FileNotFoundError(f"Harvest file not found: {harvest_p}")
 
     device = torch.device("mps" if torch.backends.mps.is_available() else "cpu")
+    is_stat = bool(args.stationary)
+    inp_spd = str(args.input_speed)
+    use_das = tp.is_das_input_speed(inp_spd)
+    eff_max_lines = 0 if is_stat else int(args.max_lines)
+    eff_rem_horizon = 0 if is_stat else tp.resolve_rem_horizon(eff_max_lines, int(args.rem_horizon))
     input_paths = [harvest_p]
     seam_eval: tp.SeamPayoutEvaluator | None = None
     seam_max_teq = 0.0
@@ -1377,9 +1522,9 @@ def main() -> None:
             args.start_level,
             bool(args.fixed_level),
             int(getattr(args, "base_lines", 0)),
-            args.max_lines,
-            caller_input_speed="10hz",
-            caller_use_das=False,
+            eff_max_lines,
+            caller_input_speed=inp_spd,
+            caller_use_das=use_das,
             caller_name="distill_2ply",
         )
         seam_max_teq = seam_eval.seam_max_teq_in_units(tp.score_unit_for_level(args.start_level))
@@ -1440,10 +1585,10 @@ def main() -> None:
     signal.signal(signal.SIGTERM, _handle_stop)
 
     print(
-        f"[distill] run={args.run_name} model={args.model_size} bs={args.batch_size} k_pad={args.k_pad} "
+        f"[distill] run={args.run_name} model={args.model_size} spd={inp_spd} stat={is_stat} bs={args.batch_size} k_pad={args.k_pad} "
         f"ep={args.epochs} mc_w={args.mc_weight} diff_w={args.diff_weight}(d={args.diff_delta}) "
         + (f"anc={Path(anc_str).name}(b={args.anchor_batch},w={args.anchor_weight}) " if anc_str else "")
-        + f"lr={args.lr:.1e}->{args.lr_min:.1e} rem_h={tp.resolve_rem_horizon(args.max_lines, args.rem_horizon)} "
+        + f"lr={args.lr:.1e}->{args.lr_min:.1e} rem_h={eff_rem_horizon} "
         + (f"seam={seam_eval.ckpt_path.parent.name}/{seam_eval.ckpt_path.name} " if seam_eval is not None else "")
         + f"device={device}",
         flush=True,

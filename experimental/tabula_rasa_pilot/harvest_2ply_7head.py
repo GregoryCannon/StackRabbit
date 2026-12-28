@@ -89,6 +89,8 @@ def compute_2ply_k5_with_7head(
     seam_eval: tp.SeamPayoutEvaluator | None = None,
     rem_horizon: int | None = None,
     seam_payout_out: np.ndarray | None = None,
+    input_speed: str = "10hz",
+    stationary: bool = False,
     in_burst: np.ndarray | None = None,
     burst_style: np.ndarray | None = None,
     include_burst_cand: bool = False,
@@ -124,6 +126,7 @@ def compute_2ply_k5_with_7head(
     if total == 0:
         return np.empty(0, dtype=np.float32), np.empty(0, dtype=np.float32), []
 
+    use_das = tp.is_das_input_speed(input_speed)
     v_max = float(model.head.v_max)
     seam_payout_all = seam_payout_out if seam_payout_out is not None else np.zeros(total, dtype=np.float32)
     q1 = ds.eval_candidates_q_dedup(
@@ -133,6 +136,8 @@ def compute_2ply_k5_with_7head(
         max_lines=max_lines, score_unit=score_unit, device=device, max_batch=max_batch,
         use_bf16=use_bf16, value_mode=value_mode, dedup=dedup, stats=stats, ply_idx=0,
         seam_eval=seam_eval, rem_horizon=rem_horizon, seam_payout_out=seam_payout_all,
+        das=(env.das[:total] if use_das else None),
+        stationary=bool(stationary),
     )
 
     counts = env.offsets[1:] - env.offsets[:-1]
@@ -207,26 +212,46 @@ def compute_2ply_k5_with_7head(
         par_piece = env.piece[nt_arr]
         par_lines = env.lines[nt_arr]
         par_level = env.level[nt_arr]
+        par_das = env.das[nt_arr] if use_das else None
         par_r_teq = r1_teq[nt_arr]
 
         for cs in range(0, n_nt, max_parents_chunk):
             ce = min(n_nt, cs + max_parents_chunk)
-            slot_off, c_rows, c_piece, c_lines, c_level, c_rew, c_term, c_hit = ds._expand_boards_all7_np(
-                lib,
-                par_rows[cs:ce],
-                par_lines[cs:ce],
-                par_level[cs:ce],
-                max_lines=max_lines,
-                start_level=start_level,
-                fixed_level=fixed_level,
-                base_lines=eff_base_lines,
-            )
+            if use_das:
+                assert par_das is not None
+                slot_off, c_rows, c_piece, c_lines, c_level, c_rew, c_term, c_hit, c_das = ds._expand_boards_all7_das_np(
+                    lib,
+                    par_rows[cs:ce],
+                    par_lines[cs:ce],
+                    par_level[cs:ce],
+                    par_das[cs:ce],
+                    max_lines=max_lines,
+                    start_level=start_level,
+                    fixed_level=fixed_level,
+                    base_lines=eff_base_lines,
+                    stationary=bool(stationary),
+                )
+            else:
+                slot_off, c_rows, c_piece, c_lines, c_level, c_rew, c_term, c_hit = ds._expand_boards_all7_np(
+                    lib,
+                    par_rows[cs:ce],
+                    par_lines[cs:ce],
+                    par_level[cs:ce],
+                    max_lines=max_lines,
+                    start_level=start_level,
+                    fixed_level=fixed_level,
+                    base_lines=eff_base_lines,
+                    stationary=bool(stationary),
+                )
+                c_das = None
             q_child = ds.eval_candidates_q_dedup(
                 lib, model, fe,
                 c_rows, c_piece, c_lines, c_level, c_rew, c_term, c_hit,
                 max_lines=max_lines, score_unit=score_unit, device=device, max_batch=max_batch,
                 use_bf16=use_bf16, value_mode=value_mode, dedup=dedup, stats=stats, ply_idx=1,
                 seam_eval=seam_eval, rem_horizon=rem_horizon,
+                das=c_das,
+                stationary=bool(stationary),
             )
             v7_chunk = _reduce_per_piece_max_np(slot_off, q_child, ce - cs, v_max)
             v7_nt[cs:ce] = v7_chunk
@@ -352,9 +377,11 @@ def harvest_2ply_7head(
     use_bf16: bool,
     max_parents_chunk: int,
     base_lines: int = 0,
+    input_speed: str = "10hz",
+    stationary: bool = False,
     seam_eval: tp.SeamPayoutEvaluator | None = None,
     rem_horizon: int | None = None,
-    start_pool_data: tuple[np.ndarray, np.ndarray, np.ndarray] | None = None,
+    start_pool_data: tuple[Any, ...] | None = None,
     start_pool_frac: float = 0.0,
     danger_tau_min: float = 0.08,
     danger_tau_max: float = 0.40,
@@ -381,17 +408,22 @@ def harvest_2ply_7head(
         raise ValueError("start_pool_data is required when start_pool_frac > 0")
     if pf == 0.0 and start_pool_data is not None:
         raise ValueError("start_pool_data must be None when start_pool_frac == 0")
+    if input_speed not in ("10hz", "das_qt"):
+        raise ValueError(f"Unsupported input_speed={input_speed!r} (expected '10hz' or 'das_qt')")
+    use_das = tp.is_das_input_speed(input_speed)
+    if stationary and seam_eval is not None:
+        raise ValueError("stationary=True is mutually exclusive with seam_eval")
     if seam_eval is not None:
         seam_eval.validate_caller_regime(
             start_level,
             bool(fixed_level),
             int(base_lines),
             max_lines,
-            caller_input_speed="10hz",
-            caller_use_das=False,
+            caller_input_speed=input_speed,
+            caller_use_das=use_das,
             caller_name="harvest_dataset",
         )
-    eff_rem_horizon = tp.resolve_rem_horizon(max_lines, rem_horizon)
+    eff_rem_horizon = 0 if stationary else tp.resolve_rem_horizon(max_lines, rem_horizon)
     score_unit = tp.score_unit_for_level(start_level)
     v_max = float(model.head.v_max)
     rng = np.random.default_rng(seed + 777)
@@ -457,10 +489,14 @@ def harvest_2ply_7head(
             with tp.CppBatchEnv(
                 lib, cur_n, max_lines, max_pieces, seed_frac=0.0, seed=b_seed,
                 start_level=start_level, fixed_level=fixed_level, base_lines=base_lines,
+                input_speed=input_speed, stationary=bool(stationary),
             ) as env:
                 if pf > 0.0:
                     assert start_pool_data is not None
-                    env.set_start_pool(pf, start_pool_data[0], start_pool_data[1], start_pool_data[2])
+                    if use_das and len(start_pool_data) < 4:
+                        raise ValueError("das_qt harvest with start_pool_frac > 0 requires a 4-tuple start pool including 'das'")
+                    pool_das = start_pool_data[3] if use_das else None
+                    env.set_start_pool(pf, start_pool_data[0], start_pool_data[1], start_pool_data[2], pool_das=pool_das)
                     env.reset_all(b_seed, force_vanilla=False)
                 while not np.all(slot_done):
                     if stop_check is not None and stop_check():
@@ -498,6 +534,8 @@ def harvest_2ply_7head(
                         base_lines=base_lines,
                         seam_eval=seam_eval, rem_horizon=eff_rem_horizon,
                         seam_payout_out=seam_payout_buf,
+                        input_speed=input_speed,
+                        stationary=bool(stationary),
                         in_burst=(None if is_clean else in_burst),
                         burst_style=(None if is_clean else burst_style),
                         include_burst_cand=(bool(include_burst_cand) and (not is_clean)),
@@ -549,6 +587,7 @@ def harvest_2ply_7head(
                             "rows": env.rows[cands].copy(),
                             "lines": env.lines[cands].astype(np.int16, copy=True),
                             "level": env.level[cands].astype(np.uint8, copy=True),
+                            **({"das": env.das[cands]} if use_das else {}),
                             "v7": v7_g.copy(),
                             "seam_payout": sp_g.copy(),
                             "is_chosen": is_ch,
@@ -582,6 +621,7 @@ def harvest_2ply_7head(
             b_rows_l: list[np.ndarray] = []
             b_lines_l: list[np.ndarray] = []
             b_level_l: list[np.ndarray] = []
+            b_das_l: list[np.ndarray] = []
             b_v7_l: list[np.ndarray] = []
             b_gid_l: list[np.ndarray] = []
             b_clean_l: list[np.ndarray] = []
@@ -648,6 +688,8 @@ def harvest_2ply_7head(
                     b_rows_l.append(st_rec["rows"])
                     b_lines_l.append(st_rec["lines"])
                     b_level_l.append(st_rec["level"])
+                    if use_das:
+                        b_das_l.append(st_rec["das"])
                     b_v7_l.append(st_rec["v7"])
                     b_gid_l.append(np.full(k_g, gid, dtype=np.int32))
                     b_clean_l.append(np.full(k_g, 1 if is_clean else 0, dtype=np.uint8))
@@ -689,7 +731,7 @@ def harvest_2ply_7head(
                     d_dis_l.append(st_rec["disagreed"])
 
             if b_rows_l:
-                batch_payloads.append({
+                bp_dict: dict[str, np.ndarray] = {
                     "b_rows": np.concatenate(b_rows_l, axis=0),
                     "b_lines": np.concatenate(b_lines_l, axis=0),
                     "b_level": np.concatenate(b_level_l, axis=0),
@@ -711,7 +753,10 @@ def harvest_2ply_7head(
                     "d_is_clean": np.asarray(d_clean_l, dtype=np.uint8),
                     "d_prev_piece": np.asarray(d_prev_l, dtype=np.uint8),
                     "d_disagreed": np.asarray(d_dis_l, dtype=np.uint8),
-                })
+                }
+                if use_das:
+                    bp_dict["b_das"] = np.concatenate(b_das_l, axis=0)
+                batch_payloads.append(bp_dict)
 
             elapsed = time.time() - t0
             kind = "clean" if is_clean else "danger"
@@ -738,7 +783,7 @@ def harvest_2ply_7head(
         "b_rows", "b_lines", "b_level", "b_v7", "b_game_id", "b_is_clean", "b_is_chosen",
         "b_mc_valid", "b_mc_piece", "b_mc_target", "d_imm_teq", "d_term", "d_hit_cap",
         "d_seam_payout", "d_q2", "d_q1", "d_game_id", "d_is_clean", "d_prev_piece", "d_disagreed",
-    )
+    ) + (("b_das",) if use_das else ())
     payload: dict[str, np.ndarray] = {}
     d_counts_np = np.concatenate([bp.pop("d_counts") for bp in batch_payloads], axis=0)
     d_offsets = np.empty(d_counts_np.size + 1, dtype=np.int32)
@@ -757,26 +802,36 @@ def harvest_2ply_7head(
     v7_stat_mask = (payload["d_hit_cap"] == 0) if seam_eval is not None else np.ones(v7.shape[0], dtype=bool)
     v7_eff = v7[v7_stat_mask] if np.any(v7_stat_mask) else v7
     b_lines_all = payload["b_lines"]
-    t1 = max(1, max_lines // 3)
-    t2 = max(t1 + 1, (2 * max_lines) // 3)
     tercile_stats: dict[str, dict[str, Any]] = {}
-    for t_name, t_lo, t_hi in (
-        (f"L0_{t1 - 1}", 0, t1),
-        (f"L{t1}_{t2 - 1}", t1, t2),
-        (f"L{t2}_{max_lines - 1}", t2, max_lines),
-    ):
-        tm = v7_stat_mask & (b_lines_all >= t_lo) & (b_lines_all < t_hi)
-        cnt_t = int(tm.sum())
-        if cnt_t > 0:
-            tercile_stats[t_name] = {
-                "boards": cnt_t,
-                "h_ge_14_cnt": int((heights[tm] >= 14).sum()),
-                "h_ge_14_pct": round(100.0 * float((heights[tm] >= 14).mean()), 2),
-                "v7_all_zero_cnt": int((v7[tm].max(axis=1) <= 1e-6).sum()),
-                "v7_all_zero_pct": round(100.0 * float((v7[tm].max(axis=1) <= 1e-6).mean()), 2),
-            }
-        else:
-            tercile_stats[t_name] = {"boards": 0, "h_ge_14_cnt": 0, "h_ge_14_pct": 0.0, "v7_all_zero_cnt": 0, "v7_all_zero_pct": 0.0}
+    if stationary or max_lines <= 0:
+        cnt_t = int(v7_stat_mask.sum())
+        tercile_stats["all"] = {
+            "boards": cnt_t,
+            "h_ge_14_cnt": int((heights[v7_stat_mask] >= 14).sum()) if cnt_t > 0 else 0,
+            "h_ge_14_pct": round(100.0 * float((heights[v7_stat_mask] >= 14).mean()), 2) if cnt_t > 0 else 0.0,
+            "v7_all_zero_cnt": int((v7[v7_stat_mask].max(axis=1) <= 1e-6).sum()) if cnt_t > 0 else 0,
+            "v7_all_zero_pct": round(100.0 * float((v7[v7_stat_mask].max(axis=1) <= 1e-6).mean()), 2) if cnt_t > 0 else 0.0,
+        }
+    else:
+        t1 = max(1, max_lines // 3)
+        t2 = max(t1 + 1, (2 * max_lines) // 3)
+        for t_name, t_lo, t_hi in (
+            (f"L0_{t1 - 1}", 0, t1),
+            (f"L{t1}_{t2 - 1}", t1, t2),
+            (f"L{t2}_{max_lines - 1}", t2, max_lines),
+        ):
+            tm = v7_stat_mask & (b_lines_all >= t_lo) & (b_lines_all < t_hi)
+            cnt_t = int(tm.sum())
+            if cnt_t > 0:
+                tercile_stats[t_name] = {
+                    "boards": cnt_t,
+                    "h_ge_14_cnt": int((heights[tm] >= 14).sum()),
+                    "h_ge_14_pct": round(100.0 * float((heights[tm] >= 14).mean()), 2),
+                    "v7_all_zero_cnt": int((v7[tm].max(axis=1) <= 1e-6).sum()),
+                    "v7_all_zero_pct": round(100.0 * float((v7[tm].max(axis=1) <= 1e-6).mean()), 2),
+                }
+            else:
+                tercile_stats[t_name] = {"boards": 0, "h_ge_14_cnt": 0, "h_ge_14_pct": 0.0, "v7_all_zero_cnt": 0, "v7_all_zero_pct": 0.0}
     elapsed = time.time() - t0
 
     def _summarize_games(sums: list[tp.EpisodeSummary], seam_pts: list[float] | None = None) -> dict[str, Any]:
@@ -829,6 +884,9 @@ def harvest_2ply_7head(
         "seam_ckpt": str(seam_eval.ckpt_path) if seam_eval is not None else "",
         "seam_max_teq": float(seam_eval.seam_max_teq_in_units(score_unit)) if seam_eval is not None else 0.0,
         "value_mode": value_mode,
+        "input_speed": str(input_speed),
+        "use_das_globals": bool(use_das),
+        "stationary": bool(stationary),
         "seed": seed,
         "total_boards": int(payload["b_rows"].shape[0]),
         "total_decisions": int(d_counts_np.size),
@@ -1000,6 +1058,9 @@ def merge_harvest_files(in_paths: list[Path], out_path: Path, *, overwrite: bool
             ):
                 if m.get(k) != ref_meta.get(k):
                     raise ValueError(f"Shard {p} mismatch on {k}: {m.get(k)!r} != {ref_meta.get(k)!r}")
+            for k, dflt in (("input_speed", "10hz"), ("use_das_globals", False), ("stationary", False)):
+                if m.get(k, dflt) != ref_meta.get(k, dflt):
+                    raise ValueError(f"Shard {p} mismatch on {k}: {m.get(k, dflt)!r} != {ref_meta.get(k, dflt)!r}")
             for pk in ("seam_ckpt", "teacher_ckpt", "l18_ckpt", "l19_ckpt", "unified_ckpt"):
                 sv = str(m.get(pk) or "").strip()
                 rv = str(ref_meta.get(pk) or "").strip()
@@ -1016,12 +1077,13 @@ def merge_harvest_files(in_paths: list[Path], out_path: Path, *, overwrite: bool
             d_gid = z["d_game_id"].astype(np.int32, copy=True) + np.int32(gid_offset)
             max_g = int(max(b_gid.max(), d_gid.max())) if b_gid.size > 0 else gid_offset - 1
             gid_offset = max_g + 1
-            for k in (
+            merge_keys = (
                 "b_rows", "b_lines", "b_level", "b_v7", "b_is_clean",
                 "b_is_chosen", "b_mc_valid", "b_mc_piece", "b_mc_target",
                 "d_imm_teq", "d_term", "d_hit_cap", "d_seam_payout",
                 "d_q2", "d_q1", "d_is_clean", "d_prev_piece", "d_disagreed",
-            ):
+            ) + (("b_das",) if bool(ref_meta.get("use_das_globals", False)) else ())
+            for k in merge_keys:
                 arrays.setdefault(k, []).append(np.array(z[k], copy=True))
             arrays.setdefault("b_game_id", []).append(b_gid)
             arrays.setdefault("d_game_id", []).append(d_gid)
@@ -1052,22 +1114,35 @@ def merge_harvest_files(in_paths: list[Path], out_path: Path, *, overwrite: bool
     v7_valid = (out["d_hit_cap"] == 0) if has_seam else np.ones(v7_all.shape[0], dtype=bool)
     v7_zero = v7_valid & (v7_all <= 1e-6).all(axis=1)
     max_l = int(ref_meta.get("max_lines", 130))
-    t1 = max_l // 3
-    t2 = (2 * max_l) // 3
+    is_stat_merge = bool(ref_meta.get("stationary", False))
     b_ln = out["b_lines"].astype(np.int32)
     tercile_stats = {}
-    for t_lo, t_hi in ((0, t1 - 1), (t1, t2 - 1), (t2, max_l - 1)):
-        tm = (b_ln >= t_lo) & (b_ln <= t_hi)
-        tn = int(tm.sum())
-        h14 = int((tm & (heights >= 14)).sum())
-        vz = int((tm & v7_zero).sum())
-        tercile_stats[f"L{t_lo}_{t_hi}"] = {
+    if is_stat_merge or max_l <= 0:
+        tn = int(v7_valid.sum())
+        h14 = int((v7_valid & (heights >= 14)).sum())
+        vz = int(v7_zero.sum())
+        tercile_stats["all"] = {
             "boards": tn,
             "h_ge_14_cnt": h14,
             "h_ge_14_pct": round(100.0 * h14 / max(1, tn), 2),
             "v7_all_zero_cnt": vz,
             "v7_all_zero_pct": round(100.0 * vz / max(1, tn), 2),
         }
+    else:
+        t1 = max_l // 3
+        t2 = (2 * max_l) // 3
+        for t_lo, t_hi in ((0, t1 - 1), (t1, t2 - 1), (t2, max_l - 1)):
+            tm = (b_ln >= t_lo) & (b_ln <= t_hi)
+            tn = int(tm.sum())
+            h14 = int((tm & (heights >= 14)).sum())
+            vz = int((tm & v7_zero).sum())
+            tercile_stats[f"L{t_lo}_{t_hi}"] = {
+                "boards": tn,
+                "h_ge_14_cnt": h14,
+                "h_ge_14_pct": round(100.0 * h14 / max(1, tn), 2),
+                "v7_all_zero_cnt": vz,
+                "v7_all_zero_pct": round(100.0 * vz / max(1, tn), 2),
+            }
     stale_single_shard_keys = (
         "seed", "batch_games", "wall_sec", "raw_boards_eval", "uniq_boards_eval",
         "dedup_ratio", "uniq_boards_per_sec", "clean_stats", "danger_stats",
@@ -1157,11 +1232,26 @@ def validate_harvest_args(args: argparse.Namespace) -> None:
         raise ValueError(f"--batch-games must be > 0, got {args.batch_games}")
     if args.k1 < 2:
         raise ValueError(f"--k1 must be >= 2, got {args.k1}")
-    if args.start_level not in (18, 19, 29):
-        raise ValueError(f"--start-level must be 18, 19, or 29, got {args.start_level}")
+    if args.start_level not in (18, 19, 26, 29):
+        raise ValueError(f"--start-level must be 18, 19, 26, or 29, got {args.start_level}")
+    is_stat = bool(getattr(args, "stationary", False))
+    inp_spd = str(getattr(args, "input_speed", "10hz"))
+    if inp_spd not in ("10hz", "das_qt"):
+        raise ValueError(f"--input-speed must be '10hz' or 'das_qt', got {inp_spd!r}")
     tp.validate_base_lines(args.start_level, bool(args.fixed_level), int(args.base_lines))
-    if args.max_lines <= 0 or args.max_pieces <= 0 or args.num_bins < 16:
-        raise ValueError("Invalid max_lines / max_pieces / num_bins")
+    if is_stat:
+        if not bool(args.fixed_level) or int(args.base_lines) != 0:
+            raise ValueError("--stationary requires --fixed-level and --base-lines 0")
+        if int(args.max_lines) != 0:
+            raise ValueError(f"--stationary requires --max-lines 0 (got {args.max_lines})")
+        if str(getattr(args, "seam_ckpt", "")).strip():
+            raise ValueError("--stationary is mutually exclusive with --seam-ckpt")
+        if args.max_pieces <= 0 or args.num_bins < 16:
+            raise ValueError("Invalid max_pieces / num_bins")
+    else:
+        if args.max_lines <= 0 or args.max_pieces <= 0 or args.num_bins < 16:
+            raise ValueError("Invalid max_lines / max_pieces / num_bins")
+        tp.resolve_rem_horizon(args.max_lines, int(getattr(args, "rem_horizon", 0)))
     dbm = int(getattr(args, "danger_burst_max_start", 0))
     if dbm != 0 and dbm < 10:
         raise ValueError(f"--danger-burst-max-start must be 0 (auto) or >= 10, got {dbm}")
@@ -1182,7 +1272,6 @@ def validate_harvest_args(args: argparse.Namespace) -> None:
     dbl_hi = int(getattr(args, "danger_burst_max_len", 5))
     if dbl_lo < 1 or dbl_hi < dbl_lo:
         raise ValueError(f"Invalid danger burst length range [{dbl_lo}, {dbl_hi}]")
-    tp.resolve_rem_horizon(args.max_lines, int(getattr(args, "rem_horizon", 0)))
     seam_ckpt = str(getattr(args, "seam_ckpt", "")).strip()
     if seam_ckpt and not Path(seam_ckpt).expanduser().is_file():
         raise FileNotFoundError(f"--seam-ckpt not found: {seam_ckpt}")
@@ -1206,12 +1295,18 @@ def validate_harvest_args(args: argparse.Namespace) -> None:
 
 def validate_teacher_ckpt(ck: dict[str, Any], args: argparse.Namespace, *, seam_max_teq: float = 0.0) -> str:
     base_lines = int(getattr(args, "base_lines", 0))
-    eff_rem_horizon = tp.resolve_rem_horizon(args.max_lines, int(getattr(args, "rem_horizon", 0)))
+    is_stat = bool(getattr(args, "stationary", False))
+    inp_spd = str(getattr(args, "input_speed", "10hz"))
+    use_das = tp.is_das_input_speed(inp_spd)
+    eff_max_lines = 0 if is_stat else int(args.max_lines)
+    eff_rem_horizon = 0 if is_stat else tp.resolve_rem_horizon(eff_max_lines, int(getattr(args, "rem_horizon", 0)))
     expected_vmin, expected_vmax = tp.compute_hlgauss_bounds(
-        args.max_lines, args.num_bins,
+        eff_max_lines, args.num_bins,
         start_level=args.start_level, fixed_level=bool(args.fixed_level),
         base_lines=base_lines, value_mode=args.value_mode,
-        seam_max_teq=seam_max_teq,
+        seam_max_teq=seam_max_teq, stationary=is_stat,
+        hl_v_min=getattr(args, "hl_v_min", None),
+        hl_v_max=getattr(args, "hl_v_max", None),
     )
     for k in ("model_size", "max_lines", "num_bins", "start_level", "fixed_level"):
         if k not in ck or ck[k] is None:
@@ -1219,15 +1314,20 @@ def validate_teacher_ckpt(ck: dict[str, Any], args: argparse.Namespace, *, seam_
     got_vm = ck.get("value_mode", "prev_piece")
     if got_vm != args.value_mode:
         raise ValueError(f"Teacher checkpoint value_mode={got_vm!r} != expected {args.value_mode!r}")
-    if (
-        str(ck.get("input_speed", "10hz")) == "das_qt"
-        or bool(ck.get("use_das_globals", False))
-        or int(ck.get("global_dim") or tp.BASE_GLOBAL_DIM) != tp.BASE_GLOBAL_DIM
-    ):
-        raise ValueError("Teacher checkpoint uses DAS+QT globals, unsupported by harvest_2ply_7head.py")
+    ck_spd = str(ck.get("input_speed", "10hz"))
+    if ck_spd != inp_spd:
+        raise ValueError(f"Teacher checkpoint input_speed={ck_spd!r} != CLI --input-speed={inp_spd!r}")
+    if bool(ck.get("use_das_globals", False)) != use_das:
+        raise ValueError(f"Teacher checkpoint use_das_globals mismatch for input_speed={inp_spd!r}")
+    exp_gdim = tp.DAS_GLOBAL_DIM if use_das else tp.BASE_GLOBAL_DIM
+    got_gdim = int(ck.get("global_dim") or tp.BASE_GLOBAL_DIM)
+    if got_gdim != exp_gdim:
+        raise ValueError(f"Teacher checkpoint global_dim={got_gdim} != expected {exp_gdim}")
+    if bool(ck.get("stationary", False)) != is_stat:
+        raise ValueError(f"Teacher checkpoint stationary={ck.get('stationary', False)!r} != CLI stationary={is_stat!r}")
     checks = [
         ("model_size", args.teacher_model_size),
-        ("max_lines", args.max_lines),
+        ("max_lines", eff_max_lines),
         ("start_level", args.start_level),
         ("fixed_level", bool(args.fixed_level)),
         ("num_bins", args.num_bins),
@@ -1240,7 +1340,7 @@ def validate_teacher_ckpt(ck: dict[str, Any], args: argparse.Namespace, *, seam_
         raise ValueError("Teacher checkpoint has invalid base_lines=None")
     if int(raw_ck_bl) != base_lines:
         raise ValueError(f"Teacher checkpoint base_lines={raw_ck_bl!r} != expected {base_lines!r}")
-    ck_rem_h = tp.resolve_rem_horizon(int(ck["max_lines"]), ck.get("rem_horizon"))
+    ck_rem_h = 0 if is_stat else tp.resolve_rem_horizon(int(ck["max_lines"]), ck.get("rem_horizon"))
     if ck_rem_h != eff_rem_horizon:
         raise ValueError(f"Teacher checkpoint rem_horizon={ck_rem_h} != expected {eff_rem_horizon}")
     cli_seam = str(getattr(args, "seam_ckpt", "")).strip()
@@ -1281,6 +1381,10 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--start-pool-npz", type=str, default="", help="Optional .npz start pool (rows, lines, prev_piece)")
     p.add_argument("--start-pool-frac", type=float, default=0.0, help="Fraction of clean/danger games started from pool")
     p.add_argument("--max-lines", type=int, default=100)
+    p.add_argument("--input-speed", type=str, default="10hz", choices=("10hz", "das_qt"))
+    p.add_argument("--stationary", action="store_true", help="Uncapped stationary regime (requires --fixed-level --base-lines 0 --max-lines 0)")
+    p.add_argument("--hl-v-min", type=float, default=None, help="Override HL-Gauss lower bound (e.g. stationary L29 checkpoints)")
+    p.add_argument("--hl-v-max", type=float, default=None, help="Override HL-Gauss upper bound (e.g. stationary L29 checkpoints)")
     p.add_argument("--rem-horizon", type=int, default=0, help="Remaining-lines feature horizon (0 -> max_lines; 230 for L18 full-game rem)")
     p.add_argument("--seam-ckpt", type=str, default="", help="Optional frozen continuation seam-payout checkpoint")
     p.add_argument("--max-pieces", type=int, default=1000)
@@ -1312,13 +1416,24 @@ def main() -> None:
     if out_path.exists() and not args.overwrite:
         raise FileExistsError(f"Output already exists (pass --overwrite to replace): {out_path}")
 
-    start_pool_data: tuple[np.ndarray, np.ndarray, np.ndarray] | None = None
+    is_stat = bool(args.stationary)
+    inp_spd = str(args.input_speed)
+    use_das = tp.is_das_input_speed(inp_spd)
+    eff_max_lines = 0 if is_stat else int(args.max_lines)
+    start_pool_data: tuple[Any, ...] | None = None
     pool_path_str = ""
     if args.start_pool_frac > 0.0:
         pool_path = Path(str(args.start_pool_npz).strip()).expanduser().resolve()
         if pool_path == out_path:
             raise ValueError(f"Refusing to overwrite --start-pool-npz with --out-path ({out_path})")
-        start_pool_data = tp.load_and_validate_start_pool(pool_path, args.max_lines)
+        if use_das:
+            start_pool_data = tp.load_and_validate_start_pool_das(
+                pool_path, eff_max_lines, stationary=is_stat
+            )
+        else:
+            start_pool_data = tp.load_and_validate_start_pool(
+                pool_path, eff_max_lines, stationary=is_stat
+            )
         pool_path_str = str(pool_path)
 
     ckpt_path = Path(args.teacher_ckpt).expanduser().resolve()
@@ -1343,13 +1458,13 @@ def main() -> None:
             args.start_level,
             bool(args.fixed_level),
             int(args.base_lines),
-            args.max_lines,
-            caller_input_speed="10hz",
-            caller_use_das=False,
+            eff_max_lines,
+            caller_input_speed=inp_spd,
+            caller_use_das=use_das,
             caller_name="harvest_2ply_7head",
         )
         seam_max_teq = seam_eval.seam_max_teq_in_units(tp.score_unit_for_level(args.start_level))
-    eff_rem_horizon = tp.resolve_rem_horizon(args.max_lines, int(args.rem_horizon))
+    eff_rem_horizon = 0 if is_stat else tp.resolve_rem_horizon(eff_max_lines, int(args.rem_horizon))
 
     ck = torch.load(ckpt_path, map_location="cpu", weights_only=False)
     state_key = validate_teacher_ckpt(ck, args, seam_max_teq=seam_max_teq)
@@ -1367,13 +1482,17 @@ def main() -> None:
     lib = tp.load_env_lib()
     model = tp.build_tabula_rasa_model(
         args.teacher_model_size,
-        args.max_lines,
+        eff_max_lines,
         args.num_bins,
         start_level=args.start_level,
         fixed_level=bool(args.fixed_level),
         base_lines=int(args.base_lines),
         value_mode=args.value_mode,
         seam_max_teq=seam_max_teq,
+        use_das_globals=use_das,
+        stationary=is_stat,
+        hl_v_min=args.hl_v_min,
+        hl_v_max=args.hl_v_max,
     ).to(device)
     model.load_state_dict(ck[state_key])
     model.eval()
@@ -1394,7 +1513,7 @@ def main() -> None:
         danger_games=args.danger_games,
         batch_games=args.batch_games,
         k1=args.k1,
-        max_lines=args.max_lines,
+        max_lines=eff_max_lines,
         max_pieces=args.max_pieces,
         start_level=args.start_level,
         fixed_level=bool(args.fixed_level),
@@ -1405,6 +1524,8 @@ def main() -> None:
         use_bf16=bool(args.bf16),
         max_parents_chunk=args.max_parents_chunk,
         base_lines=int(args.base_lines),
+        input_speed=inp_spd,
+        stationary=is_stat,
         seam_eval=seam_eval,
         rem_horizon=eff_rem_horizon,
         start_pool_data=start_pool_data,
@@ -1424,6 +1545,9 @@ def main() -> None:
     meta["teacher_model_size"] = args.teacher_model_size
     meta["teacher_target_well"] = ck.get("target_well")
     meta["weights_kind"] = state_key
+    meta["input_speed"] = inp_spd
+    meta["use_das_globals"] = use_das
+    meta["stationary"] = is_stat
     meta["start_pool_npz"] = pool_path_str
     save_harvest_atomic(out_path, payload, meta)
     print(f"[harvest] Saved {out_path} ({out_path.stat().st_size / (1024*1024):.1f} MB)", flush=True)

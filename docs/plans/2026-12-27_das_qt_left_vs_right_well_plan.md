@@ -216,5 +216,170 @@ Following the NNB tie, the user approved extending the study to **18-frame React
 ### Phase 2 Checklist
 - [x] Implement `das_qt_rt18` in C++ & Python, pass 3-reviewer code audit & all 4 full test suites.
 - [x] Run Rule-5 400-step timing slice (`slice_rt18_400`, 6.7m) and log measured rate to `time_estimation.md`.
-- [ ] **Stage 4:** Run `l19_100l_dasqt_rt18_rc_s_c0_c9_12k` (12k opt/arm, 135.1m est) and log to `time_estimation.md`.
-- [ ] **Stage 5 (if needed):** Assess convergence at 12k (check `4k / 8k / 12k` curve, well purity ≥ 85%, paired 500g `c9 − c0`) and run +12k continuation if either arm is still climbing steeply.
+- [x] **Stage 4:** Run `l19_100l_dasqt_rt18_rc_s_c0_c9_12k` (12k opt/arm, **135.8m actual** vs. 135.1m est, **+0.5% Merit**) and logged to `time_estimation.md`.
+- [x] **Stage 5:** Single-arm `c9` 18f RT continuation `l19_100l_dasqt_rt18_rc_s_c9_cont24k` (`12k → 24k` opt, **72.0m actual** vs. 70.0m est, **+2.9% Merit**) and logged to `time_estimation.md`.
+
+### Stage 4 Results (`l19_100l_dasqt_rt18_rc_s_c0_c9_12k`, 135.8m actual vs. 135.1m est, +0.5% Merit)
+- **Throughput & Memory:** Sustained `197–227 agg_opt/min` (`35.7k b/s` overall, flat `3.20–4.23 GB` MPS RAM, ~10.4k games/arm).
+- **Dev Progression (200g `seed = 90,000,000`, Online / EMA):**
+  - `init` (0 steps, Day-One NNB weights): `c0` 73.7k / 73.7k (`c0:96%`, LowD 35.3%) vs. `c9` 90.0k / 90.0k (`c9:99%`, LowD 34.7%)
+  - `opt 4,000`: `c0` 381.7k / 394.8k (`75.5%` surv, `c0:100%`, LowD 6.2%) vs. `c9` 383.0k / 374.0k (`71.5%` surv, `c9:100%`, LowD 13.4%)
+  - `opt 8,000`: `c0` 390.0k / **407.1k** (`81.5%` surv, `c0:100%`, LowD 8.6%) vs. `c9` 389.2k / 389.3k (`72.0%` surv, `c9:100%`, LowD 13.3%)
+  - `opt 12,000`: `c0` 394.3k / 402.6k (`74.0%` surv, `c0:100%`, LowD 8.3%) vs. `c9` **395.0k / 403.8k** (`82.5%` surv, `c9:100%`, LowD 12.4%)
+- **Held-Out 500-Game Paired Shootout (`seed = 91,000,000`, 1-ply, zero selection bias `latest.pt` EMA @ `opt 12,000`):**
+
+| Arm | Mean ± SE (Med / Max) | `surv90` / `surv99` / `surv100` | TRT% | Well Purity | LowD% / AvgD | Paired `c9 − c0` |
+|---|---|---:|---:|---:|---:|---:|
+| **`c9` (Right)** | **397,399 ± 3,961** (**417.8k** / 526.8k) | **90.6% / 81.4% / 73.8%** | **62.0%** | **99.80%** (`7483/7498`) | 12.8% / 14.25 | LEADER |
+| **`c0` (Left)** | 394,684 ± 3,893 (410.4k / **540.8k**) | 88.4% / 78.8% / 72.4% | 61.8% | **99.79%** (`7430/7446`) | **8.5% / 14.85** | **−2,715 ± 5,168 (−0.53σ)** |
+
+*(Best-checkpoint shootout also tied: `c9 best_ema@12k` 397,399 ± 3,961 vs. `c0 best_ema@8k` 392,717 ± 3,938 [`surv90/99/100 = 89.4/82.6/76.6%`], paired `c9 − c0 = +4,682 ± 5,168` [`+0.91σ`]. Note: `QT%` and `WC%` telemetry currently report `0.0%` under `das_qt_rt18`.)*
+- **Phase 2 Takeaway:** Just like NNB DAS+QT, **18-frame RT Next-Box DAS+QT shows a dead statistical tie** on general 100-line Level 19 stacking (**397.4k vs. 394.7k**, `+2.7k ± 5.2k`, `+0.53σ`), and both arms gained **+11.6k–12.9k** over their converged NNB warm-starts (`385.8k` / `381.7k`). Combined with `c9`'s huge Level 29 transition advantage, **`c9` (right well) is the clear end-to-end winner for 18f RT L19 → 29+ DAS+QT as well**.
+
+### Stage 5 Results (`l19_100l_dasqt_rt18_rc_s_c9_cont24k`, 72.0m actual vs. 70.0m est, +2.9% Merit)
+- **Throughput & Memory:** Sustained `177–229 opt/min` (`32.8k b/s` overall, flat `3.19–4.22 GB` MPS RAM, ~10.1k additional games).
+- **Dev Progression (200g `seed = 90,000,000`, Online / EMA):**
+  - `init` (12k): `395.0k / 403.8k` (`82.5%` surv, `62%` TRT, LowD 12.4%)
+  - `+4k` (16k): `354.0k / 379.1k` (`73.0%` surv, `60%` TRT, LowD 13.7% — transient restart dip)
+  - `+8k` (20k): `375.7k / 390.2k` (`76.0%` surv, `61%` TRT, LowD 11.7%)
+  - `+12k` (24k): **`399.3k / 404.4k`** (`80.5%` surv, `61%` TRT, LowD **`11.3%`**, 99.3L)
+- **Held-Out 500-Game Evaluation (`seed = 91,000,000`, 1-ply, `latest.pt == best_ema.pt` @ `opt 24,000`):**
+  - **`c9` @ `24k`:** **`398,724 ± 3,655`** (med `415,600`, max **`543,600`**, **`98.0L`**, **`surv90/99/100 = 92.8% / 83.6% / 78.0%`**, `61.4%` TRT, `c9:99.68%` [`7492/7516`], **`LowD = 11.73%`**, `AvgD = 14.44`, `handoff_das_ge15 = 97.9%`).
+  - vs. `c9` @ `12k`: **+1,325 mean**, **+16.8k max**, **+4.2pp `surv100`** (`73.8% → 78.0%`), **+2.2pp `surv90/99`**, and **−1.1pp `LowD`** (`12.8% → 11.73%`).
+- **Takeaway:** `c9` 18f RT `rc_s` 1-ply is now **much safer and cleaner** (`92.8/83.6/78.0%` survival, `98.0L`, `11.7%` LowD, `404.4k` dev EMA / `398.7k` held-out) and effectively saturated for 1-ply `rc_s`. Next major levers for both NNB and 18f RT champions are `rc_m` capacity and/or 2-ply search (`2ply_k5` / `V2_diff` distillation), followed by the full L18 → 29+ pipeline.
+
+---
+
+## Phase 3: L26→29 Center-Well Pre-Seeding, 10 Hz Seam, 2-Ply Shootouts & `V2_diff` Distillation
+
+### Checklist
+- [x] **DAS+QT center-well pre-seeding** (`l26_29_seam_aware_center`, `l26_29_seam_aware_c9_center` warm, `l26_29_seam_aware_c9_center_cold`).
+- [x] **10 Hz NNB L26→29 seam pipeline** (`l29_10hz_s_empty_16k`, `l26_29_10hz_bootstrap_s_16k`, `l29_10hz_s_seam_grounded`, `l26_29_10hz_myopic_ctrl`, `l26_29_10hz_seam_center`, `l26_29_10hz_c0_center`).
+- [x] **Step 2A:** 2-ply (`k1 = 5`) shootout of all 3 DAS+QT `c9` variants (`c9,empty`, n = 175).
+- [x] **Step 2B:** `1ply` vs. `2ply_k5` vs. `2ply_k10` shootout on winning DAS+QT and 10 Hz pairs.
+- [x] **Pipeline & Audit:** Extended `harvest_2ply_7head.py` and `distill_2ply.py` for `das_qt`, `stationary`, and `start_level=26`; passed `test_distill_2ply.py`, 4-regime smoke test, and 3-reviewer read-only audit panel.
+- [x] **Step 3:** Harvested four `k1 = 5` datasets, distilled with `V2_diff` (`diff_weight=3.0`, `lr=2e-4`, 16 epochs for L26–28; `diff_weight=1.0`, `lr=1e-4`, 6 epochs for L29), verified on full 500-game stitched `200 → topout` evaluations, and wired winners into `inspector_server.py`.
+
+### Center-Well Pre-Seeding (DAS+QT L26→29)
+Pre-seeding center wells (`c3..c7` at lines 210–226) tested whether an agent that starts in an edge well (`c0` or `c9`) learns to pivot into a center well before Level 29:
+- `l26_29_seam_aware_center` (12k cold, 35.8m, `c0`: 63%): 500-game empty 208,129; stitched 205,067 (L29 unconditional 32.8k, 188 `c2..c7` handoffs, 74 `c0 → c2..c4` switches — 2× baseline, `c9`: 9, seam bias −2,663).
+- `l26_29_seam_aware_c9_center` (8k warm from `bootstrap_cont24k`, 24.1m, `c9`: 93%): 500-game empty 212,137 (1-ply record); stitched `c9` stratum 217,588 (`c0` 199,097, messy 186,406, empty 204,010; seam bias −2,418).
+- `l26_29_seam_aware_c9_center_cold` (12k cold, 30.0m, `c9`: 91%): 500-game empty 208,535 (90.4% surv230); stitched `c9` stratum 216,789 (L29 conditional 35,579, 99.8% DAS ≥ 15, max height 7.64, holes 1.92, seam bias −4,149).
+
+**Why `c0` pivots harder than `c9`:** On DAS+QT Level 29, `c0` at H = 4 is worth 5.1k (a +57k gap to `c3`, driving strong pivot urgency), whereas `c9` at H = 4 is worth 46.7k (only a +15k gap to `c3`, so `c9` models still hold right well cleanly while improving stack shape and DAS charge).
+
+### 10 Hz NNB L26→29 Seam Pipeline
+At 10 Hz on Level 29 (`gravity=1`), reachability collapses sharply: `c0` and `c1` are dead even at H = 4, `c2` and `c8` reach H = 6, `c3..c8` reach H = 12, and `c4..c7` reach H = 14.
+- `l29_10hz_s_empty_16k` (21.3m): 500-game empty 8,986 ± 421 (4.4 lines, 7.9% TRT, `c4`: 100%).
+- `l26_29_10hz_bootstrap_s_16k` (26.3m): 500-game empty 162,828 ± 2,030 (76.6% surv230, 55.4% TRT, `c2`: 80%).
+- `l29_10hz_s_seam_grounded` (15.2m, 12k polish on 11,997-board `l29_10hz_handoff_train_pool.npz` at 50%): 500-game empty 10,376 ± 504 (13.5% TRT, `c4`: 99%). Value matrix peaks cleanly at H = 8 two-Tetris setups (`c3..c7`: 47.8k–50.4k) vs. 33k–36k at H = 4 and 8.3k empty.
+- `l26_29_10hz_myopic_ctrl` (16k, 26.5m): 500-game empty 176,296; stitched 170,525 ± 2,572 (surv230 69.8%, L29 unconditional 2,576, 5.1% TRT, 6.44 holes).
+- `l26_29_10hz_seam_center` (16k, 27.1m, `c9`: 76%): 500-game empty 181,138; stitched 176,205 ± 2,506 (surv230 78.8%, L29 unconditional 7,436 [2.89×], 22.3% TRT, 4.31 holes, paired +5,681 ± 2,827; L29+ = +4,860 ± 621, z = +7.82).
+- `l26_29_10hz_c0_center` (16k, 27.2m, `c0`: 40%): 500-game empty **186,250 ± 2,384** (new 10 Hz 1-ply record, 81.6% surv230, 62.6% TRT); stitched 500-game **176,698 ± 2,604** (L29 unconditional 9,380, L29 conditional 11,904, 27.7% L29 TRT) vs. `c9`-dominant `l26_29_10hz_seam_center` 176,351 ± 2,508 (L29 unconditional 7,582, 23.2% TRT).
+
+### Step 2A: DAS+QT `c9` Variants `2ply_k5` Shootout (`c9,empty`, n = 175)
+
+| L26 Model | TOTAL | L26 | L29u | L29c | surv230 | TRT29 | L26 / L29 ms/mv |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| **`c9_center_cold`** | **238,005 ± 4,138** | 197,702 | **40,303** | **42,488** | 94.9% | **15.8%** | 16.3 / 12.4 |
+| `c9_center_warm` | 237,890 ± 4,100 | **203,467** | 34,423 | 36,072 | **95.4%** | 14.6% | 16.4 / 12.2 |
+| `seam_aware` | 235,603 ± 4,270 | 197,711 | 37,893 | 40,933 | 92.6% | **15.8%** | 16.0 / 12.3 |
+
+`c9_center_cold` was selected as the DAS+QT teacher because it tied for highest total score while achieving the strongest Level 29 handoff payout (+5.9k unconditional / +6.4k conditional over `c9_center_warm`).
+
+### Step 2B: `1ply` vs. `2ply_k5` vs. `2ply_k10` Shootout
+
+| Regime (Strata, n) | Search | TOTAL | L26 | L29u | L29c | surv230 | TRT29 | L26 / L29 ms/mv |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| DAS+QT (`c9,empty`, n = 175) | 1-ply | 213,642 ± 4,923 | 180,636 | 33,007 | 36,558 | 90.3% | 14.7% | 0.5 / 0.4 |
+| DAS+QT (`c9,empty`, n = 175) | **`2ply_k5`** | **238,005 ± 4,138** | **197,702** | 40,303 | 42,488 | **94.9%** | 15.8% | 16.3 / 12.4 |
+| DAS+QT (`c9,empty`, n = 175) | `2ply_k10` | 238,120 ± 4,151 | 197,611 | **40,509** | **42,705** | **94.9%** | **16.2%** | 35.4 / 23.1 |
+| 10 Hz (`c0,empty`, n = 300) | 1-ply | 186,409 ± 3,154 | 177,301 | 9,108 | 11,244 | 81.0% | 27.4% | 0.4 / 0.2 |
+| 10 Hz (`c0,empty`, n = 300) | **`2ply_k5`** | **209,239 ± 2,673** | **194,615** | **14,624** | **16,012** | 91.3% | **33.7%** | 11.5 / 6.0 |
+| 10 Hz (`c0,empty`, n = 300) | `2ply_k10` | 207,973 ± 2,611 | 194,487 | 13,486 | 14,712 | **91.7%** | 29.5% | 21.9 / 10.6 |
+
+**Verdict:** `k1 = 5` is the unambiguous winner across both regimes (+24,363 on DAS+QT, +22,830 on 10 Hz, with **zero** marginal gain from `k1 = 10` at ~2× runtime).
+
+### Step 2C: Exact `2ply_k5` Seam-Aware vs. Myopic Control Comparison
+
+Both controls and both champions are **undistilled** cold-starts with identical architecture, step budget, LR schedule (`3e-4 → 3e-5`), `td_lambda=0.9`, `off_target_tet_mult=1.0`, and `start_pool_frac=0.6` (`rc_s`, 12k steps for DAS+QT; `s`, 16k steps for 10 Hz); the only differences are `seam_ckpt` (none vs. Level 29 oracle) and start-pool well distribution. In `eval_l26_29_2ply_shootout.py`, `L26` runs until line 230 **including** the final line clear/Tetris that crosses 230, and `L29u` counts strictly points scored **after** that crossing clear (0 on pre-230 top-outs), so `TOTAL = L26 + L29u`.
+
+| Regime (`2ply_k5`) | Myopic Control | Seam-Aware Champion | Paired Total Delta | Paired L26 Delta *(incl. crossing clear)* | Paired L29u Delta *(after 230)* | surv230 | Handoff Holes | TRT29 |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| **DAS+QT** (`c9,empty`, n = 175) | 214,414 ± 3,920 *(L26 192.2k / L29u 22.2k)* | **238,005 ± 4,138** *(L26 197.7k / L29u 40.3k)* | **+23,591 ± 4,837** *(z = +4.88)* | +5,471 ± 3,330 *(z = +1.64, n.s.)* | **+18,120 ± 3,135** *(z = +5.78, 1.82×)* | 88.0% → **94.9%** | 2.58 → **1.39** | 12.2% → **15.8%** |
+| **10 Hz** (`c0,empty`, n = 300) | 198,984 ± 2,475 *(L26 191.7k / L29u 7.3k)* | **209,239 ± 2,673** *(L26 194.6k / L29u 14.6k)* | **+10,255 ± 2,938** *(z = +3.49)* | +2,923 ± 2,565 *(z = +1.14, n.s.)* | **+7,332 ± 1,205** *(z = +6.08, 2.01×)* | 86.0% → **91.3%** | 4.83 → **3.98** | 15.1% → **33.7%** |
+
+**Why the `L26` delta is slightly positive instead of negative:** Mathematically, a globally optimal myopic agent maximizing $E[\text{L26}]$ must satisfy $\text{L26}(\text{myopic}) \ge \text{L26}(\text{seam\_aware})$, since selling out is only optimal when it increases expected points into line 230. The slightly positive point estimates observed here reflect three factors rather than selling out being inherently suboptimal:
+1. **Sampling noise (neither delta is significant):** 95% CIs are [−1,056, +11,998] on DAS+QT (`z = +1.64`) and [−2,104, +7,950] on 10 Hz (`z = +1.14`), so both still include zero and negative values.
+2. **Start-pool mismatch on the evaluated strata:** `c9_center_cold` trained on `l26_train_start_pool_c9_center.npz` while `myopic_ctrl` trained on `l26_train_start_pool.npz` (evaluated on `c9,empty`), and 10 Hz `c0_center` trained on `l26_10hz_train_start_pool_c0_center.npz` while `myopic_ctrl` trained on `l26_10hz_train_start_pool_center.npz` (evaluated on `c0,empty`).
+3. **Harder `V_terminal = 0` cliff & 1-ply → 2-ply shift:** With identical step budgets (12k / 16k), the myopic critic faces a sharp drop to 0 at line 230 (noisier backups near lines 220–229 about board health, and fewer clues about keeping the stack clean under `2ply_k5`), whereas the seam-aware value surface stays smooth straight through the seam (leaving fewer handoff holes: 1.39 vs. 2.58 on DAS+QT, 3.98 vs. 4.83 on 10 Hz, and higher `surv230`).
+
+The unambiguous signal is the post-230 gain (`L29u`: **+18,120 ± 3,135**, `z = +5.78` on DAS+QT; **+7,332 ± 1,205**, `z = +6.08` on 10 Hz), which comfortably outweighs any realistic pre-230 sellout edge a perfectly converged myopic control could achieve. Notably, the **1-ply distilled DAS+QT champion** (220,824 on `c9,empty`) outperforms even the `2ply_k5` myopic control (214,414) by **+6,410** at ~30× lower latency.
+
+### Step 3: `k1 = 5` Harvests & `V2_diff` 2-Ply Self-Distillation
+- **Harvests** (`runs/distill_l26_29_harvests/`, 50% handoff/start pools, `batch_games=64`):
+
+| Harvest | Games (clean + danger) | Boards / Decisions | Disagree% | H ≥ 14% | `v7` All-Zero% | Wall Time | Rate |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `h_10hz_l29_k5.npz` | 800 + 400 | 130,641 / 26,471 | 22.92% | 41.00% | 5.53% | 2.9m | 70.1k uniq b/s |
+| `h_dqt_l29_k5.npz` | 500 + 250 | 157,973 / 31,825 | 15.12% | 19.94% | 2.80% | 6.7m | 47.1k uniq b/s |
+| `h_10hz_l26_k5.npz` | 600 + 300 | 329,091 / 65,850 | 12.13% | 10.75% | 0.34% | 12.6m | 67.6k uniq b/s |
+| `h_dqt_l26_k5.npz` | 500 + 300 | 285,554 / 57,132 | 12.45% | 5.69% | 0.17% | 15.8m | 47.7k uniq b/s |
+
+- **Distillation Training Summary** (`batch_size=512`, `k_pad=5`, `diff_delta=0.05`, warm-started from each teacher):
+
+| Run | Recipe | Wall Time | `val_v7` (ep 0 → end) | `val_dis_top1` (best / end) | `val_regret` (ep 0 → best / end) | Selected Ckpt |
+|---|---|---:|---:|---:|---:|---|
+| `d_10hz_l29_k5_v2diff` | `diff_w=1.0`, `lr=1e-4`, 6 ep | 0.62m | 0.0121 → 0.0111 | 13.18% / 17.42% | 0.00100 → 0.00073 / 0.00074 | `latest.pt` |
+| `d_dqt_l29_k5_v2diff` | `diff_w=1.0`, `lr=1e-4`, 6 ep | 1.01m | 0.0310 → 0.0302 | 10.64% / 16.06% | 0.00163 → 0.00157 / 0.00166 | `latest.pt` |
+| `d_10hz_l26_k5_v2diff` | `diff_w=1.0`, `lr=1e-4`, 6 ep | 1.57m | 0.1083 → 0.1059 | — / 20.36% | 0.00387 → — / 0.00360 | *(underfit, superseded)* |
+| `d_dqt_l26_k5_v2diff` | `diff_w=1.0`, `lr=1e-4`, 6 ep | 1.94m | 0.1187 → 0.1135 | 28.89% / 29.19% | 0.00494 → 0.00362 / 0.00367 | *(underfit, superseded)* |
+| `d_10hz_l26_k5_v2diff_w3_e16` | `diff_w=3.0`, `lr=2e-4`, 16 ep | 4.25m | 0.1083 → 0.1040 | 26.11% / 30.81% | 0.00387 → 0.00345 / 0.00329 | `best_ema.pt` (ep 3) |
+| `d_dqt_l26_k5_v2diff_w3_e16` | `diff_w=3.0`, `lr=2e-4`, 16 ep | 5.08m | 0.1187 → 0.1108 | 28.64% / 38.25% | 0.00494 → 0.00345 / 0.00361 | `latest.pt` (ep 16) |
+
+- **Stitched `200 → topout` 1-Ply Verification (0.2–0.5 ms/move, ~30× faster than `2ply_k5`):**
+
+| Regime | Eval Pool | Orig 1-ply | Distilled 1-ply (`V2_diff`) | Delta | surv230 | L29u / L29c | TRT29 |
+|---|---|---:|---:|---:|---:|---:|---:|
+| **DAS+QT** | **500g all strata** | 198,945 ± 3,011 | **213,646 ± 2,606** | **+14,701** | **87.8% → 94.2%** | 30.7k → 34.0k / 35.0k → 36.1k | 15.4% → 13.5% |
+| **DAS+QT** | `c9,empty` (n = 175) | 213,642 ± 4,923 | **220,824 ± 4,601** | **+7,182** | 90.3% → 90.3% | 33.0k → 34.6k / 36.6k → 38.4k | 14.7% → 16.2% |
+| **10 Hz** | **500g all strata** | 176,698 ± 2,604 | **180,676 ± 2,584** | **+3,978** | **78.8% → 80.4%** | 9.4k → 10.6k / 11.9k → 13.2k | 27.7% → 30.9% |
+| **10 Hz** | `c0,empty` (n = 300) | 186,409 ± 3,154 | **188,070 ± 3,240** | **+1,661** | **81.0% → 81.7%** | 9.1k → 11.7k / 11.2k → 14.3k | 27.4% → 34.1% |
+
+- **Takeaways:**
+  - The stronger `diff_weight=3.0`, `lr=2e-4`, 16-epoch recipe was decisive: conservative `diff_weight=1.0`, 6 epochs was nearly flat (+1.4k DAS+QT / +0.2k 10 Hz), whereas `w3_e16` captured +14.7k on 500-game DAS+QT (+6.4 pp survival!) and +4.0k on 500-game 10 Hz at full 1-ply speed.
+  - On `10hz_l26`, the `L0 H16 ≤ 1.0` OOD gate caught real late-epoch drift: `best_ema.pt` (ep 3, `H16=0.95`) beat `latest.pt` (ep 16, `H16=1.15`) by **+2,407** points and **+4.0 pp** survival.
+  - Both distilled Level 29 value matrices remained calibrated (`10hz_l29` fixed `c2` H = 8 from 17.8k → 38.3k; `dqt_l29` lifted reachable center cells, e.g. `c3` H = 12 from 36.6k → 43.4k).
+  - All four distilled winners are wired into `inspector_server.py` (`http://127.0.0.1:3030`) alongside the original baselines.
+
+### Step 4: Transition-Horizon Divergence Analysis (When to Seam In)
+To find the earliest line where the seam-aware agents meaningfully diverge from their myopic controls (for future `stationary → transition specialist → L29` stitching), we ran two complementary tests:
+
+1. **Single-trajectory counterfactual scan** (300 shared empty-board games driven by the seam-aware policy, scoring identical legal moves with both `seam_aware` and `myopic_ctrl`):
+
+| Regime | Lines | Disag% | SeamReg | MyopReg | Big ≥2k% | p90 Regret | `dH` | `dHole` | `dClr` | `dDAS` |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| **DAS+QT** | `201–221` *(baseline)* | ~20–24% | ~550–850 | ~550–850 | ~7–11% | ~1.3k–2.1k | +0.08 | +0.04 | −0.03 | −0.16 |
+| **DAS+QT** | `222–225` *(ramp)* | 26 → 34% | 668 → 1,230 | 491 → 1,234 | 11 → 18% | 2.2k → 4.1k | +0.07 | +0.02 | +0.00 | −0.46 |
+| **DAS+QT** | **`226–229`** *(break)* | **42–49%** | **1,721–2,350** | 564–1,296 | **25–32%** | **6.0k–8.0k** | **+0.21** | **−0.15** | **−0.08** | **−0.56** |
+| **10 Hz** | `200–221` *(baseline)* | ~15–20% | ~280–480 | ~280–480 | ~4–8% | ~0.6k–1.5k | +0.01 | +0.03 | +0.00 | — |
+| **10 Hz** | `222–225` *(ramp)* | 23 → 30% | 404 → 594 | 401 → 629 | 6 → 11% | 1.1k → 2.1k | +0.04 | +0.04 | −0.01 | — |
+| **10 Hz** | **`226–229`** *(break)* | **32–41%** | **630–1,035** | 379–781 | **12–16%** | **2.3k–3.2k** | **+0.18** | −0.06 *(−0.13 @229)* | **−0.09** | — |
+
+On lines 226–229, DAS+QT holds back early clears (`dClr = −0.20` at 226), avoids holes (`dHole = −0.11 → −0.27`), stays taller (`dH = +0.39` at 226), and spends extra DAS (`dDAS = −0.32 → −0.90`); 10 Hz holds back clears (`dClr = −0.10 → −0.15` on 226–227) and builds taller (`dH = +0.12 → +0.26`) to stage H = 8 two-Tetris setups before cleaning holes at line 229.
+
+2. **Fake-line horizon ablation vs. myopic controls** (holding fixed synthetic boards constant and sweeping only `lines = 200..229` to isolate pure horizon sensitivity):
+
+| Global Line | **DAS+QT `SEAM`** `c4 − c9 @ H=8` | DAS+QT `MYOPIC` `c4 − c9 @ H=8` | **10 Hz `SEAM`** `c4 − c0 @ H=6` | 10 Hz `MYOPIC` `c4 − c0 @ H=6` |
+|---:|---:|---:|---:|---:|
+| **200** | −12.9k | −16.2k | −7.4k | −2.6k |
+| **205** | −16.6k | −15.5k | **−1.7k** *(+5.7k)* | −1.0k |
+| **210** | −11.3k | −13.2k | **+0.3k** *(+7.7k)* | +0.7k |
+| **215** | **−4.3k** *(+8.6k)* | −7.8k | **+3.1k** *(+10.5k)* | +1.3k |
+| **218** | **−1.0k** *(+12.0k)* | −5.7k | **+6.7k** *(+14.1k)* | +0.9k |
+| **220** | **+1.9k** *(+14.8k)* | −2.6k | **+8.0k** *(+15.4k)* | +2.0k |
+| **222** | **+6.4k** *(+19.3k)* | −0.6k | **+9.6k** *(+17.0k)* | −0.1k |
+| **226** | **+18.1k** *(+31.0k)* | +0.1k | **+20.8k** *(+28.2k)* | +0.7k |
+| **229** | **+22.2k** *(+35.2k)* | +2.0k | **+22.6k** *(+30.0k)* | +1.5k |
+
+- **Takeaway & seam-line recommendation:** Although the large tactical break happens at lines **222–226**, the fake-line ablation proves both seam-aware agents **subtly shift well preferences much earlier**: **line 205–210** on 10 Hz (`c4 − c0 @ H=6` crosses zero at 210, +30.0k total shift vs. +4.1k myopic) and **line 210–215** on DAS+QT (`c4 − c9 @ H=8` bends upward by 215 and crosses zero at 220, +35.2k total shift vs. myopic decaying toward 0). For stitching a strong stationary agent into a transition specialist: **line 220** suffices for late burn/cleanup/DAS management, while **line 210** (20 lines out) gives full runway for a low-stress edge-to-center well pivot.
