@@ -115,6 +115,22 @@ struct FloorSlot {
   int32_t piece = -1;
 };
 
+static constexpr int32_t kPendingDecId = -2;
+
+struct VirtualPath {
+  int32_t gameIdx = -1;
+  int32_t chanceId = -1;
+  int32_t piece = -1;
+};
+
+struct PendingTerminal {
+  int32_t gameIdx = -1;
+  int32_t chanceId = -1;
+  int32_t piece = -1;
+  float value = 0.0F;
+  uint8_t clearAliveBit = 0U;
+};
+
 struct GameTree {
   bool active = false;
   int32_t rootDecId = -1;
@@ -153,6 +169,8 @@ struct BatchMcts {
   int backupMode = 0; // 0 = MAX, 1 = MEAN
   std::vector<GameTree> trees;
   std::vector<PendingLeaf> pending;
+  std::vector<VirtualPath> virtualPaths;
+  std::vector<PendingTerminal> pendingTerminals;
   std::vector<FloorSlot> floorQueue;
   size_t floorHead = 0;
 
@@ -238,7 +256,8 @@ struct BatchMcts {
   //      order so 7 visits on a ChanceNode completes exact 2-ply expectimax over all 7 pieces.
   //   2. Once all alive pieces have nPiece[q] >= 1, pick argmax_q P_NES(q | prev) / (1 + nPiece[q])
   //      so deeper visits allocate in exact proportion to NES transition probabilities.
-  // Returns -1 if no piece is spawn-alive (terminal board).
+  // Returns -1 if no piece is spawn-alive (terminal board), or -2 if all alive pieces are
+  // currently in-flight (`childDec[q] == kPendingDecId`) in a virtual-loss batch.
   int selectChancePiece(const ChanceNode &c) const noexcept {
     if (c.terminal != 0U || c.aliveMask == 0U) {
       return -1;
@@ -252,6 +271,9 @@ struct BatchMcts {
       if ((c.aliveMask & static_cast<uint8_t>(1U << q)) == 0U) {
         continue;
       }
+      if (c.childDec[q] == kPendingDecId) {
+        continue;
+      }
       const int num = static_cast<int>(das::NES_TRANSITION_NUM[prevP][q]);
       if (c.nPiece[q] == 0 && num > bestUnvisitedNum) {
         bestUnvisitedNum = num;
@@ -263,7 +285,43 @@ struct BatchMcts {
         bestQ = q;
       }
     }
-    return (bestUnvisited >= 0) ? bestUnvisited : bestQ;
+    if (bestUnvisited >= 0) {
+      return bestUnvisited;
+    }
+    return (bestQ >= 0) ? bestQ : -2;
+  }
+
+  // Applies or undoes a virtual visit count along ancestors from (chanceId, piece) to root.
+  // Leaves actionQ and DecisionNode::value untouched so PUCT only spreads exploration across
+  // distinct branches inside a virtual-loss batch.
+  void applyVirtualVisit(GameTree &gt, int32_t chanceId, int32_t piece,
+                         int32_t delta) const noexcept {
+    int32_t curChance = chanceId;
+    int32_t curPiece = piece;
+    while (curChance >= 0) {
+      ChanceNode &c = gt.chances[static_cast<size_t>(curChance)];
+      if (curPiece >= 0) {
+        c.nPiece[curPiece] += delta;
+      }
+      const int32_t pDec = c.parentDec;
+      const int32_t pAct = c.parentActIdx;
+      if (pDec < 0) {
+        break;
+      }
+      DecisionNode &d = gt.decisions[static_cast<size_t>(pDec)];
+      gt.actionVisits[static_cast<size_t>(d.firstAction + pAct)] += delta;
+      d.totalVisits += delta;
+      curChance = d.parentChance;
+      curPiece = d.parentPiece;
+    }
+  }
+
+  void undoAllVirtualVisits() noexcept {
+    for (auto it = virtualPaths.rbegin(); it != virtualPaths.rend(); ++it) {
+      auto &gt = trees[static_cast<size_t>(it->gameIdx)];
+      applyVirtualVisit(gt, it->chanceId, it->piece, -1);
+    }
+    virtualPaths.clear();
   }
 
   // Backs up a leaf decision value starting from a ChanceNode (and optional piece q) up to root.
@@ -325,7 +383,7 @@ struct BatchMcts {
                                 const ChanceNode &parentCopy, const das::Board20 &b,
                                 const das::PlacementList &pl, int maxOutBoards,
                                 uint16_t *outRows, int32_t *outLines, int32_t *outLevel,
-                                int &totalNtBoards) {
+                                int &totalNtBoards, bool setChildDecImmediately = true) {
     // Check buffer capacity and output pointers before mutating tree vectors so errors leave
     // the GameTree completely uncorrupted.
     if (pl.count > 0 && (outRows == nullptr || outLines == nullptr || outLevel == nullptr)) {
@@ -340,7 +398,8 @@ struct BatchMcts {
     const int32_t firstCh = static_cast<int32_t>(gt.chances.size());
     const int32_t nChild = pl.count;
 
-    gt.chances[static_cast<size_t>(selChance)].childDec[selPiece] = newDecId;
+    gt.chances[static_cast<size_t>(selChance)].childDec[selPiece] =
+        setChildDecImmediately ? newDecId : kPendingDecId;
 
     gt.decisions.emplace_back();
     auto &newD = gt.decisions[static_cast<size_t>(newDecId)];
@@ -445,6 +504,8 @@ int cmcts_reset_roots(void *handle, const int32_t *game_offsets, const int32_t *
   try {
     auto *m = static_cast<cmcts::BatchMcts *>(handle);
     m->pending.clear();
+    m->virtualPaths.clear();
+    m->pendingTerminals.clear();
     m->floorQueue.clear();
     m->floorHead = 0;
     const int totalCands = game_offsets[m->numGames];
@@ -559,7 +620,8 @@ int cmcts_select_and_expand_batch(void *handle, int max_out_boards, uint16_t *ou
   }
   try {
     auto *m = static_cast<cmcts::BatchMcts *>(handle);
-    if (!m->pending.empty() || m->floorHead < m->floorQueue.size()) {
+    if (!m->pending.empty() || !m->virtualPaths.empty() || !m->pendingTerminals.empty()
+        || m->floorHead < m->floorQueue.size()) {
       return -1; // Must complete pending evals and any queued floor pass before searching
     }
 
@@ -649,19 +711,173 @@ int cmcts_select_and_expand_batch(void *handle, int max_out_boards, uint16_t *ou
   }
 }
 
+// Intra-tree virtual-loss batching for low-latency live play (e.g. batch_games == 1 on MPS).
+// Selects up to `leaves_per_game` leaves per active game per call, applying temporary virtual
+// visit counts so PUCT spreads exploration across distinct branches and marking expanded slots
+// `kPendingDecId` so two selections in the same batch cannot double-expand the same leaf.
+// Terminal backups are deferred until `cmcts_apply_evals_and_backup` undoes all virtual visits,
+// keeping both MAX and MEAN backups exact.
+int cmcts_select_and_expand_vloss_batch(void *handle, int leaves_per_game, int max_out_boards,
+                                        uint16_t *out_rows, int32_t *out_lines, int32_t *out_level,
+                                        int32_t *out_pending_leaves,
+                                        int32_t *out_sims_consumed) noexcept {
+  if (handle == nullptr || leaves_per_game <= 0 || max_out_boards < 0
+      || out_pending_leaves == nullptr || out_sims_consumed == nullptr
+      || (max_out_boards > 0
+          && (out_rows == nullptr || out_lines == nullptr || out_level == nullptr))) {
+    return -1;
+  }
+  try {
+    auto *m = static_cast<cmcts::BatchMcts *>(handle);
+    if (!m->pending.empty() || !m->virtualPaths.empty() || !m->pendingTerminals.empty()
+        || m->floorHead < m->floorQueue.size()) {
+      return -1;
+    }
+
+    das::PlacementList pl;
+    int totalNtBoards = 0;
+    int simsConsumed = 0;
+
+    for (int g = 0; g < m->numGames; ++g) {
+      auto &gt = m->trees[static_cast<size_t>(g)];
+      if (!gt.active || gt.rootDecId < 0) {
+        continue;
+      }
+      if (gt.decisions[static_cast<size_t>(gt.rootDecId)].numActions <= 1) {
+        continue;
+      }
+
+      int gameSims = 0;
+      for (int k = 0; k < leaves_per_game; ++k) {
+        int32_t curDec = gt.rootDecId;
+        int32_t selChance = -1;
+        int32_t selPiece = -1;
+        bool hitTerminal = false;
+        bool blockedPending = false;
+
+        for (int depth = 0; depth < 512; ++depth) {
+          const int a = m->selectDecisionAction(gt, curDec);
+          const cmcts::DecisionNode &d = gt.decisions[static_cast<size_t>(curDec)];
+          const int32_t cId = gt.actionChance[static_cast<size_t>(d.firstAction + a)];
+          const cmcts::ChanceNode &c = gt.chances[static_cast<size_t>(cId)];
+          if (c.terminal != 0U) {
+            selChance = cId;
+            hitTerminal = true;
+            break;
+          }
+          const int q = m->selectChancePiece(c);
+          if (q == -2) {
+            blockedPending = true;
+            break;
+          }
+          if (q < 0) {
+            selChance = cId;
+            hitTerminal = true;
+            break;
+          }
+          const int32_t nextDec = c.childDec[q];
+          if (nextDec == cmcts::kPendingDecId) {
+            blockedPending = true;
+            break;
+          }
+          if (nextDec < 0) {
+            selChance = cId;
+            selPiece = q;
+            break;
+          }
+          curDec = nextDec;
+        }
+
+        if (blockedPending) {
+          break; // All preferred branches in flight; flush MPS batch now
+        }
+        if (hitTerminal || selChance < 0) {
+          if (selChance >= 0) {
+            m->pendingTerminals.push_back(cmcts::PendingTerminal{g, selChance, -1, 0.0F, 0U});
+            m->applyVirtualVisit(gt, selChance, -1, 1);
+            m->virtualPaths.push_back(cmcts::VirtualPath{g, selChance, -1});
+            gameSims += 1;
+          }
+          continue;
+        }
+        if (selPiece < 0) {
+          const cmcts::DecisionNode &d = gt.decisions[static_cast<size_t>(curDec)];
+          m->pendingTerminals.push_back(
+              cmcts::PendingTerminal{g, d.parentChance, d.parentPiece, d.value, 0U});
+          m->applyVirtualVisit(gt, d.parentChance, d.parentPiece, 1);
+          m->virtualPaths.push_back(cmcts::VirtualPath{g, d.parentChance, d.parentPiece});
+          gameSims += 1;
+          continue;
+        }
+
+        const cmcts::ChanceNode parentCopy = gt.chances[static_cast<size_t>(selChance)];
+        const das::Board20 b = das::Board20::fromRows(parentCopy.rows);
+        const das::TuckSetupInfo tucks = das::computeTuckSetupInfo(b);
+        const int grav = das::getGravity20(parentCopy.level);
+        das::findPlacements10Hz(b, tucks, selPiece, grav, pl);
+
+        if (pl.count == 0) {
+          m->pendingTerminals.push_back(
+              cmcts::PendingTerminal{g, selChance, selPiece, 0.0F, 1U});
+          m->applyVirtualVisit(gt, selChance, selPiece, 1);
+          m->virtualPaths.push_back(cmcts::VirtualPath{g, selChance, selPiece});
+          gameSims += 1;
+          continue;
+        }
+
+        if (totalNtBoards + pl.count > max_out_boards) {
+          // Return partial batch cleanly instead of failing when intra-tree batch fills buffer
+          if (gameSims > 0 || simsConsumed > 0) {
+            break;
+          }
+          m->undoAllVirtualVisits();
+          m->pending.clear();
+          m->pendingTerminals.clear();
+          return -1;
+        }
+
+        if (!m->expandLeafWithPlacements(gt, g, selChance, selPiece, parentCopy, b, pl,
+                                         max_out_boards, out_rows, out_lines, out_level,
+                                         totalNtBoards, /*setChildDecImmediately=*/false)) {
+          for (const auto &leaf : m->pending) {
+            auto &lgt = m->trees[static_cast<size_t>(leaf.gameIdx)];
+            lgt.chances[static_cast<size_t>(leaf.chanceId)].childDec[leaf.piece] = -1;
+          }
+          m->undoAllVirtualVisits();
+          m->pending.clear();
+          m->pendingTerminals.clear();
+          return -1;
+        }
+        m->applyVirtualVisit(gt, selChance, selPiece, 1);
+        m->virtualPaths.push_back(cmcts::VirtualPath{g, selChance, selPiece});
+        gameSims += 1;
+      }
+      simsConsumed = std::max(simsConsumed, gameSims);
+    }
+
+    *out_pending_leaves = static_cast<int32_t>(m->pending.size());
+    *out_sims_consumed = static_cast<int32_t>(simsConsumed);
+    return totalNtBoards;
+  } catch (...) {
+    return -1;
+  }
+}
+
 // Applies the batched 7-head NN evaluations `v7_nt` (shape [num_nt_boards, 7]) to all pending
-// non-terminal children from `cmcts_select_and_expand_batch`, initializes softmax priors, and
-// backs up every pending leaf to its game's root.
+// non-terminal children from `cmcts_select_and_expand_batch` (or `_vloss_batch`), initializes
+// softmax priors, and backs up every pending leaf (and deferred terminal) to its game's root.
 int cmcts_apply_evals_and_backup(void *handle, int num_nt_boards, const float *v7_nt) noexcept {
   if (handle == nullptr || num_nt_boards < 0 || (num_nt_boards > 0 && v7_nt == nullptr)) {
     return -1;
   }
   try {
     auto *m = static_cast<cmcts::BatchMcts *>(handle);
+    m->undoAllVirtualVisits();
     int cursor = 0;
 
     for (const auto &leaf : m->pending) {
       auto &gt = m->trees[static_cast<size_t>(leaf.gameIdx)];
+      gt.chances[static_cast<size_t>(leaf.chanceId)].childDec[leaf.piece] = leaf.decId;
       auto &dec = gt.decisions[static_cast<size_t>(leaf.decId)];
       float bestQ = -std::numeric_limits<float>::infinity();
 
@@ -670,6 +886,7 @@ int cmcts_apply_evals_and_backup(void *handle, int num_nt_boards, const float *v
         if (cn.terminal == 0U) {
           if (cursor >= num_nt_boards) {
             m->pending.clear();
+            m->pendingTerminals.clear();
             return -1;
           }
           const float *v7 = v7_nt + static_cast<size_t>(cursor) * das::NUM_PIECES;
@@ -679,6 +896,7 @@ int cmcts_apply_evals_and_backup(void *handle, int num_nt_boards, const float *v
               const float rawV = v7[q];
               if (!std::isfinite(rawV)) {
                 m->pending.clear();
+                m->pendingTerminals.clear();
                 return -1;
               }
               cn.vPiece[q] = std::clamp(rawV, 0.0F, m->vMax);
@@ -700,9 +918,19 @@ int cmcts_apply_evals_and_backup(void *handle, int num_nt_boards, const float *v
 
     if (cursor != num_nt_boards) {
       m->pending.clear();
+      m->pendingTerminals.clear();
       return -1;
     }
+    for (const auto &pt : m->pendingTerminals) {
+      auto &gt = m->trees[static_cast<size_t>(pt.gameIdx)];
+      if (pt.clearAliveBit != 0U && pt.piece >= 0) {
+        gt.chances[static_cast<size_t>(pt.chanceId)].aliveMask &=
+            static_cast<uint8_t>(~(1U << pt.piece));
+      }
+      m->backupFromChance(gt, pt.chanceId, pt.piece, pt.value);
+    }
     m->pending.clear();
+    m->pendingTerminals.clear();
     return 0;
   } catch (...) {
     return -1;

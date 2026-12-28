@@ -548,6 +548,67 @@ def test_mcts_7head_floor_isolation_and_single_move() -> None:
             assert np.allclose(v7_1[0], 2.5, atol=1e-4)
 
 
+def test_mcts_virtual_loss_batching() -> None:
+    env_lib = tp.load_env_lib()
+    mcts_lib = cmcts.load_mcts_lib()
+    device = torch.device("cpu")
+    fe = tp.BoardFeatureExtractor().to(device)
+    model = _make_test_model(404).to(device)
+    score_unit = tp.score_unit_for_level(18)
+
+    try:
+        cmcts.ChanceMctsConfig(virtual_batch_size=0).validate()
+        raise AssertionError("Expected virtual_batch_size=0 to fail validation")
+    except ValueError:
+        pass
+
+    cfg_1 = cmcts.ChanceMctsConfig(
+        name="vl1", num_sims=7 * 5, k_root=5, c_puct=1e6, prior_temp=0.2,
+        backup_mode="max", dedup=True, virtual_batch_size=1,
+    )
+    cfg_v = cmcts.ChanceMctsConfig(
+        name="vl16", num_sims=7 * 5, k_root=5, c_puct=1e6, prior_temp=0.2,
+        backup_mode="max", dedup=True, virtual_batch_size=16,
+    )
+    with tp.CppBatchEnv(env_lib, 1, 230, 100, seed_frac=0.0, seed=777, start_level=18, fixed_level=False) as env:
+        total = env.expand()
+        vis_1 = np.zeros(total, dtype=np.int32)
+        vis_v = np.zeros(total, dtype=np.int32)
+        with cmcts.CppBatchMcts(mcts_lib, 1, 230, 18, False, 0, score_unit, float(model.head.v_max), cfg_1) as c1:
+            q1 = cmcts.compute_chance_mcts_q_values(
+                env_lib, c1, env, total, model, fe,
+                max_lines=230, score_unit=score_unit, device=device, max_batch=512,
+                use_bf16=False, out_visits=vis_1,
+            )
+        with cmcts.CppBatchMcts(mcts_lib, 1, 230, 18, False, 0, score_unit, float(model.head.v_max), cfg_v) as cv:
+            qv = cmcts.compute_chance_mcts_q_values(
+                env_lib, cv, env, total, model, fe,
+                max_lines=230, score_unit=score_unit, device=device, max_batch=512,
+                use_bf16=False, out_visits=vis_v,
+            )
+        in_root = q1 > -1e8
+        assert float(np.max(np.abs(q1[in_root] - qv[in_root]))) < 1e-5
+        assert np.array_equal(vis_1, vis_v) and int(vis_v.sum()) == 35
+
+    cfg_mean = cmcts.ChanceMctsConfig(
+        name="vl_mean", num_sims=80, k_root=8, c_puct=1.0, prior_temp=0.2,
+        backup_mode="mean", dedup=True, virtual_batch_size=16,
+    )
+    with tp.CppBatchEnv(env_lib, 2, 230, 100, seed_frac=0.5, seed=888, start_level=18, fixed_level=False) as env:
+        total = env.expand()
+        vis_m = np.zeros(total, dtype=np.int32)
+        with cmcts.CppBatchMcts(mcts_lib, 2, 230, 18, False, 0, score_unit, float(model.head.v_max), cfg_mean) as cm:
+            qm = cmcts.compute_chance_mcts_q_values(
+                env_lib, cm, env, total, model, fe,
+                max_lines=230, score_unit=score_unit, device=device, max_batch=512,
+                use_bf16=False, out_visits=vis_m,
+            )
+        assert np.all(np.isfinite(qm[qm > -1e8]))
+        for g in range(2):
+            st, en = int(env.offsets[g]), int(env.offsets[g + 1])
+            assert int(vis_m[st:en].sum()) == 80, f"game {g}: expected 80 visits, got {vis_m[st:en].sum()}"
+
+
 def main() -> None:
     test_crn_d1_r1_exact_2ply_equivalence()
     print("[PASS] test_crn_d1_r1_exact_2ply_equivalence")
@@ -559,6 +620,8 @@ def main() -> None:
     print("[PASS] test_mcts_mean_backup_batch_invariance_and_edge_cases")
     test_mcts_7head_floor_isolation_and_single_move()
     print("[PASS] test_mcts_7head_floor_isolation_and_single_move")
+    test_mcts_virtual_loss_batching()
+    print("[PASS] test_mcts_virtual_loss_batching")
     test_uniform_expectimax_3ply_dedup_parity()
     print("[PASS] test_uniform_expectimax_3ply_dedup_parity")
     print("ALL PHASE 3 DEEP SEARCH TESTS PASSED")

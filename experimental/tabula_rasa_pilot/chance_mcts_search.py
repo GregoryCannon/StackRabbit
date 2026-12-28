@@ -116,6 +116,18 @@ def load_mcts_lib() -> ctypes.CDLL:
     ]
     lib.cmcts_select_and_expand_batch.restype = ctypes.c_int
 
+    lib.cmcts_select_and_expand_vloss_batch.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_int,
+        ctypes.c_int,
+        c_u16_p,
+        c_i32_p,
+        c_i32_p,
+        c_i32_p,
+        c_i32_p,
+    ]
+    lib.cmcts_select_and_expand_vloss_batch.restype = ctypes.c_int
+
     lib.cmcts_apply_evals_and_backup.argtypes = [
         ctypes.c_void_p,
         ctypes.c_int,
@@ -171,6 +183,7 @@ class ChanceMctsConfig:
     prior_temp: float = 0.25 # Softmax-Q temperature (Teq) for PUCT prior
     backup_mode: str = "max" # "max" (exact Bellman) or "mean" (visit-weighted running average)
     dedup: bool = True
+    virtual_batch_size: int = 1  # > 1 enables intra-tree virtual-loss batching for batch_games=1
 
     def validate(self) -> None:
         if self.num_sims < 0:
@@ -183,6 +196,8 @@ class ChanceMctsConfig:
             raise ValueError(f"prior_temp must be finite and > 0, got {self.prior_temp}")
         if self.backup_mode not in ("max", "mean"):
             raise ValueError(f"backup_mode must be 'max' or 'mean', got {self.backup_mode!r}")
+        if self.virtual_batch_size < 1:
+            raise ValueError(f"virtual_batch_size must be >= 1, got {self.virtual_batch_size}")
 
     @property
     def backup_mode_int(self) -> int:
@@ -451,36 +466,74 @@ def compute_chance_mcts_q_values(
     lines_ptr = mcts.buf_lines.ctypes.data_as(ctypes.POINTER(ctypes.c_int32))
     level_ptr = mcts.buf_level.ctypes.data_as(ctypes.POINTER(ctypes.c_int32))
 
-    for _ in range(cfg.num_sims):
-        n_nt = int(
-            mcts.lib.cmcts_select_and_expand_batch(
-                mcts.handle,
-                mcts.max_out,
-                rows_ptr,
-                lines_ptr,
-                level_ptr,
-                ctypes.byref(pending_leaves),
+    v_batch = int(cfg.virtual_batch_size)
+    if v_batch > 1:
+        sims_consumed_c = ctypes.c_int32(0)
+        sims_done = 0
+        while sims_done < cfg.num_sims:
+            want_l = min(v_batch, cfg.num_sims - sims_done)
+            n_nt = int(
+                mcts.lib.cmcts_select_and_expand_vloss_batch(
+                    mcts.handle,
+                    want_l,
+                    mcts.max_out,
+                    rows_ptr,
+                    lines_ptr,
+                    level_ptr,
+                    ctypes.byref(pending_leaves),
+                    ctypes.byref(sims_consumed_c),
+                )
             )
-        )
-        if n_nt < 0:
-            raise RuntimeError(f"cmcts_select_and_expand_batch failed (rc={n_nt})")
-        if pending_leaves.value == 0:
-            continue
-
-        if n_nt > 0:
-            v7_leaf = _infer_all7_dedup(
-                env_lib, model, fe,
-                mcts.buf_rows[:n_nt], mcts.buf_lines[:n_nt], mcts.buf_level[:n_nt],
-                max_lines=max_lines, device=device, max_batch=max_batch, use_bf16=use_bf16,
-                dedup=cfg.dedup, stats=stats, ply_idx=1, rem_horizon=rem_horizon,
+            if n_nt < 0:
+                raise RuntimeError(f"cmcts_select_and_expand_vloss_batch failed (rc={n_nt})")
+            consumed = int(sims_consumed_c.value)
+            if consumed == 0:
+                break
+            if n_nt > 0:
+                v7_leaf = _infer_all7_dedup(
+                    env_lib, model, fe,
+                    mcts.buf_rows[:n_nt], mcts.buf_lines[:n_nt], mcts.buf_level[:n_nt],
+                    max_lines=max_lines, device=device, max_batch=max_batch, use_bf16=use_bf16,
+                    dedup=cfg.dedup, stats=stats, ply_idx=1, rem_horizon=rem_horizon,
+                )
+                v7_ptr = v7_leaf.ctypes.data_as(ctypes.POINTER(ctypes.c_float))
+            else:
+                v7_ptr = ctypes.POINTER(ctypes.c_float)()
+            rc_b = int(mcts.lib.cmcts_apply_evals_and_backup(mcts.handle, n_nt, v7_ptr))
+            if rc_b != 0:
+                raise RuntimeError(f"cmcts_apply_evals_and_backup failed (rc={rc_b}, n_nt={n_nt})")
+            sims_done += consumed
+    else:
+        for _ in range(cfg.num_sims):
+            n_nt = int(
+                mcts.lib.cmcts_select_and_expand_batch(
+                    mcts.handle,
+                    mcts.max_out,
+                    rows_ptr,
+                    lines_ptr,
+                    level_ptr,
+                    ctypes.byref(pending_leaves),
+                )
             )
-            v7_ptr = v7_leaf.ctypes.data_as(ctypes.POINTER(ctypes.c_float))
-        else:
-            v7_ptr = ctypes.POINTER(ctypes.c_float)()
+            if n_nt < 0:
+                raise RuntimeError(f"cmcts_select_and_expand_batch failed (rc={n_nt})")
+            if pending_leaves.value == 0:
+                continue
 
-        rc_b = int(mcts.lib.cmcts_apply_evals_and_backup(mcts.handle, n_nt, v7_ptr))
-        if rc_b != 0:
-            raise RuntimeError(f"cmcts_apply_evals_and_backup failed (rc={rc_b}, n_nt={n_nt})")
+            if n_nt > 0:
+                v7_leaf = _infer_all7_dedup(
+                    env_lib, model, fe,
+                    mcts.buf_rows[:n_nt], mcts.buf_lines[:n_nt], mcts.buf_level[:n_nt],
+                    max_lines=max_lines, device=device, max_batch=max_batch, use_bf16=use_bf16,
+                    dedup=cfg.dedup, stats=stats, ply_idx=1, rem_horizon=rem_horizon,
+                )
+                v7_ptr = v7_leaf.ctypes.data_as(ctypes.POINTER(ctypes.c_float))
+            else:
+                v7_ptr = ctypes.POINTER(ctypes.c_float)()
+
+            rc_b = int(mcts.lib.cmcts_apply_evals_and_backup(mcts.handle, n_nt, v7_ptr))
+            if rc_b != 0:
+                raise RuntimeError(f"cmcts_apply_evals_and_backup failed (rc={rc_b}, n_nt={n_nt})")
 
     # Step 3: Gather final root Q values (un-expanded moves stay masked at -1e9)
     q_out = np.full(total, -1e9, dtype=np.float32)
