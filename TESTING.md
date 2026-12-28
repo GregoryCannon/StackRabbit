@@ -93,7 +93,7 @@ Every non-board pipe slot is **strictly validated** by `main.cpp` (`stageBreadth
 - `nextPiece = -1` explicitly means no-next-box.
 - `expectimaxDepth`: integer in `0..4` (`0` = Stage-0 `leafValue_1` only;
   `1..4` = exact deduplicated expectimax depth; in `LINEOUT` mode maps to legacy
-  playout tiers `0×0`, `49×2`, `49×4`, `300×6`, `600×6`).
+  playout tiers `0×0`, `7×1`, `49×2`, `343×3`, `400×4`).
 - `stageBreadths`: optional (`""` = calibrated defaults `[12, 4, 2, 2]` on 1T or
   `[12, 6, 3, 2]` on 7T). When non-empty, must be `'x'`-separated non-increasing
   positive integers within stage caps `{64, 16, 8, 4}` whose length **must equal

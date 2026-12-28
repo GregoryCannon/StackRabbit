@@ -43,7 +43,7 @@ Examples:
 <b1>|<b2>|18|0|0|-1|X..|2|||safe|-1|
 ```
 
-In `LINEOUT` mode, `expectimaxDepth` 0–4 maps to legacy playout tiers `0×0`, `49×2`, `49×4`, `300×6`, `600×6` (or `49×6` if `timeBudgetMs` is set).
+In `LINEOUT` mode, `expectimaxDepth` 0–4 maps to legacy playout tiers `0×0`, `7×1`, `49×2`, `343×3`, `400×4` (or `49×6` if `timeBudgetMs` is set).
 
 **Entry points:** `mainProcess(pipe, RATE_MOVE)` in C++ or `Module.rateMove(pipe)` in WASM (`-msimd128`). Note that `live_game_server.cpp` does not expose a `/rate-move` HTTP route.
 

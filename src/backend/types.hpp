@@ -384,13 +384,13 @@ inline LineoutPlayoutParams lineoutParamsForSearch(int expectimaxDepth,
   case 0:
     return {0, 0, 0};
   case 1:
-    return {49, 2, b1};
+    return {7, 1, b1};
   case 2:
-    return {49, 4, b1};
+    return {49, 2, b1};
   case 3:
-    return {300, 6, b1};
+    return {343, 3, b1};
   default:
-    return {600, 6, b1};
+    return {400, 4, b1};
   }
 }
 

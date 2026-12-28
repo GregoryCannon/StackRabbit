@@ -75,10 +75,10 @@ When the engine enters `LINEOUT` mode (`max5TapHeight < 4`), `expectimaxDepth` a
 | `expectimaxDepth` | Legacy `LINEOUT` Playout Tier |
 |---|---|
 | `0` | Eval-only (`0 × 0`, returns valid non-empty move list) |
-| `1` | `49 × 2` |
-| `2` | `49 × 4` |
-| `3` | `300 × 6` |
-| `4` | `600 × 6` |
+| `1` | `7 × 1` |
+| `2` | `49 × 2` |
+| `3` | `343 × 3` |
+| `4` | `400 × 4` |
 
 If `stageBreadths` is provided, `stageBreadths[0]` sets the legacy candidate breadth (default 12). If `timeBudgetMs` is set, `getLockValueLookup` and `precomputeJson` use timed tournament mode at playout length 6, while `getMove`/`getTopMoves`/`rateMove` run a bounded `49 × 6` legacy search.
 
