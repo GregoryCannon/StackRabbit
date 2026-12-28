@@ -553,7 +553,7 @@ inline std::string runDebugGroundTruth(const std::string &enginePipe,
                   &scores, /* sequenceOffset= */ 0);
               total = static_cast<double>(b.firstMoveReward) + static_cast<double>(plMean);
               const bool useExhaustive = isExhaustivePlayout(playoutCount, req.playoutLength);
-              const int *seqBase = canonicalPieceSequencesForLastPiece[req.curPiece->index];
+              const uint8_t *seqBase = canonicalPieceSequencesForLastPiece[req.curPiece->index];
               if (!scores.empty()) {
                 double sumSq = 0.0;
                 int deaths = 0;
