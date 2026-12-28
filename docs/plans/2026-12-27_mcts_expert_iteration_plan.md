@@ -1,82 +1,138 @@
 # MCTS → NN Expert Iteration (EI3) Plan
 
-**Date:** 2026-12-27
-**Goal:** Distill our **1,102,540** pure-NN **C++ Batched Expectimax Chance MCTS** teacher (`rc_xs2 --fp16-trunk`, 500 sims, 100% survival through Level 25) back into pure-NN evaluators (`rc_xs2` and `rc_m`) using a 100% homogeneous all-MCTS harvest, then close the AlphaZero loop by running MCTS on top of the stronger EI3 student to push further past **1.10M+**.
-**Predecessor Plan:** [completed_2026-12-27_nn_shrink_and_deep_search_plan.md](completed_2026-12-27_nn_shrink_and_deep_search_plan.md)
+**Date:** 2026-12-27  
+**Goal:** Distill our **1,102,540** pure-NN **C++ Batched Expectimax Chance MCTS** teacher (`rc_xs2 --fp16-trunk`, 500 simulations, 100% survival through Level 25) back into pure-NN evaluators (`rc_xs2`, `rc_xs3`, and `rc_m`) using a 100% homogeneous all-MCTS harvest, then close the AlphaZero loop by running MCTS on top of the stronger EI3 student to push further past **1.10M+**.  
+**Predecessor Plan:** [completed_2026-12-27_nn_shrink_and_deep_search_plan.md](completed_2026-12-27_nn_shrink_and_deep_search_plan.md)  
 **Shared Glossary:** [shared_glossary.md](../shared_glossary.md)
+
+### Project-Specific Glossary
+
+- **EI3 (Expert Iteration 3):** Distilling the 500-simulation Chance MCTS teacher back into pure-NN value networks (`rc_xs2`, `rc_xs3`, `rc_m`).
+- **HL-Gauss (Histogram Loss with Gaussian targets):** Distributional scalar value head predicting a 256-bin probability distribution over value bins and outputting its expected value.
+- **MCTS (Monte Carlo Tree Search):** Best-first simulation-based tree search selectively expanding promising branches while backing up values and visit counts.
+- **MPS (Metal Performance Shaders):** Apple Silicon GPU backend used by PyTorch on this M4 Pro workstation.
+- **PUCT (Predictor Upper Confidence Bound for Trees):** Decision-node selection rule balancing normalized action value against a prior-weighted exploration bonus.
+- **Teq (Level-18 Tetris equivalents):** Score normalized by one Level-18 Tetris (22,800 points; 1,000,000 points ≈ 43.86 Teq).
 
 ---
 
 ## 1. Motivation & Core Design Principles
 
-1. **Why EI3 has real headroom (unlike 2-ply EI2):** 2-ply EI2 saturated because `u230_ei1` had already absorbed most of the 2-ply teacher's signal. Chance MCTS (500 sims) on `rc_xs2` opens a new **+30,544 (+3.01σ)** gap above `rc_xs2` `2ply_k5` (**+18,306 [+3.70σ]** on Level 18 alone, **100/100** survival to 200 lines) by digging 4–7+ plies deep along contested lines.
-2. **Strict label homogeneity (no 2-ply / MCTS mixing):** All **400 harvested games** (300 clean + 100 danger-burst) are labeled exclusively by the same **MCTS 500-sim** teacher (`rc_xs2 --fp16-trunk`, `k_root = 12, backup = max, c_puct = 1.0, prior_temp = 0.20`).
-3. **Guaranteed minimum search floor across supervised siblings:** For each decision's kept siblings (top-5 by MCTS Q plus at most 1 exploratory/burst candidate on danger games, matching `--k-pad 6`), any unvisited piece slot (`nPiece[q] == 0`) is expanded before exporting `vPiece[0..6]`. Every supervised `(candidate, piece)` entry has at least exact 2-ply backup, while all contested top contenders carry full 4–7+ ply MCTS backup — zero unsearched 1-ply leakage inside `V2_diff`.
-4. **Test pure all-MCTS first before adding any OOD anchor:** Because the 100 all-MCTS danger-burst games (using 3-style organic bursts + `include_burst_cand` + `extra_rand_prob = 1.0`) explicitly supervise messy high stacks and dead moves on the exact MCTS value scale, we will test **pure all-MCTS distillation (`--anchor-weight 0.0`)** first and only introduce a light OOD anchor (`--anchor-weight 0.04` or `0.08` from `anchor_u230_2500b_l18m56_l19m28_k16.npz`, where values are near zero) if any canonical OOD probe fails.
+1. **Why EI3 has real headroom (unlike 2-ply EI2):** 2-ply EI2 saturated because `u230_ei1` had already absorbed most of the 2-ply teacher's signal. Chance MCTS (500 simulations) on `rc_xs2` opens a new **+30,544 (+3.01σ)** gap above `rc_xs2` `2ply_k5` (**+18,306 [+3.70σ]** on Level 18 alone, **100/100** survival to 200 lines) by digging 4–7+ plies deep along contested lines.
+2. **Strict label homogeneity (no 2-ply / 1-ply / MCTS scale mixing):** All **400 harvested games** (300 clean + 100 danger-burst) are labeled exclusively by the same **MCTS 500-simulation** teacher (`rc_xs2 --fp16-trunk`, `k_root` = 12, `backup` = max, `c_puct` = 1.0, `prior_temp` = 0.20). We never mix 1-ply rollout values from `anchor_u230_2500b_l18m56_l19m28_k16.npz` (whose 894 surviving burst boards sit at 23.59 Teq on the 1-ply `u230_ei1` scale) into MCTS targets.
+3. **Search-root isolation & guaranteed 2-ply floor across supervised siblings:**
+   - **Never inject forced exploratory/burst/random candidates into the MCTS search root before the 500 simulations:** `selectDecisionAction` in [chance_mcts.cpp](../../experimental/tabula_rasa_pilot/chance_mcts.cpp) normalizes action values by `(Q(a) - Q_min) / max(Q_max - Q_min, 0.05)`. Adding a bad random move (e.g., Q = 0 vs. contenders at 39.5–40.0) would collapse `Q_min`, compress all 12 real contenders into a tiny normalized band, and corrupt the teacher's PUCT search tree.
+   - Instead, run the 500 MCTS simulations strictly over top-`k_root` (bit-identical to pure MCTS). After the simulations finish, select the kept supervised siblings (top-5 by MCTS Q, plus at most 1 appended burst or uniformly random candidate matching `--k-pad 6`), then run `cmcts_finish_supervised_floor` in a **single chunked batched pass** across all active games — including forced single-move (`cnt == 1`) high-stack positions — so every kept `(candidate, piece)` entry has `nPiece[q] >= 1`.
+   - Re-sort kept siblings by post-floor MCTS Q, zero all 7 heads on terminal boards, export post-floor MCTS Q into `d_q2` (and play the post-floor argmax on clean games) so the 7-head targets (`b_v7`) and sibling-difference targets (`d_q2`) remain algebraically identical.
+4. **Pure all-MCTS first, with a tiered OOD pass rule and pure-MCTS anchor fallback:**
+   - Because the 100 all-MCTS danger-burst games use full-horizon **3-style organic bursts** (Clean Up-Stack, Clean Height-Push, Uniform-Random) with **Level 19+ line-triggered danger scheduling** (`l19_danger_frac` = 0.40, playing greedy through lines 0–129 so ~99% enter Level 19 alive before triggering bursts in lines 130–215) plus `--include-burst-cand` and `--extra-rand-prob 1.0`, we test **pure all-MCTS distillation (`--anchor-weight 0.0`)** first.
+   - **Tiered OOD acceptance rule for keeping `--anchor-weight 0.0`:**
+     1. **Canonical 4-line OOD gate (`L0`, `L60`, `L130`, `L190`):** **4/4 PASS** (strict — `distill_2ply.py` requires this to save `best_ema.pt`).
+     2. **28-probe stress suite (with severity caps):** **≥ 26/28 cells ≤ 2.0 Teq**, **all non-`sp1` (realistic high-stack) cells ≤ 2.0 Teq**, and **worst error across all 28 cells ≤ 4.0 Teq** (calibrated from our Phase 2 `rc_xs2` EI2 champion, which scored 27/28 with only synthetic 1-column needle spire `L65:sp1_c4_H18` = 2.689 Teq and non-`sp1` worst = 0.734 Teq, then played 100/100 to 200 lines).
+     3. **Live survival sanity:** 500-game 1-ply `surv130`, `surv220`, and `surv229` show no midgame fragility vs. EI2 baselines.
+   - **Fallback if any of (1)–(3) fails (Option 3 — pure-MCTS anchor relabel):** Relabel the 2,500 burst boards from `anchor_u230_2500b_l18m56_l19m28_k16.npz` with **full 500-simulation per-piece MCTS** (`rc_xs2 --fp16-trunk`, ~15–20 minutes, keeping the 940 immediate `dead_cand` boards at exact 0.0), preserving 100% pure MCTS label homogeneity, then re-distill with `--anchor-weight 0.04` or `0.08`. *(If only dead-stack calibration fails, a zero-compute exact-dead subset of 1,804 zero-value boards — 864 `pure_dead_0pct` + 940 `dead_cand` — is also available at 0 seconds compute.)*
 5. **Direct CLI steps with agent judgment (no monolithic runner):** Each stage runs as an individual CLI invocation; inspect diagnostics and health checks between steps before launching the next stage.
-6. **Seed hygiene:** Harvest on **`seed = 92,000,000`** (clean) and **`seed = 93,000,000`** (danger), strictly disjoint from validation/benchmark **`seed = 91,000,000`** and untouched final ship confirmation **`seed = 700,000`**.
+6. **Seed hygiene & crash-safe sharding:** Harvest clean games on **`seed` = 92,000,000** (3 separate 100-game shards or per-batch atomic saves) and danger games on **`seed` = 93,000,000** (1 × 100-game shard), then merge via `merge_harvest_files` so every completed 100-game batch is immediately safe on disk and strictly disjoint from validation/benchmark **`seed` = 91,000,000** and untouched final ship confirmation **`seed` = 700,000**.
 
 ---
 
 ## 2. Phase Plan & Checklists
 
-### Phase 1 — MCTS 7-Head Harvest Wiring, Tests & Pilot Audit (~30 min)
+### Phase 1 — MCTS 7-Head Harvest Wiring, Tests & Pilot Audit (~60–75 minutes)
 
-Add native 7-head MCTS target export to `chance_mcts.cpp` and `harvest_2ply_7head.py`, verify with unit tests and the mandatory 3-reviewer gate, and run a 20-game calibration pilot before committing overnight compute.
+Add native 7-head MCTS target export to `chance_mcts.cpp` and `harvest_unified_230l.py`, verify with unit tests and the mandatory 3-reviewer gate, and run a targeted calibration pilot plus a full-batch throughput slice before committing overnight compute.
 
-- [ ] Add `cmcts_finish_supervised_floor` + `cmcts_get_root_v7` to `experimental/tabula_rasa_pilot/chance_mcts.cpp` (compiled `-Wall -Wextra -Werror`) and Python wrappers in `chance_mcts_search.py`:
-  - Supports passing an optional forced exploratory/burst root candidate alongside top-`k_root` (`k_root = 12`).
-  - After the main `num_sims` iterations, expands any remaining `nPiece[q] == 0` slots on the kept top-5 (+ burst/extra) candidates so every exported `v7[c, q]` has `nPiece[q] >= 1`.
-  - Exports `(v7_all, q_mcts, visits)` cleanly into the exact `harvest_2ply_7head.py` `.npz` schema.
-- [ ] Add `--search-mode mcts` (`--mcts-sims`, `--mcts-k-root`, `--mcts-c-puct`, `--mcts-prior-temp`, `--mcts-backup`, `--fp16-trunk`) to `experimental/tabula_rasa_pilot/harvest_2ply_7head.py` (with atomic per-batch checkpointing / `SIGINT` save-and-exit so zero completed games can ever be lost).
-- [ ] Add unit tests in `test_phase3_deep_search.py` and `test_distill_2ply.py` verifying:
-  - `cmcts_get_root_v7` exact 2-ply equivalence (`< 1e-5` Teq) at `num_sims = 7 * k_root`
-  - Guaranteed `nPiece[q] >= 1` floor on all kept candidates (including forced burst move)
+- [x] Add `cmcts_finish_supervised_floor` + `cmcts_get_root_v7` to [chance_mcts.cpp](../../experimental/tabula_rasa_pilot/chance_mcts.cpp) (compiled `-Wall -Wextra -Werror`) and Python wrappers in [chance_mcts_search.py](../../experimental/tabula_rasa_pilot/chance_mcts_search.py):
+  - Keep the 500 MCTS simulations strictly over top-`k_root` (`k_root` = 12) so forced burst/random moves never distort root `Q_min` normalization.
+  - After the main `num_sims` iterations, select top-5 kept candidates plus at most 1 appended burst/random candidate, and expand **all** remaining `nPiece[q] == 0` slots across all active games (including forced `cnt == 1` moves) in a **single chunked batched expansion** (chunked by `max_parents_chunk`, keeping overhead to ~3–5%).
+  - Re-sort kept candidates by post-floor MCTS Q, zero all 7 heads on terminal candidates, and export `(v7_all, q_mcts, visits)` cleanly into the exact `harvest_2ply_7head.py` / `harvest_unified_230l.py` `.npz` schema.
+- [x] Wire `--search-mode mcts` (`--mcts-sims`, `--mcts-k-root`, `--mcts-c-puct`, `--mcts-prior-temp`, `--mcts-backup`, `--fp16-trunk`) and **3-style `OrganicBurstTracker`** (preserving `l19_danger_frac` = 0.40 line-triggered Level 19+ bursts and 4-band `regime_stats`) into [harvest_unified_230l.py](../../experimental/tabula_rasa_pilot/harvest_unified_230l.py) (with `SIGINT` save-and-exit and storing `k1` = 5 separately from `mcts_k_root` = 12 in `.meta.json` so `distill_2ply.py` accepts `--k-pad 6`).
+- [x] Update `merge_harvest_files` in [harvest_2ply_7head.py](../../experimental/tabula_rasa_pilot/harvest_2ply_7head.py) to validate matching `search_mode`, `mcts_sims`, `mcts_k_root`, `mcts_c_puct`, `mcts_prior_temp`, `mcts_backup`, and `fp16_trunk` across merged shards so 2-ply and MCTS datasets can never be merged accidentally.
+- [x] Add unit tests in [test_phase3_deep_search.py](../../experimental/tabula_rasa_pilot/test_phase3_deep_search.py), [test_unified_230l.py](../../experimental/tabula_rasa_pilot/test_unified_230l.py), and [test_distill_2ply.py](../../experimental/tabula_rasa_pilot/test_distill_2ply.py) verifying:
+  - `cmcts_get_root_v7` exact 2-ply equivalence (< 1e-5 Teq) at `num_sims` = 7 × `k_root`
+  - Bit-identical MCTS search tree with vs. without an appended forced burst/random candidate
+  - Guaranteed `nPiece[q] >= 1` floor on all kept candidates (including forced burst moves and single-move `cnt == 1` positions) and exact algebraic match between `d_q2` and `imm + E_q[b_v7]`
+  - `merge_harvest_files` rejection of mismatched `search_mode` / MCTS parameters
   - End-to-end MCTS harvest → `distill_2ply.py` 1-epoch smoke load
-- [ ] Complete mandatory 3-reviewer code gate (**Logic**, **Perf & Scale**, **Readability & CLI**) and resolve all HIGH/MEDIUM findings
-- [ ] Run a **20-game pilot harvest** (15 clean + 5 danger, `sims = 500`, ~15 min) to audit:
-  1. **Value calibration (`V_mcts` vs. realized `G_t`):** verify no runaway `max`-backup optimism bias
-  2. **Root visit & floor overhead:** verify how many extra floor leaves are needed per move (expected ~10–25)
-  3. **Rule-5 throughput rates:** measure exact `ms/mv` and `uniq b/s` for clean and danger batches to lock the overnight harvest ETA
+- [x] Complete mandatory 3-reviewer code gate (**Logic**, **Perf & Scale**, **Readability & CLI**) and resolve all HIGH/MEDIUM findings.
+- [x] Run the **Phase 1 Pilot & Rule-5 Timing Suite** (~52.2 minutes total):
+  1. **10-second MCTS OOD audit:** Score the 28-probe stress suite (especially `L65:sp1`) and a slice of `pure_dead_0pct` boards from `anchor_u230_2500b` with 500-simulation `rc_xs2` MCTS to confirm MCTS crushes `rc_xs2`'s leaf OOD error rather than amplifying it under `max` backup.
+  2. **18-game calibration pilot** (12 clean + 6 danger, `sims` = 500) auditing:
+     - **Depth-dependent `max`-backup shift:** Mean `V_mcts(b, q) - V_2ply(b, q)` stratified by root visit count (7 vs. 8–49 vs. 50–199 vs. 200+) on clean and danger moves (checks for depth-induced sibling scale clash inside `V2_diff`).
+     - **High-stack value calibration:** `V_mcts` vs. realized `G_t` restricted to `H >= 12` and `H >= 14` danger boards (where `G_t` is small and optimism cannot hide behind the −8.56 Teq Level 0 offset inherited from the RL teacher).
+     - **Floor expansion overhead:** Exact mean extra floor leaves per move (expected ~15–25).
+  3. **30-second Rule-5 throughput slice at full `batch_games` = 100** (5 mid-game moves clean + danger) to measure true batched milliseconds per move and unique boards per second and lock the overnight Phase 2 ETA without small-batch distortion.
 
-### Phase 2 — Overnight All-MCTS Harvest (~5.3 hours)
+### Phase 2 — Overnight All-MCTS Harvest (~5.5 hours)
 
-Harvest **400 all-MCTS games** (`rc_xs2 --fp16-trunk`, `sims = 500, k_root = 12, max, c_puct = 1.0, prior_temp = 0.20`, `batch_games = 100`) into `experimental/tabula_rasa_pilot/runs/harvest_u230_mcts_ei3_400g.npz`:
+Harvest **400 all-MCTS games** (`rc_xs2 --fp16-trunk`, `sims` = 500, `k_root` = 12, `backup` = max, `c_puct` = 1.0, `prior_temp` = 0.20, `batch_games` = 100) as crash-safe 100-game shards and merge into `experimental/tabula_rasa_pilot/runs/harvest_u230_mcts_ei3_400g.npz`:
 
-- [ ] **300 clean games** (`seed = 92,000,000`, 3 batches × 100g, ~83 min/batch → **~4.15 hours**): produces ~1.05M supervised clean boards AND an independent 300-game MCTS score readout.
-- [ ] **100 danger-burst games** (`seed = 93,000,000`, 1 batch × 100g, 3-style organic bursts + `include_burst_cand` + `extra_rand_prob = 1.0`, ~350–400 avg moves → **~1.0–1.15 hours**): produces ~200k–240k messy/high-stack/spawn-death boards on the exact same MCTS value scale.
-- [ ] Verify dataset integrity (zero NaNs, clean/danger game counts, `H >= 12` & `v7 == 0` coverage, mean `V_mcts` vs. `G_t`, clean 300-game MCTS mean score) and log the run in [time_estimation.md](../time_estimation.md).
+- [x] **300 clean games** (`seed` = 92,000,000, 3 × 100-game shards, `--extra-rand-prob 0.35`, **82.2–84.7 min/shard, 250.3 min total**): 945,525 clean boards / 176,646 decisions; **300g clean MCTS (`rc_xs2_ei2`) = 1,101,695 ± 5,637** (`surv130` = 100.0% [300/300], `reach200` = 97.3%, `surv220` = 95.0%, `surv229` = 91.0%, `surv230` = 82.3%, Tetris rate 69.75%).
+- [x] **100 danger-burst games** (`seed` = 93,000,000, 1 × 100-game shard, 3-style organic bursts with `l19_danger_frac` = 0.40 + `--include-burst-cand` + `--extra-rand-prob 1.0`, **58.0 min**): 225,458 danger boards / 37,595 decisions, 465,084 ± 33,033, `surv130` = 63%, `surv230` = 12%, 12.6% H ≥ 14.
+- [x] Merge shards via `merge_harvest_files` into `experimental/tabula_rasa_pilot/runs/harvest_u230_mcts_ei3_400g.npz` (136.0 MB, **1,170,983 boards / 214,241 decisions**, max algebraic error 1.91e-6, terminal `v7` max 0.0, 895 all-zero boards across all 4 line bands, `disagree_pct` = 11.58%). Logged all 4 shards (all Merits within ±6%) in [time_estimation.md](../time_estimation.md).
 
-### Phase 3 — EI3 Distillation & Paired 1-Ply / 2-Ply Readout (~50 min total)
+### Phase 3 — EI3 Distillation & Paired 1-Ply / 2-Ply Readout (~55–65 minutes, +15–20 minutes if Option 3 anchor triggered)
 
-Distill from `harvest_u230_mcts_ei3_400g.npz` (`V2_diff`, `--k-pad 6`, `--diff-weight 2.0`, 10–12 epochs warm-started with cosine LR `2e-4 → 1e-5`, plus cold check if helpful):
+Distill from `harvest_u230_mcts_ei3_400g.npz` (`V2_diff`, `--k-pad 6`, `--diff-weight 2.0`, `--diff-delta 0.05`, warm-started with cosine learning rate `2e-4 → 1e-5` for `rc_xs2`/`rc_xs3` [10–12 epochs] and `6e-5 → 6e-6` or `1e-4 → 1e-5` for `rc_m` [8–10 epochs], plus a cold-start check if warm-start shows stagnation or OOD inertia):
 
-- [ ] **Distill `rc_xs2_ei3`** (273k params, warm-started from `u230_ei2_rc_xs2_cold_v2diff_anc/best_ema.pt`, ~10 min):
-  - Run **pure all-MCTS (`--anchor-weight 0.0`)** first. Inspect all 4 canonical OOD lines (`L0, L60, L130, L190`) + 28-probe stress suite.
-  - Only if pure all-MCTS fails an OOD line, run a second 10-min distill with light OOD anchor (`--anchor-weight 0.04` or `0.08`) and compare directly.
-- [ ] **Distill `rc_m_ei3`** (1.08M params, warm-started from `u230_ei2_rc_m_v2diff_anc_w008/best_ema.pt`, ~18 min) using the winning anchor setting.
-- [ ] **Paired Evaluation on `seed = 91,000,000`** (~15 min total):
-  - 500-game 1-ply on `rc_xs2_ei3` (~1.2m) and `rc_m_ei3` (~2.7m) vs. EI2 baselines (`rc_xs2` 1,006.2k; `u230_ei2` 1,013.2k).
-  - 150-game paired `2ply_k5` (`--fp16-trunk`) on `rc_xs2_ei3` (~7.8m) vs. `rc_xs2` EI2 (1,077.8k) and `u230_ei2` (1,076.6k).
-  - *(Optional if `rc_m_ei3` jumps clearly at 1-ply)*: 150-game paired `2ply_k5` on `rc_m_ei3` (~28m, or ~18m with `--fp16-trunk`).
-- [ ] **Decision Gate:** Check whether `rc_xs2_ei3` improves at 1-ply and `2ply_k5` with clean OOD before closing the MCTS loop.
+- [x] **Distill `rc_xs2_ei3`** (273k parameters, warm-started from `u230_ei2_rc_xs2_cold_v2diff_anc/best_ema.pt`):
+  - Pure all-MCTS (`u230_ei3_rc_xs2_mcts_pure`, `--anchor-weight 0.0`, 9.14 min): canonical 4/4 PASS, 26/28 stress ≤ 2.0, `non_sp1` worst 0.903, failed severity cap (`L65:sp1_c4_H18` = 12.848 at ep 12 / 8.114 at ep 5), 500g 1-ply 1,001,353 (ep 12) / 995,910 (ep 5).
+  - Option 3 pure-MCTS anchor relabel (`experimental/tabula_rasa_pilot/relabel_anchor_mcts_option3.py`, two independent reviews — 0 HIGH findings, hardened, verified `0.00e+00` `cnt==1` 2-ply parity, 17.23 min for 17,139 exact-piece pairs + 940 exact-zero `dead_cand`): saved `anchor_u230_mcts500_2500b_exactq.npz` (`burst_v7_mean` = 11.209, `alive_mean` = 11.445; `src_near_zero` crushed to 0.105, `borderline` lifted +0.926).
+  - Anchored `u230_ei3_rc_xs2_mcts_anc_w008` (`--anchor-batch 32 --anchor-weight 0.08`, 9.45 min): canonical 4/4 PASS (`spire_H18` 0.01–0.08), 27/28 stress ≤ 2.0, `non_sp1` halved to 0.384, `L65:sp1_c4_H18` halved from 12.848 → 5.504, 1-ply **1,004,885 ± 6,238**, but 150g `2ply_k5` dipped to 1,068,313 (−13,770 ± 8,484, z = −1.62 vs. pure ep 12; L18 −7,973 ± 4,561, TRT 67.08%).
+- [x] **Distill `rc_xs3_ei3`** (307k parameters, 256 bins, warm-started from `u230_ei2_rc_xs3_cold_v2diff_anc/best_ema.pt`, `--anchor-weight 0.0`, 10.91 min): **28/28 stress probes ≤ 2.0** (`L65:sp1_c4_H18` = 1.700, `non_sp1` worst 0.253), canonical 4/4 PASS (`H16` = 0.000 on all 4 lines), ep 11 `*BEST*` 500g 1-ply 994,960 ± 7,049.
+- [x] **Distill `rc_m_ei3`** (1.08M parameters, 256 bins, warm-started from `u230_ei2_rc_m_v2diff_anc_w008/best_ema.pt`, 10 ep, `lr` = 8e-5 → 8e-6, `--anchor-weight 0.0`, 20.46 min): `ep=6` `best_ema.pt` 1-ply **1,019,230 ± 6,981** (med 1,054.1k, `sp1`=6.649); **`ep=10` `latest.pt` passed tiered OOD (4/4 canon, 27/28 stress, `L65:sp1`=2.553, `non_sp1`=0.249)** with best validation (`val_v7`=0.1651, `close_sib`=0.0345, `dis`=30.21%) and 500g 1-ply **1,014,410 ± 6,987** (69.8% ≥ 1.0M, 69.6% `surv230`, 64.98% TRT).
+- [x] **Paired Evaluation on `seed` = 91,000,000 + Batch 2 `seed` = 91,010,007 (300 fully-paired `2ply_k5` games on all 3 pure EI3 architectures; `--fp16-trunk`).**
+- [x] **Decision Gate:** Confirmed **capacity matters** — `rc_m_ei3` (1.08M) set a **new all-time `2ply_k5` record (1,090,217 ± 5,808)** across 300 paired games while passing tiered OOD, whereas 273k–307k students stayed flat vs. EI2 overall.
 
 ### Phase 4 — Close the AlphaZero Loop & Untouched Ship Confirmation
 
-- [ ] Run **`rc_xs2_ei3 + MCTS (500 sims)`** on `seed = 91,000,000` (100 paired games, **~83 min**) and compare directly against `rc_xs2_ei2 + MCTS (500 sims)` (1,102,540 ± 9,162) to test whether EI3 compounds with MCTS.
-- [ ] *(If EI3+MCTS beats or matches 1.10M+)* Scale the winning configuration to **300 paired games** on untouched **`seed = 700,000`** (~4.15 hours) against `u230_ei2` `2ply_k5` for final ship confirmation.
-- [ ] Log all ≥ 5-minute runs in [time_estimation.md](../time_estimation.md) and summarize conclusions.
+- [x] Run **Phase 4a `EI3 + MCTS` (500 simulations, 100 paired games, `seed` = 91,000,000)** on both `rc_xs2_ei3` pure ep 12 (79.77 min) and `rc_xs3_ei3` pure ep 11 (101.85 min, 28/28 stress) vs. `rc_xs2_ei2 + MCTS` (1,102,540 ± 9,162).
+- [ ] Run **`rc_m_ei3` pure ep 10 + MCTS (500 simulations)** (~4.2 hours per 100g on M4 Pro) if MCTS compute budget permits — it was the only EI3 student to clearly beat `u230_ei2` at `2ply_k5` with 300/300 (100.00%) `surv130`.
+- [ ] Run final untouched held-out confirmation on **`seed` = 700,000** (300 paired games) once the final ship candidate (likely `rc_m_ei3` vs. `rc_xs2_ei2` / `rc_xs3_ei3` with MCTS and `2ply_k5`) is chosen.
+- [x] Log all ≥ 5-minute runs in [time_estimation.md](../time_estimation.md) and summarize conclusions.
 
 ---
 
 ## 3. Summary Time Budget (M4 Pro MPS, Anchored on Phase 2 & Phase 4 Measured Rates)
 
-| Phase | Step | Single-Point ETA |
+| Phase | Step | Single-Point Estimate |
 |---|---|---:|
-| **Phase 1** | Code + unit tests + 3-reviewer gate + 20g pilot harvest | ~30 min |
-| **Phase 2** | 400g all-MCTS harvest (300 clean ~4.15h + 100 danger ~1.15h) | **~5.3 hours** |
-| **Phase 3** | Distill `rc_xs2_ei3` (~10m) + `rc_m_ei3` (~18m) + 1-ply & 150g `2ply_k5` evals (~12m) | ~40–50 min |
-| **Phase 4a** | Close the loop: `rc_xs2_ei3 + MCTS (500 sims)` 100g paired (`seed = 91M`) | ~83 min |
-| **Phase 4b** | Final untouched confirmation on `seed = 700,000` (300g, after gate) | ~4.15 hours |
+| **Phase 1** | Code + unit tests + 3-reviewer gate + 18-game pilot + `B` = 100 timing slice | ~65 minutes |
+| **Phase 2** | 400-game all-MCTS harvest (300 clean ~4.35 hours + 100 danger ~1.15 hours) | **~5.5 hours** |
+| **Phase 3** | Distill `rc_xs2_ei3` (~10 min) + `rc_xs3_ei3` (~12 min) + `rc_m_ei3` (~18 min) + 1-ply & 150-game `2ply_k5` evaluations (~22 min) | **~62 minutes** *(+18 min if Option 3 MCTS anchor needed)* |
+| **Phase 4a** | Close the loop: `rc_xs2_ei3 + MCTS` (500 simulations), 100 paired games (`seed` = 91,000,000) | ~83 minutes |
+| **Phase 4b** | Final untouched confirmation on `seed` = 700,000 (300 paired games: `EI3 + MCTS` vs. `EI2 + MCTS` & `u230_ei2` `2ply_k5`) | ~4.15 hours per MCTS arm (+1.0 hour `2ply_k5`) |
 
-*(Phase 1 + Phase 2 fits cleanly into a single ~5.8-hour overnight run, or Phase 1 interactively right now followed by Phase 2 overnight.)*
+*(Phase 1 interactively right now takes ~65 minutes; Phase 2 fits cleanly into a single ~5.5-hour overnight run with crash-safe 100-game shards.)*
+
+---
+
+## 4. Quantitative Results & Key Takeaways (2026-12-28)
+
+### 4.1 Phase 3 — 300-Game Fully-Paired `2ply_k5` (`--fp16-trunk`, `seed` = 91,000,000 + 91,010,007)
+
+| Model | Params | Full Mean ± SE | Median | % ≥ 1.1M | Level 18 | Tetris Rate | `surv130` | `surv230` | Paired Δ vs. `u230_ei2` (Full / L18) | Tiered OOD |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---|---|
+| `u230_ei2` (`rc_m`, EI2 baseline) | 1.08M | 1,082,366 ± 6,796 | 1,097,450 | 48.3% | 577,759 | ~67.8% | 99.33% (298/300) | **84.00%** | — | PASS |
+| `rc_xs2_ei3` pure ep 12 | 273k | 1,078,067 ± 5,786 | 1,091,070 | 45.3% | 582,860 | 67.78% | **100.00% (300/300)** | 79.00% | −4,300 ± 8,210 / +5,101 ± 3,559 | FAIL (`sp1`=12.85) |
+| `rc_xs3_ei3` pure ep 11 | 307k | 1,076,975 ± 7,035 | 1,090,570 | 46.3% | 577,426 | 68.09% | 99.33% (298/300) | 74.67% | −5,392 ± 8,589 / −333 ± 4,113 | **PASS (28/28, `sp1`=1.70)** |
+| **`rc_m_ei3` pure ep 10** | **1.08M** | **1,090,217 ± 5,808** | **1,106,480** | **53.0%** | **583,980** | **68.65%** | **100.00% (300/300)** | 79.00% | **+7,851 ± 7,823 (+1.00σ) / +6,221 ± 3,399 (+1.83σ)** | **PASS (27/28, `sp1`=2.55, non-`sp1`=0.25)** |
+
+*(Note: on batch 1 [150 games], `rc_xs2_ei3` `anc_w008` scored 1,068,313 vs. pure ep 12's 1,082,083 [paired −13,770 ± 8,484, z = −1.62; L18 −7,973 ± 4,561].)*
+
+### 4.2 Phase 4a — 100-Game Paired MCTS 500-Sim (`--fp16-trunk`, `seed` = 91,000,000)
+
+| Model | Tiered OOD | Full Mean ± SE | Median | % ≥ 1.1M | Tetris Rate | `surv130` (L18 deaths) | `reach229` / `surv230` | Paired Δ vs. EI2 MCTS |
+|---|---|---:|---:|---:|---:|---:|---:|---|
+| `rc_xs2_ei2` + MCTS | 4/4, 27/28 (`sp1`=2.69) | **1,102,540 ± 9,162** | 1,110,490 | 53.0% | 69.25% | **100.0% (0)** | 91.0% / 80.0% | — *(0/400 L18 deaths incl. Phase 2 300g)* |
+| `rc_xs2_ei3` pure + MCTS | 4/4, 26/28 (`sp1`=12.85) | 1,086,710 ± 15,438 | **1,127,660** | **66.0%** | **69.65%** | 98.0% (2) | 89.0% / 76.0% | −15,830 ± 16,076 (−0.98σ) |
+| `rc_xs3_ei3` pure + MCTS | **4/4, 28/28 (`sp1`=1.70)** | 1,097,532 ± 11,523 | **1,116,880** | **60.0%** | **69.52%** | 99.0% (1) | **93.0% / 84.0%** | −5,008 ± 11,301 (−0.44σ) |
+
+### 4.3 Core Insights & Recommended Next Steps
+
+1. **Capacity matters when distilling 500-sim MCTS back into a pure NN:** Small students (`rc_xs2` 273k, `rc_xs3` 307k) traded off Level 19+ survival against Level 18 aggression and stayed flat overall at 300g `2ply_k5`. Scaling back up to **`rc_m` (1.08M)** with pure all-MCTS labels broke through to a **new all-time `2ply_k5` record of 1,090,217 ± 5,808** (+7.9k over `u230_ei2`, +12–13k over `rc_xs2`/`rc_xs3` EI3, 300/300 `surv130`, 68.65% TRT, 27/28 stress with non-`sp1` worst 0.249).
+2. **Pure EI3 shifts MCTS into a sharper, higher-TRT policy with rare Level 18 topouts:** Across both `rc_xs2_ei3` and `rc_xs3_ei3`, MCTS median jumped **+6.4k to +17.2k**, `% ≥ 1.1M` jumped **+7% to +13%**, Tetris rate hit **69.52–69.65%** (new NN highs), and `rc_xs3_ei3` hit **84.0% `surv230`** — but rare early Level 18 topouts rose from **0/400 (0.00%)** (`rc_xs2_ei2 + MCTS`) to **3/200 (1.50%)** (`g=49` L=39, `g=9` L=114, `g=71` L=80), wiping out the unconditional mean gain.
+3. **Checkpoint-selection lesson:** `distill_2ply.py`'s `best_ema.pt` chooses strictly min `val_regret_mean` (noisy on 21.9k validation decisions). Checking `latest.pt` alongside `best_ema.pt` surfaced both the `rc_m_ei3` ep 10 checkpoint (slashed `L65:sp1` 6.649 → 2.553 and won `2ply_k5` at 1,090.2k) and `rc_xs2_ei3` ep 12 (+5.4k 1-ply over ep 5).
+4. **High-value follow-ups:**
+   - Test **`rc_m_ei3` pure ep 10 + MCTS (500 sims)** (strongest and safest EI3 student: 300/300 `surv130` at `2ply_k5`; ~4.2h per 100g on M4 Pro MPS) and/or harvest **with `rc_m_ei3`** on a deeper danger mix to eliminate the ~1.5% Level 18 topout tail under MCTS.
+   - Compare **`rc_xs3_ei3` `anc_w008`** vs. pure, or tune MCTS search safety (`c_puct` / `prior_temp`) on pure EI3 before committing untouched `seed` = 700,000.
