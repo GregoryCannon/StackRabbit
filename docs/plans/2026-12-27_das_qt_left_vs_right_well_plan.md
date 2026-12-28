@@ -216,5 +216,34 @@ Following the NNB tie, the user approved extending the study to **18-frame React
 ### Phase 2 Checklist
 - [x] Implement `das_qt_rt18` in C++ & Python, pass 3-reviewer code audit & all 4 full test suites.
 - [x] Run Rule-5 400-step timing slice (`slice_rt18_400`, 6.7m) and log measured rate to `time_estimation.md`.
-- [ ] **Stage 4:** Run `l19_100l_dasqt_rt18_rc_s_c0_c9_12k` (12k opt/arm, 135.1m est) and log to `time_estimation.md`.
-- [ ] **Stage 5 (if needed):** Assess convergence at 12k (check `4k / 8k / 12k` curve, well purity ≥ 85%, paired 500g `c9 − c0`) and run +12k continuation if either arm is still climbing steeply.
+- [x] **Stage 4:** Run `l19_100l_dasqt_rt18_rc_s_c0_c9_12k` (12k opt/arm, **135.8m actual** vs. 135.1m est, **+0.5% Merit**) and logged to `time_estimation.md`.
+- [x] **Stage 5:** Single-arm `c9` 18f RT continuation `l19_100l_dasqt_rt18_rc_s_c9_cont24k` (`12k → 24k` opt, **72.0m actual** vs. 70.0m est, **+2.9% Merit**) and logged to `time_estimation.md`.
+
+### Stage 4 Results (`l19_100l_dasqt_rt18_rc_s_c0_c9_12k`, 135.8m actual vs. 135.1m est, +0.5% Merit)
+- **Throughput & Memory:** Sustained `197–227 agg_opt/min` (`35.7k b/s` overall, flat `3.20–4.23 GB` MPS RAM, ~10.4k games/arm).
+- **Dev Progression (200g `seed = 90,000,000`, Online / EMA):**
+  - `init` (0 steps, Day-One NNB weights): `c0` 73.7k / 73.7k (`c0:96%`, LowD 35.3%) vs. `c9` 90.0k / 90.0k (`c9:99%`, LowD 34.7%)
+  - `opt 4,000`: `c0` 381.7k / 394.8k (`75.5%` surv, `c0:100%`, LowD 6.2%) vs. `c9` 383.0k / 374.0k (`71.5%` surv, `c9:100%`, LowD 13.4%)
+  - `opt 8,000`: `c0` 390.0k / **407.1k** (`81.5%` surv, `c0:100%`, LowD 8.6%) vs. `c9` 389.2k / 389.3k (`72.0%` surv, `c9:100%`, LowD 13.3%)
+  - `opt 12,000`: `c0` 394.3k / 402.6k (`74.0%` surv, `c0:100%`, LowD 8.3%) vs. `c9` **395.0k / 403.8k** (`82.5%` surv, `c9:100%`, LowD 12.4%)
+- **Held-Out 500-Game Paired Shootout (`seed = 91,000,000`, 1-ply, zero selection bias `latest.pt` EMA @ `opt 12,000`):**
+
+| Arm | Mean ± SE (Med / Max) | `surv90` / `surv99` / `surv100` | TRT% | Well Purity | LowD% / AvgD | Paired `c9 − c0` |
+|---|---|---:|---:|---:|---:|---:|
+| **`c9` (Right)** | **397,399 ± 3,961** (**417.8k** / 526.8k) | **90.6% / 81.4% / 73.8%** | **62.0%** | **99.80%** (`7483/7498`) | 12.8% / 14.25 | LEADER |
+| **`c0` (Left)** | 394,684 ± 3,893 (410.4k / **540.8k**) | 88.4% / 78.8% / 72.4% | 61.8% | **99.79%** (`7430/7446`) | **8.5% / 14.85** | **−2,715 ± 5,168 (−0.53σ)** |
+
+*(Best-checkpoint shootout also tied: `c9 best_ema@12k` 397,399 ± 3,961 vs. `c0 best_ema@8k` 392,717 ± 3,938 [`surv90/99/100 = 89.4/82.6/76.6%`], paired `c9 − c0 = +4,682 ± 5,168` [`+0.91σ`]. Note: `QT%` and `WC%` telemetry currently report `0.0%` under `das_qt_rt18`.)*
+- **Phase 2 Takeaway:** Just like NNB DAS+QT, **18-frame RT Next-Box DAS+QT shows a dead statistical tie** on general 100-line Level 19 stacking (**397.4k vs. 394.7k**, `+2.7k ± 5.2k`, `+0.53σ`), and both arms gained **+11.6k–12.9k** over their converged NNB warm-starts (`385.8k` / `381.7k`). Combined with `c9`'s huge Level 29 transition advantage, **`c9` (right well) is the clear end-to-end winner for 18f RT L19 → 29+ DAS+QT as well**.
+
+### Stage 5 Results (`l19_100l_dasqt_rt18_rc_s_c9_cont24k`, 72.0m actual vs. 70.0m est, +2.9% Merit)
+- **Throughput & Memory:** Sustained `177–229 opt/min` (`32.8k b/s` overall, flat `3.19–4.22 GB` MPS RAM, ~10.1k additional games).
+- **Dev Progression (200g `seed = 90,000,000`, Online / EMA):**
+  - `init` (12k): `395.0k / 403.8k` (`82.5%` surv, `62%` TRT, LowD 12.4%)
+  - `+4k` (16k): `354.0k / 379.1k` (`73.0%` surv, `60%` TRT, LowD 13.7% — transient restart dip)
+  - `+8k` (20k): `375.7k / 390.2k` (`76.0%` surv, `61%` TRT, LowD 11.7%)
+  - `+12k` (24k): **`399.3k / 404.4k`** (`80.5%` surv, `61%` TRT, LowD **`11.3%`**, 99.3L)
+- **Held-Out 500-Game Evaluation (`seed = 91,000,000`, 1-ply, `latest.pt == best_ema.pt` @ `opt 24,000`):**
+  - **`c9` @ `24k`:** **`398,724 ± 3,655`** (med `415,600`, max **`543,600`**, **`98.0L`**, **`surv90/99/100 = 92.8% / 83.6% / 78.0%`**, `61.4%` TRT, `c9:99.68%` [`7492/7516`], **`LowD = 11.73%`**, `AvgD = 14.44`, `handoff_das_ge15 = 97.9%`).
+  - vs. `c9` @ `12k`: **+1,325 mean**, **+16.8k max**, **+4.2pp `surv100`** (`73.8% → 78.0%`), **+2.2pp `surv90/99`**, and **−1.1pp `LowD`** (`12.8% → 11.73%`).
+- **Takeaway:** `c9` 18f RT `rc_s` 1-ply is now **much safer and cleaner** (`92.8/83.6/78.0%` survival, `98.0L`, `11.7%` LowD, `404.4k` dev EMA / `398.7k` held-out) and effectively saturated for 1-ply `rc_s`. Next major levers for both NNB and 18f RT champions are `rc_m` capacity and/or 2-ply search (`2ply_k5` / `V2_diff` distillation), followed by the full L18 → 29+ pipeline.
