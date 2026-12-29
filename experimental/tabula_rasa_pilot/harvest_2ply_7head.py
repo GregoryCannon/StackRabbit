@@ -1370,10 +1370,21 @@ def validate_teacher_ckpt(ck: dict[str, Any], args: argparse.Namespace, *, seam_
         raise ValueError(f"Teacher checkpoint input_speed={ck_spd!r} != CLI --input-speed={inp_spd!r}")
     if bool(ck.get("use_das_globals", False)) != use_das:
         raise ValueError(f"Teacher checkpoint use_das_globals mismatch for input_speed={inp_spd!r}")
-    exp_gdim = tp.DAS_GLOBAL_DIM if use_das else tp.BASE_GLOBAL_DIM
     got_gdim = int(ck.get("global_dim") or tp.BASE_GLOBAL_DIM)
-    if got_gdim != exp_gdim:
-        raise ValueError(f"Teacher checkpoint global_dim={got_gdim} != expected {exp_gdim}")
+    if use_das:
+        if got_gdim not in (tp.DAS_SCALAR_GLOBAL_DIM, tp.DAS_GLOBAL_DIM):
+            raise ValueError(
+                f"Teacher checkpoint global_dim={got_gdim} != expected {tp.DAS_SCALAR_GLOBAL_DIM} or {tp.DAS_GLOBAL_DIM}"
+            )
+        teacher_das_enc = tp.das_encoding_for_global_dim(got_gdim)
+        if ck.get("das_encoding") is not None and str(ck["das_encoding"]) != teacher_das_enc:
+            raise ValueError(
+                f"Teacher checkpoint das_encoding={ck['das_encoding']!r} inconsistent with global_dim={got_gdim}"
+            )
+    else:
+        if got_gdim != tp.BASE_GLOBAL_DIM:
+            raise ValueError(f"Teacher checkpoint global_dim={got_gdim} != expected {tp.BASE_GLOBAL_DIM}")
+        teacher_das_enc = "none"
     if bool(ck.get("stationary", False)) != is_stat:
         raise ValueError(f"Teacher checkpoint stationary={ck.get('stationary', False)!r} != CLI stationary={is_stat!r}")
     checks = [
@@ -1547,6 +1558,11 @@ def main() -> None:
         value_mode=args.value_mode,
         seam_max_teq=seam_max_teq,
         use_das_globals=use_das,
+        das_encoding=(
+            tp.das_encoding_for_global_dim(int(ck.get("global_dim") or tp.DAS_GLOBAL_DIM))
+            if use_das
+            else "none"
+        ),
         stationary=is_stat,
         hl_v_min=args.hl_v_min,
         hl_v_max=args.hl_v_max,
