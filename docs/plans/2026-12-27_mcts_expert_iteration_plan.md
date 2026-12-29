@@ -126,13 +126,34 @@ Distill from `harvest_u230_mcts_ei3_400g.npz` (`V2_diff`, `--k-pad 6`, `--diff-w
 |---|---|---:|---:|---:|---:|---:|---:|---|
 | `rc_xs2_ei2` + MCTS | 4/4, 27/28 (`sp1`=2.69) | **1,102,540 ± 9,162** | 1,110,490 | 53.0% | 69.25% | **100.0% (0)** | 91.0% / 80.0% | — *(0/400 L18 deaths incl. Phase 2 300g)* |
 | `rc_xs2_ei3` pure + MCTS | 4/4, 26/28 (`sp1`=12.85) | 1,086,710 ± 15,438 | **1,127,660** | **66.0%** | **69.65%** | 98.0% (2) | 89.0% / 76.0% | −15,830 ± 16,076 (−0.98σ) |
+| `rc_xs2_ei3` `anc_w008` + MCTS | 4/4, 27/28 (`sp1`=5.50) | 1,076,231 ± 15,175 | 1,116,510 | 55.0% | 68.86% | 98.0% (2) | — / 78.0% | −26,309 ± 15,507 (−1.70σ) |
 | `rc_xs3_ei3` pure + MCTS | **4/4, 28/28 (`sp1`=1.70)** | 1,097,532 ± 11,523 | **1,116,880** | **60.0%** | **69.52%** | 99.0% (1) | **93.0% / 84.0%** | −5,008 ± 11,301 (−0.44σ) |
 
 ### 4.3 Core Insights & Recommended Next Steps
 
 1. **Capacity matters when distilling 500-sim MCTS back into a pure NN:** Small students (`rc_xs2` 273k, `rc_xs3` 307k) traded off Level 19+ survival against Level 18 aggression and stayed flat overall at 300g `2ply_k5`. Scaling back up to **`rc_m` (1.08M)** with pure all-MCTS labels broke through to a **new all-time `2ply_k5` record of 1,090,217 ± 5,808** (+7.9k over `u230_ei2`, +12–13k over `rc_xs2`/`rc_xs3` EI3, 300/300 `surv130`, 68.65% TRT, 27/28 stress with non-`sp1` worst 0.249).
-2. **Pure EI3 shifts MCTS into a sharper, higher-TRT policy with rare Level 18 topouts:** Across both `rc_xs2_ei3` and `rc_xs3_ei3`, MCTS median jumped **+6.4k to +17.2k**, `% ≥ 1.1M` jumped **+7% to +13%**, Tetris rate hit **69.52–69.65%** (new NN highs), and `rc_xs3_ei3` hit **84.0% `surv230`** — but rare early Level 18 topouts rose from **0/400 (0.00%)** (`rc_xs2_ei2 + MCTS`) to **3/200 (1.50%)** (`g=49` L=39, `g=9` L=114, `g=71` L=80), wiping out the unconditional mean gain.
+2. **Pure EI3 shifts MCTS into a sharper, higher-TRT policy with rare Level 18 topouts:** Across both `rc_xs2_ei3` and `rc_xs3_ei3`, MCTS median jumped **+6.4k to +17.2k**, `% ≥ 1.1M` jumped **+7% to +13%**, Tetris rate hit **69.52–69.65%** (new NN highs), and `rc_xs3_ei3` hit **84.0% `surv230`** — but rare early Level 18 topouts rose from **0/400 (0.00%)** (`rc_xs2_ei2 + MCTS`) to **3/200 (1.50%)** (`g=49` L=39, `g=9` L=114, `g=71` L=80), wiping out the unconditional mean gain. Anchoring `rc_xs2_ei3` (`anc_w008`) improved held-out `dead_cand` calibration (`+0.345 → +0.039`) but died bit-identically on `g=49` and `g=96`, pointing to the Phase 2 harvest rather than the anchor alone.
 3. **Checkpoint-selection lesson:** `distill_2ply.py`'s `best_ema.pt` chooses strictly min `val_regret_mean` (noisy on 21.9k validation decisions). Checking `latest.pt` alongside `best_ema.pt` surfaced both the `rc_m_ei3` ep 10 checkpoint (slashed `L65:sp1` 6.649 → 2.553 and won `2ply_k5` at 1,090.2k) and `rc_xs2_ei3` ep 12 (+5.4k 1-ply over ep 5).
 4. **High-value follow-ups:**
    - Test **`rc_m_ei3` pure ep 10 + MCTS (500 sims)** (strongest and safest EI3 student: 300/300 `surv130` at `2ply_k5`; ~4.2h per 100g on M4 Pro MPS) and/or harvest **with `rc_m_ei3`** on a deeper danger mix to eliminate the ~1.5% Level 18 topout tail under MCTS.
-   - Compare **`rc_xs3_ei3` `anc_w008`** vs. pure, or tune MCTS search safety (`c_puct` / `prior_temp`) on pure EI3 before committing untouched `seed` = 700,000.
+   - Test `L=64` virtual-loss scaling at 1,000–1,500 sims inside a 300 ms/mv live budget, and confirm the official `S=220` champion on untouched `seed` = 700,000.
+
+### 4.4 Official `S=220` Stitched Champion & Killscreen Stitch Results
+
+Adding the zero-training 10 Hz killscreen stitch (`d_10hz_l26_k5_v2diff_w3_e16/best_ema.pt` with `m29_seam` → stationary `d_10hz_l29_k5_v2diff/latest.pt` at `2ply_k5`) delivered a highly consistent **+13.7k to +13.9k** lift at `S=220` across all three tested agents (`seed` = 91,000,000):
+
+| Base Agent | Games | Myopic Mean | `S=230` (Δ) | **`S=220` Full Mean ± SE (Δ, z)** | `S=210` | `S=200` |
+|---|---:|---:|---:|---:|---:|---:|
+| `rc_xs2_ei2` (`2ply_k5`) | 150 | 1,077,771 | +984 ± 134 | **1,091,476 (+13,705 ± 2,775, z=+4.94)** | 1,091,336 (+13,565) | 1,092,912 (+15,142) |
+| `rc_m_ei3` (`2ply_k5`) | 150 | 1,087,997 | +1,280 ± 148 | **1,101,864 ± 9,052 (+13,866 ± 2,731, z=+5.08)** | 1,097,117 (+9,120) | 1,099,544 (+11,546) |
+| **`rc_xs2_ei2` (MCTS 500 sims)** | **100** | **1,102,540** | +1,458 ± 391 | **1,116,245 ± 9,378 (+13,705 ± 4,020, z=+3.41)** | 1,113,320 (+10,780) | **1,118,433 ± 8,926 (+15,892 ± 5,351, z=+2.97)** |
+
+- **Official 10 Hz NNB champion promoted (2026-12-28):** `rc_xs2_ei2` MCTS 500 sims (lines 0–219) → `d_10hz_l26_k5_v2diff_w3_e16/best_ema.pt` (`2ply_k5` + `m29_seam`, lines 220–229) → `d_10hz_l29_k5_v2diff/latest.pt` (stationary `2ply_k5`, lines 230+). `S=220` was chosen over `S=200` because the +2.2k gap sits well inside noise (SE ~4–5k) and `u230` MCTS is stronger overall.
+- **Exact parity verification:** Phase A of the 100-game MCTS stitch run reproduced `1,102,540 ± 9,162` (med 1,110,490, 100/100 alive at line 200, `surv230` 80.0%, TRT 69.25%) to the exact single point. `S=220` raised `surv230` to 84.0% (`L29u` 12,684, L29 TRT 30.2%, med 1,125,960).
+
+### 4.5 Single-Game (`B=1`) Virtual-Loss Batching (`L=64`) & `g=20` Death Autopsy
+
+Implemented intra-tree virtual-loss batching (`cmcts_select_and_expand_vloss_batch` in `chance_mcts.cpp`, restricted to `batch_games=1` live play):
+- **Latency (M4 Pro MPS, `--fp16-trunk`, 500 sims):** `rc_xs2_ei2` sped up **16.2×** (`1,487.7 → 91.8 ms/mv`); `rc_m_ei3` sped up **7.6×** (`1,904.3 → 251.1 ms/mv`).
+- **30-game paired strength check (`rc_xs2_ei2`, `L=64` vs. `L=1`, `seed` = 91,000,000):** `L=64` scored **1,082,661 ± 24,067** (med 1,101,450, `surv230` 86.7% vs. `L=1`'s 76.7%, `surv130` 96.7% [1 L18 death at `g=20`], 94.76 ms/mv, Δ = −17,297 ± 27,211, z = −0.64).
+- **`g=20` death autopsy (`lines=119`, `score=455,620`, `pieces=330`):** Replaying `L=1` on every move of `g=20` showed **327 / 330 exact move agreement (99.1%)**. Only 3 near-exact ties disagreed (max regret +0.0019 at `mv=142`; `mv=89` O-piece regret +0.001; `mv=268` T-piece regret +0.000), and all final 61 moves into topout were 100% identical. A counterfactual branch taking `L=1`'s +0.001 tiebreak at `mv=89` survived past 132 lines (333 / 335 = 99.4% agreement, max regret +0.017) — confirming the death was tiebreak/trajectory variance, not an `L=64` blunder.
