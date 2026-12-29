@@ -57,7 +57,10 @@ All code changes from the Gen-1 closeout are implemented, 3-reviewer audited, an
 
 ## 4. Recommended Starting Roadmap for the New Thread
 
-1. **First decision (pick architecture):** Choose whether Gen-2 starts with **Small (`rc_xs2`, 273k)** (~115k boards/s fp32, ~3× faster iteration, 92 ms/move live `L=64` MCTS) or **Medium (`rc_m`, 1.08M)** (~38k boards/s fp32, higher 1-ply/2-ply ceiling).
+1. **First decision (pick architecture):** Choose which capacity tier Gen-2 starts with:
+   - **Extra-Small (`rc_xs2` — 2 layers, `d_model=64`, `fc_dim=64`, 273k params at 320 bins):** ~115k boards/s fp32 (~3× faster than `rc_m`), 92 ms/move live `L=64` 500-sim MCTS (`--fp16-trunk`). Fastest iteration & highest sim budget, lowest capacity.
+   - **Small (`rc_s` — 3 layers, `d_model=80`, `fc_dim=128`, ~690k params at 320 bins; 492k–525k at 128–160 bins):** **Middle ground** — measured **~2× faster than `rc_m`** on MPS (e.g., 12.6 vs. 26.7 ms/move on L29 `2ply_k5`) while matching `rc_m`'s 1-ply ceiling in DAS+QT L29 runs. Untested so far on unified 0→230, and likely fits comfortably inside a 300 ms live MCTS budget (time a quick slice first).
+   - **Medium (`rc_m` — 4 layers, `d_model=128`, `fc_dim=128`, 1.08M params at 320 bins):** ~38k boards/s fp32; highest 1-ply/2-ply ceiling so far, slowest for runtime MCTS.
 2. **Phase 0 — Design & pilot a clean Gen-2 training recipe (unvalidated hypotheses — design carefully before scaling):**
    - Open question: how to train a clean Gen-2 base model without inheriting the legacy 1-ply depression, mid-horizon TD hump, or HL-Gauss out-of-support shock.
    - Possible directions to discuss and pilot (all **unvalidated** — do not treat as proven recipes):
