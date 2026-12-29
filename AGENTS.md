@@ -126,6 +126,13 @@ rebuilding on disk does not update it. Rebuild and restart `live_game_server`
     (reading the full relevant sections of the originating plan doc, not just opening lines).
   - **Hypothesis vs. verified cause:** State *"Leading hypothesis — running a falsification
     test"* rather than claiming root cause is found before empirically confirming the fix.
+  - **Final-checkpoint-only rule (blanket ban on intermediate checkpoints):** Never evaluate,
+    promote, or splice out intermediate checkpoints from within a training run (e.g., mid-run
+    `ema_opt*.pt` snapshots or `best_ema.pt` selected by noisy intermediate evals). A
+    successful training run must produce a strong model at the **end** of training
+    (`latest.pt` / final EMA). If the final checkpoint regresses below mid-run milestones,
+    treat that as a training/schedule problem to diagnose and fix (LR schedule, run length,
+    data/loss stability) rather than overfitting by cherry-picking an earlier checkpoint.
 - **Same-host time estimates & scoreboard (`docs/time_estimation.md`).**
   Before quoting any ETA or cloud cost, check [docs/time_estimation.md](docs/time_estimation.md)
   and compute from a same-host, same-RAM-mode rate (never extrapolate CCX43 timings to the 16 GB
