@@ -1,6 +1,7 @@
 # MCTS → NN Expert Iteration (EI3) Plan
 
 **Date:** 2026-12-27  
+**Status:** Closed / archived (2026-12-29) — EI3 MCTS-distilled models tabled due to `backup=max` L18 crisis/dead optimism (`rc_xs2_ei2` frozen as legacy 1,116.2k MCTS + `S=220` stitch champion; `rc_m_ei3` frozen as legacy 1,101.9k `2ply_k5` + `S=220` champion). Follow-up online 2-ply investigation archived in [completed_2026-12-29_online_2ply_retrace_plan.md](completed_2026-12-29_online_2ply_retrace_plan.md); clean-slate Gen-2 work handed off to [2026-12-29_gen2_clean_slate_handoff.md](2026-12-29_gen2_clean_slate_handoff.md).  
 **Goal:** Distill our **1,102,540** pure-NN **C++ Batched Expectimax Chance MCTS** teacher (`rc_xs2 --fp16-trunk`, 500 simulations, 100% survival through Level 25) back into pure-NN evaluators (`rc_xs2`, `rc_xs3`, and `rc_m`) using a 100% homogeneous all-MCTS harvest, then close the AlphaZero loop by running MCTS on top of the stronger EI3 student to push further past **1.10M+**.  
 **Predecessor Plan:** [completed_2026-12-27_nn_shrink_and_deep_search_plan.md](completed_2026-12-27_nn_shrink_and_deep_search_plan.md)  
 **Shared Glossary:** [shared_glossary.md](../shared_glossary.md)

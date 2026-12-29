@@ -3,7 +3,7 @@
 **Date:** 2026-12-29  
 **Purpose:** Clean handoff to a fresh thread to build a **Gen-2 10 Hz No-Next-Box (NNB) unified 0 → 230 model from scratch** — leaving behind all MCTS-tainted checkpoints, legacy 1-ply-scale alive anchors, and warm-start workarounds — while carrying forward every bugfix, tool, and hard rule earned during the Gen-1 EI3 and Online 2-Ply campaigns.  
 **Glossary:** Common repo terminology is defined in [shared_glossary.md](../shared_glossary.md).  
-**Key prior docs:** [project_overview.md](../project_overview.md), [mistakes_and_learnings.md](../mistakes_and_learnings.md), [time_estimation.md](../time_estimation.md), [completed_2026-12-29_online_2ply_retrace_plan.md](completed_2026-12-29_online_2ply_retrace_plan.md), [2026-12-27_mcts_expert_iteration_plan.md](2026-12-27_mcts_expert_iteration_plan.md).
+**Key prior docs:** [project_overview.md](../project_overview.md), [mistakes_and_learnings.md](../mistakes_and_learnings.md), [time_estimation.md](../time_estimation.md), [completed_2026-12-29_online_2ply_retrace_plan.md](completed_2026-12-29_online_2ply_retrace_plan.md), [completed_2026-12-27_mcts_expert_iteration_plan.md](completed_2026-12-27_mcts_expert_iteration_plan.md).
 
 ---
 

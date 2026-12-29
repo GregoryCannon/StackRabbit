@@ -5,7 +5,7 @@
 **Wall-clock budget:** **8.0 hours** (480 minutes, ~02:42 → ~10:42 EST, local M4 Pro MPS with `caffeinate -ims`).  
 **Glossary:** Common terminology and abbreviations are defined in [shared_glossary.md](../shared_glossary.md).  
 **Local abbreviations:** **EI** (Expert Iteration: Phase 1–3 rounds denoted EI1, EI2, EI3), **RL** (reinforcement learning), **TD** (temporal-difference), **Teq** (Tetris-equivalent score units).  
-**Key baselines & prior docs:** [project_overview.md](../project_overview.md), [2026-12-27_mcts_expert_iteration_plan.md](2026-12-27_mcts_expert_iteration_plan.md), [2026-12-23_nn_only_rl_plan.md](2026-12-23_nn_only_rl_plan.md), [mistakes_and_learnings.md](../mistakes_and_learnings.md).
+**Key baselines & prior docs:** [project_overview.md](../project_overview.md), [completed_2026-12-27_mcts_expert_iteration_plan.md](completed_2026-12-27_mcts_expert_iteration_plan.md), [2026-12-23_nn_only_rl_plan.md](2026-12-23_nn_only_rl_plan.md), [mistakes_and_learnings.md](../mistakes_and_learnings.md).
 
 ---
 

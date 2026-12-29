@@ -1,7 +1,7 @@
 # 10 Hz NNB 18 → 29: Row+Column Network Shrink & 3-Way Deep-Search Plan
 
 **Date:** 2026-12-27  
-**Status:** Completed — Phase 4 3-way shootout complete; MCTS selected and handed off to [2026-12-27_mcts_expert_iteration_plan.md](2026-12-27_mcts_expert_iteration_plan.md)  
+**Status:** Completed — Phase 4 3-way shootout complete; MCTS selected and handed off to [completed_2026-12-27_mcts_expert_iteration_plan.md](completed_2026-12-27_mcts_expert_iteration_plan.md)  
 **Regime:** Pure neural-network 10 Hz No-Next-Box (NNB) NES Tetris, Level 18 → Level 29 killscreen (lines 0 → 230, zero tablebases)  
 **Target:** Push pure neural-network 10 Hz NNB 18 → 29 past **1,100,000+** average score (rival benchmark recently crossed 1.1M via deeper runtime search)  
 **Shared Terminology:** Common NES Tetris, tablebase, neural network, and evaluation terms are defined in [shared_glossary.md](../shared_glossary.md).  
@@ -201,8 +201,8 @@ Head-to-head paired evaluation of all 3 deep-search engines at matched ~10.2k–
 
 - [x] Run 100-game paired 3-way shootout (`seed = 91,000,000`, games 0–99, actual wall **3.66 hours** = 63.1m + 73.1m + 83.3m vs. 3.9h est — 3/3 Merits!) comparing against paired `u230_ei2` `2ply_k5` (1,068,015 on games 0–99) and `rc_xs2` `2ply_k5` (1,071,996 on games 0–99)
 - [x] Analyze full 23-milestone `.npz` telemetry — **Chance MCTS (`sims = 500, k_root = 12, max, c = 1.0, t = 0.20`)** broke **1,102,540 ± 9,162** (**+30,544 ± 10,138 [+3.01σ]** vs. `rc_xs2` `2ply_k5`, **+34,525 [+1.95σ]** vs. `u230_ei2` `2ply_k5`, **100/100 reach200**, zero deaths before Level 26!)
-- [ ] *(Handed off to [2026-12-27_mcts_expert_iteration_plan.md](2026-12-27_mcts_expert_iteration_plan.md))* Scale the winning engine (**Chance MCTS**) to full 300 paired games on `seed = 91,000,000` (and/or harvest 300 clean MCTS games directly on `seed = 92,000,000`)
-- [ ] *(Handed off to [2026-12-27_mcts_expert_iteration_plan.md](2026-12-27_mcts_expert_iteration_plan.md))* Run final untouched held-out confirmation on `seed = 700,000` (300–500 paired games) against `u230_ei2` `2ply_k5`
+- [ ] *(Handed off to [completed_2026-12-27_mcts_expert_iteration_plan.md](completed_2026-12-27_mcts_expert_iteration_plan.md))* Scale the winning engine (**Chance MCTS**) to full 300 paired games on `seed = 91,000,000` (and/or harvest 300 clean MCTS games directly on `seed = 92,000,000`)
+- [ ] *(Handed off to [completed_2026-12-27_mcts_expert_iteration_plan.md](completed_2026-12-27_mcts_expert_iteration_plan.md))* Run final untouched held-out confirmation on `seed = 700,000` (300–500 paired games) against `u230_ei2` `2ply_k5`
 - [x] Log all ≥ 5-minute Phase 4 100g shootout runs in [time_estimation.md](../time_estimation.md)
 
 #### Phase 4 Results (100-Game Equal-Compute Paired Shootout, `seed = 91,000,000`, Games 0–99)
@@ -219,4 +219,4 @@ Head-to-head paired evaluation of all 3 deep-search engines at matched ~10.2k–
 1. **Chance MCTS decisively wins the equal-compute 3-way shootout:** At virtually identical ~11.3k unique evals/move, `mcts` beats `rc_xs2` `2ply_k5` by **+30,544 (+3.01σ)** (L18 alone **+18,306, z = +3.70**!), beats `49×2` by **+20,223 (+1.64σ)**, and beats `exp3_u` by **+18,329 (+1.53σ)** (L18 **+9,605, z = +1.96**).
 2. **100/100 survival through Level 25 (200 lines):** Zero topouts before Level 26 (`L26: 3, L27: 1, L28: 16`, with 11/20 topouts at L229 aggressive burns), lifting `seg_130_200` to **329,731** (+9.4k over `exp3_u`).
 3. **Why adaptive MCTS crushed uniform 3-ply:** Adaptive PUCT with `max` backup digs 4–7+ plies deep along contested stacking and survival lines instead of spending uniform 3-ply compute on every dominated branch.
-4. **Batched vs. single-game latency (`B = 1`):** While batched `B = 100` Chance MCTS runs at 84.35 ms/move (134.5k uniq b/s), sequential 1-leaf-per-iteration `B = 1` on M4 Pro measures **1,904 ms/move** on MPS (`--fp16-trunk`, ~3.8 ms dispatch overhead × 501 calls) and **1,567 ms/move** on CPU (`fp32`). Real-time `B = 1` MCTS requires multi-leaf batching with virtual loss (or distilling MCTS back into a fast 1-ply/2-ply NN, pursued next in [2026-12-27_mcts_expert_iteration_plan.md](2026-12-27_mcts_expert_iteration_plan.md)).
+4. **Batched vs. single-game latency (`B = 1`):** While batched `B = 100` Chance MCTS runs at 84.35 ms/move (134.5k uniq b/s), sequential 1-leaf-per-iteration `B = 1` on M4 Pro measures **1,904 ms/move** on MPS (`--fp16-trunk`, ~3.8 ms dispatch overhead × 501 calls) and **1,567 ms/move** on CPU (`fp32`). Real-time `B = 1` MCTS requires multi-leaf batching with virtual loss (or distilling MCTS back into a fast 1-ply/2-ply NN, pursued next in [completed_2026-12-27_mcts_expert_iteration_plan.md](completed_2026-12-27_mcts_expert_iteration_plan.md)).

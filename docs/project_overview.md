@@ -7,7 +7,7 @@ Common terminology and abbreviations are defined in [shared_glossary.md](shared_
 **Active & Key Source Documents:**
 - [2026-12-29_gen2_clean_slate_handoff.md](plans/2026-12-29_gen2_clean_slate_handoff.md) — Gen-2 clean-slate 10 Hz NNB training handoff (fresh thread starting point)
 - [completed_2026-12-29_online_2ply_retrace_plan.md](plans/completed_2026-12-29_online_2ply_retrace_plan.md) — Online `2ply_k5` Retrace(λ) + `V2_diff` + anchor RL pilot (closed with full root-cause diagnosis)
-- [2026-12-27_mcts_expert_iteration_plan.md](plans/2026-12-27_mcts_expert_iteration_plan.md) — MCTS → NN expert iteration (EI3), killscreen stitch, and single-game virtual-loss batching (`L=64`)
+- [completed_2026-12-27_mcts_expert_iteration_plan.md](plans/completed_2026-12-27_mcts_expert_iteration_plan.md) — MCTS → NN expert iteration (EI3), killscreen stitch, and single-game virtual-loss batching (`L=64`, archived)
 - [2026-12-24_nn_only_l18_plan.md](plans/2026-12-24_nn_only_l18_plan.md) — Unified 0 → 230 NN-only RL (EI1 & EI2) for 10 Hz NNB
 - [2026-12-23_nn_only_rl_plan.md](plans/2026-12-23_nn_only_rl_plan.md) — Zero-tablebase dual row+column Transformer RL foundation (`rc_m`, `V2_diff`)
 - [2026-12-22_10hz_18f_rt_improvement_plan.md](plans/2026-12-22_10hz_18f_rt_improvement_plan.md) — 18-frame Real-Time NB improvement plan (Phase 0 & 1A complete; Phase 2 Closed-MDP next)
