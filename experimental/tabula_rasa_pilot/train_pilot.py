@@ -2100,6 +2100,7 @@ class SeamPayoutEvaluator:
         self.max_batch = int(max_batch)
         self.use_bf16 = bool(use_bf16)
 
+        self.nested_seam_max_teq = float(ck.get("seam_max_teq") or 0.0)
         self.model = build_tabula_rasa_model(
             self.model_size,
             self.max_lines,
@@ -2108,11 +2109,12 @@ class SeamPayoutEvaluator:
             fixed_level=self.fixed_level,
             base_lines=self.base_lines,
             value_mode=self.value_mode,
+            seam_max_teq=self.nested_seam_max_teq,
             stationary=self.stationary,
             hl_v_min=hl_v_min,
             hl_v_max=hl_v_max,
             use_das_globals=self.use_das_globals,
-            das_encoding=(self.das_encoding if self.use_das_globals else "legacy4"),
+            das_encoding=self.das_encoding,
         ).to(device)
         skey = "ema_state_dict" if "ema_state_dict" in ck else "state_dict"
         if skey not in ck:
