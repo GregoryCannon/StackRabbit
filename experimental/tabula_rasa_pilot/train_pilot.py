@@ -2416,6 +2416,111 @@ class ReplayBuffer:
         return self.rows[idx], self.piece[idx], self.lines[idx], self.level[idx], self.target[idx]
 
 
+class SibDiffReplayBuffer:
+    """Rolling ring buffer storing packed top-K sibling tuples for online V2_diff training."""
+
+    def __init__(self, capacity: int, k_pad: int, *, store_das: bool = False) -> None:
+        if capacity <= 0 or k_pad < 2:
+            raise ValueError(f"Invalid SibDiffReplayBuffer(capacity={capacity}, k_pad={k_pad})")
+        self.capacity = int(capacity)
+        self.k_pad = int(k_pad)
+        self.store_das = bool(store_das)
+        self.rows = np.empty((self.capacity, self.k_pad, BOARD_ROWS), dtype=np.uint16)
+        self.lines = np.empty((self.capacity, self.k_pad), dtype=np.int32)
+        self.level = np.empty((self.capacity, self.k_pad), dtype=np.int32)
+        self.das: np.ndarray | None = (
+            np.empty((self.capacity, self.k_pad), dtype=np.uint8) if self.store_das else None
+        )
+        self.q2 = np.empty((self.capacity, self.k_pad), dtype=np.float32)
+        self.imm = np.empty((self.capacity, self.k_pad), dtype=np.float32)
+        self.term = np.empty((self.capacity, self.k_pad), dtype=np.float32)
+        self.seam_payout = np.empty((self.capacity, self.k_pad), dtype=np.float32)
+        self.dead_tie = np.empty((self.capacity, self.k_pad), dtype=np.float32)
+        self.valid_mask = np.empty((self.capacity, self.k_pad), dtype=np.float32)
+        self.best_j = np.empty(self.capacity, dtype=np.int64)
+        self.prev_piece = np.empty(self.capacity, dtype=np.uint8)
+        self.size = 0
+        self.cursor = 0
+        self.total_added = 0
+
+    def add_batch(self, pack: dict[str, np.ndarray]) -> int:
+        if not pack:
+            return 0
+        n = int(pack["best_j"].shape[0])
+        if n == 0:
+            return 0
+        if self.store_das and "das" not in pack:
+            raise ValueError("SibDiffReplayBuffer(store_das=True) requires 'das' in pack")
+        if (not self.store_das) and ("das" in pack):
+            raise ValueError("SibDiffReplayBuffer(store_das=False) cannot accept 'das' in pack")
+        if pack["rows"].shape != (n, self.k_pad, BOARD_ROWS):
+            raise ValueError(f"SibDiffReplayBuffer pack rows shape {pack['rows'].shape} != ({n}, {self.k_pad}, {BOARD_ROWS})")
+        for key in ("lines", "level"):
+            if key not in pack or pack[key].shape != (n, self.k_pad):
+                raise ValueError(f"SibDiffReplayBuffer pack {key!r} invalid shape")
+        for key in ("q2", "imm", "term", "seam_payout", "dead_tie", "valid_mask"):
+            if key not in pack or pack[key].shape != (n, self.k_pad):
+                raise ValueError(f"SibDiffReplayBuffer pack {key!r} invalid shape")
+            if not np.all(np.isfinite(pack[key])):
+                raise RuntimeError(f"Refusing to insert non-finite {key!r} into SibDiffReplayBuffer")
+        if pack["best_j"].shape != (n,) or pack["prev_piece"].shape != (n,):
+            raise ValueError("SibDiffReplayBuffer pack best_j/prev_piece invalid shape")
+        if self.das is not None:
+            das_arr = checked_int_array(pack["das"], np.uint8, "sib_replay.das")
+            if das_arr.shape != (n, self.k_pad) or int(das_arr.max()) > DAS_MAX_CHARGE:
+                raise ValueError("SibDiffReplayBuffer pack 'das' shape/value out of range")
+        if int(pack["best_j"].min()) < 0 or int(pack["best_j"].max()) >= self.k_pad:
+            raise ValueError("SibDiffReplayBuffer best_j out of range")
+        if int(pack["prev_piece"].min()) < 0 or int(pack["prev_piece"].max()) >= NUM_PIECES:
+            raise ValueError("SibDiffReplayBuffer prev_piece out of range")
+
+        sl = slice(-self.capacity, None) if n > self.capacity else slice(None)
+        m = min(n, self.capacity)
+        first = min(m, self.capacity - self.cursor)
+        rem = m - first
+
+        arr_names = [
+            "rows", "lines", "level", "q2", "imm", "term",
+            "seam_payout", "dead_tie", "valid_mask", "best_j", "prev_piece",
+        ]
+        if self.das is not None:
+            arr_names.append("das")
+        for name in arr_names:
+            src = pack[name][sl]
+            dst = getattr(self, name)
+            dst[self.cursor : self.cursor + first] = src[:first]
+            if rem > 0:
+                dst[:rem] = src[first:]
+
+        self.cursor = (self.cursor + m) % self.capacity
+        self.size = min(self.capacity, self.size + m)
+        self.total_added += m
+        return m
+
+    def clear(self) -> None:
+        self.size = 0
+        self.cursor = 0
+
+    def sample(self, batch_dec: int, rng: np.random.Generator) -> dict[str, np.ndarray]:
+        idx = rng.integers(0, self.size, size=batch_dec)
+        out = {
+            "rows": self.rows[idx],
+            "lines": self.lines[idx],
+            "level": self.level[idx],
+            "q2": self.q2[idx],
+            "imm": self.imm[idx],
+            "term": self.term[idx],
+            "seam_payout": self.seam_payout[idx],
+            "dead_tie": self.dead_tie[idx],
+            "valid_mask": self.valid_mask[idx],
+            "best_j": self.best_j[idx],
+            "prev_piece": self.prev_piece[idx],
+        }
+        if self.das is not None:
+            out["das"] = self.das[idx]
+        return out
+
+
 def compute_td_lambda_targets(
     rewards_teq: np.ndarray,
     v_ema: np.ndarray,
@@ -2675,6 +2780,89 @@ def compute_candidate_q_values(
     return q_vals, eval_count
 
 
+def _pack_triggered_siblings(
+    env: CppBatchEnv,
+    triggered_games: list[tuple[int, int, int, np.ndarray]],
+    q_out: np.ndarray,
+    k_pad: int,
+    inv_unit: np.float32,
+    has_seam: bool,
+) -> dict[str, np.ndarray]:
+    """Packs top-K search siblings per triggered decision into (M, k_pad) V2_diff training arrays."""
+    m = len(triggered_games)
+    rows = np.empty((m, k_pad, BOARD_ROWS), dtype=np.uint16)
+    lines = np.empty((m, k_pad), dtype=np.int32)
+    level = np.empty((m, k_pad), dtype=np.int32)
+    das = np.empty((m, k_pad), dtype=np.uint8) if env.use_das else None
+    q2 = np.empty((m, k_pad), dtype=np.float32)
+    imm = np.empty((m, k_pad), dtype=np.float32)
+    term = np.zeros((m, k_pad), dtype=np.float32)
+    seam_payout = np.zeros((m, k_pad), dtype=np.float32)
+    dead_tie = np.zeros((m, k_pad), dtype=np.float32)
+    valid_mask = np.zeros((m, k_pad), dtype=np.float32)
+    best_j = np.empty(m, dtype=np.int64)
+    prev_piece = np.empty(m, dtype=np.uint8)
+
+    env_rows = env.rows
+    env_lines = env.lines
+    env_level = env.level
+    env_reward = env.reward
+    env_term = env.terminal
+    env_hit = env.hit_line_cap
+    env_piece = env.piece
+    env_das = env.das if env.use_das else None
+
+    for i, (_g, s, _e, top_idx) in enumerate(triggered_games):
+        k = int(top_idx.size)
+        if k > k_pad:
+            raise ValueError(f"_pack_triggered_siblings k={k} > k_pad={k_pad}")
+        cands = s + top_idx
+        q_sl = q_out[cands]
+        bj = int(np.argmax(q_sl))
+        best_j[i] = bj
+        prev_piece[i] = env_piece[cands[0]]
+
+        # Fill 0..k-1 with the actual top siblings, and pad k..k_pad-1 with the best sibling
+        # (real-board padding matching distill_2ply so BatchNorm stats never see dummy zeros).
+        pad_cands = np.empty(k_pad, dtype=np.int32)
+        pad_cands[:k] = cands
+        if k < k_pad:
+            pad_cands[k:] = cands[bj]
+
+        rows[i] = env_rows[pad_cands]
+        lines[i] = env_lines[pad_cands]
+        level[i] = env_level[pad_cands]
+        if das is not None and env_das is not None:
+            das[i] = env_das[pad_cands]
+        q2[i] = q_out[pad_cands]
+        imm_row = env_reward[pad_cands] * inv_unit
+        imm[i] = imm_row
+        term_row = env_term[pad_cands] != 0
+        hit_row = env_hit[pad_cands] != 0
+        term[i] = term_row.astype(np.float32)
+        if has_seam:
+            seam_payout[i] = np.where(hit_row, q2[i] - imm_row, np.float32(0.0))
+        dead_tie[i] = np.where(term_row & (~hit_row), np.float32(DEAD_SPAWN_TIEBREAK), np.float32(0.0))
+        valid_mask[i, :k] = 1.0
+
+    out: dict[str, np.ndarray] = {
+        "rows": rows,
+        "lines": lines,
+        "level": level,
+        "q2": q2,
+        "imm": imm,
+        "term": term,
+        "seam_payout": seam_payout,
+        "dead_tie": dead_tie,
+        "valid_mask": valid_mask,
+        "best_j": best_j,
+        "prev_piece": prev_piece,
+    }
+    if das is not None:
+        out["das"] = das
+    return out
+
+
 def compute_search_q_values(
     env: CppBatchEnv,
     total: int,
@@ -2699,11 +2887,20 @@ def compute_search_q_values(
     seam_eval: SeamPayoutEvaluator | None = None,
     rem_horizon: int | None = None,
     stationary: bool = False,
+    sib_out: dict[str, np.ndarray] | None = None,
 ) -> tuple[np.ndarray, int, int, int]:
     """Computes candidate Q values under 1ply, selective_2ply, or full_2ply expectimax.
 
+    When sib_out is provided, clears it first and populates packed (M, ply2_top_k) sibling arrays
+    matching distill_2ply's V2_diff schema for any triggered decision (empty if none triggered).
     Returns (q_vals, n_boards_evaluated, n_triggered_games, n_active_games).
     """
+    if sib_out is not None:
+        sib_out.clear()
+        if search_mode == "1ply":
+            raise ValueError("sib_out requires search_mode != '1ply'")
+        if value_mode != "next_piece":
+            raise ValueError(f"sib_out requires value_mode='next_piece', got {value_mode!r}")
     if search_mode not in VALID_SEARCH_MODES:
         raise ValueError(f"Unsupported search_mode={search_mode!r} (expected one of {VALID_SEARCH_MODES})")
     if search_mode != "1ply" and int(ply2_top_k) < 2:
@@ -2886,6 +3083,19 @@ def compute_search_q_values(
             r1_teq = env.reward[cgidx] * inv_unit
             q2_exp = env.reduce_2ply(prev_p, r1_teq, slot_off, q2_leaf)
             q_out[cgidx] = q2_exp
+
+    if sib_out is not None and triggered_games:
+        sib_out.clear()
+        sib_out.update(
+            _pack_triggered_siblings(
+                env,
+                triggered_games,
+                q_out,
+                max(2, k_limit),
+                inv_unit,
+                has_seam=(seam_eval is not None),
+            )
+        )
 
     return q_out, n_eval1 + n_eval2, n_triggered, n_active
 
@@ -3335,6 +3545,93 @@ def make_temp_schedule(num_games: int, temp_profile: str) -> np.ndarray:
     raise ValueError(f"Unknown temp_profile={temp_profile!r}")
 
 
+def _unpack_replay_batch(
+    batch: ReplayBatch, use_das_globals: bool, caller: str
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray | None]:
+    if len(batch) == 6:
+        if not use_das_globals:
+            raise ValueError(f"{caller} received 6-tuple (with das) for non-DAS model")
+        return batch  # type: ignore[return-value]
+    if len(batch) == 5:
+        if use_das_globals:
+            raise ValueError(f"{caller} requires 6-tuple (with das) for DAS model")
+        rows_b, piece_b, lines_b, level_b, target_b = batch
+        return rows_b, piece_b, lines_b, level_b, target_b, None
+    raise ValueError(f"{caller} expected 5- or 6-tuple batch, got len={len(batch)}")
+
+
+def _forward_train_logits(
+    model: ConvRowTransformer, inp: dict[str, torch.Tensor], device: torch.device, use_bf16: bool
+) -> torch.Tensor:
+    if use_bf16 and device.type == "mps":
+        with torch.autocast("mps", dtype=torch.bfloat16):
+            feat = model._encode_features(inp)
+        return model.head.forward_logits(feat.float())
+    return model.head.forward_logits(model._encode_features(inp))
+
+
+def compute_retrace_ce_loss(
+    logits: torch.Tensor, head: HlGaussNnbHead, piece_t: torch.Tensor, target_t: torch.Tensor
+) -> torch.Tensor:
+    """Computes HL-Gauss cross-entropy loss on the active piece head per sample."""
+    idx_p = piece_t.view(-1, 1, 1).expand(-1, 1, logits.shape[-1])
+    sel_logits = logits.gather(1, idx_p).squeeze(1)
+    target_probs = head.target_probs(target_t)
+    return -(target_probs * F.log_softmax(sel_logits, dim=-1)).sum(dim=-1).mean()
+
+
+def compute_v2diff_loss(
+    sib_probs: torch.Tensor,
+    head: HlGaussNnbHead,
+    nes_prob_t: torch.Tensor,
+    prev_piece_t: torch.Tensor,
+    imm_t: torch.Tensor,
+    term_t: torch.Tensor,
+    seam_t: torch.Tensor,
+    dead_tie_t: torch.Tensor,
+    q2_t: torch.Tensor,
+    valid_m: torch.Tensor,
+    best_j_t: torch.Tensor,
+    diff_delta: float,
+    has_pair_t: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Direct Sibling-Difference Huber loss normalized by delta over valid non-best sibling pairs."""
+    if diff_delta <= 0.0:
+        raise ValueError(f"diff_delta must be > 0, got {diff_delta}")
+    dec_bs, k_pad = valid_m.shape
+    v_max_f = float(head.v_max)
+    exp_v7 = (sib_probs * head.centers).sum(dim=-1).clamp(0.0, v_max_f).view(dec_bs, k_pad, NUM_PIECES)
+    nes_p = nes_prob_t.index_select(0, prev_piece_t).unsqueeze(1)
+    v_exp = (exp_v7 * nes_p).sum(dim=-1)
+
+    q_pred = imm_t + (1.0 - term_t) * v_exp + seam_t + dead_tie_t
+    dq_pred = q_pred - q_pred.gather(1, best_j_t.unsqueeze(1))
+    dq_true = q2_t - q2_t.gather(1, best_j_t.unsqueeze(1))
+
+    not_best = torch.ones_like(valid_m)
+    not_best.scatter_(1, best_j_t.unsqueeze(1), 0.0)
+    pair_mask = valid_m * not_best
+    if has_pair_t is not None:
+        pair_mask = pair_mask * has_pair_t.unsqueeze(1)
+    huber_raw = F.huber_loss(dq_pred, dq_true, reduction="none", delta=diff_delta) / diff_delta
+    return (huber_raw * pair_mask).sum() / pair_mask.sum().clamp(min=1.0)
+
+
+def compute_masked_anchor_ce_loss(
+    logits_anc: torch.Tensor,
+    head: HlGaussNnbHead,
+    anc_v7_t: torch.Tensor,
+    anc_mask_t: torch.Tensor,
+) -> torch.Tensor:
+    """Masked 7-head HL-Gauss cross-entropy loss over OOD anchor boards."""
+    b_anc, _, num_bins = logits_anc.shape
+    v_max_f = float(head.v_max)
+    log_p_anc = F.log_softmax(logits_anc, dim=-1)
+    tp_anc = head.target_probs(anc_v7_t.clamp(0.0, v_max_f).reshape(-1)).view(b_anc, NUM_PIECES, num_bins)
+    ce_anc = -(tp_anc * log_p_anc).sum(dim=-1)
+    return (ce_anc * anc_mask_t).sum() / anc_mask_t.sum().clamp(min=1.0)
+
+
 def train_step(
     model: ConvRowTransformer,
     fe: BoardFeatureExtractor,
@@ -3348,56 +3645,24 @@ def train_step(
     rem_horizon: int | None = None,
     stationary: bool = False,
 ) -> float:
+    if grad_clip < 0.0:
+        raise ValueError(f"grad_clip must be >= 0, got {grad_clip}")
     das_enc = das_encoding_for_global_dim(int(getattr(model, "global_dim", BASE_GLOBAL_DIM)))
-    use_das_globals = das_enc != "none"
-    if len(batch) == 6:
-        if not use_das_globals:
-            raise ValueError(
-                f"train_step received 6-tuple (with das) for non-DAS model (global_dim={getattr(model, 'global_dim', 6)})"
-            )
-        rows_b, piece_b, lines_b, level_b, target_b, das_b = batch
-    elif len(batch) == 5:
-        if use_das_globals:
-            raise ValueError(
-                f"train_step received 5-tuple (without das) for DAS model (global_dim={getattr(model, 'global_dim', DAS_SCALAR_GLOBAL_DIM)})"
-            )
-        rows_b, piece_b, lines_b, level_b, target_b = batch
-        das_b = None
-    else:
-        raise ValueError(f"train_step expected 5- or 6-tuple batch, got len={len(batch)}")
+    use_das = das_enc != "none"
+    rows_b, piece_b, lines_b, level_b, target_b, das_b = _unpack_replay_batch(batch, use_das, "train_step")
+
     model.train()
     inp = build_raw_inputs(
-        fe,
-        rows_b,
-        lines_b,
-        level_b,
-        max_lines,
-        device,
-        rem_horizon=rem_horizon,
-        stationary=stationary,
-        das_u8=das_b,
-        use_das_globals=use_das_globals,
-        das_encoding=das_enc,
+        fe, rows_b, lines_b, level_b, max_lines, device,
+        rem_horizon=rem_horizon, stationary=stationary, das_u8=das_b,
+        use_das_globals=use_das, das_encoding=das_enc,
     )
     p_t = torch.from_numpy(piece_b).to(device=device, dtype=torch.long)
     t_t = torch.from_numpy(target_b).to(device=device, dtype=torch.float32)
 
     optimizer.zero_grad(set_to_none=True)
-    if use_bf16 and device.type == "mps":
-        with torch.autocast("mps", dtype=torch.bfloat16):
-            feat = model._encode_features(inp)
-        logits = model.head.forward_logits(feat.float())
-    else:
-        feat = model._encode_features(inp)
-        logits = model.head.forward_logits(feat)
-
-    # Gather the 1 active head per sample (prevPiece or nextPiece depending on value_mode): (B, K)
-    idx_p = p_t.view(-1, 1, 1).expand(-1, 1, logits.shape[-1])
-    sel_logits = logits.gather(1, idx_p).squeeze(1)
-    target_probs = model.head.target_probs(t_t)
-    log_probs = F.log_softmax(sel_logits, dim=-1)
-    loss = -(target_probs * log_probs).sum(dim=-1).mean()
-
+    logits = _forward_train_logits(model, inp, device, use_bf16)
+    loss = compute_retrace_ce_loss(logits, model.head, p_t, t_t)
     loss.backward()
     if grad_clip > 0.0:
         torch.nn.utils.clip_grad_norm_(model.parameters(), grad_clip)
@@ -3406,6 +3671,150 @@ def train_step(
     if not math.isfinite(loss_val):
         raise RuntimeError(f"Non-finite training loss detected: {loss_val}")
     return loss_val
+
+
+def train_step_v2diff(
+    model: ConvRowTransformer,
+    fe: BoardFeatureExtractor,
+    optimizer: torch.optim.Optimizer,
+    retrace_batch: ReplayBatch,
+    max_lines: int,
+    device: torch.device,
+    use_bf16: bool,
+    grad_clip: float,
+    *,
+    sib_batch: dict[str, np.ndarray] | None = None,
+    diff_weight: float = 0.0,
+    diff_delta: float = 0.05,
+    anchor_batch: dict[str, np.ndarray] | None = None,
+    anchor_weight: float = 0.0,
+    rem_horizon: int | None = None,
+    stationary: bool = False,
+) -> tuple[float, float, float, float]:
+    """Single-forward optimizer step: Retrace(lambda) CE + optional V2_diff + optional OOD anchor.
+
+    Expected sib_batch keys: rows (M,K,20), lines/level/q2/imm/term/seam_payout/dead_tie/valid_mask
+    (M,K), best_j/prev_piece (M,), plus das (M,K) for DAS models. Expected anchor_batch keys: rows
+    (A,20), lines/level (A,), v7/mask (A,7), plus das (A,) for DAS models.
+    Returns (total_loss, retrace_loss, diff_loss, anchor_loss).
+    """
+    if grad_clip < 0.0 or diff_weight < 0.0 or anchor_weight < 0.0 or diff_delta <= 0.0:
+        raise ValueError(
+            f"Invalid train_step_v2diff weights/params: grad_clip={grad_clip}, "
+            f"diff_weight={diff_weight}, anchor_weight={anchor_weight}, diff_delta={diff_delta}"
+        )
+    if (diff_weight > 0.0) != (sib_batch is not None):
+        raise ValueError("sib_batch must be provided iff diff_weight > 0")
+    if (anchor_weight > 0.0) != (anchor_batch is not None):
+        raise ValueError("anchor_batch must be provided iff anchor_weight > 0")
+
+    das_enc = das_encoding_for_global_dim(int(getattr(model, "global_dim", BASE_GLOBAL_DIM)))
+    use_das = das_enc != "none"
+    ret_rows, ret_piece, ret_lines, ret_level, ret_target, ret_das = _unpack_replay_batch(
+        retrace_batch, use_das, "train_step_v2diff"
+    )
+    use_diff = sib_batch is not None and diff_weight > 0.0
+    use_anchor = anchor_batch is not None and anchor_weight > 0.0
+    ret_bs = int(ret_target.shape[0])
+
+    rows_parts: list[np.ndarray] = [ret_rows]
+    lines_parts: list[np.ndarray] = [ret_lines]
+    level_parts: list[np.ndarray] = [ret_level]
+    das_parts: list[np.ndarray] = [ret_das] if (use_das and ret_das is not None) else []
+
+    n_dk = 0
+    dec_bs = 0
+    k_pad = 0
+    if use_diff:
+        assert sib_batch is not None
+        if int(getattr(model.head, "num_pieces", 0)) != NUM_PIECES:
+            raise ValueError("train_step_v2diff V2_diff loss requires 7-head next_piece model")
+        dec_bs, k_pad = int(sib_batch["rows"].shape[0]), int(sib_batch["rows"].shape[1])
+        n_dk = dec_bs * k_pad
+        rows_parts.append(sib_batch["rows"].reshape(n_dk, BOARD_ROWS))
+        lines_parts.append(sib_batch["lines"].reshape(n_dk))
+        level_parts.append(sib_batch["level"].reshape(n_dk))
+        if use_das:
+            if "das" not in sib_batch:
+                raise ValueError("train_step_v2diff requires 'das' in sib_batch for DAS model")
+            das_parts.append(sib_batch["das"].reshape(n_dk))
+
+    if use_anchor:
+        assert anchor_batch is not None
+        rows_parts.append(anchor_batch["rows"])
+        lines_parts.append(anchor_batch["lines"])
+        level_parts.append(anchor_batch["level"])
+        if use_das:
+            if "das" not in anchor_batch:
+                raise ValueError("train_step_v2diff requires 'das' in anchor_batch for DAS model")
+            das_parts.append(anchor_batch["das"])
+
+    in_rows = rows_parts[0] if len(rows_parts) == 1 else np.concatenate(rows_parts, axis=0)
+    in_lines = lines_parts[0] if len(lines_parts) == 1 else np.concatenate(lines_parts, axis=0)
+    in_level = level_parts[0] if len(level_parts) == 1 else np.concatenate(level_parts, axis=0)
+    in_das = (das_parts[0] if len(das_parts) == 1 else np.concatenate(das_parts, axis=0)) if use_das else None
+
+    model.train()
+    inp = build_raw_inputs(
+        fe, in_rows, in_lines, in_level, max_lines, device,
+        rem_horizon=rem_horizon, stationary=stationary, das_u8=in_das,
+        use_das_globals=use_das, das_encoding=das_enc,
+    )
+    p_ret = torch.from_numpy(ret_piece).to(device=device, dtype=torch.long)
+    t_ret = torch.from_numpy(ret_target).to(device=device, dtype=torch.float32)
+
+    optimizer.zero_grad(set_to_none=True)
+    logits = _forward_train_logits(model, inp, device, use_bf16)
+
+    loss_ret = compute_retrace_ce_loss(logits[:ret_bs], model.head, p_ret, t_ret)
+    loss = loss_ret
+
+    loss_diff_t = torch.zeros((), device=device)
+    if use_diff:
+        assert sib_batch is not None
+        sib_probs = F.softmax(logits[ret_bs : ret_bs + n_dk], dim=-1)
+        has_pair_t = (
+            torch.from_numpy((sib_batch["valid_mask"].sum(axis=1) >= 2.0).astype(np.float32)).to(device=device)
+        )
+        loss_diff_t = compute_v2diff_loss(
+            sib_probs,
+            model.head,
+            get_nes_transition_tensor(device),
+            torch.from_numpy(sib_batch["prev_piece"]).to(device=device, dtype=torch.long),
+            torch.from_numpy(sib_batch["imm"]).to(device=device, dtype=torch.float32),
+            torch.from_numpy(sib_batch["term"]).to(device=device, dtype=torch.float32),
+            torch.from_numpy(sib_batch["seam_payout"]).to(device=device, dtype=torch.float32),
+            torch.from_numpy(sib_batch["dead_tie"]).to(device=device, dtype=torch.float32),
+            torch.from_numpy(sib_batch["q2"]).to(device=device, dtype=torch.float32),
+            torch.from_numpy(sib_batch["valid_mask"]).to(device=device, dtype=torch.float32),
+            torch.from_numpy(sib_batch["best_j"]).to(device=device, dtype=torch.long),
+            diff_delta,
+            has_pair_t=has_pair_t,
+        )
+        loss = loss + float(diff_weight) * loss_diff_t
+
+    loss_anc_t = torch.zeros((), device=device)
+    if use_anchor:
+        assert anchor_batch is not None
+        loss_anc_t = compute_masked_anchor_ce_loss(
+            logits[ret_bs + n_dk :],
+            model.head,
+            torch.from_numpy(anchor_batch["v7"]).to(device=device, dtype=torch.float32),
+            torch.from_numpy(anchor_batch["mask"]).to(device=device, dtype=torch.float32),
+        )
+        loss = loss + float(anchor_weight) * loss_anc_t
+
+    loss.backward()
+    if grad_clip > 0.0:
+        torch.nn.utils.clip_grad_norm_(model.parameters(), grad_clip)
+    optimizer.step()
+
+    loss_val, ret_val, diff_val, anc_val = [
+        float(x) for x in torch.stack([loss, loss_ret, loss_diff_t, loss_anc_t]).detach().tolist()
+    ]
+    if not (math.isfinite(loss_val) and math.isfinite(ret_val) and math.isfinite(diff_val) and math.isfinite(anc_val)):
+        raise RuntimeError(f"Non-finite training loss detected: tot={loss_val} ret={ret_val} diff={diff_val} anc={anc_val}")
+    return loss_val, ret_val, diff_val, anc_val
 
 
 def validate_args(args: argparse.Namespace) -> None:

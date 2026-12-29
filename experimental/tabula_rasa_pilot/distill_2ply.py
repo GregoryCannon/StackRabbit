@@ -669,11 +669,14 @@ def validate_anchor_meta(
         n_ro_tot = max(1, int(anc_meta.get("total_rollouts_completed", 0) or 0))
         max_batches = max(256, (n_ro_tot // 64) + 1)
         for s in anc_seeds:
-            if args.eval_seed == s:
-                raise ValueError(f"--eval-seed={args.eval_seed} collides with anchor seed {s}")
-            diff_b = args.eval_seed - (s + 1_000_003)
-            if diff_b >= 0 and (diff_b % 10007 == 0) and (diff_b // 10007) < max_batches:
-                raise ValueError(f"--eval-seed={args.eval_seed} collides with anchor Phase B batch seed from {s}")
+            for sname, sval in (("--eval-seed", args.eval_seed), ("--final-eval-seed", getattr(args, "final_eval_seed", None))):
+                if sval is None:
+                    continue
+                if sval == s:
+                    raise ValueError(f"{sname}={sval} collides with anchor seed {s}")
+                diff_b = sval - (s + 1_000_003)
+                if diff_b >= 0 and (diff_b % 10007 == 0) and (diff_b // 10007) < max_batches:
+                    raise ValueError(f"{sname}={sval} collides with anchor Phase B batch seed from {s}")
 
 
 def validate_distill_args(args: argparse.Namespace) -> None:
@@ -1146,22 +1149,21 @@ def train_distill(
                 loss_v7 = (ce_per_b * v7_valid_flat).sum() / v7_valid_flat.sum().clamp(min=1.0)
 
                 # Reuse log_p.exp() for continuous expected values (avoids redundant softmax)
-                exp_v7 = (log_p.exp() * model.head.centers).sum(dim=-1).clamp(0.0, v_max_f)
-                exp_v7 = exp_v7.view(d_per_batch, k_pad, tp.NUM_PIECES)
-                nes_p = nes_prob_t.index_select(0, prev_p_t).unsqueeze(1)
-                v_exp = (exp_v7 * nes_p).sum(dim=-1)
-                q_pred = imm_t + (1.0 - term_t) * v_exp + seam_t + dead_tie_t
-
-                q_pred_best = q_pred.gather(1, best_j_t.unsqueeze(1))
-                q_true_best = q2_t.gather(1, best_j_t.unsqueeze(1))
-                dq_pred = q_pred - q_pred_best
-                dq_true = q2_t - q_true_best
-
-                not_best = torch.ones_like(valid_m)
-                not_best.scatter_(1, best_j_t.unsqueeze(1), 0.0)
-                pair_mask = valid_m * not_best * has_pair_t.unsqueeze(1)
-                huber_raw = F.huber_loss(dq_pred, dq_true, reduction="none", delta=args.diff_delta) / args.diff_delta
-                loss_diff = (huber_raw * pair_mask).sum() / pair_mask.sum().clamp(min=1.0)
+                loss_diff = tp.compute_v2diff_loss(
+                    log_p.exp(),
+                    model.head,
+                    nes_prob_t,
+                    prev_p_t,
+                    imm_t,
+                    term_t,
+                    seam_t,
+                    dead_tie_t,
+                    q2_t,
+                    valid_m,
+                    best_j_t,
+                    args.diff_delta,
+                    has_pair_t=has_pair_t,
+                )
 
                 if use_mc:
                     mc_v = torch.from_numpy(b_mc_valid[cand_idx]).to(device=device, dtype=torch.float32) * valid_flat
@@ -1182,10 +1184,7 @@ def train_distill(
                     loss = loss_v7 + args.diff_weight * loss_diff
 
                 if use_anchor:
-                    log_p_anc = F.log_softmax(logits[main_bs:], dim=-1)
-                    tp_anc = model.head.target_probs(anc_v7_t.reshape(-1)).view(b_anc_sz, tp.NUM_PIECES, num_bins)
-                    ce_anc = -(tp_anc * log_p_anc).sum(dim=-1)
-                    loss_anc = (ce_anc * anc_m_t).sum() / anc_m_t.sum().clamp(min=1.0)
+                    loss_anc = tp.compute_masked_anchor_ce_loss(logits[main_bs:], model.head, anc_v7_t, anc_m_t)
                     loss = loss + args.anchor_weight * loss_anc
                     loss_anc_acc = loss_anc_acc + loss_anc.detach()
 
@@ -1268,9 +1267,7 @@ def train_distill(
                     loss = loss_v7
 
                 if use_anchor:
-                    tp_anc = model.head.target_probs(anc_v7_t.reshape(-1)).view(b_anc_sz, tp.NUM_PIECES, num_bins)
-                    ce_anc = -(tp_anc * log_p[main_bs:]).sum(dim=-1)
-                    loss_anc = (ce_anc * anc_m_t).sum() / anc_m_t.sum().clamp(min=1.0)
+                    loss_anc = tp.compute_masked_anchor_ce_loss(logits[main_bs:], model.head, anc_v7_t, anc_m_t)
                     loss = loss + args.anchor_weight * loss_anc
                     loss_anc_acc = loss_anc_acc + loss_anc.detach()
 

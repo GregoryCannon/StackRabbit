@@ -1568,6 +1568,262 @@ def test_l26_29_das_qt_seam_and_stationary_start_pool_smoke() -> None:
         assert (l26_dir / "final_shootout.json").is_file()
 
 
+def test_online_v2diff_sib_buffer_loss_and_cli_smoke() -> None:
+    import subprocess
+    import torch.nn.functional as F
+
+    parser = ma.build_arg_parser()
+    for bad_cli in (
+        ["--diff-weight", "2.0", "--diff-batch-dec", "4", "--scaffold-opt-steps", "0", "--value-mode", "next_piece", "--search-mode", "1ply"],
+        ["--diff-weight", "2.0", "--diff-batch-dec", "4", "--scaffold-opt-steps", "10", "--value-mode", "next_piece", "--search-mode", "full_2ply"],
+        ["--diff-weight", "2.0", "--diff-batch-dec", "4", "--scaffold-opt-steps", "0", "--arm-scaffold-steps", "c0:5", "--value-mode", "next_piece", "--search-mode", "full_2ply"],
+        ["--diff-weight", "2.0", "--diff-batch-dec", "4", "--scaffold-opt-steps", "0", "--value-mode", "prev_piece", "--search-mode", "full_2ply"],
+        ["--diff-weight", "2.0", "--diff-batch-dec", "1", "--scaffold-opt-steps", "0", "--value-mode", "next_piece", "--search-mode", "full_2ply"],
+        ["--diff-weight", "2.0", "--diff-batch-dec", "4", "--sib-replay-capacity", "32", "--scaffold-opt-steps", "0", "--value-mode", "next_piece", "--search-mode", "full_2ply"],
+        ["--diff-batch-dec", "4"],
+        ["--anchor-weight", "0.08", "--anchor-batch", "4", "--value-mode", "next_piece"],
+    ):
+        try:
+            ma.validate_multi_args(parser.parse_args(bad_cli))
+            raise AssertionError(f"Expected ValueError for {bad_cli}")
+        except ValueError:
+            pass
+
+    # 1) SibDiffReplayBuffer wrap-around, clear, DAS support, and sib_out clearing on n_triggered==0
+    lib = tp.load_env_lib()
+    device = torch.device("cpu")
+    fe = tp.BoardFeatureExtractor().to(device)
+    model = tp.build_tabula_rasa_model(
+        "rc_xs2", 230, 64, start_level=18, fixed_level=False, base_lines=0, value_mode="next_piece"
+    ).to(device)
+    sib_buf = tp.SibDiffReplayBuffer(capacity=5, k_pad=5, store_das=False)
+    su = tp.score_unit_for_level(18)
+
+    with tp.CppBatchEnv(lib, 4, 230, 100, seed_frac=0.0, seed=77, start_level=18, fixed_level=False) as env:
+        tot0 = env.expand()
+        stale_sib = {"stale": np.array([1.0], dtype=np.float32)}
+        tp.compute_search_q_values(
+            env, tot0, model, fe, 230, device, 256, False, score_unit=su,
+            value_mode="next_piece", search_mode="selective_2ply", ply2_top_k=5,
+            ply2_gap_thresh=0.0, ply2_min_height=99, ply2_on_holes=False,
+            rem_horizon=230, sib_out=stale_sib,
+        )
+        assert stale_sib == {}, "Expected sib_out cleared when n_triggered==0"
+
+        for _ in range(2):
+            tot = env.expand()
+            sib_out: dict[str, np.ndarray] = {}
+            q_vals, _, n_trig, n_act = tp.compute_search_q_values(
+                env, tot, model, fe, 230, device, 256, False, score_unit=su,
+                value_mode="next_piece", search_mode="full_2ply", ply2_top_k=5,
+                rem_horizon=230, sib_out=sib_out,
+            )
+            assert n_act == 4 and n_trig == 4
+            assert sib_out["rows"].shape == (4, 5, tp.BOARD_ROWS)
+            added = sib_buf.add_batch(sib_out)
+            assert added == 4
+            chosen, _ = env.select_boltzmann(q_vals, np.zeros(4, dtype=np.float32), 0.03, 0.4, top_k=5)
+            env.step(chosen, auto_reset=False)
+    assert sib_buf.size == 5 and sib_buf.total_added == 8  # wrapped cleanly at cap=5
+
+    # DAS buffer round-trip & clear()
+    sib_das = tp.SibDiffReplayBuffer(capacity=4, k_pad=5, store_das=True)
+    das_pack = sib_buf.sample(2, np.random.default_rng(1))
+    das_pack["das"] = np.full((2, 5), tp.DAS_MAX_CHARGE, dtype=np.uint8)
+    assert sib_das.add_batch(das_pack) == 2 and sib_das.sample(1, np.random.default_rng(1))["das"].shape == (1, 5)
+    sib_das.clear()
+    assert sib_das.size == 0
+
+    # 2) Exact V2_diff + partial anchor-mask loss/gradient parity vs reference formula
+    rng = np.random.default_rng(9)
+    sib_b = sib_buf.sample(3, rng)
+    # Inject edge cases: k < k_pad (mask out last 2 slots), terminal dead sibling, and seam payout sibling
+    sib_b["valid_mask"][0, 3:] = 0.0
+    sib_b["best_j"][0] = 0
+    sib_b["term"][1, 2] = 1.0
+    sib_b["dead_tie"][1, 2] = float(tp.DEAD_SPAWN_TIEBREAK)
+    sib_b["seam_payout"][2, 1] = 2.5
+
+    ret_b = (
+        np.zeros((4, tp.BOARD_ROWS), dtype=np.uint16),
+        np.array([0, 1, 2, 3], dtype=np.uint8),
+        np.array([10, 20, 140, 200], dtype=np.int32),
+        np.array([18, 18, 19, 25], dtype=np.int32),
+        np.array([30.0, 28.0, 12.0, 3.0], dtype=np.float32),
+    )
+    anc_mask = np.ones((4, tp.NUM_PIECES), dtype=np.float32)
+    anc_mask[:, 1::2] = 0.0  # mask out odd heads to verify zero contribution from masked heads
+    anc_v7 = np.zeros((4, tp.NUM_PIECES), dtype=np.float32)
+    anc_v7[:, 1::2] = 99.0  # masked poison values must have zero effect
+    anc_b = {
+        "rows": np.zeros((4, tp.BOARD_ROWS), dtype=np.uint16),
+        "lines": np.array([10, 50, 140, 190], dtype=np.int32),
+        "level": np.array([18, 18, 19, 24], dtype=np.int32),
+        "v7": anc_v7,
+        "mask": anc_mask,
+    }
+
+    # Reference loss & gradient computation matching distill_2ply.py on identical concatenated forward
+    m_ref = tp.build_tabula_rasa_model(
+        "rc_xs2", 230, 64, start_level=18, fixed_level=False, base_lines=0, value_mode="next_piece"
+    ).to(device)
+    m_ref.load_state_dict(model.state_dict())
+    m_ref.train()
+    model.train()
+
+    in_rows = np.concatenate([ret_b[0], sib_b["rows"].reshape(15, tp.BOARD_ROWS), anc_b["rows"]], axis=0)
+    in_lines = np.concatenate([ret_b[2], sib_b["lines"].reshape(15), anc_b["lines"]], axis=0)
+    in_level = np.concatenate([ret_b[3], sib_b["level"].reshape(15), anc_b["level"]], axis=0)
+    inp_ref = tp.build_raw_inputs(fe, in_rows, in_lines, in_level, 230, device, rem_horizon=230)
+    logits_ref = m_ref.head.forward_logits(m_ref._encode_features(inp_ref))
+    sel_ref = logits_ref[:4].gather(1, torch.from_numpy(ret_b[1]).long().view(-1, 1, 1).expand(-1, 1, 64)).squeeze(1)
+    loss_ret_ref = -(m_ref.head.target_probs(torch.from_numpy(ret_b[4])) * F.log_softmax(sel_ref, dim=-1)).sum(-1).mean()
+    lp_dk = F.log_softmax(logits_ref[4:19], dim=-1)
+    exp_v7 = (lp_dk.exp() * m_ref.head.centers).sum(-1).clamp(0.0, float(m_ref.head.v_max)).view(3, 5, 7)
+    nes_p = tp.get_nes_transition_tensor(device).index_select(0, torch.from_numpy(sib_b["prev_piece"]).long()).unsqueeze(1)
+    q_p = torch.from_numpy(sib_b["imm"]) + (1.0 - torch.from_numpy(sib_b["term"])) * (exp_v7 * nes_p).sum(-1) + torch.from_numpy(sib_b["seam_payout"]) + torch.from_numpy(sib_b["dead_tie"])
+    bj_t = torch.from_numpy(sib_b["best_j"]).long().unsqueeze(1)
+    vm_t = torch.from_numpy(sib_b["valid_mask"])
+    not_b = torch.ones_like(vm_t)
+    not_b.scatter_(1, bj_t, 0.0)
+    pm = vm_t * not_b
+    q2_t = torch.from_numpy(sib_b["q2"])
+    loss_diff_ref = ((F.huber_loss(q_p - q_p.gather(1, bj_t), q2_t - q2_t.gather(1, bj_t), reduction="none", delta=0.05) / 0.05) * pm).sum() / pm.sum().clamp(min=1.0)
+    lp_anc = F.log_softmax(logits_ref[19:], dim=-1)
+    tp_anc = m_ref.head.target_probs(torch.from_numpy(anc_v7).clamp(0.0, float(m_ref.head.v_max)).reshape(-1)).view(4, 7, 64)
+    loss_anc_ref = (-(tp_anc * lp_anc).sum(-1) * torch.from_numpy(anc_mask)).sum() / torch.from_numpy(anc_mask).sum()
+    loss_tot_ref = loss_ret_ref + 2.0 * loss_diff_ref + 0.08 * loss_anc_ref
+    loss_tot_ref.backward()
+
+    # Single zero-LR step to inspect exact unstepped losses & parameter gradients from train_step_v2diff
+    opt_zero = torch.optim.SGD(model.parameters(), lr=0.0)
+    tot_l, ret_l, diff_l, anc_l = tp.train_step_v2diff(
+        model, fe, opt_zero, ret_b, 230, device, False, 0.0,
+        sib_batch=sib_b, diff_weight=2.0, diff_delta=0.05,
+        anchor_batch=anc_b, anchor_weight=0.08, rem_horizon=230,
+    )
+    assert abs(tot_l - float(loss_tot_ref.item())) < 1e-6
+    assert abs(ret_l - float(loss_ret_ref.item())) < 1e-6
+    assert abs(diff_l - float(loss_diff_ref.item())) < 1e-6
+    assert abs(anc_l - float(loss_anc_ref.item())) < 1e-6
+    for (n1, p1), (_, p2) in zip(model.named_parameters(), m_ref.named_parameters()):
+        if p1.grad is not None and p2.grad is not None:
+            gdiff = float((p1.grad - p2.grad).abs().max().item())
+            assert gdiff < 1e-5, f"Grad mismatch on {n1}: {gdiff}"
+
+    # Verify diff-only, anchor-only, and parent-offset invariance of V2_diff
+    opt_a = torch.optim.AdamW(model.parameters(), lr=1e-4)
+    _, _, d_only, a_zero = tp.train_step_v2diff(
+        model, fe, opt_a, ret_b, 230, device, False, 1.0,
+        sib_batch=sib_b, diff_weight=2.0, diff_delta=0.05, rem_horizon=230,
+    )
+    assert d_only >= 0.0 and a_zero == 0.0
+    _, _, d_zero, a_only = tp.train_step_v2diff(
+        model, fe, opt_a, ret_b, 230, device, False, 1.0,
+        anchor_batch=anc_b, anchor_weight=0.08, rem_horizon=230,
+    )
+    assert d_zero == 0.0 and a_only > 0.0
+
+    sib_shifted = {k: v.copy() for k, v in sib_b.items()}
+    sib_shifted["q2"] = sib_shifted["q2"] + 5.0
+    m_copy = tp.build_tabula_rasa_model(
+        "rc_xs2", 230, 64, start_level=18, fixed_level=False, base_lines=0, value_mode="next_piece"
+    ).to(device)
+    m_copy.load_state_dict(model.state_dict())
+    opt2 = torch.optim.AdamW(m_copy.parameters(), lr=1e-4)
+    _, _, diff_a, _ = tp.train_step_v2diff(
+        model, fe, opt_a, ret_b, 230, device, False, 1.0,
+        sib_batch=sib_b, diff_weight=2.0, diff_delta=0.05, rem_horizon=230,
+    )
+    _, _, diff_b, _ = tp.train_step_v2diff(
+        m_copy, fe, opt2, ret_b, 230, device, False, 1.0,
+        sib_batch=sib_shifted, diff_weight=2.0, diff_delta=0.05, rem_horizon=230,
+    )
+    assert abs(diff_a - diff_b) < 1e-6, f"V2_diff not invariant to parent offset: {diff_a} vs {diff_b}"
+
+    # 3) End-to-end subprocess CLI smoke test (full_2ply + V2_diff + anchor + bursts + milestone ema_opt*.pt)
+    with tempfile.TemporaryDirectory() as td:
+        td_p = Path(td)
+        anc_p = td_p / "tiny_anc.npz"
+        anc_meta_p = td_p / "tiny_anc.meta.json"
+        n_anc = 20
+        np.savez(
+            anc_p,
+            b_rows=np.zeros((n_anc, tp.BOARD_ROWS), dtype=np.uint16),
+            b_lines=np.linspace(0, 220, n_anc, dtype=np.int16),
+            b_level=np.where(np.linspace(0, 220, n_anc) < 130, 18, 19).astype(np.uint8),
+            b_v7=np.zeros((n_anc, tp.NUM_PIECES), dtype=np.float32),
+            b_v7_mask=np.ones((n_anc, tp.NUM_PIECES), dtype=np.uint8),
+            b_source=np.array([0] * 14 + [1] * 6, dtype=np.uint8),
+        )
+        anc_meta_p.write_text(
+            json.dumps({
+                "mode": "unified",
+                "max_lines": 230,
+                "rem_horizon": 230,
+                "start_level": 18,
+                "fixed_level": False,
+                "base_lines": 0,
+                "input_speed": "10hz",
+                "use_das_globals": False,
+                "stationary": False,
+                "seed": 610001,
+            }),
+            encoding="utf-8",
+        )
+        cmd = [
+            sys.executable,
+            str(Path(__file__).resolve().parent / "run_multi_arm.py"),
+            "--suite-name", "smoke_online_v2diff",
+            "--out-dir", td,
+            "--arms", "u230:-1",
+            "--model-size", "rc_xs2",
+            "--value-mode", "next_piece",
+            "--start-level", "18",
+            "--no-fixed-level",
+            "--base-lines", "0",
+            "--max-lines", "230",
+            "--rem-horizon", "230",
+            "--num-bins", "64",
+            "--search-mode", "full_2ply",
+            "--ply2-top-k", "5",
+            "--ply2-max-pairs-chunk", "64",
+            "--diff-weight", "2.0",
+            "--diff-delta", "0.05",
+            "--diff-batch-dec", "4",
+            "--sib-replay-capacity", "512",
+            "--anchor-npz", str(anc_p),
+            "--anchor-weight", "0.08",
+            "--anchor-batch", "4",
+            "--burst-game-frac", "0.25",
+            "--dead-cand-max-per-tick", "2",
+            "--num-games", "8",
+            "--max-pieces", "80",
+            "--eval-max-pieces", "60",
+            "--scaffold-opt-steps", "0",
+            "--max-opt-steps", "3",
+            "--eval-every-opt", "3",
+            "--eval-games", "4",
+            "--final-eval-games", "4",
+            "--replay-capacity", "512",
+            "--min-replay", "16",
+            "--batch-size", "8",
+            "--ema-flush-min", "16",
+            "--replay-ratio", "4.0",
+            "--seed", "42001",
+            "--skip-final-shootout",
+        ]
+        subprocess.run(cmd, check=True)
+        run_d = td_p / "smoke_online_v2diff" / "u230"
+        assert (run_d / "latest.pt").is_file() and (run_d / "best_ema.pt").is_file()
+        assert (run_d / "ema_opt3.pt").is_file(), "Expected per-milestone ema_opt3.pt saved"
+        lines_m = [json.loads(x) for x in (run_d / "metrics.jsonl").read_text().splitlines() if x.strip()]
+        assert len(lines_m) >= 2
+        last_rec = lines_m[-1]
+        assert "mean_ret_loss" in last_rec and "mean_diff_loss" in last_rec and "mean_anc_loss" in last_rec
+        assert "anc_val" in last_rec and last_rec["sib_replay_size"] > 0
+
+
 if __name__ == "__main__":
     test_parse_arms_validation_and_lr_schedule()
     test_overwrite_protection()
@@ -1579,4 +1835,5 @@ if __name__ == "__main__":
     test_phase2_seed_frac_and_seed_well_range()
     test_das_qt_l29_validation_and_end_to_end_smoke()
     test_l26_29_das_qt_seam_and_stationary_start_pool_smoke()
+    test_online_v2diff_sib_buffer_loss_and_cli_smoke()
     print("test_multi_arm PASSED")

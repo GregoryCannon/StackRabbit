@@ -34,6 +34,7 @@ import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from burst_tracker import OrganicBurstTracker  # noqa: E402
+import distill_2ply as d2  # noqa: E402
 import train_pilot as tp  # noqa: E402
 
 
@@ -369,6 +370,7 @@ class ArmRunner:
             | None
         ) = None,
         seam_eval: tp.SeamPayoutEvaluator | None = None,
+        anchor_pack: tuple[dict[str, np.ndarray], np.ndarray, np.ndarray] | None = None,
         scaffold_opt_steps_override: int | None = None,
         lr_override: float | None = None,
     ) -> None:
@@ -517,6 +519,27 @@ class ArmRunner:
         )
         self.dead_cand_max_per_tick = int(getattr(args, "dead_cand_max_per_tick", 0))
         self.dead_cand_added = 0
+        self.diff_weight = float(getattr(args, "diff_weight", 0.0))
+        self.diff_delta = float(getattr(args, "diff_delta", 0.05))
+        self.diff_batch_dec = int(getattr(args, "diff_batch_dec", 0))
+        self.sib_replay: tp.SibDiffReplayBuffer | None = (
+            tp.SibDiffReplayBuffer(
+                int(getattr(args, "sib_replay_capacity", 100000)),
+                k_pad=max(2, int(args.ply2_top_k)),
+                store_das=self.use_das,
+            )
+            if self.diff_weight > 0.0
+            else None
+        )
+        self.anchor_weight = float(getattr(args, "anchor_weight", 0.0))
+        self.anchor_batch = int(getattr(args, "anchor_batch", 0))
+        self.anchor_data = anchor_pack[0] if anchor_pack is not None else None
+        self.anchor_train_idx = anchor_pack[1] if anchor_pack is not None else None
+        self.anchor_val_idx = anchor_pack[2] if anchor_pack is not None else None
+        self.use_v2diff_step = (self.diff_weight > 0.0) or (self.anchor_weight > 0.0)
+        self.ret_loss_sum = 0.0
+        self.diff_loss_sum = 0.0
+        self.anc_loss_sum = 0.0
 
         self.ep_rows = np.empty((args.num_games, args.max_pieces, tp.BOARD_ROWS), dtype=np.uint16)
         self.ep_piece = np.empty((args.num_games, args.max_pieces), dtype=np.uint8)
@@ -544,7 +567,7 @@ class ArmRunner:
         self.max_steps_per_tick = max(
             32, int(math.ceil(8.0 * args.num_games * args.replay_ratio / args.batch_size))
         )
-        wave_horizon = float(args.max_pieces) if args.stationary else max(64.0, 2.5 * float(args.max_lines))
+        wave_horizon = float(args.max_pieces) if args.stationary else max(64.0, 3.0 * float(args.max_lines))
         self.max_train_budget = max(
             32.0 * float(args.batch_size),
             4.0 * args.replay_ratio * float(args.ema_flush_min),
@@ -675,6 +698,8 @@ class ArmRunner:
         self.burst_tracker.reset_all()
         self.pending.clear()
         self.replay.clear()
+        if self.sib_replay is not None:
+            self.sib_replay.clear()
         self.train_budget = 0.0
         range_str = (
             f" well_range={self.seed_well_range[0]}:{self.seed_well_range[1]}"
@@ -703,9 +728,30 @@ class ArmRunner:
     def _replay_ready(self) -> bool:
         if self.replay.size < self.args.min_replay:
             return False
+        if self.sib_replay is not None and self.sib_replay.size < max(64, self.diff_batch_dec):
+            return False
         if self.in_phase2 and int(self.phase2_slot_done.sum()) < self.phase2_warmup_slots:
             return False
         return True
+
+    def _sample_anchor_batch(self) -> dict[str, np.ndarray] | None:
+        if self.anchor_weight <= 0.0 or self.anchor_data is None or self.anchor_train_idx is None:
+            return None
+        idx = self.anchor_train_idx[
+            self.np_rng.integers(0, self.anchor_train_idx.size, size=self.anchor_batch)
+        ]
+        out: dict[str, np.ndarray] = {
+            "rows": self.anchor_data["b_rows"][idx],
+            "lines": self.anchor_data["b_lines"][idx].astype(np.int32, copy=False),
+            "level": self.anchor_data["b_level"][idx].astype(np.int32, copy=False),
+            "v7": self.anchor_data["b_v7"][idx].astype(np.float32, copy=False),
+            "mask": (self.anchor_data["b_v7_mask"][idx] > 0).astype(np.float32, copy=False),
+        }
+        if self.use_das:
+            if "b_das" not in self.anchor_data:
+                raise KeyError("das_qt anchor data missing required 'b_das' array")
+            out["das"] = self.anchor_data["b_das"][idx].astype(np.uint8, copy=False)
+        return out
 
     def step_tick(self, opt_cap: int) -> int:
         """Executes one lockstep self-play tick + any earned replay updates up to opt_cap."""
@@ -755,6 +801,9 @@ class ArmRunner:
             assert self.env.chosen_cand_local is not None
             g_cand_idx = self.env.offsets[:-1] + self.env.chosen_cand_local
         else:
+            sib_out: dict[str, np.ndarray] | None = (
+                {} if (self.in_phase2 and self.sib_replay is not None) else None
+            )
             q_vals, n_eval, n_trig, n_act = tp.compute_search_q_values(
                 self.env,
                 total,
@@ -771,10 +820,14 @@ class ArmRunner:
                 ply2_gap_thresh=self.args.ply2_gap_thresh,
                 ply2_min_height=self.args.ply2_min_height,
                 ply2_on_holes=bool(self.args.ply2_on_holes),
+                max_pairs_chunk=int(getattr(self.args, "ply2_max_pairs_chunk", 1024)),
                 seam_eval=self.seam_eval,
                 rem_horizon=self.rem_horizon,
                 stationary=bool(self.args.stationary),
+                sib_out=sib_out,
             )
+            if self.sib_replay is not None and sib_out:
+                self.sib_replay.add_batch(sib_out)
             self.sp_boards += n_eval
             self.ply2_trig_sum += n_trig
             self.ply2_act_sum += n_act
@@ -892,18 +945,46 @@ class ArmRunner:
             ):
                 self._update_lr(self.opt_steps + 1)
                 batch = self.replay.sample(self.args.batch_size, self.np_rng)
-                step_loss = tp.train_step(
-                    self.model,
-                    self.fe,
-                    self.optimizer,
-                    batch,
-                    self.args.max_lines,
-                    self.device,
-                    self.use_bf16,
-                    self.args.grad_clip,
-                    rem_horizon=self.rem_horizon,
-                    stationary=bool(self.args.stationary),
-                )
+                if self.use_v2diff_step:
+                    sib_b = (
+                        self.sib_replay.sample(self.diff_batch_dec, self.np_rng)
+                        if (self.sib_replay is not None and self.diff_weight > 0.0)
+                        else None
+                    )
+                    anc_b = self._sample_anchor_batch()
+                    step_loss, l_ret, l_diff, l_anc = tp.train_step_v2diff(
+                        self.model,
+                        self.fe,
+                        self.optimizer,
+                        batch,
+                        self.args.max_lines,
+                        self.device,
+                        self.use_bf16,
+                        self.args.grad_clip,
+                        sib_batch=sib_b,
+                        diff_weight=self.diff_weight,
+                        diff_delta=self.diff_delta,
+                        anchor_batch=anc_b,
+                        anchor_weight=self.anchor_weight,
+                        rem_horizon=self.rem_horizon,
+                        stationary=bool(self.args.stationary),
+                    )
+                    self.ret_loss_sum += l_ret
+                    self.diff_loss_sum += l_diff
+                    self.anc_loss_sum += l_anc
+                else:
+                    step_loss = tp.train_step(
+                        self.model,
+                        self.fe,
+                        self.optimizer,
+                        batch,
+                        self.args.max_lines,
+                        self.device,
+                        self.use_bf16,
+                        self.args.grad_clip,
+                        rem_horizon=self.rem_horizon,
+                        stationary=bool(self.args.stationary),
+                    )
                 self.loss_sum += step_loss
                 self.loss_cnt += 1
                 self.opt_steps += 1
@@ -969,6 +1050,12 @@ class ArmRunner:
             "burst_moves_total": self.burst_tracker.burst_moves_total,
             "dead_cand_max_per_tick": self.dead_cand_max_per_tick,
             "dead_cand_added": self.dead_cand_added,
+            "diff_weight": self.diff_weight,
+            "diff_delta": self.diff_delta,
+            "diff_batch_dec": self.diff_batch_dec,
+            "sib_replay_capacity": self.sib_replay.capacity if self.sib_replay is not None else 0,
+            "anchor_weight": self.anchor_weight,
+            "anchor_batch": self.anchor_batch,
             "opt_steps": self.opt_steps,
             "sp_games": self.sp_games,
             "sp_transitions": self.sp_transitions,
@@ -1082,8 +1169,30 @@ class ArmRunner:
             }
 
         mean_loss = (self.loss_sum / self.loss_cnt) if self.loss_cnt > 0 else 0.0
+        mean_ret_loss = (self.ret_loss_sum / self.loss_cnt) if self.loss_cnt > 0 else 0.0
+        mean_diff_loss = (self.diff_loss_sum / self.loss_cnt) if self.loss_cnt > 0 else 0.0
+        mean_anc_loss = (self.anc_loss_sum / self.loss_cnt) if self.loss_cnt > 0 else 0.0
         self.loss_sum = 0.0
+        self.ret_loss_sum = 0.0
+        self.diff_loss_sum = 0.0
+        self.anc_loss_sum = 0.0
         self.loss_cnt = 0
+
+        anc_val_stats: dict[str, float] = {}
+        if self.anchor_data is not None and self.anchor_val_idx is not None and self.anchor_val_idx.size > 0:
+            anc_val_stats = d2.evaluate_anchor_validation(
+                self.ema_model,
+                self.fe,
+                self.anchor_data,
+                self.anchor_val_idx,
+                max_lines=self.args.max_lines,
+                device=self.device,
+                max_batch=self.args.max_infer_batch,
+                use_bf16=self.use_bf16,
+                rem_horizon=self.rem_horizon,
+                input_speed=self.args.input_speed,
+                stationary=bool(self.args.stationary),
+            )
 
         # When Phase 2 exists (scaffold_opt_steps < max_opt_steps), only pure-NES Phase-2
         # checkpoints (and strictly trained opt_steps > 0) are eligible for best.pt / best_ema.pt.
@@ -1117,6 +1226,14 @@ class ArmRunner:
             "online": ev_on,
             "ema": ev_ema,
         }
+        if self.use_v2diff_step:
+            rec["mean_ret_loss"] = round(mean_ret_loss, 4)
+            rec["mean_diff_loss"] = round(mean_diff_loss, 4)
+            rec["mean_anc_loss"] = round(mean_anc_loss, 4)
+        if self.sib_replay is not None:
+            rec["sib_replay_size"] = self.sib_replay.size
+        if anc_val_stats:
+            rec["anc_val"] = anc_val_stats
         if l18_probes is not None:
             rec["l18_probes"] = l18_probes
         if l18_sp18_lines is not None:
@@ -1143,6 +1260,11 @@ class ArmRunner:
             tp.atomic_torch_save(
                 {**meta, "ema_state_dict": ema_sd, "eval_ema": ev_ema}, self.run_dir / "best_ema.pt"
             )
+        if self.use_v2diff_step and self.opt_steps > 0:
+            tp.atomic_torch_save(
+                {**meta, "ema_state_dict": ema_sd, "eval_ema": ev_ema},
+                self.run_dir / f"ema_opt{self.opt_steps}.pt",
+            )
         return rec
 
     def save_latest_only(self) -> None:
@@ -1153,6 +1275,28 @@ class ArmRunner:
             "optimizer_state_dict": tp._cpu_optimizer_state_dict(self.optimizer),
         }
         tp.atomic_torch_save(ckpt, self.run_dir / "latest.pt")
+
+
+def _print_arm_diagnostics(r: dict[str, Any]) -> None:
+    parts: list[str] = []
+    if "l18_probes" in r:
+        pr = r["l18_probes"]
+        sp3 = ""
+        if "l18_sp18_lines" in r:
+            sp3 = " sp18(" + "/".join(f"{k}={v:.1f}" for k, v in r["l18_sp18_lines"].items()) + ")"
+        parts.append(
+            f"L18@L60[H0={pr['H0']:.1f} H6={pr['H6']:.1f} 3hH6={pr['3hH6']:.1f} H8={pr['H8']:.1f} "
+            f"H10={pr['H10']:.1f} H12={pr['H12']:.1f} H14={pr['H14']:.1f} H16={pr['H16']:.1f} sp18={pr['spH18']:.1f}{sp3}]"
+        )
+    if "mean_ret_loss" in r:
+        parts.append(
+            f"loss(ret={r['mean_ret_loss']:.4f},diff={r['mean_diff_loss']:.4f},anc={r['mean_anc_loss']:.4f})"
+        )
+    if "anc_val" in r:
+        av = r["anc_val"]
+        parts.append(f"anc_val(all={av['val_anc_mae']:.3f},dead={av['val_anc_dead_mae']:.3f})")
+    if parts:
+        print(f"  [{r['arm']}] " + " | ".join(parts), flush=True)
 
 
 def print_leaderboard(
@@ -1189,17 +1333,7 @@ def print_leaderboard(
                 f"{surv_s:>15} {em['trt_pct']:>4.1f}% {left_s:>15} {ho_s:>11} {tw:<14}{das_s}",
                 flush=True,
             )
-            if "l18_probes" in r:
-                pr = r["l18_probes"]
-                sp3 = ""
-                if "l18_sp18_lines" in r:
-                    sp3 = " | sp18(" + "/".join(f"{k}={v:.1f}" for k, v in r["l18_sp18_lines"].items()) + ")"
-                print(
-                    f"  [L18 probes @L60] {r['arm']}: H0={pr['H0']:.1f} H6={pr['H6']:.1f} "
-                    f"3hH6={pr['3hH6']:.1f} H8={pr['H8']:.1f} H10={pr['H10']:.1f} "
-                    f"H12={pr['H12']:.1f} H14={pr['H14']:.1f} H16={pr['H16']:.1f} sp18={pr['spH18']:.1f}{sp3}",
-                    flush=True,
-                )
+            _print_arm_diagnostics(r)
     else:
         end_hdr = "Cap%" if stationary else "Surv%"
         has_das = bool(recs and "qt_move_pct" in recs[0]["ema"])
@@ -1231,6 +1365,7 @@ def print_leaderboard(
                 f"{em['mean_lines']:>6.1f} {end_val:>5.1f}% {sdtt:<14} {tw:<18} {cw:>12,}{das_col}",
                 flush=True,
             )
+            _print_arm_diagnostics(r)
     print("", flush=True)
 
 
@@ -1486,6 +1621,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--ply2-top-k", type=int, default=4)
     p.add_argument("--ply2-gap-thresh", type=float, default=0.30)
     p.add_argument("--ply2-min-height", type=int, default=8)
+    p.add_argument("--ply2-max-pairs-chunk", type=int, default=1024, help="Max 2-ply parent candidates expanded per chunk")
     holes_grp = p.add_mutually_exclusive_group()
     holes_grp.add_argument("--ply2-on-holes", dest="ply2_on_holes", action="store_true", default=True)
     holes_grp.add_argument("--no-ply2-on-holes", dest="ply2_on_holes", action="store_false")
@@ -1601,6 +1737,13 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--min-replay", type=int, default=4096)
     p.add_argument("--batch-size", type=int, default=512)
     p.add_argument("--replay-ratio", type=float, default=2.0)
+    p.add_argument("--diff-weight", type=float, default=0.0, help="Optional online V2_diff sibling Huber weight (0=off)")
+    p.add_argument("--diff-delta", type=float, default=0.05, help="Huber delta (Teq) for online V2_diff")
+    p.add_argument("--diff-batch-dec", type=int, default=0, help="Decisions per step for V2_diff (boards = dec * ply2_top_k)")
+    p.add_argument("--sib-replay-capacity", type=int, default=100000, help="Max decisions stored in SibDiffReplayBuffer")
+    p.add_argument("--anchor-npz", default="", help="Optional OOD anchor .npz (paired with <stem>.meta.json)")
+    p.add_argument("--anchor-weight", type=float, default=0.0, help="CE weight for anchor replay (0=off)")
+    p.add_argument("--anchor-batch", type=int, default=0, help="Anchor boards sampled per optimizer step")
     p.add_argument("--lr", type=float, default=3e-4)
     p.add_argument("--lr-min", type=float, default=3e-5)
     p.add_argument("--weight-decay", type=float, default=1e-4)
@@ -1643,6 +1786,9 @@ def validate_multi_args(args: argparse.Namespace) -> tuple[list[tuple[str, int]]
         "burst_early_frac",
         "warm_hl_scale",
         "warm_absorb_grav_shift",
+        "diff_weight",
+        "diff_delta",
+        "anchor_weight",
     ):
         val = getattr(args, fname)
         if not math.isfinite(val):
@@ -1813,6 +1959,37 @@ def validate_multi_args(args: argparse.Namespace) -> tuple[list[tuple[str, int]]
         raise ValueError("--eval-seed and --final-eval-seed must differ to prevent validation selection leakage")
     if args.num_games <= 0 or args.num_bins < 16 or args.max_infer_batch <= 0 or args.ema_flush_min <= 0:
         raise ValueError("Invalid batch/bin counts")
+    if int(getattr(args, "ply2_max_pairs_chunk", 1024)) < 1:
+        raise ValueError("--ply2-max-pairs-chunk must be >= 1")
+    if args.diff_weight < 0.0 or args.diff_delta <= 0.0 or args.diff_batch_dec < 0 or args.sib_replay_capacity <= 0:
+        raise ValueError("Invalid V2_diff parameters")
+    if args.diff_weight > 0.0:
+        if args.search_mode == "1ply":
+            raise ValueError("--diff-weight > 0 requires --search-mode != '1ply'")
+        if args.value_mode != "next_piece":
+            raise ValueError("--diff-weight > 0 requires --value-mode next_piece")
+        if args.diff_batch_dec < 2:
+            raise ValueError(f"--diff-weight > 0 requires --diff-batch-dec >= 2, got {args.diff_batch_dec}")
+        if args.sib_replay_capacity < max(64, args.diff_batch_dec):
+            raise ValueError(
+                f"--sib-replay-capacity ({args.sib_replay_capacity}) must be >= max(64, --diff-batch-dec={args.diff_batch_dec})"
+            )
+        if args.scaffold_opt_steps > 0 or any(v > 0 for v in arm_scaf_ovr.values()):
+            raise ValueError("--diff-weight > 0 requires scaffold_opt_steps == 0 (unshaped Phase 2 only)")
+    elif args.diff_batch_dec != 0:
+        raise ValueError("--diff-batch-dec requires --diff-weight > 0")
+    anc_raw = str(getattr(args, "anchor_npz", "")).strip()
+    if args.anchor_weight < 0.0 or args.anchor_batch < 0:
+        raise ValueError("Invalid anchor weight/batch")
+    if anc_raw:
+        if args.anchor_weight <= 0.0 or args.anchor_batch < 1:
+            raise ValueError("--anchor-npz requires --anchor-weight > 0 and --anchor-batch >= 1")
+        if args.value_mode != "next_piece":
+            raise ValueError("--anchor-npz requires --value-mode next_piece")
+        if not Path(anc_raw).expanduser().is_file():
+            raise FileNotFoundError(f"--anchor-npz not found: {anc_raw}")
+    elif args.anchor_weight > 0.0 or args.anchor_batch != 0:
+        raise ValueError("--anchor-weight / --anchor-batch require --anchor-npz")
     return arm_specs, init_ckpts
 
 
@@ -1838,6 +2015,21 @@ def main() -> None:
     if str(args.seam_ckpt).strip():
         seam_path = Path(str(args.seam_ckpt).strip()).expanduser().resolve()
         extra_inputs.append(("--seam-ckpt", seam_path))
+    anc_path: Path | None = None
+    anchor_pack: tuple[dict[str, np.ndarray], np.ndarray, np.ndarray] | None = None
+    if str(getattr(args, "anchor_npz", "")).strip():
+        anc_path = Path(str(args.anchor_npz).strip()).expanduser().resolve()
+        extra_inputs.append(("--anchor-npz", anc_path))
+        anc_meta_p = anc_path.with_suffix(".meta.json")
+        if not anc_meta_p.is_file():
+            raise FileNotFoundError(f"Anchor metadata not found: {anc_meta_p}")
+        anc_meta = json.loads(anc_meta_p.read_text(encoding="utf-8"))
+        for _aname, tw in arm_specs:
+            d2.validate_anchor_meta(
+                anc_meta,
+                argparse.Namespace(**vars(args), target_well=tw),
+                seam_ckpt_path=seam_path,
+            )
     check_no_init_overwrite_collision(suite_dir, init_ckpts, bool(args.overwrite), extra_inputs)
 
     device = torch.device("mps" if torch.backends.mps.is_available() else "cpu")
@@ -1875,6 +2067,11 @@ def main() -> None:
             ck = torch.load(p_init, map_location="cpu", weights_only=False)
             validate_init_ckpt_payload(name, tw, p_init, ck, args, seam_max_teq=seam_max_teq)
             preloaded_init[name] = ck
+    if anc_path is not None:
+        with np.load(anc_path) as anpz:
+            anc_dict = {k: anpz[k] for k in anpz.files}
+        anc_tr_idx, anc_va_idx = d2.split_anchor_data(anc_dict, val_frac=0.10)
+        anchor_pack = (anc_dict, anc_tr_idx, anc_va_idx)
 
     tp.check_or_clean_run_dir(
         suite_dir, overwrite=bool(args.overwrite), extra_subdirs=[n for n, _ in arm_specs]
@@ -1951,12 +2148,14 @@ def main() -> None:
                     init_ckpt_data=preloaded_init.get(name),
                     start_pool_data=preloaded_pool,
                     seam_eval=seam_eval,
+                    anchor_pack=anchor_pack,
                     scaffold_opt_steps_override=arm_scaffold_ovr.get(name),
                     lr_override=arm_lr_ovr.get(name),
                 )
             )
         preloaded_init.clear()
         preloaded_pool = None
+        anchor_pack = None
 
         # Warm up MPS shaders once
         with torch.inference_mode():
@@ -1997,6 +2196,8 @@ def main() -> None:
                 else ""
             )
             + (f" dead_c={args.dead_cand_max_per_tick}/tk" if args.dead_cand_max_per_tick > 0 else "")
+            + (f" diff_w={args.diff_weight}(dec={args.diff_batch_dec},cap={args.sib_replay_capacity})" if args.diff_weight > 0.0 else "")
+            + (f" anc={Path(args.anchor_npz).name}(w={args.anchor_weight},b={args.anchor_batch})" if str(getattr(args, "anchor_npz", "")).strip() else "")
             + (" cross_regime=True" if args.allow_cross_regime_init else "")
             + (f" wall_cap={args.max_wall_sec / 60.0:.1f}m" if args.max_wall_sec > 0.0 else ""),
             flush=True,
