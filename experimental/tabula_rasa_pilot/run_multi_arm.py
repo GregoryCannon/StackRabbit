@@ -1056,6 +1056,7 @@ class ArmRunner:
             "sib_replay_capacity": self.sib_replay.capacity if self.sib_replay is not None else 0,
             "anchor_weight": self.anchor_weight,
             "anchor_batch": self.anchor_batch,
+            "anchor_dead_only": bool(getattr(self.args, "anchor_dead_only", False)),
             "opt_steps": self.opt_steps,
             "sp_games": self.sp_games,
             "sp_transitions": self.sp_transitions,
@@ -1063,6 +1064,46 @@ class ArmRunner:
             "best_online_score": self.best_online_score,
             "best_ema_score": self.best_ema_score,
         }
+
+    def _evaluate_l18_empty_lines(self) -> dict[str, float] | None:
+        if (
+            self.args.start_level != 18
+            or bool(self.args.stationary)
+            or self.args.max_lines < 200
+            or self.args.value_mode != "next_piece"
+        ):
+            return None
+        probe_ls = np.array([0, 60, 130, 160, 190, 220], dtype=np.int32)
+        probe_ls = probe_ls[probe_ls < self.args.max_lines]
+        probe_lvls = np.array(
+            [
+                tp.level_for_lines(
+                    self.args.start_level, bool(self.args.fixed_level), int(self.args.base_lines), int(ln)
+                )
+                for ln in probe_ls
+            ],
+            dtype=np.int32,
+        )
+        empty_rows = np.zeros((probe_ls.size, tp.BOARD_ROWS), dtype=np.uint16)
+        empty_das = (
+            np.full(probe_ls.size, tp.DAS_MAX_CHARGE, dtype=np.uint8) if self.use_das else None
+        )
+        v7_empty = tp.infer_all7_values(
+            self.ema_model,
+            self.fe,
+            empty_rows,
+            probe_ls,
+            probe_lvls,
+            self.args.max_lines,
+            self.device,
+            self.args.max_infer_batch,
+            self.use_bf16,
+            rem_horizon=self.rem_horizon,
+            stationary=False,
+            das_u8=empty_das,
+        )
+        v_empty_mean = np.clip(v7_empty, 0.0, float(self.ema_model.head.v_max)).mean(axis=1)
+        return {f"L{int(ln)}": round(float(val), 3) for ln, val in zip(probe_ls, v_empty_mean)}
 
     def evaluate_and_checkpoint(
         self,
@@ -1138,6 +1179,7 @@ class ArmRunner:
 
         l18_probes: dict[str, float] | None = None
         l18_sp18_lines: dict[str, float] | None = None
+        l18_empty_lines: dict[str, float] | None = None
         if self.args.start_level == 18:
             tw_p = self.target_well if self.target_well >= 0 else 0
             l18_probes = tp.evaluate_l18_stack_probes(
@@ -1167,6 +1209,7 @@ class ArmRunner:
                 "L60": float(l18_probes["spH18"]),
                 f"L{max(0, self.args.max_lines - 1)}": float(p_lend["spH18"]),
             }
+            l18_empty_lines = self._evaluate_l18_empty_lines()
 
         mean_loss = (self.loss_sum / self.loss_cnt) if self.loss_cnt > 0 else 0.0
         mean_ret_loss = (self.ret_loss_sum / self.loss_cnt) if self.loss_cnt > 0 else 0.0
@@ -1238,6 +1281,8 @@ class ArmRunner:
             rec["l18_probes"] = l18_probes
         if l18_sp18_lines is not None:
             rec["l18_sp18_lines"] = l18_sp18_lines
+        if l18_empty_lines is not None:
+            rec["l18_empty_lines"] = l18_empty_lines
         with self.metrics_path.open("a", encoding="utf-8") as f:
             f.write(json.dumps(rec) + "\n")
 
@@ -1259,11 +1304,6 @@ class ArmRunner:
         if is_best_ema:
             tp.atomic_torch_save(
                 {**meta, "ema_state_dict": ema_sd, "eval_ema": ev_ema}, self.run_dir / "best_ema.pt"
-            )
-        if self.use_v2diff_step and self.opt_steps > 0:
-            tp.atomic_torch_save(
-                {**meta, "ema_state_dict": ema_sd, "eval_ema": ev_ema},
-                self.run_dir / f"ema_opt{self.opt_steps}.pt",
             )
         return rec
 
@@ -1288,6 +1328,8 @@ def _print_arm_diagnostics(r: dict[str, Any]) -> None:
             f"L18@L60[H0={pr['H0']:.1f} H6={pr['H6']:.1f} 3hH6={pr['3hH6']:.1f} H8={pr['H8']:.1f} "
             f"H10={pr['H10']:.1f} H12={pr['H12']:.1f} H14={pr['H14']:.1f} H16={pr['H16']:.1f} sp18={pr['spH18']:.1f}{sp3}]"
         )
+    if "l18_empty_lines" in r:
+        parts.append("H0(" + " ".join(f"{k}={v:.2f}" for k, v in r["l18_empty_lines"].items()) + ")")
     if "mean_ret_loss" in r:
         parts.append(
             f"loss(ret={r['mean_ret_loss']:.4f},diff={r['mean_diff_loss']:.4f},anc={r['mean_anc_loss']:.4f})"
@@ -1744,6 +1786,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--anchor-npz", default="", help="Optional OOD anchor .npz (paired with <stem>.meta.json)")
     p.add_argument("--anchor-weight", type=float, default=0.0, help="CE weight for anchor replay (0=off)")
     p.add_argument("--anchor-batch", type=int, default=0, help="Anchor boards sampled per optimizer step")
+    p.add_argument("--anchor-dead-only", action="store_true", help="Filter --anchor-npz strictly to scale-invariant dead (V == 0.0) heads")
     p.add_argument("--lr", type=float, default=3e-4)
     p.add_argument("--lr-min", type=float, default=3e-5)
     p.add_argument("--weight-decay", type=float, default=1e-4)
@@ -1990,6 +2033,8 @@ def validate_multi_args(args: argparse.Namespace) -> tuple[list[tuple[str, int]]
             raise FileNotFoundError(f"--anchor-npz not found: {anc_raw}")
     elif args.anchor_weight > 0.0 or args.anchor_batch != 0:
         raise ValueError("--anchor-weight / --anchor-batch require --anchor-npz")
+    elif bool(getattr(args, "anchor_dead_only", False)):
+        raise ValueError("--anchor-dead-only requires --anchor-npz")
     return arm_specs, init_ckpts
 
 
@@ -2070,6 +2115,8 @@ def main() -> None:
     if anc_path is not None:
         with np.load(anc_path) as anpz:
             anc_dict = {k: anpz[k] for k in anpz.files}
+        if bool(getattr(args, "anchor_dead_only", False)):
+            anc_dict = d2.filter_anchor_dead_only(anc_dict)
         anc_tr_idx, anc_va_idx = d2.split_anchor_data(anc_dict, val_frac=0.10)
         anchor_pack = (anc_dict, anc_tr_idx, anc_va_idx)
 
@@ -2197,7 +2244,18 @@ def main() -> None:
             )
             + (f" dead_c={args.dead_cand_max_per_tick}/tk" if args.dead_cand_max_per_tick > 0 else "")
             + (f" diff_w={args.diff_weight}(dec={args.diff_batch_dec},cap={args.sib_replay_capacity})" if args.diff_weight > 0.0 else "")
-            + (f" anc={Path(args.anchor_npz).name}(w={args.anchor_weight},b={args.anchor_batch})" if str(getattr(args, "anchor_npz", "")).strip() else "")
+            + (
+                " "
+                + d2.format_anchor_log(
+                    Path(args.anchor_npz).name,
+                    args.anchor_weight,
+                    args.anchor_batch,
+                    bool(getattr(args, "anchor_dead_only", False)),
+                    arms[0].anchor_data,
+                )
+                if str(getattr(args, "anchor_npz", "")).strip()
+                else ""
+            )
             + (" cross_regime=True" if args.allow_cross_regime_init else "")
             + (f" wall_cap={args.max_wall_sec / 60.0:.1f}m" if args.max_wall_sec > 0.0 else ""),
             flush=True,

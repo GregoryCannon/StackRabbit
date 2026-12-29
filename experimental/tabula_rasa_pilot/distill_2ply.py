@@ -524,12 +524,64 @@ def validate_harvest_meta(
             raise ValueError(f"--eval-seed={args.eval_seed} collides with harvest seeds")
 
 
+_REQUIRED_ANCHOR_KEYS = ("b_rows", "b_lines", "b_level", "b_v7", "b_v7_mask")
+
+
+def format_anchor_log(
+    anc_name: str,
+    weight: float,
+    batch: int,
+    dead_only: bool,
+    anchor_data: dict[str, np.ndarray] | None,
+) -> str:
+    """Formats consistent anchor summary string for distill_2ply and run_multi_arm startup banners."""
+    suffix = ""
+    if dead_only and anchor_data is not None:
+        n_b = int(anchor_data["b_rows"].shape[0])
+        n_h = int((anchor_data["b_v7_mask"] > 0).sum())
+        suffix = f",dead_only:{n_b}b/{n_h}h"
+    return f"anc={anc_name}(w={weight},b={batch}{suffix})"
+
+
+def filter_anchor_dead_only(anc_data: dict[str, np.ndarray]) -> dict[str, np.ndarray]:
+    """Filters an anchor payload strictly to scale-invariant dead (V == 0.0) heads."""
+    for req in _REQUIRED_ANCHOR_KEYS:
+        if req not in anc_data:
+            raise KeyError(f"Anchor npz missing required key {req!r}")
+    rows = anc_data["b_rows"]
+    v7 = anc_data["b_v7"]
+    mask = anc_data["b_v7_mask"]
+    if rows.ndim != 2:
+        raise ValueError(f"Invalid anchor b_rows shape: {rows.shape}")
+    n = int(rows.shape[0])
+    if v7.shape != (n, tp.NUM_PIECES) or mask.shape != v7.shape:
+        raise ValueError(f"Invalid anchor b_v7/b_v7_mask shapes for n={n}: {v7.shape} vs {mask.shape}")
+    for key_1d in ("b_lines", "b_level"):
+        if int(anc_data[key_1d].shape[0]) != n:
+            raise ValueError(f"Anchor {key_1d} length {anc_data[key_1d].shape[0]} != b_rows {n}")
+    dead_mask = (mask > 0) & (v7 == 0.0)
+    keep = np.flatnonzero(dead_mask.any(axis=1))
+    if keep.size < 2:
+        raise ValueError(f"--anchor-dead-only requires >= 2 boards with dead (V == 0.0) heads, found {keep.size}")
+    out: dict[str, np.ndarray] = {}
+    for k, arr in anc_data.items():
+        if k in ("b_v7", "b_v7_mask"):
+            continue
+        if isinstance(arr, np.ndarray) and arr.ndim >= 1 and int(arr.shape[0]) == n:
+            out[k] = arr[keep]
+        else:
+            out[k] = arr
+    out["b_v7_mask"] = dead_mask[keep].astype(mask.dtype)
+    out["b_v7"] = np.zeros((keep.size, v7.shape[1]), dtype=v7.dtype)
+    return out
+
+
 def split_anchor_data(
     anc_data: dict[str, np.ndarray],
     val_frac: float = 0.10,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Deterministic stratified train/val split over anchor boards (by b_source: burst vs dead_cand)."""
-    for req in ("b_rows", "b_lines", "b_level", "b_v7", "b_v7_mask"):
+    for req in _REQUIRED_ANCHOR_KEYS:
         if req not in anc_data:
             raise KeyError(f"Anchor npz missing required key {req!r}")
     n = int(anc_data["b_rows"].shape[0])
@@ -710,6 +762,8 @@ def validate_distill_args(args: argparse.Namespace) -> None:
     else:
         if args.anchor_weight > 0.0 or args.anchor_batch != 0:
             raise ValueError("--anchor-weight / --anchor-batch require --anchor-npz")
+        if bool(getattr(args, "anchor_dead_only", False)):
+            raise ValueError("--anchor-dead-only requires --anchor-npz")
     if args.lr <= 0.0 or args.lr_min <= 0.0 or args.lr_min > args.lr:
         raise ValueError("Require 0 < lr_min <= lr")
     if args.weight_decay < 0.0 or args.grad_clip <= 0.0:
@@ -815,6 +869,8 @@ def train_distill(
 
     if use_anchor:
         assert anchor_data is not None
+        if bool(getattr(args, "anchor_dead_only", False)):
+            anchor_data = filter_anchor_dead_only(anchor_data)
         train_anc_idx, val_anc_idx = split_anchor_data(anchor_data, val_frac=args.val_frac)
         b_anc_sz = int(getattr(args, "anchor_batch", 32))
         anc_rows = anchor_data["b_rows"]
@@ -1484,6 +1540,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--anchor-npz", type=str, default="", help="Optional multi-rollout OOD anchor .npz from harvest_ood_anchor.py")
     p.add_argument("--anchor-batch", type=int, default=0, help="Anchor boards reserved inside each batch_size step (required >0 with --anchor-npz, e.g. 32)")
     p.add_argument("--anchor-weight", type=float, default=0.0, help="Loss weight on masked 7-head anchor HL-Gauss CE (required >0 with --anchor-npz, e.g. 0.25)")
+    p.add_argument("--anchor-dead-only", action="store_true", help="Filter --anchor-npz strictly to scale-invariant dead (V == 0.0) heads")
     p.add_argument("--lr", type=float, default=1.0e-4)
     p.add_argument("--lr-min", type=float, default=1.0e-5)
     p.add_argument("--warmup-steps", type=int, default=200)
@@ -1592,6 +1649,8 @@ def main() -> None:
     if anc_str:
         with np.load(anc_p) as anpz:
             anchor_data = {k: anpz[k] for k in anpz.files}
+        if bool(args.anchor_dead_only):
+            anchor_data = filter_anchor_dead_only(anchor_data)
     tp.check_or_clean_run_dir(out_dir, overwrite=bool(args.overwrite))
     out_dir.mkdir(parents=True, exist_ok=True)
 
@@ -1608,7 +1667,14 @@ def main() -> None:
     print(
         f"[distill] run={args.run_name} model={args.model_size} spd={inp_spd} stat={is_stat} bs={args.batch_size} k_pad={args.k_pad} "
         f"ep={args.epochs} mc_w={args.mc_weight} diff_w={args.diff_weight}(d={args.diff_delta}) "
-        + (f"anc={Path(anc_str).name}(b={args.anchor_batch},w={args.anchor_weight}) " if anc_str else "")
+        + (
+            format_anchor_log(
+                Path(anc_str).name, args.anchor_weight, args.anchor_batch, bool(args.anchor_dead_only), anchor_data
+            )
+            + " "
+            if anc_str
+            else ""
+        )
         + f"lr={args.lr:.1e}->{args.lr_min:.1e} rem_h={eff_rem_horizon} "
         + (f"seam={seam_eval.ckpt_path.parent.name}/{seam_eval.ckpt_path.name} " if seam_eval is not None else "")
         + f"device={device}",

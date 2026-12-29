@@ -1582,6 +1582,7 @@ def test_online_v2diff_sib_buffer_loss_and_cli_smoke() -> None:
         ["--diff-weight", "2.0", "--diff-batch-dec", "4", "--sib-replay-capacity", "32", "--scaffold-opt-steps", "0", "--value-mode", "next_piece", "--search-mode", "full_2ply"],
         ["--diff-batch-dec", "4"],
         ["--anchor-weight", "0.08", "--anchor-batch", "4", "--value-mode", "next_piece"],
+        ["--anchor-dead-only", "--value-mode", "next_piece"],
     ):
         try:
             ma.validate_multi_args(parser.parse_args(bad_cli))
@@ -1741,18 +1742,67 @@ def test_online_v2diff_sib_buffer_loss_and_cli_smoke() -> None:
     )
     assert abs(diff_a - diff_b) < 1e-6, f"V2_diff not invariant to parent offset: {diff_a} vs {diff_b}"
 
-    # 3) End-to-end subprocess CLI smoke test (full_2ply + V2_diff + anchor + bursts + milestone ema_opt*.pt)
+    # 2b) filter_anchor_dead_only unit test (mixed alive/dead heads, pure-alive dropped, DAS lockstep, error on <2 dead)
+    import distill_2ply as d2
+    anc_mixed = {
+        "b_rows": np.arange(4 * tp.BOARD_ROWS, dtype=np.uint16).reshape(4, tp.BOARD_ROWS),
+        "b_lines": np.array([10, 50, 140, 180], dtype=np.int16),
+        "b_level": np.array([18, 18, 19, 24], dtype=np.uint8),
+        "b_v7": np.array([
+            [10.0, 11.0, 12.0, 13.0, 14.0, 15.0, 16.0],  # all alive -> dropped
+            [0.0, 12.0, 0.0, 15.0, 0.0, 0.0, 0.0],       # mixed -> only masked dead heads kept
+            [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],         # all dead -> kept
+            [5.0, 0.0, 5.0, 5.0, 5.0, 5.0, 5.0],         # dead head is unmasked -> dropped
+        ], dtype=np.float32),
+        "b_v7_mask": np.array([
+            [1, 1, 1, 1, 1, 1, 1],
+            [1, 1, 1, 1, 0, 0, 0],
+            [1, 1, 1, 1, 1, 1, 1],
+            [1, 0, 1, 1, 1, 1, 1],
+        ], dtype=np.uint8),
+        "b_source": np.array([0, 0, 1, 0], dtype=np.uint8),
+        "b_das": np.array([1, 5, 16, 8], dtype=np.uint8),
+    }
+    anc_dead = d2.filter_anchor_dead_only(anc_mixed)
+    assert anc_dead["b_rows"].shape == (2, tp.BOARD_ROWS)
+    assert np.array_equal(anc_dead["b_lines"], np.array([50, 140], dtype=np.int16))
+    assert np.array_equal(anc_dead["b_das"], np.array([5, 16], dtype=np.uint8))
+    assert np.array_equal(anc_dead["b_source"], np.array([0, 1], dtype=np.uint8))
+    assert anc_dead["b_v7"].dtype == np.float32 and anc_dead["b_v7_mask"].dtype == np.uint8
+    assert np.all(anc_dead["b_v7"] == 0.0)
+    assert int((anc_dead["b_v7_mask"] > 0).sum()) == 9  # 2 from board 1 + 7 from board 2
+    assert np.array_equal(anc_dead["b_v7_mask"][0], np.array([1, 0, 1, 0, 0, 0, 0], dtype=np.uint8))
+    for bad_anc in (
+        {**anc_mixed, "b_v7": np.ones((4, 7), dtype=np.float32)},  # 0 surviving
+        {**anc_mixed, "b_v7": np.vstack([np.ones((3, 7), dtype=np.float32), np.zeros((1, 7), dtype=np.float32)])},  # 1 surviving
+        {**anc_mixed, "b_v7": np.zeros((3, 7), dtype=np.float32), "b_v7_mask": np.ones((3, 7), dtype=np.uint8)},  # row mismatch
+    ):
+        try:
+            d2.filter_anchor_dead_only(bad_anc)
+            raise AssertionError("Expected ValueError for invalid/insufficient dead anchor")
+        except ValueError:
+            pass
+    try:
+        d2.validate_distill_args(d2.build_arg_parser().parse_args(["--run-name", "t", "--harvest-path", "x.npz", "--anchor-dead-only"]))
+        raise AssertionError("Expected distill_2ply ValueError for --anchor-dead-only without --anchor-npz")
+    except ValueError:
+        pass
+
+    # 3) End-to-end subprocess CLI smoke test (full_2ply + V2_diff + dead-only anchor + bursts + no ema_opt*.pt)
     with tempfile.TemporaryDirectory() as td:
         td_p = Path(td)
         anc_p = td_p / "tiny_anc.npz"
         anc_meta_p = td_p / "tiny_anc.meta.json"
         n_anc = 20
+        b_v7_anc = np.zeros((n_anc, tp.NUM_PIECES), dtype=np.float32)
+        b_v7_anc[:8, :] = 15.0  # pure alive boards (must be filtered out by --anchor-dead-only)
+        b_v7_anc[8:14, :3] = 12.0  # mixed boards (only dead heads 3..6 kept)
         np.savez(
             anc_p,
             b_rows=np.zeros((n_anc, tp.BOARD_ROWS), dtype=np.uint16),
             b_lines=np.linspace(0, 220, n_anc, dtype=np.int16),
             b_level=np.where(np.linspace(0, 220, n_anc) < 130, 18, 19).astype(np.uint8),
-            b_v7=np.zeros((n_anc, tp.NUM_PIECES), dtype=np.float32),
+            b_v7=b_v7_anc,
             b_v7_mask=np.ones((n_anc, tp.NUM_PIECES), dtype=np.uint8),
             b_source=np.array([0] * 14 + [1] * 6, dtype=np.uint8),
         )
@@ -1795,6 +1845,9 @@ def test_online_v2diff_sib_buffer_loss_and_cli_smoke() -> None:
             "--anchor-npz", str(anc_p),
             "--anchor-weight", "0.08",
             "--anchor-batch", "4",
+            "--anchor-dead-only",
+            "--td-lambda", "0.99",
+            "--regret-scale", "1.0",
             "--burst-game-frac", "0.25",
             "--dead-cand-max-per-tick", "2",
             "--num-games", "8",
@@ -1813,15 +1866,20 @@ def test_online_v2diff_sib_buffer_loss_and_cli_smoke() -> None:
             "--seed", "42001",
             "--skip-final-shootout",
         ]
-        subprocess.run(cmd, check=True)
+        proc = subprocess.run(cmd, check=True, capture_output=True, text=True)
+        assert "dead_only:12b/66h" in proc.stdout, f"Expected dead_only banner in stdout:\n{proc.stdout}"
         run_d = td_p / "smoke_online_v2diff" / "u230"
         assert (run_d / "latest.pt").is_file() and (run_d / "best_ema.pt").is_file()
-        assert (run_d / "ema_opt3.pt").is_file(), "Expected per-milestone ema_opt3.pt saved"
+        assert list(run_d.glob("ema_opt*.pt")) == [], "Intermediate ema_opt*.pt checkpoints must not be written"
+        ck_lat = torch.load(run_d / "latest.pt", map_location="cpu", weights_only=False)
+        assert ck_lat.get("anchor_dead_only") is True
         lines_m = [json.loads(x) for x in (run_d / "metrics.jsonl").read_text().splitlines() if x.strip()]
         assert len(lines_m) >= 2
         last_rec = lines_m[-1]
         assert "mean_ret_loss" in last_rec and "mean_diff_loss" in last_rec and "mean_anc_loss" in last_rec
         assert "anc_val" in last_rec and last_rec["sib_replay_size"] > 0
+        assert set(last_rec["l18_empty_lines"].keys()) == {"L0", "L60", "L130", "L160", "L190", "L220"}
+        assert all(math.isfinite(float(v)) for v in last_rec["l18_empty_lines"].values())
 
 
 if __name__ == "__main__":
