@@ -338,6 +338,7 @@ def _save_student_ckpt(
         "search_mode": "1ply",
         "input_speed": str(input_speed),
         "use_das_globals": bool(use_das),
+        "das_encoding": tp.das_encoding_for_global_dim(int(model.global_dim)),
         "global_dim": int(model.global_dim),
         "stationary": bool(stationary),
         "max_lines": eff_max_lines,
@@ -387,10 +388,14 @@ def validate_init_ckpt(ck: dict[str, Any], args: argparse.Namespace, *, seam_max
         raise ValueError(
             f"Init checkpoint input_speed={got_spd!r} (use_das_globals={got_use_das}) != CLI {inp_spd!r} ({use_das})"
         )
-    exp_gdim = tp.DAS_GLOBAL_DIM if use_das else tp.BASE_GLOBAL_DIM
     got_gdim = int(ck.get("global_dim") or tp.BASE_GLOBAL_DIM)
-    if got_gdim != exp_gdim:
-        raise ValueError(f"Init checkpoint global_dim={got_gdim} != expected {exp_gdim}")
+    if use_das:
+        if got_gdim not in (tp.DAS_SCALAR_GLOBAL_DIM, tp.DAS_GLOBAL_DIM):
+            raise ValueError(
+                f"Init checkpoint global_dim={got_gdim} != expected {tp.DAS_SCALAR_GLOBAL_DIM} or {tp.DAS_GLOBAL_DIM}"
+            )
+    elif got_gdim != tp.BASE_GLOBAL_DIM:
+        raise ValueError(f"Init checkpoint global_dim={got_gdim} != expected {tp.BASE_GLOBAL_DIM}")
     got_stat = bool(ck.get("stationary", False))
     if got_stat != is_stat:
         raise ValueError(f"Init checkpoint stationary={got_stat} != CLI {is_stat}")
@@ -868,6 +873,12 @@ def train_distill(
         total_steps = num_epochs * steps_per_epoch
 
     fe = tp.BoardFeatureExtractor().to(device)
+    if use_das and init_ck is not None:
+        init_das_enc = tp.das_encoding_for_global_dim(int(init_ck.get("global_dim") or tp.DAS_GLOBAL_DIM))
+    elif use_das:
+        init_das_enc = str(getattr(args, "das_encoding", "scalar1"))
+    else:
+        init_das_enc = "none"
     model = tp.build_tabula_rasa_model(
         args.model_size,
         eff_max_lines,
@@ -881,7 +892,9 @@ def train_distill(
         hl_v_min=getattr(args, "hl_v_min", None),
         hl_v_max=getattr(args, "hl_v_max", None),
         use_das_globals=use_das,
+        das_encoding=init_das_enc,
     ).to(device)
+    model_das_enc = tp.das_encoding_for_global_dim(int(model.global_dim))
 
     init_loaded = False
     if init_ck is not None:
@@ -1094,6 +1107,7 @@ def train_distill(
                         fe, in_rows, in_lines, in_level, eff_max_lines, device,
                         rem_horizon=eff_rem_horizon, stationary=is_stat,
                         das_u8=in_das, use_das_globals=use_das,
+                        das_encoding=model_das_enc,
                     )
                     anc_v7_t = torch.from_numpy(anc_v7[a_sel]).to(device=device, dtype=torch.float32).clamp(0.0, v_max_f)
                     anc_m_t = torch.from_numpy(anc_mask[a_sel]).to(device=device, dtype=torch.float32)
@@ -1103,6 +1117,7 @@ def train_distill(
                         rem_horizon=eff_rem_horizon, stationary=is_stat,
                         das_u8=(b_das[flat_idx] if b_das is not None else None),
                         use_das_globals=use_das,
+                        das_encoding=model_das_enc,
                     )
                 v7_t = torch.from_numpy(b_v7[flat_idx]).to(device=device, dtype=torch.float32)
 
@@ -1216,6 +1231,7 @@ def train_distill(
                         fe, in_rows, in_lines, in_level, eff_max_lines, device,
                         rem_horizon=eff_rem_horizon, stationary=is_stat,
                         das_u8=in_das, use_das_globals=use_das,
+                        das_encoding=model_das_enc,
                     )
                     anc_v7_t = torch.from_numpy(anc_v7[a_sel]).to(device=device, dtype=torch.float32).clamp(0.0, v_max_f)
                     anc_m_t = torch.from_numpy(anc_mask[a_sel]).to(device=device, dtype=torch.float32)
@@ -1225,6 +1241,7 @@ def train_distill(
                         rem_horizon=eff_rem_horizon, stationary=is_stat,
                         das_u8=(b_das[flat_idx] if b_das is not None else None),
                         use_das_globals=use_das,
+                        das_encoding=model_das_enc,
                     )
                 v7_t = torch.from_numpy(b_v7[flat_idx]).to(device=device, dtype=torch.float32)
 
@@ -1444,6 +1461,13 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     p.add_argument("--max-lines", type=int, default=100)
     p.add_argument("--input-speed", type=str, default="10hz", choices=("10hz", "das_qt"))
+    p.add_argument(
+        "--das-encoding",
+        type=str,
+        default="scalar1",
+        choices=list(tp.VALID_DAS_ENCODINGS),
+        help="DAS global encoding for cold-started das_qt runs (inferred from --init-ckpt when warm-starting)",
+    )
     p.add_argument("--stationary", action="store_true", help="Uncapped stationary regime (requires --fixed-level --base-lines 0 --max-lines 0)")
     p.add_argument("--hl-v-min", type=float, default=None, help="Override HL-Gauss lower bound (e.g. stationary L29 checkpoints)")
     p.add_argument("--hl-v-max", type=float, default=None, help="Override HL-Gauss upper bound (e.g. stationary L29 checkpoints)")

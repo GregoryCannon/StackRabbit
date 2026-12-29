@@ -35,9 +35,9 @@ import numpy as np
 import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import burst_tracker as bt  # noqa: E402
 import deep_search as ds  # noqa: E402
 import harvest_unified_230l as hu  # noqa: E402
-import run_multi_arm as rma  # noqa: E402
 import train_pilot as tp  # noqa: E402
 
 _COL_SHIFTS_U16 = np.arange(tp.BOARD_WIDTH - 1, -1, -1, dtype=np.uint16)
@@ -185,7 +185,7 @@ def collect_organic_burst_boards(
     stats = ds.SearchStats()
     # Cover full line horizon (230 lines takes ~575-595 pieces; 2.55x reaches L229 cleanly).
     eff_burst_max_start = int(burst_max_start) if int(burst_max_start) > 0 else max(60, int(round(max_lines * 2.55)))
-    tracker = rma.OrganicBurstTracker(
+    tracker = bt.OrganicBurstTracker(
         num_games=num_games,
         max_lines=max_lines,
         max_pieces=max_pieces,

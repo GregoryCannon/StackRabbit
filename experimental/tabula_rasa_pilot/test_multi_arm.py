@@ -1366,6 +1366,7 @@ def test_das_qt_l29_validation_and_end_to_end_smoke() -> None:
             "--model-size", "s", "--value-mode", "next_piece", "--input-speed", "das_qt",
             "--start-level", "29", "--fixed-level", "--stationary",
             "--hl-v-min", "-1.5", "--hl-v-max", "10.0", "--num-bins", "128",
+            "--das-encoding", "legacy4",
         ]
     )
     ma.validate_multi_args(a_das)
@@ -1374,6 +1375,7 @@ def test_das_qt_l29_validation_and_end_to_end_smoke() -> None:
         {"input_speed": "12hz"},
         {"use_das_globals": False},
         {"global_dim": 6},
+        {"global_dim": 7},
         {"global_dim": None},
     ]:
         try:
@@ -1453,7 +1455,8 @@ def test_das_qt_l29_validation_and_end_to_end_smoke() -> None:
         assert ckpt["model_size"] == "rc_s"
         assert ckpt["input_speed"] == "das_qt"
         assert ckpt["use_das_globals"] is True
-        assert ckpt["global_dim"] == 10
+        assert ckpt["global_dim"] == 7
+        assert ckpt["das_encoding"] == "scalar1"
         assert ckpt["stationary"] is True
         assert ckpt["seed_well_range"] == "2:8"
         for key in ("qt_move_pct", "low_das_pct", "wall_charge_pct", "mean_incoming_das"):

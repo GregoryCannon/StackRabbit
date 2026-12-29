@@ -25,6 +25,7 @@ if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
 import build_l26_29_pools as bp  # noqa: E402
+import burst_tracker as bt  # noqa: E402
 import train_pilot as tp  # noqa: E402
 
 
@@ -76,10 +77,22 @@ def harvest_gravity2_tall_clean_bursts(
         b_seed = seed + b_idx * 10007
         # Burst schedule: 100% of games run a Clean Up-Stack (50%) or Clean Height-Push (50%) burst
         # starting at piece 2..18 until target_h in [10..17] (up to 22 pieces).
-        burst_start = rng.integers(2, 19, size=cur_n)
-        burst_end = burst_start + rng.integers(10, 23, size=cur_n)
-        burst_style = rng.integers(0, 2, size=cur_n)  # 0=clean up-stack, 1=clean height-push
-        burst_tgt_h = rng.integers(10, 18, size=cur_n)
+        tracker = bt.OrganicBurstTracker(
+            num_games=cur_n,
+            max_lines=30,
+            max_pieces=120,
+            burst_game_frac=1.0,
+            burst_max_start=18,
+            clean_frac=0.50,
+            height_frac=0.50,
+            rng=rng,
+            early_frac=0.0,
+            min_start=2,
+            clean_len_range=(10, 23),
+            height_len_range=(10, 23),
+            clean_target_h_range=(10, 18),
+            height_target_h_range=(10, 18),
+        )
         ep_len = np.zeros(cur_n, dtype=np.int32)
         ep_harvested = np.zeros(cur_n, dtype=np.int32)
         temps = np.full(cur_n, 0.04, dtype=np.float32)
@@ -119,32 +132,7 @@ def harvest_gravity2_tall_clean_bursts(
                 )
                 chosen, _ = env.select_boltzmann(q_vals, temps, 0.01, 0.10, top_k=5)
                 act = np.flatnonzero(env.offsets[1:] > env.offsets[:-1])
-                for gi_np in act:
-                    gi = int(gi_np)
-                    if burst_start[gi] <= ep_len[gi] < burst_end[gi]:
-                        st = int(env.offsets[gi])
-                        en = int(env.offsets[gi + 1])
-                        term_sub = env.terminal[st:en]
-                        pool = np.flatnonzero(term_sub == 0)
-                        if pool.size == 0:
-                            burst_end[gi] = ep_len[gi]
-                            continue
-                        r_sub = env.rows[st + pool]
-                        mh_s, hol_s, _, _ = bp.board_stats_batch(r_sub)
-                        sub_idx = np.flatnonzero(hol_s == hol_s.min())
-                        noclear = env.reward[st + pool[sub_idx]] == 0.0
-                        if bool(np.any(noclear)):
-                            sub_idx = sub_idx[noclear]
-                        if int(burst_style[gi]) == 0:
-                            pick_sub = int(sub_idx[int(rng.integers(0, sub_idx.size))])
-                        else:
-                            keys = mh_s[sub_idx].astype(np.float64) + rng.uniform(0.0, 1e-3, size=sub_idx.size)
-                            top_k = min(3, sub_idx.size)
-                            top_ord = np.argsort(-keys)[:top_k]
-                            pick_sub = int(sub_idx[int(top_ord[int(rng.integers(0, top_k))])])
-                        chosen[gi] = np.int32(pool[pick_sub])
-                        if int(mh_s[pick_sub]) >= int(burst_tgt_h[gi]):
-                            burst_end[gi] = ep_len[gi] + 1
+                tracker.apply_overrides(env, ep_len, chosen, regret=None)
 
                 if act.size > 0:
                     gidx = env.offsets[act] + chosen[act]

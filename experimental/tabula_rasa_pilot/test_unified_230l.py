@@ -202,6 +202,7 @@ def test_stitched_eval_scale_and_cross_seam():
             use_bf16=False, max_parents_chunk=64, base_lines=0, rem_horizon=230,
             danger_burst_prob=1.0, danger_burst_min_start=1, danger_burst_max_start=4,
             danger_burst_min_len=12, danger_burst_max_len=15, danger_clean_burst_frac=1.0,
+            danger_burst_styles="2style",
             extra_rand_prob=0.0, include_burst_cand=True,
         )
         assert m_burst["include_burst_cand"] is True and m_burst["extra_rand_prob"] == 0.0

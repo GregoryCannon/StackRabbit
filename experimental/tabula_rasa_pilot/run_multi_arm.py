@@ -33,6 +33,7 @@ import numpy as np
 import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+from burst_tracker import OrganicBurstTracker  # noqa: E402
 import train_pilot as tp  # noqa: E402
 
 
@@ -187,7 +188,8 @@ def validate_init_ckpt_payload(
     if raw_ck_bl is None:
         raise ValueError(f"[{arm_name}] Init checkpoint {ckpt_path} has invalid base_lines=None")
     exp_use_das = tp.is_das_input_speed(args.input_speed)
-    exp_global_dim = tp.DAS_GLOBAL_DIM if exp_use_das else tp.BASE_GLOBAL_DIM
+    exp_das_enc = str(getattr(args, "das_encoding", "scalar1")) if exp_use_das else "none"
+    exp_global_dim = tp.das_global_dim_for_encoding(exp_das_enc) if exp_use_das else tp.BASE_GLOBAL_DIM
     raw_ck_gd = ckpt.get("global_dim", tp.BASE_GLOBAL_DIM)
     if raw_ck_gd is None:
         raise ValueError(f"[{arm_name}] Init checkpoint {ckpt_path} has invalid global_dim=None")
@@ -198,6 +200,8 @@ def validate_init_ckpt_payload(
         ("global_dim", exp_global_dim, int(raw_ck_gd)),
         ("stationary", bool(args.stationary), bool(ckpt.get("stationary", False))),
     ]
+    if "das_encoding" in ckpt and ckpt["das_encoding"] is not None:
+        checks.append(("das_encoding", exp_das_enc, str(ckpt["das_encoding"])))
     if not allow_cross:
         checks.append(("input_speed", args.input_speed, str(ckpt.get("input_speed", "10hz"))))
     if not (allow_cross and warm_hl_scale > 0.0):
@@ -344,145 +348,6 @@ def top_well_str(hist: list[int], target_well: int) -> str:
     return f"c{best_c}:{best_pct:.0f}%"
 
 
-_COL_SHIFTS_U16 = np.arange(tp.BOARD_WIDTH - 1, -1, -1, dtype=np.uint16)
-
-
-class OrganicBurstTracker:
-    """Per-slot organic 3-style burst scheduler for probe-agnostic tall/OOD exploration.
-
-    Styles:
-      0 (Clean Up-Stack): uniform among min-hole, zero-line-clear placements; stops early at target_h.
-      1 (Clean Height-Push): random from top-3 highest-max_h, min-hole, zero-clear placements; stops early at target_h.
-      2 (Uniform-Random): uniform across all non-terminal legal placements.
-    Every burst move emits `BURST_REGRET_SENTINEL` so Retrace(lambda) cuts the trace at the burst
-    boundary (shielding clean pre-burst play) and PendingEpisodeQueue omits intermediate burst no-ops
-    while keeping the final burst board + all post-burst transitions under ground-truth returns.
-    """
-
-    def __init__(
-        self,
-        num_games: int,
-        max_lines: int,
-        max_pieces: int,
-        burst_game_frac: float,
-        burst_max_start: int,
-        clean_frac: float,
-        height_frac: float,
-        rng: np.random.Generator,
-        early_frac: float = 0.50,
-    ) -> None:
-        self.num_games = int(num_games)
-        self.burst_game_frac = float(burst_game_frac)
-        raw_hi = int(burst_max_start) if int(burst_max_start) > 0 else max(60, int(round(max_lines * 2.2)))
-        self.max_start = max(4, min(raw_hi, max(4, int(max_pieces) - 20)))
-        self.clean_frac = float(clean_frac)
-        self.height_frac = float(height_frac)
-        self.early_frac = float(early_frac)
-        self.rng = rng
-
-        self.start = np.full(self.num_games, -1, dtype=np.int32)
-        self.end = np.full(self.num_games, -1, dtype=np.int32)
-        self.style = np.zeros(self.num_games, dtype=np.int8)
-        self.target_h = np.full(self.num_games, 20, dtype=np.int32)
-        self.burst_moves_total = 0
-        self.burst_episodes_triggered = 0
-        self._ep_triggered = np.zeros(self.num_games, dtype=np.bool_)
-        self.reset_all()
-
-    def reset_slot(self, g: int) -> None:
-        self._ep_triggered[g] = False
-        if self.burst_game_frac <= 0.0 or float(self.rng.random()) >= self.burst_game_frac:
-            self.start[g] = -1
-            self.end[g] = -1
-            return
-        u_style = float(self.rng.random())
-        if u_style < self.clean_frac:
-            st = 0
-            b_len = int(self.rng.integers(8, 19))
-            tgt_h = int(self.rng.integers(14, 19))
-        elif u_style < self.clean_frac + self.height_frac:
-            st = 1
-            b_len = int(self.rng.integers(6, 17))
-            tgt_h = int(self.rng.integers(15, 19))
-        else:
-            st = 2
-            b_len = int(self.rng.integers(3, 8))
-            tgt_h = 20
-        early_hi = min(50, self.max_start)
-        if self.early_frac > 0.0 and float(self.rng.random()) < self.early_frac and early_hi > 2:
-            b_start = int(self.rng.integers(2, early_hi + 1))
-        else:
-            b_start = int(self.rng.integers(2, self.max_start + 1))
-        self.start[g] = b_start
-        self.end[g] = b_start + b_len
-        self.style[g] = st
-        self.target_h[g] = tgt_h
-
-    def reset_all(self) -> None:
-        for g in range(self.num_games):
-            self.reset_slot(g)
-
-    def apply_overrides(
-        self,
-        env: tp.CppBatchEnv,
-        ep_len: np.ndarray,
-        chosen: np.ndarray,
-        regret: np.ndarray,
-    ) -> int:
-        if self.burst_game_frac <= 0.0:
-            return 0
-        in_burst = (self.start >= 0) & (ep_len >= self.start) & (ep_len < self.end)
-        if not bool(in_burst.any()):
-            return 0
-        burst_gs = np.flatnonzero(in_burst)
-        for g in burst_gs:
-            gi = int(g)
-            st = int(env.offsets[gi])
-            en = int(env.offsets[gi + 1])
-            cnt = en - st
-            if cnt <= 0:
-                continue
-            term_sub = env.terminal[st:en]
-            pool = np.flatnonzero(term_sub == 0)
-            if pool.size == 0:
-                # All legal moves are already terminal (forced pre-burst top-out); end burst cleanly
-                # without stamping BURST_REGRET_SENTINEL so genuine deaths are not shielded away.
-                self.end[gi] = int(ep_len[gi])
-                continue
-            sty = int(self.style[gi])
-            if sty == 2:
-                pick = int(pool[int(self.rng.integers(0, pool.size))])
-            else:
-                r_sub = env.rows[st + pool]
-                any_nz = r_sub != 0
-                mh = np.where(any_nz.any(axis=1), tp.BOARD_ROWS - np.argmax(any_nz, axis=1), 0)
-                bits = ((r_sub[:, :, None] >> _COL_SHIFTS_U16[None, None, :]) & np.uint16(1)) != 0
-                seen_above = np.logical_or.accumulate(bits, axis=1)
-                holes = ((~bits) & seen_above).sum(axis=(1, 2))
-                sub_idx = np.flatnonzero(holes == holes.min())
-                noclear = env.reward[st + pool[sub_idx]] == 0.0
-                if bool(np.any(noclear)):
-                    sub_idx = sub_idx[noclear]
-                if sty == 0:
-                    chosen_sub = int(sub_idx[int(self.rng.integers(0, sub_idx.size))])
-                else:
-                    # Break height ties uniformly at random so left/right orientation isn't biased
-                    keys = mh[sub_idx].astype(np.float64) + self.rng.uniform(0.0, 1e-3, size=sub_idx.size)
-                    top_k = min(3, sub_idx.size)
-                    top_ord = np.argsort(-keys)[:top_k]
-                    chosen_sub = int(sub_idx[int(top_ord[int(self.rng.integers(0, top_k))])])
-                pick = int(pool[chosen_sub])
-                if int(mh[chosen_sub]) >= int(self.target_h[gi]):
-                    self.end[gi] = int(ep_len[gi]) + 1
-            chosen[gi] = np.int32(pick)
-            regret[gi] = np.float32(tp.BURST_REGRET_SENTINEL)
-            self.burst_moves_total += 1
-            if not self._ep_triggered[gi]:
-                self._ep_triggered[gi] = True
-                self.burst_episodes_triggered += 1
-        return int(burst_gs.size)
-
-
 class ArmRunner:
     """One completely isolated training arm with its own weights, EMA, replay, and C++ env."""
 
@@ -552,6 +417,9 @@ class ArmRunner:
         torch.manual_seed(arm_seed)
         self.np_rng = np.random.default_rng(arm_seed)
 
+        self.das_encoding = (
+            str(getattr(args, "das_encoding", "scalar1")) if self.use_das else "none"
+        )
         self.model = tp.build_tabula_rasa_model(
             args.model_size,
             args.max_lines,
@@ -565,6 +433,7 @@ class ArmRunner:
             hl_v_min=args.hl_v_min,
             hl_v_max=args.hl_v_max,
             use_das_globals=self.use_das,
+            das_encoding=self.das_encoding,
         ).to(device)
         if self.init_ckpt_path is not None:
             self._load_init_weights(self.init_ckpt_path, preloaded=init_ckpt_data)
@@ -1069,6 +938,7 @@ class ArmRunner:
             "search_mode": self.args.search_mode,
             "input_speed": self.args.input_speed,
             "use_das_globals": self.use_das,
+            "das_encoding": self.das_encoding,
             "global_dim": int(self.model.global_dim),
             "stationary": bool(self.args.stationary),
             "phase2_seed_frac": self.phase2_seed_frac,
@@ -1465,6 +1335,7 @@ def run_final_paired_shootout(
             hl_v_min=args.hl_v_min,
             hl_v_max=args.hl_v_max,
             use_das_globals=arm.use_das,
+            das_encoding=arm.das_encoding,
         ).to(arm.device)
         eval_model.load_state_dict(ckpt["ema_state_dict"] if use_ema else ckpt["state_dict"])
         eval_model.eval()
@@ -1626,6 +1497,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Starting NES level (18, 19, 26, or 29)",
     )
     p.add_argument("--input-speed", choices=list(tp.VALID_INPUT_SPEEDS), default="10hz")
+    p.add_argument(
+        "--das-encoding",
+        choices=list(tp.VALID_DAS_ENCODINGS),
+        default="scalar1",
+        help="DAS global encoding for das_qt/das_qt_rt18: scalar1 (global_dim=7, canonical) or legacy4 (global_dim=10)",
+    )
     lvl_grp = p.add_mutually_exclusive_group()
     lvl_grp.add_argument("--fixed-level", dest="fixed_level", action="store_true", default=True)
     lvl_grp.add_argument("--no-fixed-level", dest="fixed_level", action="store_false")

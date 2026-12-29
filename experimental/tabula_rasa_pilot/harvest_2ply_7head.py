@@ -36,6 +36,7 @@ import numpy as np
 import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import burst_tracker as bt  # noqa: E402
 import deep_search as ds  # noqa: E402
 import train_pilot as tp  # noqa: E402
 
@@ -97,6 +98,8 @@ def compute_2ply_k5_with_7head(
     extra_rand_prob: float = 0.0,
     rng: np.random.Generator | None = None,
     burst_local_out: np.ndarray | None = None,
+    burst_tracker: bt.OrganicBurstTracker | None = None,
+    step_num: np.ndarray | None = None,
 ) -> tuple[np.ndarray, np.ndarray, list[tuple[int, np.ndarray, np.ndarray, np.ndarray]]]:
     """Evaluates top-k1 (+ optional (k1+1)-th exploratory candidate) 2-ply expectimax.
 
@@ -151,7 +154,15 @@ def compute_2ply_k5_with_7head(
     r1_teq = env.reward[:total] * np.float32(1.0 / score_unit)
 
     burst_local: np.ndarray | None = None
-    if in_burst is not None and bool(np.any(in_burst)):
+    if burst_tracker is not None and (in_burst is not None or burst_style is not None):
+        raise ValueError("burst_tracker is mutually exclusive with in_burst/burst_style")
+    if burst_tracker is not None:
+        if step_num is None:
+            raise ValueError("step_num is required when burst_tracker is provided")
+        burst_local = burst_tracker.pick_moves(env, step_num, min_candidates=2)
+        if burst_local_out is not None:
+            burst_local_out[:] = burst_local
+    elif in_burst is not None and bool(np.any(in_burst)):
         if rng is None:
             raise ValueError("rng is required when in_burst has active games")
         burst_local = _pick_burst_moves_local(env, q1, in_burst, burst_style, rng)
@@ -284,9 +295,6 @@ def compute_2ply_k5_with_7head(
     return q1, q2_masked, records
 
 
-_COL_SHIFTS_U16 = np.arange(tp.BOARD_WIDTH - 1, -1, -1, dtype=np.uint16)
-
-
 def _pick_burst_moves_local(
     env: tp.CppBatchEnv,
     q1: np.ndarray,
@@ -304,23 +312,11 @@ def _pick_burst_moves_local(
         if cnt <= 1:
             continue
         if burst_style is not None and int(burst_style[gi]) == 1:
-            # Clean Height-Push burst (min holes, zero clears, top-3 max_h)
-            pool = np.flatnonzero(env.terminal[st:en] == 0)
-            if pool.size == 0:
-                continue
-            r_sub = env.rows[st + pool]
-            any_nz = r_sub != 0
-            mh = np.where(any_nz.any(axis=1), tp.BOARD_ROWS - np.argmax(any_nz, axis=1), 0)
-            bits = ((r_sub[:, :, None] >> _COL_SHIFTS_U16[None, None, :]) & np.uint16(1)) != 0
-            holes = ((~bits) & np.logical_or.accumulate(bits, axis=1)).sum(axis=(1, 2))
-            sub_idx = np.flatnonzero(holes == holes.min())
-            noclear = env.reward[st + pool[sub_idx]] == 0.0
-            if bool(np.any(noclear)):
-                sub_idx = sub_idx[noclear]
-            keys = mh[sub_idx].astype(np.float64) + rng.uniform(0.0, 1e-3, size=sub_idx.size)
-            top_k = min(3, sub_idx.size)
-            top_ord = np.argsort(-keys)[:top_k]
-            out[gi] = int(pool[int(sub_idx[int(top_ord[int(rng.integers(0, top_k))])])])
+            pick, _ = bt.pick_burst_move_for_slot(
+                env, gi, bt.STYLE_CLEAN_HEIGHT, rng, target_h=20, min_candidates=2
+            )
+            if pick >= 0:
+                out[gi] = np.int32(pick)
             continue
         q_slice = q1[st:en].astype(np.float64)
         top_n = min(cnt, 10)
@@ -391,6 +387,9 @@ def harvest_2ply_7head(
     danger_burst_min_len: int = 2,
     danger_burst_max_len: int = 5,
     danger_clean_burst_frac: float = 0.0,
+    danger_burst_styles: str = "3style",
+    danger_clean_frac: float = 0.45,
+    danger_height_frac: float = 0.35,
     extra_rand_prob: float = 0.0,
     include_burst_cand: bool = False,
     stop_check: Callable[[], bool] | None = None,
@@ -398,6 +397,18 @@ def harvest_2ply_7head(
 ) -> tuple[dict[str, np.ndarray], dict[str, Any]]:
     """Harvests `clean_games` + `danger_games` exact 7-head 2-ply trajectories."""
     ds.bind_deep_search_lib(lib)
+    if danger_burst_styles not in ("2style", "3style"):
+        raise ValueError(f"danger_burst_styles must be '2style' or '3style', got {danger_burst_styles!r}")
+    if not (
+        math.isfinite(danger_clean_frac)
+        and math.isfinite(danger_height_frac)
+        and 0.0 <= danger_clean_frac <= 1.0
+        and 0.0 <= danger_height_frac <= 1.0
+        and danger_clean_frac + danger_height_frac <= 1.0 + 1e-9
+    ):
+        raise ValueError(
+            f"Invalid 3-style fractions danger_clean_frac={danger_clean_frac!r}, danger_height_frac={danger_height_frac!r}"
+        )
     pf = float(start_pool_frac)
     if not math.isfinite(pf) or pf < 0.0 or pf > 1.0:
         raise ValueError(f"start_pool_frac must be finite in [0, 1], got {start_pool_frac}")
@@ -461,6 +472,7 @@ def harvest_2ply_7head(
             slot_done = np.zeros(cur_n, dtype=bool)
             slot_summaries: list[tp.EpisodeSummary | None] = [None] * cur_n
 
+            burst_tracker: bt.OrganicBurstTracker | None = None
             if is_clean:
                 taus = np.zeros(cur_n, dtype=np.float32)
                 burst_starts = np.full(cur_n, 999999, dtype=np.int32)
@@ -470,15 +482,31 @@ def harvest_2ply_7head(
                 u = np.linspace(0.0, 1.0, cur_n, dtype=np.float64)
                 rng.shuffle(u)
                 taus = (danger_tau_min * (danger_tau_max / danger_tau_min) ** u).astype(np.float32)
-                has_burst = rng.random(cur_n) < danger_burst_prob
-                burst_starts = np.where(
-                    has_burst,
-                    rng.integers(danger_burst_min_start, burst_hi, size=cur_n),
-                    999999,
-                ).astype(np.int32)
-                burst_lens = rng.integers(danger_burst_min_len, danger_burst_max_len + 1, size=cur_n)
-                burst_ends = np.where(has_burst, burst_starts + burst_lens, -1).astype(np.int32)
-                burst_style = (rng.random(cur_n) < float(danger_clean_burst_frac)).astype(np.int8)
+                if danger_burst_styles == "3style":
+                    burst_tracker = bt.OrganicBurstTracker(
+                        num_games=cur_n,
+                        max_lines=max_lines if max_lines > 0 else 100,
+                        max_pieces=max_pieces,
+                        burst_game_frac=float(danger_burst_prob),
+                        burst_max_start=max(int(danger_burst_min_start) + 1, int(burst_hi) - 1),
+                        clean_frac=float(danger_clean_frac),
+                        height_frac=float(danger_height_frac),
+                        rng=rng,
+                        min_start=int(danger_burst_min_start),
+                    )
+                    burst_starts = burst_tracker.start
+                    burst_ends = burst_tracker.end
+                    burst_style = burst_tracker.style
+                else:
+                    has_burst = rng.random(cur_n) < danger_burst_prob
+                    burst_starts = np.where(
+                        has_burst,
+                        rng.integers(danger_burst_min_start, burst_hi, size=cur_n),
+                        999999,
+                    ).astype(np.int32)
+                    burst_lens = rng.integers(danger_burst_min_len, danger_burst_max_len + 1, size=cur_n)
+                    burst_ends = np.where(has_burst, burst_starts + burst_lens, -1).astype(np.int32)
+                    burst_style = (rng.random(cur_n) < float(danger_clean_burst_frac)).astype(np.int8)
 
             step_num = np.zeros(cur_n, dtype=np.int32)
             b_seed = phase_seed + b_idx * 10007
@@ -521,7 +549,7 @@ def harvest_2ply_7head(
                     seam_payout_buf = np.zeros(total, dtype=np.float32)
                     in_burst = (
                         np.zeros(cur_n, dtype=bool)
-                        if is_clean
+                        if (is_clean or burst_tracker is not None)
                         else ((step_num >= burst_starts) & (step_num < burst_ends))
                     )
                     q1, q2_masked, recs = compute_2ply_k5_with_7head(
@@ -536,12 +564,14 @@ def harvest_2ply_7head(
                         seam_payout_out=seam_payout_buf,
                         input_speed=input_speed,
                         stationary=bool(stationary),
-                        in_burst=(None if is_clean else in_burst),
-                        burst_style=(None if is_clean else burst_style),
+                        in_burst=(None if (is_clean or burst_tracker is not None) else in_burst),
+                        burst_style=(None if (is_clean or burst_tracker is not None) else burst_style),
                         include_burst_cand=(bool(include_burst_cand) and (not is_clean)),
                         extra_rand_prob=float(extra_rand_prob),
                         rng=rng,
                         burst_local_out=burst_local_buf,
+                        burst_tracker=burst_tracker,
+                        step_num=step_num,
                     )
                     if is_clean:
                         chosen, _ = env.select_boltzmann(q2_masked, taus, 0.03, 0.40, top_k=max(2, k1))
@@ -875,6 +905,9 @@ def harvest_2ply_7head(
         "k1": k1,
         "extra_rand_prob": float(extra_rand_prob),
         "include_burst_cand": bool(include_burst_cand),
+        "danger_burst_styles": str(danger_burst_styles),
+        "danger_clean_frac": float(danger_clean_frac) if danger_burst_styles == "3style" else None,
+        "danger_height_frac": float(danger_height_frac) if danger_burst_styles == "3style" else None,
         "max_cands_per_decision": int(d_counts_np.max()) if d_counts_np.size > 0 else 0,
         "max_lines": max_lines,
         "rem_horizon": eff_rem_horizon,
@@ -1258,6 +1291,24 @@ def validate_harvest_args(args: argparse.Namespace) -> None:
     dcbf = float(getattr(args, "danger_clean_burst_frac", 0.0))
     if not math.isfinite(dcbf) or not (0.0 <= dcbf <= 1.0):
         raise ValueError(f"--danger-clean-burst-frac must be in [0, 1], got {dcbf}")
+    dbs = str(getattr(args, "danger_burst_styles", "3style"))
+    if dbs not in ("2style", "3style"):
+        raise ValueError(f"--danger-burst-styles must be '2style' or '3style', got {dbs!r}")
+    if dbs == "3style" and dcbf != 0.0:
+        raise ValueError(
+            "--danger-clean-burst-frac is only for --danger-burst-styles 2style; "
+            "use --danger-clean-frac / --danger-height-frac for 3style"
+        )
+    dcf = float(getattr(args, "danger_clean_frac", 0.45))
+    dhf = float(getattr(args, "danger_height_frac", 0.35))
+    if not (
+        math.isfinite(dcf)
+        and math.isfinite(dhf)
+        and 0.0 <= dcf <= 1.0
+        and 0.0 <= dhf <= 1.0
+        and dcf + dhf <= 1.0 + 1e-9
+    ):
+        raise ValueError(f"Invalid 3-style fractions clean={dcf}, height={dhf}")
     erp = float(getattr(args, "extra_rand_prob", 0.0))
     if not math.isfinite(erp) or not (0.0 <= erp <= 1.0):
         raise ValueError(f"--extra-rand-prob must be finite in [0, 1], got {erp}")
@@ -1319,10 +1370,21 @@ def validate_teacher_ckpt(ck: dict[str, Any], args: argparse.Namespace, *, seam_
         raise ValueError(f"Teacher checkpoint input_speed={ck_spd!r} != CLI --input-speed={inp_spd!r}")
     if bool(ck.get("use_das_globals", False)) != use_das:
         raise ValueError(f"Teacher checkpoint use_das_globals mismatch for input_speed={inp_spd!r}")
-    exp_gdim = tp.DAS_GLOBAL_DIM if use_das else tp.BASE_GLOBAL_DIM
     got_gdim = int(ck.get("global_dim") or tp.BASE_GLOBAL_DIM)
-    if got_gdim != exp_gdim:
-        raise ValueError(f"Teacher checkpoint global_dim={got_gdim} != expected {exp_gdim}")
+    if use_das:
+        if got_gdim not in (tp.DAS_SCALAR_GLOBAL_DIM, tp.DAS_GLOBAL_DIM):
+            raise ValueError(
+                f"Teacher checkpoint global_dim={got_gdim} != expected {tp.DAS_SCALAR_GLOBAL_DIM} or {tp.DAS_GLOBAL_DIM}"
+            )
+        teacher_das_enc = tp.das_encoding_for_global_dim(got_gdim)
+        if ck.get("das_encoding") is not None and str(ck["das_encoding"]) != teacher_das_enc:
+            raise ValueError(
+                f"Teacher checkpoint das_encoding={ck['das_encoding']!r} inconsistent with global_dim={got_gdim}"
+            )
+    else:
+        if got_gdim != tp.BASE_GLOBAL_DIM:
+            raise ValueError(f"Teacher checkpoint global_dim={got_gdim} != expected {tp.BASE_GLOBAL_DIM}")
+        teacher_das_enc = "none"
     if bool(ck.get("stationary", False)) != is_stat:
         raise ValueError(f"Teacher checkpoint stationary={ck.get('stationary', False)!r} != CLI stationary={is_stat!r}")
     checks = [
@@ -1396,7 +1458,13 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--danger-burst-prob", type=float, default=0.65, help="Probability a danger game triggers a burst")
     p.add_argument("--danger-tau-min", type=float, default=0.08)
     p.add_argument("--danger-tau-max", type=float, default=0.40)
-    p.add_argument("--danger-clean-burst-frac", type=float, default=0.0, help="Share of danger bursts using Clean Height-Push")
+    p.add_argument("--danger-burst-styles", type=str, default="3style", choices=("2style", "3style"),
+                   help="Danger burst scheduler: unified 3style OrganicBurstTracker (default) or legacy 2style")
+    p.add_argument("--danger-clean-frac", type=float, default=0.45,
+                   help="3style share of Clean Up-Stack bursts")
+    p.add_argument("--danger-height-frac", type=float, default=0.35,
+                   help="3style share of Clean Height-Push bursts (remainder is Uniform-Random)")
+    p.add_argument("--danger-clean-burst-frac", type=float, default=0.0, help="Legacy 2style share of danger bursts using Clean Height-Push")
     p.add_argument("--danger-burst-min-len", type=int, default=2)
     p.add_argument("--danger-burst-max-len", type=int, default=5)
     p.add_argument("--extra-rand-prob", type=float, default=0.0,
@@ -1490,6 +1558,11 @@ def main() -> None:
         value_mode=args.value_mode,
         seam_max_teq=seam_max_teq,
         use_das_globals=use_das,
+        das_encoding=(
+            tp.das_encoding_for_global_dim(int(ck.get("global_dim") or tp.DAS_GLOBAL_DIM))
+            if use_das
+            else "none"
+        ),
         stationary=is_stat,
         hl_v_min=args.hl_v_min,
         hl_v_max=args.hl_v_max,
@@ -1537,6 +1610,9 @@ def main() -> None:
         danger_burst_min_len=int(args.danger_burst_min_len),
         danger_burst_max_len=int(args.danger_burst_max_len),
         danger_clean_burst_frac=float(args.danger_clean_burst_frac),
+        danger_burst_styles=str(args.danger_burst_styles),
+        danger_clean_frac=float(args.danger_clean_frac),
+        danger_height_frac=float(args.danger_height_frac),
         extra_rand_prob=float(args.extra_rand_prob),
         include_burst_cand=bool(args.include_burst_cand),
         stop_check=lambda: stop_signum != 0,
