@@ -265,10 +265,93 @@ def test_cli_validation_and_guards() -> None:
         except ValueError:
             pass
 
+    # --piece-diff-weight validation guards
+    for bad_cli in (
+        ["--run-name", "r1", "--harvest-path", "h.npz", "--piece-diff-weight", "-0.1", "--diff-weight", "1.0"],
+        ["--run-name", "r1", "--harvest-path", "h.npz", "--piece-diff-weight", "nan", "--diff-weight", "1.0"],
+        ["--run-name", "r1", "--harvest-path", "h.npz", "--piece-diff-weight", "1.0", "--diff-weight", "0.0"],
+    ):
+        bad_pd = d2.build_arg_parser().parse_args(bad_cli)
+        try:
+            d2.validate_distill_args(bad_pd)
+            raise AssertionError(f"Expected ValueError for {bad_cli}")
+        except ValueError:
+            pass
+
+
+def test_piece_diff_weight_smoke() -> None:
+    """Smoke-tests --piece-diff-weight > 0 produces finite, logged loss_pdiff without crashing."""
+    device = torch.device("cpu")
+    with tempfile.TemporaryDirectory() as td:
+        td_p = Path(td)
+        # Synthesize a tiny 4-game harvest (2 clean + 2 danger, 3 cands/dec, 1 cap-crossing)
+        rng = np.random.default_rng(7)
+        d_offsets = [0]
+        b_rows, b_lines, b_level, b_v7, b_gid, b_cl, b_ch, b_mcv, b_mcp, b_mct = ([] for _ in range(10))
+        d_imm, d_term, d_hit, d_sp, d_q2, d_q1, d_gid, d_cl, d_pp, d_dis = ([] for _ in range(10))
+        for g in range(4):
+            cl = 1 if g < 2 else 0
+            for dec in range(8):
+                pp = int(rng.integers(0, 7))
+                for c in range(3):
+                    r = np.zeros(tp.BOARD_ROWS, dtype=np.uint16)
+                    r[19] = np.uint16((1 << (c % 10)))
+                    v7 = rng.uniform(0.5, 4.0, size=7).astype(np.float32)
+                    hit = 1 if (dec == 7 and c == 2) else 0
+                    term = 1 if hit else 0
+                    if hit:
+                        v7[:] = 0.0
+                    imm = float(rng.choice([0.0, 0.25]))
+                    sp = 0.5 if hit else 0.0
+                    q2 = imm + (0.0 if term else float(v7 @ tp.NES_TRANSITION_PROB[pp])) + sp
+                    b_rows.append(r); b_lines.append(10 if not hit else 100); b_level.append(19)
+                    b_v7.append(v7); b_gid.append(g); b_cl.append(cl); b_ch.append(1 if c == 0 else 0)
+                    b_mcv.append(0); b_mcp.append(0); b_mct.append(0.0)
+                    d_imm.append(imm); d_term.append(term); d_hit.append(hit); d_sp.append(sp)
+                    d_q2.append(q2); d_q1.append(q2)
+                d_offsets.append(len(b_rows))
+                d_gid.append(g); d_cl.append(cl); d_pp.append(pp); d_dis.append(1 if dec % 2 == 0 else 0)
+        data = {
+            "d_offsets": np.asarray(d_offsets, dtype=np.int32),
+            "b_rows": np.stack(b_rows),
+            "b_lines": np.asarray(b_lines, dtype=np.int16),
+            "b_level": np.asarray(b_level, dtype=np.uint8),
+            "b_v7": np.stack(b_v7),
+            "b_game_id": np.asarray(b_gid, dtype=np.int32),
+            "b_is_clean": np.asarray(b_cl, dtype=np.uint8),
+            "b_is_chosen": np.asarray(b_ch, dtype=np.uint8),
+            "b_mc_valid": np.asarray(b_mcv, dtype=np.uint8),
+            "b_mc_piece": np.asarray(b_mcp, dtype=np.uint8),
+            "b_mc_target": np.asarray(b_mct, dtype=np.float32),
+            "d_imm_teq": np.asarray(d_imm, dtype=np.float32),
+            "d_term": np.asarray(d_term, dtype=np.uint8),
+            "d_hit_cap": np.asarray(d_hit, dtype=np.uint8),
+            "d_seam_payout": np.asarray(d_sp, dtype=np.float32),
+            "d_q2": np.asarray(d_q2, dtype=np.float32),
+            "d_q1": np.asarray(d_q1, dtype=np.float32),
+            "d_game_id": np.asarray(d_gid, dtype=np.int32),
+            "d_is_clean": np.asarray(d_cl, dtype=np.uint8),
+            "d_prev_piece": np.asarray(d_pp, dtype=np.uint8),
+            "d_disagreed": np.asarray(d_dis, dtype=np.uint8),
+        }
+        args = d2.build_arg_parser().parse_args([
+            "--run-name", "ut_pdiff", "--harvest-path", "dummy.npz",
+            "--model-size", "s", "--start-level", "19", "--fixed-level", "--max-lines", "100",
+            "--epochs", "1", "--batch-size", "16", "--k-pad", "3",
+            "--diff-weight", "2.0", "--piece-diff-weight", "1.5",
+            "--eval-games", "0", "--val-frac", "0.25",
+        ])
+        d2.validate_distill_args(args)
+        (td_p / "ut_pdiff").mkdir()
+        summary = d2.train_distill(data, args, td_p / "ut_pdiff", device)
+        assert summary["history"][-1]["loss_pdiff"] > 0.0
+        assert np.isfinite(summary["history"][-1]["loss_pdiff"])
+
 
 if __name__ == "__main__":
     test_rc_l_build_and_forward()
     test_7head_parity_and_danger_bursts()
     test_harvest_mc_conservation_and_distill_modes()
     test_cli_validation_and_guards()
+    test_piece_diff_weight_smoke()
     print("test_distill_2ply PASSED")

@@ -470,8 +470,94 @@ def test_chan_parallel_welford_and_distill_anchor():
     print("test_ood_anchor PASSED")
 
 
+def test_das_qt_anchor_and_extend_validation() -> None:
+    """Verifies das_qt single-ckpt anchor round-trip, --das-resample-frac dedup, and --extend-from guards."""
+    for bad_cli in (
+        ["--mode", "unified", "--l18-ckpt", "a.pt", "--l19-ckpt", "b.pt", "--input-speed", "das_qt", "--out-path", "o.npz"],
+        ["--mode", "single", "--ckpt", "a.pt", "--input-speed", "10hz", "--das-resample-frac", "0.3", "--out-path", "o.npz"],
+        ["--mode", "single", "--ckpt", "a.pt", "--input-speed", "das_qt", "--das-resample-frac", "1.2", "--out-path", "o.npz"],
+        ["--mode", "single", "--ckpt", "a.pt", "--input-speed", "das_qt", "--extend-from", "s.npz", "--extend-rollouts", "4", "--das-resample-frac", "0.3", "--out-path", "o.npz"],
+    ):
+        try:
+            hoa.validate_anchor_args(hoa.build_arg_parser().parse_args(bad_cli))
+            raise AssertionError(f"Expected ValueError for {bad_cli}")
+        except ValueError:
+            pass
+
+    with tempfile.TemporaryDirectory() as td:
+        td_p = Path(td)
+        ck_p = td_p / "dqt_s.pt"
+        m = tp.build_tabula_rasa_model(
+            "rc_s", max_lines=100, num_bins=64, start_level=19, fixed_level=False,
+            base_lines=130, value_mode="next_piece", use_das_globals=True, das_encoding="scalar1",
+        )
+        tp.atomic_torch_save({
+            "model_size": "rc_s", "max_lines": 100, "num_bins": 64, "start_level": 19,
+            "fixed_level": False, "base_lines": 130, "rem_horizon": 100, "value_mode": "next_piece",
+            "input_speed": "das_qt", "use_das_globals": True, "global_dim": 7, "das_encoding": "scalar1",
+            "target_well": 9, "v_min": float(m.head.v_min), "v_max": float(m.head.v_max),
+            "ema_state_dict": m.state_dict(), "state_dict": m.state_dict(),
+        }, ck_p)
+        anc1 = td_p / "anc1.npz"
+        hoa.main([
+            "--mode", "single", "--ckpt", str(ck_p), "--input-speed", "das_qt",
+            "--das-resample-frac", "0.5", "--target-burst-boards", "6", "--max-dead-cands", "4",
+            "--rollouts-per-board", "4", "--horizon", "2", "--phase-a-games", "8",
+            "--phase-b-batch-games", "16", "--start-level", "19", "--no-fixed-level",
+            "--base-lines", "130", "--max-lines", "100", "--rem-horizon", "100",
+            "--burst-max-start", "16", "--seed", "7001", "--out-path", str(anc1),
+        ])
+        with np.load(anc1) as z:
+            assert "b_das" in z.files
+            assert z["b_das"].dtype == np.uint8 and z["b_das"].shape[0] == z["b_rows"].shape[0]
+            b_m = z["b_source"] == 0
+            keys = [
+                (z["b_rows"][i].tobytes(), int(z["b_lines"][i]), int(z["b_level"][i]), int(z["b_das"][i]))
+                for i in np.flatnonzero(b_m)
+            ]
+            assert len(keys) == len(set(keys)), "Duplicate (rows, lines, level, das) after resampling!"
+        anc1_meta = json.loads(anc1.with_suffix(".meta.json").read_text())
+        assert anc1_meta["input_speed"] == "das_qt" and anc1_meta["use_das_globals"] is True
+        d2_args = d2.build_arg_parser().parse_args([
+            "--run-name", "ut_dqt_anc", "--harvest-path", "dummy.npz",
+            "--input-speed", "das_qt", "--das-encoding", "scalar1", "--target-well", "9",
+            "--start-level", "19", "--no-fixed-level", "--base-lines", "130",
+            "--max-lines", "100", "--rem-horizon", "100", "--eval-games", "0",
+        ])
+        d2.validate_anchor_meta(anc1_meta, d2_args)
+
+        # --extend-from works with das_qt
+        anc2 = td_p / "anc2.npz"
+        hoa.main([
+            "--mode", "single", "--ckpt", str(ck_p), "--input-speed", "das_qt",
+            "--extend-from", str(anc1), "--extend-rollouts", "4",
+            "--horizon", "2", "--phase-b-batch-games", "16", "--start-level", "19", "--no-fixed-level",
+            "--base-lines", "130", "--max-lines", "100", "--rem-horizon", "100",
+            "--seed", "8002", "--out-path", str(anc2),
+        ])
+        with np.load(anc2) as z2:
+            assert int(z2["burst_rollouts_done"].min()) == 8
+        anc2_meta = json.loads(anc2.with_suffix(".meta.json").read_text())
+        assert anc2_meta["das_resample_frac"] == 0.5
+
+        # --extend-from rejects mismatched input_speed
+        try:
+            hoa.main([
+                "--mode", "single", "--ckpt", str(ck_p), "--input-speed", "10hz",
+                "--extend-from", str(anc1), "--extend-rollouts", "4",
+                "--horizon", "2", "--phase-b-batch-games", "16", "--start-level", "19", "--no-fixed-level",
+                "--base-lines", "130", "--max-lines", "100", "--rem-horizon", "100",
+                "--seed", "9003", "--out-path", str(td_p / "bad_ext.npz"),
+            ])
+            raise AssertionError("Expected ValueError on input_speed mismatch in --extend-from")
+        except ValueError:
+            pass
+    print("test_das_qt_anchor_and_extend_validation PASSED")
+
+
 if __name__ == "__main__":
     test_anchor_analytic_and_step_k_no_double_count()
     test_welford_std_se_and_cap_seam_and_interrupt()
     test_phase_a_and_main_cli_roundtrip()
     test_chan_parallel_welford_and_distill_anchor()
+    test_das_qt_anchor_and_extend_validation()

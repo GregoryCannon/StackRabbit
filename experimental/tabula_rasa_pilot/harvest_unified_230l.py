@@ -50,6 +50,7 @@ def _load_validated_teacher(
     expected_seam_ckpt: Path | None,
     seam_max_teq: float = 0.0,
     expected_fixed_level: bool = False,
+    input_speed: str = "10hz",
     weights_kind: str,
     device: torch.device,
 ) -> tuple[tp.ConvRowTransformer, dict[str, Any], str]:
@@ -59,6 +60,32 @@ def _load_validated_teacher(
             raise ValueError(f"Teacher checkpoint {ckpt_path} missing metadata key {req!r}")
     if str(ck.get("value_mode", "prev_piece")) != "next_piece":
         raise ValueError(f"Teacher {ckpt_path} must use value_mode='next_piece'")
+    use_das = tp.is_das_input_speed(input_speed)
+    ck_spd = str(ck.get("input_speed", "10hz"))
+    if ck_spd != input_speed:
+        raise ValueError(f"Teacher {ckpt_path} input_speed={ck_spd!r} != expected {input_speed!r}")
+    if bool(ck.get("use_das_globals", False)) != use_das:
+        raise ValueError(f"Teacher {ckpt_path} use_das_globals={bool(ck.get('use_das_globals', False))} != {use_das}")
+    if use_das:
+        raw_gd = ck.get("global_dim")
+        if raw_gd is None:
+            raise ValueError(f"Teacher {ckpt_path} missing global_dim for input_speed={input_speed!r}")
+        ck_gd = int(raw_gd)
+        if ck_gd not in (tp.DAS_SCALAR_GLOBAL_DIM, tp.DAS_GLOBAL_DIM):
+            raise ValueError(
+                f"Teacher {ckpt_path} global_dim={ck_gd} invalid for input_speed={input_speed!r} "
+                f"(expected {tp.DAS_SCALAR_GLOBAL_DIM} or {tp.DAS_GLOBAL_DIM})"
+            )
+        das_enc = tp.das_encoding_for_global_dim(ck_gd)
+        if "das_encoding" in ck and ck["das_encoding"] is not None and str(ck["das_encoding"]) != das_enc:
+            raise ValueError(f"Teacher {ckpt_path} das_encoding={ck['das_encoding']!r} != global_dim={ck_gd} ({das_enc})")
+    else:
+        raw_gd = ck.get("global_dim")
+        if raw_gd is not None and int(raw_gd) != tp.BASE_GLOBAL_DIM:
+            raise ValueError(
+                f"Teacher {ckpt_path} global_dim={raw_gd} != {tp.BASE_GLOBAL_DIM} for input_speed={input_speed!r}"
+            )
+        das_enc = "none"
     if int(ck["start_level"]) != expected_start_level:
         raise ValueError(f"Teacher {ckpt_path} start_level={ck['start_level']} != {expected_start_level}")
     if bool(ck["fixed_level"]) != bool(expected_fixed_level):
@@ -98,6 +125,10 @@ def _load_validated_teacher(
         base_lines=expected_base_lines,
         value_mode="next_piece",
         seam_max_teq=seam_max_teq,
+        hl_v_min=float(ck["v_min"]) if ("v_min" in ck and ck["v_min"] is not None) else None,
+        hl_v_max=float(ck["v_max"]) if ("v_max" in ck and ck["v_max"] is not None) else None,
+        use_das_globals=use_das,
+        das_encoding=das_enc,
     ).to(device)
     skey = "ema_state_dict" if weights_kind == "ema" else "state_dict"
     if skey not in ck:

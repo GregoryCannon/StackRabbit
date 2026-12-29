@@ -707,6 +707,10 @@ def validate_anchor_meta(
                 raise ValueError(f"Anchor seam_ckpt={anc_seam!r} != CLI --seam-ckpt={str(seam_ckpt_path)!r}")
         elif bool(anc_seam) != (seam_ckpt_path is not None):
             raise ValueError(f"Anchor seam_ckpt={anc_seam!r} mismatches CLI seam_ckpt={seam_ckpt_path!r}")
+        if "seam_max_teq" in anc_meta and anc_meta["seam_max_teq"] is not None:
+            exp_smax = float(getattr(args, "_seam_max_teq_checked", anc_meta["seam_max_teq"]))
+            if abs(float(anc_meta["seam_max_teq"]) - exp_smax) > 1e-3:
+                raise ValueError(f"Anchor seam_max_teq={anc_meta['seam_max_teq']} != CLI {exp_smax}")
     elif anc_mode == "unified":
         if seam_ckpt_path is not None:
             raise ValueError(f"Unified anchor cannot be paired with --seam-ckpt={seam_ckpt_path}")
@@ -735,10 +739,10 @@ def validate_distill_args(args: argparse.Namespace) -> None:
     tp.validate_safe_name(args.run_name, "--run-name")
     tp.validate_safe_name(args.arm_name, "--arm-name")
     for fname in (
-        "val_frac", "mc_weight", "diff_weight", "diff_delta", "anchor_weight",
+        "val_frac", "mc_weight", "diff_weight", "piece_diff_weight", "diff_delta", "anchor_weight",
         "lr", "lr_min", "weight_decay", "grad_clip", "ema_decay",
     ):
-        val = getattr(args, fname)
+        val = getattr(args, fname, 0.0)
         if not math.isfinite(val):
             raise ValueError(f"--{fname.replace('_', '-')} must be finite, got {val}")
     if not (0.0 < args.val_frac < 0.5):
@@ -747,6 +751,11 @@ def validate_distill_args(args: argparse.Namespace) -> None:
         raise ValueError(f"--mc-weight must be in [0, 1], got {args.mc_weight}")
     if args.diff_weight < 0.0 or args.diff_delta <= 0.0:
         raise ValueError("Require --diff-weight >= 0 and --diff-delta > 0")
+    pdiff_w = float(getattr(args, "piece_diff_weight", 0.0))
+    if pdiff_w < 0.0:
+        raise ValueError(f"--piece-diff-weight must be >= 0, got {pdiff_w}")
+    if pdiff_w > 0.0 and args.diff_weight <= 0.0:
+        raise ValueError("--piece-diff-weight > 0 requires --diff-weight > 0")
     if args.anchor_weight < 0.0:
         raise ValueError("Require --anchor-weight >= 0")
     if args.anchor_batch < 0:
@@ -863,6 +872,8 @@ def train_distill(
         raise ValueError("Validation split has zero boards (need >= 2 games in harvest)")
 
     use_diff = args.diff_weight > 0.0
+    pdiff_w = float(getattr(args, "piece_diff_weight", 0.0))
+    use_pdiff = use_diff and pdiff_w > 0.0
     use_mc = args.mc_weight > 0.0
     use_anchor = anchor_data is not None and float(getattr(args, "anchor_weight", 0.0)) > 0.0
     k_pad = args.k_pad
@@ -1136,6 +1147,7 @@ def train_distill(
         loss_v7_acc = torch.zeros((), device=device)
         loss_mc_acc = torch.zeros((), device=device)
         loss_diff_acc = torch.zeros((), device=device)
+        loss_pdiff_acc = torch.zeros((), device=device)
         loss_anc_acc = torch.zeros((), device=device)
         gn_tensors: list[torch.Tensor] = []
         ep_steps = 0
@@ -1239,6 +1251,21 @@ def train_distill(
                 else:
                     loss = loss_v7 + args.diff_weight * loss_diff
 
+                if use_pdiff:
+                    # Immediate reward, seam payout, and dead-spawn tiebreak cancel algebraically
+                    # in (dq7_pred - dq7_true) on non-terminal, non-cap-crossing pairs.
+                    bj_idx = best_j_t.view(-1, 1, 1).expand(-1, 1, tp.NUM_PIECES)
+                    v7_dk_view = v7_dk.view(d_per_batch, k_pad, tp.NUM_PIECES)
+                    dv7_pred = exp_v7 - exp_v7.gather(1, bj_idx)
+                    dv7_true = v7_dk_view - v7_dk_view.gather(1, bj_idx)
+                    non_cap_nt = v7_valid_m * (1.0 - term_t)
+                    best_j_ok = non_cap_nt.gather(1, best_j_t.unsqueeze(1))
+                    pdiff_mask = (pair_mask * non_cap_nt * best_j_ok).unsqueeze(-1).expand(-1, -1, tp.NUM_PIECES)
+                    huber_p = F.huber_loss(dv7_pred, dv7_true, reduction="none", delta=args.diff_delta) / args.diff_delta
+                    loss_pdiff = (huber_p * pdiff_mask).sum() / pdiff_mask.sum().clamp(min=1.0)
+                    loss = loss + pdiff_w * loss_pdiff
+                    loss_pdiff_acc = loss_pdiff_acc + loss_pdiff.detach()
+
                 if use_anchor:
                     loss_anc = tp.compute_masked_anchor_ce_loss(logits[main_bs:], model.head, anc_v7_t, anc_m_t)
                     loss = loss + args.anchor_weight * loss_anc
@@ -1255,7 +1282,7 @@ def train_distill(
                 loss_diff_acc = loss_diff_acc + loss_diff.detach()
                 gn_tensors.append(gn_t.detach())
 
-                if (ep_steps % 100 == 0) and (not torch.isfinite(loss_v7_acc + loss_mc_acc + loss_diff_acc + loss_anc_acc).item()):
+                if (ep_steps % 100 == 0) and (not torch.isfinite(loss_v7_acc + loss_mc_acc + loss_diff_acc + loss_pdiff_acc + loss_anc_acc).item()):
                     raise RuntimeError(f"Non-finite training loss detected at step {global_step}")
         else:
             perm = rng.permutation(train_b_idx.size)
@@ -1350,9 +1377,10 @@ def train_distill(
         loss_v7_val = float(loss_v7_acc.item()) / max(1, ep_steps)
         loss_mc_val = float(loss_mc_acc.item()) / max(1, ep_steps)
         loss_diff_val = float(loss_diff_acc.item()) / max(1, ep_steps)
+        loss_pdiff_val = float(loss_pdiff_acc.item()) / max(1, ep_steps)
         loss_anc_val = float(loss_anc_acc.item()) / max(1, ep_steps)
-        if not (math.isfinite(loss_v7_val) and math.isfinite(loss_mc_val) and math.isfinite(loss_diff_val) and math.isfinite(loss_anc_val)):
-            raise RuntimeError(f"Non-finite epoch loss at ep={ep}: v7={loss_v7_val} mc={loss_mc_val} diff={loss_diff_val} anc={loss_anc_val}")
+        if not (math.isfinite(loss_v7_val) and math.isfinite(loss_mc_val) and math.isfinite(loss_diff_val) and math.isfinite(loss_pdiff_val) and math.isfinite(loss_anc_val)):
+            raise RuntimeError(f"Non-finite epoch loss at ep={ep}: v7={loss_v7_val} mc={loss_mc_val} diff={loss_diff_val} pdiff={loss_pdiff_val} anc={loss_anc_val}")
         gn_arr = torch.stack(gn_tensors).cpu().numpy().astype(np.float64) if gn_tensors else np.zeros(1)
         last_epoch = ep
 
@@ -1403,6 +1431,7 @@ def train_distill(
             "loss_v7": round(loss_v7_val, 4),
             "loss_mc": round(loss_mc_val, 4),
             "loss_diff": round(loss_diff_val, 4),
+            "loss_pdiff": round(loss_pdiff_val, 4),
             "loss_anc": round(loss_anc_val, 4),
             "grad_norm_p95": round(float(np.percentile(gn_arr, 95)), 3),
             "grad_norm_max": round(float(gn_arr.max()), 3),
@@ -1415,11 +1444,12 @@ def train_distill(
         }
         history.append(rec)
         _write_summary()
+        pdiff_tr_s = f" pdiff={rec['loss_pdiff']:.3f}" if use_pdiff else ""
         anc_tr_s = f" anc={rec['loss_anc']:.3f}" if use_anchor else ""
         anc_va_s = f" val_anc={val_m['val_anc_mae']:.4f}" if "val_anc_mae" in val_m else ""
         print(
             f"[distill ep={ep}/{num_epochs} step={global_step:,} {ep_sec:.1f}s ({ms_opt:.1f}ms/opt)] "
-            f"v7={rec['loss_v7']:.3f} mc={rec['loss_mc']:.3f} diff={rec['loss_diff']:.3f}{anc_tr_s} "
+            f"v7={rec['loss_v7']:.3f} mc={rec['loss_mc']:.3f} diff={rec['loss_diff']:.3f}{pdiff_tr_s}{anc_tr_s} "
             f"gn95={rec['grad_norm_p95']:.2f}(max={rec['grad_norm_max']:.2f}) | "
             f"val_v7={val_m['val_v7_mae']:.4f} sib={val_m['val_sib_mae']:.4f} close_sib={val_m['val_close_sib_mae']:.4f} "
             f"top1={val_m['val_all_top1_pct']:.2f}% dis={val_m['val_dis_top1_pct']:.2f}% reg={val_m['val_regret_mean']:.5f}{anc_va_s} | "
@@ -1536,6 +1566,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
                    help="Padded candidates per decision for sibling-diff loss (must be >= harvest max_cands_per_decision, e.g. 6 with --extra-rand-prob/--include-burst-cand)")
     p.add_argument("--mc-weight", type=float, default=0.0)
     p.add_argument("--diff-weight", type=float, default=0.0)
+    p.add_argument("--piece-diff-weight", type=float, default=0.0,
+                   help="Optional per-piece sibling-diff Huber weight across all 7 next-piece heads (requires --diff-weight > 0)")
     p.add_argument("--diff-delta", type=float, default=0.05)
     p.add_argument("--anchor-npz", type=str, default="", help="Optional multi-rollout OOD anchor .npz from harvest_ood_anchor.py")
     p.add_argument("--anchor-batch", type=int, default=0, help="Anchor boards reserved inside each batch_size step (required >0 with --anchor-npz, e.g. 32)")
