@@ -79,6 +79,7 @@ def _eval_candidates_1ply(
     use_bf16: bool,
     stats: ds.SearchStats,
     seam_eval: tp.SeamPayoutEvaluator | None = None,
+    das: np.ndarray | None = None,
 ) -> np.ndarray:
     """Evaluates 1-ply Q(b', prev_piece) in caller Teq for either unified stitched or single mode."""
     if mode == "unified":
@@ -94,7 +95,7 @@ def _eval_candidates_1ply(
         lib, m_single, fe, rows, piece, lines, level, reward_raw, terminal, hit_cap,
         max_lines=max_lines, score_unit=score_unit, device=device, max_batch=max_batch,
         use_bf16=use_bf16, value_mode="next_piece", dedup=True, stats=stats, ply_idx=0,
-        seam_eval=seam_eval, rem_horizon=rem_horizon,
+        seam_eval=seam_eval, rem_horizon=rem_horizon, das=das,
     )
 
 
@@ -111,6 +112,7 @@ def _eval_all7_teacher(
     device: torch.device,
     max_batch: int,
     use_bf16: bool,
+    das: np.ndarray | None = None,
 ) -> np.ndarray:
     """Returns exact spawn-masked (N, 7) teacher V(b, q) in caller Teq."""
     n = int(rows.shape[0])
@@ -146,7 +148,7 @@ def _eval_all7_teacher(
     m_single = models[0]
     raw = tp.infer_all7_values(
         m_single, fe, rows, lines, level, max_lines, device, max_batch, use_bf16,
-        rem_horizon=rem_horizon,
+        rem_horizon=rem_horizon, das_u8=das,
     )
     clipped = np.clip(raw, 0.0, float(m_single.head.v_max))
     return np.where(spawn_alive, clipped, np.float32(0.0)).astype(np.float32, copy=False)
@@ -175,12 +177,14 @@ def collect_organic_burst_boards(
     device: torch.device,
     max_batch: int,
     use_bf16: bool,
+    input_speed: str = "10hz",
     seam_eval: tp.SeamPayoutEvaluator | None = None,
     stop_check: Callable[[], bool] | None = None,
 ) -> tuple[dict[str, np.ndarray], dict[str, np.ndarray], dict[str, Any]]:
     """Phase A: 1-ply self-play with 3-style OrganicBurstTracker to collect unique burst-exit & dead boards."""
     t0 = time.time()
     rng = np.random.default_rng(seed + 101)
+    use_das = tp.is_das_input_speed(input_speed)
     score_unit = float(tp.score_unit_for_level(start_level))
     stats = ds.SearchStats()
     # Cover full line horizon (230 lines takes ~575-595 pieces; 2.55x reaches L229 cleanly).
@@ -201,12 +205,14 @@ def collect_organic_burst_boards(
     burst_lines_l: list[int] = []
     burst_level_l: list[int] = []
     burst_style_l: list[int] = []
-    seen_burst: set[tuple[bytes, int, int]] = set()
+    burst_das_l: list[int] = []
+    seen_burst: set[tuple[Any, ...]] = set()
 
     dead_rows_l: list[np.ndarray] = []
     dead_lines_l: list[int] = []
     dead_level_l: list[int] = []
-    seen_dead: set[tuple[bytes, int, int]] = set()
+    dead_das_l: list[int] = []
+    seen_dead: set[tuple[Any, ...]] = set()
     dead_unique_seen = 0
 
     zero_t = np.zeros(num_games, dtype=np.float32)
@@ -221,6 +227,7 @@ def collect_organic_burst_boards(
     with tp.CppBatchEnv(
         lib, num_games, max_lines, max_pieces, seed_frac=0.0, seed=seed,
         start_level=start_level, fixed_level=fixed_level, base_lines=base_lines,
+        input_speed=input_speed,
     ) as env:
         while len(burst_rows_l) < target_burst_boards:
             if stop_check is not None and stop_check():
@@ -260,7 +267,8 @@ def collect_organic_burst_boards(
                         r_arr = env.rows[ci_i].copy()
                         ln_i = int(env.lines[ci_i])
                         lv_i = int(env.level[ci_i])
-                        key = (r_arr.tobytes(), ln_i, lv_i)
+                        ds_i = int(env.das[ci_i]) if use_das else 16
+                        key = (r_arr.tobytes(), ln_i, lv_i, ds_i) if use_das else (r_arr.tobytes(), ln_i, lv_i)
                         if key in seen_dead:
                             continue
                         seen_dead.add(key)
@@ -269,12 +277,14 @@ def collect_organic_burst_boards(
                             dead_rows_l.append(r_arr)
                             dead_lines_l.append(ln_i)
                             dead_level_l.append(lv_i)
+                            dead_das_l.append(ds_i)
                         else:
                             j = int(rng.integers(0, dead_unique_seen))
                             if j < max_dead_cands:
                                 dead_rows_l[j] = r_arr
                                 dead_lines_l[j] = ln_i
                                 dead_level_l[j] = lv_i
+                                dead_das_l[j] = ds_i
 
             q1 = np.zeros(total, dtype=np.float32)
             eval_idx = np.flatnonzero(eval_cand_mask)
@@ -286,6 +296,7 @@ def collect_organic_burst_boards(
                     max_lines=max_lines, rem_horizon=rem_horizon, score_unit=score_unit,
                     device=device, max_batch=max_batch, use_bf16=use_bf16, stats=stats,
                     seam_eval=seam_eval,
+                    das=(env.das[eval_idx] if use_das else None),
                 )
             chosen, _ = env.select_boltzmann(q1, zero_t, 0.03, 0.40, top_k=5)
             regret_buf.fill(0.0)
@@ -320,13 +331,15 @@ def collect_organic_burst_boards(
                             r_arr = env.rows[ci].copy()
                             ln_i = int(env.lines[ci])
                             lv_i = int(env.level[ci])
-                            key = (r_arr.tobytes(), ln_i, lv_i)
+                            ds_i = int(env.das[ci]) if use_das else 16
+                            key = (r_arr.tobytes(), ln_i, lv_i, ds_i) if use_das else (r_arr.tobytes(), ln_i, lv_i)
                             if key not in seen_burst and len(burst_rows_l) < target_burst_boards:
                                 seen_burst.add(key)
                                 burst_rows_l.append(r_arr)
                                 burst_lines_l.append(ln_i)
                                 burst_level_l.append(lv_i)
                                 burst_style_l.append(int(tracker.style[gi]))
+                                burst_das_l.append(ds_i)
                     slot_bursted[gi] = True
 
             ep_len += 1
@@ -353,6 +366,9 @@ def collect_organic_burst_boards(
         "lines": np.asarray(dead_lines_l, dtype=np.int32),
         "level": np.asarray(dead_level_l, dtype=np.int32),
     }
+    if use_das:
+        burst_pack["das"] = np.asarray(burst_das_l, dtype=np.uint8)
+        dead_pack["das"] = np.asarray(dead_das_l, dtype=np.uint8)
     phase_a_el = max(time.time() - t0, 1e-6)
     phase_a_meta = {
         "phase_a_sec": round(phase_a_el, 2),
@@ -585,12 +601,19 @@ def label_boards_multi_rollout_1ply(
     device: torch.device,
     max_batch: int,
     use_bf16: bool,
+    input_speed: str = "10hz",
+    das: np.ndarray | None = None,
     seam_eval: tp.SeamPayoutEvaluator | None = None,
     stop_check: Callable[[], bool] | None = None,
 ) -> tuple[dict[str, np.ndarray], dict[str, Any]]:
     """Phase B: Runs M independent K-step greedy 1-ply rollouts per board with Welford per-head moments."""
     t0 = time.time()
     n = int(rows.shape[0])
+    use_das = tp.is_das_input_speed(input_speed)
+    if (das is not None) != use_das:
+        raise ValueError(f"label_boards_multi_rollout_1ply das mismatch vs input_speed={input_speed!r}")
+    if das is not None and das.shape != (n,):
+        raise ValueError(f"label_boards_multi_rollout_1ply das shape {das.shape} != ({n},)")
     score_unit = float(tp.score_unit_for_level(start_level))
     stats = ds.SearchStats()
 
@@ -645,11 +668,13 @@ def label_boards_multi_rollout_1ply(
         end_lines = np.zeros(cur_n, dtype=np.int32)
         end_level = np.zeros(cur_n, dtype=np.int32)
         end_prev = np.zeros(cur_n, dtype=np.uint8)
+        end_das = np.zeros(cur_n, dtype=np.uint8) if use_das else None
         zero_t = zero_t_full[:cur_n]
 
         with tp.CppBatchEnv(
             lib, cur_n, max_lines, horizon + 4, seed_frac=0.0, seed=b_seed,
             start_level=start_level, fixed_level=fixed_level, base_lines=base_lines,
+            input_speed=input_speed,
         ) as env:
             n_imm = env.reset_from_boards(
                 b_seed,
@@ -657,6 +682,7 @@ def label_boards_multi_rollout_1ply(
                 lines[b_sel],
                 level[b_sel],
                 np.full(cur_n, 0xFF, dtype=np.uint8),
+                das=(das[b_sel] if das is not None else None),
             )
             for i in range(n_imm):
                 s = env.summaries[i]
@@ -685,6 +711,7 @@ def label_boards_multi_rollout_1ply(
                     max_lines=max_lines, rem_horizon=rem_horizon, score_unit=score_unit,
                     device=device, max_batch=max_batch, use_bf16=use_bf16, stats=stats,
                     seam_eval=seam_eval,
+                    das=(env.das[:total] if use_das else None),
                 )
                 chosen, _ = env.select_boltzmann(q1, zero_t, 0.03, 0.40, top_k=5)
                 act = np.flatnonzero((~done) & (offs[1:] > offs[:-1]))
@@ -695,6 +722,7 @@ def label_boards_multi_rollout_1ply(
                 ch_piece = env.piece[gidx].copy()
                 ch_lines = env.lines[gidx].copy()
                 ch_level = env.level[gidx].copy()
+                ch_das = env.das[gidx].copy() if use_das else None
                 ch_rew = env.reward[gidx].copy()
                 ch_term = env.terminal[gidx].copy()
                 ch_hit = env.hit_line_cap[gidx].copy()
@@ -708,6 +736,8 @@ def label_boards_multi_rollout_1ply(
                         end_lines[lg] = int(ch_lines[j])
                         end_level[lg] = int(ch_level[j])
                         end_prev[lg] = int(ch_piece[j])
+                        if end_das is not None and ch_das is not None:
+                            end_das[lg] = ch_das[j]
 
                 if step == horizon - 1:
                     # Rao-Blackwellized horizon-K termination: do NOT call env.step() (which would
@@ -728,7 +758,8 @@ def label_boards_multi_rollout_1ply(
                     if cap_done_lgs and seam_eval is not None:
                         cl_arr = np.asarray(cap_done_lgs, dtype=np.int32)
                         seam_teq = seam_eval.eval_handoffs(
-                            end_rows[cl_arr], end_prev[cl_arr], end_lines[cl_arr], max_lines, score_unit
+                            end_rows[cl_arr], end_prev[cl_arr], end_lines[cl_arr], max_lines, score_unit,
+                            das_u8=(end_das[cl_arr] if end_das is not None else None),
                         )
                         for k_s, lg in enumerate(cap_done_lgs):
                             final_ret_teq[lg] += float(seam_teq[k_s])
@@ -749,7 +780,8 @@ def label_boards_multi_rollout_1ply(
                     if cap_done_lgs and seam_eval is not None:
                         cl_arr = np.asarray(cap_done_lgs, dtype=np.int32)
                         seam_teq = seam_eval.eval_handoffs(
-                            end_rows[cl_arr], end_prev[cl_arr], end_lines[cl_arr], max_lines, score_unit
+                            end_rows[cl_arr], end_prev[cl_arr], end_lines[cl_arr], max_lines, score_unit,
+                            das_u8=(end_das[cl_arr] if end_das is not None else None),
                         )
                         for k_s, lg in enumerate(cap_done_lgs):
                             final_ret_teq[lg] += float(seam_teq[k_s])
@@ -761,6 +793,7 @@ def label_boards_multi_rollout_1ply(
                     mode, models, fe, end_rows[surv_lgs], end_lines[surv_lgs], end_level[surv_lgs],
                     max_lines=max_lines, rem_horizon=rem_horizon, device=device,
                     max_batch=max_batch, use_bf16=use_bf16,
+                    das=(end_das[surv_lgs] if end_das is not None else None),
                 )
                 probs = tp.NES_TRANSITION_PROB[end_prev[surv_lgs]]
                 v_exp = np.einsum("ij,ij->i", v7_end, probs)
@@ -836,7 +869,7 @@ def label_boards_multi_rollout_1ply(
     teacher_v7 = _eval_all7_teacher(
         mode, models, fe, rows, lines, level,
         max_lines=max_lines, rem_horizon=rem_horizon, device=device,
-        max_batch=max_batch, use_bf16=use_bf16,
+        max_batch=max_batch, use_bf16=use_bf16, das=das,
     )
 
     elapsed = time.time() - t0
@@ -919,6 +952,9 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--base-lines", type=int, default=0)
     p.add_argument("--max-lines", type=int, default=230)
     p.add_argument("--rem-horizon", type=int, default=0)
+    p.add_argument("--input-speed", choices=("10hz", "das_qt"), default="10hz")
+    p.add_argument("--das-resample-frac", type=float, default=0.0,
+                   help="For das_qt: fraction of Phase A burst boards resampled to Uniform(0..14) DAS before Phase B rollouts")
     p.add_argument("--max-pieces", type=int, default=2000)
     p.add_argument("--burst-max-start", type=int, default=0)
     p.add_argument("--burst-clean-frac", type=float, default=0.45)
@@ -942,6 +978,8 @@ def validate_anchor_args(args: argparse.Namespace) -> None:
             raise ValueError("--extend-from requires 0 < --extend-rollouts <= 65535")
         if args.extend_max_lines < 0:
             raise ValueError("--extend-max-lines must be >= 0")
+        if float(getattr(args, "das_resample_frac", 0.0)) > 0.0:
+            raise ValueError("--das-resample-frac > 0 cannot be combined with --extend-from")
     else:
         if args.extend_rollouts != 0 or args.extend_max_lines != 0:
             raise ValueError("--extend-rollouts / --extend-max-lines require --extend-from")
@@ -957,6 +995,14 @@ def validate_anchor_args(args: argparse.Namespace) -> None:
         raise ValueError(f"--max-pieces must be >= 30, got {args.max_pieces}")
     if args.burst_max_start != 0 and args.burst_max_start < 4:
         raise ValueError(f"--burst-max-start must be 0 (auto) or >= 4, got {args.burst_max_start}")
+    inp_spd = str(getattr(args, "input_speed", "10hz"))
+    if args.mode == "unified" and inp_spd != "10hz":
+        raise ValueError(f"--mode unified only supports --input-speed 10hz, got {inp_spd!r}")
+    das_rf = float(getattr(args, "das_resample_frac", 0.0))
+    if not math.isfinite(das_rf) or not (0.0 <= das_rf <= 1.0):
+        raise ValueError(f"--das-resample-frac must be finite in [0, 1], got {das_rf}")
+    if das_rf > 0.0 and not tp.is_das_input_speed(inp_spd):
+        raise ValueError("--das-resample-frac > 0 requires --input-speed das_qt")
     eff_rem_h = tp.resolve_rem_horizon(args.max_lines, int(args.rem_horizon))
     if args.mode == "unified":
         if not args.l18_ckpt or not args.l19_ckpt:
@@ -1042,6 +1088,8 @@ def main(argv: list[str] | None = None) -> None:
             "teacher_target_well": ck18.get("target_well"),
         }
     else:
+        inp_spd = str(getattr(args, "input_speed", "10hz"))
+        use_das = tp.is_das_input_speed(inp_spd)
         ck_p = Path(args.ckpt).expanduser().resolve()
         seam_max_teq = 0.0
         seam_p: Path | None = None
@@ -1055,8 +1103,8 @@ def main(argv: list[str] | None = None) -> None:
                 bool(args.fixed_level),
                 int(args.base_lines),
                 args.max_lines,
-                caller_input_speed="10hz",
-                caller_use_das=False,
+                caller_input_speed=inp_spd,
+                caller_use_das=use_das,
                 caller_name="harvest_ood_anchor",
             )
             seam_max_teq = seam_eval.seam_max_teq_in_units(tp.score_unit_for_level(args.start_level))
@@ -1065,14 +1113,19 @@ def main(argv: list[str] | None = None) -> None:
             expected_base_lines=args.base_lines, expected_rem_horizon=eff_rem_horizon,
             expected_seam_ckpt=seam_p, seam_max_teq=seam_max_teq,
             expected_fixed_level=bool(args.fixed_level),
+            input_speed=inp_spd,
             weights_kind=args.weights_kind, device=device,
         )
         models = (m_s, None)
         ckpt_meta = {
             "ckpt": str(ck_p),
             "seam_ckpt": str(seam_p) if seam_p is not None else "",
+            "seam_max_teq": float(seam_max_teq),
             "weights_kind": sk_s,
             "teacher_target_well": ck_s.get("target_well"),
+            "input_speed": inp_spd,
+            "use_das_globals": bool(use_das),
+            "das_encoding": tp.das_encoding_for_global_dim(int(m_s.global_dim)),
         }
 
     stop_signum = 0
@@ -1093,6 +1146,9 @@ def main(argv: list[str] | None = None) -> None:
         src_meta = json.loads(ext_meta_p.read_text(encoding="utf-8"))
         for mk, exp in (
             ("mode", args.mode),
+            ("input_speed", str(args.input_speed)),
+            ("use_das_globals", bool(tp.is_das_input_speed(str(args.input_speed)))),
+            ("stationary", False),
             ("max_lines", args.max_lines),
             ("rem_horizon", eff_rem_horizon),
             ("start_level", args.start_level),
@@ -1100,8 +1156,9 @@ def main(argv: list[str] | None = None) -> None:
             ("base_lines", args.base_lines),
             ("horizon", args.horizon),
         ):
-            if src_meta.get(mk) != exp:
-                raise ValueError(f"Source anchor meta {mk}={src_meta.get(mk)!r} != CLI {exp!r}")
+            got_m = src_meta.get(mk, "10hz" if mk == "input_speed" else (False if mk in ("use_das_globals", "stationary") else None))
+            if got_m != exp:
+                raise ValueError(f"Source anchor meta {mk}={got_m!r} != CLI {exp!r}")
         for ck_k in ("l18_ckpt", "l19_ckpt", "ckpt", "seam_ckpt"):
             if ck_k in ckpt_meta:
                 cli_ck = str(ckpt_meta[ck_k] or "").strip()
@@ -1135,6 +1192,11 @@ def main(argv: list[str] | None = None) -> None:
                 "lines": z["b_lines"][d_m].astype(np.int32, copy=True),
                 "level": z["b_level"][d_m].astype(np.int32, copy=True),
             }
+            if tp.is_das_input_speed(str(args.input_speed)):
+                if "b_das" not in z.files:
+                    raise KeyError(f"das_qt --extend-from anchor {ext_p} missing required 'b_das' array")
+                burst_pack["das"] = z["b_das"][b_m].astype(np.uint8, copy=True)
+                dead_pack["das"] = z["b_das"][d_m].astype(np.uint8, copy=True)
             src_b = {
                 "v7": z["b_v7"][b_m].copy(),
                 "v7_mask": z["b_v7_mask"][b_m].copy(),
@@ -1174,6 +1236,8 @@ def main(argv: list[str] | None = None) -> None:
             device=device,
             max_batch=args.max_infer_batch,
             use_bf16=bool(args.bf16),
+            input_speed=str(args.input_speed),
+            das=(burst_pack["das"][ext_idx] if "das" in burst_pack else None),
             seam_eval=seam_eval,
             stop_check=lambda: stop_signum != 0,
         )
@@ -1201,7 +1265,7 @@ def main(argv: list[str] | None = None) -> None:
                 "burst_boards_collected", "dead_cands_collected", "dead_cands_unique_seen",
                 "dead_cands_l18", "dead_cands_l19", "burst_style_counts",
                 "burst_max_start", "burst_clean_frac", "burst_height_frac", "burst_early_frac",
-                "phase_a_interrupted",
+                "phase_a_interrupted", "das_resample_frac", "das_resampled_boards",
             )
             if k in src_meta
         }
@@ -1225,9 +1289,10 @@ def main(argv: list[str] | None = None) -> None:
         }
     else:
         print(
-            f"[anchor] mode={args.mode} target_bursts={args.target_burst_boards} "
-            f"dead_cap={args.max_dead_cands} M={args.rollouts_per_board} K={args.horizon} "
-            f"max_lines={args.max_lines} seed={args.seed} -> {out_p}",
+            f"[anchor] mode={args.mode} spd={args.input_speed} das_rf={args.das_resample_frac:.2f} "
+            f"target_bursts={args.target_burst_boards} dead_cap={args.max_dead_cands} "
+            f"M={args.rollouts_per_board} K={args.horizon} max_lines={args.max_lines} "
+            f"seed={args.seed} -> {out_p}",
             flush=True,
         )
         burst_pack, dead_pack, meta_a = collect_organic_burst_boards(
@@ -1249,9 +1314,33 @@ def main(argv: list[str] | None = None) -> None:
             device=device,
             max_batch=args.max_infer_batch,
             use_bf16=bool(args.bf16),
+            input_speed=str(args.input_speed),
             seam_eval=seam_eval,
             stop_check=lambda: stop_signum != 0,
         )
+        das_rf = float(getattr(args, "das_resample_frac", 0.0))
+        das_resampled_cnt = 0
+        if "das" in burst_pack and das_rf > 0.0 and burst_pack["das"].size > 0:
+            rng_dr = np.random.default_rng(args.seed + 777)
+            sel_dr = rng_dr.random(burst_pack["das"].size) < das_rf
+            used_das_by_board: dict[tuple[bytes, int, int], set[int]] = {}
+            for bi in range(burst_pack["das"].size):
+                bkey = (burst_pack["rows"][bi].tobytes(), int(burst_pack["lines"][bi]), int(burst_pack["level"][bi]))
+                used_das_by_board.setdefault(bkey, set()).add(int(burst_pack["das"][bi]))
+            for bi in np.flatnonzero(sel_dr):
+                bi_i = int(bi)
+                bkey = (burst_pack["rows"][bi_i].tobytes(), int(burst_pack["lines"][bi_i]), int(burst_pack["level"][bi_i]))
+                used_set = used_das_by_board[bkey]
+                avail = [dv for dv in range(15) if dv not in used_set]
+                if not avail:
+                    continue
+                new_d = int(avail[int(rng_dr.integers(0, len(avail)))])
+                used_set.discard(int(burst_pack["das"][bi_i]))
+                used_set.add(new_d)
+                burst_pack["das"][bi_i] = np.uint8(new_d)
+                das_resampled_cnt += 1
+        meta_a["das_resample_frac"] = das_rf
+        meta_a["das_resampled_boards"] = das_resampled_cnt
         print(f"[anchor] Phase A done: {json.dumps(meta_a)}", flush=True)
         if stop_signum != 0:
             print(f"[anchor] Interrupted during Phase A (sig={stop_signum}); skipping save.", flush=True)
@@ -1272,6 +1361,8 @@ def main(argv: list[str] | None = None) -> None:
             device=device,
             max_batch=args.max_infer_batch,
             use_bf16=bool(args.bf16),
+            input_speed=str(args.input_speed),
+            das=(burst_pack["das"] if "das" in burst_pack else None),
             seam_eval=seam_eval,
             stop_check=lambda: stop_signum != 0,
         )
@@ -1317,8 +1408,13 @@ def main(argv: list[str] | None = None) -> None:
         "burst_mean_steps": b_out["mean_steps"],
         "burst_mean_end_h": b_out["mean_end_h"],
     }
+    if "das" in burst_pack:
+        payload["b_das"] = np.concatenate([burst_pack["das"], dead_pack["das"]], axis=0).astype(np.uint8)
     meta = {
         "mode": args.mode,
+        "input_speed": str(args.input_speed),
+        "use_das_globals": bool(tp.is_das_input_speed(str(args.input_speed))),
+        "stationary": False,
         "max_lines": args.max_lines,
         "rem_horizon": eff_rem_horizon,
         "start_level": args.start_level,

@@ -564,5 +564,60 @@ def test_stitched_eval_scale_and_cross_seam():
     print("test_unified_230l PASSED")
 
 
+def test_load_validated_teacher_das_guards() -> None:
+    """Verifies _load_validated_teacher handles das_qt/scalar1/legacy4 and rejects mismatches."""
+    with tempfile.TemporaryDirectory() as td:
+        td_p = Path(td)
+        m_s1 = tp.build_tabula_rasa_model(
+            "rc_s", max_lines=100, num_bins=64, start_level=19, fixed_level=False,
+            base_lines=130, value_mode="next_piece", use_das_globals=True, das_encoding="scalar1",
+        )
+        ck_s1 = td_p / "s1.pt"
+        tp.atomic_torch_save({
+            "model_size": "rc_s", "max_lines": 100, "num_bins": 64, "start_level": 19,
+            "fixed_level": False, "base_lines": 130, "rem_horizon": 100, "value_mode": "next_piece",
+            "input_speed": "das_qt", "use_das_globals": True, "global_dim": 7, "das_encoding": "scalar1",
+            "v_min": float(m_s1.head.v_min), "v_max": float(m_s1.head.v_max),
+            "ema_state_dict": m_s1.state_dict(), "state_dict": m_s1.state_dict(),
+        }, ck_s1)
+        loaded, _, _ = hu._load_validated_teacher(
+            ck_s1, expected_start_level=19, expected_max_lines=100, expected_base_lines=130,
+            expected_rem_horizon=100, expected_seam_ckpt=None, input_speed="das_qt",
+            weights_kind="ema", device=torch.device("cpu"),
+        )
+        assert loaded.global_dim == 7
+
+        # Reject input_speed mismatch
+        try:
+            hu._load_validated_teacher(
+                ck_s1, expected_start_level=19, expected_max_lines=100, expected_base_lines=130,
+                expected_rem_horizon=100, expected_seam_ckpt=None, input_speed="10hz",
+                weights_kind="ema", device=torch.device("cpu"),
+            )
+            raise AssertionError("Expected ValueError on input_speed mismatch")
+        except ValueError:
+            pass
+
+        # Reject bogus global_dim=6 with use_das_globals=True
+        ck_bad_gd = td_p / "bad_gd.pt"
+        tp.atomic_torch_save({
+            "model_size": "rc_s", "max_lines": 100, "num_bins": 64, "start_level": 19,
+            "fixed_level": False, "base_lines": 130, "rem_horizon": 100, "value_mode": "next_piece",
+            "input_speed": "das_qt", "use_das_globals": True, "global_dim": 6,
+            "ema_state_dict": m_s1.state_dict(), "state_dict": m_s1.state_dict(),
+        }, ck_bad_gd)
+        try:
+            hu._load_validated_teacher(
+                ck_bad_gd, expected_start_level=19, expected_max_lines=100, expected_base_lines=130,
+                expected_rem_horizon=100, expected_seam_ckpt=None, input_speed="das_qt",
+                weights_kind="ema", device=torch.device("cpu"),
+            )
+            raise AssertionError("Expected ValueError on invalid global_dim=6 for das_qt")
+        except ValueError:
+            pass
+    print("test_load_validated_teacher_das_guards PASSED")
+
+
 if __name__ == "__main__":
     test_stitched_eval_scale_and_cross_seam()
+    test_load_validated_teacher_das_guards()
