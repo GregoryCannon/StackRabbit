@@ -355,6 +355,7 @@
 | 2026-12-30 | Local Mac (Air M5 MPS) | NS3 online `full_2ply` paired throughput slices (`rc_s`, `u230` DAS+QT, `fp32` vs `--actor-fp16-trunk`, 150s cap each, `task-2929`) | 5.2m | 5.1m (307s) | −1.9% | `fp32`: **45.6k b/s** (8,320 dec, 5,085 `p2_dead`, 3.14 GB MPS). `--actor-fp16-trunk`: **89.7k b/s** (**1.97×**), 16,256 dec (**1.95×**), 9,818 `p2_dead`, **2.29 GB** MPS (−855 MB). |
 | 2026-12-30 | Local Mac (Air M5 MPS) | NS3 `A3b` online `full_2ply` 60m pilot (`2026-12-30_dqt_u230_ns3_a3b_online_2ply_60m`, `rc_s`, `actor_fp16`, `sib_v7` + `sib_pdiff` + `ply2_dead` + `dead_only` anc, `opt=1,302`, `607g`, `task-2984`) | 61.0m | 62.3m (3,737s) | +2.1% | Hit 60m wall cap at `opt=1,302` (~25.6 opt/min steady-state, 71.5k b/s incl. evals, flat 2.32 GB MPS; longer `A3b` games slightly slowed opt/min vs 29–31 proj). |
 | 2026-12-30 | Local Mac (Air M5 MPS) | NS3 `A3b` online `full_2ply` cosine-tail continuation (`tail198`, `opt=1,302→1,500`, `lr=5.53e-6→4.0e-6`, `132g`, `task-3009`) | 17.3m | 16.5m (992s) | −4.6% | Clean completion to step 1,500 (`74.5k b/s`, flat 2.29 GB MPS); `anc_val dead_mae` dropped to `0.285` (−43% vs `A3b`). |
+| 2026-12-30 | Local Mac (Air M5 MPS) | Paired `NS3 @1500` vs `A3b` eval (`500g` 1-ply + `100g` `2ply_k5`, `seed=91,010,007`, `task-3054`) | 20.5m | 23.4m (1,401s) | +14.1% | 1-ply: `1,073.8k` vs `1,089.6k` (`−15.8k ± 9.2k, z=−1.72`, `s230 +0.6 pp`). `2ply_k5`: **`1,148.9k`** vs `1,156.6k` (**`−7.7k ± 14.4k, z=−0.53`**, med **`1,181.7k`** vs `1,174.4k`, `s130=100%`, `s230=89%`, `D=16.00`). |
 
 ---
 
