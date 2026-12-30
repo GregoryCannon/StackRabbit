@@ -664,7 +664,6 @@ class ArmRunner:
             self.name, self.target_well, ckpt_path, ckpt, self.args, seam_max_teq=self.seam_max_teq
         )
         allow_cross = bool(getattr(self.args, "allow_cross_regime_init", False))
-        warm_grav_shift = float(getattr(self.args, "warm_absorb_grav_shift", 0.0))
         src_sd = ckpt[use_ema_key]
         if allow_cross:
             # Preserve the target model's HL-Gauss bin grid buffers (head.edges / head.centers)
@@ -676,8 +675,6 @@ class ArmRunner:
                     f"[{self.name}] Unexpected key mismatch on cross-regime load: "
                     f"missing={load_res.missing_keys}, unexpected={load_res.unexpected_keys}"
                 )
-            if warm_grav_shift != 0.0:
-                tp.absorb_grav_regime_shift(self.model, warm_grav_shift)
         else:
             self.model.load_state_dict(src_sd, strict=True)
         tp.validate_hlgauss_edges_match(
@@ -691,9 +688,7 @@ class ArmRunner:
         if allow_cross:
             extra_note = (
                 f" [cross-regime hl: ({ckpt.get('v_min')}, {ckpt.get('v_max')})x{ckpt.get('num_bins')} -> "
-                f"({float(self.model.head.v_min):.2f}, {float(self.model.head.v_max):.2f})x{self.args.num_bins}"
-                + (f", grav_shift={warm_grav_shift:+.2f}" if warm_grav_shift != 0.0 else "")
-                + "]"
+                f"({float(self.model.head.v_min):.2f}, {float(self.model.head.v_max):.2f})x{self.args.num_bins}]"
             )
         print(
             f"[init_ckpt] arm={self.name} loaded {use_ema_key} from {ckpt_path} "
@@ -1070,7 +1065,6 @@ class ArmRunner:
             "v_max": float(self.model.head.v_max),
             "init_ckpt_path": str(self.init_ckpt_path) if self.init_ckpt_path is not None else "",
             "allow_cross_regime_init": bool(getattr(self.args, "allow_cross_regime_init", False)),
-            "warm_absorb_grav_shift": float(getattr(self.args, "warm_absorb_grav_shift", 0.0)),
             "start_pool_npz": str(self.start_pool_path) if self.start_pool_path is not None else "",
             "start_pool_size": self.start_pool_size,
             "start_pool_frac": self.start_pool_frac,
@@ -1715,12 +1709,6 @@ def build_arg_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Explicit opt-in to load --init-ckpts across fixed/progressive, base-lines, or level/bin regime change",
     )
-    p.add_argument(
-        "--warm-absorb-grav-shift",
-        type=float,
-        default=0.0,
-        help="Optional grav_regime offset absorbed into glob_proj[0].bias on warm init (e.g. +0.5 for L19->L18)",
-    )
     p.add_argument("--seam-ckpt", default="", help="Optional frozen continuation checkpoint for cap-crossing seam payout")
     p.add_argument(
         "--rem-horizon",
@@ -1849,7 +1837,6 @@ def validate_multi_args(args: argparse.Namespace) -> tuple[list[tuple[str, int]]
         "burst_clean_frac",
         "burst_height_frac",
         "burst_early_frac",
-        "warm_absorb_grav_shift",
         "diff_weight",
         "diff_delta",
         "anchor_weight",
@@ -1879,8 +1866,6 @@ def validate_multi_args(args: argparse.Namespace) -> tuple[list[tuple[str, int]]
         )
     if args.allow_cross_regime_init and not init_ckpts:
         raise ValueError("--allow-cross-regime-init requires at least one non-none entry in --init-ckpts")
-    if args.warm_absorb_grav_shift != 0.0 and not args.allow_cross_regime_init:
-        raise ValueError("--warm-absorb-grav-shift requires --allow-cross-regime-init")
     if args.start_level not in (18, 19, 26, 29):
         raise ValueError(f"--start-level must be one of 18, 19, 26, 29, got {args.start_level}")
     if args.input_speed not in tp.VALID_INPUT_SPEEDS:

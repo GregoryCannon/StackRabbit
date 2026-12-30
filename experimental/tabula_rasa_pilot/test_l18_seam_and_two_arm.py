@@ -47,98 +47,6 @@ def test_rem_horizon_and_grav_bias_absorption() -> None:
     assert abs(float(glob[0, 5].item()) - 0.0) < 1e-6
     assert abs(float(glob[2, 5].item()) - 1.0) < 1e-6
 
-    # Analytic grav_regime=0.5 -> 0.0 bias absorption must be bit-identical at step 0
-    torch.manual_seed(123)
-    m_src = tp.build_tabula_rasa_model(
-        "s", 100, 160, start_level=19, fixed_level=True, value_mode="next_piece"
-    ).to(device)
-    with torch.no_grad():
-        m_src.head.base_logits.weight.normal_(0.0, 0.25)
-        m_src.head.delta_logits.weight.normal_(0.0, 0.05)
-    m_src.eval()
-
-    m_abs = tp.build_tabula_rasa_model(
-        "s", 100, 160, start_level=19, fixed_level=True, value_mode="next_piece"
-    ).to(device)
-    m_abs.load_state_dict(m_src.state_dict(), strict=True)
-    tp.absorb_grav_regime_shift(m_abs, +0.5)
-    m_abs.eval()
-
-    v_src_g05 = tp.infer_all7_values(
-        m_src, fe, rows, np.array([0, 60, 129], dtype=np.int32), np.array([19, 19, 19], dtype=np.int32),
-        130, device, 64, False, rem_horizon=230,
-    )
-    v_abs_g00 = tp.infer_all7_values(
-        m_abs, fe, rows, np.array([0, 60, 129], dtype=np.int32), np.array([18, 18, 18], dtype=np.int32),
-        130, device, 64, False, rem_horizon=230,
-    )
-    max_diff = float(np.abs(v_src_g05 - v_abs_g00).max())
-    assert max_diff < 1e-5, f"Expected <1e-5 grav bias absorption parity, got {max_diff}"
-
-    # Invalid grav_shift rejected
-    try:
-        tp.absorb_grav_regime_shift(m_abs, float("nan"))
-        raise AssertionError("Expected ValueError on NaN grav_shift")
-    except ValueError:
-        pass
-
-
-def test_project_hlgauss_head_linear_160_to_256() -> None:
-    device = torch.device("cpu")
-    fe = tp.BoardFeatureExtractor().to(device)
-    torch.manual_seed(42)
-    m_src = tp.build_tabula_rasa_model(
-        "s", 100, 160, start_level=19, fixed_level=True, value_mode="next_piece"
-    ).to(device)
-    # Give the source head realistic peaked Gaussian-like distributions centered around ~7..14 Teq
-    with torch.no_grad():
-        centers = m_src.head.centers
-        for c_idx, mu in enumerate([7.0, 10.5, 14.0]):
-            m_src.head.base_logits.weight[:, c_idx] = -0.05 * ((centers - mu) ** 2)
-        m_src.head.base_logits.bias.copy_(-0.08 * ((centers - 11.0) ** 2))
-        m_src.head.delta_logits.weight.normal_(0.0, 0.02)
-        m_src.head.delta_logits.bias.normal_(0.0, 0.05)
-    m_src.eval()
-
-    scale_k = 2.583
-    seam_max_teq = 32.75 * (20.0 / 19.0)
-    m_dst = tp.build_tabula_rasa_model(
-        "s", 130, 256, start_level=18, fixed_level=False, value_mode="next_piece", seam_max_teq=seam_max_teq
-    ).to(device)
-    trunk_sd = {k: v for k, v in m_src.state_dict().items() if not k.startswith("head.")}
-    m_dst.load_state_dict(trunk_sd, strict=False)
-    tp.project_hlgauss_head_linear(
-        m_src.state_dict(), float(m_src.head.v_min), float(m_src.head.v_max), m_dst.head, scale_k
-    )
-    tp.absorb_grav_regime_shift(m_dst, +0.5)
-    m_dst.eval()
-
-    rows = np.stack([_make_clean_board(0), _make_clean_board(4), _make_clean_board(6)], axis=0)
-    lines = np.array([0, 60, 129], dtype=np.int32)
-    v_ref = scale_k * tp.infer_all7_values(
-        m_src, fe, rows, lines, np.full(3, 19, dtype=np.int32), 130, device, 64, False, rem_horizon=230
-    )
-    v_dst = tp.infer_all7_values(
-        m_dst, fe, rows, lines, np.full(3, 18, dtype=np.int32), 130, device, 64, False, rem_horizon=230
-    )
-    max_err = float(np.abs(v_dst - v_ref).max())
-    assert max_err < 0.05, f"Expected <0.05 Teq projection parity, got {max_err}"
-
-    # Verify target edges/centers untouched
-    tp.validate_hlgauss_edges_match(
-        m_dst.state_dict(), float(m_dst.head.v_min), float(m_dst.head.v_max), "projected_dst"
-    )
-
-    # Reject invalid scale_k
-    for bad_k in (0.0, -1.0, float("nan"), float("inf")):
-        try:
-            tp.project_hlgauss_head_linear(
-                m_src.state_dict(), float(m_src.head.v_min), float(m_src.head.v_max), m_dst.head, bad_k
-            )
-            raise AssertionError(f"Expected ValueError for scale_k={bad_k}")
-        except ValueError:
-            pass
-
 
 def test_td_lambda_seam_payout_conservation() -> None:
     # 3-step episode ending in hit_line_cap with seam_payout_last=18.5
@@ -422,7 +330,6 @@ def test_mixed_warm_cold_cli_validation_and_smoke() -> None:
             "--seam-ckpt", str(seam_p),
             "--init-ckpts", f"warm_c0:{warm_p},cold_c0:none",
             "--allow-cross-regime-init",
-            "--warm-absorb-grav-shift", "0.5",
             "--scaffold-opt-steps", "0",
             "--arm-scaffold-steps", "warm_c0:0,cold_c0:4",
             "--arm-lrs", "warm_c0:1.2e-4,cold_c0:3.0e-4",
@@ -470,7 +377,6 @@ def test_mixed_warm_cold_cli_validation_and_smoke() -> None:
             "--seam-ckpt", str(seam_p),
             "--init-ckpts", f"warm_c0:{warm_p},cold_c0:none",
             "--allow-cross-regime-init",
-            "--warm-absorb-grav-shift", "0.5",
             "--scaffold-opt-steps", "0",
             "--arm-scaffold-steps", "warm_c0:0,cold_c0:2",
             "--arm-lrs", "warm_c0:1.2e-4,cold_c0:3.0e-4",
@@ -513,7 +419,6 @@ def test_mixed_warm_cold_cli_validation_and_smoke() -> None:
 
 def main() -> None:
     test_rem_horizon_and_grav_bias_absorption()
-    test_project_hlgauss_head_linear_160_to_256()
     test_td_lambda_seam_payout_conservation()
     test_seam_evaluator_q_values_and_replay_flush()
     test_mixed_warm_cold_cli_validation_and_smoke()

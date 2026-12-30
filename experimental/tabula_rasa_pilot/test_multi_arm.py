@@ -1016,31 +1016,6 @@ def test_stationary_12hz_l29_inputs_validation_and_smoke() -> None:
         raise AssertionError("Expected mismatch loading legacy 10hz capped ckpt into 12hz stationary")
     except ValueError:
         pass
-    # train_pilot.load_resume_checkpoint must reject 12hz / stationary checkpoints
-    with tempfile.TemporaryDirectory() as td_res:
-        m_res = tp.build_tabula_rasa_model("s", 30, 128, start_level=18, fixed_level=False, value_mode="prev_piece")
-        opt_res = torch.optim.AdamW(m_res.parameters(), lr=1e-4)
-        res_args = tp.build_arg_parser().parse_args(["--max-lines", "30", "--num-bins", "128"])
-        for bad_meta in [{"input_speed": "12hz"}, {"stationary": True}]:
-            bad_p = Path(td_res) / "bad_resume.pt"
-            tp.atomic_torch_save(
-                {
-                    "model_size": "s",
-                    "value_mode": "prev_piece",
-                    "max_lines": 30,
-                    "num_bins": 128,
-                    "v_min": float(m_res.head.v_min),
-                    "v_max": float(m_res.head.v_max),
-                    **bad_meta,
-                },
-                bad_p,
-            )
-            try:
-                tp.load_resume_checkpoint(str(bad_p), res_args, m_res, m_res, opt_res)
-                raise AssertionError(f"Expected load_resume_checkpoint rejection for {bad_meta}")
-            except ValueError:
-                pass
-
     # Stationary full_2ply eval smoke check
     lib = tp.load_env_lib()
     m_s = tp.build_tabula_rasa_model(

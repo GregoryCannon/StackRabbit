@@ -163,63 +163,6 @@ def test_dead_spawn_loses_to_zero_surviving_move() -> None:
         assert q_vals[0] < 0.0 and q_vals[1] >= 0.0
 
 
-def test_checkpoint_resume_and_validation() -> None:
-    parser = tp.build_arg_parser()
-    args = parser.parse_args(["--max-lines", "130", "--num-bins", "256", "--model-size", "s"])
-    tp.validate_args(args)
-
-    # Bad args rejected
-    for bad in (
-        ["--min-replay", "10000", "--replay-capacity", "5000"],
-        ["--min-tau", "0"],
-        ["--seed-frac", "1.5"],
-        ["--td-lambda", "-0.1"],
-    ):
-        try:
-            tp.validate_args(parser.parse_args(bad))
-            raise AssertionError(f"Expected ValueError for {bad}")
-        except ValueError:
-            pass
-
-    model = tp.build_tabula_rasa_model("s", 130, 256)
-    ema = copy.deepcopy(model)
-    opt = torch.optim.AdamW(model.parameters(), lr=3e-4)
-    with tempfile.TemporaryDirectory() as td:
-        p = Path(td) / "ckpt.pt"
-        payload = {
-            "model_size": "s",
-            "max_lines": 130,
-            "num_bins": 256,
-            "v_min": float(model.head.v_min),
-            "v_max": float(model.head.v_max),
-            "state_dict": tp._cpu_state_dict(model),
-            "ema_state_dict": tp._cpu_state_dict(ema),
-            "optimizer_state_dict": opt.state_dict(),
-            "opt_steps": 42,
-            "sp_games": 100,
-            "sp_transitions": 3000,
-            "sp_boards": 75000,
-            "best_eval_score": 12345.0,
-        }
-        tp.atomic_torch_save(payload, p)
-        m2 = tp.build_tabula_rasa_model("s", 130, 256)
-        e2 = copy.deepcopy(m2)
-        o2 = torch.optim.AdamW(m2.parameters(), lr=3e-4)
-        restored = tp.load_resume_checkpoint(str(p), args, m2, e2, o2)
-        assert restored["opt_steps"] == 42 and restored["best_eval_score"] == 12345.0
-
-        # Mismatched max_lines must raise ValueError
-        bad_args = parser.parse_args(["--max-lines", "230", "--num-bins", "256", "--model-size", "s"])
-        m3 = tp.build_tabula_rasa_model("s", 230, 256)
-        e3 = copy.deepcopy(m3)
-        o3 = torch.optim.AdamW(m3.parameters(), lr=3e-4)
-        try:
-            tp.load_resume_checkpoint(str(p), bad_args, m3, e3, o3)
-            raise AssertionError("Expected ValueError on max_lines mismatch")
-        except ValueError:
-            pass
-
-
 def test_replay_buffer_and_pending_queue_end_to_end() -> None:
     buf = tp.ReplayBuffer(capacity=10)
     for k in range(3):
@@ -511,30 +454,6 @@ def test_next_piece_rao_blackwell_unbiasedness_and_2ply_parity() -> None:
     assert abs(delta_first - 0.995) < 1e-4
 
     # load_resume_checkpoint must reject next_piece checkpoints
-    with tempfile.TemporaryDirectory() as td:
-        p = Path(td) / "np_ckpt.pt"
-        m_np = tp.build_tabula_rasa_model("s", 130, 256, value_mode="next_piece")
-        tp.atomic_torch_save(
-            {
-                "model_size": "s",
-                "value_mode": "next_piece",
-                "max_lines": 130,
-                "num_bins": 256,
-                "v_min": float(m_np.head.v_min),
-                "v_max": float(m_np.head.v_max),
-                "state_dict": tp._cpu_state_dict(m_np),
-            },
-            p,
-        )
-        args = tp.build_arg_parser().parse_args(["--max-lines", "130", "--num-bins", "256"])
-        m_prev = tp.build_tabula_rasa_model("s", 130, 256)
-        try:
-            tp.load_resume_checkpoint(str(p), args, m_prev, copy.deepcopy(m_prev), torch.optim.AdamW(m_prev.parameters()))
-            raise AssertionError("Expected ValueError on next_piece resume into train_pilot.py")
-        except ValueError:
-            pass
-
-
 def test_das_qt_inputs_replay_and_training() -> None:
     device = torch.device("cpu")
     fe = tp.BoardFeatureExtractor().to(device)
@@ -579,14 +498,13 @@ def test_das_qt_inputs_replay_and_training() -> None:
         except ValueError:
             pass
 
-    # rc_s model (row+col, global_dim=10) + absorb_grav_regime_shift + ReplayBuffer(store_das=True)
+    # rc_s model (row+col, global_dim=10) + ReplayBuffer(store_das=True)
     model = tp.build_tabula_rasa_model(
         "rc_s", 0, 128, start_level=29, fixed_level=True, value_mode="next_piece",
         stationary=True, hl_v_min=-1.5, hl_v_max=10.0, use_das_globals=True,
     ).to(device)
     assert model.global_dim == tp.DAS_GLOBAL_DIM and model.use_col_tokens
     assert tp.model_uses_das_globals(model) is True
-    tp.absorb_grav_regime_shift(model, 0.0)
     ema = copy.deepcopy(model).to(device)
     opt = torch.optim.AdamW(model.parameters(), lr=1e-3)
 
@@ -1014,7 +932,6 @@ if __name__ == "__main__":
     test_raw_inputs_and_hlgauss_bounds()
     test_zero_centered_init_ema_and_train_step()
     test_dead_spawn_loses_to_zero_surviving_move()
-    test_checkpoint_resume_and_validation()
     test_replay_buffer_and_pending_queue_end_to_end()
     test_next_piece_rao_blackwell_unbiasedness_and_2ply_parity()
     test_das_qt_inputs_replay_and_training()

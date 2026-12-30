@@ -181,7 +181,7 @@ class ChanceMctsConfig:
     k_root: int = 0          # Root move cap (<= 0 keeps ALL legal ply-1 moves; > 0 keeps top k_root)
     c_puct: float = 1.25     # Exploration constant on scale-normalized [0, 1] Q
     prior_temp: float = 0.25 # Softmax-Q temperature (Teq) for PUCT prior
-    backup_mode: str = "max" # "max" (exact Bellman) or "mean" (visit-weighted running average)
+    backup_mode: str = "max"  # exact Bellman max (mean backup is disproven)
     dedup: bool = True
     virtual_batch_size: int = 1  # > 1 enables intra-tree virtual-loss batching for batch_games=1
 
@@ -194,14 +194,14 @@ class ChanceMctsConfig:
             raise ValueError(f"c_puct must be finite and >= 0, got {self.c_puct}")
         if not math.isfinite(self.prior_temp) or self.prior_temp <= 0.0:
             raise ValueError(f"prior_temp must be finite and > 0, got {self.prior_temp}")
-        if self.backup_mode not in ("max", "mean"):
-            raise ValueError(f"backup_mode must be 'max' or 'mean', got {self.backup_mode!r}")
+        if self.backup_mode != "max":
+            raise ValueError(f"backup_mode must be 'max' (mean backup is disproven), got {self.backup_mode!r}")
         if self.virtual_batch_size < 1:
             raise ValueError(f"virtual_batch_size must be >= 1, got {self.virtual_batch_size}")
 
     @property
     def backup_mode_int(self) -> int:
-        return 0 if self.backup_mode == "max" else 1
+        return 0
 
 
 class CppBatchMcts:

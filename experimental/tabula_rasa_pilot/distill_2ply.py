@@ -858,7 +858,6 @@ def train_distill(
     splits = split_harvest_by_game(data, val_frac=args.val_frac)
     train_b_idx = splits["train_b_idx"]
     val_b_idx = splits["val_b_idx"]
-    train_mc_idx = splits["train_mc_idx"]
     train_d_idx = splits["train_d_idx"]
     val_d_idx = splits["val_d_idx"]
 
@@ -907,7 +906,6 @@ def train_distill(
         if n_train_dec < d_per_batch:
             raise ValueError(f"Not enough training decisions ({n_train_dec}) for d_per_batch={d_per_batch}")
         pad_boards = main_bs - d_per_batch * k_pad
-        b_mc_sz = 0
         b_gen_sz = main_bs
         steps_per_epoch = n_train_dec // d_per_batch
     else:
@@ -917,10 +915,7 @@ def train_distill(
         pad_boards = 0
         if has_seam:
             train_b_idx = train_b_idx[data["d_hit_cap"][train_b_idx] == 0]
-        b_mc_sz = 0
         b_gen_sz = main_bs
-        if b_gen_sz < 1:
-            raise ValueError(f"main_bs={main_bs} too small for b_mc_sz={b_mc_sz}")
         if train_b_idx.size < b_gen_sz:
             raise ValueError(f"Not enough training boards ({train_b_idx.size}) for b_gen_sz={b_gen_sz}")
         steps_per_epoch = int(train_b_idx.size) // b_gen_sz
@@ -976,10 +971,6 @@ def train_distill(
     b_level = data["b_level"].astype(np.int32, copy=False)
     b_das = data["b_das"].astype(np.uint8, copy=False) if use_das else None
     b_v7 = data["b_v7"]
-    b_mc_valid = data["b_mc_valid"]
-    b_mc_piece = data["b_mc_piece"]
-    b_mc_target = data["b_mc_target"]
-
     nes_prob_t = tp.get_nes_transition_tensor(device)
     v_max_f = float(model.head.v_max)
     num_bins = int(model.head.num_bins)
@@ -1104,7 +1095,6 @@ def train_distill(
             "params": tp.count_params(model),
             "train_boards": int(train_b_idx.size),
             "val_boards": int(val_b_idx.size),
-            "train_mc_boards": int(train_mc_idx.size),
             "train_decisions": int(train_d_idx.size),
             "val_decisions": int(val_d_idx.size),
             "train_anchor_boards": int(train_anc_idx.size),
@@ -1201,8 +1191,9 @@ def train_distill(
                 loss_v7 = (ce_per_b * v7_valid_flat).sum() / v7_valid_flat.sum().clamp(min=1.0)
 
                 # Reuse log_p.exp() for continuous expected values (avoids redundant softmax)
+                probs_dk = log_p.exp()
                 loss_diff = tp.compute_v2diff_loss(
-                    log_p.exp(),
+                    probs_dk,
                     model.head,
                     nes_prob_t,
                     prev_p_t,
@@ -1222,6 +1213,10 @@ def train_distill(
                 if use_pdiff:
                     # Immediate reward, seam payout, and dead-spawn tiebreak cancel algebraically
                     # in (dq7_pred - dq7_true) on non-terminal, non-cap-crossing pairs.
+                    exp_v7 = (probs_dk * model.head.centers).sum(dim=-1).clamp(0.0, v_max_f).view(d_per_batch, k_pad, tp.NUM_PIECES)
+                    not_best = torch.ones_like(valid_m)
+                    not_best.scatter_(1, best_j_t.unsqueeze(1), 0.0)
+                    pair_mask = valid_m * not_best * has_pair_t.unsqueeze(1)
                     bj_idx = best_j_t.view(-1, 1, 1).expand(-1, 1, tp.NUM_PIECES)
                     v7_dk_view = v7_dk.view(d_per_batch, k_pad, tp.NUM_PIECES)
                     dv7_pred = exp_v7 - exp_v7.gather(1, bj_idx)

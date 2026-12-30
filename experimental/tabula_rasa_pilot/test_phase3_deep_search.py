@@ -231,8 +231,16 @@ def test_mcts_mean_backup_batch_invariance_and_edge_cases() -> None:
     model = _make_test_model(202).to(device)
     score_unit = tp.score_unit_for_level(18)
 
-    # 1. Both MAX and MEAN backup over deeper search (num_sims=50, k_root=0 -> all legal moves)
-    for bmode in ("max", "mean"):
+    # 1. Exact Bellman MAX backup over deeper search (num_sims=50, k_root=0 -> all legal moves);
+    #    mean backup is rejected by ChanceMctsConfig.validate().
+    try:
+        cmcts.ChanceMctsConfig(
+            name="bad_mean", num_sims=10, k_root=0, c_puct=1.0, prior_temp=0.25, backup_mode="mean", dedup=True
+        ).validate()
+        raise AssertionError("Expected ValueError for disproven backup_mode='mean'")
+    except ValueError:
+        pass
+    for bmode in ("max",):
         cfg = cmcts.ChanceMctsConfig(
             name=f"mcts_{bmode}", num_sims=50, k_root=0, c_puct=1.25, prior_temp=0.25, backup_mode=bmode, dedup=True
         )
@@ -303,7 +311,7 @@ def test_mcts_mean_backup_batch_invariance_and_edge_cases() -> None:
             assert np.all(np.isfinite(q_e))
 
     # 4. Boundary & validation checks: num_sims=0, bad out_visits, env<->mcts mismatch
-    cfg_zero = cmcts.ChanceMctsConfig(name="zero", num_sims=0, k_root=0, c_puct=1.0, prior_temp=0.2, backup_mode="mean", dedup=True)
+    cfg_zero = cmcts.ChanceMctsConfig(name="zero", num_sims=0, k_root=0, c_puct=1.0, prior_temp=0.2, backup_mode="max", dedup=True)
     with (
         tp.CppBatchEnv(env_lib, 2, 230, 100, seed_frac=0.0, seed=1234, start_level=18, fixed_level=False) as env_z,
         cmcts.CppBatchMcts(mcts_lib, 2, 230, 18, False, 0, score_unit, float(model.head.v_max), cfg_zero) as mcts_z,
@@ -357,8 +365,8 @@ def test_uniform_expectimax_3ply_dedup_parity() -> None:
     model = _make_test_model(303).to(device)
     score_unit = tp.score_unit_for_level(18)
 
-    cfg_on = ds.DeepSearchConfig(name="exp3_dedup_on", depth=3, k1=4, k1_deep=3, k2=2, selective_gap_2ply=0.0, dedup=True, max_parents_chunk=64)
-    cfg_off = ds.DeepSearchConfig(name="exp3_dedup_off", depth=3, k1=4, k1_deep=3, k2=2, selective_gap_2ply=0.0, dedup=False, max_parents_chunk=64)
+    cfg_on = ds.DeepSearchConfig(name="exp3_dedup_on", depth=3, k1=4, k1_deep=3, k2=2, dedup=True, max_parents_chunk=64)
+    cfg_off = ds.DeepSearchConfig(name="exp3_dedup_off", depth=3, k1=4, k1_deep=3, k2=2, dedup=False, max_parents_chunk=64)
 
     with tp.CppBatchEnv(lib, 3, 230, 100, seed_frac=0.5, seed=31415, start_level=18, fixed_level=False) as env:
         total = env.expand()
@@ -590,14 +598,14 @@ def test_mcts_virtual_loss_batching() -> None:
         assert float(np.max(np.abs(q1[in_root] - qv[in_root]))) < 1e-5
         assert np.array_equal(vis_1, vis_v) and int(vis_v.sum()) == 35
 
-    cfg_mean = cmcts.ChanceMctsConfig(
-        name="vl_mean", num_sims=80, k_root=8, c_puct=1.0, prior_temp=0.2,
-        backup_mode="mean", dedup=True, virtual_batch_size=16,
+    cfg_vl_d = cmcts.ChanceMctsConfig(
+        name="vl_max", num_sims=80, k_root=8, c_puct=1.0, prior_temp=0.2,
+        backup_mode="max", dedup=True, virtual_batch_size=16,
     )
     with tp.CppBatchEnv(env_lib, 2, 230, 100, seed_frac=0.5, seed=888, start_level=18, fixed_level=False) as env:
         total = env.expand()
         vis_m = np.zeros(total, dtype=np.int32)
-        with cmcts.CppBatchMcts(mcts_lib, 2, 230, 18, False, 0, score_unit, float(model.head.v_max), cfg_mean) as cm:
+        with cmcts.CppBatchMcts(mcts_lib, 2, 230, 18, False, 0, score_unit, float(model.head.v_max), cfg_vl_d) as cm:
             qm = cmcts.compute_chance_mcts_q_values(
                 env_lib, cm, env, total, model, fe,
                 max_lines=230, score_unit=score_unit, device=device, max_batch=512,

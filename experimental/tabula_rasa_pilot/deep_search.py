@@ -151,12 +151,6 @@ class DeepSearchConfig:
     - k1_deep: for depth >= 3, contenders kept after exact 2-ply Q2 ranking (<= 0 means keep all k1).
     - k2: for depth >= 3, top ply-2 moves kept per (ply1_contender, p1) slot (<= 0 means all).
     - k3: for depth >= 4, top ply-3 moves kept per (ply2_kept, p2) slot (<= 0 means all).
-    - selective_gap_2ply: if > 0 (for depth >= 3), only expand ply 3+ when Q2(best)-Q2(2nd) < thresh
-      OR (selective_on_holes and holes > 0) OR max_h >= selective_min_h. If <= 0, 100% of moves expand.
-    - selective_das_loss_2ply: if True (for depth == 2, input_speed == 'das_qt'), only expand ply-2
-      when any top contender (top `selective_das_top_n` if > 0, else top `k1`) has
-      `dasAfter < selective_das_thresh`, OR `q1_gap < selective_gap_1ply`, OR `max_h >= selective_min_h`,
-      OR (`selective_on_holes` and `holes > 0`).
     - dedup: exact bit-identical (rows, lines, level[, das]) dedup before MPS inference.
     """
 
@@ -166,38 +160,12 @@ class DeepSearchConfig:
     k1_deep: int = 0
     k2: int = 1
     k3: int = 1
-    selective_gap_2ply: float = 0.0
-    selective_gap_1ply: float = 0.0
-    selective_das_loss_2ply: bool = False
-    selective_das_thresh: int = tp.DAS_FULL_THRESHOLD
-    selective_das_top_n: int = 0
-    selective_min_h: int = 99
-    selective_on_holes: bool = False
     dedup: bool = True
     max_parents_chunk: int = 768
 
     def validate(self) -> None:
         if self.depth not in (1, 2, 3, 4):
             raise ValueError(f"depth must be 1..4, got {self.depth}")
-        if not math.isfinite(self.selective_gap_2ply) or self.selective_gap_2ply < 0.0:
-            raise ValueError(f"selective_gap_2ply must be finite and >= 0, got {self.selective_gap_2ply}")
-        if not math.isfinite(self.selective_gap_1ply) or self.selective_gap_1ply < 0.0:
-            raise ValueError(f"selective_gap_1ply must be finite and >= 0, got {self.selective_gap_1ply}")
-        if self.depth <= 2 and self.selective_gap_2ply > 0.0:
-            raise ValueError("selective_gap_2ply > 0 is only valid for depth >= 3")
-        if (self.selective_das_loss_2ply or self.selective_gap_1ply > 0.0) and self.depth != 2:
-            raise ValueError("selective_das_loss_2ply / selective_gap_1ply are only valid for depth == 2")
-        if self.selective_das_loss_2ply:
-            if self.k1 < 2:
-                raise ValueError("selective_das_loss_2ply=True requires k1 >= 2")
-            if not (1 <= self.selective_das_thresh <= tp.DAS_MAX_CHARGE):
-                raise ValueError(
-                    f"selective_das_thresh must be in [1, {tp.DAS_MAX_CHARGE}], got {self.selective_das_thresh}"
-                )
-            if self.selective_das_top_n < 0 or self.selective_das_top_n > self.k1:
-                raise ValueError(
-                    f"selective_das_top_n must be in [0, k1={self.k1}], got {self.selective_das_top_n}"
-                )
         if self.depth >= 3 and self.k1_deep == 1:
             raise ValueError("k1_deep == 1 is degenerate (cannot compare contenders); use 0 or >= 2")
         if self.k1 == 1 and self.depth >= 2:
@@ -848,8 +816,6 @@ def compute_deep_search_q_values(
     if value_mode not in tp.VALID_VALUE_MODES:
         raise ValueError(f"Unsupported value_mode={value_mode!r} (expected one of {tp.VALID_VALUE_MODES})")
     use_das = eff_input_speed == "das_qt"
-    if cfg.selective_das_loss_2ply and not use_das:
-        raise ValueError("selective_das_loss_2ply=True requires input_speed='das_qt'")
     if tp.model_uses_das_globals(model) != use_das:
         raise ValueError(
             f"compute_deep_search_q_values mismatch: input_speed={eff_input_speed!r} "
@@ -870,18 +836,8 @@ def compute_deep_search_q_values(
     if stats is not None:
         stats.moves_total += int(act_games.size)
 
-    is_sel_2ply = (
-        cfg.depth == 2
-        and (
-            cfg.selective_das_loss_2ply
-            or cfg.selective_gap_1ply > 0.0
-            or cfg.selective_min_h <= tp.BOARD_ROWS
-            or cfg.selective_on_holes
-        )
-    )
-
-    # Full 2-ply (depth==2, k1<=0, non-selective): expand ALL non-terminal ply-1 moves without ply-1 NN!
-    if cfg.depth == 2 and cfg.k1 <= 0 and not is_sel_2ply:
+    # Full 2-ply (depth==2, k1<=0): expand ALL non-terminal ply-1 moves without ply-1 NN!
+    if cfg.depth == 2 and cfg.k1 <= 0:
         q_out = np.full(total, -1e9, dtype=np.float32)
         term1 = env.terminal[:total]
         hit1 = env.hit_line_cap[:total]
@@ -952,75 +908,6 @@ def compute_deep_search_q_values(
     r1_teq = env.reward[:total] * np.float32(1.0 / score_unit)
 
     # Step 2: Pick top-k1 ply-1 candidates per active multi-move game (k1 <= 0 -> all)
-    if cfg.depth == 2 and is_sel_2ply:
-        need_stats = (cfg.selective_min_h <= tp.BOARD_ROWS) or cfg.selective_on_holes
-        mh_board, nh_board = env.get_board_stats() if need_stats else (None, None)
-        trig_games: list[tuple[int, np.ndarray]] = []
-        nt_sel_list: list[int] = []
-        for g in act_games:
-            st = int(env.offsets[g])
-            en = int(env.offsets[g + 1])
-            cnt = en - st
-            q_g = q1[st:en]
-            if cfg.k1 <= 0 or cnt <= cfg.k1:
-                cands = np.arange(st, en, dtype=np.int32)
-            else:
-                rel = np.argpartition(q_g, -cfg.k1)[-cfg.k1:]
-                cands = (st + rel).astype(np.int32)
-            trig = False
-            if need_stats:
-                assert mh_board is not None and nh_board is not None
-                if (int(mh_board[g]) >= cfg.selective_min_h) or (
-                    cfg.selective_on_holes and int(nh_board[g]) > 0
-                ):
-                    trig = True
-            if (not trig) and cfg.selective_das_loss_2ply:
-                if cfg.selective_das_top_n > 0 and cfg.selective_das_top_n < cands.size:
-                    q_c = q1[cands]
-                    top_rel = np.argpartition(q_c, -cfg.selective_das_top_n)[-cfg.selective_das_top_n:]
-                    chk_cands = cands[top_rel]
-                else:
-                    chk_cands = cands
-                if bool(np.any(env.das[chk_cands] < cfg.selective_das_thresh)):
-                    trig = True
-            if (not trig) and cfg.selective_gap_1ply > 0.0:
-                top2 = np.partition(q_g, -2)[-2:]
-                if float(top2[1] - top2[0]) < cfg.selective_gap_1ply:
-                    trig = True
-            if not trig:
-                continue
-            trig_games.append((int(g), cands))
-            for c_idx in cands:
-                if term1[c_idx] == 0:
-                    nt_sel_list.append(int(c_idx))
-
-        if stats is not None:
-            stats.deep_moves_triggered += len(trig_games)
-        if not trig_games:
-            return q1
-        q_out = q1.copy()
-        for g, cands in trig_games:
-            q_out[int(env.offsets[g]) : int(env.offsets[g + 1])] = np.float32(-1e9)
-            q_out[cands] = q1[cands]  # preserves terminal ply-1 values
-        nt_sel_arr = np.asarray(nt_sel_list, dtype=np.int32)
-        if nt_sel_arr.size > 0:
-            q2_nt = eval_subtree_expectimax(
-                lib, model, fe,
-                env.rows[nt_sel_arr], env.piece[nt_sel_arr], env.lines[nt_sel_arr],
-                env.level[nt_sel_arr], r1_teq[nt_sel_arr],
-                beam_widths=(0,),
-                ply_idx=1,
-                max_lines=max_lines, start_level=start_level, fixed_level=fixed_level,
-                score_unit=score_unit, device=device, max_batch=max_batch, use_bf16=use_bf16,
-                value_mode=value_mode, dedup=cfg.dedup, max_parents_chunk=cfg.max_parents_chunk,
-                stats=stats, base_lines=eff_base_lines,
-                seam_eval=seam_eval, rem_horizon=rem_horizon,
-                input_speed=eff_input_speed, stationary=eff_stationary,
-                par_das=env.das[nt_sel_arr] if use_das else None,
-            )
-            q_out[nt_sel_arr] = q2_nt
-        return q_out
-
     game_cands_k1: list[np.ndarray] = []
     nt_global_list: list[int] = []
     for g in act_games:
@@ -1153,11 +1040,7 @@ def compute_deep_search_q_values(
     # Map global ply-1 candidate index -> index in nt_arr (for O(1) lookup into pruned ply-2 slots)
     nt_lookup: dict[int, int] = {int(c_idx): pos for pos, c_idx in enumerate(nt_arr)}
 
-    # Decide which games trigger ply 3/4 and narrow contenders to top k1_deep by exact Q2
-    mh_board = nh_board = None
-    if cfg.selective_gap_2ply > 0.0:
-        mh_board, nh_board = env.get_board_stats()
-
+    # Narrow contenders to top k1_deep by exact Q2 for ply 3/4
     deep_games_contenders: list[tuple[int, np.ndarray]] = []
     deep_nt_pos: list[int] = []
     deep_nt_global: list[int] = []
@@ -1165,17 +1048,6 @@ def compute_deep_search_q_values(
     for gi, g in enumerate(act_games):
         cands = game_cands_k1[gi]
         q2_c = q_out[cands]
-        if cfg.selective_gap_2ply > 0.0:
-            assert mh_board is not None and nh_board is not None
-            trig = (int(mh_board[g]) >= cfg.selective_min_h) or (
-                cfg.selective_on_holes and int(nh_board[g]) > 0
-            )
-            if not trig:
-                top2 = np.partition(q2_c, -2)[-2:]
-                if float(top2[1] - top2[0]) < cfg.selective_gap_2ply:
-                    trig = True
-            if not trig:
-                continue
 
         # Select top k1_deep contenders by exact 2-ply Q2
         if cfg.k1_deep > 0 and cands.size > cfg.k1_deep:

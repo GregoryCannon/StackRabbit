@@ -115,13 +115,11 @@ def test_parity_with_train_pilot_1ply_and_2ply() -> None:
             unmasked = int(np.count_nonzero(sl > -1e8))
             assert unmasked == 2, f"Expected exactly 2 unmasked contenders, got {unmasked}"
 
-    # 5) Config validation guards (including selective_gap_2ply on depth <= 2 and NaN)
+    # 5) Config validation guards
     for bad_cfg in [
         ds.DeepSearchConfig("bad_d", depth=5),
         ds.DeepSearchConfig("bad_k1", depth=2, k1=1),
         ds.DeepSearchConfig("bad_k1d", depth=3, k1=4, k1_deep=1),
-        ds.DeepSearchConfig("bad_sel_d2", depth=2, k1=3, selective_gap_2ply=0.1),
-        ds.DeepSearchConfig("bad_sel_nan", depth=3, k1=3, selective_gap_2ply=float("nan")),
     ]:
         try:
             bad_cfg.validate()
@@ -129,7 +127,7 @@ def test_parity_with_train_pilot_1ply_and_2ply() -> None:
         except ValueError:
             pass
 
-    # 6) prev_piece mode + chunking invariance (max_parents_chunk=1 vs 768) + selective_gap_2ply > 0
+    # 6) prev_piece mode + chunking invariance (max_parents_chunk=1 vs 768)
     with tp.CppBatchEnv(lib, 2, 100, 30, seed_frac=0.0, seed=555, start_level=19, fixed_level=True) as env:
         total = env.expand()
         q_c1 = ds.compute_deep_search_q_values(
@@ -164,37 +162,6 @@ def test_parity_with_train_pilot_1ply_and_2ply() -> None:
             use_bf16=False, value_mode="prev_piece",
         )
         assert float(np.max(np.abs(q_pp_d - q_pp_nd))) < 1e-4
-
-        # selective_gap_2ply > 0: tiny threshold should fall back to 2-ply when gap is large,
-        # huge threshold should trigger 100% and match unconditional 3-ply!
-        st_hi = ds.SearchStats()
-        q_sel_hi = ds.compute_deep_search_q_values(
-            lib, env, total, model, fe,
-            ds.DeepSearchConfig("sel_hi", depth=3, k1=4, k1_deep=2, k2=2, selective_gap_2ply=100.0),
-            max_lines=100, start_level=19, fixed_level=True,
-            score_unit=tp.score_unit_for_level(19), device=device, max_batch=2048,
-            use_bf16=False, value_mode="next_piece", stats=st_hi,
-        )
-        assert st_hi.deep_moves_triggered == 2
-        assert float(np.max(np.abs(q_sel_hi - q_c768))) < 1e-4
-
-        st_lo = ds.SearchStats()
-        q_sel_lo = ds.compute_deep_search_q_values(
-            lib, env, total, model, fe,
-            ds.DeepSearchConfig("sel_lo", depth=3, k1=4, k1_deep=2, k2=2, selective_gap_2ply=1e-9),
-            max_lines=100, start_level=19, fixed_level=True,
-            score_unit=tp.score_unit_for_level(19), device=device, max_batch=2048,
-            use_bf16=False, value_mode="next_piece", stats=st_lo,
-        )
-        assert st_lo.deep_moves_triggered == 0
-        q_2ply_ref = ds.compute_deep_search_q_values(
-            lib, env, total, model, fe,
-            ds.DeepSearchConfig("ref2", depth=2, k1=4),
-            max_lines=100, start_level=19, fixed_level=True,
-            score_unit=tp.score_unit_for_level(19), device=device, max_batch=2048,
-            use_bf16=False, value_mode="next_piece",
-        )
-        assert float(np.max(np.abs(q_sel_lo - q_2ply_ref))) < 1e-4
 
         # Invalid value_mode must raise ValueError loudly even with dedup=True
         try:
@@ -525,108 +492,6 @@ def test_das_qt_deep_search_dedup_and_analytic_parity() -> None:
         assert key in ev and bool(np.isfinite(float(ev[key])))
 
 
-def test_selective_das_loss_2ply() -> None:
-    lib = ds.bind_deep_search_lib(tp.load_env_lib())
-    device = torch.device("cpu")
-    fe = tp.BoardFeatureExtractor().to(device)
-    score_unit = tp.score_unit_for_level(29)
-
-    # Validation checks on DeepSearchConfig
-    for bad_cfg in [
-        ds.DeepSearchConfig("bad_d3", depth=3, k1=5, selective_das_loss_2ply=True),
-        ds.DeepSearchConfig("bad_k0", depth=2, k1=0, selective_das_loss_2ply=True),
-        ds.DeepSearchConfig("bad_th0", depth=2, k1=5, selective_das_loss_2ply=True, selective_das_thresh=0),
-        ds.DeepSearchConfig("bad_topn", depth=2, k1=3, selective_das_loss_2ply=True, selective_das_top_n=4),
-    ]:
-        try:
-            bad_cfg.validate()
-            raise AssertionError(f"Expected ValueError for {bad_cfg.name}")
-        except ValueError:
-            pass
-
-    # Non-DAS env must reject selective_das_loss_2ply=True
-    m_nodas = tp.build_tabula_rasa_model(
-        "s", 0, 128, start_level=29, fixed_level=True, value_mode="next_piece",
-        stationary=True, hl_v_min=-1.5, hl_v_max=10.0, use_das_globals=False,
-    ).to(device)
-    with tp.CppBatchEnv(
-        lib, 1, 0, 20, seed_frac=0.0, seed=77, start_level=29, fixed_level=True,
-        input_speed="12hz", stationary=True,
-    ) as env_12:
-        tot = env_12.expand()
-        try:
-            ds.compute_deep_search_q_values(
-                lib, env_12, tot, m_nodas, fe,
-                ds.DeepSearchConfig("bad_speed", depth=2, k1=5, selective_das_loss_2ply=True),
-                max_lines=0, start_level=29, fixed_level=True, score_unit=score_unit,
-                device=device, max_batch=64, use_bf16=False, value_mode="next_piece",
-                input_speed="12hz", stationary=True,
-            )
-            raise AssertionError("Expected ValueError for selective_das_loss_2ply on 12hz env")
-        except ValueError:
-            pass
-
-    # Deterministic DAS-aware test: verify non-triggered game keeps exact q1, triggered game matches 2ply_k5
-    m_das = tp.build_tabula_rasa_model(
-        "rc_s", 0, 128, start_level=29, fixed_level=True, value_mode="next_piece",
-        stationary=True, hl_v_min=-1.5, hl_v_max=10.0, use_das_globals=True,
-    ).to(device)
-    with tp.CppBatchEnv(
-        lib, 8, 0, 20, seed_frac=0.0, seed=2942, start_level=29, fixed_level=True,
-        input_speed="das_qt", stationary=True,
-    ) as env:
-        tot = env.expand()
-        q1 = ds.compute_deep_search_q_values(
-            lib, env, tot, m_das, fe, ds.DeepSearchConfig("d1", depth=1),
-            max_lines=0, start_level=29, fixed_level=True, score_unit=score_unit,
-            device=device, max_batch=256, use_bf16=False, value_mode="next_piece",
-            input_speed="das_qt", stationary=True,
-        )
-        q2_all = ds.compute_deep_search_q_values(
-            lib, env, tot, m_das, fe, ds.DeepSearchConfig("d2_k5", depth=2, k1=5),
-            max_lines=0, start_level=29, fixed_level=True, score_unit=score_unit,
-            device=device, max_batch=256, use_bf16=False, value_mode="next_piece",
-            input_speed="das_qt", stationary=True,
-        )
-        st_sel = ds.SearchStats()
-        q_sel = ds.compute_deep_search_q_values(
-            lib, env, tot, m_das, fe,
-            ds.DeepSearchConfig(
-                "d2_sel_top1", depth=2, k1=5, selective_das_loss_2ply=True,
-                selective_das_thresh=15, selective_das_top_n=1,
-            ),
-            max_lines=0, start_level=29, fixed_level=True, score_unit=score_unit,
-            device=device, max_batch=256, use_bf16=False, value_mode="next_piece",
-            stats=st_sel, input_speed="das_qt", stationary=True,
-        )
-        # Check per-game exact routing: top-1 das < 15 -> matches q2_all; top-1 das >= 15 -> matches q1
-        expected_trig = 0
-        for g in range(8):
-            s = int(env.offsets[g])
-            e = int(env.offsets[g + 1])
-            best1 = s + int(np.argmax(q1[s:e]))
-            if int(env.das[best1]) < 15:
-                expected_trig += 1
-                assert np.allclose(q_sel[s:e], q2_all[s:e], atol=1e-5), f"game {g}: triggered mismatch"
-            else:
-                assert np.allclose(q_sel[s:e], q1[s:e], atol=1e-5), f"game {g}: non-triggered mismatch"
-        assert st_sel.deep_moves_triggered == expected_trig
-
-        # Smoke parity against train_pilot.compute_search_q_values(search_mode='full_2ply')
-        q_tp, _, n_trig_tp, _ = tp.compute_search_q_values(
-            env, tot, m_das, fe, 0, device, 256, False, score_unit=score_unit,
-            value_mode="next_piece", search_mode="full_2ply", ply2_top_k=5,
-            stationary=True,
-        )
-        assert n_trig_tp == 8
-        for g in range(8):
-            s = int(env.offsets[g])
-            e = int(env.offsets[g + 1])
-            assert int(np.argmax(q_tp[s:e])) == int(np.argmax(q2_all[s:e]))
-            unm = q2_all[s:e] > -1e8
-            assert np.allclose(q_tp[s:e][unm], q2_all[s:e][unm], atol=1e-4)
-
-
 def test_das_qt_stationary_seam_deep_search() -> None:
     import tempfile
 
@@ -773,6 +638,5 @@ if __name__ == "__main__":
     test_parity_with_train_pilot_1ply_and_2ply()
     test_exact_analytic_3ply_constant_value()
     test_das_qt_deep_search_dedup_and_analytic_parity()
-    test_selective_das_loss_2ply()
     test_das_qt_stationary_seam_deep_search()
     print("test_deep_search PASSED")

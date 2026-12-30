@@ -333,7 +333,7 @@ def test_piece_diff_weight_smoke() -> None:
         }
         args = d2.build_arg_parser().parse_args([
             "--run-name", "ut_pdiff", "--harvest-path", "dummy.npz",
-            "--model-size", "s", "--start-level", "19", "--fixed-level", "--max-lines", "100",
+            "--model-size", "s", "--start-level", "19", "--fixed-level", "--max-lines", "100", "--num-bins", "160",
             "--epochs", "1", "--batch-size", "16", "--k-pad", "3",
             "--diff-weight", "2.0", "--piece-diff-weight", "1.5",
             "--eval-games", "0", "--val-frac", "0.25",
