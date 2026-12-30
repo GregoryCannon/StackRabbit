@@ -235,18 +235,19 @@ def test_phase_a_and_main_cli_roundtrip():
     m_fix = _make_const_model(15.0, max_lines=100, start_level=19, fixed_level=True, base_lines=0, device=device)
 
     # CLI validation checks
+    hoa_req = ["--no-fixed-level", "--max-lines", "230"]
     for bad_args in [
-        ["--mode", "unified", "--out-path", "o.npz"],
-        ["--mode", "single", "--l18-ckpt", "a.pt", "--out-path", "o.npz"],
-        ["--mode", "unified", "--l18-ckpt", "a.pt", "--l19-ckpt", "b.pt", "--out-path", "o.bin"],
-        ["--mode", "unified", "--l18-ckpt", "a.pt", "--l19-ckpt", "b.pt", "--out-path", "o.npz", "--rem-horizon", "100"],
-        ["--mode", "unified", "--l18-ckpt", "a.pt", "--l19-ckpt", "b.pt", "--out-path", "o.npz", "--burst-clean-frac", "0.7", "--burst-height-frac", "0.5"],
-        ["--mode", "unified", "--l18-ckpt", "a.pt", "--l19-ckpt", "b.pt", "--out-path", "o.npz", "--rollouts-per-board", "0"],
-        ["--mode", "unified", "--l18-ckpt", "a.pt", "--l19-ckpt", "b.pt", "--out-path", "o.npz", "--rollouts-per-board", "70000"],
-        ["--mode", "single", "--ckpt", "a.pt", "--out-path", "o.npz", "--max-pieces", "10"],
-        ["--mode", "single", "--ckpt", "a.pt", "--out-path", "o.npz", "--burst-max-start", "2"],
-        ["--mode", "unified", "--l18-ckpt", "a.pt", "--l19-ckpt", "b.pt", "--out-path", "o.npz", "--extend-from", "x.npz"],
-        ["--mode", "unified", "--l18-ckpt", "a.pt", "--l19-ckpt", "b.pt", "--out-path", "o.npz", "--extend-rollouts", "14"],
+        hoa_req + ["--mode", "unified", "--out-path", "o.npz"],
+        hoa_req + ["--mode", "single", "--l18-ckpt", "a.pt", "--out-path", "o.npz"],
+        hoa_req + ["--mode", "unified", "--l18-ckpt", "a.pt", "--l19-ckpt", "b.pt", "--out-path", "o.bin"],
+        hoa_req + ["--mode", "unified", "--l18-ckpt", "a.pt", "--l19-ckpt", "b.pt", "--out-path", "o.npz", "--rem-horizon", "100"],
+        hoa_req + ["--mode", "unified", "--l18-ckpt", "a.pt", "--l19-ckpt", "b.pt", "--out-path", "o.npz", "--burst-clean-frac", "0.7", "--burst-height-frac", "0.5"],
+        hoa_req + ["--mode", "unified", "--l18-ckpt", "a.pt", "--l19-ckpt", "b.pt", "--out-path", "o.npz", "--rollouts-per-board", "0"],
+        hoa_req + ["--mode", "unified", "--l18-ckpt", "a.pt", "--l19-ckpt", "b.pt", "--out-path", "o.npz", "--rollouts-per-board", "70000"],
+        hoa_req + ["--mode", "single", "--ckpt", "a.pt", "--out-path", "o.npz", "--max-pieces", "10"],
+        hoa_req + ["--mode", "single", "--ckpt", "a.pt", "--out-path", "o.npz", "--burst-max-start", "2"],
+        hoa_req + ["--mode", "unified", "--l18-ckpt", "a.pt", "--l19-ckpt", "b.pt", "--out-path", "o.npz", "--extend-from", "x.npz"],
+        hoa_req + ["--mode", "unified", "--l18-ckpt", "a.pt", "--l19-ckpt", "b.pt", "--out-path", "o.npz", "--extend-rollouts", "14"],
     ]:
         try:
             hoa.validate_anchor_args(hoa.build_arg_parser().parse_args(bad_args))
@@ -268,7 +269,7 @@ def test_phase_a_and_main_cli_roundtrip():
         out_u = Path(td) / "anchor_u.npz"
         hoa.main([
             "--mode", "unified", "--l18-ckpt", str(p18), "--l19-ckpt", str(p19),
-            "--out-path", str(out_u),
+            "--out-path", str(out_u), "--no-fixed-level", "--max-lines", "230",
             "--target-burst-boards", "6", "--max-dead-cands", "8",
             "--rollouts-per-board", "14", "--horizon", "3",
             "--phase-a-games", "8", "--phase-b-batch-games", "28",
@@ -290,7 +291,8 @@ def test_phase_a_and_main_cli_roundtrip():
         try:
             hoa.main([
                 "--mode", "unified", "--l18-ckpt", str(p18), "--l19-ckpt", str(p19),
-                "--out-path", str(out_u), "--target-burst-boards", "2", "--rollouts-per-board", "7",
+                "--out-path", str(out_u), "--no-fixed-level", "--max-lines", "230",
+                "--target-burst-boards", "2", "--rollouts-per-board", "7",
             ])
             raise AssertionError("Expected FileExistsError without --overwrite")
         except FileExistsError:
@@ -326,7 +328,7 @@ def test_phase_a_and_main_cli_roundtrip():
         hoa.main([
             "--mode", "unified", "--l18-ckpt", str(p18), "--l19-ckpt", str(p19),
             "--extend-from", str(out_u), "--extend-rollouts", "14", "--extend-max-lines", "130",
-            "--out-path", str(out_ext), "--horizon", "3",
+            "--out-path", str(out_ext), "--no-fixed-level", "--max-lines", "230", "--horizon", "3",
             "--phase-b-batch-games", "28", "--seed", "142",
         ])
         with np.load(out_ext) as ze:
@@ -342,7 +344,8 @@ def test_phase_a_and_main_cli_roundtrip():
             hoa.main([
                 "--mode", "unified", "--l18-ckpt", str(p18), "--l19-ckpt", str(p19),
                 "--extend-from", str(out_u), "--extend-rollouts", "14",
-                "--out-path", str(Path(td) / "bad_ext.npz"), "--horizon", "3", "--seed", "42",
+                "--out-path", str(Path(td) / "bad_ext.npz"), "--no-fixed-level", "--max-lines", "230",
+                "--horizon", "3", "--seed", "42",
             ])
             raise AssertionError("Expected ValueError on seed collision")
         except ValueError:
@@ -445,6 +448,7 @@ def test_chan_parallel_welford_and_distill_anchor():
         # Anchor meta validation rejects mismatched max_lines
         bad_args = d2.build_arg_parser().parse_args([
             "--run-name", "ut_m", "--harvest-path", "dummy.npz",
+            "--model-size", "s", "--num-bins", "64",
             "--start-level", "18", "--no-fixed-level", "--max-lines", "230", "--rem-horizon", "230",
         ])
         try:
@@ -457,9 +461,10 @@ def test_chan_parallel_welford_and_distill_anchor():
             pass
 
         # Anchor CLI validation rejects --anchor-weight/--anchor-batch without --anchor-npz
+        d2_req = ["--run-name", "ut_m", "--harvest-path", "dummy.npz", "--model-size", "s", "--no-fixed-level", "--max-lines", "230", "--num-bins", "64"]
         for bad_d2 in (
-            ["--run-name", "ut_m", "--harvest-path", "dummy.npz", "--anchor-weight", "0.25"],
-            ["--run-name", "ut_m", "--harvest-path", "dummy.npz", "--anchor-batch", "32"],
+            d2_req + ["--anchor-weight", "0.25"],
+            d2_req + ["--anchor-batch", "32"],
         ):
             try:
                 d2.validate_distill_args(d2.build_arg_parser().parse_args(bad_d2))
@@ -472,11 +477,12 @@ def test_chan_parallel_welford_and_distill_anchor():
 
 def test_das_qt_anchor_and_extend_validation() -> None:
     """Verifies das_qt single-ckpt anchor round-trip, --das-resample-frac dedup, and --extend-from guards."""
+    hoa_req = ["--no-fixed-level", "--max-lines", "100"]
     for bad_cli in (
-        ["--mode", "unified", "--l18-ckpt", "a.pt", "--l19-ckpt", "b.pt", "--input-speed", "das_qt", "--out-path", "o.npz"],
-        ["--mode", "single", "--ckpt", "a.pt", "--input-speed", "10hz", "--das-resample-frac", "0.3", "--out-path", "o.npz"],
-        ["--mode", "single", "--ckpt", "a.pt", "--input-speed", "das_qt", "--das-resample-frac", "1.2", "--out-path", "o.npz"],
-        ["--mode", "single", "--ckpt", "a.pt", "--input-speed", "das_qt", "--extend-from", "s.npz", "--extend-rollouts", "4", "--das-resample-frac", "0.3", "--out-path", "o.npz"],
+        hoa_req + ["--mode", "unified", "--l18-ckpt", "a.pt", "--l19-ckpt", "b.pt", "--input-speed", "das_qt", "--out-path", "o.npz"],
+        hoa_req + ["--mode", "single", "--ckpt", "a.pt", "--input-speed", "10hz", "--das-resample-frac", "0.3", "--out-path", "o.npz"],
+        hoa_req + ["--mode", "single", "--ckpt", "a.pt", "--input-speed", "das_qt", "--das-resample-frac", "1.2", "--out-path", "o.npz"],
+        hoa_req + ["--mode", "single", "--ckpt", "a.pt", "--input-speed", "das_qt", "--extend-from", "s.npz", "--extend-rollouts", "4", "--das-resample-frac", "0.3", "--out-path", "o.npz"],
     ):
         try:
             hoa.validate_anchor_args(hoa.build_arg_parser().parse_args(bad_cli))
@@ -520,6 +526,7 @@ def test_das_qt_anchor_and_extend_validation() -> None:
         assert anc1_meta["input_speed"] == "das_qt" and anc1_meta["use_das_globals"] is True
         d2_args = d2.build_arg_parser().parse_args([
             "--run-name", "ut_dqt_anc", "--harvest-path", "dummy.npz",
+            "--model-size", "rc_s", "--num-bins", "64",
             "--input-speed", "das_qt", "--das-encoding", "scalar1", "--target-well", "9",
             "--start-level", "19", "--no-fixed-level", "--base-lines", "130",
             "--max-lines", "100", "--rem-horizon", "100", "--eval-games", "0",

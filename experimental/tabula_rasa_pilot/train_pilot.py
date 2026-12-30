@@ -47,7 +47,7 @@ DEAD_SPAWN_TIEBREAK = -1.0e-4
 BURST_REGRET_SENTINEL = 1.0e6
 MASKED_Q_SENTINEL = -1.0e9
 VALID_VALUE_MODES = ("prev_piece", "next_piece")
-VALID_SEARCH_MODES = ("1ply", "selective_2ply", "full_2ply")
+VALID_SEARCH_MODES = ("1ply", "full_2ply")
 VALID_MODEL_SIZES = ("s", "rc_s", "m", "rc_m", "rc_l", "rc_xs3", "rc_xs2", "rc_pico")
 VALID_INPUT_SPEEDS = ("10hz", "12hz", "30hz", "das_qt", "das_qt_rt18")
 # Matches selfplay_env.cpp::PilotInputMode (0..2 = InputSpeed, 3 = DasQt, 4 = DasQtRt18).
@@ -3092,19 +3092,13 @@ def compute_search_q_values(
     value_mode: str = "prev_piece",
     search_mode: str = "1ply",
     ply2_top_k: int = 4,
-    ply2_gap_thresh: float = 0.30,
-    ply2_min_height: int = 8,
-    ply2_on_holes: bool = True,
-    ply2_on_das_loss: bool = False,
-    ply2_das_thresh: int = DAS_FULL_THRESHOLD,
-    ply2_das_top_n: int = 0,
     max_pairs_chunk: int = 128,
     seam_eval: SeamPayoutEvaluator | None = None,
     rem_horizon: int | None = None,
     stationary: bool = False,
     sib_out: dict[str, np.ndarray] | None = None,
 ) -> tuple[np.ndarray, int, int, int]:
-    """Computes candidate Q values under 1ply, selective_2ply, or full_2ply expectimax.
+    """Computes candidate Q values under 1ply or full_2ply expectimax.
 
     When sib_out is provided, clears it first and populates packed (M, ply2_top_k) sibling arrays
     matching distill_2ply's V2_diff schema for any triggered decision (empty if none triggered).
@@ -3120,19 +3114,6 @@ def compute_search_q_values(
         raise ValueError(f"Unsupported search_mode={search_mode!r} (expected one of {VALID_SEARCH_MODES})")
     if search_mode != "1ply" and int(ply2_top_k) < 2:
         raise ValueError(f"ply2_top_k must be >= 2 for search_mode={search_mode!r}, got {ply2_top_k}")
-    if ply2_on_das_loss:
-        if search_mode != "selective_2ply":
-            raise ValueError(
-                f"ply2_on_das_loss=True requires search_mode='selective_2ply', got {search_mode!r}"
-            )
-        if not env.use_das:
-            raise ValueError("ply2_on_das_loss=True requires input_speed='das_qt'")
-        if not (1 <= int(ply2_das_thresh) <= DAS_MAX_CHARGE):
-            raise ValueError(f"ply2_das_thresh must be in [1, {DAS_MAX_CHARGE}], got {ply2_das_thresh}")
-        if not (0 <= int(ply2_das_top_n) <= int(ply2_top_k)):
-            raise ValueError(
-                f"ply2_das_top_n must be in [0, ply2_top_k={ply2_top_k}], got {ply2_das_top_n}"
-            )
     q1, n_eval1 = compute_candidate_q_values(
         env, total, model, fe, max_lines, device, max_batch, use_bf16,
         score_unit=score_unit, value_mode=value_mode, seam_eval=seam_eval, rem_horizon=rem_horizon,
@@ -3142,11 +3123,6 @@ def compute_search_q_values(
         n_active = int(np.count_nonzero(env.offsets[1:] > env.offsets[:-1]))
         return q1, n_eval1, 0, n_active
 
-    need_board_stats = (
-        search_mode == "selective_2ply"
-        and ((ply2_min_height <= BOARD_ROWS) or ply2_on_holes)
-    )
-    max_h, num_holes = env.get_board_stats() if need_board_stats else (None, None)
     triggered_games: list[tuple[int, int, int, np.ndarray]] = []
     pair_g_list: list[int] = []
     pair_c_list: list[int] = []
@@ -3165,38 +3141,10 @@ def compute_search_q_values(
             continue
         q_g = q1[s:e]
         k = min(cnt, k_limit)
-        top_idx: np.ndarray | None = None
-        if search_mode == "full_2ply":
-            triggered = True
+        if k == cnt:
+            top_idx = np.arange(cnt, dtype=np.int32)
         else:
-            triggered = False
-            if need_board_stats:
-                assert max_h is not None and num_holes is not None
-                if (int(max_h[g]) >= ply2_min_height) or (ply2_on_holes and int(num_holes[g]) > 0):
-                    triggered = True
-            if (not triggered) and ply2_gap_thresh > 0.0:
-                part = np.partition(q_g, -2)
-                triggered = float(part[-1] - part[-2]) < ply2_gap_thresh
-            if (not triggered) and ply2_on_das_loss:
-                if k == cnt:
-                    top_idx = np.arange(cnt, dtype=np.int32)
-                else:
-                    top_idx = np.argpartition(q_g, -k)[-k:].astype(np.int32, copy=False)
-                if ply2_das_top_n > 0 and ply2_das_top_n < top_idx.size:
-                    q_top = q_g[top_idx]
-                    sub_rel = np.argpartition(q_top, -ply2_das_top_n)[-ply2_das_top_n:]
-                    chk_idx = top_idx[sub_rel]
-                else:
-                    chk_idx = top_idx
-                if bool(np.any(env.das[s + chk_idx] < ply2_das_thresh)):
-                    triggered = True
-        if not triggered:
-            continue
-        if top_idx is None:
-            if k == cnt:
-                top_idx = np.arange(cnt, dtype=np.int32)
-            else:
-                top_idx = np.argpartition(q_g, -k)[-k:].astype(np.int32, copy=False)
+            top_idx = np.argpartition(q_g, -k)[-k:].astype(np.int32, copy=False)
         triggered_games.append((g, s, e, top_idx))
         for cidx in top_idx:
             gidx = s + int(cidx)
@@ -3416,12 +3364,6 @@ def run_greedy_eval(
     value_mode: str = "prev_piece",
     search_mode: str = "1ply",
     ply2_top_k: int = 4,
-    ply2_gap_thresh: float = 0.30,
-    ply2_min_height: int = 8,
-    ply2_on_holes: bool = True,
-    ply2_on_das_loss: bool = False,
-    ply2_das_thresh: int = DAS_FULL_THRESHOLD,
-    ply2_das_top_n: int = 0,
     seam_eval: SeamPayoutEvaluator | None = None,
     rem_horizon: int | None = None,
     stop_check: Any = None,
@@ -3530,12 +3472,6 @@ def run_greedy_eval(
                     value_mode=value_mode,
                     search_mode=search_mode,
                     ply2_top_k=ply2_top_k,
-                    ply2_gap_thresh=ply2_gap_thresh,
-                    ply2_min_height=ply2_min_height,
-                    ply2_on_holes=ply2_on_holes,
-                    ply2_on_das_loss=ply2_on_das_loss,
-                    ply2_das_thresh=ply2_das_thresh,
-                    ply2_das_top_n=ply2_das_top_n,
                     seam_eval=seam_eval,
                     rem_horizon=rem_horizon,
                     stationary=stationary,

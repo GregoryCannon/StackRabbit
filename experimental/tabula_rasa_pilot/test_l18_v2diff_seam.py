@@ -395,6 +395,7 @@ def test_harvest_distill_inspector_seam_end_to_end():
         h_bad_burst = h2.build_arg_parser().parse_args([
             "--teacher-ckpt", str(latest_pt), "--teacher-model-size", "s",
             "--out-path", str(td_p / "out.npz"), "--danger-burst-max-start", "5",
+            "--no-fixed-level", "--max-lines", str(max_lines), "--num-bins", "64",
         ])
         try:
             h2.validate_harvest_args(h_bad_burst)
@@ -608,13 +609,14 @@ def test_organic_bursts_and_retrace_shielding():
             runner.close()
 
     # Verify CLI validation rejects invalid burst/dead-cand args
+    rma_req = ["--model-size", "s", "--value-mode", "next_piece", "--fixed-level", "--max-lines", "30", "--num-bins", "64"]
     for bad_args in (
-        ["--suite-name", "tb1", "--arms", "a:0", "--burst-game-frac", "0.1", "--regret-scale", "0.0"],
-        ["--suite-name", "tb2", "--arms", "a:0", "--burst-clean-frac", "0.8", "--burst-height-frac", "0.4"],
-        ["--suite-name", "tb3", "--arms", "a:0", "--burst-max-start", "5"],
-        ["--suite-name", "tb4", "--arms", "a:0", "--dead-cand-max-per-tick", "-1"],
-        ["--suite-name", "tb5", "--arms", "a:0", "--burst-game-frac", "0.1", "--scaffold-opt-steps", "100", "--max-opt-steps", "100"],
-        ["--suite-name", "tb6", "--arms", "a:0", "--burst-early-frac", "1.5"],
+        rma_req + ["--suite-name", "tb1", "--arms", "a:0", "--burst-game-frac", "0.1", "--regret-scale", "0.0"],
+        rma_req + ["--suite-name", "tb2", "--arms", "a:0", "--burst-clean-frac", "0.8", "--burst-height-frac", "0.4"],
+        rma_req + ["--suite-name", "tb3", "--arms", "a:0", "--burst-max-start", "5"],
+        rma_req + ["--suite-name", "tb4", "--arms", "a:0", "--dead-cand-max-per-tick", "-1"],
+        rma_req + ["--suite-name", "tb5", "--arms", "a:0", "--burst-game-frac", "0.1", "--scaffold-opt-steps", "100", "--max-opt-steps", "100"],
+        rma_req + ["--suite-name", "tb6", "--arms", "a:0", "--burst-early-frac", "1.5"],
     ):
         a = rma.build_arg_parser().parse_args(bad_args)
         try:

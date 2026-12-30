@@ -846,9 +846,6 @@ class ArmRunner:
                 value_mode=self.args.value_mode,
                 search_mode=self.args.search_mode,
                 ply2_top_k=self.args.ply2_top_k,
-                ply2_gap_thresh=self.args.ply2_gap_thresh,
-                ply2_min_height=self.args.ply2_min_height,
-                ply2_on_holes=bool(self.args.ply2_on_holes),
                 max_pairs_chunk=int(getattr(self.args, "ply2_max_pairs_chunk", 1024)),
                 seam_eval=self.seam_eval,
                 rem_horizon=self.rem_horizon,
@@ -1170,9 +1167,6 @@ class ArmRunner:
             value_mode=self.args.value_mode,
             search_mode=self.args.eval_search_mode,
             ply2_top_k=self.args.ply2_top_k,
-            ply2_gap_thresh=self.args.ply2_gap_thresh,
-            ply2_min_height=self.args.ply2_min_height,
-            ply2_on_holes=bool(self.args.ply2_on_holes),
             seam_eval=self.seam_eval,
             rem_horizon=self.rem_horizon,
             stop_check=stop_check,
@@ -1203,9 +1197,6 @@ class ArmRunner:
                 value_mode=self.args.value_mode,
                 search_mode=self.args.eval_search_mode,
                 ply2_top_k=self.args.ply2_top_k,
-                ply2_gap_thresh=self.args.ply2_gap_thresh,
-                ply2_min_height=self.args.ply2_min_height,
-                ply2_on_holes=bool(self.args.ply2_on_holes),
                 seam_eval=self.seam_eval,
                 rem_horizon=self.rem_horizon,
                 stop_check=stop_check,
@@ -1575,9 +1566,6 @@ def run_final_paired_shootout(
             value_mode=args.value_mode,
             search_mode=args.final_eval_search_mode,
             ply2_top_k=args.ply2_top_k,
-            ply2_gap_thresh=args.ply2_gap_thresh,
-            ply2_min_height=args.ply2_min_height,
-            ply2_on_holes=bool(args.ply2_on_holes),
             seam_eval=arm.seam_eval,
             rem_horizon=arm.rem_horizon,
             stop_check=stop_check,
@@ -1678,9 +1666,6 @@ def run_final_paired_shootout(
             "use_das_globals": tp.is_das_input_speed(args.input_speed),
             "stationary": bool(args.stationary),
             "ply2_top_k": int(args.ply2_top_k),
-            "ply2_gap_thresh": float(args.ply2_gap_thresh),
-            "ply2_min_height": int(args.ply2_min_height),
-            "ply2_on_holes": bool(args.ply2_on_holes),
         },
         **best_summary,
         "latest_ema": latest_summary,
@@ -1694,19 +1679,14 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--suite-name", default="l19_30l_well_shootout")
     p.add_argument("--out-dir", default="experimental/tabula_rasa_pilot/runs")
     p.add_argument("--arms", default="c0:0,c6:6,c7:7,c9:9")
-    p.add_argument("--model-size", choices=list(tp.VALID_MODEL_SIZES), default="s")
-    p.add_argument("--value-mode", choices=list(tp.VALID_VALUE_MODES), default="prev_piece")
+    p.add_argument("--model-size", choices=list(tp.VALID_MODEL_SIZES), required=True)
+    p.add_argument("--value-mode", choices=list(tp.VALID_VALUE_MODES), required=True)
     p.add_argument("--init-ckpts", default="", help="Optional per-arm init checkpoints: c0:/path,c9:/path")
     p.add_argument("--search-mode", choices=list(tp.VALID_SEARCH_MODES), default="1ply")
     p.add_argument("--eval-search-mode", choices=list(tp.VALID_SEARCH_MODES), default="1ply")
     p.add_argument("--final-eval-search-mode", choices=list(tp.VALID_SEARCH_MODES), default="1ply")
     p.add_argument("--ply2-top-k", type=int, default=4)
-    p.add_argument("--ply2-gap-thresh", type=float, default=0.30)
-    p.add_argument("--ply2-min-height", type=int, default=8)
     p.add_argument("--ply2-max-pairs-chunk", type=int, default=1024, help="Max 2-ply parent candidates expanded per chunk")
-    holes_grp = p.add_mutually_exclusive_group()
-    holes_grp.add_argument("--ply2-on-holes", dest="ply2_on_holes", action="store_true", default=True)
-    holes_grp.add_argument("--no-ply2-on-holes", dest="ply2_on_holes", action="store_false")
     p.add_argument("--skip-final-shootout", action="store_true", help="Skip final paired shootout after training")
     p.add_argument(
         "--start-level",
@@ -1721,8 +1701,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default="scalar1",
         help="DAS global encoding for das_qt/das_qt_rt18: scalar1 (global_dim=7, canonical) or legacy4 (global_dim=10)",
     )
-    lvl_grp = p.add_mutually_exclusive_group()
-    lvl_grp.add_argument("--fixed-level", dest="fixed_level", action="store_true", default=True)
+    lvl_grp = p.add_mutually_exclusive_group(required=True)
+    lvl_grp.add_argument("--fixed-level", dest="fixed_level", action="store_true")
     lvl_grp.add_argument("--no-fixed-level", dest="fixed_level", action="store_false")
     p.add_argument(
         "--base-lines",
@@ -1770,13 +1750,13 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--max-lines",
         type=int,
         default=None,
-        help="Episode line cap (default: 30; mutually exclusive with --stationary)",
+        help="Episode line cap (required unless --stationary; mutually exclusive with --stationary)",
     )
     p.add_argument("--hl-v-min", type=float, default=None, help="Explicit HL-Gauss lower bound (Teq)")
     p.add_argument("--hl-v-max", type=float, default=None, help="Explicit HL-Gauss upper bound (Teq)")
     p.add_argument("--max-pieces", type=int, default=600)
     p.add_argument("--eval-max-pieces", type=int, default=400)
-    p.add_argument("--num-bins", type=int, default=128)
+    p.add_argument("--num-bins", type=int, required=True)
     p.add_argument("--num-games", type=int, default=256)
     p.add_argument("--seed-max-h", type=int, default=5)
     p.add_argument("--phase1-seed-frac", type=float, default=0.50)
@@ -1864,7 +1844,6 @@ def validate_multi_args(args: argparse.Namespace) -> tuple[list[tuple[str, int]]
         "grad_clip",
         "late_temp_scale",
         "max_wall_sec",
-        "ply2_gap_thresh",
         "start_pool_frac",
         "burst_game_frac",
         "burst_clean_frac",
@@ -1894,7 +1873,7 @@ def validate_multi_args(args: argparse.Namespace) -> tuple[list[tuple[str, int]]
         m != "1ply" for m in (args.search_mode, args.eval_search_mode, args.final_eval_search_mode)
     )
     min_k2 = 2 if any_2ply else 1
-    if args.ply2_top_k < min_k2 or args.ply2_gap_thresh < 0.0 or args.ply2_min_height < 0:
+    if args.ply2_top_k < min_k2:
         raise ValueError(
             f"Invalid ply2 search arguments (ply2_top_k must be >= {min_k2} when 2-ply is enabled)"
         )
@@ -1925,7 +1904,7 @@ def validate_multi_args(args: argparse.Namespace) -> tuple[list[tuple[str, int]]
         args._stationary_max_lines_normalized = True
     else:
         if args.max_lines is None:
-            args.max_lines = 30
+            raise ValueError("Must specify either --max-lines or --stationary")
         if args.max_lines <= 0:
             raise ValueError(f"--max-lines must be > 0, got {args.max_lines}")
         tp.resolve_rem_horizon(args.max_lines, args.rem_horizon)

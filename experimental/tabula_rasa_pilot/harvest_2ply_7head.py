@@ -1429,8 +1429,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--batch-games", type=int, default=150)
     p.add_argument("--k1", type=int, default=5)
     p.add_argument("--start-level", type=int, default=19)
-    lvl_grp = p.add_mutually_exclusive_group()
-    lvl_grp.add_argument("--fixed-level", dest="fixed_level", action="store_true", default=True)
+    lvl_grp = p.add_mutually_exclusive_group(required=True)
+    lvl_grp.add_argument("--fixed-level", dest="fixed_level", action="store_true")
     lvl_grp.add_argument("--no-fixed-level", dest="fixed_level", action="store_false")
     p.add_argument(
         "--base-lines",
@@ -1440,7 +1440,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     p.add_argument("--start-pool-npz", type=str, default="", help="Optional .npz start pool (rows, lines, prev_piece)")
     p.add_argument("--start-pool-frac", type=float, default=0.0, help="Fraction of clean/danger games started from pool")
-    p.add_argument("--max-lines", type=int, default=100)
+    p.add_argument("--max-lines", type=int, required=True)
     p.add_argument("--input-speed", type=str, default="10hz", choices=("10hz", "das_qt"))
     p.add_argument("--stationary", action="store_true", help="Uncapped stationary regime (requires --fixed-level --base-lines 0 --max-lines 0)")
     p.add_argument("--hl-v-min", type=float, default=None, help="Override HL-Gauss lower bound (e.g. stationary L29 checkpoints)")
@@ -1448,7 +1448,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--rem-horizon", type=int, default=0, help="Remaining-lines feature horizon (0 -> max_lines; 230 for L18 full-game rem)")
     p.add_argument("--seam-ckpt", type=str, default="", help="Optional frozen continuation seam-payout checkpoint")
     p.add_argument("--max-pieces", type=int, default=1000)
-    p.add_argument("--num-bins", type=int, default=160)
+    p.add_argument("--num-bins", type=int, required=True)
     p.add_argument("--max-infer-batch", type=int, default=6144)
     p.add_argument("--max-parents-chunk", type=int, default=1024)
     p.add_argument("--danger-burst-max-start", type=int, default=0, help="Max piece index to start a danger burst (0 -> auto)")

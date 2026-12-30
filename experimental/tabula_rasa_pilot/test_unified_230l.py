@@ -214,6 +214,7 @@ def test_stitched_eval_scale_and_cross_seam():
             try:
                 h2.validate_harvest_args(h2.build_arg_parser().parse_args([
                     "--teacher-ckpt", "x.pt", "--teacher-model-size", "s", "--out-path", "o.npz",
+                    "--no-fixed-level", "--max-lines", "130", "--num-bins", "64",
                     "--extra-rand-prob", bad_val,
                 ]))
                 raise AssertionError(f"h2 failed to reject --extra-rand-prob {bad_val}")
@@ -244,7 +245,7 @@ def test_stitched_eval_scale_and_cross_seam():
         # Verify --init-weights-kind != auto without --init-ckpt is rejected
         bad_args = d2.build_arg_parser().parse_args([
             "--run-name", "bad_iwk", "--harvest-path", str(h_p), "--out-dir", str(td_p),
-            "--init-weights-kind", "online",
+            "--model-size", "s", "--init-weights-kind", "online",
             "--start-level", "18", "--no-fixed-level", "--base-lines", "0",
             "--max-lines", "230", "--rem-horizon", "230", "--num-bins", "64", "--eval-games", "0",
         ])

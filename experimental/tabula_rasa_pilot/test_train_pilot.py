@@ -459,19 +459,11 @@ def test_next_piece_rao_blackwell_unbiasedness_and_2ply_parity() -> None:
     except RuntimeError:
         pass
 
-    # 5) compute_search_q_values selective_2ply triggers, passthrough, chunking, and terminal top-K preservation
+    # 5) compute_search_q_values full_2ply chunking and terminal top-K preservation
     with tp.CppBatchEnv(
         lib, 4, 100, 200, seed_frac=0.0, seed=77, start_level=19, fixed_level=True
     ) as env:
         tot = env.expand()
-        # Passthrough when gap_thresh=0, min_height=25, ply2_on_holes=False -> 0 triggered
-        q_pass, n_ev_p, n_trig_p, n_act_p = tp.compute_search_q_values(
-            env, tot, model, fe, 100, device, 2048, False, score_unit=24000.0,
-            value_mode="next_piece", search_mode="selective_2ply", ply2_top_k=3,
-            ply2_gap_thresh=0.0, ply2_min_height=25, ply2_on_holes=False,
-        )
-        assert n_act_p == 4 and n_trig_p == 0 and n_ev_p == tot
-
         # Full 2-ply with tiny max_pairs_chunk=2 exercises multi-chunk expansion cleanly
         q2_full, n_ev, n_trig, n_act = tp.compute_search_q_values(
             env, tot, model, fe, 100, device, 2048, False, score_unit=24000.0,
@@ -489,11 +481,11 @@ def test_next_piece_rao_blackwell_unbiasedness_and_2ply_parity() -> None:
             assert q2_full[s + int(chosen[g])] > -1.0e8
             assert math.isfinite(float(regret[g])) and float(regret[g]) >= 0.0
 
-    # 6) run_greedy_eval under selective_2ply + stop_check early abort + temp profiles + cold_start_ramp=False
+    # 6) run_greedy_eval under full_2ply + stop_check early abort + temp profiles + cold_start_ramp=False
     ev2 = tp.run_greedy_eval(
         lib, model, fe, num_games=4, max_lines=100, eval_max_pieces=40, eval_seed=321,
         device=device, max_batch=2048, use_bf16=False, start_level=19, fixed_level=True,
-        value_mode="next_piece", search_mode="selective_2ply", ply2_top_k=3,
+        value_mode="next_piece", search_mode="full_2ply", ply2_top_k=3,
     )
     assert ev2 is not None and ev2["games"] == 4 and ev2["ply2_trigger_pct"] >= 0.0
     ev_aborted = tp.run_greedy_eval(
@@ -670,47 +662,27 @@ def test_das_qt_inputs_replay_and_training() -> None:
     ev = tp.run_greedy_eval(
         lib, model, fe, num_games=4, max_lines=0, eval_max_pieces=40, eval_seed=2929,
         device=device, max_batch=512, use_bf16=False, start_level=29, fixed_level=True,
-        value_mode="next_piece", search_mode="selective_2ply", ply2_top_k=3, ply2_min_height=99,
-        ply2_gap_thresh=0.0, ply2_on_holes=False, ply2_on_das_loss=True, ply2_das_thresh=15,
-        ply2_das_top_n=2, input_speed="das_qt", stationary=True,
+        value_mode="next_piece", search_mode="full_2ply", ply2_top_k=3,
+        input_speed="das_qt", stationary=True,
     )
     assert ev is not None and ev["games"] == 4
     for key in ("qt_move_pct", "low_das_pct", "wall_charge_pct", "mean_incoming_das"):
         assert key in ev and math.isfinite(float(ev[key]))
     assert 0.0 <= float(ev["mean_incoming_das"]) <= 16.0
 
-    # Non-DAS env and invalid ply2_top_k/ply2_das_top_n must be rejected
+    # Invalid ply2_top_k for full_2ply must be rejected
     with tp.CppBatchEnv(
         lib, 1, 0, 20, seed_frac=0.0, seed=2929, start_level=29, fixed_level=True,
         input_speed="das_qt", stationary=True,
     ) as env_d2:
         totd2 = env_d2.expand()
-        for bad_kw in (
-            dict(search_mode="selective_2ply", ply2_top_k=1, ply2_on_das_loss=True),
-            dict(search_mode="selective_2ply", ply2_top_k=3, ply2_on_das_loss=True, ply2_das_top_n=4),
-            dict(search_mode="full_2ply", ply2_top_k=3, ply2_on_das_loss=True),
-        ):
-            try:
-                tp.compute_search_q_values(
-                    env_d2, totd2, model, fe, 0, device, 64, False,
-                    score_unit=tp.score_unit_for_level(29), value_mode="next_piece",
-                    stationary=True, **bad_kw,
-                )
-                raise AssertionError(f"Expected ValueError for {bad_kw}")
-            except ValueError:
-                pass
-    with tp.CppBatchEnv(
-        lib, 1, 0, 20, seed_frac=0.0, seed=2929, start_level=29, fixed_level=True,
-        input_speed="12hz", stationary=True,
-    ) as env_12:
-        tot12 = env_12.expand()
         try:
             tp.compute_search_q_values(
-                env_12, tot12, m_nodas, fe, 0, device, 64, False,
+                env_d2, totd2, model, fe, 0, device, 64, False,
                 score_unit=tp.score_unit_for_level(29), value_mode="next_piece",
-                search_mode="selective_2ply", ply2_top_k=3, ply2_on_das_loss=True, stationary=True,
+                search_mode="full_2ply", ply2_top_k=1, stationary=True,
             )
-            raise AssertionError("Expected ValueError for ply2_on_das_loss on non-DAS env")
+            raise AssertionError("Expected ValueError for full_2ply ply2_top_k=1")
         except ValueError:
             pass
 

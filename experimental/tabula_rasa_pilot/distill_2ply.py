@@ -1461,7 +1461,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--run-name", type=str, required=True)
     p.add_argument("--harvest-path", type=str, required=True)
     p.add_argument("--out-dir", type=str, default="experimental/tabula_rasa_pilot/runs")
-    p.add_argument("--model-size", type=str, default="rc_m", choices=tp.VALID_MODEL_SIZES)
+    p.add_argument("--model-size", type=str, required=True, choices=tp.VALID_MODEL_SIZES)
     p.add_argument("--init-ckpt", type=str, default="", help="Optional warm-start checkpoint path")
     p.add_argument(
         "--init-weights-kind",
@@ -1473,8 +1473,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--arm-name", type=str, default="c0")
     p.add_argument("--target-well", type=int, default=0)
     p.add_argument("--start-level", type=int, default=19)
-    lvl_grp = p.add_mutually_exclusive_group()
-    lvl_grp.add_argument("--fixed-level", dest="fixed_level", action="store_true", default=True)
+    lvl_grp = p.add_mutually_exclusive_group(required=True)
+    lvl_grp.add_argument("--fixed-level", dest="fixed_level", action="store_true")
     lvl_grp.add_argument("--no-fixed-level", dest="fixed_level", action="store_false")
     p.add_argument(
         "--base-lines",
@@ -1482,7 +1482,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=0,
         help="Authentic NES line offset (0, or 130 with --start-level 19 --no-fixed-level for 18-start L19->29)",
     )
-    p.add_argument("--max-lines", type=int, default=100)
+    p.add_argument("--max-lines", type=int, required=True)
     p.add_argument("--input-speed", type=str, default="10hz", choices=("10hz", "das_qt"))
     p.add_argument(
         "--das-encoding",
@@ -1497,7 +1497,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--rem-horizon", type=int, default=0, help="Remaining-lines feature horizon (0 -> max_lines; 230 for L18 full-game rem)")
     p.add_argument("--seam-ckpt", type=str, default="", help="Optional frozen continuation seam-payout checkpoint")
     p.add_argument("--eval-max-pieces", type=int, default=800)
-    p.add_argument("--num-bins", type=int, default=160)
+    p.add_argument("--num-bins", type=int, required=True)
     p.add_argument("--val-frac", type=float, default=0.10)
     p.add_argument("--epochs", type=int, default=5)
     p.add_argument("--max-steps", type=int, default=0, help="If > 0, caps total optimizer steps")

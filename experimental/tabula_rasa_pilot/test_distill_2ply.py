@@ -188,6 +188,7 @@ def test_harvest_mc_conservation_and_distill_modes() -> None:
                 "--run-name", f"smoke_{mode_name}",
                 "--harvest-path", str(h_path),
                 "--model-size", "s",
+                "--fixed-level",
                 "--max-lines", "10",
                 "--num-bins", "32",
                 "--val-frac", "0.2",
@@ -227,24 +228,22 @@ def test_harvest_mc_conservation_and_distill_modes() -> None:
 
 def test_cli_validation_and_guards() -> None:
     # --no-fixed-level works on both CLIs
-    a_h = h2.build_arg_parser().parse_args([
-        "--teacher-ckpt", "x.pt", "--teacher-model-size", "rc_m", "--out-path", "o.npz", "--no-fixed-level"
-    ])
+    h_req = ["--teacher-ckpt", "x.pt", "--teacher-model-size", "rc_m", "--out-path", "o.npz", "--max-lines", "100", "--num-bins", "160"]
+    d_req = ["--run-name", "r1", "--harvest-path", "h.npz", "--model-size", "rc_m", "--max-lines", "100", "--num-bins", "160"]
+    a_h = h2.build_arg_parser().parse_args(h_req + ["--no-fixed-level"])
     assert a_h.fixed_level is False
-    a_d = d2.build_arg_parser().parse_args([
-        "--run-name", "r1", "--harvest-path", "h.npz", "--no-fixed-level"
-    ])
+    a_d = d2.build_arg_parser().parse_args(d_req + ["--no-fixed-level"])
     assert a_d.fixed_level is False
 
     # NaN / batch_size < 4 rejected
-    bad_nan = d2.build_arg_parser().parse_args(["--run-name", "r1", "--harvest-path", "h.npz", "--diff-delta", "nan"])
+    bad_nan = d2.build_arg_parser().parse_args(d_req + ["--fixed-level", "--diff-delta", "nan"])
     try:
         d2.validate_distill_args(bad_nan)
         raise AssertionError("Expected ValueError for NaN diff-delta")
     except ValueError:
         pass
 
-    bad_bs = d2.build_arg_parser().parse_args(["--run-name", "r1", "--harvest-path", "h.npz", "--batch-size", "3"])
+    bad_bs = d2.build_arg_parser().parse_args(d_req + ["--fixed-level", "--batch-size", "3"])
     try:
         d2.validate_distill_args(bad_bs)
         raise AssertionError("Expected ValueError for batch_size < 4")
@@ -265,9 +264,9 @@ def test_cli_validation_and_guards() -> None:
 
     # --piece-diff-weight validation guards
     for bad_cli in (
-        ["--run-name", "r1", "--harvest-path", "h.npz", "--piece-diff-weight", "-0.1", "--diff-weight", "1.0"],
-        ["--run-name", "r1", "--harvest-path", "h.npz", "--piece-diff-weight", "nan", "--diff-weight", "1.0"],
-        ["--run-name", "r1", "--harvest-path", "h.npz", "--piece-diff-weight", "1.0", "--diff-weight", "0.0"],
+        d_req + ["--fixed-level", "--piece-diff-weight", "-0.1", "--diff-weight", "1.0"],
+        d_req + ["--fixed-level", "--piece-diff-weight", "nan", "--diff-weight", "1.0"],
+        d_req + ["--fixed-level", "--piece-diff-weight", "1.0", "--diff-weight", "0.0"],
     ):
         bad_pd = d2.build_arg_parser().parse_args(bad_cli)
         try:

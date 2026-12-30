@@ -31,15 +31,16 @@ def test_parse_arms_validation_and_lr_schedule() -> None:
             pass
 
     parser = ma.build_arg_parser()
+    req_cli = ["--model-size", "s", "--value-mode", "prev_piece", "--fixed-level", "--max-lines", "30", "--num-bins", "128"]
     for bad_cli in (
-        ["--replay-ratio", "0"],
-        ["--replay-ratio=-1"],
-        ["--weight-decay=-1e-4"],
-        ["--grad-clip=-1"],
-        ["--eval-seed", "9000", "--final-eval-seed", "9000"],
-        ["--start-level", "10"],
-        ["--start-level", "19", "--seed-max-h", "7"],
-        ["--suite-name", "../escape"],
+        req_cli + ["--replay-ratio", "0"],
+        req_cli + ["--replay-ratio=-1"],
+        req_cli + ["--weight-decay=-1e-4"],
+        req_cli + ["--grad-clip=-1"],
+        req_cli + ["--eval-seed", "9000", "--final-eval-seed", "9000"],
+        req_cli + ["--start-level", "10"],
+        req_cli + ["--start-level", "19", "--seed-max-h", "7"],
+        req_cli + ["--suite-name", "../escape"],
     ):
         try:
             ma.validate_multi_args(parser.parse_args(bad_cli))
@@ -89,6 +90,15 @@ def test_l19_30l_hlgauss_bounds_and_two_phase_lockstep() -> None:
                 td,
                 "--arms",
                 "c0:0,c9:9",
+                "--model-size",
+                "s",
+                "--value-mode",
+                "prev_piece",
+                "--fixed-level",
+                "--max-lines",
+                "30",
+                "--num-bins",
+                "128",
                 "--num-games",
                 "16",
                 "--min-replay",
@@ -197,12 +207,13 @@ def test_warmstart_next_piece_init_ckpt_and_selective_2ply() -> None:
     assert abs(ma.phase2_temp_scale(13000, 4000, 16000, 0.4) - 0.7) < 1e-6
     assert abs(ma.phase2_temp_scale(16000, 4000, 16000, 0.4) - 0.4) < 1e-6
 
+    base_req = ["--model-size", "s", "--value-mode", "next_piece", "--fixed-level", "--max-lines", "30", "--num-bins", "128"]
     for bad_cli in [
-        ["--search-mode", "selective_2ply", "--ply2-top-k", "1"],
-        ["--late-temp-scale", "0.0"],
-        ["--late-temp-scale", "1.5"],
-        ["--max-wall-sec", "-1"],
-        ["--init-ckpts", ","],
+        base_req + ["--search-mode", "full_2ply", "--ply2-top-k", "1"],
+        base_req + ["--late-temp-scale", "0.0"],
+        base_req + ["--late-temp-scale", "1.5"],
+        base_req + ["--max-wall-sec", "-1"],
+        base_req + ["--init-ckpts", ","],
     ]:
         try:
             ma.validate_multi_args(ma.build_arg_parser().parse_args(bad_cli))
@@ -367,7 +378,7 @@ def test_warmstart_next_piece_init_ckpt_and_selective_2ply() -> None:
         try:
             ma.validate_multi_args(
                 ma.build_arg_parser().parse_args(
-                    ["--arms", "c0:0,c9:9", "--init-ckpts", f"c0:{init_p}"]
+                    ["--arms", "c0:0,c9:9", "--init-ckpts", f"c0:{init_p}", "--model-size", "s", "--value-mode", "next_piece", "--fixed-level", "--max-lines", "100", "--num-bins", "160"]
                 )
             )
             raise AssertionError("Expected ValueError on partial --init-ckpts")
@@ -383,6 +394,7 @@ def test_warmstart_next_piece_init_ckpt_and_selective_2ply() -> None:
                 "--model-size", "s",
                 "--value-mode", "next_piece",
                 "--init-ckpts", f"c9:{init_p}",
+                "--fixed-level",
                 "--max-lines", "100",
                 "--num-bins", "160",
             ]
@@ -394,7 +406,7 @@ def test_warmstart_next_piece_init_ckpt_and_selective_2ply() -> None:
         except ValueError:
             pass
 
-        # Load real init_warmstart.pt into selective_2ply ArmRunner + test best.pt (state_dict-only) load
+        # Load real init_warmstart.pt into full_2ply ArmRunner + test best.pt (state_dict-only) load
         ma_args = ma.build_arg_parser().parse_args(
             [
                 "--suite-name", "s2_unit",
@@ -403,8 +415,8 @@ def test_warmstart_next_piece_init_ckpt_and_selective_2ply() -> None:
                 "--model-size", "s",
                 "--value-mode", "next_piece",
                 "--init-ckpts", f"c0:{init_p}",
-                "--search-mode", "selective_2ply",
-                "--final-eval-search-mode", "selective_2ply",
+                "--search-mode", "full_2ply",
+                "--final-eval-search-mode", "full_2ply",
                 "--ply2-top-k", "3",
                 "--start-level", "19",
                 "--fixed-level",
@@ -444,7 +456,7 @@ def test_warmstart_next_piece_init_ckpt_and_selective_2ply() -> None:
 
             # 2-ply final shootout writes provenance cleanly
             out2 = ma.run_final_paired_shootout([arm], ma_args, sdir)
-            assert out2 is not None and out2["provenance"]["final_eval_search_mode"] == "selective_2ply"
+            assert out2 is not None and out2["provenance"]["final_eval_search_mode"] == "full_2ply"
             assert out2["provenance"]["value_mode"] == "next_piece"
 
             # Verify state_dict-only best.pt loads cleanly via --init-ckpts
@@ -490,6 +502,7 @@ def test_warmstart_next_piece_init_ckpt_and_selective_2ply() -> None:
             "--model-size", "s",
             "--value-mode", "next_piece",
             "--init-ckpts", f"c0:{init_p},c9:{init_p_c9}",
+            "--fixed-level",
             "--max-lines", "100",
             "--max-pieces", "20",
             "--eval-max-pieces", "15",
@@ -527,6 +540,7 @@ def test_warmstart_next_piece_init_ckpt_and_selective_2ply() -> None:
             "--model-size", "s",
             "--value-mode", "next_piece",
             "--init-ckpts", f"c0:{init_p}",
+            "--fixed-level",
             "--max-lines", "100",
             "--max-pieces", "20",
             "--eval-max-pieces", "15",
@@ -562,6 +576,7 @@ def test_warmstart_next_piece_init_ckpt_and_selective_2ply() -> None:
                 "--model-size", "s",
                 "--value-mode", "prev_piece",
                 "--init-ckpts", f"c0:{init_p}",
+                "--fixed-level",
                 "--max-lines", "100",
                 "--num-bins", "160",
             ]
@@ -928,7 +943,8 @@ def test_stationary_12hz_l29_inputs_validation_and_smoke() -> None:
         ["--stationary", "--hl-v-min", "0.5", "--hl-v-max", "8.0"],
         ["--stationary", "--hl-v-min", "-1.0", "--hl-v-max", "0.0"],
     ]:
-        a_bad = ma.build_arg_parser().parse_args(bad_cli)
+        stat_req = ["--model-size", "s", "--value-mode", "next_piece", "--num-bins", "128"]
+        a_bad = ma.build_arg_parser().parse_args(stat_req + (bad_cli if "--no-fixed-level" in bad_cli else ["--fixed-level"] + bad_cli))
         try:
             ma.validate_multi_args(a_bad)
             raise AssertionError(f"Expected ValueError for {bad_cli}")
@@ -937,7 +953,7 @@ def test_stationary_12hz_l29_inputs_validation_and_smoke() -> None:
 
     # Idempotent validate_multi_args on valid --stationary args
     a_ok = ma.build_arg_parser().parse_args(
-        ["--stationary", "--start-level", "29", "--fixed-level", "--input-speed", "12hz", "--hl-v-min", "-1.5", "--hl-v-max", "10.0"]
+        ["--model-size", "s", "--value-mode", "next_piece", "--num-bins", "128", "--stationary", "--start-level", "29", "--fixed-level", "--input-speed", "12hz", "--hl-v-min", "-1.5", "--hl-v-max", "10.0"]
     )
     ma.validate_multi_args(a_ok)
     ma.validate_multi_args(a_ok)
@@ -1025,7 +1041,7 @@ def test_stationary_12hz_l29_inputs_validation_and_smoke() -> None:
             except ValueError:
                 pass
 
-    # Stationary selective_2ply eval smoke check
+    # Stationary full_2ply eval smoke check
     lib = tp.load_env_lib()
     m_s = tp.build_tabula_rasa_model(
         "s", 0, 128, start_level=29, fixed_level=True, value_mode="next_piece",
@@ -1034,7 +1050,7 @@ def test_stationary_12hz_l29_inputs_validation_and_smoke() -> None:
     ev2 = tp.run_greedy_eval(
         lib, m_s, fe, 2, 0, 50, 9999, device, 256, False,
         start_level=29, fixed_level=True, value_mode="next_piece",
-        search_mode="selective_2ply", ply2_top_k=3, ply2_min_height=2,
+        search_mode="full_2ply", ply2_top_k=3,
         input_speed="12hz", stationary=True,
     )
     assert ev2 is not None and ev2["surv_pct"] == 0.0 and ev2["games"] == 2
@@ -1105,15 +1121,16 @@ def test_phase2_seed_frac_and_seed_well_range() -> None:
 
     # 2) validate_multi_args guards for --phase2-seed-frac and --seed-well-range
     parser = ma.build_arg_parser()
+    p2_req = ["--model-size", "s", "--value-mode", "prev_piece", "--fixed-level", "--max-lines", "30", "--num-bins", "128"]
     for bad_cli in [
-        ["--phase2-seed-frac", "-0.1"],
-        ["--phase2-seed-frac", "1.1"],
-        ["--phase2-seed-frac", "nan"],
-        ["--scaffold-opt-steps", "4000", "--max-opt-steps", "4000", "--phase2-seed-frac", "0.25"],
+        p2_req + ["--phase2-seed-frac", "-0.1"],
+        p2_req + ["--phase2-seed-frac", "1.1"],
+        p2_req + ["--phase2-seed-frac", "nan"],
+        p2_req + ["--scaffold-opt-steps", "4000", "--max-opt-steps", "4000", "--phase2-seed-frac", "0.25"],
         # seed-well-range with no active untargeted seeding phase
-        ["--arms", "free:-1", "--scaffold-opt-steps", "0", "--seed-well-range", "2:8"],
-        ["--arms", "c4:4", "--scaffold-opt-steps", "4000", "--max-opt-steps", "8000", "--seed-well-range", "2:8"],
-        ["--arms", "free:-1", "--scaffold-opt-steps", "4000", "--phase1-seed-frac", "0.0", "--seed-well-range", "2:8"],
+        p2_req + ["--arms", "free:-1", "--scaffold-opt-steps", "0", "--seed-well-range", "2:8"],
+        p2_req + ["--arms", "c4:4", "--scaffold-opt-steps", "4000", "--max-opt-steps", "8000", "--seed-well-range", "2:8"],
+        p2_req + ["--arms", "free:-1", "--scaffold-opt-steps", "4000", "--phase1-seed-frac", "0.0", "--seed-well-range", "2:8"],
     ]:
         try:
             ma.validate_multi_args(parser.parse_args(bad_cli))
@@ -1124,19 +1141,19 @@ def test_phase2_seed_frac_and_seed_well_range() -> None:
     # Valid combinations: persistent Phase-2 seeding, Phase-1 targeted -> Phase-2 random-well,
     # and mixed arms with untargeted Phase-1 random-well seeding (+ whitespace normalization).
     a_p2 = parser.parse_args(
-        ["--arms", "free:-1", "--scaffold-opt-steps", "0", "--phase2-seed-frac", "0.30", "--seed-well-range", " 2 : 8 "]
+        p2_req + ["--arms", "free:-1", "--scaffold-opt-steps", "0", "--phase2-seed-frac", "0.30", "--seed-well-range", " 2 : 8 "]
     )
     ma.validate_multi_args(a_p2)
     assert a_p2.seed_well_range == "2:8"
     a_p1p2 = parser.parse_args(
-        [
+        p2_req + [
             "--arms", "c4:4", "--scaffold-opt-steps", "4", "--max-opt-steps", "8",
             "--phase2-seed-frac", "0.25", "--seed-well-range", "2:8",
         ]
     )
     ma.validate_multi_args(a_p1p2)
     a_mixed = parser.parse_args(
-        [
+        p2_req + [
             "--arms", "c4:4,free:-1", "--scaffold-opt-steps", "4", "--max-opt-steps", "8",
             "--phase1-seed-frac", "0.50", "--phase2-seed-frac", "0.0", "--seed-well-range", "2:8",
         ]
@@ -1389,6 +1406,7 @@ def test_das_qt_l29_validation_and_end_to_end_smoke() -> None:
         ma.validate_multi_args(
             parser.parse_args(
                 [
+                    "--model-size", "s", "--value-mode", "next_piece", "--num-bins", "128",
                     "--input-speed", "das_qt", "--start-level", "29", "--fixed-level", "--stationary",
                     "--hl-v-min", "-1.5", "--hl-v-max", "10.0", "--seam-ckpt", "dummy.pt",
                 ]
@@ -1574,16 +1592,17 @@ def test_online_v2diff_sib_buffer_loss_and_cli_smoke() -> None:
     import torch.nn.functional as F
 
     parser = ma.build_arg_parser()
+    v2_req = ["--model-size", "s", "--fixed-level", "--max-lines", "30", "--num-bins", "128"]
     for bad_cli in (
-        ["--diff-weight", "2.0", "--diff-batch-dec", "4", "--scaffold-opt-steps", "0", "--value-mode", "next_piece", "--search-mode", "1ply"],
-        ["--diff-weight", "2.0", "--diff-batch-dec", "4", "--scaffold-opt-steps", "10", "--value-mode", "next_piece", "--search-mode", "full_2ply"],
-        ["--diff-weight", "2.0", "--diff-batch-dec", "4", "--scaffold-opt-steps", "0", "--arm-scaffold-steps", "c0:5", "--value-mode", "next_piece", "--search-mode", "full_2ply"],
-        ["--diff-weight", "2.0", "--diff-batch-dec", "4", "--scaffold-opt-steps", "0", "--value-mode", "prev_piece", "--search-mode", "full_2ply"],
-        ["--diff-weight", "2.0", "--diff-batch-dec", "1", "--scaffold-opt-steps", "0", "--value-mode", "next_piece", "--search-mode", "full_2ply"],
-        ["--diff-weight", "2.0", "--diff-batch-dec", "4", "--sib-replay-capacity", "32", "--scaffold-opt-steps", "0", "--value-mode", "next_piece", "--search-mode", "full_2ply"],
-        ["--diff-batch-dec", "4"],
-        ["--anchor-weight", "0.08", "--anchor-batch", "4", "--value-mode", "next_piece"],
-        ["--anchor-dead-only", "--value-mode", "next_piece"],
+        v2_req + ["--diff-weight", "2.0", "--diff-batch-dec", "4", "--scaffold-opt-steps", "0", "--value-mode", "next_piece", "--search-mode", "1ply"],
+        v2_req + ["--diff-weight", "2.0", "--diff-batch-dec", "4", "--scaffold-opt-steps", "10", "--value-mode", "next_piece", "--search-mode", "full_2ply"],
+        v2_req + ["--diff-weight", "2.0", "--diff-batch-dec", "4", "--scaffold-opt-steps", "0", "--arm-scaffold-steps", "c0:5", "--value-mode", "next_piece", "--search-mode", "full_2ply"],
+        v2_req + ["--diff-weight", "2.0", "--diff-batch-dec", "4", "--scaffold-opt-steps", "0", "--value-mode", "prev_piece", "--search-mode", "full_2ply"],
+        v2_req + ["--diff-weight", "2.0", "--diff-batch-dec", "1", "--scaffold-opt-steps", "0", "--value-mode", "next_piece", "--search-mode", "full_2ply"],
+        v2_req + ["--diff-weight", "2.0", "--diff-batch-dec", "4", "--sib-replay-capacity", "32", "--scaffold-opt-steps", "0", "--value-mode", "next_piece", "--search-mode", "full_2ply"],
+        v2_req + ["--value-mode", "next_piece", "--diff-batch-dec", "4"],
+        v2_req + ["--anchor-weight", "0.08", "--anchor-batch", "4", "--value-mode", "next_piece"],
+        v2_req + ["--anchor-dead-only", "--value-mode", "next_piece"],
     ):
         try:
             ma.validate_multi_args(parser.parse_args(bad_cli))
@@ -1606,11 +1625,10 @@ def test_online_v2diff_sib_buffer_loss_and_cli_smoke() -> None:
         stale_sib = {"stale": np.array([1.0], dtype=np.float32)}
         tp.compute_search_q_values(
             env, tot0, model, fe, 230, device, 256, False, score_unit=su,
-            value_mode="next_piece", search_mode="selective_2ply", ply2_top_k=5,
-            ply2_gap_thresh=0.0, ply2_min_height=99, ply2_on_holes=False,
+            value_mode="next_piece", search_mode="full_2ply", ply2_top_k=5,
             rem_horizon=230, sib_out=stale_sib,
         )
-        assert stale_sib == {}, "Expected sib_out cleared when n_triggered==0"
+        assert "stale" not in stale_sib, "Expected stale sib_out cleared"
 
         for _ in range(2):
             tot = env.expand()
@@ -1784,7 +1802,7 @@ def test_online_v2diff_sib_buffer_loss_and_cli_smoke() -> None:
         except ValueError:
             pass
     try:
-        d2.validate_distill_args(d2.build_arg_parser().parse_args(["--run-name", "t", "--harvest-path", "x.npz", "--anchor-dead-only"]))
+        d2.validate_distill_args(d2.build_arg_parser().parse_args(["--run-name", "t", "--harvest-path", "x.npz", "--model-size", "s", "--fixed-level", "--max-lines", "100", "--num-bins", "160", "--anchor-dead-only"]))
         raise AssertionError("Expected distill_2ply ValueError for --anchor-dead-only without --anchor-npz")
     except ValueError:
         pass
@@ -2156,7 +2174,7 @@ def test_band_stratified_replay_and_validation() -> None:
         (["--replay-bands", "endgame=0.0001", "--batch-size", "64", "--max-lines", "60"], "rounds to 0"),
         (["--replay-bands", "endgame=0.49,burst=0.49", "--batch-size", "4", "--max-lines", "60", "--burst-game-frac", "0.2"], "leave 0 samples for 'main'"),
     ):
-        a = ma.build_arg_parser().parse_args(["--suite-name", "ut_band_bad", "--arms", "c0:0", *bad_flags])
+        a = ma.build_arg_parser().parse_args(["--suite-name", "ut_band_bad", "--arms", "c0:0", "--model-size", "s", "--value-mode", "next_piece", "--fixed-level", "--num-bins", "128", *bad_flags])
         try:
             ma.validate_multi_args(a)
             raise AssertionError(f"Expected ValueError for {bad_flags}")
@@ -2166,6 +2184,7 @@ def test_band_stratified_replay_and_validation() -> None:
     # Verify burst-only works with --stationary, and reach validates < 1.0 start-pool-frac.
     a_ok = ma.build_arg_parser().parse_args([
         "--suite-name", "ut_band_ok", "--arms", "c0:0",
+        "--model-size", "s", "--value-mode", "next_piece", "--num-bins", "128",
         "--stationary", "--fixed-level", "--hl-v-min", "-1.5", "--hl-v-max", "10.0",
         "--replay-bands", "burst=0.15", "--burst-game-frac", "0.2",
     ])
@@ -2180,12 +2199,14 @@ def test_band_stratified_replay_and_validation() -> None:
         )
         a_sp = ma.build_arg_parser().parse_args([
             "--suite-name", "ut_band_sp_ok", "--arms", "c0:0",
+            "--model-size", "s", "--value-mode", "next_piece", "--fixed-level", "--num-bins", "128",
             "--max-lines", "60", "--scaffold-opt-steps", "0",
             "--replay-bands", "reach=0.10", "--start-pool-frac", "0.05", "--start-pool-npz", str(sp_p),
         ])
         ma.validate_multi_args(a_sp)
         a_sp_full = ma.build_arg_parser().parse_args([
             "--suite-name", "ut_band_sp_bad", "--arms", "c0:0",
+            "--model-size", "s", "--value-mode", "next_piece", "--fixed-level", "--num-bins", "128",
             "--max-lines", "60", "--scaffold-opt-steps", "0",
             "--replay-bands", "reach=0.10", "--start-pool-frac", "1.0", "--start-pool-npz", str(sp_p),
         ])
@@ -2210,7 +2231,7 @@ def test_band_stratified_replay_and_validation() -> None:
             sys.executable, str(Path(__file__).resolve().parent / "run_multi_arm.py"),
             "--suite-name", "smoke_band_replay", "--out-dir", str(td_p),
             "--arms", "c0:0", "--model-size", "rc_xs2", "--value-mode", "next_piece",
-            "--start-level", "18", "--max-lines", "60", "--num-games", "8",
+            "--start-level", "18", "--fixed-level", "--max-lines", "60", "--num-bins", "128", "--num-games", "8",
             "--batch-size", "16", "--min-replay", "32", "--replay-capacity", "512",
             "--ema-flush-min", "16", "--replay-bands", "endgame=0.25,burst=0.15,reach=0.10",
             "--burst-game-frac", "0.3", "--start-pool-frac", "0.25", "--start-pool-npz", str(sp_p),

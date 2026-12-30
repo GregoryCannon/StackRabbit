@@ -491,6 +491,7 @@ def test_cross_regime_init_preserves_hlgauss_buffers_and_rejects_poisoned_ckpts(
                 "--teacher-model-size", "s",
                 "--out-path", str(tmp_p / "h.npz"),
                 "--start-level", "19", "--no-fixed-level", "--base-lines", "130",
+                "--max-lines", "100", "--num-bins", "160",
             ]
         )
         assert h2.validate_teacher_ckpt(out_ck, h_args) == "ema_state_dict"
@@ -501,6 +502,7 @@ def test_cross_regime_init_preserves_hlgauss_buffers_and_rejects_poisoned_ckpts(
                 "--harvest-path", str(tmp_p / "h.npz"),
                 "--model-size", "s",
                 "--start-level", "19", "--no-fixed-level", "--base-lines", "130",
+                "--max-lines", "100", "--num-bins", "160",
             ]
         )
         assert d2.validate_init_ckpt(out_ck, d_args) == "ema_state_dict"
@@ -533,9 +535,10 @@ def test_cross_regime_init_preserves_hlgauss_buffers_and_rejects_poisoned_ckpts(
             raise AssertionError("Expected ValueError on start_pool_npz inside suite_dir")
         except ValueError:
             pass
+        rma_req = ["--model-size", "s", "--value-mode", "next_piece", "--no-fixed-level", "--max-lines", "100", "--num-bins", "160"]
         for bad_cli in [
-            ["--suite-name", "x", "--arms", "c0:0", "--allow-cross-regime-init"],
-            [
+            rma_req + ["--suite-name", "x", "--arms", "c0:0", "--allow-cross-regime-init"],
+            rma_req + [
                 "--suite-name", "x", "--arms", "c0:0",
                 "--start-pool-npz", str(pool_path), "--start-pool-frac", "0.5", "--scaffold-opt-steps", "10",
             ],
@@ -606,7 +609,7 @@ def test_harvest_with_start_pool_and_validation() -> None:
 
     # CLI validation rejects invalid start-pool combinations
     hp = h2.build_arg_parser()
-    base_cli = ["--teacher-ckpt", "/tmp/t.pt", "--teacher-model-size", "s", "--out-path", "/tmp/o.npz"]
+    base_cli = ["--teacher-ckpt", "/tmp/t.pt", "--teacher-model-size", "s", "--out-path", "/tmp/o.npz", "--no-fixed-level", "--max-lines", "100", "--num-bins", "160"]
     for bad_extra in [
         ["--start-pool-frac", "-0.1"],
         ["--start-pool-frac", "1.5"],

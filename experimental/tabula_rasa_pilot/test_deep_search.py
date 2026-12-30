@@ -612,20 +612,19 @@ def test_selective_das_loss_2ply() -> None:
                 assert np.allclose(q_sel[s:e], q1[s:e], atol=1e-5), f"game {g}: non-triggered mismatch"
         assert st_sel.deep_moves_triggered == expected_trig
 
-        # Smoke parity against train_pilot.compute_search_q_values(ply2_on_das_loss=True)
+        # Smoke parity against train_pilot.compute_search_q_values(search_mode='full_2ply')
         q_tp, _, n_trig_tp, _ = tp.compute_search_q_values(
             env, tot, m_das, fe, 0, device, 256, False, score_unit=score_unit,
-            value_mode="next_piece", search_mode="selective_2ply", ply2_top_k=5,
-            ply2_gap_thresh=0.0, ply2_min_height=99, ply2_on_holes=False,
-            ply2_on_das_loss=True, ply2_das_thresh=15, ply2_das_top_n=1, stationary=True,
+            value_mode="next_piece", search_mode="full_2ply", ply2_top_k=5,
+            stationary=True,
         )
-        assert n_trig_tp == expected_trig
+        assert n_trig_tp == 8
         for g in range(8):
             s = int(env.offsets[g])
             e = int(env.offsets[g + 1])
-            assert int(np.argmax(q_tp[s:e])) == int(np.argmax(q_sel[s:e]))
-            unm = q_sel[s:e] > -1e8
-            assert np.allclose(q_tp[s:e][unm], q_sel[s:e][unm], atol=1e-4)
+            assert int(np.argmax(q_tp[s:e])) == int(np.argmax(q2_all[s:e]))
+            unm = q2_all[s:e] > -1e8
+            assert np.allclose(q_tp[s:e][unm], q2_all[s:e][unm], atol=1e-4)
 
 
 def test_das_qt_stationary_seam_deep_search() -> None:
