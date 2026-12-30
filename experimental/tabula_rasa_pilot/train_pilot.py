@@ -102,6 +102,18 @@ def das_global_dim_for_encoding(das_encoding: str) -> int:
     raise ValueError(f"Unsupported das_encoding={das_encoding!r} (expected one of {VALID_DAS_ENCODINGS})")
 
 
+def das_feature_lut(das_encoding: str) -> np.ndarray:
+    """Returns a read-only `(17, K)` float32 LUT for the requested DAS encoding."""
+    if das_encoding == "scalar1":
+        lut = _DAS_SCALAR_FEAT_LUT_NP.view()
+    elif das_encoding == "legacy4":
+        lut = _DAS_FEAT_LUT_NP.view()
+    else:
+        raise ValueError(f"Unsupported das_encoding={das_encoding!r} (expected one of {VALID_DAS_ENCODINGS})")
+    lut.setflags(write=False)
+    return lut
+
+
 def das_encoding_for_global_dim(global_dim: int) -> str:
     gd = int(global_dim)
     if gd == DAS_SCALAR_GLOBAL_DIM:
@@ -1745,6 +1757,8 @@ def infer_all7_values(
         )
     if use_bf16 and getattr(model, "fp16_trunk_mode", False):
         raise ValueError("Cannot combine use_bf16=True with fp16_trunk_mode")
+    if use_bf16 and getattr(model, "is_factorized_das", False):
+        raise ValueError("FactorizedDasModel does not support use_bf16=True; pass use_bf16=False")
     n = int(rows_u16.shape[0])
     if das_u8 is not None and das_u8.shape != (n,):
         raise ValueError(f"infer_all7_values das_u8 shape {das_u8.shape} != ({n},)")
@@ -1848,6 +1862,8 @@ def infer_values(
         )
     if use_bf16 and getattr(model, "fp16_trunk_mode", False):
         raise ValueError("Cannot combine use_bf16=True with fp16_trunk_mode")
+    if use_bf16 and getattr(model, "is_factorized_das", False):
+        raise ValueError("FactorizedDasModel does not support use_bf16=True; pass use_bf16=False")
     n = int(rows_u16.shape[0])
     if das_u8 is not None and das_u8.shape != (n,):
         raise ValueError(f"infer_values das_u8 shape {das_u8.shape} != ({n},)")
