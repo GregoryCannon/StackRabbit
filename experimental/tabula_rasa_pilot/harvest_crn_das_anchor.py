@@ -8,10 +8,10 @@ Why paired CRN rollouts instead of standalone low-DAS rollouts:
 
 Method (both arms rolled out on the EXACT same piece sequences for the EXACT same step count t):
   1. Source unique base boards either from `--source-npz` or live collection via `--rollout-games`.
-  2. For each `(board, lines, level)` and each `d` in `--test-das` (e.g. 0,8,12,14):
+  2. For each `(board, lines, level)` and each `d` in `--test-das` (default 5,10):
      - Arm A starts at `(board, d)` and plays greedy 1-ply until `das >= --stop-das` (default 15),
        topout, line cap, or `t == --horizon`.
-     - Arm B starts at `(board, --ref-das)` (default 16) and runs the EXACT same `t` moves on the
+     - Arm B starts at `(board, --ref-das)` (default 15) and runs the EXACT same `t` moves on the
        exact same RNG piece sequence (stopping early only if Arm B tops out, hits line cap, or
        both arms merge onto the exact same `(rows, lines, level, das, prev_piece, reward)` state).
      - Surviving arms bootstrap at step `t` off the exact same frozen `V_NN` (`E_q[V_NN(b_t, q)]`).
@@ -730,8 +730,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--rollout-games", type=int, default=0, help="If >0 (and no --source-npz), collect fresh boards via live play")
     p.add_argument("--burst-game-frac", type=float, default=0.25, help="Burst fraction when collecting fresh boards")
     p.add_argument("--num-boards", type=int, default=1200, help="Unique base boards sampled before expanding across --test-das")
-    p.add_argument("--test-das", default="0,8,12,14", help="Comma-separated low DAS charges to calibrate against --ref-das")
-    p.add_argument("--ref-das", type=int, default=16, help="Reference full DAS charge rolled out in parallel (0..16, typically 15 or 16)")
+    p.add_argument("--test-das", default="5,10", help="Comma-separated low DAS charges to calibrate against --ref-das")
+    p.add_argument("--ref-das", type=int, default=15, help="Reference full DAS charge rolled out in parallel (0..16, default 15)")
     p.add_argument("--stop-das", type=int, default=15, help="Stop Arm A once ending DAS reaches >= this threshold (must be <= --ref-das)")
     p.add_argument("--rollouts-per-board", type=int, default=14, help="Paired CRN rollouts per (board, test_das)")
     p.add_argument("--horizon", type=int, default=12, help="Max rollout steps before stopping both arms")
@@ -913,7 +913,7 @@ def main() -> None:
             device=device, max_batch=args.max_infer_batch, seed=args.seed,
         )
 
-    # Order outer by `test_das` (descending: 14, 12, 8, 0) so short-recovery batches exit early.
+    # Order outer by `test_das` (descending: 10, 5) so short-recovery batches exit early.
     n_base = int(base_rows.shape[0])
     if n_base < args.num_boards:
         print(f"[crn_das] WARNING: collected {n_base:,} unique base boards < requested --num-boards={args.num_boards:,}", flush=True)

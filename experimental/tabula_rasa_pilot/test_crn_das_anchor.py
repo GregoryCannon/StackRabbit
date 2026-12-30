@@ -52,9 +52,14 @@ def test_parse_and_validate_args() -> None:
             pass
 
     a_ok = hcd.build_arg_parser().parse_args(
+        ["--ckpt", "x.pt", "--out-path", "o.npz", "--rollout-games", "8"]
+    )
+    assert hcd.validate_args(a_ok) == [5, 10]
+    assert a_ok.ref_das == 15 and a_ok.stop_das == 15
+    a_legacy = hcd.build_arg_parser().parse_args(
         ["--ckpt", "x.pt", "--out-path", "o.npz", "--rollout-games", "8", "--test-das", "0,8,12,14", "--ref-das", "16"]
     )
-    assert hcd.validate_args(a_ok) == [0, 8, 12, 14]
+    assert hcd.validate_args(a_legacy) == [0, 8, 12, 14]
     a_eq = hcd.build_arg_parser().parse_args(
         ["--ckpt", "x.pt", "--out-path", "o.npz", "--rollout-games", "8", "--test-das", "0,15", "--ref-das", "16", "--stop-das", "15"]
     )
@@ -196,30 +201,35 @@ def test_crn_parity_merge_divergence_and_fresh_collect() -> None:
     )
     assert np.all(res_id["delta"] == 0.0) and np.all(res_id["merged"])
 
-    # Active-only slicing alignment: mixed batch [d=14, d=0, d=14, d=0] matches per-item rollouts exactly.
+    # Active-only slicing alignment: compare slot `idx` in a mixed batch [d=10, d=5, d=10, d=5]
+    # against a same-slot batch where all other slots immediately spawn-collide (preserving g == idx RNG).
     m_rows = np.concatenate([rows[:2], r_tall[:2]], axis=0)
     m_lines = np.array([0, 10, 130, 130], dtype=np.int32)
     m_level = np.array([18, 18, 19, 19], dtype=np.int32)
-    m_das = np.array([14, 0, 14, 0], dtype=np.uint8)
+    m_das = np.array([10, 5, 10, 5], dtype=np.uint8)
+    r_dead_pad = np.zeros((1, tp.BOARD_ROWS), dtype=np.uint16)
+    r_dead_pad[0, 0] = np.uint16(0x3FF ^ (1 << 0))
+    r_dead_pad[0, 1] = np.uint16(0x3FF ^ (1 << 0))
     res_mix = hcd.run_paired_crn_batch(
         lib, model, fe, None, m_rows, m_lines, m_level, m_das,
-        ref_das=16, stop_das=15, horizon=6, max_lines=230, rem_horizon=230,
+        ref_das=15, stop_das=15, horizon=6, max_lines=230, rem_horizon=230,
         start_level=18, fixed_level=False, base_lines=0, stationary=False,
         score_unit=float(tp.score_unit_for_level(18)), device=device, max_batch=64,
         seed=22222,
     )
     for idx in range(4):
+        s_rows = np.repeat(r_dead_pad, 4, axis=0)
+        s_rows[idx] = m_rows[idx]
         res_one = hcd.run_paired_crn_batch(
-            lib, model, fe, None, m_rows[idx : idx + 1], m_lines[idx : idx + 1],
-            m_level[idx : idx + 1], m_das[idx : idx + 1],
-            ref_das=16, stop_das=15, horizon=6, max_lines=230, rem_horizon=230,
+            lib, model, fe, None, s_rows, m_lines, m_level, m_das,
+            ref_das=15, stop_das=15, horizon=6, max_lines=230, rem_horizon=230,
             start_level=18, fixed_level=False, base_lines=0, stationary=False,
             score_unit=float(tp.score_unit_for_level(18)), device=device, max_batch=64,
             seed=22222,
         )
-        assert int(res_mix["steps_t"][idx]) == int(res_one["steps_t"][0])
-        assert abs(float(res_mix["delta"][idx]) - float(res_one["delta"][0])) < 1e-5
-        assert bool(res_mix["merged"][idx]) == bool(res_one["merged"][0])
+        assert int(res_mix["steps_t"][idx]) == int(res_one["steps_t"][idx])
+        assert abs(float(res_mix["delta"][idx]) - float(res_one["delta"][idx])) < 1e-5
+        assert bool(res_mix["merged"][idx]) == bool(res_one["merged"][idx])
 
     # Spawn-collision masking inside _bootstrap_expected_v zeros colliding heads.
     r_blk = np.zeros((1, tp.BOARD_ROWS), dtype=np.uint16)
