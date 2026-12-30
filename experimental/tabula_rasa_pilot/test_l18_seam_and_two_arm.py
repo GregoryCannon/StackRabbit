@@ -380,9 +380,9 @@ def test_mixed_warm_cold_cli_validation_and_smoke() -> None:
         seam_p = tmp_p / "seam_prog.pt"
         _save_constant_seam_ckpt(seam_p, 17.0)
 
-        # Save a fixed-L19 160-bin warm-start source checkpoint
+        # Save a fixed-L19 256-bin warm-start source checkpoint matching target max_lines/num_bins
         m19 = tp.build_tabula_rasa_model(
-            "s", 100, 160, start_level=19, fixed_level=True, value_mode="next_piece"
+            "s", 130, 256, start_level=19, fixed_level=True, value_mode="next_piece"
         )
         sd19 = {k: v.detach().cpu() for k, v in m19.state_dict().items()}
         warm_p = tmp_p / "v2diff_l19.pt"
@@ -392,11 +392,11 @@ def test_mixed_warm_cold_cli_validation_and_smoke() -> None:
                 "target_well": 0,
                 "model_size": "s",
                 "value_mode": "next_piece",
-                "start_level": 19,
+                "start_level": 18,
                 "fixed_level": True,
                 "base_lines": 0,
-                "max_lines": 100,
-                "num_bins": 160,
+                "max_lines": 130,
+                "num_bins": 256,
                 "v_min": float(m19.head.v_min),
                 "v_max": float(m19.head.v_max),
                 "opt_steps": 10,
@@ -422,7 +422,6 @@ def test_mixed_warm_cold_cli_validation_and_smoke() -> None:
             "--seam-ckpt", str(seam_p),
             "--init-ckpts", f"warm_c0:{warm_p},cold_c0:none",
             "--allow-cross-regime-init",
-            "--warm-hl-scale", "2.583",
             "--warm-absorb-grav-shift", "0.5",
             "--scaffold-opt-steps", "0",
             "--arm-scaffold-steps", "warm_c0:0,cold_c0:4",
@@ -437,12 +436,11 @@ def test_mixed_warm_cold_cli_validation_and_smoke() -> None:
         assert [n for n, _ in specs] == ["warm_c0", "cold_c0"]
         assert set(cks.keys()) == {"warm_c0"}
 
-        # Reject missing arm in --init-ckpts, --warm-hl-scale without cross-regime, bad rem-horizon, bad lr_min
+        # Reject missing arm in --init-ckpts, bad rem-horizon, bad lr_min, bad grav-shift without cross-regime
         for bad_override in [
             ["--init-ckpts", f"warm_c0:{warm_p}"],
             ["--rem-horizon", "100"],
             ["--lr-min", "2.0e-4"],  # > warm_c0 lr 1.2e-4
-            ["--warm-hl-scale", "-1.0"],
             ["--phase2-seed-frac", "1.5"],
         ]:
             try:
@@ -472,7 +470,6 @@ def test_mixed_warm_cold_cli_validation_and_smoke() -> None:
             "--seam-ckpt", str(seam_p),
             "--init-ckpts", f"warm_c0:{warm_p},cold_c0:none",
             "--allow-cross-regime-init",
-            "--warm-hl-scale", "2.583",
             "--warm-absorb-grav-shift", "0.5",
             "--scaffold-opt-steps", "0",
             "--arm-scaffold-steps", "warm_c0:0,cold_c0:2",

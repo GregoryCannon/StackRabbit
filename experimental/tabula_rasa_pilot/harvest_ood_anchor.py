@@ -965,7 +965,6 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--extend-from", type=str, default="", help="Optional existing anchor .npz to add rollouts to")
     p.add_argument("--extend-rollouts", type=int, default=0, help="Extra independent rollouts per selected board when --extend-from is set")
     p.add_argument("--extend-max-lines", type=int, default=0, help="If > 0, only extend burst boards with lines < extend-max-lines (e.g. 130 for L18)")
-    p.add_argument("--bf16", action="store_true")
     p.add_argument("--overwrite", action="store_true")
     return p
 
@@ -1096,7 +1095,7 @@ def main(argv: list[str] | None = None) -> None:
         if args.seam_ckpt:
             seam_p = Path(args.seam_ckpt).expanduser().resolve()
             seam_eval = tp.SeamPayoutEvaluator(
-                seam_p, fe, device, max_batch=args.max_infer_batch, use_bf16=bool(args.bf16)
+                seam_p, fe, device, max_batch=args.max_infer_batch, use_bf16=False
             )
             seam_eval.validate_caller_regime(
                 args.start_level,
@@ -1235,7 +1234,7 @@ def main(argv: list[str] | None = None) -> None:
             seed=args.seed,
             device=device,
             max_batch=args.max_infer_batch,
-            use_bf16=bool(args.bf16),
+            use_bf16=False,
             input_speed=str(args.input_speed),
             das=(burst_pack["das"][ext_idx] if "das" in burst_pack else None),
             seam_eval=seam_eval,
@@ -1313,7 +1312,7 @@ def main(argv: list[str] | None = None) -> None:
             seed=args.seed,
             device=device,
             max_batch=args.max_infer_batch,
-            use_bf16=bool(args.bf16),
+            use_bf16=False,
             input_speed=str(args.input_speed),
             seam_eval=seam_eval,
             stop_check=lambda: stop_signum != 0,
@@ -1360,7 +1359,7 @@ def main(argv: list[str] | None = None) -> None:
             seed=args.seed,
             device=device,
             max_batch=args.max_infer_batch,
-            use_bf16=bool(args.bf16),
+            use_bf16=False,
             input_speed=str(args.input_speed),
             das=(burst_pack["das"] if "das" in burst_pack else None),
             seam_eval=seam_eval,

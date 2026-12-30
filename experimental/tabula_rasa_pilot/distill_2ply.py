@@ -1,11 +1,9 @@
 #!/usr/bin/env python3
-"""Value-First 2-Ply Self-Distillation Trainer (V1, V1_mc, V2_diff, rc_l).
+"""Value-First 2-Ply Self-Distillation Trainer (V1, V2_diff, rc_l).
 
 Trains a `ConvRowTransformer` (`rc_m`, `rc_l`, `rc_xs3`, `rc_xs2`, `rc_pico`, `m`, `s`) on a cached 7-head exact 2-ply
 Bellman harvest produced by `harvest_2ply_7head.py`:
-  - V1 (`--mc-weight 0 --diff-weight 0`): Pure exact 7-head 2-ply Bellman HL-Gauss loss.
-  - V1_mc (`--mc-weight 0.25 --diff-weight 0`): Exact 7-head 2-ply Bellman blended with
-    unbiased realized clean-game MC returns on the actual spawned next piece.
+  - V1 (`--diff-weight 0`): Pure exact 7-head 2-ply Bellman HL-Gauss loss.
   - V2_diff (`--diff-weight > 0`): Packs D sibling decisions (D*k_pad <= batch_size) into a
     single static-shape forward pass to combine 7-head absolute HL-Gauss supervision with
     Direct Sibling-Difference Huber Loss (delta=0.05 Teq) on continuous expected values —
@@ -15,7 +13,7 @@ Splits train/val strictly by contiguous `game_id` (90/10 per clean and danger st
 zero boards or decisions leak across splits, evaluates OOD probes + val 7-head MAE + val
 sibling-difference MAE + val 2-ply top-1/regret every epoch, persists `latest.pt` +
 `distill_summary.json` atomically every epoch, selects `best_ema.pt` strictly among
-OOD-passing epochs, and optionally runs a held-out 500-game 1-ply shootout.
+OOD-passing epochs, and optionally runs a held-out 1-ply shootout on `latest.pt`.
 """
 
 from __future__ import annotations
@@ -334,7 +332,7 @@ def _save_student_ckpt(
         "phase": 2,
         "phase2_opt_steps": opt_steps,
         "model_size": args.model_size,
-        "value_mode": args.value_mode,
+        "value_mode": "next_piece",
         "search_mode": "1ply",
         "input_speed": str(input_speed),
         "use_das_globals": bool(use_das),
@@ -370,7 +368,7 @@ def validate_init_ckpt(ck: dict[str, Any], args: argparse.Namespace, *, seam_max
     expected_vmin, expected_vmax = tp.compute_hlgauss_bounds(
         eff_max_lines, args.num_bins,
         start_level=args.start_level, fixed_level=bool(args.fixed_level),
-        base_lines=base_lines, value_mode=args.value_mode,
+        base_lines=base_lines, value_mode="next_piece",
         seam_max_teq=seam_max_teq,
         stationary=is_stat,
         hl_v_min=getattr(args, "hl_v_min", None),
@@ -380,8 +378,8 @@ def validate_init_ckpt(ck: dict[str, Any], args: argparse.Namespace, *, seam_max
         if k not in ck or ck[k] is None:
             raise ValueError(f"Init checkpoint missing required metadata key {k!r}")
     got_vm = ck.get("value_mode", "prev_piece")
-    if got_vm != args.value_mode:
-        raise ValueError(f"Init checkpoint value_mode={got_vm!r} != expected {args.value_mode!r}")
+    if got_vm != "next_piece":
+        raise ValueError(f"Init checkpoint value_mode={got_vm!r} != expected 'next_piece'")
     got_spd = str(ck.get("input_speed", "10hz"))
     got_use_das = bool(ck.get("use_das_globals", False))
     if got_spd != inp_spd or got_use_das != use_das:
@@ -463,7 +461,7 @@ def validate_harvest_meta(
         ("start_level", args.start_level, None),
         ("fixed_level", bool(args.fixed_level), None),
         ("base_lines", int(getattr(args, "base_lines", 0)), 0),
-        ("value_mode", args.value_mode, None),
+        ("value_mode", "next_piece", None),
         ("input_speed", inp_spd, "10hz"),
         ("use_das_globals", use_das, False),
         ("stationary", is_stat, False),
@@ -739,7 +737,7 @@ def validate_distill_args(args: argparse.Namespace) -> None:
     tp.validate_safe_name(args.run_name, "--run-name")
     tp.validate_safe_name(args.arm_name, "--arm-name")
     for fname in (
-        "val_frac", "mc_weight", "diff_weight", "piece_diff_weight", "diff_delta", "anchor_weight",
+        "val_frac", "diff_weight", "piece_diff_weight", "diff_delta", "anchor_weight",
         "lr", "lr_min", "weight_decay", "grad_clip", "ema_decay",
     ):
         val = getattr(args, fname, 0.0)
@@ -747,8 +745,6 @@ def validate_distill_args(args: argparse.Namespace) -> None:
             raise ValueError(f"--{fname.replace('_', '-')} must be finite, got {val}")
     if not (0.0 < args.val_frac < 0.5):
         raise ValueError(f"--val-frac must be in (0, 0.5), got {args.val_frac}")
-    if not (0.0 <= args.mc_weight <= 1.0):
-        raise ValueError(f"--mc-weight must be in [0, 1], got {args.mc_weight}")
     if args.diff_weight < 0.0 or args.diff_delta <= 0.0:
         raise ValueError("Require --diff-weight >= 0 and --diff-delta > 0")
     pdiff_w = float(getattr(args, "piece_diff_weight", 0.0))
@@ -779,8 +775,6 @@ def validate_distill_args(args: argparse.Namespace) -> None:
         raise ValueError("Require --weight-decay >= 0 and --grad-clip > 0")
     if not (0.0 <= args.ema_decay <= 1.0):
         raise ValueError("--ema-decay must be in [0, 1]")
-    if args.value_mode != "next_piece":
-        raise ValueError(f"distill_2ply requires --value-mode next_piece, got {args.value_mode!r}")
     if args.start_level not in (18, 19, 26, 29):
         raise ValueError(f"--start-level must be 18, 19, 26, or 29, got {args.start_level}")
     tp.validate_base_lines(args.start_level, bool(args.fixed_level), int(getattr(args, "base_lines", 0)))
@@ -874,7 +868,6 @@ def train_distill(
     use_diff = args.diff_weight > 0.0
     pdiff_w = float(getattr(args, "piece_diff_weight", 0.0))
     use_pdiff = use_diff and pdiff_w > 0.0
-    use_mc = args.mc_weight > 0.0
     use_anchor = anchor_data is not None and float(getattr(args, "anchor_weight", 0.0)) > 0.0
     k_pad = args.k_pad
 
@@ -901,9 +894,6 @@ def train_distill(
         b_anc_sz = 0
         anc_rows = anc_lines = anc_level = anc_das = anc_v7 = anc_mask = None
 
-    if use_mc and train_mc_idx.size < 1:
-        raise ValueError(f"--mc-weight={args.mc_weight} requires >= 1 clean MC board, found {train_mc_idx.size}")
-
     main_bs = args.batch_size - b_anc_sz
     if main_bs < 4:
         raise ValueError(f"batch_size={args.batch_size} too small after reserving anchor_batch={b_anc_sz}")
@@ -927,8 +917,8 @@ def train_distill(
         pad_boards = 0
         if has_seam:
             train_b_idx = train_b_idx[data["d_hit_cap"][train_b_idx] == 0]
-        b_mc_sz = max(1, main_bs // 4) if use_mc else 0
-        b_gen_sz = main_bs - b_mc_sz
+        b_mc_sz = 0
+        b_gen_sz = main_bs
         if b_gen_sz < 1:
             raise ValueError(f"main_bs={main_bs} too small for b_mc_sz={b_mc_sz}")
         if train_b_idx.size < b_gen_sz:
@@ -956,7 +946,7 @@ def train_distill(
         start_level=args.start_level,
         fixed_level=bool(args.fixed_level),
         base_lines=int(getattr(args, "base_lines", 0)),
-        value_mode=args.value_mode,
+        value_mode="next_piece",
         seam_max_teq=seam_max_teq,
         stationary=is_stat,
         hl_v_min=getattr(args, "hl_v_min", None),
@@ -993,7 +983,6 @@ def train_distill(
     nes_prob_t = tp.get_nes_transition_tensor(device)
     v_max_f = float(model.head.v_max)
     num_bins = int(model.head.num_bins)
-    use_amp = bool(args.bf16) and device.type == "mps"
 
     eff_base_lines = int(getattr(args, "base_lines", 0))
     if is_stat:
@@ -1032,8 +1021,8 @@ def train_distill(
             for pl in ood_probe_lines:
                 om = bw.evaluate_ood_probes(
                     mdl, fe, max_lines=eff_max_lines, start_level=args.start_level,
-                    device=device, max_batch=args.max_infer_batch, use_bf16=bool(args.bf16),
-                    value_mode=args.value_mode, target_well=args.target_well,
+                    device=device, max_batch=args.max_infer_batch, use_bf16=False,
+                    value_mode="next_piece", target_well=args.target_well,
                     probe_line=pl, fixed_level=bool(args.fixed_level), base_lines=eff_base_lines,
                     rem_horizon=eff_rem_horizon,
                 )
@@ -1050,7 +1039,7 @@ def train_distill(
                 mdl, fe, diag_boards,
                 np.full(n_b, pl, dtype=np.int32),
                 np.full(n_b, p_lvl, dtype=np.int32),
-                eff_max_lines, device, args.max_infer_batch, bool(args.bf16),
+                eff_max_lines, device, args.max_infer_batch, False,
                 rem_horizon=eff_rem_horizon, stationary=is_stat, das_u8=diag_p_das,
             ).mean(axis=1)
             om = {nm: round(float(v), 4) for nm, v in zip(diag_names, vals)}
@@ -1071,7 +1060,7 @@ def train_distill(
 
     val0 = evaluate_validation(
         ema_model, fe, data, val_b_idx, val_d_idx,
-        max_lines=eff_max_lines, device=device, max_batch=args.max_infer_batch, use_bf16=bool(args.bf16),
+        max_lines=eff_max_lines, device=device, max_batch=args.max_infer_batch, use_bf16=False,
         rem_horizon=eff_rem_horizon, has_seam=has_seam, input_speed=inp_spd, stationary=is_stat,
     )
     if use_anchor and anchor_data is not None:
@@ -1079,7 +1068,7 @@ def train_distill(
             evaluate_anchor_validation(
                 ema_model, fe, anchor_data, val_anc_idx,
                 max_lines=eff_max_lines, device=device, max_batch=args.max_infer_batch,
-                use_bf16=bool(args.bf16), rem_horizon=eff_rem_horizon,
+                use_bf16=False, rem_horizon=eff_rem_horizon,
                 input_speed=inp_spd, stationary=is_stat,
             )
         )
@@ -1133,10 +1122,6 @@ def train_distill(
         return summary
 
     def _forward_logits(inp: tuple[torch.Tensor, torch.Tensor]) -> torch.Tensor:
-        if use_amp:
-            with torch.autocast("mps", dtype=torch.bfloat16):
-                feat = model._encode_features(inp)
-            return model.head.forward_logits(feat.float())
         return model.head.forward_logits(model._encode_features(inp))
 
     for ep in range(1, num_epochs + 1):
@@ -1145,7 +1130,6 @@ def train_distill(
         ep_t0 = time.time()
         model.train()
         loss_v7_acc = torch.zeros((), device=device)
-        loss_mc_acc = torch.zeros((), device=device)
         loss_diff_acc = torch.zeros((), device=device)
         loss_pdiff_acc = torch.zeros((), device=device)
         loss_anc_acc = torch.zeros((), device=device)
@@ -1233,23 +1217,7 @@ def train_distill(
                     has_pair_t=has_pair_t,
                 )
 
-                if use_mc:
-                    mc_v = torch.from_numpy(b_mc_valid[cand_idx]).to(device=device, dtype=torch.float32) * valid_flat
-                    mc_cnt = mc_v.sum()
-                    mc_p = torch.from_numpy(b_mc_piece[cand_idx]).to(device=device, dtype=torch.long)
-                    mc_t = torch.from_numpy(b_mc_target[cand_idx]).to(device=device, dtype=torch.float32)
-                    log_mc = log_p.gather(
-                        1, mc_p.view(-1, 1, 1).expand(-1, 1, num_bins)
-                    ).squeeze(1)
-                    tp_mc = model.head.target_probs(mc_t)
-                    ce_mc = -(tp_mc * log_mc).sum(dim=-1)
-                    loss_mc = (ce_mc * mc_v).sum() / mc_cnt.clamp(min=1.0)
-                    has_mc = (mc_cnt > 0.0).to(torch.float32)
-                    w_mc_eff = has_mc * args.mc_weight
-                    loss = (1.0 - w_mc_eff) * loss_v7 + w_mc_eff * loss_mc + args.diff_weight * loss_diff
-                    loss_mc_acc = loss_mc_acc + loss_mc.detach()
-                else:
-                    loss = loss_v7 + args.diff_weight * loss_diff
+                loss = loss_v7 + args.diff_weight * loss_diff
 
                 if use_pdiff:
                     # Immediate reward, seam payout, and dead-spawn tiebreak cancel algebraically
@@ -1282,7 +1250,7 @@ def train_distill(
                 loss_diff_acc = loss_diff_acc + loss_diff.detach()
                 gn_tensors.append(gn_t.detach())
 
-                if (ep_steps % 100 == 0) and (not torch.isfinite(loss_v7_acc + loss_mc_acc + loss_diff_acc + loss_pdiff_acc + loss_anc_acc).item()):
+                if (ep_steps % 100 == 0) and (not torch.isfinite(loss_v7_acc + loss_diff_acc + loss_pdiff_acc + loss_anc_acc).item()):
                     raise RuntimeError(f"Non-finite training loss detected at step {global_step}")
         else:
             perm = rng.permutation(train_b_idx.size)
@@ -1296,11 +1264,7 @@ def train_distill(
                     pg["lr"] = lr_now
 
                 gen_idx = train_b_idx[perm[bi * b_gen_sz : (bi + 1) * b_gen_sz]]
-                if use_mc:
-                    mc_idx = train_mc_idx[rng.integers(0, train_mc_idx.size, size=b_mc_sz)]
-                    flat_idx = np.concatenate([gen_idx, mc_idx], axis=0)
-                else:
-                    flat_idx = gen_idx
+                flat_idx = gen_idx
 
                 if use_anchor:
                     assert anc_rows is not None and anc_lines is not None and anc_level is not None and anc_v7 is not None and anc_mask is not None
@@ -1336,18 +1300,7 @@ def train_distill(
                 t_probs = model.head.target_probs(v7_t[:b_gen_sz].reshape(-1)).view(b_gen_sz, tp.NUM_PIECES, num_bins)
                 loss_v7 = -(t_probs * log_p[:b_gen_sz]).sum(dim=-1).mean()
 
-                if use_mc:
-                    mc_p = torch.from_numpy(b_mc_piece[mc_idx]).to(device=device, dtype=torch.long)
-                    mc_t = torch.from_numpy(b_mc_target[mc_idx]).to(device=device, dtype=torch.float32)
-                    log_mc = log_p[b_gen_sz:main_bs].gather(
-                        1, mc_p.view(-1, 1, 1).expand(-1, 1, num_bins)
-                    ).squeeze(1)
-                    tp_mc = model.head.target_probs(mc_t)
-                    loss_mc = -(tp_mc * log_mc).sum(dim=-1).mean()
-                    loss = (1.0 - args.mc_weight) * loss_v7 + args.mc_weight * loss_mc
-                    loss_mc_acc = loss_mc_acc + loss_mc.detach()
-                else:
-                    loss = loss_v7
+                loss = loss_v7
 
                 if use_anchor:
                     loss_anc = tp.compute_masked_anchor_ce_loss(logits[main_bs:], model.head, anc_v7_t, anc_m_t)
@@ -1364,7 +1317,7 @@ def train_distill(
                 loss_v7_acc = loss_v7_acc + loss_v7.detach()
                 gn_tensors.append(gn_t.detach())
 
-                if (ep_steps % 100 == 0) and (not torch.isfinite(loss_v7_acc + loss_mc_acc + loss_diff_acc + loss_anc_acc).item()):
+                if (ep_steps % 100 == 0) and (not torch.isfinite(loss_v7_acc + loss_diff_acc + loss_anc_acc).item()):
                     raise RuntimeError(f"Non-finite training loss detected at step {global_step}")
 
         if ep_steps == 0:
@@ -1375,18 +1328,17 @@ def train_distill(
         ms_opt = 1000.0 * ep_sec / max(1, ep_steps)
 
         loss_v7_val = float(loss_v7_acc.item()) / max(1, ep_steps)
-        loss_mc_val = float(loss_mc_acc.item()) / max(1, ep_steps)
         loss_diff_val = float(loss_diff_acc.item()) / max(1, ep_steps)
         loss_pdiff_val = float(loss_pdiff_acc.item()) / max(1, ep_steps)
         loss_anc_val = float(loss_anc_acc.item()) / max(1, ep_steps)
-        if not (math.isfinite(loss_v7_val) and math.isfinite(loss_mc_val) and math.isfinite(loss_diff_val) and math.isfinite(loss_pdiff_val) and math.isfinite(loss_anc_val)):
-            raise RuntimeError(f"Non-finite epoch loss at ep={ep}: v7={loss_v7_val} mc={loss_mc_val} diff={loss_diff_val} pdiff={loss_pdiff_val} anc={loss_anc_val}")
+        if not (math.isfinite(loss_v7_val) and math.isfinite(loss_diff_val) and math.isfinite(loss_pdiff_val) and math.isfinite(loss_anc_val)):
+            raise RuntimeError(f"Non-finite epoch loss at ep={ep}: v7={loss_v7_val} diff={loss_diff_val} pdiff={loss_pdiff_val} anc={loss_anc_val}")
         gn_arr = torch.stack(gn_tensors).cpu().numpy().astype(np.float64) if gn_tensors else np.zeros(1)
         last_epoch = ep
 
         val_m = evaluate_validation(
             ema_model, fe, data, val_b_idx, val_d_idx,
-            max_lines=eff_max_lines, device=device, max_batch=args.max_infer_batch, use_bf16=bool(args.bf16),
+            max_lines=eff_max_lines, device=device, max_batch=args.max_infer_batch, use_bf16=False,
             rem_horizon=eff_rem_horizon, has_seam=has_seam, input_speed=inp_spd, stationary=is_stat,
         )
         if use_anchor and anchor_data is not None:
@@ -1394,7 +1346,7 @@ def train_distill(
                 evaluate_anchor_validation(
                     ema_model, fe, anchor_data, val_anc_idx,
                     max_lines=eff_max_lines, device=device, max_batch=args.max_infer_batch,
-                    use_bf16=bool(args.bf16), rem_horizon=eff_rem_horizon,
+                    use_bf16=False, rem_horizon=eff_rem_horizon,
                     input_speed=inp_spd, stationary=is_stat,
                 )
             )
@@ -1429,7 +1381,6 @@ def train_distill(
             "ep_sec": round(ep_sec, 1),
             "ms_per_opt": round(ms_opt, 2),
             "loss_v7": round(loss_v7_val, 4),
-            "loss_mc": round(loss_mc_val, 4),
             "loss_diff": round(loss_diff_val, 4),
             "loss_pdiff": round(loss_pdiff_val, 4),
             "loss_anc": round(loss_anc_val, 4),
@@ -1449,7 +1400,7 @@ def train_distill(
         anc_va_s = f" val_anc={val_m['val_anc_mae']:.4f}" if "val_anc_mae" in val_m else ""
         print(
             f"[distill ep={ep}/{num_epochs} step={global_step:,} {ep_sec:.1f}s ({ms_opt:.1f}ms/opt)] "
-            f"v7={rec['loss_v7']:.3f} mc={rec['loss_mc']:.3f} diff={rec['loss_diff']:.3f}{pdiff_tr_s}{anc_tr_s} "
+            f"v7={rec['loss_v7']:.3f} diff={rec['loss_diff']:.3f}{pdiff_tr_s}{anc_tr_s} "
             f"gn95={rec['grad_norm_p95']:.2f}(max={rec['grad_norm_max']:.2f}) | "
             f"val_v7={val_m['val_v7_mae']:.4f} sib={val_m['val_sib_mae']:.4f} close_sib={val_m['val_close_sib_mae']:.4f} "
             f"top1={val_m['val_all_top1_pct']:.2f}% dis={val_m['val_dis_top1_pct']:.2f}% reg={val_m['val_regret_mean']:.5f}{anc_va_s} | "
@@ -1468,22 +1419,12 @@ def train_distill(
 
     if args.eval_games > 0 and (stop_check is None or not stop_check()):
         lib = tp.load_env_lib()
-        if args.eval_best_only:
-            if (out_dir / "best_ema.pt").is_file():
-                eval_targets = [("best_ema", out_dir / "best_ema.pt")]
-            else:
-                eval_targets = [("latest", out_dir / "latest.pt")]
-        else:
-            eval_targets = [("latest", out_dir / "latest.pt"), ("best_ema", out_dir / "best_ema.pt")]
+        eval_targets = [("latest", out_dir / "latest.pt")]
 
         for tag, ck_file in eval_targets:
             if stop_check is not None and stop_check():
                 break
             if not ck_file.is_file():
-                continue
-            if tag == "best_ema" and "latest" in eval_summary and best_epoch == last_epoch:
-                eval_summary["best_ema"] = copy.deepcopy(eval_summary["latest"])
-                _write_summary()
                 continue
             ck_ev = torch.load(ck_file, map_location="cpu", weights_only=False)
             ema_model.load_state_dict(ck_ev["ema_state_dict"])
@@ -1491,10 +1432,10 @@ def train_distill(
             ev = tp.run_greedy_eval(
                 lib, ema_model, fe,
                 args.eval_games, eff_max_lines, args.eval_max_pieces, args.eval_seed,
-                device, args.max_infer_batch, bool(args.bf16),
+                device, args.max_infer_batch, False,
                 start_level=args.start_level, fixed_level=bool(args.fixed_level),
                 base_lines=int(getattr(args, "base_lines", 0)),
-                score_unit=score_unit, value_mode=args.value_mode, search_mode="1ply",
+                score_unit=score_unit, value_mode="next_piece", search_mode="1ply",
                 seam_eval=seam_eval, rem_horizon=eff_rem_horizon,
                 stop_check=stop_check,
                 input_speed=inp_spd, stationary=is_stat,
@@ -1531,7 +1472,6 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     p.add_argument("--arm-name", type=str, default="c0")
     p.add_argument("--target-well", type=int, default=0)
-    p.add_argument("--value-mode", type=str, default="next_piece", choices=("next_piece",))
     p.add_argument("--start-level", type=int, default=19)
     lvl_grp = p.add_mutually_exclusive_group()
     lvl_grp.add_argument("--fixed-level", dest="fixed_level", action="store_true", default=True)
@@ -1564,7 +1504,6 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--batch-size", type=int, default=512)
     p.add_argument("--k-pad", type=int, default=5,
                    help="Padded candidates per decision for sibling-diff loss (must be >= harvest max_cands_per_decision, e.g. 6 with --extra-rand-prob/--include-burst-cand)")
-    p.add_argument("--mc-weight", type=float, default=0.0)
     p.add_argument("--diff-weight", type=float, default=0.0)
     p.add_argument("--piece-diff-weight", type=float, default=0.0,
                    help="Optional per-piece sibling-diff Huber weight across all 7 next-piece heads (requires --diff-weight > 0)")
@@ -1582,9 +1521,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--max-infer-batch", type=int, default=6144)
     p.add_argument("--eval-games", type=int, default=500)
     p.add_argument("--eval-seed", type=int, default=91000000)
-    p.add_argument("--eval-best-only", action="store_true")
     p.add_argument("--seed", type=int, default=2026)
-    p.add_argument("--bf16", action="store_true")
     p.add_argument("--overwrite", action="store_true")
     return p
 
@@ -1626,7 +1563,7 @@ def main() -> None:
         input_paths.append(seam_p)
         fe_seam = tp.BoardFeatureExtractor().to(device)
         seam_eval = tp.SeamPayoutEvaluator(
-            seam_p, fe_seam, device, max_batch=args.max_infer_batch, use_bf16=bool(args.bf16)
+            seam_p, fe_seam, device, max_batch=args.max_infer_batch, use_bf16=False
         )
         seam_eval.validate_caller_regime(
             args.start_level,
@@ -1698,7 +1635,7 @@ def main() -> None:
 
     print(
         f"[distill] run={args.run_name} model={args.model_size} spd={inp_spd} stat={is_stat} bs={args.batch_size} k_pad={args.k_pad} "
-        f"ep={args.epochs} mc_w={args.mc_weight} diff_w={args.diff_weight}(d={args.diff_delta}) "
+        f"ep={args.epochs} diff_w={args.diff_weight}(d={args.diff_delta}) "
         + (
             format_anchor_log(
                 Path(anc_str).name, args.anchor_weight, args.anchor_batch, bool(args.anchor_dead_only), anchor_data

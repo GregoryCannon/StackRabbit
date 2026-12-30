@@ -1330,8 +1330,6 @@ def validate_harvest_args(args: argparse.Namespace) -> None:
         raise ValueError("--max-infer-batch and --max-parents-chunk must be > 0")
     if not (0 <= args.seed < (1 << 63)):
         raise ValueError(f"--seed must be in [0, 2^63), got {args.seed}")
-    if args.value_mode != "next_piece":
-        raise ValueError(f"7-head harvest requires --value-mode next_piece, got {args.value_mode!r}")
     if not math.isfinite(args.start_pool_frac) or not (0.0 <= args.start_pool_frac <= 1.0):
         raise ValueError(f"--start-pool-frac must be finite in [0, 1], got {args.start_pool_frac}")
     pool_npz = str(args.start_pool_npz).strip()
@@ -1354,7 +1352,7 @@ def validate_teacher_ckpt(ck: dict[str, Any], args: argparse.Namespace, *, seam_
     expected_vmin, expected_vmax = tp.compute_hlgauss_bounds(
         eff_max_lines, args.num_bins,
         start_level=args.start_level, fixed_level=bool(args.fixed_level),
-        base_lines=base_lines, value_mode=args.value_mode,
+        base_lines=base_lines, value_mode="next_piece",
         seam_max_teq=seam_max_teq, stationary=is_stat,
         hl_v_min=getattr(args, "hl_v_min", None),
         hl_v_max=getattr(args, "hl_v_max", None),
@@ -1363,8 +1361,8 @@ def validate_teacher_ckpt(ck: dict[str, Any], args: argparse.Namespace, *, seam_
         if k not in ck or ck[k] is None:
             raise ValueError(f"Teacher checkpoint missing required metadata key {k!r}")
     got_vm = ck.get("value_mode", "prev_piece")
-    if got_vm != args.value_mode:
-        raise ValueError(f"Teacher checkpoint value_mode={got_vm!r} != expected {args.value_mode!r}")
+    if got_vm != "next_piece":
+        raise ValueError(f"Teacher checkpoint value_mode={got_vm!r} != expected 'next_piece'")
     ck_spd = str(ck.get("input_speed", "10hz"))
     if ck_spd != inp_spd:
         raise ValueError(f"Teacher checkpoint input_speed={ck_spd!r} != CLI --input-speed={inp_spd!r}")
@@ -1451,7 +1449,6 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--seam-ckpt", type=str, default="", help="Optional frozen continuation seam-payout checkpoint")
     p.add_argument("--max-pieces", type=int, default=1000)
     p.add_argument("--num-bins", type=int, default=160)
-    p.add_argument("--value-mode", type=str, default="next_piece", choices=("next_piece",))
     p.add_argument("--max-infer-batch", type=int, default=6144)
     p.add_argument("--max-parents-chunk", type=int, default=1024)
     p.add_argument("--danger-burst-max-start", type=int, default=0, help="Max piece index to start a danger burst (0 -> auto)")
@@ -1472,7 +1469,6 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--include-burst-cand", action="store_true",
                    help="Include the chosen danger-burst move in the (k1+1)-th supervised slot when outside top-k1")
     p.add_argument("--seed", type=int, default=120001)
-    p.add_argument("--bf16", action="store_true")
     p.add_argument("--overwrite", action="store_true")
     return p
 
@@ -1520,7 +1516,7 @@ def main() -> None:
         if seam_p == out_path:
             raise ValueError(f"Refusing to overwrite --seam-ckpt with --out-path ({out_path})")
         seam_eval = tp.SeamPayoutEvaluator(
-            seam_p, fe, device, max_batch=args.max_infer_batch, use_bf16=bool(args.bf16)
+            seam_p, fe, device, max_batch=args.max_infer_batch, use_bf16=False
         )
         seam_eval.validate_caller_regime(
             args.start_level,
@@ -1555,7 +1551,7 @@ def main() -> None:
         start_level=args.start_level,
         fixed_level=bool(args.fixed_level),
         base_lines=int(args.base_lines),
-        value_mode=args.value_mode,
+        value_mode="next_piece",
         seam_max_teq=seam_max_teq,
         use_das_globals=use_das,
         das_encoding=(
@@ -1590,11 +1586,11 @@ def main() -> None:
         max_pieces=args.max_pieces,
         start_level=args.start_level,
         fixed_level=bool(args.fixed_level),
-        value_mode=args.value_mode,
+        value_mode="next_piece",
         seed=args.seed,
         device=device,
         max_batch=args.max_infer_batch,
-        use_bf16=bool(args.bf16),
+        use_bf16=False,
         max_parents_chunk=args.max_parents_chunk,
         base_lines=int(args.base_lines),
         input_speed=inp_spd,

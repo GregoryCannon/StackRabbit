@@ -219,7 +219,6 @@ def validate_init_ckpt_payload(
     """Validates an init checkpoint against target run config and returns weight dict key."""
     ckpt_vm = str(ckpt.get("value_mode", "prev_piece"))
     allow_cross = bool(getattr(args, "allow_cross_regime_init", False))
-    warm_hl_scale = float(getattr(args, "warm_hl_scale", 0.0))
     base_lines = int(getattr(args, "base_lines", 0))
     raw_ck_bl = ckpt.get("base_lines", 0)
     if raw_ck_bl is None:
@@ -241,12 +240,11 @@ def validate_init_ckpt_payload(
         checks.append(("das_encoding", exp_das_enc, str(ckpt["das_encoding"])))
     if not allow_cross:
         checks.append(("input_speed", args.input_speed, str(ckpt.get("input_speed", "10hz"))))
-    if not (allow_cross and warm_hl_scale > 0.0):
-        checks.extend([
-            ("max_lines", args.max_lines, ckpt.get("max_lines")),
-            ("start_level", args.start_level, ckpt.get("start_level")),
-            ("num_bins", args.num_bins, ckpt.get("num_bins")),
-        ])
+    checks.extend([
+        ("max_lines", args.max_lines, ckpt.get("max_lines")),
+        ("start_level", args.start_level, ckpt.get("start_level")),
+        ("num_bins", args.num_bins, ckpt.get("num_bins")),
+    ])
     if not allow_cross:
         checks.append(("fixed_level", bool(args.fixed_level), bool(ckpt.get("fixed_level", False))))
         checks.append(("base_lines", base_lines, int(raw_ck_bl)))
@@ -436,7 +434,7 @@ class ArmRunner:
         self.arm_lr = float(args.lr) if lr_override is None else float(lr_override)
         self.arm_lr_min = min(float(args.lr_min), self.arm_lr)
         self.phase2_seed_frac = float(getattr(args, "phase2_seed_frac", 0.0))
-        self.use_bf16 = bool(args.bf16)
+        self.use_bf16 = False
         self.use_das = tp.is_das_input_speed(args.input_speed)
         self.is_rt18 = tp.is_rt18_input_speed(args.input_speed)
         self.init_ckpt_path = init_ckpt_path.resolve() if init_ckpt_path is not None else None
@@ -666,31 +664,9 @@ class ArmRunner:
             self.name, self.target_well, ckpt_path, ckpt, self.args, seam_max_teq=self.seam_max_teq
         )
         allow_cross = bool(getattr(self.args, "allow_cross_regime_init", False))
-        warm_hl_scale = float(getattr(self.args, "warm_hl_scale", 0.0))
         warm_grav_shift = float(getattr(self.args, "warm_absorb_grav_shift", 0.0))
         src_sd = ckpt[use_ema_key]
-        if allow_cross and warm_hl_scale > 0.0:
-            trunk_sd = {k: v for k, v in src_sd.items() if not k.startswith("head.")}
-            load_res = self.model.load_state_dict(trunk_sd, strict=False)
-            allowed_missing = {
-                "head.edges",
-                "head.centers",
-                "head.base_logits.weight",
-                "head.base_logits.bias",
-                "head.delta_logits.weight",
-                "head.delta_logits.bias",
-            }
-            if not set(load_res.missing_keys).issubset(allowed_missing) or load_res.unexpected_keys:
-                raise RuntimeError(
-                    f"[{self.name}] Unexpected key mismatch on warm HL-scale load: "
-                    f"missing={load_res.missing_keys}, unexpected={load_res.unexpected_keys}"
-                )
-            tp.project_hlgauss_head_linear(
-                src_sd, float(ckpt["v_min"]), float(ckpt["v_max"]), self.model.head, warm_hl_scale
-            )
-            if warm_grav_shift != 0.0:
-                tp.absorb_grav_regime_shift(self.model, warm_grav_shift)
-        elif allow_cross:
+        if allow_cross:
             # Preserve the target model's HL-Gauss bin grid buffers (head.edges / head.centers)
             # so cross-regime loading rescales the existing bin logits cleanly onto the new support.
             filtered_sd = {k: v for k, v in src_sd.items() if k not in ("head.edges", "head.centers")}
@@ -716,7 +692,6 @@ class ArmRunner:
             extra_note = (
                 f" [cross-regime hl: ({ckpt.get('v_min')}, {ckpt.get('v_max')})x{ckpt.get('num_bins')} -> "
                 f"({float(self.model.head.v_min):.2f}, {float(self.model.head.v_max):.2f})x{self.args.num_bins}"
-                + (f", K={warm_hl_scale:.4f}" if warm_hl_scale > 0.0 else "")
                 + (f", grav_shift={warm_grav_shift:+.2f}" if warm_grav_shift != 0.0 else "")
                 + "]"
             )
@@ -1098,7 +1073,6 @@ class ArmRunner:
             "v_max": float(self.model.head.v_max),
             "init_ckpt_path": str(self.init_ckpt_path) if self.init_ckpt_path is not None else "",
             "allow_cross_regime_init": bool(getattr(self.args, "allow_cross_regime_init", False)),
-            "warm_hl_scale": float(getattr(self.args, "warm_hl_scale", 0.0)),
             "warm_absorb_grav_shift": float(getattr(self.args, "warm_absorb_grav_shift", 0.0)),
             "start_pool_npz": str(self.start_pool_path) if self.start_pool_path is not None else "",
             "start_pool_size": self.start_pool_size,
@@ -1762,12 +1736,6 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Explicit opt-in to load --init-ckpts across fixed/progressive, base-lines, or level/bin regime change",
     )
     p.add_argument(
-        "--warm-hl-scale",
-        type=float,
-        default=0.0,
-        help="Optional positive value-scale factor K projecting source HL-Gauss head linearly onto target bins",
-    )
-    p.add_argument(
         "--warm-absorb-grav-shift",
         type=float,
         default=0.0,
@@ -1871,7 +1839,6 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--seed", type=int, default=1001)
     p.add_argument("--eval-seed", type=int, default=90000000)
     p.add_argument("--final-eval-seed", type=int, default=91000000)
-    p.add_argument("--bf16", action="store_true")
     p.add_argument("--overwrite", action="store_true", help="Allow overwriting an existing suite directory")
     return p
 
@@ -1903,7 +1870,6 @@ def validate_multi_args(args: argparse.Namespace) -> tuple[list[tuple[str, int]]
         "burst_clean_frac",
         "burst_height_frac",
         "burst_early_frac",
-        "warm_hl_scale",
         "warm_absorb_grav_shift",
         "diff_weight",
         "diff_delta",
@@ -1934,10 +1900,8 @@ def validate_multi_args(args: argparse.Namespace) -> tuple[list[tuple[str, int]]
         )
     if args.allow_cross_regime_init and not init_ckpts:
         raise ValueError("--allow-cross-regime-init requires at least one non-none entry in --init-ckpts")
-    if args.warm_hl_scale < 0.0:
-        raise ValueError(f"--warm-hl-scale must be >= 0, got {args.warm_hl_scale}")
-    if (args.warm_hl_scale > 0.0 or args.warm_absorb_grav_shift != 0.0) and not args.allow_cross_regime_init:
-        raise ValueError("--warm-hl-scale and --warm-absorb-grav-shift require --allow-cross-regime-init")
+    if args.warm_absorb_grav_shift != 0.0 and not args.allow_cross_regime_init:
+        raise ValueError("--warm-absorb-grav-shift requires --allow-cross-regime-init")
     if args.start_level not in (18, 19, 26, 29):
         raise ValueError(f"--start-level must be one of 18, 19, 26, 29, got {args.start_level}")
     if args.input_speed not in tp.VALID_INPUT_SPEEDS:
@@ -2186,7 +2150,7 @@ def main() -> None:
     seam_max_teq = 0.0
     if seam_path is not None:
         seam_eval = tp.SeamPayoutEvaluator(
-            seam_path, fe, device, max_batch=args.max_infer_batch, use_bf16=bool(args.bf16)
+            seam_path, fe, device, max_batch=args.max_infer_batch, use_bf16=False
         )
         seam_eval.validate_caller_regime(
             args.start_level,
@@ -2316,7 +2280,7 @@ def main() -> None:
             dummy_d = np.full(256, tp.DAS_MAX_CHARGE, dtype=np.uint8) if arms[0].use_das else None
             _ = tp.infer_values(
                 arms[0].model, fe, dummy_r, dummy_p, dummy_l, dummy_lv, args.max_lines, device, 256,
-                bool(args.bf16), value_mode=args.value_mode, rem_horizon=arms[0].rem_horizon,
+                False, value_mode=args.value_mode, rem_horizon=arms[0].rem_horizon,
                 stationary=bool(args.stationary), das_u8=dummy_d,
             )
             if device.type == "mps":
@@ -2329,7 +2293,7 @@ def main() -> None:
         )
         print(
             f"[multi_arm] suite={args.suite_name} arms={[f'{n}:c{w}' for n, w in arm_specs]} "
-            f"device={device} prec={'bf16' if (args.bf16 and device.type == 'mps') else 'fp32'} "
+            f"device={device} prec=fp32 "
             f"model=conv_row_{args.model_size} params={tp.count_params(arms[0].model):,} "
             f"val={args.value_mode} search={args.search_mode} speed={args.input_speed} "
             f"level={args.start_level}({'fixed' if args.fixed_level else 'prog'},base={args.base_lines}) "

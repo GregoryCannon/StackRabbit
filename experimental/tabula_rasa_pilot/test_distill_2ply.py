@@ -177,13 +177,12 @@ def test_harvest_mc_conservation_and_distill_modes() -> None:
         h2.save_harvest_atomic(h_path, payload, meta)
         assert h_path.is_file() and h_path.with_suffix(".meta.json").is_file()
 
-        # Test all 4 combinations including multi-epoch V1_mc (max_steps=0) and V2_diff + mc_weight
+        # Test V1 and V2_diff modes (multi-epoch max_steps=0 and capped max_steps=2)
         last_ckpt_path: Path | None = None
-        for mode_name, mc_w, diff_w, epochs, max_steps in [
-            ("v1", 0.0, 0.0, 2, 0),
-            ("v1_mc", 0.25, 0.0, 2, 0),
-            ("v2_diff", 0.0, 2.0, 2, 0),
-            ("v2_diff_mc", 0.25, 2.0, 1, 2),
+        for mode_name, diff_w, epochs, max_steps in [
+            ("v1", 0.0, 2, 0),
+            ("v2_diff", 2.0, 2, 0),
+            ("v2_diff_cap", 2.0, 1, 2),
         ]:
             args = d2.build_arg_parser().parse_args([
                 "--run-name", f"smoke_{mode_name}",
@@ -195,7 +194,6 @@ def test_harvest_mc_conservation_and_distill_modes() -> None:
                 "--epochs", str(epochs),
                 "--max-steps", str(max_steps),
                 "--batch-size", "25",
-                "--mc-weight", str(mc_w),
                 "--diff-weight", str(diff_w),
                 "--eval-games", "0",
             ])

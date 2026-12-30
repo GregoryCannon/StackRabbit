@@ -1181,13 +1181,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--mcts-k-root", type=int, default=12)
     p.add_argument("--mcts-c-puct", type=float, default=1.0)
     p.add_argument("--mcts-prior-temp", type=float, default=0.20)
-    p.add_argument("--mcts-backup", type=str, default="max", choices=("max", "mean"))
+    p.add_argument("--mcts-backup", type=str, default="max", choices=("max",))
     p.add_argument("--fp16-trunk", action="store_true", help="Fused Conv+BN fp16 trunk + fp32 head inference (MPS/CUDA only)")
     p.add_argument("--danger-burst-styles", type=str, default="2style", choices=("2style", "3style"))
     p.add_argument("--danger-clean-frac", type=float, default=0.45)
     p.add_argument("--danger-height-frac", type=float, default=0.35)
     p.add_argument("--seed", type=int, default=420001)
-    p.add_argument("--bf16", action="store_true")
     p.add_argument("--overwrite", action="store_true")
     return p
 
@@ -1217,8 +1216,6 @@ def validate_unified_args(args: argparse.Namespace) -> None:
     l19f = float(getattr(args, "l19_danger_frac", 0.40))
     if not math.isfinite(l19f) or not (0.0 <= l19f <= 1.0):
         raise ValueError(f"--l19-danger-frac must be finite in [0, 1], got {l19f}")
-    if bool(getattr(args, "fp16_trunk", False)) and bool(getattr(args, "bf16", False)):
-        raise ValueError("--fp16-trunk and --bf16 are mutually exclusive")
     sm = str(getattr(args, "search_mode", "2ply"))
     m_sims = int(getattr(args, "mcts_sims", 500))
     m_kroot = int(getattr(args, "mcts_k_root", 12))
@@ -1354,7 +1351,7 @@ def main(argv: list[str] | None = None) -> None:
             seed=args.seed,
             device=device,
             max_batch=args.max_infer_batch,
-            use_bf16=bool(args.bf16),
+            use_bf16=False,
             max_parents_chunk=args.max_parents_chunk,
             extra_rand_prob=float(args.extra_rand_prob),
             include_burst_cand=bool(args.include_burst_cand),
