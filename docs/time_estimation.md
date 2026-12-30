@@ -350,6 +350,7 @@
 | 2026-12-30 | Local Mac (Air M5 MPS) | Step B2 Route 4B-2 unfrozen online `full_2ply` (`2026-12-30_dqt_u230_r4b2_online_2ply`, `wall_cap=180.0m`, `1,130g`, `2,562` opt, `task-2328`) | 180.0m | 181.5m (10,893s) | **+0.8%** | Sustained `43.5k b/s` (`14 agg_opt/min`, `4.23 GB` MPS); `ret=1.998`, `diff=0.0653`, `H0={45.11..5.09}`, `H16@L60: 14.8→10.1`, `EmaProxy=654.5k` (`TRT=67.9%`). |
 | 2026-12-30 | Local Mac (Air M5 MPS) | Step B3 Route 4B-2 final eval (`500g` 1-ply + OOD/DAS/Check #1 + `100g` `2ply_k5`, `seed=91M`, `task-2352`) | 22.0m | 22.3m (1,338s) | **+1.4%** | `1-ply=1,067.5k` (`s230=80.8%`), `2ply_k5=1,140.0k` (`s230=85%`, `TRT=69.21%`), `pure_dead MAE=3.253`, `L19` low-DAS `0.0–0.6%`. |
 | 2026-12-30 | Local Mac (Air M5 MPS) | `A3b` (`2026-12-30_dqt_u230_p1_k5_v2diff_crn_dead`) extra `400g` (`4 × 100g`) `2ply_k5` eval (`seeds=91.01M..91.04M`, `task-2395`) | 73.0m | 81.8m (4,905s) | **+12.0%** | Batches ran `18.1 / 20.8 / 20.7 / 22.2m` (mild Air M5 thermal ramp); new `400g`: `1,159.4k ± 6.3k` (`TRT=71.16%`), pooled `500g`: **`1,158.8k ± 5.5k`** (`+2.4k` vs `stitched_3exp`). |
+| 2026-12-30 | Local Mac (Air M5 MPS) | `12k` H-weighted `5, 10 vs 15` CRN paired-DAS harvest on `A3b` (`M=28, K=12`, `24,000` rows, `task-2563`) | 14.5m | 13.9m (834s) | **−4.0%** | Anchored on `task-2521` (`2,400b` `161s`, `67.1s/1k` → `69.5s/1k` w/ heavier `H[14,20]` mix); `98.6%` obs, `82.0%` merge, `94.2%` rec, `0.0%` trunc. |
 
 ---
 
