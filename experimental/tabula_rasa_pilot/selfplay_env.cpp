@@ -1556,6 +1556,74 @@ inline int resetFromBoardsImpl(void *handle, int num_games, uint64_t seed, const
   }
 }
 
+// Reduces ply-2 candidate Q values into exact NES expectimax 2-ply values for each ply-1 pair:
+//   v7(pair, q) = max(0.0, max_{j in slot(q)} q2[j])   (0.0 when slot(q) is empty)
+//   Q2(pair)    = pair_r1_teq + sum_{q=0..6} P_NES(q | prevPiece) * v7(pair, q).
+static inline int reduce2PlyImpl(int num_pairs, const uint8_t *pair_prev_piece,
+                                 const float *pair_r1_teq, const int32_t *slot_offsets,
+                                 int num_cands2, const float *q2_vals, float *out_q2_expectimax,
+                                 float *out_v7_opt) noexcept {
+  if (num_pairs < 0 || num_pairs > (std::numeric_limits<int>::max() / das::NUM_PIECES)
+      || num_cands2 < 0 || slot_offsets == nullptr) {
+    return -1;
+  }
+  if (num_pairs == 0) {
+    return 0;
+  }
+  if (pair_prev_piece == nullptr || pair_r1_teq == nullptr || out_q2_expectimax == nullptr
+      || (num_cands2 > 0 && q2_vals == nullptr)) {
+    return -1;
+  }
+  try {
+    constexpr double kInvDenom = 1.0 / static_cast<double>(das::NES_TRANSITION_DENOM);
+    for (int pIdx = 0; pIdx < num_pairs; ++pIdx) {
+      const int prevP = static_cast<int>(pair_prev_piece[pIdx]);
+      if (prevP < 0 || prevP >= das::NUM_PIECES) {
+        return -1;
+      }
+      const float r1 = pair_r1_teq[pIdx];
+      if (!std::isfinite(r1)) {
+        return -1;
+      }
+      double expV = 0.0;
+      for (int q = 0; q < das::NUM_PIECES; ++q) {
+        const int s = slot_offsets[pIdx * das::NUM_PIECES + q];
+        const int e = slot_offsets[pIdx * das::NUM_PIECES + q + 1];
+        if (s < 0 || e < s || e > num_cands2) {
+          return -1;
+        }
+        double bestQ = 0.0;
+        if (e > s) {
+          bool any = false;
+          for (int j = s; j < e; ++j) {
+            const float v = q2_vals[j];
+            if (!std::isfinite(v)) {
+              return -1;
+            }
+            const double dv = static_cast<double>(v);
+            if (!any || dv > bestQ) {
+              bestQ = dv;
+              any = true;
+            }
+          }
+          if (bestQ < 0.0) {
+            bestQ = 0.0;
+          }
+        }
+        if (out_v7_opt != nullptr) {
+          out_v7_opt[static_cast<size_t>(pIdx) * das::NUM_PIECES + q] = static_cast<float>(bestQ);
+        }
+        const double prob = static_cast<double>(das::NES_TRANSITION_NUM[prevP][q]) * kInvDenom;
+        expV += prob * bestQ;
+      }
+      out_q2_expectimax[pIdx] = r1 + static_cast<float>(expV);
+    }
+    return 0;
+  } catch (...) {
+    return -1;
+  }
+}
+
 } // namespace tr_pilot
 
 extern "C" {
@@ -2066,67 +2134,21 @@ int tr_env_expand_2ply_das(void *handle, int num_pairs, const int32_t *pair_game
   }
 }
 
-// Reduces ply-2 candidate Q values into exact NES expectimax 2-ply values for each ply-1 pair:
-//   Q2(pair) = pair_r1_teq + sum_{q=0..6} P_NES(q | prevPiece) * max(0.0, max_{j in slot(q)} q2[j]).
 int tr_env_reduce_2ply(int num_pairs, const uint8_t *pair_prev_piece, const float *pair_r1_teq,
                        const int32_t *slot_offsets, int num_cands2, const float *q2_vals,
                        float *out_q2_expectimax) noexcept {
-  if (num_pairs < 0 || num_pairs > (std::numeric_limits<int>::max() / das::NUM_PIECES)
-      || num_cands2 < 0 || slot_offsets == nullptr) {
+  return tr_pilot::reduce2PlyImpl(num_pairs, pair_prev_piece, pair_r1_teq, slot_offsets, num_cands2,
+                                  q2_vals, out_q2_expectimax, nullptr);
+}
+
+int tr_env_reduce_2ply_v7(int num_pairs, const uint8_t *pair_prev_piece, const float *pair_r1_teq,
+                          const int32_t *slot_offsets, int num_cands2, const float *q2_vals,
+                          float *out_q2_expectimax, float *out_v7) noexcept {
+  if (num_pairs > 0 && out_v7 == nullptr) {
     return -1;
   }
-  if (num_pairs == 0) {
-    return 0;
-  }
-  if (pair_prev_piece == nullptr || pair_r1_teq == nullptr || out_q2_expectimax == nullptr
-      || (num_cands2 > 0 && q2_vals == nullptr)) {
-    return -1;
-  }
-  try {
-    constexpr double kInvDenom = 1.0 / static_cast<double>(das::NES_TRANSITION_DENOM);
-    for (int pIdx = 0; pIdx < num_pairs; ++pIdx) {
-      const int prevP = static_cast<int>(pair_prev_piece[pIdx]);
-      if (prevP < 0 || prevP >= das::NUM_PIECES) {
-        return -1;
-      }
-      const float r1 = pair_r1_teq[pIdx];
-      if (!std::isfinite(r1)) {
-        return -1;
-      }
-      double expV = 0.0;
-      for (int q = 0; q < das::NUM_PIECES; ++q) {
-        const int s = slot_offsets[pIdx * das::NUM_PIECES + q];
-        const int e = slot_offsets[pIdx * das::NUM_PIECES + q + 1];
-        if (s < 0 || e < s || e > num_cands2) {
-          return -1;
-        }
-        double bestQ = 0.0;
-        if (e > s) {
-          bool any = false;
-          for (int j = s; j < e; ++j) {
-            const float v = q2_vals[j];
-            if (!std::isfinite(v)) {
-              return -1;
-            }
-            const double dv = static_cast<double>(v);
-            if (!any || dv > bestQ) {
-              bestQ = dv;
-              any = true;
-            }
-          }
-          if (bestQ < 0.0) {
-            bestQ = 0.0;
-          }
-        }
-        const double prob = static_cast<double>(das::NES_TRANSITION_NUM[prevP][q]) * kInvDenom;
-        expV += prob * bestQ;
-      }
-      out_q2_expectimax[pIdx] = r1 + static_cast<float>(expV);
-    }
-    return 0;
-  } catch (...) {
-    return -1;
-  }
+  return tr_pilot::reduce2PlyImpl(num_pairs, pair_prev_piece, pair_r1_teq, slot_offsets, num_cands2,
+                                  q2_vals, out_q2_expectimax, out_v7);
 }
 
 // Expands all 7 possible next pieces for an arbitrary batch of non-terminal parent boards

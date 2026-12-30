@@ -488,6 +488,9 @@ class ArmRunner:
         self.reset_value_head = bool(getattr(args, "reset_value_head", False))
         self.freeze_trunk = bool(getattr(args, "freeze_trunk", False))
         self.actor_model = frozen_actor_model
+        self.actor_fp16_trunk = bool(getattr(args, "actor_fp16_trunk", False))
+        self.actor_fp16_model: tp.ConvRowTransformer | None = None
+        self._actor_fp16_opt_steps = -1
         self.frozen_actor_ckpt_path = frozen_actor_ckpt_path.resolve() if frozen_actor_ckpt_path is not None else None
         if self.init_ckpt_path is not None:
             self._load_init_weights(self.init_ckpt_path, preloaded=init_ckpt_data)
@@ -598,16 +601,37 @@ class ArmRunner:
         )
         self.dead_cand_max_per_tick = int(getattr(args, "dead_cand_max_per_tick", 0))
         self.dead_cand_added = 0
+        self.ply2_dead_max_per_tick = int(getattr(args, "ply2_dead_max_per_tick", 0))
+        self.ply2_dead_added = 0
+        self.dead_weight = float(getattr(args, "dead_weight", 0.0))
+        self.dead_batch = int(getattr(args, "dead_batch", 0))
+        self.dead_replay: tp.DeadLeafReplayBuffer | None = (
+            tp.DeadLeafReplayBuffer(
+                int(getattr(args, "dead_replay_capacity", 50000)),
+                store_das=self.use_das,
+            )
+            if self.dead_weight > 0.0
+            else None
+        )
         self.diff_weight = float(getattr(args, "diff_weight", 0.0))
+        self.sib_v7_weight = float(getattr(args, "sib_v7_weight", 0.0))
+        self.sib_piece_diff_weight = float(getattr(args, "sib_piece_diff_weight", 0.0))
         self.diff_delta = float(getattr(args, "diff_delta", 0.05))
         self.diff_batch_dec = int(getattr(args, "diff_batch_dec", 0))
+        self.need_sib_replay = (
+            (self.diff_weight > 0.0)
+            or (self.sib_v7_weight > 0.0)
+            or (self.sib_piece_diff_weight > 0.0)
+        )
+        self.collect_sib_v7 = (self.sib_v7_weight > 0.0) or (self.sib_piece_diff_weight > 0.0)
         self.sib_replay: tp.SibDiffReplayBuffer | None = (
             tp.SibDiffReplayBuffer(
                 int(getattr(args, "sib_replay_capacity", 100000)),
                 k_pad=max(2, int(args.ply2_top_k)),
                 store_das=self.use_das,
+                store_v7=self.collect_sib_v7,
             )
-            if self.diff_weight > 0.0
+            if self.need_sib_replay
             else None
         )
         self.anchor_weight = float(getattr(args, "anchor_weight", 0.0))
@@ -615,9 +639,12 @@ class ArmRunner:
         self.anchor_data = anchor_pack[0] if anchor_pack is not None else None
         self.anchor_train_idx = anchor_pack[1] if anchor_pack is not None else None
         self.anchor_val_idx = anchor_pack[2] if anchor_pack is not None else None
-        self.use_v2diff_step = (self.diff_weight > 0.0) or (self.anchor_weight > 0.0)
+        self.use_v2diff_step = self.need_sib_replay or (self.anchor_weight > 0.0) or (self.dead_weight > 0.0)
         self.ret_loss_sum = 0.0
         self.diff_loss_sum = 0.0
+        self.sib_v7_loss_sum = 0.0
+        self.sib_pdiff_loss_sum = 0.0
+        self.dead_loss_sum = 0.0
         self.anc_loss_sum = 0.0
 
         self.ep_rows = np.empty((args.num_games, args.max_pieces, tp.BOARD_ROWS), dtype=np.uint16)
@@ -634,6 +661,8 @@ class ArmRunner:
         self.game_indices = np.arange(args.num_games, dtype=np.int32)
 
         self.opt_steps = 0
+        if self.actor_fp16_trunk:
+            self._refresh_actor_fp16_model()
         self.phase2_opt_steps = 0
         self.phase2_games_done = 0
         self.sp_games = 0
@@ -752,6 +781,8 @@ class ArmRunner:
         self.replay.clear()
         if self.sib_replay is not None:
             self.sib_replay.clear()
+        if self.dead_replay is not None:
+            self.dead_replay.clear()
         self.train_budget = 0.0
         range_str = (
             f" well_range={self.seed_well_range[0]}:{self.seed_well_range[1]}"
@@ -777,10 +808,26 @@ class ArmRunner:
             pg["lr"] = lr
         return lr
 
+    def _refresh_actor_fp16_model(self) -> None:
+        if not self.actor_fp16_trunk:
+            return
+        src = self.actor_model if self.actor_model is not None else self.ema_model
+        # Frozen actor only needs to be converted once; live EMA skips redundant refreshes when opt_steps is unchanged.
+        if self.actor_fp16_model is not None:
+            if self.actor_model is not None or self._actor_fp16_opt_steps == self.opt_steps:
+                return
+        fp16_copy = copy.deepcopy(src)
+        fp16_copy.eval()
+        fp16_copy.enable_fp16_trunk_inference()
+        self.actor_fp16_model = fp16_copy
+        self._actor_fp16_opt_steps = self.opt_steps
+
     def _replay_ready(self) -> bool:
         if self.replay.size < self.args.min_replay:
             return False
         if self.sib_replay is not None and self.sib_replay.size < max(64, self.diff_batch_dec):
+            return False
+        if self.dead_replay is not None and self.dead_replay.size < max(1, self.dead_batch):
             return False
         if self.in_phase2 and int(self.phase2_slot_done.sum()) < self.phase2_warmup_slots:
             return False
@@ -856,7 +903,17 @@ class ArmRunner:
             sib_out: dict[str, np.ndarray] | None = (
                 {} if (self.in_phase2 and self.sib_replay is not None) else None
             )
-            search_model = self.actor_model if self.actor_model is not None else self.model
+            dead_out: dict[str, np.ndarray] | None = (
+                {}
+                if (self.in_phase2 and self.dead_replay is not None and self.ply2_dead_max_per_tick > 0)
+                else None
+            )
+            if self.actor_fp16_model is not None:
+                search_model = self.actor_fp16_model
+            elif self.actor_model is not None:
+                search_model = self.actor_model
+            else:
+                search_model = self.model
             q_vals, n_eval, n_trig, n_act = tp.compute_search_q_values(
                 self.env,
                 total,
@@ -875,9 +932,20 @@ class ArmRunner:
                 rem_horizon=self.rem_horizon,
                 stationary=bool(self.args.stationary),
                 sib_out=sib_out,
+                collect_sib_v7=self.collect_sib_v7,
+                dead_out=dead_out,
+                dead_max_collect=self.ply2_dead_max_per_tick,
             )
             if self.sib_replay is not None and sib_out:
                 self.sib_replay.add_batch(sib_out)
+            if self.dead_replay is not None and dead_out:
+                added_d2 = self.dead_replay.add_batch(
+                    dead_out["rows"],
+                    dead_out["lines"],
+                    dead_out["level"],
+                    das=dead_out.get("das") if self.use_das else None,
+                )
+                self.ply2_dead_added += added_d2
             self.sp_boards += n_eval
             self.ply2_trig_sum += n_trig
             self.ply2_act_sum += n_act
@@ -891,7 +959,9 @@ class ArmRunner:
             if self.in_phase2:
                 self.burst_tracker.apply_overrides(self.env, self.ep_len, chosen, regret)
             g_cand_idx = self.env.offsets[:-1] + chosen
-            if self.dead_cand_max_per_tick > 0 and self.in_phase2 and self.replay.size > 0:
+            if self.dead_cand_max_per_tick > 0 and self.in_phase2 and (
+                self.dead_replay is not None or self.replay.size > 0
+            ):
                 dead_m = (self.env.terminal[:total] == 1) & (self.env.hit_line_cap[:total] == 0)
                 if bool(np.any(dead_m)):
                     dead_m[g_cand_idx] = False
@@ -902,25 +972,34 @@ class ArmRunner:
                             pick_d = self.np_rng.choice(dead_idx, size=k_dead, replace=False)
                         else:
                             pick_d = dead_idx
-                        if self.args.value_mode == "next_piece":
-                            p_dead = self.np_rng.integers(0, tp.NUM_PIECES, size=k_dead, dtype=np.uint8)
+                        if self.dead_replay is not None:
+                            # Dead non-cap boards have zero legal moves for every piece: supervise all 7 heads = 0.0.
+                            self.dead_replay.add_batch(
+                                self.env.rows[pick_d],
+                                self.env.lines[pick_d],
+                                self.env.level[pick_d],
+                                das=self.env.das[pick_d] if self.use_das else None,
+                            )
                         else:
-                            p_dead = self.env.piece[pick_d]
-                        # Route synthetic rejected-candidate 0.0 labels to `main` so they do not
-                        # crowd out burst/reach recovery trajectories or endgame transitions.
-                        dead_dst = (
-                            self.replay.main
-                            if isinstance(self.replay, tp.BandStratifiedReplayBuffer)
-                            else self.replay
-                        )
-                        dead_dst.add_batch(
-                            self.env.rows[pick_d],
-                            p_dead,
-                            self.env.lines[pick_d],
-                            self.env.level[pick_d],
-                            np.zeros(k_dead, dtype=np.float32),
-                            das=self.env.das[pick_d] if self.use_das else None,
-                        )
+                            if self.args.value_mode == "next_piece":
+                                p_dead = self.np_rng.integers(0, tp.NUM_PIECES, size=k_dead, dtype=np.uint8)
+                            else:
+                                p_dead = self.env.piece[pick_d]
+                            # Route synthetic rejected-candidate 0.0 labels to `main` so they do not
+                            # crowd out burst/reach recovery trajectories or endgame transitions.
+                            dead_dst = (
+                                self.replay.main
+                                if isinstance(self.replay, tp.BandStratifiedReplayBuffer)
+                                else self.replay
+                            )
+                            dead_dst.add_batch(
+                                self.env.rows[pick_d],
+                                p_dead,
+                                self.env.lines[pick_d],
+                                self.env.level[pick_d],
+                                np.zeros(k_dead, dtype=np.float32),
+                                das=self.env.das[pick_d] if self.use_das else None,
+                            )
                         self.dead_cand_added += k_dead
             n_done = self.env.step(chosen, auto_reset=True)
 
@@ -986,6 +1065,8 @@ class ArmRunner:
                     rt_mode=self.is_rt18,
                 )
                 self.sp_transitions += added
+                if self.actor_fp16_trunk and self.actor_model is None:
+                    self._refresh_actor_fp16_model()
                 if self._replay_ready():
                     raw_budget = self.train_budget + self.args.replay_ratio * float(added)
                     if raw_budget > self.max_train_budget:
@@ -1006,10 +1087,16 @@ class ArmRunner:
                 if self.use_v2diff_step:
                     sib_b = (
                         self.sib_replay.sample(self.diff_batch_dec, self.np_rng)
-                        if (self.sib_replay is not None and self.diff_weight > 0.0)
+                        if (self.sib_replay is not None and self.need_sib_replay)
                         else None
                     )
                     anc_b = self._sample_anchor_batch()
+                    dead_b = (
+                        self.dead_replay.sample(self.dead_batch, self.np_rng)
+                        if (self.dead_replay is not None and self.dead_weight > 0.0)
+                        else None
+                    )
+                    extra_l: dict[str, float] = {}
                     step_loss, l_ret, l_diff, l_anc = tp.train_step_v2diff(
                         self.model,
                         self.fe,
@@ -1022,13 +1109,21 @@ class ArmRunner:
                         sib_batch=sib_b,
                         diff_weight=self.diff_weight,
                         diff_delta=self.diff_delta,
+                        sib_v7_weight=self.sib_v7_weight,
+                        sib_piece_diff_weight=self.sib_piece_diff_weight,
                         anchor_batch=anc_b,
                         anchor_weight=self.anchor_weight,
+                        dead_batch=dead_b,
+                        dead_weight=self.dead_weight,
+                        extra_losses_out=extra_l,
                         rem_horizon=self.rem_horizon,
                         stationary=bool(self.args.stationary),
                     )
                     self.ret_loss_sum += l_ret
                     self.diff_loss_sum += l_diff
+                    self.sib_v7_loss_sum += extra_l.get("sib_v7", 0.0)
+                    self.sib_pdiff_loss_sum += extra_l.get("sib_pdiff", 0.0)
+                    self.dead_loss_sum += extra_l.get("dead", 0.0)
                     self.anc_loss_sum += l_anc
                 else:
                     step_loss = tp.train_step(
@@ -1110,7 +1205,15 @@ class ArmRunner:
             "burst_moves_total": self.burst_tracker.burst_moves_total,
             "dead_cand_max_per_tick": self.dead_cand_max_per_tick,
             "dead_cand_added": self.dead_cand_added,
+            "ply2_dead_max_per_tick": self.ply2_dead_max_per_tick,
+            "ply2_dead_added": self.ply2_dead_added,
+            "dead_weight": self.dead_weight,
+            "dead_batch": self.dead_batch,
+            "dead_replay_capacity": self.dead_replay.capacity if self.dead_replay is not None else 0,
+            "actor_fp16_trunk": self.actor_fp16_trunk,
             "diff_weight": self.diff_weight,
+            "sib_v7_weight": self.sib_v7_weight,
+            "sib_piece_diff_weight": self.sib_piece_diff_weight,
             "diff_delta": self.diff_delta,
             "diff_batch_dec": self.diff_batch_dec,
             "sib_replay_capacity": self.sib_replay.capacity if self.sib_replay is not None else 0,
@@ -1270,10 +1373,16 @@ class ArmRunner:
         mean_loss = (self.loss_sum / self.loss_cnt) if self.loss_cnt > 0 else 0.0
         mean_ret_loss = (self.ret_loss_sum / self.loss_cnt) if self.loss_cnt > 0 else 0.0
         mean_diff_loss = (self.diff_loss_sum / self.loss_cnt) if self.loss_cnt > 0 else 0.0
+        mean_sib_v7_loss = (self.sib_v7_loss_sum / self.loss_cnt) if self.loss_cnt > 0 else 0.0
+        mean_sib_pdiff_loss = (self.sib_pdiff_loss_sum / self.loss_cnt) if self.loss_cnt > 0 else 0.0
+        mean_dead_loss = (self.dead_loss_sum / self.loss_cnt) if self.loss_cnt > 0 else 0.0
         mean_anc_loss = (self.anc_loss_sum / self.loss_cnt) if self.loss_cnt > 0 else 0.0
         self.loss_sum = 0.0
         self.ret_loss_sum = 0.0
         self.diff_loss_sum = 0.0
+        self.sib_v7_loss_sum = 0.0
+        self.sib_pdiff_loss_sum = 0.0
+        self.dead_loss_sum = 0.0
         self.anc_loss_sum = 0.0
         self.loss_cnt = 0
 
@@ -1328,9 +1437,18 @@ class ArmRunner:
         if self.use_v2diff_step:
             rec["mean_ret_loss"] = round(mean_ret_loss, 4)
             rec["mean_diff_loss"] = round(mean_diff_loss, 4)
+            if self.sib_v7_weight > 0.0:
+                rec["mean_sib_v7_loss"] = round(mean_sib_v7_loss, 4)
+            if self.sib_piece_diff_weight > 0.0:
+                rec["mean_sib_pdiff_loss"] = round(mean_sib_pdiff_loss, 4)
+            if self.dead_weight > 0.0:
+                rec["mean_dead_loss"] = round(mean_dead_loss, 4)
             rec["mean_anc_loss"] = round(mean_anc_loss, 4)
         if self.sib_replay is not None:
             rec["sib_replay_size"] = self.sib_replay.size
+        if self.dead_replay is not None:
+            rec["dead_replay_size"] = self.dead_replay.size
+            rec["ply2_dead_added"] = self.ply2_dead_added
         if isinstance(self.replay, tp.BandStratifiedReplayBuffer):
             rec["replay_band_sizes"] = self.replay.band_sizes()
         if anc_val_stats:
@@ -1825,9 +1943,23 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--batch-size", type=int, default=512)
     p.add_argument("--replay-ratio", type=float, default=2.0)
     p.add_argument("--diff-weight", type=float, default=0.0, help="Optional online V2_diff sibling Huber weight (0=off)")
-    p.add_argument("--diff-delta", type=float, default=0.05, help="Huber delta (Teq) for online V2_diff")
-    p.add_argument("--diff-batch-dec", type=int, default=0, help="Decisions per step for V2_diff (boards = dec * ply2_top_k)")
+    p.add_argument("--sib-v7-weight", type=float, default=0.0, help="Optional HL-Gauss CE weight on all k1 x 7 backed-up sibling v7 targets (0=off)")
+    p.add_argument("--sib-piece-diff-weight", type=float, default=0.0, help="Optional per-piece sibling-difference Huber weight on k1 x 7 targets (0=off)")
+    p.add_argument("--diff-delta", type=float, default=0.05, help="Huber delta (Teq) for online V2_diff / piece_diff")
+    p.add_argument("--diff-batch-dec", type=int, default=0, help="Decisions per step for sibling losses (boards = dec * ply2_top_k)")
     p.add_argument("--sib-replay-capacity", type=int, default=100000, help="Max decisions stored in SibDiffReplayBuffer")
+    p.add_argument("--ply2-dead-max-per-tick", type=int, default=0, help="Max ply-2 exact-0.0 dead leaves harvested per tick into DeadLeafReplayBuffer")
+    p.add_argument("--dead-replay-capacity", type=int, default=50000, help="Max exact-0.0 dead boards stored in DeadLeafReplayBuffer")
+    p.add_argument("--dead-batch", type=int, default=0, help="Dead all-7-head 0.0 boards sampled per optimizer step")
+    p.add_argument("--dead-weight", type=float, default=0.0, help="CE weight for live all-7-head dead-leaf replay (0=off)")
+    p.add_argument(
+        "--actor-fp16-trunk",
+        action="store_true",
+        help=(
+            "Run self-play search on an fp16-trunk shadow copy (MPS/CUDA only). "
+            "Without --frozen-actor-ckpt, self-play uses flush-refreshed EMA weights instead of live self.model."
+        ),
+    )
     p.add_argument("--anchor-npz", default="", help="Optional OOD anchor .npz (paired with <stem>.meta.json)")
     p.add_argument("--anchor-weight", type=float, default=0.0, help="CE weight for anchor replay (0=off)")
     p.add_argument("--anchor-batch", type=int, default=0, help="Anchor boards sampled per optimizer step")
@@ -1874,7 +2006,10 @@ def validate_multi_args(args: argparse.Namespace) -> tuple[list[tuple[str, int]]
         "burst_height_frac",
         "burst_early_frac",
         "diff_weight",
+        "sib_v7_weight",
+        "sib_piece_diff_weight",
         "diff_delta",
+        "dead_weight",
         "anchor_weight",
     ):
         val = getattr(args, fname)
@@ -2071,23 +2206,57 @@ def validate_multi_args(args: argparse.Namespace) -> tuple[list[tuple[str, int]]
         raise ValueError("Invalid batch/bin counts")
     if int(getattr(args, "ply2_max_pairs_chunk", 1024)) < 1:
         raise ValueError("--ply2-max-pairs-chunk must be >= 1")
-    if args.diff_weight < 0.0 or args.diff_delta <= 0.0 or args.diff_batch_dec < 0 or args.sib_replay_capacity <= 0:
-        raise ValueError("Invalid V2_diff parameters")
-    if args.diff_weight > 0.0:
+    if (
+        args.diff_weight < 0.0
+        or args.sib_v7_weight < 0.0
+        or args.sib_piece_diff_weight < 0.0
+        or args.diff_delta <= 0.0
+        or args.diff_batch_dec < 0
+        or args.sib_replay_capacity <= 0
+    ):
+        raise ValueError("Invalid V2_diff / sibling-v7 parameters")
+    need_sib = (args.diff_weight > 0.0) or (args.sib_v7_weight > 0.0) or (args.sib_piece_diff_weight > 0.0)
+    if need_sib:
+        if tp.is_rt18_input_speed(args.input_speed):
+            raise ValueError("Sibling losses are not supported for das_qt_rt18 (no 2-ply expansion)")
         if args.search_mode == "1ply":
-            raise ValueError("--diff-weight > 0 requires --search-mode != '1ply'")
+            raise ValueError("Sibling losses (--diff-weight/--sib-v7-weight/--sib-piece-diff-weight) require --search-mode != '1ply'")
         if args.value_mode != "next_piece":
-            raise ValueError("--diff-weight > 0 requires --value-mode next_piece")
+            raise ValueError("Sibling losses require --value-mode next_piece")
         if args.diff_batch_dec < 2:
-            raise ValueError(f"--diff-weight > 0 requires --diff-batch-dec >= 2, got {args.diff_batch_dec}")
+            raise ValueError(f"Sibling losses require --diff-batch-dec >= 2, got {args.diff_batch_dec}")
         if args.sib_replay_capacity < max(64, args.diff_batch_dec):
             raise ValueError(
                 f"--sib-replay-capacity ({args.sib_replay_capacity}) must be >= max(64, --diff-batch-dec={args.diff_batch_dec})"
             )
         if args.scaffold_opt_steps > 0 or any(v > 0 for v in arm_scaf_ovr.values()):
-            raise ValueError("--diff-weight > 0 requires scaffold_opt_steps == 0 (unshaped Phase 2 only)")
+            raise ValueError("Sibling losses require scaffold_opt_steps == 0 (unshaped Phase 2 only)")
     elif args.diff_batch_dec != 0:
-        raise ValueError("--diff-batch-dec requires --diff-weight > 0")
+        raise ValueError("--diff-batch-dec requires --diff-weight, --sib-v7-weight, or --sib-piece-diff-weight > 0")
+    if args.ply2_dead_max_per_tick < 0 or args.dead_replay_capacity <= 0 or args.dead_batch < 0 or args.dead_weight < 0.0:
+        raise ValueError("Invalid dead-leaf replay parameters")
+    if args.dead_weight > 0.0:
+        if tp.is_rt18_input_speed(args.input_speed):
+            raise ValueError("--dead-weight > 0 is not supported for das_qt_rt18 (no dead_cand/ply-2 harvest)")
+        if args.value_mode != "next_piece":
+            raise ValueError("--dead-weight > 0 requires --value-mode next_piece")
+        if args.dead_batch < 1:
+            raise ValueError(f"--dead-weight > 0 requires --dead-batch >= 1, got {args.dead_batch}")
+        if args.dead_replay_capacity < args.dead_batch:
+            raise ValueError("--dead-replay-capacity must be >= --dead-batch")
+        if args.ply2_dead_max_per_tick <= 0 and args.dead_cand_max_per_tick <= 0:
+            raise ValueError("--dead-weight > 0 requires --ply2-dead-max-per-tick > 0 or --dead-cand-max-per-tick > 0")
+        if args.ply2_dead_max_per_tick > 0 and args.search_mode == "1ply":
+            raise ValueError("--ply2-dead-max-per-tick > 0 requires --search-mode != '1ply'")
+        if args.scaffold_opt_steps > 0 or any(v > 0 for v in arm_scaf_ovr.values()):
+            raise ValueError("--dead-weight > 0 requires scaffold_opt_steps == 0 (unshaped Phase 2 only)")
+    elif args.dead_batch != 0 or args.ply2_dead_max_per_tick > 0:
+        raise ValueError("--dead-batch and --ply2-dead-max-per-tick require --dead-weight > 0")
+    if bool(getattr(args, "actor_fp16_trunk", False)):
+        if tp.is_rt18_input_speed(args.input_speed):
+            raise ValueError("--actor-fp16-trunk is not supported for das_qt_rt18")
+        if bool(getattr(args, "bf16", False)):
+            raise ValueError("Cannot combine --actor-fp16-trunk with --bf16")
     anc_raw = str(getattr(args, "anchor_npz", "")).strip()
     if args.anchor_weight < 0.0 or args.anchor_batch < 0:
         raise ValueError("Invalid anchor weight/batch")
@@ -2172,6 +2341,8 @@ def main() -> None:
     check_no_init_overwrite_collision(suite_dir, init_ckpts, bool(args.overwrite), extra_inputs)
 
     device = torch.device("mps" if torch.backends.mps.is_available() else "cpu")
+    if bool(getattr(args, "actor_fp16_trunk", False)) and device.type not in ("mps", "cuda"):
+        raise ValueError(f"--actor-fp16-trunk requires MPS or CUDA device (got {device})")
     fe = tp.BoardFeatureExtractor().to(device)
     seam_eval: tp.SeamPayoutEvaluator | None = None
     seam_max_teq = 0.0
@@ -2306,8 +2477,10 @@ def main() -> None:
         tot_bep = sum(a.burst_tracker.burst_episodes_triggered for a in arms)
         tot_bmv = sum(a.burst_tracker.burst_moves_total for a in arms)
         tot_dc = sum(a.dead_cand_added for a in arms)
-        if tot_bep > 0 or tot_dc > 0:
-            aux_str = f" burst={tot_bep}ep/{tot_bmv}mv dead_c={tot_dc:,}"
+        tot_p2d = sum(a.ply2_dead_added for a in arms)
+        if tot_bep > 0 or tot_dc > 0 or tot_p2d > 0:
+            p2d_part = f" p2_dead={tot_p2d:,}" if tot_p2d > 0 else ""
+            aux_str = f" burst={tot_bep}ep/{tot_bmv}mv dead_c={tot_dc:,}{p2d_part}"
         print(
             f"[{prefix} t={elapsed / 60.0:5.1f}m] opt=[{opts_str}] "
             f"rate={total_boards / max(elapsed, 1e-6):,.0f} boards/s "
@@ -2390,7 +2563,20 @@ def main() -> None:
                 if str(args.replay_bands).strip()
                 else ""
             )
-            + (f" diff_w={args.diff_weight}(dec={args.diff_batch_dec},cap={args.sib_replay_capacity})" if args.diff_weight > 0.0 else "")
+            + (
+                f" sib(dec={args.diff_batch_dec},cap={args.sib_replay_capacity})"
+                + (f" diff_w={args.diff_weight}" if args.diff_weight > 0.0 else "")
+                + (f" sib_v7={args.sib_v7_weight}" if args.sib_v7_weight > 0.0 else "")
+                + (f" sib_pdiff={args.sib_piece_diff_weight}" if args.sib_piece_diff_weight > 0.0 else "")
+                if (args.diff_weight > 0.0 or args.sib_v7_weight > 0.0 or args.sib_piece_diff_weight > 0.0)
+                else ""
+            )
+            + (f" dead_w={args.dead_weight}(b={args.dead_batch},p2={args.ply2_dead_max_per_tick}/tk)" if args.dead_weight > 0.0 else "")
+            + (
+                " actor_fp16(frozen)"
+                if (bool(getattr(args, "actor_fp16_trunk", False)) and frozen_actor_path is not None)
+                else (" actor_fp16(ema-flush)" if bool(getattr(args, "actor_fp16_trunk", False)) else "")
+            )
             + (
                 " "
                 + d2.format_anchor_log(

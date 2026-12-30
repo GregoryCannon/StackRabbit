@@ -1221,21 +1221,18 @@ def train_distill(
                 loss = loss_v7 + args.diff_weight * loss_diff
 
                 if use_pdiff:
-                    # Immediate reward, seam payout, and dead-spawn tiebreak cancel algebraically
-                    # in (dq7_pred - dq7_true) on non-terminal, non-cap-crossing pairs.
                     exp_v7 = (probs_dk * model.head.centers).sum(dim=-1).clamp(0.0, v_max_f).view(d_per_batch, k_pad, tp.NUM_PIECES)
-                    not_best = torch.ones_like(valid_m)
-                    not_best.scatter_(1, best_j_t.unsqueeze(1), 0.0)
-                    pair_mask = valid_m * not_best * has_pair_t.unsqueeze(1)
-                    bj_idx = best_j_t.view(-1, 1, 1).expand(-1, 1, tp.NUM_PIECES)
                     v7_dk_view = v7_dk.view(d_per_batch, k_pad, tp.NUM_PIECES)
-                    dv7_pred = exp_v7 - exp_v7.gather(1, bj_idx)
-                    dv7_true = v7_dk_view - v7_dk_view.gather(1, bj_idx)
-                    non_cap_nt = v7_valid_m * (1.0 - term_t)
-                    best_j_ok = non_cap_nt.gather(1, best_j_t.unsqueeze(1))
-                    pdiff_mask = (pair_mask * non_cap_nt * best_j_ok).unsqueeze(-1).expand(-1, -1, tp.NUM_PIECES)
-                    huber_p = F.huber_loss(dv7_pred, dv7_true, reduction="none", delta=args.diff_delta) / args.diff_delta
-                    loss_pdiff = (huber_p * pdiff_mask).sum() / pdiff_mask.sum().clamp(min=1.0)
+                    loss_pdiff = tp.compute_piece_diff_loss(
+                        exp_v7,
+                        v7_dk_view,
+                        v7_valid_m,
+                        term_t,
+                        valid_m,
+                        best_j_t,
+                        args.diff_delta,
+                        has_pair_t=has_pair_t,
+                    )
                     loss = loss + pdiff_w * loss_pdiff
                     loss_pdiff_acc = loss_pdiff_acc + loss_pdiff.detach()
 
