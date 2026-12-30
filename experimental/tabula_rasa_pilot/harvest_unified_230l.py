@@ -103,10 +103,19 @@ def _load_validated_teacher(
     if expected_seam_ckpt is not None:
         ck_seam = str(ck.get("seam_ckpt") or "").strip()
         if not ck_seam:
-            raise ValueError(f"L18 teacher {ckpt_path} missing seam_ckpt metadata")
+            raise ValueError(f"Teacher {ckpt_path} missing seam_ckpt metadata")
         if Path(ck_seam).expanduser().resolve() != expected_seam_ckpt.expanduser().resolve():
             raise ValueError(
-                f"L18 teacher seam_ckpt={ck_seam!r} != --l19-ckpt={str(expected_seam_ckpt)!r}"
+                f"Teacher {ckpt_path} seam_ckpt={ck_seam!r} != expected {str(expected_seam_ckpt)!r}"
+            )
+        ck_seam_max = ck.get("seam_max_teq")
+        if ck_seam_max is None or not math.isfinite(float(ck_seam_max)) or not math.isfinite(float(seam_max_teq)):
+            raise ValueError(
+                f"Teacher {ckpt_path} seam_max_teq={ck_seam_max!r} invalid/non-finite (expected {seam_max_teq!r})"
+            )
+        if abs(float(ck_seam_max) - float(seam_max_teq)) > 1e-3:
+            raise ValueError(
+                f"Teacher {ckpt_path} seam_max_teq={float(ck_seam_max)} != expected {float(seam_max_teq)}"
             )
     else:
         ck_seam = str(ck.get("seam_ckpt") or "").strip()
@@ -508,6 +517,10 @@ def harvest_unified_230l(
     danger_burst_styles: str = "2style",
     danger_clean_frac: float = 0.45,
     danger_height_frac: float = 0.35,
+    seam_eval: tp.SeamPayoutEvaluator | None = None,
+    start_pool_data: tuple[Any, ...] | None = None,
+    start_pool_frac: float = 0.0,
+    start_pool_npz: str = "",
     stop_check: Callable[[], bool] | None = None,
     log_prefix: str = "[harvest_u230]",
 ) -> tuple[dict[str, np.ndarray], dict[str, Any]]:
@@ -517,6 +530,25 @@ def harvest_unified_230l(
         raise ValueError(f"search_mode must be '2ply' or 'mcts', got {search_mode!r}")
     if search_mode == "mcts" and m19 is not None:
         raise ValueError("search_mode='mcts' requires a single unified model (m19=None)")
+    pf = float(start_pool_frac)
+    if not math.isfinite(pf) or not (0.0 <= pf <= 1.0):
+        raise ValueError(f"start_pool_frac must be finite in [0, 1], got {start_pool_frac}")
+    if pf > 0.0 and start_pool_data is None:
+        raise ValueError("start_pool_data is required when start_pool_frac > 0")
+    if pf == 0.0 and start_pool_data is not None:
+        raise ValueError("start_pool_data must be None when start_pool_frac == 0")
+    if search_mode == "2ply" and (seam_eval is not None or pf > 0.0):
+        raise ValueError(
+            "seam_eval and start_pool are only wired for search_mode='mcts' in harvest_unified_230l; "
+            "use harvest_2ply_7head.py for unified 2-ply harvests with seam/start-pool"
+        )
+    if seam_eval is not None:
+        seam_eval.validate_caller_regime(
+            18, False, 0, UNIFIED_MAX_LINES,
+            caller_input_speed="10hz", caller_use_das=False, caller_name="harvest_u230",
+        )
+        if m19 is not None:
+            raise ValueError("seam_eval cannot be combined with stitched m19 teacher")
     if danger_burst_styles not in ("2style", "3style"):
         raise ValueError(f"danger_burst_styles must be '2style' or '3style', got {danger_burst_styles!r}")
     if search_mode == "2ply" and danger_burst_styles == "3style":
@@ -558,10 +590,17 @@ def harvest_unified_230l(
         if is_mcts
         else None
     )
+    if pf == 0.0 and str(start_pool_npz).strip():
+        raise ValueError("start_pool_npz must be empty when start_pool_frac == 0")
     score_unit_u = float(L18_UNIT)
-    _, v_max_unified = tp.compute_hlgauss_bounds(
-        UNIFIED_MAX_LINES, num_bins, start_level=18, fixed_level=False, base_lines=0, value_mode="next_piece"
-    )
+    # In unified mode derive v_max from the loaded teacher head so explicit HL-Gauss bounds
+    # match the model and seam-enabled MCTS; preserve the 230L bound in stitched L18+L19 mode.
+    if m19 is None:
+        v_max_unified = float(m18.head.v_max)
+    else:
+        _, v_max_unified = tp.compute_hlgauss_bounds(
+            UNIFIED_MAX_LINES, num_bins, start_level=18, fixed_level=False, base_lines=0, value_mode="next_piece"
+        )
     rng = np.random.default_rng(seed + 777)
     stats = ds.SearchStats()
     t0 = time.time()
@@ -574,6 +613,8 @@ def harvest_unified_230l(
     batch_payloads: list[dict[str, np.ndarray]] = []
     clean_summaries: list[tp.EpisodeSummary] = []
     danger_summaries: list[tp.EpisodeSummary] = []
+    clean_seam_pts: list[float] = []
+    danger_seam_pts: list[float] = []
     next_game_id = 0
     interrupted = False
     m18.eval()
@@ -682,6 +723,7 @@ def harvest_unified_230l(
                 cmcts.CppBatchMcts(
                     mcts_lib, cur_n, UNIFIED_MAX_LINES, 18, False, 0,
                     score_unit_u, float(v_max_unified), mcts_cfg,
+                    seam_enabled=(seam_eval is not None),
                 )
                 if is_mcts
                 else None
@@ -691,6 +733,10 @@ def harvest_unified_230l(
                     lib, cur_n, UNIFIED_MAX_LINES, max_pieces, seed_frac=0.0, seed=b_seed,
                     start_level=18, fixed_level=False, base_lines=0,
                 ) as env:
+                    if pf > 0.0:
+                        assert start_pool_data is not None
+                        env.set_start_pool(pf, start_pool_data[0], start_pool_data[1], start_pool_data[2])
+                        env.reset_all(b_seed, force_vanilla=False)
                     while not np.all(slot_done):
                         if stop_check is not None and stop_check():
                             interrupted = True
@@ -699,6 +745,12 @@ def harvest_unified_230l(
                         total = env.expand()
                         if total == 0:
                             break
+                        if hb_step == 0 and pf > 0.0:
+                            # Seed initial line counts for pool-started games before step 0 burst/temp checks.
+                            for g_i in range(cur_n):
+                                st_i = int(env.offsets[g_i])
+                                if int(env.offsets[g_i + 1]) > st_i:
+                                    cur_game_lines[g_i] = int(env.lines[st_i])
                         hb_step += 1
                         now_t = time.time()
                         if now_t - last_hb >= 60.0:
@@ -722,6 +774,7 @@ def harvest_unified_230l(
                                 burst_ends = np.where(trig_now, step_num + l19_burst_lens, burst_ends)
                             in_burst = (step_num >= burst_starts) & (step_num < burst_ends)
 
+                        seam_payout_buf = np.zeros(total, dtype=np.float32)
                         if is_mcts:
                             assert mcts_ctx is not None
                             if (not is_clean) and bool(np.any(in_burst)):
@@ -748,6 +801,8 @@ def harvest_unified_230l(
                                 forced_extra_local=forced_arg,
                                 extra_rand_prob=float(extra_rand_prob),
                                 rng=rng,
+                                seam_eval=seam_eval,
+                                seam_payout_out=seam_payout_buf,
                             )
                             floor_leaves_total += int(f_info["floor_leaves"])
                             floor_boards_total += int(f_info["floor_boards"])
@@ -832,6 +887,12 @@ def harvest_unified_230l(
                             is_ch = (cands == chosen_ci).astype(np.uint8)
                             if is_clean and int(is_ch.sum()) != 1:
                                 raise RuntimeError(f"Clean greedy move missing from kept cands on game {g}")
+                            ch_hit_cap = int(env.hit_line_cap[chosen_ci])
+                            ch_seam = (
+                                float(seam_payout_buf[chosen_ci])
+                                if (ch_hit_cap == 1 and seam_eval is not None)
+                                else 0.0
+                            )
                             st_dict: dict[str, Any] = {
                                 "rows": env.rows[cands].copy(),
                                 "lines": env.lines[cands].astype(np.int16, copy=True),
@@ -841,11 +902,13 @@ def harvest_unified_230l(
                                 "imm_teq": (env.reward[cands] * np.float32(1.0 / L18_UNIT)).copy(),
                                 "term": env.terminal[cands].astype(np.uint8, copy=True),
                                 "hit_cap": env.hit_line_cap[cands].astype(np.uint8, copy=True),
+                                "seam_payout": seam_payout_buf[cands].astype(np.float32, copy=True),
                                 "q2": q2_g,
                                 "q1": q1_g,
                                 "prev_piece": prev_p,
                                 "disagreed": disagreed,
                                 "chosen_imm_teq": float(env.reward[chosen_ci]) / L18_UNIT,
+                                "chosen_seam_teq": ch_seam,
                                 "next_piece_spawned": -1,
                             }
                             if vis_g is not None and np_pre_g is not None:
@@ -891,26 +954,33 @@ def harvest_unified_230l(
                 steps = slot_steps[g]
                 slot_steps[g] = []
                 if not steps:
+                    (clean_seam_pts if is_clean else danger_seam_pts).append(0.0)
                     continue
                 gid = batch_base_gid + g
                 hit_line_cap = bool(cs.hitLineCap)
                 topped_out = bool(cs.toppedOut)
                 hit_piece_cap = (not hit_line_cap) and (not topped_out)
+                final_seam_teq = (
+                    float(steps[-1]["chosen_seam_teq"])
+                    if (steps and hit_line_cap and seam_eval is not None)
+                    else 0.0
+                )
+                (clean_seam_pts if is_clean else danger_seam_pts).append(final_seam_teq * L18_UNIT)
                 if topped_out and 0 <= int(cs.nextPiece) < tp.NUM_PIECES:
                     steps[-1]["next_piece_spawned"] = int(cs.nextPiece)
 
                 T = len(steps)
                 rem_after = np.zeros(T, dtype=np.float32)
-                running = 0.0
+                running = final_seam_teq
                 for t in range(T - 1, -1, -1):
                     rem_after[t] = np.float32(min(running, v_max_unified))
                     running += float(steps[t]["chosen_imm_teq"])
 
                 if is_clean and (not hit_piece_cap):
-                    expected_tot = float(cs.score) / L18_UNIT
+                    expected_tot = float(cs.score) / L18_UNIT + final_seam_teq
                     if abs(running - expected_tot) > 1e-2:
                         raise RuntimeError(
-                            f"Score conservation mismatch on game {gid}: sum(imm)={running:.4f} vs expected={expected_tot:.4f}"
+                            f"Score conservation mismatch on game {gid}: sum(imm)+seam={running:.4f} vs expected={expected_tot:.4f}"
                         )
 
                 for t, st_rec in enumerate(steps):
@@ -945,7 +1015,7 @@ def harvest_unified_230l(
                     d_imm_l.append(st_rec["imm_teq"])
                     d_term_l.append(st_rec["term"])
                     d_hit_l.append(st_rec["hit_cap"])
-                    d_seam_l.append(np.zeros(k_g, dtype=np.float32))
+                    d_seam_l.append(st_rec["seam_payout"])
                     d_q2_l.append(st_rec["q2"])
                     d_q1_l.append(st_rec["q1"])
                     d_cnt_l.append(k_g)
@@ -1052,7 +1122,7 @@ def harvest_unified_230l(
             "v7_all_zero_pct": round(100.0 * vz / max(1, tn), 2),
         }
 
-    def _summarize_u230(sums: list[tp.EpisodeSummary]) -> dict[str, Any]:
+    def _summarize_u230(sums: list[tp.EpisodeSummary], seam_pts: list[float]) -> dict[str, Any]:
         n_s = len(sums)
         if n_s == 0:
             return {"games": 0}
@@ -1066,7 +1136,7 @@ def harvest_unified_230l(
         pcs = float(np.mean([float(s.pieces) for s in sums]))
         l_tot = sum(int(s.singles) + 2 * int(s.doubles) + 3 * int(s.triples) + 4 * int(s.tetrises) for s in sums)
         tet_l = sum(4 * int(s.tetrises) for s in sums)
-        return {
+        out_s: dict[str, Any] = {
             "games": n_s,
             "mean_score": round(float(sc.mean()), 1),
             "median_score": round(float(np.median(sc)), 1),
@@ -1080,6 +1150,12 @@ def harvest_unified_230l(
             "trt_pct": round(100.0 * tet_l / max(1, l_tot), 2),
             "mean_pieces": round(pcs, 1),
         }
+        if seam_eval is not None and len(seam_pts) == n_s:
+            sp = np.asarray(seam_pts, dtype=np.float64)
+            surv_m = np.array([bool(s.hitLineCap) for s in sums], dtype=bool)
+            out_s["mean_seam_pts_uncond"] = round(float(sp.mean()), 1)
+            out_s["mean_seam_pts_cond"] = round(float(sp[surv_m].mean()), 1) if np.any(surv_m) else 0.0
+        return out_s
 
     meta: dict[str, Any] = {
         "search_mode": search_mode,
@@ -1109,8 +1185,12 @@ def harvest_unified_230l(
         "start_level": 18,
         "fixed_level": False,
         "base_lines": 0,
-        "seam_ckpt": "",
-        "seam_max_teq": 0.0,
+        "seam_ckpt": str(seam_eval.ckpt_path) if seam_eval is not None else "",
+        "seam_max_teq": float(seam_eval.seam_max_teq_in_units(score_unit_u)) if seam_eval is not None else 0.0,
+        "seam_dtype": "fp32" if seam_eval is not None else "",
+        "start_pool_frac": pf,
+        "start_pool_size": int(start_pool_data[0].shape[0]) if start_pool_data is not None else 0,
+        "start_pool_npz": str(start_pool_npz) if pf > 0.0 else "",
         "value_mode": "next_piece",
         "seed": seed,
         "total_boards": int(out["b_rows"].shape[0]),
@@ -1122,10 +1202,10 @@ def harvest_unified_230l(
         "h_ge_10_pct": round(100.0 * float((heights >= 10).mean()), 2),
         "h_ge_12_pct": round(100.0 * float((heights >= 12).mean()), 2),
         "h_ge_14_pct": round(100.0 * float((heights >= 14).mean()), 2),
-        "v7_mean": round(float(v7_all.mean()), 4),
+        "v7_mean": round(float(v7_all[out["d_hit_cap"] == 0].mean()) if (seam_eval is not None and bool((out["d_hit_cap"] == 0).any())) else float(v7_all.mean()), 4),
         "regime_stats": regime_stats,
-        "clean_stats": _summarize_u230(clean_summaries),
-        "danger_stats": _summarize_u230(danger_summaries),
+        "clean_stats": _summarize_u230(clean_summaries, clean_seam_pts),
+        "danger_stats": _summarize_u230(danger_summaries, danger_seam_pts),
         "wall_sec": round(wall_sec, 2),
         "raw_boards_eval": stats.raw_boards_eval,
         "uniq_boards_eval": stats.uniq_boards_eval,
@@ -1186,13 +1266,19 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--danger-burst-styles", type=str, default="2style", choices=("2style", "3style"))
     p.add_argument("--danger-clean-frac", type=float, default=0.45)
     p.add_argument("--danger-height-frac", type=float, default=0.35)
+    p.add_argument("--seam-ckpt", type=str, default="",
+                   help="Optional frozen continuation seam-payout checkpoint (unified MCTS mode)")
+    p.add_argument("--start-pool-npz", type=str, default="",
+                   help="Optional .npz start pool (rows, lines, prev_piece) for reachability shards (MCTS mode)")
+    p.add_argument("--start-pool-frac", type=float, default=0.0,
+                   help="Fraction of games started from --start-pool-npz")
     p.add_argument("--seed", type=int, default=420001)
     p.add_argument("--overwrite", action="store_true")
     return p
 
 
 def validate_unified_args(args: argparse.Namespace) -> None:
-    for attr in ("unified_ckpt", "l18_ckpt", "l19_ckpt", "out_path"):
+    for attr in ("unified_ckpt", "l18_ckpt", "l19_ckpt", "out_path", "seam_ckpt", "start_pool_npz"):
         setattr(args, attr, str(getattr(args, attr, "") or "").strip())
     if not args.out_path:
         raise ValueError("--out-path must be non-empty")
@@ -1229,6 +1315,25 @@ def validate_unified_args(args: argparse.Namespace) -> None:
         raise ValueError(f"--mcts-k-root ({m_kroot}) must be 0 or >= --k1 ({args.k1})")
     if sm == "mcts" and not has_uni:
         raise ValueError("--search-mode mcts requires --unified-ckpt (single unified network)")
+    if not math.isfinite(args.start_pool_frac) or not (0.0 <= args.start_pool_frac <= 1.0):
+        raise ValueError(f"--start-pool-frac must be finite in [0, 1], got {args.start_pool_frac}")
+    if args.start_pool_frac > 0.0:
+        if not args.start_pool_npz:
+            raise ValueError("--start-pool-npz is required when --start-pool-frac > 0")
+        if not Path(args.start_pool_npz).expanduser().resolve().is_file():
+            raise FileNotFoundError(f"Start pool not found: {args.start_pool_npz}")
+    elif args.start_pool_npz:
+        raise ValueError("--start-pool-npz requires --start-pool-frac > 0")
+    if args.seam_ckpt:
+        if not has_uni:
+            raise ValueError("--seam-ckpt requires --unified-ckpt (mutually exclusive with --l18-ckpt/--l19-ckpt)")
+        if not Path(args.seam_ckpt).expanduser().resolve().is_file():
+            raise FileNotFoundError(f"Seam checkpoint not found: {args.seam_ckpt}")
+    if sm == "2ply" and (args.seam_ckpt or args.start_pool_frac > 0.0):
+        raise ValueError(
+            "--seam-ckpt and --start-pool-frac > 0 are only supported with --search-mode mcts in harvest_unified_230l.py; "
+            "use harvest_2ply_7head.py for unified 2-ply harvests"
+        )
     dbs = str(getattr(args, "danger_burst_styles", "2style"))
     dcf = float(getattr(args, "danger_clean_frac", 0.45))
     dhf = float(getattr(args, "danger_height_frac", 0.35))
@@ -1247,12 +1352,16 @@ def validate_unified_args(args: argparse.Namespace) -> None:
     if (out_p.exists() or meta_p.exists()) and not bool(args.overwrite):
         raise FileExistsError(f"Output or meta already exists (pass --overwrite to replace): {out_p}")
     in_ckpts = [args.unified_ckpt] if has_uni else [args.l18_ckpt, args.l19_ckpt]
+    if args.seam_ckpt:
+        in_ckpts.append(args.seam_ckpt)
+    if args.start_pool_npz:
+        in_ckpts.append(args.start_pool_npz)
     for ck_s in in_ckpts:
         ck_p = Path(ck_s).expanduser().resolve()
         if not ck_p.is_file():
-            raise FileNotFoundError(f"Teacher checkpoint not found: {ck_p}")
+            raise FileNotFoundError(f"Input file not found: {ck_p}")
         if ck_p in (out_p, meta_p):
-            raise ValueError(f"Refusing to overwrite input teacher checkpoint {ck_p} with --out-path")
+            raise ValueError(f"Refusing to overwrite input file {ck_p} with --out-path")
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -1266,12 +1375,31 @@ def main(argv: list[str] | None = None) -> None:
     ds.bind_deep_search_lib(lib)
     fe = tp.BoardFeatureExtractor().to(device)
 
+    seam_eval: tp.SeamPayoutEvaluator | None = None
+    seam_max_teq_u = 0.0
+    start_pool_data: tuple[Any, ...] | None = None
+    start_pool_npz_str = ""
+    if args.seam_ckpt:
+        seam_p = Path(args.seam_ckpt).expanduser().resolve()
+        seam_eval = tp.SeamPayoutEvaluator(seam_p, fe, device=device, max_batch=args.max_infer_batch, use_bf16=False)
+        seam_eval.validate_caller_regime(
+            18, False, 0, UNIFIED_MAX_LINES,
+            caller_input_speed="10hz", caller_use_das=False, caller_name="harvest_unified_230l",
+        )
+        seam_max_teq_u = seam_eval.seam_max_teq_in_units(L18_UNIT)
+    if args.start_pool_frac > 0.0:
+        pool_p = Path(args.start_pool_npz).expanduser().resolve()
+        start_pool_data = tp.load_and_validate_start_pool(pool_p, max_lines=UNIFIED_MAX_LINES)
+        start_pool_npz_str = str(pool_p)
+
     out_p = Path(args.out_path).expanduser().resolve()
     if args.unified_ckpt:
         uni_p = Path(args.unified_ckpt).expanduser().resolve()
         m18, ck_u, sk_u = _load_validated_teacher(
             uni_p, expected_start_level=18, expected_max_lines=230, expected_base_lines=0,
-            expected_rem_horizon=230, expected_seam_ckpt=None, seam_max_teq=0.0,
+            expected_rem_horizon=230,
+            expected_seam_ckpt=(seam_eval.ckpt_path if seam_eval is not None else None),
+            seam_max_teq=seam_max_teq_u,
             expected_fixed_level=False, weights_kind=args.unified_weights_kind, device=device,
         )
         m19: tp.ConvRowTransformer | None = None
@@ -1366,6 +1494,10 @@ def main(argv: list[str] | None = None) -> None:
             danger_burst_styles=str(args.danger_burst_styles),
             danger_clean_frac=float(args.danger_clean_frac),
             danger_height_frac=float(args.danger_height_frac),
+            seam_eval=seam_eval,
+            start_pool_data=start_pool_data,
+            start_pool_frac=float(args.start_pool_frac),
+            start_pool_npz=start_pool_npz_str,
             stop_check=lambda: stop_signum != 0,
         )
     except RuntimeError as exc:

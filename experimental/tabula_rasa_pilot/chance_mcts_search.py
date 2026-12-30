@@ -91,6 +91,25 @@ def load_mcts_lib() -> ctypes.CDLL:
     lib.cmcts_destroy.argtypes = [ctypes.c_void_p]
     lib.cmcts_destroy.restype = None
 
+    lib.cmcts_set_seam_enabled.argtypes = [ctypes.c_void_p, ctypes.c_int]
+    lib.cmcts_set_seam_enabled.restype = ctypes.c_int
+
+    lib.cmcts_set_root_seam.argtypes = [ctypes.c_void_p, ctypes.c_int, c_f32_p]
+    lib.cmcts_set_root_seam.restype = ctypes.c_int
+
+    lib.cmcts_get_pending_seam.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_int,
+        c_u16_p,
+        c_u8_p,
+        c_i32_p,
+        c_i32_p,
+    ]
+    lib.cmcts_get_pending_seam.restype = ctypes.c_int
+
+    lib.cmcts_apply_seam_payouts.argtypes = [ctypes.c_void_p, ctypes.c_int, c_f32_p]
+    lib.cmcts_apply_seam_payouts.restype = ctypes.c_int
+
     lib.cmcts_reset_roots.argtypes = [
         ctypes.c_void_p,
         c_i32_p,
@@ -218,6 +237,8 @@ class CppBatchMcts:
         score_unit: float,
         v_max: float,
         cfg: ChanceMctsConfig,
+        *,
+        seam_enabled: bool = False,
     ) -> None:
         cfg.validate()
         self.lib = mcts_lib
@@ -229,6 +250,7 @@ class CppBatchMcts:
         self.score_unit = float(score_unit)
         self.v_max = float(v_max)
         self.cfg = cfg
+        self.seam_enabled = bool(seam_enabled)
         self.handle = mcts_lib.cmcts_create(
             self.num_games,
             int(max_lines),
@@ -243,11 +265,20 @@ class CppBatchMcts:
         )
         if not self.handle:
             raise RuntimeError("cmcts_create failed")
+        if self.seam_enabled:
+            rc_s = int(mcts_lib.cmcts_set_seam_enabled(self.handle, 1))
+            if rc_s != 0:
+                mcts_lib.cmcts_destroy(self.handle)
+                self.handle = None
+                raise RuntimeError(f"cmcts_set_seam_enabled failed (rc={rc_s})")
         max_out = max(self.num_games * tp.MAX_PLACEMENTS, 6144)
         self.buf_rows = np.empty((max_out, tp.BOARD_ROWS), dtype=np.uint16)
         self.buf_lines = np.empty(max_out, dtype=np.int32)
         self.buf_level = np.empty(max_out, dtype=np.int32)
         self.max_out = max_out
+        self.seam_buf_rows = np.empty((64, tp.BOARD_ROWS), dtype=np.uint16)
+        self.seam_buf_prev = np.empty(64, dtype=np.uint8)
+        self.seam_buf_lines = np.empty(64, dtype=np.int32)
 
     def close(self) -> None:
         if getattr(self, "handle", None):
@@ -328,6 +359,116 @@ def _infer_all7_dedup(
     return np.ascontiguousarray(out, dtype=np.float32)
 
 
+_NULL_U16_P = ctypes.POINTER(ctypes.c_uint16)()
+_NULL_U8_P = ctypes.POINTER(ctypes.c_uint8)()
+_NULL_I32_P = ctypes.POINTER(ctypes.c_int32)()
+
+
+def _eval_seam_handoffs_dedup(
+    seam_eval: tp.SeamPayoutEvaluator,
+    rows_u16: np.ndarray,
+    prev_piece_u8: np.ndarray,
+    lines_i32: np.ndarray,
+    max_lines: int,
+    score_unit: float,
+) -> np.ndarray:
+    """Evaluates seam handoffs with exact row deduplication for stationary seams."""
+    n = int(rows_u16.shape[0])
+    if n <= 1 or not seam_eval.stationary:
+        return np.ascontiguousarray(
+            seam_eval.eval_handoffs(rows_u16, prev_piece_u8, lines_i32, max_lines, score_unit),
+            dtype=np.float32,
+        )
+    # For stationary seams, NN v7 depends strictly on board rows; prev_piece only weights the dot product.
+    rows_c = np.ascontiguousarray(rows_u16, dtype=np.uint16)
+    lines_c = np.ascontiguousarray(lines_i32, dtype=np.int32)
+    prev_c = np.ascontiguousarray(prev_piece_u8, dtype=np.uint8)
+    raw_view = rows_c.view(np.dtype((np.void, rows_c.shape[1] * 2))).ravel()
+    _, first_idx, inv_idx = np.unique(raw_view, return_index=True, return_inverse=True)
+    if int(first_idx.size) == n:
+        return np.ascontiguousarray(
+            seam_eval.eval_handoffs(rows_c, prev_c, lines_c, max_lines, score_unit),
+            dtype=np.float32,
+        )
+    u_rows = rows_c[first_idx]
+    u_lines = lines_c[first_idx]
+    u_levels = np.full(int(first_idx.size), seam_eval.start_level, dtype=np.int32)
+    u_local_lines = np.zeros(int(first_idx.size), dtype=np.int32)
+    spawn_alive = (
+        ((u_rows[:, 0:1] & tp.NES_SPAWN_ROW0_MASK[None, :]) == 0)
+        & ((u_rows[:, 1:2] & tp.NES_SPAWN_ROW1_MASK[None, :]) == 0)
+    )
+    if not bool(spawn_alive.any()):
+        return np.zeros(n, dtype=np.float32)
+    with torch.inference_mode():
+        raw7_u = tp.infer_all7_values(
+            seam_eval.model, seam_eval.fe, u_rows, u_local_lines, u_levels,
+            seam_eval.max_lines, seam_eval.device, seam_eval.max_batch, seam_eval.use_bf16,
+            rem_horizon=seam_eval.rem_horizon, stationary=True,
+        )
+    v7_u = np.where(spawn_alive, np.clip(raw7_u, 0.0, float(seam_eval.model.head.v_max)), np.float32(0.0))
+    v7_all = v7_u[inv_idx]
+    probs = tp.NES_TRANSITION_PROB[prev_c.astype(np.intp)]
+    exp_v = (v7_all * probs).sum(axis=1, dtype=np.float32)
+    unit_ratio = np.float32(seam_eval.score_unit / float(score_unit))
+    return np.ascontiguousarray(exp_v * unit_ratio, dtype=np.float32)
+
+
+def _apply_pending_seam_if_any(
+    mcts: CppBatchMcts,
+    seam_eval: tp.SeamPayoutEvaluator | None,
+    *,
+    max_lines: int,
+    score_unit: float,
+) -> None:
+    """Evaluates and applies continuation seam payouts for any pending cap-crossing MCTS nodes."""
+    if seam_eval is None:
+        return
+    n_seam = int(
+        mcts.lib.cmcts_get_pending_seam(
+            mcts.handle, 0, _NULL_U16_P, _NULL_U8_P, _NULL_I32_P, _NULL_I32_P,
+        )
+    )
+    if n_seam < 0:
+        raise RuntimeError(f"cmcts_get_pending_seam (query) failed (rc={n_seam})")
+    if n_seam == 0:
+        return
+    if n_seam > int(mcts.seam_buf_lines.shape[0]):
+        cap = max(n_seam, int(mcts.seam_buf_lines.shape[0]) * 2)
+        mcts.seam_buf_rows = np.empty((cap, tp.BOARD_ROWS), dtype=np.uint16)
+        mcts.seam_buf_prev = np.empty(cap, dtype=np.uint8)
+        mcts.seam_buf_lines = np.empty(cap, dtype=np.int32)
+    rc_g = int(
+        mcts.lib.cmcts_get_pending_seam(
+            mcts.handle,
+            n_seam,
+            mcts.seam_buf_rows.ctypes.data_as(ctypes.POINTER(ctypes.c_uint16)),
+            mcts.seam_buf_prev.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
+            mcts.seam_buf_lines.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+            _NULL_I32_P,
+        )
+    )
+    if rc_g != n_seam:
+        raise RuntimeError(f"cmcts_get_pending_seam (copy) failed (rc={rc_g}, expected={n_seam})")
+    payouts = _eval_seam_handoffs_dedup(
+        seam_eval,
+        mcts.seam_buf_rows[:n_seam],
+        mcts.seam_buf_prev[:n_seam],
+        mcts.seam_buf_lines[:n_seam],
+        max_lines,
+        score_unit,
+    )
+    rc_a = int(
+        mcts.lib.cmcts_apply_seam_payouts(
+            mcts.handle,
+            n_seam,
+            payouts.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+        )
+    )
+    if rc_a != 0:
+        raise RuntimeError(f"cmcts_apply_seam_payouts failed (rc={rc_a}, n_seam={n_seam})")
+
+
 def compute_chance_mcts_q_values(
     env_lib: ctypes.CDLL,
     mcts: CppBatchMcts,
@@ -344,10 +485,20 @@ def compute_chance_mcts_q_values(
     stats: ds.SearchStats | None = None,
     rem_horizon: int | None = None,
     out_visits: np.ndarray | None = None,
+    seam_eval: tp.SeamPayoutEvaluator | None = None,
 ) -> np.ndarray:
     """Runs C++ Batched Expectimax Chance MCTS across all active games in `env`."""
     ds.bind_deep_search_lib(env_lib)
     cfg = mcts.cfg
+    if bool(mcts.seam_enabled) != (seam_eval is not None):
+        raise ValueError(
+            f"mcts.seam_enabled={mcts.seam_enabled} does not match seam_eval is not None ({seam_eval is not None})"
+        )
+    if seam_eval is not None:
+        seam_eval.validate_caller_regime(
+            mcts.start_level, mcts.fixed_level, mcts.base_lines, int(max_lines),
+            caller_input_speed="10hz", caller_use_das=False, caller_name="chance_mcts",
+        )
     if mcts.num_games != int(env.num_games):
         raise ValueError(f"mcts.num_games ({mcts.num_games}) != env.num_games ({env.num_games})")
     if int(max_lines) != mcts.max_lines:
@@ -356,6 +507,8 @@ def compute_chance_mcts_q_values(
         raise ValueError(f"env.base_lines ({env.base_lines}) != mcts.base_lines ({mcts.base_lines})")
     if abs(float(score_unit) - mcts.score_unit) > 1e-3:
         raise ValueError(f"score_unit ({score_unit}) != mcts.score_unit ({mcts.score_unit})")
+    if abs(float(model.head.v_max) - mcts.v_max) > 1e-3:
+        raise ValueError(f"model.head.v_max ({float(model.head.v_max)}) != mcts.v_max ({mcts.v_max})")
     max_total = int(env.offsets[env.num_games])
     if total < 0 or total > max_total:
         raise ValueError(f"total ({total}) out of bounds [0, {max_total}]")
@@ -396,9 +549,19 @@ def compute_chance_mcts_q_values(
 
     # Compute 1-ply Q for optional k_root pruning (and single-move / num_sims==0 fallback)
     q1 = r1_teq.copy()
-    dead1 = (term1 == 1) & (env.hit_line_cap[:total] == 0)
+    hit1 = env.hit_line_cap[:total]
+    dead1 = (term1 == 1) & (hit1 == 0)
     if np.any(dead1):
         q1[dead1] += np.float32(tp.DEAD_SPAWN_TIEBREAK)
+    seam_payout_all = np.zeros(total, dtype=np.float32)
+    if seam_eval is not None:
+        seam1 = np.flatnonzero((term1 == 1) & (hit1 == 1))
+        if seam1.size > 0:
+            sp1 = seam_eval.eval_handoffs(
+                env.rows[seam1], env.piece[seam1], env.lines[seam1], int(max_lines), float(score_unit)
+            )
+            seam_payout_all[seam1] = sp1
+            q1[seam1] += sp1
     if nt1.size > 0:
         v7_clip = np.clip(v7_full[nt1], np.float32(0.0), v_max_f)
         probs1 = tp.NES_TRANSITION_PROB[env.piece[nt1].astype(np.intp)]
@@ -459,6 +622,16 @@ def compute_chance_mcts_q_values(
     )
     if rc != 0:
         raise RuntimeError(f"cmcts_reset_roots failed (rc={rc})")
+    if seam_eval is not None:
+        rc_rs = int(
+            mcts.lib.cmcts_set_root_seam(
+                mcts.handle,
+                total,
+                seam_payout_all.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+            )
+        )
+        if rc_rs != 0:
+            raise RuntimeError(f"cmcts_set_root_seam failed (rc={rc_rs})")
 
     # Step 2: Run num_sims lockstep tree expansion + MPS batch eval + backup iterations
     pending_leaves = ctypes.c_int32(0)
@@ -499,6 +672,7 @@ def compute_chance_mcts_q_values(
                 v7_ptr = v7_leaf.ctypes.data_as(ctypes.POINTER(ctypes.c_float))
             else:
                 v7_ptr = ctypes.POINTER(ctypes.c_float)()
+            _apply_pending_seam_if_any(mcts, seam_eval, max_lines=int(max_lines), score_unit=float(score_unit))
             rc_b = int(mcts.lib.cmcts_apply_evals_and_backup(mcts.handle, n_nt, v7_ptr))
             if rc_b != 0:
                 raise RuntimeError(f"cmcts_apply_evals_and_backup failed (rc={rc_b}, n_nt={n_nt})")
@@ -531,6 +705,7 @@ def compute_chance_mcts_q_values(
             else:
                 v7_ptr = ctypes.POINTER(ctypes.c_float)()
 
+            _apply_pending_seam_if_any(mcts, seam_eval, max_lines=int(max_lines), score_unit=float(score_unit))
             rc_b = int(mcts.lib.cmcts_apply_evals_and_backup(mcts.handle, n_nt, v7_ptr))
             if rc_b != 0:
                 raise RuntimeError(f"cmcts_apply_evals_and_backup failed (rc={rc_b}, n_nt={n_nt})")
@@ -599,6 +774,8 @@ def compute_chance_mcts_with_7head(
     forced_extra_local: np.ndarray | None = None,
     extra_rand_prob: float = 0.0,
     rng: np.random.Generator | None = None,
+    seam_eval: tp.SeamPayoutEvaluator | None = None,
+    seam_payout_out: np.ndarray | None = None,
 ) -> tuple[
     np.ndarray,
     np.ndarray,
@@ -614,7 +791,7 @@ def compute_chance_mcts_with_7head(
         games) are expanded in a single chunked batched floor pass so every kept entry has
         `nPiece[q] >= 1` (at least exact 2-ply backup).
       - Kept candidates are re-sorted descending by post-floor MCTS Q; terminal candidates are
-        zeroed on all 7 heads so `d_q2` equals `imm + E_q[b_v7]` (+ dead tiebreak) algebraically.
+        zeroed on all 7 heads so `d_q2` equals `imm + E_q[b_v7]` (+ dead tiebreak or seam payout) algebraically.
 
     Returns `(q1, q_post_masked, records, floor_info)` where each record is:
       `(game_idx, cands_sorted, v7_sorted, pre_visits_sorted, pre_npiece_sorted, pre_q_sorted)`.
@@ -637,6 +814,29 @@ def compute_chance_mcts_with_7head(
         raise ValueError(f"env.base_lines ({env.base_lines}) != mcts.base_lines ({mcts.base_lines})")
     if abs(float(score_unit) - mcts.score_unit) > 1e-3:
         raise ValueError(f"score_unit ({score_unit}) != mcts.score_unit ({mcts.score_unit})")
+    if abs(float(model.head.v_max) - mcts.v_max) > 1e-3:
+        raise ValueError(f"model.head.v_max ({float(model.head.v_max)}) != mcts.v_max ({mcts.v_max})")
+    if bool(mcts.seam_enabled) != (seam_eval is not None):
+        raise ValueError(
+            f"mcts.seam_enabled={mcts.seam_enabled} does not match seam_eval is not None ({seam_eval is not None})"
+        )
+    if seam_eval is not None:
+        seam_eval.validate_caller_regime(
+            mcts.start_level, mcts.fixed_level, mcts.base_lines, int(max_lines),
+            caller_input_speed="10hz", caller_use_das=False, caller_name="chance_mcts_with_7head",
+        )
+    if seam_payout_out is not None:
+        if (
+            seam_payout_out.ndim != 1
+            or seam_payout_out.dtype != np.float32
+            or not seam_payout_out.flags.c_contiguous
+            or not seam_payout_out.flags.writeable
+            or int(seam_payout_out.shape[0]) < total
+        ):
+            raise ValueError(
+                f"seam_payout_out must be writeable 1D contiguous float32 with len >= {total}, "
+                f"got shape={seam_payout_out.shape}, dtype={seam_payout_out.dtype}, writeable={seam_payout_out.flags.writeable}"
+            )
     if max_batch <= 0:
         raise ValueError(f"max_batch must be > 0, got {max_batch}")
     if max_parents_chunk <= 0:
@@ -681,6 +881,16 @@ def compute_chance_mcts_with_7head(
     dead1 = (term1 == 1) & (hit1 == 0)
     if np.any(dead1):
         q1[dead1] += np.float32(tp.DEAD_SPAWN_TIEBREAK)
+    seam_payout_all = seam_payout_out[:total] if seam_payout_out is not None else np.zeros(total, dtype=np.float32)
+    seam_payout_all.fill(0.0)
+    if seam_eval is not None:
+        seam1 = np.flatnonzero((term1 == 1) & (hit1 == 1))
+        if seam1.size > 0:
+            sp1 = seam_eval.eval_handoffs(
+                env.rows[seam1], env.piece[seam1], env.lines[seam1], int(max_lines), float(score_unit)
+            )
+            seam_payout_all[seam1] = sp1
+            q1[seam1] += sp1
     if nt1.size > 0:
         v7_clip = np.clip(v7_full_1ply[nt1], np.float32(0.0), np.float32(v_max_f))
         probs1 = tp.NES_TRANSITION_PROB[env.piece[nt1].astype(np.intp)]
@@ -739,6 +949,16 @@ def compute_chance_mcts_with_7head(
     )
     if rc != 0:
         raise RuntimeError(f"cmcts_reset_roots failed (rc={rc})")
+    if seam_eval is not None:
+        rc_rs = int(
+            mcts.lib.cmcts_set_root_seam(
+                mcts.handle,
+                total,
+                seam_payout_all.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+            )
+        )
+        if rc_rs != 0:
+            raise RuntimeError(f"cmcts_set_root_seam failed (rc={rc_rs})")
 
     # Step 2: Run pure MCTS simulations strictly over top-k_root
     pending_leaves = ctypes.c_int32(0)
@@ -772,6 +992,7 @@ def compute_chance_mcts_with_7head(
                 v7_ptr = v7_leaf.ctypes.data_as(ctypes.POINTER(ctypes.c_float))
             else:
                 v7_ptr = ctypes.POINTER(ctypes.c_float)()
+            _apply_pending_seam_if_any(mcts, seam_eval, max_lines=int(max_lines), score_unit=float(score_unit))
             rc_b = int(mcts.lib.cmcts_apply_evals_and_backup(mcts.handle, n_nt, v7_ptr))
             if rc_b != 0:
                 raise RuntimeError(f"cmcts_apply_evals_and_backup failed (rc={rc_b}, n_nt={n_nt})")
@@ -895,6 +1116,7 @@ def compute_chance_mcts_with_7head(
                 v7_ptr = v7_leaf.ctypes.data_as(ctypes.POINTER(ctypes.c_float))
             else:
                 v7_ptr = ctypes.POINTER(ctypes.c_float)()
+            _apply_pending_seam_if_any(mcts, seam_eval, max_lines=int(max_lines), score_unit=float(score_unit))
             rc_b = int(mcts.lib.cmcts_apply_evals_and_backup(mcts.handle, n_nt, v7_ptr))
             if rc_b != 0:
                 raise RuntimeError(f"cmcts_apply_evals_and_backup (floor) failed (rc={rc_b}, n_nt={n_nt})")
@@ -948,6 +1170,12 @@ def compute_chance_mcts_with_7head(
             dead_c = (c_term == 1) & (c_hit == 0)
             if np.any(dead_c):
                 q_child[dead_c] += np.float32(tp.DEAD_SPAWN_TIEBREAK)
+            if seam_eval is not None:
+                seam_c = np.flatnonzero((c_term == 1) & (c_hit == 1))
+                if seam_c.size > 0:
+                    q_child[seam_c] += _eval_seam_handoffs_dedup(
+                        seam_eval, c_rows[seam_c], c_piece[seam_c], c_lines[seam_c], int(max_lines), float(score_unit)
+                    )
             if nt_c.size > 0:
                 v7_c = _infer_all7_dedup(
                     env_lib, model, fe,
@@ -982,7 +1210,9 @@ def compute_chance_mcts_with_7head(
             ci = int(ci_np)
             if term1[ci] != 0:
                 v7_g[j].fill(0.0)
-                q_t = float(r1_teq[ci]) + (float(tp.DEAD_SPAWN_TIEBREAK) if hit1[ci] == 0 else 0.0)
+                q_t = float(r1_teq[ci]) + (
+                    float(tp.DEAD_SPAWN_TIEBREAK) if hit1[ci] == 0 else float(seam_payout_all[ci])
+                )
                 q_g[j] = np.float32(q_t)
             else:
                 q_alg = float(r1_teq[ci]) + float(np.dot(v7_g[j].astype(np.float64), probs_g.astype(np.float64)))

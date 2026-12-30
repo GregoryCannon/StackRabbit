@@ -617,6 +617,275 @@ def test_mcts_virtual_loss_batching() -> None:
             assert int(vis_m[st:en].sum()) == 80, f"game {g}: expected 80 visits, got {vis_m[st:en].sum()}"
 
 
+def test_mcts_seam_payout_root_and_interior() -> None:
+    """Verifies exact seam payout parity at root, interior leaves, and 7-head harvest floor."""
+    import tempfile
+
+    env_lib = tp.load_env_lib()
+    mcts_lib = cmcts.load_mcts_lib()
+    ds.bind_deep_search_lib(env_lib)
+    device = torch.device("cpu")
+    fe = tp.BoardFeatureExtractor().to(device)
+    score_unit = tp.score_unit_for_level(18)
+
+    with tempfile.TemporaryDirectory() as td:
+        # Build a tiny stationary L29 seam model and save it to disk for SeamPayoutEvaluator
+        torch.manual_seed(303)
+        seam_m = tp.build_tabula_rasa_model(
+            "rc_pico", max_lines=0, num_bins=32, start_level=29, fixed_level=True,
+            base_lines=0, value_mode="next_piece", stationary=True, hl_v_min=-1.5, hl_v_max=10.0,
+        )
+        with torch.no_grad():
+            seam_m.head.base_logits.weight.normal_(0.0, 0.25)
+            seam_m.head.base_logits.bias.fill_(-5.0)
+            seam_m.head.base_logits.bias[18:24] = 4.0  # Strongly positive ~5 Teq L29 payout
+            seam_m.head.delta_logits.weight.normal_(0.0, 0.10)
+        seam_path = Path(td) / "seam_l29.pt"
+        torch.save(
+            {
+                "model_size": "rc_pico",
+                "max_lines": 0,
+                "num_bins": 32,
+                "start_level": 29,
+                "fixed_level": True,
+                "base_lines": 0,
+                "value_mode": "next_piece",
+                "stationary": True,
+                "input_speed": "10hz",
+                "use_das_globals": False,
+                "v_min": -1.5,
+                "v_max": 10.0,
+                "ema_state_dict": seam_m.state_dict(),
+            },
+            seam_path,
+        )
+        seam_eval = tp.SeamPayoutEvaluator(seam_path, fe, device=device, max_batch=512, use_bf16=False)
+        seam_max_teq = seam_eval.seam_max_teq_in_units(score_unit)
+
+        torch.manual_seed(304)
+        model = tp.build_tabula_rasa_model(
+            "rc_pico", max_lines=230, num_bins=64, start_level=18, fixed_level=False,
+            base_lines=0, value_mode="next_piece", seam_max_teq=seam_max_teq,
+        ).to(device)
+        with torch.no_grad():
+            model.head.base_logits.weight.normal_(0.0, 0.25)
+            model.head.delta_logits.weight.normal_(0.0, 0.10)
+        model.eval()
+
+        # Game 0: line 229 (root moves hit line 230 -> root seam payouts)
+        # Game 1: line 228 (root single clears stay <230, interior ply-2 clears hit 230 -> interior seam payouts)
+        rows = np.zeros((2, tp.BOARD_ROWS), dtype=np.uint16)
+        rows[0, 19] = 0x3FE  # col 0 open for single/line clear to 230 with I piece
+        rows[1, 18:20] = 0x3FE  # 2 lines ready across 2 plies
+        lines = np.array([229, 228], dtype=np.int32)
+        levels = np.array([28, 28], dtype=np.int32)
+        pieces = np.array([6, 6], dtype=np.uint8)  # I-piece
+
+        cfg_2p = ds.DeepSearchConfig(name="2ply_k5", depth=2, k1=5, dedup=True, max_parents_chunk=64)
+        # Note: terminal root candidate (g=0, i=15) pays 9.4 Teq > non-terminal 1-ply 0.04 Teq, so
+        # `prior_temp=100.0` keeps softmax priors near-uniform; `compute_chance_mcts_with_7head`
+        # enforces exact 2-ply floor regardless of visit count.
+        cfg_m = cmcts.ChanceMctsConfig(
+            name="mcts_exact_2p", num_sims=35, k_root=5, c_puct=1e6, prior_temp=100.0,
+            backup_mode="max", dedup=True,
+        )
+        with tp.CppBatchEnv(
+            env_lib, 2, 230, 100, seed_frac=0.0, seed=1234, start_level=18, fixed_level=False, base_lines=0
+        ) as env:
+            env.reset_from_boards(1234, rows, lines, levels, pieces)
+            total = env.expand()
+            assert total > 0
+            q_2ply = ds.compute_deep_search_q_values(
+                env_lib, env, total, model, fe, cfg_2p,
+                max_lines=230, start_level=18, fixed_level=False, score_unit=score_unit,
+                device=device, max_batch=512, use_bf16=False, value_mode="next_piece",
+                seam_eval=seam_eval,
+            )
+            with cmcts.CppBatchMcts(
+                mcts_lib, 2, 230, 18, False, 0, score_unit, float(model.head.v_max), cfg_m,
+                seam_enabled=True,
+            ) as mctx:
+                q_mcts = cmcts.compute_chance_mcts_q_values(
+                    env_lib, mctx, env, total, model, fe,
+                    max_lines=230, score_unit=score_unit, device=device, max_batch=512,
+                    use_bf16=False, seam_eval=seam_eval,
+                )
+                sp_buf = np.zeros(total, dtype=np.float32)
+                q1_h, qm_h, recs, _ = cmcts.compute_chance_mcts_with_7head(
+                    env_lib, mctx, env, total, model, fe,
+                    k_keep=5, max_lines=230, score_unit=score_unit, device=device, max_batch=512,
+                    use_bf16=False, seam_eval=seam_eval, seam_payout_out=sp_buf,
+                )
+            mask = q_2ply > -1e8
+            assert np.array_equal(mask, q_mcts > -1e8)
+            assert np.array_equal(mask, qm_h > -1e8)
+            # Confirm seam payouts actually fired (strictly > 0 on cap-crossing root moves)
+            assert float(sp_buf.max()) > 0.1, f"Expected non-zero root seam payout, got max={sp_buf.max()}"
+            # Confirm exact 2-ply seam parity on interior game 1 (and all moves of both games via 7-head floor!)
+            # Note: game 0's terminal hitCap==1 root move absorbs visits from non-terminal moves in raw q_mcts
+            # only if sims are scarce; 7-head floor guarantees exact parity on ALL candidates of BOTH games.
+            g1_mask = np.zeros_like(mask)
+            g1_st, g1_en = int(env.offsets[1]), int(env.offsets[2])
+            g1_mask[g1_st:g1_en] = mask[g1_st:g1_en]
+            max_err_g1 = float(np.max(np.abs(q_2ply[g1_mask] - q_mcts[g1_mask])))
+            assert max_err_g1 < 1e-4, f"MCTS interior seam vs 2ply seam mismatch: {max_err_g1:.3e}"
+            max_err_h = float(np.max(np.abs(q_2ply[mask] - qm_h[mask])))
+            assert max_err_h < 1e-4, f"MCTS 7-head seam vs 2ply seam mismatch: {max_err_h:.3e}"
+            assert np.all(np.isfinite(q1_h)) and len(recs) == 2
+            # Also verify root hitCap==1 move in raw q_mcts equals exact 2ply_k5 with seam
+            seam_root_idx = np.flatnonzero(mask & (env.terminal[:total] == 1) & (env.hit_line_cap[:total] == 1))
+            assert seam_root_idx.size > 0
+            assert float(np.max(np.abs(q_2ply[seam_root_idx] - q_mcts[seam_root_idx]))) < 1e-5
+
+            # Confirm mismatched seam_enabled vs seam_eval fails fast in both directions
+            for flag, se_arg in ((False, seam_eval), (True, None)):
+                try:
+                    with cmcts.CppBatchMcts(
+                        mcts_lib, 2, 230, 18, False, 0, score_unit, float(model.head.v_max), cfg_m,
+                        seam_enabled=flag,
+                    ) as bad_ctx:
+                        cmcts.compute_chance_mcts_q_values(
+                            env_lib, bad_ctx, env, total, model, fe,
+                            max_lines=230, score_unit=score_unit, device=device, max_batch=512,
+                            seam_eval=se_arg,
+                        )
+                except ValueError:
+                    pass
+                else:
+                    raise AssertionError(f"Expected ValueError for seam_enabled={flag} with seam_eval={se_arg is not None}")
+
+            # Verify virtual-loss batching with seam_eval matches non-empty finite values
+            cfg_vl = cmcts.ChanceMctsConfig(
+                name="mcts_vl_seam", num_sims=32, k_root=5, c_puct=1.0, prior_temp=0.25,
+                backup_mode="max", dedup=True, virtual_batch_size=8,
+            )
+            with cmcts.CppBatchMcts(
+                mcts_lib, 2, 230, 18, False, 0, score_unit, float(model.head.v_max), cfg_vl,
+                seam_enabled=True,
+            ) as vl_ctx:
+                q_vl = cmcts.compute_chance_mcts_q_values(
+                    env_lib, vl_ctx, env, total, model, fe,
+                    max_lines=230, score_unit=score_unit, device=device, max_batch=512,
+                    seam_eval=seam_eval,
+                )
+                assert float(q_vl[seam_root_idx].max()) > 0.1
+
+            # Verify Step 5 outside_extra_nt with seam_eval and extra_rand_prob=1.0
+            rng_ext = np.random.default_rng(42)
+            with cmcts.CppBatchMcts(
+                mcts_lib, 2, 230, 18, False, 0, score_unit, float(model.head.v_max), cfg_m,
+                seam_enabled=True,
+            ) as ext_ctx:
+                _, q_ext, recs_ext, f_ext = cmcts.compute_chance_mcts_with_7head(
+                    env_lib, ext_ctx, env, total, model, fe,
+                    k_keep=5, max_lines=230, score_unit=score_unit, device=device, max_batch=512,
+                    use_bf16=False, extra_rand_prob=1.0, rng=rng_ext, seam_eval=seam_eval,
+                )
+                assert f_ext["outside_extra"] > 0
+                assert len(recs_ext) == 2 and np.all(np.isfinite(q_ext[q_ext > -1e8]))
+
+        # Direct C API fail-fast: cmcts_set_root_seam rejects negative value without mutating game 0
+        import ctypes as _ct
+        with tp.CppBatchEnv(
+            env_lib, 2, 230, 100, seed_frac=0.0, seed=1234, start_level=18, fixed_level=False, base_lines=0
+        ) as env_c:
+            env_c.reset_from_boards(1234, rows, lines, levels, pieces)
+            tot_c = env_c.expand()
+            with cmcts.CppBatchMcts(
+                mcts_lib, 2, 230, 18, False, 0, score_unit, float(model.head.v_max), cfg_m,
+                seam_enabled=True,
+            ) as c_ctx:
+                v7_z = np.zeros((tot_c, tp.NUM_PIECES), dtype=np.float32)
+                sel = np.arange(tot_c, dtype=np.int32)
+                assert int(mcts_lib.cmcts_reset_roots(
+                    c_ctx.handle,
+                    env_c.offsets.ctypes.data_as(_ct.POINTER(_ct.c_int32)),
+                    sel.ctypes.data_as(_ct.POINTER(_ct.c_int32)),
+                    env_c.rows[:tot_c].ctypes.data_as(_ct.POINTER(_ct.c_uint16)),
+                    env_c.piece[:tot_c].ctypes.data_as(_ct.POINTER(_ct.c_uint8)),
+                    env_c.lines[:tot_c].ctypes.data_as(_ct.POINTER(_ct.c_int32)),
+                    env_c.level[:tot_c].ctypes.data_as(_ct.POINTER(_ct.c_int32)),
+                    env_c.reward[:tot_c].ctypes.data_as(_ct.POINTER(_ct.c_float)),
+                    env_c.terminal[:tot_c].ctypes.data_as(_ct.POINTER(_ct.c_uint8)),
+                    env_c.hit_line_cap[:tot_c].ctypes.data_as(_ct.POINTER(_ct.c_uint8)),
+                    v7_z.ctypes.data_as(_ct.POINTER(_ct.c_float)),
+                )) == 0
+                bad_seam = np.full(tot_c, -1.0, dtype=np.float32)
+                assert int(mcts_lib.cmcts_set_root_seam(
+                    c_ctx.handle, tot_c, bad_seam.ctypes.data_as(_ct.POINTER(_ct.c_float))
+                )) == -1
+                # Confirm apply_evals fails fast when seamEnabled and pendingSeam is non-empty
+                p_leaves = _ct.c_int32(0)
+                n_se = 0
+                for _ in range(40):
+                    n_nt = int(mcts_lib.cmcts_select_and_expand_batch(
+                        c_ctx.handle, c_ctx.max_out,
+                        c_ctx.buf_rows.ctypes.data_as(_ct.POINTER(_ct.c_uint16)),
+                        c_ctx.buf_lines.ctypes.data_as(_ct.POINTER(_ct.c_int32)),
+                        c_ctx.buf_level.ctypes.data_as(_ct.POINTER(_ct.c_int32)),
+                        _ct.byref(p_leaves),
+                    ))
+                    assert n_nt >= 0
+                    n_se = int(mcts_lib.cmcts_get_pending_seam(
+                        c_ctx.handle, 0,
+                        _ct.POINTER(_ct.c_uint16)(), _ct.POINTER(_ct.c_uint8)(),
+                        _ct.POINTER(_ct.c_int32)(), _ct.POINTER(_ct.c_int32)(),
+                    ))
+                    if n_se > 0:
+                        dummy_v = np.zeros((max(1, n_nt), tp.NUM_PIECES), dtype=np.float32)
+                        assert int(mcts_lib.cmcts_apply_evals_and_backup(
+                            c_ctx.handle, n_nt, dummy_v.ctypes.data_as(_ct.POINTER(_ct.c_float))
+                        )) == -1
+                        break
+                    if p_leaves.value > 0:
+                        dummy_v = np.zeros((max(1, n_nt), tp.NUM_PIECES), dtype=np.float32)
+                        assert int(mcts_lib.cmcts_apply_evals_and_backup(
+                            c_ctx.handle, n_nt, dummy_v.ctypes.data_as(_ct.POINTER(_ct.c_float))
+                        )) == 0
+                assert n_se > 0, "Expected interior pendingSeam node to trigger fail-fast test"
+
+        # Verify harvest_unified_230l end-to-end with seam_eval + start_pool_frac=1.0 AND merge with 0.0
+        import harvest_2ply_7head as h2
+        import harvest_unified_230l as hu
+        pool_rows = np.repeat(rows[1:2], 4, axis=0)
+        pool_lines = np.full(4, 228, dtype=np.int32)
+        pool_prev = np.full(4, 6, dtype=np.uint8)
+        h_pool_d, h_pool_m = hu.harvest_unified_230l(
+            env_lib, model, None, fe,
+            clean_games=4, danger_games=2, batch_games=4, k1=5, max_pieces=200,
+            num_bins=64, seed=999, device=device, max_batch=512, use_bf16=False,
+            max_parents_chunk=64, search_mode="mcts", mcts_sims=12, mcts_k_root=5,
+            danger_burst_styles="3style", seam_eval=seam_eval,
+            start_pool_data=(pool_rows, pool_lines, pool_prev),
+            start_pool_frac=1.0, start_pool_npz="synthetic_pool.npz",
+        )
+        h_emp_d, h_emp_m = hu.harvest_unified_230l(
+            env_lib, model, None, fe,
+            clean_games=2, danger_games=0, batch_games=2, k1=5, max_pieces=200,
+            num_bins=64, seed=1999, device=device, max_batch=512, use_bf16=False,
+            max_parents_chunk=64, search_mode="mcts", mcts_sims=8, mcts_k_root=5,
+            danger_burst_styles="3style", seam_eval=seam_eval,
+        )
+        assert Path(h_pool_m["seam_ckpt"]).resolve() == seam_path.resolve()
+        assert abs(float(h_pool_m["seam_max_teq"]) - seam_max_teq) < 1e-4
+        assert h_pool_m["start_pool_frac"] == 1.0 and h_pool_m["start_pool_size"] == 4
+        assert h_pool_m["seam_dtype"] == "fp32"
+        assert int(h_pool_d["d_hit_cap"].sum()) > 0
+        assert float(h_pool_d["d_seam_payout"].max()) > 0.1
+        assert np.all(np.isfinite(h_pool_d["d_q2"])) and np.all(np.isfinite(h_pool_d["b_mc_target"]))
+        # Merge mixed start_pool_frac (1.0 + 0.0) MCTS seam shards with mcts_sims matched
+        h_emp_m["mcts_sims"] = h_pool_m["mcts_sims"]
+        p_pool = Path(td) / "pool_shard.npz"
+        p_emp = Path(td) / "emp_shard.npz"
+        p_mrg = Path(td) / "merged.npz"
+        h2.save_harvest_atomic(p_pool, h_pool_d, h_pool_m)
+        h2.save_harvest_atomic(p_emp, h_emp_d, h_emp_m)
+        m_meta = h2.merge_harvest_files([p_emp, p_pool], p_mrg, overwrite=True)
+        assert m_meta["total_boards"] == h_emp_m["total_boards"] + h_pool_m["total_boards"]
+        assert m_meta["source_shards_summary"][1]["start_pool_frac"] == 1.0
+        assert m_meta["source_shards_summary"][1]["start_pool_npz"] == "synthetic_pool.npz"
+
+
 def main() -> None:
     test_crn_d1_r1_exact_2ply_equivalence()
     print("[PASS] test_crn_d1_r1_exact_2ply_equivalence")
@@ -632,6 +901,8 @@ def main() -> None:
     print("[PASS] test_mcts_virtual_loss_batching")
     test_uniform_expectimax_3ply_dedup_parity()
     print("[PASS] test_uniform_expectimax_3ply_dedup_parity")
+    test_mcts_seam_payout_root_and_interior()
+    print("[PASS] test_mcts_seam_payout_root_and_interior")
     print("ALL PHASE 3 DEEP SEARCH TESTS PASSED")
 
 

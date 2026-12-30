@@ -60,7 +60,8 @@ struct ChanceNode {
   int32_t lines = 0;
   int32_t level = 18;
   float immTeq = 0.0F;
-  float vChance = 0.0F; // Exact sum_q P_NES(q | prevPiece) * vPiece[q] (or 0/tiebreak if terminal)
+  float seamTeq = 0.0F; // Non-zero only for terminal cap-crossing (hitCap != 0) nodes when seam mode is enabled
+  float vChance = 0.0F; // Exact sum_q P_NES(q | prevPiece) * vPiece[q] (or seamTeq/tiebreak if terminal)
   float vPiece[das::NUM_PIECES] = {};
   int32_t nPiece[das::NUM_PIECES] = {};
   int32_t childDec[das::NUM_PIECES] = {-1, -1, -1, -1, -1, -1, -1};
@@ -75,7 +76,7 @@ struct ChanceNode {
 
   void recomputeChanceValue() noexcept {
     if (terminal != 0U) {
-      vChance = (hitCap != 0U) ? 0.0F : kDeadSpawnTiebreak;
+      vChance = (hitCap != 0U) ? seamTeq : kDeadSpawnTiebreak;
       return;
     }
     double acc = 0.0;
@@ -113,6 +114,11 @@ struct FloorSlot {
   int32_t gameIdx = -1;
   int32_t chanceId = -1;
   int32_t piece = -1;
+};
+
+struct SeamNodeRef {
+  int32_t gameIdx = -1;
+  int32_t chanceId = -1;
 };
 
 static constexpr int32_t kPendingDecId = -2;
@@ -167,8 +173,10 @@ struct BatchMcts {
   float cPuct = 1.25F;
   float priorTemp = 0.25F;
   int backupMode = 0; // 0 = MAX, 1 = MEAN
+  bool seamEnabled = false;
   std::vector<GameTree> trees;
   std::vector<PendingLeaf> pending;
+  std::vector<SeamNodeRef> pendingSeam;
   std::vector<VirtualPath> virtualPaths;
   std::vector<PendingTerminal> pendingTerminals;
   std::vector<FloorSlot> floorQueue;
@@ -180,6 +188,7 @@ struct BatchMcts {
         baseLines(baseL), scoreUnit(sUnit), vMax(vM), cPuct(cp), priorTemp(tP), backupMode(bMode),
         trees(static_cast<size_t>(nGames)) {
     pending.reserve(static_cast<size_t>(nGames));
+    pendingSeam.reserve(static_cast<size_t>(nGames));
   }
 
   void computeSoftmaxPriors(GameTree &gt, int32_t decId) const noexcept {
@@ -409,6 +418,7 @@ struct BatchMcts {
     newD.numActions = nChild;
     newD.totalVisits = 0;
 
+    const size_t prevSeamSize = pendingSeam.size();
     gt.actionChance.resize(static_cast<size_t>(firstAct + nChild));
     gt.actionPrior.resize(static_cast<size_t>(firstAct + nChild), 0.0F);
     gt.actionVisits.resize(static_cast<size_t>(firstAct + nChild), 0);
@@ -437,6 +447,7 @@ struct BatchMcts {
       cn.level = childLevel;
       cn.prevPiece = static_cast<uint8_t>(selPiece);
       cn.immTeq = reward * invScoreUnit;
+      cn.seamTeq = 0.0F;
       cn.terminal = term;
       cn.hitCap = hitCap;
       cn.aliveMask = aliveMask;
@@ -447,6 +458,7 @@ struct BatchMcts {
       if (term == 0U) {
         if (totalNtBoards >= maxOutBoards || outRows == nullptr || outLines == nullptr
             || outLevel == nullptr) {
+          pendingSeam.resize(prevSeamSize);
           return false;
         }
         std::memcpy(outRows + static_cast<size_t>(totalNtBoards) * das::BOARD_ROWS, cn.rows,
@@ -455,6 +467,9 @@ struct BatchMcts {
         outLevel[totalNtBoards] = childLevel;
         totalNtBoards += 1;
       } else {
+        if (hitCap != 0U && seamEnabled) {
+          pendingSeam.push_back(SeamNodeRef{gameIdx, firstCh + j});
+        }
         cn.recomputeChanceValue();
         gt.actionQ[static_cast<size_t>(firstAct + j)] = cn.qValue();
       }
@@ -491,6 +506,168 @@ void cmcts_destroy(void *handle) noexcept {
   delete static_cast<cmcts::BatchMcts *>(handle);
 }
 
+// Enables/disables seam-payout tracking on terminal cap-crossing (`hitCap != 0`) children.
+// When enabled, callers must supply root payouts via `cmcts_set_root_seam` and drain any pending
+// interior seam nodes via `cmcts_get_pending_seam` + `cmcts_apply_seam_payouts` before backup.
+int cmcts_set_seam_enabled(void *handle, int enabled) noexcept {
+  if (handle == nullptr || (enabled != 0 && enabled != 1)) {
+    return -1;
+  }
+  auto *m = static_cast<cmcts::BatchMcts *>(handle);
+  if (!m->pending.empty() || !m->pendingSeam.empty() || !m->virtualPaths.empty()
+      || !m->pendingTerminals.empty() || m->floorHead < m->floorQueue.size()) {
+    return -1;
+  }
+  m->seamEnabled = (enabled != 0);
+  return 0;
+}
+
+// Sets continuation seam payouts (in caller Teq) on active root candidates with terminal && hitCap,
+// updating root Q-values, root decision value, and softmax PUCT priors.
+int cmcts_set_root_seam(void *handle, int total_full_cands, const float *seam_full) noexcept {
+  if (handle == nullptr || total_full_cands < 0
+      || (total_full_cands > 0 && seam_full == nullptr)) {
+    return -1;
+  }
+  try {
+    auto *m = static_cast<cmcts::BatchMcts *>(handle);
+    if (!m->seamEnabled || !m->pending.empty() || !m->pendingSeam.empty()
+        || !m->virtualPaths.empty() || !m->pendingTerminals.empty()
+        || m->floorHead < m->floorQueue.size()) {
+      return -1;
+    }
+    // Pre-validate all active root candidates before mutating any game tree.
+    for (int g = 0; g < m->numGames; ++g) {
+      const auto &gt = m->trees[static_cast<size_t>(g)];
+      if (!gt.active || gt.rootDecId < 0) {
+        continue;
+      }
+      const auto &rootD = gt.decisions[static_cast<size_t>(gt.rootDecId)];
+      for (int a = 0; a < rootD.numActions; ++a) {
+        const int origIdx = gt.rootOrigCandIdx[static_cast<size_t>(a)];
+        if (origIdx < 0 || origIdx >= total_full_cands) {
+          return -1;
+        }
+        const int32_t cId = gt.actionChance[static_cast<size_t>(rootD.firstAction + a)];
+        const auto &cn = gt.chances[static_cast<size_t>(cId)];
+        if (cn.terminal != 0U && cn.hitCap != 0U) {
+          const float sv = seam_full[origIdx];
+          if (!std::isfinite(sv) || sv < 0.0F) {
+            return -1;
+          }
+        }
+      }
+    }
+    for (int g = 0; g < m->numGames; ++g) {
+      auto &gt = m->trees[static_cast<size_t>(g)];
+      if (!gt.active || gt.rootDecId < 0) {
+        continue;
+      }
+      auto &rootD = gt.decisions[static_cast<size_t>(gt.rootDecId)];
+      if (rootD.numActions <= 0) {
+        continue;
+      }
+      float bestRootQ = -std::numeric_limits<float>::infinity();
+      bool updatedAny = false;
+      for (int a = 0; a < rootD.numActions; ++a) {
+        const int origIdx = gt.rootOrigCandIdx[static_cast<size_t>(a)];
+        const int32_t cId = gt.actionChance[static_cast<size_t>(rootD.firstAction + a)];
+        auto &cn = gt.chances[static_cast<size_t>(cId)];
+        if (cn.terminal != 0U && cn.hitCap != 0U) {
+          cn.seamTeq = seam_full[origIdx];
+          cn.recomputeChanceValue();
+          gt.actionQ[static_cast<size_t>(rootD.firstAction + a)] = cn.qValue();
+          updatedAny = true;
+        }
+        bestRootQ = std::max(bestRootQ, gt.actionQ[static_cast<size_t>(rootD.firstAction + a)]);
+      }
+      if (updatedAny) {
+        rootD.value = std::max(0.0F, bestRootQ);
+        m->computeSoftmaxPriors(gt, gt.rootDecId);
+      }
+    }
+    return 0;
+  } catch (...) {
+    return -1;
+  }
+}
+
+// Queries or copies pending cap-crossing (`hitCap != 0`) interior ChanceNodes awaiting seam payouts.
+// When `max_out == 0`, returns the count without touching output pointers.
+int cmcts_get_pending_seam(void *handle, int max_out, uint16_t *out_rows, uint8_t *out_prev_piece,
+                           int32_t *out_lines, int32_t *out_level) noexcept {
+  if (handle == nullptr || max_out < 0) {
+    return -1;
+  }
+  try {
+    auto *m = static_cast<cmcts::BatchMcts *>(handle);
+    if (m->pendingSeam.size() > static_cast<size_t>(std::numeric_limits<int>::max())) {
+      return -1;
+    }
+    const int nSeam = static_cast<int>(m->pendingSeam.size());
+    if (max_out == 0) {
+      return nSeam;
+    }
+    if (nSeam > max_out) {
+      return -1;
+    }
+    if (nSeam > 0
+        && (out_rows == nullptr || out_prev_piece == nullptr || out_lines == nullptr)) {
+      return -1;
+    }
+    for (int i = 0; i < nSeam; ++i) {
+      const auto &ref = m->pendingSeam[static_cast<size_t>(i)];
+      const auto &cn = m->trees[static_cast<size_t>(ref.gameIdx)].chances[static_cast<size_t>(ref.chanceId)];
+      std::memcpy(out_rows + static_cast<size_t>(i) * das::BOARD_ROWS, cn.rows,
+                  das::BOARD_ROWS * sizeof(uint16_t));
+      out_prev_piece[i] = cn.prevPiece;
+      out_lines[i] = cn.lines;
+      if (out_level != nullptr) {
+        out_level[i] = cn.level;
+      }
+    }
+    return nSeam;
+  } catch (...) {
+    return -1;
+  }
+}
+
+// Applies continuation seam payouts (in caller Teq) to all pending interior cap-crossing nodes
+// and clears `pendingSeam`. Must be called before `cmcts_apply_evals_and_backup` when seam mode is enabled.
+int cmcts_apply_seam_payouts(void *handle, int num_seam, const float *seam_vals) noexcept {
+  if (handle == nullptr || num_seam < 0 || (num_seam > 0 && seam_vals == nullptr)) {
+    return -1;
+  }
+  try {
+    auto *m = static_cast<cmcts::BatchMcts *>(handle);
+    if (!m->seamEnabled) {
+      return -1;
+    }
+    if (static_cast<size_t>(num_seam) != m->pendingSeam.size()) {
+      return -1;
+    }
+    for (int i = 0; i < num_seam; ++i) {
+      const float sv = seam_vals[i];
+      if (!std::isfinite(sv) || sv < 0.0F) {
+        return -1;
+      }
+    }
+    for (int i = 0; i < num_seam; ++i) {
+      const auto &ref = m->pendingSeam[static_cast<size_t>(i)];
+      auto &gt = m->trees[static_cast<size_t>(ref.gameIdx)];
+      auto &cn = gt.chances[static_cast<size_t>(ref.chanceId)];
+      cn.seamTeq = seam_vals[i];
+      cn.recomputeChanceValue();
+      const auto &dec = gt.decisions[static_cast<size_t>(cn.parentDec)];
+      gt.actionQ[static_cast<size_t>(dec.firstAction + cn.parentActIdx)] = cn.qValue();
+    }
+    m->pendingSeam.clear();
+    return 0;
+  } catch (...) {
+    return -1;
+  }
+}
+
 // Resets all game trees for a new move and initializes root DecisionNodes + ply-1 ChanceNodes
 // using exact 7-head NN evaluations `v7_all` (shape [total_cands, 7], ignored for terminal cands).
 // `root_orig_idx` maps each selected root candidate i in 0..total_cands-1 to caller candidate index.
@@ -504,6 +681,7 @@ int cmcts_reset_roots(void *handle, const int32_t *game_offsets, const int32_t *
   try {
     auto *m = static_cast<cmcts::BatchMcts *>(handle);
     m->pending.clear();
+    m->pendingSeam.clear();
     m->virtualPaths.clear();
     m->pendingTerminals.clear();
     m->floorQueue.clear();
@@ -564,6 +742,7 @@ int cmcts_reset_roots(void *handle, const int32_t *game_offsets, const int32_t *
           return -1;
         }
         cn.immTeq = reward_raw[ci] * invScoreUnit;
+        cn.seamTeq = 0.0F;
         cn.terminal = terminal[ci];
         cn.hitCap = hit_cap[ci];
         cn.parentDec = 0;
@@ -620,8 +799,8 @@ int cmcts_select_and_expand_batch(void *handle, int max_out_boards, uint16_t *ou
   }
   try {
     auto *m = static_cast<cmcts::BatchMcts *>(handle);
-    if (!m->pending.empty() || !m->virtualPaths.empty() || !m->pendingTerminals.empty()
-        || m->floorHead < m->floorQueue.size()) {
+    if (!m->pending.empty() || !m->pendingSeam.empty() || !m->virtualPaths.empty()
+        || !m->pendingTerminals.empty() || m->floorHead < m->floorQueue.size()) {
       return -1; // Must complete pending evals and any queued floor pass before searching
     }
 
@@ -700,6 +879,7 @@ int cmcts_select_and_expand_batch(void *handle, int max_out_boards, uint16_t *ou
                                        max_out_boards, out_rows, out_lines, out_level,
                                        totalNtBoards)) {
         m->pending.clear();
+        m->pendingSeam.clear();
         return -1;
       }
     }
@@ -729,8 +909,8 @@ int cmcts_select_and_expand_vloss_batch(void *handle, int leaves_per_game, int m
   }
   try {
     auto *m = static_cast<cmcts::BatchMcts *>(handle);
-    if (!m->pending.empty() || !m->virtualPaths.empty() || !m->pendingTerminals.empty()
-        || m->floorHead < m->floorQueue.size()) {
+    if (!m->pending.empty() || !m->pendingSeam.empty() || !m->virtualPaths.empty()
+        || !m->pendingTerminals.empty() || m->floorHead < m->floorQueue.size()) {
       return -1;
     }
 
@@ -832,6 +1012,7 @@ int cmcts_select_and_expand_vloss_batch(void *handle, int leaves_per_game, int m
           }
           m->undoAllVirtualVisits();
           m->pending.clear();
+          m->pendingSeam.clear();
           m->pendingTerminals.clear();
           return -1;
         }
@@ -845,6 +1026,7 @@ int cmcts_select_and_expand_vloss_batch(void *handle, int leaves_per_game, int m
           }
           m->undoAllVirtualVisits();
           m->pending.clear();
+          m->pendingSeam.clear();
           m->pendingTerminals.clear();
           return -1;
         }
@@ -872,6 +1054,9 @@ int cmcts_apply_evals_and_backup(void *handle, int num_nt_boards, const float *v
   }
   try {
     auto *m = static_cast<cmcts::BatchMcts *>(handle);
+    if (m->seamEnabled && !m->pendingSeam.empty()) {
+      return -1; // Fail-fast: caller must supply seam payouts via cmcts_apply_seam_payouts first
+    }
     m->undoAllVirtualVisits();
     int cursor = 0;
 
@@ -946,7 +1131,7 @@ int cmcts_get_root_q(void *handle, int total_full_cands, float *out_q_full,
   }
   try {
     auto *m = static_cast<cmcts::BatchMcts *>(handle);
-    if (!m->pending.empty()) {
+    if (!m->pending.empty() || !m->pendingSeam.empty()) {
       return -1;
     }
     for (int g = 0; g < m->numGames; ++g) {
@@ -983,7 +1168,7 @@ int cmcts_get_root_v7(void *handle, int total_full_cands, float *out_v7_full,
   }
   try {
     auto *m = static_cast<cmcts::BatchMcts *>(handle);
-    if (!m->pending.empty()) {
+    if (!m->pending.empty() || !m->pendingSeam.empty()) {
       return -1;
     }
     for (int g = 0; g < m->numGames; ++g) {
@@ -1030,7 +1215,7 @@ int cmcts_queue_floor_slots(void *handle, int total_full_cands, const uint8_t *c
   }
   try {
     auto *m = static_cast<cmcts::BatchMcts *>(handle);
-    if (!m->pending.empty()) {
+    if (!m->pending.empty() || !m->pendingSeam.empty()) {
       return -1;
     }
     m->floorQueue.clear();
@@ -1090,7 +1275,7 @@ int cmcts_expand_floor_chunk(void *handle, int max_out_boards, uint16_t *out_row
   }
   try {
     auto *m = static_cast<cmcts::BatchMcts *>(handle);
-    if (!m->pending.empty()) {
+    if (!m->pending.empty() || !m->pendingSeam.empty()) {
       return -1;
     }
     das::PlacementList pl;
@@ -1102,6 +1287,7 @@ int cmcts_expand_floor_chunk(void *handle, int max_out_boards, uint16_t *out_row
       if (fs.gameIdx < 0 || fs.gameIdx >= m->numGames || fs.piece < 0
           || fs.piece >= das::NUM_PIECES) {
         m->pending.clear();
+        m->pendingSeam.clear();
         m->floorQueue.clear();
         m->floorHead = 0;
         return -1;
@@ -1110,6 +1296,7 @@ int cmcts_expand_floor_chunk(void *handle, int max_out_boards, uint16_t *out_row
       if (!gt.active || fs.chanceId < 0
           || static_cast<size_t>(fs.chanceId) >= gt.chances.size()) {
         m->pending.clear();
+        m->pendingSeam.clear();
         m->floorQueue.clear();
         m->floorHead = 0;
         return -1;
@@ -1134,6 +1321,7 @@ int cmcts_expand_floor_chunk(void *handle, int max_out_boards, uint16_t *out_row
       }
       if (pl.count > max_out_boards) {
         m->pending.clear();
+        m->pendingSeam.clear();
         m->floorQueue.clear();
         m->floorHead = 0;
         return -1;
@@ -1145,6 +1333,7 @@ int cmcts_expand_floor_chunk(void *handle, int max_out_boards, uint16_t *out_row
                                        max_out_boards, out_rows, out_lines, out_level,
                                        totalNtBoards)) {
         m->pending.clear();
+        m->pendingSeam.clear();
         m->floorQueue.clear();
         m->floorHead = 0;
         return -1;
