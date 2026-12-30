@@ -882,7 +882,7 @@ class ArmRunner:
                         else:
                             p_dead = self.env.piece[pick_d]
                         # Route synthetic rejected-candidate 0.0 labels to `main` so they do not
-                        # crowd out real H>=12 recovery transitions in `danger` or endgame
+                        # crowd out burst/start-pool recovery trajectories in `danger` or endgame
                         # transitions (lines >= max_lines - ENDGAME_BAND_LINES) in `endgame`.
                         dead_dst = (
                             self.replay.main
@@ -934,6 +934,7 @@ class ArmRunner:
                         topped,
                         next_piece_last=next_p_last,
                         das=self.ep_das[g, :t_len].copy() if (self.use_das and self.ep_das is not None) else None,
+                        from_start_pool=bool(self.env.summaries[i].wasSeeded) and (self.start_pool_frac > 0.0),
                     )
                 self.ep_len[g] = 0
                 self.burst_tracker.reset_slot(g)
@@ -1817,7 +1818,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--replay-endgame-frac", type=float, default=0.0,
                    help=f"Optional endgame band (last {ENDGAME_BAND_LINES} lines before cap) sampling fraction in band-stratified replay (0=off)")
     p.add_argument("--replay-danger-frac", type=float, default=0.0,
-                   help="Optional danger band (target==0 or H>=12 outside endgame) sampling fraction in band-stratified replay (0=off)")
+                   help="Optional OOD/danger band (organic bursts from burst start onward + --start-pool-npz resets, outside endgame) sampling fraction (0=off)")
     p.add_argument("--min-replay", type=int, default=4096)
     p.add_argument("--batch-size", type=int, default=512)
     p.add_argument("--replay-ratio", type=float, default=2.0)
@@ -2049,6 +2050,14 @@ def validate_multi_args(args: argparse.Namespace) -> tuple[list[tuple[str, int]]
     if dgr_f > 0.0 and int(round(args.batch_size * dgr_f)) == 0:
         raise ValueError(
             f"--replay-danger-frac={dgr_f} rounds to 0 samples at --batch-size={args.batch_size}"
+        )
+    if dgr_f > 0.0 and float(args.burst_game_frac) <= 0.0 and float(args.start_pool_frac) <= 0.0:
+        raise ValueError(
+            "--replay-danger-frac > 0 requires --burst-game-frac > 0 or --start-pool-frac > 0"
+        )
+    if dgr_f > 0.0 and float(args.start_pool_frac) >= 1.0:
+        raise ValueError(
+            "--replay-danger-frac > 0 requires --start-pool-frac < 1.0 so real non-pool transitions populate `main`"
         )
     if args.weight_decay < 0.0 or args.grad_clip < 0.0:
         raise ValueError(f"--weight-decay and --grad-clip must be >= 0, got {args.weight_decay}, {args.grad_clip}")

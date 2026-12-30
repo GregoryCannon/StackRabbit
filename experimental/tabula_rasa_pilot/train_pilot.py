@@ -2417,15 +2417,16 @@ class ReplayBuffer:
 
 
 class BandStratifiedReplayBuffer:
-    """Three-ring replay buffer enforcing fixed endgame and danger sampling quotas.
+    """Three-ring replay buffer enforcing fixed endgame and OOD/danger sampling quotas.
 
     Only bands with `frac > 0.0` receive transitions (disabled bands fall back to `main`).
     Routing precedence:
       1. `lines >= endgame_min_line` (when `endgame_frac > 0`) -> `endgame` (includes endgame topouts)
-      2. `target == 0.0` or `max_h >= danger_min_height` (when `danger_frac > 0`) -> `danger`
+      2. `is_danger` mask from caller (when `danger_frac > 0`: organic-burst transitions from burst
+         start onward and `--start-pool-npz` reset episodes) -> `danger`
       3. everything else -> `main`
-    During warmup, if an active band has fewer than its quota (`size < target_cnt`), its draw is
-    capped at `size` and the remainder is drawn from `main` (preventing heavy duplicate spam).
+    During warmup, any ring with fewer than its quota (including `main`) is capped at its current
+    size and the shortfall spills into active rings with slack.
     """
 
     def __init__(
@@ -2438,14 +2439,11 @@ class BandStratifiedReplayBuffer:
         danger_frac: float,
         *,
         store_das: bool = False,
-        danger_min_height: int = 12,
     ) -> None:
         if main_capacity <= 0 or endgame_capacity <= 0 or danger_capacity <= 0:
             raise ValueError("BandStratifiedReplayBuffer capacities must all be > 0")
         if endgame_min_line < 0:
             raise ValueError(f"endgame_min_line must be >= 0, got {endgame_min_line}")
-        if not (1 <= danger_min_height <= BOARD_ROWS):
-            raise ValueError(f"danger_min_height must be in [1, {BOARD_ROWS}], got {danger_min_height}")
         if not (math.isfinite(endgame_frac) and math.isfinite(danger_frac)):
             raise ValueError("Band fractions must be finite")
         if endgame_frac < 0.0 or danger_frac < 0.0 or (endgame_frac + danger_frac) >= 1.0:
@@ -2454,11 +2452,8 @@ class BandStratifiedReplayBuffer:
             )
         self.store_das = bool(store_das)
         self.endgame_min_line = int(endgame_min_line)
-        self.danger_min_height = int(danger_min_height)
         self.endgame_frac = float(endgame_frac)
         self.danger_frac = float(danger_frac)
-        # Row index 0 is H=20; rows [0, danger_row_cut) correspond to H >= danger_min_height.
-        self._danger_row_cut = BOARD_ROWS - self.danger_min_height + 1
         self.main = ReplayBuffer(main_capacity, store_das=self.store_das)
         self.endgame = ReplayBuffer(endgame_capacity, store_das=self.store_das)
         self.danger = ReplayBuffer(danger_capacity, store_das=self.store_das)
@@ -2491,6 +2486,7 @@ class BandStratifiedReplayBuffer:
         level: np.ndarray,
         target: np.ndarray,
         das: np.ndarray | None = None,
+        is_danger: np.ndarray | None = None,
     ) -> None:
         if self.store_das and das is None:
             raise ValueError("BandStratifiedReplayBuffer(store_das=True) requires das array in add_batch")
@@ -2501,7 +2497,7 @@ class BandStratifiedReplayBuffer:
         n = int(target.shape[0])
         if n == 0:
             return
-        # Validate shapes/dtypes/finiteness before mutating any ring so failed inserts are atomic.
+        # Validate shapes/values before mutating any ring so failed inserts are atomic for typed arrays.
         if rows.shape != (n, BOARD_ROWS):
             raise ValueError(f"BandStratifiedReplayBuffer.add_batch rows shape {rows.shape} != ({n}, {BOARD_ROWS})")
         if piece.shape != (n,):
@@ -2510,6 +2506,12 @@ class BandStratifiedReplayBuffer:
             raise ValueError(f"BandStratifiedReplayBuffer.add_batch lines shape {lines.shape} != ({n},)")
         if level.shape != (n,):
             raise ValueError(f"BandStratifiedReplayBuffer.add_batch level shape {level.shape} != ({n},)")
+        if is_danger is not None:
+            if not isinstance(is_danger, np.ndarray) or is_danger.dtype != np.bool_ or is_danger.shape != (n,):
+                raise ValueError(
+                    f"BandStratifiedReplayBuffer.add_batch is_danger must be bool ndarray shape ({n},), "
+                    f"got {type(is_danger).__name__} dtype={getattr(is_danger, 'dtype', None)} shape={getattr(is_danger, 'shape', None)}"
+                )
         if das is not None:
             das = checked_int_array(das, np.uint8, "replay.das")
             if das.shape != (n,):
@@ -2523,13 +2525,12 @@ class BandStratifiedReplayBuffer:
             is_endgame = lines >= self.endgame_min_line
         else:
             is_endgame = np.zeros(n, dtype=np.bool_)
-        if self.danger_frac > 0.0:
-            is_high = np.any(rows[:, : self._danger_row_cut], axis=1)
-            is_danger = (~is_endgame) & ((target == 0.0) | is_high)
+        if self.danger_frac > 0.0 and is_danger is not None:
+            in_danger = (~is_endgame) & is_danger
         else:
-            is_danger = np.zeros(n, dtype=np.bool_)
-        is_main = (~is_endgame) & (~is_danger)
-        for ring, mask in ((self.main, is_main), (self.endgame, is_endgame), (self.danger, is_danger)):
+            in_danger = np.zeros(n, dtype=np.bool_)
+        is_main = (~is_endgame) & (~in_danger)
+        for ring, mask in ((self.main, is_main), (self.endgame, is_endgame), (self.danger, in_danger)):
             if bool(np.any(mask)):
                 ring.add_batch(
                     rows[mask],
@@ -4122,7 +4123,7 @@ class PendingEpisodeQueue:
     """Buffers completed self-play episodes so EMA valuation runs in large MPS batches."""
 
     def __init__(self) -> None:
-        self.meta: list[tuple[bool, bool, int, int]] = []
+        self.meta: list[tuple[bool, bool, int, int, bool]] = []
         self.rows: list[np.ndarray] = []
         self.piece: list[np.ndarray] = []
         self.lines: list[np.ndarray] = []
@@ -4161,6 +4162,7 @@ class PendingEpisodeQueue:
         topped_out: bool,
         next_piece_last: int = 255,
         das: np.ndarray | None = None,
+        from_start_pool: bool = False,
     ) -> None:
         t_len = int(reward.shape[0])
         if t_len == 0:
@@ -4173,7 +4175,7 @@ class PendingEpisodeQueue:
                 )
         if das is not None and das.shape != (t_len,):
             raise ValueError(f"PendingEpisodeQueue.push das shape {das.shape} != ({t_len},)")
-        self.meta.append((hit_line_cap, topped_out, t_len, int(next_piece_last)))
+        self.meta.append((hit_line_cap, topped_out, t_len, int(next_piece_last), bool(from_start_pool)))
         self.rows.append(rows)
         self.piece.append(piece)
         self.lines.append(lines)
@@ -4199,6 +4201,20 @@ class PendingEpisodeQueue:
         n_chk = min(keep, t_len - 1)
         km[:n_chk] &= ~nxt_cut[:n_chk]
         return km
+
+    @staticmethod
+    def _episode_danger_mask(ep_reg: np.ndarray, keep: int, from_start_pool: bool) -> np.ndarray:
+        """Marks transitions originating from start-pool resets or organic bursts (from burst start onward)."""
+        dm = np.zeros(keep, dtype=np.bool_)
+        if from_start_pool:
+            dm[:] = True
+            return dm
+        is_burst = ep_reg >= np.float32(BURST_REGRET_SENTINEL * 0.5)
+        if bool(np.any(is_burst)):
+            first_burst = int(np.argmax(is_burst))
+            if first_burst < keep:
+                dm[first_burst:] = True
+        return dm
 
     def flush_to_replay(
         self,
@@ -4253,7 +4269,7 @@ class PendingEpisodeQueue:
             cap_ep_indices: list[int] = []
             cap_flat_indices: list[int] = []
             off_scan = 0
-            for idx_ep, (hit_cap, _topped, t_len, _next_p_last) in enumerate(self.meta):
+            for idx_ep, (hit_cap, _topped, t_len, _next_p_last, _from_pool) in enumerate(self.meta):
                 if hit_cap and t_len > 0:
                     cap_ep_indices.append(idx_ep)
                     cap_flat_indices.append(off_scan + t_len - 1)
@@ -4277,6 +4293,8 @@ class PendingEpisodeQueue:
         add_level: list[np.ndarray] = []
         add_targ: list[np.ndarray] = []
         add_das: list[np.ndarray] = []
+        add_danger: list[np.ndarray] = []
+        want_danger = isinstance(replay, BandStratifiedReplayBuffer) and replay.danger_frac > 0.0
 
         if value_mode == "prev_piece":
             v_ema_all = np.zeros(cat_term.shape[0], dtype=np.float32)
@@ -4300,7 +4318,7 @@ class PendingEpisodeQueue:
                 v_ema_all[valid_ema] = np.clip(v_raw, 0.0, v_max_f)
 
             off = 0
-            for idx_ep, (hit_cap, topped, t_len, _next_p_last) in enumerate(self.meta):
+            for idx_ep, (hit_cap, topped, t_len, _next_p_last, from_pool) in enumerate(self.meta):
                 targs, keep = compute_td_lambda_targets(
                     self.reward[idx_ep],
                     v_ema_all[off : off + t_len],
@@ -4314,6 +4332,7 @@ class PendingEpisodeQueue:
                 )
                 if keep > 0:
                     km = self._burst_keep_mask(self.regret[idx_ep], keep, t_len)
+                    dm = self._episode_danger_mask(self.regret[idx_ep], keep, from_pool) if want_danger else None
                     if km is None:
                         add_rows.append(cat_rows[off : off + keep])
                         add_piece.append(cat_piece[off : off + keep])
@@ -4322,6 +4341,8 @@ class PendingEpisodeQueue:
                         add_targ.append(targs)
                         if cat_das is not None:
                             add_das.append(cat_das[off : off + keep])
+                        if dm is not None:
+                            add_danger.append(dm)
                     elif bool(np.any(km)):
                         add_rows.append(cat_rows[off : off + keep][km])
                         add_piece.append(cat_piece[off : off + keep][km])
@@ -4330,6 +4351,8 @@ class PendingEpisodeQueue:
                         add_targ.append(targs[km])
                         if cat_das is not None:
                             add_das.append(cat_das[off : off + keep][km])
+                        if dm is not None:
+                            add_danger.append(dm[km])
                 off += t_len
         else:
             # next_piece mode: evaluate all 7 heads once, clip identically for v_cur_next and
@@ -4355,7 +4378,7 @@ class PendingEpisodeQueue:
             v_after_exp_all = (NES_TRANSITION_PROB[cat_piece] * v_all7).sum(axis=1).astype(np.float32)
 
             off = 0
-            for idx_ep, (hit_cap, topped, t_len, next_p_last) in enumerate(self.meta):
+            for idx_ep, (hit_cap, topped, t_len, next_p_last, from_pool) in enumerate(self.meta):
                 ep_p = self.piece[idx_ep]
                 q_arr = np.empty(t_len, dtype=np.uint8)
                 if t_len > 1:
@@ -4392,6 +4415,7 @@ class PendingEpisodeQueue:
                 )
                 if keep > 0:
                     km = self._burst_keep_mask(self.regret[idx_ep], keep, t_len)
+                    dm = self._episode_danger_mask(self.regret[idx_ep], keep, from_pool) if want_danger else None
                     if km is None:
                         add_rows.append(cat_rows[off : off + keep])
                         add_piece.append(q_arr[:keep])
@@ -4400,6 +4424,8 @@ class PendingEpisodeQueue:
                         add_targ.append(targs)
                         if cat_das is not None:
                             add_das.append(cat_das[off : off + keep])
+                        if dm is not None:
+                            add_danger.append(dm)
                     elif bool(np.any(km)):
                         add_rows.append(cat_rows[off : off + keep][km])
                         add_piece.append(q_arr[:keep][km])
@@ -4408,6 +4434,8 @@ class PendingEpisodeQueue:
                         add_targ.append(targs[km])
                         if cat_das is not None:
                             add_das.append(cat_das[off : off + keep][km])
+                        if dm is not None:
+                            add_danger.append(dm[km])
                 off += t_len
 
         self.clear()
@@ -4418,14 +4446,26 @@ class PendingEpisodeQueue:
         self.clip_low_count += int(np.count_nonzero(t_add < float(ema_model.head.v_min)))
         self.clip_high_count += int(np.count_nonzero(t_add > float(ema_model.head.v_max)))
         self.flushed_total += int(t_add.shape[0])
-        replay.add_batch(
-            np.concatenate(add_rows, axis=0),
-            np.concatenate(add_piece, axis=0),
-            np.concatenate(add_lines, axis=0),
-            np.concatenate(add_level, axis=0),
-            t_add,
-            das=np.concatenate(add_das, axis=0) if use_das else None,
-        )
+        if want_danger:
+            assert isinstance(replay, BandStratifiedReplayBuffer)
+            replay.add_batch(
+                np.concatenate(add_rows, axis=0),
+                np.concatenate(add_piece, axis=0),
+                np.concatenate(add_lines, axis=0),
+                np.concatenate(add_level, axis=0),
+                t_add,
+                das=np.concatenate(add_das, axis=0) if use_das else None,
+                is_danger=np.concatenate(add_danger, axis=0),
+            )
+        else:
+            replay.add_batch(
+                np.concatenate(add_rows, axis=0),
+                np.concatenate(add_piece, axis=0),
+                np.concatenate(add_lines, axis=0),
+                np.concatenate(add_level, axis=0),
+                t_add,
+                das=np.concatenate(add_das, axis=0) if use_das else None,
+            )
         return int(t_add.shape[0])
 
 
