@@ -16,12 +16,23 @@ Common terminology and abbreviations are defined in [shared_glossary.md](shared_
 
 ---
 
+## 0. Active North Stars (DAS+QT NNB)
+
+| # | North Star | Status | Verified Result / Next Step |
+|---|---|---|---|
+| **1** | **Unified 0 → 230 DAS+QT NNB Champion** *(paired with L29+)* | **Complete** | `A3b` (`2026-12-30_dqt_u230_p1_k5_v2diff_crn_dead/latest.pt`) scored **1,158,764 ± 5,492** (`2ply_k5`, 500 games, seeds 91M–91.04M; raw 1,119,826, L29 38,939 / 43,074, `surv130` 99.4%, `surv230` 90.4%, TRT 71.1%), matching the 3-expert stitched chain (1,156,409 ± 5,200; Δ = +2,355 ± 7,563, z = +0.31 unpaired). |
+| **2** | **Trustworthy Low-DAS Values** | **Complete** | Promoted regime-agnostic factorized step-function wrapper (`delta_das.py`, `train_delta_das.py`, commit `6cc6ee0`): `V_full(d=15) − DeltaDasNet(floor(d))` over discrete buckets 5 / 10 / 15 with zero linear interpolation and 0.0% inversions guaranteed. `FactorizedA3b` scored **1,158,581 ± 11,339** (`2ply_k5`, 100 games, seed 91M; Δ = +2,464 vs. raw `A3b` 1,156,117 ± 11,148; `surv130` 100.0%, `surv230` 87.0%, TRT 70.7%, querying `DeltaDasNet` on 4.55% of `u230` boards). |
+| **3** | **Proof-of-Concept Online 2-Ply Learning** | **Active** | Added opt-in backed-up `v7` targets (`--sib-v7-weight`), within-board per-piece sibling differences (`--sib-piece-diff-weight`), chunk-water-filled exact ply-2 dead-leaf harvest (`--ply2-dead-max-per-tick`, `--dead-weight`), and `--actor-fp16-trunk` (commit `277ff27`). Next: time a short Air M5 throughput slice (fp16 actor on vs. off) before launching a pilot run. |
+
+---
+
 ## 1. Quick-Scan Champion Summary
 
-*Last updated: 2026-12-29*
+*Last updated: 2026-12-30*
 
 | Regime | Official Champion Combination | Search Config | Headline Score | Survival & TRT | Status / Next Step |
 |---|---|---|---:|---|---|
+| **DAS+QT NNB Full Game** *(18 → 29+, **Unified `u230` Champion**)* | **L0–229:** `2026-12-30_dqt_u230_p1_k5_v2diff_crn_dead/latest.pt` (`A3b`) — or `FactorizedA3b` (`A3b(d=15) − DeltaDasNet(floor(d))`) for guaranteed monotonic low-DAS values<br>**L230+:** `d_dqt_l29_s07_k5_v2diff/latest.pt` | `2ply_k5` end to end | **1,158,764 ± 5,492**<br>*(500g, seeds 91M–91.04M)*<br>`FactorizedA3b`: **1,158,581 ± 11,339** *(100g, seed 91M)* | `surv130` **99.4%**<br>`surv230` **90.4%**<br>TRT **71.1%** | North Stars 1 & 2 complete. Next: North Star 3 (proof-of-concept online `full_2ply` learning). |
 | **10 Hz NNB Full Game** *(18 → 29+, **Overall Champion**)* | **L0–219:** `u230_ei2_rc_xs2_cold_v2diff_anc/best_ema.pt` (273k)<br>**L220–229:** `d_10hz_l26_k5_v2diff_w3_e16/best_ema.pt` + `m29_seam`<br>**L230+:** `d_10hz_l29_k5_v2diff/latest.pt` | **L0–219:** C++ batched expectimax MCTS (500 sims, `k_root=12`, `backup=max`, `--fp16-trunk`)<br>**L220+:** `2ply_k5` | **1,116,245 ± 9,378**<br>*(med 1,125,960; 100g paired, seed 91M)* | `surv130` **100.0%** (0/400 L18 deaths incl. Phase 2)<br>`surv230` **84.0%** (+4.0 pp vs. myopic)<br>L29 TRT **30.2%** | Official `S=220` stitch champion (+13,705 ± 4,020, z = +3.41 vs. myopic 1,102,540). Next: untouched `seed = 700,000` confirmation; live `L=64` scaling (1,000–1,500 sims inside 300 ms/mv). |
 | **10 Hz NNB Full Game** *(18 → 29+, **Best `2ply_k5` Champion**)* | **L0–219:** `u230_ei3_rc_m_mcts_pure/latest.pt` (1.08M)<br>**L220–229:** `d_10hz_l26_k5_v2diff_w3_e16/best_ema.pt` + `m29_seam`<br>**L230+:** `d_10hz_l29_k5_v2diff/latest.pt` | `2ply_k5` end to end (`--fp16-trunk` on `u230`) | **1,101,864 ± 9,052**<br>*(150g paired, seed 91M; +13,866 ± 2,731, z = +5.08 vs. myopic 1,087,997; myopic 300g **1,090,217 ± 5,808**)* | `surv130` **100.0%** (300/300 myopic)<br>`surv230` **87.3%**<br>L29 TRT **34.0%** | Fastest high-scoring pure `2ply_k5` stack (~25 ms/mv `B=1` MPS). Next: grounded OOD calibration on `rc_m_ei3` (realized rollouts + L18 danger bursts, final checkpoint only). |
 | **10 Hz NNB Full Game** *(18 → 230, **Unstitched `u230` Baseline**)* | `u230_ei2_rc_xs2_cold_v2diff_anc/best_ema.pt` (273k) | MCTS 500 sims (`k_root=12`, `backup=max`, `--fp16-trunk`) | **1,102,540 ± 9,162** (100g, seed 91M)<br>**~1,101,906 ± 4,802** (400g pooled w/ Phase 2 harvest) | `surv130` **100.0%** (400/400)<br>`surv230` **80.0%** (100g)<br>TRT **69.25%** | Zero-TB champion before killscreen stitch. `L=64` virtual-loss batching runs at **94.8 ms/mv** (`B=1` M4 Pro MPS, 15.7× speedup vs. `L=1` 1,488 ms/mv). |
