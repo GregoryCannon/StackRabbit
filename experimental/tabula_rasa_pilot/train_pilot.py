@@ -2416,67 +2416,90 @@ class ReplayBuffer:
         return self.rows[idx], self.piece[idx], self.lines[idx], self.level[idx], self.target[idx]
 
 
-class BandStratifiedReplayBuffer:
-    """Three-ring replay buffer enforcing fixed endgame and OOD/danger sampling quotas.
+REPLAY_BAND_OPTIONAL = ("endgame", "burst", "reach")
+BURST_RECOVERY_TAIL = 15
+REACH_WINDOW_STEPS = 20
 
-    Only bands with `frac > 0.0` receive transitions (disabled bands fall back to `main`).
+
+class BandStratifiedReplayBuffer:
+    """Multi-ring replay buffer enforcing fixed sampling quotas across named bands.
+
+    Bands are chosen from `("endgame", "burst", "reach")` with `main` receiving the remainder
+    (`1.0 - sum(active)`). Only active bands (`frac > 0.0`) allocate a ring and receive rows.
     Routing precedence:
-      1. `lines >= endgame_min_line` (when `endgame_frac > 0`) -> `endgame` (includes endgame topouts)
-      2. `is_danger` mask from caller (when `danger_frac > 0`: organic-burst transitions from burst
-         start onward and `--start-pool-npz` reset episodes) -> `danger`
-      3. everything else -> `main`
-    During warmup, any ring with fewer than its quota (including `main`) is capped at its current
-    size and the shortfall spills into active rings with slack.
+      1. `lines >= endgame_min_line` (when `endgame` active) -> `endgame` (includes endgame topouts)
+      2. `is_reach` mask (when `reach` active: start-pool reset window) -> `reach`
+      3. `is_burst` mask (when `burst` active: organic burst + recovery tail) -> `burst`
+      4. everything else -> `main`
+    During warmup, any ring below its quota (including `main`) is capped at its current size and
+    the shortfall spills into active rings with slack. Only when total `size < batch_size` is
+    oversampling with replacement used (`main` absorbs the deficit if non-empty; otherwise active
+    non-empty rings split it).
     """
 
     def __init__(
         self,
-        main_capacity: int,
-        endgame_capacity: int,
-        danger_capacity: int,
+        capacities: dict[str, int],
+        band_fracs: dict[str, float],
         endgame_min_line: int,
-        endgame_frac: float,
-        danger_frac: float,
         *,
         store_das: bool = False,
     ) -> None:
-        if main_capacity <= 0 or endgame_capacity <= 0 or danger_capacity <= 0:
-            raise ValueError("BandStratifiedReplayBuffer capacities must all be > 0")
         if endgame_min_line < 0:
             raise ValueError(f"endgame_min_line must be >= 0, got {endgame_min_line}")
-        if not (math.isfinite(endgame_frac) and math.isfinite(danger_frac)):
-            raise ValueError("Band fractions must be finite")
-        if endgame_frac < 0.0 or danger_frac < 0.0 or (endgame_frac + danger_frac) >= 1.0:
+        for name, frac in band_fracs.items():
+            if name not in REPLAY_BAND_OPTIONAL:
+                raise ValueError(f"Unknown replay band {name!r} (valid: {REPLAY_BAND_OPTIONAL})")
+            if not math.isfinite(frac) or frac < 0.0:
+                raise ValueError(f"Replay band {name!r} frac must be finite and >= 0, got {frac!r}")
+        active_fracs = {k: float(v) for k, v in band_fracs.items() if float(v) > 0.0}
+        if sum(active_fracs.values()) >= 1.0:
+            raise ValueError(f"Sum of active replay band fracs must be < 1.0, got {active_fracs}")
+        expected_rings = {"main"} | set(active_fracs.keys())
+        if set(capacities.keys()) != expected_rings:
             raise ValueError(
-                f"Require endgame_frac >= 0, danger_frac >= 0, sum < 1.0 (got {endgame_frac}, {danger_frac})"
+                f"capacities keys {sorted(capacities.keys())} != expected {sorted(expected_rings)}"
             )
+        for name, cap in capacities.items():
+            if int(cap) <= 0:
+                raise ValueError(f"Replay band {name!r} capacity must be > 0, got {cap}")
         self.store_das = bool(store_das)
         self.endgame_min_line = int(endgame_min_line)
-        self.endgame_frac = float(endgame_frac)
-        self.danger_frac = float(danger_frac)
-        self.main = ReplayBuffer(main_capacity, store_das=self.store_das)
-        self.endgame = ReplayBuffer(endgame_capacity, store_das=self.store_das)
-        self.danger = ReplayBuffer(danger_capacity, store_das=self.store_das)
+        self.band_fracs = active_fracs
+        self.active_order = tuple(n for n in REPLAY_BAND_OPTIONAL if n in active_fracs)
+        self.rings: dict[str, ReplayBuffer] = {
+            name: ReplayBuffer(int(capacities[name]), store_das=self.store_das)
+            for name in ("main", *self.active_order)
+        }
+        self.main = self.rings["main"]
 
     @property
     def capacity(self) -> int:
-        return self.main.capacity + self.endgame.capacity + self.danger.capacity
+        return sum(r.capacity for r in self.rings.values())
 
     @property
     def size(self) -> int:
-        return self.main.size + self.endgame.size + self.danger.size
+        return sum(r.size for r in self.rings.values())
 
     @property
     def total_added(self) -> int:
-        return self.main.total_added + self.endgame.total_added + self.danger.total_added
+        return sum(r.total_added for r in self.rings.values())
 
     def band_sizes(self) -> dict[str, int]:
-        return {"main": self.main.size, "endgame": self.endgame.size, "danger": self.danger.size}
+        return {name: ring.size for name, ring in self.rings.items()}
 
     def clear(self) -> None:
-        self.main.clear()
-        self.endgame.clear()
-        self.danger.clear()
+        for ring in self.rings.values():
+            ring.clear()
+
+    def _validate_bool_mask(self, name: str, arr: np.ndarray | None, n: int) -> None:
+        if arr is None:
+            return
+        if not isinstance(arr, np.ndarray) or arr.dtype != np.bool_ or arr.shape != (n,):
+            raise ValueError(
+                f"BandStratifiedReplayBuffer.add_batch {name} must be bool ndarray shape ({n},), "
+                f"got {type(arr).__name__} dtype={getattr(arr, 'dtype', None)} shape={getattr(arr, 'shape', None)}"
+            )
 
     def add_batch(
         self,
@@ -2486,7 +2509,8 @@ class BandStratifiedReplayBuffer:
         level: np.ndarray,
         target: np.ndarray,
         das: np.ndarray | None = None,
-        is_danger: np.ndarray | None = None,
+        is_burst: np.ndarray | None = None,
+        is_reach: np.ndarray | None = None,
     ) -> None:
         if self.store_das and das is None:
             raise ValueError("BandStratifiedReplayBuffer(store_das=True) requires das array in add_batch")
@@ -2506,12 +2530,8 @@ class BandStratifiedReplayBuffer:
             raise ValueError(f"BandStratifiedReplayBuffer.add_batch lines shape {lines.shape} != ({n},)")
         if level.shape != (n,):
             raise ValueError(f"BandStratifiedReplayBuffer.add_batch level shape {level.shape} != ({n},)")
-        if is_danger is not None:
-            if not isinstance(is_danger, np.ndarray) or is_danger.dtype != np.bool_ or is_danger.shape != (n,):
-                raise ValueError(
-                    f"BandStratifiedReplayBuffer.add_batch is_danger must be bool ndarray shape ({n},), "
-                    f"got {type(is_danger).__name__} dtype={getattr(is_danger, 'dtype', None)} shape={getattr(is_danger, 'shape', None)}"
-                )
+        self._validate_bool_mask("is_burst", is_burst, n)
+        self._validate_bool_mask("is_reach", is_reach, n)
         if das is not None:
             das = checked_int_array(das, np.uint8, "replay.das")
             if das.shape != (n,):
@@ -2521,18 +2541,25 @@ class BandStratifiedReplayBuffer:
         if not np.all(np.isfinite(target)):
             raise RuntimeError("Refusing to insert non-finite targets into BandStratifiedReplayBuffer")
 
-        if self.endgame_frac > 0.0:
-            is_endgame = lines >= self.endgame_min_line
-        else:
-            is_endgame = np.zeros(n, dtype=np.bool_)
-        if self.danger_frac > 0.0 and is_danger is not None:
-            in_danger = (~is_endgame) & is_danger
-        else:
-            in_danger = np.zeros(n, dtype=np.bool_)
-        is_main = (~is_endgame) & (~in_danger)
-        for ring, mask in ((self.main, is_main), (self.endgame, is_endgame), (self.danger, in_danger)):
+        unassigned = np.ones(n, dtype=np.bool_)
+        masks: dict[str, np.ndarray] = {}
+        if "endgame" in self.rings:
+            m = lines >= self.endgame_min_line
+            masks["endgame"] = m
+            unassigned &= ~m
+        if "reach" in self.rings and is_reach is not None:
+            m = unassigned & is_reach
+            masks["reach"] = m
+            unassigned &= ~m
+        if "burst" in self.rings and is_burst is not None:
+            m = unassigned & is_burst
+            masks["burst"] = m
+            unassigned &= ~m
+        masks["main"] = unassigned
+
+        for name, mask in masks.items():
             if bool(np.any(mask)):
-                ring.add_batch(
+                self.rings[name].add_batch(
                     rows[mask],
                     piece[mask],
                     lines[mask],
@@ -2546,58 +2573,58 @@ class BandStratifiedReplayBuffer:
             raise ValueError(f"batch_size must be > 0, got {batch_size}")
         if self.size == 0:
             raise RuntimeError("Cannot sample from empty BandStratifiedReplayBuffer")
-        target_end = int(round(batch_size * self.endgame_frac)) if self.endgame_frac > 0.0 else 0
-        target_dgr = int(round(batch_size * self.danger_frac)) if self.danger_frac > 0.0 else 0
-        n_end = min(target_end, self.endgame.size)
-        n_dgr = min(target_dgr, self.danger.size)
-        n_main = batch_size - n_end - n_dgr
-        # Cap main at its size during warmup too, spilling shortfall into active rings with slack.
-        if n_main > self.main.size:
-            deficit = n_main - self.main.size
-            n_main = self.main.size
-            slack_end = max(0, self.endgame.size - n_end) if self.endgame_frac > 0.0 else 0
-            slack_dgr = max(0, self.danger.size - n_dgr) if self.danger_frac > 0.0 else 0
-            if slack_end > 0 and slack_dgr > 0:
-                give_end = min(slack_end, deficit // 2)
-                give_dgr = min(slack_dgr, deficit - give_end)
-                rem = deficit - give_end - give_dgr
-                if rem > 0:
-                    extra = min(slack_end - give_end, rem)
-                    give_end += extra
-                    rem -= extra
-                n_end += give_end
-                n_dgr += give_dgr
-                deficit = rem
-            elif slack_end > 0:
-                give_end = min(slack_end, deficit)
-                n_end += give_end
-                deficit -= give_end
-            elif slack_dgr > 0:
-                give_dgr = min(slack_dgr, deficit)
-                n_dgr += give_dgr
-                deficit -= give_dgr
-            if deficit > 0:
-                avail_main = self.main.size > 0
-                avail_end = self.endgame.size > 0 and self.endgame_frac > 0.0
-                avail_dgr = self.danger.size > 0 and self.danger_frac > 0.0
-                if not (avail_main or avail_end or avail_dgr):
-                    avail_end = self.endgame.size > 0
-                    avail_dgr = self.danger.size > 0
-                if avail_main:
-                    n_main += deficit
-                elif avail_end and avail_dgr:
-                    extra_end = deficit // 2
-                    n_end += extra_end
-                    n_dgr += deficit - extra_end
-                elif avail_end:
-                    n_end += deficit
-                else:
-                    n_dgr += deficit
+
+        targets: dict[str, int] = {
+            name: int(round(batch_size * self.band_fracs[name])) for name in self.active_order
+        }
+        raw_sum = sum(targets.values())
+        # If rounding across active bands exceeded batch_size, trim excess from target quotas before capping at size.
+        if raw_sum > batch_size:
+            excess = raw_sum - batch_size
+            for name in reversed(self.active_order):
+                if excess == 0:
+                    break
+                cut = min(targets[name], excess)
+                targets[name] -= cut
+                excess -= cut
+            raw_sum = sum(targets.values())
+        counts: dict[str, int] = {
+            name: min(targets[name], self.rings[name].size) for name in self.active_order
+        }
+        counts["main"] = min(max(0, batch_size - raw_sum), self.main.size)
+
+        # Distribute any warmup deficit round-robin across rings with remaining slack.
+        deficit = batch_size - sum(counts.values())
+        if deficit > 0:
+            # Prefer active rings first so capped `main` spills to `endgame`/`burst`/`reach`;
+            # include `main` last in case an active band was short while `main` has slack.
+            order = (*self.active_order, "main")
+            while deficit > 0:
+                slacks = [n for n in order if counts[n] < self.rings[n].size]
+                if not slacks:
+                    break
+                per = max(1, deficit // len(slacks))
+                for n in slacks:
+                    if deficit == 0:
+                        break
+                    give = min(per, self.rings[n].size - counts[n], deficit)
+                    counts[n] += give
+                    deficit -= give
+        # Only when total buffer size < batch_size do we oversample (`main` if non-empty, else split across active).
+        if deficit > 0:
+            non_empty = [n for n in ("main", *self.active_order) if self.rings[n].size > 0]
+            if "main" in non_empty:
+                counts["main"] += deficit
+            else:
+                q, r = divmod(deficit, len(non_empty))
+                for idx, n in enumerate(non_empty):
+                    counts[n] += q + (1 if idx < r else 0)
 
         parts: list[ReplayBatch] = []
-        for ring, cnt in ((self.main, n_main), (self.endgame, n_end), (self.danger, n_dgr)):
+        for name in ("main", *self.active_order):
+            cnt = counts[name]
             if cnt > 0:
-                parts.append(ring.sample(cnt, rng))
+                parts.append(self.rings[name].sample(cnt, rng))
         if len(parts) == 1:
             return parts[0]
         n_fields = 6 if self.store_das else 5
@@ -4203,18 +4230,40 @@ class PendingEpisodeQueue:
         return km
 
     @staticmethod
-    def _episode_danger_mask(ep_reg: np.ndarray, keep: int, from_start_pool: bool) -> np.ndarray:
-        """Marks transitions originating from start-pool resets or organic bursts (from burst start onward)."""
-        dm = np.zeros(keep, dtype=np.bool_)
-        if from_start_pool:
-            dm[:] = True
-            return dm
-        is_burst = ep_reg >= np.float32(BURST_REGRET_SENTINEL * 0.5)
-        if bool(np.any(is_burst)):
-            first_burst = int(np.argmax(is_burst))
-            if first_burst < keep:
-                dm[first_burst:] = True
-        return dm
+    def _episode_band_masks(
+        ep_reg: np.ndarray,
+        keep: int,
+        from_start_pool: bool,
+        *,
+        burst_tail: int = BURST_RECOVERY_TAIL,
+        reach_window: int = REACH_WINDOW_STEPS,
+        want_burst: bool = True,
+        want_reach: bool = True,
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """Returns event-capped `(is_burst, is_reach)` bool masks of length `keep`.
+
+        Caps both windows so calm post-event play returns to `main` instead of drowning out short
+        deaths or flooding specialized rings:
+          - `reach`: `[0, min(keep, reach_window))` for start-pool reset episodes.
+          - `burst`: `[first_burst, min(keep, last_burst + 1 + burst_tail))` for burst moves
+            (computed even for start-pool episodes; `add_batch` precedence keeps `reach > burst`
+            inside `[0, reach_window)`).
+        """
+        m_reach = np.zeros(keep, dtype=np.bool_)
+        m_burst = np.zeros(keep, dtype=np.bool_)
+        if want_reach and from_start_pool:
+            end_r = min(keep, reach_window)
+            if end_r > 0:
+                m_reach[:end_r] = True
+        if want_burst:
+            burst_idx = np.flatnonzero(ep_reg >= np.float32(BURST_REGRET_SENTINEL * 0.5))
+            if burst_idx.size > 0:
+                first_b = int(burst_idx[0])
+                last_b = int(burst_idx[-1])
+                if first_b < keep:
+                    end_b = min(keep, last_b + 1 + burst_tail)
+                    m_burst[first_b:end_b] = True
+        return m_burst, m_reach
 
     def flush_to_replay(
         self,
@@ -4293,8 +4342,11 @@ class PendingEpisodeQueue:
         add_level: list[np.ndarray] = []
         add_targ: list[np.ndarray] = []
         add_das: list[np.ndarray] = []
-        add_danger: list[np.ndarray] = []
-        want_danger = isinstance(replay, BandStratifiedReplayBuffer) and replay.danger_frac > 0.0
+        add_burst: list[np.ndarray] = []
+        add_reach: list[np.ndarray] = []
+        want_burst = isinstance(replay, BandStratifiedReplayBuffer) and ("burst" in replay.rings)
+        want_reach = isinstance(replay, BandStratifiedReplayBuffer) and ("reach" in replay.rings)
+        want_src = want_burst or want_reach
 
         if value_mode == "prev_piece":
             v_ema_all = np.zeros(cat_term.shape[0], dtype=np.float32)
@@ -4332,7 +4384,13 @@ class PendingEpisodeQueue:
                 )
                 if keep > 0:
                     km = self._burst_keep_mask(self.regret[idx_ep], keep, t_len)
-                    dm = self._episode_danger_mask(self.regret[idx_ep], keep, from_pool) if want_danger else None
+                    bm, rm = (
+                        self._episode_band_masks(
+                            self.regret[idx_ep], keep, from_pool, want_burst=want_burst, want_reach=want_reach
+                        )
+                        if want_src
+                        else (None, None)
+                    )
                     if km is None:
                         add_rows.append(cat_rows[off : off + keep])
                         add_piece.append(cat_piece[off : off + keep])
@@ -4341,8 +4399,10 @@ class PendingEpisodeQueue:
                         add_targ.append(targs)
                         if cat_das is not None:
                             add_das.append(cat_das[off : off + keep])
-                        if dm is not None:
-                            add_danger.append(dm)
+                        if want_burst and bm is not None:
+                            add_burst.append(bm)
+                        if want_reach and rm is not None:
+                            add_reach.append(rm)
                     elif bool(np.any(km)):
                         add_rows.append(cat_rows[off : off + keep][km])
                         add_piece.append(cat_piece[off : off + keep][km])
@@ -4351,8 +4411,10 @@ class PendingEpisodeQueue:
                         add_targ.append(targs[km])
                         if cat_das is not None:
                             add_das.append(cat_das[off : off + keep][km])
-                        if dm is not None:
-                            add_danger.append(dm[km])
+                        if want_burst and bm is not None:
+                            add_burst.append(bm[km])
+                        if want_reach and rm is not None:
+                            add_reach.append(rm[km])
                 off += t_len
         else:
             # next_piece mode: evaluate all 7 heads once, clip identically for v_cur_next and
@@ -4415,7 +4477,13 @@ class PendingEpisodeQueue:
                 )
                 if keep > 0:
                     km = self._burst_keep_mask(self.regret[idx_ep], keep, t_len)
-                    dm = self._episode_danger_mask(self.regret[idx_ep], keep, from_pool) if want_danger else None
+                    bm, rm = (
+                        self._episode_band_masks(
+                            self.regret[idx_ep], keep, from_pool, want_burst=want_burst, want_reach=want_reach
+                        )
+                        if want_src
+                        else (None, None)
+                    )
                     if km is None:
                         add_rows.append(cat_rows[off : off + keep])
                         add_piece.append(q_arr[:keep])
@@ -4424,8 +4492,10 @@ class PendingEpisodeQueue:
                         add_targ.append(targs)
                         if cat_das is not None:
                             add_das.append(cat_das[off : off + keep])
-                        if dm is not None:
-                            add_danger.append(dm)
+                        if want_burst and bm is not None:
+                            add_burst.append(bm)
+                        if want_reach and rm is not None:
+                            add_reach.append(rm)
                     elif bool(np.any(km)):
                         add_rows.append(cat_rows[off : off + keep][km])
                         add_piece.append(q_arr[:keep][km])
@@ -4434,8 +4504,10 @@ class PendingEpisodeQueue:
                         add_targ.append(targs[km])
                         if cat_das is not None:
                             add_das.append(cat_das[off : off + keep][km])
-                        if dm is not None:
-                            add_danger.append(dm[km])
+                        if want_burst and bm is not None:
+                            add_burst.append(bm[km])
+                        if want_reach and rm is not None:
+                            add_reach.append(rm[km])
                 off += t_len
 
         self.clear()
@@ -4446,7 +4518,7 @@ class PendingEpisodeQueue:
         self.clip_low_count += int(np.count_nonzero(t_add < float(ema_model.head.v_min)))
         self.clip_high_count += int(np.count_nonzero(t_add > float(ema_model.head.v_max)))
         self.flushed_total += int(t_add.shape[0])
-        if want_danger:
+        if want_src:
             assert isinstance(replay, BandStratifiedReplayBuffer)
             replay.add_batch(
                 np.concatenate(add_rows, axis=0),
@@ -4455,7 +4527,8 @@ class PendingEpisodeQueue:
                 np.concatenate(add_level, axis=0),
                 t_add,
                 das=np.concatenate(add_das, axis=0) if use_das else None,
-                is_danger=np.concatenate(add_danger, axis=0),
+                is_burst=np.concatenate(add_burst, axis=0) if want_burst else None,
+                is_reach=np.concatenate(add_reach, axis=0) if want_reach else None,
             )
         else:
             replay.add_batch(

@@ -40,6 +40,40 @@ import train_pilot as tp  # noqa: E402
 ENDGAME_BAND_LINES = 30
 
 
+def parse_replay_bands_spec(spec: str) -> dict[str, float]:
+    """Parses e.g. 'endgame=0.25,burst=0.10,reach=0.05' into {name: frac} ('' -> {})."""
+    raw = spec.strip()
+    if not raw:
+        return {}
+    out: dict[str, float] = {}
+    parts = [p.strip() for p in raw.split(",") if p.strip()]
+    if not parts:
+        raise ValueError(f"--replay-bands cannot be punctuation-only: {spec!r}")
+    for part in parts:
+        if "=" not in part:
+            raise ValueError(
+                f"--replay-bands entries must be name=frac (e.g. endgame=0.25,burst=0.10,reach=0.05), got {part!r}"
+            )
+        name_s, val_s = part.split("=", 1)
+        name = name_s.strip()
+        if name not in tp.REPLAY_BAND_OPTIONAL:
+            raise ValueError(
+                f"--replay-bands unknown band {name!r} (valid: {tp.REPLAY_BAND_OPTIONAL}; 'main' gets the remainder automatically)"
+            )
+        if name in out:
+            raise ValueError(f"--replay-bands duplicate band {name!r} in {spec!r}")
+        try:
+            frac = float(val_s.strip())
+        except ValueError as exc:
+            raise ValueError(f"--replay-bands invalid float for {name!r}: {val_s!r}") from exc
+        if not math.isfinite(frac) or frac <= 0.0:
+            raise ValueError(f"--replay-bands {name!r} frac must be finite and > 0, got {frac!r}")
+        out[name] = frac
+    if sum(out.values()) >= 1.0:
+        raise ValueError(f"--replay-bands sum must be < 1.0 (got {out})")
+    return out
+
+
 def parse_arms_spec(spec: str) -> list[tuple[str, int]]:
     """Parses e.g. 'c0:0,c6:6,c7:7,c9:9' or 'free:-1' into [(name, target_well), ...]."""
     arms: list[tuple[str, int]] = []
@@ -505,26 +539,21 @@ class ArmRunner:
                 + ")",
                 flush=True,
             )
-        end_frac = float(args.replay_endgame_frac)
-        dgr_frac = float(args.replay_danger_frac)
-        if end_frac > 0.0 or dgr_frac > 0.0:
+        band_fracs = parse_replay_bands_spec(str(args.replay_bands))
+        if band_fracs:
             total_cap = int(args.replay_capacity)
-            end_cap = max(1, int(round(total_cap * end_frac))) if end_frac > 0.0 else 1
-            dgr_cap = max(1, int(round(total_cap * dgr_frac))) if dgr_frac > 0.0 else 1
-            main_cap = max(
-                1,
-                total_cap
-                - (end_cap if end_frac > 0.0 else 0)
-                - (dgr_cap if dgr_frac > 0.0 else 0),
-            )
-            end_min_line = max(0, int(args.max_lines) - ENDGAME_BAND_LINES) if end_frac > 0.0 else 0
+            caps: dict[str, int] = {}
+            used_cap = 0
+            for band_name, frac in band_fracs.items():
+                c_n = max(1, int(round(total_cap * frac)))
+                caps[band_name] = c_n
+                used_cap += c_n
+            caps["main"] = max(1, total_cap - used_cap)
+            end_min_line = max(0, int(args.max_lines) - ENDGAME_BAND_LINES) if "endgame" in band_fracs else 0
             self.replay: tp.ReplayBuffer | tp.BandStratifiedReplayBuffer = tp.BandStratifiedReplayBuffer(
-                main_cap,
-                end_cap,
-                dgr_cap,
+                caps,
+                band_fracs,
                 end_min_line,
-                end_frac,
-                dgr_frac,
                 store_das=self.use_das,
             )
         else:
@@ -610,7 +639,7 @@ class ArmRunner:
         self.best_ema_score = -1.0
 
         cfg = {
-            "arm_name": name,
+            "arm_name": self.name,
             "target_well": target_well,
             "arm_seed": arm_seed,
             "arm_scaffold_opt_steps": self.scaffold_opt_steps,
@@ -882,8 +911,7 @@ class ArmRunner:
                         else:
                             p_dead = self.env.piece[pick_d]
                         # Route synthetic rejected-candidate 0.0 labels to `main` so they do not
-                        # crowd out burst/start-pool recovery trajectories in `danger` or endgame
-                        # transitions (lines >= max_lines - ENDGAME_BAND_LINES) in `endgame`.
+                        # crowd out burst/reach recovery trajectories or endgame transitions.
                         dead_dst = (
                             self.replay.main
                             if isinstance(self.replay, tp.BandStratifiedReplayBuffer)
@@ -1091,8 +1119,7 @@ class ArmRunner:
             "anchor_weight": self.anchor_weight,
             "anchor_batch": self.anchor_batch,
             "anchor_dead_only": bool(getattr(self.args, "anchor_dead_only", False)),
-            "replay_endgame_frac": float(self.args.replay_endgame_frac),
-            "replay_danger_frac": float(self.args.replay_danger_frac),
+            "replay_bands": str(self.args.replay_bands),
             "replay_band_sizes": self.replay.band_sizes() if isinstance(self.replay, tp.BandStratifiedReplayBuffer) else None,
             "opt_steps": self.opt_steps,
             "sp_games": self.sp_games,
@@ -1815,10 +1842,16 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--ema-decay", type=float, default=0.995)
     p.add_argument("--ema-flush-min", type=int, default=1920)
     p.add_argument("--replay-capacity", type=int, default=200000)
-    p.add_argument("--replay-endgame-frac", type=float, default=0.0,
-                   help=f"Optional endgame band (last {ENDGAME_BAND_LINES} lines before cap) sampling fraction in band-stratified replay (0=off)")
-    p.add_argument("--replay-danger-frac", type=float, default=0.0,
-                   help="Optional OOD/danger band (organic bursts from burst start onward + --start-pool-npz resets, outside endgame) sampling fraction (0=off)")
+    p.add_argument(
+        "--replay-bands",
+        default="",
+        help=(
+            f"Optional stratified replay quotas as comma-separated name=frac from {tp.REPLAY_BAND_OPTIONAL} "
+            f"(e.g. 'endgame=0.25,burst=0.10,reach=0.05'; 'main' gets the remainder; ''=flat). "
+            f"Precedence: endgame (last {ENDGAME_BAND_LINES} lines) > reach (first {tp.REACH_WINDOW_STEPS} "
+            f"steps of --start-pool-npz resets) > burst (forced burst moves + {tp.BURST_RECOVERY_TAIL} recovery steps) > main."
+        ),
+    )
     p.add_argument("--min-replay", type=int, default=4096)
     p.add_argument("--batch-size", type=int, default=512)
     p.add_argument("--replay-ratio", type=float, default=2.0)
@@ -2031,34 +2064,33 @@ def validate_multi_args(args: argparse.Namespace) -> tuple[list[tuple[str, int]]
         raise ValueError("Require 0 < batch_size <= min_replay <= replay_capacity")
     if args.replay_ratio <= 0.0:
         raise ValueError(f"--replay-ratio must be > 0, got {args.replay_ratio}")
-    end_f = float(args.replay_endgame_frac)
-    dgr_f = float(args.replay_danger_frac)
-    if not (math.isfinite(end_f) and math.isfinite(dgr_f)):
-        raise ValueError("--replay-endgame-frac and --replay-danger-frac must be finite")
-    if end_f < 0.0 or dgr_f < 0.0 or (end_f + dgr_f) >= 1.0:
-        raise ValueError(
-            f"Require replay band fracs >= 0 and sum < 1.0 (got endgame={end_f}, danger={dgr_f})"
-        )
-    if end_f > 0.0 and (bool(args.stationary) or int(args.max_lines) <= ENDGAME_BAND_LINES):
-        raise ValueError(
-            f"--replay-endgame-frac > 0 requires non-stationary regime with --max-lines > {ENDGAME_BAND_LINES}"
-        )
-    if end_f > 0.0 and int(round(args.batch_size * end_f)) == 0:
-        raise ValueError(
-            f"--replay-endgame-frac={end_f} rounds to 0 samples at --batch-size={args.batch_size}"
-        )
-    if dgr_f > 0.0 and int(round(args.batch_size * dgr_f)) == 0:
-        raise ValueError(
-            f"--replay-danger-frac={dgr_f} rounds to 0 samples at --batch-size={args.batch_size}"
-        )
-    if dgr_f > 0.0 and float(args.burst_game_frac) <= 0.0 and float(args.start_pool_frac) <= 0.0:
-        raise ValueError(
-            "--replay-danger-frac > 0 requires --burst-game-frac > 0 or --start-pool-frac > 0"
-        )
-    if dgr_f > 0.0 and float(args.start_pool_frac) >= 1.0:
-        raise ValueError(
-            "--replay-danger-frac > 0 requires --start-pool-frac < 1.0 so real non-pool transitions populate `main`"
-        )
+    band_fracs = parse_replay_bands_spec(str(args.replay_bands))
+    if band_fracs:
+        if "endgame" in band_fracs and (bool(args.stationary) or int(args.max_lines) <= ENDGAME_BAND_LINES):
+            raise ValueError(
+                f"--replay-bands 'endgame' requires non-stationary regime with --max-lines > {ENDGAME_BAND_LINES}"
+            )
+        if "burst" in band_fracs and float(args.burst_game_frac) <= 0.0:
+            raise ValueError("--replay-bands 'burst' requires --burst-game-frac > 0")
+        if "reach" in band_fracs:
+            if float(args.start_pool_frac) <= 0.0:
+                raise ValueError("--replay-bands 'reach' requires --start-pool-frac > 0")
+            if float(args.start_pool_frac) >= 1.0:
+                raise ValueError(
+                    "--replay-bands 'reach' requires --start-pool-frac < 1.0 so real non-pool transitions populate `main`"
+                )
+        rounded_sum = 0
+        for name, frac in band_fracs.items():
+            cnt = int(round(args.batch_size * frac))
+            if cnt == 0:
+                raise ValueError(
+                    f"--replay-bands {name}={frac} rounds to 0 samples at --batch-size={args.batch_size}"
+                )
+            rounded_sum += cnt
+        if rounded_sum >= args.batch_size:
+            raise ValueError(
+                f"--replay-bands rounded active quotas ({rounded_sum}) leave 0 samples for 'main' at --batch-size={args.batch_size}"
+            )
     if args.weight_decay < 0.0 or args.grad_clip < 0.0:
         raise ValueError(f"--weight-decay and --grad-clip must be >= 0, got {args.weight_decay}, {args.grad_clip}")
     if args.min_tau <= 0.0 or args.max_tau < args.min_tau or args.boltz_top_k < 2:
@@ -2317,19 +2349,13 @@ def main() -> None:
             + (
                 " bands("
                 + ",".join(
-                    (
-                        [f"end={args.replay_endgame_frac:.2f}@L{max(0, args.max_lines - ENDGAME_BAND_LINES)}+"]
-                        if args.replay_endgame_frac > 0.0
-                        else []
-                    )
-                    + (
-                        [f"dgr={args.replay_danger_frac:.2f}"]
-                        if args.replay_danger_frac > 0.0
-                        else []
-                    )
+                    f"{n}={f:.2f}@L{max(0, args.max_lines - ENDGAME_BAND_LINES)}+"
+                    if n == "endgame"
+                    else f"{n}={f:.2f}"
+                    for n, f in parse_replay_bands_spec(str(args.replay_bands)).items()
                 )
                 + ")"
-                if (args.replay_endgame_frac > 0.0 or args.replay_danger_frac > 0.0)
+                if str(args.replay_bands).strip()
                 else ""
             )
             + (f" diff_w={args.diff_weight}(dec={args.diff_batch_dec},cap={args.sib_replay_capacity})" if args.diff_weight > 0.0 else "")
