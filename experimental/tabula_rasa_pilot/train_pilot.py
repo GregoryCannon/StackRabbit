@@ -2416,6 +2416,193 @@ class ReplayBuffer:
         return self.rows[idx], self.piece[idx], self.lines[idx], self.level[idx], self.target[idx]
 
 
+class BandStratifiedReplayBuffer:
+    """Three-ring replay buffer enforcing fixed endgame and danger sampling quotas.
+
+    Only bands with `frac > 0.0` receive transitions (disabled bands fall back to `main`).
+    Routing precedence:
+      1. `lines >= endgame_min_line` (when `endgame_frac > 0`) -> `endgame` (includes endgame topouts)
+      2. `target == 0.0` or `max_h >= danger_min_height` (when `danger_frac > 0`) -> `danger`
+      3. everything else -> `main`
+    During warmup, if an active band has fewer than its quota (`size < target_cnt`), its draw is
+    capped at `size` and the remainder is drawn from `main` (preventing heavy duplicate spam).
+    """
+
+    def __init__(
+        self,
+        main_capacity: int,
+        endgame_capacity: int,
+        danger_capacity: int,
+        endgame_min_line: int,
+        endgame_frac: float,
+        danger_frac: float,
+        *,
+        store_das: bool = False,
+        danger_min_height: int = 12,
+    ) -> None:
+        if main_capacity <= 0 or endgame_capacity <= 0 or danger_capacity <= 0:
+            raise ValueError("BandStratifiedReplayBuffer capacities must all be > 0")
+        if endgame_min_line < 0:
+            raise ValueError(f"endgame_min_line must be >= 0, got {endgame_min_line}")
+        if not (1 <= danger_min_height <= BOARD_ROWS):
+            raise ValueError(f"danger_min_height must be in [1, {BOARD_ROWS}], got {danger_min_height}")
+        if not (math.isfinite(endgame_frac) and math.isfinite(danger_frac)):
+            raise ValueError("Band fractions must be finite")
+        if endgame_frac < 0.0 or danger_frac < 0.0 or (endgame_frac + danger_frac) >= 1.0:
+            raise ValueError(
+                f"Require endgame_frac >= 0, danger_frac >= 0, sum < 1.0 (got {endgame_frac}, {danger_frac})"
+            )
+        self.store_das = bool(store_das)
+        self.endgame_min_line = int(endgame_min_line)
+        self.danger_min_height = int(danger_min_height)
+        self.endgame_frac = float(endgame_frac)
+        self.danger_frac = float(danger_frac)
+        # Row index 0 is H=20; rows [0, danger_row_cut) correspond to H >= danger_min_height.
+        self._danger_row_cut = BOARD_ROWS - self.danger_min_height + 1
+        self.main = ReplayBuffer(main_capacity, store_das=self.store_das)
+        self.endgame = ReplayBuffer(endgame_capacity, store_das=self.store_das)
+        self.danger = ReplayBuffer(danger_capacity, store_das=self.store_das)
+
+    @property
+    def capacity(self) -> int:
+        return self.main.capacity + self.endgame.capacity + self.danger.capacity
+
+    @property
+    def size(self) -> int:
+        return self.main.size + self.endgame.size + self.danger.size
+
+    @property
+    def total_added(self) -> int:
+        return self.main.total_added + self.endgame.total_added + self.danger.total_added
+
+    def band_sizes(self) -> dict[str, int]:
+        return {"main": self.main.size, "endgame": self.endgame.size, "danger": self.danger.size}
+
+    def clear(self) -> None:
+        self.main.clear()
+        self.endgame.clear()
+        self.danger.clear()
+
+    def add_batch(
+        self,
+        rows: np.ndarray,
+        piece: np.ndarray,
+        lines: np.ndarray,
+        level: np.ndarray,
+        target: np.ndarray,
+        das: np.ndarray | None = None,
+    ) -> None:
+        if self.store_das and das is None:
+            raise ValueError("BandStratifiedReplayBuffer(store_das=True) requires das array in add_batch")
+        if (not self.store_das) and das is not None:
+            raise ValueError("BandStratifiedReplayBuffer(store_das=False) cannot accept das array in add_batch")
+        if target.ndim != 1:
+            raise ValueError(f"BandStratifiedReplayBuffer.add_batch target shape {target.shape} must be 1D")
+        n = int(target.shape[0])
+        if n == 0:
+            return
+        # Validate shapes/dtypes/finiteness before mutating any ring so failed inserts are atomic.
+        if rows.shape != (n, BOARD_ROWS):
+            raise ValueError(f"BandStratifiedReplayBuffer.add_batch rows shape {rows.shape} != ({n}, {BOARD_ROWS})")
+        if piece.shape != (n,):
+            raise ValueError(f"BandStratifiedReplayBuffer.add_batch piece shape {piece.shape} != ({n},)")
+        if lines.shape != (n,):
+            raise ValueError(f"BandStratifiedReplayBuffer.add_batch lines shape {lines.shape} != ({n},)")
+        if level.shape != (n,):
+            raise ValueError(f"BandStratifiedReplayBuffer.add_batch level shape {level.shape} != ({n},)")
+        if das is not None:
+            das = checked_int_array(das, np.uint8, "replay.das")
+            if das.shape != (n,):
+                raise ValueError(f"BandStratifiedReplayBuffer.add_batch das shape {das.shape} != ({n},)")
+            if int(das.max()) > DAS_MAX_CHARGE:
+                raise ValueError(f"BandStratifiedReplayBuffer.add_batch das max={int(das.max())} exceeds {DAS_MAX_CHARGE}")
+        if not np.all(np.isfinite(target)):
+            raise RuntimeError("Refusing to insert non-finite targets into BandStratifiedReplayBuffer")
+
+        if self.endgame_frac > 0.0:
+            is_endgame = lines >= self.endgame_min_line
+        else:
+            is_endgame = np.zeros(n, dtype=np.bool_)
+        if self.danger_frac > 0.0:
+            is_high = np.any(rows[:, : self._danger_row_cut], axis=1)
+            is_danger = (~is_endgame) & ((target == 0.0) | is_high)
+        else:
+            is_danger = np.zeros(n, dtype=np.bool_)
+        is_main = (~is_endgame) & (~is_danger)
+        for ring, mask in ((self.main, is_main), (self.endgame, is_endgame), (self.danger, is_danger)):
+            if bool(np.any(mask)):
+                ring.add_batch(
+                    rows[mask],
+                    piece[mask],
+                    lines[mask],
+                    level[mask],
+                    target[mask],
+                    das=das[mask] if das is not None else None,
+                )
+
+    def sample(self, batch_size: int, rng: np.random.Generator) -> ReplayBatch:
+        if batch_size <= 0:
+            raise ValueError(f"batch_size must be > 0, got {batch_size}")
+        if self.size == 0:
+            raise RuntimeError("Cannot sample from empty BandStratifiedReplayBuffer")
+        target_end = int(round(batch_size * self.endgame_frac)) if self.endgame_frac > 0.0 else 0
+        target_dgr = int(round(batch_size * self.danger_frac)) if self.danger_frac > 0.0 else 0
+        n_end = min(target_end, self.endgame.size)
+        n_dgr = min(target_dgr, self.danger.size)
+        n_main = batch_size - n_end - n_dgr
+        # Cap main at its size during warmup too, spilling shortfall into active rings with slack.
+        if n_main > self.main.size:
+            deficit = n_main - self.main.size
+            n_main = self.main.size
+            slack_end = max(0, self.endgame.size - n_end) if self.endgame_frac > 0.0 else 0
+            slack_dgr = max(0, self.danger.size - n_dgr) if self.danger_frac > 0.0 else 0
+            if slack_end > 0 and slack_dgr > 0:
+                give_end = min(slack_end, deficit // 2)
+                give_dgr = min(slack_dgr, deficit - give_end)
+                rem = deficit - give_end - give_dgr
+                if rem > 0:
+                    extra = min(slack_end - give_end, rem)
+                    give_end += extra
+                    rem -= extra
+                n_end += give_end
+                n_dgr += give_dgr
+                deficit = rem
+            elif slack_end > 0:
+                give_end = min(slack_end, deficit)
+                n_end += give_end
+                deficit -= give_end
+            elif slack_dgr > 0:
+                give_dgr = min(slack_dgr, deficit)
+                n_dgr += give_dgr
+                deficit -= give_dgr
+            if deficit > 0:
+                avail_main = self.main.size > 0
+                avail_end = self.endgame.size > 0 and self.endgame_frac > 0.0
+                avail_dgr = self.danger.size > 0 and self.danger_frac > 0.0
+                if not (avail_main or avail_end or avail_dgr):
+                    avail_end = self.endgame.size > 0
+                    avail_dgr = self.danger.size > 0
+                if avail_main:
+                    n_main += deficit
+                elif avail_end and avail_dgr:
+                    extra_end = deficit // 2
+                    n_end += extra_end
+                    n_dgr += deficit - extra_end
+                elif avail_end:
+                    n_end += deficit
+                else:
+                    n_dgr += deficit
+
+        parts: list[ReplayBatch] = []
+        for ring, cnt in ((self.main, n_main), (self.endgame, n_end), (self.danger, n_dgr)):
+            if cnt > 0:
+                parts.append(ring.sample(cnt, rng))
+        if len(parts) == 1:
+            return parts[0]
+        n_fields = 6 if self.store_das else 5
+        return tuple(np.concatenate([p[i] for p in parts], axis=0) for i in range(n_fields))  # type: ignore[return-value]
+
+
 class SibDiffReplayBuffer:
     """Rolling ring buffer storing packed top-K sibling tuples for online V2_diff training."""
 
@@ -4017,7 +4204,7 @@ class PendingEpisodeQueue:
         self,
         ema_model: ConvRowTransformer,
         fe: BoardFeatureExtractor,
-        replay: ReplayBuffer,
+        replay: ReplayBuffer | BandStratifiedReplayBuffer,
         max_lines: int,
         td_lambda: float,
         regret_scale: float,

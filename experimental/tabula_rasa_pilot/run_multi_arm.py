@@ -37,6 +37,8 @@ from burst_tracker import OrganicBurstTracker  # noqa: E402
 import distill_2ply as d2  # noqa: E402
 import train_pilot as tp  # noqa: E402
 
+ENDGAME_BAND_LINES = 30
+
 
 def parse_arms_spec(spec: str) -> list[tuple[str, int]]:
     """Parses e.g. 'c0:0,c6:6,c7:7,c9:9' or 'free:-1' into [(name, target_well), ...]."""
@@ -503,7 +505,30 @@ class ArmRunner:
                 + ")",
                 flush=True,
             )
-        self.replay = tp.ReplayBuffer(args.replay_capacity, store_das=self.use_das)
+        end_frac = float(args.replay_endgame_frac)
+        dgr_frac = float(args.replay_danger_frac)
+        if end_frac > 0.0 or dgr_frac > 0.0:
+            total_cap = int(args.replay_capacity)
+            end_cap = max(1, int(round(total_cap * end_frac))) if end_frac > 0.0 else 1
+            dgr_cap = max(1, int(round(total_cap * dgr_frac))) if dgr_frac > 0.0 else 1
+            main_cap = max(
+                1,
+                total_cap
+                - (end_cap if end_frac > 0.0 else 0)
+                - (dgr_cap if dgr_frac > 0.0 else 0),
+            )
+            end_min_line = max(0, int(args.max_lines) - ENDGAME_BAND_LINES) if end_frac > 0.0 else 0
+            self.replay: tp.ReplayBuffer | tp.BandStratifiedReplayBuffer = tp.BandStratifiedReplayBuffer(
+                main_cap,
+                end_cap,
+                dgr_cap,
+                end_min_line,
+                end_frac,
+                dgr_frac,
+                store_das=self.use_das,
+            )
+        else:
+            self.replay = tp.ReplayBuffer(args.replay_capacity, store_das=self.use_das)
         self.pending = tp.PendingEpisodeQueue()
         self.base_temp_mults = tp.make_temp_schedule(args.num_games, args.temp_profile)
         self.burst_tracker = OrganicBurstTracker(
@@ -856,7 +881,15 @@ class ArmRunner:
                             p_dead = self.np_rng.integers(0, tp.NUM_PIECES, size=k_dead, dtype=np.uint8)
                         else:
                             p_dead = self.env.piece[pick_d]
-                        self.replay.add_batch(
+                        # Route synthetic rejected-candidate 0.0 labels to `main` so they do not
+                        # crowd out real H>=12 recovery transitions in `danger` or endgame
+                        # transitions (lines >= max_lines - ENDGAME_BAND_LINES) in `endgame`.
+                        dead_dst = (
+                            self.replay.main
+                            if isinstance(self.replay, tp.BandStratifiedReplayBuffer)
+                            else self.replay
+                        )
+                        dead_dst.add_batch(
                             self.env.rows[pick_d],
                             p_dead,
                             self.env.lines[pick_d],
@@ -1057,6 +1090,9 @@ class ArmRunner:
             "anchor_weight": self.anchor_weight,
             "anchor_batch": self.anchor_batch,
             "anchor_dead_only": bool(getattr(self.args, "anchor_dead_only", False)),
+            "replay_endgame_frac": float(self.args.replay_endgame_frac),
+            "replay_danger_frac": float(self.args.replay_danger_frac),
+            "replay_band_sizes": self.replay.band_sizes() if isinstance(self.replay, tp.BandStratifiedReplayBuffer) else None,
             "opt_steps": self.opt_steps,
             "sp_games": self.sp_games,
             "sp_transitions": self.sp_transitions,
@@ -1275,6 +1311,8 @@ class ArmRunner:
             rec["mean_anc_loss"] = round(mean_anc_loss, 4)
         if self.sib_replay is not None:
             rec["sib_replay_size"] = self.sib_replay.size
+        if isinstance(self.replay, tp.BandStratifiedReplayBuffer):
+            rec["replay_band_sizes"] = self.replay.band_sizes()
         if anc_val_stats:
             rec["anc_val"] = anc_val_stats
         if l18_probes is not None:
@@ -1776,6 +1814,10 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--ema-decay", type=float, default=0.995)
     p.add_argument("--ema-flush-min", type=int, default=1920)
     p.add_argument("--replay-capacity", type=int, default=200000)
+    p.add_argument("--replay-endgame-frac", type=float, default=0.0,
+                   help=f"Optional endgame band (last {ENDGAME_BAND_LINES} lines before cap) sampling fraction in band-stratified replay (0=off)")
+    p.add_argument("--replay-danger-frac", type=float, default=0.0,
+                   help="Optional danger band (target==0 or H>=12 outside endgame) sampling fraction in band-stratified replay (0=off)")
     p.add_argument("--min-replay", type=int, default=4096)
     p.add_argument("--batch-size", type=int, default=512)
     p.add_argument("--replay-ratio", type=float, default=2.0)
@@ -1988,6 +2030,26 @@ def validate_multi_args(args: argparse.Namespace) -> tuple[list[tuple[str, int]]
         raise ValueError("Require 0 < batch_size <= min_replay <= replay_capacity")
     if args.replay_ratio <= 0.0:
         raise ValueError(f"--replay-ratio must be > 0, got {args.replay_ratio}")
+    end_f = float(args.replay_endgame_frac)
+    dgr_f = float(args.replay_danger_frac)
+    if not (math.isfinite(end_f) and math.isfinite(dgr_f)):
+        raise ValueError("--replay-endgame-frac and --replay-danger-frac must be finite")
+    if end_f < 0.0 or dgr_f < 0.0 or (end_f + dgr_f) >= 1.0:
+        raise ValueError(
+            f"Require replay band fracs >= 0 and sum < 1.0 (got endgame={end_f}, danger={dgr_f})"
+        )
+    if end_f > 0.0 and (bool(args.stationary) or int(args.max_lines) <= ENDGAME_BAND_LINES):
+        raise ValueError(
+            f"--replay-endgame-frac > 0 requires non-stationary regime with --max-lines > {ENDGAME_BAND_LINES}"
+        )
+    if end_f > 0.0 and int(round(args.batch_size * end_f)) == 0:
+        raise ValueError(
+            f"--replay-endgame-frac={end_f} rounds to 0 samples at --batch-size={args.batch_size}"
+        )
+    if dgr_f > 0.0 and int(round(args.batch_size * dgr_f)) == 0:
+        raise ValueError(
+            f"--replay-danger-frac={dgr_f} rounds to 0 samples at --batch-size={args.batch_size}"
+        )
     if args.weight_decay < 0.0 or args.grad_clip < 0.0:
         raise ValueError(f"--weight-decay and --grad-clip must be >= 0, got {args.weight_decay}, {args.grad_clip}")
     if args.min_tau <= 0.0 or args.max_tau < args.min_tau or args.boltz_top_k < 2:
@@ -2243,6 +2305,24 @@ def main() -> None:
                 else ""
             )
             + (f" dead_c={args.dead_cand_max_per_tick}/tk" if args.dead_cand_max_per_tick > 0 else "")
+            + (
+                " bands("
+                + ",".join(
+                    (
+                        [f"end={args.replay_endgame_frac:.2f}@L{max(0, args.max_lines - ENDGAME_BAND_LINES)}+"]
+                        if args.replay_endgame_frac > 0.0
+                        else []
+                    )
+                    + (
+                        [f"dgr={args.replay_danger_frac:.2f}"]
+                        if args.replay_danger_frac > 0.0
+                        else []
+                    )
+                )
+                + ")"
+                if (args.replay_endgame_frac > 0.0 or args.replay_danger_frac > 0.0)
+                else ""
+            )
             + (f" diff_w={args.diff_weight}(dec={args.diff_batch_dec},cap={args.sib_replay_capacity})" if args.diff_weight > 0.0 else "")
             + (
                 " "

@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import json
 import math
+import subprocess
 import sys
 import tempfile
 from pathlib import Path
@@ -1882,6 +1883,212 @@ def test_online_v2diff_sib_buffer_loss_and_cli_smoke() -> None:
         assert all(math.isfinite(float(v)) for v in last_rec["l18_empty_lines"].values())
 
 
+def test_band_stratified_replay_and_validation() -> None:
+    """Verifies 3-ring routing, precedence, warmup cap, disabled-band fallback, DAS/non-DAS, CLI, and smoke."""
+    rng = np.random.default_rng(123)
+    buf = tp.BandStratifiedReplayBuffer(
+        main_capacity=64, endgame_capacity=64, danger_capacity=64,
+        endgame_min_line=200, endgame_frac=0.25, danger_frac=0.15, store_das=True,
+    )
+    # 5 boards:
+    #   [0]=main (L199, H=11 row 9, v=10)
+    #   [1]=endgame (L200, H=4, v=5)
+    #   [2]=endgame topout (L210, H=14, v=0) -> stays in endgame (no survivorship bias!)
+    #   [3]=danger high (L50, H=12 row 8, v=2)
+    #   [4]=danger zero (L50, H=4, v=0)
+    rows = np.zeros((5, tp.BOARD_ROWS), dtype=np.uint16)
+    rows[0, 9] = 1   # row 9 => H=11 -> main
+    rows[1, 16:] = 1
+    rows[2, 6] = 1   # row 6 => H=14, L210, v=0 -> endgame
+    rows[3, 8] = 1   # row 8 => H=12 -> danger
+    rows[4, 16:] = 1
+    piece = np.array([0, 1, 2, 3, 4], dtype=np.uint8)
+    lines = np.array([199, 200, 210, 50, 50], dtype=np.int32)
+    level = np.array([19, 19, 19, 18, 18], dtype=np.int32)
+    target = np.array([10.0, 5.0, 0.0, 2.0, 0.0], dtype=np.float32)
+    das = np.array([16, 15, 14, 8, 0], dtype=np.uint8)
+
+    # Empty add_batch is a no-op; empty sample raises RuntimeError.
+    buf.add_batch(rows[:0], piece[:0], lines[:0], level[:0], target[:0], das=das[:0])
+    assert buf.size == 0
+    try:
+        buf.sample(4, rng)
+        raise AssertionError("Expected RuntimeError on empty sample")
+    except RuntimeError:
+        pass
+
+    # Warmup fallback when only main is populated.
+    buf.add_batch(rows[:1], piece[:1], lines[:1], level[:1], target[:1], das=das[:1])
+    b0 = buf.sample(20, rng)
+    assert len(b0) == 6 and b0[0].shape == (20, tp.BOARD_ROWS) and np.all(b0[4] == 10.0)
+
+    # Routing check + warmup cap (endgame has 2 < quota 5, danger has 2 < quota 3 -> capped, remainder from main!).
+    buf.add_batch(rows[1:], piece[1:], lines[1:], level[1:], target[1:], das=das[1:])
+    assert buf.size == 5 and buf.total_added == 5
+    assert buf.band_sizes() == {"main": 1, "endgame": 2, "danger": 2}
+    b_cap = buf.sample(20, rng)
+    assert int((b_cap[4] == 10.0).sum()) == 16  # 12 + (5-2) + (3-2) = 16
+    assert int(((b_cap[2] >= 200)).sum()) == 2
+    assert int(((b_cap[2] == 50)).sum()) == 2
+
+    # Once all bands exceed their quota (main=12, endgame=24, danger=24), exact 60/25/15 quotas apply.
+    for _ in range(11):
+        buf.add_batch(rows, piece, lines, level, target, das=das)
+    b1 = buf.sample(20, rng)
+    assert int((b1[2] == 199).sum()) == 12
+    assert int((b1[2] >= 200).sum()) == 5
+    assert int((b1[2] == 50).sum()) == 3
+
+    # Atomic validation: non-finite target, bad das, and shape mismatches leave all rings untouched.
+    prev_sz = buf.band_sizes()
+    bad_t = target.copy(); bad_t[4] = float("nan")
+    try:
+        buf.add_batch(rows, piece, lines, level, bad_t, das=das)
+        raise AssertionError("Expected RuntimeError for NaN target")
+    except RuntimeError:
+        pass
+    for bad_call in (
+        lambda: buf.add_batch(rows, piece, lines, level, target, das=np.array([0, 0, 0, 0, 99], dtype=np.uint8)),
+        lambda: buf.add_batch(rows, piece, lines, level, target, das=np.zeros(5, dtype=np.float32)),
+        lambda: buf.add_batch(rows, piece, lines, level, target, das=das[:4]),
+        lambda: buf.add_batch(rows, piece, lines, level, target.reshape(-1, 1), das=das),
+        lambda: buf.add_batch(rows[:, :10], piece, lines, level, target, das=das),
+        lambda: buf.add_batch(rows, piece[:4], lines, level, target, das=das),
+    ):
+        try:
+            bad_call()
+            raise AssertionError("Expected ValueError for invalid add_batch input")
+        except ValueError:
+            pass
+    assert buf.band_sizes() == prev_sz
+
+    # Asymmetric warmup cap: 0 < main.size < n_main spills shortfall into endgame/danger with slack.
+    buf_asym = tp.BandStratifiedReplayBuffer(
+        main_capacity=64, endgame_capacity=64, danger_capacity=64,
+        endgame_min_line=200, endgame_frac=0.25, danger_frac=0.15, store_das=True,
+    )
+    buf_asym.add_batch(rows[:1], piece[:1], lines[:1], level[:1], target[:1], das=das[:1])
+    for _ in range(5):
+        buf_asym.add_batch(rows[1:], piece[1:], lines[1:], level[1:], target[1:], das=das[1:])
+    assert buf_asym.band_sizes() == {"main": 1, "endgame": 10, "danger": 10}
+    b_asym = buf_asym.sample(20, rng)
+    assert int((b_asym[2] == 199).sum()) == 1
+    assert int((b_asym[2] >= 200).sum()) == 10
+    assert int((b_asym[2] == 50).sum()) == 9
+
+    # Disabled danger_frac==0.0 must route target==0.0 and H>=12 into main (never starved!).
+    buf_end_only = tp.BandStratifiedReplayBuffer(
+        main_capacity=64, endgame_capacity=64, danger_capacity=64,
+        endgame_min_line=200, endgame_frac=0.25, danger_frac=0.0, store_das=False,
+    )
+    buf_end_only.add_batch(rows, piece, lines, level, target)
+    assert buf_end_only.band_sizes() == {"main": 3, "endgame": 2, "danger": 0}
+    b_nd = buf_end_only.sample(8, rng)
+    assert len(b_nd) == 5 and b_nd[0].shape == (8, tp.BOARD_ROWS)
+
+    # Disabled endgame_frac==0.0 (danger-only) must route lines >= endgame_min_line into main/danger, not endgame.
+    buf_dgr_only = tp.BandStratifiedReplayBuffer(
+        main_capacity=64, endgame_capacity=64, danger_capacity=64,
+        endgame_min_line=200, endgame_frac=0.0, danger_frac=0.15, store_das=False,
+    )
+    buf_dgr_only.add_batch(rows, piece, lines, level, target)
+    assert buf_dgr_only.band_sizes() == {"main": 2, "endgame": 0, "danger": 3}
+    # main==0, endgame==0, danger>0 fallback
+    buf_dgr_only.clear()
+    buf_dgr_only.add_batch(rows[3:], piece[3:], lines[3:], level[3:], target[3:])
+    b_do = buf_dgr_only.sample(10, rng)
+    assert np.all(b_do[2] == 50)
+
+    # Direct __init__ validation checks + capacity property parity.
+    assert buf.capacity == 192
+    for bad_kw in (
+        dict(main_capacity=0, endgame_capacity=4, danger_capacity=4, endgame_min_line=10, endgame_frac=0.2, danger_frac=0.1),
+        dict(main_capacity=4, endgame_capacity=4, danger_capacity=4, endgame_min_line=-1, endgame_frac=0.2, danger_frac=0.1),
+        dict(main_capacity=4, endgame_capacity=4, danger_capacity=4, endgame_min_line=10, endgame_frac=0.2, danger_frac=0.1, danger_min_height=0),
+        dict(main_capacity=4, endgame_capacity=4, danger_capacity=4, endgame_min_line=10, endgame_frac=float("nan"), danger_frac=0.1),
+        dict(main_capacity=4, endgame_capacity=4, danger_capacity=4, endgame_min_line=10, endgame_frac=0.6, danger_frac=0.4),
+    ):
+        try:
+            tp.BandStratifiedReplayBuffer(**bad_kw)
+            raise AssertionError(f"Expected ValueError for {bad_kw}")
+        except ValueError:
+            pass
+
+    # main==0 fallbacks (endgame+danger and endgame-only).
+    buf.clear()
+    buf.add_batch(rows[1:], piece[1:], lines[1:], level[1:], target[1:], das=das[1:])
+    b_ed = buf.sample(10, rng)
+    assert b_ed[0].shape == (10, tp.BOARD_ROWS)
+    buf.clear()
+    buf.add_batch(rows[1:3], piece[1:3], lines[1:3], level[1:3], target[1:3], das=das[1:3])
+    b_eo = buf.sample(10, rng)
+    assert np.all(b_eo[2] >= 200)
+
+    # store_das mismatch & invalid batch_size errors.
+    for fn in (
+        lambda: buf.add_batch(rows[:1], piece[:1], lines[:1], level[:1], target[:1]),
+        lambda: buf_end_only.add_batch(rows[:1], piece[:1], lines[:1], level[:1], target[:1], das=das[:1]),
+        lambda: buf.sample(0, rng),
+    ):
+        try:
+            fn()
+            raise AssertionError("Expected ValueError")
+        except ValueError:
+            pass
+
+    # CLI validation rejects negative, NaN/inf, sum >= 1.0, and endgame band with --stationary or max_lines <= 30.
+    for bad_flags, exp_sub in (
+        (["--replay-endgame-frac", "-0.1"], "replay band fracs"),
+        (["--replay-endgame-frac", "nan"], "finite"),
+        (["--replay-danger-frac", "inf"], "finite"),
+        (["--replay-endgame-frac", "0.7", "--replay-danger-frac", "0.3"], "replay band fracs"),
+        (["--replay-endgame-frac", "0.25", "--max-lines", "30"], "--max-lines > 30"),
+        (["--replay-endgame-frac", "0.25", "--stationary", "--fixed-level", "--hl-v-min", "-1.5", "--hl-v-max", "10.0"], "non-stationary"),
+        (["--replay-endgame-frac", "0.0001", "--batch-size", "64", "--max-lines", "60"], "rounds to 0"),
+        (["--replay-danger-frac", "0.0001", "--batch-size", "64", "--max-lines", "60"], "rounds to 0"),
+    ):
+        a = ma.build_arg_parser().parse_args([
+            "--suite-name", "ut_band_bad", "--arms", "c0:0", *bad_flags,
+        ])
+        try:
+            ma.validate_multi_args(a)
+            raise AssertionError(f"Expected ValueError for {bad_flags}")
+        except ValueError as exc:
+            assert exp_sub in str(exc), f"Expected {exp_sub!r} in {str(exc)!r}"
+
+    # Verify danger-only works with --stationary.
+    a_ok = ma.build_arg_parser().parse_args([
+        "--suite-name", "ut_band_ok", "--arms", "c0:0",
+        "--stationary", "--fixed-level", "--hl-v-min", "-1.5", "--hl-v-max", "10.0",
+        "--replay-danger-frac", "0.15",
+    ])
+    ma.validate_multi_args(a_ok)
+
+    # End-to-end tiny smoke run verifying bands(...) banner and replay_band_sizes in latest.pt.
+    with tempfile.TemporaryDirectory() as td:
+        td_p = Path(td)
+        cmd = [
+            sys.executable, str(Path(__file__).resolve().parent / "run_multi_arm.py"),
+            "--suite-name", "smoke_band_replay", "--out-dir", str(td_p),
+            "--arms", "c0:0", "--model-size", "rc_xs2", "--value-mode", "next_piece",
+            "--start-level", "18", "--max-lines", "60", "--num-games", "8",
+            "--batch-size", "16", "--min-replay", "32", "--replay-capacity", "512",
+            "--ema-flush-min", "16", "--replay-endgame-frac", "0.25", "--replay-danger-frac", "0.15",
+            "--dead-cand-max-per-tick", "4",
+            "--max-opt-steps", "2", "--scaffold-opt-steps", "0", "--eval-every-opt", "2", "--eval-games", "4", "--final-eval-games", "4",
+            "--overwrite",
+        ]
+        proc = subprocess.run(cmd, check=True, capture_output=True, text=True)
+        assert "bands(end=0.25@L30+,dgr=0.15)" in proc.stdout, f"Missing bands banner:\n{proc.stdout}"
+        ck = torch.load(td_p / "smoke_band_replay" / "c0" / "latest.pt", map_location="cpu", weights_only=False)
+        assert ck["replay_endgame_frac"] == 0.25 and ck["replay_danger_frac"] == 0.15
+        assert isinstance(ck["replay_band_sizes"], dict) and set(ck["replay_band_sizes"].keys()) == {"main", "endgame", "danger"}
+        metrics_lines = (td_p / "smoke_band_replay" / "c0" / "metrics.jsonl").read_text(encoding="utf-8").strip().splitlines()
+        m_last = json.loads(metrics_lines[-1])
+        assert m_last["replay_band_sizes"] == ck["replay_band_sizes"]
+        assert sum(m_last["replay_band_sizes"].values()) == m_last["replay_size"]
+
+
 if __name__ == "__main__":
     test_parse_arms_validation_and_lr_schedule()
     test_overwrite_protection()
@@ -1894,4 +2101,5 @@ if __name__ == "__main__":
     test_das_qt_l29_validation_and_end_to_end_smoke()
     test_l26_29_das_qt_seam_and_stationary_start_pool_smoke()
     test_online_v2diff_sib_buffer_loss_and_cli_smoke()
+    test_band_stratified_replay_and_validation()
     print("test_multi_arm PASSED")
