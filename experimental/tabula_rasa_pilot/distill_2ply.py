@@ -728,9 +728,19 @@ def validate_anchor_meta(
                     continue
                 if sval == s:
                     raise ValueError(f"{sname}={sval} collides with anchor seed {s}")
-                diff_b = sval - (s + 1_000_003)
-                if diff_b >= 0 and (diff_b % 10007 == 0) and (diff_b // 10007) < max_batches:
-                    raise ValueError(f"{sname}={sval} collides with anchor Phase B batch seed from {s}")
+                if anc_meta.get("kind") == "crn_paired_das_option2a":
+                    m_ro = max(1, int(anc_meta.get("rollouts_per_board", 1) or 1))
+                    n_b_blk = max(1, int(anc_meta.get("batches_per_das_block", max_batches) or max_batches))
+                    for m_idx in range(m_ro):
+                        diff_b = sval - (s + 1_000_003 * (m_idx + 1))
+                        if diff_b >= 0 and (diff_b % 10007 == 0) and (diff_b // 10007) < n_b_blk:
+                            raise ValueError(
+                                f"{sname}={sval} collides with CRN anchor batch seed from {s} (m_idx={m_idx})"
+                            )
+                else:
+                    diff_b = sval - (s + 1_000_003)
+                    if diff_b >= 0 and (diff_b % 10007 == 0) and (diff_b // 10007) < max_batches:
+                        raise ValueError(f"{sname}={sval} collides with anchor Phase B batch seed from {s}")
 
 
 def validate_distill_args(args: argparse.Namespace) -> None:
