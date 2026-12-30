@@ -352,6 +352,7 @@
 | 2026-12-30 | Local Mac (Air M5 MPS) | `A3b` (`2026-12-30_dqt_u230_p1_k5_v2diff_crn_dead`) extra `400g` (`4 × 100g`) `2ply_k5` eval (`seeds=91.01M..91.04M`, `task-2395`) | 73.0m | 81.8m (4,905s) | **+12.0%** | Batches ran `18.1 / 20.8 / 20.7 / 22.2m` (mild Air M5 thermal ramp); new `400g`: `1,159.4k ± 6.3k` (`TRT=71.16%`), pooled `500g`: **`1,158.8k ± 5.5k`** (`+2.4k` vs `stitched_3exp`). |
 | 2026-12-30 | Local Mac (Air M5 MPS) | `12k` H-weighted `5, 10 vs 15` CRN paired-DAS harvest on `A3b` (`M=28, K=12`, `24,000` rows, `task-2563`) | 14.5m | 13.9m (834s) | **−4.0%** | Anchored on `task-2521` (`2,400b` `161s`, `67.1s/1k` → `69.5s/1k` w/ heavier `H[14,20]` mix); `98.6%` obs, `82.0%` merge, `94.2%` rec, `0.0%` trunc. |
 | 2026-12-30 | Local Mac (Air M5 MPS) | `FactorizedA3b` (`A3b(d=15) − xs2_mse12k_ep25`) `100g` `2ply_k5` eval (`seed=91M`, `task-2592`) | 19.0m | 21.8m (1,305s) | **+14.7%** | **`1,158.6k ± 11.3k`** (med `1,175.4k`, `s130=100%`, `s230=87%`, `D=16.00`), queried `DeltaDasNet` on only `4.55%` of boards, `+2.5k` vs raw `A3b`. |
+| 2026-12-30 | Local Mac (Air M5 MPS) | NS3 online `full_2ply` paired throughput slices (`rc_s`, `u230` DAS+QT, `fp32` vs `--actor-fp16-trunk`, 150s cap each, `task-2929`) | 5.2m | 5.1m (307s) | −1.9% | `fp32`: **45.6k b/s** (8,320 dec, 5,085 `p2_dead`, 3.14 GB MPS). `--actor-fp16-trunk`: **89.7k b/s** (**1.97×**), 16,256 dec (**1.95×**), 9,818 `p2_dead`, **2.29 GB** MPS (−855 MB). |
 
 ---
 
