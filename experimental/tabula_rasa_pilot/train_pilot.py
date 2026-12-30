@@ -2764,17 +2764,21 @@ def update_ema(
     opt_step: int,
     *,
     cold_start_ramp: bool = True,
+    update_bn_ema: bool = True,
 ) -> None:
-    """EMA-updates parameters and floating-point BatchNorm running stats cleanly."""
+    """EMA-updates parameters and (optionally) floating-point BatchNorm running stats cleanly."""
     eff_decay = min(decay, float(opt_step + 1) / float(opt_step + 10)) if cold_start_ramp else decay
     with torch.no_grad():
         for p_ema, p in zip(ema_model.parameters(), model.parameters()):
+            if not p.requires_grad:
+                continue
             p_ema.mul_(eff_decay).add_(p, alpha=1.0 - eff_decay)
-        for (name, b_ema), (_, b) in zip(ema_model.named_buffers(), model.named_buffers()):
-            if "running_mean" in name or "running_var" in name:
-                b_ema.mul_(eff_decay).add_(b, alpha=1.0 - eff_decay)
-            elif "num_batches_tracked" in name:
-                b_ema.copy_(b)
+        if update_bn_ema:
+            for (name, b_ema), (_, b) in zip(ema_model.named_buffers(), model.named_buffers()):
+                if "running_mean" in name or "running_var" in name:
+                    b_ema.mul_(eff_decay).add_(b, alpha=1.0 - eff_decay)
+                elif "num_batches_tracked" in name:
+                    b_ema.copy_(b)
 
 
 def format_well_hist(counts: np.ndarray) -> str:
@@ -3694,6 +3698,18 @@ def compute_masked_anchor_ce_loss(
     return (ce_anc * anc_mask_t).sum() / anc_mask_t.sum().clamp(min=1.0)
 
 
+def _set_train_mode_respecting_freeze(model: ConvRowTransformer) -> None:
+    """Keeps trunk BatchNorm layers in eval mode when all non-head parameters are frozen."""
+    all_trunk_frozen = not any(
+        p.requires_grad for n, p in model.named_parameters() if not n.startswith("head.")
+    )
+    if all_trunk_frozen:
+        model.eval()
+        model.head.train()
+    else:
+        model.train()
+
+
 def train_step(
     model: ConvRowTransformer,
     fe: BoardFeatureExtractor,
@@ -3713,7 +3729,7 @@ def train_step(
     use_das = das_enc != "none"
     rows_b, piece_b, lines_b, level_b, target_b, das_b = _unpack_replay_batch(batch, use_das, "train_step")
 
-    model.train()
+    _set_train_mode_respecting_freeze(model)
     inp = build_raw_inputs(
         fe, rows_b, lines_b, level_b, max_lines, device,
         rem_horizon=rem_horizon, stationary=stationary, das_u8=das_b,
@@ -3726,8 +3742,9 @@ def train_step(
     logits = _forward_train_logits(model, inp, device, use_bf16)
     loss = compute_retrace_ce_loss(logits, model.head, p_t, t_t)
     loss.backward()
-    if grad_clip > 0.0:
-        torch.nn.utils.clip_grad_norm_(model.parameters(), grad_clip)
+    trainable = [p for p in model.parameters() if p.requires_grad]
+    if grad_clip > 0.0 and trainable:
+        torch.nn.utils.clip_grad_norm_(trainable, grad_clip)
     optimizer.step()
     loss_val = float(loss.item())
     if not math.isfinite(loss_val):
@@ -3816,7 +3833,7 @@ def train_step_v2diff(
     in_level = level_parts[0] if len(level_parts) == 1 else np.concatenate(level_parts, axis=0)
     in_das = (das_parts[0] if len(das_parts) == 1 else np.concatenate(das_parts, axis=0)) if use_das else None
 
-    model.train()
+    _set_train_mode_respecting_freeze(model)
     inp = build_raw_inputs(
         fe, in_rows, in_lines, in_level, max_lines, device,
         rem_horizon=rem_horizon, stationary=stationary, das_u8=in_das,
@@ -3867,8 +3884,9 @@ def train_step_v2diff(
         loss = loss + float(anchor_weight) * loss_anc_t
 
     loss.backward()
-    if grad_clip > 0.0:
-        torch.nn.utils.clip_grad_norm_(model.parameters(), grad_clip)
+    trainable = [p for p in model.parameters() if p.requires_grad]
+    if grad_clip > 0.0 and trainable:
+        torch.nn.utils.clip_grad_norm_(trainable, grad_clip)
     optimizer.step()
 
     loss_val, ret_val, diff_val, anc_val = [

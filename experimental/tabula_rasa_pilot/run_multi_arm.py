@@ -383,6 +383,18 @@ def top_well_str(hist: list[int], target_well: int) -> str:
     return f"c{best_c}:{best_pct:.0f}%"
 
 
+def reset_value_head(model: tp.ConvRowTransformer) -> None:
+    """Resets HL-Gauss value head logits to exact zeros (uniform neutral prior over [v_min, v_max])."""
+    head = model.head
+    if not (hasattr(head, "base_logits") and hasattr(head, "delta_logits")):
+        raise TypeError(f"reset_value_head requires factored base_logits/delta_logits head, got {type(head).__name__}")
+    with torch.no_grad():
+        torch.nn.init.zeros_(head.base_logits.weight)
+        torch.nn.init.zeros_(head.base_logits.bias)
+        torch.nn.init.zeros_(head.delta_logits.weight)
+        torch.nn.init.zeros_(head.delta_logits.bias)
+
+
 class ArmRunner:
     """One completely isolated training arm with its own weights, EMA, replay, and C++ env."""
 
@@ -407,6 +419,8 @@ class ArmRunner:
         anchor_pack: tuple[dict[str, np.ndarray], np.ndarray, np.ndarray] | None = None,
         scaffold_opt_steps_override: int | None = None,
         lr_override: float | None = None,
+        frozen_actor_model: tp.ConvRowTransformer | None = None,
+        frozen_actor_ckpt_path: Path | None = None,
     ) -> None:
         self.name = name
         self.target_well = target_well
@@ -471,12 +485,25 @@ class ArmRunner:
             use_das_globals=self.use_das,
             das_encoding=self.das_encoding,
         ).to(device)
+        self.reset_value_head = bool(getattr(args, "reset_value_head", False))
+        self.freeze_trunk = bool(getattr(args, "freeze_trunk", False))
+        self.actor_model = frozen_actor_model
+        self.frozen_actor_ckpt_path = frozen_actor_ckpt_path.resolve() if frozen_actor_ckpt_path is not None else None
         if self.init_ckpt_path is not None:
             self._load_init_weights(self.init_ckpt_path, preloaded=init_ckpt_data)
+        if self.reset_value_head:
+            reset_value_head(self.model)
+        if self.freeze_trunk:
+            for pname, p in self.model.named_parameters():
+                if not pname.startswith("head."):
+                    p.requires_grad_(False)
         self.ema_model = copy.deepcopy(self.model).to(device)
         self.ema_model.eval()
+        trainable_params = [p for p in self.model.parameters() if p.requires_grad]
+        if not trainable_params:
+            raise ValueError(f"[{self.name}] No trainable parameters remain after --freeze-trunk")
         self.optimizer = torch.optim.AdamW(
-            self.model.parameters(), lr=self.arm_lr, weight_decay=args.weight_decay
+            trainable_params, lr=self.arm_lr, weight_decay=args.weight_decay
         )
 
         self.in_phase2 = self.scaffold_opt_steps <= 0
@@ -644,6 +671,7 @@ class ArmRunner:
             "arm_lr": self.arm_lr,
             "arm_lr_min": self.arm_lr_min,
             "init_ckpt_path": str(self.init_ckpt_path) if self.init_ckpt_path is not None else "",
+            "frozen_actor_ckpt_path": str(self.frozen_actor_ckpt_path) if self.frozen_actor_ckpt_path is not None else "",
             "seam_ckpt_path": str(self.seam_eval.ckpt_path) if self.seam_eval is not None else "",
             "seam_max_teq": self.seam_max_teq,
             "effective_rem_horizon": self.rem_horizon,
@@ -828,10 +856,11 @@ class ArmRunner:
             sib_out: dict[str, np.ndarray] | None = (
                 {} if (self.in_phase2 and self.sib_replay is not None) else None
             )
+            search_model = self.actor_model if self.actor_model is not None else self.model
             q_vals, n_eval, n_trig, n_act = tp.compute_search_q_values(
                 self.env,
                 total,
-                self.model,
+                search_model,
                 self.fe,
                 self.args.max_lines,
                 self.device,
@@ -1025,7 +1054,8 @@ class ArmRunner:
                     self.model,
                     self.args.ema_decay,
                     self.opt_steps,
-                    cold_start_ramp=(self.init_ckpt_path is None),
+                    cold_start_ramp=(self.init_ckpt_path is None or self.reset_value_head),
+                    update_bn_ema=(not self.freeze_trunk),
                 )
                 self.train_budget -= float(self.args.batch_size)
 
@@ -1064,6 +1094,9 @@ class ArmRunner:
             "v_min": float(self.model.head.v_min),
             "v_max": float(self.model.head.v_max),
             "init_ckpt_path": str(self.init_ckpt_path) if self.init_ckpt_path is not None else "",
+            "reset_value_head": self.reset_value_head,
+            "freeze_trunk": self.freeze_trunk,
+            "frozen_actor_ckpt": str(self.frozen_actor_ckpt_path) if self.frozen_actor_ckpt_path is not None else "",
             "allow_cross_regime_init": bool(getattr(self.args, "allow_cross_regime_init", False)),
             "start_pool_npz": str(self.start_pool_path) if self.start_pool_path is not None else "",
             "start_pool_size": self.start_pool_size,
@@ -1799,6 +1832,9 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--anchor-weight", type=float, default=0.0, help="CE weight for anchor replay (0=off)")
     p.add_argument("--anchor-batch", type=int, default=0, help="Anchor boards sampled per optimizer step")
     p.add_argument("--anchor-dead-only", action="store_true", help="Filter --anchor-npz strictly to scale-invariant dead (V == 0.0) heads")
+    p.add_argument("--reset-value-head", action="store_true", help="Reset loaded value head logits to exact zeros (uniform neutral prior)")
+    p.add_argument("--freeze-trunk", action="store_true", help="Freeze all non-head parameters and keep trunk BatchNorm stats frozen")
+    p.add_argument("--frozen-actor-ckpt", default="", help="Optional frozen checkpoint driving self-play action selection and V2_diff targets")
     p.add_argument("--lr", type=float, default=3e-4)
     p.add_argument("--lr-min", type=float, default=3e-5)
     p.add_argument("--weight-decay", type=float, default=1e-4)
@@ -2066,6 +2102,28 @@ def validate_multi_args(args: argparse.Namespace) -> tuple[list[tuple[str, int]]
         raise ValueError("--anchor-weight / --anchor-batch require --anchor-npz")
     elif bool(getattr(args, "anchor_dead_only", False)):
         raise ValueError("--anchor-dead-only requires --anchor-npz")
+    missing_init = sorted(arm_names - set(init_ckpts))
+    if bool(getattr(args, "reset_value_head", False)):
+        if missing_init:
+            raise ValueError(
+                f"--reset-value-head requires a non-none --init-ckpts checkpoint for every arm (missing: {missing_init})"
+            )
+        if float(args.td_lambda) < 1.0:
+            raise ValueError(
+                f"--reset-value-head requires --td-lambda 1.0 to avoid bootstrapping from an untrained head (got {args.td_lambda})"
+            )
+    if bool(getattr(args, "freeze_trunk", False)) and missing_init:
+        raise ValueError(
+            f"--freeze-trunk requires a non-none --init-ckpts checkpoint for every arm (missing: {missing_init})"
+        )
+    fa_raw = str(getattr(args, "frozen_actor_ckpt", "")).strip()
+    if fa_raw:
+        if tp.is_rt18_input_speed(args.input_speed):
+            raise ValueError("--frozen-actor-ckpt is not supported with --input-speed das_qt_rt18")
+        if bool(getattr(args, "allow_cross_regime_init", False)):
+            raise ValueError("--frozen-actor-ckpt cannot be combined with --allow-cross-regime-init")
+        if not Path(fa_raw).expanduser().is_file():
+            raise FileNotFoundError(f"--frozen-actor-ckpt not found: {fa_raw}")
     return arm_specs, init_ckpts
 
 
@@ -2106,6 +2164,11 @@ def main() -> None:
                 argparse.Namespace(**vars(args), target_well=tw),
                 seam_ckpt_path=seam_path,
             )
+    fa_raw = str(getattr(args, "frozen_actor_ckpt", "")).strip()
+    frozen_actor_path: Path | None = None
+    if fa_raw:
+        frozen_actor_path = Path(fa_raw).expanduser().resolve()
+        extra_inputs.append(("--frozen-actor-ckpt", frozen_actor_path))
     check_no_init_overwrite_collision(suite_dir, init_ckpts, bool(args.overwrite), extra_inputs)
 
     device = torch.device("mps" if torch.backends.mps.is_available() else "cpu")
@@ -2143,6 +2206,42 @@ def main() -> None:
             ck = torch.load(p_init, map_location="cpu", weights_only=False)
             validate_init_ckpt_payload(name, tw, p_init, ck, args, seam_max_teq=seam_max_teq)
             preloaded_init[name] = ck
+    frozen_actor_model: tp.ConvRowTransformer | None = None
+    if frozen_actor_path is not None:
+        fa_ck = torch.load(frozen_actor_path, map_location="cpu", weights_only=False)
+        fa_args = argparse.Namespace(**{**vars(args), "allow_cross_regime_init": False})
+        fa_key = ""
+        for aname, tw in arm_specs:
+            fa_key = validate_init_ckpt_payload(
+                f"frozen_actor({aname})", tw, frozen_actor_path, fa_ck, fa_args, seam_max_teq=seam_max_teq
+            )
+        fa_use_das = tp.is_das_input_speed(args.input_speed)
+        fa_das_enc = str(getattr(args, "das_encoding", "scalar1")) if fa_use_das else "none"
+        frozen_actor_model = tp.build_tabula_rasa_model(
+            args.model_size,
+            args.max_lines,
+            args.num_bins,
+            start_level=args.start_level,
+            fixed_level=args.fixed_level,
+            base_lines=int(args.base_lines),
+            value_mode=args.value_mode,
+            seam_max_teq=seam_max_teq,
+            stationary=bool(args.stationary),
+            hl_v_min=args.hl_v_min,
+            hl_v_max=args.hl_v_max,
+            use_das_globals=fa_use_das,
+            das_encoding=fa_das_enc,
+        ).to(device)
+        frozen_actor_model.load_state_dict(fa_ck[fa_key], strict=True)
+        ckpt_opt_fa = fa_ck.get("opt_steps", "?")
+        del fa_ck
+        frozen_actor_model.eval()
+        for p in frozen_actor_model.parameters():
+            p.requires_grad_(False)
+        print(
+            f"[frozen_actor] loaded {fa_key} from {frozen_actor_path} (ckpt_opt={ckpt_opt_fa})",
+            flush=True,
+        )
     if anc_path is not None:
         with np.load(anc_path) as anpz:
             anc_dict = {k: anpz[k] for k in anpz.files}
@@ -2229,6 +2328,8 @@ def main() -> None:
                     anchor_pack=anchor_pack,
                     scaffold_opt_steps_override=arm_scaffold_ovr.get(name),
                     lr_override=arm_lr_ovr.get(name),
+                    frozen_actor_model=frozen_actor_model,
+                    frozen_actor_ckpt_path=frozen_actor_path,
                 )
             )
         preloaded_init.clear()
@@ -2274,6 +2375,9 @@ def main() -> None:
                 else ""
             )
             + (f" dead_c={args.dead_cand_max_per_tick}/tk" if args.dead_cand_max_per_tick > 0 else "")
+            + (" reset_head" if bool(getattr(args, "reset_value_head", False)) else "")
+            + (" freeze_trunk" if bool(getattr(args, "freeze_trunk", False)) else "")
+            + (f" actor={frozen_actor_path.parent.name}/{frozen_actor_path.name}" if frozen_actor_path is not None else "")
             + (
                 " bands("
                 + ",".join(

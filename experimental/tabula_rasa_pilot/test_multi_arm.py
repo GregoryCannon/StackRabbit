@@ -2227,6 +2227,101 @@ def test_band_stratified_replay_and_validation() -> None:
         assert sum(m_last["replay_band_sizes"].values()) == m_last["replay_size"]
 
 
+def test_route4b_reset_head_freeze_trunk_and_frozen_actor() -> None:
+    import json
+    import subprocess
+    import sys
+    import tempfile
+
+    # Validation guards: reset/freeze require non-none --init-ckpts and td_lambda=1.0; frozen-actor rejects rt18, cross-regime, and missing files.
+    for bad_cli in (
+        ["--model-size", "rc_xs2", "--value-mode", "next_piece", "--no-fixed-level", "--max-lines", "60", "--num-bins", "32", "--reset-value-head"],
+        ["--model-size", "rc_xs2", "--value-mode", "next_piece", "--no-fixed-level", "--max-lines", "60", "--num-bins", "32", "--freeze-trunk"],
+        ["--arms", "c0:0,c9:9", "--init-ckpts", f"c0:{__file__},c9:none", "--model-size", "rc_xs2", "--value-mode", "next_piece", "--no-fixed-level", "--max-lines", "60", "--num-bins", "32", "--reset-value-head"],
+        ["--arms", "c9:9", "--init-ckpts", f"c9:{__file__}", "--model-size", "rc_xs2", "--value-mode", "next_piece", "--no-fixed-level", "--max-lines", "60", "--num-bins", "32", "--reset-value-head", "--td-lambda", "0.95"],
+        ["--arms", "c9:9", "--init-ckpts", f"c9:{__file__}", "--model-size", "rc_xs2", "--value-mode", "next_piece", "--no-fixed-level", "--max-lines", "60", "--num-bins", "32", "--frozen-actor-ckpt", __file__, "--allow-cross-regime-init"],
+        ["--model-size", "rc_xs2", "--value-mode", "next_piece", "--input-speed", "das_qt_rt18", "--no-fixed-level", "--max-lines", "60", "--num-bins", "32", "--frozen-actor-ckpt", __file__],
+        ["--model-size", "rc_xs2", "--value-mode", "next_piece", "--no-fixed-level", "--max-lines", "60", "--num-bins", "32", "--frozen-actor-ckpt", "/tmp/nonexistent_actor_ckpt.pt"],
+    ):
+        a = ma.build_arg_parser().parse_args(bad_cli)
+        try:
+            ma.validate_multi_args(a)
+            raise AssertionError(f"Expected error for {bad_cli}")
+        except (ValueError, FileNotFoundError):
+            pass
+
+    # Exact uniform neutral prior after reset_value_head.
+    m = tp.build_tabula_rasa_model(
+        "rc_xs2", 60, 32, start_level=18, fixed_level=False, base_lines=0,
+        value_mode="next_piece", stationary=False, use_das_globals=True, das_encoding="scalar1",
+    ).eval()
+    actor_m = tp.build_tabula_rasa_model(
+        "rc_xs2", 60, 32, start_level=18, fixed_level=False, base_lines=0,
+        value_mode="next_piece", stationary=False, use_das_globals=True, das_encoding="scalar1",
+    ).eval()
+    ma.reset_value_head(m)
+    with torch.no_grad():
+        h = torch.randn(4, m.fc_dim)
+        lg = m.head.forward_logits(h)
+        assert torch.allclose(lg, torch.zeros_like(lg))
+        exp_mid = 0.5 * (float(m.head.v_min) + float(m.head.v_max))
+        ev = m.head.expected_from_logits(lg)
+        assert torch.allclose(ev, torch.full_like(ev, exp_mid), atol=1e-4)
+
+    # End-to-end CLI smoke test: reset head + freeze trunk + distinct frozen 2-ply actor + td_lambda=1.0 + V2_diff.
+    with tempfile.TemporaryDirectory() as td:
+        td_p = Path(td)
+        init_p = td_p / "init.pt"
+        actor_p = td_p / "actor.pt"
+        init_sd = m.state_dict()
+        # Use non-dyadic BN running stats so any fp32 EMA blending drift is caught immediately.
+        for k in list(init_sd.keys()):
+            if "running_mean" in k:
+                init_sd[k] = torch.full_like(init_sd[k], 0.1234567)
+            elif "running_var" in k:
+                init_sd[k] = torch.full_like(init_sd[k], 1.3456789)
+        base_meta = {
+            "model_size": "rc_xs2", "value_mode": "next_piece", "input_speed": "das_qt",
+            "das_encoding": "scalar1", "global_dim": 7, "use_das_globals": True,
+            "stationary": False, "max_lines": 60, "start_level": 18, "fixed_level": False,
+            "base_lines": 0, "rem_horizon": 60, "num_bins": 32,
+            "v_min": float(m.head.v_min), "v_max": float(m.head.v_max), "target_well": 9,
+        }
+        torch.save({**base_meta, "ema_state_dict": init_sd}, init_p)
+        torch.save({**base_meta, "ema_state_dict": actor_m.state_dict()}, actor_p)
+
+        cmd = [
+            sys.executable, str(Path(__file__).resolve().parent / "run_multi_arm.py"),
+            "--suite-name", "smoke_r4b", "--out-dir", str(td_p), "--arms", "c9:9",
+            "--model-size", "rc_xs2", "--value-mode", "next_piece", "--input-speed", "das_qt",
+            "--das-encoding", "scalar1", "--no-fixed-level", "--start-level", "18", "--base-lines", "0",
+            "--max-lines", "60", "--rem-horizon", "60", "--num-bins", "32",
+            "--init-ckpts", f"c9:{init_p}", "--frozen-actor-ckpt", str(actor_p),
+            "--reset-value-head", "--freeze-trunk",
+            "--search-mode", "full_2ply", "--eval-search-mode", "1ply", "--final-eval-search-mode", "1ply",
+            "--ply2-top-k", "3", "--diff-weight", "2.0", "--diff-delta", "0.05", "--diff-batch-dec", "4",
+            "--sib-replay-capacity", "128", "--td-lambda", "1.0", "--regret-scale", "0.0",
+            "--num-games", "8", "--max-pieces", "20", "--eval-max-pieces", "15",
+            "--batch-size", "16", "--min-replay", "32", "--replay-capacity", "512", "--ema-flush-min", "16",
+            "--max-opt-steps", "4", "--scaffold-opt-steps", "0", "--eval-every-opt", "4",
+            "--eval-games", "4", "--final-eval-games", "4", "--overwrite",
+        ]
+        proc = subprocess.run(cmd, check=True, capture_output=True, text=True)
+        assert "reset_head" in proc.stdout and "freeze_trunk" in proc.stdout and "actor=" in proc.stdout
+        cfg = json.loads((td_p / "smoke_r4b" / "c9" / "config.json").read_text(encoding="utf-8"))
+        assert cfg["reset_value_head"] is True and cfg["freeze_trunk"] is True
+        assert cfg["frozen_actor_ckpt_path"] == str(actor_p.resolve())
+        ck = torch.load(td_p / "smoke_r4b" / "c9" / "latest.pt", map_location="cpu", weights_only=False)
+        assert ck["reset_value_head"] is True and ck["freeze_trunk"] is True
+        new_sd = ck["ema_state_dict"]
+        # Trunk weights AND non-dyadic BatchNorm running stats must be BIT-IDENTICAL to init_sd.
+        for k, v0 in init_sd.items():
+            if not k.startswith("head."):
+                assert torch.equal(new_sd[k], v0), f"Frozen trunk tensor drifted: {k}"
+        # Value head must have updated away from exact zero reset.
+        assert not torch.equal(new_sd["head.base_logits.bias"], torch.zeros_like(new_sd["head.base_logits.bias"]))
+
+
 if __name__ == "__main__":
     test_parse_arms_validation_and_lr_schedule()
     test_overwrite_protection()
@@ -2240,4 +2335,5 @@ if __name__ == "__main__":
     test_l26_29_das_qt_seam_and_stationary_start_pool_smoke()
     test_online_v2diff_sib_buffer_loss_and_cli_smoke()
     test_band_stratified_replay_and_validation()
+    test_route4b_reset_head_freeze_trunk_and_frozen_actor()
     print("test_multi_arm PASSED")
