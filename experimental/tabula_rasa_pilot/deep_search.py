@@ -481,9 +481,9 @@ def eval_candidates_q_dedup(
     if seam_payout_out is not None:
         seam_payout_out.fill(0.0)
     if seam_eval is not None:
-        if seam_eval.use_das_globals != model_use_das:
+        if seam_eval.use_das_globals != accepts_das:
             raise ValueError(
-                f"eval_candidates_q_dedup seam DAS mismatch: model_use_das={model_use_das} "
+                f"eval_candidates_q_dedup seam DAS mismatch: accepts_das={accepts_das} "
                 f"vs seam_eval.use_das_globals={seam_eval.use_das_globals}"
             )
         cap_idx = np.flatnonzero((terminal == 1) & (hit_cap == 1))
