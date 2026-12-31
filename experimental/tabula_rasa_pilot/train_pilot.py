@@ -132,6 +132,76 @@ def model_uses_das_globals(model: Any) -> bool:
     return das_encoding_for_global_dim(int(getattr(model, "global_dim", BASE_GLOBAL_DIM))) != "none"
 
 
+def model_accepts_das_input(model: Any) -> bool:
+    """Returns True when model consumes explicit das_u8 (embedded DAS globals or FactorizedDasModel)."""
+    if bool(getattr(model, "is_factorized_das", False)):
+        return True
+    return model_uses_das_globals(model)
+
+
+def describe_model_das_mode(model: Any) -> str:
+    """Concise diagnostic string describing a model's DAS input interface."""
+    gdim = int(getattr(model, "global_dim", BASE_GLOBAL_DIM))
+    is_fact = bool(getattr(model, "is_factorized_das", False))
+    return (
+        f"model(accepts_das={model_accepts_das_input(model)}, "
+        f"is_factorized_das={is_fact}, global_dim={gdim})"
+    )
+
+
+def _full_das_mask_np(arr: np.ndarray, expected_shape: tuple[int, ...], name: str) -> np.ndarray:
+    """Validates integer DAS array shape and [0, DAS_MAX_CHARGE] range; returns float32 mask (das >= 15)."""
+    das_arr = checked_int_array(arr, np.uint8, name)
+    if das_arr.shape != expected_shape:
+        raise ValueError(f"{name} shape {das_arr.shape} != expected {expected_shape}")
+    if das_arr.size > 0 and int(das_arr.max()) > DAS_MAX_CHARGE:
+        raise ValueError(f"{name} max value {int(das_arr.max())} > DAS_MAX_CHARGE ({DAS_MAX_CHARGE})")
+    return (das_arr >= DAS_FULL_THRESHOLD).astype(np.float32)
+
+
+def apply_sibling_full_das_mask(
+    sib_das_np: np.ndarray,
+    valid_m: torch.Tensor,
+    best_j_t: torch.Tensor,
+    device: torch.device,
+    *,
+    name: str = "sib_das",
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Masks sibling candidates to das >= 15 and disables pairwise diff if best_j is low-DAS."""
+    expected = (int(valid_m.shape[0]), int(valid_m.shape[1]))
+    sib_full_m = torch.from_numpy(_full_das_mask_np(sib_das_np, expected, name)).to(device=device)
+    bj_full_ok = sib_full_m.gather(1, best_j_t.unsqueeze(1)).squeeze(1)
+    diff_valid_m = valid_m * sib_full_m
+    has_pair_t = ((diff_valid_m.sum(dim=1) >= 2.0) & (bj_full_ok > 0.5)).to(dtype=torch.float32)
+    return diff_valid_m, has_pair_t
+
+
+def filter_anchor_full_das(anc_data: dict[str, np.ndarray]) -> dict[str, np.ndarray]:
+    """Filters an anchor payload strictly to full-DAS (das >= 15) boards."""
+    for req in ("b_rows", "b_lines", "b_level", "b_v7", "b_v7_mask", "b_das"):
+        if req not in anc_data:
+            raise KeyError(f"DAS-free anchor payload missing required key {req!r}")
+    rows = anc_data["b_rows"]
+    if rows.ndim != 2:
+        raise ValueError(f"Invalid anchor b_rows shape: {rows.shape}")
+    n = int(rows.shape[0])
+    das_arr = checked_int_array(anc_data["b_das"], np.uint8, "anchor.b_das")
+    if das_arr.shape != (n,):
+        raise ValueError(f"Anchor b_das shape {das_arr.shape} != ({n},)")
+    if das_arr.size > 0 and int(das_arr.max()) > DAS_MAX_CHARGE:
+        raise ValueError(f"Anchor b_das max value {int(das_arr.max())} > DAS_MAX_CHARGE ({DAS_MAX_CHARGE})")
+    keep = np.flatnonzero(das_arr >= DAS_FULL_THRESHOLD)
+    if keep.size == 0:
+        raise ValueError("No anchor boards remain after filtering to das >= 15 for --das-encoding none")
+    out: dict[str, np.ndarray] = {}
+    for k, arr in anc_data.items():
+        if isinstance(arr, np.ndarray) and arr.ndim >= 1 and int(arr.shape[0]) == n:
+            out[k] = arr[keep]
+        else:
+            out[k] = arr
+    return out
+
+
 def summarize_episode_das_stats(
     completed_das: list["EpisodeDasStats"], total_moves: int
 ) -> dict[str, float]:
@@ -1793,11 +1863,13 @@ def infer_all7_values(
     """Evaluates all 7 value heads (N, 7) in start-level Teq units with static MPS batch buckets."""
     das_enc = das_encoding_for_global_dim(int(getattr(model, "global_dim", BASE_GLOBAL_DIM)))
     use_das_globals = das_enc != "none"
-    if use_das_globals and das_u8 is None:
+    is_fact_das_free = bool(getattr(model, "is_factorized_das", False)) and (das_enc == "none")
+    accepts_das = use_das_globals or is_fact_das_free
+    if accepts_das and das_u8 is None:
         raise ValueError(
             f"infer_all7_values requires das_u8 for model with global_dim={getattr(model, 'global_dim', DAS_SCALAR_GLOBAL_DIM)}"
         )
-    if (not use_das_globals) and das_u8 is not None:
+    if (not accepts_das) and das_u8 is not None:
         raise ValueError(
             f"infer_all7_values received das_u8 for non-DAS model (global_dim={getattr(model, 'global_dim', 6)})"
         )
@@ -1811,9 +1883,11 @@ def infer_all7_values(
     if n == 0:
         return np.empty((0, NUM_PIECES), dtype=np.float32)
 
-    was_training = model.training
+    is_fact = bool(getattr(model, "is_factorized_das", False))
+    target_m = model.base_model if is_fact else model
+    was_training = bool(target_m.training)
     if was_training:
-        model.eval()
+        target_m.eval()
     dev_chunks: list[tuple[torch.Tensor, int]] = []
     try:
         for s in range(0, n, max_batch):
@@ -1842,11 +1916,23 @@ def infer_all7_values(
                 device,
                 rem_horizon=rem_horizon,
                 stationary=stationary,
-                das_u8=d_sub,
+                das_u8=d_sub if use_das_globals else None,
                 use_das_globals=use_das_globals,
                 das_encoding=das_enc,
             )
-            if use_bf16 and device.type == "mps":
+            if is_fact_das_free:
+                assert d_sub is not None
+                d_sub_u8 = checked_int_array(d_sub, np.uint8, "infer_all7_values.das_u8")
+                if d_sub_u8.size > 0 and int(d_sub_u8.max()) > DAS_MAX_CHARGE:
+                    raise ValueError(
+                        f"infer_all7_values das_u8 max {int(d_sub_u8.max())} > DAS_MAX_CHARGE ({DAS_MAX_CHARGE})"
+                    )
+                low_idx_cpu = np.flatnonzero(d_sub_u8 < DAS_FULL_THRESHOLD)
+                d_t = torch.from_numpy(d_sub_u8).to(device=device, dtype=torch.int32)
+                all7 = model.forward_with_das(
+                    inp[0], inp[1], d_t, validate_bounds=False, low_idx_cpu=low_idx_cpu
+                )
+            elif use_bf16 and device.type == "mps":
                 with torch.autocast("mps", dtype=torch.bfloat16):
                     feat = model._encode_features(inp)
                 all7 = model.head(feat.float())
@@ -1862,7 +1948,7 @@ def infer_all7_values(
             out = np.concatenate(host_parts, axis=0).astype(np.float32, copy=False)
     finally:
         if was_training:
-            model.train()
+            target_m.train()
 
     if not np.all(np.isfinite(out)):
         bad = int((~np.isfinite(out)).sum())
@@ -1898,11 +1984,13 @@ def infer_values(
         raise ValueError(f"Unsupported value_mode={value_mode!r}")
     das_enc = das_encoding_for_global_dim(int(getattr(model, "global_dim", BASE_GLOBAL_DIM)))
     use_das_globals = das_enc != "none"
-    if use_das_globals and das_u8 is None:
+    is_fact_das_free = bool(getattr(model, "is_factorized_das", False)) and (das_enc == "none")
+    accepts_das = use_das_globals or is_fact_das_free
+    if accepts_das and das_u8 is None:
         raise ValueError(
             f"infer_values requires das_u8 for model with global_dim={getattr(model, 'global_dim', DAS_SCALAR_GLOBAL_DIM)}"
         )
-    if (not use_das_globals) and das_u8 is not None:
+    if (not accepts_das) and das_u8 is not None:
         raise ValueError(
             f"infer_values received das_u8 for non-DAS model (global_dim={getattr(model, 'global_dim', 6)})"
         )
@@ -1916,9 +2004,11 @@ def infer_values(
     if n == 0:
         return np.empty(0, dtype=np.float32)
 
-    was_training = model.training
+    is_fact = bool(getattr(model, "is_factorized_das", False))
+    target_m = model.base_model if is_fact else model
+    was_training = bool(target_m.training)
     if was_training:
-        model.eval()
+        target_m.eval()
     nes_prob_t = get_nes_transition_tensor(device) if value_mode == "next_piece" else None
     v_max_f = float(model.head.v_max)
     dev_chunks: list[tuple[torch.Tensor, int]] = []
@@ -1951,13 +2041,25 @@ def infer_values(
                 device,
                 rem_horizon=rem_horizon,
                 stationary=stationary,
-                das_u8=d_sub,
+                das_u8=d_sub if use_das_globals else None,
                 use_das_globals=use_das_globals,
                 das_encoding=das_enc,
             )
             p_t = torch.from_numpy(p_sub).to(device=device, dtype=torch.long)
 
-            if use_bf16 and device.type == "mps":
+            if is_fact_das_free:
+                assert d_sub is not None
+                d_sub_u8 = checked_int_array(d_sub, np.uint8, "infer_values.das_u8")
+                if d_sub_u8.size > 0 and int(d_sub_u8.max()) > DAS_MAX_CHARGE:
+                    raise ValueError(
+                        f"infer_values das_u8 max {int(d_sub_u8.max())} > DAS_MAX_CHARGE ({DAS_MAX_CHARGE})"
+                    )
+                low_idx_cpu = np.flatnonzero(d_sub_u8 < DAS_FULL_THRESHOLD)
+                d_t = torch.from_numpy(d_sub_u8).to(device=device, dtype=torch.int32)
+                all7 = model.forward_with_das(
+                    inp[0], inp[1], d_t, validate_bounds=False, low_idx_cpu=low_idx_cpu
+                )
+            elif use_bf16 and device.type == "mps":
                 with torch.autocast("mps", dtype=torch.bfloat16):
                     feat = model._encode_features(inp)
                 all7 = model.head(feat.float())
@@ -1980,7 +2082,7 @@ def infer_values(
             out = np.concatenate(host_parts, axis=0).astype(np.float32, copy=False)
     finally:
         if was_training:
-            model.train()
+            target_m.train()
 
     if not np.all(np.isfinite(out)):
         bad = int((~np.isfinite(out)).sum())
@@ -2283,7 +2385,7 @@ def evaluate_l18_stack_probes(
     level_rep = np.full(n_b * NUM_PIECES, 18, dtype=np.int32)
     das_rep = (
         np.full(n_b * NUM_PIECES, DAS_MAX_CHARGE, dtype=np.uint8)
-        if model_uses_das_globals(model)
+        if model_accepts_das_input(model)
         else None
     )
     vals = infer_values(
@@ -2602,6 +2704,91 @@ class BandStratifiedReplayBuffer:
             return parts[0]
         n_fields = 6 if self.store_das else 5
         return tuple(np.concatenate([p[i] for p in parts], axis=0) for i in range(n_fields))  # type: ignore[return-value]
+
+
+class LowDasBoardBuffer:
+    """Rolling ring buffer storing real gameplay low-DAS (d < 15) boards for DeltaDasNet training."""
+
+    def __init__(self, capacity: int) -> None:
+        if capacity <= 0:
+            raise ValueError(f"Invalid LowDasBoardBuffer(capacity={capacity})")
+        self.capacity = int(capacity)
+        self.rows = np.empty((self.capacity, BOARD_ROWS), dtype=np.uint16)
+        self.lines = np.empty(self.capacity, dtype=np.int32)
+        self.level = np.empty(self.capacity, dtype=np.int32)
+        self.das = np.empty(self.capacity, dtype=np.uint8)
+        self.size = 0
+        self.cursor = 0
+        self.total_added = 0
+
+    def add_batch(
+        self,
+        rows: np.ndarray,
+        lines: np.ndarray,
+        level: np.ndarray,
+        das: np.ndarray,
+    ) -> int:
+        if rows.ndim != 2:
+            raise ValueError(f"LowDasBoardBuffer expected 2D rows, got shape {rows.shape}")
+        n = int(rows.shape[0])
+        if n == 0:
+            return 0
+        if rows.shape != (n, BOARD_ROWS) or lines.shape != (n,) or level.shape != (n,):
+            raise ValueError("LowDasBoardBuffer add_batch shape mismatch")
+        if not (
+            np.issubdtype(rows.dtype, np.integer)
+            and np.issubdtype(lines.dtype, np.integer)
+            and np.issubdtype(level.dtype, np.integer)
+        ):
+            raise ValueError("LowDasBoardBuffer rows/lines/level must have integer dtypes")
+        das_arr = checked_int_array(das, np.uint8, "low_das_buf.das")
+        if das_arr.shape != (n,) or int(das_arr.max()) > DAS_MAX_CHARGE:
+            raise ValueError("LowDasBoardBuffer 'das' shape/value out of range")
+        low_idx = np.flatnonzero(das_arr < DAS_FULL_THRESHOLD)
+        if low_idx.size == 0:
+            return 0
+        r_lo, l_lo, lv_lo, d_lo = rows[low_idx], lines[low_idx], level[low_idx], das_arr[low_idx]
+        m_all = int(r_lo.shape[0])
+        sl = slice(-self.capacity, None) if m_all > self.capacity else slice(None)
+        m = min(m_all, self.capacity)
+        first = min(m, self.capacity - self.cursor)
+        rem = m - first
+        for dst, src in (
+            (self.rows, r_lo[sl]),
+            (self.lines, l_lo[sl]),
+            (self.level, lv_lo[sl]),
+            (self.das, d_lo[sl]),
+        ):
+            dst[self.cursor : self.cursor + first] = src[:first]
+            if rem > 0:
+                dst[:rem] = src[first:]
+        self.cursor = (self.cursor + m) % self.capacity
+        self.size = min(self.capacity, self.size + m)
+        self.total_added += m_all
+        return m
+
+    def save_npz(self, path: Path) -> None:
+        """Atomically writes captured low-DAS boards (`b_rows, b_lines, b_level, b_das`).
+
+        Note: rows originate from chosen moves during self-play and may include terminal or
+        cap-crossing boards without storing those flags; downstream DeltaDasNet trainers
+        should filter appropriately if excluding terminal boards.
+        """
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_name(f".{path.name}.tmp.{os.getpid()}.npz")
+        n = self.size
+        try:
+            np.savez(
+                tmp,
+                b_rows=self.rows[:n],
+                b_lines=self.lines[:n],
+                b_level=self.level[:n],
+                b_das=self.das[:n],
+            )
+            os.replace(tmp, path)
+        except BaseException:
+            tmp.unlink(missing_ok=True)
+            raise
 
 
 class DeadLeafReplayBuffer:
@@ -3013,11 +3200,11 @@ def compute_candidate_q_values(
     stationary: bool = False,
 ) -> tuple[np.ndarray, int]:
     """Computes Q = reward/score_unit + clamped V_cont (plus seam payout on cap-crossing moves)."""
-    model_use_das = model_uses_das_globals(model)
-    if env.use_das != model_use_das:
+    accepts_das = model_accepts_das_input(model)
+    if env.use_das != accepts_das:
         raise ValueError(
             f"compute_candidate_q_values mismatch: env.use_das={env.use_das} "
-            f"vs model.global_dim={getattr(model, 'global_dim', 6)}"
+            f"vs {describe_model_das_mode(model)}"
         )
     term_slice = env.terminal[:total]
     hit_cap_slice = env.hit_line_cap[:total]
@@ -3583,9 +3770,9 @@ def run_greedy_eval(
         raise ValueError("run_greedy_eval with input_speed='das_qt_rt18' requires value_mode='next_piece'")
     if is_rt18 and search_mode != "1ply":
         raise ValueError("run_greedy_eval with input_speed='das_qt_rt18' requires search_mode='1ply'")
-    if model_uses_das_globals(model) != use_das:
+    if model_accepts_das_input(model) != use_das:
         raise ValueError(
-            f"run_greedy_eval mismatch: input_speed={input_speed!r} vs model.global_dim={getattr(model, 'global_dim', BASE_GLOBAL_DIM)}"
+            f"run_greedy_eval mismatch: input_speed={input_speed!r} vs {describe_model_das_mode(model)}"
         )
     if seam_eval is not None:
         if stationary:
@@ -3926,13 +4113,25 @@ def _forward_train_logits(
 
 
 def compute_retrace_ce_loss(
-    logits: torch.Tensor, head: HlGaussNnbHead, piece_t: torch.Tensor, target_t: torch.Tensor
+    logits: torch.Tensor,
+    head: HlGaussNnbHead,
+    piece_t: torch.Tensor,
+    target_t: torch.Tensor,
+    *,
+    sample_mask: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """Computes HL-Gauss cross-entropy loss on the active piece head per sample."""
+    """Computes HL-Gauss cross-entropy loss on the active piece head per sample.
+
+    When `sample_mask` (shape `(B,)`, 1=include, 0=exclude) is supplied, computes the masked mean
+    over included samples and returns 0.0 when all entries are masked out.
+    """
     idx_p = piece_t.view(-1, 1, 1).expand(-1, 1, logits.shape[-1])
     sel_logits = logits.gather(1, idx_p).squeeze(1)
     target_probs = head.target_probs(target_t)
-    return -(target_probs * F.log_softmax(sel_logits, dim=-1)).sum(dim=-1).mean()
+    ce = -(target_probs * F.log_softmax(sel_logits, dim=-1)).sum(dim=-1)
+    if sample_mask is not None:
+        return (ce * sample_mask).sum() / sample_mask.sum().clamp(min=1.0)
+    return ce.mean()
 
 
 def compute_v2diff_loss(
@@ -4100,9 +4299,13 @@ def train_step_v2diff(
     extra_losses_out: dict[str, float] | None = None,
     rem_horizon: int | None = None,
     stationary: bool = False,
+    mask_low_das: bool = False,
 ) -> tuple[float, float, float, float]:
     """Single-forward optimizer step: Retrace CE + optional V2_diff / sib v7 / piece_diff / anchor / dead leaves.
 
+    When mask_low_das=True (strictly for DAS-free global_dim=6 base models in das_qt regimes),
+    buffers carry exact integer `das`, `glob6` is fed without DAS inputs, and every loss term
+    supervises strictly `das >= DAS_FULL_THRESHOLD` (15) boards so no low-DAS penalty leaks into V_full.
     Returns (total_loss, retrace_loss, diff_loss, anchor_loss). When extra_losses_out is provided,
     populates keys 'sib_v7', 'sib_pdiff', and 'dead'.
     """
@@ -4131,8 +4334,14 @@ def train_step_v2diff(
 
     das_enc = das_encoding_for_global_dim(int(getattr(model, "global_dim", BASE_GLOBAL_DIM)))
     use_das = das_enc != "none"
+    if mask_low_das and use_das:
+        raise ValueError(
+            f"mask_low_das=True requires a DAS-free base model (global_dim={BASE_GLOBAL_DIM}), "
+            f"got global_dim={getattr(model, 'global_dim', None)} ({das_enc!r})"
+        )
+    need_das_arrays = use_das or mask_low_das
     ret_rows, ret_piece, ret_lines, ret_level, ret_target, ret_das = _unpack_replay_batch(
-        retrace_batch, use_das, "train_step_v2diff"
+        retrace_batch, need_das_arrays, "train_step_v2diff"
     )
     use_diff = sib_batch is not None and diff_weight > 0.0
     use_sib_v7 = sib_batch is not None and sib_v7_weight > 0.0
@@ -4160,9 +4369,9 @@ def train_step_v2diff(
         rows_parts.append(sib_batch["rows"].reshape(n_dk, BOARD_ROWS))
         lines_parts.append(sib_batch["lines"].reshape(n_dk))
         level_parts.append(sib_batch["level"].reshape(n_dk))
+        if need_das_arrays and "das" not in sib_batch:
+            raise ValueError("train_step_v2diff requires 'das' in sib_batch for DAS/mask_low_das mode")
         if use_das:
-            if "das" not in sib_batch:
-                raise ValueError("train_step_v2diff requires 'das' in sib_batch for DAS model")
             das_parts.append(sib_batch["das"].reshape(n_dk))
 
     n_anc = 0
@@ -4172,9 +4381,9 @@ def train_step_v2diff(
         rows_parts.append(anchor_batch["rows"])
         lines_parts.append(anchor_batch["lines"])
         level_parts.append(anchor_batch["level"])
+        if need_das_arrays and "das" not in anchor_batch:
+            raise ValueError("train_step_v2diff requires 'das' in anchor_batch for DAS/mask_low_das mode")
         if use_das:
-            if "das" not in anchor_batch:
-                raise ValueError("train_step_v2diff requires 'das' in anchor_batch for DAS model")
             das_parts.append(anchor_batch["das"])
 
     if use_dead:
@@ -4185,9 +4394,9 @@ def train_step_v2diff(
         rows_parts.append(dead_batch["rows"])
         lines_parts.append(dead_batch["lines"])
         level_parts.append(dead_batch["level"])
+        if need_das_arrays and "das" not in dead_batch:
+            raise ValueError("train_step_v2diff requires 'das' in dead_batch for DAS/mask_low_das mode")
         if use_das:
-            if "das" not in dead_batch:
-                raise ValueError("train_step_v2diff requires 'das' in dead_batch for DAS model")
             das_parts.append(dead_batch["das"])
 
     in_rows = rows_parts[0] if len(rows_parts) == 1 else np.concatenate(rows_parts, axis=0)
@@ -4207,7 +4416,14 @@ def train_step_v2diff(
     optimizer.zero_grad(set_to_none=True)
     logits = _forward_train_logits(model, inp, device, use_bf16)
 
-    loss_ret = compute_retrace_ce_loss(logits[:ret_bs], model.head, p_ret, t_ret)
+    ret_mask_t: torch.Tensor | None = None
+    any_active_supervision = True
+    if mask_low_das:
+        assert ret_das is not None
+        ret_full_np = _full_das_mask_np(ret_das, (ret_bs,), "train_step_v2diff.ret_das")
+        ret_mask_t = torch.from_numpy(ret_full_np).to(device=device)
+        any_active_supervision = bool(np.any(ret_full_np > 0.5))
+    loss_ret = compute_retrace_ce_loss(logits[:ret_bs], model.head, p_ret, t_ret, sample_mask=ret_mask_t)
     loss = loss_ret
 
     loss_diff_t = torch.zeros((), device=device)
@@ -4227,7 +4443,33 @@ def train_step_v2diff(
         valid_m = torch.from_numpy(sib_batch["valid_mask"]).to(device=device, dtype=torch.float32)
         term_t = torch.from_numpy(sib_batch["term"]).to(device=device, dtype=torch.float32)
         best_j_t = torch.from_numpy(sib_batch["best_j"]).to(device=device, dtype=torch.long)
-        has_pair_t = (valid_m.sum(dim=1) >= 2.0).to(dtype=torch.float32)
+        if mask_low_das:
+            diff_valid_m, has_pair_t = apply_sibling_full_das_mask(
+                sib_batch["das"], valid_m, best_j_t, device, name="train_step_v2diff.sib_das"
+            )
+            if not any_active_supervision:
+                sib_full_np = _full_das_mask_np(sib_batch["das"], (dec_bs, k_pad), "train_step_v2diff.sib_das") > 0.5
+                valid_full_np = (np.asarray(sib_batch["valid_mask"]) > 0.5) & sib_full_np
+                bj_np = np.asarray(sib_batch["best_j"], dtype=np.int64)
+                bj_full_np = sib_full_np[np.arange(dec_bs), bj_np]
+                if use_sib_v7:
+                    v7_m_np = (np.asarray(sib_batch["v7_mask"]) > 0.5) & valid_full_np
+                    any_active_supervision = any_active_supervision or bool(np.any(v7_m_np))
+                if use_diff:
+                    any_active_supervision = any_active_supervision or bool(
+                        np.any((valid_full_np.sum(axis=1) >= 2) & bj_full_np)
+                    )
+                if use_sib_pdiff:
+                    v7_m_np = (np.asarray(sib_batch["v7_mask"]) > 0.5) & valid_full_np
+                    non_term_np = np.asarray(sib_batch["term"]) == 0
+                    pdiff_ok_np = v7_m_np & non_term_np
+                    bj_pdiff_np = pdiff_ok_np[np.arange(dec_bs), bj_np]
+                    any_active_supervision = any_active_supervision or bool(
+                        np.any((pdiff_ok_np.sum(axis=1) >= 2) & bj_pdiff_np)
+                    )
+        else:
+            diff_valid_m = valid_m
+            has_pair_t = (valid_m.sum(dim=1) >= 2.0).to(dtype=torch.float32)
 
         if use_diff:
             assert sib_probs is not None and exp_v7 is not None
@@ -4241,7 +4483,7 @@ def train_step_v2diff(
                 torch.from_numpy(sib_batch["seam_payout"]).to(device=device, dtype=torch.float32),
                 torch.from_numpy(sib_batch["dead_tie"]).to(device=device, dtype=torch.float32),
                 torch.from_numpy(sib_batch["q2"]).to(device=device, dtype=torch.float32),
-                valid_m,
+                diff_valid_m,
                 best_j_t,
                 diff_delta,
                 has_pair_t=has_pair_t,
@@ -4251,7 +4493,7 @@ def train_step_v2diff(
 
         if use_sib_v7 or use_sib_pdiff:
             v7_t = torch.from_numpy(sib_batch["v7"]).to(device=device, dtype=torch.float32)
-            v7_m_t = torch.from_numpy(sib_batch["v7_mask"]).to(device=device, dtype=torch.float32) * valid_m
+            v7_m_t = torch.from_numpy(sib_batch["v7_mask"]).to(device=device, dtype=torch.float32) * diff_valid_m
             if use_sib_v7:
                 assert log_p_dk is not None
                 v7_m_h7 = v7_m_t.reshape(n_dk, 1).expand(-1, NUM_PIECES)
@@ -4269,7 +4511,7 @@ def train_step_v2diff(
                     v7_t,
                     v7_m_t,
                     term_t,
-                    valid_m,
+                    diff_valid_m,
                     best_j_t,
                     diff_delta,
                     has_pair_t=has_pair_t,
@@ -4279,11 +4521,16 @@ def train_step_v2diff(
     loss_anc_t = torch.zeros((), device=device)
     if use_anchor:
         assert anchor_batch is not None
+        anc_mask_np = anchor_batch["mask"].astype(np.float32, copy=False)
+        if mask_low_das:
+            anc_full_np = _full_das_mask_np(anchor_batch["das"], (n_anc,), "train_step_v2diff.anc_das")
+            anc_mask_np = anc_mask_np * anc_full_np[:, None]
+            any_active_supervision = any_active_supervision or bool(np.any(anc_mask_np > 0.5))
         loss_anc_t = compute_masked_anchor_ce_loss(
             logits[ret_bs + n_dk : ret_bs + n_dk + n_anc],
             model.head,
             torch.from_numpy(anchor_batch["v7"]).to(device=device, dtype=torch.float32),
-            torch.from_numpy(anchor_batch["mask"]).to(device=device, dtype=torch.float32),
+            torch.from_numpy(anc_mask_np).to(device=device, dtype=torch.float32),
         )
         loss = loss + float(anchor_weight) * loss_anc_t
 
@@ -4291,26 +4538,37 @@ def train_step_v2diff(
     if use_dead:
         assert dead_batch is not None
         logits_dead = logits[ret_bs + n_dk + n_anc :]
-        if logits_dead.shape[0] == 0:
+        dead_n = int(logits_dead.shape[0])
+        if dead_n == 0:
             loss_dead_t = torch.zeros((), device=device)
-        elif bool(np.all(dead_batch["v7"] == 0.0)) and bool(np.all(dead_batch["mask"] == 1.0)):
-            log_p_dead = F.log_softmax(logits_dead, dim=-1)
-            tp_zero = model.head.target_probs(torch.zeros((1,), device=device, dtype=torch.float32)).view(1, 1, -1)
-            loss_dead_t = -(tp_zero * log_p_dead).sum(dim=-1).mean()
         else:
-            loss_dead_t = compute_masked_anchor_ce_loss(
-                logits_dead,
-                model.head,
-                torch.from_numpy(dead_batch["v7"]).to(device=device, dtype=torch.float32),
-                torch.from_numpy(dead_batch["mask"]).to(device=device, dtype=torch.float32),
-            )
+            dead_mask_np = dead_batch["mask"].astype(np.float32, copy=False)
+            if mask_low_das:
+                dead_full_np = _full_das_mask_np(dead_batch["das"], (dead_n,), "train_step_v2diff.dead_das")
+                dead_all_full = bool(np.all(dead_full_np > 0.5))
+                dead_mask_np = dead_mask_np * dead_full_np[:, None]
+                any_active_supervision = any_active_supervision or bool(np.any(dead_mask_np > 0.5))
+            else:
+                dead_all_full = True
+            if dead_all_full and bool(np.all(dead_batch["v7"] == 0.0)) and bool(np.all(dead_batch["mask"] == 1.0)):
+                log_p_dead = F.log_softmax(logits_dead, dim=-1)
+                tp_zero = model.head.target_probs(torch.zeros((1,), device=device, dtype=torch.float32)).view(1, 1, -1)
+                loss_dead_t = -(tp_zero * log_p_dead).sum(dim=-1).mean()
+            else:
+                loss_dead_t = compute_masked_anchor_ce_loss(
+                    logits_dead,
+                    model.head,
+                    torch.from_numpy(dead_batch["v7"]).to(device=device, dtype=torch.float32),
+                    torch.from_numpy(dead_mask_np).to(device=device, dtype=torch.float32),
+                )
         loss = loss + float(dead_weight) * loss_dead_t
 
-    loss.backward()
-    trainable = [p for p in model.parameters() if p.requires_grad]
-    if grad_clip > 0.0 and trainable:
-        torch.nn.utils.clip_grad_norm_(trainable, grad_clip)
-    optimizer.step()
+    if any_active_supervision:
+        loss.backward()
+        trainable = [p for p in model.parameters() if p.requires_grad]
+        if grad_clip > 0.0 and trainable:
+            torch.nn.utils.clip_grad_norm_(trainable, grad_clip)
+        optimizer.step()
 
     loss_val, ret_val, diff_val, anc_val, sv7_val, spd_val, dead_val = [
         float(x)
@@ -4473,31 +4731,31 @@ class PendingEpisodeQueue:
             raise ValueError(f"Unsupported value_mode={value_mode!r}")
         if not self.meta:
             return 0
-        use_das = model_uses_das_globals(ema_model)
-        if replay.store_das != use_das:
+        accepts_das = model_accepts_das_input(ema_model)
+        if replay.store_das != accepts_das:
             raise ValueError(
                 f"PendingEpisodeQueue.flush_to_replay mismatch: replay.store_das={replay.store_das} "
-                f"vs ema_model.global_dim={getattr(ema_model, 'global_dim', 6)}"
+                f"vs {describe_model_das_mode(ema_model)}"
             )
         has_das = len(self.das) == len(self.meta)
-        if has_das != use_das:
+        if has_das != accepts_das:
             raise ValueError(
-                f"PendingEpisodeQueue.flush_to_replay mismatch: queue has_das={has_das} vs use_das={use_das}"
+                f"PendingEpisodeQueue.flush_to_replay mismatch: queue has_das={has_das} vs accepts_das={accepts_das}"
             )
         cat_rows = np.concatenate(self.rows, axis=0)
         cat_piece = np.concatenate(self.piece, axis=0)
         cat_lines = np.concatenate(self.lines, axis=0)
         cat_level = np.concatenate(self.level, axis=0)
         cat_term = np.concatenate(self.terminal, axis=0)
-        cat_das = np.concatenate(self.das, axis=0) if use_das else None
+        cat_das = np.concatenate(self.das, axis=0) if accepts_das else None
         valid_ema = cat_term == 0
         v_max_f = float(ema_model.head.v_max)
 
         seam_payouts = np.zeros(len(self.meta), dtype=np.float32)
         if seam_eval is not None:
-            if seam_eval.use_das_globals != use_das:
+            if seam_eval.use_das_globals != accepts_das:
                 raise ValueError(
-                    f"PendingEpisodeQueue.flush_to_replay seam DAS mismatch: use_das={use_das} "
+                    f"PendingEpisodeQueue.flush_to_replay seam DAS mismatch: accepts_das={accepts_das} "
                     f"vs seam_eval.use_das_globals={seam_eval.use_das_globals}"
                 )
             cap_ep_indices: list[int] = []
@@ -4711,7 +4969,7 @@ class PendingEpisodeQueue:
                 np.concatenate(add_lines, axis=0),
                 np.concatenate(add_level, axis=0),
                 t_add,
-                das=np.concatenate(add_das, axis=0) if use_das else None,
+                das=np.concatenate(add_das, axis=0) if accepts_das else None,
                 is_burst=np.concatenate(add_burst, axis=0) if want_burst else None,
                 is_reach=np.concatenate(add_reach, axis=0) if want_reach else None,
             )
@@ -4722,7 +4980,7 @@ class PendingEpisodeQueue:
                 np.concatenate(add_lines, axis=0),
                 np.concatenate(add_level, axis=0),
                 t_add,
-                das=np.concatenate(add_das, axis=0) if use_das else None,
+                das=np.concatenate(add_das, axis=0) if accepts_das else None,
             )
         return int(t_add.shape[0])
 

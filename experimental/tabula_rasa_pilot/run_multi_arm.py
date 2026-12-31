@@ -34,6 +34,7 @@ import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from burst_tracker import OrganicBurstTracker  # noqa: E402
+import delta_das as dd  # noqa: E402
 import distill_2ply as d2  # noqa: E402
 import train_pilot as tp  # noqa: E402
 
@@ -223,16 +224,18 @@ def validate_init_ckpt_payload(
     raw_ck_bl = ckpt.get("base_lines", 0)
     if raw_ck_bl is None:
         raise ValueError(f"[{arm_name}] Init checkpoint {ckpt_path} has invalid base_lines=None")
-    exp_use_das = tp.is_das_input_speed(args.input_speed)
-    exp_das_enc = str(getattr(args, "das_encoding", "scalar1")) if exp_use_das else "none"
-    exp_global_dim = tp.das_global_dim_for_encoding(exp_das_enc) if exp_use_das else tp.BASE_GLOBAL_DIM
+    exp_use_das_env = tp.is_das_input_speed(args.input_speed)
+    raw_das_enc = str(getattr(args, "das_encoding", "scalar1"))
+    exp_das_enc = raw_das_enc if exp_use_das_env else "none"
+    exp_use_das_globals = exp_use_das_env and (exp_das_enc != "none")
+    exp_global_dim = tp.das_global_dim_for_encoding(exp_das_enc) if exp_use_das_globals else tp.BASE_GLOBAL_DIM
     raw_ck_gd = ckpt.get("global_dim", tp.BASE_GLOBAL_DIM)
     if raw_ck_gd is None:
         raise ValueError(f"[{arm_name}] Init checkpoint {ckpt_path} has invalid global_dim=None")
     checks: list[tuple[str, Any, Any]] = [
         ("model_size", args.model_size, ckpt.get("model_size")),
         ("value_mode", args.value_mode, ckpt_vm),
-        ("use_das_globals", exp_use_das, bool(ckpt.get("use_das_globals", False))),
+        ("use_das_globals", exp_use_das_globals, bool(ckpt.get("use_das_globals", False))),
         ("global_dim", exp_global_dim, int(raw_ck_gd)),
         ("stationary", bool(args.stationary), bool(ckpt.get("stationary", False))),
     ]
@@ -421,6 +424,8 @@ class ArmRunner:
         lr_override: float | None = None,
         frozen_actor_model: tp.ConvRowTransformer | None = None,
         frozen_actor_ckpt_path: Path | None = None,
+        delta_das_net: dd.DeltaDasNet | None = None,
+        delta_das_ckpt_path: Path | None = None,
     ) -> None:
         self.name = name
         self.target_well = target_well
@@ -470,6 +475,12 @@ class ArmRunner:
         self.das_encoding = (
             str(getattr(args, "das_encoding", "scalar1")) if self.use_das else "none"
         )
+        self.model_use_das = self.use_das and (self.das_encoding != "none")
+        self.is_das_free_base = self.use_das and (not self.model_use_das)
+        self.delta_das_net = delta_das_net
+        self.delta_das_ckpt_path = delta_das_ckpt_path.resolve() if delta_das_ckpt_path is not None else None
+        if self.is_das_free_base and self.delta_das_net is None:
+            raise ValueError(f"[{self.name}] das_encoding='none' on das_qt requires delta_das_net")
         self.model = tp.build_tabula_rasa_model(
             args.model_size,
             args.max_lines,
@@ -482,7 +493,7 @@ class ArmRunner:
             stationary=bool(args.stationary),
             hl_v_min=args.hl_v_min,
             hl_v_max=args.hl_v_max,
-            use_das_globals=self.use_das,
+            use_das_globals=self.model_use_das,
             das_encoding=self.das_encoding,
         ).to(device)
         self.reset_value_head = bool(getattr(args, "reset_value_head", False))
@@ -639,7 +650,22 @@ class ArmRunner:
         self.anchor_data = anchor_pack[0] if anchor_pack is not None else None
         self.anchor_train_idx = anchor_pack[1] if anchor_pack is not None else None
         self.anchor_val_idx = anchor_pack[2] if anchor_pack is not None else None
-        self.use_v2diff_step = self.need_sib_replay or (self.anchor_weight > 0.0) or (self.dead_weight > 0.0)
+        self.use_v2diff_step = (
+            self.need_sib_replay
+            or (self.anchor_weight > 0.0)
+            or (self.dead_weight > 0.0)
+            or self.is_das_free_base
+        )
+        raw_save_ld = str(getattr(args, "save_low_das_npz", "")).strip()
+        self.save_low_das_path = Path(raw_save_ld).expanduser().resolve() if raw_save_ld else None
+        self.low_das_buf: tp.LowDasBoardBuffer | None = (
+            tp.LowDasBoardBuffer(int(getattr(args, "low_das_capacity", 50000)))
+            if self.save_low_das_path is not None
+            else None
+        )
+        self.eval_ema_wrapped: tp.ConvRowTransformer | dd.FactorizedDasModel | None = None
+        self.eval_online_wrapped: tp.ConvRowTransformer | dd.FactorizedDasModel | None = None
+        self.frozen_actor_wrapped: dd.FactorizedDasModel | None = None
         self.ret_loss_sum = 0.0
         self.diff_loss_sum = 0.0
         self.sib_v7_loss_sum = 0.0
@@ -808,6 +834,20 @@ class ArmRunner:
             pg["lr"] = lr
         return lr
 
+    def _wrap_if_das_free(self, net: tp.ConvRowTransformer) -> tp.ConvRowTransformer | dd.FactorizedDasModel:
+        if not self.is_das_free_base:
+            return net
+        assert self.delta_das_net is not None
+        if net is self.model:
+            if self.eval_online_wrapped is None:
+                self.eval_online_wrapped = dd.FactorizedDasModel(net, self.delta_das_net)
+            return self.eval_online_wrapped
+        if net is self.ema_model:
+            if self.eval_ema_wrapped is None:
+                self.eval_ema_wrapped = dd.FactorizedDasModel(net, self.delta_das_net)
+            return self.eval_ema_wrapped
+        return dd.FactorizedDasModel(net, self.delta_das_net)
+
     def _refresh_actor_fp16_model(self) -> None:
         if not self.actor_fp16_trunk:
             return
@@ -816,10 +856,15 @@ class ArmRunner:
         if self.actor_fp16_model is not None:
             if self.actor_model is not None or self._actor_fp16_opt_steps == self.opt_steps:
                 return
+        self.actor_fp16_model = None
         fp16_copy = copy.deepcopy(src)
         fp16_copy.eval()
         fp16_copy.enable_fp16_trunk_inference()
-        self.actor_fp16_model = fp16_copy
+        if self.is_das_free_base:
+            assert self.delta_das_net is not None
+            self.actor_fp16_model = dd.FactorizedDasModel(fp16_copy, self.delta_das_net)  # type: ignore[assignment]
+        else:
+            self.actor_fp16_model = fp16_copy
         self._actor_fp16_opt_steps = self.opt_steps
 
     def _replay_ready(self) -> bool:
@@ -909,11 +954,16 @@ class ArmRunner:
                 else None
             )
             if self.actor_fp16_model is not None:
-                search_model = self.actor_fp16_model
+                search_model: Any = self.actor_fp16_model
             elif self.actor_model is not None:
-                search_model = self.actor_model
+                if self.is_das_free_base:
+                    if self.frozen_actor_wrapped is None:
+                        self.frozen_actor_wrapped = self._wrap_if_das_free(self.actor_model)  # type: ignore[assignment]
+                    search_model = self.frozen_actor_wrapped
+                else:
+                    search_model = self.actor_model
             else:
-                search_model = self.model
+                search_model = self._wrap_if_das_free(self.model)
             q_vals, n_eval, n_trig, n_act = tp.compute_search_q_values(
                 self.env,
                 total,
@@ -939,13 +989,16 @@ class ArmRunner:
             if self.sib_replay is not None and sib_out:
                 self.sib_replay.add_batch(sib_out)
             if self.dead_replay is not None and dead_out:
-                added_d2 = self.dead_replay.add_batch(
-                    dead_out["rows"],
-                    dead_out["lines"],
-                    dead_out["level"],
-                    das=dead_out.get("das") if self.use_das else None,
-                )
-                self.ply2_dead_added += added_d2
+                d_rows = dead_out["rows"]
+                d_lines = dead_out["lines"]
+                d_level = dead_out["level"]
+                d_das = dead_out.get("das") if self.use_das else None
+                if self.is_das_free_base and d_das is not None:
+                    keep = d_das >= tp.DAS_FULL_THRESHOLD
+                    d_rows, d_lines, d_level, d_das = d_rows[keep], d_lines[keep], d_level[keep], d_das[keep]
+                if d_rows.shape[0] > 0:
+                    added_d2 = self.dead_replay.add_batch(d_rows, d_lines, d_level, das=d_das)
+                    self.ply2_dead_added += added_d2
             self.sp_boards += n_eval
             self.ply2_trig_sum += n_trig
             self.ply2_act_sum += n_act
@@ -963,6 +1016,8 @@ class ArmRunner:
                 self.dead_replay is not None or self.replay.size > 0
             ):
                 dead_m = (self.env.terminal[:total] == 1) & (self.env.hit_line_cap[:total] == 0)
+                if self.is_das_free_base:
+                    dead_m = dead_m & (self.env.das[:total] >= tp.DAS_FULL_THRESHOLD)
                 if bool(np.any(dead_m)):
                     dead_m[g_cand_idx] = False
                     dead_idx = np.flatnonzero(dead_m)
@@ -1010,6 +1065,13 @@ class ArmRunner:
         if self.use_das:
             assert self.ep_das is not None
             self.ep_das[self.game_indices, self.ep_len] = self.env.das[g_cand_idx]
+            if self.low_das_buf is not None:
+                self.low_das_buf.add_batch(
+                    self.env.rows[g_cand_idx],
+                    self.env.lines[g_cand_idx],
+                    self.env.level[g_cand_idx],
+                    self.env.das[g_cand_idx],
+                )
         self.ep_reward[self.game_indices, self.ep_len] = self.env.reward[g_cand_idx] * np.float32(
             1.0 / self.score_unit
         )
@@ -1047,8 +1109,9 @@ class ArmRunner:
                     self.phase2_slot_done[g] = True
 
             if self.pending.total_steps >= self.args.ema_flush_min:
+                ema_eval_m: Any = self._wrap_if_das_free(self.ema_model)
                 added = self.pending.flush_to_replay(
-                    self.ema_model,
+                    ema_eval_m,
                     self.fe,
                     self.replay,
                     self.args.max_lines,
@@ -1118,6 +1181,7 @@ class ArmRunner:
                         extra_losses_out=extra_l,
                         rem_horizon=self.rem_horizon,
                         stationary=bool(self.args.stationary),
+                        mask_low_das=self.is_das_free_base,
                     )
                     self.ret_loss_sum += l_ret
                     self.diff_loss_sum += l_diff
@@ -1172,9 +1236,10 @@ class ArmRunner:
             "value_mode": self.args.value_mode,
             "search_mode": self.args.search_mode,
             "input_speed": self.args.input_speed,
-            "use_das_globals": self.use_das,
+            "use_das_globals": self.model_use_das,
             "das_encoding": self.das_encoding,
             "global_dim": int(self.model.global_dim),
+            "delta_das_ckpt": str(self.delta_das_ckpt_path) if self.delta_das_ckpt_path is not None else "",
             "stationary": bool(self.args.stationary),
             "phase2_seed_frac": self.phase2_seed_frac,
             "seed_well_range": self.args.seed_well_range,
@@ -1251,7 +1316,7 @@ class ArmRunner:
         )
         empty_rows = np.zeros((probe_ls.size, tp.BOARD_ROWS), dtype=np.uint16)
         empty_das = (
-            np.full(probe_ls.size, tp.DAS_MAX_CHARGE, dtype=np.uint8) if self.use_das else None
+            np.full(probe_ls.size, tp.DAS_MAX_CHARGE, dtype=np.uint8) if self.model_use_das else None
         )
         v7_empty = tp.infer_all7_values(
             self.ema_model,
@@ -1281,7 +1346,7 @@ class ArmRunner:
     ) -> dict[str, Any] | None:
         ev_on = tp.run_greedy_eval(
             self.lib,
-            self.model,
+            self._wrap_if_das_free(self.model),
             self.fe,
             eval_games,
             self.args.max_lines,
@@ -1311,7 +1376,7 @@ class ArmRunner:
         else:
             ev_ema = tp.run_greedy_eval(
                 self.lib,
-                self.ema_model,
+                self._wrap_if_das_free(self.ema_model),
                 self.fe,
                 eval_games,
                 self.args.max_lines,
@@ -1400,6 +1465,7 @@ class ArmRunner:
                 rem_horizon=self.rem_horizon,
                 input_speed=self.args.input_speed,
                 stationary=bool(self.args.stationary),
+                pass_das=self.model_use_das,
             )
 
         # When Phase 2 exists (scaffold_opt_steps < max_opt_steps), only pure-NES Phase-2
@@ -1687,14 +1753,14 @@ def run_final_paired_shootout(
             stationary=bool(args.stationary),
             hl_v_min=args.hl_v_min,
             hl_v_max=args.hl_v_max,
-            use_das_globals=arm.use_das,
+            use_das_globals=arm.model_use_das,
             das_encoding=arm.das_encoding,
         ).to(arm.device)
         eval_model.load_state_dict(ckpt["ema_state_dict"] if use_ema else ckpt["state_dict"])
         eval_model.eval()
         ev = tp.run_greedy_eval(
             arm.lib,
-            eval_model,
+            arm._wrap_if_das_free(eval_model),
             arm.fe,
             args.final_eval_games,
             args.max_lines,
@@ -1808,7 +1874,14 @@ def run_final_paired_shootout(
             "max_lines": int(args.max_lines),
             "value_mode": args.value_mode,
             "input_speed": args.input_speed,
-            "use_das_globals": tp.is_das_input_speed(args.input_speed),
+            "use_das_globals": bool(arms[0].model_use_das) if arms else tp.is_das_input_speed(args.input_speed),
+            "das_encoding": (
+                tp.das_encoding_for_global_dim(int(arms[0].model.global_dim))
+                if arms
+                else str(getattr(args, "das_encoding", "scalar1"))
+            ),
+            "global_dim": int(arms[0].model.global_dim) if arms else tp.BASE_GLOBAL_DIM,
+            "delta_das_ckpt": str(arms[0].delta_das_ckpt_path) if (arms and arms[0].delta_das_ckpt_path is not None) else "",
             "stationary": bool(args.stationary),
             "ply2_top_k": int(args.ply2_top_k),
         },
@@ -1842,9 +1915,25 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--input-speed", choices=list(tp.VALID_INPUT_SPEEDS), default="10hz")
     p.add_argument(
         "--das-encoding",
-        choices=list(tp.VALID_DAS_ENCODINGS),
+        choices=list(tp.VALID_DAS_ENCODINGS) + ["none"],
         default="scalar1",
-        help="DAS global encoding for das_qt/das_qt_rt18: scalar1 (global_dim=7, canonical) or legacy4 (global_dim=10)",
+        help="DAS global encoding for das_qt/das_qt_rt18: scalar1 (global_dim=7, canonical), legacy4 (global_dim=10), or none (DAS-free global_dim=6 V_full; requires --delta-das-ckpt)",
+    )
+    p.add_argument(
+        "--delta-das-ckpt",
+        default="",
+        help="Frozen DeltaDasNet checkpoint used with --das-encoding none on --input-speed das_qt (FactorizedDasModel wraps V_full during search/flush/eval; d<15 masked out of V_full loss)",
+    )
+    p.add_argument(
+        "--save-low-das-npz",
+        default="",
+        help="Optional output .npz path capturing real gameplay d<15 boards (b_rows, b_lines, b_level, b_das) for DeltaDasNet training",
+    )
+    p.add_argument(
+        "--low-das-capacity",
+        type=int,
+        default=50000,
+        help="Max low-DAS (d<15) boards retained in LowDasBoardBuffer",
     )
     lvl_grp = p.add_mutually_exclusive_group(required=True)
     lvl_grp.add_argument("--fixed-level", dest="fixed_level", action="store_true")
@@ -2257,6 +2346,47 @@ def validate_multi_args(args: argparse.Namespace) -> tuple[list[tuple[str, int]]
             raise ValueError("--actor-fp16-trunk is not supported for das_qt_rt18")
         if bool(getattr(args, "bf16", False)):
             raise ValueError("Cannot combine --actor-fp16-trunk with --bf16")
+    dd_raw = str(getattr(args, "delta_das_ckpt", "")).strip()
+    das_enc_arg = str(getattr(args, "das_encoding", "scalar1"))
+    if das_enc_arg == "none":
+        if not tp.is_das_input_speed(args.input_speed):
+            raise ValueError("--das-encoding none is only valid with --input-speed das_qt (non-DAS regimes already use global_dim=6)")
+        if tp.is_rt18_input_speed(args.input_speed):
+            raise ValueError("--das-encoding none is not yet supported for das_qt_rt18")
+        if not dd_raw:
+            raise ValueError("--das-encoding none on --input-speed das_qt requires --delta-das-ckpt")
+        if not Path(dd_raw).expanduser().is_file():
+            raise FileNotFoundError(f"--delta-das-ckpt not found: {dd_raw}")
+    elif dd_raw:
+        raise ValueError("--delta-das-ckpt requires --das-encoding none on --input-speed das_qt")
+    save_ld_raw = str(getattr(args, "save_low_das_npz", "")).strip()
+    if int(getattr(args, "low_das_capacity", 50000)) <= 0:
+        raise ValueError("--low-das-capacity must be > 0")
+    if save_ld_raw:
+        if save_ld_raw and not tp.is_das_input_speed(args.input_speed):
+            raise ValueError("--save-low-das-npz requires --input-speed das_qt or das_qt_rt18")
+        if len(arm_specs) > 1:
+            raise ValueError(
+                f"--save-low-das-npz currently requires a single arm (got {len(arm_specs)} arms) "
+                "to avoid overwriting earlier arms' captured low-DAS buffers"
+            )
+        save_ld_p = Path(save_ld_raw).expanduser().resolve()
+        if save_ld_p.exists() and save_ld_p.is_dir():
+            raise ValueError(f"--save-low-das-npz points to an existing directory: {save_ld_p}")
+        in_paths_check = []
+        for raw_in in (
+            dd_raw,
+            str(getattr(args, "anchor_npz", "")).strip(),
+            str(getattr(args, "start_pool_npz", "")).strip(),
+            str(getattr(args, "seam_ckpt", "")).strip(),
+            str(getattr(args, "frozen_actor_ckpt", "")).strip(),
+        ):
+            if raw_in:
+                in_paths_check.append(Path(raw_in).expanduser().resolve())
+        for p_init in init_ckpts.values():
+            in_paths_check.append(Path(p_init).expanduser().resolve())
+        if save_ld_p in in_paths_check:
+            raise ValueError(f"--save-low-das-npz would overwrite an input file: {save_ld_p}")
     anc_raw = str(getattr(args, "anchor_npz", "")).strip()
     if args.anchor_weight < 0.0 or args.anchor_batch < 0:
         raise ValueError("Invalid anchor weight/batch")
@@ -2338,6 +2468,12 @@ def main() -> None:
     if fa_raw:
         frozen_actor_path = Path(fa_raw).expanduser().resolve()
         extra_inputs.append(("--frozen-actor-ckpt", frozen_actor_path))
+    delta_das_net: dd.DeltaDasNet | None = None
+    delta_das_path: Path | None = None
+    dd_raw = str(getattr(args, "delta_das_ckpt", "")).strip()
+    if dd_raw:
+        delta_das_path = Path(dd_raw).expanduser().resolve()
+        extra_inputs.append(("--delta-das-ckpt", delta_das_path))
     check_no_init_overwrite_collision(suite_dir, init_ckpts, bool(args.overwrite), extra_inputs)
 
     device = torch.device("mps" if torch.backends.mps.is_available() else "cpu")
@@ -2360,6 +2496,25 @@ def main() -> None:
             caller_name="run_multi_arm",
         )
         seam_max_teq = seam_eval.seam_max_teq_in_units(tp.score_unit_for_level(args.start_level))
+    if delta_das_path is not None:
+        delta_das_net, dd_ck = dd.load_delta_das_net(delta_das_path, device)
+        dd.validate_delta_das_compatibility(
+            {
+                "input_speed": args.input_speed,
+                "max_lines": int(args.max_lines or 0),
+                "rem_horizon": (0 if bool(args.stationary) else tp.resolve_rem_horizon(args.max_lines, int(args.rem_horizon))),
+                "start_level": int(args.start_level),
+                "fixed_level": bool(args.fixed_level),
+                "base_lines": int(args.base_lines),
+                "stationary": bool(args.stationary),
+                "seam_max_teq": seam_max_teq,
+            },
+            dd_ck,
+        )
+        print(
+            f"[delta_das] loaded {delta_das_path.name} (size={delta_das_net.size}, beta={delta_das_net.beta})",
+            flush=True,
+        )
 
     if args.start_pool_frac > 0.0:
         preloaded_pool = load_and_validate_start_pool_das(
@@ -2386,8 +2541,8 @@ def main() -> None:
             fa_key = validate_init_ckpt_payload(
                 f"frozen_actor({aname})", tw, frozen_actor_path, fa_ck, fa_args, seam_max_teq=seam_max_teq
             )
-        fa_use_das = tp.is_das_input_speed(args.input_speed)
-        fa_das_enc = str(getattr(args, "das_encoding", "scalar1")) if fa_use_das else "none"
+        fa_use_das = tp.is_das_input_speed(args.input_speed) and (str(getattr(args, "das_encoding", "scalar1")) != "none")
+        fa_das_enc = str(getattr(args, "das_encoding", "scalar1")) if tp.is_das_input_speed(args.input_speed) else "none"
         frozen_actor_model = tp.build_tabula_rasa_model(
             args.model_size,
             args.max_lines,
@@ -2418,6 +2573,8 @@ def main() -> None:
             anc_dict = {k: anpz[k] for k in anpz.files}
         if bool(getattr(args, "anchor_dead_only", False)):
             anc_dict = d2.filter_anchor_dead_only(anc_dict)
+        if str(getattr(args, "das_encoding", "scalar1")) == "none" and tp.is_das_input_speed(args.input_speed):
+            anc_dict = tp.filter_anchor_full_das(anc_dict)
         anc_tr_idx, anc_va_idx = d2.split_anchor_data(anc_dict, val_frac=0.10)
         anchor_pack = (anc_dict, anc_tr_idx, anc_va_idx)
 
@@ -2503,6 +2660,8 @@ def main() -> None:
                     lr_override=arm_lr_ovr.get(name),
                     frozen_actor_model=frozen_actor_model,
                     frozen_actor_ckpt_path=frozen_actor_path,
+                    delta_das_net=delta_das_net,
+                    delta_das_ckpt_path=delta_das_path,
                 )
             )
         preloaded_init.clear()
@@ -2515,7 +2674,7 @@ def main() -> None:
             dummy_l = np.zeros(256, dtype=np.int32)
             dummy_lv = np.full(256, args.start_level, dtype=np.int32)
             dummy_p = np.zeros(256, dtype=np.uint8)
-            dummy_d = np.full(256, tp.DAS_MAX_CHARGE, dtype=np.uint8) if arms[0].use_das else None
+            dummy_d = np.full(256, tp.DAS_MAX_CHARGE, dtype=np.uint8) if arms[0].model_use_das else None
             _ = tp.infer_values(
                 arms[0].model, fe, dummy_r, dummy_p, dummy_l, dummy_lv, args.max_lines, device, 256,
                 False, value_mode=args.value_mode, rem_horizon=arms[0].rem_horizon,
@@ -2708,7 +2867,16 @@ def main() -> None:
             run_final_paired_shootout(arms, args, suite_dir, stop_check=lambda: stop_signum != 0)
     finally:
         for arm in arms:
-            arm.close()
+            try:
+                if arm.low_das_buf is not None and arm.save_low_das_path is not None and arm.low_das_buf.size > 0:
+                    arm.low_das_buf.save_npz(arm.save_low_das_path)
+                    print(
+                        f"[low_das] arm={arm.name} saved {arm.low_das_buf.size:,} boards "
+                        f"(total_seen={arm.low_das_buf.total_added:,}) -> {arm.save_low_das_path}",
+                        flush=True,
+                    )
+            finally:
+                arm.close()
 
     if stop_signum != 0:
         raise SystemExit(128 + stop_signum)

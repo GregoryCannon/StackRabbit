@@ -462,11 +462,11 @@ def eval_candidates_q_dedup(
     """Computes Q = reward/score_unit + V_cont using bit-exact (rows, lines, level[, das]) dedup."""
     if value_mode not in tp.VALID_VALUE_MODES:
         raise ValueError(f"Unsupported value_mode={value_mode!r} (expected one of {tp.VALID_VALUE_MODES})")
-    model_use_das = tp.model_uses_das_globals(model)
-    if (das is not None) != model_use_das:
+    accepts_das = tp.model_accepts_das_input(model)
+    if (das is not None) != accepts_das:
         raise ValueError(
             f"eval_candidates_q_dedup mismatch: das is {'provided' if das is not None else 'None'} "
-            f"vs model.global_dim={getattr(model, 'global_dim', tp.BASE_GLOBAL_DIM)}"
+            f"vs {tp.describe_model_das_mode(model)}"
         )
     n = int(lines.shape[0])
     if das is not None and das.shape != (n,):
@@ -816,10 +816,10 @@ def compute_deep_search_q_values(
     if value_mode not in tp.VALID_VALUE_MODES:
         raise ValueError(f"Unsupported value_mode={value_mode!r} (expected one of {tp.VALID_VALUE_MODES})")
     use_das = eff_input_speed == "das_qt"
-    if tp.model_uses_das_globals(model) != use_das:
+    if tp.model_accepts_das_input(model) != use_das:
         raise ValueError(
             f"compute_deep_search_q_values mismatch: input_speed={eff_input_speed!r} "
-            f"vs model.global_dim={getattr(model, 'global_dim', tp.BASE_GLOBAL_DIM)}"
+            f"vs {tp.describe_model_das_mode(model)}"
         )
     if seam_eval is not None:
         if seam_eval.input_speed != eff_input_speed or seam_eval.use_das_globals != use_das:
@@ -1176,10 +1176,10 @@ def run_deep_eval(
     if input_speed not in tp.INPUT_SPEED_TO_CODE:
         raise ValueError(f"Unsupported input_speed={input_speed!r} (expected one of {tp.VALID_INPUT_SPEEDS})")
     use_das = input_speed == "das_qt"
-    if tp.model_uses_das_globals(model) != use_das:
+    if tp.model_accepts_das_input(model) != use_das:
         raise ValueError(
             f"run_deep_eval mismatch: input_speed={input_speed!r} "
-            f"vs model.global_dim={getattr(model, 'global_dim', tp.BASE_GLOBAL_DIM)}"
+            f"vs {tp.describe_model_das_mode(model)}"
         )
     if seam_eval is not None:
         if stationary:

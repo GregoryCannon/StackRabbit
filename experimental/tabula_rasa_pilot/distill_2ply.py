@@ -34,6 +34,7 @@ import torch.nn.functional as F
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import bootstrap_warmstart as bw  # noqa: E402
+import delta_das as dd  # noqa: E402
 import train_pilot as tp  # noqa: E402
 
 
@@ -183,15 +184,20 @@ def evaluate_validation(
     has_seam: bool = False,
     input_speed: str = "10hz",
     stationary: bool = False,
+    pass_das: bool | None = None,
+    full_das_only: bool = False,
 ) -> dict[str, float]:
     """Computes held-out 7-head MAE (all/clean/danger), sibling-diff MAE, top-1 agreement, and regret."""
     if val_b_idx.size == 0:
         raise ValueError("Validation split has zero boards")
     if has_seam and "d_seam_payout" not in data:
         raise KeyError("Seam-enabled validation missing required 'd_seam_payout' array")
-    use_das = tp.is_das_input_speed(input_speed)
-    if use_das and "b_das" not in data:
+    use_das_env = tp.is_das_input_speed(input_speed)
+    if (use_das_env or full_das_only) and "b_das" not in data:
         raise KeyError("das_qt validation missing required 'b_das' array")
+    use_das_in = use_das_env if pass_das is None else bool(pass_das)
+    if use_das_in and "b_das" not in data:
+        raise KeyError("Validation with pass_das=True missing required 'b_das' array")
     was_training = model.training
     model.eval()
     v_max = float(model.head.v_max)
@@ -200,7 +206,7 @@ def evaluate_validation(
         rows = data["b_rows"][val_b_idx]
         lines = data["b_lines"][val_b_idx].astype(np.int32, copy=False)
         levels = data["b_level"][val_b_idx].astype(np.int32, copy=False)
-        das = data["b_das"][val_b_idx].astype(np.uint8, copy=False) if use_das else None
+        das = data["b_das"][val_b_idx].astype(np.uint8, copy=False) if use_das_in else None
         v7_true = data["b_v7"][val_b_idx]
         is_clean = data["b_is_clean"][val_b_idx]
         hit_val = data["d_hit_cap"][val_b_idx]
@@ -211,8 +217,19 @@ def evaluate_validation(
         )
         v7_pred_clip = np.clip(v7_pred, 0.0, v_max)
         v7_eval_mask = (hit_val == 0) if has_seam else np.ones(val_b_idx.size, dtype=bool)
+        b_das_all: np.ndarray | None = None
+        if full_das_only:
+            b_das_all = tp.checked_int_array(data["b_das"], np.uint8, "val.b_das")
+            if b_das_all.shape != (int(data["b_rows"].shape[0]),):
+                raise ValueError(f"val.b_das shape {b_das_all.shape} != ({int(data['b_rows'].shape[0])},)")
+            if b_das_all.size > 0 and int(b_das_all.max()) > tp.DAS_MAX_CHARGE:
+                raise ValueError(f"val.b_das max value {int(b_das_all.max())} > DAS_MAX_CHARGE ({tp.DAS_MAX_CHARGE})")
+            full_b_mask = b_das_all[val_b_idx] >= tp.DAS_FULL_THRESHOLD
+            if not np.any(full_b_mask):
+                raise ValueError("No validation boards remain with das >= 15 for full_das_only=True")
+            v7_eval_mask = v7_eval_mask & full_b_mask
         if not np.any(v7_eval_mask):
-            v7_eval_mask = np.ones(val_b_idx.size, dtype=bool)
+            raise ValueError("Validation split has zero eligible boards after masking")
         abs_err = np.abs(v7_pred_clip - v7_true)
         v7_mae = float(abs_err[v7_eval_mask].mean())
         clean_mask = (is_clean == 1) & v7_eval_mask
@@ -250,6 +267,8 @@ def evaluate_validation(
             loc = g2l[st:en]
             if np.any(loc < 0):
                 raise RuntimeError(f"Val decision {di} references non-val board")
+            if b_das_all is not None and bool(np.any(b_das_all[st:en] < tp.DAS_FULL_THRESHOLD)):
+                continue
             probs = tp.NES_TRANSITION_PROB[int(d_prev[di])]
             v_exp = v7_pred_clip[loc] @ probs
             term_s = d_term[st:en]
@@ -281,6 +300,10 @@ def evaluate_validation(
                     sib_close_errs.append(err)
 
         reg_np = np.asarray(regrets, dtype=np.float64) if regrets else np.zeros(1)
+        if full_das_only and val_d_idx.size > 0 and n_dec == 0:
+            raise ValueError(
+                "No validation decisions have all candidates at das >= 15 for full_das_only=True"
+            )
         return {
             "val_v7_mae": round(v7_mae, 5),
             "val_clean_mae": round(clean_mae, 5),
@@ -323,8 +346,9 @@ def _save_student_ckpt(
     seam_max_teq: float = 0.0,
     input_speed: str = "10hz",
     stationary: bool = False,
+    delta_das_ckpt: str = "",
 ) -> None:
-    use_das = tp.is_das_input_speed(input_speed)
+    das_enc = tp.das_encoding_for_global_dim(int(model.global_dim))
     eff_max_lines = 0 if stationary else int(args.max_lines)
     payload = {
         "arm_name": args.arm_name,
@@ -335,9 +359,10 @@ def _save_student_ckpt(
         "value_mode": "next_piece",
         "search_mode": "1ply",
         "input_speed": str(input_speed),
-        "use_das_globals": bool(use_das),
-        "das_encoding": tp.das_encoding_for_global_dim(int(model.global_dim)),
+        "use_das_globals": bool(das_enc != "none"),
+        "das_encoding": das_enc,
         "global_dim": int(model.global_dim),
+        "delta_das_ckpt": str(delta_das_ckpt),
         "stationary": bool(stationary),
         "max_lines": eff_max_lines,
         "rem_horizon": 0 if stationary else int(rem_horizon),
@@ -382,12 +407,17 @@ def validate_init_ckpt(ck: dict[str, Any], args: argparse.Namespace, *, seam_max
         raise ValueError(f"Init checkpoint value_mode={got_vm!r} != expected 'next_piece'")
     got_spd = str(ck.get("input_speed", "10hz"))
     got_use_das = bool(ck.get("use_das_globals", False))
-    if got_spd != inp_spd or got_use_das != use_das:
+    cli_das_enc = str(getattr(args, "das_encoding", "scalar1")) if use_das else "none"
+    exp_use_das_globals = use_das and (cli_das_enc != "none")
+    if got_spd != inp_spd:
+        raise ValueError(f"Init checkpoint input_speed={got_spd!r} != CLI {inp_spd!r}")
+    if got_use_das != exp_use_das_globals:
         raise ValueError(
-            f"Init checkpoint input_speed={got_spd!r} (use_das_globals={got_use_das}) != CLI {inp_spd!r} ({use_das})"
+            f"Init checkpoint use_das_globals={got_use_das} != expected {exp_use_das_globals} "
+            f"(input_speed={inp_spd!r}, das_encoding={cli_das_enc!r})"
         )
     got_gdim = int(ck.get("global_dim") or tp.BASE_GLOBAL_DIM)
-    if use_das:
+    if exp_use_das_globals:
         if got_gdim not in (tp.DAS_SCALAR_GLOBAL_DIM, tp.DAS_GLOBAL_DIM):
             raise ValueError(
                 f"Init checkpoint global_dim={got_gdim} != expected {tp.DAS_SCALAR_GLOBAL_DIM} or {tp.DAS_GLOBAL_DIM}"
@@ -622,12 +652,13 @@ def evaluate_anchor_validation(
     rem_horizon: int | None = None,
     input_speed: str = "10hz",
     stationary: bool = False,
+    pass_das: bool | None = None,
 ) -> dict[str, float]:
     """Computes held-out masked 7-head MAE (all / burst / dead) on the anchor validation split."""
     if val_anc_idx.size == 0:
         return {}
-    use_das = tp.is_das_input_speed(input_speed)
-    if use_das and "b_das" not in anc_data:
+    use_das_in = tp.is_das_input_speed(input_speed) if pass_das is None else bool(pass_das)
+    if use_das_in and "b_das" not in anc_data:
         raise KeyError("das_qt anchor validation missing required 'b_das' array")
     was_training = model.training
     model.eval()
@@ -636,7 +667,7 @@ def evaluate_anchor_validation(
         rows = anc_data["b_rows"][val_anc_idx]
         lines = anc_data["b_lines"][val_anc_idx].astype(np.int32, copy=False)
         levels = anc_data["b_level"][val_anc_idx].astype(np.int32, copy=False)
-        das = anc_data["b_das"][val_anc_idx].astype(np.uint8, copy=False) if use_das else None
+        das = anc_data["b_das"][val_anc_idx].astype(np.uint8, copy=False) if use_das_in else None
         v7_true = np.clip(anc_data["b_v7"][val_anc_idx], 0.0, v_max)
         v7_mask = anc_data["b_v7_mask"][val_anc_idx] > 0
         src = anc_data["b_source"][val_anc_idx] if "b_source" in anc_data else np.zeros(val_anc_idx.size, dtype=np.uint8)
@@ -794,6 +825,20 @@ def validate_distill_args(args: argparse.Namespace) -> None:
     inp_spd = str(getattr(args, "input_speed", "10hz"))
     if inp_spd not in ("10hz", "das_qt"):
         raise ValueError(f"--input-speed must be '10hz' or 'das_qt', got {inp_spd!r}")
+    das_enc_arg = str(getattr(args, "das_encoding", "scalar1"))
+    dd_raw = str(getattr(args, "delta_das_ckpt", "") or "").strip()
+    if das_enc_arg == "none":
+        if not tp.is_das_input_speed(inp_spd):
+            raise ValueError(
+                "--das-encoding none is only valid with --input-speed das_qt "
+                "(non-DAS regimes already use global_dim=6)"
+            )
+        if args.eval_games > 0 and not dd_raw:
+            raise ValueError("--das-encoding none on --input-speed das_qt with --eval-games > 0 requires --delta-das-ckpt")
+        if dd_raw and not Path(dd_raw).expanduser().is_file():
+            raise FileNotFoundError(f"--delta-das-ckpt not found: {dd_raw}")
+    elif dd_raw:
+        raise ValueError("--delta-das-ckpt requires --das-encoding none on --input-speed das_qt")
     seam_ckpt = str(getattr(args, "seam_ckpt", "")).strip()
     if is_stat:
         if not bool(args.fixed_level) or int(getattr(args, "base_lines", 0)) != 0:
@@ -880,10 +925,21 @@ def train_distill(
     use_anchor = anchor_data is not None and float(getattr(args, "anchor_weight", 0.0)) > 0.0
     k_pad = args.k_pad
 
+    use_das = tp.is_das_input_speed(inp_spd)
+    if use_das and init_ck is not None:
+        init_das_enc_early = tp.das_encoding_for_global_dim(int(init_ck.get("global_dim") or tp.BASE_GLOBAL_DIM))
+    elif use_das:
+        init_das_enc_early = str(getattr(args, "das_encoding", "scalar1"))
+    else:
+        init_das_enc_early = "none"
+    is_das_free_early = use_das and (init_das_enc_early == "none")
+
     if use_anchor:
         assert anchor_data is not None
         if bool(getattr(args, "anchor_dead_only", False)):
             anchor_data = filter_anchor_dead_only(anchor_data)
+        if is_das_free_early:
+            anchor_data = tp.filter_anchor_full_das(anchor_data)
         train_anc_idx, val_anc_idx = split_anchor_data(anchor_data, val_frac=args.val_frac)
         b_anc_sz = int(getattr(args, "anchor_batch", 32))
         anc_rows = anchor_data["b_rows"]
@@ -908,6 +964,22 @@ def train_distill(
         raise ValueError(f"batch_size={args.batch_size} too small after reserving anchor_batch={b_anc_sz}")
 
     if use_diff:
+        if is_das_free_early:
+            b_das_chk = tp.checked_int_array(data["b_das"], np.uint8, "train.b_das")
+            if b_das_chk.shape != (int(data["b_rows"].shape[0]),):
+                raise ValueError(f"train.b_das shape {b_das_chk.shape} != ({int(data['b_rows'].shape[0])},)")
+            if b_das_chk.size > 0 and int(b_das_chk.max()) > tp.DAS_MAX_CHARGE:
+                raise ValueError(f"train.b_das max value {int(b_das_chk.max())} > DAS_MAX_CHARGE ({tp.DAS_MAX_CHARGE})")
+            offs = data["d_offsets"]
+            keep_dec = []
+            for di in train_d_idx:
+                st = int(offs[di])
+                en = int(offs[di + 1])
+                if bool(np.any(b_das_chk[st:en] >= tp.DAS_FULL_THRESHOLD)):
+                    keep_dec.append(int(di))
+            if not keep_dec:
+                raise ValueError("No training decisions have any das >= 15 candidate for --das-encoding none")
+            train_d_idx = np.asarray(keep_dec, dtype=np.int32)
         dec_pack = build_padded_decisions(data, train_d_idx, k_pad=k_pad, has_seam=has_seam)
         n_train_dec = int(train_d_idx.size)
         d_per_batch = main_bs // k_pad
@@ -925,6 +997,13 @@ def train_distill(
         pad_boards = 0
         if has_seam:
             train_b_idx = train_b_idx[data["d_hit_cap"][train_b_idx] == 0]
+        if is_das_free_early:
+            b_das_chk = tp.checked_int_array(data["b_das"], np.uint8, "train.b_das")
+            if b_das_chk.shape != (int(data["b_rows"].shape[0]),):
+                raise ValueError(f"train.b_das shape {b_das_chk.shape} != ({int(data['b_rows'].shape[0])},)")
+            if b_das_chk.size > 0 and int(b_das_chk.max()) > tp.DAS_MAX_CHARGE:
+                raise ValueError(f"train.b_das max value {int(b_das_chk.max())} > DAS_MAX_CHARGE ({tp.DAS_MAX_CHARGE})")
+            train_b_idx = train_b_idx[b_das_chk[train_b_idx] >= tp.DAS_FULL_THRESHOLD]
         b_gen_sz = main_bs
         if train_b_idx.size < b_gen_sz:
             raise ValueError(f"Not enough training boards ({train_b_idx.size}) for b_gen_sz={b_gen_sz}")
@@ -939,11 +1018,32 @@ def train_distill(
 
     fe = tp.BoardFeatureExtractor().to(device)
     if use_das and init_ck is not None:
-        init_das_enc = tp.das_encoding_for_global_dim(int(init_ck.get("global_dim") or tp.DAS_GLOBAL_DIM))
+        init_das_enc = tp.das_encoding_for_global_dim(int(init_ck.get("global_dim") or tp.BASE_GLOBAL_DIM))
     elif use_das:
         init_das_enc = str(getattr(args, "das_encoding", "scalar1"))
     else:
         init_das_enc = "none"
+    model_use_das = use_das and (init_das_enc != "none")
+    is_das_free_base = use_das and (not model_use_das)
+    delta_das_net: dd.DeltaDasNet | None = None
+    dd_raw = str(getattr(args, "delta_das_ckpt", "")).strip()
+    if is_das_free_base and dd_raw:
+        delta_das_net, dd_ck = dd.load_delta_das_net(Path(dd_raw).expanduser().resolve(), device)
+        dd.validate_delta_das_compatibility(
+            {
+                "input_speed": inp_spd,
+                "max_lines": eff_max_lines,
+                "rem_horizon": eff_rem_horizon,
+                "start_level": int(args.start_level),
+                "fixed_level": bool(args.fixed_level),
+                "base_lines": int(getattr(args, "base_lines", 0)),
+                "stationary": is_stat,
+                "seam_max_teq": seam_max_teq,
+            },
+            dd_ck,
+        )
+    elif is_das_free_base and args.eval_games > 0:
+        raise ValueError("--das-encoding none on das_qt with --eval-games > 0 requires --delta-das-ckpt")
     model = tp.build_tabula_rasa_model(
         args.model_size,
         eff_max_lines,
@@ -956,10 +1056,11 @@ def train_distill(
         stationary=is_stat,
         hl_v_min=getattr(args, "hl_v_min", None),
         hl_v_max=getattr(args, "hl_v_max", None),
-        use_das_globals=use_das,
+        use_das_globals=model_use_das,
         das_encoding=init_das_enc,
     ).to(device)
     model_das_enc = tp.das_encoding_for_global_dim(int(model.global_dim))
+    delta_das_ckpt_saved = str(Path(dd_raw).expanduser().resolve()) if (is_das_free_base and dd_raw) else ""
 
     init_loaded = False
     if init_ck is not None:
@@ -1012,8 +1113,8 @@ def train_distill(
     diag_sp18 = _mk_clean_b(6)
     diag_sp18[2:14] = np.uint16((1 << (9 - 4)) | (1 << (9 - 5)))
     diag_boards = np.stack([_mk_clean_b(0), _mk_clean_b(6), diag_3h6, _mk_clean_b(8), _mk_clean_b(12), _mk_clean_b(14), _mk_clean_b(16), diag_sp18], axis=0)
-    # Full DAS charge (16f) evaluates reachable stacks in DAS+QT diagnostic mode.
-    diag_p_das = np.full(diag_boards.shape[0], tp.DAS_MAX_CHARGE, dtype=np.uint8) if use_das else None
+    # Full DAS charge (16f) evaluates reachable stacks in DAS+QT diagnostic mode when the model consumes DAS globals.
+    diag_p_das = np.full(diag_boards.shape[0], tp.DAS_MAX_CHARGE, dtype=np.uint8) if model_use_das else None
 
     def _run_ood_gate(mdl: tp.ConvRowTransformer) -> tuple[dict[str, dict[str, Any]], bool]:
         by_line: dict[str, dict[str, Any]] = {}
@@ -1063,6 +1164,7 @@ def train_distill(
         ema_model, fe, data, val_b_idx, val_d_idx,
         max_lines=eff_max_lines, device=device, max_batch=args.max_infer_batch, use_bf16=False,
         rem_horizon=eff_rem_horizon, has_seam=has_seam, input_speed=inp_spd, stationary=is_stat,
+        pass_das=model_use_das, full_das_only=is_das_free_base,
     )
     if use_anchor and anchor_data is not None:
         val0.update(
@@ -1071,6 +1173,7 @@ def train_distill(
                 max_lines=eff_max_lines, device=device, max_batch=args.max_infer_batch,
                 use_bf16=False, rem_horizon=eff_rem_horizon,
                 input_speed=inp_spd, stationary=is_stat,
+                pass_das=model_use_das,
             )
         )
     ood0_by_line, ood0_gate_ok = _run_ood_gate(ema_model)
@@ -1157,11 +1260,15 @@ def train_distill(
                     in_rows = np.concatenate([b_rows[flat_idx], anc_rows[a_sel]], axis=0)
                     in_lines = np.concatenate([b_lines[flat_idx], anc_lines[a_sel]], axis=0)
                     in_level = np.concatenate([b_level[flat_idx], anc_level[a_sel]], axis=0)
-                    in_das = np.concatenate([b_das[flat_idx], anc_das[a_sel]], axis=0) if (use_das and b_das is not None and anc_das is not None) else None
+                    in_das = (
+                        np.concatenate([b_das[flat_idx], anc_das[a_sel]], axis=0)
+                        if (model_use_das and b_das is not None and anc_das is not None)
+                        else None
+                    )
                     inp = tp.build_raw_inputs(
                         fe, in_rows, in_lines, in_level, eff_max_lines, device,
                         rem_horizon=eff_rem_horizon, stationary=is_stat,
-                        das_u8=in_das, use_das_globals=use_das,
+                        das_u8=in_das, use_das_globals=model_use_das,
                         das_encoding=model_das_enc,
                     )
                     anc_v7_t = torch.from_numpy(anc_v7[a_sel]).to(device=device, dtype=torch.float32).clamp(0.0, v_max_f)
@@ -1170,8 +1277,8 @@ def train_distill(
                     inp = tp.build_raw_inputs(
                         fe, b_rows[flat_idx], b_lines[flat_idx], b_level[flat_idx], eff_max_lines, device,
                         rem_horizon=eff_rem_horizon, stationary=is_stat,
-                        das_u8=(b_das[flat_idx] if b_das is not None else None),
-                        use_das_globals=use_das,
+                        das_u8=(b_das[flat_idx] if (model_use_das and b_das is not None) else None),
+                        use_das_globals=model_use_das,
                         das_encoding=model_das_enc,
                     )
                 v7_t = torch.from_numpy(b_v7[flat_idx]).to(device=device, dtype=torch.float32)
@@ -1186,6 +1293,15 @@ def train_distill(
                 best_j_t = torch.from_numpy(dec_pack["best_j"][d_sel]).to(device=device, dtype=torch.long)
                 has_pair_t = torch.from_numpy(dec_pack["has_pair"][d_sel]).to(device=device)
                 prev_p_t = torch.from_numpy(dec_pack["prev_piece"][d_sel]).to(device=device, dtype=torch.long)
+                if is_das_free_base and b_das is not None:
+                    valid_m, has_pair_t = tp.apply_sibling_full_das_mask(
+                        b_das[cand_idx].reshape(d_per_batch, k_pad),
+                        valid_m,
+                        best_j_t,
+                        device,
+                        name="distill_2ply.sib_das",
+                    )
+                    v7_valid_m = v7_valid_m * valid_m
 
                 opt.zero_grad(set_to_none=True)
                 logits = _forward_logits(inp)
@@ -1274,11 +1390,15 @@ def train_distill(
                     in_rows = np.concatenate([b_rows[flat_idx], anc_rows[a_sel]], axis=0)
                     in_lines = np.concatenate([b_lines[flat_idx], anc_lines[a_sel]], axis=0)
                     in_level = np.concatenate([b_level[flat_idx], anc_level[a_sel]], axis=0)
-                    in_das = np.concatenate([b_das[flat_idx], anc_das[a_sel]], axis=0) if (use_das and b_das is not None and anc_das is not None) else None
+                    in_das = (
+                        np.concatenate([b_das[flat_idx], anc_das[a_sel]], axis=0)
+                        if (model_use_das and b_das is not None and anc_das is not None)
+                        else None
+                    )
                     inp = tp.build_raw_inputs(
                         fe, in_rows, in_lines, in_level, eff_max_lines, device,
                         rem_horizon=eff_rem_horizon, stationary=is_stat,
-                        das_u8=in_das, use_das_globals=use_das,
+                        das_u8=in_das, use_das_globals=model_use_das,
                         das_encoding=model_das_enc,
                     )
                     anc_v7_t = torch.from_numpy(anc_v7[a_sel]).to(device=device, dtype=torch.float32).clamp(0.0, v_max_f)
@@ -1287,8 +1407,8 @@ def train_distill(
                     inp = tp.build_raw_inputs(
                         fe, b_rows[flat_idx], b_lines[flat_idx], b_level[flat_idx], eff_max_lines, device,
                         rem_horizon=eff_rem_horizon, stationary=is_stat,
-                        das_u8=(b_das[flat_idx] if b_das is not None else None),
-                        use_das_globals=use_das,
+                        das_u8=(b_das[flat_idx] if (model_use_das and b_das is not None) else None),
+                        use_das_globals=model_use_das,
                         das_encoding=model_das_enc,
                     )
                 v7_t = torch.from_numpy(b_v7[flat_idx]).to(device=device, dtype=torch.float32)
@@ -1300,7 +1420,12 @@ def train_distill(
                 # Compute loss_v7 strictly on uniform general boards [:b_gen_sz] so MC/anchor sub-batches
                 # do not oversample clean chosen boards or downweight danger boards.
                 t_probs = model.head.target_probs(v7_t[:b_gen_sz].reshape(-1)).view(b_gen_sz, tp.NUM_PIECES, num_bins)
-                loss_v7 = -(t_probs * log_p[:b_gen_sz]).sum(dim=-1).mean()
+                ce_per_b = -(t_probs * log_p[:b_gen_sz]).sum(dim=-1).mean(dim=-1)
+                if is_das_free_base and b_das is not None:
+                    gen_full_m = torch.from_numpy((b_das[flat_idx[:b_gen_sz]] >= tp.DAS_FULL_THRESHOLD).astype(np.float32)).to(device=device)
+                    loss_v7 = (ce_per_b * gen_full_m).sum() / gen_full_m.sum().clamp(min=1.0)
+                else:
+                    loss_v7 = ce_per_b.mean()
 
                 loss = loss_v7
 
@@ -1342,6 +1467,7 @@ def train_distill(
             ema_model, fe, data, val_b_idx, val_d_idx,
             max_lines=eff_max_lines, device=device, max_batch=args.max_infer_batch, use_bf16=False,
             rem_horizon=eff_rem_horizon, has_seam=has_seam, input_speed=inp_spd, stationary=is_stat,
+            pass_das=model_use_das, full_das_only=is_das_free_base,
         )
         if use_anchor and anchor_data is not None:
             val_m.update(
@@ -1350,6 +1476,7 @@ def train_distill(
                     max_lines=eff_max_lines, device=device, max_batch=args.max_infer_batch,
                     use_bf16=False, rem_horizon=eff_rem_horizon,
                     input_speed=inp_spd, stationary=is_stat,
+                    pass_das=model_use_das,
                 )
             )
         ood_by_line, ood_ok = _run_ood_gate(ema_model)
@@ -1367,14 +1494,14 @@ def train_distill(
                 out_dir / "best_ema.pt", model, ema_model, args, global_step, ep,
                 {"val": val_m, "ood": ood_m, "ood_L0": ood_l0_m, "ood_by_line": ood_by_line},
                 rem_horizon=eff_rem_horizon, seam_ckpt=seam_ckpt_str, seam_max_teq=seam_max_teq,
-                input_speed=inp_spd, stationary=is_stat,
+                input_speed=inp_spd, stationary=is_stat, delta_das_ckpt=delta_das_ckpt_saved,
             )
 
         _save_student_ckpt(
             out_dir / "latest.pt", model, ema_model, args, global_step, ep,
             {"val": val_m, "ood": ood_m, "ood_L0": ood_l0_m, "ood_by_line": ood_by_line},
             rem_horizon=eff_rem_horizon, seam_ckpt=seam_ckpt_str, seam_max_teq=seam_max_teq,
-            input_speed=inp_spd, stationary=is_stat,
+            input_speed=inp_spd, stationary=is_stat, delta_das_ckpt=delta_das_ckpt_saved,
         )
 
         rec = {
@@ -1431,8 +1558,9 @@ def train_distill(
             ck_ev = torch.load(ck_file, map_location="cpu", weights_only=False)
             ema_model.load_state_dict(ck_ev["ema_state_dict"])
             ema_model.eval()
+            ev_m: Any = dd.FactorizedDasModel(ema_model, delta_das_net) if (is_das_free_base and delta_das_net is not None) else ema_model
             ev = tp.run_greedy_eval(
-                lib, ema_model, fe,
+                lib, ev_m, fe,
                 args.eval_games, eff_max_lines, args.eval_max_pieces, args.eval_seed,
                 device, args.max_infer_batch, False,
                 start_level=args.start_level, fixed_level=bool(args.fixed_level),
@@ -1490,8 +1618,14 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--das-encoding",
         type=str,
         default="scalar1",
-        choices=list(tp.VALID_DAS_ENCODINGS),
-        help="DAS global encoding for cold-started das_qt runs (inferred from --init-ckpt when warm-starting)",
+        choices=list(tp.VALID_DAS_ENCODINGS) + ["none"],
+        help="DAS global encoding for das_qt runs (none = DAS-free global_dim=6 V_full masking d<15; must match --init-ckpt when warm-starting)",
+    )
+    p.add_argument(
+        "--delta-das-ckpt",
+        type=str,
+        default="",
+        help="Optional frozen DeltaDasNet checkpoint for --eval-games > 0 when --das-encoding none on das_qt",
     )
     p.add_argument("--stationary", action="store_true", help="Uncapped stationary regime (requires --fixed-level --base-lines 0 --max-lines 0)")
     p.add_argument("--hl-v-min", type=float, default=None, help="Override HL-Gauss lower bound (e.g. stationary L29 checkpoints)")
@@ -1557,6 +1691,9 @@ def main() -> None:
     eff_max_lines = 0 if is_stat else int(args.max_lines)
     eff_rem_horizon = 0 if is_stat else tp.resolve_rem_horizon(eff_max_lines, int(args.rem_horizon))
     input_paths = [harvest_p]
+    dd_str = str(getattr(args, "delta_das_ckpt", "") or "").strip()
+    if dd_str:
+        input_paths.append(Path(dd_str).expanduser().resolve())
     seam_eval: tp.SeamPayoutEvaluator | None = None
     seam_max_teq = 0.0
     seam_ckpt_str = str(args.seam_ckpt).strip()
@@ -1622,6 +1759,8 @@ def main() -> None:
             anchor_data = {k: anpz[k] for k in anpz.files}
         if bool(args.anchor_dead_only):
             anchor_data = filter_anchor_dead_only(anchor_data)
+        if use_das and str(getattr(args, "das_encoding", "scalar1")) == "none":
+            anchor_data = tp.filter_anchor_full_das(anchor_data)
     tp.check_or_clean_run_dir(out_dir, overwrite=bool(args.overwrite))
     out_dir.mkdir(parents=True, exist_ok=True)
 
