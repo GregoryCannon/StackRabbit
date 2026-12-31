@@ -1073,8 +1073,8 @@ inline void envStepCommon(SelfPlayEnv *env, int g, int cidx, int forcedNextPiece
 }
 
 inline int envStepRtImpl(SelfPlayEnv *env, int num_games, const int32_t *chosen_plan_idx,
-                         int auto_reset, EpisodeSummary *out_summaries,
-                         EpisodeDasStats *out_das_stats_opt,
+                         const int32_t *override_cand_local_opt, int auto_reset,
+                         EpisodeSummary *out_summaries, EpisodeDasStats *out_das_stats_opt,
                          int32_t *out_chosen_cand_local) noexcept {
   if (!isDasQtRt18Mode(env->inputMode) || num_games != env->numGames) {
     return -1;
@@ -1084,10 +1084,21 @@ inline int envStepRtImpl(SelfPlayEnv *env, int num_games, const int32_t *chosen_
     if (gs.done) {
       continue;
     }
-    const int nPlans =
-        (gs.rtPlanOffsets.size() > 1U) ? static_cast<int>(gs.rtPlanOffsets.size() - 1U) : 0;
-    if (!gs.rtPlansScored || chosen_plan_idx[g] < 0 || chosen_plan_idx[g] >= nPlans) {
+    const int32_t ov = (override_cand_local_opt != nullptr) ? override_cand_local_opt[g] : -1;
+    if (ov < -1) {
       return -1;
+    }
+    if (ov >= 0) {
+      const int nCands = static_cast<int>(gs.cands.size());
+      if (nCands <= 0 || ov >= nCands) {
+        return -1;
+      }
+    } else {
+      const int nPlans =
+          (gs.rtPlanOffsets.size() > 1U) ? static_cast<int>(gs.rtPlanOffsets.size() - 1U) : 0;
+      if (!gs.rtPlansScored || chosen_plan_idx[g] < 0 || chosen_plan_idx[g] >= nPlans) {
+        return -1;
+      }
     }
   }
 
@@ -1098,12 +1109,18 @@ inline int envStepRtImpl(SelfPlayEnv *env, int num_games, const int32_t *chosen_
       out_chosen_cand_local[g] = 0;
       continue;
     }
-    const int nextPiece = gs.rng.sampleNextPiece(das::RngMode::Nes, gs.curPiece);
-    const int cidx = static_cast<int>(
-        gs.rtPlanBestCand[static_cast<size_t>(chosen_plan_idx[g]) * das::NUM_PIECES
-                          + static_cast<size_t>(nextPiece)]);
-    out_chosen_cand_local[g] = cidx;
-    envStepCommon(env, g, cidx, nextPiece, auto_reset, numDone, out_summaries, out_das_stats_opt);
+    if (override_cand_local_opt != nullptr && override_cand_local_opt[g] >= 0) {
+      const int cidx = override_cand_local_opt[g];
+      out_chosen_cand_local[g] = cidx;
+      envStepCommon(env, g, cidx, -1, auto_reset, numDone, out_summaries, out_das_stats_opt);
+    } else {
+      const int nextPiece = gs.rng.sampleNextPiece(das::RngMode::Nes, gs.curPiece);
+      const int cidx = static_cast<int>(
+          gs.rtPlanBestCand[static_cast<size_t>(chosen_plan_idx[g]) * das::NUM_PIECES
+                            + static_cast<size_t>(nextPiece)]);
+      out_chosen_cand_local[g] = cidx;
+      envStepCommon(env, g, cidx, nextPiece, auto_reset, numDone, out_summaries, out_das_stats_opt);
+    }
   }
   return numDone;
 }
@@ -2338,8 +2355,30 @@ int tr_env_step_rt(void *handle, int num_games, const int32_t *chosen_plan_idx, 
   }
   try {
     auto *env = static_cast<tr_pilot::SelfPlayEnv *>(handle);
-    return tr_pilot::envStepRtImpl(env, num_games, chosen_plan_idx, auto_reset, out_summaries,
-                                   out_das_stats, out_chosen_cand_local);
+    return tr_pilot::envStepRtImpl(env, num_games, chosen_plan_idx, nullptr, auto_reset,
+                                   out_summaries, out_das_stats, out_chosen_cand_local);
+  } catch (...) {
+    return -1;
+  }
+}
+
+// Steps a DasQtRt18 environment, executing `override_cand_local[g]` directly from `gs.cands` for
+// any active game where `override_cand_local[g] >= 0` (used for 3-style organic exploration
+// bursts; does not require `rtPlansScored`, while double-step is blocked by `nCands <= 0`).
+// `override_cand_local == nullptr` or `-1` falls back to `chosen_plan_idx[g]`; values `< -1` fail.
+int tr_env_step_rt_with_overrides(void *handle, int num_games, const int32_t *chosen_plan_idx,
+                                  const int32_t *override_cand_local, int auto_reset,
+                                  tr_pilot::EpisodeSummary *out_summaries,
+                                  tr_pilot::EpisodeDasStats *out_das_stats,
+                                  int32_t *out_chosen_cand_local) noexcept {
+  if (handle == nullptr || chosen_plan_idx == nullptr || out_summaries == nullptr
+      || out_chosen_cand_local == nullptr) {
+    return -1;
+  }
+  try {
+    auto *env = static_cast<tr_pilot::SelfPlayEnv *>(handle);
+    return tr_pilot::envStepRtImpl(env, num_games, chosen_plan_idx, override_cand_local, auto_reset,
+                                   out_summaries, out_das_stats, out_chosen_cand_local);
   } catch (...) {
     return -1;
   }

@@ -667,6 +667,18 @@ def load_env_lib() -> ctypes.CDLL:
     ]
     lib.tr_env_step_rt.restype = ctypes.c_int
 
+    lib.tr_env_step_rt_with_overrides.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_int,
+        ctypes.POINTER(ctypes.c_int32),
+        ctypes.POINTER(ctypes.c_int32),
+        ctypes.c_int,
+        ctypes.POINTER(EpisodeSummary),
+        ctypes.POINTER(EpisodeDasStats),
+        ctypes.POINTER(ctypes.c_int32),
+    ]
+    lib.tr_env_step_rt_with_overrides.restype = ctypes.c_int
+
     lib.tr_env_get_board_stats.argtypes = [
         ctypes.c_void_p,
         ctypes.c_int,
@@ -1237,7 +1249,13 @@ class CppBatchEnv:
             raise RuntimeError("tr_env_select_boltzmann (RT plans) failed")
         return self.chosen, self.regret
 
-    def step_rt(self, chosen_plan_idx: np.ndarray, auto_reset: bool = True) -> int:
+    def step_rt(
+        self,
+        chosen_plan_idx: np.ndarray,
+        auto_reset: bool = True,
+        *,
+        override_cand_local: np.ndarray | None = None,
+    ) -> int:
         self._check_open()
         if not self.is_rt18:
             raise ValueError("step_rt is only valid for input_speed='das_qt_rt18'")
@@ -1245,17 +1263,33 @@ class CppBatchEnv:
         chosen_i32 = np.ascontiguousarray(chosen_plan_idx, dtype=np.int32)
         if chosen_i32.shape != (self.num_games,):
             raise ValueError(f"chosen_plan_idx shape {chosen_i32.shape} != ({self.num_games},)")
-        n_done = self.lib.tr_env_step_rt(
-            self.handle,
-            self.num_games,
-            chosen_i32.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
-            1 if auto_reset else 0,
-            self.summaries,
-            self.das_stats,
-            self.chosen_cand_local.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
-        )
+        if override_cand_local is None:
+            n_done = self.lib.tr_env_step_rt(
+                self.handle,
+                self.num_games,
+                chosen_i32.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+                1 if auto_reset else 0,
+                self.summaries,
+                self.das_stats,
+                self.chosen_cand_local.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+            )
+        else:
+            ov_i32 = np.ascontiguousarray(override_cand_local, dtype=np.int32)
+            if ov_i32.shape != (self.num_games,):
+                raise ValueError(f"override_cand_local shape {ov_i32.shape} != ({self.num_games},)")
+            n_done = self.lib.tr_env_step_rt_with_overrides(
+                self.handle,
+                self.num_games,
+                chosen_i32.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+                ov_i32.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+                1 if auto_reset else 0,
+                self.summaries,
+                self.das_stats,
+                self.chosen_cand_local.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+            )
         if n_done < 0:
-            raise RuntimeError("tr_env_step_rt failed (unscored plans, invalid plan index, or double step)")
+            fn_name = "tr_env_step_rt" if override_cand_local is None else "tr_env_step_rt_with_overrides"
+            raise RuntimeError(f"{fn_name} failed (unscored plans, invalid plan/override index, or double step)")
         return int(n_done)
 
     def get_board_stats(self) -> tuple[np.ndarray, np.ndarray]:

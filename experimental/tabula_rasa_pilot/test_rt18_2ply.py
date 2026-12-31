@@ -883,7 +883,7 @@ def test_cli_validation_and_e2e_subprocesses() -> None:
         except ValueError:
             pass
         d2_args_da = d2_parser.parse_args(
-            d2_argv + ["--anchor-npz", str(td_p / "h2_out.npz"), "--anchor-batch", "4", "--anchor-weight", "0.25", "--anchor-dead-only", "--allow-cross-speed-dead-anchor"]
+            d2_argv + ["--batch-size", "40", "--anchor-npz", str(td_p / "h2_out.npz"), "--anchor-batch", "4", "--anchor-weight", "0.25", "--anchor-dead-only", "--allow-cross-speed-dead-anchor"]
         )
         d2.validate_distill_args(d2_args_da)
         d2.validate_anchor_meta(anc_meta_nnb, d2_args_da, seam_ckpt_path=None)
@@ -989,9 +989,21 @@ def test_cli_validation_and_e2e_subprocesses() -> None:
             "--actor-fp16-trunk",
         ]
         rma.validate_multi_args(rma_parser.parse_args(rma_base))
+        # das_qt_rt18 supports 3-style organic bursts via candidate overrides when k1=0 (or 1-ply).
+        rma.validate_multi_args(rma_parser.parse_args(rma_base + ["--burst-game-frac", "0.2"]))
         try:
-            rma.validate_multi_args(rma_parser.parse_args(rma_base + ["--burst-game-frac", "0.2"]))
-            raise AssertionError("Expected --burst-game-frac > 0 to fail on das_qt_rt18")
+            rma.validate_multi_args(
+                rma_parser.parse_args(
+                    rma_base
+                    + [
+                        "--search-mode", "full_2ply",
+                        "--rt18-ply2-mode", "nnb",
+                        "--rt18-ply2-k1", "4",
+                        "--burst-game-frac", "0.2",
+                    ]
+                )
+            )
+            raise AssertionError("Expected --burst-game-frac > 0 with rt18_ply2_k1 > 0 to fail")
         except ValueError:
             pass
 
@@ -1286,6 +1298,136 @@ def test_rt18_online_full_2ply_and_pack_siblings() -> None:
     print("  [ok] test_rt18_online_full_2ply_and_pack_siblings")
 
 
+def test_rt18_organic_burst_override_and_trace_cut() -> None:
+    """Verifies RT-18 candidate overrides, Retrace burst cut, band routing, and CLI E2E."""
+    device = torch.device("mps" if torch.backends.mps.is_available() else "cpu")
+    lib = tp.load_env_lib()
+    with tp.CppBatchEnv(
+        lib,
+        num_games=4,
+        max_lines=40,
+        max_pieces=40,
+        seed_frac=0.0,
+        seed=20261291,
+        start_level=18,
+        fixed_level=False,
+        input_speed="das_qt_rt18",
+        stationary=False,
+    ) as env:
+        total = env.expand()
+        assert total > 0
+        v7 = np.ones((total, tp.NUM_PIECES), dtype=np.float32)
+        total_plans = env.score_rt_plans(v7, tp.SCORE_UNIT_L18_TETRIS, use_train_reward=True)
+        chosen_plan, _ = env.select_boltzmann_plans(
+            total_plans, np.full(4, 0.1, dtype=np.float32), 0.05, 0.2, top_k=5
+        )
+        ov = np.array([1 if (env.offsets[1] - env.offsets[0]) > 1 else 0, -1, -1, -1], dtype=np.int32)
+        bad_ov = ov.copy()
+        bad_ov[0] = int(env.offsets[1] - env.offsets[0])
+        try:
+            env.step_rt(chosen_plan, auto_reset=True, override_cand_local=bad_ov)
+            raise AssertionError("Expected RuntimeError for out-of-range override_cand_local")
+        except RuntimeError:
+            pass
+        env.step_rt(chosen_plan, auto_reset=True, override_cand_local=ov)
+        assert env.chosen_cand_local is not None
+        assert int(env.chosen_cand_local[0]) == int(ov[0])
+
+    # PendingEpisodeQueue with rt_mode=True must cut pre-burst step and route burst + recovery to 'burst'.
+    base, _dnet, _wrapped = _make_vfull_and_delta(device, max_lines=40, start_level=18)
+    fe = tp.BoardFeatureExtractor().to(device)
+    replay = tp.BandStratifiedReplayBuffer(
+        capacities={"main": 128, "endgame": 64, "burst": 64, "reach": 64},
+        band_fracs={"endgame": 0.2, "burst": 0.2, "reach": 0.1},
+        endgame_min_line=30,
+        store_das=False,
+    )
+    pq = tp.PendingEpisodeQueue()
+    t_len = 6
+    rows = np.zeros((t_len, tp.BOARD_ROWS), dtype=np.uint16)
+    piece = np.zeros(t_len, dtype=np.uint8)
+    lines = np.arange(t_len, dtype=np.int32)
+    level = np.full(t_len, 18, dtype=np.int32)
+    reward = np.zeros(t_len, dtype=np.float32)
+    term = np.zeros(t_len, dtype=np.uint8)
+    regret = np.zeros(t_len, dtype=np.float32)
+    regret[2] = np.float32(tp.BURST_REGRET_SENTINEL)
+    pq.push(rows, piece, lines, level, reward, term, regret, False, False, next_piece_last=0)
+    added = pq.flush_to_replay(
+        base,
+        fe,
+        replay,
+        max_lines=40,
+        td_lambda=0.92,
+        regret_scale=0.15,
+        device=device,
+        max_batch=32,
+        use_bf16=False,
+        value_mode="next_piece",
+        rt_mode=True,
+    )
+    # Step 1 (immediately before forced burst at step 2) must be dropped; steps 0, 2, 3, 4, 5 remain.
+    assert added == 5, f"Expected 5 kept steps after burst cut, got {added}"
+    assert replay.rings["burst"].size == 4, f"Expected 4 burst+recovery steps, got {replay.rings['burst'].size}"
+    assert replay.main.size == 1, f"Expected 1 clean pre-burst step in main, got {replay.main.size}"
+
+    # Full run_multi_arm E2E smoke with --input-speed das_qt_rt18 --burst-game-frac 1.0 --replay-bands burst=0.2
+    with tempfile.TemporaryDirectory() as td:
+        td_p = Path(td)
+        vfull_p = td_p / "vfull.pt"
+        dd_p = td_p / "dd.pt"
+        _save_vfull_ckpt(vfull_p, base, input_speed="das_qt_rt18", max_lines=40, start_level=18)
+        _save_delta_ckpt(dd_p, _dnet, input_speed="das_qt_rt18", max_lines=40)
+        cmd = [
+            sys.executable,
+            str(PILOT_DIR / "run_multi_arm.py"),
+            "--suite-name", "rt18_burst_e2e",
+            "--out-dir", str(td_p),
+            "--arms", "free:-1",
+            "--model-size", "rc_xs2",
+            "--value-mode", "next_piece",
+            "--input-speed", "das_qt_rt18",
+            "--search-mode", "full_2ply",
+            "--rt18-ply2-mode", "nnb",
+            "--rt18-ply2-k1", "0",
+            "--rt18-sib-k-pad", "8",
+            "--das-encoding", "none",
+            "--delta-das-ckpt", str(dd_p),
+            "--init-ckpts", f"free:{vfull_p}",
+            "--no-fixed-level",
+            "--start-level", "18",
+            "--max-lines", "40",
+            "--num-bins", "32",
+            "--hl-v-min", "-5.0",
+            "--hl-v-max", "20.0",
+            "--scaffold-opt-steps", "0",
+            "--max-opt-steps", "1",
+            "--num-games", "4",
+            "--max-pieces", "24",
+            "--eval-max-pieces", "16",
+            "--eval-games", "2",
+            "--final-eval-games", "2",
+            "--min-replay", "8",
+            "--batch-size", "8",
+            "--ema-flush-min", "8",
+            "--burst-game-frac", "1.0",
+            "--burst-max-start", "10",
+            "--replay-bands", "endgame=0.2,burst=0.2",
+            "--diff-weight", "1.0",
+            "--diff-batch-dec", "2",
+            "--sib-replay-capacity", "128",
+            "--skip-final-shootout",
+            "--overwrite",
+        ]
+        res = subprocess.run(cmd, capture_output=True, text=True, check=False)
+        assert res.returncode == 0, f"run_multi_arm rt18 burst E2E failed:\n{res.stdout}\n{res.stderr}"
+        ckpt = torch.load(td_p / "rt18_burst_e2e" / "free" / "latest.pt", map_location="cpu", weights_only=False)
+        assert int(ckpt["burst_episodes_triggered"]) > 0, f"Expected bursts triggered, got {ckpt.get('burst_episodes_triggered')}"
+        assert int(ckpt["burst_moves_total"]) > 0, f"Expected burst moves, got {ckpt.get('burst_moves_total')}"
+        assert int(ckpt["replay_band_sizes"]["burst"]) > 0, f"Expected burst ring populated, got {ckpt.get('replay_band_sizes')}"
+    print("  [ok] test_rt18_organic_burst_override_and_trace_cut")
+
+
 if __name__ == "__main__":
     test_cur_pieces_and_rt_plan_best_cands()
     test_cand_valid_mask_and_boltzmann_sentinel()
@@ -1294,4 +1436,5 @@ if __name__ == "__main__":
     test_rt18_active_mask_deep_eval_harvest_and_crn()
     test_cli_validation_and_e2e_subprocesses()
     test_rt18_online_full_2ply_and_pack_siblings()
+    test_rt18_organic_burst_override_and_trace_cut()
     print("test_rt18_2ply PASSED")

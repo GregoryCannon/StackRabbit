@@ -1023,7 +1023,14 @@ class ArmRunner:
                 self.args.max_tau,
                 top_k=self.args.boltz_top_k,
             )
-            n_done = self.env.step_rt(chosen_plan, auto_reset=True)
+            override_cands: np.ndarray | None = None
+            if self.in_phase2 and self.burst_tracker.burst_game_frac > 0.0:
+                picked_b = self.burst_tracker.pick_moves(self.env, self.ep_len, min_candidates=1)
+                b_mask = picked_b >= 0
+                if bool(b_mask.any()):
+                    override_cands = picked_b
+                    regret[b_mask] = np.float32(tp.BURST_REGRET_SENTINEL)
+            n_done = self.env.step_rt(chosen_plan, auto_reset=True, override_cand_local=override_cands)
             assert self.env.chosen_cand_local is not None
             g_cand_idx = self.env.offsets[:-1] + self.env.chosen_cand_local
             if self.sib_replay is not None and rt_details:
@@ -2335,8 +2342,11 @@ def validate_multi_args(args: argparse.Namespace) -> tuple[list[tuple[str, int]]
                 "--input-speed das_qt_rt18 requires --eval-search-mode 1ply and --final-eval-search-mode 1ply "
                 "(use deep_search.run_deep_eval for RT-18 2-ply shootouts)"
             )
-        if args.burst_game_frac > 0.0:
-            raise ValueError("--input-speed das_qt_rt18 does not support --burst-game-frac")
+        if args.burst_game_frac > 0.0 and args.search_mode == "full_2ply" and args.rt18_ply2_k1 != 0:
+            raise ValueError(
+                "--input-speed das_qt_rt18 --search-mode full_2ply requires --rt18-ply2-k1 0 "
+                "when --burst-game-frac > 0 so overridden burst moves remain inside kept_cands"
+            )
     if args.max_pieces <= 0 or args.eval_max_pieces <= 0:
         raise ValueError("max_pieces and eval_max_pieces must be > 0")
     max_allowed_h = 6 if args.start_level >= 19 else 10
