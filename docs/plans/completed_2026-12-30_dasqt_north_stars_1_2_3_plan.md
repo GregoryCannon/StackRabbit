@@ -1,7 +1,8 @@
-# DAS + QuickTap Unified `u230` Plan: North Stars 1, 2 & 3 (Retroactive & Living)
+# DAS + QuickTap Unified `u230` Plan: North Stars 1, 2 & 3 (Completed)
 
 **Date:** December 30, 2026  
-**Scope:** Retroactive consolidated record of **North Stars 1 & 2** (both complete) plus the active **North Star 3** online `full_2ply` program on unified 0 → 230 line No-Next-Box (NNB) DAS + QuickTap play (paired with `L29+` killscreen oracle `d_dqt_l29_s07_k5_v2diff/latest.pt` via `l29_dasqt_rc_s_seam_xgrav/free/latest.pt`).  
+**Status:** **Complete** (North Stars 1 & 2 complete; North Star 3 tentatively validated — follow-on work handed off to [2026-12-30_dasqt_rt18_handoff_plan.md](2026-12-30_dasqt_rt18_handoff_plan.md))  
+**Scope:** Consolidated record of **North Stars 1, 2, and 3** on unified 0 → 230 line No-Next-Box (NNB) DAS + QuickTap play (paired with `L29+` killscreen oracle `d_dqt_l29_s07_k5_v2diff/latest.pt` via `l29_dasqt_rc_s_seam_xgrav/free/latest.pt`).  
 **Target Hardware:** Apple Silicon MPS float32 (MacBook Air M5 16 GB), C++ `.dylib` via `ctypes`.  
 **Glossary & Living References:**
 - [shared_glossary.md](../shared_glossary.md) — Definitions of shared NES Tetris, neural network, and RL terms (DAS, NNB, NB, TRT, OOD, SE).
@@ -20,7 +21,7 @@
 |---|---|---|---|
 | **NS1** | **Unified 0 → 230 DAS + QT NNB champion** *(paired with `L29+`)* | **Complete** | `A3b` (`2026-12-30_dqt_u230_p1_k5_v2diff_crn_dead/latest.pt`) scored **1,158,764 ± 5,492** (`2ply_k5`, 500 games pooled), matching the 3-expert stitched chain (1,156,409 ± 5,200; Δ = +2,355 ± 7,563, z = +0.31 unpaired). |
 | **NS2** | **Trustworthy, inversion-free low-DAS values** | **Complete** | Promoted factorized step-function wrapper (`delta_das.py`, `train_delta_das.py`, commit `6cc6ee0`): `V_full(d=15) − DeltaDasNet(floor(d))` over discrete buckets 5 / 10 / 15 with 0.0% inversions guaranteed. `FactorizedA3b` scored **1,158,581 ± 11,339** (`2ply_k5`, 100 games, Δ = +2,464 vs. raw `A3b`, querying `DeltaDasNet` on 4.55% of `u230` boards). |
-| **NS3** | **Proof-of-concept online `full_2ply` learning** | **Active** | Fixed four root causes from `B2` (commit `277ff27`; `--actor-fp16-trunk` **1.97×** faster search). 1,500-step `A3b` pilot (`62.3` + `16.5` min, 739 games) eliminated `B2`'s horizon tilt and cut dead-board mean error **50×** (0.058 vs. 2.942), finishing at **1,148,943 ± 14,214** `2ply_k5` (paired Δ = −7,659 ± 14,405, z = −0.53 vs. `A3b`; median **1,181,710** vs. 1,174,440) and 1,073,773 ± 6,668 1-ply (paired Δ = −15,829 ± 9,189, z = −1.72, survival +0.6 pp). Next: longer / cold-start online `full_2ply` test and/or fresh DAS-free `global_dim = 6` `V_full` decoupling. |
+| **NS3** | **Proof-of-concept online `full_2ply` learning** | **Complete** *(Tentatively Validated)* | Four opt-in fixes landed (`277ff27`; `--actor-fp16-trunk` **1.97×** faster search) plus DAS-free `global_dim = 6` `V_full` decoupling (`795fd63`, `6c65ee7`). `A3b` pilot (`NS3 @1500`) cured `B2`'s collapse modes (dead error 0.058 vs. 2.942) but dipped slightly vs. `A3b` (−15.8k 1-ply / −7.7k `2ply_k5`). On DAS-free `V_full`, Goal 2 `@1500` (68.7m, 665g, 2,302 MB MPS) ran stably with zero horizon hump and nudged upward on fresh seed **91,020,014**: **1,094,409 ± 6,226** 1-ply (+4.6k vs. Goal 1, +11.2k vs. `A3b`) and **1,155,820 ± 10,111** `2ply_k5` (+2.1k vs. Goal 1, +4.6k vs. `A3b`) — all inside ~1.3σ, so Route 4A remains primary. Follow-on `18f` RT work handed off to [2026-12-30_dasqt_rt18_handoff_plan.md](2026-12-30_dasqt_rt18_handoff_plan.md). |
 
 ---
 
@@ -141,15 +142,45 @@ Before launching the 60-minute pilot, the 3-reviewer panel issued **HOLD** (Logi
 
 ### Honest Assessment of NS3 So Far
 - **Collapse modes cured:** Eliminated `B2`'s −1.80 Teq horizon tilt (moved uniformly +0.11 to +0.25 Teq), cut dead-board mean error **50×** (2.942 → 0.058), lifted `2ply_k5` **+9k** over `B2` (1,148.9k vs. 1,140.0k), improved surv230 **+4 pp**, and kept **100%** `D = 16.00` handoffs.
-- **Not yet beating `A3b`:** Statistically tied at `2ply_k5` (higher median + TRT), mildly behind at 1-ply (−1.4%, higher survival) after 739 games — consistent with mild `sibMAE` softening from noisy `Retrace(λ = 0.95)` at `1.0` weight against `diff_batch_dec = 16`.
+- **Not yet beating `A3b` (on embedded `scalar1`):** Statistically tied at `2ply_k5` (higher median + TRT), mildly behind at 1-ply (−1.4%, higher survival) after 739 games — consistent with mild `sibMAE` softening from noisy `Retrace(λ = 0.95)` at `1.0` weight against `diff_batch_dec = 16`.
+- **`--sib-v7-weight` self-distillation optimism caveat:** Supervising absolute values on all `k × 7` backed-up heads against a **live** actor is safe for frozen-teacher offline distillation, but risks upward drift online (especially under MCTS `backup_mode = MAX` at weight 2.0, where `L60 H14` drifted 7.16 → 12.63). Even at `0.25` with exact Expectimax `full_2ply`, `Goal 2 @1500` showed mild drift on starved high-stack bands (`L60 H14`: 24.7 → 26.9, `H16`: 2.3 → 4.3, `L0 sp18`: 4.7 → 8.8). Documented in [nn_universal_strategy.md](../nn_universal_strategy.md).
 
 ---
 
-## 4. Open Next Steps (NS3)
-- [ ] **Decide primary NS3 follow-up:**
-  - Longer / cold-start (or early-transition) online `full_2ply` run testing whether online `full_2ply` beats offline distillation from scratch or with larger `diff_batch_dec` / higher game count, **and/or**
-  - Decouple fresh DAS-free `V_full` (`global_dim = 6`, `das_encoding = "none"`) + `DeltaDasNet` so future runs never carry low-DAS inversion noise in the base trunk (keeping exact `das_qt` quicktap resets in all future rollout/backup transitions, excluding only entering `d < 15` states from `V_full` supervision).
-- [ ] **Optional eval tightening:** Expand `NS3 @1500` vs. `A3b` `2ply_k5` beyond 100 games only if deciding to promote `NS3 @1500` (currently no reason to displace `A3b` as the NS1 champion).
+## 4. Follow-Up Complete: Goal 1 (`V_full`), Goal 2 (Online `full_2ply`), & `DeltaDasNet` `mix24k` Tuning
+
+### Goal 1 — DAS-Free `V_full` (`global_dim = 6`, `--das-encoding none`, `795fd63` / `6c65ee7`)
+- Implemented pure DAS-free `V_full` base training/masking (strictly excluding entering `d < 15` boards from all `V_full` losses while keeping exact `das_qt` physics and `FactorizedDasModel` in rollouts/backups/eval), sync-free CPU `low_idx_cpu` dispatch, `BatchNorm2d` cached-wrapper eval guard, and `LowDasBoardBuffer` (`--save-low-das-npz`). Passed 3-reviewer panel + fresh confirmation reviews and all 6 pilot test suites.
+- Cold-distilled exact twin of `A3b` (`2026-12-30_dqt_u230_p1_k5_v2diff_vfull_nodas/latest.pt`, 623,496 params, 16 epochs, **24.80 min**, 790 pure `d ≥ 15` dead/OOD anchor boards): on `500g` 1-ply (`seed = 90,000,000`, wrapped with `delta_das_a3b_xs2_mse12k_ep25.pt`), scored **1,085,405 ± 6,404** proxy (med **1,111,001**, raw 1,057,473, `surv230` 84.6%, TRT 67.23%, handoff holes 39.5%, left>5 58.6%) vs. `A3b` **1,078,920 ± 6,333** (med 1,100,708, raw 1,051,185, `surv230` 83.4%, TRT 66.86%, handoff holes 42.0%, left>5 66.7%).
+
+### Goal 2 — Online `full_2ply` 1,500 Steps on `V_full` (`2026-12-30_dqt_u230_ns3_vfull_online_2ply_1500`)
+- Passed 3-reviewer pre-flight panel (3/3 `APPROVE`). Completed full 1,500-step cosine decay (`lr = 4e-5 → 4e-6`, no tail needed) in **68.7 min** (vs. 75.0 min est, −8.4% Merit), **665** games, **29.0** opt/min steady-state, flat **2,302 MB** MPS RAM, `p2_dead = 88,114`, `dead_c = 1,643`, `burst = 165 ep / 1,338 mv`.
+- Captured **21,247** real gameplay `d < 15` boards in `collected_low_das.npz` (`d ≤ 5`: 12,276 / 57.8%, `6 ≤ d ≤ 9`: 41 / 0.2%, `10 ≤ d ≤ 14`: 8,930 / 42.0%; L18: 9,804, L19–28: 11,443; 21,166 unique valid).
+- Unseen `anc_val` (`79b` `d ≥ 15` dead/OOD): `0.0927 → 0.0666` (−28.2%). Smooth `H0` curve (`L0`: 45.92 → 45.98, `L160`: 17.60 → 17.71, `L220`: 4.75 → 4.85). `p1_harvest_val` (`d ≥ 15`): `dis_top1` 41.37% → **42.95%**, `v7_mae` 0.1915 → 0.2689 (distribution shift).
+
+### Paired Held-Out Benchmark (Fresh Seed **91,020,014**, Stitched with `L29+`, **46.4 min**)
+| Arm | `500g` 1-ply Mean ± SE *(med)* | `s130` / `s230` / TRT | `100g` `2ply_k5` Mean ± SE *(med)* | `s130` / `s230` / TRT / `D≥15` | `DeltaDasNet` Q |
+|---|---:|---|---:|---|---:|
+| `A3b` (`scalar1`) | 1,083,249 ± 6,524 *(1,105,020)* | 98.8% / **87.0%** / 66.77% | 1,151,179 ± 9,487 *(1,163,830)* *(saved)* | 100.0% / 93.0% / 69.78% / — | — |
+| **Goal 1 `V_full`** | 1,089,771 ± 6,552 *(1,113,610)* | 98.6% / 84.4% / 67.19% | 1,153,764 ± 11,341 *(1,163,340)* | 100.0% / **94.0%** / **70.78%** / **94/94** | 3.54% / 4.42% |
+| **Goal 2 `@1500`** | **1,094,409 ± 6,226** *(1,117,220)* | **99.8%** / 83.2% / **67.71%** | **1,155,820 ± 10,111** *(1,166,400)* | 100.0% / 92.0% / 70.66% / 91/92 | 3.74% / 4.67% |
+
+- **1-ply paired deltas:** `G1 − A3b` = +6,522 ± 8,468 (`z = +0.77`, W/L 266/234); `G2 − A3b` = **+11,160 ± 8,373** (`z = +1.33`, W/L 280/220); `G2 − G1` = +4,638 ± 8,279 (`z = +0.56`, W/L 255/245). 1-ply wall time overhead: only **+1.2–1.7%** (162.1s / 164.0s / 164.9s).
+- **`2ply_k5` paired deltas:** `G1 − A3b` = +2,585 ± 13,425 (`z = +0.19`, W/L 55/45); `G2 − A3b` = **+4,641 ± 13,097** (`z = +0.35`, W/L 51/49); `G2 − G1` = +2,056 ± 13,773 (`z = +0.15`, W/L 49/51). `2ply_k5` wall time: 1,135.8s / 1,151.5s (faster than `A3b`'s earlier 1,250.6s).
+- **Verdict:** Online `full_2ply` on `V_full` is **tentatively validated** (stable, slightly positive on both 1-ply and 2-ply, unlike `scalar1`), but inside ~1.3σ — not yet strong enough to displace Route 4A (offline `V2_diff` distillation) as primary.
+
+### `DeltaDasNet` Tuning on **50/50 `mix24k`** (Before `18f` RT)
+- Harvested **12,000** real gameplay `d < 15` CRN bases (`crn_das_u230_a3b_real12k_5_10_15_m28_k12.npz`, **13.7 min**, 98.6% obs, 86.3% merge, 94.8% rec, 0.0% trunc, 15,856 `deadA`) and merged with `hweighted12k` into `crn_das_u230_a3b_mix24k_5_10_15_m28_k12.npz` (48,000 rows / 24,000 unique bases).
+- Across a 25-config sweep (`hw12k` vs. `real12k` vs. `mix24k`, `tiny`/`xs2`, `beta ∈ {2,4,8}`, `epochs ∈ {12..60}`, `lr`, `wd`, `bias_init`, MSE vs. Huber): **50/50 `mix24k`** beat both pure pools simultaneously on **both** held-out real gameplay AND held-out H-weighted val (`ep = 25, beta = 4.0, bias_init = -2.0, lr = 1.5e-3, wd = 2e-2, xs2` is the sweet spot; `ep = 40–60` overfits CRN noise; `beta = 8` + `bias_init = -3` collapses).
+- **Promoted `mix24k` checkpoints** (`train_delta_das.py`, 3,599-base val, 0.0% inversions, 22.5s each):
+  - **MSE (default):** `delta_das_a3b_xs2_mse_mix24k_ep25.pt` (`d=10`: MAE 0.0881, RMSE **0.4925**, bias **−0.0205**, FP **12.4%**; `d=5`: MAE 0.1637, RMSE 0.6473, bias **−0.0259**, FP **29.2%**).
+  - **Huber (β = 1.0):** `delta_das_a3b_xs2_huber1_mix24k_ep25.pt` (`d=10`: MAE **0.0862**, RMSE 0.5163, bias −0.0280, FP 15.4%; `d=5`: MAE **0.1538**, RMSE **0.6427**, bias −0.0456, FP 34.4%).
+
+### Closeout Checklist
+- [x] Decouple fresh DAS-free `V_full` (`global_dim = 6`, `das_encoding = "none"`) + `DeltaDasNet` (`795fd63`, `6c65ee7`).
+- [x] Run full 1,500-step online `full_2ply` on `V_full` with `collected_low_das.npz` capture and paired held-out `91,020,014` benchmark.
+- [x] Tune and promote 50/50 `mix24k` `DeltaDasNet` checkpoints (`MSE` + `Huber β = 1.0`).
+- [x] Update [nn_universal_strategy.md](../nn_universal_strategy.md) (tentative validation + `--sib-v7-weight` & OOD-band caveats) and hand off `18f` RT to [2026-12-30_dasqt_rt18_handoff_plan.md](2026-12-30_dasqt_rt18_handoff_plan.md).
 
 ---
 
@@ -160,10 +191,13 @@ Before launching the 60-minute pilot, the 3-reviewer panel issued **HOLD** (Logi
 | NS2 CRN 3-bucket default | `b7613a6` | `harvest_crn_das_anchor.py` defaults to `5, 10 vs 15` |
 | NS2 factorized `DeltaDasNet` | `6cc6ee0` | `delta_das.py`, `train_delta_das.py`, `test_delta_das.py` |
 | NS3 online `full_2ply` fixes | `277ff27` | `selfplay_env.cpp`, `train_pilot.py`, `distill_2ply.py`, `run_multi_arm.py`, `test_online_2ply_v7.py` |
-| Docs & timing commits | `49e1ead`, `981d9a5`, `2ab560b`, `ca020f8` | North Star status + `time_estimation.md` scoreboard |
+| DAS-free `V_full` & fix | `795fd63`, `6c65ee7` | `global_dim = 6` masking, `LowDasBoardBuffer`, sync-free `low_idx_cpu`, BN guard, `accepts_das` fix |
+| Docs & timing commits | `49e1ead`, `981d9a5`, `2ab560b`, `ca020f8`, `b2bbd95` | North Star status + `time_estimation.md` scoreboard |
 | `A3b` champion *(NS1)* | `experimental/tabula_rasa_pilot/runs/2026-12-30_dqt_u230_p1_k5_v2diff_crn_dead/latest.pt` | 1,158,764 ± 5,492 (500g `2ply_k5`) |
-| Best `DeltaDasNet` *(NS2)* | `experimental/tabula_rasa_pilot/runs/2026-12-30_delta_das_proto/delta_das_a3b_xs2_mse12k_ep25.pt` | 141k params, plain MSE, 25 epochs |
-| 12k CRN anchor | `experimental/tabula_rasa_pilot/runs/2026-12-30_crn_das_anchors/crn_das_u230_a3b_hweighted12k_5_10_15_m28_k12.npz` | `5, 10 vs 15`, M = 28, K = 12 |
-| Dead-only OOD anchor | `experimental/tabula_rasa_pilot/runs/2026-12-30_crn_das_anchors/merged_crn_plus_dead_ood_u230.npz` | 1,841 boards / 10,058 V = 0 heads (under `--anchor-dead-only`) |
-| `NS3 @1302` / `NS3 @1500` | `experimental/tabula_rasa_pilot/runs/2026-12-30_dqt_u230_ns3_a3b_online_2ply_{60m,tail198}/c9/latest.pt` | 1,500-step online `full_2ply` pilot |
-| Raw eval JSONs *(session scratch)* | `a3b_crn_dead_2ply_500g_pooled.json`, `factorized_a3b_2ply_100g.json`, `ns3_vs_a3b_paired_eval.json`, `proto_delta_das_xs2_*.json` | Under conversation scratch directory |
+| Goal 1 `V_full` & Goal 2 `@1500` | `experimental/tabula_rasa_pilot/runs/2026-12-30_dqt_u230_{p1_k5_v2diff_vfull_nodas,ns3_vfull_online_2ply_1500/c9}/latest.pt` | DAS-free `global_dim = 6` base models |
+| Promoted `DeltaDasNet` (`mix24k`) | `experimental/tabula_rasa_pilot/runs/2026-12-30_delta_das_promoted/delta_das_a3b_xs2_{mse,huber1}_mix24k_ep25.pt` | 141k params, complete metadata, 0.0% inv |
+| `mix24k` CRN dataset | `experimental/tabula_rasa_pilot/runs/2026-12-30_crn_das_anchors/crn_das_u230_a3b_mix24k_5_10_15_m28_k12.npz` | 48,000 rows / 24,000 unique bases (`5, 10 vs 15`) |
+| Real `d < 15` capture | `experimental/tabula_rasa_pilot/runs/2026-12-30_dqt_u230_ns3_vfull_online_2ply_1500/collected_low_das.npz` | 21,247 real gameplay boards |
+| Dead-only OOD anchor | `experimental/tabula_rasa_pilot/runs/2026-12-30_crn_das_anchors/merged_crn_plus_dead_ood_u230.npz` | 1,841 dead boards (790 at `d ≥ 15`) |
+| `NS3 @1302` / `NS3 @1500` | `experimental/tabula_rasa_pilot/runs/2026-12-30_dqt_u230_ns3_a3b_online_2ply_{60m,tail198}/c9/latest.pt` | 1,500-step `scalar1` online `full_2ply` pilot |
+| Raw eval JSONs *(session scratch)* | `a3b_crn_dead_2ply_500g_pooled.json`, `factorized_a3b_2ply_100g.json`, `ns3_vs_a3b_paired_eval.json`, `vfull_goal2_paired_eval.json`, `delta_das_sweep{,2}.json` | Under conversation scratch directory |
