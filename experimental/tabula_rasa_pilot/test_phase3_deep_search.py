@@ -886,6 +886,387 @@ def test_mcts_seam_payout_root_and_interior() -> None:
         assert m_meta["source_shards_summary"][1]["start_pool_npz"] == "synthetic_pool.npz"
 
 
+def test_mcts_dead_leaf_reservoir_and_sibling_packer() -> None:
+    import ctypes as _ct
+    import tempfile
+
+    env_lib = ds.bind_deep_search_lib(tp.load_env_lib())
+    mcts_lib = cmcts.load_mcts_lib()
+    device = torch.device("cpu")
+    fe = tp.BoardFeatureExtractor().to(device)
+    model = _make_test_model(707).to(device)
+    score_unit = tp.score_unit_for_level(18)
+
+    # Game 0: high messy stack at L18 (guaranteed interior dead leaves); Game 1: 228L seam cap-crossing
+    rows = np.zeros((2, tp.BOARD_ROWS), dtype=np.uint16)
+    rows[0, 3:20] = 0x3FD  # 17-high stack with col-8 open -> many interior spawn-dead children
+    rows[0, 2] = 0x201     # side pillars
+    rows[1, 16:20] = 0x3FE # 4-high clean Tetris setup at 228 lines
+    lines = np.array([40, 228], dtype=np.int32)
+    levels = np.array([18, 28], dtype=np.int32)
+    pieces = np.array([0, 6], dtype=np.uint8)
+
+    with tempfile.TemporaryDirectory() as td:
+        seam_m = tp.build_tabula_rasa_model(
+            "rc_pico", max_lines=0, num_bins=64, start_level=29, fixed_level=True,
+            base_lines=0, value_mode="next_piece", stationary=True, hl_v_min=-2.0, hl_v_max=10.0,
+        )
+        with torch.no_grad():
+            seam_m.head.base_logits.weight.zero_()
+            seam_m.head.base_logits.bias.fill_(-5.0)
+            seam_m.head.base_logits.bias[40] = 5.0
+            seam_m.head.delta_logits.weight.zero_()
+            seam_m.head.delta_logits.bias.zero_()
+        seam_path = Path(td) / "seam_l29.pt"
+        torch.save({
+            "model_size": "rc_pico", "value_mode": "next_piece", "input_speed": "10hz",
+            "use_das_globals": False, "global_dim": tp.BASE_GLOBAL_DIM, "stationary": True,
+            "max_lines": 0, "rem_horizon": 0, "start_level": 29, "fixed_level": True,
+            "base_lines": 0, "num_bins": 64, "v_min": float(seam_m.head.v_min),
+            "v_max": float(seam_m.head.v_max), "ema_state_dict": seam_m.state_dict(),
+        }, seam_path)
+        seam_eval = tp.SeamPayoutEvaluator(seam_path, fe, device, max_batch=512, use_bf16=False)
+
+        cfg = cmcts.ChanceMctsConfig(
+            name="mcts_dead_test", num_sims=36, k_root=5, c_puct=1.0, prior_temp=0.20,
+            backup_mode="max", dedup=True,
+        )
+        with (
+            tp.CppBatchEnv(env_lib, 2, 230, 100, seed_frac=0.0, seed=31415, start_level=18, fixed_level=False) as env,
+            cmcts.CppBatchMcts(
+                mcts_lib, 2, 230, 18, False, 0, score_unit, float(model.head.v_max), cfg,
+                seam_enabled=True, dead_leaf_cap=12, dead_leaf_seed=12345,
+            ) as mcts_on,
+            cmcts.CppBatchMcts(
+                mcts_lib, 2, 230, 18, False, 0, score_unit, float(model.head.v_max), cfg,
+                seam_enabled=True, dead_leaf_cap=0,
+            ) as mcts_off,
+        ):
+            # Fail-fast C API check: negative cap rejected
+            assert int(mcts_lib.cmcts_set_dead_leaf_cap(mcts_on.handle, -1, 0)) == -1
+
+            env.reset_from_boards(31415, rows, lines, levels, pieces)
+            total = env.expand()
+            assert total > 0
+
+            # Disabled cap=0 returns 0 leaves and 0 seen
+            _, _, _, _ = cmcts.compute_chance_mcts_with_7head(
+                env_lib, mcts_off, env, total, model, fe, k_keep=5, max_lines=230,
+                score_unit=score_unit, device=device, max_batch=512, seam_eval=seam_eval,
+            )
+            off_r, off_l, off_lv, off_seen = cmcts.get_mcts_dead_leaves(mcts_off)
+            assert off_r.shape == (0, tp.BOARD_ROWS) and off_l.size == 0 and off_lv.size == 0 and off_seen == 0
+
+            # Enabled cap=12 collects verified exact spawn-dead leaves and excludes hitCap boards
+            seam_buf = np.zeros(total, dtype=np.float32)
+            _q1, q_masked, records, _finfo = cmcts.compute_chance_mcts_with_7head(
+                env_lib, mcts_on, env, total, model, fe, k_keep=5, max_lines=230,
+                score_unit=score_unit, device=device, max_batch=512,
+                seam_eval=seam_eval, seam_payout_out=seam_buf,
+            )
+            d_rows, d_lines, d_level, d_seen = cmcts.get_mcts_dead_leaves(mcts_on)
+            assert d_seen > 2, f"Expected > 2 interior dead leaves, got {d_seen}"
+            assert d_rows.shape[0] == min(12, d_seen)
+            assert np.all(d_lines < 230), f"Cap-crossing board leaked into dead leaves: {d_lines}"
+
+            # Independently verify via C++ tr_expand_boards_all7 that EVERY harvested dead leaf has 0 legal moves for all 7 pieces
+            slot_off, _, _, _, _, _, _, _ = ds._expand_boards_all7_np(
+                env_lib, d_rows, d_lines, d_level, max_lines=230, start_level=18, fixed_level=False, base_lines=0,
+            )
+            assert int(slot_off[d_rows.shape[0] * tp.NUM_PIECES]) == 0, "Harvested dead leaf has a legal move!"
+
+            # C API error-code checks on cmcts_get_dead_leaves (including out_total_seen preservation on error)
+            n_cur = int(d_rows.shape[0])
+            sentinel_seen = _ct.c_int64(-999)
+            assert int(mcts_lib.cmcts_get_dead_leaves(
+                mcts_on.handle, -1, _ct.POINTER(_ct.c_uint16)(), _ct.POINTER(_ct.c_int32)(),
+                _ct.POINTER(_ct.c_int32)(), _ct.byref(sentinel_seen),
+            )) == -1
+            assert int(sentinel_seen.value) == -999
+            if n_cur > 1:
+                assert int(mcts_lib.cmcts_get_dead_leaves(
+                    mcts_on.handle, n_cur - 1,
+                    mcts_on.dead_buf_rows.ctypes.data_as(_ct.POINTER(_ct.c_uint16)),
+                    mcts_on.dead_buf_lines.ctypes.data_as(_ct.POINTER(_ct.c_int32)),
+                    mcts_on.dead_buf_level.ctypes.data_as(_ct.POINTER(_ct.c_int32)),
+                    _ct.byref(sentinel_seen),
+                )) == -1
+                assert int(sentinel_seen.value) == -999
+            assert int(mcts_lib.cmcts_get_dead_leaves(
+                mcts_on.handle, n_cur, _ct.POINTER(_ct.c_uint16)(), _ct.POINTER(_ct.c_int32)(),
+                _ct.POINTER(_ct.c_int32)(), _ct.byref(sentinel_seen),
+            )) == -1
+            assert int(sentinel_seen.value) == -999
+            # Query with out_total_seen == nullptr succeeds
+            assert int(mcts_lib.cmcts_get_dead_leaves(
+                mcts_on.handle, 0, _ct.POINTER(_ct.c_uint16)(), _ct.POINTER(_ct.c_int32)(),
+                _ct.POINTER(_ct.c_int32)(), _ct.POINTER(_ct.c_int64)(),
+            )) == n_cur
+
+            # Reservoir replacement & determinism check (cap=2 < d_seen)
+            with (
+                cmcts.CppBatchMcts(
+                    mcts_lib, 2, 230, 18, False, 0, score_unit, float(model.head.v_max), cfg,
+                    seam_enabled=True, dead_leaf_cap=2, dead_leaf_seed=777,
+                ) as res_a,
+                cmcts.CppBatchMcts(
+                    mcts_lib, 2, 230, 18, False, 0, score_unit, float(model.head.v_max), cfg,
+                    seam_enabled=True, dead_leaf_cap=2, dead_leaf_seed=777,
+                ) as res_b,
+            ):
+                cmcts.compute_chance_mcts_with_7head(
+                    env_lib, res_a, env, total, model, fe, k_keep=5, max_lines=230,
+                    score_unit=score_unit, device=device, max_batch=512, seam_eval=seam_eval,
+                )
+                cmcts.compute_chance_mcts_with_7head(
+                    env_lib, res_b, env, total, model, fe, k_keep=5, max_lines=230,
+                    score_unit=score_unit, device=device, max_batch=512, seam_eval=seam_eval,
+                )
+                ra_r, ra_l, ra_lv, ra_s = cmcts.get_mcts_dead_leaves(res_a)
+                rb_r, rb_l, rb_lv, rb_s = cmcts.get_mcts_dead_leaves(res_b)
+                assert ra_s > 2 and ra_r.shape[0] == 2
+                assert ra_s == rb_s and np.array_equal(ra_r, rb_r) and np.array_equal(ra_l, rb_l) and np.array_equal(ra_lv, rb_lv)
+
+            # Pack siblings for SibDiffReplayBuffer(store_v7=True) and verify exact algebraic parity,
+            # padding (k < k_pad), k == 1 single-move record, collect_v7=False, and has_seam=False.
+            inv_u = np.float32(1.0 / score_unit)
+            pack = cmcts.pack_mcts_siblings_for_replay(
+                env, records, q_masked, seam_buf, k_pad=6, inv_unit=inv_u, has_seam=True, collect_v7=True,
+            )
+            assert pack["rows"].shape == (2, 6, tp.BOARD_ROWS)
+            sib_buf = tp.SibDiffReplayBuffer(capacity=64, k_pad=6, store_das=False, store_v7=True)
+            assert sib_buf.add_batch(pack) == 2
+            for i in range(2):
+                probs = tp.NES_TRANSITION_PROB[int(pack["prev_piece"][i])]
+                for j in range(6):
+                    if pack["valid_mask"][i, j] <= 0.0:
+                        assert pack["v7_mask"][i, j] == 0.0
+                        continue
+                    is_term = pack["term"][i, j] > 0.5
+                    is_cap = pack["lines"][i, j] >= 230
+                    if is_cap:
+                        assert pack["v7_mask"][i, j] == 0.0, "Seam cap-crossing sibling must mask out v7"
+                        assert pack["seam_payout"][i, j] > 0.1
+                    else:
+                        assert pack["v7_mask"][i, j] == 1.0
+                    exp_q = float(pack["imm"][i, j]) + (
+                        float(pack["seam_payout"][i, j]) + float(pack["dead_tie"][i, j])
+                        if is_term
+                        else float(np.dot(pack["v7"][i, j].astype(np.float64), probs.astype(np.float64)))
+                    )
+                    assert abs(exp_q - float(pack["q2"][i, j])) < 1e-4, f"Pack Q parity error: {exp_q} vs {pack['q2'][i, j]}"
+
+            # Single-move (k == 1), collect_v7=False, and has_seam=False coverage
+            gi0, c0, v7_0, vis0, np0, qp0 = records[0]
+            rec_k1 = [(gi0, c0[:1], v7_0[:1], vis0[:1], np0[:1], qp0[:1])]
+            pack_k1 = cmcts.pack_mcts_siblings_for_replay(
+                env, rec_k1, q_masked, seam_buf, k_pad=4, inv_unit=inv_u, has_seam=False, collect_v7=True,
+            )
+            assert pack_k1["valid_mask"][0, 0] == 1.0 and np.all(pack_k1["valid_mask"][0, 1:] == 0.0)
+            assert pack_k1["v7_mask"][0, 0] == 1.0 and np.all(pack_k1["v7_mask"][0, 1:] == 0.0)
+            assert np.all(pack_k1["seam_payout"] == 0.0)
+            pack_nov7 = cmcts.pack_mcts_siblings_for_replay(
+                env, records, q_masked, seam_buf, k_pad=5, inv_unit=inv_u, has_seam=True, collect_v7=False,
+            )
+            assert "v7" not in pack_nov7 and "v7_mask" not in pack_nov7
+
+            # Verify cmcts_reset_roots clears deadLeaves and deadLeavesSeen, and non-idle fails fast
+            v7_z = np.zeros((total, tp.NUM_PIECES), dtype=np.float32)
+            sel = np.arange(total, dtype=np.int32)
+            assert int(mcts_lib.cmcts_reset_roots(
+                mcts_on.handle,
+                env.offsets.ctypes.data_as(_ct.POINTER(_ct.c_int32)),
+                sel.ctypes.data_as(_ct.POINTER(_ct.c_int32)),
+                env.rows[:total].ctypes.data_as(_ct.POINTER(_ct.c_uint16)),
+                env.piece[:total].ctypes.data_as(_ct.POINTER(_ct.c_uint8)),
+                env.lines[:total].ctypes.data_as(_ct.POINTER(_ct.c_int32)),
+                env.level[:total].ctypes.data_as(_ct.POINTER(_ct.c_int32)),
+                env.reward[:total].ctypes.data_as(_ct.POINTER(_ct.c_float)),
+                env.terminal[:total].ctypes.data_as(_ct.POINTER(_ct.c_uint8)),
+                env.hit_line_cap[:total].ctypes.data_as(_ct.POINTER(_ct.c_uint8)),
+                v7_z.ctypes.data_as(_ct.POINTER(_ct.c_float)),
+            )) == 0
+            r_clr, _, _, seen_clr = cmcts.get_mcts_dead_leaves(mcts_on)
+            assert r_clr.shape[0] == 0 and seen_clr == 0
+            p_leaves = _ct.c_int32(0)
+            n_nt = int(mcts_lib.cmcts_select_and_expand_batch(
+                mcts_on.handle, mcts_on.max_out,
+                mcts_on.buf_rows.ctypes.data_as(_ct.POINTER(_ct.c_uint16)),
+                mcts_on.buf_lines.ctypes.data_as(_ct.POINTER(_ct.c_int32)),
+                mcts_on.buf_level.ctypes.data_as(_ct.POINTER(_ct.c_int32)),
+                _ct.byref(p_leaves),
+            ))
+            assert n_nt >= 0 and p_leaves.value > 0
+            assert int(mcts_lib.cmcts_set_dead_leaf_cap(mcts_on.handle, 4, 1)) == -1
+            assert int(mcts_lib.cmcts_get_dead_leaves(
+                mcts_on.handle, 0, _ct.POINTER(_ct.c_uint16)(), _ct.POINTER(_ct.c_int32)(),
+                _ct.POINTER(_ct.c_int32)(), _ct.POINTER(_ct.c_int64)(),
+            )) == -1
+
+
+def test_run_multi_arm_online_mcts_end_to_end() -> None:
+    import json
+    import subprocess
+    import tempfile
+    import run_multi_arm as rma
+
+    # 1. CLI validation guard checks
+    p = rma.build_arg_parser()
+    base = [
+        "--model-size", "rc_pico", "--value-mode", "next_piece", "--arms", "free:-1",
+        "--start-level", "18", "--no-fixed-level", "--max-lines", "230", "--num-bins", "64",
+        "--scaffold-opt-steps", "0", "--search-mode", "mcts",
+    ]
+    for bad_extra in (
+        ["--ply2-dead-max-per-tick", "4", "--dead-weight", "0.5", "--dead-batch", "4"],
+        ["--input-speed", "das_qt"],
+        ["--scaffold-opt-steps", "10"],
+        ["--mcts-dead-max-per-tick", "4"],  # missing --dead-weight > 0
+        ["--mcts-k-root", "1"],
+        ["--mcts-sims", "0"],
+        ["--mcts-c-puct", "-0.1"],
+        ["--mcts-prior-temp", "0.0"],
+        ["--mcts-dead-max-per-tick", "-1"],
+        ["--value-mode", "prev_piece"],
+        ["--start-level", "26"],
+    ):
+        a = p.parse_args(base + bad_extra)
+        try:
+            rma.validate_multi_args(a)
+            raise AssertionError(f"Expected ValueError for {bad_extra}")
+        except ValueError:
+            pass
+    for bad_argv in (
+        [
+            "--model-size", "rc_pico", "--value-mode", "next_piece", "--arms", "free:-1",
+            "--start-level", "18", "--no-fixed-level", "--max-lines", "230", "--num-bins", "64",
+            "--scaffold-opt-steps", "0", "--search-mode", "1ply",
+            "--mcts-dead-max-per-tick", "4", "--dead-weight", "0.5", "--dead-batch", "4",
+        ],
+        [
+            "--model-size", "rc_pico", "--value-mode", "next_piece", "--arms", "free:-1",
+            "--start-level", "18", "--no-fixed-level", "--max-lines", "230", "--num-bins", "64",
+            "--scaffold-opt-steps", "0", "--search-mode", "full_2ply",
+            "--mcts-dead-max-per-tick", "4", "--dead-weight", "0.5", "--dead-batch", "4",
+        ],
+        [
+            "--model-size", "rc_pico", "--value-mode", "next_piece", "--arms", "free:-1",
+            "--start-level", "29", "--fixed-level", "--stationary", "--hl-v-min", "-2.0", "--hl-v-max", "10.0",
+            "--num-bins", "64", "--scaffold-opt-steps", "0", "--search-mode", "mcts",
+        ],
+    ):
+        a_bad = p.parse_args(bad_argv)
+        try:
+            rma.validate_multi_args(a_bad)
+            raise AssertionError(f"Expected ValueError for {bad_argv}")
+        except ValueError:
+            pass
+
+    # 2. End-to-end online MCTS run WITH --seam-ckpt, --dead-cand-max-per-tick 0 (isolates MCTS in-tree dead leaves),
+    #    and --actor-fp16-trunk when MPS is available.
+    with tempfile.TemporaryDirectory() as td:
+        seam_m = tp.build_tabula_rasa_model(
+            "rc_pico", max_lines=0, num_bins=64, start_level=29, fixed_level=True,
+            base_lines=0, value_mode="next_piece", stationary=True, hl_v_min=-2.0, hl_v_max=10.0,
+        )
+        seam_path = Path(td) / "seam_l29.pt"
+        torch.save({
+            "model_size": "rc_pico", "value_mode": "next_piece", "input_speed": "10hz",
+            "use_das_globals": False, "global_dim": tp.BASE_GLOBAL_DIM, "stationary": True,
+            "max_lines": 0, "rem_horizon": 0, "start_level": 29, "fixed_level": True,
+            "base_lines": 0, "num_bins": 64, "v_min": float(seam_m.head.v_min),
+            "v_max": float(seam_m.head.v_max), "ema_state_dict": seam_m.state_dict(),
+        }, seam_path)
+
+        cmd = [
+            sys.executable,
+            str(Path(__file__).resolve().parent / "run_multi_arm.py"),
+            "--suite-name", "smoke_online_mcts",
+            "--out-dir", td,
+            "--arms", "free:-1",
+            "--model-size", "rc_pico",
+            "--value-mode", "next_piece",
+            "--search-mode", "mcts",
+            "--eval-search-mode", "1ply",
+            "--skip-final-shootout",
+            "--seam-ckpt", str(seam_path),
+            "--mcts-sims", "12",
+            "--mcts-k-root", "4",
+            "--mcts-c-puct", "1.0",
+            "--mcts-prior-temp", "0.20",
+            "--mcts-dead-max-per-tick", "32",
+            "--dead-cand-max-per-tick", "0",
+            "--dead-replay-capacity", "1024",
+            "--dead-batch", "4",
+            "--dead-weight", "0.5",
+            "--sib-replay-capacity", "1024",
+            "--diff-batch-dec", "4",
+            "--sib-v7-weight", "1.0",
+            "--diff-weight", "1.0",
+            "--start-level", "18",
+            "--no-fixed-level",
+            "--max-lines", "230",
+            "--rem-horizon", "230",
+            "--max-pieces", "120",
+            "--eval-max-pieces", "120",
+            "--num-bins", "64",
+            "--scaffold-opt-steps", "0",
+            "--num-games", "4",
+            "--min-replay", "32",
+            "--ema-flush-min", "32",
+            "--batch-size", "16",
+            "--replay-ratio", "4.0",
+            "--max-opt-steps", "4",
+            "--eval-every-opt", "4",
+            "--eval-games", "4",
+            "--td-lambda", "1.0",
+            "--regret-scale", "0.0",
+            "--overwrite",
+        ]
+        if torch.backends.mps.is_available():
+            cmd.append("--actor-fp16-trunk")
+        res = subprocess.run(cmd, capture_output=True, text=True, check=False)
+        assert res.returncode == 0, f"run_multi_arm online MCTS failed:\nSTDOUT:\n{res.stdout}\nSTDERR:\n{res.stderr}"
+        run_dir = Path(td) / "smoke_online_mcts" / "free"
+        ck_path = run_dir / "latest.pt"
+        assert ck_path.is_file()
+        ck = torch.load(ck_path, map_location="cpu", weights_only=False)
+        assert int(ck["mcts_sims"]) == 12 and int(ck["mcts_k_root"]) == 4
+        assert abs(float(ck["mcts_c_puct"]) - 1.0) < 1e-6 and abs(float(ck["mcts_prior_temp"]) - 0.20) < 1e-6
+        lines_m = [json.loads(ln) for ln in (run_dir / "metrics.jsonl").read_text(encoding="utf-8").splitlines() if ln.strip()]
+        assert len(lines_m) >= 2
+        last = lines_m[-1]
+        assert int(last["opt_steps"]) == 4
+        assert int(last["sib_replay_size"]) > 0
+        assert int(last["mcts_floor_leaves"]) > 0
+        assert int(last["dead_replay_size"]) > 0 and int(last["mcts_dead_added"]) > 0
+        assert np.isfinite(float(last["mean_loss"]))
+        assert np.isfinite(float(last["mean_sib_v7_loss"]))
+        assert np.isfinite(float(last["mean_dead_loss"]))
+
+        # Verify post-SGD actor_fp16 refresh stays 0 steps behind opt_steps on MPS
+        if torch.backends.mps.is_available():
+            a_live = p.parse_args(cmd[2:])
+            a_live.suite_name = "smoke_fp16_refresh"
+            rma.validate_multi_args(a_live)
+            dev = torch.device("mps")
+            fe_m = tp.BoardFeatureExtractor().to(dev)
+            env_l = tp.load_env_lib()
+            se_m = tp.SeamPayoutEvaluator(seam_path, fe_m, dev, max_batch=512, use_bf16=False)
+            arm = rma.ArmRunner(
+                "free", -1, 0, a_live, env_l, fe_m, dev, Path(td) / "smoke_fp16_refresh",
+                seam_eval=se_m,
+            )
+            try:
+                while arm.opt_steps < 4:
+                    arm.step_tick(4)
+                assert arm._actor_fp16_opt_steps == arm.opt_steps == 4, (
+                    f"actor_fp16 stale after SGD: {arm._actor_fp16_opt_steps} != {arm.opt_steps}"
+                )
+            finally:
+                arm.close()
+
+
 def main() -> None:
     test_crn_d1_r1_exact_2ply_equivalence()
     print("[PASS] test_crn_d1_r1_exact_2ply_equivalence")
@@ -903,6 +1284,10 @@ def main() -> None:
     print("[PASS] test_uniform_expectimax_3ply_dedup_parity")
     test_mcts_seam_payout_root_and_interior()
     print("[PASS] test_mcts_seam_payout_root_and_interior")
+    test_mcts_dead_leaf_reservoir_and_sibling_packer()
+    print("[PASS] test_mcts_dead_leaf_reservoir_and_sibling_packer")
+    test_run_multi_arm_online_mcts_end_to_end()
+    print("[PASS] test_run_multi_arm_online_mcts_end_to_end")
     print("ALL PHASE 3 DEEP SEARCH TESTS PASSED")
 
 

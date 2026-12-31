@@ -121,6 +121,12 @@ struct SeamNodeRef {
   int32_t chanceId = -1;
 };
 
+struct DeadLeafRec {
+  uint16_t rows[das::BOARD_ROWS];
+  int32_t lines = 0;
+  int32_t level = 18;
+};
+
 static constexpr int32_t kPendingDecId = -2;
 
 struct VirtualPath {
@@ -174,13 +180,46 @@ struct BatchMcts {
   float priorTemp = 0.25F;
   int backupMode = 0; // 0 = MAX, 1 = MEAN
   bool seamEnabled = false;
+  int32_t maxDeadLeaves = 0;
+  uint64_t deadLeavesSeen = 0ULL;
+  uint64_t deadRngState = 0x9E3779B97F4A7C15ULL;
   std::vector<GameTree> trees;
   std::vector<PendingLeaf> pending;
   std::vector<SeamNodeRef> pendingSeam;
+  std::vector<DeadLeafRec> deadLeaves;
   std::vector<VirtualPath> virtualPaths;
   std::vector<PendingTerminal> pendingTerminals;
   std::vector<FloorSlot> floorQueue;
   size_t floorHead = 0;
+
+  uint64_t nextDeadRand() noexcept {
+    uint64_t z = (deadRngState += 0x9E3779B97F4A7C15ULL);
+    z = (z ^ (z >> 30U)) * 0xBF58476D1CE4E5B9ULL;
+    z = (z ^ (z >> 27U)) * 0x94D049BB133111EBULL;
+    return z ^ (z >> 31U);
+  }
+
+  void recordDeadLeaf(const uint16_t rows[das::BOARD_ROWS], int32_t lines, int32_t level) {
+    if (maxDeadLeaves <= 0) {
+      return;
+    }
+    deadLeavesSeen += 1ULL;
+    if (static_cast<int32_t>(deadLeaves.size()) < maxDeadLeaves) {
+      DeadLeafRec rec;
+      std::memcpy(rec.rows, rows, das::BOARD_ROWS * sizeof(uint16_t));
+      rec.lines = lines;
+      rec.level = level;
+      deadLeaves.push_back(rec);
+      return;
+    }
+    const uint64_t r = nextDeadRand() % deadLeavesSeen;
+    if (r < static_cast<uint64_t>(maxDeadLeaves)) {
+      auto &dst = deadLeaves[static_cast<size_t>(r)];
+      std::memcpy(dst.rows, rows, das::BOARD_ROWS * sizeof(uint16_t));
+      dst.lines = lines;
+      dst.level = level;
+    }
+  }
 
   BatchMcts(int nGames, int maxL, int startLv, bool fixedLv, int baseL, float sUnit, float vM,
             float cp, float tP, int bMode)
@@ -475,6 +514,15 @@ struct BatchMcts {
       }
     }
 
+    if (maxDeadLeaves > 0) {
+      for (int j = 0; j < nChild; ++j) {
+        const auto &cn = gt.chances[static_cast<size_t>(firstCh + j)];
+        if (cn.terminal != 0U && cn.hitCap == 0U) {
+          recordDeadLeaf(cn.rows, cn.lines, cn.level);
+        }
+      }
+    }
+
     pending.push_back(PendingLeaf{gameIdx, selChance, selPiece, newDecId, firstCh, nChild});
     return true;
   }
@@ -520,6 +568,76 @@ int cmcts_set_seam_enabled(void *handle, int enabled) noexcept {
   }
   m->seamEnabled = (enabled != 0);
   return 0;
+}
+
+// Configures opt-in reservoir sampling of exact dead-spawn (`terminal != 0 && hitCap == 0`)
+// interior leaves expanded inside the MCTS tree. Pass `max_dead_leaves == 0` to disable.
+int cmcts_set_dead_leaf_cap(void *handle, int max_dead_leaves, uint64_t rng_seed) noexcept {
+  if (handle == nullptr || max_dead_leaves < 0) {
+    return -1;
+  }
+  try {
+    auto *m = static_cast<cmcts::BatchMcts *>(handle);
+    if (!m->pending.empty() || !m->pendingSeam.empty() || !m->virtualPaths.empty()
+        || !m->pendingTerminals.empty() || m->floorHead < m->floorQueue.size()) {
+      return -1;
+    }
+    if (max_dead_leaves > 0) {
+      m->deadLeaves.reserve(static_cast<size_t>(max_dead_leaves));
+    }
+    m->maxDeadLeaves = max_dead_leaves;
+    m->deadLeaves.clear();
+    m->deadLeavesSeen = 0ULL;
+    m->deadRngState = (rng_seed != 0ULL) ? rng_seed : 0x9E3779B97F4A7C15ULL;
+    return 0;
+  } catch (...) {
+    return -1;
+  }
+}
+
+// Queries or copies reservoir-sampled exact dead-spawn interior leaves collected since the last
+// `cmcts_reset_roots`. When `max_out == 0`, returns the stored count without touching array outputs.
+int cmcts_get_dead_leaves(void *handle, int max_out, uint16_t *out_rows, int32_t *out_lines,
+                          int32_t *out_level, int64_t *out_total_seen) noexcept {
+  if (handle == nullptr || max_out < 0) {
+    return -1;
+  }
+  try {
+    auto *m = static_cast<cmcts::BatchMcts *>(handle);
+    if (!m->pending.empty() || !m->pendingSeam.empty() || !m->virtualPaths.empty()
+        || !m->pendingTerminals.empty() || m->floorHead < m->floorQueue.size()) {
+      return -1;
+    }
+    if (m->deadLeaves.size() > static_cast<size_t>(std::numeric_limits<int>::max())) {
+      return -1;
+    }
+    const int nDead = static_cast<int>(m->deadLeaves.size());
+    if (max_out == 0) {
+      if (out_total_seen != nullptr) {
+        *out_total_seen = static_cast<int64_t>(m->deadLeavesSeen);
+      }
+      return nDead;
+    }
+    if (nDead > max_out) {
+      return -1;
+    }
+    if (nDead > 0 && (out_rows == nullptr || out_lines == nullptr || out_level == nullptr)) {
+      return -1;
+    }
+    if (out_total_seen != nullptr) {
+      *out_total_seen = static_cast<int64_t>(m->deadLeavesSeen);
+    }
+    for (int i = 0; i < nDead; ++i) {
+      const auto &rec = m->deadLeaves[static_cast<size_t>(i)];
+      std::memcpy(out_rows + static_cast<size_t>(i) * das::BOARD_ROWS, rec.rows,
+                  das::BOARD_ROWS * sizeof(uint16_t));
+      out_lines[i] = rec.lines;
+      out_level[i] = rec.level;
+    }
+    return nDead;
+  } catch (...) {
+    return -1;
+  }
 }
 
 // Sets continuation seam payouts (in caller Teq) on active root candidates with terminal && hitCap,
@@ -682,6 +800,8 @@ int cmcts_reset_roots(void *handle, const int32_t *game_offsets, const int32_t *
     auto *m = static_cast<cmcts::BatchMcts *>(handle);
     m->pending.clear();
     m->pendingSeam.clear();
+    m->deadLeaves.clear();
+    m->deadLeavesSeen = 0ULL;
     m->virtualPaths.clear();
     m->pendingTerminals.clear();
     m->floorQueue.clear();

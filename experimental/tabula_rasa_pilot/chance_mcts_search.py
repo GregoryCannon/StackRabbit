@@ -70,6 +70,7 @@ def load_mcts_lib() -> ctypes.CDLL:
     dylib = ensure_mcts_dylib()
     lib = ctypes.CDLL(str(dylib))
     c_i32_p = ctypes.POINTER(ctypes.c_int32)
+    c_i64_p = ctypes.POINTER(ctypes.c_int64)
     c_u16_p = ctypes.POINTER(ctypes.c_uint16)
     c_u8_p = ctypes.POINTER(ctypes.c_uint8)
     c_f32_p = ctypes.POINTER(ctypes.c_float)
@@ -93,6 +94,19 @@ def load_mcts_lib() -> ctypes.CDLL:
 
     lib.cmcts_set_seam_enabled.argtypes = [ctypes.c_void_p, ctypes.c_int]
     lib.cmcts_set_seam_enabled.restype = ctypes.c_int
+
+    lib.cmcts_set_dead_leaf_cap.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_uint64]
+    lib.cmcts_set_dead_leaf_cap.restype = ctypes.c_int
+
+    lib.cmcts_get_dead_leaves.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_int,
+        c_u16_p,
+        c_i32_p,
+        c_i32_p,
+        c_i64_p,
+    ]
+    lib.cmcts_get_dead_leaves.restype = ctypes.c_int
 
     lib.cmcts_set_root_seam.argtypes = [ctypes.c_void_p, ctypes.c_int, c_f32_p]
     lib.cmcts_set_root_seam.restype = ctypes.c_int
@@ -239,8 +253,12 @@ class CppBatchMcts:
         cfg: ChanceMctsConfig,
         *,
         seam_enabled: bool = False,
+        dead_leaf_cap: int = 0,
+        dead_leaf_seed: int = 0,
     ) -> None:
         cfg.validate()
+        if dead_leaf_cap < 0:
+            raise ValueError(f"dead_leaf_cap must be >= 0, got {dead_leaf_cap}")
         self.lib = mcts_lib
         self.num_games = int(num_games)
         self.max_lines = int(max_lines)
@@ -251,6 +269,7 @@ class CppBatchMcts:
         self.v_max = float(v_max)
         self.cfg = cfg
         self.seam_enabled = bool(seam_enabled)
+        self.dead_leaf_cap = int(dead_leaf_cap)
         self.handle = mcts_lib.cmcts_create(
             self.num_games,
             int(max_lines),
@@ -271,6 +290,18 @@ class CppBatchMcts:
                 mcts_lib.cmcts_destroy(self.handle)
                 self.handle = None
                 raise RuntimeError(f"cmcts_set_seam_enabled failed (rc={rc_s})")
+        if self.dead_leaf_cap > 0:
+            rc_d = int(
+                mcts_lib.cmcts_set_dead_leaf_cap(
+                    self.handle,
+                    self.dead_leaf_cap,
+                    ctypes.c_uint64(int(dead_leaf_seed) & ((1 << 64) - 1)),
+                )
+            )
+            if rc_d != 0:
+                mcts_lib.cmcts_destroy(self.handle)
+                self.handle = None
+                raise RuntimeError(f"cmcts_set_dead_leaf_cap failed (rc={rc_d})")
         max_out = max(self.num_games * tp.MAX_PLACEMENTS, 6144)
         self.buf_rows = np.empty((max_out, tp.BOARD_ROWS), dtype=np.uint16)
         self.buf_lines = np.empty(max_out, dtype=np.int32)
@@ -279,6 +310,10 @@ class CppBatchMcts:
         self.seam_buf_rows = np.empty((64, tp.BOARD_ROWS), dtype=np.uint16)
         self.seam_buf_prev = np.empty(64, dtype=np.uint8)
         self.seam_buf_lines = np.empty(64, dtype=np.int32)
+        d_cap = max(1, self.dead_leaf_cap)
+        self.dead_buf_rows = np.empty((d_cap, tp.BOARD_ROWS), dtype=np.uint16)
+        self.dead_buf_lines = np.empty(d_cap, dtype=np.int32)
+        self.dead_buf_level = np.empty(d_cap, dtype=np.int32)
 
     def close(self) -> None:
         if getattr(self, "handle", None):
@@ -1239,3 +1274,144 @@ def compute_chance_mcts_with_7head(
         "outside_extra": int(outside_total),
     }
     return q1, q_masked, records, floor_info
+
+
+def get_mcts_dead_leaves(mcts: CppBatchMcts) -> tuple[np.ndarray, np.ndarray, np.ndarray, int]:
+    """Reads reservoir-sampled exact dead-spawn interior leaves from the last MCTS search."""
+    if not mcts.handle:
+        raise RuntimeError("CppBatchMcts handle is closed")
+    total_seen = ctypes.c_int64(0)
+    n_dead = int(
+        mcts.lib.cmcts_get_dead_leaves(
+            mcts.handle, 0, _NULL_U16_P, _NULL_I32_P, _NULL_I32_P, ctypes.byref(total_seen),
+        )
+    )
+    if n_dead < 0:
+        raise RuntimeError(f"cmcts_get_dead_leaves (query) failed (rc={n_dead})")
+    if n_dead == 0:
+        return (
+            np.empty((0, tp.BOARD_ROWS), dtype=np.uint16),
+            np.empty(0, dtype=np.int32),
+            np.empty(0, dtype=np.int32),
+            int(total_seen.value),
+        )
+    if n_dead > int(mcts.dead_buf_lines.shape[0]):
+        mcts.dead_buf_rows = np.empty((n_dead, tp.BOARD_ROWS), dtype=np.uint16)
+        mcts.dead_buf_lines = np.empty(n_dead, dtype=np.int32)
+        mcts.dead_buf_level = np.empty(n_dead, dtype=np.int32)
+    rc_g = int(
+        mcts.lib.cmcts_get_dead_leaves(
+            mcts.handle,
+            n_dead,
+            mcts.dead_buf_rows.ctypes.data_as(ctypes.POINTER(ctypes.c_uint16)),
+            mcts.dead_buf_lines.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+            mcts.dead_buf_level.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+            ctypes.byref(total_seen),
+        )
+    )
+    if rc_g != n_dead:
+        raise RuntimeError(f"cmcts_get_dead_leaves (copy) failed (rc={rc_g}, expected={n_dead})")
+    return (
+        mcts.dead_buf_rows[:n_dead].copy(),
+        mcts.dead_buf_lines[:n_dead].copy(),
+        mcts.dead_buf_level[:n_dead].copy(),
+        int(total_seen.value),
+    )
+
+
+def pack_mcts_siblings_for_replay(
+    env: tp.CppBatchEnv,
+    records: list[tuple[int, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]],
+    q_masked: np.ndarray,
+    seam_payout_all: np.ndarray,
+    k_pad: int,
+    inv_unit: np.float32,
+    *,
+    has_seam: bool,
+    collect_v7: bool = True,
+) -> dict[str, np.ndarray]:
+    """Packs post-floor MCTS root records into SibDiffReplayBuffer(store_v7=collect_v7) schema."""
+    if k_pad < 2:
+        raise ValueError(f"k_pad must be >= 2, got {k_pad}")
+    if env.use_das:
+        raise ValueError("pack_mcts_siblings_for_replay does not support DAS environments")
+    m = len(records)
+    if m == 0:
+        return {}
+
+    rows = np.empty((m, k_pad, tp.BOARD_ROWS), dtype=np.uint16)
+    lines = np.empty((m, k_pad), dtype=np.int32)
+    level = np.empty((m, k_pad), dtype=np.int32)
+    q2 = np.empty((m, k_pad), dtype=np.float32)
+    imm = np.empty((m, k_pad), dtype=np.float32)
+    term = np.zeros((m, k_pad), dtype=np.float32)
+    seam_payout = np.zeros((m, k_pad), dtype=np.float32)
+    dead_tie = np.zeros((m, k_pad), dtype=np.float32)
+    valid_mask = np.zeros((m, k_pad), dtype=np.float32)
+    best_j = np.empty(m, dtype=np.int64)
+    prev_piece = np.empty(m, dtype=np.uint8)
+    v7_pack = np.zeros((m, k_pad, tp.NUM_PIECES), dtype=np.float32) if collect_v7 else None
+    v7_mask = np.zeros((m, k_pad), dtype=np.float32) if collect_v7 else None
+
+    env_rows = env.rows
+    env_lines = env.lines
+    env_level = env.level
+    env_reward = env.reward
+    env_term = env.terminal
+    env_hit = env.hit_line_cap
+    env_piece = env.piece
+
+    for i, (_gi, c_ord, v7_ord, _vis, _npiece, _qpre) in enumerate(records):
+        k = int(c_ord.size)
+        if k <= 0 or k > k_pad:
+            raise ValueError(f"pack_mcts_siblings_for_replay record {i} has k={k} outside [1, {k_pad}]")
+        q_sl = q_masked[c_ord]
+        bj = int(np.argmax(q_sl))
+        best_j[i] = bj
+        prev_piece[i] = env_piece[c_ord[0]]
+
+        pad_cands = np.empty(k_pad, dtype=np.int32)
+        pad_cands[:k] = c_ord
+        if k < k_pad:
+            pad_cands[k:] = c_ord[bj]
+
+        rows[i] = env_rows[pad_cands]
+        lines[i] = env_lines[pad_cands]
+        level[i] = env_level[pad_cands]
+        q2[i] = q_masked[pad_cands]
+        imm_row = env_reward[pad_cands] * inv_unit
+        imm[i] = imm_row
+        term_row = env_term[pad_cands] != 0
+        hit_row = env_hit[pad_cands] != 0
+        term[i] = term_row.astype(np.float32)
+        if has_seam:
+            seam_payout[i] = np.where(hit_row, seam_payout_all[pad_cands], np.float32(0.0))
+        dead_tie[i] = np.where(
+            term_row & (~hit_row), np.float32(tp.DEAD_SPAWN_TIEBREAK), np.float32(0.0)
+        )
+        valid_mask[i, :k] = 1.0
+        if v7_pack is not None and v7_mask is not None:
+            v7_pack[i, :k] = v7_ord
+            if k < k_pad:
+                v7_pack[i, k:] = v7_ord[bj]
+            zero_v7 = term_row if (not has_seam) else (term_row & (~hit_row))
+            v7_pack[i] = np.where(zero_v7[:, None], np.float32(0.0), v7_pack[i])
+            v7_mask[i, :k] = (~hit_row[:k]).astype(np.float32) if has_seam else np.float32(1.0)
+
+    out: dict[str, np.ndarray] = {
+        "rows": rows,
+        "lines": lines,
+        "level": level,
+        "q2": q2,
+        "imm": imm,
+        "term": term,
+        "seam_payout": seam_payout,
+        "dead_tie": dead_tie,
+        "valid_mask": valid_mask,
+        "best_j": best_j,
+        "prev_piece": prev_piece,
+    }
+    if v7_pack is not None and v7_mask is not None:
+        out["v7"] = v7_pack
+        out["v7_mask"] = v7_mask
+    return out

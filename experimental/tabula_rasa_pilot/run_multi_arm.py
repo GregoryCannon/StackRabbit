@@ -34,10 +34,13 @@ import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from burst_tracker import OrganicBurstTracker  # noqa: E402
+import chance_mcts_search as cmcts  # noqa: E402
+import deep_search as ds  # noqa: E402
 import distill_2ply as d2  # noqa: E402
 import train_pilot as tp  # noqa: E402
 
 ENDGAME_BAND_LINES = 30
+TRAIN_SEARCH_MODES = (*tp.VALID_SEARCH_MODES, "mcts")
 
 
 def parse_replay_bands_spec(spec: str) -> dict[str, float]:
@@ -603,6 +606,38 @@ class ArmRunner:
         self.dead_cand_added = 0
         self.ply2_dead_max_per_tick = int(getattr(args, "ply2_dead_max_per_tick", 0))
         self.ply2_dead_added = 0
+        self.is_mcts = str(args.search_mode) == "mcts"
+        self.mcts_dead_max_per_tick = int(getattr(args, "mcts_dead_max_per_tick", 0))
+        self.mcts_dead_added = 0
+        self.mcts_dead_seen = 0
+        self.mcts_floor_leaves = 0
+        self.mcts_stats: ds.SearchStats | None = ds.SearchStats() if self.is_mcts else None
+        self.mcts_ctx: cmcts.CppBatchMcts | None = None
+        if self.is_mcts:
+            mcts_lib = cmcts.load_mcts_lib()
+            cfg_m = cmcts.ChanceMctsConfig(
+                name=f"online_mcts_s{int(args.mcts_sims)}_k{int(args.mcts_k_root)}",
+                num_sims=int(args.mcts_sims),
+                k_root=int(args.mcts_k_root),
+                c_puct=float(args.mcts_c_puct),
+                prior_temp=float(args.mcts_prior_temp),
+                backup_mode="max",
+                dedup=True,
+            )
+            self.mcts_ctx = cmcts.CppBatchMcts(
+                mcts_lib,
+                int(args.num_games),
+                int(args.max_lines),
+                int(args.start_level),
+                bool(args.fixed_level),
+                int(self.base_lines),
+                float(self.score_unit),
+                float(self.model.head.v_max),
+                cfg_m,
+                seam_enabled=(self.seam_eval is not None),
+                dead_leaf_cap=self.mcts_dead_max_per_tick,
+                dead_leaf_seed=arm_seed + 9876543,
+            )
         self.dead_weight = float(getattr(args, "dead_weight", 0.0))
         self.dead_batch = int(getattr(args, "dead_batch", 0))
         self.dead_replay: tp.DeadLeafReplayBuffer | None = (
@@ -624,10 +659,11 @@ class ArmRunner:
             or (self.sib_piece_diff_weight > 0.0)
         )
         self.collect_sib_v7 = (self.sib_v7_weight > 0.0) or (self.sib_piece_diff_weight > 0.0)
+        sib_k_pad = int(args.mcts_k_root) if self.is_mcts else max(2, int(args.ply2_top_k))
         self.sib_replay: tp.SibDiffReplayBuffer | None = (
             tp.SibDiffReplayBuffer(
                 int(getattr(args, "sib_replay_capacity", 100000)),
-                k_pad=max(2, int(args.ply2_top_k)),
+                k_pad=sib_k_pad,
                 store_das=self.use_das,
                 store_v7=self.collect_sib_v7,
             )
@@ -754,6 +790,9 @@ class ArmRunner:
         )
 
     def close(self) -> None:
+        if self.mcts_ctx is not None:
+            self.mcts_ctx.close()
+            self.mcts_ctx = None
         self.env.close()
 
     @property
@@ -827,8 +866,6 @@ class ArmRunner:
             return False
         if self.sib_replay is not None and self.sib_replay.size < max(64, self.diff_batch_dec):
             return False
-        if self.dead_replay is not None and self.dead_replay.size < max(1, self.dead_batch):
-            return False
         if self.in_phase2 and int(self.phase2_slot_done.sum()) < self.phase2_warmup_slots:
             return False
         return True
@@ -900,52 +937,117 @@ class ArmRunner:
             assert self.env.chosen_cand_local is not None
             g_cand_idx = self.env.offsets[:-1] + self.env.chosen_cand_local
         else:
-            sib_out: dict[str, np.ndarray] | None = (
-                {} if (self.in_phase2 and self.sib_replay is not None) else None
-            )
-            dead_out: dict[str, np.ndarray] | None = (
-                {}
-                if (self.in_phase2 and self.dead_replay is not None and self.ply2_dead_max_per_tick > 0)
-                else None
-            )
             if self.actor_fp16_model is not None:
                 search_model = self.actor_fp16_model
             elif self.actor_model is not None:
                 search_model = self.actor_model
             else:
                 search_model = self.model
-            q_vals, n_eval, n_trig, n_act = tp.compute_search_q_values(
-                self.env,
-                total,
-                search_model,
-                self.fe,
-                self.args.max_lines,
-                self.device,
-                self.args.max_infer_batch,
-                self.use_bf16,
-                score_unit=self.score_unit,
-                value_mode=self.args.value_mode,
-                search_mode=self.args.search_mode,
-                ply2_top_k=self.args.ply2_top_k,
-                max_pairs_chunk=int(getattr(self.args, "ply2_max_pairs_chunk", 1024)),
-                seam_eval=self.seam_eval,
-                rem_horizon=self.rem_horizon,
-                stationary=bool(self.args.stationary),
-                sib_out=sib_out,
-                collect_sib_v7=self.collect_sib_v7,
-                dead_out=dead_out,
-                dead_max_collect=self.ply2_dead_max_per_tick,
-            )
-            if self.sib_replay is not None and sib_out:
-                self.sib_replay.add_batch(sib_out)
-            if self.dead_replay is not None and dead_out:
-                added_d2 = self.dead_replay.add_batch(
-                    dead_out["rows"],
-                    dead_out["lines"],
-                    dead_out["level"],
-                    das=dead_out.get("das") if self.use_das else None,
+            if self.is_mcts:
+                assert self.mcts_ctx is not None and self.mcts_stats is not None
+                prev_uniq = int(self.mcts_stats.uniq_boards_eval)
+                prev_trig = int(self.mcts_stats.deep_moves_triggered)
+                prev_act = int(self.mcts_stats.moves_total)
+                if self.sib_replay is not None:
+                    seam_buf = np.zeros(total, dtype=np.float32)
+                    _q1, q_vals, records, floor_info = cmcts.compute_chance_mcts_with_7head(
+                        self.lib,
+                        self.mcts_ctx,
+                        self.env,
+                        total,
+                        search_model,
+                        self.fe,
+                        k_keep=int(self.args.mcts_k_root),
+                        max_lines=self.args.max_lines,
+                        score_unit=self.score_unit,
+                        device=self.device,
+                        max_batch=self.args.max_infer_batch,
+                        use_bf16=self.use_bf16,
+                        stats=self.mcts_stats,
+                        rem_horizon=self.rem_horizon,
+                        seam_eval=self.seam_eval,
+                        seam_payout_out=seam_buf,
+                    )
+                    self.mcts_floor_leaves += int(floor_info.get("floor_leaves", 0))
+                    if self.in_phase2 and records:
+                        sib_pack = cmcts.pack_mcts_siblings_for_replay(
+                            self.env,
+                            records,
+                            q_vals,
+                            seam_buf,
+                            self.sib_replay.k_pad,
+                            np.float32(1.0 / self.score_unit),
+                            has_seam=(self.seam_eval is not None),
+                            collect_v7=self.collect_sib_v7,
+                        )
+                        if sib_pack:
+                            self.sib_replay.add_batch(sib_pack)
+                else:
+                    q_vals = cmcts.compute_chance_mcts_q_values(
+                        self.lib,
+                        self.mcts_ctx,
+                        self.env,
+                        total,
+                        search_model,
+                        self.fe,
+                        max_lines=self.args.max_lines,
+                        score_unit=self.score_unit,
+                        device=self.device,
+                        max_batch=self.args.max_infer_batch,
+                        use_bf16=self.use_bf16,
+                        stats=self.mcts_stats,
+                        rem_horizon=self.rem_horizon,
+                        seam_eval=self.seam_eval,
+                    )
+                n_eval = int(self.mcts_stats.uniq_boards_eval) - prev_uniq
+                n_trig = int(self.mcts_stats.deep_moves_triggered) - prev_trig
+                n_act = int(self.mcts_stats.moves_total) - prev_act
+                if self.in_phase2 and self.dead_replay is not None and self.mcts_dead_max_per_tick > 0:
+                    d_rows, d_lines, d_level, d_seen = cmcts.get_mcts_dead_leaves(self.mcts_ctx)
+                    self.mcts_dead_seen += d_seen
+                    if d_lines.size > 0:
+                        self.mcts_dead_added += self.dead_replay.add_batch(d_rows, d_lines, d_level)
+            else:
+                sib_out: dict[str, np.ndarray] | None = (
+                    {} if (self.in_phase2 and self.sib_replay is not None) else None
                 )
-                self.ply2_dead_added += added_d2
+                dead_out: dict[str, np.ndarray] | None = (
+                    {}
+                    if (self.in_phase2 and self.dead_replay is not None and self.ply2_dead_max_per_tick > 0)
+                    else None
+                )
+                q_vals, n_eval, n_trig, n_act = tp.compute_search_q_values(
+                    self.env,
+                    total,
+                    search_model,
+                    self.fe,
+                    self.args.max_lines,
+                    self.device,
+                    self.args.max_infer_batch,
+                    self.use_bf16,
+                    score_unit=self.score_unit,
+                    value_mode=self.args.value_mode,
+                    search_mode=self.args.search_mode,
+                    ply2_top_k=self.args.ply2_top_k,
+                    max_pairs_chunk=int(getattr(self.args, "ply2_max_pairs_chunk", 1024)),
+                    seam_eval=self.seam_eval,
+                    rem_horizon=self.rem_horizon,
+                    stationary=bool(self.args.stationary),
+                    sib_out=sib_out,
+                    collect_sib_v7=self.collect_sib_v7,
+                    dead_out=dead_out,
+                    dead_max_collect=self.ply2_dead_max_per_tick,
+                )
+                if self.sib_replay is not None and sib_out:
+                    self.sib_replay.add_batch(sib_out)
+                if self.dead_replay is not None and dead_out:
+                    added_d2 = self.dead_replay.add_batch(
+                        dead_out["rows"],
+                        dead_out["lines"],
+                        dead_out["level"],
+                        das=dead_out.get("das") if self.use_das else None,
+                    )
+                    self.ply2_dead_added += added_d2
             self.sp_boards += n_eval
             self.ply2_trig_sum += n_trig
             self.ply2_act_sum += n_act
@@ -1091,11 +1193,11 @@ class ArmRunner:
                         else None
                     )
                     anc_b = self._sample_anchor_batch()
-                    dead_b = (
-                        self.dead_replay.sample(self.dead_batch, self.np_rng)
-                        if (self.dead_replay is not None and self.dead_weight > 0.0)
-                        else None
+                    has_dead_samples = (
+                        self.dead_replay is not None and self.dead_weight > 0.0 and self.dead_replay.size > 0
                     )
+                    dead_b = self.dead_replay.sample(self.dead_batch, self.np_rng) if has_dead_samples else None
+                    eff_dead_w = self.dead_weight if has_dead_samples else 0.0
                     extra_l: dict[str, float] = {}
                     step_loss, l_ret, l_diff, l_anc = tp.train_step_v2diff(
                         self.model,
@@ -1114,7 +1216,7 @@ class ArmRunner:
                         anchor_batch=anc_b,
                         anchor_weight=self.anchor_weight,
                         dead_batch=dead_b,
-                        dead_weight=self.dead_weight,
+                        dead_weight=eff_dead_w,
                         extra_losses_out=extra_l,
                         rem_horizon=self.rem_horizon,
                         stationary=bool(self.args.stationary),
@@ -1157,6 +1259,8 @@ class ArmRunner:
                 if (not self.in_phase2) and self.opt_steps >= self.scaffold_opt_steps:
                     self._enter_phase2()
                     break
+            if steps_done > 0 and self.actor_fp16_trunk and self.actor_model is None:
+                self._refresh_actor_fp16_model()
 
         return n_eval
 
@@ -1207,6 +1311,14 @@ class ArmRunner:
             "dead_cand_added": self.dead_cand_added,
             "ply2_dead_max_per_tick": self.ply2_dead_max_per_tick,
             "ply2_dead_added": self.ply2_dead_added,
+            "mcts_dead_max_per_tick": self.mcts_dead_max_per_tick,
+            "mcts_dead_added": self.mcts_dead_added,
+            "mcts_dead_seen": self.mcts_dead_seen,
+            "mcts_floor_leaves": self.mcts_floor_leaves,
+            "mcts_sims": int(self.args.mcts_sims) if self.is_mcts else 0,
+            "mcts_k_root": int(self.args.mcts_k_root) if self.is_mcts else 0,
+            "mcts_c_puct": float(self.args.mcts_c_puct) if self.is_mcts else 0.0,
+            "mcts_prior_temp": float(self.args.mcts_prior_temp) if self.is_mcts else 0.0,
             "dead_weight": self.dead_weight,
             "dead_batch": self.dead_batch,
             "dead_replay_capacity": self.dead_replay.capacity if self.dead_replay is not None else 0,
@@ -1448,7 +1560,13 @@ class ArmRunner:
             rec["sib_replay_size"] = self.sib_replay.size
         if self.dead_replay is not None:
             rec["dead_replay_size"] = self.dead_replay.size
-            rec["ply2_dead_added"] = self.ply2_dead_added
+            if self.is_mcts:
+                rec["mcts_dead_added"] = self.mcts_dead_added
+                rec["mcts_dead_seen"] = self.mcts_dead_seen
+            else:
+                rec["ply2_dead_added"] = self.ply2_dead_added
+        if self.is_mcts:
+            rec["mcts_floor_leaves"] = self.mcts_floor_leaves
         if isinstance(self.replay, tp.BandStratifiedReplayBuffer):
             rec["replay_band_sizes"] = self.replay.band_sizes()
         if anc_val_stats:
@@ -1507,9 +1625,13 @@ def _print_arm_diagnostics(r: dict[str, Any]) -> None:
     if "l18_empty_lines" in r:
         parts.append("H0(" + " ".join(f"{k}={v:.2f}" for k, v in r["l18_empty_lines"].items()) + ")")
     if "mean_ret_loss" in r:
-        parts.append(
-            f"loss(ret={r['mean_ret_loss']:.4f},diff={r['mean_diff_loss']:.4f},anc={r['mean_anc_loss']:.4f})"
-        )
+        l_parts = [f"ret={r['mean_ret_loss']:.4f}", f"diff={r['mean_diff_loss']:.4f}"]
+        if "mean_sib_v7_loss" in r:
+            l_parts.append(f"v7={r['mean_sib_v7_loss']:.4f}")
+        if "mean_dead_loss" in r:
+            l_parts.append(f"dead={r['mean_dead_loss']:.4f}")
+        l_parts.append(f"anc={r['mean_anc_loss']:.4f}")
+        parts.append("loss(" + ",".join(l_parts) + ")")
     if "anc_val" in r:
         av = r["anc_val"]
         parts.append(f"anc_val(all={av['val_anc_mae']:.3f},dead={av['val_anc_dead_mae']:.3f})")
@@ -1827,11 +1949,16 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--model-size", choices=list(tp.VALID_MODEL_SIZES), required=True)
     p.add_argument("--value-mode", choices=list(tp.VALID_VALUE_MODES), required=True)
     p.add_argument("--init-ckpts", default="", help="Optional per-arm init checkpoints: c0:/path,c9:/path")
-    p.add_argument("--search-mode", choices=list(tp.VALID_SEARCH_MODES), default="1ply")
+    p.add_argument("--search-mode", choices=list(TRAIN_SEARCH_MODES), default="1ply")
     p.add_argument("--eval-search-mode", choices=list(tp.VALID_SEARCH_MODES), default="1ply")
     p.add_argument("--final-eval-search-mode", choices=list(tp.VALID_SEARCH_MODES), default="1ply")
     p.add_argument("--ply2-top-k", type=int, default=4)
     p.add_argument("--ply2-max-pairs-chunk", type=int, default=1024, help="Max 2-ply parent candidates expanded per chunk")
+    p.add_argument("--mcts-sims", type=int, default=128, help="Chance MCTS simulations per move (--search-mode mcts)")
+    p.add_argument("--mcts-k-root", type=int, default=6, help="Root candidates expanded in Chance MCTS (--search-mode mcts)")
+    p.add_argument("--mcts-c-puct", type=float, default=1.0, help="PUCT exploration constant (--search-mode mcts)")
+    p.add_argument("--mcts-prior-temp", type=float, default=0.20, help="Softmax-Q prior temperature (--search-mode mcts)")
+    p.add_argument("--mcts-dead-max-per-tick", type=int, default=0, help="Max reservoir-sampled in-tree exact-0.0 dead leaves harvested per tick (--search-mode mcts)")
     p.add_argument("--skip-final-shootout", action="store_true", help="Skip final paired shootout after training")
     p.add_argument(
         "--start-level",
@@ -1946,7 +2073,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--sib-v7-weight", type=float, default=0.0, help="Optional HL-Gauss CE weight on all k1 x 7 backed-up sibling v7 targets (0=off)")
     p.add_argument("--sib-piece-diff-weight", type=float, default=0.0, help="Optional per-piece sibling-difference Huber weight on k1 x 7 targets (0=off)")
     p.add_argument("--diff-delta", type=float, default=0.05, help="Huber delta (Teq) for online V2_diff / piece_diff")
-    p.add_argument("--diff-batch-dec", type=int, default=0, help="Decisions per step for sibling losses (boards = dec * ply2_top_k)")
+    p.add_argument("--diff-batch-dec", type=int, default=0, help="Decisions per step for sibling losses (boards = dec * k_pad, where k_pad is ply2_top_k or mcts_k_root)")
     p.add_argument("--sib-replay-capacity", type=int, default=100000, help="Max decisions stored in SibDiffReplayBuffer")
     p.add_argument("--ply2-dead-max-per-tick", type=int, default=0, help="Max ply-2 exact-0.0 dead leaves harvested per tick into DeadLeafReplayBuffer")
     p.add_argument("--dead-replay-capacity", type=int, default=50000, help="Max exact-0.0 dead boards stored in DeadLeafReplayBuffer")
@@ -2011,13 +2138,17 @@ def validate_multi_args(args: argparse.Namespace) -> tuple[list[tuple[str, int]]
         "diff_delta",
         "dead_weight",
         "anchor_weight",
+        "mcts_c_puct",
+        "mcts_prior_temp",
     ):
         val = getattr(args, fname)
         if not math.isfinite(val):
             raise ValueError(f"--{fname.replace('_', '-')} must be finite, got {val}")
     if args.value_mode not in tp.VALID_VALUE_MODES:
         raise ValueError(f"Invalid --value-mode {args.value_mode!r}")
-    for sm_name in ("search_mode", "eval_search_mode", "final_eval_search_mode"):
+    if args.search_mode not in TRAIN_SEARCH_MODES:
+        raise ValueError(f"Invalid --search-mode {args.search_mode!r}")
+    for sm_name in ("eval_search_mode", "final_eval_search_mode"):
         sm_val = getattr(args, sm_name)
         if sm_val not in tp.VALID_SEARCH_MODES:
             raise ValueError(f"Invalid --{sm_name.replace('_', '-')} {sm_val!r}")
@@ -2028,13 +2159,36 @@ def validate_multi_args(args: argparse.Namespace) -> tuple[list[tuple[str, int]]
     if args.max_wall_sec < 0.0:
         raise ValueError(f"--max-wall-sec must be >= 0, got {args.max_wall_sec}")
     any_2ply = any(
-        m != "1ply" for m in (args.search_mode, args.eval_search_mode, args.final_eval_search_mode)
+        m == "full_2ply" for m in (args.search_mode, args.eval_search_mode, args.final_eval_search_mode)
     )
     min_k2 = 2 if any_2ply else 1
     if args.ply2_top_k < min_k2:
         raise ValueError(
             f"Invalid ply2 search arguments (ply2_top_k must be >= {min_k2} when 2-ply is enabled)"
         )
+    if args.mcts_dead_max_per_tick < 0:
+        raise ValueError(f"--mcts-dead-max-per-tick must be >= 0, got {args.mcts_dead_max_per_tick}")
+    if args.mcts_sims < 1:
+        raise ValueError(f"--mcts-sims must be >= 1, got {args.mcts_sims}")
+    if args.mcts_k_root < 2:
+        raise ValueError(f"--mcts-k-root must be >= 2 for online MCTS, got {args.mcts_k_root}")
+    if args.mcts_c_puct < 0.0 or args.mcts_prior_temp <= 0.0:
+        raise ValueError(f"Invalid --mcts-c-puct={args.mcts_c_puct} / --mcts-prior-temp={args.mcts_prior_temp}")
+    if args.search_mode == "mcts":
+        if args.input_speed != "10hz":
+            raise ValueError(f"--search-mode mcts requires --input-speed 10hz, got {args.input_speed!r}")
+        if args.value_mode != "next_piece":
+            raise ValueError(f"--search-mode mcts requires --value-mode next_piece, got {args.value_mode!r}")
+        if args.stationary:
+            raise ValueError("--search-mode mcts does not support --stationary")
+        if args.start_level not in (18, 19, 29):
+            raise ValueError(f"--search-mode mcts requires --start-level in (18, 19, 29), got {args.start_level}")
+        if int(args.base_lines) != 0 and not (args.start_level == 19 and (not args.fixed_level) and int(args.base_lines) == 130):
+            raise ValueError(f"--search-mode mcts unsupported base_lines={args.base_lines} for start_level={args.start_level}")
+        if args.ply2_dead_max_per_tick > 0:
+            raise ValueError("--ply2-dead-max-per-tick cannot be used with --search-mode mcts (use --mcts-dead-max-per-tick)")
+    elif args.mcts_dead_max_per_tick > 0:
+        raise ValueError("--mcts-dead-max-per-tick requires --search-mode mcts")
     if args.allow_cross_regime_init and not init_ckpts:
         raise ValueError("--allow-cross-regime-init requires at least one non-none entry in --init-ckpts")
     if args.start_level not in (18, 19, 26, 29):
@@ -2244,14 +2398,18 @@ def validate_multi_args(args: argparse.Namespace) -> tuple[list[tuple[str, int]]
             raise ValueError(f"--dead-weight > 0 requires --dead-batch >= 1, got {args.dead_batch}")
         if args.dead_replay_capacity < args.dead_batch:
             raise ValueError("--dead-replay-capacity must be >= --dead-batch")
-        if args.ply2_dead_max_per_tick <= 0 and args.dead_cand_max_per_tick <= 0:
-            raise ValueError("--dead-weight > 0 requires --ply2-dead-max-per-tick > 0 or --dead-cand-max-per-tick > 0")
+        if args.ply2_dead_max_per_tick <= 0 and args.mcts_dead_max_per_tick <= 0 and args.dead_cand_max_per_tick <= 0:
+            raise ValueError(
+                "--dead-weight > 0 requires --ply2-dead-max-per-tick > 0, --mcts-dead-max-per-tick > 0, or --dead-cand-max-per-tick > 0"
+            )
         if args.ply2_dead_max_per_tick > 0 and args.search_mode == "1ply":
             raise ValueError("--ply2-dead-max-per-tick > 0 requires --search-mode != '1ply'")
         if args.scaffold_opt_steps > 0 or any(v > 0 for v in arm_scaf_ovr.values()):
             raise ValueError("--dead-weight > 0 requires scaffold_opt_steps == 0 (unshaped Phase 2 only)")
-    elif args.dead_batch != 0 or args.ply2_dead_max_per_tick > 0:
-        raise ValueError("--dead-batch and --ply2-dead-max-per-tick require --dead-weight > 0")
+    elif args.dead_batch != 0 or args.ply2_dead_max_per_tick > 0 or args.mcts_dead_max_per_tick > 0:
+        raise ValueError("--dead-batch, --ply2-dead-max-per-tick, and --mcts-dead-max-per-tick require --dead-weight > 0")
+    if args.search_mode == "mcts" and (args.scaffold_opt_steps > 0 or any(v > 0 for v in arm_scaf_ovr.values())):
+        raise ValueError("--search-mode mcts requires scaffold_opt_steps == 0 (unshaped Phase 2 only)")
     if bool(getattr(args, "actor_fp16_trunk", False)):
         if tp.is_rt18_input_speed(args.input_speed):
             raise ValueError("--actor-fp16-trunk is not supported for das_qt_rt18")
@@ -2469,7 +2627,10 @@ def main() -> None:
         tclip_hi = sum(a.pending.clip_high_count for a in arms)
         tclip_str = f" tclip={tclip_lo}/{tclip_hi}" if (tclip_lo + tclip_hi) > 0 else ""
         p2_str = ""
-        if args.search_mode != "1ply":
+        if args.search_mode == "mcts":
+            tot_flr = sum(a.mcts_floor_leaves for a in arms)
+            p2_str = f" mcts(s{args.mcts_sims}:k{args.mcts_k_root},flr={tot_flr:,})"
+        elif args.search_mode != "1ply":
             tot_tr = sum(a.ply2_trig_sum for a in arms)
             tot_ac = max(1, sum(a.ply2_act_sum for a in arms))
             p2_str = f" 2ply={100.0 * tot_tr / tot_ac:.1f}%"
@@ -2478,9 +2639,12 @@ def main() -> None:
         tot_bmv = sum(a.burst_tracker.burst_moves_total for a in arms)
         tot_dc = sum(a.dead_cand_added for a in arms)
         tot_p2d = sum(a.ply2_dead_added for a in arms)
-        if tot_bep > 0 or tot_dc > 0 or tot_p2d > 0:
+        tot_md = sum(a.mcts_dead_added for a in arms)
+        tot_ms = sum(a.mcts_dead_seen for a in arms)
+        if tot_bep > 0 or tot_dc > 0 or tot_p2d > 0 or tot_md > 0 or tot_ms > 0:
             p2d_part = f" p2_dead={tot_p2d:,}" if tot_p2d > 0 else ""
-            aux_str = f" burst={tot_bep}ep/{tot_bmv}mv dead_c={tot_dc:,}{p2d_part}"
+            md_part = f" mcts_dead={tot_md:,}({tot_ms:,}seen)" if (tot_md > 0 or tot_ms > 0) else ""
+            aux_str = f" burst={tot_bep}ep/{tot_bmv}mv dead_c={tot_dc:,}{p2d_part}{md_part}"
         print(
             f"[{prefix} t={elapsed / 60.0:5.1f}m] opt=[{opts_str}] "
             f"rate={total_boards / max(elapsed, 1e-6):,.0f} boards/s "
@@ -2571,11 +2735,26 @@ def main() -> None:
                 if (args.diff_weight > 0.0 or args.sib_v7_weight > 0.0 or args.sib_piece_diff_weight > 0.0)
                 else ""
             )
-            + (f" dead_w={args.dead_weight}(b={args.dead_batch},p2={args.ply2_dead_max_per_tick}/tk)" if args.dead_weight > 0.0 else "")
+            + (
+                f" dead_w={args.dead_weight}(b={args.dead_batch},"
+                + (
+                    f"mcts={args.mcts_dead_max_per_tick}/tk"
+                    if args.search_mode == "mcts"
+                    else f"p2={args.ply2_dead_max_per_tick}/tk"
+                )
+                + ")"
+                if args.dead_weight > 0.0
+                else ""
+            )
+            + (
+                f" mcts(s={args.mcts_sims},k={args.mcts_k_root},c={args.mcts_c_puct},t={args.mcts_prior_temp})"
+                if args.search_mode == "mcts"
+                else ""
+            )
             + (
                 " actor_fp16(frozen)"
                 if (bool(getattr(args, "actor_fp16_trunk", False)) and frozen_actor_path is not None)
-                else (" actor_fp16(ema-flush)" if bool(getattr(args, "actor_fp16_trunk", False)) else "")
+                else (" actor_fp16(ema-live)" if bool(getattr(args, "actor_fp16_trunk", False)) else "")
             )
             + (
                 " "
