@@ -852,8 +852,9 @@ inline int envExpandImpl(SelfPlayEnv *env, int max_cands, int32_t *out_offsets, 
 }
 
 inline int envScoreRtPlansImpl(SelfPlayEnv *env, int num_cands, const float *in_v_all7,
-                               float score_unit, int use_train_reward, int max_plans,
-                               int32_t *out_plan_offsets, float *out_plan_q) noexcept {
+                               const uint8_t *in_cand_valid_mask_opt, float score_unit,
+                               int use_train_reward, int max_plans, int32_t *out_plan_offsets,
+                               float *out_plan_q) noexcept {
   if (!isDasQtRt18Mode(env->inputMode) || num_cands != env->lastExpandedTotal
       || !std::isfinite(score_unit) || score_unit <= 0.0F || max_plans < 0) {
     return -1;
@@ -880,6 +881,7 @@ inline int envScoreRtPlansImpl(SelfPlayEnv *env, int num_cands, const float *in_
     }
   }
 
+  constexpr float kMaskedPlanSentinel = -1.0e9F;
   const float invUnit = 1.0F / score_unit;
   const bool trainRew = (use_train_reward != 0);
   int totalPlans = 0;
@@ -898,15 +900,20 @@ inline int envScoreRtPlansImpl(SelfPlayEnv *env, int num_cands, const float *in_
 
     qCand.resize(static_cast<size_t>(nCands) * das::NUM_PIECES);
     for (int c = 0; c < nCands; ++c) {
+      const bool validC =
+          (in_cand_valid_mask_opt == nullptr) || (in_cand_valid_mask_opt[base + c] != 0U);
+      if (!validC) {
+        continue;
+      }
       const CandEntry &ce = gs.cands[static_cast<size_t>(c)];
       const float rTeq = (trainRew ? ce.trainReward : ce.rawReward) * invUnit;
       const float *vRow = in_v_all7 + static_cast<size_t>(base + c) * das::NUM_PIECES;
       for (int np = 0; np < das::NUM_PIECES; ++np) {
         float vCont = 0.0F;
         if (ce.hitLineCap != 0U) {
-          vCont = vRow[np];
+          vCont = std::max(0.0F, vRow[np]);
         } else if (ce.terminal == 0U && ((ce.deadPieceMask & static_cast<uint8_t>(1U << np)) == 0U)) {
-          vCont = vRow[np];
+          vCont = std::max(0.0F, vRow[np]);
         }
         qCand[static_cast<size_t>(c) * das::NUM_PIECES + static_cast<size_t>(np)] = rTeq + vCont;
       }
@@ -921,19 +928,29 @@ inline int envScoreRtPlansImpl(SelfPlayEnv *env, int num_cands, const float *in_
       const uint16_t end = gs.rtPlanOffsets[static_cast<size_t>(p + 1)];
       float bestQ[das::NUM_PIECES];
       uint16_t bestC[das::NUM_PIECES];
-      const uint16_t c0 = gs.rtPlanEdgeCands[beg];
-      const float *q0 = qCand.data() + static_cast<size_t>(c0) * das::NUM_PIECES;
+      bool anyValidEdge = false;
       for (int np = 0; np < das::NUM_PIECES; ++np) {
-        bestC[np] = c0;
-        bestQ[np] = q0[np];
+        bestC[np] = gs.rtPlanEdgeCands[beg];
+        bestQ[np] = -std::numeric_limits<float>::infinity();
       }
-      for (uint16_t j = beg + 1U; j < end; ++j) {
+      for (uint16_t j = beg; j < end; ++j) {
         const uint16_t cidx = gs.rtPlanEdgeCands[j];
+        if (in_cand_valid_mask_opt != nullptr && in_cand_valid_mask_opt[base + cidx] == 0U) {
+          continue;
+        }
         const float *qj = qCand.data() + static_cast<size_t>(cidx) * das::NUM_PIECES;
-        for (int np = 0; np < das::NUM_PIECES; ++np) {
-          if (qj[np] > bestQ[np]) {
+        if (!anyValidEdge) {
+          for (int np = 0; np < das::NUM_PIECES; ++np) {
             bestQ[np] = qj[np];
             bestC[np] = cidx;
+          }
+          anyValidEdge = true;
+        } else {
+          for (int np = 0; np < das::NUM_PIECES; ++np) {
+            if (qj[np] > bestQ[np]) {
+              bestQ[np] = qj[np];
+              bestC[np] = cidx;
+            }
           }
         }
       }
@@ -941,9 +958,11 @@ inline int envScoreRtPlansImpl(SelfPlayEnv *env, int num_cands, const float *in_
       for (int np = 0; np < das::NUM_PIECES; ++np) {
         gs.rtPlanBestCand[static_cast<size_t>(p) * das::NUM_PIECES + static_cast<size_t>(np)] =
             bestC[np];
-        qPlan += (static_cast<float>(transRow[np]) * kInvDenom) * bestQ[np];
+        if (anyValidEdge) {
+          qPlan += (static_cast<float>(transRow[np]) * kInvDenom) * bestQ[np];
+        }
       }
-      out_plan_q[totalPlans + p] = qPlan;
+      out_plan_q[totalPlans + p] = anyValidEdge ? qPlan : kMaskedPlanSentinel;
     }
 
     gs.rtPlansScored = true;
@@ -1344,6 +1363,288 @@ inline int expandBoardsAll7Impl(int num_parents, const uint16_t *in_rows, const 
   return totalOut;
 }
 
+inline int expandBoardsAll7Rt18Impl(int num_parents, const uint16_t *in_rows,
+                                    const int32_t *in_lines, const int32_t *in_level,
+                                    const uint8_t *in_das, int max_lines, int start_level,
+                                    int fixed_level, int base_lines, bool lineCap,
+                                    int max_cands_out, int max_plans_out, int max_edges_out,
+                                    int32_t *out_cand_offsets, uint16_t *out_rows,
+                                    uint8_t *out_piece, int32_t *out_lines, int32_t *out_level,
+                                    float *out_reward, uint8_t *out_terminal, uint8_t *out_hit_cap,
+                                    uint8_t *out_das, uint8_t *out_dead_mask,
+                                    int32_t *out_plan_offsets, int32_t *out_edge_offsets,
+                                    uint16_t *out_edge_cands, int32_t *out_totals) noexcept {
+  const bool fixedMode = (fixed_level != 0);
+  thread_local das::DasRtSearchResult rtRes;
+  thread_local das::RtSearchScratch rtScratch;
+  thread_local std::array<int16_t, das::DAS_MAX_LOCK_MOVES * (das::DAS_MAX_CHARGE + 1)>
+      cellDasToCand{};
+
+  int totalCands = 0;
+  int totalPlans = 0;
+  int totalEdges = 0;
+  const int stride = das::DAS_MAX_CHARGE + 1;
+
+  for (int pIdx = 0; pIdx < num_parents; ++pIdx) {
+    const int32_t curLines = in_lines[pIdx];
+    const int32_t curLevel = in_level[pIdx];
+    const int startDas = static_cast<int>(in_das[pIdx]);
+    if (curLines < 0 || (lineCap && curLines >= max_lines) || curLevel < 0
+        || startDas > das::DAS_MAX_CHARGE) {
+      return -1;
+    }
+    const uint16_t *parentRows = in_rows + static_cast<size_t>(pIdx) * das::BOARD_ROWS;
+    const das::Board20 b = das::Board20::fromRows(parentRows);
+    const int grav = das::getGravity20(curLevel);
+    const auto &rtTables = getDasQtRt18Tables(grav);
+
+    for (int nextP = 0; nextP < das::NUM_PIECES; ++nextP) {
+      const int slot = pIdx * das::NUM_PIECES + nextP;
+      out_cand_offsets[slot] = totalCands;
+      out_plan_offsets[slot] = totalPlans;
+
+      rtTables.searchRt(b, nextP, startDas, rtRes, &rtScratch);
+      if (rtRes.numUniqueCells <= 0) {
+        continue;
+      }
+      const int slotBaseCand = totalCands;
+      std::memset(cellDasToCand.data(), 0xFF,
+                  static_cast<size_t>(rtRes.numUniqueCells * stride) * sizeof(int16_t));
+
+      auto internEdge = [&](const das::AdjEdge &e) noexcept -> int {
+        const int key = static_cast<int>(e.cellIdx) * stride + static_cast<int>(e.dasAfter);
+        int16_t &cSlot = cellDasToCand[static_cast<size_t>(key)];
+        if (cSlot >= 0) {
+          return static_cast<int>(cSlot);
+        }
+        if (totalCands >= max_cands_out) {
+          return -2;
+        }
+        const int localIdx = totalCands - slotBaseCand;
+        if (localIdx >= std::numeric_limits<int16_t>::max()) {
+          return -1;
+        }
+        const das::CompactPlacement &cp = rtRes.uniqueCells[e.cellIdx];
+        uint16_t childRows[das::BOARD_ROWS];
+        const uint8_t lc = das::applyPlacement20(b, nextP, static_cast<int>(cp.rot),
+                                                 static_cast<int>(cp.x), static_cast<int>(cp.y),
+                                                 childRows);
+        const int32_t childLines = curLines + static_cast<int32_t>(lc);
+        const int32_t childLevel =
+            fixedMode ? start_level
+                      : das::getLevelAfterLineClears20(curLevel, base_lines + curLines,
+                                                       static_cast<int>(lc));
+        const float reward = static_cast<float>(das::nesRawScore(static_cast<int>(lc), childLevel));
+        const uint8_t hitCap = (lineCap && childLines >= max_lines) ? 1U : 0U;
+        uint8_t dmask = 0U;
+        uint8_t term = 0U;
+        if (hitCap != 0U) {
+          term = 1U;
+        } else if (((childRows[0] | childRows[1]) & 0x078U) != 0U) {
+          const int nextGrav = das::getGravity20(childLevel);
+          const das::Board20 afterBoard = das::Board20::fromRows(childRows);
+          for (int np2 = 0; np2 < das::NUM_PIECES; ++np2) {
+            if (!hasAnyLegalMoveDasQt(afterBoard, np2, nextGrav, static_cast<int>(e.dasAfter))) {
+              dmask |= static_cast<uint8_t>(1U << np2);
+            }
+          }
+          term = (dmask == 0x7FU) ? 1U : 0U;
+        }
+        std::memcpy(out_rows + static_cast<size_t>(totalCands) * das::BOARD_ROWS, childRows,
+                    das::BOARD_ROWS * sizeof(uint16_t));
+        out_piece[totalCands] = static_cast<uint8_t>(nextP);
+        out_lines[totalCands] = childLines;
+        out_level[totalCands] = childLevel;
+        out_reward[totalCands] = reward;
+        out_terminal[totalCands] = term;
+        out_hit_cap[totalCands] = hitCap;
+        out_das[totalCands] = e.dasAfter;
+        out_dead_mask[totalCands] = dmask;
+        ++totalCands;
+        cSlot = static_cast<int16_t>(localIdx);
+        return localIdx;
+      };
+
+      for (int i = 0; i < rtRes.numEarlyMoves; ++i) {
+        if (totalPlans >= max_plans_out || totalEdges >= max_edges_out) {
+          return -2;
+        }
+        const int localC = internEdge(rtRes.earlyMoves[i]);
+        if (localC < 0) {
+          return localC;
+        }
+        out_edge_offsets[totalPlans] = totalEdges;
+        out_edge_cands[totalEdges++] = static_cast<uint16_t>(localC);
+        ++totalPlans;
+      }
+      for (int a = 0; a < rtRes.numAdjStates; ++a) {
+        const uint16_t beg = rtRes.adjMoveOffset[a];
+        const uint16_t end = rtRes.adjMoveOffset[a + 1];
+        if (end <= beg) {
+          continue;
+        }
+        const int nEdgesA = static_cast<int>(end - beg);
+        if (totalPlans >= max_plans_out || nEdgesA > max_edges_out - totalEdges) {
+          return -2;
+        }
+        out_edge_offsets[totalPlans] = totalEdges;
+        for (uint16_t j = beg; j < end; ++j) {
+          const int localC = internEdge(rtRes.adjEdges[j]);
+          if (localC < 0) {
+            return localC;
+          }
+          out_edge_cands[totalEdges++] = static_cast<uint16_t>(localC);
+        }
+        ++totalPlans;
+      }
+    }
+  }
+
+  out_cand_offsets[num_parents * das::NUM_PIECES] = totalCands;
+  out_plan_offsets[num_parents * das::NUM_PIECES] = totalPlans;
+  out_edge_offsets[totalPlans] = totalEdges;
+  out_totals[0] = totalPlans;
+  out_totals[1] = totalEdges;
+  return totalCands;
+}
+
+inline int reduceRt18SlotsImpl(int num_slots, const uint8_t *slot_piece, float score_unit,
+                               float clip_max, int total_cands, const int32_t *cand_offsets,
+                               const float *cand_reward, const uint8_t *cand_terminal,
+                               const uint8_t *cand_hit_cap, const uint8_t *cand_dead_mask,
+                               const float *in_v_all7, int total_plans,
+                               const int32_t *plan_offsets, int total_edges,
+                               const int32_t *edge_offsets, const uint16_t *edge_cands,
+                               float *out_slot_v) noexcept {
+  if (num_slots < 0 || total_cands < 0 || total_plans < 0 || total_edges < 0
+      || !std::isfinite(score_unit) || score_unit <= 0.0F || !std::isfinite(clip_max)
+      || clip_max < 0.0F) {
+    return -1;
+  }
+  if (num_slots == 0) {
+    return 0;
+  }
+  if (slot_piece == nullptr || cand_offsets == nullptr || plan_offsets == nullptr
+      || edge_offsets == nullptr || out_slot_v == nullptr) {
+    return -1;
+  }
+  if (cand_offsets[0] != 0 || cand_offsets[num_slots] != total_cands || plan_offsets[0] != 0
+      || plan_offsets[num_slots] != total_plans || edge_offsets[0] != 0
+      || edge_offsets[total_plans] != total_edges) {
+    return -1;
+  }
+  if (total_cands > 0
+      && (cand_reward == nullptr || cand_terminal == nullptr || cand_hit_cap == nullptr
+          || cand_dead_mask == nullptr || in_v_all7 == nullptr)) {
+    return -1;
+  }
+  if (total_edges > 0 && edge_cands == nullptr) {
+    return -1;
+  }
+  for (int s = 0; s < num_slots; ++s) {
+    if (slot_piece[s] >= das::NUM_PIECES || cand_offsets[s] > cand_offsets[s + 1]
+        || plan_offsets[s] > plan_offsets[s + 1]) {
+      return -1;
+    }
+  }
+  for (int p = 0; p < total_plans; ++p) {
+    if (edge_offsets[p] >= edge_offsets[p + 1]) {
+      return -1;
+    }
+  }
+  const size_t totalV = static_cast<size_t>(total_cands) * das::NUM_PIECES;
+  for (int i = 0; i < total_cands; ++i) {
+    if (!std::isfinite(cand_reward[i])) {
+      return -1;
+    }
+  }
+  for (size_t i = 0; i < totalV; ++i) {
+    if (!std::isfinite(in_v_all7[i])) {
+      return -1;
+    }
+  }
+
+  const float invUnit = 1.0F / score_unit;
+  constexpr float kInvDenom = 1.0F / static_cast<float>(das::NES_TRANSITION_DENOM);
+  thread_local std::vector<float> qCand;
+
+  for (int s = 0; s < num_slots; ++s) {
+    const int pBeg = plan_offsets[s];
+    const int pEnd = plan_offsets[s + 1];
+    if (pBeg == pEnd) {
+      out_slot_v[s] = 0.0F;
+      continue;
+    }
+    const int cBeg = cand_offsets[s];
+    const int cEnd = cand_offsets[s + 1];
+    const int nCands = cEnd - cBeg;
+    if (nCands <= 0) {
+      return -1;
+    }
+    qCand.resize(static_cast<size_t>(nCands) * das::NUM_PIECES);
+    for (int c = 0; c < nCands; ++c) {
+      const int gIdx = cBeg + c;
+      const float rTeq = cand_reward[gIdx] * invUnit;
+      const uint8_t hitCap = cand_hit_cap[gIdx];
+      const uint8_t term = cand_terminal[gIdx];
+      const uint8_t dmask = cand_dead_mask[gIdx];
+      const float *vRow = in_v_all7 + static_cast<size_t>(gIdx) * das::NUM_PIECES;
+      for (int np = 0; np < das::NUM_PIECES; ++np) {
+        float vCont = 0.0F;
+        if (hitCap != 0U) {
+          vCont = std::max(0.0F, vRow[np]);
+        } else if (term == 0U && ((dmask & static_cast<uint8_t>(1U << np)) == 0U)) {
+          vCont = std::max(0.0F, vRow[np]);
+        }
+        qCand[static_cast<size_t>(c) * das::NUM_PIECES + static_cast<size_t>(np)] = rTeq + vCont;
+      }
+    }
+
+    const auto &transRow = das::NES_TRANSITION_NUM[slot_piece[s]];
+    float bestPlanQ = -std::numeric_limits<float>::infinity();
+    for (int p = pBeg; p < pEnd; ++p) {
+      const int eBeg = edge_offsets[p];
+      const int eEnd = edge_offsets[p + 1];
+      const uint16_t c0 = edge_cands[eBeg];
+      if (static_cast<int>(c0) >= nCands) {
+        return -1;
+      }
+      float bestQ[das::NUM_PIECES];
+      const float *q0 = qCand.data() + static_cast<size_t>(c0) * das::NUM_PIECES;
+      for (int np = 0; np < das::NUM_PIECES; ++np) {
+        bestQ[np] = q0[np];
+      }
+      for (int e = eBeg + 1; e < eEnd; ++e) {
+        const uint16_t cidx = edge_cands[e];
+        if (static_cast<int>(cidx) >= nCands) {
+          return -1;
+        }
+        const float *qj = qCand.data() + static_cast<size_t>(cidx) * das::NUM_PIECES;
+        for (int np = 0; np < das::NUM_PIECES; ++np) {
+          if (qj[np] > bestQ[np]) {
+            bestQ[np] = qj[np];
+          }
+        }
+      }
+      float qPlan = 0.0F;
+      for (int np = 0; np < das::NUM_PIECES; ++np) {
+        qPlan += (static_cast<float>(transRow[np]) * kInvDenom) * bestQ[np];
+      }
+      if (qPlan > bestPlanQ) {
+        bestPlanQ = qPlan;
+      }
+    }
+    if (bestPlanQ < 0.0F) {
+      bestPlanQ = 0.0F;
+    }
+    if (clip_max > 0.0F && bestPlanQ > clip_max) {
+      bestPlanQ = clip_max;
+    }
+    out_slot_v[s] = bestPlanQ;
+  }
+  return 0;
+}
+
 inline int dedupBoardsImpl(int n, const uint16_t *rows, const int32_t *lines, const int32_t *level,
                            const uint8_t *das_opt, int32_t *out_unique_idx,
                            int32_t *out_inverse_map) {
@@ -1356,7 +1657,8 @@ inline int dedupBoardsImpl(int n, const uint16_t *rows, const int32_t *lines, co
     cap <<= 1U;
   }
   const size_t mask = cap - 1U;
-  std::vector<int32_t> table(cap, -1);
+  thread_local std::vector<int32_t> table;
+  table.assign(cap, -1);
   int numUnique = 0;
 
   auto mix64 = [](uint64_t x) noexcept -> uint64_t {
@@ -2000,20 +2302,28 @@ int tr_env_step(void *handle, int num_games, const int32_t *chosen_local_idx, in
 
 // Scores all pre-RT plans for a DasQtRt18 environment given per-candidate 7-head continuation
 // values in_v_all7[num_cands * 7] (in start-level Teq). Caches best move per (plan, nextPiece).
-int tr_env_score_rt_plans(void *handle, int num_cands, const float *in_v_all7, float score_unit,
-                          int use_train_reward, int max_plans, int32_t *out_plan_offsets,
-                          float *out_plan_q) noexcept {
+int tr_env_score_rt_plans_masked(void *handle, int num_cands, const float *in_v_all7,
+                                 const uint8_t *in_cand_valid_mask, float score_unit,
+                                 int use_train_reward, int max_plans, int32_t *out_plan_offsets,
+                                 float *out_plan_q) noexcept {
   if (handle == nullptr || in_v_all7 == nullptr || out_plan_offsets == nullptr
       || out_plan_q == nullptr) {
     return -1;
   }
   try {
     auto *env = static_cast<tr_pilot::SelfPlayEnv *>(handle);
-    return tr_pilot::envScoreRtPlansImpl(env, num_cands, in_v_all7, score_unit, use_train_reward,
-                                         max_plans, out_plan_offsets, out_plan_q);
+    return tr_pilot::envScoreRtPlansImpl(env, num_cands, in_v_all7, in_cand_valid_mask, score_unit,
+                                         use_train_reward, max_plans, out_plan_offsets, out_plan_q);
   } catch (...) {
     return -1;
   }
+}
+
+int tr_env_score_rt_plans(void *handle, int num_cands, const float *in_v_all7, float score_unit,
+                          int use_train_reward, int max_plans, int32_t *out_plan_offsets,
+                          float *out_plan_q) noexcept {
+  return tr_env_score_rt_plans_masked(handle, num_cands, in_v_all7, nullptr, score_unit,
+                                      use_train_reward, max_plans, out_plan_offsets, out_plan_q);
 }
 
 // Steps a DasQtRt18 environment by drawing each game's revealed nextPiece, executing the cached
@@ -2058,6 +2368,164 @@ int tr_env_get_board_stats(void *handle, int num_games, uint8_t *out_max_h,
       }
     }
     return 0;
+  } catch (...) {
+    return -1;
+  }
+}
+
+// Writes per-game current active piece (0..6, or 0xFF if game is done).
+int tr_env_get_cur_pieces(void *handle, int num_games, uint8_t *out_cur_piece) noexcept {
+  if (handle == nullptr || out_cur_piece == nullptr) {
+    return -1;
+  }
+  try {
+    const auto *env = static_cast<const tr_pilot::SelfPlayEnv *>(handle);
+    if (num_games != env->numGames) {
+      return -1;
+    }
+    for (int g = 0; g < num_games; ++g) {
+      const auto &gs = env->games[static_cast<size_t>(g)];
+      out_cur_piece[g] = gs.done ? 0xFFU : static_cast<uint8_t>(gs.curPiece);
+    }
+    return 0;
+  } catch (...) {
+    return -1;
+  }
+}
+
+// Writes the 7 cached optimal local candidate indices (one per nextPiece) for `plan_idx[g]`
+// on a scored DasQtRt18 environment (or -1 for done games).
+int tr_env_get_rt_plan_best_cands(void *handle, int num_games, const int32_t *plan_idx,
+                                  int32_t *out_best_cands_7) noexcept {
+  if (handle == nullptr || plan_idx == nullptr || out_best_cands_7 == nullptr) {
+    return -1;
+  }
+  try {
+    const auto *env = static_cast<const tr_pilot::SelfPlayEnv *>(handle);
+    if (!tr_pilot::isDasQtRt18Mode(env->inputMode) || num_games != env->numGames) {
+      return -1;
+    }
+    for (int g = 0; g < num_games; ++g) {
+      const auto &gs = env->games[static_cast<size_t>(g)];
+      int32_t *dst = out_best_cands_7 + static_cast<size_t>(g) * das::NUM_PIECES;
+      if (gs.done) {
+        for (int np = 0; np < das::NUM_PIECES; ++np) {
+          dst[np] = -1;
+        }
+        continue;
+      }
+      const int nPlans =
+          (gs.rtPlanOffsets.size() > 1U) ? static_cast<int>(gs.rtPlanOffsets.size() - 1U) : 0;
+      const int pid = plan_idx[g];
+      if (!gs.rtPlansScored || pid < 0 || pid >= nPlans) {
+        return -1;
+      }
+      const size_t base = static_cast<size_t>(pid) * das::NUM_PIECES;
+      for (int np = 0; np < das::NUM_PIECES; ++np) {
+        dst[np] = static_cast<int32_t>(gs.rtPlanBestCand[base + static_cast<size_t>(np)]);
+      }
+    }
+    return 0;
+  } catch (...) {
+    return -1;
+  }
+}
+
+// Expands all 7 possible next pieces under exact DasQtRt18 physics for a batch of parent boards,
+// emitting unique ply-2 candidates and compact CSR plan tables.
+// Returns total_cands (>= 0), -2 on output buffer overflow, or -1 on invalid arguments.
+int tr_expand_boards_all7_rt18(int num_parents, const uint16_t *in_rows, const int32_t *in_lines,
+                               const int32_t *in_level, const uint8_t *in_das, int max_lines,
+                               int start_level, int fixed_level, int base_lines, int use_line_cap,
+                               int max_cands_out, int max_plans_out, int max_edges_out,
+                               int32_t *out_cand_offsets, uint16_t *out_rows, uint8_t *out_piece,
+                               int32_t *out_lines, int32_t *out_level, float *out_reward,
+                               uint8_t *out_terminal, uint8_t *out_hit_cap, uint8_t *out_das,
+                               uint8_t *out_dead_mask, int32_t *out_plan_offsets,
+                               int32_t *out_edge_offsets, uint16_t *out_edge_cands,
+                               int32_t *out_totals) noexcept {
+  if (use_line_cap != 0 && use_line_cap != 1) {
+    return -1;
+  }
+  const bool lineCap = (use_line_cap != 0);
+  if (lineCap ? (max_lines <= 0) : (max_lines != 0)) {
+    return -1;
+  }
+  if (!lineCap && base_lines != 0) {
+    return -1;
+  }
+  if (num_parents < 0 || num_parents > (std::numeric_limits<int>::max() / das::NUM_PIECES)
+      || max_cands_out < 0 || max_plans_out < 0 || max_edges_out < 0
+      || out_cand_offsets == nullptr || out_plan_offsets == nullptr || out_edge_offsets == nullptr
+      || out_totals == nullptr || !tr_pilot::isSupportedStartLevel(start_level)
+      || !tr_pilot::isValidBaseLines(start_level, fixed_level != 0, base_lines)) {
+    return -1;
+  }
+  if (num_parents == 0) {
+    out_cand_offsets[0] = 0;
+    out_plan_offsets[0] = 0;
+    out_edge_offsets[0] = 0;
+    out_totals[0] = 0;
+    out_totals[1] = 0;
+    return 0;
+  }
+  if (in_rows == nullptr || in_lines == nullptr || in_level == nullptr || in_das == nullptr
+      || out_rows == nullptr || out_piece == nullptr || out_lines == nullptr || out_level == nullptr
+      || out_reward == nullptr || out_terminal == nullptr || out_hit_cap == nullptr
+      || out_das == nullptr || out_dead_mask == nullptr || out_edge_cands == nullptr) {
+    return -1;
+  }
+  try {
+    return tr_pilot::expandBoardsAll7Rt18Impl(
+        num_parents, in_rows, in_lines, in_level, in_das, max_lines, start_level, fixed_level,
+        base_lines, lineCap, max_cands_out, max_plans_out, max_edges_out, out_cand_offsets,
+        out_rows, out_piece, out_lines, out_level, out_reward, out_terminal, out_hit_cap, out_das,
+        out_dead_mask, out_plan_offsets, out_edge_offsets, out_edge_cands, out_totals);
+  } catch (...) {
+    return -1;
+  }
+}
+
+// Marks selected games done in-place so subsequent expand/score/step calls skip them completely.
+int tr_env_mark_done(void *handle, int num_games, const uint8_t *done_mask) noexcept {
+  if (handle == nullptr || done_mask == nullptr) {
+    return -1;
+  }
+  try {
+    auto *env = static_cast<tr_pilot::SelfPlayEnv *>(handle);
+    if (num_games != env->numGames) {
+      return -1;
+    }
+    int newlyMarked = 0;
+    for (int g = 0; g < env->numGames; ++g) {
+      if (done_mask[g] != 0U) {
+        auto &gs = env->games[static_cast<size_t>(g)];
+        if (!gs.done) {
+          gs.done = true;
+          gs.cands.clear();
+          gs.clearRtPlans();
+          ++newlyMarked;
+        }
+      }
+    }
+    return newlyMarked;
+  } catch (...) {
+    return -1;
+  }
+}
+
+// Reduces CSR DasQtRt18 plan slots into per-slot exact V_2ply_rt18 values.
+int tr_reduce_rt18_slots(int num_slots, const uint8_t *slot_piece, float score_unit, float clip_max,
+                         int total_cands, const int32_t *cand_offsets, const float *cand_reward,
+                         const uint8_t *cand_terminal, const uint8_t *cand_hit_cap,
+                         const uint8_t *cand_dead_mask, const float *in_v_all7, int total_plans,
+                         const int32_t *plan_offsets, int total_edges, const int32_t *edge_offsets,
+                         const uint16_t *edge_cands, float *out_slot_v) noexcept {
+  try {
+    return tr_pilot::reduceRt18SlotsImpl(num_slots, slot_piece, score_unit, clip_max, total_cands,
+                                         cand_offsets, cand_reward, cand_terminal, cand_hit_cap,
+                                         cand_dead_mask, in_v_all7, total_plans, plan_offsets,
+                                         total_edges, edge_offsets, edge_cands, out_slot_v);
   } catch (...) {
     return -1;
   }

@@ -251,13 +251,19 @@ def test_validation_guards_das_free() -> None:
         ]
         bad_cases = [
             ["--input-speed", "das_qt", "--das-encoding", "none"],  # missing --delta-das-ckpt
+            ["--input-speed", "das_qt_rt18", "--das-encoding", "none"],  # missing --delta-das-ckpt
             ["--input-speed", "das_qt", "--das-encoding", "scalar1", "--delta-das-ckpt", str(dd_ck)],
-            ["--input-speed", "das_qt_rt18", "--das-encoding", "none", "--delta-das-ckpt", str(dd_ck)],
             ["--input-speed", "10hz", "--das-encoding", "none", "--delta-das-ckpt", str(dd_ck)],
             ["--input-speed", "10hz", "--save-low-das-npz", str(Path(td) / "ld.npz")],
             ["--input-speed", "das_qt", "--low-das-capacity", "0", "--save-low-das-npz", str(Path(td) / "ld.npz")],
             ["--input-speed", "das_qt", "--das-encoding", "none", "--delta-das-ckpt", str(dd_ck), "--save-low-das-npz", str(dd_ck)],
         ]
+        # das_qt_rt18 accepts --das-encoding none with --delta-das-ckpt.
+        rma.validate_multi_args(
+            rma.build_arg_parser().parse_args(
+                base + ["--input-speed", "das_qt_rt18", "--das-encoding", "none", "--delta-das-ckpt", str(dd_ck)]
+            )
+        )
         for extra in bad_cases:
             args = rma.build_arg_parser().parse_args(base + extra)
             try:

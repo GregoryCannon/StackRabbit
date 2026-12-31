@@ -480,7 +480,7 @@ class ArmRunner:
         self.delta_das_net = delta_das_net
         self.delta_das_ckpt_path = delta_das_ckpt_path.resolve() if delta_das_ckpt_path is not None else None
         if self.is_das_free_base and self.delta_das_net is None:
-            raise ValueError(f"[{self.name}] das_encoding='none' on das_qt requires delta_das_net")
+            raise ValueError(f"[{self.name}] das_encoding='none' on DAS+QT input speeds requires delta_das_net")
         self.model = tp.build_tabula_rasa_model(
             args.model_size,
             args.max_lines,
@@ -567,7 +567,7 @@ class ArmRunner:
             if p_das is not None and not self.use_das:
                 raise ValueError(
                     f"[{name}] Start pool {self.start_pool_path} contains 'das' column "
-                    f"which is only supported for input_speed='das_qt' (got {args.input_speed!r})"
+                    f"which is only supported for input_speed='das_qt' or 'das_qt_rt18' (got {args.input_speed!r})"
                 )
             self.env.set_start_pool(self.start_pool_frac, p_rows, p_lines, p_prev, pool_das=p_das)
             self.env.reset_all(arm_seed, force_vanilla=False)
@@ -893,7 +893,7 @@ class ArmRunner:
         }
         if self.use_das:
             if "b_das" not in self.anchor_data:
-                raise KeyError("das_qt anchor data missing required 'b_das' array")
+                raise KeyError("DAS+QT anchor data missing required 'b_das' array")
             out["das"] = self.anchor_data["b_das"][idx].astype(np.uint8, copy=False)
         return out
 
@@ -917,11 +917,23 @@ class ArmRunner:
             self.args.late_temp_scale,
         )
         cur_temps = self.base_temp_mults if t_scale >= 1.0 else (self.base_temp_mults * np.float32(t_scale))
+        if self.actor_fp16_model is not None:
+            search_model: Any = self.actor_fp16_model
+        elif self.actor_model is not None:
+            if self.is_das_free_base:
+                if self.frozen_actor_wrapped is None:
+                    self.frozen_actor_wrapped = self._wrap_if_das_free(self.actor_model)  # type: ignore[assignment]
+                search_model = self.frozen_actor_wrapped
+            else:
+                search_model = self.actor_model
+        else:
+            search_model = self._wrap_if_das_free(self.model)
+
         if self.is_rt18:
             total_plans, n_eval = tp.compute_rt18_plan_q_values(
                 self.env,
                 total,
-                self.model,
+                search_model,
                 self.fe,
                 self.args.max_lines,
                 self.device,
@@ -953,17 +965,6 @@ class ArmRunner:
                 if (self.in_phase2 and self.dead_replay is not None and self.ply2_dead_max_per_tick > 0)
                 else None
             )
-            if self.actor_fp16_model is not None:
-                search_model: Any = self.actor_fp16_model
-            elif self.actor_model is not None:
-                if self.is_das_free_base:
-                    if self.frozen_actor_wrapped is None:
-                        self.frozen_actor_wrapped = self._wrap_if_das_free(self.actor_model)  # type: ignore[assignment]
-                    search_model = self.frozen_actor_wrapped
-                else:
-                    search_model = self.actor_model
-            else:
-                search_model = self._wrap_if_das_free(self.model)
             q_vals, n_eval, n_trig, n_act = tp.compute_search_q_values(
                 self.env,
                 total,
@@ -1012,51 +1013,52 @@ class ArmRunner:
             if self.in_phase2:
                 self.burst_tracker.apply_overrides(self.env, self.ep_len, chosen, regret)
             g_cand_idx = self.env.offsets[:-1] + chosen
-            if self.dead_cand_max_per_tick > 0 and self.in_phase2 and (
-                self.dead_replay is not None or self.replay.size > 0
-            ):
-                dead_m = (self.env.terminal[:total] == 1) & (self.env.hit_line_cap[:total] == 0)
-                if self.is_das_free_base:
-                    dead_m = dead_m & (self.env.das[:total] >= tp.DAS_FULL_THRESHOLD)
-                if bool(np.any(dead_m)):
-                    dead_m[g_cand_idx] = False
-                    dead_idx = np.flatnonzero(dead_m)
-                    if dead_idx.size > 0:
-                        k_dead = min(int(dead_idx.size), self.dead_cand_max_per_tick)
-                        if dead_idx.size > k_dead:
-                            pick_d = self.np_rng.choice(dead_idx, size=k_dead, replace=False)
-                        else:
-                            pick_d = dead_idx
-                        if self.dead_replay is not None:
-                            # Dead non-cap boards have zero legal moves for every piece: supervise all 7 heads = 0.0.
-                            self.dead_replay.add_batch(
-                                self.env.rows[pick_d],
-                                self.env.lines[pick_d],
-                                self.env.level[pick_d],
-                                das=self.env.das[pick_d] if self.use_das else None,
-                            )
-                        else:
-                            if self.args.value_mode == "next_piece":
-                                p_dead = self.np_rng.integers(0, tp.NUM_PIECES, size=k_dead, dtype=np.uint8)
-                            else:
-                                p_dead = self.env.piece[pick_d]
-                            # Route synthetic rejected-candidate 0.0 labels to `main` so they do not
-                            # crowd out burst/reach recovery trajectories or endgame transitions.
-                            dead_dst = (
-                                self.replay.main
-                                if isinstance(self.replay, tp.BandStratifiedReplayBuffer)
-                                else self.replay
-                            )
-                            dead_dst.add_batch(
-                                self.env.rows[pick_d],
-                                p_dead,
-                                self.env.lines[pick_d],
-                                self.env.level[pick_d],
-                                np.zeros(k_dead, dtype=np.float32),
-                                das=self.env.das[pick_d] if self.use_das else None,
-                            )
-                        self.dead_cand_added += k_dead
             n_done = self.env.step(chosen, auto_reset=True)
+
+        if self.dead_cand_max_per_tick > 0 and self.in_phase2 and (
+            self.dead_replay is not None or self.replay.size > 0
+        ):
+            dead_m = (self.env.terminal[:total] == 1) & (self.env.hit_line_cap[:total] == 0)
+            if self.is_das_free_base:
+                dead_m = dead_m & (self.env.das[:total] >= tp.DAS_FULL_THRESHOLD)
+            if bool(np.any(dead_m)):
+                dead_m[g_cand_idx] = False
+                dead_idx = np.flatnonzero(dead_m)
+                if dead_idx.size > 0:
+                    k_dead = min(int(dead_idx.size), self.dead_cand_max_per_tick)
+                    if dead_idx.size > k_dead:
+                        pick_d = self.np_rng.choice(dead_idx, size=k_dead, replace=False)
+                    else:
+                        pick_d = dead_idx
+                    if self.dead_replay is not None:
+                        # Dead non-cap boards have zero legal moves for every piece: supervise all 7 heads = 0.0.
+                        self.dead_replay.add_batch(
+                            self.env.rows[pick_d],
+                            self.env.lines[pick_d],
+                            self.env.level[pick_d],
+                            das=self.env.das[pick_d] if self.use_das else None,
+                        )
+                    else:
+                        if self.args.value_mode == "next_piece":
+                            p_dead = self.np_rng.integers(0, tp.NUM_PIECES, size=k_dead, dtype=np.uint8)
+                        else:
+                            p_dead = self.env.piece[pick_d]
+                        # Route synthetic rejected-candidate 0.0 labels to `main` so they do not
+                        # crowd out burst/reach recovery trajectories or endgame transitions.
+                        dead_dst = (
+                            self.replay.main
+                            if isinstance(self.replay, tp.BandStratifiedReplayBuffer)
+                            else self.replay
+                        )
+                        dead_dst.add_batch(
+                            self.env.rows[pick_d],
+                            p_dead,
+                            self.env.lines[pick_d],
+                            self.env.level[pick_d],
+                            np.zeros(k_dead, dtype=np.float32),
+                            das=self.env.das[pick_d] if self.use_das else None,
+                        )
+                    self.dead_cand_added += k_dead
 
         self.ep_rows[self.game_indices, self.ep_len] = self.env.rows[g_cand_idx]
         self.ep_piece[self.game_indices, self.ep_len] = self.env.piece[g_cand_idx]
@@ -1922,7 +1924,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument(
         "--delta-das-ckpt",
         default="",
-        help="Frozen DeltaDasNet checkpoint used with --das-encoding none on --input-speed das_qt (FactorizedDasModel wraps V_full during search/flush/eval; d<15 masked out of V_full loss)",
+        help="Frozen DeltaDasNet checkpoint used with --das-encoding none on DAS+QT speeds (FactorizedDasModel wraps V_full during search/flush/eval; d<15 masked out of V_full loss)",
     )
     p.add_argument(
         "--save-low-das-npz",
@@ -1959,7 +1961,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument(
         "--start-pool-npz",
         default="",
-        help="Optional .npz pool (rows, lines, prev_piece[, das]) for seeded resets (lines==0 in --stationary mode; das requires --input-speed das_qt)",
+        help="Optional .npz pool (rows, lines, prev_piece[, das]) for seeded resets (lines==0 in --stationary mode; das requires DAS+QT input speed)",
     )
     p.add_argument("--start-pool-frac", type=float, default=0.0, help="Fraction of training resets drawn from start pool")
     p.add_argument("--burst-game-frac", type=float, default=0.0, help="Fraction of Phase-2 episodes with an organic 3-style burst")
@@ -2201,8 +2203,8 @@ def validate_multi_args(args: argparse.Namespace) -> tuple[list[tuple[str, int]]
             raise ValueError("--input-speed das_qt_rt18 requires --value-mode next_piece")
         if args.search_mode != "1ply" or args.eval_search_mode != "1ply" or args.final_eval_search_mode != "1ply":
             raise ValueError("--input-speed das_qt_rt18 requires 1ply search mode")
-        if args.burst_game_frac > 0.0 or args.dead_cand_max_per_tick > 0:
-            raise ValueError("--input-speed das_qt_rt18 does not support --burst-game-frac or --dead-cand-max-per-tick")
+        if args.burst_game_frac > 0.0:
+            raise ValueError("--input-speed das_qt_rt18 does not support --burst-game-frac")
     if args.max_pieces <= 0 or args.eval_max_pieces <= 0:
         raise ValueError("max_pieces and eval_max_pieces must be > 0")
     max_allowed_h = 6 if args.start_level >= 19 else 10
@@ -2307,7 +2309,7 @@ def validate_multi_args(args: argparse.Namespace) -> tuple[list[tuple[str, int]]
     need_sib = (args.diff_weight > 0.0) or (args.sib_v7_weight > 0.0) or (args.sib_piece_diff_weight > 0.0)
     if need_sib:
         if tp.is_rt18_input_speed(args.input_speed):
-            raise ValueError("Sibling losses are not supported for das_qt_rt18 (no 2-ply expansion)")
+            raise ValueError("Sibling losses are not supported for das_qt_rt18 in online RL")
         if args.search_mode == "1ply":
             raise ValueError("Sibling losses (--diff-weight/--sib-v7-weight/--sib-piece-diff-weight) require --search-mode != '1ply'")
         if args.value_mode != "next_piece":
@@ -2325,8 +2327,6 @@ def validate_multi_args(args: argparse.Namespace) -> tuple[list[tuple[str, int]]
     if args.ply2_dead_max_per_tick < 0 or args.dead_replay_capacity <= 0 or args.dead_batch < 0 or args.dead_weight < 0.0:
         raise ValueError("Invalid dead-leaf replay parameters")
     if args.dead_weight > 0.0:
-        if tp.is_rt18_input_speed(args.input_speed):
-            raise ValueError("--dead-weight > 0 is not supported for das_qt_rt18 (no dead_cand/ply-2 harvest)")
         if args.value_mode != "next_piece":
             raise ValueError("--dead-weight > 0 requires --value-mode next_piece")
         if args.dead_batch < 1:
@@ -2342,28 +2342,24 @@ def validate_multi_args(args: argparse.Namespace) -> tuple[list[tuple[str, int]]
     elif args.dead_batch != 0 or args.ply2_dead_max_per_tick > 0:
         raise ValueError("--dead-batch and --ply2-dead-max-per-tick require --dead-weight > 0")
     if bool(getattr(args, "actor_fp16_trunk", False)):
-        if tp.is_rt18_input_speed(args.input_speed):
-            raise ValueError("--actor-fp16-trunk is not supported for das_qt_rt18")
         if bool(getattr(args, "bf16", False)):
             raise ValueError("Cannot combine --actor-fp16-trunk with --bf16")
     dd_raw = str(getattr(args, "delta_das_ckpt", "")).strip()
     das_enc_arg = str(getattr(args, "das_encoding", "scalar1"))
     if das_enc_arg == "none":
         if not tp.is_das_input_speed(args.input_speed):
-            raise ValueError("--das-encoding none is only valid with --input-speed das_qt (non-DAS regimes already use global_dim=6)")
-        if tp.is_rt18_input_speed(args.input_speed):
-            raise ValueError("--das-encoding none is not yet supported for das_qt_rt18")
+            raise ValueError("--das-encoding none is only valid with --input-speed das_qt or das_qt_rt18 (non-DAS regimes already use global_dim=6)")
         if not dd_raw:
-            raise ValueError("--das-encoding none on --input-speed das_qt requires --delta-das-ckpt")
+            raise ValueError("--das-encoding none on DAS input speeds requires --delta-das-ckpt")
         if not Path(dd_raw).expanduser().is_file():
             raise FileNotFoundError(f"--delta-das-ckpt not found: {dd_raw}")
     elif dd_raw:
-        raise ValueError("--delta-das-ckpt requires --das-encoding none on --input-speed das_qt")
+        raise ValueError("--delta-das-ckpt requires --das-encoding none on --input-speed das_qt or das_qt_rt18")
     save_ld_raw = str(getattr(args, "save_low_das_npz", "")).strip()
     if int(getattr(args, "low_das_capacity", 50000)) <= 0:
         raise ValueError("--low-das-capacity must be > 0")
     if save_ld_raw:
-        if save_ld_raw and not tp.is_das_input_speed(args.input_speed):
+        if not tp.is_das_input_speed(args.input_speed):
             raise ValueError("--save-low-das-npz requires --input-speed das_qt or das_qt_rt18")
         if len(arm_specs) > 1:
             raise ValueError(
@@ -2417,8 +2413,6 @@ def validate_multi_args(args: argparse.Namespace) -> tuple[list[tuple[str, int]]
         )
     fa_raw = str(getattr(args, "frozen_actor_ckpt", "")).strip()
     if fa_raw:
-        if tp.is_rt18_input_speed(args.input_speed):
-            raise ValueError("--frozen-actor-ckpt is not supported with --input-speed das_qt_rt18")
         if bool(getattr(args, "allow_cross_regime_init", False)):
             raise ValueError("--frozen-actor-ckpt cannot be combined with --allow-cross-regime-init")
         if not Path(fa_raw).expanduser().is_file():
@@ -2522,7 +2516,7 @@ def main() -> None:
         )
         if preloaded_pool[3] is not None and not tp.is_das_input_speed(args.input_speed):
             raise ValueError(
-                f"--start-pool-npz {pool_p} contains 'das' column, which requires --input-speed das_qt "
+                f"--start-pool-npz {pool_p} contains 'das' column, which requires DAS+QT input speed "
                 f"(got {args.input_speed!r})"
             )
     preloaded_init: dict[str, dict[str, Any]] = {}

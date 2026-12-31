@@ -118,26 +118,57 @@ def bind_deep_search_lib(lib: ctypes.CDLL) -> ctypes.CDLL:
     ]
     lib.tr_expand_boards_all7_das.restype = ctypes.c_int
 
-    lib.tr_dedup_boards.argtypes = [
-        ctypes.c_int,
-        c_u16_p,
-        c_i32_p,
-        c_i32_p,
-        c_i32_p,
-        c_i32_p,
-    ]
-    lib.tr_dedup_boards.restype = ctypes.c_int
-
-    lib.tr_dedup_boards_das.argtypes = [
+    lib.tr_expand_boards_all7_rt18.argtypes = [
         ctypes.c_int,
         c_u16_p,
         c_i32_p,
         c_i32_p,
         c_u8_p,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_int,
         c_i32_p,
+        c_u16_p,
+        c_u8_p,
+        c_i32_p,
+        c_i32_p,
+        c_f32_p,
+        c_u8_p,
+        c_u8_p,
+        c_u8_p,
+        c_u8_p,
+        c_i32_p,
+        c_i32_p,
+        c_u16_p,
         c_i32_p,
     ]
-    lib.tr_dedup_boards_das.restype = ctypes.c_int
+    lib.tr_expand_boards_all7_rt18.restype = ctypes.c_int
+
+    lib.tr_reduce_rt18_slots.argtypes = [
+        ctypes.c_int,
+        c_u8_p,
+        ctypes.c_float,
+        ctypes.c_float,
+        ctypes.c_int,
+        c_i32_p,
+        c_f32_p,
+        c_u8_p,
+        c_u8_p,
+        c_u8_p,
+        c_f32_p,
+        ctypes.c_int,
+        c_i32_p,
+        ctypes.c_int,
+        c_i32_p,
+        c_u16_p,
+        c_f32_p,
+    ]
+    lib.tr_reduce_rt18_slots.restype = ctypes.c_int
     lib._deep_search_bound = True  # type: ignore[attr-defined]
     return lib
 
@@ -162,6 +193,7 @@ class DeepSearchConfig:
     k3: int = 1
     dedup: bool = True
     max_parents_chunk: int = 768
+    ply2_mode: str = "rt18"
 
     def validate(self) -> None:
         if self.depth not in (1, 2, 3, 4):
@@ -172,6 +204,8 @@ class DeepSearchConfig:
             raise ValueError("k1 == 1 is degenerate for depth >= 2; use 0 (all) or >= 2")
         if self.max_parents_chunk <= 0:
             raise ValueError("max_parents_chunk must be > 0")
+        if self.ply2_mode not in ("rt18", "nnb"):
+            raise ValueError(f"ply2_mode must be 'rt18' or 'nnb', got {self.ply2_mode!r}")
 
 
 class SearchStats:
@@ -344,6 +378,657 @@ def _expand_boards_all7_impl(
     )
 
 
+@dataclass(slots=True)
+class Rt18ExpandResult:
+    """CSR expansion result from `tr_expand_boards_all7_rt18`."""
+
+    cand_offsets: np.ndarray
+    rows: np.ndarray
+    piece: np.ndarray
+    lines: np.ndarray
+    level: np.ndarray
+    reward: np.ndarray
+    terminal: np.ndarray
+    hit_cap: np.ndarray
+    das: np.ndarray
+    dead_mask: np.ndarray
+    plan_offsets: np.ndarray
+    edge_offsets: np.ndarray
+    edge_cands: np.ndarray
+
+
+def _zero_spawn_dead_v7(rows_u16: np.ndarray, v7: np.ndarray) -> np.ndarray:
+    """Zeroes entries `(i, p)` where piece `p` collides at spawn on `rows_u16[i]`."""
+    if rows_u16.shape[0] == 0:
+        return v7
+    spawn_alive = (
+        ((rows_u16[:, 0:1] & tp.NES_SPAWN_ROW0_MASK[None, :]) == 0)
+        & ((rows_u16[:, 1:2] & tp.NES_SPAWN_ROW1_MASK[None, :]) == 0)
+    )
+    return np.where(spawn_alive, v7, np.float32(0.0))
+
+
+class _Rt18ExpandWorkspace:
+    """Reusable high-water NumPy buffers for `tr_expand_boards_all7_rt18` to avoid per-chunk mmap churn."""
+
+    def __init__(self) -> None:
+        self.cap_cands = 0
+        self.cap_plans = 0
+        self.cap_edges = 0
+        self.rows = np.empty((0, tp.BOARD_ROWS), dtype=np.uint16)
+        self.piece = np.empty(0, dtype=np.uint8)
+        self.lines = np.empty(0, dtype=np.int32)
+        self.level = np.empty(0, dtype=np.int32)
+        self.reward = np.empty(0, dtype=np.float32)
+        self.term = np.empty(0, dtype=np.uint8)
+        self.hit = np.empty(0, dtype=np.uint8)
+        self.das = np.empty(0, dtype=np.uint8)
+        self.dmask = np.empty(0, dtype=np.uint8)
+        self.edge_off = np.empty(1, dtype=np.int32)
+        self.edge_cands = np.empty(0, dtype=np.uint16)
+
+    def ensure(self, need_cands: int, need_plans: int, need_edges: int) -> None:
+        if need_cands > 0x7FFFFFFF or need_plans > 0x7FFFFFFF or need_edges > 0x7FFFFFFF:
+            raise ValueError(
+                f"tr_expand_boards_all7_rt18 buffer cap exceeds int32 "
+                f"(cands={need_cands}, plans={need_plans}, edges={need_edges})"
+            )
+        if need_cands > self.cap_cands:
+            self.cap_cands = need_cands
+            self.rows = np.empty((need_cands, tp.BOARD_ROWS), dtype=np.uint16)
+            self.piece = np.empty(need_cands, dtype=np.uint8)
+            self.lines = np.empty(need_cands, dtype=np.int32)
+            self.level = np.empty(need_cands, dtype=np.int32)
+            self.reward = np.empty(need_cands, dtype=np.float32)
+            self.term = np.empty(need_cands, dtype=np.uint8)
+            self.hit = np.empty(need_cands, dtype=np.uint8)
+            self.das = np.empty(need_cands, dtype=np.uint8)
+            self.dmask = np.empty(need_cands, dtype=np.uint8)
+        if need_plans > self.cap_plans:
+            self.cap_plans = need_plans
+            self.edge_off = np.empty(need_plans + 1, dtype=np.int32)
+        if need_edges > self.cap_edges:
+            self.cap_edges = need_edges
+            self.edge_cands = np.empty(need_edges, dtype=np.uint16)
+
+
+_RT18_EXPAND_WS = _Rt18ExpandWorkspace()
+
+
+def _expand_boards_all7_rt18_np(
+    lib: ctypes.CDLL,
+    rows: np.ndarray,
+    lines: np.ndarray,
+    level: np.ndarray,
+    das: np.ndarray,
+    *,
+    max_lines: int,
+    start_level: int,
+    fixed_level: bool,
+    base_lines: int = 0,
+    stationary: bool = False,
+) -> Rt18ExpandResult:
+    """Expands all 7 next pieces under exact `das_qt_rt18` physics with persistent high-water buffers.
+
+    Note: returned `Rt18ExpandResult` array views (all fields except `cand_offsets` and
+    `plan_offsets`) alias the module-global `_RT18_EXPAND_WS` workspace and are overwritten on the
+    next call; callers must consume or copy them before invoking this helper again (not re-entrant).
+    """
+    bind_deep_search_lib(lib)
+    if stationary and int(base_lines) != 0:
+        raise ValueError(f"stationary=True requires base_lines=0, got {base_lines}")
+    tp.validate_base_lines(int(start_level), bool(fixed_level), int(base_lines))
+    if lines.ndim != 1:
+        raise ValueError(f"lines must be 1D, got shape {lines.shape}")
+    num_p = int(lines.shape[0])
+    if rows.ndim != 2 or rows.shape != (num_p, tp.BOARD_ROWS):
+        raise ValueError(f"rows shape {rows.shape} != ({num_p}, {tp.BOARD_ROWS})")
+    if level.shape != (num_p,):
+        raise ValueError(f"level shape {level.shape} != ({num_p},)")
+    das_c = tp.checked_int_array(das, np.uint8, "das")
+    if das_c.shape != (num_p,):
+        raise ValueError(f"das shape {das_c.shape} != ({num_p},)")
+    if num_p > 0 and int(das_c.max()) > tp.DAS_MAX_CHARGE:
+        raise ValueError(f"das max={int(das_c.max())} exceeds {tp.DAS_MAX_CHARGE}")
+    num_slots = num_p * tp.NUM_PIECES
+    cand_off = np.empty(num_slots + 1, dtype=np.int32)
+    plan_off = np.empty(num_slots + 1, dtype=np.int32)
+    if num_p == 0:
+        cand_off[0] = 0
+        plan_off[0] = 0
+        return Rt18ExpandResult(
+            cand_offsets=cand_off,
+            rows=np.empty((0, tp.BOARD_ROWS), dtype=np.uint16),
+            piece=np.empty(0, dtype=np.uint8),
+            lines=np.empty(0, dtype=np.int32),
+            level=np.empty(0, dtype=np.int32),
+            reward=np.empty(0, dtype=np.float32),
+            terminal=np.empty(0, dtype=np.uint8),
+            hit_cap=np.empty(0, dtype=np.uint8),
+            das=np.empty(0, dtype=np.uint8),
+            dead_mask=np.empty(0, dtype=np.uint8),
+            plan_offsets=plan_off,
+            edge_offsets=np.zeros(1, dtype=np.int32),
+            edge_cands=np.empty(0, dtype=np.uint16),
+        )
+
+    rows_c = np.ascontiguousarray(rows, dtype=np.uint16)
+    lines_c = np.ascontiguousarray(lines, dtype=np.int32)
+    level_c = np.ascontiguousarray(level, dtype=np.int32)
+    totals = np.zeros(2, dtype=np.int32)
+
+    ws = _RT18_EXPAND_WS
+    max_cands = max(ws.cap_cands, 1024, num_slots * 192)
+    max_plans = max(ws.cap_plans, 1024, num_slots * 128)
+    max_edges = max(ws.cap_edges, 4096, num_slots * 2560)
+    for _attempt in range(5):
+        ws.ensure(max_cands, max_plans, max_edges)
+        n_cands = int(
+            lib.tr_expand_boards_all7_rt18(
+                num_p,
+                rows_c.ctypes.data_as(ctypes.POINTER(ctypes.c_uint16)),
+                lines_c.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+                level_c.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+                das_c.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
+                int(max_lines),
+                int(start_level),
+                1 if fixed_level else 0,
+                int(base_lines),
+                0 if stationary else 1,
+                int(ws.cap_cands),
+                int(ws.cap_plans),
+                int(ws.cap_edges),
+                cand_off.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+                ws.rows.ctypes.data_as(ctypes.POINTER(ctypes.c_uint16)),
+                ws.piece.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
+                ws.lines.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+                ws.level.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+                ws.reward.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+                ws.term.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
+                ws.hit.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
+                ws.das.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
+                ws.dmask.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
+                plan_off.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+                ws.edge_off.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+                ws.edge_cands.ctypes.data_as(ctypes.POINTER(ctypes.c_uint16)),
+                totals.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+            )
+        )
+        if n_cands == -2:
+            max_cands = ws.cap_cands * 2
+            max_plans = ws.cap_plans * 2
+            max_edges = ws.cap_edges * 2
+            continue
+        if n_cands < 0:
+            raise RuntimeError(
+                f"tr_expand_boards_all7_rt18 failed (rc={n_cands}, num_p={num_p}, "
+                f"base_lines={base_lines}, stationary={stationary})"
+            )
+        n_plans = int(totals[0])
+        n_edges = int(totals[1])
+        return Rt18ExpandResult(
+            cand_offsets=cand_off,
+            rows=ws.rows[:n_cands],
+            piece=ws.piece[:n_cands],
+            lines=ws.lines[:n_cands],
+            level=ws.level[:n_cands],
+            reward=ws.reward[:n_cands],
+            terminal=ws.term[:n_cands],
+            hit_cap=ws.hit[:n_cands],
+            das=ws.das[:n_cands],
+            dead_mask=ws.dmask[:n_cands],
+            plan_offsets=plan_off,
+            edge_offsets=ws.edge_off[: n_plans + 1],
+            edge_cands=ws.edge_cands[:n_edges],
+        )
+    raise RuntimeError(f"tr_expand_boards_all7_rt18 overflowed after retries (num_p={num_p})")
+
+
+def dedup_boards_das_np(
+    lib: ctypes.CDLL,
+    rows: np.ndarray,
+    lines: np.ndarray,
+    level: np.ndarray,
+    das: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Deduplicates `(rows, lines, level, das)` via C++ `tr_dedup_boards_das`."""
+    bind_deep_search_lib(lib)
+    if lines.ndim != 1:
+        raise ValueError(f"dedup_boards_das_np lines must be 1D, got shape {lines.shape}")
+    n = int(lines.shape[0])
+    if rows.ndim != 2 or rows.shape != (n, tp.BOARD_ROWS):
+        raise ValueError(f"dedup_boards_das_np rows shape {rows.shape} != ({n}, {tp.BOARD_ROWS})")
+    if level.shape != (n,):
+        raise ValueError(f"dedup_boards_das_np level shape {level.shape} != ({n},)")
+    d_c = tp.checked_int_array(das, np.uint8, "dedup_boards_das_np.das")
+    if d_c.shape != (n,):
+        raise ValueError(f"dedup_boards_das_np das shape {d_c.shape} != ({n},)")
+    if n == 0:
+        return np.empty(0, dtype=np.int32), np.empty(0, dtype=np.int32)
+    if int(d_c.max()) > tp.DAS_MAX_CHARGE:
+        raise ValueError(f"dedup_boards_das_np das max={int(d_c.max())} exceeds {tp.DAS_MAX_CHARGE}")
+    r_c = np.ascontiguousarray(rows, dtype=np.uint16)
+    l_c = np.ascontiguousarray(lines, dtype=np.int32)
+    lv_c = np.ascontiguousarray(level, dtype=np.int32)
+    uniq_idx = np.empty(n, dtype=np.int32)
+    inv_map = np.empty(n, dtype=np.int32)
+    n_u = int(
+        lib.tr_dedup_boards_das(
+            n,
+            r_c.ctypes.data_as(ctypes.POINTER(ctypes.c_uint16)),
+            l_c.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+            lv_c.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+            d_c.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
+            uniq_idx.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+            inv_map.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+        )
+    )
+    if n_u < 0:
+        raise RuntimeError(f"tr_dedup_boards_das failed (n={n})")
+    return uniq_idx[:n_u], inv_map
+
+
+def _expand_and_eval_2ply_v7_rt18(
+    lib: ctypes.CDLL,
+    model: Any,
+    fe: tp.BoardFeatureExtractor,
+    par_rows: np.ndarray,
+    par_lines: np.ndarray,
+    par_level: np.ndarray,
+    par_das: np.ndarray,
+    *,
+    ply2_mode: str,
+    max_lines: int,
+    start_level: int,
+    fixed_level: bool,
+    score_unit: float,
+    device: torch.device,
+    max_batch: int,
+    use_bf16: bool,
+    dedup: bool,
+    max_parents_chunk: int,
+    stats: SearchStats | None,
+    base_lines: int,
+    seam_eval: tp.SeamPayoutEvaluator | None,
+    rem_horizon: int | None,
+    stationary: bool,
+    clip_v_max: float = 0.0,
+) -> np.ndarray:
+    """Computes exact (num_parents, 7) ply-2 continuation values for `das_qt_rt18` parents.
+
+    Deduplicates identical `(rows, lines, level, das)` parents before ply-2 expansion, then runs
+    either `ply2_mode='rt18'` (exact RT-18 plans on ply 2) or `ply2_mode='nnb'` (fast NNB `das_qt`
+    placement of `p_1` on ply 2).
+    """
+    n_par = int(par_lines.shape[0])
+    if n_par == 0:
+        return np.empty((0, tp.NUM_PIECES), dtype=np.float32)
+    if ply2_mode not in ("rt18", "nnb"):
+        raise ValueError(f"ply2_mode must be 'rt18' or 'nnb', got {ply2_mode!r}")
+
+    if dedup and n_par > 1:
+        uniq_p, inv_p = dedup_boards_das_np(lib, par_rows, par_lines, par_level, par_das)
+        u_rows = par_rows[uniq_p]
+        u_lines = par_lines[uniq_p]
+        u_level = par_level[uniq_p]
+        u_das = par_das[uniq_p]
+    else:
+        inv_p = None
+        u_rows, u_lines, u_level, u_das = par_rows, par_lines, par_level, par_das
+
+    n_u = int(u_lines.shape[0])
+    v7_u = np.zeros((n_u, tp.NUM_PIECES), dtype=np.float32)
+    eff_chunk = max(1, int(max_parents_chunk))
+    if ply2_mode == "rt18":
+        # Cap RT-18 expansion chunks so CSR buffers stay compact on 16 GB MPS hosts.
+        eff_chunk = min(eff_chunk, 128)
+    slot_piece_pattern = np.arange(tp.NUM_PIECES, dtype=np.uint8)
+
+    for cs in range(0, n_u, eff_chunk):
+        ce = min(n_u, cs + eff_chunk)
+        cn = ce - cs
+        if ply2_mode == "nnb":
+            slot_off, r2, p2, l2, lv2, rw2, t2, hc2, d2 = _expand_boards_all7_das_np(
+                lib,
+                u_rows[cs:ce],
+                u_lines[cs:ce],
+                u_level[cs:ce],
+                u_das[cs:ce],
+                max_lines=max_lines,
+                start_level=start_level,
+                fixed_level=fixed_level,
+                base_lines=base_lines,
+                input_speed="das_qt",
+                stationary=stationary,
+            )
+            q_child = eval_candidates_q_dedup(
+                lib, model, fe,
+                r2, p2, l2, lv2, rw2, t2, hc2,
+                max_lines=max_lines, score_unit=score_unit, device=device, max_batch=max_batch,
+                use_bf16=use_bf16, value_mode="next_piece", dedup=dedup, stats=stats, ply_idx=1,
+                seam_eval=seam_eval, rem_horizon=rem_horizon, stationary=stationary, das=d2,
+            )
+            n_slots = cn * tp.NUM_PIECES
+            starts = slot_off[:n_slots]
+            ends = slot_off[1 : n_slots + 1]
+            non_empty = np.flatnonzero(ends > starts)
+            v7_c = np.zeros((cn, tp.NUM_PIECES), dtype=np.float32)
+            if non_empty.size > 0 and q_child.size > 0:
+                last_end = int(ends[non_empty[-1]])
+                seg_max = np.maximum.reduceat(q_child[:last_end], starts[non_empty])
+                seg_max = np.maximum(seg_max, np.float32(0.0))
+                if clip_v_max > 0.0:
+                    seg_max = np.minimum(seg_max, np.float32(clip_v_max))
+                v7_c.reshape(-1)[non_empty] = seg_max.astype(np.float32, copy=False)
+            v7_u[cs:ce] = v7_c
+        else:
+            exp2 = _expand_boards_all7_rt18_np(
+                lib,
+                u_rows[cs:ce],
+                u_lines[cs:ce],
+                u_level[cs:ce],
+                u_das[cs:ce],
+                max_lines=max_lines,
+                start_level=start_level,
+                fixed_level=fixed_level,
+                base_lines=base_lines,
+                stationary=stationary,
+            )
+            tot2 = int(exp2.rows.shape[0])
+            v_all7_2 = np.zeros((tot2, tp.NUM_PIECES), dtype=np.float32)
+            nt2 = np.flatnonzero(exp2.terminal == 0)
+            if nt2.size > 0:
+                all_nt2 = int(nt2.size) == tot2
+                v_nt2, n_u2 = tp.infer_all7_values_dedup(
+                    lib,
+                    model,
+                    fe,
+                    exp2.rows if all_nt2 else exp2.rows[nt2],
+                    exp2.lines if all_nt2 else exp2.lines[nt2],
+                    exp2.level if all_nt2 else exp2.level[nt2],
+                    0 if stationary else max_lines,
+                    device,
+                    max_batch,
+                    use_bf16,
+                    rem_horizon=0 if stationary else rem_horizon,
+                    stationary=stationary,
+                    das_u8=exp2.das if all_nt2 else exp2.das[nt2],
+                    dedup=dedup,
+                )
+                if stats is not None:
+                    stats.record(1, int(nt2.size), n_u2)
+                # Match eval_candidates_q_dedup non-negative continuation clamp for monolithic HL-Gauss models.
+                if all_nt2:
+                    v_all7_2 = np.maximum(v_nt2, np.float32(0.0))
+                else:
+                    v_all7_2[nt2] = np.maximum(v_nt2, np.float32(0.0))
+            if seam_eval is not None:
+                cap2 = np.flatnonzero(exp2.hit_cap == 1)
+                if cap2.size > 0:
+                    s_vals = seam_eval.eval_handoffs(
+                        exp2.rows[cap2], exp2.piece[cap2], exp2.lines[cap2],
+                        max_lines, score_unit, das_u8=exp2.das[cap2],
+                    )
+                    v_all7_2[cap2, :] = s_vals[:, None]
+            n_slots = cn * tp.NUM_PIECES
+            slot_pieces = np.tile(slot_piece_pattern, cn)
+            out_slot_v = np.empty(n_slots, dtype=np.float32)
+            v_all7_2_c = np.ascontiguousarray(v_all7_2, dtype=np.float32)
+            rc = int(
+                lib.tr_reduce_rt18_slots(
+                    n_slots,
+                    slot_pieces.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
+                    ctypes.c_float(float(score_unit)),
+                    ctypes.c_float(float(clip_v_max)),
+                    tot2,
+                    exp2.cand_offsets.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+                    exp2.reward.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+                    exp2.terminal.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
+                    exp2.hit_cap.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
+                    exp2.dead_mask.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
+                    v_all7_2_c.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+                    int(exp2.plan_offsets[-1]),
+                    exp2.plan_offsets.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+                    int(exp2.edge_offsets[-1]),
+                    exp2.edge_offsets.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+                    exp2.edge_cands.ctypes.data_as(ctypes.POINTER(ctypes.c_uint16)),
+                    out_slot_v.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+                )
+            )
+            if rc != 0:
+                raise RuntimeError(f"tr_reduce_rt18_slots failed (rc={rc}, n_slots={n_slots}, tot2={tot2})")
+            v7_u[cs:ce] = out_slot_v.reshape(cn, tp.NUM_PIECES)
+
+    return v7_u[inv_p] if inv_p is not None else v7_u
+
+
+def compute_rt18_deep_plan_q_values(
+    lib: ctypes.CDLL,
+    env: tp.CppBatchEnv,
+    total: int,
+    model: Any,
+    fe: tp.BoardFeatureExtractor,
+    cfg: DeepSearchConfig,
+    *,
+    max_lines: int,
+    start_level: int,
+    fixed_level: bool,
+    score_unit: float,
+    device: torch.device,
+    max_batch: int,
+    use_bf16: bool,
+    stats: SearchStats | None = None,
+    base_lines: int | None = None,
+    seam_eval: tp.SeamPayoutEvaluator | None = None,
+    rem_horizon: int | None = None,
+    stationary: bool | None = None,
+    clip_v_max: float = 0.0,
+    details_out: dict[str, Any] | None = None,
+    active_games_mask: np.ndarray | None = None,
+) -> int:
+    """Computes 1-ply or exact 2-ply pre-RT plan Q-values for `das_qt_rt18` into `env.plan_q`.
+
+    When `cfg.depth == 2`:
+      - `cfg.k1 <= 0`: expands ALL non-terminal ply-1 locks (exact unpruned 2-ply).
+      - `cfg.k1 > 0`: ranks ply-1 locks by min-regret across all 7 next pieces
+        `max_p (Q_1ply(c, p) - best_Q_1ply(g, p))` so piece-specialist locks (`c_S`, `c_Z`) survive,
+        and unions in the 7 optimal edges of the 1-ply top plan so at least one full pre-RT plan is
+        always finite across all 7 pieces. Pruned non-terminal locks are masked out via
+        `cand_valid_mask` (plans without valid edges receive `-1e9`).
+    """
+    bind_deep_search_lib(lib)
+    cfg.validate()
+    if not env.is_rt18:
+        raise ValueError("compute_rt18_deep_plan_q_values requires input_speed='das_qt_rt18'")
+    if cfg.depth not in (1, 2):
+        raise ValueError(f"das_qt_rt18 deep search supports depth 1 or 2, got depth={cfg.depth}")
+    eff_base_lines = int(env.base_lines) if base_lines is None else int(base_lines)
+    if eff_base_lines != int(env.base_lines):
+        raise ValueError(
+            f"compute_rt18_deep_plan_q_values base_lines={eff_base_lines} != env.base_lines={env.base_lines}"
+        )
+    eff_stationary = bool(env.stationary) if stationary is None else bool(stationary)
+    if eff_stationary != bool(env.stationary):
+        raise ValueError(
+            f"compute_rt18_deep_plan_q_values stationary={eff_stationary} != env.stationary={env.stationary}"
+        )
+    if not tp.model_accepts_das_input(model):
+        raise ValueError(
+            f"compute_rt18_deep_plan_q_values requires DAS-accepting model, got {tp.describe_model_das_mode(model)}"
+        )
+    if seam_eval is not None:
+        if not seam_eval.is_compatible_input_speed(env.input_speed) or seam_eval.use_das_globals != env.use_das:
+            raise ValueError(
+                f"compute_rt18_deep_plan_q_values seam mismatch: env=({env.input_speed}, das={env.use_das}) "
+                f"vs seam=({seam_eval.input_speed}, das={seam_eval.use_das_globals})"
+            )
+    if total == 0:
+        return 0
+
+    counts = env.offsets[1:] - env.offsets[:-1]
+    if active_games_mask is not None:
+        am = np.asarray(active_games_mask, dtype=bool)
+        if am.shape != (env.num_games,):
+            raise ValueError(f"active_games_mask shape {am.shape} != ({env.num_games},)")
+        act_games = np.flatnonzero(am & (counts >= 1))
+        multi_games = np.flatnonzero(am & (counts >= 2))
+        cand_active_mask = np.repeat(am, counts)
+    else:
+        act_games = np.flatnonzero(counts >= 1)
+        multi_games = np.flatnonzero(counts >= 2)
+        cand_active_mask = None
+    if stats is not None:
+        stats.moves_total += int(multi_games.size)
+
+    term1 = env.terminal[:total]
+    hit1 = env.hit_line_cap[:total]
+    r1_teq = env.reward[:total] * np.float32(1.0 / score_unit)
+    seam_payout_all = np.zeros(total, dtype=np.float32)
+    cap1 = np.empty(0, dtype=np.int64)
+    if seam_eval is not None:
+        cap1_m = hit1 == 1
+        if cand_active_mask is not None:
+            cap1_m = cap1_m & cand_active_mask
+        cap1 = np.flatnonzero(cap1_m)
+        if cap1.size > 0:
+            seam_payout_all[cap1] = seam_eval.eval_handoffs(
+                env.rows[cap1], env.piece[cap1], env.lines[cap1],
+                max_lines, score_unit, das_u8=env.das[cap1],
+            )
+
+    def _fill_seam(v_arr: np.ndarray) -> None:
+        if seam_eval is not None and cap1.size > 0:
+            v_arr[cap1, :] = seam_payout_all[cap1, None]
+
+    def _eval_ply1_v7() -> np.ndarray:
+        v1 = np.zeros((total, tp.NUM_PIECES), dtype=np.float32)
+        nt1_m = term1 == 0
+        if cand_active_mask is not None:
+            nt1_m = nt1_m & cand_active_mask
+        nt1 = np.flatnonzero(nt1_m)
+        if nt1.size > 0:
+            v1_nt, n_u1 = tp.infer_all7_values_dedup(
+                lib, model, fe,
+                env.rows[nt1], env.lines[nt1], env.level[nt1],
+                0 if eff_stationary else max_lines, device, max_batch, use_bf16,
+                rem_horizon=0 if eff_stationary else rem_horizon, stationary=eff_stationary,
+                das_u8=env.das[nt1], dedup=cfg.dedup,
+            )
+            if stats is not None:
+                stats.record(0, int(nt1.size), n_u1)
+            v1[nt1] = _zero_spawn_dead_v7(env.rows[nt1], np.maximum(v1_nt, np.float32(0.0)))
+        _fill_seam(v1)
+        return v1
+
+    if cfg.depth == 1 or (multi_games.size == 0 and details_out is None):
+        v1 = _eval_ply1_v7()
+        total_plans = env.score_rt_plans(v1, score_unit, use_train_reward=False)
+        if details_out is not None:
+            details_out.clear()
+            details_out["v7_1ply"] = v1
+            details_out["v7_2ply"] = v1
+            details_out["seam_payout"] = seam_payout_all
+            details_out["kept_cands"] = [
+                (int(g), np.arange(int(env.offsets[g]), int(env.offsets[g + 1]), dtype=np.int32))
+                for g in act_games
+            ]
+        return total_plans
+
+    if stats is not None:
+        stats.deep_moves_triggered += int(multi_games.size)
+
+    def _eval_2ply(idx_arr: np.ndarray) -> np.ndarray:
+        return _expand_and_eval_2ply_v7_rt18(
+            lib, model, fe,
+            env.rows[idx_arr], env.lines[idx_arr], env.level[idx_arr], env.das[idx_arr],
+            ply2_mode=cfg.ply2_mode,
+            max_lines=max_lines, start_level=start_level, fixed_level=fixed_level,
+            score_unit=score_unit, device=device, max_batch=max_batch, use_bf16=use_bf16,
+            dedup=cfg.dedup, max_parents_chunk=cfg.max_parents_chunk, stats=stats,
+            base_lines=eff_base_lines, seam_eval=seam_eval, rem_horizon=rem_horizon,
+            stationary=eff_stationary, clip_v_max=clip_v_max,
+        )
+
+    v1_for_details: np.ndarray | None = None
+    kept_cands_per_game: list[tuple[int, np.ndarray]] = []
+    if cfg.k1 <= 0:
+        # Full unpruned 2-ply: expand every non-terminal ply-1 candidate across all 7 next pieces.
+        if details_out is not None:
+            v1_for_details = _eval_ply1_v7()
+        nt_m = term1 == 0
+        if cand_active_mask is not None:
+            nt_m = nt_m & cand_active_mask
+        nt_idx = np.flatnonzero(nt_m)
+        v7_2 = np.zeros((total, tp.NUM_PIECES), dtype=np.float32)
+        if nt_idx.size > 0:
+            v7_2[nt_idx] = _eval_2ply(nt_idx)
+        _fill_seam(v7_2)
+        for g in act_games:
+            kept_cands_per_game.append(
+                (int(g), np.arange(int(env.offsets[g]), int(env.offsets[g + 1]), dtype=np.int32))
+            )
+        total_plans = env.score_rt_plans(v7_2, score_unit, use_train_reward=False)
+    else:
+        # Pruned 2-ply: 1-ply screening + min-regret per-piece lock selection + top-1 plan edge union.
+        v1 = _eval_ply1_v7()
+        v1_for_details = v1
+        env.score_rt_plans(v1, score_unit, use_train_reward=False)
+        assert env.plan_offsets is not None and env.plan_q is not None
+        best_p1 = np.zeros(env.num_games, dtype=np.int32)
+        for g in act_games:
+            gi = int(g)
+            p0, p1 = int(env.plan_offsets[gi]), int(env.plan_offsets[gi + 1])
+            if p1 > p0:
+                best_p1[gi] = int(np.argmax(env.plan_q[p0:p1]))
+        top_plan_cands = env.get_rt_plan_best_cands(best_p1)
+
+        # Mark inactive games' candidates valid (unused by caller) and active games' kept candidates valid.
+        cand_valid_mask = np.ones(total, dtype=np.uint8)
+        nt_keep_list: list[np.ndarray] = []
+        for g in act_games:
+            gi = int(g)
+            st, en = int(env.offsets[gi]), int(env.offsets[gi + 1])
+            cnt = en - st
+            if cnt <= cfg.k1:
+                cands = np.arange(st, en, dtype=np.int32)
+            else:
+                q1_c = r1_teq[st:en, None] + v1[st:en]  # (cnt, 7) with spawn-dead entries already zeroed
+                best_per_p = q1_c.max(axis=0, keepdims=True)
+                score_keep = (q1_c - best_per_p).max(axis=1)  # min-regret across all 7 pieces
+                rel = np.argpartition(score_keep, -cfg.k1)[-cfg.k1:]
+                keep_mask = np.zeros(cnt, dtype=bool)
+                keep_mask[rel] = True
+                # Always keep every optimal edge of the 1-ply best plan + all terminal locks (0 ply-2 cost).
+                for np_i in range(tp.NUM_PIECES):
+                    lc = int(top_plan_cands[gi, np_i])
+                    if 0 <= lc < cnt:
+                        keep_mask[lc] = True
+                keep_mask |= term1[st:en] == 1
+                cands = (st + np.flatnonzero(keep_mask)).astype(np.int32)
+                cand_valid_mask[st:en] = keep_mask.astype(np.uint8)
+            kept_cands_per_game.append((gi, cands))
+            nt_sub = cands[term1[cands] == 0]
+            if nt_sub.size > 0:
+                nt_keep_list.append(nt_sub)
+
+        nt_keep = np.concatenate(nt_keep_list, axis=0) if nt_keep_list else np.empty(0, dtype=np.int32)
+        v7_2 = np.zeros((total, tp.NUM_PIECES), dtype=np.float32)
+        if nt_keep.size > 0:
+            v7_2[nt_keep] = _eval_2ply(nt_keep)
+        _fill_seam(v7_2)
+        total_plans = env.score_rt_plans(
+            v7_2, score_unit, use_train_reward=False, cand_valid_mask=cand_valid_mask
+        )
+
+    if details_out is not None:
+        details_out.clear()
+        details_out["v7_1ply"] = v1_for_details
+        details_out["v7_2ply"] = v7_2
+        details_out["seam_payout"] = seam_payout_all
+        details_out["kept_cands"] = kept_cands_per_game
+    return total_plans
+
+
 def _expand_boards_all7_das_np(
     lib: ctypes.CDLL,
     rows: np.ndarray,
@@ -513,51 +1198,15 @@ def eval_candidates_q_dedup(
         v_max_f = np.float32(model.head.v_max)
 
         if dedup and raw_n > 1:
-            uniq_idx = np.empty(raw_n, dtype=np.int32)
-            inv_map = np.empty(raw_n, dtype=np.int32)
-            if nt_das is not None:
-                n_u = int(
-                    lib.tr_dedup_boards_das(
-                        raw_n,
-                        nt_rows.ctypes.data_as(ctypes.POINTER(ctypes.c_uint16)),
-                        nt_lines.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
-                        nt_level.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
-                        nt_das.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
-                        uniq_idx.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
-                        inv_map.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
-                    )
-                )
-            else:
-                n_u = int(
-                    lib.tr_dedup_boards(
-                        raw_n,
-                        nt_rows.ctypes.data_as(ctypes.POINTER(ctypes.c_uint16)),
-                        nt_lines.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
-                        nt_level.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
-                        uniq_idx.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
-                        inv_map.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
-                    )
-                )
-            if n_u <= 0:
-                dedup_fn = "tr_dedup_boards_das" if nt_das is not None else "tr_dedup_boards"
-                raise RuntimeError(f"{dedup_fn} failed (raw_n={raw_n}, rc={n_u})")
-            if n_u == raw_n:
-                u_rows, u_lines, u_level, u_das = nt_rows, nt_lines, nt_level, nt_das
-            else:
-                u_sel = uniq_idx[:n_u]
-                u_rows, u_lines, u_level = nt_rows[u_sel], nt_lines[u_sel], nt_level[u_sel]
-                u_das = nt_das[u_sel] if nt_das is not None else None
-            all7_u = tp.infer_all7_values(
-                model, fe, u_rows, u_lines, u_level, max_lines, device, max_batch, use_bf16,
-                rem_horizon=rem_horizon, stationary=stationary, das_u8=u_das,
+            all7, uniq_n = tp.infer_all7_values_dedup(
+                lib, model, fe, nt_rows, nt_lines, nt_level, max_lines, device, max_batch, use_bf16,
+                rem_horizon=rem_horizon, stationary=stationary, das_u8=nt_das, dedup=True,
             )
-            all7_u = np.clip(all7_u, np.float32(0.0), v_max_f)
+            np.clip(all7, np.float32(0.0), v_max_f, out=all7)
             if value_mode == "next_piece":
-                v_exp_u = np.einsum("uq,pq->up", all7_u, tp.NES_TRANSITION_PROB)
-                v_cont[nt] = v_exp_u[inv_map, nt_piece]
+                v_cont[nt] = (all7 * tp.NES_TRANSITION_PROB[nt_piece]).sum(axis=1, dtype=np.float32)
             else:
-                v_cont[nt] = all7_u[inv_map, nt_piece]
-            uniq_n = n_u
+                v_cont[nt] = all7[np.arange(raw_n), nt_piece]
         else:
             raw_v = tp.infer_values(
                 model, fe, nt_rows, nt_piece, nt_lines, nt_level,
@@ -647,6 +1296,8 @@ def eval_subtree_expectimax(
       - `(k_here, *rest)` -> expand 1 ply, score with 1-ply NN to prune each (parent, piece) slot
         to top `k_here` children, recurse on non-terminal kept children with `rest`, then reduce.
     """
+    if tp.is_rt18_input_speed(input_speed):
+        raise ValueError("eval_subtree_expectimax does not support das_qt_rt18; use compute_rt18_deep_plan_q_values()")
     use_das = input_speed == "das_qt"
     num_p = int(par_lines.shape[0])
     if use_das and par_das is None:
@@ -654,7 +1305,7 @@ def eval_subtree_expectimax(
     if (not use_das) and par_das is not None:
         raise ValueError("eval_subtree_expectimax received par_das for non-DAS input_speed")
     if seam_eval is not None:
-        if seam_eval.input_speed != input_speed or seam_eval.use_das_globals != use_das:
+        if not seam_eval.is_compatible_input_speed(input_speed) or seam_eval.use_das_globals != use_das:
             raise ValueError(
                 f"eval_subtree_expectimax seam mismatch: caller(speed={input_speed!r}, use_das={use_das}) "
                 f"vs seam(speed={seam_eval.input_speed!r}, use_das={seam_eval.use_das_globals})"
@@ -815,6 +1466,10 @@ def compute_deep_search_q_values(
         )
     if value_mode not in tp.VALID_VALUE_MODES:
         raise ValueError(f"Unsupported value_mode={value_mode!r} (expected one of {tp.VALID_VALUE_MODES})")
+    if tp.is_rt18_input_speed(eff_input_speed):
+        raise ValueError(
+            "compute_deep_search_q_values does not support das_qt_rt18; use compute_rt18_deep_plan_q_values()"
+        )
     use_das = eff_input_speed == "das_qt"
     if tp.model_accepts_das_input(model) != use_das:
         raise ValueError(
@@ -822,7 +1477,7 @@ def compute_deep_search_q_values(
             f"vs {tp.describe_model_das_mode(model)}"
         )
     if seam_eval is not None:
-        if seam_eval.input_speed != eff_input_speed or seam_eval.use_das_globals != use_das:
+        if not seam_eval.is_compatible_input_speed(eff_input_speed) or seam_eval.use_das_globals != use_das:
             raise ValueError(
                 f"compute_deep_search_q_values seam mismatch: "
                 f"caller(speed={eff_input_speed!r}, use_das={use_das}) "
@@ -1165,17 +1820,26 @@ def run_deep_eval(
     rem_horizon: int | None = None,
     input_speed: str = "10hz",
     stationary: bool = False,
+    low_das_buf: tp.LowDasBoardBuffer | None = None,
 ) -> dict[str, Any]:
     """Runs exact paired greedy evaluation under `DeepSearchConfig`.
 
-    Optional `init_boards` is `(rows, lines, level, prev_piece)` or, in `das_qt` mode,
+    Optional `init_boards` is `(rows, lines, level, prev_piece)` or, in DAS+QT modes,
     `(rows, lines, level, prev_piece, das)` to start each game from a supplied board and DAS
     charge instead of empty board at line 0 (faithfully recording immediate spawn top-outs).
     """
     bind_deep_search_lib(lib)
+    cfg.validate()
     if input_speed not in tp.INPUT_SPEED_TO_CODE:
         raise ValueError(f"Unsupported input_speed={input_speed!r} (expected one of {tp.VALID_INPUT_SPEEDS})")
-    use_das = input_speed == "das_qt"
+    use_das = tp.is_das_input_speed(input_speed)
+    is_rt18 = tp.is_rt18_input_speed(input_speed)
+    if is_rt18 and value_mode != "next_piece":
+        raise ValueError("run_deep_eval with input_speed='das_qt_rt18' requires value_mode='next_piece'")
+    if is_rt18 and cfg.depth not in (1, 2):
+        raise ValueError(f"run_deep_eval with input_speed='das_qt_rt18' supports depth 1 or 2, got {cfg.depth}")
+    if low_das_buf is not None and not use_das:
+        raise ValueError("low_das_buf requires a DAS+QT input_speed")
     if tp.model_accepts_das_input(model) != use_das:
         raise ValueError(
             f"run_deep_eval mismatch: input_speed={input_speed!r} "
@@ -1234,18 +1898,38 @@ def run_deep_eval(
             total = env.expand()
             if total == 0:
                 break
-            q_vals = compute_deep_search_q_values(
-                lib, env, total, model, fe, cfg,
-                max_lines=max_lines, start_level=start_level, fixed_level=fixed_level,
-                score_unit=score_unit, device=device, max_batch=max_batch, use_bf16=use_bf16,
-                value_mode=value_mode, stats=stats, base_lines=base_lines,
-                seam_eval=seam_eval, rem_horizon=eff_rem_horizon,
-                input_speed=input_speed, stationary=stationary,
-            )
-            chosen, _ = env.select_boltzmann(q_vals, zero_t, 0.03, 0.40, top_k=5)
-            if seam_eval is not None:
-                act = np.flatnonzero(env.offsets[1:] > env.offsets[:-1])
+            act = np.flatnonzero(env.offsets[1:] > env.offsets[:-1])
+            if is_rt18:
+                total_plans = compute_rt18_deep_plan_q_values(
+                    lib, env, total, model, fe, cfg,
+                    max_lines=max_lines, start_level=start_level, fixed_level=fixed_level,
+                    score_unit=score_unit, device=device, max_batch=max_batch, use_bf16=use_bf16,
+                    stats=stats, base_lines=base_lines,
+                    seam_eval=seam_eval, rem_horizon=eff_rem_horizon, stationary=stationary,
+                )
+                chosen_plan, _ = env.select_boltzmann_plans(total_plans, zero_t, 0.03, 0.40, top_k=5)
+                n_done = env.step_rt(chosen_plan, auto_reset=False)
+                assert env.chosen_cand_local is not None
+                gidx = env.offsets[act] + env.chosen_cand_local[act]
+            else:
+                q_vals = compute_deep_search_q_values(
+                    lib, env, total, model, fe, cfg,
+                    max_lines=max_lines, start_level=start_level, fixed_level=fixed_level,
+                    score_unit=score_unit, device=device, max_batch=max_batch, use_bf16=use_bf16,
+                    value_mode=value_mode, stats=stats, base_lines=base_lines,
+                    seam_eval=seam_eval, rem_horizon=eff_rem_horizon,
+                    input_speed=input_speed, stationary=stationary,
+                )
+                chosen, _ = env.select_boltzmann(q_vals, zero_t, 0.03, 0.40, top_k=5)
                 gidx = env.offsets[act] + chosen[act]
+                n_done = env.step(chosen, auto_reset=False)
+            if low_das_buf is not None and gidx.size > 0:
+                nt_gidx = gidx[env.terminal[gidx] == 0]
+                if nt_gidx.size > 0:
+                    low_das_buf.add_batch(
+                        env.rows[nt_gidx], env.lines[nt_gidx], env.level[nt_gidx], env.das[nt_gidx]
+                    )
+            if seam_eval is not None and gidx.size > 0:
                 cap_hits = np.flatnonzero(env.hit_line_cap[gidx] == 1)
                 for j_i in cap_hits:
                     ci = int(gidx[j_i])
@@ -1255,7 +1939,6 @@ def run_deep_eval(
                     ho_lines.append(int(env.lines[ci]))
                     if use_das:
                         ho_das.append(int(env.das[ci]))
-            n_done = env.step(chosen, auto_reset=False)
             for i in range(n_done):
                 cs = tp.EpisodeSummary()
                 ctypes.memmove(ctypes.byref(cs), ctypes.byref(env.summaries[i]), ctypes.sizeof(tp.EpisodeSummary))

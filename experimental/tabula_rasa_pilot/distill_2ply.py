@@ -194,7 +194,7 @@ def evaluate_validation(
         raise KeyError("Seam-enabled validation missing required 'd_seam_payout' array")
     use_das_env = tp.is_das_input_speed(input_speed)
     if (use_das_env or full_das_only) and "b_das" not in data:
-        raise KeyError("das_qt validation missing required 'b_das' array")
+        raise KeyError("DAS+QT validation missing required 'b_das' array")
     use_das_in = use_das_env if pass_das is None else bool(pass_das)
     if use_das_in and "b_das" not in data:
         raise KeyError("Validation with pass_das=True missing required 'b_das' array")
@@ -267,16 +267,27 @@ def evaluate_validation(
             loc = g2l[st:en]
             if np.any(loc < 0):
                 raise RuntimeError(f"Val decision {di} references non-val board")
-            if b_das_all is not None and bool(np.any(b_das_all[st:en] < tp.DAS_FULL_THRESHOLD)):
-                continue
+            if b_das_all is not None:
+                full_m = b_das_all[st:en] >= tp.DAS_FULL_THRESHOLD
+                if int(full_m.sum()) < 2:
+                    continue
+                loc = loc[full_m]
+                imm_s = d_imm[st:en][full_m]
+                term_s = d_term[st:en][full_m]
+                hit_s = d_hit[st:en][full_m]
+                seam_s = d_seam[st:en][full_m] if d_seam is not None else np.float32(0.0)
+                q_true = d_q2[st:en][full_m]
+                cnt = int(loc.size)
+            else:
+                imm_s = d_imm[st:en]
+                term_s = d_term[st:en]
+                hit_s = d_hit[st:en]
+                seam_s = d_seam[st:en] if d_seam is not None else np.float32(0.0)
+                q_true = d_q2[st:en]
             probs = tp.NES_TRANSITION_PROB[int(d_prev[di])]
             v_exp = v7_pred_clip[loc] @ probs
-            term_s = d_term[st:en]
-            hit_s = d_hit[st:en]
-            seam_s = d_seam[st:en] if d_seam is not None else np.float32(0.0)
             dead_tie = np.where((term_s > 0) & (hit_s == 0), np.float32(tp.DEAD_SPAWN_TIEBREAK), np.float32(0.0))
-            q_pred = d_imm[st:en] + np.where(term_s > 0, 0.0, v_exp) + seam_s + dead_tie
-            q_true = d_q2[st:en]
+            q_pred = imm_s + np.where(term_s > 0, 0.0, v_exp) + seam_s + dead_tie
 
             b_t = int(np.argmax(q_true))
             # Permutation-invariant tie-averaging prevents index-0 bias on sorted candidates
@@ -302,7 +313,7 @@ def evaluate_validation(
         reg_np = np.asarray(regrets, dtype=np.float64) if regrets else np.zeros(1)
         if full_das_only and val_d_idx.size > 0 and n_dec == 0:
             raise ValueError(
-                "No validation decisions have all candidates at das >= 15 for full_das_only=True"
+                "No validation decisions have >= 2 candidates at das >= 15 for full_das_only=True"
             )
         return {
             "val_v7_mae": round(v7_mae, 5),
@@ -522,13 +533,15 @@ def validate_harvest_meta(
     if t_tw is not None and int(t_tw) >= 0 and args.target_well >= 0 and int(t_tw) != args.target_well:
         raise ValueError(f"Harvest teacher_target_well={t_tw} != --target-well={args.target_well}")
     h_k1 = meta.get("k1")
-    if args.diff_weight > 0.0 and h_k1 is not None and int(h_k1) > args.k_pad:
-        raise ValueError(f"Harvest k1={h_k1} > --k-pad={args.k_pad}; increase --k-pad")
     h_max_cands = meta.get("max_cands_per_decision")
-    if args.diff_weight > 0.0 and h_max_cands is not None and int(h_max_cands) > args.k_pad:
-        raise ValueError(
-            f"Harvest max_cands_per_decision={h_max_cands} > --k-pad={args.k_pad}; increase --k-pad"
-        )
+    if args.diff_weight > 0.0:
+        if h_max_cands is not None:
+            if int(h_max_cands) > args.k_pad:
+                raise ValueError(
+                    f"Harvest max_cands_per_decision={h_max_cands} > --k-pad={args.k_pad}; increase --k-pad"
+                )
+        elif h_k1 is not None and int(h_k1) > args.k_pad:
+            raise ValueError(f"Harvest k1={h_k1} > --k-pad={args.k_pad}; increase --k-pad")
     if args.eval_games > 0:
         seed_shards = meta.get("seed_shards")
         shards_to_check = (
@@ -659,7 +672,7 @@ def evaluate_anchor_validation(
         return {}
     use_das_in = tp.is_das_input_speed(input_speed) if pass_das is None else bool(pass_das)
     if use_das_in and "b_das" not in anc_data:
-        raise KeyError("das_qt anchor validation missing required 'b_das' array")
+        raise KeyError("DAS+QT anchor validation missing required 'b_das' array")
     was_training = model.training
     model.eval()
     v_max = float(model.head.v_max)
@@ -823,22 +836,24 @@ def validate_distill_args(args: argparse.Namespace) -> None:
         raise ValueError(f"--target-well must be in [-1, 9], got {args.target_well}")
     is_stat = bool(getattr(args, "stationary", False))
     inp_spd = str(getattr(args, "input_speed", "10hz"))
-    if inp_spd not in ("10hz", "das_qt"):
-        raise ValueError(f"--input-speed must be '10hz' or 'das_qt', got {inp_spd!r}")
+    if inp_spd not in ("10hz", "das_qt", "das_qt_rt18"):
+        raise ValueError(f"--input-speed must be '10hz', 'das_qt', or 'das_qt_rt18', got {inp_spd!r}")
     das_enc_arg = str(getattr(args, "das_encoding", "scalar1"))
     dd_raw = str(getattr(args, "delta_das_ckpt", "") or "").strip()
     if das_enc_arg == "none":
         if not tp.is_das_input_speed(inp_spd):
             raise ValueError(
-                "--das-encoding none is only valid with --input-speed das_qt "
+                "--das-encoding none is only valid with --input-speed das_qt or das_qt_rt18 "
                 "(non-DAS regimes already use global_dim=6)"
             )
         if args.eval_games > 0 and not dd_raw:
-            raise ValueError("--das-encoding none on --input-speed das_qt with --eval-games > 0 requires --delta-das-ckpt")
+            raise ValueError(
+                "--das-encoding none on --input-speed das_qt/das_qt_rt18 with --eval-games > 0 requires --delta-das-ckpt"
+            )
         if dd_raw and not Path(dd_raw).expanduser().is_file():
             raise FileNotFoundError(f"--delta-das-ckpt not found: {dd_raw}")
     elif dd_raw:
-        raise ValueError("--delta-das-ckpt requires --das-encoding none on --input-speed das_qt")
+        raise ValueError("--delta-das-ckpt requires --das-encoding none on --input-speed das_qt or das_qt_rt18")
     seam_ckpt = str(getattr(args, "seam_ckpt", "")).strip()
     if is_stat:
         if not bool(args.fixed_level) or int(getattr(args, "base_lines", 0)) != 0:
@@ -896,7 +911,7 @@ def train_distill(
     seam_max_teq = seam_eval.seam_max_teq_in_units(score_unit) if seam_eval is not None else 0.0
     seam_ckpt_str = str(seam_eval.ckpt_path) if seam_eval is not None else ""
     if use_das and "b_das" not in data:
-        raise KeyError("das_qt distill requires 'b_das' in harvest npz")
+        raise KeyError("DAS+QT distill requires 'b_das' in harvest npz")
     if has_seam:
         seam_eval.validate_caller_regime(
             args.start_level,
@@ -947,7 +962,7 @@ def train_distill(
         anc_level = anchor_data["b_level"].astype(np.int32, copy=False)
         if use_das:
             if "b_das" not in anchor_data:
-                raise KeyError("das_qt anchor distill requires 'b_das' in anchor npz")
+                raise KeyError("DAS+QT anchor distill requires 'b_das' in anchor npz")
             anc_das = anchor_data["b_das"].astype(np.uint8, copy=False)
         else:
             anc_das = None
@@ -1043,7 +1058,7 @@ def train_distill(
             dd_ck,
         )
     elif is_das_free_base and args.eval_games > 0:
-        raise ValueError("--das-encoding none on das_qt with --eval-games > 0 requires --delta-das-ckpt")
+        raise ValueError("--das-encoding none on das_qt/das_qt_rt18 with --eval-games > 0 requires --delta-das-ckpt")
     model = tp.build_tabula_rasa_model(
         args.model_size,
         eff_max_lines,
@@ -1613,19 +1628,19 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Authentic NES line offset (0, or 130 with --start-level 19 --no-fixed-level for 18-start L19->29)",
     )
     p.add_argument("--max-lines", type=int, required=True)
-    p.add_argument("--input-speed", type=str, default="10hz", choices=("10hz", "das_qt"))
+    p.add_argument("--input-speed", type=str, default="10hz", choices=("10hz", "das_qt", "das_qt_rt18"))
     p.add_argument(
         "--das-encoding",
         type=str,
         default="scalar1",
         choices=list(tp.VALID_DAS_ENCODINGS) + ["none"],
-        help="DAS global encoding for das_qt runs (none = DAS-free global_dim=6 V_full masking d<15; must match --init-ckpt when warm-starting)",
+        help="DAS global encoding for DAS+QT runs (none = DAS-free global_dim=6 V_full masking d<15; must match --init-ckpt when warm-starting)",
     )
     p.add_argument(
         "--delta-das-ckpt",
         type=str,
         default="",
-        help="Optional frozen DeltaDasNet checkpoint for --eval-games > 0 when --das-encoding none on das_qt",
+        help="Optional frozen DeltaDasNet checkpoint for --eval-games > 0 when --das-encoding none on DAS+QT speeds",
     )
     p.add_argument("--stationary", action="store_true", help="Uncapped stationary regime (requires --fixed-level --base-lines 0 --max-lines 0)")
     p.add_argument("--hl-v-min", type=float, default=None, help="Override HL-Gauss lower bound (e.g. stationary L29 checkpoints)")

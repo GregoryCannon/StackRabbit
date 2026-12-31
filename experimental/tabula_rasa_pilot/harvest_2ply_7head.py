@@ -38,6 +38,7 @@ import torch
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import burst_tracker as bt  # noqa: E402
 import deep_search as ds  # noqa: E402
+import delta_das as dd  # noqa: E402
 import train_pilot as tp  # noqa: E402
 
 
@@ -392,6 +393,9 @@ def harvest_2ply_7head(
     danger_height_frac: float = 0.35,
     extra_rand_prob: float = 0.0,
     include_burst_cand: bool = False,
+    ply2_mode: str = "rt18",
+    max_record_cands: int = 0,
+    low_das_buf: tp.LowDasBoardBuffer | None = None,
     stop_check: Callable[[], bool] | None = None,
     log_prefix: str = "[harvest]",
 ) -> tuple[dict[str, np.ndarray], dict[str, Any]]:
@@ -399,6 +403,10 @@ def harvest_2ply_7head(
     ds.bind_deep_search_lib(lib)
     if danger_burst_styles not in ("2style", "3style"):
         raise ValueError(f"danger_burst_styles must be '2style' or '3style', got {danger_burst_styles!r}")
+    if ply2_mode not in ("rt18", "nnb"):
+        raise ValueError(f"ply2_mode must be 'rt18' or 'nnb', got {ply2_mode!r}")
+    if int(max_record_cands) < 0 or int(max_record_cands) == 1:
+        raise ValueError(f"max_record_cands must be 0 (all) or >= 2, got {max_record_cands}")
     if not (
         math.isfinite(danger_clean_frac)
         and math.isfinite(danger_height_frac)
@@ -419,9 +427,31 @@ def harvest_2ply_7head(
         raise ValueError("start_pool_data is required when start_pool_frac > 0")
     if pf == 0.0 and start_pool_data is not None:
         raise ValueError("start_pool_data must be None when start_pool_frac == 0")
-    if input_speed not in ("10hz", "das_qt"):
-        raise ValueError(f"Unsupported input_speed={input_speed!r} (expected '10hz' or 'das_qt')")
+    if input_speed not in ("10hz", "das_qt", "das_qt_rt18"):
+        raise ValueError(f"Unsupported input_speed={input_speed!r} (expected '10hz', 'das_qt', or 'das_qt_rt18')")
     use_das = tp.is_das_input_speed(input_speed)
+    is_rt18 = tp.is_rt18_input_speed(input_speed)
+    if is_rt18 and (erp > 0.0 or bool(include_burst_cand)):
+        raise ValueError("das_qt_rt18 harvest does not support --extra-rand-prob > 0 or --include-burst-cand")
+    if low_das_buf is not None and not use_das:
+        raise ValueError("low_das_buf requires a DAS+QT input_speed")
+    rt_record_cap = (
+        int(max_record_cands)
+        if int(max_record_cands) > 0
+        else (max(int(k1), 12) if int(k1) > 0 else 16)
+    )
+    rt_cfg = (
+        ds.DeepSearchConfig(
+            name="harvest_rt18_2ply",
+            depth=2,
+            k1=k1,
+            dedup=True,
+            max_parents_chunk=max_parents_chunk,
+            ply2_mode=ply2_mode,
+        )
+        if is_rt18
+        else None
+    )
     if stationary and seam_eval is not None:
         raise ValueError("stationary=True is mutually exclusive with seam_eval")
     if seam_eval is not None:
@@ -482,7 +512,7 @@ def harvest_2ply_7head(
                 u = np.linspace(0.0, 1.0, cur_n, dtype=np.float64)
                 rng.shuffle(u)
                 taus = (danger_tau_min * (danger_tau_max / danger_tau_min) ** u).astype(np.float32)
-                if danger_burst_styles == "3style":
+                if (not is_rt18) and danger_burst_styles == "3style":
                     burst_tracker = bt.OrganicBurstTracker(
                         num_games=cur_n,
                         max_lines=max_lines if max_lines > 0 else 100,
@@ -522,7 +552,7 @@ def harvest_2ply_7head(
                 if pf > 0.0:
                     assert start_pool_data is not None
                     if use_das and len(start_pool_data) < 4:
-                        raise ValueError("das_qt harvest with start_pool_frac > 0 requires a 4-tuple start pool including 'das'")
+                        raise ValueError("DAS+QT harvest with start_pool_frac > 0 requires a 4-tuple start pool including 'das'")
                     pool_das = start_pool_data[3] if use_das else None
                     env.set_start_pool(pf, start_pool_data[0], start_pool_data[1], start_pool_data[2], pool_das=pool_das)
                     env.reset_all(b_seed, force_vanilla=False)
@@ -552,35 +582,112 @@ def harvest_2ply_7head(
                         if (is_clean or burst_tracker is not None)
                         else ((step_num >= burst_starts) & (step_num < burst_ends))
                     )
-                    q1, q2_masked, recs = compute_2ply_k5_with_7head(
-                        lib, env, total, model, fe,
-                        k1=k1, max_lines=max_lines, start_level=start_level,
-                        fixed_level=fixed_level, score_unit=score_unit,
-                        device=device, max_batch=max_batch, use_bf16=use_bf16,
-                        value_mode=value_mode, dedup=True,
-                        max_parents_chunk=max_parents_chunk, stats=stats,
-                        base_lines=base_lines,
-                        seam_eval=seam_eval, rem_horizon=eff_rem_horizon,
-                        seam_payout_out=seam_payout_buf,
-                        input_speed=input_speed,
-                        stationary=bool(stationary),
-                        in_burst=(None if (is_clean or burst_tracker is not None) else in_burst),
-                        burst_style=(None if (is_clean or burst_tracker is not None) else burst_style),
-                        include_burst_cand=(bool(include_burst_cand) and (not is_clean)),
-                        extra_rand_prob=float(extra_rand_prob),
-                        rng=rng,
-                        burst_local_out=burst_local_buf,
-                        burst_tracker=burst_tracker,
-                        step_num=step_num,
-                    )
-                    if is_clean:
-                        chosen, _ = env.select_boltzmann(q2_masked, taus, 0.03, 0.40, top_k=max(2, k1))
-                    else:
-                        chosen = _select_danger_moves(
-                            env, q1, q2_masked, taus, in_burst, k1, rng,
-                            burst_style=burst_style, prepicked_burst_local=burst_local_buf,
+                    if is_rt18:
+                        assert rt_cfg is not None
+                        rt_details: dict[str, Any] = {}
+                        total_plans = ds.compute_rt18_deep_plan_q_values(
+                            lib, env, total, model, fe, rt_cfg,
+                            max_lines=max_lines, start_level=start_level, fixed_level=fixed_level,
+                            score_unit=score_unit, device=device, max_batch=max_batch, use_bf16=use_bf16,
+                            stats=stats, base_lines=base_lines, seam_eval=seam_eval,
+                            rem_horizon=eff_rem_horizon, stationary=bool(stationary),
+                            clip_v_max=v_max, details_out=rt_details,
                         )
+                        seam_payout_buf = rt_details["seam_payout"]
+                        v7_2_all = rt_details["v7_2ply"]
+                        v7_1_all = rt_details["v7_1ply"] if rt_details["v7_1ply"] is not None else v7_2_all
+                        if is_clean:
+                            chosen_plan, _ = env.select_boltzmann_plans(
+                                total_plans, taus, 0.03, 0.40, top_k=max(2, k1 if k1 > 0 else 5)
+                            )
+                        else:
+                            chosen_plan, _ = env.select_boltzmann_plans(
+                                total_plans, taus, 0.05, 0.45, top_k=max(2, k1 if k1 > 0 else 5)
+                            )
+                            assert env.plan_offsets is not None
+                            for gi_b in np.flatnonzero(in_burst & (~slot_done)):
+                                p0, p1 = int(env.plan_offsets[gi_b]), int(env.plan_offsets[gi_b + 1])
+                                if p1 > p0:
+                                    chosen_plan[gi_b] = int(rng.integers(0, p1 - p0))
+                        n_done = env.step_rt(chosen_plan, auto_reset=False)
+                        assert env.chosen_cand_local is not None
+                        chosen = env.chosen_cand_local.copy()
+                        r1_all = env.reward[:total] * np.float32(1.0 / score_unit)
+                        term1_all = env.terminal[:total]
+                        hit1_all = env.hit_line_cap[:total]
 
+                        def _cand_expected_q(idx_arr: np.ndarray, v7_arr: np.ndarray, trans_p: np.ndarray) -> np.ndarray:
+                            v_exp = (v7_arr * trans_p[None, :]).sum(axis=1)
+                            term_q = r1_all[idx_arr] + np.where(
+                                hit1_all[idx_arr] == 1, seam_payout_buf[idx_arr], np.float32(tp.DEAD_SPAWN_TIEBREAK)
+                            )
+                            return np.where(term1_all[idx_arr] == 0, r1_all[idx_arr] + v_exp, term_q).astype(np.float32)
+
+                        recs = []
+                        q1 = np.zeros(total, dtype=np.float32)
+                        q2_masked = np.full(total, np.float32(tp.MASKED_Q_SENTINEL), dtype=np.float32)
+                        for g, cands in rt_details["kept_cands"]:
+                            if slot_done[g] or cands.size == 0:
+                                continue
+                            st_all = int(env.offsets[g])
+                            en_all = int(env.offsets[g + 1])
+                            prev_p = int(env.piece[cands[0]])
+                            trans_p = tp.NES_TRANSITION_PROB[prev_p]
+                            # Populate 1-ply Q over all game candidates for disagreement accounting (v7_1_all already spawn-masked).
+                            all_c = np.arange(st_all, en_all, dtype=np.int32)
+                            q1[all_c] = _cand_expected_q(all_c, np.clip(v7_1_all[all_c], 0.0, v_max), trans_p)
+                            v7_g = np.where(
+                                term1_all[cands, None] == 0, np.clip(v7_2_all[cands], 0.0, v_max), np.float32(0.0)
+                            )
+                            q2_g = _cand_expected_q(cands, v7_g, trans_p)
+                            q2_masked[cands] = q2_g
+                            sp_g = seam_payout_buf[cands].astype(np.float32, copy=True)
+                            order = np.argsort(-q2_g, kind="stable")
+                            cands_ord = cands[order]
+                            v7_ord = v7_g[order]
+                            sp_ord = sp_g[order]
+                            # Cap recorded candidates per decision so cap-adjacent/dead boards stay within --k-pad.
+                            if cands_ord.size > rt_record_cap:
+                                ch_ci = st_all + int(chosen[g])
+                                keep_pos = np.arange(rt_record_cap, dtype=np.int32)
+                                ch_hits = np.flatnonzero(cands_ord == ch_ci)
+                                if ch_hits.size > 0 and int(ch_hits[0]) >= rt_record_cap:
+                                    keep_pos[-1] = int(ch_hits[0])
+                                cands_ord = cands_ord[keep_pos]
+                                v7_ord = v7_ord[keep_pos]
+                                sp_ord = sp_ord[keep_pos]
+                            recs.append((g, cands_ord, v7_ord, sp_ord))
+                    else:
+                        q1, q2_masked, recs = compute_2ply_k5_with_7head(
+                            lib, env, total, model, fe,
+                            k1=k1, max_lines=max_lines, start_level=start_level,
+                            fixed_level=fixed_level, score_unit=score_unit,
+                            device=device, max_batch=max_batch, use_bf16=use_bf16,
+                            value_mode=value_mode, dedup=True,
+                            max_parents_chunk=max_parents_chunk, stats=stats,
+                            base_lines=base_lines,
+                            seam_eval=seam_eval, rem_horizon=eff_rem_horizon,
+                            seam_payout_out=seam_payout_buf,
+                            input_speed=input_speed,
+                            stationary=bool(stationary),
+                            in_burst=(None if (is_clean or burst_tracker is not None) else in_burst),
+                            burst_style=(None if (is_clean or burst_tracker is not None) else burst_style),
+                            include_burst_cand=(bool(include_burst_cand) and (not is_clean)),
+                            extra_rand_prob=float(extra_rand_prob),
+                            rng=rng,
+                            burst_local_out=burst_local_buf,
+                            burst_tracker=burst_tracker,
+                            step_num=step_num,
+                        )
+                        if is_clean:
+                            chosen, _ = env.select_boltzmann(q2_masked, taus, 0.03, 0.40, top_k=max(2, k1))
+                        else:
+                            chosen = _select_danger_moves(
+                                env, q1, q2_masked, taus, in_burst, k1, rng,
+                                burst_style=burst_style, prepicked_burst_local=burst_local_buf,
+                            )
+
+                    step_chosen_ci: list[int] = []
                     for g, cands, v7_g, sp_g in recs:
                         if slot_done[g]:
                             continue
@@ -593,11 +700,13 @@ def harvest_2ply_7head(
                             raise RuntimeError(
                                 f"Out-of-range chosen index {chosen[g]} for game {g} (cnt={en_all - st_all})"
                             )
+                        if low_das_buf is not None and int(env.terminal[chosen_ci]) == 0:
+                            step_chosen_ci.append(chosen_ci)
                         if slot_steps[g]:
                             slot_steps[g][-1]["next_piece_spawned"] = prev_p
 
-                        q1_g = q1[cands].astype(np.float32, copy=True)
-                        q2_g = q2_masked[cands].astype(np.float32, copy=True)
+                        q1_g = q1[cands].astype(np.float32, copy=False)
+                        q2_g = q2_masked[cands].astype(np.float32, copy=False)
                         best_1ply_global = st_all + int(np.argmax(q1[st_all:en_all]))
                         best_2ply_global = int(cands[0])
                         # Ignore exact q2 ties when counting 1-ply vs 2-ply disagreements
@@ -614,16 +723,16 @@ def harvest_2ply_7head(
                         ch_hit_cap = int(env.hit_line_cap[chosen_ci])
                         ch_seam = float(seam_payout_buf[chosen_ci]) if (ch_hit_cap == 1 and seam_eval is not None) else 0.0
                         slot_steps[g].append({
-                            "rows": env.rows[cands].copy(),
-                            "lines": env.lines[cands].astype(np.int16, copy=True),
-                            "level": env.level[cands].astype(np.uint8, copy=True),
+                            "rows": env.rows[cands],
+                            "lines": env.lines[cands].astype(np.int16),
+                            "level": env.level[cands].astype(np.uint8),
                             **({"das": env.das[cands]} if use_das else {}),
-                            "v7": v7_g.copy(),
-                            "seam_payout": sp_g.copy(),
+                            "v7": v7_g,
+                            "seam_payout": sp_g,
                             "is_chosen": is_ch,
-                            "imm_teq": (env.reward[cands] * np.float32(1.0 / score_unit)).copy(),
-                            "term": env.terminal[cands].astype(np.uint8, copy=True),
-                            "hit_cap": env.hit_line_cap[cands].astype(np.uint8, copy=True),
+                            "imm_teq": env.reward[cands] * np.float32(1.0 / score_unit),
+                            "term": env.terminal[cands].astype(np.uint8),
+                            "hit_cap": env.hit_line_cap[cands].astype(np.uint8),
                             "q2": q2_g,
                             "q1": q1_g,
                             "prev_piece": prev_p,
@@ -636,7 +745,14 @@ def harvest_2ply_7head(
                         })
                         step_num[g] += 1
 
-                    n_done = env.step(chosen, auto_reset=False)
+                    if low_das_buf is not None and step_chosen_ci:
+                        ci_arr = np.asarray(step_chosen_ci, dtype=np.int32)
+                        low_das_buf.add_batch(
+                            env.rows[ci_arr], env.lines[ci_arr], env.level[ci_arr], env.das[ci_arr]
+                        )
+
+                    if not is_rt18:
+                        n_done = env.step(chosen, auto_reset=False)
                     for i in range(n_done):
                         cs = tp.EpisodeSummary()
                         ctypes.memmove(ctypes.byref(cs), ctypes.byref(env.summaries[i]), ctypes.sizeof(tp.EpisodeSummary))
@@ -689,6 +805,7 @@ def harvest_2ply_7head(
                     danger_seam_pts.append(final_seam_teq * float(score_unit))
                 if not steps:
                     continue
+                slot_steps[g] = []
                 gid = batch_base_gid + g
                 hit_line_cap = bool(cs.hitLineCap)
                 topped_out = bool(cs.toppedOut)
@@ -905,9 +1022,10 @@ def harvest_2ply_7head(
         "k1": k1,
         "extra_rand_prob": float(extra_rand_prob),
         "include_burst_cand": bool(include_burst_cand),
-        "danger_burst_styles": str(danger_burst_styles),
-        "danger_clean_frac": float(danger_clean_frac) if danger_burst_styles == "3style" else None,
-        "danger_height_frac": float(danger_height_frac) if danger_burst_styles == "3style" else None,
+        "danger_burst_styles": "rt18_uniform_plan" if is_rt18 else str(danger_burst_styles),
+        "danger_clean_frac": None if is_rt18 else (float(danger_clean_frac) if danger_burst_styles == "3style" else None),
+        "danger_height_frac": None if is_rt18 else (float(danger_height_frac) if danger_burst_styles == "3style" else None),
+        "ply2_mode": str(ply2_mode) if is_rt18 else None,
         "max_cands_per_decision": int(d_counts_np.max()) if d_counts_np.size > 0 else 0,
         "max_lines": max_lines,
         "rem_horizon": eff_rem_horizon,
@@ -1085,7 +1203,7 @@ def merge_harvest_files(in_paths: list[Path], out_path: Path, *, overwrite: bool
                 )
             for k in (
                 "max_lines", "rem_horizon", "start_level", "fixed_level", "base_lines",
-                "value_mode", "k1", "teacher_target_well", "weights_kind",
+                "value_mode", "k1", "ply2_mode", "teacher_target_well", "weights_kind",
                 "l18_weights_kind", "l19_weights_kind", "unified_weights_kind",
                 "mcts_sims", "mcts_k_root", "mcts_c_puct", "mcts_prior_temp", "mcts_backup",
             ):
@@ -1094,7 +1212,7 @@ def merge_harvest_files(in_paths: list[Path], out_path: Path, *, overwrite: bool
             for k, dflt in (("input_speed", "10hz"), ("use_das_globals", False), ("stationary", False)):
                 if m.get(k, dflt) != ref_meta.get(k, dflt):
                     raise ValueError(f"Shard {p} mismatch on {k}: {m.get(k, dflt)!r} != {ref_meta.get(k, dflt)!r}")
-            for pk in ("seam_ckpt", "teacher_ckpt", "l18_ckpt", "l19_ckpt", "unified_ckpt"):
+            for pk in ("seam_ckpt", "delta_das_ckpt", "teacher_ckpt", "l18_ckpt", "l19_ckpt", "unified_ckpt"):
                 sv = str(m.get(pk) or "").strip()
                 rv = str(ref_meta.get(pk) or "").strip()
                 if bool(sv) != bool(rv) or (sv and Path(sv).expanduser().resolve() != Path(rv).expanduser().resolve()):
@@ -1187,6 +1305,7 @@ def merge_harvest_files(in_paths: list[Path], out_path: Path, *, overwrite: bool
         "danger_burst_styles", "danger_clean_frac", "danger_height_frac",
         "floor_leaves_total", "floor_boards_total", "floor_leaves_per_move",
         "floor_boards_per_move", "outside_extra_total", "mcts_diag",
+        "low_das_saved_npz", "low_das_saved_count", "low_das_total_seen",
     )
     base_meta = {k: v for k, v in ref_meta.items() if k not in stale_single_shard_keys}
     v7_valid_arr = v7_all[v7_valid]
@@ -1263,14 +1382,26 @@ def validate_harvest_args(args: argparse.Namespace) -> None:
         raise ValueError("clean_games + danger_games must be > 0 and both >= 0")
     if args.batch_games <= 0:
         raise ValueError(f"--batch-games must be > 0, got {args.batch_games}")
-    if args.k1 < 2:
-        raise ValueError(f"--k1 must be >= 2, got {args.k1}")
+    inp_spd = str(getattr(args, "input_speed", "10hz"))
+    if inp_spd not in ("10hz", "das_qt", "das_qt_rt18"):
+        raise ValueError(f"--input-speed must be '10hz', 'das_qt', or 'das_qt_rt18', got {inp_spd!r}")
+    is_rt18 = tp.is_rt18_input_speed(inp_spd)
+    use_das = tp.is_das_input_speed(inp_spd)
+    if args.k1 < 0 or args.k1 == 1:
+        raise ValueError(f"--k1 must be 0 (all) or >= 2, got {args.k1}")
+    if args.k1 == 0 and not is_rt18:
+        raise ValueError("--k1 0 is only supported for --input-speed das_qt_rt18 (use >= 2 for NNB)")
+    p2m = str(getattr(args, "ply2_mode", "rt18"))
+    if p2m not in ("rt18", "nnb"):
+        raise ValueError(f"--ply2-mode must be 'rt18' or 'nnb', got {p2m!r}")
+    mrc = int(getattr(args, "max_record_cands", 0))
+    if mrc < 0 or mrc == 1:
+        raise ValueError(f"--max-record-cands must be 0 (all) or >= 2, got {mrc}")
+    if mrc > 0 and not is_rt18:
+        raise ValueError("--max-record-cands > 0 is only supported for --input-speed das_qt_rt18")
     if args.start_level not in (18, 19, 26, 29):
         raise ValueError(f"--start-level must be 18, 19, 26, or 29, got {args.start_level}")
     is_stat = bool(getattr(args, "stationary", False))
-    inp_spd = str(getattr(args, "input_speed", "10hz"))
-    if inp_spd not in ("10hz", "das_qt"):
-        raise ValueError(f"--input-speed must be '10hz' or 'das_qt', got {inp_spd!r}")
     tp.validate_base_lines(args.start_level, bool(args.fixed_level), int(args.base_lines))
     if is_stat:
         if not bool(args.fixed_level) or int(args.base_lines) != 0:
@@ -1312,6 +1443,27 @@ def validate_harvest_args(args: argparse.Namespace) -> None:
     erp = float(getattr(args, "extra_rand_prob", 0.0))
     if not math.isfinite(erp) or not (0.0 <= erp <= 1.0):
         raise ValueError(f"--extra-rand-prob must be finite in [0, 1], got {erp}")
+    if is_rt18 and (erp > 0.0 or bool(getattr(args, "include_burst_cand", False))):
+        raise ValueError("--input-speed das_qt_rt18 does not support --extra-rand-prob > 0 or --include-burst-cand")
+    dd_raw = str(getattr(args, "delta_das_ckpt", "") or "").strip()
+    if dd_raw:
+        if not use_das:
+            raise ValueError("--delta-das-ckpt requires --input-speed das_qt or das_qt_rt18")
+        if not Path(dd_raw).expanduser().is_file():
+            raise FileNotFoundError(f"--delta-das-ckpt not found: {dd_raw}")
+    if bool(getattr(args, "allow_cross_speed_delta_das", False)) and not dd_raw:
+        raise ValueError("--allow-cross-speed-delta-das requires --delta-das-ckpt")
+    if bool(getattr(args, "allow_cross_speed_teacher", False)) and not use_das:
+        raise ValueError("--allow-cross-speed-teacher requires --input-speed das_qt or das_qt_rt18")
+    if int(getattr(args, "low_das_capacity", 50000)) <= 0:
+        raise ValueError("--low-das-capacity must be > 0")
+    save_ld_raw = str(getattr(args, "save_low_das_npz", "") or "").strip()
+    if save_ld_raw:
+        if not use_das:
+            raise ValueError("--save-low-das-npz requires --input-speed das_qt or das_qt_rt18")
+        ld_p = Path(save_ld_raw).expanduser().resolve()
+        if ld_p.exists() and ld_p.is_dir():
+            raise ValueError(f"--save-low-das-npz points to a directory: {ld_p}")
     dbp = float(getattr(args, "danger_burst_prob", 0.65))
     if not math.isfinite(dbp) or not (0.0 <= dbp <= 1.0):
         raise ValueError(f"--danger-burst-prob must be in [0, 1], got {dbp}")
@@ -1364,22 +1516,37 @@ def validate_teacher_ckpt(ck: dict[str, Any], args: argparse.Namespace, *, seam_
     if got_vm != "next_piece":
         raise ValueError(f"Teacher checkpoint value_mode={got_vm!r} != expected 'next_piece'")
     ck_spd = str(ck.get("input_speed", "10hz"))
+    allow_cross = bool(getattr(args, "allow_cross_speed_teacher", False))
     if ck_spd != inp_spd:
-        raise ValueError(f"Teacher checkpoint input_speed={ck_spd!r} != CLI --input-speed={inp_spd!r}")
-    if bool(ck.get("use_das_globals", False)) != use_das:
-        raise ValueError(f"Teacher checkpoint use_das_globals mismatch for input_speed={inp_spd!r}")
+        if not (allow_cross and tp.is_das_input_speed(ck_spd) and tp.is_das_input_speed(inp_spd)):
+            raise ValueError(f"Teacher checkpoint input_speed={ck_spd!r} != CLI --input-speed={inp_spd!r}")
     got_gdim = int(ck.get("global_dim") or tp.BASE_GLOBAL_DIM)
+    dd_raw = str(getattr(args, "delta_das_ckpt", "") or "").strip()
     if use_das:
-        if got_gdim not in (tp.DAS_SCALAR_GLOBAL_DIM, tp.DAS_GLOBAL_DIM):
+        if got_gdim == tp.BASE_GLOBAL_DIM:
+            if not dd_raw:
+                raise ValueError(
+                    f"DAS-free teacher checkpoint (global_dim={got_gdim}) requires --delta-das-ckpt"
+                )
+            if bool(ck.get("use_das_globals", False)):
+                raise ValueError("Teacher checkpoint has use_das_globals=True despite global_dim=6")
+            teacher_das_enc = "none"
+        elif got_gdim in (tp.DAS_SCALAR_GLOBAL_DIM, tp.DAS_GLOBAL_DIM):
+            if not bool(ck.get("use_das_globals", False)):
+                raise ValueError(f"Teacher checkpoint use_das_globals mismatch for global_dim={got_gdim}")
+            teacher_das_enc = tp.das_encoding_for_global_dim(got_gdim)
+        else:
             raise ValueError(
-                f"Teacher checkpoint global_dim={got_gdim} != expected {tp.DAS_SCALAR_GLOBAL_DIM} or {tp.DAS_GLOBAL_DIM}"
+                f"Teacher checkpoint global_dim={got_gdim} != expected {tp.BASE_GLOBAL_DIM}, "
+                f"{tp.DAS_SCALAR_GLOBAL_DIM}, or {tp.DAS_GLOBAL_DIM}"
             )
-        teacher_das_enc = tp.das_encoding_for_global_dim(got_gdim)
         if ck.get("das_encoding") is not None and str(ck["das_encoding"]) != teacher_das_enc:
             raise ValueError(
                 f"Teacher checkpoint das_encoding={ck['das_encoding']!r} inconsistent with global_dim={got_gdim}"
             )
     else:
+        if bool(ck.get("use_das_globals", False)):
+            raise ValueError(f"Teacher checkpoint use_das_globals mismatch for input_speed={inp_spd!r}")
         if got_gdim != tp.BASE_GLOBAL_DIM:
             raise ValueError(f"Teacher checkpoint global_dim={got_gdim} != expected {tp.BASE_GLOBAL_DIM}")
         teacher_das_enc = "none"
@@ -1441,7 +1608,21 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--start-pool-npz", type=str, default="", help="Optional .npz start pool (rows, lines, prev_piece)")
     p.add_argument("--start-pool-frac", type=float, default=0.0, help="Fraction of clean/danger games started from pool")
     p.add_argument("--max-lines", type=int, required=True)
-    p.add_argument("--input-speed", type=str, default="10hz", choices=("10hz", "das_qt"))
+    p.add_argument("--input-speed", type=str, default="10hz", choices=("10hz", "das_qt", "das_qt_rt18"))
+    p.add_argument("--ply2-mode", type=str, default="rt18", choices=("rt18", "nnb"),
+                   help="Ply-2 expansion mode for das_qt_rt18 ('rt18' exact RT plans or 'nnb' fast NNB moves)")
+    p.add_argument("--max-record-cands", type=int, default=0,
+                   help="Cap stored candidates per decision for das_qt_rt18 (0 -> max(k1, 12) if k1>0 else 16)")
+    p.add_argument("--delta-das-ckpt", type=str, default="",
+                   help="Frozen DeltaDasNet checkpoint to wrap DAS-free (global_dim=6) or embedded teacher via FactorizedDasModel")
+    p.add_argument("--allow-cross-speed-teacher", action="store_true",
+                   help="Explicit opt-in to harvest cross-speed between das_qt and das_qt_rt18 teacher checkpoints")
+    p.add_argument("--allow-cross-speed-delta-das", action="store_true",
+                   help="Explicit opt-in to pair a cross-speed DeltaDasNet (das_qt <-> das_qt_rt18) during harvesting")
+    p.add_argument("--fp16-trunk", action="store_true", help="Run teacher trunk in fp16 on MPS/CUDA")
+    p.add_argument("--save-low-das-npz", type=str, default="",
+                   help="Optional .npz path capturing real gameplay d<15 boards encountered during 2-ply harvest")
+    p.add_argument("--low-das-capacity", type=int, default=50000)
     p.add_argument("--stationary", action="store_true", help="Uncapped stationary regime (requires --fixed-level --base-lines 0 --max-lines 0)")
     p.add_argument("--hl-v-min", type=float, default=None, help="Override HL-Gauss lower bound (e.g. stationary L29 checkpoints)")
     p.add_argument("--hl-v-max", type=float, default=None, help="Override HL-Gauss upper bound (e.g. stationary L29 checkpoints)")
@@ -1479,6 +1660,12 @@ def main() -> None:
     out_path = Path(args.out_path).expanduser().resolve()
     if out_path.exists() and not args.overwrite:
         raise FileExistsError(f"Output already exists (pass --overwrite to replace): {out_path}")
+    save_ld_raw = str(getattr(args, "save_low_das_npz", "") or "").strip()
+    save_ld_path = Path(save_ld_raw).expanduser().resolve() if save_ld_raw else None
+    if save_ld_path is not None and save_ld_path.exists() and not args.overwrite:
+        raise FileExistsError(
+            f"--save-low-das-npz output already exists (pass --overwrite to replace): {save_ld_path}"
+        )
 
     is_stat = bool(args.stationary)
     inp_spd = str(args.input_speed)
@@ -1507,6 +1694,8 @@ def main() -> None:
         raise ValueError(f"Refusing to overwrite --teacher-ckpt with --out-path ({out_path})")
 
     device = torch.device("mps" if torch.backends.mps.is_available() else "cpu")
+    if bool(getattr(args, "fp16_trunk", False)) and device.type not in ("mps", "cuda"):
+        raise ValueError(f"--fp16-trunk requires MPS or CUDA device (got {device})")
     fe = tp.BoardFeatureExtractor().to(device)
     seam_eval: tp.SeamPayoutEvaluator | None = None
     seam_max_teq = 0.0
@@ -1544,7 +1733,10 @@ def main() -> None:
     signal.signal(signal.SIGTERM, _handle_stop)
 
     lib = tp.load_env_lib()
-    model = tp.build_tabula_rasa_model(
+    got_gdim = int(ck.get("global_dim") or tp.BASE_GLOBAL_DIM)
+    teacher_das_enc = tp.das_encoding_for_global_dim(got_gdim) if use_das else "none"
+    teacher_use_das = use_das and (teacher_das_enc != "none")
+    base_model = tp.build_tabula_rasa_model(
         args.teacher_model_size,
         eff_max_lines,
         args.num_bins,
@@ -1553,23 +1745,63 @@ def main() -> None:
         base_lines=int(args.base_lines),
         value_mode="next_piece",
         seam_max_teq=seam_max_teq,
-        use_das_globals=use_das,
-        das_encoding=(
-            tp.das_encoding_for_global_dim(int(ck.get("global_dim") or tp.DAS_GLOBAL_DIM))
-            if use_das
-            else "none"
-        ),
+        use_das_globals=teacher_use_das,
+        das_encoding=teacher_das_enc,
         stationary=is_stat,
         hl_v_min=args.hl_v_min,
         hl_v_max=args.hl_v_max,
     ).to(device)
-    model.load_state_dict(ck[state_key])
-    model.eval()
+    base_model.load_state_dict(ck[state_key])
+    base_model.eval()
+
+    model: Any = base_model
+    dd_raw = str(getattr(args, "delta_das_ckpt", "") or "").strip()
+    dd_path: Path | None = None
+    if dd_raw:
+        dd_path = Path(dd_raw).expanduser().resolve()
+        if dd_path == out_path:
+            raise ValueError(f"Refusing to overwrite --delta-das-ckpt with --out-path ({out_path})")
+        model, _dd_ck = dd.load_and_wrap_delta_das(
+            base_model,
+            dd_path,
+            {
+                "input_speed": inp_spd,
+                "max_lines": eff_max_lines,
+                "rem_horizon": eff_rem_horizon,
+                "start_level": int(args.start_level),
+                "fixed_level": bool(args.fixed_level),
+                "base_lines": int(args.base_lines),
+                "stationary": is_stat,
+                "seam_max_teq": seam_max_teq,
+            },
+            device,
+            allow_cross_speed=bool(getattr(args, "allow_cross_speed_delta_das", False)),
+        )
+    if bool(getattr(args, "fp16_trunk", False)):
+        model.enable_fp16_trunk_inference()
+
+    if save_ld_path is not None:
+        protected = [out_path, ckpt_path]
+        if dd_path is not None:
+            protected.append(dd_path)
+        if seam_eval is not None:
+            protected.append(seam_eval.ckpt_path)
+        if pool_path_str:
+            protected.append(Path(pool_path_str))
+        if save_ld_path in protected:
+            raise ValueError(f"--save-low-das-npz collides with another input/output path: {save_ld_path}")
+    low_das_buf = (
+        tp.LowDasBoardBuffer(int(getattr(args, "low_das_capacity", 50000)))
+        if save_ld_path is not None
+        else None
+    )
 
     print(
         f"[harvest] teacher={ckpt_path} ({args.teacher_model_size}, {state_key}) "
+        f"spd={inp_spd}" + (f"({args.ply2_mode})" if tp.is_rt18_input_speed(inp_spd) else "") + " "
         f"clean={args.clean_games} danger={args.danger_games} batch={args.batch_games} "
-        f"k1={args.k1} extra_rand={args.extra_rand_prob:.2f} burst_cand={int(bool(args.include_burst_cand))} "
+        f"k1={args.k1} fp16={int(bool(getattr(args, 'fp16_trunk', False)))} "
+        f"extra_rand={args.extra_rand_prob:.2f} burst_cand={int(bool(args.include_burst_cand))} "
         f"base_lines={args.base_lines} rem_h={eff_rem_horizon} "
         + (f"seam={seam_eval.ckpt_path.parent.name}/{seam_eval.ckpt_path.name} " if seam_eval is not None else "")
         + f"pool={start_pool_data[0].shape[0] if start_pool_data is not None else 0}@{args.start_pool_frac:.2f} "
@@ -1611,6 +1843,9 @@ def main() -> None:
         danger_height_frac=float(args.danger_height_frac),
         extra_rand_prob=float(args.extra_rand_prob),
         include_burst_cand=bool(args.include_burst_cand),
+        ply2_mode=str(getattr(args, "ply2_mode", "rt18")),
+        max_record_cands=int(getattr(args, "max_record_cands", 0)),
+        low_das_buf=low_das_buf,
         stop_check=lambda: stop_signum != 0,
     )
     meta["teacher_ckpt"] = str(ckpt_path)
@@ -1618,9 +1853,22 @@ def main() -> None:
     meta["teacher_target_well"] = ck.get("target_well")
     meta["weights_kind"] = state_key
     meta["input_speed"] = inp_spd
+    meta["ply2_mode"] = str(getattr(args, "ply2_mode", "rt18")) if tp.is_rt18_input_speed(inp_spd) else None
+    meta["delta_das_ckpt"] = str(dd_path) if dd_path is not None else ""
+    meta["fp16_trunk"] = bool(getattr(args, "fp16_trunk", False))
     meta["use_das_globals"] = use_das
     meta["stationary"] = is_stat
     meta["start_pool_npz"] = pool_path_str
+    if low_das_buf is not None and save_ld_path is not None:
+        low_das_buf.save_npz(save_ld_path)
+        meta["low_das_saved_npz"] = str(save_ld_path)
+        meta["low_das_saved_count"] = int(low_das_buf.size)
+        meta["low_das_total_seen"] = int(low_das_buf.total_added)
+        print(
+            f"[harvest] Saved {low_das_buf.size:,} real low-DAS boards "
+            f"(seen={low_das_buf.total_added:,}) -> {save_ld_path}",
+            flush=True,
+        )
     save_harvest_atomic(out_path, payload, meta)
     print(f"[harvest] Saved {out_path} ({out_path.stat().st_size / (1024*1024):.1f} MB)", flush=True)
     print(json.dumps(meta, indent=2), flush=True)

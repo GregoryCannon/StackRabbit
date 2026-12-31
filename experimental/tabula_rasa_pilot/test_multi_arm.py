@@ -2233,14 +2233,13 @@ def test_route4b_reset_head_freeze_trunk_and_frozen_actor() -> None:
     import sys
     import tempfile
 
-    # Validation guards: reset/freeze require non-none --init-ckpts and td_lambda=1.0; frozen-actor rejects rt18, cross-regime, and missing files.
+    # Validation guards: reset/freeze require non-none --init-ckpts and td_lambda=1.0; frozen-actor rejects cross-regime and missing files.
     for bad_cli in (
         ["--model-size", "rc_xs2", "--value-mode", "next_piece", "--no-fixed-level", "--max-lines", "60", "--num-bins", "32", "--reset-value-head"],
         ["--model-size", "rc_xs2", "--value-mode", "next_piece", "--no-fixed-level", "--max-lines", "60", "--num-bins", "32", "--freeze-trunk"],
         ["--arms", "c0:0,c9:9", "--init-ckpts", f"c0:{__file__},c9:none", "--model-size", "rc_xs2", "--value-mode", "next_piece", "--no-fixed-level", "--max-lines", "60", "--num-bins", "32", "--reset-value-head"],
         ["--arms", "c9:9", "--init-ckpts", f"c9:{__file__}", "--model-size", "rc_xs2", "--value-mode", "next_piece", "--no-fixed-level", "--max-lines", "60", "--num-bins", "32", "--reset-value-head", "--td-lambda", "0.95"],
         ["--arms", "c9:9", "--init-ckpts", f"c9:{__file__}", "--model-size", "rc_xs2", "--value-mode", "next_piece", "--no-fixed-level", "--max-lines", "60", "--num-bins", "32", "--frozen-actor-ckpt", __file__, "--allow-cross-regime-init"],
-        ["--model-size", "rc_xs2", "--value-mode", "next_piece", "--input-speed", "das_qt_rt18", "--no-fixed-level", "--max-lines", "60", "--num-bins", "32", "--frozen-actor-ckpt", __file__],
         ["--model-size", "rc_xs2", "--value-mode", "next_piece", "--no-fixed-level", "--max-lines", "60", "--num-bins", "32", "--frozen-actor-ckpt", "/tmp/nonexistent_actor_ckpt.pt"],
     ):
         a = ma.build_arg_parser().parse_args(bad_cli)
@@ -2249,6 +2248,12 @@ def test_route4b_reset_head_freeze_trunk_and_frozen_actor() -> None:
             raise AssertionError(f"Expected error for {bad_cli}")
         except (ValueError, FileNotFoundError):
             pass
+    # das_qt_rt18 accepts --frozen-actor-ckpt via unified search_model routing.
+    ma.validate_multi_args(
+        ma.build_arg_parser().parse_args(
+            ["--model-size", "rc_xs2", "--value-mode", "next_piece", "--input-speed", "das_qt_rt18", "--no-fixed-level", "--max-lines", "60", "--num-bins", "32", "--frozen-actor-ckpt", __file__]
+        )
+    )
 
     # Exact uniform neutral prior after reset_value_head.
     m = tp.build_tabula_rasa_model(

@@ -207,12 +207,19 @@ def test_validation_guards() -> None:
         "--num-bins", "32",
         "--input-speed", "das_qt_rt18",
         "--no-fixed-level",
+        "--max-lines", "60",
         "--value-mode", "next_piece",
         "--scaffold-opt-steps", "0",
     ]
-    for extra in (
+    # das_qt_rt18 accepts --actor-fp16-trunk and 1-ply --dead-cand-max-per-tick;
+    # 2-ply online RL sibling losses and --ply2-dead-max-per-tick remain rejected in run_multi_arm.
+    for ok_extra in (
         ["--actor-fp16-trunk"],
         ["--dead-weight", "0.5", "--dead-batch", "4", "--dead-cand-max-per-tick", "4"],
+    ):
+        rma.validate_multi_args(rma.build_arg_parser().parse_args(base_argv + ok_extra))
+    for extra in (
+        ["--dead-weight", "0.5", "--dead-batch", "4", "--ply2-dead-max-per-tick", "4"],
         ["--search-mode", "full_2ply", "--sib-v7-weight", "1.0", "--diff-batch-dec", "2"],
     ):
         args = rma.build_arg_parser().parse_args(base_argv + extra)
