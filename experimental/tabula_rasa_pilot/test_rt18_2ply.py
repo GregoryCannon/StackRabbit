@@ -863,6 +863,30 @@ def test_cli_validation_and_e2e_subprocesses() -> None:
         ]
         d2_args = d2_parser.parse_args(d2_argv)
         d2.validate_distill_args(d2_args)
+        # Cross-speed init & dead-only anchor opt-in guards.
+        vfull_ck = torch.load(vfull_p, map_location="cpu", weights_only=False)
+        try:
+            d2.validate_init_ckpt(vfull_ck, d2_args, seam_max_teq=0.0)
+            raise AssertionError("Expected cross-speed init without --allow-cross-speed-init to fail")
+        except ValueError:
+            pass
+        d2_args_cs = d2_parser.parse_args(d2_argv + ["--init-ckpt", str(vfull_p), "--allow-cross-speed-init"])
+        d2.validate_distill_args(d2_args_cs)
+        assert d2.validate_init_ckpt(vfull_ck, d2_args_cs, seam_max_teq=0.0) == "ema_state_dict"
+        anc_meta_nnb = {
+            "mode": "single", "max_lines": 40, "rem_horizon": 40, "start_level": 18, "fixed_level": False,
+            "base_lines": 0, "input_speed": "das_qt", "use_das_globals": True, "stationary": False, "seam_ckpt": "",
+        }
+        try:
+            d2.validate_anchor_meta(anc_meta_nnb, d2_args, seam_ckpt_path=None)
+            raise AssertionError("Expected cross-speed anchor without opt-in to fail")
+        except ValueError:
+            pass
+        d2_args_da = d2_parser.parse_args(
+            d2_argv + ["--anchor-npz", str(td_p / "h2_out.npz"), "--anchor-batch", "4", "--anchor-weight", "0.25", "--anchor-dead-only", "--allow-cross-speed-dead-anchor"]
+        )
+        d2.validate_distill_args(d2_args_da)
+        d2.validate_anchor_meta(anc_meta_nnb, d2_args_da, seam_ckpt_path=None)
         # validate_harvest_meta must accept k1=12 > k_pad=8 when max_cands_per_decision <= 8!
         d2.validate_harvest_meta(
             {

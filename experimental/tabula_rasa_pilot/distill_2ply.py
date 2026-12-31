@@ -420,8 +420,10 @@ def validate_init_ckpt(ck: dict[str, Any], args: argparse.Namespace, *, seam_max
     got_use_das = bool(ck.get("use_das_globals", False))
     cli_das_enc = str(getattr(args, "das_encoding", "scalar1")) if use_das else "none"
     exp_use_das_globals = use_das and (cli_das_enc != "none")
+    allow_cross_init = bool(getattr(args, "allow_cross_speed_init", False))
     if got_spd != inp_spd:
-        raise ValueError(f"Init checkpoint input_speed={got_spd!r} != CLI {inp_spd!r}")
+        if not (allow_cross_init and tp.is_das_input_speed(got_spd) and tp.is_das_input_speed(inp_spd)):
+            raise ValueError(f"Init checkpoint input_speed={got_spd!r} != CLI {inp_spd!r}")
     if got_use_das != exp_use_das_globals:
         raise ValueError(
             f"Init checkpoint use_das_globals={got_use_das} != expected {exp_use_das_globals} "
@@ -722,6 +724,9 @@ def validate_anchor_meta(
     use_das = tp.is_das_input_speed(inp_spd)
     eff_max_lines = 0 if is_stat else int(args.max_lines)
     eff_rem_horizon = 0 if is_stat else tp.resolve_rem_horizon(eff_max_lines, int(getattr(args, "rem_horizon", 0)))
+    allow_cross_dead = bool(getattr(args, "allow_cross_speed_dead_anchor", False)) and bool(
+        getattr(args, "anchor_dead_only", False)
+    )
     for k, exp, dflt in (
         ("max_lines", eff_max_lines, None),
         ("start_level", args.start_level, None),
@@ -733,6 +738,13 @@ def validate_anchor_meta(
     ):
         got = anc_meta.get(k, dflt)
         if got != exp:
+            if (
+                k == "input_speed"
+                and allow_cross_dead
+                and tp.is_das_input_speed(str(got))
+                and tp.is_das_input_speed(str(exp))
+            ):
+                continue
             raise ValueError(f"Anchor metadata {k}={got!r} != CLI {exp!r}")
     if not is_stat:
         anc_rem_h = tp.resolve_rem_horizon(int(anc_meta["max_lines"]), anc_meta.get("rem_horizon"))
@@ -877,8 +889,19 @@ def validate_distill_args(args: argparse.Namespace) -> None:
     if args.eval_games < 0:
         raise ValueError("--eval-games must be >= 0")
     iwk = str(getattr(args, "init_weights_kind", "auto"))
-    if iwk != "auto" and not str(getattr(args, "init_ckpt", "")).strip():
+    init_ckpt_str = str(getattr(args, "init_ckpt", "")).strip()
+    if iwk != "auto" and not init_ckpt_str:
         raise ValueError(f"--init-weights-kind={iwk!r} requires --init-ckpt")
+    if bool(getattr(args, "allow_cross_speed_init", False)):
+        if not init_ckpt_str:
+            raise ValueError("--allow-cross-speed-init requires --init-ckpt")
+        if not tp.is_das_input_speed(inp_spd):
+            raise ValueError("--allow-cross-speed-init requires --input-speed das_qt or das_qt_rt18")
+    if bool(getattr(args, "allow_cross_speed_dead_anchor", False)):
+        if not str(getattr(args, "anchor_npz", "") or "").strip() or not bool(getattr(args, "anchor_dead_only", False)):
+            raise ValueError("--allow-cross-speed-dead-anchor requires both --anchor-npz and --anchor-dead-only")
+        if not tp.is_das_input_speed(inp_spd):
+            raise ValueError("--allow-cross-speed-dead-anchor requires --input-speed das_qt or das_qt_rt18")
     for sname in ("seed", "eval_seed"):
         sv = getattr(args, sname)
         if not (0 <= sv < (1 << 63)):
@@ -1609,6 +1632,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--model-size", type=str, required=True, choices=tp.VALID_MODEL_SIZES)
     p.add_argument("--init-ckpt", type=str, default="", help="Optional warm-start checkpoint path")
     p.add_argument(
+        "--allow-cross-speed-init",
+        action="store_true",
+        help="Explicit opt-in to warm-start across DAS+QT speeds (das_qt <-> das_qt_rt18)",
+    )
+    p.add_argument(
         "--init-weights-kind",
         type=str,
         default="auto",
@@ -1663,6 +1691,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--anchor-batch", type=int, default=0, help="Anchor boards reserved inside each batch_size step (required >0 with --anchor-npz, e.g. 32)")
     p.add_argument("--anchor-weight", type=float, default=0.0, help="Loss weight on masked 7-head anchor HL-Gauss CE (required >0 with --anchor-npz, e.g. 0.25)")
     p.add_argument("--anchor-dead-only", action="store_true", help="Filter --anchor-npz strictly to scale-invariant dead (V == 0.0) heads")
+    p.add_argument(
+        "--allow-cross-speed-dead-anchor",
+        action="store_true",
+        help="Explicit opt-in to reuse a cross-speed DAS+QT dead-only (V == 0.0) anchor with --anchor-dead-only",
+    )
     p.add_argument("--lr", type=float, default=1.0e-4)
     p.add_argument("--lr-min", type=float, default=1.0e-5)
     p.add_argument("--warmup-steps", type=int, default=200)

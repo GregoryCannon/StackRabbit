@@ -1,7 +1,7 @@
 # DAS + QuickTap 18-Frame Real-Time (`das_qt_rt18`) Unified `u230` Plan
 
 **Date:** December 30, 2026  
-**Status:** Active (Phase 1 complete & signed off; executing Phase 2)  
+**Status:** Active (Phases 1–3 complete; executing Phase 4)  
 **Target Regime:** Unified 0 → 230 lines (`start_level = 18`, progressive NES levels 18 → 28, `max_lines = 230`) + stationary Level 29 killscreen seam (`l29_dasqt_rc_s_seam_xgrav/free/latest.pt`), under 18-frame reaction-time DAS + QuickTap physics (`das_qt_rt18`).  
 **Target Backbone:** `rc_s` (`ConvRowTransformer`, 623,496 parameters, `global_dim = 6`, `--das-encoding none`, 256 HL-Gauss bins over [−16.35, 83.49]) paired with a frozen `18f` `DeltaDasNet` (`xs2`, 141,070 parameters).  
 **Target Hardware:** Apple Silicon MPS float32 (MacBook Air M5 16 GB), C++ `.dylib` via `ctypes`.
@@ -22,9 +22,9 @@
 1. **`18f` RT is strictly 2-ply (shelve 1-ply per-piece sibling supervision):**
    - Prior tests showed that learning the consequences of move search at 1-ply (distinguishing sibling lock `c_S` vs. `c_Z` per next piece) is too much for a 1-ply network — even with direct per-piece sibling supervision (`--piece-diff-weight`), 1-ply only captured ~10–20% of true sibling differences.
    - Therefore, we do **not** run a `--piece-diff-weight` 1-ply A/B or blind 1-ply `18f` RL. Anytime 18-frame reaction time needs to matter (benchmarking, capturing real `18f` low-DAS states, or generating `18f` training data), we use **2-ply search** so ply 2 explicitly resolves how each revealed `p_1` fits each candidate lock!
-2. **Guard ply-1 pruning & test `ply2_mode` (`"nnb"` vs. `"rt18"`):**
-   - Because 1-ply Q cannot reliably distinguish `c_S` vs. `c_Z`, pruning ply-1 locks too aggressively by 1-ply score can drop the true frame-18 winner before ply 2 sees it. Our `18f` 2-ply search supports **wide `k1` / per-piece top-`k_p` union** plus an **exact unpruned `k1 = 0` (all locks)** calibration mode so Phase 2 can measure exact pruning regret.
-   - At ply 2 (placing `p_1` on candidate `(b', d')`), we support both **`ply2_mode = "nnb"`** (expands ~22 `das_qt` locks for `p_1` and evaluates `E_{p_2|p_1}[V(b'', p_2, d'')]` — already resolves 100% of ply-1's S-vs.-Z frame-18 adjustment at ~1.6× faster speed!) and **`ply2_mode = "rt18"`** (expands ~43 RT-18 locks for `p_1`, also folding in ply-2's frame-18 reaction to `p_2`). Phase 2 compares both directly on speed and score.
+2. **Zero 1-ply pruning (`k1 = 0` unpruned `2ply_all_nnb` is canonical):**
+   - Because the winning frame-18 move is frequently an unintuitive temporary overhang, floating setup, or tuck that is immediately cleared/resolved by the revealed next piece, **any** 1-ply pruning drops real frame-18 winners before ply 2 sees them. Phase 2.3A/2.3B empirically confirmed this on 32 paired games: `k1 = 8` (−27.1k), `k1 = 12` (−19.0k), and even `k1 = 20` (−26.0k) all trailed unpruned `k1 = 0` (**1,279,659 ± 11,462**, 79.92% TRT).
+   - Meanwhile, **`ply2_mode = "nnb"`** (expanding ~22 `das_qt` locks for `p_1` at ply 2) statistically tied `ply2_mode = "rt18"` (+3.0k ± 12.2k, z = +0.24 at `k1 = 12`) at **~2× the speed**, making **exact unpruned `k1 = 0` with `ply2_mode = "nnb"` (`2ply_all_nnb`, ~48 ms/move, ~48 min / 100 games on Air M5 `--fp16-trunk`)** our canonical `18f` 2-ply search, harvest, and shootout policy — with zero 1-ply pruning.
 3. **Strong converged starting net already on disk:**
    - **NNB Goal 2 `V_full`** (`experimental/tabula_rasa_pilot/runs/2026-12-30_dqt_u230_ns3_vfull_online_2ply_1500/c9/latest.pt`): `rc_s`, 623,496 parameters, `global_dim = 6`, `das_encoding = "none"`, 256 bins [−16.35, 83.49], `seam_ckpt = l29_dasqt_rc_s_seam_xgrav/free/latest.pt` (`seam_max_teq = 15.789`). Already converged on NNB (**1,155,820 ± 10,111** `2ply_k5`, stitched with Level 29+ on seed 91,020,014) and DAS-aware through `FactorizedDasModel` — a strong starting baseline for immediate zero-shot `18f` 2-ply evaluation!
    - **Prior `u230` `das_qt_rt18` 1-ply reference** (`u230_rt18_warm_rc_m_c9/c9/latest.pt`): `rc_m`, `scalar1`, 160 bins, no seam — **1,056,476 ± 6,323** raw 0 → 230 (500-game 1-ply, seed 91,000,000; `surv230 = 76.6%`, TRT 67.25%, `lowD = 12.38%`).
@@ -75,10 +75,11 @@
 ### Phase 4 — Adapt `V_full` to `18f` 2-Ply Play & Final Held-Out Shootout
 Use Phase 2's measured value-scale gap and Phase 3's promoted `18f` `DeltaDasNet` to adapt `rc_s` `V_full` (`global_dim = 6`, `--das-encoding none`, stitched with Level 29 seam) directly to `18f` 2-ply board values and trajectories (no `--piece-diff-weight` 1-ply experiment):
 1. **Route 4A `18f` 2-Ply Harvest + `V2_diff` Distillation (`diff_weight = 3.0`, `piece_diff_weight = 0.0`):**
-   - After 3-reviewer pre-flight, harvest ~300–350 clean + danger games of `18f` 2-ply from NNB Goal 2 `V_full` + promoted `18f` `DeltaDasNet` (plus native `18f` dead-only `d ≥ 15` anchor if offline dead/OOD audits require it).
-   - Distill `rc_s` `V_full` via `distill_2ply.py` so `V_full` adapts cleanly to `18f` 2-ply board distributions and sibling ranking (`V2_diff`) while preserving 0.0% DAS inversions via `DeltaDasNet`.
-2. **Optional Scale-Alignment Pass (Only If Phase 2/4 Shows a Large > ~2 Teq NNB → `18f` Scale Gap):**
-   - Either run Route 4A EI2, or wire exact `18f` 2-ply into `run_multi_arm.py` (`--actor-fp16-trunk`, `Retrace`, `V2_diff`, `ply2_dead`, conservative `--sib-v7-weight ≤ 0.25`) so multi-step value alignment happens strictly under `18f` 2-ply play.
+   - After 3-reviewer pre-flight, harvest 320 clean + danger games (`200 clean + 120 danger`, unpruned `k1 = 0`, `ply2_mode = "nnb"`, `--max-record-cands 12`, `--fp16-trunk`, saving pure `k1 = 0` real `d < 15` states via `--save-low-das-npz`) from NNB Goal 2 `V_full` + promoted `18f` `DeltaDasNet` v1.
+   - Distill `rc_s` `V_full` via `distill_2ply.py` warm-started from NNB Goal 2 `V_full` (`--init-ckpt .../c9/latest.pt --allow-cross-speed-init`, `--k-pad 12`, 10 epochs / ~37k–40k optimizer steps, `lr = 1.0e-4 → 1.0e-5`, `--anchor-weight 0.10` with a strictly physics-invariant 100%-instant-spawn-death dead anchor) so `V_full` adapts cleanly to `18f` 2-ply board distributions and sibling ranking (`V2_diff`) while preserving 0.0% DAS inversions via `DeltaDasNet`.
+2. **Scale-Alignment Pass & `DeltaDasNet` Retune (Required Given Phase 2's +10.15 Teq NNB → `18f` Scale Gap):**
+   - Phase 2 measured a **+10.15 Teq** (+231k) gap between NNB `V_NN(L0)` (45.98 Teq) and realized `18f` 2-ply return (56.13 Teq). Because a fatal low-DAS drop has true penalty equal to `V_full(b, d=15)`, shifting `V_full` upward by ~10 Teq shifts fatal low-DAS deltas upward by the same amount!
+   - Therefore: (a) run Phase 3 `18f` `DeltaDasNet` on the current NNB `V_full` scale first so Phase 4's `18f` 2-ply harvests/trajectories are `18f`-DAS-aware, (b) adapt `V_full` to `18f` 2-ply play & close the +10 Teq value-scale gap (via Route 4A `k1 = 0` `V2_diff` distillation + multi-step scale alignment / iterative `k1 = 0` `18f` returns), and (c) **re-harvest and retune `18f` `DeltaDasNet`** against the scale-aligned `18f` `V_full` (on `k1 = 0` real `d < 15` states) so fatal low-DAS penalties match the shifted `18f` value scale cleanly.
 3. **Final Held-Out Paired Confirmation (Strictly `latest.pt`):**
    - Paired 100-game (expanding to 300-game once in champion range) `18f` 2-ply shootout stitched with Level 29+ on fresh held-out seeds (vs. zero-shot NNB `V_full` + NNB `DeltaDasNet` and vs. zero-shot NNB `V_full` + `18f` `DeltaDasNet`), plus full OOD/dead/Seam-Honesty audits.
 
@@ -90,8 +91,8 @@ Use Phase 2's measured value-scale gap and Phase 3's promoted `18f` `DeltaDasNet
 - [x] **Phase 1A:** Complete shared `das_qt_rt18` plumbing (`selfplay_env.cpp`, `train_pilot.py`, `run_multi_arm.py`, `harvest_crn_das_anchor.py`)
 - [x] **Phase 1B:** Implement `18f` RT 2-ply expansion & reduction (`ply2_mode ∈ {"nnb", "rt18"}`, per-piece `k_p` / `k1` / `k1 = 0` unpruned) in `selfplay_env.cpp`, `deep_search.py`, `harvest_2ply_7head.py`, `distill_2ply.py`, and optional 2-ply CRN + C++/Python parity tests
 - [x] **Phase 1 Review:** 3-reviewer code panel (**Logic**, **Perf & Scale**, **Readability**) + fresh confirmation panel & final sign-off (**PASS**, 0 HIGH / 0 MEDIUM); `selfplay_env_test` (`-Wall -Wextra -Werror`) and all 9 Python test suites passing
-- [ ] **Phase 2:** L29 seam parity check, Air M5 2-ply throughput & `fp16` parity slices (`time_estimation.md`), zero-shot NNB Goal 2 `V_full` `18f` 2-ply benchmark (`k1 = 0` vs. pruned, `"nnb"` vs. `"rt18"` ply-2, scale-gap measurement), and real `18f` 2-ply `d < 15` capture
-- [ ] **Phase 3:** 1-ply vs. 2-ply CRN spot-check + 3-reviewer pre-flight + `18f` `mix24k` CRN harvest + `DeltaDasNet` training (MSE vs. Huber β = 1.0) & paired `18f` 2-ply verification
+- [x] **Phase 2:** L29 seam parity check, Air M5 2-ply throughput & `fp16` parity slices (`time_estimation.md`), zero-shot NNB Goal 2 `V_full` `18f` 2-ply benchmark (`k1 = 0` vs. pruned, `"nnb"` vs. `"rt18"` ply-2, scale-gap measurement), and real `18f` 2-ply `d < 15` capture (14,938 unique disjoint boards on seed 81,000,000)
+- [x] **Phase 3:** 1-ply vs. 2-ply CRN spot-check + 3-reviewer pre-flight + `18f` `mix24k` CRN harvest (`hw12k` 8.9m + `real12k` 8.8m) + `DeltaDasNet` v1 training (`delta_das_18f_v1_xs2_huber1_mix24k_ep25.pt` promoted over MSE on held-out base-disjoint val)
 - [ ] **Phase 4:** 3-reviewer pre-flight + Route 4A `18f` 2-ply harvest + `V2_diff` distillation (plus optional 2-ply scale-alignment pass if > ~2 Teq scale gap) + final held-out `18f` 2-ply shootout (`latest.pt`)
 
 ---
@@ -102,4 +103,55 @@ Use Phase 2's measured value-scale gap and Phase 3's promoted `18f` `DeltaDasNet
 
 - Implemented batched C++ RT-18 2-ply expansion (`tr_expand_boards_all7_rt18`), CSR plan reduction (`tr_reduce_rt18_slots`), masked plan scoring (`tr_env_score_rt_plans_masked` with `-1e9` sentinel and non-negative continuation clamping), `tr_env_get_cur_pieces`, `tr_env_get_rt_plan_best_cands`, and `tr_env_mark_done` in `experimental/tabula_rasa_pilot/selfplay_env.cpp`.
 - Added board-only deduplicated inference (`infer_all7_values_dedup` with static CPU bucket-padding and pipelined base + `DeltaDasNet` execution), `FactorizedDasModel` / `ZeroPenaltyDasWrapper` / `--fp16-trunk` / L29 seam compatibility, exact `das_qt_rt18` 2-ply search (`ply2_mode ∈ {"nnb", "rt18"}`, min-regret per-piece pruning + `k1 = 0` unpruned), joint Arm A/B 1-ply CRN dedup with realized-`nextPiece` bootstrapping, RT-18 2-ply harvesting (`--max-record-cands`, `--save-low-das-npz`), and `distill_2ply.py` full-DAS validation subsetting.
-- **Verification & Review Sign-Off:** Clean `-Wall -Wextra -Werror` compilation of `selfplay_env.cpp` + `selfplay_env_test`, full 9-suite Python verification (including brute-force `rt18`/`nnb` + Level 29 seam parity and CLI E2E subprocess smokes in `test_rt18_2ply.py`), and independent 3-reviewer code audit (**Logic**, **Perf & Scale**, **Readability**) plus fresh confirmation & final sign-off (**PASS**, 0 HIGH, 0 MEDIUM).
+- **Verification & Review Sign-Off:** Clean `-Wall -Wextra -Werror` compilation of `selfplay_env.cpp` + `selfplay_env_test`, full 9-suite Python verification (including brute-force `rt18`/`nnb` + Level 29 seam parity and CLI E2E subprocess smokes in `test_rt18_2ply.py`), and independent 3-reviewer code audit (**Logic**, **Perf & Scale**, **Readability**) plus fresh confirmation & final sign-off (**PASS**, 0 HIGH, 0 MEDIUM). Committed as `8151383`.
+
+### Phase 2 — Seam Parity, Air M5 Throughput Slices & Zero-Shot `18f` 2-Ply Calibration
+
+- **Step 2.1 — Stationary Level 29 Seam Parity (500 paired games, seed 91,029,000):**
+  - `das_qt`: **44,275 ± 1,279** (median 42,600, 17.98 lines, 14.11% TRT, 30.01% lowD, 13.7s).
+  - `das_qt_rt18`: **43,313 ± 1,267** (median 40,800, 18.20 lines, 12.92% TRT, 30.53% lowD, 13.5s).
+  - Paired Δ (`rt18 − nnb`): **−962 ± 1,155** (z = −0.83), with 293/500 exact identical games — confirming `l29_dasqt_rc_s_seam_xgrav/free/latest.pt` is fully compatible with `das_qt_rt18`.
+- **Step 2.2 — `--fp16-trunk` Parity & Air M5 Throughput Slices (8 games × 150 pieces, `u230` + L29 seam):**
+  - `V_NN(L0, empty, d=16)` on NNB Goal 2 `V_full`: **45.982 Teq** (**1,048,396** points).
+  - `fp32` vs. `--fp16-trunk` across 480 `das_qt_rt18` decisions: V7 `max_abs = 0.06727` (`mean_abs = 0.002715` Teq), PlanQ `max_abs = 0.01798`, **99.79% top-1 plan agreement**, mean regret **0.000000 Teq** (`max = 0.00001` Teq).
+  - Measured Air M5 throughput (flat 3.2–3.3 GB MPS driver RAM; recorded in [time_estimation.md](../time_estimation.md)):
+    - `1ply_fp16`: 0.74 ms/move (31.2k uniq boards/s, dedup 2.37×, ~0.7 min / 100 games)
+    - `2ply_k8_nnb`: 9.65 ms/move (79.2k uniq boards/s, 765 uniq/move, ~9.0 min / 100 games)
+    - `2ply_k12_nnb`: 14.70 ms/move (71.2k uniq boards/s, 1,046 uniq/move, ~13.7 min / 100 games)
+    - `2ply_k16_nnb`: 18.64 ms/move (70.1k uniq boards/s, 1,307 uniq/move, ~17.4 min / 100 games)
+    - `2ply_all_nnb` (`k1 = 0`): 48.65 ms/move (78.4k uniq boards/s, 3,813 uniq/move, ~45.4 min / 100 games)
+    - `2ply_k8_rt18`: 19.07 ms/move (40.3k uniq boards/s, 769 uniq/move, dedup 3.94×, ~17.8 min / 100 games)
+    - `2ply_k12_rt18`: 26.18 ms/move (40.0k uniq boards/s, 1,048 uniq/move, dedup 4.31×, ~24.4 min / 100 games)
+    - `2ply_all_rt18` (`k1 = 0`): 120.10 ms/move (35.0k uniq boards/s, 4,208 uniq/move, dedup 5.00×, ~112 min / 100 games)
+  - *Key finding:* `ply2_mode = "rt18"` produces almost identical unique board counts to `"nnb"` (769 vs. 765 at `k1 = 8`, 1,048 vs. 1,046 at `k1 = 12`) thanks to board-only dedup (3.94×–5.00×), yet runs ~2× slower because C++ `searchRt` is single-threaded and RT-18 adjustment locks trigger `DeltaDasNet` on ~58% of unique boards vs. ~8% for NNB.
+- **Step 2.3A — 32-Game Paired Zero-Shot `18f` 2-Ply Calibration (seed 91,020,014, NNB Goal 2 `V_full` + temporary NNB `DeltaDasNet` + L29 seam, `--fp16-trunk`):**
+
+  | Config (32 paired games) | Full Proxy Mean ± SE *(Median)* | Raw 0 → 230 | `surv230` | TRT | `lowD` | Scale Gap (`− V_NN(L0)`) | Paired Δ vs. `1ply` | Paired Δ vs. `2ply_all_nnb` | Wall Time |
+  |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+  | `1ply` *(100g ref: 1,077,116 ± 12,860)* | 1,070,262 ± 24,983 *(1,074,543)* | 1,045,814 | 87.5% | 66.56% | 5.86% | +0.96 Teq | — | −209,398 ± 26,338 | 0.21m |
+  | `2ply_k8_nnb` | 1,252,535 ± 13,854 *(1,256,748)* | 1,225,412 | **96.9%** | 79.14% | 15.93% | +8.96 Teq | +182,273 ± 25,664 (z = +7.10, 29/3) | −27,125 ± 12,675 (z = −2.14) | 3.24m |
+  | `2ply_k12_nnb` | 1,260,648 ± 14,713 *(1,265,524)* | 1,228,049 | **96.9%** | 79.05% | 16.53% | +9.31 Teq | +190,387 ± 25,892 (z = +7.35, 31/1) | −19,011 ± 10,415 (z = −1.83) | 4.60m |
+  | `2ply_k12_rt18` | 1,263,624 ± 14,589 *(1,274,307)* | 1,230,194 | **96.9%** | 78.91% | 16.64% | +9.44 Teq | +193,362 ± 29,023 (z = +6.66, 30/2) | −16,035 ± 10,458 (z = −1.53) | 8.91m |
+  | **`2ply_all_nnb` (`k1 = 0`)** | **1,279,659 ± 11,462** *(**1,287,011**)* | **1,246,396** | **96.9%** | **79.92%** | 16.77% | **+10.15 Teq** | **+209,398 ± 26,338** (z = +7.95, **32/0**) | **LEADER** | 23.93m *(~16.3m active)* |
+
+  - **Key takeaways:**
+    1. **2-ply unlocks +209,398 points (32–0 sweep, z = +7.95)** over 1-ply on the exact same zero-shot NNB `V_full` model, jumping TRT from 66.56% to **79.92%** and `surv230` from 87.5% to **96.9%** (exceeding NNB `2ply_k5` 1,155.8k by +124k!).
+    2. **Ply-1 pruning matters much more than `ply2_mode`:** `2ply_k12_rt18` vs. `2ply_k12_nnb` is only **+2,976 ± 12,150** (z = +0.24) at ~2× cost, whereas widening ply-1 from `k1 = 8` → `k1 = 12` → `k1 = 0` (`ALL`) under fast `ply2_mode = "nnb"` recovers **+27,125** points (confirming that 1-ply Q cannot reliably rank frame-18 specialist locks before ply 2).
+    3. **Huge NNB → `18f` value-scale gap (+10.15 Teq / +231k points)** and **3× higher `lowD` exposure (16.77% vs. ~4.5% in NNB)** — strongly motivating both Phase 3 (`18f` `DeltaDasNet` on real `18f` 2-ply `d < 15` states) and Phase 4 (`V_full` adaptation + multi-step scale alignment + post-shift `DeltaDasNet` retune).
+- **Step 2.3B & 2.4 — 100-Game Zero-Shot `2ply_k20_nnb` Baseline & Disjoint Real `18f` 2-Ply Capture (50.9 min total):**
+  - **100-game `2ply_k20_nnb` (seed 91,020,014, 25.85 min, 26.37 ms/move, 60.3k uniq boards/s):** **1,243,853 ± 9,058** full proxy (median 1,254,959, raw 0 → 230 1,210,805), `surv230 = 93.0%`, TRT 77.78%, `lowD = 17.15%`, scale gap +8.57 Teq. First-32 slice scored 1,253,647 ± 23,221 (still −26.0k below unpruned `k1 = 0` 1,279,659, confirming **zero 1-ply pruning (`k1 = 0`) is mandatory** for NB/RT formats).
+  - **150-game disjoint `d < 15` capture (seed 81,000,000, `2ply_k12_nnb`, 25.04 min, 16.96 ms/move):** Scored 1,258,021 ± 5,437 (`surv230 = 94.7%`, TRT 78.48%, `lowD = 16.91%`) and saved **14,969** (**14,938 unique**) real `18f` 2-ply `d < 15` boards to `experimental/tabula_rasa_pilot/runs/2026-12-31_rt18_phase2/real_18f_2ply_lowdas_s81m.npz` (`d ≤ 5`: 11,073 / 74.0%, `6 ≤ d ≤ 9`: 737 / 4.9%, `10 ≤ d ≤ 14`: 3,159 / 21.1%; L18: 7,564, L19–28: 7,405).
+
+### Phase 3 — `18f` `mix24k` `DeltaDasNet` v1
+
+- **Step 3.1 — 1-Ply vs. Unpruned 2-Ply (`k1 = 0`, `nnb`) `18f` CRN Spot-Check (80 `H ≥ 10` real `18f` boards, M = 8):**
+  - `d = 10` (399 heads): 1-ply 0.0332 vs. 2-ply 0.0336 Teq (diff +0.0004, MAE 0.0121, r = 0.929).
+  - `d = 5` (399 heads): 1-ply 0.0523 vs. 2-ply 0.0535 Teq (diff +0.0012, MAE 0.0179, r = 0.882).
+  - 1-ply ran 83× faster (20.8s per 500 bases at M = 28) with 3–6× fewer positive-delta inversions; locked `--search-mode 1ply --eval-input-speed das_qt_rt18 --fp16-trunk` after 3-reviewer pre-flight sign-off (0 HIGH).
+- **Step 3.2 — Full 50/50 `mix24k` `18f` CRN Harvest (`5, 10 vs 15`, M = 28, K = 12, L29 seam):**
+  - `hw12k` (`crn_18f_u230_vfull_hw12k_5_10_15_m28_k12.npz`): 8.9 min (24,000 rows, 98.7% obs, 82.2% merge, 93.4% rec, 0.0% trunc, `deadA = 11,495`).
+  - `real12k` (`crn_18f_u230_vfull_real12k_5_10_15_m28_k12.npz`): 8.8 min (24,000 rows, 98.6% obs, 93.1% merge, 96.8% rec, 0.0% trunc, `deadA = 517`).
+  - Merged base-disjoint `mix24k` (`crn_18f_u230_vfull_mix24k_5_10_15_m28_k12.npz`): 23,998 unique bases (47,996 rows; 2 overlap bases dropped).
+- **Step 3.3 — `xs2` `DeltaDasNet` v1 Training (25 ep, bs 256, lr 1.5e-3, wd 2e-2, held-out base-disjoint val 3,599 bases):**
+  - **Plain MSE (`delta_das_18f_v1_xs2_mse_mix24k_ep25.pt`, 21.3s):** `d = 10` MAE 0.0703, RMSE 0.4444, bias −0.0055, FP 11.1%, inv 0.0%; `d = 5` MAE 0.1231, RMSE 0.6207, bias −0.0236, FP 14.8%, inv 0.0% (`real18f` `d = 5` MAE 0.0227, RMSE 0.2003, FP 6.8%).
+  - **Huber β = 1.0 (`delta_das_18f_v1_xs2_huber1_mix24k_ep25.pt`, 20.3s — PROMOTED):** `d = 10` **MAE 0.0615** (−12.5%), **RMSE 0.4369**, bias −0.0187, **FP 9.0%**, inv 0.0%; `d = 5` **MAE 0.1141** (−7.3%), **RMSE 0.5946** (−4.2%), bias −0.0346, FP 16.8%, inv 0.0% (`real18f` `d = 5` MAE 0.0250, **RMSE 0.1899**, FP 10.3% vs. NNB `DeltaDasNet` MAE 0.0253, RMSE 0.1932, FP 13.3%).
