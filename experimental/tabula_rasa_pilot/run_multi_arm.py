@@ -34,6 +34,7 @@ import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from burst_tracker import OrganicBurstTracker  # noqa: E402
+import deep_search as ds  # noqa: E402
 import delta_das as dd  # noqa: E402
 import distill_2ply as d2  # noqa: E402
 import train_pilot as tp  # noqa: E402
@@ -635,10 +636,26 @@ class ArmRunner:
             or (self.sib_piece_diff_weight > 0.0)
         )
         self.collect_sib_v7 = (self.sib_v7_weight > 0.0) or (self.sib_piece_diff_weight > 0.0)
+        self.rt18_ply2_mode = str(getattr(args, "rt18_ply2_mode", "nnb"))
+        self.rt18_ply2_k1 = int(getattr(args, "rt18_ply2_k1", 0))
+        self.rt18_sib_k_pad = int(getattr(args, "rt18_sib_k_pad", 12))
+        self.rt18_deep_cfg: ds.DeepSearchConfig | None = None
+        if self.is_rt18 and args.search_mode == "full_2ply":
+            ds.bind_deep_search_lib(self.lib)
+            self.rt18_deep_cfg = ds.DeepSearchConfig(
+                name=f"rt18_k{self.rt18_ply2_k1}_{self.rt18_ply2_mode}",
+                depth=2,
+                k1=self.rt18_ply2_k1,
+                ply2_mode=self.rt18_ply2_mode,
+                dedup=True,
+                max_parents_chunk=int(getattr(args, "ply2_max_pairs_chunk", 1024)),
+            )
+            self.rt18_deep_cfg.validate()
+        sib_k_pad = self.rt18_sib_k_pad if self.is_rt18 else max(2, int(args.ply2_top_k))
         self.sib_replay: tp.SibDiffReplayBuffer | None = (
             tp.SibDiffReplayBuffer(
                 int(getattr(args, "sib_replay_capacity", 100000)),
-                k_pad=max(2, int(args.ply2_top_k)),
+                k_pad=sib_k_pad,
                 store_das=self.use_das,
                 store_v7=self.collect_sib_v7,
             )
@@ -897,6 +914,19 @@ class ArmRunner:
             out["das"] = self.anchor_data["b_das"][idx].astype(np.uint8, copy=False)
         return out
 
+    def _ingest_ply2_dead_leaves(self, dead_out: dict[str, np.ndarray] | None) -> None:
+        if self.dead_replay is None or not dead_out:
+            return
+        d_rows = dead_out["rows"]
+        d_lines = dead_out["lines"]
+        d_level = dead_out["level"]
+        d_das = dead_out.get("das") if self.use_das else None
+        if self.is_das_free_base and d_das is not None:
+            keep = d_das >= tp.DAS_FULL_THRESHOLD
+            d_rows, d_lines, d_level, d_das = d_rows[keep], d_lines[keep], d_level[keep], d_das[keep]
+        if d_rows.shape[0] > 0:
+            self.ply2_dead_added += self.dead_replay.add_batch(d_rows, d_lines, d_level, das=d_das)
+
     def step_tick(self, opt_cap: int) -> int:
         """Executes one lockstep self-play tick + any earned replay updates up to opt_cap."""
         if self.opt_steps >= opt_cap:
@@ -930,22 +960,62 @@ class ArmRunner:
             search_model = self._wrap_if_das_free(self.model)
 
         if self.is_rt18:
-            total_plans, n_eval = tp.compute_rt18_plan_q_values(
-                self.env,
-                total,
-                search_model,
-                self.fe,
-                self.args.max_lines,
-                self.device,
-                self.args.max_infer_batch,
-                self.use_bf16,
-                score_unit=self.score_unit,
-                use_train_reward=True,
-                seam_eval=self.seam_eval,
-                rem_horizon=self.rem_horizon,
-                stationary=bool(self.args.stationary),
-            )
-            self.sp_boards += n_eval
+            rt_details: dict[str, Any] | None = None
+            if self.rt18_deep_cfg is not None:
+                rt_details = {} if (self.in_phase2 and self.sib_replay is not None) else None
+                dead_out_rt: dict[str, np.ndarray] | None = (
+                    {}
+                    if (self.in_phase2 and self.dead_replay is not None and self.ply2_dead_max_per_tick > 0)
+                    else None
+                )
+                tick_stats = ds.SearchStats()
+                total_plans = ds.compute_rt18_deep_plan_q_values(
+                    self.lib,
+                    self.env,
+                    total,
+                    search_model,
+                    self.fe,
+                    self.rt18_deep_cfg,
+                    max_lines=self.args.max_lines,
+                    start_level=self.args.start_level,
+                    fixed_level=self.args.fixed_level,
+                    score_unit=self.score_unit,
+                    device=self.device,
+                    max_batch=self.args.max_infer_batch,
+                    use_bf16=self.use_bf16,
+                    stats=tick_stats,
+                    base_lines=self.base_lines,
+                    seam_eval=self.seam_eval,
+                    rem_horizon=self.rem_horizon,
+                    stationary=bool(self.args.stationary),
+                    clip_v_max=float(self.model.head.v_max),
+                    details_out=rt_details,
+                    include_v1_in_details=False,
+                    dead_out=dead_out_rt,
+                    dead_max_collect=self.ply2_dead_max_per_tick,
+                )
+                n_eval = int(tick_stats.uniq_boards_eval)
+                self.sp_boards += n_eval
+                self.ply2_trig_sum += int(tick_stats.deep_moves_triggered)
+                self.ply2_act_sum += int(tick_stats.moves_total)
+                self._ingest_ply2_dead_leaves(dead_out_rt)
+            else:
+                total_plans, n_eval = tp.compute_rt18_plan_q_values(
+                    self.env,
+                    total,
+                    search_model,
+                    self.fe,
+                    self.args.max_lines,
+                    self.device,
+                    self.args.max_infer_batch,
+                    self.use_bf16,
+                    score_unit=self.score_unit,
+                    use_train_reward=True,
+                    seam_eval=self.seam_eval,
+                    rem_horizon=self.rem_horizon,
+                    stationary=bool(self.args.stationary),
+                )
+                self.sp_boards += n_eval
             chosen_plan, regret = self.env.select_boltzmann_plans(
                 total_plans,
                 cur_temps,
@@ -956,6 +1026,22 @@ class ArmRunner:
             n_done = self.env.step_rt(chosen_plan, auto_reset=True)
             assert self.env.chosen_cand_local is not None
             g_cand_idx = self.env.offsets[:-1] + self.env.chosen_cand_local
+            if self.sib_replay is not None and rt_details:
+                sib_rt = ds.pack_rt18_siblings(
+                    self.env,
+                    total,
+                    rt_details["v7_2ply"],
+                    rt_details["seam_payout"],
+                    rt_details["kept_cands"],
+                    self.rt18_sib_k_pad,
+                    np.float32(1.0 / self.score_unit),
+                    has_seam=(self.seam_eval is not None),
+                    v_max=float(self.model.head.v_max),
+                    collect_v7=self.collect_sib_v7,
+                    chosen_cand_local=self.env.chosen_cand_local,
+                )
+                if sib_rt:
+                    self.sib_replay.add_batch(sib_rt)
         else:
             sib_out: dict[str, np.ndarray] | None = (
                 {} if (self.in_phase2 and self.sib_replay is not None) else None
@@ -989,17 +1075,7 @@ class ArmRunner:
             )
             if self.sib_replay is not None and sib_out:
                 self.sib_replay.add_batch(sib_out)
-            if self.dead_replay is not None and dead_out:
-                d_rows = dead_out["rows"]
-                d_lines = dead_out["lines"]
-                d_level = dead_out["level"]
-                d_das = dead_out.get("das") if self.use_das else None
-                if self.is_das_free_base and d_das is not None:
-                    keep = d_das >= tp.DAS_FULL_THRESHOLD
-                    d_rows, d_lines, d_level, d_das = d_rows[keep], d_lines[keep], d_level[keep], d_das[keep]
-                if d_rows.shape[0] > 0:
-                    added_d2 = self.dead_replay.add_batch(d_rows, d_lines, d_level, das=d_das)
-                    self.ply2_dead_added += added_d2
+            self._ingest_ply2_dead_leaves(dead_out)
             self.sp_boards += n_eval
             self.ply2_trig_sum += n_trig
             self.ply2_act_sum += n_act
@@ -1068,12 +1144,14 @@ class ArmRunner:
             assert self.ep_das is not None
             self.ep_das[self.game_indices, self.ep_len] = self.env.das[g_cand_idx]
             if self.low_das_buf is not None:
-                self.low_das_buf.add_batch(
-                    self.env.rows[g_cand_idx],
-                    self.env.lines[g_cand_idx],
-                    self.env.level[g_cand_idx],
-                    self.env.das[g_cand_idx],
-                )
+                nt_ld = g_cand_idx[self.env.terminal[g_cand_idx] == 0]
+                if nt_ld.size > 0:
+                    self.low_das_buf.add_batch(
+                        self.env.rows[nt_ld],
+                        self.env.lines[nt_ld],
+                        self.env.level[nt_ld],
+                        self.env.das[nt_ld],
+                    )
         self.ep_reward[self.game_indices, self.ep_len] = self.env.reward[g_cand_idx] * np.float32(
             1.0 / self.score_unit
         )
@@ -1224,6 +1302,9 @@ class ArmRunner:
                     self._enter_phase2()
                     break
 
+            if steps_done > 0 and self.actor_fp16_trunk and self.actor_model is None:
+                self._refresh_actor_fp16_model()
+
         return n_eval
 
     def _base_meta(self) -> dict[str, Any]:
@@ -1237,6 +1318,9 @@ class ArmRunner:
             "model_size": self.args.model_size,
             "value_mode": self.args.value_mode,
             "search_mode": self.args.search_mode,
+            "rt18_ply2_mode": self.rt18_ply2_mode if self.rt18_deep_cfg is not None else "",
+            "rt18_ply2_k1": self.rt18_ply2_k1 if self.rt18_deep_cfg is not None else 0,
+            "rt18_sib_k_pad": self.rt18_sib_k_pad if (self.rt18_deep_cfg is not None and self.sib_replay is not None) else 0,
             "input_speed": self.args.input_speed,
             "use_das_globals": self.model_use_das,
             "das_encoding": self.das_encoding,
@@ -1907,6 +1991,24 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--final-eval-search-mode", choices=list(tp.VALID_SEARCH_MODES), default="1ply")
     p.add_argument("--ply2-top-k", type=int, default=4)
     p.add_argument("--ply2-max-pairs-chunk", type=int, default=1024, help="Max 2-ply parent candidates expanded per chunk")
+    p.add_argument(
+        "--rt18-ply2-mode",
+        choices=("nnb", "rt18"),
+        default="nnb",
+        help="Ply-2 expansion physics for das_qt_rt18 --search-mode full_2ply ('nnb' fast canonical or 'rt18' exact)",
+    )
+    p.add_argument(
+        "--rt18-ply2-k1",
+        type=int,
+        default=0,
+        help="Ply-1 candidate cap for das_qt_rt18 --search-mode full_2ply (0 = exact unpruned ALL; >0 = min-regret per-piece cap)",
+    )
+    p.add_argument(
+        "--rt18-sib-k-pad",
+        type=int,
+        default=12,
+        help="Max siblings packed per decision into SibDiffReplayBuffer for das_qt_rt18 --search-mode full_2ply",
+    )
     p.add_argument("--skip-final-shootout", action="store_true", help="Skip final paired shootout after training")
     p.add_argument(
         "--start-level",
@@ -2037,7 +2139,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--sib-v7-weight", type=float, default=0.0, help="Optional HL-Gauss CE weight on all k1 x 7 backed-up sibling v7 targets (0=off)")
     p.add_argument("--sib-piece-diff-weight", type=float, default=0.0, help="Optional per-piece sibling-difference Huber weight on k1 x 7 targets (0=off)")
     p.add_argument("--diff-delta", type=float, default=0.05, help="Huber delta (Teq) for online V2_diff / piece_diff")
-    p.add_argument("--diff-batch-dec", type=int, default=0, help="Decisions per step for sibling losses (boards = dec * ply2_top_k)")
+    p.add_argument("--diff-batch-dec", type=int, default=0, help="Decisions per step for sibling losses (boards = dec * ply2_top_k, or dec * rt18_sib_k_pad for das_qt_rt18)")
     p.add_argument("--sib-replay-capacity", type=int, default=100000, help="Max decisions stored in SibDiffReplayBuffer")
     p.add_argument("--ply2-dead-max-per-tick", type=int, default=0, help="Max ply-2 exact-0.0 dead leaves harvested per tick into DeadLeafReplayBuffer")
     p.add_argument("--dead-replay-capacity", type=int, default=50000, help="Max exact-0.0 dead boards stored in DeadLeafReplayBuffer")
@@ -2118,13 +2220,36 @@ def validate_multi_args(args: argparse.Namespace) -> tuple[list[tuple[str, int]]
         raise ValueError(f"--late-temp-scale must be in (0, 1], got {args.late_temp_scale}")
     if args.max_wall_sec < 0.0:
         raise ValueError(f"--max-wall-sec must be >= 0, got {args.max_wall_sec}")
-    any_2ply = any(
+    any_non_rt18_2ply = (not tp.is_rt18_input_speed(args.input_speed)) and any(
         m != "1ply" for m in (args.search_mode, args.eval_search_mode, args.final_eval_search_mode)
     )
-    min_k2 = 2 if any_2ply else 1
+    min_k2 = 2 if any_non_rt18_2ply else 1
     if args.ply2_top_k < min_k2:
         raise ValueError(
             f"Invalid ply2 search arguments (ply2_top_k must be >= {min_k2} when 2-ply is enabled)"
+        )
+    if tp.is_rt18_input_speed(args.input_speed) and int(args.ply2_top_k) != 4:
+        raise ValueError(
+            "--ply2-top-k is not used on --input-speed das_qt_rt18 "
+            "(use --rt18-ply2-k1 and --rt18-sib-k-pad instead)"
+        )
+    rt18_ply2_mode = str(getattr(args, "rt18_ply2_mode", "nnb"))
+    rt18_ply2_k1 = int(getattr(args, "rt18_ply2_k1", 0))
+    rt18_sib_k_pad = int(getattr(args, "rt18_sib_k_pad", 12))
+    if rt18_ply2_mode not in ("nnb", "rt18"):
+        raise ValueError(f"Invalid --rt18-ply2-mode {rt18_ply2_mode!r}")
+    if rt18_ply2_k1 < 0 or rt18_ply2_k1 == 1:
+        raise ValueError(f"--rt18-ply2-k1 must be 0 (unpruned ALL) or >= 2, got {rt18_ply2_k1}")
+    if rt18_sib_k_pad < 2:
+        raise ValueError(f"--rt18-sib-k-pad must be >= 2, got {rt18_sib_k_pad}")
+    is_rt18_full2 = tp.is_rt18_input_speed(args.input_speed) and args.search_mode == "full_2ply"
+    if not is_rt18_full2 and (rt18_ply2_k1 != 0 or rt18_ply2_mode != "nnb"):
+        raise ValueError("--rt18-ply2-k1 / --rt18-ply2-mode require --input-speed das_qt_rt18 and --search-mode full_2ply")
+    need_sib_early = (args.diff_weight > 0.0) or (args.sib_v7_weight > 0.0) or (args.sib_piece_diff_weight > 0.0)
+    if rt18_sib_k_pad != 12 and not (is_rt18_full2 and need_sib_early):
+        raise ValueError(
+            "--rt18-sib-k-pad requires --input-speed das_qt_rt18 --search-mode full_2ply "
+            "with an active sibling loss (--diff-weight/--sib-v7-weight/--sib-piece-diff-weight > 0)"
         )
     if args.allow_cross_regime_init and not init_ckpts:
         raise ValueError("--allow-cross-regime-init requires at least one non-none entry in --init-ckpts")
@@ -2201,8 +2326,15 @@ def validate_multi_args(args: argparse.Namespace) -> tuple[list[tuple[str, int]]
     if tp.is_rt18_input_speed(args.input_speed):
         if args.value_mode != "next_piece":
             raise ValueError("--input-speed das_qt_rt18 requires --value-mode next_piece")
-        if args.search_mode != "1ply" or args.eval_search_mode != "1ply" or args.final_eval_search_mode != "1ply":
-            raise ValueError("--input-speed das_qt_rt18 requires 1ply search mode")
+        if args.search_mode not in ("1ply", "full_2ply"):
+            raise ValueError(
+                f"--input-speed das_qt_rt18 supports --search-mode '1ply' or 'full_2ply', got {args.search_mode!r}"
+            )
+        if args.eval_search_mode != "1ply" or args.final_eval_search_mode != "1ply":
+            raise ValueError(
+                "--input-speed das_qt_rt18 requires --eval-search-mode 1ply and --final-eval-search-mode 1ply "
+                "(use deep_search.run_deep_eval for RT-18 2-ply shootouts)"
+            )
         if args.burst_game_frac > 0.0:
             raise ValueError("--input-speed das_qt_rt18 does not support --burst-game-frac")
     if args.max_pieces <= 0 or args.eval_max_pieces <= 0:
@@ -2224,6 +2356,8 @@ def validate_multi_args(args: argparse.Namespace) -> tuple[list[tuple[str, int]]
     arm_scaf_ovr = parse_arm_int_overrides(
         args.arm_scaffold_steps, arm_names, "--arm-scaffold-steps", 0, args.max_opt_steps
     )
+    if is_rt18_full2 and (args.scaffold_opt_steps > 0 or any(v > 0 for v in arm_scaf_ovr.values())):
+        raise ValueError("--input-speed das_qt_rt18 --search-mode full_2ply requires scaffold_opt_steps == 0 (unshaped Phase 2 only)")
     all_skip_phase2 = all(arm_scaf_ovr.get(n, args.scaffold_opt_steps) >= args.max_opt_steps for n in arm_names)
     if (args.burst_game_frac > 0.0 or args.dead_cand_max_per_tick > 0) and all_skip_phase2:
         raise ValueError("--burst-game-frac / --dead-cand-max-per-tick require Phase 2 (scaffold_opt_steps < max_opt_steps)")
@@ -2308,8 +2442,6 @@ def validate_multi_args(args: argparse.Namespace) -> tuple[list[tuple[str, int]]
         raise ValueError("Invalid V2_diff / sibling-v7 parameters")
     need_sib = (args.diff_weight > 0.0) or (args.sib_v7_weight > 0.0) or (args.sib_piece_diff_weight > 0.0)
     if need_sib:
-        if tp.is_rt18_input_speed(args.input_speed):
-            raise ValueError("Sibling losses are not supported for das_qt_rt18 in online RL")
         if args.search_mode == "1ply":
             raise ValueError("Sibling losses (--diff-weight/--sib-v7-weight/--sib-piece-diff-weight) require --search-mode != '1ply'")
         if args.value_mode != "next_piece":
@@ -2686,7 +2818,19 @@ def main() -> None:
             f"[multi_arm] suite={args.suite_name} arms={[f'{n}:c{w}' for n, w in arm_specs]} "
             f"device={device} prec=fp32 "
             f"model=conv_row_{args.model_size} params={tp.count_params(arms[0].model):,} "
-            f"val={args.value_mode} search={args.search_mode} speed={args.input_speed} "
+            f"val={args.value_mode} search={args.search_mode}"
+            + (
+                f"(k1={args.rt18_ply2_k1},{args.rt18_ply2_mode}"
+                + (
+                    f",sib_k={args.rt18_sib_k_pad}"
+                    if (args.diff_weight > 0.0 or args.sib_v7_weight > 0.0 or args.sib_piece_diff_weight > 0.0)
+                    else ""
+                )
+                + ")"
+                if (tp.is_rt18_input_speed(args.input_speed) and args.search_mode == "full_2ply")
+                else ""
+            )
+            + f" speed={args.input_speed} "
             f"level={args.start_level}({'fixed' if args.fixed_level else 'prog'},base={args.base_lines}) "
             f"{'stationary(uncapped)' if args.stationary else f'max_lines={args.max_lines} rem_h={arms[0].rem_horizon}'} "
             f"hl=[{arms[0].model.head.v_min:.2f}, {arms[0].model.head.v_max:.2f}]x{args.num_bins} "

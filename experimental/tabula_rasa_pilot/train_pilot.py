@@ -3727,6 +3727,101 @@ def _pack_triggered_siblings(
     return out
 
 
+class DeadLeafChunkCollector:
+    """Collects exact non-cap dead leaves (`term == 1, hit_cap == 0`) across expansion chunks with fair water-filling."""
+
+    def __init__(self, max_collect: int, *, store_das: bool) -> None:
+        if max_collect < 0:
+            raise ValueError(f"max_collect must be >= 0, got {max_collect}")
+        self.max_collect = int(max_collect)
+        self.store_das = bool(store_das)
+        self._r_parts: list[np.ndarray] = []
+        self._l_parts: list[np.ndarray] = []
+        self._lv_parts: list[np.ndarray] = []
+        self._d_parts: list[np.ndarray] = []
+        self.total_collected = 0
+
+    def add_chunk(
+        self,
+        rows: np.ndarray,
+        lines: np.ndarray,
+        level: np.ndarray,
+        term: np.ndarray,
+        hit_cap: np.ndarray,
+        das: np.ndarray | None = None,
+    ) -> None:
+        if self.max_collect <= 0 or rows.shape[0] == 0:
+            return
+        if self.store_das and das is None:
+            raise ValueError("DeadLeafChunkCollector(store_das=True) requires das array")
+        dead_idx = np.flatnonzero((term == 1) & (hit_cap == 0))
+        if dead_idx.size == 0:
+            return
+        # Cap each chunk at max_collect so peak RAM stays bounded while keeping all chunks represented.
+        if dead_idx.size > self.max_collect:
+            stride_idx = np.linspace(0, dead_idx.size - 1, num=self.max_collect, dtype=np.int64)
+            dead_idx = dead_idx[stride_idx]
+        # Fancy indexing returns fresh contiguous copies, avoiding workspace aliasing.
+        self._r_parts.append(rows[dead_idx])
+        self._l_parts.append(lines[dead_idx])
+        self._lv_parts.append(level[dead_idx])
+        if self.store_das and das is not None:
+            self._d_parts.append(das[dead_idx])
+        self.total_collected += int(dead_idx.size)
+
+    def finalize(self, dead_out: dict[str, np.ndarray]) -> None:
+        dead_out.clear()
+        if self.total_collected <= 0:
+            return
+        r_parts, l_parts, lv_parts, d_parts = self._r_parts, self._l_parts, self._lv_parts, self._d_parts
+        if self.total_collected > self.max_collect:
+            n_parts = len(r_parts)
+            part_sizes = [int(p.shape[0]) for p in r_parts]
+            quotas = [0] * n_parts
+            rem_budget = self.max_collect
+            while rem_budget > 0:
+                active_idx = [pi for pi in range(n_parts) if quotas[pi] < part_sizes[pi]]
+                if not active_idx:
+                    break
+                share = max(1, rem_budget // len(active_idx))
+                progressed = 0
+                for pi in active_idx:
+                    if rem_budget <= 0:
+                        break
+                    take = min(share, part_sizes[pi] - quotas[pi], rem_budget)
+                    quotas[pi] += take
+                    rem_budget -= take
+                    progressed += take
+                if progressed == 0:
+                    break
+            sel_r: list[np.ndarray] = []
+            sel_l: list[np.ndarray] = []
+            sel_lv: list[np.ndarray] = []
+            sel_d: list[np.ndarray] = []
+            for pi, qn in enumerate(quotas):
+                if qn <= 0:
+                    continue
+                if qn < part_sizes[pi]:
+                    sidx = np.linspace(0, part_sizes[pi] - 1, num=qn, dtype=np.int64)
+                    sel_r.append(r_parts[pi][sidx])
+                    sel_l.append(l_parts[pi][sidx])
+                    sel_lv.append(lv_parts[pi][sidx])
+                    if self.store_das:
+                        sel_d.append(d_parts[pi][sidx])
+                else:
+                    sel_r.append(r_parts[pi])
+                    sel_l.append(l_parts[pi])
+                    sel_lv.append(lv_parts[pi])
+                    if self.store_das:
+                        sel_d.append(d_parts[pi])
+            r_parts, l_parts, lv_parts, d_parts = sel_r, sel_l, sel_lv, sel_d
+        dead_out["rows"] = np.concatenate(r_parts, axis=0)
+        dead_out["lines"] = np.concatenate(l_parts, axis=0)
+        dead_out["level"] = np.concatenate(lv_parts, axis=0)
+        if self.store_das:
+            dead_out["das"] = np.concatenate(d_parts, axis=0)
+
+
 def compute_search_q_values(
     env: CppBatchEnv,
     total: int,
@@ -3836,12 +3931,11 @@ def compute_search_q_values(
     v7_all: np.ndarray | None = (
         np.zeros((total, NUM_PIECES), dtype=np.float32) if collect_sib_v7 else None
     )
-    dead_r_parts: list[np.ndarray] = []
-    dead_l_parts: list[np.ndarray] = []
-    dead_lv_parts: list[np.ndarray] = []
-    dead_d_parts: list[np.ndarray] = []
-    dead_collected = 0
-    want_dead = dead_out is not None and dead_max_collect > 0
+    dead_collector = (
+        DeadLeafChunkCollector(dead_max_collect, store_das=env.use_das)
+        if (dead_out is not None and dead_max_collect > 0)
+        else None
+    )
 
     if n_pairs > 0:
         pair_g_arr = np.asarray(pair_g_list, dtype=np.int32)
@@ -3880,21 +3974,8 @@ def compute_search_q_values(
                 ) = env.expand_2ply(cg, cc)
                 das2 = None
             if total2 > 0:
-                if want_dead:
-                    dead2 = np.flatnonzero((term2 == 1) & (hit_cap2 == 0))
-                    if dead2.size > 0:
-                        # Cap each chunk at dead_max_collect so peak RAM stays bounded while keeping
-                        # all chunks represented (avoiding greedy/low-temp slot bias from early-stop).
-                        if dead2.size > dead_max_collect:
-                            stride_idx = np.linspace(0, dead2.size - 1, num=dead_max_collect, dtype=np.int64)
-                            dead2 = dead2[stride_idx]
-                        # Fancy indexing with integer array `dead2` already returns fresh contiguous copies.
-                        dead_r_parts.append(rows2[dead2])
-                        dead_l_parts.append(lines2[dead2])
-                        dead_lv_parts.append(level2[dead2])
-                        if das2 is not None:
-                            dead_d_parts.append(das2[dead2])
-                        dead_collected += int(dead2.size)
+                if dead_collector is not None:
+                    dead_collector.add_chunk(rows2, lines2, level2, term2, hit_cap2, das=das2)
                 non_term2 = np.flatnonzero(term2 == 0)
                 v_cont2 = np.zeros(total2, dtype=np.float32)
                 if non_term2.size == total2:
@@ -3939,55 +4020,8 @@ def compute_search_q_values(
                 q2_exp = env.reduce_2ply(prev_p, r1_teq, slot_off, q2_leaf)
             q_out[cgidx] = q2_exp
 
-    if dead_out is not None and dead_collected > 0:
-        # Water-fill dead_max_collect evenly across chunks that produced dead leaves so
-        # high-temperature exploration slots are not drowned out by low-temp/greedy slots.
-        n_parts = len(dead_r_parts)
-        if dead_collected > dead_max_collect:
-            part_sizes = [int(p.shape[0]) for p in dead_r_parts]
-            quotas = [0] * n_parts
-            rem_budget = dead_max_collect
-            while rem_budget > 0:
-                active_idx = [pi for pi in range(n_parts) if quotas[pi] < part_sizes[pi]]
-                if not active_idx:
-                    break
-                share = max(1, rem_budget // len(active_idx))
-                progressed = 0
-                for pi in active_idx:
-                    if rem_budget <= 0:
-                        break
-                    take = min(share, part_sizes[pi] - quotas[pi], rem_budget)
-                    quotas[pi] += take
-                    rem_budget -= take
-                    progressed += take
-                if progressed == 0:
-                    break
-            sel_r: list[np.ndarray] = []
-            sel_l: list[np.ndarray] = []
-            sel_lv: list[np.ndarray] = []
-            sel_d: list[np.ndarray] = []
-            for pi, qn in enumerate(quotas):
-                if qn <= 0:
-                    continue
-                if qn < part_sizes[pi]:
-                    sidx = np.linspace(0, part_sizes[pi] - 1, num=qn, dtype=np.int64)
-                    sel_r.append(dead_r_parts[pi][sidx])
-                    sel_l.append(dead_l_parts[pi][sidx])
-                    sel_lv.append(dead_lv_parts[pi][sidx])
-                    if env.use_das:
-                        sel_d.append(dead_d_parts[pi][sidx])
-                else:
-                    sel_r.append(dead_r_parts[pi])
-                    sel_l.append(dead_l_parts[pi])
-                    sel_lv.append(dead_lv_parts[pi])
-                    if env.use_das:
-                        sel_d.append(dead_d_parts[pi])
-            dead_r_parts, dead_l_parts, dead_lv_parts, dead_d_parts = sel_r, sel_l, sel_lv, sel_d
-        dead_out["rows"] = np.concatenate(dead_r_parts, axis=0)
-        dead_out["lines"] = np.concatenate(dead_l_parts, axis=0)
-        dead_out["level"] = np.concatenate(dead_lv_parts, axis=0)
-        if env.use_das:
-            dead_out["das"] = np.concatenate(dead_d_parts, axis=0)
+    if dead_collector is not None and dead_out is not None:
+        dead_collector.finalize(dead_out)
 
     if sib_out is not None and triggered_games:
         sib_out.clear()

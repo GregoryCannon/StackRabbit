@@ -211,21 +211,40 @@ def test_validation_guards() -> None:
         "--value-mode", "next_piece",
         "--scaffold-opt-steps", "0",
     ]
-    # das_qt_rt18 accepts --actor-fp16-trunk and 1-ply --dead-cand-max-per-tick;
-    # 2-ply online RL sibling losses and --ply2-dead-max-per-tick remain rejected in run_multi_arm.
+    # das_qt_rt18 accepts --actor-fp16-trunk, 1-ply --dead-cand-max-per-tick, and full_2ply
+    # online RL (sibling losses + --ply2-dead-max-per-tick); 1-ply --ply2-dead-max-per-tick,
+    # 2-ply eval, non-zero scaffold under full_2ply, degenerate k1=1, and mismatched mode flags are rejected.
     for ok_extra in (
         ["--actor-fp16-trunk"],
         ["--dead-weight", "0.5", "--dead-batch", "4", "--dead-cand-max-per-tick", "4"],
+        ["--search-mode", "full_2ply", "--sib-v7-weight", "1.0", "--diff-batch-dec", "2", "--rt18-sib-k-pad", "8"],
+        ["--search-mode", "full_2ply", "--dead-weight", "0.5", "--dead-batch", "4", "--ply2-dead-max-per-tick", "4"],
     ):
         rma.validate_multi_args(rma.build_arg_parser().parse_args(base_argv + ok_extra))
     for extra in (
         ["--dead-weight", "0.5", "--dead-batch", "4", "--ply2-dead-max-per-tick", "4"],
-        ["--search-mode", "full_2ply", "--sib-v7-weight", "1.0", "--diff-batch-dec", "2"],
+        ["--search-mode", "full_2ply", "--eval-search-mode", "full_2ply"],
+        ["--search-mode", "full_2ply", "--scaffold-opt-steps", "10"],
+        ["--search-mode", "full_2ply", "--rt18-ply2-k1", "1"],
+        ["--search-mode", "full_2ply", "--rt18-sib-k-pad", "8"],
+        ["--search-mode", "full_2ply", "--ply2-top-k", "8"],
+        ["--rt18-ply2-k1", "8"],
+        ["--rt18-ply2-mode", "rt18"],
+        ["--rt18-sib-k-pad", "8"],
     ):
         args = rma.build_arg_parser().parse_args(base_argv + extra)
         try:
             rma.validate_multi_args(args)
             raise AssertionError(f"Expected ValueError for {extra}")
+        except ValueError:
+            pass
+    # Non-RT18 full_2ply rejects RT-18-specific flags.
+    nnb_argv = [x if x != "das_qt_rt18" else "das_qt" for x in base_argv] + ["--search-mode", "full_2ply"]
+    for extra in (["--rt18-ply2-k1", "8"], ["--rt18-ply2-mode", "rt18"], ["--rt18-sib-k-pad", "8"]):
+        args = rma.build_arg_parser().parse_args(nnb_argv + extra)
+        try:
+            rma.validate_multi_args(args)
+            raise AssertionError(f"Expected ValueError for non-RT18 {extra}")
         except ValueError:
             pass
 

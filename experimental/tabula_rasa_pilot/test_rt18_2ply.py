@@ -1041,6 +1041,251 @@ def test_cli_validation_and_e2e_subprocesses() -> None:
     print("  [ok] test_cli_validation_and_e2e_subprocesses")
 
 
+def test_rt18_online_full_2ply_and_pack_siblings() -> None:
+    """Tests RT-18 ply-2 dead-leaf collection, pack_rt18_siblings, and online full_2ply E2E."""
+    lib = tp.load_env_lib()
+    ds.bind_deep_search_lib(lib)
+    device = torch.device("cpu")
+    fe = tp.BoardFeatureExtractor().to(device)
+    torch.manual_seed(91)
+    base = tp.build_tabula_rasa_model(
+        "rc_xs2", 40, 32, start_level=18, fixed_level=False, value_mode="next_piece",
+        hl_v_min=-5.0, hl_v_max=20.0, use_das_globals=False, das_encoding="none",
+    ).to(device)
+    dnet = dd.DeltaDasNet(size="xs2", beta=4.0).to(device)
+    wrapped = dd.FactorizedDasModel(base, dnet).to(device)
+    wrapped.eval()
+
+    # 1. Near-full boards trigger multi-chunk water-filled ply-2 dead leaves in both nnb and rt18 ply2_mode,
+    #    include_v1_in_details=False preserves exact plan_q / v7_2ply while skipping ply-1, and early returns
+    #    clear stale dead_out / details_out dicts cleanly.
+    r_high = np.zeros((4, tp.BOARD_ROWS), dtype=np.uint16)
+    r_high[:, 3:] = np.uint16(0b1111111110)
+    with tp.CppBatchEnv(
+        lib, 4, 40, 40, seed_frac=0.0, seed=101, start_level=18, fixed_level=False,
+        base_lines=0, input_speed="das_qt_rt18", stationary=False,
+    ) as env:
+        env.reset_from_boards(
+            101, r_high, np.zeros(4, dtype=np.int32), np.full(4, 18, dtype=np.int32),
+            np.zeros(4, dtype=np.uint8), das=np.full(4, 16, dtype=np.uint8),
+        )
+        total = env.expand()
+        assert total > 0
+        # Negative contract checks on compute_rt18_deep_plan_q_values
+        stale_dead = {"stale": np.zeros(1)}
+        stale_det = {"stale": 1}
+        assert ds.compute_rt18_deep_plan_q_values(
+            lib, env, 0, wrapped, fe, ds.DeepSearchConfig(name="z", depth=2, k1=0, ply2_mode="nnb"),
+            max_lines=40, start_level=18, fixed_level=False, score_unit=tp.score_unit_for_level(18),
+            device=device, max_batch=64, use_bf16=False, details_out=stale_det, dead_out=stale_dead,
+        ) == 0
+        assert not stale_dead and not stale_det
+        for bad_cfg, bad_dmc in (
+            (ds.DeepSearchConfig(name="d1", depth=1), 4),
+            (ds.DeepSearchConfig(name="d2", depth=2, k1=0, ply2_mode="nnb"), -1),
+        ):
+            try:
+                ds.compute_rt18_deep_plan_q_values(
+                    lib, env, total, wrapped, fe, bad_cfg,
+                    max_lines=40, start_level=18, fixed_level=False, score_unit=tp.score_unit_for_level(18),
+                    device=device, max_batch=64, use_bf16=False, dead_out={}, dead_max_collect=bad_dmc,
+                )
+                raise AssertionError(f"Expected ValueError for {(bad_cfg.name, bad_dmc)}")
+            except ValueError:
+                pass
+
+        for p2m in ("nnb", "rt18"):
+            # max_parents_chunk=2 exercises multi-chunk water-filling across expansion chunks.
+            cfg = ds.DeepSearchConfig(name=f"t_{p2m}", depth=2, k1=0, ply2_mode=p2m, max_parents_chunk=2)
+            det_full: dict[str, object] = {}
+            det_nov1: dict[str, object] = {}
+            dead_out: dict[str, np.ndarray] = {"stale": np.zeros(1)}
+            n_pl1 = ds.compute_rt18_deep_plan_q_values(
+                lib, env, total, wrapped, fe, cfg,
+                max_lines=40, start_level=18, fixed_level=False,
+                score_unit=tp.score_unit_for_level(18), device=device, max_batch=256, use_bf16=False,
+                clip_v_max=20.0, details_out=det_full, include_v1_in_details=True,
+            )
+            pq1 = env.plan_q[:n_pl1].copy()
+            n_pl2 = ds.compute_rt18_deep_plan_q_values(
+                lib, env, total, wrapped, fe, cfg,
+                max_lines=40, start_level=18, fixed_level=False,
+                score_unit=tp.score_unit_for_level(18), device=device, max_batch=256, use_bf16=False,
+                clip_v_max=20.0, details_out=det_nov1, include_v1_in_details=False,
+                dead_out=dead_out, dead_max_collect=6,
+            )
+            assert n_pl1 == n_pl2
+            assert np.allclose(pq1, env.plan_q[:n_pl2], atol=1e-6), f"plan_q drift on {p2m}"
+            assert det_full["v7_1ply"] is not None and det_nov1["v7_1ply"] is None
+            assert np.allclose(det_full["v7_2ply"], det_nov1["v7_2ply"], atol=1e-6)
+            assert "stale" not in dead_out
+            assert dead_out and 1 <= dead_out["rows"].shape[0] <= 6, f"Expected 1..6 ply-2 dead leaves on {p2m}"
+            assert dead_out["das"].shape[0] == dead_out["rows"].shape[0]
+
+    # 2. Verify pack_rt18_siblings edge cases (descending q2, out-of-top-k chosen retention,
+    #    real-board padding when k < k_pad, has_seam=True/False, collect_v7=False) + live train_step_v2diff.
+    with tp.CppBatchEnv(
+        lib, 4, 40, 40, seed_frac=0.0, seed=102, start_level=18, fixed_level=False,
+        base_lines=0, input_speed="das_qt_rt18", stationary=False,
+    ) as env_e:
+        total_e = env_e.expand()
+        assert total_e > 0
+        det_e: dict[str, object] = {}
+        cfg_e = ds.DeepSearchConfig(name="pack_t", depth=2, k1=0, ply2_mode="nnb", max_parents_chunk=32)
+        ds.compute_rt18_deep_plan_q_values(
+            lib, env_e, total_e, wrapped, fe, cfg_e,
+            max_lines=40, start_level=18, fixed_level=False,
+            score_unit=tp.score_unit_for_level(18), device=device, max_batch=256, use_bf16=False,
+            clip_v_max=20.0, details_out=det_e, include_v1_in_details=False,
+        )
+        # Empty board has > 6 candidates per game, so k_pad=4 exercises truncation + chosen retention.
+        k_pad = 4
+        v7_2e = det_e["v7_2ply"].copy()
+        sp_e = np.full(total_e, 3.5, dtype=np.float32)
+        kept_e = list(det_e["kept_cands"])
+        # Force the worst candidate in game 0 to be chosen_cand_local and verify it lands in slot -1.
+        c0 = kept_e[0][1]
+        assert c0.size > k_pad
+        v7_2e[c0[-1]] = 0.0
+        v7_2e[c0[:-1]] = 5.0
+        fake_chosen = np.full(4, -1, dtype=np.int32)
+        fake_chosen[0] = int(c0[-1] - env_e.offsets[0])
+        sib_tr = ds.pack_rt18_siblings(
+            env_e, total_e, v7_2e, sp_e, kept_e, k_pad, np.float32(1.0 / tp.score_unit_for_level(18)),
+            has_seam=False, v_max=20.0, collect_v7=True, chosen_cand_local=fake_chosen,
+        )
+        assert sib_tr and sib_tr["rows"].shape == (4, k_pad, tp.BOARD_ROWS)
+        assert np.all(sib_tr["best_j"] == 0)
+        assert np.array_equal(sib_tr["rows"][0, -1], env_e.rows[c0[-1]]), "Out-of-top-k chosen cand not retained"
+        assert np.all(sib_tr["seam_payout"] == 0.0)
+        assert np.all(sib_tr["q2"][:, 0] >= sib_tr["q2"][:, 1])
+        # Verify collect_v7=False omits v7/v7_mask and k < k_pad pads with best sibling.
+        short_kept = [(0, c0[:2])]
+        sib_short = ds.pack_rt18_siblings(
+            env_e, total_e, v7_2e, sp_e, short_kept, 5, np.float32(1.0 / tp.score_unit_for_level(18)),
+            has_seam=True, v_max=20.0, collect_v7=False,
+        )
+        assert "v7" not in sib_short and "v7_mask" not in sib_short
+        assert np.allclose(sib_short["valid_mask"][0], [1.0, 1.0, 0.0, 0.0, 0.0])
+        assert np.array_equal(sib_short["rows"][0, 2], sib_short["rows"][0, 0])
+        # Verify hit_cap == 1 with has_seam=True zeroes v7_mask and preserves seam_payout.
+        orig_term = int(env_e.terminal[c0[0]])
+        orig_hit = int(env_e.hit_line_cap[c0[0]])
+        env_e.terminal[c0[0]] = 1
+        env_e.hit_line_cap[c0[0]] = 1
+        try:
+            sib_seam = ds.pack_rt18_siblings(
+                env_e, total_e, v7_2e, sp_e, [(0, c0[:3])], 3, np.float32(1.0 / tp.score_unit_for_level(18)),
+                has_seam=True, v_max=20.0, collect_v7=True,
+            )
+            cap_pos = np.flatnonzero(sib_seam["seam_payout"][0] > 0.0)
+            assert cap_pos.size == 1 and float(sib_seam["v7_mask"][0, int(cap_pos[0])]) == 0.0
+        finally:
+            env_e.terminal[c0[0]] = orig_term
+            env_e.hit_line_cap[c0[0]] = orig_hit
+
+        # Live train_step_v2diff(mask_low_das=True) on packed RT-18 siblings + dead leaves
+        buf = tp.SibDiffReplayBuffer(64, k_pad=k_pad, store_das=True, store_v7=True)
+        buf.add_batch(sib_tr)
+        assert buf.size == 4
+        opt = torch.optim.AdamW(base.parameters(), lr=1e-4)
+        ret_b = (
+            env_e.rows[:4].copy(),
+            np.zeros(4, dtype=np.uint8),
+            np.zeros(4, dtype=np.int32),
+            np.full(4, 18, dtype=np.int32),
+            np.full(4, 5.0, dtype=np.float32),
+            np.full(4, 16, dtype=np.uint8),
+        )
+        dead_b = {
+            "rows": r_high[:2].copy(),
+            "lines": np.zeros(2, dtype=np.int32),
+            "level": np.full(2, 18, dtype=np.int32),
+            "das": np.full(2, 16, dtype=np.uint8),
+            "v7": np.zeros((2, tp.NUM_PIECES), dtype=np.float32),
+            "mask": np.ones((2, tp.NUM_PIECES), dtype=np.float32),
+        }
+        extra_l: dict[str, float] = {}
+        tot_l, ret_l, diff_l, _ = tp.train_step_v2diff(
+            base, fe, opt, ret_b, 40, device, False, 1.0,
+            sib_batch=buf.sample(2, np.random.default_rng(7)),
+            diff_weight=1.0, sib_v7_weight=0.5, dead_batch=dead_b, dead_weight=0.25,
+            extra_losses_out=extra_l, mask_low_das=True,
+        )
+        assert np.isfinite(tot_l) and np.isfinite(ret_l) and np.isfinite(diff_l)
+        assert "sib_v7" in extra_l and "dead" in extra_l and np.isfinite(extra_l["sib_v7"])
+
+    # 3. E2E subprocess of run_multi_arm.py with das_qt_rt18 --search-mode full_2ply (k1=0, nnb)
+    with tempfile.TemporaryDirectory(prefix="rt18_online_2ply_") as td:
+        td_p = Path(td)
+        dd_p = td_p / "dd_rt18.pt"
+        vfull_p = td_p / "vfull_rt18.pt"
+        ld_p = td_p / "captured_low_das.npz"
+        _save_delta_ckpt(dd_p, dnet, input_speed="das_qt_rt18", max_lines=40)
+        _save_vfull_ckpt(vfull_p, base, input_speed="das_qt_rt18", max_lines=40)
+        cmd = [
+            sys.executable, str(PILOT_DIR / "run_multi_arm.py"),
+            "--suite-name", "rt18_full2_e2e",
+            "--out-dir", str(td_p),
+            "--arms", "free:-1",
+            "--model-size", "rc_xs2",
+            "--value-mode", "next_piece",
+            "--input-speed", "das_qt_rt18",
+            "--search-mode", "full_2ply",
+            "--rt18-ply2-mode", "nnb",
+            "--rt18-ply2-k1", "0",
+            "--rt18-sib-k-pad", "8",
+            "--das-encoding", "none",
+            "--delta-das-ckpt", str(dd_p),
+            "--init-ckpts", f"free:{vfull_p}",
+            "--no-fixed-level",
+            "--start-level", "18",
+            "--max-lines", "40",
+            "--num-bins", "32",
+            "--hl-v-min", "-5.0",
+            "--hl-v-max", "20.0",
+            "--scaffold-opt-steps", "0",
+            "--max-opt-steps", "2",
+            "--num-games", "4",
+            "--max-pieces", "24",
+            "--eval-max-pieces", "16",
+            "--eval-games", "2",
+            "--final-eval-games", "2",
+            "--min-replay", "8",
+            "--batch-size", "8",
+            "--ema-flush-min", "8",
+            "--diff-weight", "1.0",
+            "--sib-v7-weight", "0.5",
+            "--diff-batch-dec", "2",
+            "--sib-replay-capacity", "128",
+            "--dead-cand-max-per-tick", "4",
+            "--ply2-dead-max-per-tick", "4",
+            "--dead-weight", "0.25",
+            "--dead-batch", "4",
+            "--save-low-das-npz", str(ld_p),
+            "--skip-final-shootout",
+            "--overwrite",
+        ]
+        if torch.backends.mps.is_available():
+            cmd.append("--actor-fp16-trunk")
+        res = subprocess.run(cmd, capture_output=True, text=True, check=False)
+        assert res.returncode == 0, f"run_multi_arm rt18 full_2ply smoke failed:\n{res.stdout}\n{res.stderr}"
+        ckpt = torch.load(td_p / "rt18_full2_e2e" / "free" / "latest.pt", map_location="cpu", weights_only=False)
+        assert ckpt["input_speed"] == "das_qt_rt18"
+        assert ckpt["search_mode"] == "full_2ply"
+        assert ckpt["rt18_ply2_mode"] == "nnb"
+        assert ckpt["rt18_ply2_k1"] == 0
+        assert ckpt["rt18_sib_k_pad"] == 8
+        assert ckpt["opt_steps"] == 2
+        assert ckpt["sp_boards"] > 0
+        assert ld_p.is_file(), "Expected save_low_das_npz output"
+        with np.load(ld_p) as zld:
+            assert set(("b_rows", "b_lines", "b_level", "b_das")).issubset(zld.files)
+            if zld["b_das"].size > 0:
+                assert int(zld["b_das"].max()) < tp.DAS_FULL_THRESHOLD
+    print("  [ok] test_rt18_online_full_2ply_and_pack_siblings")
+
+
 if __name__ == "__main__":
     test_cur_pieces_and_rt_plan_best_cands()
     test_cand_valid_mask_and_boltzmann_sentinel()
@@ -1048,4 +1293,5 @@ if __name__ == "__main__":
     test_rt18_2ply_brute_force_parity_and_seam()
     test_rt18_active_mask_deep_eval_harvest_and_crn()
     test_cli_validation_and_e2e_subprocesses()
+    test_rt18_online_full_2ply_and_pack_siblings()
     print("test_rt18_2ply PASSED")

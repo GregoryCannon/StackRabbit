@@ -653,13 +653,20 @@ def _expand_and_eval_2ply_v7_rt18(
     rem_horizon: int | None,
     stationary: bool,
     clip_v_max: float = 0.0,
+    dead_out: dict[str, np.ndarray] | None = None,
+    dead_max_collect: int = 0,
 ) -> np.ndarray:
     """Computes exact (num_parents, 7) ply-2 continuation values for `das_qt_rt18` parents.
 
     Deduplicates identical `(rows, lines, level, das)` parents before ply-2 expansion, then runs
     either `ply2_mode='rt18'` (exact RT-18 plans on ply 2) or `ply2_mode='nnb'` (fast NNB `das_qt`
-    placement of `p_1` on ply 2).
+    placement of `p_1` on ply 2). When `dead_out` is provided with `dead_max_collect > 0`, collects
+    exact all-7-dead non-cap ply-2 leaves (`term == 1, hit_cap == 0`) via fair chunk water-filling.
     """
+    if dead_max_collect < 0:
+        raise ValueError(f"dead_max_collect must be >= 0, got {dead_max_collect}")
+    if dead_out is not None:
+        dead_out.clear()
     n_par = int(par_lines.shape[0])
     if n_par == 0:
         return np.empty((0, tp.NUM_PIECES), dtype=np.float32)
@@ -683,6 +690,11 @@ def _expand_and_eval_2ply_v7_rt18(
         # Cap RT-18 expansion chunks so CSR buffers stay compact on 16 GB MPS hosts.
         eff_chunk = min(eff_chunk, 128)
     slot_piece_pattern = np.arange(tp.NUM_PIECES, dtype=np.uint8)
+    dead_collector = (
+        tp.DeadLeafChunkCollector(dead_max_collect, store_das=True)
+        if (dead_out is not None and dead_max_collect > 0)
+        else None
+    )
 
     for cs in range(0, n_u, eff_chunk):
         ce = min(n_u, cs + eff_chunk)
@@ -701,6 +713,8 @@ def _expand_and_eval_2ply_v7_rt18(
                 input_speed="das_qt",
                 stationary=stationary,
             )
+            if dead_collector is not None:
+                dead_collector.add_chunk(r2, l2, lv2, t2, hc2, das=d2)
             q_child = eval_candidates_q_dedup(
                 lib, model, fe,
                 r2, p2, l2, lv2, rw2, t2, hc2,
@@ -735,6 +749,8 @@ def _expand_and_eval_2ply_v7_rt18(
                 stationary=stationary,
             )
             tot2 = int(exp2.rows.shape[0])
+            if dead_collector is not None:
+                dead_collector.add_chunk(exp2.rows, exp2.lines, exp2.level, exp2.terminal, exp2.hit_cap, das=exp2.das)
             v_all7_2 = np.zeros((tot2, tp.NUM_PIECES), dtype=np.float32)
             nt2 = np.flatnonzero(exp2.terminal == 0)
             if nt2.size > 0:
@@ -799,6 +815,9 @@ def _expand_and_eval_2ply_v7_rt18(
                 raise RuntimeError(f"tr_reduce_rt18_slots failed (rc={rc}, n_slots={n_slots}, tot2={tot2})")
             v7_u[cs:ce] = out_slot_v.reshape(cn, tp.NUM_PIECES)
 
+    if dead_collector is not None and dead_out is not None:
+        dead_collector.finalize(dead_out)
+
     return v7_u[inv_p] if inv_p is not None else v7_u
 
 
@@ -824,6 +843,9 @@ def compute_rt18_deep_plan_q_values(
     stationary: bool | None = None,
     clip_v_max: float = 0.0,
     details_out: dict[str, Any] | None = None,
+    include_v1_in_details: bool = True,
+    dead_out: dict[str, np.ndarray] | None = None,
+    dead_max_collect: int = 0,
     active_games_mask: np.ndarray | None = None,
 ) -> int:
     """Computes 1-ply or exact 2-ply pre-RT plan Q-values for `das_qt_rt18` into `env.plan_q`.
@@ -835,6 +857,12 @@ def compute_rt18_deep_plan_q_values(
         and unions in the 7 optimal edges of the 1-ply top plan so at least one full pre-RT plan is
         always finite across all 7 pieces. Pruned non-terminal locks are masked out via
         `cand_valid_mask` (plans without valid edges receive `-1e9`).
+
+    Optional output dicts (always cleared on entry):
+      - `details_out`: populated with `v7_1ply` (`None` when `depth == 2` and `include_v1_in_details=False`),
+        `v7_2ply`, `seam_payout`, and `kept_cands` (skipped when `total == 0`).
+      - `dead_out`: when provided with `dead_max_collect > 0` (`depth == 2` required), populated with
+        fairly water-filled all-7-dead non-cap ply-2 leaves (`rows`, `lines`, `level`, `das`).
     """
     bind_deep_search_lib(lib)
     cfg.validate()
@@ -842,6 +870,14 @@ def compute_rt18_deep_plan_q_values(
         raise ValueError("compute_rt18_deep_plan_q_values requires input_speed='das_qt_rt18'")
     if cfg.depth not in (1, 2):
         raise ValueError(f"das_qt_rt18 deep search supports depth 1 or 2, got depth={cfg.depth}")
+    if dead_max_collect < 0:
+        raise ValueError(f"dead_max_collect must be >= 0, got {dead_max_collect}")
+    if dead_out is not None and dead_max_collect > 0 and cfg.depth == 1:
+        raise ValueError("dead_out with dead_max_collect > 0 requires cfg.depth == 2")
+    if dead_out is not None:
+        dead_out.clear()
+    if details_out is not None:
+        details_out.clear()
     eff_base_lines = int(env.base_lines) if base_lines is None else int(base_lines)
     if eff_base_lines != int(env.base_lines):
         raise ValueError(
@@ -947,13 +983,14 @@ def compute_rt18_deep_plan_q_values(
             dedup=cfg.dedup, max_parents_chunk=cfg.max_parents_chunk, stats=stats,
             base_lines=eff_base_lines, seam_eval=seam_eval, rem_horizon=rem_horizon,
             stationary=eff_stationary, clip_v_max=clip_v_max,
+            dead_out=dead_out, dead_max_collect=dead_max_collect,
         )
 
     v1_for_details: np.ndarray | None = None
     kept_cands_per_game: list[tuple[int, np.ndarray]] = []
     if cfg.k1 <= 0:
         # Full unpruned 2-ply: expand every non-terminal ply-1 candidate across all 7 next pieces.
-        if details_out is not None:
+        if details_out is not None and include_v1_in_details:
             v1_for_details = _eval_ply1_v7()
         nt_m = term1 == 0
         if cand_active_mask is not None:
@@ -1022,11 +1059,146 @@ def compute_rt18_deep_plan_q_values(
 
     if details_out is not None:
         details_out.clear()
-        details_out["v7_1ply"] = v1_for_details
+        details_out["v7_1ply"] = v1_for_details if include_v1_in_details else None
         details_out["v7_2ply"] = v7_2
         details_out["seam_payout"] = seam_payout_all
         details_out["kept_cands"] = kept_cands_per_game
     return total_plans
+
+
+def pack_rt18_siblings(
+    env: tp.CppBatchEnv,
+    total: int,
+    v7_2: np.ndarray,
+    seam_payout: np.ndarray,
+    kept_cands: list[tuple[int, np.ndarray]],
+    k_pad: int,
+    inv_unit: np.float32,
+    *,
+    has_seam: bool,
+    v_max: float,
+    collect_v7: bool,
+    chosen_cand_local: np.ndarray | None = None,
+) -> dict[str, np.ndarray]:
+    """Packs top-`k_pad` RT-18 2-ply siblings per multi-candidate decision into `SibDiffReplayBuffer` format.
+
+    Ranks candidates within each decision by expected 2-ply Q (`imm + E_{p1|p0}[V_2ply]`), keeps
+    top `k_pad` (retaining `chosen_cand_local[g]` in the last slot when it falls outside top `k_pad`),
+    and real-board-pads shorter decisions with the best sibling (matching `_pack_triggered_siblings`).
+    """
+    if not env.is_rt18:
+        raise ValueError("pack_rt18_siblings requires input_speed='das_qt_rt18'")
+    if k_pad < 2:
+        raise ValueError(f"pack_rt18_siblings requires k_pad >= 2, got {k_pad}")
+    valid_games = [(int(g), cands) for (g, cands) in kept_cands if int(cands.size) >= 2]
+    m = len(valid_games)
+    if m == 0:
+        return {}
+
+    rows = np.empty((m, k_pad, tp.BOARD_ROWS), dtype=np.uint16)
+    lines = np.empty((m, k_pad), dtype=np.int32)
+    level = np.empty((m, k_pad), dtype=np.int32)
+    das = np.empty((m, k_pad), dtype=np.uint8)
+    q2 = np.empty((m, k_pad), dtype=np.float32)
+    imm = np.empty((m, k_pad), dtype=np.float32)
+    term = np.zeros((m, k_pad), dtype=np.float32)
+    seam_out = np.zeros((m, k_pad), dtype=np.float32)
+    dead_tie = np.zeros((m, k_pad), dtype=np.float32)
+    valid_mask = np.zeros((m, k_pad), dtype=np.float32)
+    best_j = np.zeros(m, dtype=np.int64)
+    prev_piece = np.empty(m, dtype=np.uint8)
+    v7_pack = np.zeros((m, k_pad, tp.NUM_PIECES), dtype=np.float32) if collect_v7 else None
+    v7_mask = np.zeros((m, k_pad), dtype=np.float32) if collect_v7 else None
+
+    env_rows = env.rows
+    env_lines = env.lines
+    env_level = env.level
+    env_das = env.das
+    env_piece = env.piece
+    r1_all = env.reward[:total] * inv_unit
+    term1_all = env.terminal[:total]
+    hit1_all = env.hit_line_cap[:total]
+    v_max_f = np.float32(v_max)
+
+    for i, (g, cands) in enumerate(valid_games):
+        prev_p = int(env_piece[cands[0]])
+        prev_piece[i] = np.uint8(prev_p)
+        trans_p = tp.NES_TRANSITION_PROB[prev_p]
+        c_term = term1_all[cands]
+        c_hit = hit1_all[cands]
+        c_imm = r1_all[cands]
+        v7_c = np.where(c_term[:, None] == 0, np.clip(v7_2[cands], np.float32(0.0), v_max_f), np.float32(0.0))
+        v_exp = (v7_c * trans_p[None, :]).sum(axis=1)
+        seam_c = seam_payout[cands] if has_seam else np.float32(0.0)
+        term_q = c_imm + np.where(c_hit == 1, seam_c, np.float32(tp.DEAD_SPAWN_TIEBREAK))
+        q2_c = np.where(c_term == 0, c_imm + v_exp, term_q).astype(np.float32)
+
+        order = np.argsort(-q2_c, kind="stable")
+        if order.size > k_pad:
+            keep_pos = order[:k_pad].copy()
+            if chosen_cand_local is not None:
+                ch_local = int(chosen_cand_local[g])
+                if ch_local >= 0:
+                    ch_ci = int(env.offsets[g]) + ch_local
+                    ch_hits = np.flatnonzero(cands[order] == ch_ci)
+                    if ch_hits.size > 0 and int(ch_hits[0]) >= k_pad:
+                        keep_pos[-1] = order[int(ch_hits[0])]
+            sel_local = keep_pos
+        else:
+            sel_local = order
+
+        k = int(sel_local.size)
+        sel_cands = cands[sel_local]
+        pad_cands = np.empty(k_pad, dtype=np.int32)
+        pad_cands[:k] = sel_cands
+        if k < k_pad:
+            pad_cands[k:] = sel_cands[0]
+
+        q2_sel = q2_c[sel_local]
+        q2_pad = np.empty(k_pad, dtype=np.float32)
+        q2_pad[:k] = q2_sel
+        if k < k_pad:
+            q2_pad[k:] = q2_sel[0]
+
+        rows[i] = env_rows[pad_cands]
+        lines[i] = env_lines[pad_cands]
+        level[i] = env_level[pad_cands]
+        das[i] = env_das[pad_cands]
+        q2[i] = q2_pad
+        imm[i] = r1_all[pad_cands]
+        term_row = term1_all[pad_cands] != 0
+        hit_row = hit1_all[pad_cands] != 0
+        term[i] = term_row.astype(np.float32)
+        if has_seam:
+            seam_out[i] = np.where(hit_row, seam_payout[pad_cands], np.float32(0.0))
+        dead_tie[i] = np.where(term_row & (~hit_row), np.float32(tp.DEAD_SPAWN_TIEBREAK), np.float32(0.0))
+        valid_mask[i, :k] = 1.0
+        best_j[i] = 0
+
+        if v7_pack is not None and v7_mask is not None:
+            v7_pad = np.clip(v7_2[pad_cands], np.float32(0.0), v_max_f)
+            zero_v7 = term_row if (not has_seam) else (term_row & (~hit_row))
+            v7_pack[i] = np.where(zero_v7[:, None], np.float32(0.0), v7_pad)
+            v7_mask[i, :k] = (~hit_row[:k]).astype(np.float32) if has_seam else np.float32(1.0)
+
+    out: dict[str, np.ndarray] = {
+        "rows": rows,
+        "lines": lines,
+        "level": level,
+        "das": das,
+        "q2": q2,
+        "imm": imm,
+        "term": term,
+        "seam_payout": seam_out,
+        "dead_tie": dead_tie,
+        "valid_mask": valid_mask,
+        "best_j": best_j,
+        "prev_piece": prev_piece,
+    }
+    if v7_pack is not None and v7_mask is not None:
+        out["v7"] = v7_pack
+        out["v7_mask"] = v7_mask
+    return out
 
 
 def _expand_boards_all7_das_np(
