@@ -1,7 +1,7 @@
 # DAS + QuickTap 18-Frame Real-Time (`das_qt_rt18`) Unified `u230` Plan
 
 **Date:** December 30, 2026  
-**Status:** Active (Phases 1–3 complete; executing Phase 4)  
+**Status:** Active (Phases 1–4 complete; ready for Phase 5 online `18f` 2-ply scale-alignment RL)  
 **Target Regime:** Unified 0 → 230 lines (`start_level = 18`, progressive NES levels 18 → 28, `max_lines = 230`) + stationary Level 29 killscreen seam (`l29_dasqt_rc_s_seam_xgrav/free/latest.pt`), under 18-frame reaction-time DAS + QuickTap physics (`das_qt_rt18`).  
 **Target Backbone:** `rc_s` (`ConvRowTransformer`, 623,496 parameters, `global_dim = 6`, `--das-encoding none`, 256 HL-Gauss bins over [−16.35, 83.49]) paired with a frozen `18f` `DeltaDasNet` (`xs2`, 141,070 parameters).  
 **Target Hardware:** Apple Silicon MPS float32 (MacBook Air M5 16 GB), C++ `.dylib` via `ctypes`.
@@ -93,7 +93,7 @@ Use Phase 2's measured value-scale gap and Phase 3's promoted `18f` `DeltaDasNet
 - [x] **Phase 1 Review:** 3-reviewer code panel (**Logic**, **Perf & Scale**, **Readability**) + fresh confirmation panel & final sign-off (**PASS**, 0 HIGH / 0 MEDIUM); `selfplay_env_test` (`-Wall -Wextra -Werror`) and all 9 Python test suites passing
 - [x] **Phase 2:** L29 seam parity check, Air M5 2-ply throughput & `fp16` parity slices (`time_estimation.md`), zero-shot NNB Goal 2 `V_full` `18f` 2-ply benchmark (`k1 = 0` vs. pruned, `"nnb"` vs. `"rt18"` ply-2, scale-gap measurement), and real `18f` 2-ply `d < 15` capture (14,938 unique disjoint boards on seed 81,000,000)
 - [x] **Phase 3:** 1-ply vs. 2-ply CRN spot-check + 3-reviewer pre-flight + `18f` `mix24k` CRN harvest (`hw12k` 8.9m + `real12k` 8.8m) + `DeltaDasNet` v1 training (`delta_das_18f_v1_xs2_huber1_mix24k_ep25.pt` promoted over MSE on held-out base-disjoint val)
-- [ ] **Phase 4:** 3-reviewer pre-flight + Route 4A `18f` 2-ply harvest + `V2_diff` distillation (plus optional 2-ply scale-alignment pass if > ~2 Teq scale gap) + final held-out `18f` 2-ply shootout (`latest.pt`)
+- [x] **Phase 4:** 3-reviewer pre-flight + fresh Stage 4B review + Route 4A unpruned `k1 = 0` 320-game `18f` 2-ply harvest + warm-start `EI1` `V_full` distillation (`latest.pt`, 10/10 OOD pass) + `DeltaDasNet` v2 (`mix24k` on pure `k1 = 0` states) + 150-game paired unpruned `k1 = 0` shootout (Baseline vs. Phase 4 Champion)
 
 ---
 
@@ -155,3 +155,36 @@ Use Phase 2's measured value-scale gap and Phase 3's promoted `18f` `DeltaDasNet
 - **Step 3.3 — `xs2` `DeltaDasNet` v1 Training (25 ep, bs 256, lr 1.5e-3, wd 2e-2, held-out base-disjoint val 3,599 bases):**
   - **Plain MSE (`delta_das_18f_v1_xs2_mse_mix24k_ep25.pt`, 21.3s):** `d = 10` MAE 0.0703, RMSE 0.4444, bias −0.0055, FP 11.1%, inv 0.0%; `d = 5` MAE 0.1231, RMSE 0.6207, bias −0.0236, FP 14.8%, inv 0.0% (`real18f` `d = 5` MAE 0.0227, RMSE 0.2003, FP 6.8%).
   - **Huber β = 1.0 (`delta_das_18f_v1_xs2_huber1_mix24k_ep25.pt`, 20.3s — PROMOTED):** `d = 10` **MAE 0.0615** (−12.5%), **RMSE 0.4369**, bias −0.0187, **FP 9.0%**, inv 0.0%; `d = 5` **MAE 0.1141** (−7.3%), **RMSE 0.5946** (−4.2%), bias −0.0346, FP 16.8%, inv 0.0% (`real18f` `d = 5` MAE 0.0250, **RMSE 0.1899**, FP 10.3% vs. NNB `DeltaDasNet` MAE 0.0253, RMSE 0.1932, FP 13.3%).
+
+### Phase 4 — Unpruned `k1 = 0` `EI1` Distillation, `DeltaDasNet` v2 & 150-Game Paired Shootout
+
+- **Pre-Flight Review & Dead-Anchor Remediation:**
+  - Three independent read-only pre-flight reviewers caught two high-impact issues before launch:
+    1. Reusing `merged_crn_plus_dead_ood_u230.npz` under `--anchor-dead-only` + full-DAS filtering collapsed to 790 rows containing 251 noisy NNB burst-rollout boards (860 genuinely alive heads, including clean-well L18 boards with `init_vfull` up to 29.80 Teq stamped 0.0). We built a strictly C++-physics-verified instant-spawn-death anchor (`experimental/tabula_rasa_pilot/runs/2026-12-31_rt18_phase4/clean_instant_dead_anchor_rt18_u230.npz`: 582 unique boards, 3,920 heads — 3,911 immediate spawn collisions and 9 guaranteed 1-move deaths, 0 alive or reward-bearing heads in either `das_qt_rt18` or `das_qt`, 0 overlap with the 347 held-out OOD val boards) and lowered `--anchor-weight` to 0.10.
+    2. With `--k-pad 12`, 16 epochs would run ~60k optimizer steps (~47 min soaked); we adjusted Stage 4B to 10 epochs (~41.6k steps, ~30 min soaked). A fresh independent reviewer signed off **PASS** (0 HIGH) on the revised anchor and Stage 4B command.
+- **Stage 4A — 320-Game Unpruned `k1 = 0` `EI1` Harvest (`h_rt18_u230_ei1_k0_nnb_320g.npz`, 218.2 MB, 163.3 min):**
+  - Harvested 200 clean + 120 danger games from NNB Goal 2 `V_full` (`c9/latest.pt`) + Phase 3 `delta_das_18f_v1_xs2_huber1_mix24k_ep25.pt` + Level 29 seam under exact unpruned `k1 = 0`, `ply2_mode = "nnb"`, `--max-record-cands 12`, `--fp16-trunk`, `seed = 20261260`.
+  - Evaluated 666.1M unique boards (1.606B raw, 2.412× dedup) at a sustained 67,978 unique boards/s, recording 2,223,055 boards across 185,484 decisions (`disagree = 6.72%`, H ≥ 12: 20.68%, H ≥ 14: 6.54%).
+  - Clean 200-game teacher score: **1,245,925 ± 9,574** full proxy (raw 0 → 230 1,212,963 ± 9,178, `surv230 = 94.0%`, TRT 78.92%).
+  - Simultaneously saved **35,296** (**35,212 unique**) pure `k1 = 0` real `18f` `d < 15` states (`real_18f_k0_lowdas_ei1.npz`: L18 17,421, L19+ 17,875, H ≥ 10: 14,656) at zero extra wall-clock cost.
+- **Stage 4B — Warm-Start `EI1` `V_full` Distillation (`2026-12-31_rt18_u230_ei1_k0_v2diff_vfull/latest.pt`, 27.9 min):**
+  - Warm-started `rc_s` (`global_dim = 6`, `--das-encoding none`) from NNB Goal 2 `V_full` (`--allow-cross-speed-init`) for 10 epochs (41,630 steps @ 36.7–38.1 ms/opt, `diff_weight = 3.0`, `piece_diff_weight = 0.0`, `lr = 1.0e-4 → 1.0e-5`, `clean_instant_dead_anchor_rt18_u230.npz` at `w = 0.10, b = 32`).
+  - Clean monotonic convergence through epoch 10 (`latest.pt`): `val_v7` 0.1353 → **0.1268** (−6.3%), `sib_mae` 0.0482 → **0.0400** (−17.0%), `close_sib` 0.0232 → **0.0210**, `top1` 92.94% → **93.35%**, 2-ply disagreement recovery `dis` 12.74% → **31.24%** (+18.5 percentage points), mean regret 0.00200 → **0.00178**, `val_anc = 0.0144`.
+  - **OOD, Held-Out Dead & Scale Audits (PASS):** 10/10 epochs passed canonical OOD probes across L0, L60, L130, and L190; on 455 completely unseen held-out instant-dead heads (67 boards), `latest.pt` scored mean 0.0158 and p95 **0.0234** (tighter p95 than init's 0.0257). Empty-board `V_full(L0)` stayed at **46.019 Teq** (+0.037 Teq vs. init 45.982 Teq), confirming 1-step offline Bellman leaves the +9.3 Teq NNB → `18f` scale gap intact.
+  - 100-game 1-ply `das_qt_rt18` eval (`seed = 91,025,000`): **1,094,604** full proxy (raw 1,066,471 ± 15,397, median 1,103,100, max 1,306,640, `surv230 = 88.0%`, TRT 68.6% — +17.5k and +2.0 percentage points TRT over zero-shot NNB 1-ply).
+- **Stage 4C — `18f` `DeltaDasNet` v2 Retune on `EI1` `V_full` + Pure `k1 = 0` States (17.1 min total):**
+  - Harvested `hw12k` (490.6s, 98.6% obs, 82.0% merge, 0.0% trunc) and pure `k1 = 0` `real12k` (494.0s, 98.7% obs, 91.8% merge, 0.0% trunc) against `EI1` `latest.pt`, merged to 23,998 base-disjoint boards (`crn_18f_ei1_vfull_mix24k_5_10_15_m28_k12.npz`), and trained `xs2` Plain MSE vs. Huber β = 1.0 (25 epochs, 20s each).
+  - **Promoted Plain MSE (`delta_das_18f_v2_xs2_mse_mix24k_ep25.pt`):** Beat Huber β = 1.0 across overall, `hw`, and `real` slices (`d = 10` RMSE 0.4319 vs. 0.4770, FP 10.6% vs. 14.9%; `d = 5` RMSE 0.5600 vs. 0.5694, bias −0.0155 vs. −0.0341, 0.0% inversions). On 2,094 strictly unseen boards under `EI1` targets, `v2_mse` beat Phase 3 `v1_hub1` on `d = 10` RMSE across every slice (0.2067 vs. 0.2190 overall; 0.0753 vs. 0.0795 on `real_k0`), `real_k0` `d = 5` RMSE (0.1104 vs. 0.1157), and cut bias 2–3×.
+- **Stage 4D — 150-Game Paired Unpruned `k1 = 0` (`2ply_all_nnb`) Final Shootout (Strictly `latest.pt`, Fresh Seeds 91,030,014 [100g] + 91,030,114 [50g], 151.7 min total):**
+
+  | Arm (150 paired `k1 = 0` games) | Full Proxy Mean ± SE *(Median)* | p25 / p75 | Raw 0 → 230 | `surv230` | TRT | `lowD` | ≥ 1.25M | ≥ 1.30M | `V_L0` *(Scale Gap)* |
+  |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+  | **Zero-Shot Baseline** (`c9/latest.pt` + NNB `DeltaDasNet`) | 1,257,480 ± 6,120 *(1,262,990)* | 1,215.2k / 1,300.1k | 1,224,882 | **96.0%** (144/150) | 78.76% | 17.19% | 58.7% | 25.3% | 45.980 Teq *(+9.17 Teq)* |
+  | **Phase 4 Champion** (`EI1` `V_full` `latest.pt` + `18f` `DeltaDasNet` v2) | **1,260,502 ± 6,934** *(**1,274,737**)* | **1,227.6k / 1,311.2k** | **1,226,446** | 94.0% (141/150) | **79.04%** | 17.32% | **64.0%** | **32.7%** | 46.018 Teq *(+9.27 Teq)* |
+  | **Paired Δ (Champion − Baseline)** | **+3,022 ± 7,383** *(z = +0.41, W/L 76/74)* | **+12.4k / +11.1k** | +1,564 ± 6,852 | −2.0 pp *(−3 games)* | +0.28 pp | +0.13 pp | **+5.3 pp** | **+7.4 pp** | Median **+11,747** |
+
+  - *Per-batch breakdown:* Batch 1 (`100g`, seed 91,030,014): Champion 1,266,407 ± 6,644 (97.0% surv, med 1,279.3k) vs. Baseline 1,253,611 ± 7,777 (95.0% surv, med 1,263.0k), paired **+12,797 ± 7,740** (z = +1.65, W/L 54/46). Batch 2 (`50g`, seed 91,030,114): Champion 1,248,692 ± 16,001 (88.0% surv, med 1,269.8k) vs. Baseline 1,265,219 ± 9,772 (98.0% surv, med 1,262.9k), paired −16,527 ± 15,603 (z = −1.06, W/L 22/28), driven by 3 early top-outs (`817k`, `913k`, `979k`).
+  - **Key Scientific Takeaway & Next Step (Phase 5 — Online `18f` 2-Ply RL):**
+    - Offline 1-step `V2_diff` distillation (`EI1`) substantially sharpened 1-ply play (+17.5k, 1,094.6k, 2-ply disagreement recovery 12.7% → 31.2%) and lifted the entire surviving 2-ply scoring distribution (+11,747 median, +12.4k p25, +11.1k p75, games ≥ 1.30M jumping from 25.3% → 32.7%) while remaining spotless on OOD/dead audits.
+    - However, because 1-step offline distillation keeps `V_full(L0)` stuck at **46.02 Teq** against a **55.29 Teq** realized `18f` 2-ply return (**+9.27 Teq / +211k undervaluation of survival**), the 2-ply search systematically underprices survival relative to immediate Tetris scoring — causing 3 extra top-outs out of 150 games that offset most of the +12k surviving-game gain on unconditional mean (+3,022 ± 7,383, z = +0.41).
+    - **Next Phase:** Wire unpruned `k1 = 0` (or wide-union) `das_qt_rt18` `full_2ply` `Retrace(λ = 0.90)` online RL into `run_multi_arm.py`, warm-started from `2026-12-31_rt18_u230_ei1_k0_v2diff_vfull/latest.pt` + `delta_das_18f_v2_xs2_mse_mix24k_ep25.pt` (with `clean_instant_dead_anchor_rt18_u230.npz`), to propagate multi-step `18f` 2-ply returns back to L0, close the +9.3 Teq survival-pricing gap, and then retune `18f` `DeltaDasNet` v3 on the lifted ~55 Teq scale.
