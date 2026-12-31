@@ -10,8 +10,10 @@
  *
  * Per-goal frame simulation, midair dedup, the fall phase, and depth-1 tuck/spin
  * DFS. One entry point with an internal mode branch on `dasCharge == -1`:
- *   - DAS mode (dasCharge >= 0): charge bookkeeping, '_' hold-through-ARE marker,
- *     lowercase held inputs, wall charges, sequence-scan tuck readiness.
+ *   - DAS mode (dasCharge >= 0): auto-shifter charge bookkeeping, '_'
+ *     hold-through-ARE marker, lowercase held inputs, wall charges, and O(1)
+ *     tuck/quicktap readiness (DasTuckTracker). inputFrameTimeline still gates
+ *     Phase A rotations and Phase B/C wait frames (minFramesWait = strlen - 1).
  *   - Tap mode (dasCharge == -1): ARR-timeline-gated inputs only, no charge
  *     bookkeeping; dasChargeAfter stays -1 in the results.
  *
@@ -22,8 +24,8 @@
  *     mid-air piece state there is saved as the adjTimeSimState snapshot for
  *     the adjustment pipeline.
  *   - Adjustment entry: mid-air state with an AdjustmentState -- existing
- *     offsets/rotation, framesAlreadyElapsed, preAdjInputSequence prefix on
- *     tuck-gating scans, isArrContinued ARR phase, dasButtonHeld feeding
+ *     offsets/rotation, framesAlreadyElapsed, preAdjInputSequence seeding
+ *     DasTuckTracker for tuck gating, isArrContinued ARR phase, dasButtonHeld feeding
  *     dasWillResetLeft/Right, and no '_' hold-through-ARE marker. Adjustment
  *     searches run with reactionTime <= 0: no waiting, no adjTimeSimState
  *     snapshot.
@@ -110,9 +112,14 @@ struct AdjTimeSimStateSlot {
 /**
  * Full move search for a piece entering at the standard spawn location
  * (default ctx) or at a mid-air adjustment state (ctx).
+ * @param inputFrameTimeline - in tap mode, gates all inputs; in DAS mode, still
+ *   gates Phase A rotations and Phase B/C tuck/quicktap wait frames
+ *   (minFramesWait = strlen(inputFrameTimeline) - 1).
  * @param dasCharge - incoming DAS charge: -1 = tap mode, 0..16 = DAS mode
- * @param trackInputSequences - when false, sequences are still tracked
- *   internally (DAS-mode tuck gating scans them) but not copied into the results.
+ * @param trackInputSequences - when false and adjTimeCaptures is NULL, sequences
+ *   are not stored or scanned (DAS-mode tuck readiness uses DasTuckTracker);
+ *   when adjTimeCaptures != NULL, sequences are still tracked internally to
+ *   populate AdjTimeSimState::preAdjInputSequence.
  * @param ctx - mid-air entry context; default = spawn entry (INITIAL_PLACEMENT).
  * @param reactionTime - frame the per-goal walks wait for: a walk keeps
  *   simulating until it saves the adjTimeSimState at this frame (piece still

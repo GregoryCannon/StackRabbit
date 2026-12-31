@@ -176,8 +176,9 @@ bestSecondPieceScoreForDas(const GameState &after1, const Board20 &bAfter1, int 
     *outAnyInTb = false;
   }
   buf.clear();
-  // DAS-only helper (dasBucket in {15, 10, 5}); fullMoveSearch ignores timeline when dasCharge >=
-  // 0.
+  // DAS-only helper (dasBucket in {15, 10, 5}); hardcoded to TIMELINE_10HZ_STR ("X.....",
+  // minFramesWait = 5 / 10 Hz rotation timing). Note: fullMoveSearch still reads
+  // inputFrameTimeline in DAS mode for Phase A rotations and Phase B/C tuck/quicktap wait frames.
   fullMoveSearch(after1, &PIECE_LIST[nextPieceIdx], TIMELINE_10HZ_STR, dasBucket,
                  /* trackInputSequences= */ false, buf);
   if (buf.empty()) {
@@ -263,7 +264,8 @@ chooseTbNnPrecomputeMove(const GameState &state, int curPieceIdx, int nextPieceI
   const int numOrientations = detail::numOrientations20(curPiece);
 
   // Step 1: fullMoveSearch for current piece with real timeline, DAS charge, and reactionTime.
-  // 30 Hz is tap mode (dasCharge = -1); fullMoveSearch ignores timeline when dasCharge >= 0.
+  // 30 Hz is tap mode (dasCharge = -1). In DAS mode (dasCharge >= 0), fullMoveSearch still reads
+  // timeline for Phase A rotations and Phase B/C quicktap/tuck wait (minFramesWait = strlen - 1).
   const char *timeline = inputSpeedTimelineStr(opts.inputSpeed);
   const int effectiveDasCharge = (opts.inputSpeed == InputSpeed::Hz30) ? -1 : opts.dasCharge;
   std::vector<FullMovePossibility> initialResults;

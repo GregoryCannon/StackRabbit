@@ -202,7 +202,8 @@ int shouldPerformInputsThisFrame(int frameIndex, char const *inputFrameTimeline)
 /**
  * The fake "10-12 Hz tapper" timeline used to approximate a DAS holder in
  * tap-mode code paths (piece ranges, eval, playouts). The real timeline is
- * only used by the DAS move search to determine quicktap behavior.
+ * only used by the DAS move search (fullMoveSearch) to gate Phase A rotations
+ * and set Phase B/C quicktap/tuck wait frames (minFramesWait = strlen - 1).
  *
  * Returns a static string, so the pointer stays valid for the lifetime of the process.
  */
