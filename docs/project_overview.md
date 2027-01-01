@@ -19,16 +19,6 @@ Common terminology and abbreviations are defined in [shared_glossary.md](shared_
 
 ---
 
-## 0. Active North Stars (DAS+QT NNB)
-
-| # | North Star | Status | Verified Result / Next Step |
-|---|---|---|---|
-| **1** | **Unified 0 → 230 DAS+QT NNB Champion** *(paired with L29+)* | **Complete** | `A3b` (`2026-12-30_dqt_u230_p1_k5_v2diff_crn_dead/latest.pt`) scored **1,158,764 ± 5,492** (`2ply_k5`, 500 games, seeds 91M–91.04M; raw 1,119,826, L29 38,939 / 43,074, `surv130` 99.4%, `surv230` 90.4%, TRT 71.1%), matching the 3-expert stitched chain (1,156,409 ± 5,200; Δ = +2,355 ± 7,563, z = +0.31 unpaired). |
-| **2** | **Trustworthy Low-DAS Values** | **Complete** | Promoted regime-agnostic factorized step-function wrapper (`delta_das.py`, `train_delta_das.py`, commit `6cc6ee0`): `V_full(d=15) − DeltaDasNet(floor(d))` over discrete buckets 5 / 10 / 15 with zero linear interpolation and 0.0% inversions guaranteed. `FactorizedA3b` scored **1,158,581 ± 11,339** (`2ply_k5`, 100 games, seed 91M; Δ = +2,464 vs. raw `A3b` 1,156,117 ± 11,148; `surv130` 100.0%, `surv230` 87.0%, TRT 70.7%, querying `DeltaDasNet` on 4.55% of `u230` boards). |
-| **3** | **Proof-of-Concept Online 2-Ply Learning** | **Complete** *(Tentatively Validated)* | Four opt-in fixes landed (`277ff27`; `--actor-fp16-trunk` **1.97×** faster search) plus DAS-free `global_dim = 6` `V_full` decoupling (`795fd63`, `6c65ee7`). Goal 1 `V_full` cold distill beat `A3b` (+6.5k 1-ply, +2.6k `2ply_k5`, 0% DAS inversions). Goal 2 online `full_2ply` (`1,500` steps, 68.7m, 665g, 2,302 MB MPS) ran stably with zero horizon hump and nudged upward on fresh seed 91,020,014: **1,094,409 ± 6,226** 1-ply (+4.6k vs. G1, +11.2k vs. `A3b`, `surv130` 99.8%, TRT 67.71%) and **1,155,820 ± 10,111** `2ply_k5` (+2.1k vs. G1, +4.6k vs. `A3b`, med 1,166,400) — all inside ~1.3σ, so Route 4A remains primary. See [completed_2026-12-30_dasqt_north_stars_1_2_3_plan.md](plans/completed_2026-12-30_dasqt_north_stars_1_2_3_plan.md). Next: **18f RT** ([2026-12-30_dasqt_rt18_handoff_plan.md](plans/2026-12-30_dasqt_rt18_handoff_plan.md)). |
-
----
-
 ## 1. Quick-Scan Champion Summary
 
 *Last updated: 2027-01-01*
