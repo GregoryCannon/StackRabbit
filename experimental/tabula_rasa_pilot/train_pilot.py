@@ -4089,6 +4089,7 @@ def train_step_v2diff(
     grad_clip: float,
     *,
     sib_batch: dict[str, np.ndarray] | None = None,
+    ret_weight: float = 1.0,
     diff_weight: float = 0.0,
     diff_delta: float = 0.05,
     sib_v7_weight: float = 0.0,
@@ -4108,6 +4109,8 @@ def train_step_v2diff(
     """
     if (
         grad_clip < 0.0
+        or not math.isfinite(ret_weight)
+        or ret_weight < 0.0
         or diff_weight < 0.0
         or sib_v7_weight < 0.0
         or sib_piece_diff_weight < 0.0
@@ -4117,7 +4120,7 @@ def train_step_v2diff(
     ):
         raise ValueError(
             f"Invalid train_step_v2diff weights/params: grad_clip={grad_clip}, "
-            f"diff_weight={diff_weight}, sib_v7_weight={sib_v7_weight}, "
+            f"ret_weight={ret_weight}, diff_weight={diff_weight}, sib_v7_weight={sib_v7_weight}, "
             f"sib_piece_diff_weight={sib_piece_diff_weight}, anchor_weight={anchor_weight}, "
             f"dead_weight={dead_weight}, diff_delta={diff_delta}"
         )
@@ -4208,7 +4211,7 @@ def train_step_v2diff(
     logits = _forward_train_logits(model, inp, device, use_bf16)
 
     loss_ret = compute_retrace_ce_loss(logits[:ret_bs], model.head, p_ret, t_ret)
-    loss = loss_ret
+    loss = float(ret_weight) * loss_ret
 
     loss_diff_t = torch.zeros((), device=device)
     loss_sib_v7_t = torch.zeros((), device=device)

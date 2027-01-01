@@ -2322,6 +2322,73 @@ def test_route4b_reset_head_freeze_trunk_and_frozen_actor() -> None:
         assert not torch.equal(new_sd["head.base_logits.bias"], torch.zeros_like(new_sd["head.base_logits.bias"]))
 
 
+def test_ret_weight_scaling() -> None:
+    torch.manual_seed(7)
+    device = torch.device("cpu")
+    fe = tp.BoardFeatureExtractor().to(device)
+    model = tp.build_tabula_rasa_model(
+        "rc_xs2", 230, 64, start_level=18, fixed_level=False, base_lines=0, value_mode="next_piece"
+    ).to(device)
+    init_sd = {k: v.clone() for k, v in model.state_dict().items()}
+    ret_b = (
+        np.zeros((4, tp.BOARD_ROWS), dtype=np.uint16),
+        np.array([0, 1, 2, 3], dtype=np.uint8),
+        np.array([0, 10, 20, 30], dtype=np.int32),
+        np.array([18, 18, 18, 18], dtype=np.int32),
+        np.array([10.0, 12.0, 8.0, 15.0], dtype=np.float32),
+    )
+
+    def _run(rw: float) -> tuple[float, float, torch.Tensor]:
+        model.load_state_dict(init_sd)
+        opt = torch.optim.AdamW(model.parameters(), lr=0.0)
+        tot_l, ret_l, _, _ = tp.train_step_v2diff(
+            model, fe, opt, ret_b, 230, device, False, 1.0, ret_weight=rw, rem_horizon=230,
+        )
+        g_bias = model.head.base_logits.bias.grad.detach().clone()
+        return tot_l, ret_l, g_bias
+
+    tot_1, ret_1, g_1 = _run(1.0)
+    tot_q, ret_q, g_q = _run(0.25)
+    tot_0, ret_0, g_0 = _run(0.0)
+    assert abs(ret_1 - ret_q) < 1e-6 and abs(ret_1 - ret_0) < 1e-6, (ret_1, ret_q, ret_0)
+    assert abs(tot_q - 0.25 * ret_1) < 1e-5, (tot_q, ret_1)
+    assert abs(tot_0) < 1e-7, tot_0
+    assert torch.allclose(g_q, 0.25 * g_1, atol=1e-5, rtol=1e-4)
+    assert torch.allclose(g_0, torch.zeros_like(g_0), atol=1e-7)
+    for bad in (-0.1, float("nan"), float("inf")):
+        try:
+            _run(bad)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError(f"Expected ValueError for ret_weight={bad}")
+    # CLI guard: --ret-weight 0.0 without any auxiliary loss must fail validation.
+    proc = subprocess.run(
+        [
+            sys.executable, str(Path(__file__).with_name("run_multi_arm.py")),
+            "--suite-name", "bad_ret0", "--out-dir", "/tmp",
+            "--arms", "free:-1", "--model-size", "rc_xs2", "--value-mode", "next_piece",
+            "--search-mode", "mcts", "--mcts-sims", "8", "--mcts-k-root", "4",
+            "--start-level", "18", "--no-fixed-level", "--max-lines", "230", "--num-bins", "64",
+            "--ret-weight", "0.0",
+        ],
+        capture_output=True, text=True, check=False,
+    )
+    assert proc.returncode != 0 and "--ret-weight 0.0 requires" in (proc.stdout + proc.stderr), proc.stderr
+    proc_dead = subprocess.run(
+        [
+            sys.executable, str(Path(__file__).with_name("run_multi_arm.py")),
+            "--suite-name", "bad_ret0_dead", "--out-dir", "/tmp",
+            "--arms", "free:-1", "--model-size", "rc_xs2", "--value-mode", "next_piece",
+            "--search-mode", "mcts", "--mcts-sims", "8", "--mcts-k-root", "4",
+            "--start-level", "18", "--no-fixed-level", "--max-lines", "230", "--num-bins", "64",
+            "--ret-weight", "0.0", "--dead-weight", "0.25", "--dead-batch", "4", "--mcts-dead-max-per-tick", "8",
+        ],
+        capture_output=True, text=True, check=False,
+    )
+    assert proc_dead.returncode != 0 and "--ret-weight 0.0 requires" in (proc_dead.stdout + proc_dead.stderr), proc_dead.stderr
+
+
 if __name__ == "__main__":
     test_parse_arms_validation_and_lr_schedule()
     test_overwrite_protection()
@@ -2336,4 +2403,5 @@ if __name__ == "__main__":
     test_online_v2diff_sib_buffer_loss_and_cli_smoke()
     test_band_stratified_replay_and_validation()
     test_route4b_reset_head_freeze_trunk_and_frozen_actor()
+    test_ret_weight_scaling()
     print("test_multi_arm PASSED")

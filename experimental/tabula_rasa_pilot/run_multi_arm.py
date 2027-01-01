@@ -648,6 +648,7 @@ class ArmRunner:
             if self.dead_weight > 0.0
             else None
         )
+        self.ret_weight = float(getattr(args, "ret_weight", 1.0))
         self.diff_weight = float(getattr(args, "diff_weight", 0.0))
         self.sib_v7_weight = float(getattr(args, "sib_v7_weight", 0.0))
         self.sib_piece_diff_weight = float(getattr(args, "sib_piece_diff_weight", 0.0))
@@ -675,7 +676,12 @@ class ArmRunner:
         self.anchor_data = anchor_pack[0] if anchor_pack is not None else None
         self.anchor_train_idx = anchor_pack[1] if anchor_pack is not None else None
         self.anchor_val_idx = anchor_pack[2] if anchor_pack is not None else None
-        self.use_v2diff_step = self.need_sib_replay or (self.anchor_weight > 0.0) or (self.dead_weight > 0.0)
+        self.use_v2diff_step = (
+            self.need_sib_replay
+            or (self.anchor_weight > 0.0)
+            or (self.dead_weight > 0.0)
+            or (self.ret_weight != 1.0)
+        )
         self.ret_loss_sum = 0.0
         self.diff_loss_sum = 0.0
         self.sib_v7_loss_sum = 0.0
@@ -1209,6 +1215,7 @@ class ArmRunner:
                         self.use_bf16,
                         self.args.grad_clip,
                         sib_batch=sib_b,
+                        ret_weight=self.ret_weight,
                         diff_weight=self.diff_weight,
                         diff_delta=self.diff_delta,
                         sib_v7_weight=self.sib_v7_weight,
@@ -1323,6 +1330,7 @@ class ArmRunner:
             "dead_batch": self.dead_batch,
             "dead_replay_capacity": self.dead_replay.capacity if self.dead_replay is not None else 0,
             "actor_fp16_trunk": self.actor_fp16_trunk,
+            "ret_weight": self.ret_weight,
             "diff_weight": self.diff_weight,
             "sib_v7_weight": self.sib_v7_weight,
             "sib_piece_diff_weight": self.sib_piece_diff_weight,
@@ -2069,6 +2077,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--min-replay", type=int, default=4096)
     p.add_argument("--batch-size", type=int, default=512)
     p.add_argument("--replay-ratio", type=float, default=2.0)
+    p.add_argument("--ret-weight", type=float, default=1.0, help="Weight on Retrace CE loss in train_step_v2diff (1.0=default)")
     p.add_argument("--diff-weight", type=float, default=0.0, help="Optional online V2_diff sibling Huber weight (0=off)")
     p.add_argument("--sib-v7-weight", type=float, default=0.0, help="Optional HL-Gauss CE weight on all k1 x 7 backed-up sibling v7 targets (0=off)")
     p.add_argument("--sib-piece-diff-weight", type=float, default=0.0, help="Optional per-piece sibling-difference Huber weight on k1 x 7 targets (0=off)")
@@ -2132,6 +2141,7 @@ def validate_multi_args(args: argparse.Namespace) -> tuple[list[tuple[str, int]]
         "burst_clean_frac",
         "burst_height_frac",
         "burst_early_frac",
+        "ret_weight",
         "diff_weight",
         "sib_v7_weight",
         "sib_piece_diff_weight",
@@ -2361,7 +2371,8 @@ def validate_multi_args(args: argparse.Namespace) -> tuple[list[tuple[str, int]]
     if int(getattr(args, "ply2_max_pairs_chunk", 1024)) < 1:
         raise ValueError("--ply2-max-pairs-chunk must be >= 1")
     if (
-        args.diff_weight < 0.0
+        args.ret_weight < 0.0
+        or args.diff_weight < 0.0
         or args.sib_v7_weight < 0.0
         or args.sib_piece_diff_weight < 0.0
         or args.diff_delta <= 0.0
@@ -2370,6 +2381,8 @@ def validate_multi_args(args: argparse.Namespace) -> tuple[list[tuple[str, int]]
     ):
         raise ValueError("Invalid V2_diff / sibling-v7 parameters")
     need_sib = (args.diff_weight > 0.0) or (args.sib_v7_weight > 0.0) or (args.sib_piece_diff_weight > 0.0)
+    if args.ret_weight == 0.0 and not (need_sib or args.anchor_weight > 0.0):
+        raise ValueError("--ret-weight 0.0 requires --diff-weight/--sib-v7-weight/--sib-piece-diff-weight > 0 or --anchor-weight > 0")
     if need_sib:
         if tp.is_rt18_input_speed(args.input_speed):
             raise ValueError("Sibling losses are not supported for das_qt_rt18 (no 2-ply expansion)")
@@ -2727,6 +2740,7 @@ def main() -> None:
                 if str(args.replay_bands).strip()
                 else ""
             )
+            + (f" ret_w={args.ret_weight}" if args.ret_weight != 1.0 else "")
             + (
                 f" sib(dec={args.diff_batch_dec},cap={args.sib_replay_capacity})"
                 + (f" diff_w={args.diff_weight}" if args.diff_weight > 0.0 else "")
