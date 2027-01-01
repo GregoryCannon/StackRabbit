@@ -2196,6 +2196,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Explicit opt-in to load --init-ckpts across fixed/progressive, base-lines, or level/bin regime change",
     )
+    p.add_argument(
+        "--allow-cross-speed-delta-das",
+        action="store_true",
+        help="Explicit opt-in to pair a cross-speed DeltaDasNet (das_qt <-> das_qt_rt18) during training",
+    )
     p.add_argument("--seam-ckpt", default="", help="Optional frozen continuation checkpoint for cap-crossing seam payout")
     p.add_argument(
         "--rem-horizon",
@@ -2669,6 +2674,8 @@ def validate_multi_args(args: argparse.Namespace) -> tuple[list[tuple[str, int]]
             raise FileNotFoundError(f"--delta-das-ckpt not found: {dd_raw}")
     elif dd_raw:
         raise ValueError("--delta-das-ckpt requires --das-encoding none on --input-speed das_qt or das_qt_rt18")
+    if bool(getattr(args, "allow_cross_speed_delta_das", False)) and not dd_raw:
+        raise ValueError("--allow-cross-speed-delta-das requires --delta-das-ckpt")
     save_ld_raw = str(getattr(args, "save_low_das_npz", "")).strip()
     if int(getattr(args, "low_das_capacity", 50000)) <= 0:
         raise ValueError("--low-das-capacity must be > 0")
@@ -2806,6 +2813,18 @@ def main() -> None:
         seam_max_teq = seam_eval.seam_max_teq_in_units(tp.score_unit_for_level(args.start_level))
     if delta_das_path is not None:
         delta_das_net, dd_ck = dd.load_delta_das_net(delta_das_path, device)
+        dd_meta_check = dict(dd_ck)
+        if bool(getattr(args, "allow_cross_speed_delta_das", False)):
+            if not tp.is_das_input_speed(args.input_speed):
+                raise ValueError(
+                    f"--allow-cross-speed-delta-das requires DAS+QT input speed, got {args.input_speed!r}"
+                )
+            dd_spd = str(dd_ck.get("input_speed", ""))
+            if not tp.is_das_input_speed(dd_spd):
+                raise ValueError(
+                    f"--allow-cross-speed-delta-das requires a DAS+QT DeltaDasNet checkpoint, got {dd_spd!r}"
+                )
+            dd_meta_check["input_speed"] = args.input_speed
         dd.validate_delta_das_compatibility(
             {
                 "input_speed": args.input_speed,
@@ -2817,7 +2836,7 @@ def main() -> None:
                 "stationary": bool(args.stationary),
                 "seam_max_teq": seam_max_teq,
             },
-            dd_ck,
+            dd_meta_check,
         )
         print(
             f"[delta_das] loaded {delta_das_path.name} (size={delta_das_net.size}, beta={delta_das_net.beta})",

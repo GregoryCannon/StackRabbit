@@ -1982,6 +1982,7 @@ def run_deep_eval(
     max_batch: int = 6144,
     use_bf16: bool = False,
     return_per_game_scores: bool = True,
+    return_terminal_states: bool = False,
     progress_interval_sec: float = 60.0,
     init_boards: (
         tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]
@@ -1999,6 +2000,12 @@ def run_deep_eval(
     Optional `init_boards` is `(rows, lines, level, prev_piece)` or, in DAS+QT modes,
     `(rows, lines, level, prev_piece, das)` to start each game from a supplied board and DAS
     charge instead of empty board at line 0 (faithfully recording immediate spawn top-outs).
+
+    When `return_terminal_states=True` (independent of `return_per_game_scores`), also returns
+    aligned per-game arrays `per_game_topped_out`, `per_game_hit_cap`, `per_game_lines`,
+    `per_game_pieces`, `per_game_seam_pts`, `term_surv_mask`, `term_rows`, `term_lines`,
+    `term_level`, `term_das`, and `term_next_piece` capturing the exact post-placement board
+    and realized next piece of every episode truncated alive at `eval_max_pieces`.
     """
     bind_deep_search_lib(lib)
     cfg.validate()
@@ -2041,6 +2048,12 @@ def run_deep_eval(
     ho_piece: list[int] = []
     ho_lines: list[int] = []
     ho_das: list[int] = []
+    term_surv_mask = np.zeros(num_games, dtype=bool) if return_terminal_states else None
+    term_rows = np.zeros((num_games, tp.BOARD_ROWS), dtype=np.uint16) if return_terminal_states else None
+    term_lines = np.zeros(num_games, dtype=np.int32) if return_terminal_states else None
+    term_level = np.zeros(num_games, dtype=np.int32) if return_terminal_states else None
+    term_das = np.full(num_games, tp.DAS_MAX_CHARGE, dtype=np.uint8) if return_terminal_states else None
+    term_next_piece = np.full(num_games, 0xFF, dtype=np.uint8) if return_terminal_states else None
 
     model.eval()
     t0 = time.time()
@@ -2111,6 +2124,7 @@ def run_deep_eval(
                     ho_lines.append(int(env.lines[ci]))
                     if use_das:
                         ho_das.append(int(env.das[ci]))
+            act_gidx_map: dict[int, int] | None = None
             for i in range(n_done):
                 cs = tp.EpisodeSummary()
                 ctypes.memmove(ctypes.byref(cs), ctypes.byref(env.summaries[i]), ctypes.sizeof(tp.EpisodeSummary))
@@ -2119,6 +2133,37 @@ def run_deep_eval(
                     cd = tp.EpisodeDasStats()
                     ctypes.memmove(ctypes.byref(cd), ctypes.byref(env.das_stats[i]), ctypes.sizeof(tp.EpisodeDasStats))
                     completed_das.append(cd)
+                if return_terminal_states and cs.toppedOut == 0 and cs.hitLineCap == 0:
+                    if act_gidx_map is None:
+                        act_gidx_map = {int(act[j]): int(gidx[j]) for j in range(act.size)}
+                    gi = int(cs.gameIdx)
+                    if gi not in act_gidx_map:
+                        raise RuntimeError(f"Truncated surviving game {gi} missing from active step map")
+                    ci = act_gidx_map[gi]
+                    if int(env.lines[ci]) != int(cs.lines) or int(env.terminal[ci]) != 0 or int(env.hit_line_cap[ci]) != 0:
+                        raise RuntimeError(
+                            f"Terminal state mismatch on game {gi}: env=(lines={int(env.lines[ci])}, "
+                            f"term={int(env.terminal[ci])}, hit={int(env.hit_line_cap[ci])}) vs "
+                            f"summary=(lines={int(cs.lines)}, top={int(cs.toppedOut)}, hit={int(cs.hitLineCap)})"
+                        )
+                    nxt_p = int(cs.nextPiece)
+                    if nxt_p < 0 or nxt_p >= tp.NUM_PIECES:
+                        raise RuntimeError(f"Invalid terminal nextPiece={nxt_p} on surviving game {gi}")
+                    if (
+                        term_surv_mask is None
+                        or term_rows is None
+                        or term_lines is None
+                        or term_level is None
+                        or term_das is None
+                        or term_next_piece is None
+                    ):
+                        raise RuntimeError("Terminal state buffers were not initialized")
+                    term_surv_mask[gi] = True
+                    term_rows[gi] = env.rows[ci]
+                    term_lines[gi] = int(env.lines[ci])
+                    term_level[gi] = int(env.level[ci])
+                    term_das[gi] = int(env.das[ci]) if use_das else tp.DAS_MAX_CHARGE
+                    term_next_piece[gi] = nxt_p
             step_idx += 1
             if progress_interval_sec > 0.0:
                 now = time.time()
@@ -2158,13 +2203,17 @@ def run_deep_eval(
     scores = np.array([s.score for s in completed], dtype=np.float64)
     lines = np.array([s.lines for s in completed], dtype=np.float64)
     pieces = np.array([s.pieces for s in completed], dtype=np.float64)
-    surv = float(100.0 * np.mean([1.0 if s.hitLineCap else 0.0 for s in completed]))
+    topped_out_arr = np.array([bool(s.toppedOut) for s in completed], dtype=bool)
+    hit_cap_arr = np.array([bool(s.hitLineCap) for s in completed], dtype=bool)
+    surv = float(100.0 * np.mean(hit_cap_arr))
     tot_s = sum(int(s.singles) for s in completed)
     tot_d = sum(int(s.doubles) for s in completed)
     tot_t = sum(int(s.triples) for s in completed)
     tot_tet = sum(int(s.tetrises) for s in completed)
-    tot_lc = max(1, tot_s + 2 * tot_d + 3 * tot_t + 4 * tot_tet)
+    tot_lc_raw = tot_s + 2 * tot_d + 3 * tot_t + 4 * tot_tet
+    tot_lc = max(1, tot_lc_raw)
     tot_moves = max(1, int(pieces.sum()))
+    abs_lines = lines + float(base_lines)
 
     res: dict[str, Any] = {
         "name": cfg.name,
@@ -2175,7 +2224,12 @@ def run_deep_eval(
         "p90_score": float(np.percentile(scores, 90)),
         "max_score": float(scores.max()),
         "surv_pct": surv,
+        "topped_out_pct": float(100.0 * np.mean(topped_out_arr)),
+        "piece_cap_pct": float(100.0 * np.mean((~topped_out_arr) & (~hit_cap_arr))),
         "trt_pct": float(400.0 * tot_tet / tot_lc),
+        "total_tetrises": int(tot_tet),
+        "total_lines_cleared": int(tot_lc_raw),
+        "total_moves": int(pieces.sum()),
         "mean_lines": float(lines.mean()),
         "mean_pieces": float(pieces.mean()),
         "eval_sec": round(elapsed, 2),
@@ -2188,12 +2242,16 @@ def run_deep_eval(
         "ply_raw": list(stats.ply_raw),
         "ply_uniq": list(stats.ply_uniq),
     }
+    if init_boards is None and not stationary and (max_lines + base_lines) >= 230:
+        res["surv130_pct"] = float(100.0 * np.mean(abs_lines >= 130.0))
+        res["surv220_pct"] = float(100.0 * np.mean(abs_lines >= 220.0))
+        res["surv229_pct"] = float(100.0 * np.mean(abs_lines >= 229.0))
     if use_das:
         res.update(tp.summarize_episode_das_stats(completed_das, tot_moves))
+        res["total_low_das_moves"] = int(sum(int(d.lowDasMoves) for d in completed_das))
     if seam_eval is not None:
-        surv_mask = np.array([bool(s.hitLineCap) for s in completed], dtype=bool)
-        full_proxy = scores + np.where(surv_mask, seam_pts_by_game, 0.0)
-        res["mean_seam_pts_cond"] = float(seam_pts_by_game[surv_mask].mean()) if np.any(surv_mask) else 0.0
+        full_proxy = scores + np.where(hit_cap_arr, seam_pts_by_game, 0.0)
+        res["mean_seam_pts_cond"] = float(seam_pts_by_game[hit_cap_arr].mean()) if np.any(hit_cap_arr) else 0.0
         res["mean_full_proxy"] = float(full_proxy.mean())
         res["se_full_proxy"] = float(full_proxy.std(ddof=1) / math.sqrt(len(full_proxy))) if len(full_proxy) > 1 else 0.0
         res["median_full_proxy"] = float(np.median(full_proxy))
@@ -2202,4 +2260,33 @@ def run_deep_eval(
             res["per_game_full_proxy"] = full_proxy
     if return_per_game_scores:
         res["per_game_scores"] = scores
+    if return_terminal_states:
+        expected_term_surv = (~topped_out_arr) & (~hit_cap_arr)
+        if term_surv_mask is None or not np.array_equal(term_surv_mask, expected_term_surv):
+            rec_n = 0 if term_surv_mask is None else int(term_surv_mask.sum())
+            raise RuntimeError(
+                f"Terminal survival mask mismatch: recorded={rec_n} "
+                f"vs summary={int(expected_term_surv.sum())}"
+            )
+        if np.any(topped_out_arr & hit_cap_arr):
+            raise RuntimeError("Invalid episode state: both toppedOut and hitLineCap set")
+        if (
+            term_rows is None
+            or term_lines is None
+            or term_level is None
+            or term_das is None
+            or term_next_piece is None
+        ):
+            raise RuntimeError("Terminal state buffers were not initialized")
+        res["per_game_topped_out"] = topped_out_arr
+        res["per_game_hit_cap"] = hit_cap_arr
+        res["per_game_lines"] = lines.astype(np.int32)
+        res["per_game_pieces"] = pieces.astype(np.int32)
+        res["per_game_seam_pts"] = seam_pts_by_game
+        res["term_surv_mask"] = term_surv_mask
+        res["term_rows"] = term_rows
+        res["term_lines"] = term_lines
+        res["term_level"] = term_level
+        res["term_das"] = term_das
+        res["term_next_piece"] = term_next_piece
     return res
