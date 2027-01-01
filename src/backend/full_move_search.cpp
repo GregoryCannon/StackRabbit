@@ -18,7 +18,10 @@ using namespace std;
  * Two modes, branched internally on `useDAS = dasCharge != -1`:
  *   - DAS mode (dasCharge >= 0): frame-exact charge bookkeeping, the '_'
  *     hold-through-ARE marker, lowercase held-but-not-shifting inputs, wall
- *     charges, and O(1) tuck readiness (DasTuckTracker).
+ *     charges, and O(1) tuck/quicktap readiness (DasTuckTracker).
+ *     inputFrameTimeline still gates Phase A rotations and sets Phase B/C
+ *     minFramesWait = strlen(inputFrameTimeline) - 1 (paired with the 7.5 Hz
+ *     DAS_SLOW_TAP_WAIT_FRAMES = 7 D-pad cooldown).
  *   - Tap mode (dasCharge == -1): inputs gated only by the ARR timeline
  *     (shouldPerformInputsThisFrame); no charge bookkeeping, no '_' marker, no
  *     lowercase inputs, no wall charges. dasChargeAfter stays -1 (the incoming
@@ -32,8 +35,8 @@ using namespace std;
  *   - dasWillResetLeft/Right gain the adjustment disjunct
  *     `(isAdjustment && dasButtonHeld != direction)`;
  *   - no '_' hold-through-ARE marker (holdDASduringARE requires !isAdjustment);
- *   - tuck-gating sequence scans (fall phase + dfs) run over the concatenated
- *     preAdjInputSequence + current sequence, while the OUTPUT sequences stay
+ *   - tuck gating (fall phase + dfs) uses a DasTuckTracker pre-seeded from
+ *     preAdjInputSequence before Phase A, while the OUTPUT sequences stay
  *     prefix-free (the prefix feeds only gating, never output).
  *
  * Reaction-time semantics (spawn path, reactionTime > 0): a goal walk that

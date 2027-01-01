@@ -275,8 +275,9 @@ inline PrecomputeMoveResult chooseProductionPrecomputeMove(const GameState &stat
   }
 
   const char *timeline = inputSpeedTimelineStr(opts.inputSpeed);
-  // 30 Hz is tap mode (dasCharge = -1); fullMoveSearch ignores inputFrameTimeline when dasCharge >=
-  // 0.
+  // 30 Hz is tap mode (dasCharge = -1). In DAS mode (dasCharge >= 0), fullMoveSearch still reads
+  // inputFrameTimeline for Phase A rotations and Phase B/C quicktap/tuck wait
+  // (minFramesWait = strlen - 1).
   const int effectiveDasCharge = (opts.inputSpeed == InputSpeed::Hz30) ? -1 : opts.dasCharge;
   PrecomputeState pState = preparePrecomputeState(
       state, curPiece, timeline, effectiveDasCharge, opts.reactionTime, opts.pruningBreadth,

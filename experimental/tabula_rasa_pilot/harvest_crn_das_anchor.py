@@ -48,9 +48,11 @@ import torch
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import burst_tracker as bt  # noqa: E402
 import deep_search as ds  # noqa: E402
+import delta_das as dd  # noqa: E402
 import train_pilot as tp  # noqa: E402
 
 _REQUIRED_CKPT_KEYS = ("model_size", "max_lines", "num_bins", "start_level", "fixed_level", "v_min", "v_max")
+_RT18_1PLY_CFG = ds.DeepSearchConfig(name="crn_rt18_1ply", depth=1, dedup=True)
 
 
 def parse_das_list(spec: str) -> list[int]:
@@ -203,7 +205,7 @@ def load_source_boards(
 
 def collect_fresh_boards(
     lib: ctypes.CDLL,
-    model: tp.ConvRowTransformer,
+    model: Any,
     fe: tp.BoardFeatureExtractor,
     seam_eval: tp.SeamPayoutEvaluator | None,
     *,
@@ -220,8 +222,14 @@ def collect_fresh_boards(
     device: torch.device,
     max_batch: int,
     seed: int,
+    input_speed: str = "das_qt",
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Collects unique diverse `(rows, lines, level)` positions via 1-ply play + organic bursts."""
+    """Collects unique diverse `(rows, lines, level)` positions via 1-ply play (+ bursts for NNB)."""
+    if not tp.is_das_input_speed(input_speed):
+        raise ValueError(f"collect_fresh_boards requires DAS+QT input_speed, got {input_speed!r}")
+    is_rt18 = tp.is_rt18_input_speed(input_speed)
+    if is_rt18 and burst_game_frac > 0.0:
+        raise ValueError("--rollout-games with input_speed='das_qt_rt18' requires --burst-game-frac 0.0")
     rng = np.random.default_rng(seed)
     stats = None
     max_pieces = 600 if stationary else max(400, max_lines * 4)
@@ -230,16 +238,20 @@ def collect_fresh_boards(
     collected_l: list[int] = []
     collected_lv: list[int] = []
 
-    tracker = bt.OrganicBurstTracker(
-        rollout_games,
-        max_lines if not stationary else 100,
-        max_pieces,
-        burst_game_frac=burst_game_frac,
-        burst_max_start=0,
-        clean_frac=0.45,
-        height_frac=0.35,
-        rng=np.random.default_rng(seed + 17),
-        early_frac=0.25,
+    tracker = (
+        None
+        if is_rt18
+        else bt.OrganicBurstTracker(
+            rollout_games,
+            max_lines if not stationary else 100,
+            max_pieces,
+            burst_game_frac=burst_game_frac,
+            burst_max_start=0,
+            clean_frac=0.45,
+            height_frac=0.35,
+            rng=np.random.default_rng(seed + 17),
+            early_frac=0.25,
+        )
     )
     ep_len = np.zeros(rollout_games, dtype=np.int32)
     with tp.CppBatchEnv(
@@ -252,32 +264,60 @@ def collect_fresh_boards(
         start_level=start_level,
         fixed_level=fixed_level,
         base_lines=base_lines,
-        input_speed="das_qt",
+        input_speed=input_speed,
         stationary=stationary,
     ) as env:
         for _tick in range(1200):
             tot = env.expand()
             if tot == 0:
                 break
-            q = ds.eval_candidates_q_dedup(
-                lib, model, fe,
-                env.rows[:tot], env.piece[:tot], env.lines[:tot], env.level[:tot],
-                env.reward[:tot], env.terminal[:tot], env.hit_line_cap[:tot],
-                max_lines=0 if stationary else max_lines,
-                score_unit=score_unit, device=device, max_batch=max_batch,
-                use_bf16=False, value_mode="next_piece", dedup=True,
-                stats=stats, ply_idx=0, seam_eval=seam_eval,
-                rem_horizon=0 if stationary else rem_horizon,
-                stationary=stationary, das=env.das[:tot],
-            )
-            chosen = np.zeros(rollout_games, dtype=np.int32)
-            for i in range(rollout_games):
-                o0, o1 = int(env.offsets[i]), int(env.offsets[i + 1])
-                if o1 > o0:
-                    chosen[i] = int(np.argmax(q[o0:o1]))
-            tracker.apply_overrides(env, ep_len, chosen, regret=None)
             has_cands = env.offsets[1:] > env.offsets[:-1]
-            g_idx = env.offsets[:-1] + chosen
+            if is_rt18:
+                tp.compute_rt18_plan_q_values(
+                    env,
+                    tot,
+                    model,
+                    fe,
+                    0 if stationary else max_lines,
+                    device,
+                    max_batch,
+                    False,
+                    score_unit=score_unit,
+                    use_train_reward=False,
+                    seam_eval=seam_eval,
+                    rem_horizon=0 if stationary else rem_horizon,
+                    stationary=stationary,
+                )
+                assert env.plan_offsets is not None and env.plan_q is not None
+                chosen_plan = np.zeros(rollout_games, dtype=np.int32)
+                for i in range(rollout_games):
+                    p0, p1 = int(env.plan_offsets[i]), int(env.plan_offsets[i + 1])
+                    if p1 > p0:
+                        chosen_plan[i] = int(np.argmax(env.plan_q[p0:p1]))
+                nd = env.step_rt(chosen_plan, auto_reset=True)
+                assert env.chosen_cand_local is not None
+                g_idx = env.offsets[:-1] + env.chosen_cand_local
+            else:
+                q = ds.eval_candidates_q_dedup(
+                    lib, model, fe,
+                    env.rows[:tot], env.piece[:tot], env.lines[:tot], env.level[:tot],
+                    env.reward[:tot], env.terminal[:tot], env.hit_line_cap[:tot],
+                    max_lines=0 if stationary else max_lines,
+                    score_unit=score_unit, device=device, max_batch=max_batch,
+                    use_bf16=False, value_mode="next_piece", dedup=True,
+                    stats=stats, ply_idx=0, seam_eval=seam_eval,
+                    rem_horizon=0 if stationary else rem_horizon,
+                    stationary=stationary, das=env.das[:tot],
+                )
+                chosen = np.zeros(rollout_games, dtype=np.int32)
+                for i in range(rollout_games):
+                    o0, o1 = int(env.offsets[i]), int(env.offsets[i + 1])
+                    if o1 > o0:
+                        chosen[i] = int(np.argmax(q[o0:o1]))
+                assert tracker is not None
+                tracker.apply_overrides(env, ep_len, chosen, regret=None)
+                g_idx = env.offsets[:-1] + chosen
+                nd = env.step(chosen, auto_reset=True)
             safe_g_idx = np.where(has_cands, g_idx, 0)
             sample_mask = (
                 has_cands
@@ -299,12 +339,12 @@ def collect_fresh_boards(
                     collected_r.append(r.copy())
                     collected_l.append(ln)
                     collected_lv.append(int(env.level[gi]))
-            nd = env.step(chosen, auto_reset=True)
             ep_len += 1
             for k in range(nd):
                 g = int(env.summaries[k].gameIdx)
                 ep_len[g] = 0
-                tracker.reset_slot(g)
+                if tracker is not None:
+                    tracker.reset_slot(g)
             if len(collected_r) >= num_boards * 3:
                 break
 
@@ -335,7 +375,7 @@ def collect_fresh_boards(
 
 
 def _bootstrap_expected_v(
-    model: tp.ConvRowTransformer,
+    model: Any,
     fe: tp.BoardFeatureExtractor,
     rows: np.ndarray,
     prev_piece: np.ndarray,
@@ -348,19 +388,31 @@ def _bootstrap_expected_v(
     stationary: bool,
     device: torch.device,
     max_batch: int,
+    lib: ctypes.CDLL | None = None,
 ) -> np.ndarray:
     """Returns Rao-Blackwellized E_q[V_frozen(b, q)] clamped to [0, v_max]."""
     n = int(rows.shape[0])
     if n == 0:
         return np.empty(0, dtype=np.float32)
-    v7 = tp.infer_all7_values(
-        model, fe, rows, lines, level,
-        0 if stationary else max_lines,
-        device, max_batch, False,
-        rem_horizon=0 if stationary else rem_horizon,
-        stationary=stationary,
-        das_u8=das,
-    )
+    if lib is not None and n > 1:
+        v7, _ = tp.infer_all7_values_dedup(
+            lib, model, fe, rows, lines, level,
+            0 if stationary else max_lines,
+            device, max_batch, False,
+            rem_horizon=0 if stationary else rem_horizon,
+            stationary=stationary,
+            das_u8=das,
+            dedup=True,
+        )
+    else:
+        v7 = tp.infer_all7_values(
+            model, fe, rows, lines, level,
+            0 if stationary else max_lines,
+            device, max_batch, False,
+            rem_horizon=0 if stationary else rem_horizon,
+            stationary=stationary,
+            das_u8=das,
+        )
     v7 = np.clip(v7, 0.0, float(model.head.v_max))
     # Spawn-colliding next pieces terminate immediately on the next step with 0 continuation.
     spawn_alive = (
@@ -371,10 +423,291 @@ def _bootstrap_expected_v(
     return (tp.NES_TRANSITION_PROB[prev_piece] * v7).sum(axis=1).astype(np.float32)
 
 
+def _bootstrap_realized_v(
+    model: Any,
+    fe: tp.BoardFeatureExtractor,
+    rows: np.ndarray,
+    next_piece: np.ndarray,
+    lines: np.ndarray,
+    level: np.ndarray,
+    das: np.ndarray,
+    *,
+    max_lines: int,
+    rem_horizon: int,
+    stationary: bool,
+    device: torch.device,
+    max_batch: int,
+    lib: ctypes.CDLL | None = None,
+) -> np.ndarray:
+    """Returns exact realized V_frozen(b, next_piece) clamped to [0, v_max] for RT-18 rollouts.
+
+    In `das_qt_rt18`, the final placement on step t-1 was chosen AFTER revealing `next_piece` at
+    frame 18, so bootstrapping on the realized `next_piece` preserves the exact RT correlation.
+    """
+    n = int(rows.shape[0])
+    if n == 0:
+        return np.empty(0, dtype=np.float32)
+    np_arr = np.asarray(next_piece, dtype=np.int64)
+    if int(np_arr.min()) < 0 or int(np_arr.max()) >= tp.NUM_PIECES:
+        raise ValueError(
+            f"_bootstrap_realized_v received out-of-range next_piece in [{int(np_arr.min())}, {int(np_arr.max())}]"
+        )
+    if lib is not None and n > 1:
+        v7, _ = tp.infer_all7_values_dedup(
+            lib, model, fe, rows, lines, level,
+            0 if stationary else max_lines,
+            device, max_batch, False,
+            rem_horizon=0 if stationary else rem_horizon,
+            stationary=stationary,
+            das_u8=das,
+            dedup=True,
+        )
+    else:
+        v7 = tp.infer_all7_values(
+            model, fe, rows, lines, level,
+            0 if stationary else max_lines,
+            device, max_batch, False,
+            rem_horizon=0 if stationary else rem_horizon,
+            stationary=stationary,
+            das_u8=das,
+        )
+    v7 = np.clip(v7, 0.0, float(model.head.v_max))
+    v_sel = v7[np.arange(n), np_arr]
+    spawn_alive = (
+        ((rows[:, 0] & tp.NES_SPAWN_ROW0_MASK[np_arr]) == 0)
+        & ((rows[:, 1] & tp.NES_SPAWN_ROW1_MASK[np_arr]) == 0)
+    )
+    return np.where(spawn_alive, v_sel, 0.0).astype(np.float32)
+
+
+def _record_arm_step_outcomes(
+    env: tp.CppBatchEnv,
+    active_mask: np.ndarray,
+    counts: np.ndarray,
+    chosen_local: np.ndarray,
+    nd: int,
+    rew_acc: np.ndarray,
+    dead_out: np.ndarray,
+    cap_out: np.ndarray,
+    er: np.ndarray,
+    el: np.ndarray,
+    elv: np.ndarray,
+    ep: np.ndarray,
+    ed: np.ndarray,
+    score_unit: float,
+    end_next_p: np.ndarray | None,
+) -> np.ndarray:
+    offs = env.offsets
+    for g in np.flatnonzero(active_mask):
+        if int(counts[g]) > 0:
+            gi = int(offs[g]) + int(chosen_local[g])
+            rew_acc[g] += float(env.reward[gi]) / score_unit
+            er[g] = env.rows[gi]
+            el[g] = env.lines[gi]
+            elv[g] = env.level[gi]
+            ep[g] = env.piece[gi]
+            ed[g] = env.das[gi]
+            if int(env.hit_line_cap[gi]) == 1:
+                cap_out[g] = True
+            elif int(env.terminal[gi]) == 1:
+                dead_out[g] = True
+    for k in range(nd):
+        s = env.summaries[k]
+        gi = int(s.gameIdx)
+        if active_mask[gi]:
+            if bool(s.hitLineCap):
+                cap_out[gi] = True
+            elif bool(s.toppedOut):
+                dead_out[gi] = True
+    alive_after = active_mask & (~dead_out) & (~cap_out)
+    if end_next_p is not None and bool(np.any(alive_after)):
+        cur_p = env.get_cur_pieces()
+        end_next_p[alive_after] = cur_p[alive_after]
+    return alive_after
+
+
+def _step_both_arms_1ply_joint(
+    lib: ctypes.CDLL,
+    env_a: tp.CppBatchEnv,
+    env_b: tp.CppBatchEnv,
+    model: Any,
+    fe: tp.BoardFeatureExtractor,
+    seam_eval: tp.SeamPayoutEvaluator | None,
+    active_a: np.ndarray,
+    active_b: np.ndarray,
+    rew_a: np.ndarray,
+    dead_a: np.ndarray,
+    cap_a: np.ndarray,
+    er_a: np.ndarray,
+    el_a: np.ndarray,
+    elv_a: np.ndarray,
+    ep_a: np.ndarray,
+    ed_a: np.ndarray,
+    rew_b: np.ndarray,
+    dead_b: np.ndarray,
+    cap_b: np.ndarray,
+    er_b: np.ndarray,
+    el_b: np.ndarray,
+    elv_b: np.ndarray,
+    ep_b: np.ndarray,
+    ed_b: np.ndarray,
+    *,
+    eff_max_lines: int,
+    eff_rem_h: int,
+    score_unit: float,
+    stationary: bool,
+    device: torch.device,
+    max_batch: int,
+    first_piece: np.ndarray | None = None,
+    end_next_a: np.ndarray | None = None,
+    end_next_b: np.ndarray | None = None,
+) -> np.ndarray:
+    """Jointly evaluates Arm A + Arm B candidates in one deduplicated MPS pass for 1-ply CRN steps."""
+    m = int(active_a.shape[0])
+    tot_a = env_a.expand()
+    if tot_a == 0:
+        if bool(np.any(active_a)):
+            raise RuntimeError("env_a.expand() returned 0 candidates while active Arm A games remain")
+        return np.zeros(m, dtype=np.bool_)
+    tot_b = env_b.expand()
+    if tot_b == 0 and bool(np.any(active_b)):
+        raise RuntimeError("env_b.expand() returned 0 candidates while active Arm B games remain")
+
+    counts_a = env_a.offsets[1:] - env_a.offsets[:-1]
+    counts_b = env_b.offsets[1:] - env_b.offsets[:-1]
+    if first_piece is not None:
+        cap_g = np.flatnonzero(active_a & (counts_a > 0))
+        if cap_g.size > 0:
+            first_piece[cap_g] = env_a.piece[env_a.offsets[cap_g]]
+
+    # Because stopped games are marked done in C++, every expanded candidate belongs to an active game.
+    # Still intersect with active_a/active_b defensively in case a caller invokes this without mark_done.
+    act_cands_a = np.repeat(active_a, counts_a) if tot_a > 0 else np.empty(0, dtype=bool)
+    act_cands_b = np.repeat(active_b, counts_b) if tot_b > 0 else np.empty(0, dtype=bool)
+    nt_a = np.flatnonzero((env_a.terminal[:tot_a] == 0) & act_cands_a)
+    nt_b = np.flatnonzero((env_b.terminal[:tot_b] == 0) & act_cands_b) if tot_b > 0 else np.empty(0, dtype=np.int64)
+
+    v_max_f = np.float32(model.head.v_max)
+    v7_nt_a = np.empty((nt_a.size, tp.NUM_PIECES), dtype=np.float32)
+    v7_nt_b = np.empty((nt_b.size, tp.NUM_PIECES), dtype=np.float32)
+    if nt_a.size > 0 or nt_b.size > 0:
+        if nt_a.size > 0 and nt_b.size > 0:
+            rows_cat = np.concatenate([env_a.rows[nt_a], env_b.rows[nt_b]], axis=0)
+            lines_cat = np.concatenate([env_a.lines[nt_a], env_b.lines[nt_b]], axis=0)
+            level_cat = np.concatenate([env_a.level[nt_a], env_b.level[nt_b]], axis=0)
+            das_cat = np.concatenate([env_a.das[nt_a], env_b.das[nt_b]], axis=0)
+        elif nt_a.size > 0:
+            rows_cat, lines_cat, level_cat, das_cat = (
+                env_a.rows[nt_a], env_a.lines[nt_a], env_a.level[nt_a], env_a.das[nt_a]
+            )
+        else:
+            rows_cat, lines_cat, level_cat, das_cat = (
+                env_b.rows[nt_b], env_b.lines[nt_b], env_b.level[nt_b], env_b.das[nt_b]
+            )
+        v7_both, _ = tp.infer_all7_values_dedup(
+            lib, model, fe, rows_cat, lines_cat, level_cat, eff_max_lines, device, max_batch, False,
+            rem_horizon=eff_rem_h, stationary=stationary, das_u8=das_cat, dedup=True,
+        )
+        v7_both = np.maximum(v7_both, np.float32(0.0))
+        if nt_a.size > 0:
+            v7_nt_a = v7_both[: nt_a.size]
+        if nt_b.size > 0:
+            v7_nt_b = v7_both[nt_a.size :]
+
+    cap_a_idx = (
+        np.flatnonzero((env_a.hit_line_cap[:tot_a] == 1) & act_cands_a)
+        if seam_eval is not None
+        else np.empty(0, dtype=np.int64)
+    )
+    cap_b_idx = (
+        np.flatnonzero((env_b.hit_line_cap[:tot_b] == 1) & act_cands_b)
+        if (seam_eval is not None and tot_b > 0)
+        else np.empty(0, dtype=np.int64)
+    )
+    seam_a = np.empty(cap_a_idx.size, dtype=np.float32)
+    seam_b = np.empty(cap_b_idx.size, dtype=np.float32)
+    if seam_eval is not None and (cap_a_idx.size > 0 or cap_b_idx.size > 0):
+        if cap_a_idx.size > 0 and cap_b_idx.size > 0:
+            sr = np.concatenate([env_a.rows[cap_a_idx], env_b.rows[cap_b_idx]], axis=0)
+            sp = np.concatenate([env_a.piece[cap_a_idx], env_b.piece[cap_b_idx]], axis=0)
+            sl = np.concatenate([env_a.lines[cap_a_idx], env_b.lines[cap_b_idx]], axis=0)
+            sd = np.concatenate([env_a.das[cap_a_idx], env_b.das[cap_b_idx]], axis=0)
+        elif cap_a_idx.size > 0:
+            sr, sp, sl, sd = (
+                env_a.rows[cap_a_idx], env_a.piece[cap_a_idx], env_a.lines[cap_a_idx], env_a.das[cap_a_idx]
+            )
+        else:
+            sr, sp, sl, sd = (
+                env_b.rows[cap_b_idx], env_b.piece[cap_b_idx], env_b.lines[cap_b_idx], env_b.das[cap_b_idx]
+            )
+        sv = seam_eval.eval_handoffs(sr, sp, sl, eff_max_lines, score_unit, das_u8=sd)
+        if cap_a_idx.size > 0:
+            seam_a = sv[: cap_a_idx.size]
+        if cap_b_idx.size > 0:
+            seam_b = sv[cap_a_idx.size :]
+
+    def _finish_arm(
+        env: tp.CppBatchEnv,
+        tot: int,
+        counts: np.ndarray,
+        act_mask: np.ndarray,
+        nt_idx: np.ndarray,
+        v7_nt: np.ndarray,
+        cap_idx: np.ndarray,
+        seam_vals: np.ndarray,
+    ) -> tuple[np.ndarray, int]:
+        if env.is_rt18:
+            v7_all = np.zeros((tot, tp.NUM_PIECES), dtype=np.float32)
+            if nt_idx.size > 0:
+                v7_all[nt_idx] = v7_nt
+            if cap_idx.size > 0:
+                v7_all[cap_idx, :] = seam_vals[:, None]
+            env.score_rt_plans(v7_all, score_unit, use_train_reward=False)
+            assert env.plan_offsets is not None and env.plan_q is not None
+            chosen_plan = np.zeros(m, dtype=np.int32)
+            for g in np.flatnonzero(act_mask):
+                p0, p1 = int(env.plan_offsets[g]), int(env.plan_offsets[g + 1])
+                if p1 > p0:
+                    chosen_plan[g] = int(np.argmax(env.plan_q[p0:p1]))
+            nd = env.step_rt(chosen_plan, auto_reset=False)
+            assert env.chosen_cand_local is not None
+            return env.chosen_cand_local, nd
+        v_cont = np.zeros(tot, dtype=np.float32)
+        if nt_idx.size > 0:
+            v7_c = np.minimum(v7_nt, v_max_f)
+            v_cont[nt_idx] = (v7_c * tp.NES_TRANSITION_PROB[env.piece[nt_idx]]).sum(axis=1, dtype=np.float32)
+        if cap_idx.size > 0:
+            v_cont[cap_idx] = seam_vals
+        dead_mask = (env.terminal[:tot] == 1) & (env.hit_line_cap[:tot] == 0)
+        if bool(np.any(dead_mask)):
+            v_cont[dead_mask] = tp.DEAD_SPAWN_TIEBREAK
+        q = env.reward[:tot] * np.float32(1.0 / score_unit) + v_cont
+        chosen = np.zeros(m, dtype=np.int32)
+        for g in np.flatnonzero(act_mask):
+            o0, o1 = int(env.offsets[g]), int(env.offsets[g + 1])
+            if o1 > o0:
+                chosen[g] = int(np.argmax(q[o0:o1]))
+        nd = env.step(chosen, auto_reset=False)
+        return chosen, nd
+
+    chosen_a, nd_a = _finish_arm(env_a, tot_a, counts_a, active_a, nt_a, v7_nt_a, cap_a_idx, seam_a)
+    alive_a = _record_arm_step_outcomes(
+        env_a, active_a, counts_a, chosen_a, nd_a,
+        rew_a, dead_a, cap_a, er_a, el_a, elv_a, ep_a, ed_a, score_unit, end_next_a,
+    )
+    if bool(np.any(active_b)):
+        chosen_b, nd_b = _finish_arm(env_b, tot_b, counts_b, active_b, nt_b, v7_nt_b, cap_b_idx, seam_b)
+        _record_arm_step_outcomes(
+            env_b, active_b, counts_b, chosen_b, nd_b,
+            rew_b, dead_b, cap_b, er_b, el_b, elv_b, ep_b, ed_b, score_unit, end_next_b,
+        )
+    return alive_a
+
+
 def _step_one_arm_active_only(
     lib: ctypes.CDLL,
     env: tp.CppBatchEnv,
-    model: tp.ConvRowTransformer,
+    model: Any,
     fe: tp.BoardFeatureExtractor,
     seam_eval: tp.SeamPayoutEvaluator | None,
     active_mask: np.ndarray,
@@ -394,8 +727,13 @@ def _step_one_arm_active_only(
     device: torch.device,
     max_batch: int,
     first_piece: np.ndarray | None = None,
+    end_next_p: np.ndarray | None = None,
+    rt_search_cfg: ds.DeepSearchConfig | None = None,
+    start_level: int = 18,
+    fixed_level: bool = False,
+    base_lines: int = 0,
 ) -> np.ndarray:
-    """Advances active games by 1 greedy 1-ply move, running NN inference ONLY on active games' candidates."""
+    """Advances active games by 1 greedy move (1-ply or RT-18 2-ply), running NN inference ONLY on active games."""
     m = int(active_mask.shape[0])
     tot = env.expand()
     if tot == 0:
@@ -410,68 +748,93 @@ def _step_one_arm_active_only(
         if cap_g.size > 0:
             first_piece[cap_g] = env.piece[offs[cap_g]]
 
-    # Slice strictly active games' candidates before calling eval_candidates_q_dedup so stopped
+    # Slice strictly active games' candidates before running MPS inference so stopped
     # games never consume MPS compute or trigger ghost seam evaluations.
-    chosen = np.zeros(m, dtype=np.int32)
     all_active = bool(active_mask.all())
-    if all_active:
-        q_act = ds.eval_candidates_q_dedup(
-            lib, model, fe,
-            env.rows[:tot], env.piece[:tot], env.lines[:tot], env.level[:tot],
-            env.reward[:tot], env.terminal[:tot], env.hit_line_cap[:tot],
-            max_lines=eff_max_lines, score_unit=score_unit, device=device, max_batch=max_batch,
-            use_bf16=False, value_mode="next_piece", dedup=True, stats=None, ply_idx=0,
-            seam_eval=seam_eval, rem_horizon=eff_rem_h, stationary=stationary, das=env.das[:tot],
-        )
-    else:
-        cand_active = np.repeat(active_mask, counts)
-        act_cands = np.flatnonzero(cand_active)
-        if act_cands.size == 0:
-            q_act = np.empty(0, dtype=np.float32)
+    if env.is_rt18:
+        if rt_search_cfg is not None:
+            rt_search_cfg.validate()
+            if rt_search_cfg.depth not in (1, 2):
+                raise ValueError(
+                    f"_step_one_arm_active_only supports RT-18 depth 1 or 2, got depth={rt_search_cfg.depth}"
+                )
+            eff_cfg = rt_search_cfg if rt_search_cfg.depth == 2 else _RT18_1PLY_CFG
         else:
+            eff_cfg = _RT18_1PLY_CFG
+        ds.compute_rt18_deep_plan_q_values(
+            lib,
+            env,
+            tot,
+            model,
+            fe,
+            eff_cfg,
+            max_lines=eff_max_lines,
+            start_level=start_level,
+            fixed_level=fixed_level,
+            score_unit=score_unit,
+            device=device,
+            max_batch=max_batch,
+            use_bf16=False,
+            stats=None,
+            base_lines=base_lines,
+            seam_eval=seam_eval,
+            rem_horizon=eff_rem_h,
+            stationary=stationary,
+            active_games_mask=None if all_active else active_mask,
+        )
+        assert env.plan_offsets is not None and env.plan_q is not None
+        chosen_plan = np.zeros(m, dtype=np.int32)
+        for g in np.flatnonzero(active_mask):
+            p0, p1 = int(env.plan_offsets[g]), int(env.plan_offsets[g + 1])
+            if p1 > p0:
+                chosen_plan[g] = int(np.argmax(env.plan_q[p0:p1]))
+        nd = env.step_rt(chosen_plan, auto_reset=False)
+        assert env.chosen_cand_local is not None
+        chosen_local = env.chosen_cand_local
+    else:
+        chosen = np.zeros(m, dtype=np.int32)
+        if all_active:
             q_act = ds.eval_candidates_q_dedup(
                 lib, model, fe,
-                env.rows[act_cands], env.piece[act_cands], env.lines[act_cands], env.level[act_cands],
-                env.reward[act_cands], env.terminal[act_cands], env.hit_line_cap[act_cands],
+                env.rows[:tot], env.piece[:tot], env.lines[:tot], env.level[:tot],
+                env.reward[:tot], env.terminal[:tot], env.hit_line_cap[:tot],
                 max_lines=eff_max_lines, score_unit=score_unit, device=device, max_batch=max_batch,
                 use_bf16=False, value_mode="next_piece", dedup=True, stats=None, ply_idx=0,
-                seam_eval=seam_eval, rem_horizon=eff_rem_h, stationary=stationary, das=env.das[act_cands],
+                seam_eval=seam_eval, rem_horizon=eff_rem_h, stationary=stationary, das=env.das[:tot],
             )
-    if q_act.size > 0:
-        pos = 0
-        for g in np.flatnonzero(active_mask):
-            cnt = int(counts[g])
-            if cnt > 0:
-                lc = int(np.argmax(q_act[pos : pos + cnt]))
-                pos += cnt
-                chosen[g] = lc
-                gi = int(offs[g]) + lc
-                rew_acc[g] += float(env.reward[gi]) / score_unit
-                er[g] = env.rows[gi]
-                el[g] = env.lines[gi]
-                elv[g] = env.level[gi]
-                ep[g] = env.piece[gi]
-                ed[g] = env.das[gi]
-                if int(env.hit_line_cap[gi]) == 1:
-                    cap_out[g] = True
-                elif int(env.terminal[gi]) == 1:
-                    dead_out[g] = True
+        else:
+            cand_active = np.repeat(active_mask, counts)
+            act_cands = np.flatnonzero(cand_active)
+            if act_cands.size == 0:
+                q_act = np.empty(0, dtype=np.float32)
+            else:
+                q_act = ds.eval_candidates_q_dedup(
+                    lib, model, fe,
+                    env.rows[act_cands], env.piece[act_cands], env.lines[act_cands], env.level[act_cands],
+                    env.reward[act_cands], env.terminal[act_cands], env.hit_line_cap[act_cands],
+                    max_lines=eff_max_lines, score_unit=score_unit, device=device, max_batch=max_batch,
+                    use_bf16=False, value_mode="next_piece", dedup=True, stats=None, ply_idx=0,
+                    seam_eval=seam_eval, rem_horizon=eff_rem_h, stationary=stationary, das=env.das[act_cands],
+                )
+        if q_act.size > 0:
+            pos = 0
+            for g in np.flatnonzero(active_mask):
+                cnt = int(counts[g])
+                if cnt > 0:
+                    chosen[g] = int(np.argmax(q_act[pos : pos + cnt]))
+                    pos += cnt
+        nd = env.step(chosen, auto_reset=False)
+        chosen_local = chosen
 
-    nd = env.step(chosen, auto_reset=False)
-    for k in range(nd):
-        s = env.summaries[k]
-        gi = int(s.gameIdx)
-        if active_mask[gi]:
-            if bool(s.hitLineCap):
-                cap_out[gi] = True
-            elif bool(s.toppedOut):
-                dead_out[gi] = True
-    return active_mask & (~dead_out) & (~cap_out)
+    return _record_arm_step_outcomes(
+        env, active_mask, counts, chosen_local, nd,
+        rew_acc, dead_out, cap_out, er, el, elv, ep, ed, score_unit, end_next_p,
+    )
 
 
 def run_paired_crn_batch(
     lib: ctypes.CDLL,
-    model: tp.ConvRowTransformer,
+    model: Any,
     fe: tp.BoardFeatureExtractor,
     seam_eval: tp.SeamPayoutEvaluator | None,
     rows: np.ndarray,
@@ -494,8 +857,23 @@ def run_paired_crn_batch(
     seed: int,
     envs: tuple[tp.CppBatchEnv, tp.CppBatchEnv] | None = None,
     v_ref_batch: np.ndarray | None = None,
+    input_speed: str = "das_qt",
+    rt_search_cfg: ds.DeepSearchConfig | None = None,
 ) -> dict[str, np.ndarray]:
     """Runs one synchronized CRN batch comparing `das_a` vs `ref_das` for the exact same step counts `t`."""
+    if not tp.is_das_input_speed(input_speed):
+        raise ValueError(f"run_paired_crn_batch requires DAS+QT input_speed, got {input_speed!r}")
+    is_rt18 = tp.is_rt18_input_speed(input_speed)
+    if rt_search_cfg is not None:
+        if not is_rt18:
+            raise ValueError(
+                f"run_paired_crn_batch rt_search_cfg is only supported for input_speed='das_qt_rt18', got {input_speed!r}"
+            )
+        rt_search_cfg.validate()
+        if rt_search_cfg.depth not in (1, 2):
+            raise ValueError(
+                f"run_paired_crn_batch supports RT-18 depth 1 or 2, got depth={rt_search_cfg.depth}"
+            )
     m = int(rows.shape[0])
     das_b = np.full(m, ref_das, dtype=np.uint8)
     prev_init = np.full(m, 0xFF, dtype=np.uint8)
@@ -519,30 +897,36 @@ def run_paired_crn_batch(
     end_level_a = level.copy()
     end_prev_a = np.zeros(m, dtype=np.uint8)
     end_das_a = das_a.copy()
+    end_next_a = np.full(m, 0xFF, dtype=np.uint8)
 
     end_rows_b = rows.copy()
     end_lines_b = lines.copy()
     end_level_b = level.copy()
     end_prev_b = np.zeros(m, dtype=np.uint8)
     end_das_b = das_b.copy()
+    end_next_b = np.full(m, 0xFF, dtype=np.uint8)
 
     own_envs = envs is None
     if own_envs:
         env_a = tp.CppBatchEnv(
             lib, m, eff_max_lines, horizon + 1, seed_frac=0.0, seed=seed,
             start_level=start_level, fixed_level=fixed_level, base_lines=base_lines,
-            input_speed="das_qt", stationary=stationary,
+            input_speed=input_speed, stationary=stationary,
         )
         env_b = tp.CppBatchEnv(
             lib, m, eff_max_lines, horizon + 1, seed_frac=0.0, seed=seed,
             start_level=start_level, fixed_level=fixed_level, base_lines=base_lines,
-            input_speed="das_qt", stationary=stationary,
+            input_speed=input_speed, stationary=stationary,
         )
     else:
         assert envs is not None
         env_a, env_b = envs
         if env_a.num_games != m or env_b.num_games != m:
             raise ValueError(f"Reused env size ({env_a.num_games}, {env_b.num_games}) != batch size {m}")
+        if env_a.input_speed != input_speed or env_b.input_speed != input_speed:
+            raise ValueError(
+                f"Reused env input_speed ({env_a.input_speed!r}, {env_b.input_speed!r}) != {input_speed!r}"
+            )
 
     try:
         imm_a = env_a.reset_from_boards(seed, rows, lines, level, prev_init, das=das_a)
@@ -560,26 +944,50 @@ def run_paired_crn_batch(
                 first_piece[g] = np.uint8(s.nextPiece)
             dead_b[g] = True
 
+        if bool(np.any(done_a)):
+            env_a.mark_done(done_a)
+            env_b.mark_done(done_a | dead_b | cap_b)
+
+        use_joint_1ply = (rt_search_cfg is None) or (rt_search_cfg.depth == 1)
         step_a_active = ~done_a
         for step_idx in range(horizon):
             if not bool(np.any(step_a_active)):
                 break
             step_b_active = step_a_active & (~dead_b) & (~cap_b)
-            alive_a = _step_one_arm_active_only(
-                lib, env_a, model, fe, seam_eval, step_a_active, rew_a, dead_a, cap_a,
-                end_rows_a, end_lines_a, end_level_a, end_prev_a, end_das_a,
-                eff_max_lines=eff_max_lines, eff_rem_h=eff_rem_h, score_unit=score_unit,
-                stationary=stationary, device=device, max_batch=max_batch,
-                first_piece=first_piece if step_idx == 0 else None,
-            )
-            if bool(np.any(step_b_active)):
-                _step_one_arm_active_only(
-                    lib, env_b, model, fe, seam_eval, step_b_active, rew_b, dead_b, cap_b,
-                    end_rows_b, end_lines_b, end_level_b, end_prev_b, end_das_b,
+            if use_joint_1ply:
+                alive_a = _step_both_arms_1ply_joint(
+                    lib, env_a, env_b, model, fe, seam_eval,
+                    step_a_active, step_b_active,
+                    rew_a, dead_a, cap_a, end_rows_a, end_lines_a, end_level_a, end_prev_a, end_das_a,
+                    rew_b, dead_b, cap_b, end_rows_b, end_lines_b, end_level_b, end_prev_b, end_das_b,
                     eff_max_lines=eff_max_lines, eff_rem_h=eff_rem_h, score_unit=score_unit,
                     stationary=stationary, device=device, max_batch=max_batch,
-                    first_piece=None,
+                    first_piece=first_piece if step_idx == 0 else None,
+                    end_next_a=end_next_a if is_rt18 else None,
+                    end_next_b=end_next_b if is_rt18 else None,
                 )
+            else:
+                alive_a = _step_one_arm_active_only(
+                    lib, env_a, model, fe, seam_eval, step_a_active, rew_a, dead_a, cap_a,
+                    end_rows_a, end_lines_a, end_level_a, end_prev_a, end_das_a,
+                    eff_max_lines=eff_max_lines, eff_rem_h=eff_rem_h, score_unit=score_unit,
+                    stationary=stationary, device=device, max_batch=max_batch,
+                    first_piece=first_piece if step_idx == 0 else None,
+                    end_next_p=end_next_a if is_rt18 else None,
+                    rt_search_cfg=rt_search_cfg,
+                    start_level=start_level, fixed_level=fixed_level, base_lines=base_lines,
+                )
+                if bool(np.any(step_b_active)):
+                    _step_one_arm_active_only(
+                        lib, env_b, model, fe, seam_eval, step_b_active, rew_b, dead_b, cap_b,
+                        end_rows_b, end_lines_b, end_level_b, end_prev_b, end_das_b,
+                        eff_max_lines=eff_max_lines, eff_rem_h=eff_rem_h, score_unit=score_unit,
+                        stationary=stationary, device=device, max_batch=max_batch,
+                        first_piece=None,
+                        end_next_p=end_next_b if is_rt18 else None,
+                        rt_search_cfg=rt_search_cfg,
+                        start_level=start_level, fixed_level=fixed_level, base_lines=base_lines,
+                    )
             steps_t[step_a_active] = step_idx + 1
             surv_both = alive_a & (~dead_b) & (~cap_b)
             now_merged = np.zeros(m, dtype=np.bool_)
@@ -593,11 +1001,15 @@ def run_paired_crn_batch(
                     & (end_prev_a[sb] == end_prev_b[sb])
                     & np.isclose(rew_a[sb], rew_b[sb], rtol=0.0, atol=1e-6)
                 )
+                if is_rt18:
+                    eq_sb = eq_sb & (end_next_a[sb] == end_next_b[sb])
                 now_merged[sb] = eq_sb
             merged |= now_merged
             reached_das = alive_a & (end_das_a >= stop_das)
             recovered_a |= reached_das
             done_a |= (~alive_a) | reached_das | now_merged
+            env_a.mark_done(done_a)
+            env_b.mark_done(done_a | dead_b | cap_b)
             step_a_active = ~done_a
     finally:
         if own_envs:
@@ -622,16 +1034,28 @@ def run_paired_crn_batch(
         return a[ia] if ia.size > 0 else b[ib]
 
     if ia.size > 0 or ib.size > 0:
-        v_boot = _bootstrap_expected_v(
-            model, fe,
-            _cat(end_rows_a, end_rows_b),
-            _cat(end_prev_a, end_prev_b),
-            _cat(end_lines_a, end_lines_b),
-            _cat(end_level_a, end_level_b),
-            _cat(end_das_a, end_das_b),
-            max_lines=max_lines, rem_horizon=rem_horizon, stationary=stationary,
-            device=device, max_batch=max_batch,
-        )
+        if is_rt18:
+            v_boot = _bootstrap_realized_v(
+                model, fe,
+                _cat(end_rows_a, end_rows_b),
+                _cat(end_next_a, end_next_b),
+                _cat(end_lines_a, end_lines_b),
+                _cat(end_level_a, end_level_b),
+                _cat(end_das_a, end_das_b),
+                max_lines=max_lines, rem_horizon=rem_horizon, stationary=stationary,
+                device=device, max_batch=max_batch, lib=lib,
+            )
+        else:
+            v_boot = _bootstrap_expected_v(
+                model, fe,
+                _cat(end_rows_a, end_rows_b),
+                _cat(end_prev_a, end_prev_b),
+                _cat(end_lines_a, end_lines_b),
+                _cat(end_level_a, end_level_b),
+                _cat(end_das_a, end_das_b),
+                max_lines=max_lines, rem_horizon=rem_horizon, stationary=stationary,
+                device=device, max_batch=max_batch, lib=lib,
+            )
         if ia.size > 0:
             val_a[ia] += v_boot[: ia.size]
         if ib.size > 0:
@@ -724,6 +1148,23 @@ def save_anchor_atomic(out_path: Path, payload: dict[str, np.ndarray], meta: dic
 def build_arg_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description="Harvest Option-2A CRN paired-differential low-DAS anchor buffer.")
     p.add_argument("--ckpt", required=True, help="Frozen DAS+QT teacher checkpoint (.pt)")
+    p.add_argument("--delta-das-ckpt", default="", help="Optional frozen DeltaDasNet checkpoint to wrap base model via FactorizedDasModel")
+    p.add_argument(
+        "--allow-cross-speed-delta-das",
+        action="store_true",
+        help="Explicit opt-in to pair a das_qt DeltaDasNet with das_qt_rt18 rollouts (all other regime keys still strictly checked)",
+    )
+    p.add_argument(
+        "--eval-input-speed",
+        default="",
+        choices=["", "das_qt", "das_qt_rt18"],
+        help="Optional explicit override of rollout physics input_speed (defaults to checkpoint input_speed)",
+    )
+    p.add_argument("--fp16-trunk", action="store_true", help="Run base model trunk in fp16 on MPS/CUDA (~1.9x faster CRN rollouts)")
+    p.add_argument("--search-mode", default="1ply", choices=("1ply", "2ply"), help="Rollout search depth ('2ply' supported for das_qt_rt18)")
+    p.add_argument("--ply2-k1", type=int, default=12, help="Ply-1 candidate cap for RT-18 2-ply CRN rollouts (0 = all)")
+    p.add_argument("--ply2-mode", default="rt18", choices=("rt18", "nnb"), help="Ply-2 expansion physics for RT-18 2-ply CRN rollouts")
+    p.add_argument("--ply2-max-parents-chunk", type=int, default=64, help="Parent chunk size for RT-18 2-ply CRN rollouts")
     p.add_argument("--seam-ckpt", default="", help="Optional frozen killscreen seam checkpoint (.pt)")
     p.add_argument("--out-path", required=True, help="Output .npz path (writes paired .meta.json)")
     p.add_argument("--source-npz", default="", help="Optional source .npz (b_rows/b_lines or rows/lines) to sample boards from")
@@ -773,6 +1214,23 @@ def validate_args(args: argparse.Namespace) -> list[int]:
         raise ValueError("Specify exactly one of --source-npz or --rollout-games > 0")
     if not (0.0 <= args.burst_game_frac <= 1.0):
         raise ValueError(f"--burst-game-frac must be in [0, 1], got {args.burst_game_frac}")
+    if bool(getattr(args, "allow_cross_speed_delta_das", False)) and not str(getattr(args, "delta_das_ckpt", "")).strip():
+        raise ValueError("--allow-cross-speed-delta-das requires --delta-das-ckpt")
+    if int(getattr(args, "ply2_k1", 12)) == 1 or int(getattr(args, "ply2_k1", 12)) < 0:
+        raise ValueError(f"--ply2-k1 must be 0 (all) or >= 2, got {getattr(args, 'ply2_k1', 12)}")
+    if int(getattr(args, "ply2_max_parents_chunk", 64)) <= 0:
+        raise ValueError("--ply2-max-parents-chunk must be > 0")
+    sm = str(getattr(args, "search_mode", "1ply"))
+    if sm not in ("1ply", "2ply"):
+        raise ValueError(f"--search-mode must be '1ply' or '2ply', got {sm!r}")
+    p2m = str(getattr(args, "ply2_mode", "rt18"))
+    if p2m not in ("rt18", "nnb"):
+        raise ValueError(f"--ply2-mode must be 'rt18' or 'nnb', got {p2m!r}")
+    eval_spd = str(getattr(args, "eval_input_speed", "") or "").strip()
+    if eval_spd and eval_spd not in ("das_qt", "das_qt_rt18"):
+        raise ValueError(f"--eval-input-speed must be 'das_qt' or 'das_qt_rt18', got {eval_spd!r}")
+    if sm == "2ply" and eval_spd == "das_qt":
+        raise ValueError("--search-mode 2ply is only supported for --eval-input-speed das_qt_rt18")
     return test_das
 
 
@@ -781,6 +1239,8 @@ def main() -> None:
     test_das = validate_args(args)
     out_path = Path(args.out_path).expanduser().resolve()
     ckpt_path = Path(args.ckpt).expanduser().resolve()
+    dd_raw = str(getattr(args, "delta_das_ckpt", "")).strip()
+    dd_path = Path(dd_raw).expanduser().resolve() if dd_raw else None
     seam_raw = str(args.seam_ckpt).strip()
     seam_path = Path(seam_raw).expanduser().resolve() if seam_raw else None
     src_raw = str(args.source_npz).strip()
@@ -788,6 +1248,8 @@ def main() -> None:
 
     if not ckpt_path.is_file():
         raise FileNotFoundError(f"--ckpt not found: {ckpt_path}")
+    if dd_path is not None and not dd_path.is_file():
+        raise FileNotFoundError(f"--delta-das-ckpt not found: {dd_path}")
     if seam_path is not None and not seam_path.is_file():
         raise FileNotFoundError(f"--seam-ckpt not found: {seam_path}")
     if src_path is not None and not src_path.is_file():
@@ -801,7 +1263,12 @@ def main() -> None:
         raise IsADirectoryError(f"--out-path is a directory: {out_path}")
     if meta_path.exists() and meta_path.is_dir():
         raise IsADirectoryError(f"Metadata path is a directory: {meta_path}")
-    for lbl, inp_p in (("--ckpt", ckpt_path), ("--seam-ckpt", seam_path), ("--source-npz", src_path)):
+    for lbl, inp_p in (
+        ("--ckpt", ckpt_path),
+        ("--delta-das-ckpt", dd_path),
+        ("--seam-ckpt", seam_path),
+        ("--source-npz", src_path),
+    ):
         if inp_p is not None and out_path == inp_p:
             raise ValueError(f"Refusing to overwrite input {lbl}: {out_path}")
     if not args.overwrite:
@@ -815,11 +1282,31 @@ def main() -> None:
     for req_k in _REQUIRED_CKPT_KEYS:
         if req_k not in ck or ck[req_k] is None:
             raise ValueError(f"Checkpoint {ckpt_path} missing required key {req_k!r}")
-    inp_spd = str(ck.get("input_speed", "10hz"))
-    if not tp.is_das_input_speed(inp_spd) or tp.is_rt18_input_speed(inp_spd):
-        raise ValueError(f"harvest_crn_das_anchor requires NNB das_qt checkpoint, got input_speed={inp_spd!r}")
-    if "use_das_globals" in ck and not bool(ck["use_das_globals"]):
-        raise ValueError(f"Checkpoint {ckpt_path} has use_das_globals=False despite input_speed={inp_spd!r}")
+    ckpt_inp_spd = str(ck.get("input_speed", "10hz"))
+    if not tp.is_das_input_speed(ckpt_inp_spd):
+        raise ValueError(
+            f"harvest_crn_das_anchor requires a DAS+QT checkpoint (das_qt or das_qt_rt18), "
+            f"got input_speed={ckpt_inp_spd!r}"
+        )
+    eval_inp_spd = str(getattr(args, "eval_input_speed", "") or "").strip() or ckpt_inp_spd
+    if not tp.is_das_input_speed(eval_inp_spd):
+        raise ValueError(f"--eval-input-speed must be a DAS+QT input speed, got {eval_inp_spd!r}")
+    if tp.is_rt18_input_speed(eval_inp_spd) and int(args.rollout_games) > 0 and float(args.burst_game_frac) > 0.0:
+        raise ValueError("--rollout-games with eval_input_speed='das_qt_rt18' requires --burst-game-frac 0.0")
+    search_mode = str(getattr(args, "search_mode", "1ply"))
+    rt_search_cfg: ds.DeepSearchConfig | None = None
+    if search_mode == "2ply":
+        if not tp.is_rt18_input_speed(eval_inp_spd):
+            raise ValueError("--search-mode 2ply in harvest_crn_das_anchor requires das_qt_rt18")
+        rt_search_cfg = ds.DeepSearchConfig(
+            name="crn_rt18_2ply",
+            depth=2,
+            k1=int(getattr(args, "ply2_k1", 12)),
+            dedup=True,
+            max_parents_chunk=int(getattr(args, "ply2_max_parents_chunk", 64)),
+            ply2_mode=str(getattr(args, "ply2_mode", "rt18")),
+        )
+        rt_search_cfg.validate()
     if str(ck.get("value_mode", "prev_piece")) != "next_piece":
         raise ValueError("harvest_crn_das_anchor requires value_mode='next_piece'")
     raw_gd = ck.get("global_dim")
@@ -827,8 +1314,12 @@ def main() -> None:
         raise ValueError(f"Checkpoint {ckpt_path} has invalid global_dim={raw_gd!r}")
     global_dim = int(raw_gd)
     das_encoding = tp.das_encoding_for_global_dim(global_dim)
-    if das_encoding == "none":
-        raise ValueError(f"Checkpoint {ckpt_path} has global_dim={global_dim} (das_encoding='none'), expected DAS globals")
+    model_use_das = das_encoding != "none"
+    if "use_das_globals" in ck and bool(ck["use_das_globals"]) != model_use_das:
+        raise ValueError(
+            f"Checkpoint {ckpt_path} has use_das_globals={ck['use_das_globals']!r} inconsistent with "
+            f"global_dim={global_dim} ({das_encoding!r})"
+        )
     raw_tw = ck.get("target_well", -1)
     target_well = -1 if raw_tw is None else int(raw_tw)
 
@@ -840,6 +1331,8 @@ def main() -> None:
     tp.validate_hlgauss_edges_match(ck[w_key], v_min, v_max, f"Checkpoint {ckpt_path}")
 
     device = torch.device("mps" if torch.backends.mps.is_available() else "cpu")
+    if bool(getattr(args, "fp16_trunk", False)) and device.type not in ("mps", "cuda"):
+        raise ValueError(f"--fp16-trunk requires MPS or CUDA device (got {device})")
     fe = tp.BoardFeatureExtractor().to(device)
     lib = tp.load_env_lib()
 
@@ -876,7 +1369,7 @@ def main() -> None:
             fixed_level,
             base_lines,
             max_lines,
-            caller_input_speed=inp_spd,
+            caller_input_speed=eval_inp_spd,
             caller_use_das=True,
             caller_name="harvest_crn_das_anchor",
         )
@@ -886,15 +1379,40 @@ def main() -> None:
                 f"CLI seam_max_teq={seam_max_teq:.4f} != checkpoint seam_max_teq={ck_seam_max:.4f}"
             )
 
-    model = tp.build_tabula_rasa_model(
+    base_model = tp.build_tabula_rasa_model(
         ck["model_size"], max_lines=max_lines, num_bins=int(ck["num_bins"]),
         start_level=start_level, fixed_level=fixed_level, base_lines=base_lines,
         value_mode="next_piece", seam_max_teq=seam_max_teq, stationary=stationary,
         hl_v_min=v_min, hl_v_max=v_max,
-        use_das_globals=True, das_encoding=das_encoding,
+        use_das_globals=model_use_das, das_encoding=das_encoding,
     ).to(device)
-    model.load_state_dict(ck[w_key], strict=True)
-    model.eval()
+    base_model.load_state_dict(ck[w_key], strict=True)
+    base_model.eval()
+
+    model: Any = base_model
+    zero_penalty_wrapper = False
+    if dd_path is not None:
+        model, _dd_ck = dd.load_and_wrap_delta_das(
+            base_model,
+            dd_path,
+            {
+                "input_speed": eval_inp_spd,
+                "max_lines": 0 if stationary else max_lines,
+                "rem_horizon": rem_horizon,
+                "start_level": start_level,
+                "fixed_level": fixed_level,
+                "base_lines": base_lines,
+                "stationary": stationary,
+                "seam_max_teq": seam_max_teq,
+            },
+            device,
+            allow_cross_speed=bool(getattr(args, "allow_cross_speed_delta_das", False)),
+        )
+    elif not model_use_das:
+        model = dd.ZeroPenaltyDasWrapper(base_model)
+        zero_penalty_wrapper = True
+    if bool(getattr(args, "fp16_trunk", False)):
+        model.enable_fp16_trunk_inference()
 
     if src_path is not None:
         base_rows, base_lines_arr, base_level_arr = load_source_boards(
@@ -911,6 +1429,7 @@ def main() -> None:
             stationary=stationary, score_unit=score_unit,
             burst_game_frac=float(args.burst_game_frac),
             device=device, max_batch=args.max_infer_batch, seed=args.seed,
+            input_speed=eval_inp_spd,
         )
 
     # Order outer by `test_das` (descending: 10, 5) so short-recovery batches exit early.
@@ -948,9 +1467,13 @@ def main() -> None:
     steps_sum7 = np.zeros((n_exp, tp.NUM_PIECES), dtype=np.float64)
     skipped_invalid_fp = 0
 
+    dd_tag = dd_path.name if dd_path is not None else ("zero_penalty" if zero_penalty_wrapper else "embedded")
+    sm_tag = f"{search_mode}(k1={args.ply2_k1},{args.ply2_mode})" if search_mode == "2ply" else search_mode
     print(
         f"[crn_das] bases={n_base:,} x test_das={das_ordered} -> {n_exp:,} rows | "
-        f"ref_das={args.ref_das} stop_das={args.stop_das} M={args.rollouts_per_board} K={args.horizon} | "
+        f"speed={eval_inp_spd} (ckpt={ckpt_inp_spd}) search={sm_tag} das_wrap={dd_tag} "
+        f"ref_das={args.ref_das} stop_das={args.stop_das} "
+        f"M={args.rollouts_per_board} K={args.horizon} fp16={bool(getattr(args, 'fp16_trunk', False))} | "
         f"ckpt={ckpt_path.name} ({w_key})",
         flush=True,
     )
@@ -971,12 +1494,12 @@ def main() -> None:
                             tp.CppBatchEnv(
                                 lib, bs, eff_max_lines, args.horizon + 1, seed_frac=0.0, seed=args.seed,
                                 start_level=start_level, fixed_level=fixed_level, base_lines=base_lines,
-                                input_speed="das_qt", stationary=stationary,
+                                input_speed=eval_inp_spd, stationary=stationary,
                             ),
                             tp.CppBatchEnv(
                                 lib, bs, eff_max_lines, args.horizon + 1, seed_frac=0.0, seed=args.seed,
                                 start_level=start_level, fixed_level=fixed_level, base_lines=base_lines,
-                                input_speed="das_qt", stationary=stationary,
+                                input_speed=eval_inp_spd, stationary=stationary,
                             ),
                         )
                     local_b = (s - b0) // args.batch_size
@@ -990,6 +1513,7 @@ def main() -> None:
                         stationary=stationary, score_unit=score_unit,
                         device=device, max_batch=args.max_infer_batch,
                         seed=batch_seed, envs=env_cache[bs], v_ref_batch=v_ref7[s:e],
+                        input_speed=eval_inp_spd, rt_search_cfg=rt_search_cfg,
                     )
                     fp = res["first_piece"]
                     dl = res["delta"]
@@ -1104,9 +1628,16 @@ def main() -> None:
     meta: dict[str, Any] = {
         "mode": "single",
         "kind": "crn_paired_das_option2a",
-        "input_speed": inp_spd,
+        "input_speed": eval_inp_spd,
+        "ckpt_input_speed": ckpt_inp_spd,
         "use_das_globals": True,
         "das_encoding": das_encoding,
+        "delta_das_ckpt": str(dd_path) if dd_path is not None else "",
+        "zero_penalty_wrapper": bool(zero_penalty_wrapper),
+        "fp16_trunk": bool(getattr(args, "fp16_trunk", False)),
+        "search_mode": search_mode,
+        "ply2_k1": int(getattr(args, "ply2_k1", 12)) if search_mode == "2ply" else None,
+        "ply2_mode": str(getattr(args, "ply2_mode", "rt18")) if search_mode == "2ply" else None,
         "model_size": str(ck["model_size"]),
         "num_bins": int(ck["num_bins"]),
         "v_min": v_min,

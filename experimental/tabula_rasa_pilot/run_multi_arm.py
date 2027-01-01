@@ -36,6 +36,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from burst_tracker import OrganicBurstTracker  # noqa: E402
 import chance_mcts_search as cmcts  # noqa: E402
 import deep_search as ds  # noqa: E402
+import delta_das as dd  # noqa: E402
 import distill_2ply as d2  # noqa: E402
 import train_pilot as tp  # noqa: E402
 
@@ -226,16 +227,18 @@ def validate_init_ckpt_payload(
     raw_ck_bl = ckpt.get("base_lines", 0)
     if raw_ck_bl is None:
         raise ValueError(f"[{arm_name}] Init checkpoint {ckpt_path} has invalid base_lines=None")
-    exp_use_das = tp.is_das_input_speed(args.input_speed)
-    exp_das_enc = str(getattr(args, "das_encoding", "scalar1")) if exp_use_das else "none"
-    exp_global_dim = tp.das_global_dim_for_encoding(exp_das_enc) if exp_use_das else tp.BASE_GLOBAL_DIM
+    exp_use_das_env = tp.is_das_input_speed(args.input_speed)
+    raw_das_enc = str(getattr(args, "das_encoding", "scalar1"))
+    exp_das_enc = raw_das_enc if exp_use_das_env else "none"
+    exp_use_das_globals = exp_use_das_env and (exp_das_enc != "none")
+    exp_global_dim = tp.das_global_dim_for_encoding(exp_das_enc) if exp_use_das_globals else tp.BASE_GLOBAL_DIM
     raw_ck_gd = ckpt.get("global_dim", tp.BASE_GLOBAL_DIM)
     if raw_ck_gd is None:
         raise ValueError(f"[{arm_name}] Init checkpoint {ckpt_path} has invalid global_dim=None")
     checks: list[tuple[str, Any, Any]] = [
         ("model_size", args.model_size, ckpt.get("model_size")),
         ("value_mode", args.value_mode, ckpt_vm),
-        ("use_das_globals", exp_use_das, bool(ckpt.get("use_das_globals", False))),
+        ("use_das_globals", exp_use_das_globals, bool(ckpt.get("use_das_globals", False))),
         ("global_dim", exp_global_dim, int(raw_ck_gd)),
         ("stationary", bool(args.stationary), bool(ckpt.get("stationary", False))),
     ]
@@ -424,6 +427,8 @@ class ArmRunner:
         lr_override: float | None = None,
         frozen_actor_model: tp.ConvRowTransformer | None = None,
         frozen_actor_ckpt_path: Path | None = None,
+        delta_das_net: dd.DeltaDasNet | None = None,
+        delta_das_ckpt_path: Path | None = None,
     ) -> None:
         self.name = name
         self.target_well = target_well
@@ -473,6 +478,12 @@ class ArmRunner:
         self.das_encoding = (
             str(getattr(args, "das_encoding", "scalar1")) if self.use_das else "none"
         )
+        self.model_use_das = self.use_das and (self.das_encoding != "none")
+        self.is_das_free_base = self.use_das and (not self.model_use_das)
+        self.delta_das_net = delta_das_net
+        self.delta_das_ckpt_path = delta_das_ckpt_path.resolve() if delta_das_ckpt_path is not None else None
+        if self.is_das_free_base and self.delta_das_net is None:
+            raise ValueError(f"[{self.name}] das_encoding='none' on DAS+QT input speeds requires delta_das_net")
         self.model = tp.build_tabula_rasa_model(
             args.model_size,
             args.max_lines,
@@ -485,7 +496,7 @@ class ArmRunner:
             stationary=bool(args.stationary),
             hl_v_min=args.hl_v_min,
             hl_v_max=args.hl_v_max,
-            use_das_globals=self.use_das,
+            use_das_globals=self.model_use_das,
             das_encoding=self.das_encoding,
         ).to(device)
         self.reset_value_head = bool(getattr(args, "reset_value_head", False))
@@ -559,7 +570,7 @@ class ArmRunner:
             if p_das is not None and not self.use_das:
                 raise ValueError(
                     f"[{name}] Start pool {self.start_pool_path} contains 'das' column "
-                    f"which is only supported for input_speed='das_qt' (got {args.input_speed!r})"
+                    f"which is only supported for input_speed='das_qt' or 'das_qt_rt18' (got {args.input_speed!r})"
                 )
             self.env.set_start_pool(self.start_pool_frac, p_rows, p_lines, p_prev, pool_das=p_das)
             self.env.reset_all(arm_seed, force_vanilla=False)
@@ -660,7 +671,26 @@ class ArmRunner:
             or (self.sib_piece_diff_weight > 0.0)
         )
         self.collect_sib_v7 = (self.sib_v7_weight > 0.0) or (self.sib_piece_diff_weight > 0.0)
-        sib_k_pad = int(args.mcts_k_root) if self.is_mcts else max(2, int(args.ply2_top_k))
+        self.rt18_ply2_mode = str(getattr(args, "rt18_ply2_mode", "nnb"))
+        self.rt18_ply2_k1 = int(getattr(args, "rt18_ply2_k1", 0))
+        self.rt18_sib_k_pad = int(getattr(args, "rt18_sib_k_pad", 12))
+        self.rt18_deep_cfg: ds.DeepSearchConfig | None = None
+        if self.is_rt18 and args.search_mode == "full_2ply":
+            ds.bind_deep_search_lib(self.lib)
+            self.rt18_deep_cfg = ds.DeepSearchConfig(
+                name=f"rt18_k{self.rt18_ply2_k1}_{self.rt18_ply2_mode}",
+                depth=2,
+                k1=self.rt18_ply2_k1,
+                ply2_mode=self.rt18_ply2_mode,
+                dedup=True,
+                max_parents_chunk=int(getattr(args, "ply2_max_pairs_chunk", 1024)),
+            )
+            self.rt18_deep_cfg.validate()
+        sib_k_pad = (
+            int(args.mcts_k_root)
+            if self.is_mcts
+            else (self.rt18_sib_k_pad if self.is_rt18 else max(2, int(args.ply2_top_k)))
+        )
         self.sib_replay: tp.SibDiffReplayBuffer | None = (
             tp.SibDiffReplayBuffer(
                 int(getattr(args, "sib_replay_capacity", 100000)),
@@ -681,7 +711,18 @@ class ArmRunner:
             or (self.anchor_weight > 0.0)
             or (self.dead_weight > 0.0)
             or (self.ret_weight != 1.0)
+            or self.is_das_free_base
         )
+        raw_save_ld = str(getattr(args, "save_low_das_npz", "")).strip()
+        self.save_low_das_path = Path(raw_save_ld).expanduser().resolve() if raw_save_ld else None
+        self.low_das_buf: tp.LowDasBoardBuffer | None = (
+            tp.LowDasBoardBuffer(int(getattr(args, "low_das_capacity", 50000)))
+            if self.save_low_das_path is not None
+            else None
+        )
+        self.eval_ema_wrapped: tp.ConvRowTransformer | dd.FactorizedDasModel | None = None
+        self.eval_online_wrapped: tp.ConvRowTransformer | dd.FactorizedDasModel | None = None
+        self.frozen_actor_wrapped: dd.FactorizedDasModel | None = None
         self.ret_loss_sum = 0.0
         self.diff_loss_sum = 0.0
         self.sib_v7_loss_sum = 0.0
@@ -853,6 +894,20 @@ class ArmRunner:
             pg["lr"] = lr
         return lr
 
+    def _wrap_if_das_free(self, net: tp.ConvRowTransformer) -> tp.ConvRowTransformer | dd.FactorizedDasModel:
+        if not self.is_das_free_base:
+            return net
+        assert self.delta_das_net is not None
+        if net is self.model:
+            if self.eval_online_wrapped is None:
+                self.eval_online_wrapped = dd.FactorizedDasModel(net, self.delta_das_net)
+            return self.eval_online_wrapped
+        if net is self.ema_model:
+            if self.eval_ema_wrapped is None:
+                self.eval_ema_wrapped = dd.FactorizedDasModel(net, self.delta_das_net)
+            return self.eval_ema_wrapped
+        return dd.FactorizedDasModel(net, self.delta_das_net)
+
     def _refresh_actor_fp16_model(self) -> None:
         if not self.actor_fp16_trunk:
             return
@@ -861,10 +916,15 @@ class ArmRunner:
         if self.actor_fp16_model is not None:
             if self.actor_model is not None or self._actor_fp16_opt_steps == self.opt_steps:
                 return
+        self.actor_fp16_model = None
         fp16_copy = copy.deepcopy(src)
         fp16_copy.eval()
         fp16_copy.enable_fp16_trunk_inference()
-        self.actor_fp16_model = fp16_copy
+        if self.is_das_free_base:
+            assert self.delta_das_net is not None
+            self.actor_fp16_model = dd.FactorizedDasModel(fp16_copy, self.delta_das_net)  # type: ignore[assignment]
+        else:
+            self.actor_fp16_model = fp16_copy
         self._actor_fp16_opt_steps = self.opt_steps
 
     def _replay_ready(self) -> bool:
@@ -891,9 +951,22 @@ class ArmRunner:
         }
         if self.use_das:
             if "b_das" not in self.anchor_data:
-                raise KeyError("das_qt anchor data missing required 'b_das' array")
+                raise KeyError("DAS+QT anchor data missing required 'b_das' array")
             out["das"] = self.anchor_data["b_das"][idx].astype(np.uint8, copy=False)
         return out
+
+    def _ingest_ply2_dead_leaves(self, dead_out: dict[str, np.ndarray] | None) -> None:
+        if self.dead_replay is None or not dead_out:
+            return
+        d_rows = dead_out["rows"]
+        d_lines = dead_out["lines"]
+        d_level = dead_out["level"]
+        d_das = dead_out.get("das") if self.use_das else None
+        if self.is_das_free_base and d_das is not None:
+            keep = d_das >= tp.DAS_FULL_THRESHOLD
+            d_rows, d_lines, d_level, d_das = d_rows[keep], d_lines[keep], d_level[keep], d_das[keep]
+        if d_rows.shape[0] > 0:
+            self.ply2_dead_added += self.dead_replay.add_batch(d_rows, d_lines, d_level, das=d_das)
 
     def step_tick(self, opt_cap: int) -> int:
         """Executes one lockstep self-play tick + any earned replay updates up to opt_cap."""
@@ -915,23 +988,75 @@ class ArmRunner:
             self.args.late_temp_scale,
         )
         cur_temps = self.base_temp_mults if t_scale >= 1.0 else (self.base_temp_mults * np.float32(t_scale))
+        if self.actor_fp16_model is not None:
+            search_model: Any = self.actor_fp16_model
+        elif self.actor_model is not None:
+            if self.is_das_free_base:
+                if self.frozen_actor_wrapped is None:
+                    self.frozen_actor_wrapped = self._wrap_if_das_free(self.actor_model)  # type: ignore[assignment]
+                search_model = self.frozen_actor_wrapped
+            else:
+                search_model = self.actor_model
+        else:
+            search_model = self._wrap_if_das_free(self.model)
+
         if self.is_rt18:
-            total_plans, n_eval = tp.compute_rt18_plan_q_values(
-                self.env,
-                total,
-                self.model,
-                self.fe,
-                self.args.max_lines,
-                self.device,
-                self.args.max_infer_batch,
-                self.use_bf16,
-                score_unit=self.score_unit,
-                use_train_reward=True,
-                seam_eval=self.seam_eval,
-                rem_horizon=self.rem_horizon,
-                stationary=bool(self.args.stationary),
-            )
-            self.sp_boards += n_eval
+            rt_details: dict[str, Any] | None = None
+            if self.rt18_deep_cfg is not None:
+                rt_details = {} if (self.in_phase2 and self.sib_replay is not None) else None
+                dead_out_rt: dict[str, np.ndarray] | None = (
+                    {}
+                    if (self.in_phase2 and self.dead_replay is not None and self.ply2_dead_max_per_tick > 0)
+                    else None
+                )
+                tick_stats = ds.SearchStats()
+                total_plans = ds.compute_rt18_deep_plan_q_values(
+                    self.lib,
+                    self.env,
+                    total,
+                    search_model,
+                    self.fe,
+                    self.rt18_deep_cfg,
+                    max_lines=self.args.max_lines,
+                    start_level=self.args.start_level,
+                    fixed_level=self.args.fixed_level,
+                    score_unit=self.score_unit,
+                    device=self.device,
+                    max_batch=self.args.max_infer_batch,
+                    use_bf16=self.use_bf16,
+                    stats=tick_stats,
+                    base_lines=self.base_lines,
+                    seam_eval=self.seam_eval,
+                    rem_horizon=self.rem_horizon,
+                    stationary=bool(self.args.stationary),
+                    clip_v_max=float(self.model.head.v_max),
+                    details_out=rt_details,
+                    include_v1_in_details=False,
+                    dead_out=dead_out_rt,
+                    dead_max_collect=self.ply2_dead_max_per_tick,
+                )
+                n_eval = int(tick_stats.uniq_boards_eval)
+                self.sp_boards += n_eval
+                self.ply2_trig_sum += int(tick_stats.deep_moves_triggered)
+                self.ply2_act_sum += int(tick_stats.moves_total)
+                self._ingest_ply2_dead_leaves(dead_out_rt)
+            else:
+                total_plans, n_eval = tp.compute_rt18_plan_q_values(
+                    self.env,
+                    total,
+                    search_model,
+                    self.fe,
+                    self.args.max_lines,
+                    self.device,
+                    self.args.max_infer_batch,
+                    self.use_bf16,
+                    score_unit=self.score_unit,
+                    use_train_reward=True,
+                    seam_eval=self.seam_eval,
+                    rem_horizon=self.rem_horizon,
+                    stationary=bool(self.args.stationary),
+                )
+                self.sp_boards += n_eval
             chosen_plan, regret = self.env.select_boltzmann_plans(
                 total_plans,
                 cur_temps,
@@ -939,9 +1064,32 @@ class ArmRunner:
                 self.args.max_tau,
                 top_k=self.args.boltz_top_k,
             )
-            n_done = self.env.step_rt(chosen_plan, auto_reset=True)
+            override_cands: np.ndarray | None = None
+            if self.in_phase2 and self.burst_tracker.burst_game_frac > 0.0:
+                picked_b = self.burst_tracker.pick_moves(self.env, self.ep_len, min_candidates=1)
+                b_mask = picked_b >= 0
+                if bool(b_mask.any()):
+                    override_cands = picked_b
+                    regret[b_mask] = np.float32(tp.BURST_REGRET_SENTINEL)
+            n_done = self.env.step_rt(chosen_plan, auto_reset=True, override_cand_local=override_cands)
             assert self.env.chosen_cand_local is not None
             g_cand_idx = self.env.offsets[:-1] + self.env.chosen_cand_local
+            if self.sib_replay is not None and rt_details:
+                sib_rt = ds.pack_rt18_siblings(
+                    self.env,
+                    total,
+                    rt_details["v7_2ply"],
+                    rt_details["seam_payout"],
+                    rt_details["kept_cands"],
+                    self.rt18_sib_k_pad,
+                    np.float32(1.0 / self.score_unit),
+                    has_seam=(self.seam_eval is not None),
+                    v_max=float(self.model.head.v_max),
+                    collect_v7=self.collect_sib_v7,
+                    chosen_cand_local=self.env.chosen_cand_local,
+                )
+                if sib_rt:
+                    self.sib_replay.add_batch(sib_rt)
         else:
             if self.actor_fp16_model is not None:
                 search_model = self.actor_fp16_model
@@ -1046,14 +1194,7 @@ class ArmRunner:
                 )
                 if self.sib_replay is not None and sib_out:
                     self.sib_replay.add_batch(sib_out)
-                if self.dead_replay is not None and dead_out:
-                    added_d2 = self.dead_replay.add_batch(
-                        dead_out["rows"],
-                        dead_out["lines"],
-                        dead_out["level"],
-                        das=dead_out.get("das") if self.use_das else None,
-                    )
-                    self.ply2_dead_added += added_d2
+                self._ingest_ply2_dead_leaves(dead_out)
             self.sp_boards += n_eval
             self.ply2_trig_sum += n_trig
             self.ply2_act_sum += n_act
@@ -1067,49 +1208,52 @@ class ArmRunner:
             if self.in_phase2:
                 self.burst_tracker.apply_overrides(self.env, self.ep_len, chosen, regret)
             g_cand_idx = self.env.offsets[:-1] + chosen
-            if self.dead_cand_max_per_tick > 0 and self.in_phase2 and (
-                self.dead_replay is not None or self.replay.size > 0
-            ):
-                dead_m = (self.env.terminal[:total] == 1) & (self.env.hit_line_cap[:total] == 0)
-                if bool(np.any(dead_m)):
-                    dead_m[g_cand_idx] = False
-                    dead_idx = np.flatnonzero(dead_m)
-                    if dead_idx.size > 0:
-                        k_dead = min(int(dead_idx.size), self.dead_cand_max_per_tick)
-                        if dead_idx.size > k_dead:
-                            pick_d = self.np_rng.choice(dead_idx, size=k_dead, replace=False)
-                        else:
-                            pick_d = dead_idx
-                        if self.dead_replay is not None:
-                            # Dead non-cap boards have zero legal moves for every piece: supervise all 7 heads = 0.0.
-                            self.dead_replay.add_batch(
-                                self.env.rows[pick_d],
-                                self.env.lines[pick_d],
-                                self.env.level[pick_d],
-                                das=self.env.das[pick_d] if self.use_das else None,
-                            )
-                        else:
-                            if self.args.value_mode == "next_piece":
-                                p_dead = self.np_rng.integers(0, tp.NUM_PIECES, size=k_dead, dtype=np.uint8)
-                            else:
-                                p_dead = self.env.piece[pick_d]
-                            # Route synthetic rejected-candidate 0.0 labels to `main` so they do not
-                            # crowd out burst/reach recovery trajectories or endgame transitions.
-                            dead_dst = (
-                                self.replay.main
-                                if isinstance(self.replay, tp.BandStratifiedReplayBuffer)
-                                else self.replay
-                            )
-                            dead_dst.add_batch(
-                                self.env.rows[pick_d],
-                                p_dead,
-                                self.env.lines[pick_d],
-                                self.env.level[pick_d],
-                                np.zeros(k_dead, dtype=np.float32),
-                                das=self.env.das[pick_d] if self.use_das else None,
-                            )
-                        self.dead_cand_added += k_dead
             n_done = self.env.step(chosen, auto_reset=True)
+
+        if self.dead_cand_max_per_tick > 0 and self.in_phase2 and (
+            self.dead_replay is not None or self.replay.size > 0
+        ):
+            dead_m = (self.env.terminal[:total] == 1) & (self.env.hit_line_cap[:total] == 0)
+            if self.is_das_free_base:
+                dead_m = dead_m & (self.env.das[:total] >= tp.DAS_FULL_THRESHOLD)
+            if bool(np.any(dead_m)):
+                dead_m[g_cand_idx] = False
+                dead_idx = np.flatnonzero(dead_m)
+                if dead_idx.size > 0:
+                    k_dead = min(int(dead_idx.size), self.dead_cand_max_per_tick)
+                    if dead_idx.size > k_dead:
+                        pick_d = self.np_rng.choice(dead_idx, size=k_dead, replace=False)
+                    else:
+                        pick_d = dead_idx
+                    if self.dead_replay is not None:
+                        # Dead non-cap boards have zero legal moves for every piece: supervise all 7 heads = 0.0.
+                        self.dead_replay.add_batch(
+                            self.env.rows[pick_d],
+                            self.env.lines[pick_d],
+                            self.env.level[pick_d],
+                            das=self.env.das[pick_d] if self.use_das else None,
+                        )
+                    else:
+                        if self.args.value_mode == "next_piece":
+                            p_dead = self.np_rng.integers(0, tp.NUM_PIECES, size=k_dead, dtype=np.uint8)
+                        else:
+                            p_dead = self.env.piece[pick_d]
+                        # Route synthetic rejected-candidate 0.0 labels to `main` so they do not
+                        # crowd out burst/reach recovery trajectories or endgame transitions.
+                        dead_dst = (
+                            self.replay.main
+                            if isinstance(self.replay, tp.BandStratifiedReplayBuffer)
+                            else self.replay
+                        )
+                        dead_dst.add_batch(
+                            self.env.rows[pick_d],
+                            p_dead,
+                            self.env.lines[pick_d],
+                            self.env.level[pick_d],
+                            np.zeros(k_dead, dtype=np.float32),
+                            das=self.env.das[pick_d] if self.use_das else None,
+                        )
+                    self.dead_cand_added += k_dead
 
         self.ep_rows[self.game_indices, self.ep_len] = self.env.rows[g_cand_idx]
         self.ep_piece[self.game_indices, self.ep_len] = self.env.piece[g_cand_idx]
@@ -1118,6 +1262,15 @@ class ArmRunner:
         if self.use_das:
             assert self.ep_das is not None
             self.ep_das[self.game_indices, self.ep_len] = self.env.das[g_cand_idx]
+            if self.low_das_buf is not None:
+                nt_ld = g_cand_idx[self.env.terminal[g_cand_idx] == 0]
+                if nt_ld.size > 0:
+                    self.low_das_buf.add_batch(
+                        self.env.rows[nt_ld],
+                        self.env.lines[nt_ld],
+                        self.env.level[nt_ld],
+                        self.env.das[nt_ld],
+                    )
         self.ep_reward[self.game_indices, self.ep_len] = self.env.reward[g_cand_idx] * np.float32(
             1.0 / self.score_unit
         )
@@ -1155,8 +1308,9 @@ class ArmRunner:
                     self.phase2_slot_done[g] = True
 
             if self.pending.total_steps >= self.args.ema_flush_min:
+                ema_eval_m: Any = self._wrap_if_das_free(self.ema_model)
                 added = self.pending.flush_to_replay(
-                    self.ema_model,
+                    ema_eval_m,
                     self.fe,
                     self.replay,
                     self.args.max_lines,
@@ -1227,6 +1381,7 @@ class ArmRunner:
                         extra_losses_out=extra_l,
                         rem_horizon=self.rem_horizon,
                         stationary=bool(self.args.stationary),
+                        mask_low_das=self.is_das_free_base,
                     )
                     self.ret_loss_sum += l_ret
                     self.diff_loss_sum += l_diff
@@ -1282,10 +1437,14 @@ class ArmRunner:
             "model_size": self.args.model_size,
             "value_mode": self.args.value_mode,
             "search_mode": self.args.search_mode,
+            "rt18_ply2_mode": self.rt18_ply2_mode if self.rt18_deep_cfg is not None else "",
+            "rt18_ply2_k1": self.rt18_ply2_k1 if self.rt18_deep_cfg is not None else 0,
+            "rt18_sib_k_pad": self.rt18_sib_k_pad if (self.rt18_deep_cfg is not None and self.sib_replay is not None) else 0,
             "input_speed": self.args.input_speed,
-            "use_das_globals": self.use_das,
+            "use_das_globals": self.model_use_das,
             "das_encoding": self.das_encoding,
             "global_dim": int(self.model.global_dim),
+            "delta_das_ckpt": str(self.delta_das_ckpt_path) if self.delta_das_ckpt_path is not None else "",
             "stationary": bool(self.args.stationary),
             "phase2_seed_frac": self.phase2_seed_frac,
             "seed_well_range": self.args.seed_well_range,
@@ -1371,7 +1530,7 @@ class ArmRunner:
         )
         empty_rows = np.zeros((probe_ls.size, tp.BOARD_ROWS), dtype=np.uint16)
         empty_das = (
-            np.full(probe_ls.size, tp.DAS_MAX_CHARGE, dtype=np.uint8) if self.use_das else None
+            np.full(probe_ls.size, tp.DAS_MAX_CHARGE, dtype=np.uint8) if self.model_use_das else None
         )
         v7_empty = tp.infer_all7_values(
             self.ema_model,
@@ -1401,7 +1560,7 @@ class ArmRunner:
     ) -> dict[str, Any] | None:
         ev_on = tp.run_greedy_eval(
             self.lib,
-            self.model,
+            self._wrap_if_das_free(self.model),
             self.fe,
             eval_games,
             self.args.max_lines,
@@ -1431,7 +1590,7 @@ class ArmRunner:
         else:
             ev_ema = tp.run_greedy_eval(
                 self.lib,
-                self.ema_model,
+                self._wrap_if_das_free(self.ema_model),
                 self.fe,
                 eval_games,
                 self.args.max_lines,
@@ -1520,6 +1679,7 @@ class ArmRunner:
                 rem_horizon=self.rem_horizon,
                 input_speed=self.args.input_speed,
                 stationary=bool(self.args.stationary),
+                pass_das=self.model_use_das,
             )
 
         # When Phase 2 exists (scaffold_opt_steps < max_opt_steps), only pure-NES Phase-2
@@ -1817,14 +1977,14 @@ def run_final_paired_shootout(
             stationary=bool(args.stationary),
             hl_v_min=args.hl_v_min,
             hl_v_max=args.hl_v_max,
-            use_das_globals=arm.use_das,
+            use_das_globals=arm.model_use_das,
             das_encoding=arm.das_encoding,
         ).to(arm.device)
         eval_model.load_state_dict(ckpt["ema_state_dict"] if use_ema else ckpt["state_dict"])
         eval_model.eval()
         ev = tp.run_greedy_eval(
             arm.lib,
-            eval_model,
+            arm._wrap_if_das_free(eval_model),
             arm.fe,
             args.final_eval_games,
             args.max_lines,
@@ -1938,7 +2098,14 @@ def run_final_paired_shootout(
             "max_lines": int(args.max_lines),
             "value_mode": args.value_mode,
             "input_speed": args.input_speed,
-            "use_das_globals": tp.is_das_input_speed(args.input_speed),
+            "use_das_globals": bool(arms[0].model_use_das) if arms else tp.is_das_input_speed(args.input_speed),
+            "das_encoding": (
+                tp.das_encoding_for_global_dim(int(arms[0].model.global_dim))
+                if arms
+                else str(getattr(args, "das_encoding", "scalar1"))
+            ),
+            "global_dim": int(arms[0].model.global_dim) if arms else tp.BASE_GLOBAL_DIM,
+            "delta_das_ckpt": str(arms[0].delta_das_ckpt_path) if (arms and arms[0].delta_das_ckpt_path is not None) else "",
             "stationary": bool(args.stationary),
             "ply2_top_k": int(args.ply2_top_k),
         },
@@ -1967,6 +2134,24 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--mcts-c-puct", type=float, default=1.0, help="PUCT exploration constant (--search-mode mcts)")
     p.add_argument("--mcts-prior-temp", type=float, default=0.20, help="Softmax-Q prior temperature (--search-mode mcts)")
     p.add_argument("--mcts-dead-max-per-tick", type=int, default=0, help="Max reservoir-sampled in-tree exact-0.0 dead leaves harvested per tick (--search-mode mcts)")
+    p.add_argument(
+        "--rt18-ply2-mode",
+        choices=("nnb", "rt18"),
+        default="nnb",
+        help="Ply-2 expansion physics for das_qt_rt18 --search-mode full_2ply ('nnb' fast canonical or 'rt18' exact)",
+    )
+    p.add_argument(
+        "--rt18-ply2-k1",
+        type=int,
+        default=0,
+        help="Ply-1 candidate cap for das_qt_rt18 --search-mode full_2ply (0 = exact unpruned ALL; >0 = min-regret per-piece cap)",
+    )
+    p.add_argument(
+        "--rt18-sib-k-pad",
+        type=int,
+        default=12,
+        help="Max siblings packed per decision into SibDiffReplayBuffer for das_qt_rt18 --search-mode full_2ply",
+    )
     p.add_argument("--skip-final-shootout", action="store_true", help="Skip final paired shootout after training")
     p.add_argument(
         "--start-level",
@@ -1977,9 +2162,25 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--input-speed", choices=list(tp.VALID_INPUT_SPEEDS), default="10hz")
     p.add_argument(
         "--das-encoding",
-        choices=list(tp.VALID_DAS_ENCODINGS),
+        choices=list(tp.VALID_DAS_ENCODINGS) + ["none"],
         default="scalar1",
-        help="DAS global encoding for das_qt/das_qt_rt18: scalar1 (global_dim=7, canonical) or legacy4 (global_dim=10)",
+        help="DAS global encoding for das_qt/das_qt_rt18: scalar1 (global_dim=7, canonical), legacy4 (global_dim=10), or none (DAS-free global_dim=6 V_full; requires --delta-das-ckpt)",
+    )
+    p.add_argument(
+        "--delta-das-ckpt",
+        default="",
+        help="Frozen DeltaDasNet checkpoint used with --das-encoding none on DAS+QT speeds (FactorizedDasModel wraps V_full during search/flush/eval; d<15 masked out of V_full loss)",
+    )
+    p.add_argument(
+        "--save-low-das-npz",
+        default="",
+        help="Optional output .npz path capturing real gameplay d<15 boards (b_rows, b_lines, b_level, b_das) for DeltaDasNet training",
+    )
+    p.add_argument(
+        "--low-das-capacity",
+        type=int,
+        default=50000,
+        help="Max low-DAS (d<15) boards retained in LowDasBoardBuffer",
     )
     lvl_grp = p.add_mutually_exclusive_group(required=True)
     lvl_grp.add_argument("--fixed-level", dest="fixed_level", action="store_true")
@@ -2005,7 +2206,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument(
         "--start-pool-npz",
         default="",
-        help="Optional .npz pool (rows, lines, prev_piece[, das]) for seeded resets (lines==0 in --stationary mode; das requires --input-speed das_qt)",
+        help="Optional .npz pool (rows, lines, prev_piece[, das]) for seeded resets (lines==0 in --stationary mode; das requires DAS+QT input speed)",
     )
     p.add_argument("--start-pool-frac", type=float, default=0.0, help="Fraction of training resets drawn from start pool")
     p.add_argument("--burst-game-frac", type=float, default=0.0, help="Fraction of Phase-2 episodes with an organic 3-style burst")
@@ -2082,7 +2283,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--sib-v7-weight", type=float, default=0.0, help="Optional HL-Gauss CE weight on all k1 x 7 backed-up sibling v7 targets (0=off)")
     p.add_argument("--sib-piece-diff-weight", type=float, default=0.0, help="Optional per-piece sibling-difference Huber weight on k1 x 7 targets (0=off)")
     p.add_argument("--diff-delta", type=float, default=0.05, help="Huber delta (Teq) for online V2_diff / piece_diff")
-    p.add_argument("--diff-batch-dec", type=int, default=0, help="Decisions per step for sibling losses (boards = dec * k_pad, where k_pad is ply2_top_k or mcts_k_root)")
+    p.add_argument("--diff-batch-dec", type=int, default=0, help="Decisions per step for sibling losses (boards = dec * k_pad: ply2_top_k, mcts_k_root, or rt18_sib_k_pad)")
     p.add_argument("--sib-replay-capacity", type=int, default=100000, help="Max decisions stored in SibDiffReplayBuffer")
     p.add_argument("--ply2-dead-max-per-tick", type=int, default=0, help="Max ply-2 exact-0.0 dead leaves harvested per tick into DeadLeafReplayBuffer")
     p.add_argument("--dead-replay-capacity", type=int, default=50000, help="Max exact-0.0 dead boards stored in DeadLeafReplayBuffer")
@@ -2168,10 +2369,10 @@ def validate_multi_args(args: argparse.Namespace) -> tuple[list[tuple[str, int]]
         raise ValueError(f"--late-temp-scale must be in (0, 1], got {args.late_temp_scale}")
     if args.max_wall_sec < 0.0:
         raise ValueError(f"--max-wall-sec must be >= 0, got {args.max_wall_sec}")
-    any_2ply = any(
+    any_non_rt18_2ply = (not tp.is_rt18_input_speed(args.input_speed)) and any(
         m == "full_2ply" for m in (args.search_mode, args.eval_search_mode, args.final_eval_search_mode)
     )
-    min_k2 = 2 if any_2ply else 1
+    min_k2 = 2 if any_non_rt18_2ply else 1
     if args.ply2_top_k < min_k2:
         raise ValueError(
             f"Invalid ply2 search arguments (ply2_top_k must be >= {min_k2} when 2-ply is enabled)"
@@ -2199,6 +2400,29 @@ def validate_multi_args(args: argparse.Namespace) -> tuple[list[tuple[str, int]]
             raise ValueError("--ply2-dead-max-per-tick cannot be used with --search-mode mcts (use --mcts-dead-max-per-tick)")
     elif args.mcts_dead_max_per_tick > 0:
         raise ValueError("--mcts-dead-max-per-tick requires --search-mode mcts")
+    if tp.is_rt18_input_speed(args.input_speed) and int(args.ply2_top_k) != 4:
+        raise ValueError(
+            "--ply2-top-k is not used on --input-speed das_qt_rt18 "
+            "(use --rt18-ply2-k1 and --rt18-sib-k-pad instead)"
+        )
+    rt18_ply2_mode = str(getattr(args, "rt18_ply2_mode", "nnb"))
+    rt18_ply2_k1 = int(getattr(args, "rt18_ply2_k1", 0))
+    rt18_sib_k_pad = int(getattr(args, "rt18_sib_k_pad", 12))
+    if rt18_ply2_mode not in ("nnb", "rt18"):
+        raise ValueError(f"Invalid --rt18-ply2-mode {rt18_ply2_mode!r}")
+    if rt18_ply2_k1 < 0 or rt18_ply2_k1 == 1:
+        raise ValueError(f"--rt18-ply2-k1 must be 0 (unpruned ALL) or >= 2, got {rt18_ply2_k1}")
+    if rt18_sib_k_pad < 2:
+        raise ValueError(f"--rt18-sib-k-pad must be >= 2, got {rt18_sib_k_pad}")
+    is_rt18_full2 = tp.is_rt18_input_speed(args.input_speed) and args.search_mode == "full_2ply"
+    if not is_rt18_full2 and (rt18_ply2_k1 != 0 or rt18_ply2_mode != "nnb"):
+        raise ValueError("--rt18-ply2-k1 / --rt18-ply2-mode require --input-speed das_qt_rt18 and --search-mode full_2ply")
+    need_sib_early = (args.diff_weight > 0.0) or (args.sib_v7_weight > 0.0) or (args.sib_piece_diff_weight > 0.0)
+    if rt18_sib_k_pad != 12 and not (is_rt18_full2 and need_sib_early):
+        raise ValueError(
+            "--rt18-sib-k-pad requires --input-speed das_qt_rt18 --search-mode full_2ply "
+            "with an active sibling loss (--diff-weight/--sib-v7-weight/--sib-piece-diff-weight > 0)"
+        )
     if args.allow_cross_regime_init and not init_ckpts:
         raise ValueError("--allow-cross-regime-init requires at least one non-none entry in --init-ckpts")
     if args.start_level not in (18, 19, 26, 29):
@@ -2274,10 +2498,20 @@ def validate_multi_args(args: argparse.Namespace) -> tuple[list[tuple[str, int]]
     if tp.is_rt18_input_speed(args.input_speed):
         if args.value_mode != "next_piece":
             raise ValueError("--input-speed das_qt_rt18 requires --value-mode next_piece")
-        if args.search_mode != "1ply" or args.eval_search_mode != "1ply" or args.final_eval_search_mode != "1ply":
-            raise ValueError("--input-speed das_qt_rt18 requires 1ply search mode")
-        if args.burst_game_frac > 0.0 or args.dead_cand_max_per_tick > 0:
-            raise ValueError("--input-speed das_qt_rt18 does not support --burst-game-frac or --dead-cand-max-per-tick")
+        if args.search_mode not in ("1ply", "full_2ply"):
+            raise ValueError(
+                f"--input-speed das_qt_rt18 supports --search-mode '1ply' or 'full_2ply', got {args.search_mode!r}"
+            )
+        if args.eval_search_mode != "1ply" or args.final_eval_search_mode != "1ply":
+            raise ValueError(
+                "--input-speed das_qt_rt18 requires --eval-search-mode 1ply and --final-eval-search-mode 1ply "
+                "(use deep_search.run_deep_eval for RT-18 2-ply shootouts)"
+            )
+        if args.burst_game_frac > 0.0 and args.search_mode == "full_2ply" and args.rt18_ply2_k1 != 0:
+            raise ValueError(
+                "--input-speed das_qt_rt18 --search-mode full_2ply requires --rt18-ply2-k1 0 "
+                "when --burst-game-frac > 0 so overridden burst moves remain inside kept_cands"
+            )
     if args.max_pieces <= 0 or args.eval_max_pieces <= 0:
         raise ValueError("max_pieces and eval_max_pieces must be > 0")
     max_allowed_h = 6 if args.start_level >= 19 else 10
@@ -2297,6 +2531,8 @@ def validate_multi_args(args: argparse.Namespace) -> tuple[list[tuple[str, int]]
     arm_scaf_ovr = parse_arm_int_overrides(
         args.arm_scaffold_steps, arm_names, "--arm-scaffold-steps", 0, args.max_opt_steps
     )
+    if is_rt18_full2 and (args.scaffold_opt_steps > 0 or any(v > 0 for v in arm_scaf_ovr.values())):
+        raise ValueError("--input-speed das_qt_rt18 --search-mode full_2ply requires scaffold_opt_steps == 0 (unshaped Phase 2 only)")
     all_skip_phase2 = all(arm_scaf_ovr.get(n, args.scaffold_opt_steps) >= args.max_opt_steps for n in arm_names)
     if (args.burst_game_frac > 0.0 or args.dead_cand_max_per_tick > 0) and all_skip_phase2:
         raise ValueError("--burst-game-frac / --dead-cand-max-per-tick require Phase 2 (scaffold_opt_steps < max_opt_steps)")
@@ -2384,8 +2620,6 @@ def validate_multi_args(args: argparse.Namespace) -> tuple[list[tuple[str, int]]
     if args.ret_weight == 0.0 and not (need_sib or args.anchor_weight > 0.0):
         raise ValueError("--ret-weight 0.0 requires --diff-weight/--sib-v7-weight/--sib-piece-diff-weight > 0 or --anchor-weight > 0")
     if need_sib:
-        if tp.is_rt18_input_speed(args.input_speed):
-            raise ValueError("Sibling losses are not supported for das_qt_rt18 (no 2-ply expansion)")
         if args.search_mode == "1ply":
             raise ValueError("Sibling losses (--diff-weight/--sib-v7-weight/--sib-piece-diff-weight) require --search-mode != '1ply'")
         if args.value_mode != "next_piece":
@@ -2403,8 +2637,6 @@ def validate_multi_args(args: argparse.Namespace) -> tuple[list[tuple[str, int]]
     if args.ply2_dead_max_per_tick < 0 or args.dead_replay_capacity <= 0 or args.dead_batch < 0 or args.dead_weight < 0.0:
         raise ValueError("Invalid dead-leaf replay parameters")
     if args.dead_weight > 0.0:
-        if tp.is_rt18_input_speed(args.input_speed):
-            raise ValueError("--dead-weight > 0 is not supported for das_qt_rt18 (no dead_cand/ply-2 harvest)")
         if args.value_mode != "next_piece":
             raise ValueError("--dead-weight > 0 requires --value-mode next_piece")
         if args.dead_batch < 1:
@@ -2424,10 +2656,47 @@ def validate_multi_args(args: argparse.Namespace) -> tuple[list[tuple[str, int]]
     if args.search_mode == "mcts" and (args.scaffold_opt_steps > 0 or any(v > 0 for v in arm_scaf_ovr.values())):
         raise ValueError("--search-mode mcts requires scaffold_opt_steps == 0 (unshaped Phase 2 only)")
     if bool(getattr(args, "actor_fp16_trunk", False)):
-        if tp.is_rt18_input_speed(args.input_speed):
-            raise ValueError("--actor-fp16-trunk is not supported for das_qt_rt18")
         if bool(getattr(args, "bf16", False)):
             raise ValueError("Cannot combine --actor-fp16-trunk with --bf16")
+    dd_raw = str(getattr(args, "delta_das_ckpt", "")).strip()
+    das_enc_arg = str(getattr(args, "das_encoding", "scalar1"))
+    if das_enc_arg == "none":
+        if not tp.is_das_input_speed(args.input_speed):
+            raise ValueError("--das-encoding none is only valid with --input-speed das_qt or das_qt_rt18 (non-DAS regimes already use global_dim=6)")
+        if not dd_raw:
+            raise ValueError("--das-encoding none on DAS input speeds requires --delta-das-ckpt")
+        if not Path(dd_raw).expanduser().is_file():
+            raise FileNotFoundError(f"--delta-das-ckpt not found: {dd_raw}")
+    elif dd_raw:
+        raise ValueError("--delta-das-ckpt requires --das-encoding none on --input-speed das_qt or das_qt_rt18")
+    save_ld_raw = str(getattr(args, "save_low_das_npz", "")).strip()
+    if int(getattr(args, "low_das_capacity", 50000)) <= 0:
+        raise ValueError("--low-das-capacity must be > 0")
+    if save_ld_raw:
+        if not tp.is_das_input_speed(args.input_speed):
+            raise ValueError("--save-low-das-npz requires --input-speed das_qt or das_qt_rt18")
+        if len(arm_specs) > 1:
+            raise ValueError(
+                f"--save-low-das-npz currently requires a single arm (got {len(arm_specs)} arms) "
+                "to avoid overwriting earlier arms' captured low-DAS buffers"
+            )
+        save_ld_p = Path(save_ld_raw).expanduser().resolve()
+        if save_ld_p.exists() and save_ld_p.is_dir():
+            raise ValueError(f"--save-low-das-npz points to an existing directory: {save_ld_p}")
+        in_paths_check = []
+        for raw_in in (
+            dd_raw,
+            str(getattr(args, "anchor_npz", "")).strip(),
+            str(getattr(args, "start_pool_npz", "")).strip(),
+            str(getattr(args, "seam_ckpt", "")).strip(),
+            str(getattr(args, "frozen_actor_ckpt", "")).strip(),
+        ):
+            if raw_in:
+                in_paths_check.append(Path(raw_in).expanduser().resolve())
+        for p_init in init_ckpts.values():
+            in_paths_check.append(Path(p_init).expanduser().resolve())
+        if save_ld_p in in_paths_check:
+            raise ValueError(f"--save-low-das-npz would overwrite an input file: {save_ld_p}")
     anc_raw = str(getattr(args, "anchor_npz", "")).strip()
     if args.anchor_weight < 0.0 or args.anchor_batch < 0:
         raise ValueError("Invalid anchor weight/batch")
@@ -2458,8 +2727,6 @@ def validate_multi_args(args: argparse.Namespace) -> tuple[list[tuple[str, int]]
         )
     fa_raw = str(getattr(args, "frozen_actor_ckpt", "")).strip()
     if fa_raw:
-        if tp.is_rt18_input_speed(args.input_speed):
-            raise ValueError("--frozen-actor-ckpt is not supported with --input-speed das_qt_rt18")
         if bool(getattr(args, "allow_cross_regime_init", False)):
             raise ValueError("--frozen-actor-ckpt cannot be combined with --allow-cross-regime-init")
         if not Path(fa_raw).expanduser().is_file():
@@ -2509,6 +2776,12 @@ def main() -> None:
     if fa_raw:
         frozen_actor_path = Path(fa_raw).expanduser().resolve()
         extra_inputs.append(("--frozen-actor-ckpt", frozen_actor_path))
+    delta_das_net: dd.DeltaDasNet | None = None
+    delta_das_path: Path | None = None
+    dd_raw = str(getattr(args, "delta_das_ckpt", "")).strip()
+    if dd_raw:
+        delta_das_path = Path(dd_raw).expanduser().resolve()
+        extra_inputs.append(("--delta-das-ckpt", delta_das_path))
     check_no_init_overwrite_collision(suite_dir, init_ckpts, bool(args.overwrite), extra_inputs)
 
     device = torch.device("mps" if torch.backends.mps.is_available() else "cpu")
@@ -2531,6 +2804,25 @@ def main() -> None:
             caller_name="run_multi_arm",
         )
         seam_max_teq = seam_eval.seam_max_teq_in_units(tp.score_unit_for_level(args.start_level))
+    if delta_das_path is not None:
+        delta_das_net, dd_ck = dd.load_delta_das_net(delta_das_path, device)
+        dd.validate_delta_das_compatibility(
+            {
+                "input_speed": args.input_speed,
+                "max_lines": int(args.max_lines or 0),
+                "rem_horizon": (0 if bool(args.stationary) else tp.resolve_rem_horizon(args.max_lines, int(args.rem_horizon))),
+                "start_level": int(args.start_level),
+                "fixed_level": bool(args.fixed_level),
+                "base_lines": int(args.base_lines),
+                "stationary": bool(args.stationary),
+                "seam_max_teq": seam_max_teq,
+            },
+            dd_ck,
+        )
+        print(
+            f"[delta_das] loaded {delta_das_path.name} (size={delta_das_net.size}, beta={delta_das_net.beta})",
+            flush=True,
+        )
 
     if args.start_pool_frac > 0.0:
         preloaded_pool = load_and_validate_start_pool_das(
@@ -2538,7 +2830,7 @@ def main() -> None:
         )
         if preloaded_pool[3] is not None and not tp.is_das_input_speed(args.input_speed):
             raise ValueError(
-                f"--start-pool-npz {pool_p} contains 'das' column, which requires --input-speed das_qt "
+                f"--start-pool-npz {pool_p} contains 'das' column, which requires DAS+QT input speed "
                 f"(got {args.input_speed!r})"
             )
     preloaded_init: dict[str, dict[str, Any]] = {}
@@ -2557,8 +2849,8 @@ def main() -> None:
             fa_key = validate_init_ckpt_payload(
                 f"frozen_actor({aname})", tw, frozen_actor_path, fa_ck, fa_args, seam_max_teq=seam_max_teq
             )
-        fa_use_das = tp.is_das_input_speed(args.input_speed)
-        fa_das_enc = str(getattr(args, "das_encoding", "scalar1")) if fa_use_das else "none"
+        fa_use_das = tp.is_das_input_speed(args.input_speed) and (str(getattr(args, "das_encoding", "scalar1")) != "none")
+        fa_das_enc = str(getattr(args, "das_encoding", "scalar1")) if tp.is_das_input_speed(args.input_speed) else "none"
         frozen_actor_model = tp.build_tabula_rasa_model(
             args.model_size,
             args.max_lines,
@@ -2589,6 +2881,8 @@ def main() -> None:
             anc_dict = {k: anpz[k] for k in anpz.files}
         if bool(getattr(args, "anchor_dead_only", False)):
             anc_dict = d2.filter_anchor_dead_only(anc_dict)
+        if str(getattr(args, "das_encoding", "scalar1")) == "none" and tp.is_das_input_speed(args.input_speed):
+            anc_dict = tp.filter_anchor_full_das(anc_dict)
         anc_tr_idx, anc_va_idx = d2.split_anchor_data(anc_dict, val_frac=0.10)
         anchor_pack = (anc_dict, anc_tr_idx, anc_va_idx)
 
@@ -2680,6 +2974,8 @@ def main() -> None:
                     lr_override=arm_lr_ovr.get(name),
                     frozen_actor_model=frozen_actor_model,
                     frozen_actor_ckpt_path=frozen_actor_path,
+                    delta_das_net=delta_das_net,
+                    delta_das_ckpt_path=delta_das_path,
                 )
             )
         preloaded_init.clear()
@@ -2692,7 +2988,7 @@ def main() -> None:
             dummy_l = np.zeros(256, dtype=np.int32)
             dummy_lv = np.full(256, args.start_level, dtype=np.int32)
             dummy_p = np.zeros(256, dtype=np.uint8)
-            dummy_d = np.full(256, tp.DAS_MAX_CHARGE, dtype=np.uint8) if arms[0].use_das else None
+            dummy_d = np.full(256, tp.DAS_MAX_CHARGE, dtype=np.uint8) if arms[0].model_use_das else None
             _ = tp.infer_values(
                 arms[0].model, fe, dummy_r, dummy_p, dummy_l, dummy_lv, args.max_lines, device, 256,
                 False, value_mode=args.value_mode, rem_horizon=arms[0].rem_horizon,
@@ -2710,7 +3006,19 @@ def main() -> None:
             f"[multi_arm] suite={args.suite_name} arms={[f'{n}:c{w}' for n, w in arm_specs]} "
             f"device={device} prec=fp32 "
             f"model=conv_row_{args.model_size} params={tp.count_params(arms[0].model):,} "
-            f"val={args.value_mode} search={args.search_mode} speed={args.input_speed} "
+            f"val={args.value_mode} search={args.search_mode}"
+            + (
+                f"(k1={args.rt18_ply2_k1},{args.rt18_ply2_mode}"
+                + (
+                    f",sib_k={args.rt18_sib_k_pad}"
+                    if (args.diff_weight > 0.0 or args.sib_v7_weight > 0.0 or args.sib_piece_diff_weight > 0.0)
+                    else ""
+                )
+                + ")"
+                if (tp.is_rt18_input_speed(args.input_speed) and args.search_mode == "full_2ply")
+                else ""
+            )
+            + f" speed={args.input_speed} "
             f"level={args.start_level}({'fixed' if args.fixed_level else 'prog'},base={args.base_lines}) "
             f"{'stationary(uncapped)' if args.stationary else f'max_lines={args.max_lines} rem_h={arms[0].rem_horizon}'} "
             f"hl=[{arms[0].model.head.v_min:.2f}, {arms[0].model.head.v_max:.2f}]x{args.num_bins} "
@@ -2901,7 +3209,16 @@ def main() -> None:
             run_final_paired_shootout(arms, args, suite_dir, stop_check=lambda: stop_signum != 0)
     finally:
         for arm in arms:
-            arm.close()
+            try:
+                if arm.low_das_buf is not None and arm.save_low_das_path is not None and arm.low_das_buf.size > 0:
+                    arm.low_das_buf.save_npz(arm.save_low_das_path)
+                    print(
+                        f"[low_das] arm={arm.name} saved {arm.low_das_buf.size:,} boards "
+                        f"(total_seen={arm.low_das_buf.total_added:,}) -> {arm.save_low_das_path}",
+                        flush=True,
+                    )
+            finally:
+                arm.close()
 
     if stop_signum != 0:
         raise SystemExit(128 + stop_signum)

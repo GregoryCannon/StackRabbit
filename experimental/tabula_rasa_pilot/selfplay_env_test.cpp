@@ -1906,6 +1906,81 @@ void testDasQtRt18PlanScoringAndStep() {
       CHECK(chCand[g] >= 0 && chCand[g] < (off[g + 1] - off[g]));
     }
   }
+  // Verify tr_env_step_rt_with_overrides rejects invalid overrides without mutating state,
+  // supports nullptr fallback, executes exact afterRows for overridden candidates, and skips done slots.
+  {
+    const int t = tr_env_expand_das(env, MAX_C, off, rows.data(), piece.data(), lines.data(),
+                                    level.data(), rew.data(), term.data(), hit.data(), dasA.data(),
+                                    flags.data());
+    CHECK(t > 0);
+    std::vector<float> v7(static_cast<size_t>(t) * das::NUM_PIECES, 1.0F);
+    const int tpCnt =
+        tr_env_score_rt_plans(env, t, v7.data(), 24000.0F, 1, MAX_P, planOff, planQ.data());
+    CHECK(tpCnt >= N);
+    for (int g = 0; g < N; ++g) {
+      chPlan[g] = 0;
+    }
+    auto *se = static_cast<tr_pilot::SelfPlayEnv *>(env);
+    const auto boardSnap = se->games[0].board;
+    const int linesSnap = se->games[0].lines;
+    const int levelSnap = se->games[0].level;
+    const int piecesSnap = se->games[0].pieces;
+
+    int32_t badOv[N] = {};
+    badOv[0] = off[1] - off[0];
+    for (int g = 1; g < N; ++g) {
+      badOv[g] = -1;
+    }
+    CHECK(tr_env_step_rt_with_overrides(env, N, chPlan, badOv, 1, sums, dstats, chCand) == -1);
+    badOv[0] = -2;
+    CHECK(tr_env_step_rt_with_overrides(env, N, chPlan, badOv, 1, sums, dstats, chCand) == -1);
+    constexpr size_t kRowBytes = das::BOARD_ROWS * sizeof(uint16_t);
+    CHECK(std::memcmp(se->games[0].board.rows(), boardSnap.rows(), kRowBytes) == 0);
+    CHECK(se->games[0].lines == linesSnap);
+    CHECK(se->games[0].level == levelSnap);
+    CHECK(se->games[0].pieces == piecesSnap);
+
+    // Pick a candidate whose afterRows differs from candidate 0 (non-vacuous override check).
+    int32_t pickOv = 0;
+    for (int c = 1; c < (off[1] - off[0]); ++c) {
+      if (std::memcmp(se->games[0].cands[static_cast<size_t>(c)].afterRows,
+                      se->games[0].cands[0].afterRows, kRowBytes)
+          != 0) {
+        pickOv = c;
+        break;
+      }
+    }
+    uint16_t expAfter[das::BOARD_ROWS] = {};
+    std::memcpy(expAfter, se->games[0].cands[static_cast<size_t>(pickOv)].afterRows, kRowBytes);
+    int32_t ov[N] = {};
+    ov[0] = pickOv;
+    for (int g = 1; g < N; ++g) {
+      ov[g] = -1;
+    }
+    const int ndOv = tr_env_step_rt_with_overrides(env, N, chPlan, ov, 1, sums, dstats, chCand);
+    CHECK(ndOv >= 0);
+    CHECK(chCand[0] == ov[0]);
+    CHECK(std::memcmp(se->games[0].board.rows(), expAfter, kRowBytes) == 0);
+    for (int g = 1; g < N; ++g) {
+      CHECK(chCand[g] >= 0 && chCand[g] < (off[g + 1] - off[g]));
+    }
+
+    // Verify nullptr override fallback and done-game skipping.
+    uint8_t doneMask[N] = {};
+    doneMask[0] = 1U;
+    CHECK(tr_env_mark_done(env, N, doneMask) == 1);
+    const int t2 = tr_env_expand_das(env, MAX_C, off, rows.data(), piece.data(), lines.data(),
+                                     level.data(), rew.data(), term.data(), hit.data(), dasA.data(),
+                                     flags.data());
+    CHECK(t2 > 0);
+    std::vector<float> v72(static_cast<size_t>(t2) * das::NUM_PIECES, 1.0F);
+    CHECK(tr_env_score_rt_plans(env, t2, v72.data(), 24000.0F, 1, MAX_P, planOff, planQ.data())
+          >= N - 1);
+    const int ndNull =
+        tr_env_step_rt_with_overrides(env, N, chPlan, nullptr, 0, sums, dstats, chCand);
+    CHECK(ndNull >= 0);
+    CHECK(chCand[0] == 0);
+  }
   tr_env_destroy(env);
 }
 

@@ -66,6 +66,7 @@ DAS_GLOBAL_DIM = 10
 DAS_SCALAR_GLOBAL_DIM = 7
 DAS_MAX_CHARGE = 16
 DAS_FULL_THRESHOLD = 15
+DAS_MID_THRESHOLD = 10
 VALID_DAS_ENCODINGS = ("scalar1", "legacy4")
 # Precomputed (17, 4) float32 LUT for legacy4 DAS globals [das/16, 1[das<=5], 1[das>=10], 1[das>=15]].
 _DAS_FEAT_LUT_NP = np.array(
@@ -130,6 +131,76 @@ def das_encoding_for_global_dim(global_dim: int) -> str:
 def model_uses_das_globals(model: Any) -> bool:
     """Returns True for DAS-enabled models (global_dim=7 or 10), False for base (global_dim=6)."""
     return das_encoding_for_global_dim(int(getattr(model, "global_dim", BASE_GLOBAL_DIM))) != "none"
+
+
+def model_accepts_das_input(model: Any) -> bool:
+    """Returns True when model consumes explicit das_u8 (embedded DAS globals or FactorizedDasModel)."""
+    if bool(getattr(model, "is_factorized_das", False)):
+        return True
+    return model_uses_das_globals(model)
+
+
+def describe_model_das_mode(model: Any) -> str:
+    """Concise diagnostic string describing a model's DAS input interface."""
+    gdim = int(getattr(model, "global_dim", BASE_GLOBAL_DIM))
+    is_fact = bool(getattr(model, "is_factorized_das", False))
+    return (
+        f"model(accepts_das={model_accepts_das_input(model)}, "
+        f"is_factorized_das={is_fact}, global_dim={gdim})"
+    )
+
+
+def _full_das_mask_np(arr: np.ndarray, expected_shape: tuple[int, ...], name: str) -> np.ndarray:
+    """Validates integer DAS array shape and [0, DAS_MAX_CHARGE] range; returns float32 mask (das >= 15)."""
+    das_arr = checked_int_array(arr, np.uint8, name)
+    if das_arr.shape != expected_shape:
+        raise ValueError(f"{name} shape {das_arr.shape} != expected {expected_shape}")
+    if das_arr.size > 0 and int(das_arr.max()) > DAS_MAX_CHARGE:
+        raise ValueError(f"{name} max value {int(das_arr.max())} > DAS_MAX_CHARGE ({DAS_MAX_CHARGE})")
+    return (das_arr >= DAS_FULL_THRESHOLD).astype(np.float32)
+
+
+def apply_sibling_full_das_mask(
+    sib_das_np: np.ndarray,
+    valid_m: torch.Tensor,
+    best_j_t: torch.Tensor,
+    device: torch.device,
+    *,
+    name: str = "sib_das",
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Masks sibling candidates to das >= 15 and disables pairwise diff if best_j is low-DAS."""
+    expected = (int(valid_m.shape[0]), int(valid_m.shape[1]))
+    sib_full_m = torch.from_numpy(_full_das_mask_np(sib_das_np, expected, name)).to(device=device)
+    bj_full_ok = sib_full_m.gather(1, best_j_t.unsqueeze(1)).squeeze(1)
+    diff_valid_m = valid_m * sib_full_m
+    has_pair_t = ((diff_valid_m.sum(dim=1) >= 2.0) & (bj_full_ok > 0.5)).to(dtype=torch.float32)
+    return diff_valid_m, has_pair_t
+
+
+def filter_anchor_full_das(anc_data: dict[str, np.ndarray]) -> dict[str, np.ndarray]:
+    """Filters an anchor payload strictly to full-DAS (das >= 15) boards."""
+    for req in ("b_rows", "b_lines", "b_level", "b_v7", "b_v7_mask", "b_das"):
+        if req not in anc_data:
+            raise KeyError(f"DAS-free anchor payload missing required key {req!r}")
+    rows = anc_data["b_rows"]
+    if rows.ndim != 2:
+        raise ValueError(f"Invalid anchor b_rows shape: {rows.shape}")
+    n = int(rows.shape[0])
+    das_arr = checked_int_array(anc_data["b_das"], np.uint8, "anchor.b_das")
+    if das_arr.shape != (n,):
+        raise ValueError(f"Anchor b_das shape {das_arr.shape} != ({n},)")
+    if das_arr.size > 0 and int(das_arr.max()) > DAS_MAX_CHARGE:
+        raise ValueError(f"Anchor b_das max value {int(das_arr.max())} > DAS_MAX_CHARGE ({DAS_MAX_CHARGE})")
+    keep = np.flatnonzero(das_arr >= DAS_FULL_THRESHOLD)
+    if keep.size == 0:
+        raise ValueError("No anchor boards remain after filtering to das >= 15 for --das-encoding none")
+    out: dict[str, np.ndarray] = {}
+    for k, arr in anc_data.items():
+        if isinstance(arr, np.ndarray) and arr.ndim >= 1 and int(arr.shape[0]) == n:
+            out[k] = arr[keep]
+        else:
+            out[k] = arr
+    return out
 
 
 def summarize_episode_das_stats(
@@ -551,6 +622,40 @@ def load_env_lib() -> ctypes.CDLL:
     ]
     lib.tr_env_score_rt_plans.restype = ctypes.c_int
 
+    lib.tr_env_score_rt_plans_masked.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_int,
+        ctypes.POINTER(ctypes.c_float),
+        ctypes.POINTER(ctypes.c_uint8),
+        ctypes.c_float,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.POINTER(ctypes.c_int32),
+        ctypes.POINTER(ctypes.c_float),
+    ]
+    lib.tr_env_score_rt_plans_masked.restype = ctypes.c_int
+
+    lib.tr_dedup_boards.argtypes = [
+        ctypes.c_int,
+        ctypes.POINTER(ctypes.c_uint16),
+        ctypes.POINTER(ctypes.c_int32),
+        ctypes.POINTER(ctypes.c_int32),
+        ctypes.POINTER(ctypes.c_int32),
+        ctypes.POINTER(ctypes.c_int32),
+    ]
+    lib.tr_dedup_boards.restype = ctypes.c_int
+
+    lib.tr_dedup_boards_das.argtypes = [
+        ctypes.c_int,
+        ctypes.POINTER(ctypes.c_uint16),
+        ctypes.POINTER(ctypes.c_int32),
+        ctypes.POINTER(ctypes.c_int32),
+        ctypes.POINTER(ctypes.c_uint8),
+        ctypes.POINTER(ctypes.c_int32),
+        ctypes.POINTER(ctypes.c_int32),
+    ]
+    lib.tr_dedup_boards_das.restype = ctypes.c_int
+
     lib.tr_env_step_rt.argtypes = [
         ctypes.c_void_p,
         ctypes.c_int,
@@ -562,6 +667,18 @@ def load_env_lib() -> ctypes.CDLL:
     ]
     lib.tr_env_step_rt.restype = ctypes.c_int
 
+    lib.tr_env_step_rt_with_overrides.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_int,
+        ctypes.POINTER(ctypes.c_int32),
+        ctypes.POINTER(ctypes.c_int32),
+        ctypes.c_int,
+        ctypes.POINTER(EpisodeSummary),
+        ctypes.POINTER(EpisodeDasStats),
+        ctypes.POINTER(ctypes.c_int32),
+    ]
+    lib.tr_env_step_rt_with_overrides.restype = ctypes.c_int
+
     lib.tr_env_get_board_stats.argtypes = [
         ctypes.c_void_p,
         ctypes.c_int,
@@ -569,6 +686,27 @@ def load_env_lib() -> ctypes.CDLL:
         ctypes.POINTER(ctypes.c_uint8),
     ]
     lib.tr_env_get_board_stats.restype = ctypes.c_int
+
+    lib.tr_env_get_cur_pieces.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_int,
+        ctypes.POINTER(ctypes.c_uint8),
+    ]
+    lib.tr_env_get_cur_pieces.restype = ctypes.c_int
+    lib.tr_env_mark_done.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_int,
+        ctypes.POINTER(ctypes.c_uint8),
+    ]
+    lib.tr_env_mark_done.restype = ctypes.c_int
+
+    lib.tr_env_get_rt_plan_best_cands.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_int,
+        ctypes.POINTER(ctypes.c_int32),
+        ctypes.POINTER(ctypes.c_int32),
+    ]
+    lib.tr_env_get_rt_plan_best_cands.restype = ctypes.c_int
 
     lib.tr_env_expand_2ply.argtypes = [
         ctypes.c_void_p,
@@ -724,6 +862,7 @@ class CppBatchEnv:
             self.regret = np.empty(self.num_games, dtype=np.float32)
             self.max_h = np.empty(self.num_games, dtype=np.uint8)
             self.num_holes = np.empty(self.num_games, dtype=np.uint8)
+            self.cur_pieces = np.full(self.num_games, 0xFF, dtype=np.uint8)
             self.summaries = (EpisodeSummary * self.num_games)()
             self.das_stats = (EpisodeDasStats * self.num_games)()
             if self.is_rt18:
@@ -853,7 +992,7 @@ class CppBatchEnv:
             raise ValueError(f"pool_lines {l_i32.shape} / pool_prev_piece {p_u8.shape} must match ({n},)")
         if pool_das is not None:
             if not self.use_das:
-                raise ValueError("pool_das is only supported when input_speed == 'das_qt'")
+                raise ValueError("pool_das is only supported for DAS+QT input speeds (das_qt / das_qt_rt18)")
             d_u8 = _validate_das_u8(pool_das, n, "pool_das")
             rc = self.lib.tr_env_set_start_pool_das(
                 self.handle,
@@ -893,8 +1032,8 @@ class CppBatchEnv:
     ) -> int:
         """Resets all games deterministically to supplied starting states.
 
-        Optional `das` (uint8 shape `(num_games,)` in `0..16`, valid only when
-        `input_speed == 'das_qt'`) overrides `init_das` per game.
+        Optional `das` (uint8 shape `(num_games,)` in `0..16`, valid only for
+        DAS+QT input speeds `das_qt` / `das_qt_rt18`) overrides `init_das` per game.
         Returns the number of immediate spawn top-outs written to self.summaries[0:n_done].
         """
         self._check_open()
@@ -908,7 +1047,7 @@ class CppBatchEnv:
             raise ValueError("lines, level, and prev_piece must each have shape (num_games,)")
         if das is not None:
             if not self.use_das:
-                raise ValueError("reset_from_boards das is only supported when input_speed == 'das_qt'")
+                raise ValueError("reset_from_boards das is only supported for DAS+QT input speeds (das_qt / das_qt_rt18)")
             d_u8 = _validate_das_u8(das, self.num_games, "das")
             n_imm = self.lib.tr_env_reset_from_boards_das(
                 self.handle,
@@ -1037,7 +1176,12 @@ class CppBatchEnv:
         return int(n_done)
 
     def score_rt_plans(
-        self, v_all7: np.ndarray, score_unit: float, *, use_train_reward: bool
+        self,
+        v_all7: np.ndarray,
+        score_unit: float,
+        *,
+        use_train_reward: bool,
+        cand_valid_mask: np.ndarray | None = None,
     ) -> int:
         self._check_open()
         if not self.is_rt18:
@@ -1046,10 +1190,18 @@ class CppBatchEnv:
         v_f32 = np.ascontiguousarray(v_all7, dtype=np.float32)
         if v_f32.ndim != 2 or v_f32.shape[1] != NUM_PIECES:
             raise ValueError(f"v_all7 must have shape (N, 7), got {v_f32.shape}")
-        total_plans = self.lib.tr_env_score_rt_plans(
+        if cand_valid_mask is not None:
+            m_u8 = np.ascontiguousarray(cand_valid_mask, dtype=np.uint8)
+            if m_u8.shape != (v_f32.shape[0],):
+                raise ValueError(f"cand_valid_mask shape {m_u8.shape} != ({v_f32.shape[0]},)")
+            mask_ptr = m_u8.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8))
+        else:
+            mask_ptr = ctypes.POINTER(ctypes.c_uint8)()
+        total_plans = self.lib.tr_env_score_rt_plans_masked(
             self.handle,
             int(v_f32.shape[0]),
             v_f32.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+            mask_ptr,
             ctypes.c_float(float(score_unit)),
             1 if use_train_reward else 0,
             self.max_rt_plans,
@@ -1057,7 +1209,7 @@ class CppBatchEnv:
             self.plan_q.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
         )
         if total_plans < 0:
-            raise RuntimeError("tr_env_score_rt_plans failed")
+            raise RuntimeError("tr_env_score_rt_plans_masked failed")
         return int(total_plans)
 
     def select_boltzmann_plans(
@@ -1097,7 +1249,13 @@ class CppBatchEnv:
             raise RuntimeError("tr_env_select_boltzmann (RT plans) failed")
         return self.chosen, self.regret
 
-    def step_rt(self, chosen_plan_idx: np.ndarray, auto_reset: bool = True) -> int:
+    def step_rt(
+        self,
+        chosen_plan_idx: np.ndarray,
+        auto_reset: bool = True,
+        *,
+        override_cand_local: np.ndarray | None = None,
+    ) -> int:
         self._check_open()
         if not self.is_rt18:
             raise ValueError("step_rt is only valid for input_speed='das_qt_rt18'")
@@ -1105,17 +1263,33 @@ class CppBatchEnv:
         chosen_i32 = np.ascontiguousarray(chosen_plan_idx, dtype=np.int32)
         if chosen_i32.shape != (self.num_games,):
             raise ValueError(f"chosen_plan_idx shape {chosen_i32.shape} != ({self.num_games},)")
-        n_done = self.lib.tr_env_step_rt(
-            self.handle,
-            self.num_games,
-            chosen_i32.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
-            1 if auto_reset else 0,
-            self.summaries,
-            self.das_stats,
-            self.chosen_cand_local.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
-        )
+        if override_cand_local is None:
+            n_done = self.lib.tr_env_step_rt(
+                self.handle,
+                self.num_games,
+                chosen_i32.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+                1 if auto_reset else 0,
+                self.summaries,
+                self.das_stats,
+                self.chosen_cand_local.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+            )
+        else:
+            ov_i32 = np.ascontiguousarray(override_cand_local, dtype=np.int32)
+            if ov_i32.shape != (self.num_games,):
+                raise ValueError(f"override_cand_local shape {ov_i32.shape} != ({self.num_games},)")
+            n_done = self.lib.tr_env_step_rt_with_overrides(
+                self.handle,
+                self.num_games,
+                chosen_i32.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+                ov_i32.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+                1 if auto_reset else 0,
+                self.summaries,
+                self.das_stats,
+                self.chosen_cand_local.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+            )
         if n_done < 0:
-            raise RuntimeError("tr_env_step_rt failed (unscored plans, invalid plan index, or double step)")
+            fn_name = "tr_env_step_rt" if override_cand_local is None else "tr_env_step_rt_with_overrides"
+            raise RuntimeError(f"{fn_name} failed (unscored plans, invalid plan/override index, or double step)")
         return int(n_done)
 
     def get_board_stats(self) -> tuple[np.ndarray, np.ndarray]:
@@ -1129,6 +1303,54 @@ class CppBatchEnv:
         if rc != 0:
             raise RuntimeError("tr_env_get_board_stats failed")
         return self.max_h, self.num_holes
+
+    def get_cur_pieces(self) -> np.ndarray:
+        """Returns per-game current active piece (0..6, or 0xFF for done games)."""
+        self._check_open()
+        rc = self.lib.tr_env_get_cur_pieces(
+            self.handle,
+            self.num_games,
+            self.cur_pieces.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
+        )
+        if rc != 0:
+            raise RuntimeError("tr_env_get_cur_pieces failed")
+        return self.cur_pieces
+
+    def mark_done(self, done_mask: np.ndarray) -> int:
+        """Marks games with `done_mask[g] != 0` done in C++ so future expand/step calls skip them."""
+        self._check_open()
+        m_u8 = np.ascontiguousarray(done_mask, dtype=np.uint8)
+        if m_u8.shape != (self.num_games,):
+            raise ValueError(f"done_mask shape {m_u8.shape} != ({self.num_games},)")
+        rc = int(
+            self.lib.tr_env_mark_done(
+                self.handle,
+                self.num_games,
+                m_u8.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
+            )
+        )
+        if rc < 0:
+            raise RuntimeError("tr_env_mark_done failed")
+        return rc
+
+    def get_rt_plan_best_cands(self, plan_idx: np.ndarray) -> np.ndarray:
+        """Returns (num_games, 7) int32 cached optimal local cand indices for `plan_idx` (-1 if done)."""
+        self._check_open()
+        if not self.is_rt18:
+            raise ValueError("get_rt_plan_best_cands is only valid for input_speed='das_qt_rt18'")
+        plan_i32 = np.ascontiguousarray(plan_idx, dtype=np.int32)
+        if plan_i32.shape != (self.num_games,):
+            raise ValueError(f"plan_idx shape {plan_i32.shape} != ({self.num_games},)")
+        out = np.full((self.num_games, NUM_PIECES), -1, dtype=np.int32)
+        rc = self.lib.tr_env_get_rt_plan_best_cands(
+            self.handle,
+            self.num_games,
+            plan_i32.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+            out.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+        )
+        if rc != 0:
+            raise RuntimeError("tr_env_get_rt_plan_best_cands failed (unscored plans or invalid plan_idx)")
+        return out
 
     def _ensure_2ply_buffers(self, num_pairs: int) -> None:
         need_pairs = max(1, int(num_pairs))
@@ -1792,18 +2014,20 @@ def infer_all7_values(
 ) -> np.ndarray:
     """Evaluates all 7 value heads (N, 7) in start-level Teq units with static MPS batch buckets."""
     das_enc = das_encoding_for_global_dim(int(getattr(model, "global_dim", BASE_GLOBAL_DIM)))
-    use_das_globals = das_enc != "none"
-    if use_das_globals and das_u8 is None:
+    is_fact = bool(getattr(model, "is_factorized_das", False))
+    use_das_globals = (das_enc != "none") and (not is_fact)
+    accepts_das = (das_enc != "none") or is_fact
+    if accepts_das and das_u8 is None:
         raise ValueError(
             f"infer_all7_values requires das_u8 for model with global_dim={getattr(model, 'global_dim', DAS_SCALAR_GLOBAL_DIM)}"
         )
-    if (not use_das_globals) and das_u8 is not None:
+    if (not accepts_das) and das_u8 is not None:
         raise ValueError(
             f"infer_all7_values received das_u8 for non-DAS model (global_dim={getattr(model, 'global_dim', 6)})"
         )
     if use_bf16 and getattr(model, "fp16_trunk_mode", False):
         raise ValueError("Cannot combine use_bf16=True with fp16_trunk_mode")
-    if use_bf16 and getattr(model, "is_factorized_das", False):
+    if use_bf16 and is_fact:
         raise ValueError("FactorizedDasModel does not support use_bf16=True; pass use_bf16=False")
     n = int(rows_u16.shape[0])
     if das_u8 is not None and das_u8.shape != (n,):
@@ -1811,9 +2035,10 @@ def infer_all7_values(
     if n == 0:
         return np.empty((0, NUM_PIECES), dtype=np.float32)
 
-    was_training = model.training
+    target_m = model.base_model if is_fact else model
+    was_training = bool(target_m.training)
     if was_training:
-        model.eval()
+        target_m.eval()
     dev_chunks: list[tuple[torch.Tensor, int]] = []
     try:
         for s in range(0, n, max_batch):
@@ -1842,11 +2067,23 @@ def infer_all7_values(
                 device,
                 rem_horizon=rem_horizon,
                 stationary=stationary,
-                das_u8=d_sub,
+                das_u8=d_sub if use_das_globals else None,
                 use_das_globals=use_das_globals,
-                das_encoding=das_enc,
+                das_encoding=das_enc if use_das_globals else "none",
             )
-            if use_bf16 and device.type == "mps":
+            if is_fact:
+                assert d_sub is not None
+                d_sub_u8 = checked_int_array(d_sub, np.uint8, "infer_all7_values.das_u8")
+                if d_sub_u8.size > 0 and int(d_sub_u8.max()) > DAS_MAX_CHARGE:
+                    raise ValueError(
+                        f"infer_all7_values das_u8 max {int(d_sub_u8.max())} > DAS_MAX_CHARGE ({DAS_MAX_CHARGE})"
+                    )
+                low_idx_cpu = np.flatnonzero(d_sub_u8 < DAS_FULL_THRESHOLD)
+                d_t = torch.from_numpy(d_sub_u8).to(device=device, dtype=torch.int32)
+                all7 = model.forward_with_das(
+                    inp[0], inp[1], d_t, validate_bounds=False, low_idx_cpu=low_idx_cpu
+                )
+            elif use_bf16 and device.type == "mps":
                 with torch.autocast("mps", dtype=torch.bfloat16):
                     feat = model._encode_features(inp)
                 all7 = model.head(feat.float())
@@ -1862,12 +2099,231 @@ def infer_all7_values(
             out = np.concatenate(host_parts, axis=0).astype(np.float32, copy=False)
     finally:
         if was_training:
-            model.train()
+            target_m.train()
 
     if not np.all(np.isfinite(out)):
         bad = int((~np.isfinite(out)).sum())
         raise RuntimeError(f"Non-finite network prediction detected ({bad}/{n * NUM_PIECES} values)")
     return out
+
+
+@torch.inference_mode()
+def infer_all7_values_dedup(
+    lib: ctypes.CDLL,
+    model: Any,
+    fe: BoardFeatureExtractor,
+    rows_u16: np.ndarray,
+    lines_i32: np.ndarray,
+    level_i32: np.ndarray,
+    max_lines: int,
+    device: torch.device,
+    max_batch: int,
+    use_bf16: bool,
+    *,
+    rem_horizon: int | None = None,
+    stationary: bool = False,
+    das_u8: np.ndarray | None = None,
+    dedup: bool = True,
+) -> tuple[np.ndarray, int]:
+    """Deduplicated 7-head value inference returning `(values_all7, num_unique_trunk_evals)`.
+
+    For factorized DAS models (`FactorizedDasModel` / `ZeroPenaltyDasWrapper`), both `base_model`
+    and `delta_net` are invariant to `das`, so boards are deduplicated strictly on `(rows, lines,
+    level)` without `das` (1.5x-2.8x fewer MPS evaluations under `das_qt_rt18`) and `delta_net` is
+    queried once per unique board that appears with `das < 15`.
+    """
+    if rows_u16.ndim != 2 or int(rows_u16.shape[1]) != BOARD_ROWS:
+        raise ValueError(f"infer_all7_values_dedup rows_u16 must have shape (N, {BOARD_ROWS}), got {rows_u16.shape}")
+    n = int(rows_u16.shape[0])
+    if lines_i32.shape != (n,) or level_i32.shape != (n,):
+        raise ValueError(
+            f"infer_all7_values_dedup shape mismatch: rows={rows_u16.shape}, "
+            f"lines={lines_i32.shape}, level={level_i32.shape}"
+        )
+    if n == 0:
+        return np.empty((0, NUM_PIECES), dtype=np.float32), 0
+    if not dedup or n == 1:
+        v = infer_all7_values(
+            model, fe, rows_u16, lines_i32, level_i32, max_lines, device, max_batch, use_bf16,
+            rem_horizon=rem_horizon, stationary=stationary, das_u8=das_u8,
+        )
+        return v, n
+
+    is_fact = bool(getattr(model, "is_factorized_das", False))
+    r_c = np.ascontiguousarray(rows_u16, dtype=np.uint16)
+    l_c = np.ascontiguousarray(lines_i32, dtype=np.int32)
+    lv_c = np.ascontiguousarray(level_i32, dtype=np.int32)
+    uniq_idx = np.empty(n, dtype=np.int32)
+    inv_map = np.empty(n, dtype=np.int32)
+
+    if is_fact:
+        if das_u8 is None:
+            raise ValueError("infer_all7_values_dedup requires das_u8 for factorized DAS model")
+        if use_bf16:
+            raise ValueError("FactorizedDasModel does not support use_bf16=True; pass use_bf16=False")
+        d_u8 = _validate_das_u8(das_u8, n, "infer_all7_values_dedup.das_u8")
+        n_u = int(
+            lib.tr_dedup_boards(
+                n,
+                r_c.ctypes.data_as(ctypes.POINTER(ctypes.c_uint16)),
+                l_c.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+                lv_c.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+                uniq_idx.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+                inv_map.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+            )
+        )
+        if n_u < 0:
+            raise RuntimeError(f"tr_dedup_boards failed (n={n})")
+        u_idx = uniq_idx[:n_u]
+        r_u = r_c[u_idx]
+        l_u = l_c[u_idx]
+        lv_u = lv_c[u_idx]
+
+        # Compute low-DAS unique indices on CPU BEFORE any MPS->CPU sync so base_model and
+        # delta_net execute back-to-back in a single pipelined command stream.
+        low_idx = np.flatnonzero(d_u8 < DAS_FULL_THRESHOLD)
+        if hasattr(model, "total_boards"):
+            model.total_boards += n
+        if hasattr(model, "low_das_boards"):
+            model.low_das_boards += int(low_idx.size)
+        has_dnet = low_idx.size > 0 and hasattr(model, "delta_net")
+        low_u = np.empty(0, dtype=np.int32)
+        low_inv = np.empty(0, dtype=np.int64)
+        if has_dnet:
+            low_u, low_inv = np.unique(inv_map[low_idx], return_inverse=True)
+
+        target_m = model.base_model
+        was_training = bool(target_m.training)
+        if was_training:
+            target_m.eval()
+        dev_chunks: list[tuple[torch.Tensor, int]] = []
+        delta_chunks: list[tuple[torch.Tensor, int]] = []
+        single_pl: torch.Tensor | None = None
+        single_gl6: torch.Tensor | None = None
+        try:
+            for s in range(0, n_u, max_batch):
+                e = min(n_u, s + max_batch)
+                cn = e - s
+                tb = _bucket_batch_size(cn, max_batch) if device.type == "mps" else cn
+                rs, ls, lvs = r_u[s:e], l_u[s:e], lv_u[s:e]
+                if tb > cn:
+                    pad = tb - cn
+                    rs = np.pad(rs, ((0, pad), (0, 0)), mode="constant")
+                    ls = np.pad(ls, (0, pad), mode="constant")
+                    lvs = np.pad(lvs, (0, pad), mode="constant", constant_values=int(lvs[0]))
+                pl, gl6 = build_raw_inputs(
+                    fe, rs, ls, lvs, max_lines, device,
+                    rem_horizon=rem_horizon, stationary=stationary, use_das_globals=False,
+                )
+                dev_chunks.append((model.forward_full_only(pl, gl6), cn))
+                if has_dnet and s == 0 and e == n_u:
+                    single_pl, single_gl6 = pl, gl6
+
+            if has_dnet:
+                n_lu = int(low_u.size)
+                if single_pl is not None and single_gl6 is not None and n_lu <= max_batch:
+                    tb_l = _bucket_batch_size(n_lu, max_batch) if device.type == "mps" else n_lu
+                    lu_pad = low_u.astype(np.int64, copy=False)
+                    if tb_l > n_lu:
+                        lu_pad = np.pad(lu_pad, (0, tb_l - n_lu), mode="constant", constant_values=0)
+                    low_u_t = torch.from_numpy(np.ascontiguousarray(lu_pad, dtype=np.int64)).to(
+                        device=device, dtype=torch.long
+                    )
+                    p10_t, p5_t = model.delta_net.forward_penalties(single_pl[low_u_t], single_gl6[low_u_t])
+                    delta_chunks.append((torch.stack((p10_t, p5_t), dim=-1), n_lu))
+                else:
+                    for s in range(0, n_lu, max_batch):
+                        e = min(n_lu, s + max_batch)
+                        cn_l = e - s
+                        tb_l = _bucket_batch_size(cn_l, max_batch) if device.type == "mps" else cn_l
+                        sub = low_u[s:e]
+                        rs, ls, lvs = r_u[sub], l_u[sub], lv_u[sub]
+                        if tb_l > cn_l:
+                            pad = tb_l - cn_l
+                            rs = np.pad(rs, ((0, pad), (0, 0)), mode="constant")
+                            ls = np.pad(ls, (0, pad), mode="constant")
+                            lvs = np.pad(lvs, (0, pad), mode="constant", constant_values=int(lvs[0]))
+                        pl, gl6 = build_raw_inputs(
+                            fe, rs, ls, lvs, max_lines, device,
+                            rem_horizon=rem_horizon, stationary=stationary, use_das_globals=False,
+                        )
+                        p10_t, p5_t = model.delta_net.forward_penalties(pl, gl6)
+                        delta_chunks.append((torch.stack((p10_t, p5_t), dim=-1), cn_l))
+
+            if len(dev_chunks) == 1:
+                v_full_u = dev_chunks[0][0].cpu().numpy()[: dev_chunks[0][1]].astype(np.float32, copy=False)
+            else:
+                v_full_u = np.concatenate(
+                    [t.cpu().numpy()[:c] for t, c in dev_chunks], axis=0
+                ).astype(np.float32, copy=False)
+            pen_u: np.ndarray | None = None
+            if delta_chunks:
+                if len(delta_chunks) == 1:
+                    pen_u = delta_chunks[0][0].cpu().numpy()[: delta_chunks[0][1]].astype(np.float32, copy=False)
+                else:
+                    pen_u = np.concatenate(
+                        [t.cpu().numpy()[:c] for t, c in delta_chunks], axis=0
+                    ).astype(np.float32, copy=False)
+        finally:
+            if was_training:
+                target_m.train()
+
+        if not np.all(np.isfinite(v_full_u)):
+            raise RuntimeError("Non-finite base prediction in infer_all7_values_dedup")
+
+        v_out = v_full_u[inv_map]
+        if pen_u is not None:
+            if not np.all(np.isfinite(pen_u)):
+                raise RuntimeError("Non-finite delta_net penalty in infer_all7_values_dedup")
+            p10_u = pen_u[:, :, 0]
+            p5_u = pen_u[:, :, 1]
+            is_mid_low = (d_u8[low_idx] >= DAS_MID_THRESHOLD)[:, None]
+            pen = np.where(is_mid_low, p10_u[low_inv], p5_u[low_inv])
+            v_out[low_idx] = np.maximum(v_out[low_idx] - pen, np.float32(0.0))
+        return v_out, n_u
+
+    if das_u8 is not None:
+        d_u8 = _validate_das_u8(das_u8, n, "infer_all7_values_dedup.das_u8")
+        das_enc = das_encoding_for_global_dim(int(getattr(model, "global_dim", BASE_GLOBAL_DIM)))
+        d_key = np.clip(d_u8, 5, DAS_FULL_THRESHOLD).astype(np.uint8) if das_enc == "scalar1" else d_u8
+        n_u = int(
+            lib.tr_dedup_boards_das(
+                n,
+                r_c.ctypes.data_as(ctypes.POINTER(ctypes.c_uint16)),
+                l_c.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+                lv_c.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+                d_key.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
+                uniq_idx.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+                inv_map.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+            )
+        )
+        if n_u < 0:
+            raise RuntimeError(f"tr_dedup_boards_das failed (n={n})")
+        u_idx = uniq_idx[:n_u]
+        v_u = infer_all7_values(
+            model, fe, r_c[u_idx], l_c[u_idx], lv_c[u_idx], max_lines, device, max_batch, use_bf16,
+            rem_horizon=rem_horizon, stationary=stationary, das_u8=d_u8[u_idx],
+        )
+        return v_u[inv_map], n_u
+
+    n_u = int(
+        lib.tr_dedup_boards(
+            n,
+            r_c.ctypes.data_as(ctypes.POINTER(ctypes.c_uint16)),
+            l_c.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+            lv_c.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+            uniq_idx.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+            inv_map.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+        )
+    )
+    if n_u < 0:
+        raise RuntimeError(f"tr_dedup_boards failed (n={n})")
+    u_idx = uniq_idx[:n_u]
+    v_u = infer_all7_values(
+        model, fe, r_c[u_idx], l_c[u_idx], lv_c[u_idx], max_lines, device, max_batch, use_bf16,
+        rem_horizon=rem_horizon, stationary=stationary, das_u8=None,
+    )
+    return v_u[inv_map], n_u
 
 
 @torch.inference_mode()
@@ -1897,18 +2353,20 @@ def infer_values(
     if value_mode not in VALID_VALUE_MODES:
         raise ValueError(f"Unsupported value_mode={value_mode!r}")
     das_enc = das_encoding_for_global_dim(int(getattr(model, "global_dim", BASE_GLOBAL_DIM)))
-    use_das_globals = das_enc != "none"
-    if use_das_globals and das_u8 is None:
+    is_fact = bool(getattr(model, "is_factorized_das", False))
+    use_das_globals = (das_enc != "none") and (not is_fact)
+    accepts_das = (das_enc != "none") or is_fact
+    if accepts_das and das_u8 is None:
         raise ValueError(
             f"infer_values requires das_u8 for model with global_dim={getattr(model, 'global_dim', DAS_SCALAR_GLOBAL_DIM)}"
         )
-    if (not use_das_globals) and das_u8 is not None:
+    if (not accepts_das) and das_u8 is not None:
         raise ValueError(
             f"infer_values received das_u8 for non-DAS model (global_dim={getattr(model, 'global_dim', 6)})"
         )
     if use_bf16 and getattr(model, "fp16_trunk_mode", False):
         raise ValueError("Cannot combine use_bf16=True with fp16_trunk_mode")
-    if use_bf16 and getattr(model, "is_factorized_das", False):
+    if use_bf16 and is_fact:
         raise ValueError("FactorizedDasModel does not support use_bf16=True; pass use_bf16=False")
     n = int(rows_u16.shape[0])
     if das_u8 is not None and das_u8.shape != (n,):
@@ -1916,9 +2374,10 @@ def infer_values(
     if n == 0:
         return np.empty(0, dtype=np.float32)
 
-    was_training = model.training
+    target_m = model.base_model if is_fact else model
+    was_training = bool(target_m.training)
     if was_training:
-        model.eval()
+        target_m.eval()
     nes_prob_t = get_nes_transition_tensor(device) if value_mode == "next_piece" else None
     v_max_f = float(model.head.v_max)
     dev_chunks: list[tuple[torch.Tensor, int]] = []
@@ -1951,13 +2410,25 @@ def infer_values(
                 device,
                 rem_horizon=rem_horizon,
                 stationary=stationary,
-                das_u8=d_sub,
+                das_u8=d_sub if use_das_globals else None,
                 use_das_globals=use_das_globals,
-                das_encoding=das_enc,
+                das_encoding=das_enc if use_das_globals else "none",
             )
             p_t = torch.from_numpy(p_sub).to(device=device, dtype=torch.long)
 
-            if use_bf16 and device.type == "mps":
+            if is_fact:
+                assert d_sub is not None
+                d_sub_u8 = checked_int_array(d_sub, np.uint8, "infer_values.das_u8")
+                if d_sub_u8.size > 0 and int(d_sub_u8.max()) > DAS_MAX_CHARGE:
+                    raise ValueError(
+                        f"infer_values das_u8 max {int(d_sub_u8.max())} > DAS_MAX_CHARGE ({DAS_MAX_CHARGE})"
+                    )
+                low_idx_cpu = np.flatnonzero(d_sub_u8 < DAS_FULL_THRESHOLD)
+                d_t = torch.from_numpy(d_sub_u8).to(device=device, dtype=torch.int32)
+                all7 = model.forward_with_das(
+                    inp[0], inp[1], d_t, validate_bounds=False, low_idx_cpu=low_idx_cpu
+                )
+            elif use_bf16 and device.type == "mps":
                 with torch.autocast("mps", dtype=torch.bfloat16):
                     feat = model._encode_features(inp)
                 all7 = model.head(feat.float())
@@ -1980,7 +2451,7 @@ def infer_values(
             out = np.concatenate(host_parts, axis=0).astype(np.float32, copy=False)
     finally:
         if was_training:
-            model.train()
+            target_m.train()
 
     if not np.all(np.isfinite(out)):
         bad = int((~np.isfinite(out)).sum())
@@ -2116,6 +2587,23 @@ class SeamPayoutEvaluator:
                 f"Seam checkpoint base_lines={self.base_lines} != caller max_lines={caller_max_lines}"
             )
 
+    def is_compatible_input_speed(self, caller_input_speed: str) -> bool:
+        """Returns True if this seam's physics match `caller_input_speed`.
+
+        At Level 29+ (1G = 1 row/frame), any board with stack height >= 2 locks within 18 frames
+        with zero post-RT branching, making stationary Level-29+ `das_qt` seams physically
+        compatible with `das_qt_rt18` callers.
+        """
+        if caller_input_speed == self.input_speed:
+            return True
+        return (
+            self.stationary
+            and self.fixed_level
+            and self.start_level >= 29
+            and self.input_speed == "das_qt"
+            and caller_input_speed == "das_qt_rt18"
+        )
+
     def validate_caller_regime(
         self,
         caller_start_level: int,
@@ -2128,7 +2616,7 @@ class SeamPayoutEvaluator:
         caller_name: str = "caller",
     ) -> None:
         """Validates caller speed/DAS parity, finite horizon, and exact exit-level continuity."""
-        if caller_input_speed is not None and caller_input_speed != self.input_speed:
+        if caller_input_speed is not None and not self.is_compatible_input_speed(caller_input_speed):
             raise ValueError(
                 f"{caller_name} input_speed={caller_input_speed!r} != seam input_speed={self.input_speed!r}"
             )
@@ -2283,7 +2771,7 @@ def evaluate_l18_stack_probes(
     level_rep = np.full(n_b * NUM_PIECES, 18, dtype=np.int32)
     das_rep = (
         np.full(n_b * NUM_PIECES, DAS_MAX_CHARGE, dtype=np.uint8)
-        if model_uses_das_globals(model)
+        if model_accepts_das_input(model)
         else None
     )
     vals = infer_values(
@@ -2602,6 +3090,91 @@ class BandStratifiedReplayBuffer:
             return parts[0]
         n_fields = 6 if self.store_das else 5
         return tuple(np.concatenate([p[i] for p in parts], axis=0) for i in range(n_fields))  # type: ignore[return-value]
+
+
+class LowDasBoardBuffer:
+    """Rolling ring buffer storing real gameplay low-DAS (d < 15) boards for DeltaDasNet training."""
+
+    def __init__(self, capacity: int) -> None:
+        if capacity <= 0:
+            raise ValueError(f"Invalid LowDasBoardBuffer(capacity={capacity})")
+        self.capacity = int(capacity)
+        self.rows = np.empty((self.capacity, BOARD_ROWS), dtype=np.uint16)
+        self.lines = np.empty(self.capacity, dtype=np.int32)
+        self.level = np.empty(self.capacity, dtype=np.int32)
+        self.das = np.empty(self.capacity, dtype=np.uint8)
+        self.size = 0
+        self.cursor = 0
+        self.total_added = 0
+
+    def add_batch(
+        self,
+        rows: np.ndarray,
+        lines: np.ndarray,
+        level: np.ndarray,
+        das: np.ndarray,
+    ) -> int:
+        if rows.ndim != 2:
+            raise ValueError(f"LowDasBoardBuffer expected 2D rows, got shape {rows.shape}")
+        n = int(rows.shape[0])
+        if n == 0:
+            return 0
+        if rows.shape != (n, BOARD_ROWS) or lines.shape != (n,) or level.shape != (n,):
+            raise ValueError("LowDasBoardBuffer add_batch shape mismatch")
+        if not (
+            np.issubdtype(rows.dtype, np.integer)
+            and np.issubdtype(lines.dtype, np.integer)
+            and np.issubdtype(level.dtype, np.integer)
+        ):
+            raise ValueError("LowDasBoardBuffer rows/lines/level must have integer dtypes")
+        das_arr = checked_int_array(das, np.uint8, "low_das_buf.das")
+        if das_arr.shape != (n,) or int(das_arr.max()) > DAS_MAX_CHARGE:
+            raise ValueError("LowDasBoardBuffer 'das' shape/value out of range")
+        low_idx = np.flatnonzero(das_arr < DAS_FULL_THRESHOLD)
+        if low_idx.size == 0:
+            return 0
+        r_lo, l_lo, lv_lo, d_lo = rows[low_idx], lines[low_idx], level[low_idx], das_arr[low_idx]
+        m_all = int(r_lo.shape[0])
+        sl = slice(-self.capacity, None) if m_all > self.capacity else slice(None)
+        m = min(m_all, self.capacity)
+        first = min(m, self.capacity - self.cursor)
+        rem = m - first
+        for dst, src in (
+            (self.rows, r_lo[sl]),
+            (self.lines, l_lo[sl]),
+            (self.level, lv_lo[sl]),
+            (self.das, d_lo[sl]),
+        ):
+            dst[self.cursor : self.cursor + first] = src[:first]
+            if rem > 0:
+                dst[:rem] = src[first:]
+        self.cursor = (self.cursor + m) % self.capacity
+        self.size = min(self.capacity, self.size + m)
+        self.total_added += m_all
+        return m
+
+    def save_npz(self, path: Path) -> None:
+        """Atomically writes captured low-DAS boards (`b_rows, b_lines, b_level, b_das`).
+
+        Note: rows originate from chosen moves during self-play and may include terminal or
+        cap-crossing boards without storing those flags; downstream DeltaDasNet trainers
+        should filter appropriately if excluding terminal boards.
+        """
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_name(f".{path.name}.tmp.{os.getpid()}.npz")
+        n = self.size
+        try:
+            np.savez(
+                tmp,
+                b_rows=self.rows[:n],
+                b_lines=self.lines[:n],
+                b_level=self.level[:n],
+                b_das=self.das[:n],
+            )
+            os.replace(tmp, path)
+        except BaseException:
+            tmp.unlink(missing_ok=True)
+            raise
 
 
 class DeadLeafReplayBuffer:
@@ -3013,11 +3586,11 @@ def compute_candidate_q_values(
     stationary: bool = False,
 ) -> tuple[np.ndarray, int]:
     """Computes Q = reward/score_unit + clamped V_cont (plus seam payout on cap-crossing moves)."""
-    model_use_das = model_uses_das_globals(model)
-    if env.use_das != model_use_das:
+    accepts_das = model_accepts_das_input(model)
+    if env.use_das != accepts_das:
         raise ValueError(
             f"compute_candidate_q_values mismatch: env.use_das={env.use_das} "
-            f"vs model.global_dim={getattr(model, 'global_dim', 6)}"
+            f"vs {describe_model_das_mode(model)}"
         )
     term_slice = env.terminal[:total]
     hit_cap_slice = env.hit_line_cap[:total]
@@ -3188,6 +3761,101 @@ def _pack_triggered_siblings(
     return out
 
 
+class DeadLeafChunkCollector:
+    """Collects exact non-cap dead leaves (`term == 1, hit_cap == 0`) across expansion chunks with fair water-filling."""
+
+    def __init__(self, max_collect: int, *, store_das: bool) -> None:
+        if max_collect < 0:
+            raise ValueError(f"max_collect must be >= 0, got {max_collect}")
+        self.max_collect = int(max_collect)
+        self.store_das = bool(store_das)
+        self._r_parts: list[np.ndarray] = []
+        self._l_parts: list[np.ndarray] = []
+        self._lv_parts: list[np.ndarray] = []
+        self._d_parts: list[np.ndarray] = []
+        self.total_collected = 0
+
+    def add_chunk(
+        self,
+        rows: np.ndarray,
+        lines: np.ndarray,
+        level: np.ndarray,
+        term: np.ndarray,
+        hit_cap: np.ndarray,
+        das: np.ndarray | None = None,
+    ) -> None:
+        if self.max_collect <= 0 or rows.shape[0] == 0:
+            return
+        if self.store_das and das is None:
+            raise ValueError("DeadLeafChunkCollector(store_das=True) requires das array")
+        dead_idx = np.flatnonzero((term == 1) & (hit_cap == 0))
+        if dead_idx.size == 0:
+            return
+        # Cap each chunk at max_collect so peak RAM stays bounded while keeping all chunks represented.
+        if dead_idx.size > self.max_collect:
+            stride_idx = np.linspace(0, dead_idx.size - 1, num=self.max_collect, dtype=np.int64)
+            dead_idx = dead_idx[stride_idx]
+        # Fancy indexing returns fresh contiguous copies, avoiding workspace aliasing.
+        self._r_parts.append(rows[dead_idx])
+        self._l_parts.append(lines[dead_idx])
+        self._lv_parts.append(level[dead_idx])
+        if self.store_das and das is not None:
+            self._d_parts.append(das[dead_idx])
+        self.total_collected += int(dead_idx.size)
+
+    def finalize(self, dead_out: dict[str, np.ndarray]) -> None:
+        dead_out.clear()
+        if self.total_collected <= 0:
+            return
+        r_parts, l_parts, lv_parts, d_parts = self._r_parts, self._l_parts, self._lv_parts, self._d_parts
+        if self.total_collected > self.max_collect:
+            n_parts = len(r_parts)
+            part_sizes = [int(p.shape[0]) for p in r_parts]
+            quotas = [0] * n_parts
+            rem_budget = self.max_collect
+            while rem_budget > 0:
+                active_idx = [pi for pi in range(n_parts) if quotas[pi] < part_sizes[pi]]
+                if not active_idx:
+                    break
+                share = max(1, rem_budget // len(active_idx))
+                progressed = 0
+                for pi in active_idx:
+                    if rem_budget <= 0:
+                        break
+                    take = min(share, part_sizes[pi] - quotas[pi], rem_budget)
+                    quotas[pi] += take
+                    rem_budget -= take
+                    progressed += take
+                if progressed == 0:
+                    break
+            sel_r: list[np.ndarray] = []
+            sel_l: list[np.ndarray] = []
+            sel_lv: list[np.ndarray] = []
+            sel_d: list[np.ndarray] = []
+            for pi, qn in enumerate(quotas):
+                if qn <= 0:
+                    continue
+                if qn < part_sizes[pi]:
+                    sidx = np.linspace(0, part_sizes[pi] - 1, num=qn, dtype=np.int64)
+                    sel_r.append(r_parts[pi][sidx])
+                    sel_l.append(l_parts[pi][sidx])
+                    sel_lv.append(lv_parts[pi][sidx])
+                    if self.store_das:
+                        sel_d.append(d_parts[pi][sidx])
+                else:
+                    sel_r.append(r_parts[pi])
+                    sel_l.append(l_parts[pi])
+                    sel_lv.append(lv_parts[pi])
+                    if self.store_das:
+                        sel_d.append(d_parts[pi])
+            r_parts, l_parts, lv_parts, d_parts = sel_r, sel_l, sel_lv, sel_d
+        dead_out["rows"] = np.concatenate(r_parts, axis=0)
+        dead_out["lines"] = np.concatenate(l_parts, axis=0)
+        dead_out["level"] = np.concatenate(lv_parts, axis=0)
+        if self.store_das:
+            dead_out["das"] = np.concatenate(d_parts, axis=0)
+
+
 def compute_search_q_values(
     env: CppBatchEnv,
     total: int,
@@ -3297,12 +3965,11 @@ def compute_search_q_values(
     v7_all: np.ndarray | None = (
         np.zeros((total, NUM_PIECES), dtype=np.float32) if collect_sib_v7 else None
     )
-    dead_r_parts: list[np.ndarray] = []
-    dead_l_parts: list[np.ndarray] = []
-    dead_lv_parts: list[np.ndarray] = []
-    dead_d_parts: list[np.ndarray] = []
-    dead_collected = 0
-    want_dead = dead_out is not None and dead_max_collect > 0
+    dead_collector = (
+        DeadLeafChunkCollector(dead_max_collect, store_das=env.use_das)
+        if (dead_out is not None and dead_max_collect > 0)
+        else None
+    )
 
     if n_pairs > 0:
         pair_g_arr = np.asarray(pair_g_list, dtype=np.int32)
@@ -3341,21 +4008,8 @@ def compute_search_q_values(
                 ) = env.expand_2ply(cg, cc)
                 das2 = None
             if total2 > 0:
-                if want_dead:
-                    dead2 = np.flatnonzero((term2 == 1) & (hit_cap2 == 0))
-                    if dead2.size > 0:
-                        # Cap each chunk at dead_max_collect so peak RAM stays bounded while keeping
-                        # all chunks represented (avoiding greedy/low-temp slot bias from early-stop).
-                        if dead2.size > dead_max_collect:
-                            stride_idx = np.linspace(0, dead2.size - 1, num=dead_max_collect, dtype=np.int64)
-                            dead2 = dead2[stride_idx]
-                        # Fancy indexing with integer array `dead2` already returns fresh contiguous copies.
-                        dead_r_parts.append(rows2[dead2])
-                        dead_l_parts.append(lines2[dead2])
-                        dead_lv_parts.append(level2[dead2])
-                        if das2 is not None:
-                            dead_d_parts.append(das2[dead2])
-                        dead_collected += int(dead2.size)
+                if dead_collector is not None:
+                    dead_collector.add_chunk(rows2, lines2, level2, term2, hit_cap2, das=das2)
                 non_term2 = np.flatnonzero(term2 == 0)
                 v_cont2 = np.zeros(total2, dtype=np.float32)
                 if non_term2.size == total2:
@@ -3400,55 +4054,8 @@ def compute_search_q_values(
                 q2_exp = env.reduce_2ply(prev_p, r1_teq, slot_off, q2_leaf)
             q_out[cgidx] = q2_exp
 
-    if dead_out is not None and dead_collected > 0:
-        # Water-fill dead_max_collect evenly across chunks that produced dead leaves so
-        # high-temperature exploration slots are not drowned out by low-temp/greedy slots.
-        n_parts = len(dead_r_parts)
-        if dead_collected > dead_max_collect:
-            part_sizes = [int(p.shape[0]) for p in dead_r_parts]
-            quotas = [0] * n_parts
-            rem_budget = dead_max_collect
-            while rem_budget > 0:
-                active_idx = [pi for pi in range(n_parts) if quotas[pi] < part_sizes[pi]]
-                if not active_idx:
-                    break
-                share = max(1, rem_budget // len(active_idx))
-                progressed = 0
-                for pi in active_idx:
-                    if rem_budget <= 0:
-                        break
-                    take = min(share, part_sizes[pi] - quotas[pi], rem_budget)
-                    quotas[pi] += take
-                    rem_budget -= take
-                    progressed += take
-                if progressed == 0:
-                    break
-            sel_r: list[np.ndarray] = []
-            sel_l: list[np.ndarray] = []
-            sel_lv: list[np.ndarray] = []
-            sel_d: list[np.ndarray] = []
-            for pi, qn in enumerate(quotas):
-                if qn <= 0:
-                    continue
-                if qn < part_sizes[pi]:
-                    sidx = np.linspace(0, part_sizes[pi] - 1, num=qn, dtype=np.int64)
-                    sel_r.append(dead_r_parts[pi][sidx])
-                    sel_l.append(dead_l_parts[pi][sidx])
-                    sel_lv.append(dead_lv_parts[pi][sidx])
-                    if env.use_das:
-                        sel_d.append(dead_d_parts[pi][sidx])
-                else:
-                    sel_r.append(dead_r_parts[pi])
-                    sel_l.append(dead_l_parts[pi])
-                    sel_lv.append(dead_lv_parts[pi])
-                    if env.use_das:
-                        sel_d.append(dead_d_parts[pi])
-            dead_r_parts, dead_l_parts, dead_lv_parts, dead_d_parts = sel_r, sel_l, sel_lv, sel_d
-        dead_out["rows"] = np.concatenate(dead_r_parts, axis=0)
-        dead_out["lines"] = np.concatenate(dead_l_parts, axis=0)
-        dead_out["level"] = np.concatenate(dead_lv_parts, axis=0)
-        if env.use_das:
-            dead_out["das"] = np.concatenate(dead_d_parts, axis=0)
+    if dead_collector is not None and dead_out is not None:
+        dead_collector.finalize(dead_out)
 
     if sib_out is not None and triggered_games:
         sib_out.clear()
@@ -3512,8 +4119,10 @@ def compute_rt18_plan_q_values(
     hit_cap = env.hit_line_cap[:total_cands]
     v_all7 = np.zeros((total_cands, NUM_PIECES), dtype=np.float32)
     nt_idx = np.flatnonzero(term == 0)
+    n_eval_uniq = 0
     if nt_idx.size > 0:
-        v_all7[nt_idx] = infer_all7_values(
+        v_nt, n_eval_uniq = infer_all7_values_dedup(
+            env.lib,
             model,
             fe,
             env.rows[nt_idx],
@@ -3526,9 +4135,11 @@ def compute_rt18_plan_q_values(
             rem_horizon=rem_horizon,
             stationary=stationary,
             das_u8=env.das[nt_idx],
+            dedup=True,
         )
+        v_all7[nt_idx] = np.maximum(v_nt, np.float32(0.0))
     if seam_eval is not None:
-        if seam_eval.input_speed != env.input_speed or seam_eval.use_das_globals != env.use_das:
+        if not seam_eval.is_compatible_input_speed(env.input_speed) or seam_eval.use_das_globals != env.use_das:
             raise ValueError(
                 f"compute_rt18_plan_q_values seam mismatch: env=({env.input_speed}, das={env.use_das}) "
                 f"vs seam=({seam_eval.input_speed}, das={seam_eval.use_das_globals})"
@@ -3545,7 +4156,7 @@ def compute_rt18_plan_q_values(
             )
             v_all7[cap_idx, :] = seam_vals[:, None]
     total_plans = env.score_rt_plans(v_all7, score_unit, use_train_reward=use_train_reward)
-    return total_plans, int(nt_idx.size)
+    return total_plans, int(n_eval_uniq)
 
 
 def run_greedy_eval(
@@ -3583,9 +4194,9 @@ def run_greedy_eval(
         raise ValueError("run_greedy_eval with input_speed='das_qt_rt18' requires value_mode='next_piece'")
     if is_rt18 and search_mode != "1ply":
         raise ValueError("run_greedy_eval with input_speed='das_qt_rt18' requires search_mode='1ply'")
-    if model_uses_das_globals(model) != use_das:
+    if model_accepts_das_input(model) != use_das:
         raise ValueError(
-            f"run_greedy_eval mismatch: input_speed={input_speed!r} vs model.global_dim={getattr(model, 'global_dim', BASE_GLOBAL_DIM)}"
+            f"run_greedy_eval mismatch: input_speed={input_speed!r} vs {describe_model_das_mode(model)}"
         )
     if seam_eval is not None:
         if stationary:
@@ -3926,13 +4537,25 @@ def _forward_train_logits(
 
 
 def compute_retrace_ce_loss(
-    logits: torch.Tensor, head: HlGaussNnbHead, piece_t: torch.Tensor, target_t: torch.Tensor
+    logits: torch.Tensor,
+    head: HlGaussNnbHead,
+    piece_t: torch.Tensor,
+    target_t: torch.Tensor,
+    *,
+    sample_mask: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """Computes HL-Gauss cross-entropy loss on the active piece head per sample."""
+    """Computes HL-Gauss cross-entropy loss on the active piece head per sample.
+
+    When `sample_mask` (shape `(B,)`, 1=include, 0=exclude) is supplied, computes the masked mean
+    over included samples and returns 0.0 when all entries are masked out.
+    """
     idx_p = piece_t.view(-1, 1, 1).expand(-1, 1, logits.shape[-1])
     sel_logits = logits.gather(1, idx_p).squeeze(1)
     target_probs = head.target_probs(target_t)
-    return -(target_probs * F.log_softmax(sel_logits, dim=-1)).sum(dim=-1).mean()
+    ce = -(target_probs * F.log_softmax(sel_logits, dim=-1)).sum(dim=-1)
+    if sample_mask is not None:
+        return (ce * sample_mask).sum() / sample_mask.sum().clamp(min=1.0)
+    return ce.mean()
 
 
 def compute_v2diff_loss(
@@ -4101,9 +4724,13 @@ def train_step_v2diff(
     extra_losses_out: dict[str, float] | None = None,
     rem_horizon: int | None = None,
     stationary: bool = False,
+    mask_low_das: bool = False,
 ) -> tuple[float, float, float, float]:
     """Single-forward optimizer step: Retrace CE + optional V2_diff / sib v7 / piece_diff / anchor / dead leaves.
 
+    When mask_low_das=True (strictly for DAS-free global_dim=6 base models in das_qt regimes),
+    buffers carry exact integer `das`, `glob6` is fed without DAS inputs, and every loss term
+    supervises strictly `das >= DAS_FULL_THRESHOLD` (15) boards so no low-DAS penalty leaks into V_full.
     Returns (total_loss, retrace_loss, diff_loss, anchor_loss). When extra_losses_out is provided,
     populates keys 'sib_v7', 'sib_pdiff', and 'dead'.
     """
@@ -4134,8 +4761,14 @@ def train_step_v2diff(
 
     das_enc = das_encoding_for_global_dim(int(getattr(model, "global_dim", BASE_GLOBAL_DIM)))
     use_das = das_enc != "none"
+    if mask_low_das and use_das:
+        raise ValueError(
+            f"mask_low_das=True requires a DAS-free base model (global_dim={BASE_GLOBAL_DIM}), "
+            f"got global_dim={getattr(model, 'global_dim', None)} ({das_enc!r})"
+        )
+    need_das_arrays = use_das or mask_low_das
     ret_rows, ret_piece, ret_lines, ret_level, ret_target, ret_das = _unpack_replay_batch(
-        retrace_batch, use_das, "train_step_v2diff"
+        retrace_batch, need_das_arrays, "train_step_v2diff"
     )
     use_diff = sib_batch is not None and diff_weight > 0.0
     use_sib_v7 = sib_batch is not None and sib_v7_weight > 0.0
@@ -4163,9 +4796,9 @@ def train_step_v2diff(
         rows_parts.append(sib_batch["rows"].reshape(n_dk, BOARD_ROWS))
         lines_parts.append(sib_batch["lines"].reshape(n_dk))
         level_parts.append(sib_batch["level"].reshape(n_dk))
+        if need_das_arrays and "das" not in sib_batch:
+            raise ValueError("train_step_v2diff requires 'das' in sib_batch for DAS/mask_low_das mode")
         if use_das:
-            if "das" not in sib_batch:
-                raise ValueError("train_step_v2diff requires 'das' in sib_batch for DAS model")
             das_parts.append(sib_batch["das"].reshape(n_dk))
 
     n_anc = 0
@@ -4175,9 +4808,9 @@ def train_step_v2diff(
         rows_parts.append(anchor_batch["rows"])
         lines_parts.append(anchor_batch["lines"])
         level_parts.append(anchor_batch["level"])
+        if need_das_arrays and "das" not in anchor_batch:
+            raise ValueError("train_step_v2diff requires 'das' in anchor_batch for DAS/mask_low_das mode")
         if use_das:
-            if "das" not in anchor_batch:
-                raise ValueError("train_step_v2diff requires 'das' in anchor_batch for DAS model")
             das_parts.append(anchor_batch["das"])
 
     if use_dead:
@@ -4188,9 +4821,9 @@ def train_step_v2diff(
         rows_parts.append(dead_batch["rows"])
         lines_parts.append(dead_batch["lines"])
         level_parts.append(dead_batch["level"])
+        if need_das_arrays and "das" not in dead_batch:
+            raise ValueError("train_step_v2diff requires 'das' in dead_batch for DAS/mask_low_das mode")
         if use_das:
-            if "das" not in dead_batch:
-                raise ValueError("train_step_v2diff requires 'das' in dead_batch for DAS model")
             das_parts.append(dead_batch["das"])
 
     in_rows = rows_parts[0] if len(rows_parts) == 1 else np.concatenate(rows_parts, axis=0)
@@ -4210,7 +4843,14 @@ def train_step_v2diff(
     optimizer.zero_grad(set_to_none=True)
     logits = _forward_train_logits(model, inp, device, use_bf16)
 
-    loss_ret = compute_retrace_ce_loss(logits[:ret_bs], model.head, p_ret, t_ret)
+    ret_mask_t: torch.Tensor | None = None
+    any_active_supervision = True
+    if mask_low_das:
+        assert ret_das is not None
+        ret_full_np = _full_das_mask_np(ret_das, (ret_bs,), "train_step_v2diff.ret_das")
+        ret_mask_t = torch.from_numpy(ret_full_np).to(device=device)
+        any_active_supervision = bool(np.any(ret_full_np > 0.5))
+    loss_ret = compute_retrace_ce_loss(logits[:ret_bs], model.head, p_ret, t_ret, sample_mask=ret_mask_t)
     loss = float(ret_weight) * loss_ret
 
     loss_diff_t = torch.zeros((), device=device)
@@ -4230,7 +4870,33 @@ def train_step_v2diff(
         valid_m = torch.from_numpy(sib_batch["valid_mask"]).to(device=device, dtype=torch.float32)
         term_t = torch.from_numpy(sib_batch["term"]).to(device=device, dtype=torch.float32)
         best_j_t = torch.from_numpy(sib_batch["best_j"]).to(device=device, dtype=torch.long)
-        has_pair_t = (valid_m.sum(dim=1) >= 2.0).to(dtype=torch.float32)
+        if mask_low_das:
+            diff_valid_m, has_pair_t = apply_sibling_full_das_mask(
+                sib_batch["das"], valid_m, best_j_t, device, name="train_step_v2diff.sib_das"
+            )
+            if not any_active_supervision:
+                sib_full_np = _full_das_mask_np(sib_batch["das"], (dec_bs, k_pad), "train_step_v2diff.sib_das") > 0.5
+                valid_full_np = (np.asarray(sib_batch["valid_mask"]) > 0.5) & sib_full_np
+                bj_np = np.asarray(sib_batch["best_j"], dtype=np.int64)
+                bj_full_np = sib_full_np[np.arange(dec_bs), bj_np]
+                if use_sib_v7:
+                    v7_m_np = (np.asarray(sib_batch["v7_mask"]) > 0.5) & valid_full_np
+                    any_active_supervision = any_active_supervision or bool(np.any(v7_m_np))
+                if use_diff:
+                    any_active_supervision = any_active_supervision or bool(
+                        np.any((valid_full_np.sum(axis=1) >= 2) & bj_full_np)
+                    )
+                if use_sib_pdiff:
+                    v7_m_np = (np.asarray(sib_batch["v7_mask"]) > 0.5) & valid_full_np
+                    non_term_np = np.asarray(sib_batch["term"]) == 0
+                    pdiff_ok_np = v7_m_np & non_term_np
+                    bj_pdiff_np = pdiff_ok_np[np.arange(dec_bs), bj_np]
+                    any_active_supervision = any_active_supervision or bool(
+                        np.any((pdiff_ok_np.sum(axis=1) >= 2) & bj_pdiff_np)
+                    )
+        else:
+            diff_valid_m = valid_m
+            has_pair_t = (valid_m.sum(dim=1) >= 2.0).to(dtype=torch.float32)
 
         if use_diff:
             assert sib_probs is not None and exp_v7 is not None
@@ -4244,7 +4910,7 @@ def train_step_v2diff(
                 torch.from_numpy(sib_batch["seam_payout"]).to(device=device, dtype=torch.float32),
                 torch.from_numpy(sib_batch["dead_tie"]).to(device=device, dtype=torch.float32),
                 torch.from_numpy(sib_batch["q2"]).to(device=device, dtype=torch.float32),
-                valid_m,
+                diff_valid_m,
                 best_j_t,
                 diff_delta,
                 has_pair_t=has_pair_t,
@@ -4254,7 +4920,7 @@ def train_step_v2diff(
 
         if use_sib_v7 or use_sib_pdiff:
             v7_t = torch.from_numpy(sib_batch["v7"]).to(device=device, dtype=torch.float32)
-            v7_m_t = torch.from_numpy(sib_batch["v7_mask"]).to(device=device, dtype=torch.float32) * valid_m
+            v7_m_t = torch.from_numpy(sib_batch["v7_mask"]).to(device=device, dtype=torch.float32) * diff_valid_m
             if use_sib_v7:
                 assert log_p_dk is not None
                 v7_m_h7 = v7_m_t.reshape(n_dk, 1).expand(-1, NUM_PIECES)
@@ -4272,7 +4938,7 @@ def train_step_v2diff(
                     v7_t,
                     v7_m_t,
                     term_t,
-                    valid_m,
+                    diff_valid_m,
                     best_j_t,
                     diff_delta,
                     has_pair_t=has_pair_t,
@@ -4282,11 +4948,16 @@ def train_step_v2diff(
     loss_anc_t = torch.zeros((), device=device)
     if use_anchor:
         assert anchor_batch is not None
+        anc_mask_np = anchor_batch["mask"].astype(np.float32, copy=False)
+        if mask_low_das:
+            anc_full_np = _full_das_mask_np(anchor_batch["das"], (n_anc,), "train_step_v2diff.anc_das")
+            anc_mask_np = anc_mask_np * anc_full_np[:, None]
+            any_active_supervision = any_active_supervision or bool(np.any(anc_mask_np > 0.5))
         loss_anc_t = compute_masked_anchor_ce_loss(
             logits[ret_bs + n_dk : ret_bs + n_dk + n_anc],
             model.head,
             torch.from_numpy(anchor_batch["v7"]).to(device=device, dtype=torch.float32),
-            torch.from_numpy(anchor_batch["mask"]).to(device=device, dtype=torch.float32),
+            torch.from_numpy(anc_mask_np).to(device=device, dtype=torch.float32),
         )
         loss = loss + float(anchor_weight) * loss_anc_t
 
@@ -4294,26 +4965,37 @@ def train_step_v2diff(
     if use_dead:
         assert dead_batch is not None
         logits_dead = logits[ret_bs + n_dk + n_anc :]
-        if logits_dead.shape[0] == 0:
+        dead_n = int(logits_dead.shape[0])
+        if dead_n == 0:
             loss_dead_t = torch.zeros((), device=device)
-        elif bool(np.all(dead_batch["v7"] == 0.0)) and bool(np.all(dead_batch["mask"] == 1.0)):
-            log_p_dead = F.log_softmax(logits_dead, dim=-1)
-            tp_zero = model.head.target_probs(torch.zeros((1,), device=device, dtype=torch.float32)).view(1, 1, -1)
-            loss_dead_t = -(tp_zero * log_p_dead).sum(dim=-1).mean()
         else:
-            loss_dead_t = compute_masked_anchor_ce_loss(
-                logits_dead,
-                model.head,
-                torch.from_numpy(dead_batch["v7"]).to(device=device, dtype=torch.float32),
-                torch.from_numpy(dead_batch["mask"]).to(device=device, dtype=torch.float32),
-            )
+            dead_mask_np = dead_batch["mask"].astype(np.float32, copy=False)
+            if mask_low_das:
+                dead_full_np = _full_das_mask_np(dead_batch["das"], (dead_n,), "train_step_v2diff.dead_das")
+                dead_all_full = bool(np.all(dead_full_np > 0.5))
+                dead_mask_np = dead_mask_np * dead_full_np[:, None]
+                any_active_supervision = any_active_supervision or bool(np.any(dead_mask_np > 0.5))
+            else:
+                dead_all_full = True
+            if dead_all_full and bool(np.all(dead_batch["v7"] == 0.0)) and bool(np.all(dead_batch["mask"] == 1.0)):
+                log_p_dead = F.log_softmax(logits_dead, dim=-1)
+                tp_zero = model.head.target_probs(torch.zeros((1,), device=device, dtype=torch.float32)).view(1, 1, -1)
+                loss_dead_t = -(tp_zero * log_p_dead).sum(dim=-1).mean()
+            else:
+                loss_dead_t = compute_masked_anchor_ce_loss(
+                    logits_dead,
+                    model.head,
+                    torch.from_numpy(dead_batch["v7"]).to(device=device, dtype=torch.float32),
+                    torch.from_numpy(dead_mask_np).to(device=device, dtype=torch.float32),
+                )
         loss = loss + float(dead_weight) * loss_dead_t
 
-    loss.backward()
-    trainable = [p for p in model.parameters() if p.requires_grad]
-    if grad_clip > 0.0 and trainable:
-        torch.nn.utils.clip_grad_norm_(trainable, grad_clip)
-    optimizer.step()
+    if any_active_supervision:
+        loss.backward()
+        trainable = [p for p in model.parameters() if p.requires_grad]
+        if grad_clip > 0.0 and trainable:
+            torch.nn.utils.clip_grad_norm_(trainable, grad_clip)
+        optimizer.step()
 
     loss_val, ret_val, diff_val, anc_val, sv7_val, spd_val, dead_val = [
         float(x)
@@ -4476,31 +5158,31 @@ class PendingEpisodeQueue:
             raise ValueError(f"Unsupported value_mode={value_mode!r}")
         if not self.meta:
             return 0
-        use_das = model_uses_das_globals(ema_model)
-        if replay.store_das != use_das:
+        accepts_das = model_accepts_das_input(ema_model)
+        if replay.store_das != accepts_das:
             raise ValueError(
                 f"PendingEpisodeQueue.flush_to_replay mismatch: replay.store_das={replay.store_das} "
-                f"vs ema_model.global_dim={getattr(ema_model, 'global_dim', 6)}"
+                f"vs {describe_model_das_mode(ema_model)}"
             )
         has_das = len(self.das) == len(self.meta)
-        if has_das != use_das:
+        if has_das != accepts_das:
             raise ValueError(
-                f"PendingEpisodeQueue.flush_to_replay mismatch: queue has_das={has_das} vs use_das={use_das}"
+                f"PendingEpisodeQueue.flush_to_replay mismatch: queue has_das={has_das} vs accepts_das={accepts_das}"
             )
         cat_rows = np.concatenate(self.rows, axis=0)
         cat_piece = np.concatenate(self.piece, axis=0)
         cat_lines = np.concatenate(self.lines, axis=0)
         cat_level = np.concatenate(self.level, axis=0)
         cat_term = np.concatenate(self.terminal, axis=0)
-        cat_das = np.concatenate(self.das, axis=0) if use_das else None
+        cat_das = np.concatenate(self.das, axis=0) if accepts_das else None
         valid_ema = cat_term == 0
         v_max_f = float(ema_model.head.v_max)
 
         seam_payouts = np.zeros(len(self.meta), dtype=np.float32)
         if seam_eval is not None:
-            if seam_eval.use_das_globals != use_das:
+            if seam_eval.use_das_globals != accepts_das:
                 raise ValueError(
-                    f"PendingEpisodeQueue.flush_to_replay seam DAS mismatch: use_das={use_das} "
+                    f"PendingEpisodeQueue.flush_to_replay seam DAS mismatch: accepts_das={accepts_das} "
                     f"vs seam_eval.use_das_globals={seam_eval.use_das_globals}"
                 )
             cap_ep_indices: list[int] = []
@@ -4714,7 +5396,7 @@ class PendingEpisodeQueue:
                 np.concatenate(add_lines, axis=0),
                 np.concatenate(add_level, axis=0),
                 t_add,
-                das=np.concatenate(add_das, axis=0) if use_das else None,
+                das=np.concatenate(add_das, axis=0) if accepts_das else None,
                 is_burst=np.concatenate(add_burst, axis=0) if want_burst else None,
                 is_reach=np.concatenate(add_reach, axis=0) if want_reach else None,
             )
@@ -4725,7 +5407,7 @@ class PendingEpisodeQueue:
                 np.concatenate(add_lines, axis=0),
                 np.concatenate(add_level, axis=0),
                 t_add,
-                das=np.concatenate(add_das, axis=0) if use_das else None,
+                das=np.concatenate(add_das, axis=0) if accepts_das else None,
             )
         return int(t_add.shape[0])
 

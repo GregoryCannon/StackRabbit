@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import copy
 import sys
 import tempfile
 from pathlib import Path
@@ -345,10 +346,201 @@ def test_piece_diff_weight_smoke() -> None:
         assert np.isfinite(summary["history"][-1]["loss_pdiff"])
 
 
+def test_offline_mc_head_calibration_and_guards() -> None:
+    """Verifies --mc-weight/--v7-weight/--reset-value-head/--freeze-trunk guards, 3-slice layout, trunk freeze, and MC climb."""
+    d_req = [
+        "--run-name", "ut_mc", "--harvest-path", "dummy.npz",
+        "--model-size", "s", "--start-level", "19", "--max-lines", "100", "--num-bins", "160",
+    ]
+    for bad_cli in (
+        d_req + ["--fixed-level", "--v7-weight", "-0.1"],
+        d_req + ["--fixed-level", "--v7-weight", "nan"],
+        d_req + ["--fixed-level", "--mc-weight", "-0.1", "--mc-batch", "8"],
+        d_req + ["--fixed-level", "--mc-weight", "nan", "--mc-batch", "8"],
+        d_req + ["--fixed-level", "--v7-weight", "0.0", "--mc-weight", "0.0", "--diff-weight", "1.0"],
+        d_req + ["--fixed-level", "--v7-weight", "0.0", "--mc-weight", "1.0", "--mc-batch", "8", "--diff-weight", "0.0"],
+        d_req + ["--fixed-level", "--mc-weight", "1.0", "--mc-batch", "0"],
+        d_req + ["--fixed-level", "--mc-weight", "0.0", "--mc-batch", "8"],
+        d_req + ["--fixed-level", "--mc-weight", "1.0", "--mc-batch", "512", "--batch-size", "512"],
+        d_req + ["--fixed-level", "--mc-weight", "1.0", "--mc-batch", "509", "--batch-size", "512"],
+        d_req + ["--fixed-level", "--mc-weight", "1.0", "--mc-batch", "20", "--batch-size", "30", "--k-pad", "3", "--diff-weight", "1.0"],
+        d_req + ["--fixed-level", "--v7-weight", "0.0", "--mc-weight", "1.0", "--mc-batch", "8", "--diff-weight", "1.0", "--piece-diff-weight", "0.5"],
+        d_req + ["--fixed-level", "--reset-value-head"],
+        d_req + ["--fixed-level", "--freeze-trunk"],
+    ):
+        bad_a = d2.build_arg_parser().parse_args(bad_cli)
+        try:
+            d2.validate_distill_args(bad_a)
+            raise AssertionError(f"Expected ValueError for {bad_cli}")
+        except ValueError:
+            pass
+
+    device = torch.device("cpu")
+    with tempfile.TemporaryDirectory() as td:
+        td_p = Path(td)
+        # Build init checkpoint with non-zero trunk & head weights; also verify reset_value_head zeroes all 4 tensors
+        init_m = tp.build_tabula_rasa_model(
+            "s", 100, 160, start_level=19, fixed_level=True, value_mode="next_piece",
+            use_das_globals=False, das_encoding="none",
+        )
+        with torch.no_grad():
+            init_m.head.base_logits.weight.fill_(0.05)
+            init_m.head.base_logits.bias.fill_(0.25)
+        init_sd = {k: v.clone() for k, v in init_m.state_dict().items()}
+        reset_chk = copy.deepcopy(init_m)
+        d2.reset_value_head(reset_chk)
+        for t in (
+            reset_chk.head.base_logits.weight,
+            reset_chk.head.base_logits.bias,
+            reset_chk.head.delta_logits.weight,
+            reset_chk.head.delta_logits.bias,
+        ):
+            assert float(t.abs().max().item()) == 0.0
+        init_ck = {
+            "model_size": "s", "max_lines": 100, "num_bins": 160, "start_level": 19,
+            "fixed_level": True, "base_lines": 0, "value_mode": "next_piece",
+            "input_speed": "das_qt_rt18", "use_das_globals": False, "das_encoding": "none",
+            "global_dim": 6, "stationary": False, "target_well": 9,
+            "v_min": float(init_m.head.v_min), "v_max": float(init_m.head.v_max),
+            "ema_state_dict": init_sd,
+        }
+        init_p = td_p / "init.pt"
+        torch.save(init_ck, init_p)
+
+        # Synthetic 4-game harvest with MC target = 16.0 Teq (vs neutral ~10.9 & v7 = 5.0) + mixed DAS
+        # Include a poisoned low-DAS MC row (b_das=5, target=0.1) to prove full-DAS filtering excludes it!
+        rng = np.random.default_rng(19)
+        d_offsets = [0]
+        b_rows, b_lines, b_level, b_das, b_v7, b_gid, b_cl, b_ch, b_mcv, b_mcp, b_mct = ([] for _ in range(11))
+        d_imm, d_term, d_hit, d_sp, d_q2, d_q1, d_gid, d_cl, d_pp, d_dis = ([] for _ in range(10))
+        for g in range(4):
+            cl = 1 if g < 2 else 0
+            for dec in range(8):
+                pp = int(rng.integers(0, 7))
+                for c in range(3):
+                    r = np.zeros(tp.BOARD_ROWS, dtype=np.uint16)
+                    r[19] = np.uint16((1 << (c % 10)))
+                    v7 = np.full(7, 5.0 + 0.1 * c, dtype=np.float32)
+                    q2 = float(v7 @ tp.NES_TRANSITION_PROB[pp])
+                    is_lo = (c == 2)
+                    b_rows.append(r); b_lines.append(10); b_level.append(19)
+                    b_das.append(5 if is_lo else 16)
+                    b_v7.append(v7); b_gid.append(g); b_cl.append(cl); b_ch.append(1 if c == 0 else 0)
+                    b_mcv.append(1 if (cl == 1 and c in (0, 2)) else 0)
+                    b_mcp.append(pp)
+                    b_mct.append(0.1 if (cl == 1 and is_lo) else (16.0 if (cl == 1 and c == 0) else 0.0))
+                    d_imm.append(0.0); d_term.append(0); d_hit.append(0); d_sp.append(0.0)
+                    d_q2.append(q2); d_q1.append(q2)
+                d_offsets.append(len(b_rows))
+                d_gid.append(g); d_cl.append(cl); d_pp.append(pp); d_dis.append(0)
+        data = {
+            "d_offsets": np.asarray(d_offsets, dtype=np.int32),
+            "b_rows": np.stack(b_rows),
+            "b_lines": np.asarray(b_lines, dtype=np.int16),
+            "b_level": np.asarray(b_level, dtype=np.uint8),
+            "b_das": np.asarray(b_das, dtype=np.uint8),
+            "b_v7": np.stack(b_v7),
+            "b_game_id": np.asarray(b_gid, dtype=np.int32),
+            "b_is_clean": np.asarray(b_cl, dtype=np.uint8),
+            "b_is_chosen": np.asarray(b_ch, dtype=np.uint8),
+            "b_mc_valid": np.asarray(b_mcv, dtype=np.uint8),
+            "b_mc_piece": np.asarray(b_mcp, dtype=np.uint8),
+            "b_mc_target": np.asarray(b_mct, dtype=np.float32),
+            "d_imm_teq": np.asarray(d_imm, dtype=np.float32),
+            "d_term": np.asarray(d_term, dtype=np.uint8),
+            "d_hit_cap": np.asarray(d_hit, dtype=np.uint8),
+            "d_seam_payout": np.asarray(d_sp, dtype=np.float32),
+            "d_q2": np.asarray(d_q2, dtype=np.float32),
+            "d_q1": np.asarray(d_q1, dtype=np.float32),
+            "d_game_id": np.asarray(d_gid, dtype=np.int32),
+            "d_is_clean": np.asarray(d_cl, dtype=np.uint8),
+            "d_prev_piece": np.asarray(d_pp, dtype=np.uint8),
+            "d_disagreed": np.asarray(d_dis, dtype=np.uint8),
+        }
+        # Synthetic full-DAS dead anchor to exercise the full 3-slice [main | mc | anchor] layout
+        n_anc = 12
+        anc_rows = np.full((n_anc, tp.BOARD_ROWS), 0x3FF, dtype=np.uint16)
+        anc_data = {
+            "b_rows": anc_rows,
+            "b_lines": np.full(n_anc, 20, dtype=np.int16),
+            "b_level": np.full(n_anc, 19, dtype=np.uint8),
+            "b_das": np.full(n_anc, 16, dtype=np.uint8),
+            "b_v7": np.zeros((n_anc, 7), dtype=np.float32),
+            "b_v7_mask": np.ones((n_anc, 7), dtype=np.uint8),
+            "b_is_burst": np.zeros(n_anc, dtype=np.uint8),
+        }
+        anc_p = td_p / "dead_anc.npz"
+        np.savez(anc_p, **anc_data)
+
+        args = d2.build_arg_parser().parse_args([
+            "--run-name", "ut_mc_cal", "--harvest-path", "dummy.npz",
+            "--init-ckpt", str(init_p), "--reset-value-head", "--freeze-trunk",
+            "--model-size", "s", "--start-level", "19", "--fixed-level", "--max-lines", "100", "--num-bins", "160",
+            "--input-speed", "das_qt_rt18", "--das-encoding", "none", "--target-well", "9",
+            "--epochs", "1", "--max-steps", "40", "--batch-size", "28", "--k-pad", "3",
+            "--v7-weight", "0.0", "--mc-weight", "1.0", "--mc-batch", "12", "--diff-weight", "1.0",
+            "--anchor-npz", str(anc_p), "--anchor-dead-only", "--anchor-weight", "0.5", "--anchor-batch", "4",
+            "--lr", "2e-2", "--lr-min", "2e-3", "--warmup-steps", "0", "--ema-decay", "0.9",
+            "--eval-games", "0", "--val-frac", "0.25",
+        ])
+        d2.validate_distill_args(args)
+        out_dir = td_p / "ut_mc_cal"
+        out_dir.mkdir()
+        summary = d2.train_distill(data, args, out_dir, device, init_ck=init_ck, init_skey="ema_state_dict", anchor_data=anc_data)
+        # Low-DAS MC rows (8/16 per clean game) must be excluded -> only 8 train + 8 val MC boards survive
+        assert summary["train_mc_boards"] == 8 and summary["val_mc_boards"] == 8
+        rec0 = summary["history"][0]
+        rec1 = summary["history"][-1]
+        assert rec1["loss_v7"] == 0.0
+        assert rec1["loss_mc"] > 0.0 and np.isfinite(rec1["loss_mc"])
+        assert rec1["loss_anc"] > 0.0 and np.isfinite(rec1["loss_anc"])
+        # Verify genuine upward MC scale climb toward 16.0 (val_mc_mae drops substantially from ep0!)
+        assert rec1["val"]["val_mc_mae"] < rec0["val"]["val_mc_mae"] - 1.0, (
+            f"Expected MC scale climb to drop val_mc_mae: ep0={rec0['val']['val_mc_mae']} ep1={rec1['val']['val_mc_mae']}"
+        )
+        # Verify trunk weights AND BatchNorm running stats are bit-exact frozen, while head updated!
+        saved = torch.load(out_dir / "latest.pt", map_location="cpu", weights_only=False)
+        for sd_key in ("state_dict", "ema_state_dict"):
+            sd = saved[sd_key]
+            head_changed = False
+            for k, v0 in init_sd.items():
+                if k.startswith("head."):
+                    if not torch.equal(sd[k], v0):
+                        head_changed = True
+                else:
+                    assert torch.equal(sd[k], v0), f"Frozen trunk tensor {k} changed in {sd_key}!"
+            assert head_changed, f"Expected head weights to update in {sd_key}"
+
+        # Also exercise the use_diff=False + use_mc=True (else:) branch + invalid b_mc_target guard
+        args_nodiff = d2.build_arg_parser().parse_args([
+            "--run-name", "ut_mc_nodiff", "--harvest-path", "dummy.npz",
+            "--model-size", "s", "--start-level", "19", "--fixed-level", "--max-lines", "100", "--num-bins", "160",
+            "--input-speed", "das_qt_rt18", "--das-encoding", "none", "--target-well", "9",
+            "--epochs", "1", "--max-steps", "2", "--batch-size", "20", "--k-pad", "3",
+            "--v7-weight", "1.0", "--mc-weight", "0.5", "--mc-batch", "8", "--diff-weight", "0.0",
+            "--eval-games", "0", "--val-frac", "0.25",
+        ])
+        d2.validate_distill_args(args_nodiff)
+        out_nd = td_p / "ut_mc_nodiff"
+        out_nd.mkdir()
+        sum_nd = d2.train_distill(data, args_nodiff, out_nd, device)
+        assert sum_nd["history"][-1]["loss_mc"] > 0.0 and np.isfinite(sum_nd["history"][-1]["loss_mc"])
+
+        bad_data = dict(data)
+        bad_data["b_mc_target"] = data["b_mc_target"].copy()
+        bad_data["b_mc_target"][0] = -1.0
+        try:
+            d2.train_distill(bad_data, args_nodiff, out_nd, device)
+            raise AssertionError("Expected ValueError for negative b_mc_target")
+        except ValueError:
+            pass
+
+
 if __name__ == "__main__":
     test_rc_l_build_and_forward()
     test_7head_parity_and_danger_bursts()
     test_harvest_mc_conservation_and_distill_modes()
     test_cli_validation_and_guards()
     test_piece_diff_weight_smoke()
+    test_offline_mc_head_calibration_and_guards()
     print("test_distill_2ply PASSED")

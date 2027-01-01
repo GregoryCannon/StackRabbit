@@ -8,6 +8,7 @@ USE_PUSHDOWN = true
 SHOULD_RECORD_GAMES = true
 SAVE_SCORES = true
 AGGRESSION_LEVEL = "aggro" -- How much the agent values burning lines: "safe", "aggro", or "hyper"
+SHOW_INPUT_OVERLAY = true
 -- Native C++ live game server (docs/engine_endpoints.md).
 LIVE_SERVER_URL = "http://localhost:3000"
 
@@ -75,12 +76,32 @@ function resetGameScopedVariables()
 end
 resetGameScopedVariables();
 
+-- FCEUX renders gui.* calls in NES framebuffer coordinates and rescales them
+-- automatically when the window is resized. Layout uses percentages of the
+-- visible frame (NTSC clips the top/bottom 8 scanlines to 256x224).
+NES_SCREEN_WIDTH = 256
+NES_VISIBLE_TOP = IS_PAL and 0 or 8
+NES_VISIBLE_HEIGHT = IS_PAL and 240 or 224
+
+function screenX(percent)
+  return math.floor(NES_SCREEN_WIDTH * percent / 100 + 0.5)
+end
+
+function screenY(percent)
+  return NES_VISIBLE_TOP + math.floor(NES_VISIBLE_HEIGHT * percent / 100 + 0.5)
+end
+
 -- Reset all variables whose values are tied to one piece
 function resetPieceScopedVars()
   adjustmentLookup = {}
   frameIndex = 0
   inputSequenceIndex = 0
   inputSequence = ""
+  overlayPrefix = ""
+  overlayDefaultTail = ""
+  overlayAdjustment = ""
+  overlayHasSplit = false
+  overlayContinued = false
   stateForNextPiece = {board=nil, level=nil, lines=nil, dasCharge=nil}
 end
 resetPieceScopedVars();
@@ -384,13 +405,16 @@ function calculateInputs(apiResult, isAdjustment)
 
   -- If the backend signals us to just keep going with the default placement, then return with no change to inputSequence.
   if (isAdjustment and apiResult == "continue") then
+    overlayAdjustment = ""
+    overlayContinued = true
     return
   end
 
   -- Parse the shifts and rotations from the API result
   -- local split = splitString(apiResult, ",|\|")
   local split = splitString(apiResult, "\|")
-  inputSequence = split[2]
+  local rawSequence = split[2]
+  inputSequence = rawSequence
 
   -- Filter out the tildes that signify where reaction time resolves
   inputSequence = string.gsub(inputSequence, "~", "")
@@ -407,6 +431,12 @@ function calculateInputs(apiResult, isAdjustment)
   -- Reset ARR counter if is an adjustment and can first-frame shift
   if isAdjustment then
     inputSequenceIndex = 0
+    overlayAdjustment = trimTrailingDelayMarkers(inputSequence)
+    overlayContinued = false
+  else
+    overlayPrefix, overlayDefaultTail, overlayHasSplit = splitInitialSequence(rawSequence)
+    overlayAdjustment = ""
+    overlayContinued = false
   end
 end
 
@@ -743,4 +773,113 @@ function eachFrame()
   end
 end
 
+function trimTrailingDelayMarkers(seq)
+  if seq == nil or seq == "" or seq == "none" then
+    return ""
+  end
+  -- Strip trailing NES entry-delay ("*") and line-clear ("^") markers.
+  return string.gsub(seq, "[%*^]+$", "")
+end
+
+-- Split an initial sequence into (pre-RT prefix, post-RT tail, hasSplit).
+function splitInitialSequence(rawSeq)
+  local seq = trimTrailingDelayMarkers(rawSeq)
+  if seq == "" then
+    return "", "", false
+  end
+  local tildeIdx = string.find(seq, "~", 1, true)
+  if tildeIdx ~= nil then
+    local pre = string.sub(seq, 1, tildeIdx - 1)
+    local tail = string.gsub(string.sub(seq, tildeIdx + 1), "~", "")
+    return pre, tail, true
+  end
+  if REACTION_TIME_FRAMES > 0 then
+    local prefixLen = (string.sub(seq, 1, 1) == "_") and 1 or 0
+    local splitIdx = prefixLen + REACTION_TIME_FRAMES
+    if splitIdx > 0 and splitIdx < string.len(seq) then
+      return string.sub(seq, 1, splitIdx), string.sub(seq, splitIdx + 1), true
+    end
+  end
+  return seq, "", false
+end
+
+-- Monospaced 3x7 bitmap font on a fixed 4 px horizontal cell (60 chars = 240 px,
+-- leaving 16 px margin inside the 256 px NES frame). Uppercase is 7 px tall for
+-- fresh presses; lowercase is distinct for held DAS frames.
+OVERLAY_FONT = {
+  ["A"] = {".#.", "#.#", "#.#", "###", "#.#", "#.#", "#.#"},
+  ["B"] = {"##.", "#.#", "#.#", "##.", "#.#", "#.#", "##."},
+  ["D"] = {"##.", "#.#", "#.#", "#.#", "#.#", "#.#", "##."},
+  ["E"] = {"###", "#..", "#..", "##.", "#..", "#..", "###"},
+  ["F"] = {"###", "#..", "#..", "##.", "#..", "#..", "#.."},
+  ["G"] = {".##", "#..", "#..", "#.#", "#.#", "#.#", ".##"},
+  ["I"] = {"###", ".#.", ".#.", ".#.", ".#.", ".#.", "###"},
+  ["L"] = {"#..", "#..", "#..", "#..", "#..", "#..", "###"},
+  ["R"] = {"##.", "#.#", "#.#", "##.", "#.#", "#.#", "#.#"},
+  ["a"] = {"...", "...", ".##", "..#", ".##", "#.#", ".##"},
+  ["b"] = {"#..", "#..", "##.", "#.#", "#.#", "#.#", "##."},
+  ["e"] = {"...", "...", ".#.", "#.#", "###", "#..", ".##"},
+  ["f"] = {"..#", ".#.", ".#.", "###", ".#.", ".#.", ".#."},
+  ["g"] = {"...", "...", ".##", "#.#", ".##", "..#", "##."},
+  ["i"] = {".#.", "...", ".#.", ".#.", ".#.", ".#.", "###"},
+  ["l"] = {".#.", ".#.", ".#.", ".#.", ".#.", ".#.", "..#"},
+  ["r"] = {"...", "...", ".##", "#..", "#..", "#..", "#.."},
+  ["."] = {"...", "...", "...", "...", "...", "...", ".#."},
+  ["_"] = {"...", "...", "...", "...", "...", "...", "###"},
+  [" "] = {"...", "...", "...", "...", "...", "...", "..."},
+}
+OVERLAY_FALLBACK_GLYPH = {"###", "..#", "..#", ".#.", ".#.", "...", ".#."}
+OVERLAY_CELL_WIDTH = 4
+
+function drawMonoText(x, y, str, color)
+  local cx = x
+  for i = 1, string.len(str) do
+    if cx + 2 >= NES_SCREEN_WIDTH then
+      return cx
+    end
+    local glyph = OVERLAY_FONT[string.sub(str, i, i)] or OVERLAY_FALLBACK_GLYPH
+    for row = 1, 7 do
+      local bits = glyph[row]
+      for col = 1, 3 do
+        if string.sub(bits, col, col) == "#" then
+          gui.drawpixel(cx + col - 1, y + row - 1, color)
+        end
+      end
+    end
+    cx = cx + OVERLAY_CELL_WIDTH
+  end
+  return cx
+end
+
+function drawInputOverlay()
+  if not SHOW_INPUT_OVERLAY or metaGameState ~= 4 then
+    return
+  end
+  if overlayPrefix == "" and overlayDefaultTail == "" and overlayAdjustment == "" then
+    return
+  end
+
+  -- Single banner across the bottom border margin (95.1% to 100% height).
+  gui.drawbox(screenX(0), screenY(95.1), screenX(100) - 1, screenY(100) - 1, "black", "black")
+  local textX = screenX(1.6)
+  local textY = screenY(96.0)
+
+  if overlayPrefix == "" and overlayAdjustment ~= "" then
+    drawMonoText(textX, textY, overlayAdjustment, "white")
+    return
+  end
+
+  local nextX = drawMonoText(textX, textY, overlayPrefix, "white")
+  if overlayHasSplit or overlayAdjustment ~= "" then
+    local isAdjusted = (overlayAdjustment ~= "")
+    local suffix = isAdjusted and overlayAdjustment or overlayDefaultTail
+    -- No gap needed since color separates the halves: pre-RT tail is light grey, continue is white, adjustment is yellow.
+    local suffixColor = isAdjusted and "yellow" or (overlayContinued and "white" or "#999999")
+    if suffix ~= "" then
+      drawMonoText(nextX, textY, suffix, suffixColor)
+    end
+  end
+end
+
 emu.registerafter(eachFrame)
+gui.register(drawInputOverlay)

@@ -1,0 +1,20 @@
+{
+  "host": "127.0.0.1",
+  "port": 3000,
+  "device": "auto",
+  "checkpoint": "experimental/tabula_rasa_pilot/runs/2026-12-31_rt18_u230_ei1_k0_v2diff_vfull/latest.pt",
+  "delta_das_checkpoint": "experimental/tabula_rasa_pilot/runs/2026-12-31_rt18_phase4/delta_das_18f_v2_xs2_mse_mix24k_ep25.pt",
+  "seam_checkpoint": "experimental/tabula_rasa_pilot/runs/l29_dasqt_rc_s_seam_xgrav/free/latest.pt",
+  "max_batch": 1024,
+  "use_bf16": false,
+  "nnb_depth": 2,
+  "nnb_k1": 8,
+  "rt_depth": 2,
+  "rt_k1": 0,
+  "ply2_mode": "nnb",
+  "tie_break_eps": 0.0001,
+  "fallback_k8_ms": 240,
+  "fallback_1ply_ms": 50,
+  "result_wait_timeout_sec": 10.0,
+  "enforce_mode_match": true
+}

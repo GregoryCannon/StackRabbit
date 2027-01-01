@@ -91,7 +91,9 @@ _REQUIRED_DELTA_CKPT_KEYS: tuple[str, ...] = (
 ) + _COMPAT_KEYS
 
 # Static low-DAS MPS bucket multiples to avoid MPSGraph recompilation on arbitrary `n_low`.
-_LOW_DAS_BUCKETS: tuple[int, ...] = (64, 128, 256, 512, 1024, 2048, 4096, 6144, 8192)
+_LOW_DAS_BUCKETS: tuple[int, ...] = (
+    64, 128, 256, 512, 1024, 1536, 2048, 2560, 3072, 4096, 5120, 5632, 6144, 7168, 8192,
+)
 
 
 def _bucket_pad_size(n: int) -> int:
@@ -248,7 +250,123 @@ def load_delta_das_net(path: str | Path, device: torch.device) -> tuple[DeltaDas
     net = DeltaDasNet(size=str(ck["size"]), beta=float(ck["beta"])).to(device)
     net.load_state_dict(ck["state_dict"], strict=True)
     net.eval()
+    for p in net.parameters():
+        p.requires_grad_(False)
     return net, ck
+
+
+def load_and_wrap_delta_das(
+    base_model: nn.Module,
+    delta_das_path: str | Path,
+    regime_meta: dict[str, Any],
+    device: torch.device,
+    *,
+    allow_cross_speed: bool = False,
+) -> tuple[FactorizedDasModel, dict[str, Any]]:
+    """Loads a `DeltaDasNet`, validates regime compatibility, and wraps `base_model`."""
+    delta_net, dd_ck = load_delta_das_net(delta_das_path, device)
+    dd_meta_check = dict(dd_ck)
+    if allow_cross_speed:
+        caller_spd = str(regime_meta.get("input_speed", ""))
+        if not tp.is_das_input_speed(caller_spd):
+            raise ValueError(f"load_and_wrap_delta_das caller has non-DAS input_speed={caller_spd!r}")
+        dd_spd = str(dd_ck.get("input_speed", ""))
+        if not tp.is_das_input_speed(dd_spd):
+            raise ValueError(f"DeltaDasNet checkpoint has non-DAS input_speed={dd_spd!r}")
+        dd_meta_check["input_speed"] = caller_spd
+    validate_delta_das_compatibility(regime_meta, dd_meta_check)
+    return FactorizedDasModel(base_model, delta_net), dd_ck
+
+
+def _validate_forward_with_das_inputs(
+    planes: torch.Tensor,
+    glob6: torch.Tensor,
+    das: torch.Tensor,
+    *,
+    validate_bounds: bool = True,
+) -> None:
+    if planes.ndim != 4 or glob6.ndim != 2:
+        raise ValueError(
+            f"forward_with_das expects planes (B,C,H,W) and glob6 (B,{tp.BASE_GLOBAL_DIM}), "
+            f"got {tuple(planes.shape)} and {tuple(glob6.shape)}"
+        )
+    if int(planes.shape[0]) != int(glob6.shape[0]) or int(glob6.shape[1]) != tp.BASE_GLOBAL_DIM:
+        raise ValueError(
+            f"forward_with_das shape mismatch: planes={tuple(planes.shape)}, glob6={tuple(glob6.shape)}"
+        )
+    if das.shape != (planes.shape[0],):
+        raise ValueError(
+            f"forward_with_das expects das shape ({planes.shape[0]},), got {tuple(das.shape)}"
+        )
+    if das.dtype == torch.bool or das.is_floating_point() or das.is_complex():
+        raise ValueError(f"forward_with_das requires integer das tensor, got dtype={das.dtype}")
+    if das.device != planes.device:
+        raise ValueError(
+            f"forward_with_das device mismatch: das.device={das.device} != planes.device={planes.device}"
+        )
+    if validate_bounds and das.numel() > 0:
+        d_min = int(das.min().item())
+        d_max = int(das.max().item())
+        if d_min < 0 or d_max > tp.DAS_MAX_CHARGE:
+            raise ValueError(
+                f"forward_with_das das values must lie in [0, {tp.DAS_MAX_CHARGE}], "
+                f"got [{d_min}, {d_max}]"
+            )
+
+
+class ZeroPenaltyDasWrapper(nn.Module):
+    """Wraps a DAS-free (`global_dim == 6`) base model with exact zero low-DAS penalty."""
+
+    is_factorized_das: bool = True
+
+    def __init__(self, base_model: nn.Module) -> None:
+        super().__init__()
+        self.base_model = base_model
+        self.global_dim = int(getattr(base_model, "global_dim", tp.BASE_GLOBAL_DIM))
+        self.das_encoding = tp.das_encoding_for_global_dim(self.global_dim)
+        if self.das_encoding != "none":
+            raise ValueError(
+                f"ZeroPenaltyDasWrapper requires a DAS-free base model (global_dim={tp.BASE_GLOBAL_DIM}), "
+                f"got global_dim={self.global_dim} ({self.das_encoding!r})"
+            )
+        self.eval()
+
+    @property
+    def head(self) -> Any:
+        return getattr(self.base_model, "head", None)
+
+    @property
+    def fp16_trunk_mode(self) -> bool:
+        return bool(getattr(self.base_model, "fp16_trunk_mode", False))
+
+    def enable_fp16_trunk_inference(self) -> None:
+        fn = getattr(self.base_model, "enable_fp16_trunk_inference", None)
+        if not callable(fn):
+            raise TypeError("Wrapped base_model does not implement enable_fp16_trunk_inference()")
+        fn()
+
+    def forward(self, x: tuple[torch.Tensor, torch.Tensor]) -> torch.Tensor:
+        del x
+        raise RuntimeError(
+            "ZeroPenaltyDasWrapper wraps a DAS-free base model (global_dim=6); call "
+            "forward_with_das(planes, glob6, das) or forward_full_only(planes, glob6)."
+        )
+
+    def forward_full_only(self, planes: torch.Tensor, glob6: torch.Tensor) -> torch.Tensor:
+        return torch.clamp(self.base_model((planes, glob6)), min=0.0)
+
+    def forward_with_das(
+        self,
+        planes: torch.Tensor,
+        glob6: torch.Tensor,
+        das: torch.Tensor,
+        *,
+        validate_bounds: bool = True,
+        low_idx_cpu: np.ndarray | None = None,
+    ) -> torch.Tensor:
+        del low_idx_cpu
+        _validate_forward_with_das_inputs(planes, glob6, das, validate_bounds=validate_bounds)
+        return self.forward_full_only(planes, glob6)
 
 
 class FactorizedDasModel(nn.Module):
@@ -276,23 +394,24 @@ class FactorizedDasModel(nn.Module):
         self.das_encoding = tp.das_encoding_for_global_dim(self.global_dim)
         self.total_boards = 0
         self.low_das_boards = 0
-        first_tensor = next(
-            (t for t in base_model.parameters()),
-            next((b for b in base_model.buffers()), None),
-        )
-        init_device = first_tensor.device if first_tensor is not None else torch.device("cpu")
-        scalar_lut = tp.das_feature_lut("scalar1")
-        legacy_lut = tp.das_feature_lut("legacy4")
-        self.register_buffer(
-            "_full_feat_scalar1",
-            torch.tensor(scalar_lut[_B_FULL], dtype=torch.float32, device=init_device),
-            persistent=False,
-        )
-        self.register_buffer(
-            "_full_feat_legacy4",
-            torch.tensor(legacy_lut[_B_FULL], dtype=torch.float32, device=init_device),
-            persistent=False,
-        )
+        if self.das_encoding != "none":
+            first_tensor = next(
+                (t for t in base_model.parameters()),
+                next((b for b in base_model.buffers()), None),
+            )
+            init_device = first_tensor.device if first_tensor is not None else torch.device("cpu")
+            scalar_lut = tp.das_feature_lut("scalar1")
+            legacy_lut = tp.das_feature_lut("legacy4")
+            self.register_buffer(
+                "_full_feat_scalar1",
+                torch.tensor(scalar_lut[_B_FULL], dtype=torch.float32, device=init_device),
+                persistent=False,
+            )
+            self.register_buffer(
+                "_full_feat_legacy4",
+                torch.tensor(legacy_lut[_B_FULL], dtype=torch.float32, device=init_device),
+                persistent=False,
+            )
         self.eval()
 
     @property
@@ -302,6 +421,19 @@ class FactorizedDasModel(nn.Module):
     @property
     def fp16_trunk_mode(self) -> bool:
         return bool(getattr(self.base_model, "fp16_trunk_mode", False))
+
+    def enable_fp16_trunk_inference(self) -> None:
+        """Converts the wrapped base model trunk to fp16 while keeping delta_net in fp32."""
+        fn = getattr(self.base_model, "enable_fp16_trunk_inference", None)
+        if not callable(fn):
+            raise TypeError("Wrapped base_model does not implement enable_fp16_trunk_inference()")
+        fn()
+
+    def train(self, mode: bool = True) -> FactorizedDasModel:
+        """Pins the frozen delta_net in eval() even if train(True) is called on the wrapper."""
+        super().train(mode)
+        self.delta_net.eval()
+        return self
 
     def reset_stats(self) -> None:
         self.total_boards = 0
@@ -344,6 +476,12 @@ class FactorizedDasModel(nn.Module):
                 return p10[:n], p5[:n]
         return self.delta_net.forward_penalties(planes, glob6)
 
+    def eval_penalties_bucketed(
+        self, planes: torch.Tensor, glob6: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Evaluates `(p10, p5)` low-DAS penalties with MPS/CUDA bucket padding."""
+        return self._run_delta_bucketed(planes, glob6)
+
     def _apply_low_das_penalty(
         self,
         planes: torch.Tensor,
@@ -351,19 +489,34 @@ class FactorizedDasModel(nn.Module):
         v_full: torch.Tensor,
         is_full: torch.Tensor,
         is_mid: torch.Tensor,
+        *,
+        low_idx_cpu: np.ndarray | None = None,
     ) -> torch.Tensor:
         v_full_c = torch.clamp(v_full, min=0.0)
         batch_n = int(planes.shape[0])
         self.total_boards += batch_n
-        low_idx = torch.nonzero(~is_full, as_tuple=False).squeeze(1)
-        n_low = int(low_idx.numel())
-        self.low_das_boards += n_low
-        if n_low == 0:
-            return v_full_c
-        if n_low == batch_n:
-            p10, p5 = self._run_delta_bucketed(planes, glob6)
-            pen = torch.where(is_mid.unsqueeze(1), p10, p5)
-            return torch.clamp(v_full_c - pen.to(dtype=v_full_c.dtype), min=0.0)
+        if low_idx_cpu is not None:
+            n_low = int(low_idx_cpu.size)
+            self.low_das_boards += n_low
+            if n_low == 0:
+                return v_full_c
+            if n_low == batch_n:
+                p10, p5 = self._run_delta_bucketed(planes, glob6)
+                pen = torch.where(is_mid.unsqueeze(1), p10, p5)
+                return torch.clamp(v_full_c - pen.to(dtype=v_full_c.dtype), min=0.0)
+            low_idx = torch.from_numpy(np.ascontiguousarray(low_idx_cpu, dtype=np.int64)).to(
+                device=planes.device, dtype=torch.long
+            )
+        else:
+            low_idx = torch.nonzero(~is_full, as_tuple=False).squeeze(1)
+            n_low = int(low_idx.numel())
+            self.low_das_boards += n_low
+            if n_low == 0:
+                return v_full_c
+            if n_low == batch_n:
+                p10, p5 = self._run_delta_bucketed(planes, glob6)
+                pen = torch.where(is_mid.unsqueeze(1), p10, p5)
+                return torch.clamp(v_full_c - pen.to(dtype=v_full_c.dtype), min=0.0)
         p10, p5 = self._run_delta_bucketed(planes[low_idx], glob6[low_idx])
         mid_mask = is_mid[low_idx].unsqueeze(1)
         pen = torch.where(mid_mask, p10, p5)
@@ -396,43 +549,34 @@ class FactorizedDasModel(nn.Module):
         v_full = self.base_model((planes, glob_full))
         return self._apply_low_das_penalty(planes, glob[:, : tp.BASE_GLOBAL_DIM], v_full, is_full, is_mid)
 
-    def forward_with_das(
-        self, planes: torch.Tensor, glob6: torch.Tensor, das: torch.Tensor, *, validate_bounds: bool = True
-    ) -> torch.Tensor:
-        """Evaluates any base model (`none`, `scalar1`, or `legacy4`) with explicit integer `das`."""
-        if planes.ndim != 4 or glob6.ndim != 2:
-            raise ValueError(
-                f"forward_with_das expects planes (B,C,H,W) and glob6 (B,{tp.BASE_GLOBAL_DIM}), "
-                f"got {tuple(planes.shape)} and {tuple(glob6.shape)}"
-            )
-        if int(planes.shape[0]) != int(glob6.shape[0]) or int(glob6.shape[1]) != tp.BASE_GLOBAL_DIM:
-            raise ValueError(
-                f"forward_with_das shape mismatch: planes={tuple(planes.shape)}, glob6={tuple(glob6.shape)}"
-            )
-        if das.shape != (planes.shape[0],):
-            raise ValueError(
-                f"forward_with_das expects das shape ({planes.shape[0]},), got {tuple(das.shape)}"
-            )
-        if das.dtype == torch.bool or das.is_floating_point() or das.is_complex():
-            raise ValueError(f"forward_with_das requires integer das tensor, got dtype={das.dtype}")
-        if das.device != planes.device:
-            raise ValueError(
-                f"forward_with_das device mismatch: das.device={das.device} != planes.device={planes.device}"
-            )
-        if validate_bounds and das.numel() > 0:
-            d_min = int(das.min().item())
-            d_max = int(das.max().item())
-            if d_min < 0 or d_max > tp.DAS_MAX_CHARGE:
-                raise ValueError(
-                    f"forward_with_das das values must lie in [0, {tp.DAS_MAX_CHARGE}], "
-                    f"got [{d_min}, {d_max}]"
-                )
-        is_full = das >= _B_FULL
-        is_mid = (das >= _B_MID) & (~is_full)
+    def forward_full_only(self, planes: torch.Tensor, glob6: torch.Tensor) -> torch.Tensor:
+        """Evaluates canonical full-DAS (`d = 15`) `max(0, V_full)` without querying `delta_net`."""
         if self.das_encoding == "none":
             v_full = self.base_model((planes, glob6))
         else:
             full_feat = self._canonical_full_feat(glob6.dtype, glob6.device)
             full_rep = full_feat.unsqueeze(0).expand(glob6.shape[0], -1)
             v_full = self.base_model((planes, torch.cat([glob6, full_rep], dim=1)))
-        return self._apply_low_das_penalty(planes, glob6, v_full, is_full, is_mid)
+        return torch.clamp(v_full, min=0.0)
+
+    def forward_with_das(
+        self,
+        planes: torch.Tensor,
+        glob6: torch.Tensor,
+        das: torch.Tensor,
+        *,
+        validate_bounds: bool = True,
+        low_idx_cpu: np.ndarray | None = None,
+    ) -> torch.Tensor:
+        """Evaluates any base model (`none`, `scalar1`, or `legacy4`) with explicit integer `das`.
+
+        Pass CPU-computed `low_idx_cpu = np.flatnonzero(das_np < 15)` (with `validate_bounds=False`
+        after CPU range validation) to avoid blocking MPS GPU->CPU syncs per chunk.
+        """
+        _validate_forward_with_das_inputs(planes, glob6, das, validate_bounds=validate_bounds)
+        is_full = das >= _B_FULL
+        is_mid = (das >= _B_MID) & (~is_full)
+        v_full = self.forward_full_only(planes, glob6)
+        return self._apply_low_das_penalty(
+            planes, glob6, v_full, is_full, is_mid, low_idx_cpu=low_idx_cpu
+        )
