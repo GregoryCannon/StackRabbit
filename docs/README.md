@@ -20,6 +20,8 @@
 - [project_overview.md](project_overview.md) — Current best models, training datasets, benchmark scores, and active priorities across NB, NNB, and 30 Hz regimes.
 - [tablebase_hard_rules.md](tablebase_hard_rules.md) — **Mandatory pre-flight invariants** checked before proposing or launching any tablebase generation, solve, NNUE training, or benchmark run.
 - [universal_tb_training_strategy.md](universal_tb_training_strategy.md) — Authoritative end-to-end training playbook for stationary and finite-horizon tablebases & NNUEs.
+- [nn_hard_rules.md](nn_hard_rules.md) — **Mandatory experiment invariants & Science Reviewer gate** checked before launching pure neural-network runs or promoting recipes (versioned golden recipes, 1-variable diff budget, gate-before-stack, locked Tier 0/1/2 eval harness).
+- [nn_universal_strategy.md](nn_universal_strategy.md) — Universal zero-tablebase neural-network training strategy (0 → 2-ply architecture, losses, and evidence ledger).
 - [strategic_reassessment.md](strategic_reassessment.md) — Strategic reassessment of training complexity, Bitter Lesson / unknown-unknown risks, and candidate routes forward (Option A Tabula Rasa vs. Option B TB-based).
 - [mistakes_and_learnings.md](mistakes_and_learnings.md) — Scannable index of past training/solver failures, bugs, and measurement traps (read before proposing new mechanisms).
 - [time_estimation.md](time_estimation.md) — Same-host throughput reference (Mac vs. Hetzner CCX) and ±25% ETA accountability scoreboard.
