@@ -69,8 +69,10 @@
 
 | Run / Arm | `V_full` | `DeltaDasNet` | `N` | Full Proxy Mean ± SE *(Med)* | Paired Δ vs. Champion *(z, W/L)* | Raw 0 → 230 | `surv130 / 220 / 229 / 230` | TRT | `lowD` | Tier 0 | Status |
 |---|---|---|---:|---:|---:|---:|---|---:|---:|---|---|
-| **Champion** (`champ_ns3_nnb`) | `NS3_vfull` | `NNB_dd` | 100 | **1,257,100 ± 9,444** *(1,265,989)* | — | 1,225,966 | `100.0 / 98.0 / 95.0 / 93.0%` | 79.02% | 17.34% | PASS (`4/4`, `n_up=0`, `p95=0.026`) | Locked Control |
-| `Exp-DD1` (`exp_dd1_ns3_dd2`) | `NS3_vfull` *(frozen)* | `dd_v2` | 100 | **1,261,090 ± 7,810** *(1,270,661)* | `+3,990 ± 6,516` *(z=+0.61, 35/46/19)* | 1,227,317 | `100.0 / 99.0 / 98.0 / 93.0%` | 78.79% | 17.39% | PASS *(unchanged)* | `EXTEND_TO_NMAX` *(parked)* |
+| **Champion** (`champ_ns3_nnb`, Shard 1) | `NS3_vfull` | `NNB_dd` | 100 | **1,257,100 ± 9,444** *(1,265,989)* | — | 1,225,966 | `100.0 / 98.0 / 95.0 / 93.0%` | 79.02% | 17.34% | PASS (`4/4`, `n_up=0`, `p95=0.026`) | Locked Control (`N1`) |
+| **Champion** (`champ_ns3_nnb`, Pooled Shards 1–2) | `NS3_vfull` | `NNB_dd` | 200 | **1,258,038 ± 5,876** *(1,263,100)* | — | 1,226,437 | `100.0 / 98.5 / 96.0 / 94.5%` | 78.99% | 17.37% | PASS | Cached Control (`N_max`) |
+| **Champion** (`champ_ns3_nnb`, Pooled Shards 1–3) | `NS3_vfull` | `NNB_dd` | 300 | **1,258,028 ± 4,919** *(1,263,785)* | — | 1,225,712 | `100.0 / 98.7 / 96.7 / 95.3%` | 78.96% | 17.41% | PASS | High-Power Control (`92.2M..92.2M+299`) |
+| `Exp-DD1` (`exp_dd1_ns3_dd2`) | `NS3_vfull` *(frozen)* | `dd_v2` | 100 | **1,261,090 ± 7,810** *(1,270,661)* | `+3,990 ± 6,516` *(z=+0.61, 35/46/19)* | 1,227,317 | `100.0 / 99.0 / 98.0 / 93.0%` | 78.79% | 17.39% | PASS *(unchanged)* | `EXTEND_TO_NMAX` *(parked; pooled `N=900` CRN `z=+0.46`)* |
 
 ---
 
@@ -134,6 +136,14 @@
 4. **Promotion / extend / discard rule:** Tier 0 (`NS3_vfull` audit saved on disk, PASS) + Tier 1A (`300g` paired 1-ply, seed `92,000,000`, collapse alarm `z ≤ −3.0`, PASS) + Tier 1B (`N = 300, H = 60`, `k1 = 0`, seed `92,100,000`, PASS at `z = +1.53`), then Tier 2 (full-game `k1 = 0` `2ply_all_nnb`, contiguous `S_dev = 92,200,000`, `N1 = 100` → `N_max = 200`): reject `< +0.5σ` at `N1`, extend `+0.5σ..+2.5σ`, early-promote `≥ +2.5σ`; at `N_max`, promote `≥ +2.0σ`, escalate `+1.0σ..+2.0σ`, revert `< +1.0σ`.
 5. **Abort / kill criteria:** Halt early if throughput drops > 30% below 55k uniq b/s or NaN/crash occurs.
 - **Pre-Launch Science Reviewer Sign-Off:** **PASS** (0 HIGH, 1 MEDIUM provenance advisory noted above, 2 LOW fixed).
+- **High-Power Option B CRN Follow-Up (`N_ext = 600, H = 60`, disjoint bank `start_bank_rt18_k0_u230_n600_ext.npz` [0 exact overlap with `n300`], `S_micro_ext = 92,101,000`, 66.0 min actual vs. 64.8 min est [+1.8%]):**
+  - **Fresh `N = 600` (`ns3_dd2 − ns3_nnb`):** `Δ_sym = −195.9 ± 356.3` (`z = −0.550`, `W/L/T = 45/37/518`, `Δ_VA = −200.8`, `Δ_VB = −191.1`, `sign_agree = True`, `Δ_raw = −215.5 ± 292.7, z = −0.736`, `Δ_top = −0.17 pp`, `Δ_TRT = −0.23 pp`, `Δ_lowD = −0.04 pp`).
+  - **Pooled `N = 900` (`300 + 600`, 132 diverged [14.7%] / 768 ties):** **`Δ_sym = +134.9 ± 294.3` (`z = +0.458`, `W/L/T = 70/62/768`)**, `Δ_VA = +151.3 (z = +0.503)`, `Δ_VB = +118.5 (z = +0.411)`, `Δ_sym_exp = +78.7 ± 290.4 (z = +0.271)`, `Δ_raw = +86.0 ± 253.8 (z = +0.339)`, conditional mean on diverged episodes `+920 pts`.
+  - **Tercile split (`N = 900`):** `L0_75: −666 ± 558 (z = −1.19, 12/21/266)`, `L76_152: +176 ± 463 (z = +0.38, 27/24/248)`, **`L153_229: +887 ± 502 (z = +1.77, 31/17/254)`**.
+  - **Takeaway:** Pooled `z = +0.46` (`≤ 1.0`) shows `dd_v2` has no clear overall edge over `NNB_dd` at exact `k1 = 0` (any modest Level 19+ benefit in `L153_229` is offset by noise/slight softness in `L0_75`). Skipped further `dd_v2` CRN expansion and pivoted to certifying baseline Champion on additional `S_dev` shards (`N = 300` pooled: **1,258,028 ± 4,919**).
+- **`NS3_vfull`-Native `dd_v1 (huber1)` CRN Check & User-Approved Promotion (`N = 300, H = 60`, `S_micro = 92,100,000`, 15.5 min actual vs. 16.2 min est [−4.4%]):**
+  - Paired against cached `NS3_vfull + NNB_dd`: **`Δ_sym = +409.4 ± 504.0` (`z = +0.812`, `W/L/T = 21/14/265`, `Δ_VA = +436.9`, `Δ_VB = +381.8`, `sign_agree = True`, `0/300` top-outs, `Δ_TRT = −0.01 pp`, `Δ_lowD = −0.11 pp`, positive in all 3 line terciles: `+833 / +209 / +186`)**; vs. `dd_v2`: `−404.3 ± 516.6` (`z = −0.783`).
+  - Promoted **`NS3_vfull + dd_v1 (huber1)`** (`delta_das_18f_v1_xs2_huber1_mix24k_ep25.pt`) to official `das_qt_rt18` Champion in [project_overview.md](../project_overview.md) and `nn_live_server_config.json` by explicit user approval on theoretical `NS3_vfull`-native `18f` provenance grounds after passing the clean sanity check.
 
 ---
 
