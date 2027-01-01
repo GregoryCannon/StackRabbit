@@ -33,7 +33,9 @@
 //     records (compile-time template specialization).
 //   - reconstructSequence() / reconstructAdjPrefix() run a minimum-cost forward
 //     DP over the exact reachable graph to pick the simplest valid NES frame string
-//     (avoiding L+R true-shift reversals first, then minimizing button events).
+//     (avoiding L<->R true-shift reversals first, then button presses where a
+//     trailing pure 'l'/'r' wall-charge is free, then frames until only '.' and
+//     pure 'l'/'r' remain, then avoiding unneeded wall-charges).
 //     Outputs can be verified externally via das::ref::validateNesInputSequence.
 
 #include "das_rt_move_gen.hpp"
@@ -331,13 +333,13 @@ struct DpNode {
   int32_t parentIdx; // -1 for seed
   uint8_t actionChar;
   uint8_t areHoldFlag; // 1 iff step 0 used ARE hold ('_' marker)
-  uint16_t pad;
+  uint16_t rotStepSum; // tiebreak on equal `cost`: smaller sum => earlier rotations
 };
 
 struct DpScratch {
   static constexpr int NUM_POS = 4 * BFS_NUM_X; // 40 (rot 0..3, x -2..7)
-  static constexpr int NUM_SM = 3;              // lastShiftDir: 0=none, 1=L, 2=R
-  static constexpr int TOTAL_SLOTS = NUM_BUCKETS * NUM_POS * NUM_SM; // 391,680
+  static constexpr int NUM_SM = 6;              // lastShiftDir (0..2) * 2 + pendingWc (0..1)
+  static constexpr int TOTAL_SLOTS = NUM_BUCKETS * NUM_POS * NUM_SM; // 783,360
 
   uint32_t nextGen[TOTAL_SLOTS] = {};
   uint32_t nextNodeIdx[TOTAL_SLOTS];
@@ -348,14 +350,18 @@ struct DpScratch {
   std::vector<uint32_t> nextSlots;
   std::vector<DpNode> nodes;
 
-  static constexpr uint32_t packSlot(uint16_t bucket, int rot, int x, int lastShift) noexcept {
+  static constexpr uint32_t packSlot(uint16_t bucket, int rot, int x, int lastShift,
+                                     int pendingWc) noexcept {
     const int pos = rot * BFS_NUM_X + (x - BFS_X_MIN);
-    return static_cast<uint32_t>(((static_cast<int>(bucket) * NUM_POS) + pos) * NUM_SM + lastShift);
+    const int sm = lastShift * 2 + pendingWc;
+    return static_cast<uint32_t>(((static_cast<int>(bucket) * NUM_POS) + pos) * NUM_SM + sm);
   }
 
   static constexpr void unpackSlot(uint32_t slot, uint16_t &bucket, int &rot, int &x,
-                                   int &lastShift) noexcept {
-    lastShift = static_cast<int>(slot % static_cast<uint32_t>(NUM_SM));
+                                   int &lastShift, int &pendingWc) noexcept {
+    const int sm = static_cast<int>(slot % static_cast<uint32_t>(NUM_SM));
+    lastShift = sm >> 1;
+    pendingWc = sm & 1;
     const uint32_t tmp = slot / static_cast<uint32_t>(NUM_SM);
     const int pos = static_cast<int>(tmp % static_cast<uint32_t>(NUM_POS));
     bucket = static_cast<uint16_t>(tmp / static_cast<uint32_t>(NUM_POS));
@@ -699,7 +705,8 @@ public:
     const detail::PieceGeom &geom = detail::getPieceGeom().pieces[pieceIdx];
     uint64_t legalMask[BFS_NUM_Y];
     const int maxLegalY = detail::buildLegalMasks(board, geom, legalMask);
-    static constexpr uint32_t kCaps[] = {48U, 80U, 128U, 300U, 0xFFFFFFFFU};
+    static constexpr uint32_t kCaps[] = {(2U << 16) | 0xFFFFU, (4U << 16) | 0xFFFFU,
+                                         (6U << 16) | 0xFFFFU, (16U << 16) | 0xFFFFU, 0xFFFFFFFFU};
     std::string unusedSeq;
     for (uint32_t cap : kCaps) {
       const uint32_t bound = std::min(cap, maxCostBound);
@@ -759,7 +766,9 @@ private:
                                        int rtFrame, int targetRot, int targetX, int targetY,
                                        int targetDas, const DasStartState &targetAdj,
                                        DasBfsScratch &sc, std::string &outSeq) const {
-    static constexpr uint32_t kBounds[] = {48U, 80U, 128U, 300U, 0xFFFFFFFFU};
+    static constexpr uint32_t kBounds[] = {(2U << 16) | 0xFFFFU, (4U << 16) | 0xFFFFU,
+                                           (6U << 16) | 0xFFFFU, (16U << 16) | 0xFFFFU,
+                                           0xFFFFFFFFU};
     for (uint32_t bound : kBounds) {
       if (runMinCostDp<TargetAdj>(legalMask, maxLegalY, geom, start, rtFrame, targetRot, targetX,
                                   targetY, targetDas, targetAdj, sc, bound, outSeq, nullptr,
@@ -776,9 +785,15 @@ private:
                     int targetRot, int targetX, int targetY, int targetDas,
                     const DasStartState &targetAdj, DasBfsScratch &sc, uint32_t maxCostBound,
                     std::string &outSeq, uint32_t *outCost, bool buildSeq) const {
-    static constexpr uint32_t COST_REV_SHIFT = 10000U;
-    static constexpr uint32_t COST_BUTTON_EVENT = 16U;
-    static constexpr uint32_t COST_ACTIVE_FRAME = 1U;
+    // Packed uint32_t cost (DAS_MAX_SIM_FRAMES = 64):
+    //   bits [16..31]: L<->R true-shift reversals (512 each) + paid button presses (1 each).
+    //                  One trailing pure fresh wall-charge ('l'/'r', no rotation) is tentatively
+    //                  free and billed retroactively if any non-'.'/non-'l'/'r' action follows.
+    //   bits [8..15]:  frames until only '.' and pure 'l'/'r' remain.
+    //   bits [0..7]:   pending free wall-charge flag (0 or 1; avoids unneeded wall-charges).
+    // Releasing is free so holding at lock never beats finishing early and idling with '.'.
+    static constexpr uint32_t COST_REV_SHIFT = 512U << 16;
+    static constexpr uint32_t COST_BUTTON_EVENT = 1U << 16;
     static constexpr uint32_t INF_COST = 0xFFFFFFFFU;
     const uint32_t costLimit = (maxCostBound == INF_COST) ? INF_COST : (maxCostBound + 1U);
 
@@ -800,7 +815,7 @@ private:
     const uint16_t seedBucket = packBucket(heldDirToIdx(start.heldDir), start.dasCharge,
                                            start.dpadCooldown, start.rotCooldown);
     dp.nodes.push_back({0U, -1, 0U, 0U, 0U});
-    dp.curSlots.push_back(detail::DpScratch::packSlot(seedBucket, start.rot, start.x, 0));
+    dp.curSlots.push_back(detail::DpScratch::packSlot(seedBucket, start.rot, start.x, 0, 0));
     dp.curNodeIdxs.push_back(0U);
 
     const uint16_t targetAdjBucket =
@@ -816,6 +831,7 @@ private:
     const bool allowBothAreAndFresh = allowAreHold && start.dasCharge < DAS_FULL_THRESHOLD;
 
     uint32_t bestCost = costLimit;
+    uint16_t bestRotStepSum = 0xFFFFU;
     int32_t bestParentIdx = -1;
     uint8_t bestAction = 0U;
     uint8_t bestAreHold = 0U;
@@ -835,61 +851,84 @@ private:
       dp.resetNextGen();
       dp.nextSlots.clear();
 
-      auto relaxAirborne = [&](uint32_t slot, uint32_t newCost, int32_t parentIdx, char actionChar,
-                               bool areHoldFlag) {
-        if (newCost >= bestCost) {
+      auto relaxAirborne = [&](uint32_t slot, uint32_t newCost, uint16_t newRotStepSum,
+                               int32_t parentIdx, char actionChar, bool areHoldFlag) {
+        if (newCost >= costLimit || newCost > bestCost) {
           return;
         }
         if (dp.nextGen[slot] != dp.curGen) {
           dp.nextGen[slot] = dp.curGen;
           dp.nextNodeIdx[slot] = static_cast<uint32_t>(dp.nodes.size());
           dp.nodes.push_back({newCost, parentIdx, static_cast<uint8_t>(actionChar),
-                              static_cast<uint8_t>(areHoldFlag ? 1 : 0), 0U});
+                              static_cast<uint8_t>(areHoldFlag ? 1 : 0), newRotStepSum});
           dp.nextSlots.push_back(slot);
         } else {
           const uint32_t nIdx = dp.nextNodeIdx[slot];
-          if (newCost < dp.nodes[nIdx].cost) {
+          const detail::DpNode &cur = dp.nodes[nIdx];
+          if (newCost < cur.cost || (newCost == cur.cost && newRotStepSum < cur.rotStepSum)) {
             dp.nodes[nIdx] = {newCost, parentIdx, static_cast<uint8_t>(actionChar),
-                              static_cast<uint8_t>(areHoldFlag ? 1 : 0), 0U};
+                              static_cast<uint8_t>(areHoldFlag ? 1 : 0), newRotStepSum};
           }
         }
       };
 
-      auto emitPostShift = [&](int32_t parentIdx, uint32_t baseCost, int srcRot, int postX,
-                               int srcLastShift, int dstHeldIdx, int dstDas, int dstDpadCd,
-                               int srcRotCd, int shiftDir, bool didShift, bool areHoldFlag,
-                               uint32_t dpadEventCost) {
+      auto emitPostShift = [&](int32_t parentIdx, uint32_t baseCost, uint16_t baseRotStepSum,
+                               int srcRot, int postX, int srcLastShift, int srcPendingWc,
+                               int dstHeldIdx, int dstDas, int dstDpadCd, int srcRotCd,
+                               int shiftDir, bool didShift, bool areHoldFlag, bool isFreshDpad) {
         const int dstLastShift = didShift ? ((shiftDir < 0) ? 1 : 2) : srcLastShift;
-        uint32_t shiftCost = baseCost + dpadEventCost;
+        uint32_t shiftEventPart = baseCost & ~0xFFFFU;
         if (didShift && srcLastShift != 0 && srcLastShift != dstLastShift) {
-          shiftCost += COST_REV_SHIFT;
+          shiftEventPart += COST_REV_SHIFT;
         }
+        const uint32_t baseLastActive = (baseCost >> 8) & 0xFFU;
         const int baseDstB = packBucket(dstHeldIdx, dstDas, dstDpadCd, 0);
         const int maxR = (srcRotCd == 0 && numOrients > 1) ? ((numOrients == 4) ? 3 : 2) : 1;
         for (int ri = 0; ri < maxR; ++ri) {
           int rotDelta = 0;
           int dstRot = srcRot;
           int dstRotCd = (srcRotCd > 0) ? (srcRotCd - 1) : 0;
-          uint32_t rotCost = shiftCost;
+          uint32_t rotEventPart = shiftEventPart;
           if (ri == 1) {
             rotDelta = 1;
             dstRot = (srcRot + 1) & rotMask;
             dstRotCd = rotGap;
-            rotCost += COST_BUTTON_EVENT;
+            rotEventPart += COST_BUTTON_EVENT;
           } else if (ri == 2) {
             rotDelta = -1;
             dstRot = (srcRot + 3) & rotMask;
             dstRotCd = rotGap;
-            rotCost += COST_BUTTON_EVENT;
+            rotEventPart += COST_BUTTON_EVENT;
           }
           const uint64_t bit = stateBit(dstRot, postX);
           if ((legalY & bit) == 0ULL) {
             continue;
           }
           const char ch = makeFrameChar(shiftDir, rotDelta, didShift);
-          if (ch != '.') {
-            rotCost += COST_ACTIVE_FRAME;
+          const bool isPureWallCharge = (ch == 'l' || ch == 'r');
+          int dstPendingWc = srcPendingWc;
+          if (ch != '.' && !isPureWallCharge && dstPendingWc != 0) {
+            // Something came after the wall-charge, so it wasn't the final action: bill it.
+            rotEventPart += COST_BUTTON_EVENT;
+            dstPendingWc = 0;
           }
+          if (isFreshDpad) {
+            if (isPureWallCharge) {
+              if (dstPendingWc == 0) {
+                dstPendingWc = 1;
+              } else {
+                rotEventPart += COST_BUTTON_EVENT;
+              }
+            } else {
+              rotEventPart += COST_BUTTON_EVENT;
+            }
+          }
+          const uint32_t lastActive =
+              (ch != '.' && !isPureWallCharge) ? static_cast<uint32_t>(step + 1) : baseLastActive;
+          const uint32_t rotCost =
+              rotEventPart | (lastActive << 8) | static_cast<uint32_t>(dstPendingWc);
+          const uint16_t dstRotStepSum =
+              static_cast<uint16_t>(baseRotStepSum + ((rotDelta != 0) ? (step + 1) : 0));
           const uint16_t dstB = static_cast<uint16_t>(baseDstB + dstRotCd);
 
           if constexpr (!TargetAdj) {
@@ -898,8 +937,10 @@ private:
                   && dstDas == targetDas
                   && dstRot == targetRot
                   && postX == targetX
-                  && rotCost < bestCost) {
+                  && (rotCost < bestCost
+                      || (rotCost == bestCost && dstRotStepSum < bestRotStepSum))) {
                 bestCost = rotCost;
+                bestRotStepSum = dstRotStepSum;
                 bestParentIdx = parentIdx;
                 bestAction = static_cast<uint8_t>(ch);
                 bestAreHold = static_cast<uint8_t>(areHoldFlag ? 1 : 0);
@@ -916,8 +957,10 @@ private:
                   && dstB == targetAdjBucket
                   && dstRot == targetRot
                   && postX == targetX
-                  && rotCost < bestCost) {
+                  && (rotCost < bestCost
+                      || (rotCost == bestCost && dstRotStepSum < bestRotStepSum))) {
                 bestCost = rotCost;
+                bestRotStepSum = dstRotStepSum;
                 bestParentIdx = parentIdx;
                 bestAction = static_cast<uint8_t>(ch);
                 bestAreHold = static_cast<uint8_t>(areHoldFlag ? 1 : 0);
@@ -926,8 +969,9 @@ private:
             }
           }
 
-          const uint32_t dstSlot = detail::DpScratch::packSlot(dstB, dstRot, postX, dstLastShift);
-          relaxAirborne(dstSlot, rotCost, parentIdx, ch, areHoldFlag);
+          const uint32_t dstSlot =
+              detail::DpScratch::packSlot(dstB, dstRot, postX, dstLastShift, dstPendingWc);
+          relaxAirborne(dstSlot, rotCost, dstRotStepSum, parentIdx, ch, areHoldFlag);
         }
       };
 
@@ -936,19 +980,19 @@ private:
         const uint32_t slot = dp.curSlots[ci];
         const int32_t parentIdx = static_cast<int32_t>(dp.curNodeIdxs[ci]);
         const uint32_t srcCost = dp.nodes[static_cast<size_t>(parentIdx)].cost;
+        const uint16_t srcRotStepSum = dp.nodes[static_cast<size_t>(parentIdx)].rotStepSum;
 
         uint16_t srcB = 0;
-        int srcRot = 0, srcX = 0, srcLastShift = 0;
-        detail::DpScratch::unpackSlot(slot, srcB, srcRot, srcX, srcLastShift);
+        int srcRot = 0, srcX = 0, srcLastShift = 0, srcPendingWc = 0;
+        detail::DpScratch::unpackSlot(slot, srcB, srcRot, srcX, srcLastShift, srcPendingWc);
         int srcHeldIdx = 0, srcDas = 0, srcDpadCd = 0, srcRotCd = 0;
         unpackBucket(srcB, srcHeldIdx, srcDas, srcDpadCd, srcRotCd);
         const int decDpadCd = (srcDpadCd > 0) ? (srcDpadCd - 1) : 0;
 
         // 1. Release / no D-pad input (dir = 0).
-        const uint32_t relCost = (srcHeldIdx != 0) ? COST_BUTTON_EVENT : 0U;
-        emitPostShift(parentIdx, srcCost, srcRot, srcX, srcLastShift, /*dstHeldIdx=*/0, srcDas,
-                      decDpadCd, srcRotCd, /*shiftDir=*/0, /*didShift=*/false,
-                      /*areHoldFlag=*/false, relCost);
+        emitPostShift(parentIdx, srcCost, srcRotStepSum, srcRot, srcX, srcLastShift, srcPendingWc,
+                      /*dstHeldIdx=*/0, srcDas, decDpadCd, srcRotCd, /*shiftDir=*/0,
+                      /*didShift=*/false, /*areHoldFlag=*/false, /*isFreshDpad=*/false);
 
         // 2. D-pad directions: -1 (left) and +1 (right).
         for (int dir = -1; dir <= 1; dir += 2) {
@@ -960,43 +1004,39 @@ private:
           if (isContinuedHold || isAreHold) {
             if (srcDas >= DAS_FULL_THRESHOLD) {
               if (canShift) {
-                emitPostShift(parentIdx, srcCost, srcRot, srcX + dir, srcLastShift, dirIdx,
-                              DAS_POST_SHIFT_CHARGE, decDpadCd, srcRotCd, dir, /*didShift=*/true,
-                              isAreHold, /*dpadEventCost=*/0U);
+                emitPostShift(parentIdx, srcCost, srcRotStepSum, srcRot, srcX + dir, srcLastShift,
+                              srcPendingWc, dirIdx, DAS_POST_SHIFT_CHARGE, decDpadCd, srcRotCd, dir,
+                              /*didShift=*/true, isAreHold, /*isFreshDpad=*/false);
               } else {
-                emitPostShift(parentIdx, srcCost, srcRot, srcX, srcLastShift, dirIdx,
-                              DAS_MAX_CHARGE, decDpadCd, srcRotCd, dir, /*didShift=*/false,
-                              isAreHold, /*dpadEventCost=*/0U);
+                emitPostShift(parentIdx, srcCost, srcRotStepSum, srcRot, srcX, srcLastShift,
+                              srcPendingWc, dirIdx, DAS_MAX_CHARGE, decDpadCd, srcRotCd, dir,
+                              /*didShift=*/false, isAreHold, /*isFreshDpad=*/false);
               }
             } else {
-              emitPostShift(parentIdx, srcCost, srcRot, srcX, srcLastShift, dirIdx, srcDas + 1,
-                            decDpadCd, srcRotCd, dir, /*didShift=*/false, isAreHold,
-                            /*dpadEventCost=*/0U);
+              emitPostShift(parentIdx, srcCost, srcRotStepSum, srcRot, srcX, srcLastShift,
+                            srcPendingWc, dirIdx, srcDas + 1, decDpadCd, srcRotCd, dir,
+                            /*didShift=*/false, isAreHold, /*isFreshDpad=*/false);
               if (isAreHold && allowBothAreAndFresh && srcDpadCd == 0) {
-                const uint32_t freshCost =
-                    (srcHeldIdx != 0) ? (2U * COST_BUTTON_EVENT) : COST_BUTTON_EVENT;
                 if (canShift) {
-                  emitPostShift(parentIdx, srcCost, srcRot, srcX + dir, srcLastShift, dirIdx,
-                                /*dstDas=*/0, dpadGap, srcRotCd, dir, /*didShift=*/true,
-                                /*areHoldFlag=*/false, freshCost);
+                  emitPostShift(parentIdx, srcCost, srcRotStepSum, srcRot, srcX + dir, srcLastShift,
+                                srcPendingWc, dirIdx, /*dstDas=*/0, dpadGap, srcRotCd, dir,
+                                /*didShift=*/true, /*areHoldFlag=*/false, /*isFreshDpad=*/true);
                 } else {
-                  emitPostShift(parentIdx, srcCost, srcRot, srcX, srcLastShift, dirIdx,
-                                DAS_MAX_CHARGE, dpadGap, srcRotCd, dir, /*didShift=*/false,
-                                /*areHoldFlag=*/false, freshCost);
+                  emitPostShift(parentIdx, srcCost, srcRotStepSum, srcRot, srcX, srcLastShift,
+                                srcPendingWc, dirIdx, DAS_MAX_CHARGE, dpadGap, srcRotCd, dir,
+                                /*didShift=*/false, /*areHoldFlag=*/false, /*isFreshDpad=*/true);
                 }
               }
             }
           } else if (srcDpadCd == 0) {
-            const uint32_t freshCost =
-                (srcHeldIdx != 0) ? (2U * COST_BUTTON_EVENT) : COST_BUTTON_EVENT;
             if (canShift) {
-              emitPostShift(parentIdx, srcCost, srcRot, srcX + dir, srcLastShift, dirIdx,
-                            /*dstDas=*/0, dpadGap, srcRotCd, dir, /*didShift=*/true,
-                            /*areHoldFlag=*/false, freshCost);
+              emitPostShift(parentIdx, srcCost, srcRotStepSum, srcRot, srcX + dir, srcLastShift,
+                            srcPendingWc, dirIdx, /*dstDas=*/0, dpadGap, srcRotCd, dir,
+                            /*didShift=*/true, /*areHoldFlag=*/false, /*isFreshDpad=*/true);
             } else {
-              emitPostShift(parentIdx, srcCost, srcRot, srcX, srcLastShift, dirIdx, DAS_MAX_CHARGE,
-                            dpadGap, srcRotCd, dir, /*didShift=*/false, /*areHoldFlag=*/false,
-                            freshCost);
+              emitPostShift(parentIdx, srcCost, srcRotStepSum, srcRot, srcX, srcLastShift,
+                            srcPendingWc, dirIdx, DAS_MAX_CHARGE, dpadGap, srcRotCd, dir,
+                            /*didShift=*/false, /*areHoldFlag=*/false, /*isFreshDpad=*/true);
             }
           }
         }

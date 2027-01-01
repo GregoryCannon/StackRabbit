@@ -375,8 +375,10 @@ int nn_live_bfs_rt(const uint16_t *rows, int piece_idx, int level, int lines, in
 }
 
 // Returns the index in [0, num_phis) with the simplest exact BFS prefix DP cost
-// (avoiding L<->R true-shift reversals first, then fewest button events, then fewest
-// active frames). Ties break by lower cooldown sum, lower dpadCooldown, then 16 > 15.
+// (avoiding L<->R true-shift reversals first, then button presses where a
+// trailing pure 'l'/'r' wall-charge is free, then frames until only '.' and
+// pure 'l'/'r' remain, then avoiding unneeded wall-charges). Ties break by
+// lower cooldown sum, lower dpadCooldown, then 16 > 15.
 int nn_live_bfs_best_tied_phi(const uint16_t *rows, int piece_idx, int level, int start_das,
                               int reaction_time, const int32_t *phi_fields_arr, int num_phis,
                               int32_t *out_best_idx) noexcept {
