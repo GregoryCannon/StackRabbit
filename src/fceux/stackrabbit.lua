@@ -101,6 +101,7 @@ function resetPieceScopedVars()
   overlayDefaultTail = ""
   overlayAdjustment = ""
   overlayHasSplit = false
+  overlayContinued = false
   stateForNextPiece = {board=nil, level=nil, lines=nil, dasCharge=nil}
 end
 resetPieceScopedVars();
@@ -405,6 +406,7 @@ function calculateInputs(apiResult, isAdjustment)
   -- If the backend signals us to just keep going with the default placement, then return with no change to inputSequence.
   if (isAdjustment and apiResult == "continue") then
     overlayAdjustment = ""
+    overlayContinued = true
     return
   end
 
@@ -430,9 +432,11 @@ function calculateInputs(apiResult, isAdjustment)
   if isAdjustment then
     inputSequenceIndex = 0
     overlayAdjustment = trimTrailingDelayMarkers(inputSequence)
+    overlayContinued = false
   else
     overlayPrefix, overlayDefaultTail, overlayHasSplit = splitInitialSequence(rawSequence)
     overlayAdjustment = ""
+    overlayContinued = false
   end
 end
 
@@ -855,10 +859,10 @@ function drawInputOverlay()
     return
   end
 
-  -- Single banner across the top border margin (0% to 4.5% height).
-  gui.drawbox(screenX(0), screenY(0), screenX(100) - 1, screenY(4.5), "black", "black")
+  -- Single banner across the bottom border margin (95.1% to 100% height).
+  gui.drawbox(screenX(0), screenY(95.1), screenX(100) - 1, screenY(100) - 1, "black", "black")
   local textX = screenX(1.6)
-  local textY = screenY(0.9)
+  local textY = screenY(96.0)
 
   if overlayPrefix == "" and overlayAdjustment ~= "" then
     drawMonoText(textX, textY, overlayAdjustment, "white")
@@ -867,14 +871,12 @@ function drawInputOverlay()
 
   local nextX = drawMonoText(textX, textY, overlayPrefix, "white")
   if overlayHasSplit or overlayAdjustment ~= "" then
-    local suffix = (overlayAdjustment ~= "") and overlayAdjustment or overlayDefaultTail
-    -- Double yellow bar ("||") with 1 px gap on each side (5 px total).
-    if nextX + 3 < NES_SCREEN_WIDTH then
-      gui.drawbox(nextX + 1, textY - 1, nextX + 1, textY + 7, "yellow", "yellow")
-      gui.drawbox(nextX + 3, textY - 1, nextX + 3, textY + 7, "yellow", "yellow")
-    end
+    local isAdjusted = (overlayAdjustment ~= "")
+    local suffix = isAdjusted and overlayAdjustment or overlayDefaultTail
+    -- No gap needed since color separates the halves: pre-RT tail is light grey, continue is white, adjustment is yellow.
+    local suffixColor = isAdjusted and "yellow" or (overlayContinued and "white" or "#999999")
     if suffix ~= "" then
-      drawMonoText(nextX + 5, textY, suffix, "white")
+      drawMonoText(nextX, textY, suffix, suffixColor)
     end
   end
 end
