@@ -1,12 +1,13 @@
 # StackRabbit 20-Row Project Overview (Current Champions)
 
-This living document tracks the **official current champion models**, **exact component combinations**, **training lineage**, **measured benchmark performance**, and **remaining priorities** across **10 Hz No-Next-Box (NNB)**, **10 Hz 18-frame Real-Time Next-Box (NB)**, and **30 Hz 0-frame Next-Box (NB)**.
+This living document tracks the **official current champion models**, **exact component combinations**, **training lineage**, **measured benchmark performance**, and **remaining priorities** across **DAS+QT 18-frame Real-Time (RT)**, **DAS+QT No-Next-Box (NNB)**, **10 Hz No-Next-Box (NNB)**, **10 Hz 18-frame Real-Time Next-Box (NB)**, and **30 Hz 0-frame Next-Box (NB)**.
 
 Common terminology and abbreviations are defined in [shared_glossary.md](shared_glossary.md). The retired tablebase-era overview (pre-NN-only RL / pre-L29 stitch) is archived at [obsolete/project_overview_tablebase_era.md](obsolete/project_overview_tablebase_era.md).
 
 **Active & Key Source Documents:**
+- [nn_hard_rules.md](nn_hard_rules.md) — Mandatory pure neural-network experiment invariants (1-variable diff budget, frozen partner, Gate Before Stack, 3-zone sequential Tier 2 rule, and **Science Reviewer** gate)
 - [completed_2026-12-30_dasqt_north_stars_1_2_3_plan.md](plans/completed_2026-12-30_dasqt_north_stars_1_2_3_plan.md) — Completed DAS+QT `u230` plan covering North Stars 1 (`A3b`), 2 (`DeltaDasNet` + `mix24k` tuning), and 3 (Goal 1 DAS-free `V_full` + Goal 2 online `full_2ply` pilot)
-- [2026-12-30_dasqt_rt18_handoff_plan.md](plans/2026-12-30_dasqt_rt18_handoff_plan.md) — Handoff for starting DAS+QT 18-frame Real-Time (`das_qt_rt18`) training using factorized `V_full` + `DeltaDasNet`
+- [2026-12-30_dasqt_rt18_handoff_plan.md](plans/2026-12-30_dasqt_rt18_handoff_plan.md) — DAS+QT 18-frame Real-Time (`das_qt_rt18`) zero-shot baseline, Phase 1–5 log, and postmortem (paused; zero-shot NNB `V_full` + `DeltaDasNet` remains the baseline to beat)
 - [2026-12-29_gen2_clean_slate_handoff.md](plans/2026-12-29_gen2_clean_slate_handoff.md) — Gen-2 clean-slate 10 Hz NNB training handoff (fresh thread starting point)
 - [completed_2026-12-29_online_2ply_retrace_plan.md](plans/completed_2026-12-29_online_2ply_retrace_plan.md) — Online `2ply_k5` Retrace(λ) + `V2_diff` + anchor RL pilot (closed with full root-cause diagnosis)
 - [completed_2026-12-27_mcts_expert_iteration_plan.md](plans/completed_2026-12-27_mcts_expert_iteration_plan.md) — MCTS → NN expert iteration (EI3), killscreen stitch, and single-game virtual-loss batching (`L=64`, archived)
@@ -30,10 +31,11 @@ Common terminology and abbreviations are defined in [shared_glossary.md](shared_
 
 ## 1. Quick-Scan Champion Summary
 
-*Last updated: 2026-12-30*
+*Last updated: 2027-01-01*
 
 | Regime | Official Champion Combination | Search Config | Headline Score | Survival & TRT | Status / Next Step |
 |---|---|---|---:|---|---|
+| **DAS+QT 18f RT Full Game** *(18 → 29+, **Official Baseline to Beat**)* | **L0–229:** `2026-12-30_dqt_u230_ns3_vfull_online_2ply_1500/c9/latest.pt` (zero-shot NNB DAS-free `V_full`, `rc_s` 623k) + `2026-12-30_delta_das_promoted/delta_das_a3b_xs2_mse12k_ep25.pt` (NNB `DeltaDasNet`, `xs2` 141k)<br>**L230+:** `l29_dasqt_rc_s_seam_xgrav/free/latest.pt` | Unpruned `k1 = 0`, `ply2_mode = "nnb"` (`2ply_all_nnb`, `--fp16-trunk`, ~50 ms/move Air M5) | **1,257,480 ± 6,120**<br>*(med 1,262,990; raw 0 → 230 **1,224,882**; 150g, seeds 91,030,014 + 91,030,114)* | `surv230` **96.0%** (144/150)<br>TRT **78.76%**<br>`lowD` **17.19%** | Clean zero-shot NNB + `DeltaDasNet` baseline to beat (+76k over legacy 10 Hz 18f RT tablebase). Phase 4 `EI1 + dd_v2` was inconclusive (+3.0k ± 7.4k, z = +0.41, confounded 2-model swap) and Phase 5 regressed (−20k to −33k). Next: clean single-variable iterations per [nn_hard_rules.md](nn_hard_rules.md). |
 | **DAS+QT NNB Full Game** *(18 → 29+, **Unified `u230` Champion**)* | **L0–229:** `2026-12-30_dqt_u230_ns3_vfull_online_2ply_1500/c9/latest.pt` (DAS-free `V_full` + `DeltaDasNet` `mix24k`) — or `A3b` (`2026-12-30_dqt_u230_p1_k5_v2diff_crn_dead/latest.pt`)<br>**L230+:** `d_dqt_l29_s07_k5_v2diff/latest.pt` | `2ply_k5` end to end | `A3b` 500g: **1,158,764 ± 5,492**<br>`V_full` Goal 2 (100g, 91.02M): **1,155,820 ± 10,111** *(+4.6k paired vs. `A3b` 1,151.2k)* | `surv130` **99.4–100%**<br>`surv230` **90.4–94.0%**<br>TRT **70.7–71.1%** | North Stars 1–3 complete. Next: 18f RT (`das_qt_rt18`) handoff. |
 | **10 Hz NNB Full Game** *(18 → 29+, **Overall Champion**)* | **L0–219:** `u230_ei2_rc_xs2_cold_v2diff_anc/best_ema.pt` (273k)<br>**L220–229:** `d_10hz_l26_k5_v2diff_w3_e16/best_ema.pt` + `m29_seam`<br>**L230+:** `d_10hz_l29_k5_v2diff/latest.pt` | **L0–219:** C++ batched expectimax MCTS (500 sims, `k_root=12`, `backup=max`, `--fp16-trunk`)<br>**L220+:** `2ply_k5` | **1,116,245 ± 9,378**<br>*(med 1,125,960; 100g paired, seed 91M)* | `surv130` **100.0%** (0/400 L18 deaths incl. Phase 2)<br>`surv230` **84.0%** (+4.0 pp vs. myopic)<br>L29 TRT **30.2%** | Official `S=220` stitch champion (+13,705 ± 4,020, z = +3.41 vs. myopic 1,102,540). Next: untouched `seed = 700,000` confirmation; live `L=64` scaling (1,000–1,500 sims inside 300 ms/mv). |
 | **10 Hz NNB Full Game** *(18 → 29+, **Best `2ply_k5` Champion**)* | **L0–219:** `u230_ei3_rc_m_mcts_pure/latest.pt` (1.08M)<br>**L220–229:** `d_10hz_l26_k5_v2diff_w3_e16/best_ema.pt` + `m29_seam`<br>**L230+:** `d_10hz_l29_k5_v2diff/latest.pt` | `2ply_k5` end to end (`--fp16-trunk` on `u230`) | **1,101,864 ± 9,052**<br>*(150g paired, seed 91M; +13,866 ± 2,731, z = +5.08 vs. myopic 1,087,997; myopic 300g **1,090,217 ± 5,808**)* | `surv130` **100.0%** (300/300 myopic)<br>`surv230` **87.3%**<br>L29 TRT **34.0%** | Fastest high-scoring pure `2ply_k5` stack (~25 ms/mv `B=1` MPS). Next: grounded OOD calibration on `rc_m_ei3` (realized rollouts + L18 danger bursts, final checkpoint only). |
@@ -84,7 +86,8 @@ Common terminology and abbreviations are defined in [shared_glossary.md](shared_
 
 ## 4. Prioritized Next Steps
 
-1. **Confirm `rc_xs2_ei2` MCTS + `S=220` on untouched `seed = 700,000`** once live search settings are locked.
-2. **Test `L=64` virtual-loss sim scaling** (`rc_xs2_ei2` at 1,000–1,500 sims inside a 300 ms/mv live budget).
-3. **Finish `rc_m_ei3` `2ply_k5 + S=220` batch 2** (`150g`, `seed = 91,010,007`, ~24 min) to bring the `2ply_k5` stitch sample to 300g, and optionally evaluate `rc_m_ei3` + MCTS 500 sims (~4.2 h/100g).
-4. **10 Hz 18f RT NB Phase 2:** 500k 2-bucket 18f RT Policy-Closed MDP (replacing warped L19 & Endgame TBs).
+1. **DAS+QT 18f RT (`das_qt_rt18`):** Beat the clean zero-shot NNB `V_full` + NNB `DeltaDasNet` baseline (**1,257,480 ± 6,120**, 150g `k1 = 0` `2ply_all_nnb`) via strict single-variable experiments governed by [nn_hard_rules.md](nn_hard_rules.md) and the **Science Reviewer** gate.
+2. **Confirm `rc_xs2_ei2` MCTS + `S=220` on untouched `seed = 700,000`** once live search settings are locked.
+3. **Test `L=64` virtual-loss sim scaling** (`rc_xs2_ei2` at 1,000–1,500 sims inside a 300 ms/mv live budget).
+4. **Finish `rc_m_ei3` `2ply_k5 + S=220` batch 2** (`150g`, `seed = 91,010,007`, ~24 min) to bring the `2ply_k5` stitch sample to 300g, and optionally evaluate `rc_m_ei3` + MCTS 500 sims (~4.2 h/100g).
+5. **10 Hz 18f RT NB Phase 2:** 500k 2-bucket 18f RT Policy-Closed MDP (replacing warped L19 & Endgame TBs).
